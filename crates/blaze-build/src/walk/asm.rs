@@ -29,8 +29,9 @@
 //!
 //! Template text, register and class names and `clobber_abi` names come from the body's
 //! `asm_text` (blaze-lower's `to_typeck` cooks the escapes and `{{`/`}}`); the option bits are
-//! blaze-lir's `AsmRec` bits (blaze-lower's `AsmForm` has the same). Only AArch64 reaches here
-//! (the checker's `AsmArch`); the constraint strings are blaze-llvm's (lower_target.rs).
+//! blaze-lir's `AsmRec` bits (blaze-lower's `AsmForm` has the same). AArch64 and x86-64 reach
+//! here (the checker's `AsmArch`): the block is built the same for both, register and class
+//! names kept as the source spells them; the emitter of each target places and assembles it.
 //!
 //! An operand held as an aggregate is passed as a LIR vector when it is a `repr(simd)` type
 //! (AArch64's `vreg`/`vreg_low16` take `i8x8`..`f64x2`): loaded from its place before the
@@ -45,6 +46,7 @@ use blaze_lir::{Block, Flags, Scalar, Ty, Value};
 use blaze_typeck::{AsmArch, AsmKind, AsmPiece as TcPiece, AsmReg, BodyView, Def, Expr, ExprId, List, PNode, UnOp};
 
 use super::{PTR_BITS, Repr, Task, V, Walk, layout_err, malformed, prim_ty, unsupported};
+use crate::asm_discard::Discarded;
 use crate::data::DataRead;
 use crate::layout::LayoutCx;
 use crate::{BuildError, Instance};
@@ -167,11 +169,7 @@ pub(super) fn asm_kids<A: Allocator>(body: &BodyView<'_>, operands: List, kids: 
 impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `asm!` `e`: its operands' values and places, in operand order, then `Task::Asm`.
     pub(super) fn asm_operands(&mut self, e: ExprId) -> Result<(), BuildError> {
-        let Expr::Asm { operands, arch, .. } = self.expr(e)? else { return Err(malformed("an `asm!`'s walk on another expression")) };
-        match arch {
-            AsmArch::Aarch64 => {}
-            AsmArch::X86_64 => return Err(unsupported(e, "inline assembly for x86-64 (the builder builds AArch64's `asm!` only)")),
-        }
+        let Expr::Asm { operands, .. } = self.expr(e)? else { return Err(malformed("an `asm!`'s walk on another expression")) };
         let body = self.body;
         let ops = body.asm_operands.get(operands.range()).ok_or(malformed("an `asm!`'s operands past `asm_operands`"))?;
         self.work.push(Task::Asm(e));
@@ -205,7 +203,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// them): the block, the instruction, the outputs' stores, and for `label` operands the
     /// label blocks' tasks.
     pub(super) fn asm_done(&mut self, e: ExprId) -> Result<(), BuildError> {
-        let Expr::Asm { pieces, operands, options, clobber_abis, .. } = self.expr(e)? else {
+        let Expr::Asm { pieces, operands, options, clobber_abis, arch } = self.expr(e)? else {
             return Err(malformed("an `asm!`'s task on another expression"));
         };
         let body = self.body;
@@ -259,7 +257,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
                 AsmKind::Out | AsmKind::LateOut => {
                     let held = match self.is_underscore(op.expr)? {
-                        true => discarded(e, reg, reg_kind)?,
+                        true => discarded(e, arch, reg, reg_kind)?,
                         false => {
                             let v = self.vals[next];
                             next += 1;
@@ -594,28 +592,14 @@ fn asm_str<'b>(body: &BodyView<'b>, first: u32, len: u32) -> Result<&'b str, Bui
     body.asm_text.get(s..end).ok_or(malformed("an `asm!` text range past `asm_text`"))
 }
 
-/// The type a discarded output (`out(<reg>) _`) is given in the block of `asm!` `e`: the whole
-/// register, so all of it counts as written. AArch64 (the Reference, "Register operands" and
-/// "Register names"): `reg` and `x`/`w` registers (and `lr`) are 64 bits, `vreg`,
-/// `vreg_low16` and `v`/`q`/`d`/`s`/`h`/`b` registers 128. Any other class or name is
-/// refused by name.
-fn discarded(e: ExprId, reg: &str, kind: RegKind) -> Result<Held, BuildError> {
+/// The type a discarded output (`out(<reg>) _`) is given in the block of `asm!` `e` on `arch`:
+/// the whole register ([`crate::asm_discard::discarded`]); any other class or name is refused
+/// by name.
+fn discarded(e: ExprId, arch: AsmArch, reg: &str, kind: RegKind) -> Result<Held, BuildError> {
     let v128 = Ty::vector(Scalar::I64, 2).ok_or(malformed("LIR has no `<2 x i64>`"))?;
-    let wide = match kind {
-        RegKind::Class => match reg {
-            "reg" => false,
-            "vreg" | "vreg_low16" => true,
-            _ => return Err(unsupported(e, "a discarded output (`out(<class>) _`) of a class other than `reg`, `vreg` or `vreg_low16`")),
-        },
-        RegKind::Reg => match reg.as_bytes().first() {
-            _ if reg == "lr" => false,
-            Some(b'x' | b'w') => false,
-            Some(b'v' | b'q' | b'd' | b's' | b'h' | b'b') => true,
-            _ => return Err(unsupported(e, "a discarded output (`out(\"<reg>\") _`) of a register not named `x`/`w`/`lr` or `v`/`q`/`d`/`s`/`h`/`b`")),
-        },
-    };
-    Ok(match wide {
-        true => Held::Vector(v128, 4),
-        false => Held::Scalar(Ty::I64),
-    })
+    match crate::asm_discard::discarded(arch == AsmArch::X86_64, reg, kind) {
+        Some(Discarded::Word) => Ok(Held::Scalar(Ty::I64)),
+        Some(Discarded::Vector) => Ok(Held::Vector(v128, 4)),
+        None => Err(unsupported(e, "a discarded `asm!` output (`out(..) _`) of a register or class with no known width (AArch64: `reg`, `vreg`, `x`/`w`/`v` registers; x86-64: `reg`, `reg_abcd`, `reg_byte`, `xmm_reg`, general and `xmm` registers)")),
+    }
 }

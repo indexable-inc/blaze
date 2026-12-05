@@ -4461,7 +4461,7 @@ mod dst_tests {
         let cert_b = Certificate::for_tests([0xB2; 32]);
         let cid_a = ContentId([0x10; 32]);
         let cid_b = ContentId([0x20; 32]);
-        let isa = Isa { lse: true, os: Os::MacOs };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
         let k1 = ImageKey::for_bin(&cert_a, cid_a, head, geom, isa, None);
         let k2 = ImageKey::for_bin(&cert_a, cid_a, head, geom, isa, None);
         assert_eq!(k1, k2, "ImageKey::for_bin must be deterministic");
@@ -4517,7 +4517,7 @@ mod dst_tests {
         let cert_b = Certificate::for_tests([0xB2; 32]);
         let cid_a = ContentId([0x10; 32]);
         let cid_b = ContentId([0x20; 32]);
-        let isa = Isa { lse: true, os: Os::MacOs };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
         let k1 = ImageKey::for_bin(&cert_a, cid_a, head, geom, isa, None);
         let k2 = ImageKey::for_bin(&cert_a, cid_a, head, geom, isa, None);
         assert_eq!(k1, k2, "ImageKey::for_bin must be deterministic");

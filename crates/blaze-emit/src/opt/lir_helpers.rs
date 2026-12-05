@@ -294,3 +294,236 @@ pub(crate) fn for_each_edge(view: &View<'_>, inst: usize, mut f: impl FnMut(u32,
         }
     }
 }
+
+/// Resolves an external symbol reference into `out.targets` (and `out.text`/`out.names` for C names).
+fn resolve_outside_emitted<'a>(
+    names: &dyn crate::Names,
+    of: crate::Outside,
+    space: blaze_code::record::Space,
+    allow_c_name: bool,
+    out: &mut crate::Emitted<'a>,
+    inst: usize,
+) -> Result<u32, crate::TierError> {
+    use blaze_code::record::{Space, Symbol, Target};
+    use crate::{Named, TierError, TierName};
+    const TIER: TierName = TierName::Optimizer;
+    let u32_of = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+    match names.name(of) {
+        Some(Named::Symbol(symbol)) => {
+            let idx = u32_of(out.targets.len());
+            out.targets.push(Target { space, symbol });
+            Ok(idx)
+        }
+        Some(Named::C(name)) => {
+            if !allow_c_name {
+                return Err(TierError::Refused {
+                    tier: TIER,
+                    inst: Some(u32_of(inst)),
+                    what: "C name for non-func/static",
+                });
+            }
+            let sym = Symbol::of_name(name);
+            let start = u32_of(out.text.len());
+            out.text.extend_from_slice(name.as_bytes());
+            out.names.push((sym, start, u32_of(name.len())));
+            let idx = u32_of(out.targets.len());
+            out.targets.push(Target { space: Space::Outside, symbol: sym });
+            Ok(idx)
+        }
+        Some(Named::WeakC(name)) => {
+            if !allow_c_name {
+                return Err(TierError::Refused {
+                    tier: TIER,
+                    inst: Some(u32_of(inst)),
+                    what: "C name for non-func/static",
+                });
+            }
+            let sym = Symbol::of_name(name);
+            let start = u32_of(out.text.len());
+            out.text.extend_from_slice(name.as_bytes());
+            out.names.push((sym, start, u32_of(name.len())));
+            let idx = u32_of(out.targets.len());
+            out.targets.push(Target { space: Space::WeakOutside, symbol: sym });
+            Ok(idx)
+        }
+        None => Err(TierError::NoName { tier: TIER, of }),
+    }
+}
+
+/// Places a `Data` row (and any transitively referenced `Data` rows) into `out.relro`, recording
+/// internal `Word` relocations (`Static`/`Vtable`/`Func`/`Data`) and `PositionRow` source-position slots.
+pub(super) fn place_data_row<'a>(
+    root_row: u32,
+    view: &View<'_>,
+    names: &dyn crate::Names,
+    data_relro_off: &mut [Option<u32>],
+    out: &mut crate::Emitted<'a>,
+    inst: usize,
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<u32, crate::TierError> {
+    use blaze_code::record::{
+        MOST_PART_ALIGN, OWN_RELRO, PositionField, PositionPart, PositionRow, Space, Word,
+    };
+    use blaze_lir::{DataId, RefId, RefKind};
+    use blaze_own::Vec;
+    use crate::{Outside, TierError, TierName};
+
+    const TIER: TierName = TierName::Optimizer;
+    let u32_of = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+    let to_idx = |v: u32| usize::try_from(v).unwrap_or(0);
+
+    if let Some(off) = data_relro_off.get(to_idx(root_row)).copied().flatten() {
+        return Ok(off);
+    }
+    let mut queue: Vec<u32, blaze_own::Alloc<'a>> = Vec::new_in(alloc);
+    let mut pending_data_words: Vec<(u32, u32, i64), blaze_own::Alloc<'a>> = Vec::new_in(alloc);
+    queue.push(root_row);
+    let mut q_idx = 0usize;
+    while let Some(&row) = queue.get(q_idx) {
+        q_idx += 1;
+        if data_relro_off.get(to_idx(row)).copied().flatten().is_some() {
+            continue;
+        }
+        let Some(&data) = view.datas.get(to_idx(row)) else {
+            return Err(TierError::Refused {
+                tier: TIER,
+                inst: Some(u32_of(inst)),
+                what: "missing data row",
+            });
+        };
+        if data.align > u32::from(MOST_PART_ALIGN) {
+            return Err(TierError::Refused {
+                tier: TIER,
+                inst: Some(u32_of(inst)),
+                what: "data align > 4 KiB",
+            });
+        }
+        let align_pow = u8::try_from(data.align).unwrap_or(0);
+        let align = 8usize.max(1usize << u32::from(align_pow));
+        out.relro_align = out.relro_align.max(align_pow);
+        while out.relro.len() % align != 0 {
+            out.relro.push(0);
+        }
+        let start = u32_of(out.relro.len());
+        let bytes = view.data_bytes_of(DataId(row));
+        if bytes.is_empty() {
+            out.relro.extend_from_slice(&[0; 8]);
+        } else {
+            out.relro.extend_from_slice(bytes);
+        }
+        if let Some(slot) = data_relro_off.get_mut(to_idx(row)) {
+            *slot = Some(start);
+        }
+
+        for p in view.data_positions_of(DataId(row)) {
+            let field = match blaze_lir::PositionField::from_word(p.field) {
+                Some(blaze_lir::PositionField::Line) => PositionField::Line,
+                Some(blaze_lir::PositionField::Col) => PositionField::Col,
+                None => {
+                    return Err(TierError::Refused {
+                        tier: TIER,
+                        inst: Some(u32_of(inst)),
+                        what: "unknown data position field",
+                    });
+                }
+            };
+            let at = start + p.offset;
+            let slot_end = to_idx(at).checked_add(4).unwrap_or(usize::MAX);
+            if slot_end > out.relro.len() {
+                return Err(TierError::Refused {
+                    tier: TIER,
+                    inst: Some(u32_of(inst)),
+                    what: "data position past row end",
+                });
+            }
+            if let Some(slot) = out.relro.get_mut(to_idx(at)..slot_end) {
+                slot.fill(0);
+            }
+            out.position_slots.push(PositionRow {
+                part: PositionPart::Relro,
+                at,
+                item: p.item_key(),
+                site: p.site,
+                field,
+            });
+        }
+
+        for r in view.data_relocs_of(DataId(row)) {
+            if r.offset % 8 != 0 || u64::from(r.offset) + 8 > u64::from(data.bytes_len) {
+                return Err(TierError::Refused {
+                    tier: TIER,
+                    inst: Some(u32_of(inst)),
+                    what: "invalid data reloc offset",
+                });
+            }
+            let word = start + r.offset;
+            if let Some(slot) = out.relro.get_mut(to_idx(word)..to_idx(word) + 8) {
+                slot.fill(0);
+            }
+            let target_ref = view.reference(RefId(r.target));
+            match RefKind::from_word(target_ref.kind) {
+                Some(RefKind::Static) => {
+                    let t = resolve_outside_emitted(
+                        names,
+                        Outside::Static(target_ref.place),
+                        Space::Static,
+                        true,
+                        out,
+                        inst,
+                    )?;
+                    out.words.push(Word { at: word, target: t, addend: r.addend });
+                }
+                Some(RefKind::Vtable) => {
+                    let t = resolve_outside_emitted(
+                        names,
+                        Outside::Vtable(target_ref.place),
+                        Space::Vtable,
+                        false,
+                        out,
+                        inst,
+                    )?;
+                    out.words.push(Word { at: word, target: t, addend: r.addend });
+                }
+                Some(RefKind::Func) => {
+                    let t = resolve_outside_emitted(
+                        names,
+                        Outside::Func(target_ref.place),
+                        Space::Func,
+                        true,
+                        out,
+                        inst,
+                    )?;
+                    out.words.push(Word { at: word, target: t, addend: r.addend });
+                }
+                Some(RefKind::Data) => {
+                    if data_relro_off.get(to_idx(target_ref.place)).copied().flatten().is_none() {
+                        queue.push(target_ref.place);
+                    }
+                    pending_data_words.push((word, target_ref.place, r.addend));
+                }
+                Some(RefKind::Tls) | None => {
+                    return Err(TierError::Refused {
+                        tier: TIER,
+                        inst: Some(u32_of(inst)),
+                        what: "tls reloc in data",
+                    });
+                }
+            }
+        }
+    }
+    for &(word, target_row, addend) in pending_data_words.iter() {
+        let off = data_relro_off.get(to_idx(target_row)).copied().flatten().ok_or(
+            TierError::Refused {
+                tier: TIER,
+                inst: Some(u32_of(inst)),
+                what: "missing data relro offset",
+            },
+        )?;
+        out.words.push(Word { at: word, target: OWN_RELRO, addend: i64::from(off) + addend });
+    }
+    data_relro_off.get(to_idx(root_row)).copied().flatten().ok_or(TierError::Refused {
+        tier: TIER,
+        inst: Some(u32_of(inst)),
+        what: "missing root data relro offset",
+    })
+}

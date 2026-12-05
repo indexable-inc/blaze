@@ -182,7 +182,7 @@ fn alloc() -> Alloc<'static> {
 
 fn builder() -> Builder {
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Abort),
         toolchain: ToolchainId([9; 32]),

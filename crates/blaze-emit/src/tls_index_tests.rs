@@ -39,7 +39,7 @@ pub(crate) fn bump() -> Func<Global> {
 fn the_indexed_access_names_the_descriptor_the_getter_and_the_index() {
     let func = bump();
     for os in [Os::MacOs, Os::Linux] {
-        let code = emitted_for(func.view(), &[], Isa { lse: true, os }).expect("emits");
+        let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }).expect("emits");
         let mut named: Vec<RelocTo> = code.relocs.iter().map(|r| r.to).collect();
         named.sort_by_key(|it| format!("{it:?}"));
         assert_eq!(named, [RelocTo::TlsDesc, RelocTo::TlsGetter, RelocTo::TlsIndex(0)], "{os:?}");
@@ -130,7 +130,7 @@ pub(crate) mod run {
         let func = bump();
         let desc = Desc::leaked();
         let key = desc.key as usize;
-        let code = emitted_for(func.view(), &[], Isa { lse: true, os: Os::MacOs }).expect("emits");
+        let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs }).expect("emits");
         let exec = place_all(&code, |_| unreachable!(), |to| match to {
             RelocTo::TlsDesc => desc as *const Desc as u64,
             RelocTo::TlsGetter => getter as usize as u64,

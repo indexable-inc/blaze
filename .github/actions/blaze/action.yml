@@ -11,6 +11,9 @@
 name: blaze
 description: Install pinned v2 blaze + blaze-launcher, auto-detect clang need, restore split tools/clang/store/warm-stdlib caches, and configure Linux sandbox/memlock
 inputs:
+  install-pinned:
+    description: install the pinned release (false where no release exists for this host yet)
+    default: "true"
   version:
     description: blaze release version or channel (empty reads .github/blaze-cli-version if present, else stable)
     default: ""
@@ -92,6 +95,7 @@ runs:
     # Cache 1: pinned blaze binary + stdlib toolchain packs (excludes clang shelf).
     - name: restore pinned blaze binary and toolchain shelf
       id: tools-cache
+      if: inputs.install-pinned == 'true'
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -115,6 +119,7 @@ runs:
       id: install
       shell: bash
       env:
+        INSTALL_PINNED: ${{ inputs.install-pinned }}
         BLAZE_RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
         BLAZE_PINNED_TOOLCHAIN: ${{ steps.resolve.outputs.pinned-full }}
         REQUIRE_LAUNCHER: ${{ inputs.require-launcher }}
@@ -143,7 +148,7 @@ runs:
 
     # Save tools cache immediately on miss so a failing check/test never loses the downloaded release.
     - name: save pinned blaze binary and toolchain shelf
-      if: steps.tools-cache.outputs.cache-hit != 'true'
+      if: inputs.install-pinned == 'true' && steps.tools-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
         path: |

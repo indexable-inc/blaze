@@ -575,7 +575,7 @@ fn lir_only_code_store_intercepts_stubs_and_forwards_real_entries() {
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
     let ctx = LirKeyCtx {
         producer_digest: [0x33; 32],
-        machine: export_lto_machine(Isa { os: Os::MacOs, lse: true }),
+        machine: export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }),
         symbol: CodeSymbol::of_name("stub_fn"),
         body_key: [0x44; 32],
         reads: &reads,
@@ -1995,7 +1995,7 @@ fn lir_stub_write_before_publish_crash_resume_and_gc_dst() {
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let machine = export_lto_machine(Isa { os: Os::MacOs, lse: true });
+    let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
     let producer = [0xA5u8; 32];
     let reads = [Read { fact: [0x17; 32], digest: [0x29; 32] }];
 
@@ -2818,7 +2818,7 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let machine = export_lto_machine(Isa { os: Os::MacOs, lse: true });
+    let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
     let producer = [0x5Au8; 32];
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
 

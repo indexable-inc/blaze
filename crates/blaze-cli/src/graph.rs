@@ -294,19 +294,26 @@ impl TargetTriple {
         }
     }
 
-    /// Code-emitter [`blaze_emit::Isa`] for this target when supported by the AArch64 baseline
-    /// emitter (`None` for x86-64 and Windows targets until their emitter path is wired in `build/`).
+    /// Code-emitter [`blaze_emit::Isa`] for this target when supported by the native emitter
+    /// (`None` for Windows MSVC targets until their COFF/Win64 emitter path is wired in `build/`).
     pub(crate) const fn emit_isa(self) -> Option<blaze_emit::Isa> {
         match self {
-            TargetTriple::Aarch64AppleDarwin => {
-                Some(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs })
-            }
-            TargetTriple::Aarch64UnknownLinuxGnu => {
-                Some(blaze_emit::Isa { lse: true, os: blaze_emit::Os::Linux })
-            }
-            TargetTriple::X86_64UnknownLinuxGnu
-            | TargetTriple::Aarch64PcWindowsMsvc
-            | TargetTriple::X86_64PcWindowsMsvc => None,
+            TargetTriple::Aarch64AppleDarwin => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::MacOs,
+            }),
+            TargetTriple::Aarch64UnknownLinuxGnu => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::Linux,
+            }),
+            TargetTriple::X86_64UnknownLinuxGnu => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::X86_64,
+                lse: false,
+                os: blaze_emit::Os::Linux,
+            }),
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => None,
         }
     }
 

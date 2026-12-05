@@ -27,7 +27,7 @@ impl Tier for Reference {
         };
         // Feature bits other than LSE permit code this tier never emits: base code runs on any
         // machine that has them.
-        let isa = Isa { lse: machine.features & Machine::LSE != 0, os };
+        let isa = Isa { arch: crate::Arch::Arm64, lse: machine.features & Machine::LSE != 0, os };
         // The routine table is the seam's input (`Names::routines`, D197 root 6 piece (a)): an
         // `f128` operation calls its routine where the caller binds it and is refused naming it
         // where not. Which routines the function calls is in the record's function targets, so
@@ -79,6 +79,7 @@ fn refused(error: RecordEmitError) -> TierError {
             what: match selector {
                 Selector::Misel => "misel's machine code does not convert into a code record (a bug of misel)",
                 Selector::Isel => "isel's machine code does not convert into a code record (a bug of isel)",
+                Selector::X64 => "the x86-64 emitter's machine code does not convert into a code record (a bug of opt/x86_64.rs)",
             },
         },
         RecordEmitError::NoSymbol { of } => TierError::NoName { tier: TIER, of },

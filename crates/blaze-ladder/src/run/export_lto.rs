@@ -2240,7 +2240,7 @@ mod tests {
 
     #[test]
     fn non_seed_filter_keeps_non_cold_library_callers_and_excludes_cold_and_noreturn() {
-        let opts = ExportLtoOpts::for_export(Isa { lse: true, os: blaze_emit::Os::Linux });
+        let opts = ExportLtoOpts::for_export(Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::Linux });
         let no_inline = FnAttrs(0).with_inline(Inline::Never).0;
         let always_inline = FnAttrs(0).with_inline(Inline::Always).0;
         let hint_inline = FnAttrs(0).with_inline(Inline::Hint).0;

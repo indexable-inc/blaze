@@ -43,7 +43,7 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
 }
 
-const ISA: Isa = Isa { lse: true, os: Os::MacOs };
+const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs };
 
 #[test]
 fn isb_and_hint_encode_and_run() {

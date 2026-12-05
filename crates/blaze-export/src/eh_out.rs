@@ -53,11 +53,11 @@
 //! (`ROOM_SLACK` says why the measure is an upper bound).
 
 use blaze_code::eh::{
-    self, CFA_ADVANCE_LOC, CFA_DEF_CFA, CFA_DEF_CFA_OFFSET, CFA_DEF_CFA_REGISTER, CFA_NOP,
+    CFA_ADVANCE_LOC, CFA_DEF_CFA, CFA_DEF_CFA_OFFSET, CFA_DEF_CFA_REGISTER, CFA_NOP,
     CFA_OFFSET, CFA_OFFSET_EXTENDED, CODE_ALIGN, DATA_ALIGN, OMIT,
 };
 use blaze_code::record::Symbol;
-use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, Unwind, reg};
+use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, UnwindError, reg};
 use blaze_own::{AVec, Alloc, Vec};
 
 use blaze_native::image::{Image, Region as NativeRegion};
@@ -169,12 +169,55 @@ pub fn compact(frame: Frame) -> u32 {
     COMPACT_FRAME | u32::from(frame.x_pairs) | (u32::from(frame.d_pairs) << 8)
 }
 
+/// System V AMD64 DWARF register number for `rbp`.
+const X64_DWARF_RBP: u16 = 6;
+/// System V AMD64 DWARF register numbers for callee-saved GPRs in push order (`rbx`, `r12`..`r15`),
+/// matching `blaze-emit`'s `CALLEE_SAVED_SYSV_GPR` and `Frame::x_pairs` bits `0..5`.
+const X64_SAVED: [u16; 5] = [3, 12, 13, 14, 15];
+
+/// Callee-saved System V AMD64 DWARF register numbers pushed by `frame` in prologue order.
+fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
+    (0..5u8)
+        .filter(move |&k| frame.x_pairs & (1u8 << k) != 0)
+        .map(|k| X64_SAVED[usize::from(k)])
+}
+
+/// Validated unwind metadata for one `bzcode10` member (ARM64 4-byte or x86-64 1-byte granularity).
+#[derive(Clone, Copy)]
+struct MemberUnwind<'r> {
+    frame: Option<Frame>,
+    rows: &'r [UnwindRow],
+    code_len: u32,
+}
+
+impl<'r> MemberUnwind<'r> {
+    fn frame(&self) -> Option<Frame> {
+        self.frame
+    }
+
+    fn code_len(&self) -> u32 {
+        self.code_len
+    }
+
+    fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn row(&self, i: usize) -> UnwindRow {
+        self.rows[i]
+    }
+
+    fn lands(&self) -> bool {
+        self.rows.iter().any(|r| r.action != Action::Continue)
+    }
+}
+
 /// One placed function the tables cover, at its image offset.
 #[derive(Clone, Copy)]
 struct Covered<'r> {
     symbol: Symbol,
     at: u64,
-    unwind: Unwind<'r>,
+    unwind: MemberUnwind<'r>,
 }
 
 /// What a function was given: its FDE's offset in `eh_frame` (exactly when its record has a
@@ -305,9 +348,11 @@ fn measure_tables(
                 }
                 except_len = up(except_len, 4);
                 let offset = except_len;
+                let lsda_len = lsda_table_len(&c.unwind);
                 scratch_lsda.clear();
-                eh::lsda_table(&c.unwind, &mut scratch_lsda).map_err(|error| ExportError::Lsda { symbol: c.symbol, error })?;
-                except_len += scratch_lsda.len() as u64;
+                scratch_lsda.resize(lsda_len, 0);
+                write_lsda_into_slice(&c.unwind, scratch_lsda.as_mut_slice());
+                except_len += u64::try_from(scratch_lsda.len()).unwrap_or(u64::MAX);
                 landing += 1;
                 Some(offset)
             }
@@ -360,9 +405,12 @@ fn measure_tables(
         let start = eh_frame_len;
         let _ = u32_of((start + 4) - cie_at, "an FDE's CIE pointer")?;
         scratch_prog.clear();
-        eh::frame_program(frame, &mut scratch_prog);
+        let prog_len = frame_program_len(frame, platform);
+        scratch_prog.resize(prog_len, 0);
+        let mut pw = SliceWriter::new(scratch_prog.as_mut_slice());
+        write_frame_program(frame, platform, &mut pw);
         let aug_len: u64 = if given[k].lsda.is_some() { 1 + 4 } else { 1 };
-        let raw_len = 4 + 4 + 4 + 4 + aug_len + scratch_prog.len() as u64;
+        let raw_len = 4 + 4 + 4 + 4 + aug_len + u64::try_from(scratch_prog.len()).unwrap_or(u64::MAX);
         let fde_len = up(raw_len, 8);
         let _ = u32_of(fde_len - 4, "an eh_frame entry's length")?;
         given[k].fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
@@ -487,7 +535,7 @@ fn uleb_len(mut value: u64) -> usize {
     n
 }
 
-fn action_entries(unwind: &Unwind<'_>) -> (u64, u64) {
+fn action_entries(unwind: &MemberUnwind<'_>) -> (u64, u64) {
     let has = |want: Action| (0..unwind.rows()).any(|i| unwind.row(i).action == want);
     let catch = if has(Action::Catch) { 1 } else { 0 };
     let terminate = if has(Action::Terminate) { 1 + 2 * catch } else { 0 };
@@ -495,7 +543,7 @@ fn action_entries(unwind: &Unwind<'_>) -> (u64, u64) {
 }
 
 /// Exact byte length of `blaze_code::eh::lsda_table(unwind, ..)` computed in O(rows) with zero allocation.
-fn lsda_table_len(unwind: &Unwind<'_>) -> usize {
+fn lsda_table_len(unwind: &MemberUnwind<'_>) -> usize {
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
     let mut table = 0usize;
@@ -521,7 +569,7 @@ fn lsda_table_len(unwind: &Unwind<'_>) -> usize {
 }
 
 /// Writes `blaze_code::eh::lsda_table(unwind, ..)` directly into a pre-sized `&mut [u8]` slice.
-fn write_lsda_into_slice(unwind: &Unwind<'_>, out: &mut [u8]) {
+fn write_lsda_into_slice(unwind: &MemberUnwind<'_>, out: &mut [u8]) {
     let mut w = SliceWriter::new(out);
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
@@ -597,8 +645,12 @@ fn write_cfa_offset(w: &mut SliceWriter<'_>, reg_num: u16, words: u64) {
     w.uleb(words);
 }
 
-/// Exact byte length of `blaze_code::eh::frame_program(frame, ..)` computed in registers.
-fn frame_program_len(frame: Frame) -> usize {
+/// Exact byte length of the FDE's DWARF frame program for `frame` on `platform`, computed in registers.
+fn frame_program_len(frame: Frame, platform: Platform) -> usize {
+    if platform == Platform::LinuxX86_64 {
+        // adv 1, def_cfa_offset 16, offset rbp 2; adv 3, def_cfa_register rbp; per push adv, offset.
+        return 8 + 3 * x64_pushes(frame).count();
+    }
     let mut len = 10usize;
     for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
         let k_u64 = u64::try_from(k).unwrap_or(0);
@@ -608,8 +660,28 @@ fn frame_program_len(frame: Frame) -> usize {
     len
 }
 
-/// Writes `blaze_code::eh::frame_program(frame, ..)` directly into a [`SliceWriter`].
-fn write_frame_program(frame: Frame, w: &mut SliceWriter<'_>) {
+/// Writes the FDE's DWARF frame program for `frame` on `platform` directly into a [`SliceWriter`].
+///
+/// - AArch64: `blaze_code::eh::frame_program` (`stp x29, x30`, `mov x29, sp`, saved pairs).
+/// - x86-64 System V AMD64: after `push rbp` (1 byte) CFA is `rsp + 16` with `rbp` at `CFA - 16`;
+///   after `mov rbp, rsp` (3 bytes) CFA is `rbp + 16`; after the `k`th callee-saved push
+///   (1 byte for `rbx` = DWARF reg 3, 2 bytes for `r12`..`r15` = DWARF regs 12..15) that
+///   register is at `CFA - 24 - 8k`.
+fn write_frame_program(frame: Frame, platform: Platform, w: &mut SliceWriter<'_>) {
+    if platform == Platform::LinuxX86_64 {
+        w.push(CFA_ADVANCE_LOC | 1);
+        w.push(CFA_DEF_CFA_OFFSET);
+        w.uleb(16);
+        write_cfa_offset(w, X64_DWARF_RBP, 2);
+        w.push(CFA_ADVANCE_LOC | 3);
+        w.push(CFA_DEF_CFA_REGISTER);
+        w.uleb(u64::from(X64_DWARF_RBP));
+        for (k, reg_num) in x64_pushes(frame).enumerate() {
+            w.push(CFA_ADVANCE_LOC | if reg_num == 3 { 1 } else { 2 });
+            write_cfa_offset(w, reg_num, 3 + u64::try_from(k).unwrap_or(0));
+        }
+        return;
+    }
     w.push(CFA_ADVANCE_LOC | 1);
     w.push(CFA_DEF_CFA_OFFSET);
     w.uleb(16);
@@ -668,7 +740,7 @@ fn tables_par<'a, R: ExportRunner>(
             let emit_fde = platform != Platform::MacosArm64 || lands;
             let fde_len = if emit_fde {
                 let aug_len = if lands { 5usize } else { 1usize };
-                let raw = 16usize + aug_len + frame_program_len(frame);
+                let raw = 16usize + aug_len + frame_program_len(frame, platform);
                 let aligned = (raw + 7) & !7;
                 u32::try_from(aligned).unwrap_or(u32::MAX)
             } else {
@@ -866,7 +938,7 @@ fn tables_par<'a, R: ExportRunner>(
                         }
                         None => w.uleb(0),
                     }
-                    write_frame_program(frame, &mut w);
+                    write_frame_program(frame, platform, &mut w);
                     while w.pos < slice_len {
                         w.push(CFA_NOP);
                     }
@@ -1018,8 +1090,11 @@ fn tables<'a>(
                     return Err(ExportError::NoPersonality { symbol: c.symbol });
                 }
                 pad(&mut except, 4);
-                let offset = except.len() as u64;
-                eh::lsda_table(&c.unwind, &mut except).map_err(|error| ExportError::Lsda { symbol: c.symbol, error })?;
+                let offset = u64::try_from(except.len()).unwrap_or(u64::MAX);
+                let lsda_len = lsda_table_len(&c.unwind);
+                let base = except.len();
+                except.resize(base + lsda_len, 0);
+                write_lsda_into_slice(&c.unwind, &mut except[base..base + lsda_len]);
                 landing += 1;
                 Some(offset)
             }
@@ -1080,7 +1155,11 @@ fn tables<'a>(
             }
             None => blaze_leb128::write_u64_in(&mut f, 0),
         }
-        eh::frame_program(frame, &mut f);
+        let prog_len = frame_program_len(frame, platform);
+        let prog_base = f.len();
+        f.resize(prog_base + prog_len, 0);
+        let mut pw = SliceWriter::new(&mut f[prog_base..prog_base + prog_len]);
+        write_frame_program(frame, platform, &mut pw);
         finish(&mut f, start)?;
         given[k].fde = Some(u32_of(start as u64, "an FDE's offset in eh_frame")?);
     }
@@ -1283,12 +1362,64 @@ fn collect_unwind_rows<'a>(members: &[Member<'_>], alloc: Alloc<'a>) -> (AVec<'a
     (rows, offsets)
 }
 
-/// Validates and builds one member's [`Unwind`] from its `bzcode10` frame and materialized rows.
-fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow]) -> Result<Unwind<'r>, ExportError> {
+/// Validates and builds one member's [`MemberUnwind`] from its `bzcode10` frame and materialized rows.
+fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow], platform: Platform) -> Result<MemberUnwind<'r>, ExportError> {
     let code_len = u32::try_from(m.record.code().len())
         .map_err(|_| ExportError::TooLarge { what: "a function's code length", len: u64::MAX })?;
-    unwind::of_rows(m.record.unwind_frame(), rows, code_len)
-        .map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })
+    let frame = m.record.unwind_frame();
+    if platform == Platform::LinuxX86_64 {
+        let Some(fr) = frame else {
+            if !rows.is_empty() {
+                let pads = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+                return Err(ExportError::UnwindRows { symbol: m.symbol, error: UnwindError::PadsWithoutFrame { pads } });
+            }
+            return Ok(MemberUnwind { frame: None, rows, code_len });
+        };
+        let prologue = 4 + u32::from(fr.x_pairs & 1) + 2 * (fr.x_pairs >> 1).count_ones();
+        let mut end = 0u64;
+        for row in rows {
+            if row.len == 0 {
+                return Err(ExportError::UnwindRows {
+                    symbol: m.symbol,
+                    error: UnwindError::PadShape { start: row.start, len: row.len },
+                });
+            }
+            if row.start < prologue {
+                return Err(ExportError::UnwindRows {
+                    symbol: m.symbol,
+                    error: UnwindError::PadInPrologue { start: row.start, prologue },
+                });
+            }
+            let past = u64::from(row.start) + u64::from(row.len);
+            if past > u64::from(code_len) {
+                return Err(ExportError::UnwindRows {
+                    symbol: m.symbol,
+                    error: UnwindError::PadOutside { start: row.start, len: row.len, code: code_len },
+                });
+            }
+            if u64::from(row.start) < end {
+                return Err(ExportError::UnwindRows {
+                    symbol: m.symbol,
+                    error: UnwindError::PadsOverlap { start: row.start },
+                });
+            }
+            end = past;
+            let landing_ok = match row.action {
+                Action::Continue => row.landing == 0,
+                _ => row.landing >= prologue && row.landing < code_len,
+            };
+            if !landing_ok {
+                return Err(ExportError::UnwindRows {
+                    symbol: m.symbol,
+                    error: UnwindError::PadLanding { start: row.start, landing: row.landing, action: row.action },
+                });
+            }
+        }
+        return Ok(MemberUnwind { frame, rows, code_len });
+    }
+    unwind::of_rows(frame, rows, code_len)
+        .map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })?;
+    Ok(MemberUnwind { frame, rows, code_len })
 }
 
 /// The bytes the tables of `functions` take at most, measured before layout: every function's
@@ -1342,7 +1473,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
             let from = offsets_slice.get(idx).copied().unwrap_or(0);
             let to = offsets_slice.get(idx + 1).copied().unwrap_or(from);
             let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
-            *slot = Some(member_unwind(f, fn_rows).map(|unwind| {
+            *slot = Some(member_unwind(f, fn_rows, platform).map(|unwind| {
                 let frame = unwind.frame();
                 let lands = frame.is_some() && unwind.lands();
                 let lsda_len = if lands {
@@ -1353,7 +1484,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
                 let fde_len = match frame {
                     Some(fr) if platform != Platform::MacosArm64 || lands => {
                         let aug_len = if lands { 5usize } else { 1usize };
-                        let raw = 16usize + aug_len + frame_program_len(fr);
+                        let raw = 16usize + aug_len + frame_program_len(fr, platform);
                         let aligned = (raw + 7) & !7;
                         u32::try_from(aligned).unwrap_or(u32::MAX)
                     }
@@ -1633,7 +1764,7 @@ pub fn eh_sections_with_par<'a, R: ExportRunner>(
                         let from = offsets_slice.get(m_idx).copied().unwrap_or(0);
                         let to = offsets_slice.get(m_idx + 1).copied().unwrap_or(from);
                         let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
-                        member_unwind(func, fn_rows).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
+                        member_unwind(func, fn_rows, platform).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
                     }
                     None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
                 });
@@ -1668,7 +1799,7 @@ pub fn eh_sections_with_par<'a, R: ExportRunner>(
                                 let from = offsets_slice.get(m_idx).copied().unwrap_or(0);
                                 let to = offsets_slice.get(m_idx + 1).copied().unwrap_or(from);
                                 let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
-                                member_unwind(func, fn_rows).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
+                                member_unwind(func, fn_rows, platform).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
                             }
                             None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
                         }
@@ -1809,7 +1940,7 @@ mod par_tests {
             members.push(Member { symbol: *sym, record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
         }
 
-        for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
+        for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {
             let plan = match platform {
                 Platform::MacosArm64 => macho::plan(),
                 Platform::LinuxArm64 => elf::plan(),
@@ -1825,7 +1956,7 @@ mod par_tests {
             for (p, &m_idx) in laid.placed.iter().zip(laid.placed_member.iter()) {
                 if !p.folded {
                     let idx = usize::try_from(m_idx).unwrap();
-                    let unwind = member_unwind(&members[idx], &rows_buf[row_offsets[idx]..row_offsets[idx + 1]]).unwrap();
+                    let unwind = member_unwind(&members[idx], &rows_buf[row_offsets[idx]..row_offsets[idx + 1]], platform).unwrap();
                     covered.push(Covered { symbol: p.symbol, at: p.at, unwind });
                 }
             }
@@ -1962,13 +2093,13 @@ mod par_tests {
             members.push(Member { symbol: *sym, record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) });
         }
 
-        for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
+        for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {
             // Exact serial `measure_tables` oracle.
             let (rows_buf, row_offsets) = collect_unwind_rows(&members, alloc);
             let mut covered: AVec<'_, Covered<'_>> = Vec::with_capacity_in(members.len(), alloc);
             let mut at = 0u64;
             for (idx, f) in members.iter().enumerate() {
-                let unwind = member_unwind(f, &rows_buf[row_offsets[idx]..row_offsets[idx + 1]]).unwrap();
+                let unwind = member_unwind(f, &rows_buf[row_offsets[idx]..row_offsets[idx + 1]], platform).unwrap();
                 at = up(at, 16);
                 covered.push(Covered { symbol: f.symbol, at, unwind });
                 at += u64::from(unwind.code_len());
@@ -1993,5 +2124,66 @@ mod par_tests {
             assert_eq!(err_seq, err_par, "{platform:?} missing-personality error must match serial order");
             assert_eq!(err_par, ExportError::NoPersonality { symbol: main_sym });
         }
+    }
+
+    #[test]
+    fn x86_64_frame_program_matches_hardware_verified_dwarf_encoding() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // Plain frame (no callee-saved GPRs beyond rbp).
+        let plain = Frame { x_pairs: 0, d_pairs: 0 };
+        assert_eq!(frame_program_len(plain, Platform::LinuxX86_64), 8);
+        let mut buf: AVec<'_, u8> = Vec::with_capacity_in(32, alloc);
+        buf.resize(8, 0);
+        let mut w = SliceWriter::new(buf.as_mut_slice());
+        write_frame_program(plain, Platform::LinuxX86_64, &mut w);
+        assert_eq!(w.pos, 8);
+        assert_eq!(
+            buf.as_slice(),
+            &[
+                CFA_ADVANCE_LOC | 1,
+                CFA_DEF_CFA_OFFSET,
+                16,
+                CFA_OFFSET | 6,
+                2,
+                CFA_ADVANCE_LOC | 3,
+                CFA_DEF_CFA_REGISTER,
+                6,
+            ],
+        );
+
+        // rbx (bit 0 -> reg 3, 1-byte push) + r12 (bit 1 -> reg 12, 2-byte push) + r15 (bit 4 -> reg 15, 2-byte push).
+        let saved = Frame { x_pairs: 0b10011, d_pairs: 0 };
+        let len = frame_program_len(saved, Platform::LinuxX86_64);
+        assert_eq!(len, 8 + 3 * 3);
+        let mut sbuf: AVec<'_, u8> = Vec::with_capacity_in(len, alloc);
+        sbuf.resize(len, 0);
+        let mut sw = SliceWriter::new(sbuf.as_mut_slice());
+        write_frame_program(saved, Platform::LinuxX86_64, &mut sw);
+        assert_eq!(sw.pos, len);
+        assert_eq!(
+            sbuf.as_slice(),
+            &[
+                CFA_ADVANCE_LOC | 1,
+                CFA_DEF_CFA_OFFSET,
+                16,
+                CFA_OFFSET | 6,
+                2,
+                CFA_ADVANCE_LOC | 3,
+                CFA_DEF_CFA_REGISTER,
+                6,
+                // push rbx (1 byte): reg 3 at cfa - 24 (word 3)
+                CFA_ADVANCE_LOC | 1,
+                CFA_OFFSET | 3,
+                3,
+                // push r12 (2 bytes): reg 12 at cfa - 32 (word 4)
+                CFA_ADVANCE_LOC | 2,
+                CFA_OFFSET | 12,
+                4,
+                // push r15 (2 bytes): reg 15 at cfa - 40 (word 5)
+                CFA_ADVANCE_LOC | 2,
+                CFA_OFFSET | 15,
+                5,
+            ],
+        );
     }
 }

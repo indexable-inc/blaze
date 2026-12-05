@@ -1,0 +1,79 @@
+# x86-64 Linux hardware verification for blaze's x86-64 backend, `.eh_frame` unwind tables,
+# inline `asm!`, and lazy JIT runtime (`blaze-launch-rt`).
+# Runs on `ubuntu-24.04` (x86-64) with zero Python.
+name: x86_64-linux
+
+on:
+  pull_request:
+    paths:
+      - 'crates/blaze-emit/src/opt/x86_64*'
+      - 'crates/blaze-emit/src/opt/enc_x64.rs'
+      - 'crates/blaze-emit/src/opt/x64_run_tests.rs'
+      - 'crates/blaze-emit/src/opt/mod.rs'
+      - 'crates/blaze-emit/src/lib.rs'
+      - 'crates/blaze-emit/src/record.rs'
+      - 'crates/blaze-emit/src/tier.rs'
+      - 'crates/blaze-export/src/eh_out.rs'
+      - 'crates/blaze-export/src/eh_out_tests.rs'
+      - 'crates/blaze-export/src/elf.rs'
+      - 'crates/blaze-tier/src/regs.rs'
+      - 'crates/blaze-build/src/asm_discard.rs'
+      - 'crates/blaze-build/src/walk/asm.rs'
+      - 'crates/blaze-build/src/walk/target_intr.rs'
+      - 'crates/blaze-build/src/intrinsics/target.rs'
+      - 'crates/blaze-build/src/read_back.rs'
+      - 'crates/blaze-body-build/src/asm.rs'
+      - 'crates/blaze-launch-rt/src/**'
+      - 'crates/blaze-ladder/src/tls_index.rs'
+      - 'crates/blaze-ladder/src/code_records.rs'
+      - 'crates/blaze-ladder/src/run.rs'
+      - 'crates/blaze-cli/src/boot_image.rs'
+      - 'crates/blaze-cli/src/run_parent.rs'
+      - 'crates/blaze-cli/src/native_module_compile.rs'
+      - 'crates/blaze-consteval/src/**'
+      - 'pins/clang.json'
+      - '.github/actions/blaze/**'
+      - '.github/workflows/x86_64-linux.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: x86_64-linux-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  x86_64-linux:
+    name: x86-64 Linux hardware oracle & runtime checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: setup Linux sandbox, memlock, and pinned x86-64 clang-23 shelf
+        uses: ./.github/actions/blaze
+        with:
+          install-pinned: "false"
+          need-clang: "true"
+          warm-toolchain: "false"
+          cache-store: "false"
+          save-store: "false"
+      - name: install pinned nightly toolchain (bootstrap until x86-64 blaze release)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          tc="$(tr -d '[:space:]' < pins/toolchain)"
+          timeout -k 30 600 rustup toolchain install "$tc" --profile minimal --no-self-update
+          echo "PINNED_TC=$tc" >> "$GITHUB_ENV"
+      - name: run x86-64 hardware execution oracle, eh_out, asm, launch-rt, and consteval tests
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          timeout -k 30 900 cargo +"$PINNED_TC" test --locked -p blaze-emit --lib opt::x64_run_tests
+          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-emit --lib opt::x86_64
+          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-export --lib eh_out
+          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-build --lib asm
+          timeout -k 30 600 cargo +"$PINNED_TC" test --locked -p blaze-consteval --lib
+          timeout -k 30 600 cargo +"$PINNED_TC" check --locked -p blaze-launch-rt -p blaze-ladder -p blaze-cli

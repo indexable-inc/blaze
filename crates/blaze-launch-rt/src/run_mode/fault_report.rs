@@ -727,9 +727,20 @@ unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
     (Some(mc.pc), None)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+unsafe fn regs(ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
+    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
+    let mc = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
+    let rip = usize::try_from(os::REG_RIP)
+        .ok()
+        .and_then(|idx| mc.gregs.get(idx).copied())
+        .map(i64::cast_unsigned);
+    (rip, None)
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
 unsafe fn regs(_ctx: *mut c_void) -> (Option<u64>, Option<bool>) {
-    // Run mode is AArch64 only (`run_mode::run` refuses x86-64 before any code).
+    // Run mode is arm64 and x86-64 Linux only (`run_mode::run` refuses any other before code).
     (None, None)
 }
 

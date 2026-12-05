@@ -60,6 +60,8 @@ pub use module::{
 mod fallback_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod x64_run_tests;
 
 use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, TrapRow, TrapSource, Word};
 use blaze_lir::{
@@ -495,6 +497,8 @@ pub enum Selector {
     Misel,
     /// The ISLE-style fused AArch64 emitter (`isel`).
     Isel,
+    /// The System V x86-64 emitter (`opt/x86_64.rs`).
+    X64,
 }
 
 impl Selector {
@@ -502,6 +506,7 @@ impl Selector {
         match self {
             Selector::Misel => "misel",
             Selector::Isel => "isel",
+            Selector::X64 => "x86_64",
         }
     }
 }
@@ -1143,6 +1148,31 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
     Ok(st)
 }
 
+/// Empty soft-float routine table for x86-64 vector lane legalization (`x64_lanes_needed`).
+struct NoQuad;
+
+impl blaze_lir::legalize::QuadRoutines for NoQuad {
+    fn routine(&self, _r: blaze_lir::legalize::SoftFloat) -> Option<blaze_lir::func::RefId> {
+        None
+    }
+}
+
+/// Whether `view` holds a vector no `machine` register holds (a 512-bit one without AVX-512,
+/// one of other than 64, 128 or 256 bits), or a 64-bit one in an op not built for it: then the
+/// whole function is taken to its lanes (`blaze-lir` `legalize`) before the selector runs. A
+/// compare's mask is the selector's.
+fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
+    let (avx2, avx512) = (machine.features & Machine::AVX2 != 0, machine.features & Machine::AVX512 != 0);
+    let held = |ty: blaze_lir::Ty| {
+        matches!(ty.form(), blaze_lir::ty::Form::Scalar | blaze_lir::ty::Form::Compound)
+            || x86_64::is_x64_vec_ty(ty, avx2, avx512).is_some()
+            || regalloc::is_vec_mask_ty(ty).is_some()
+    };
+    view.tys.iter().any(|&bits| !held(blaze_lir::Ty(bits)))
+        || view.sig_params.iter().any(|p| !held(blaze_lir::Ty(p.ty)))
+        || (0..view.len()).any(|inst| x86_64::x64_vec64_unbuilt(view, inst))
+}
+
 impl Tier for Optimizer {
     const NAME: TierName = TierName::Optimizer;
 
@@ -1153,12 +1183,28 @@ impl Tier for Optimizer {
         machine: Machine,
         alloc: Alloc<'a>,
     ) -> Result<Emitted<'a>, TierError> {
+        let x64_legal = if machine.arch == Arch::X86_64 && x64_lanes_needed(&func.view(), machine) {
+            let mut owned = func.view().to_func_in(alloc);
+            blaze_lir::legalize::legalize(&mut owned, &NoQuad, alloc).map_err(|_| TierError::Refused {
+                tier: Self::NAME,
+                inst: None,
+                what: "x86-64 vector legalization",
+            })?;
+            Some(VerifiedFunc::new(owned).map_err(|_| TierError::Refused {
+                tier: Self::NAME,
+                inst: None,
+                what: "x86-64 legalized function verification",
+            })?)
+        } else {
+            None
+        };
+        let input = x64_legal.as_ref().map_or(func, VerifiedFunc::verified);
         let fast_mode = self.max_rounds == 0 && !self.auto_vectorize && self.superopt.is_none();
         let staged = if fast_mode {
-            Staged::new(func, Plant::None)
+            Staged::new(input, Plant::None)
         } else {
             optimize_opt_midend(
-                func,
+                input,
                 machine,
                 self.max_rounds,
                 self.auto_vectorize,
@@ -1653,12 +1699,15 @@ pub enum SelectorChoice {
     /// `misel`'s subset check (`misel::check_misel_subset`, the one AArch64 opt selector)
     /// accepted the function.
     Misel,
+    /// The machine is x86-64: its one selector.
+    X64,
 }
 
 impl SelectorChoice {
     pub const fn selector(self) -> Selector {
         match self {
             SelectorChoice::Misel => Selector::Misel,
+            SelectorChoice::X64 => Selector::X64,
         }
     }
 }
@@ -1849,6 +1898,10 @@ fn try_emit_opt_a64_core<'a>(
         SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
             .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
             .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
+        // `a64_covers` chooses between the AArch64 selectors only.
+        SelectorChoice::X64 => {
+            return Err(selector_refused(Selector::X64, None, TierError::Machine { tier: TierName::Optimizer, machine }));
+        }
     };
     let (rec, insts) = emitted_to_code_record(emitted, traps, alloc)
         .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector, why }))?;
@@ -1913,7 +1966,15 @@ pub(crate) fn emit_opt_record_planted<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
+    if machine.arch == Arch::X86_64 {
+        return Err(selector_refused(
+            Selector::X64,
+            Some(func.view()),
+            TierError::Machine { tier: TierName::Optimizer, machine },
+        ));
+    }
     let isa = Isa {
+        arch: crate::Arch::Arm64,
         lse: (machine.features & Machine::LSE) != 0,
         os: match machine.os {
             blaze_tier::Os::MacOs => crate::Os::MacOs,
@@ -2040,12 +2101,16 @@ pub fn emit_opt_record_measured_routed<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
-    let features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+    let features = match isa.arch {
+        Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 })
+            | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 }),
+        Arch::X86_64 => Machine::X64_LEVEL,
+        _ => 0,
+    };
     let os = match isa.os {
         crate::Os::MacOs => blaze_tier::Os::MacOs,
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
-    let machine = Machine { arch: Arch::Arm64, os, features };
+    let machine = Machine { arch: isa.arch, os, features };
     emit_opt_record_routed(func, names, routines, OptRecordAbiOpts::for_machine_fast(machine), traps, alloc)
 }

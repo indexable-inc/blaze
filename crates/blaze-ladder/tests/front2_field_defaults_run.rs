@@ -2102,7 +2102,7 @@ pub extern \"C\" fn main() -> i32 {
     let whole = Front2Program::new(&names, &frame, &files, alloc).expect("whole program");
     let entry = whole.function(whole.entry().expect("entry")).key;
     let producer = Producers::for_tests(b"inline-for lazy").get::<CodeBuilder>();
-    let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
+    let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
         isa,
         tier: TierName::Reference,
@@ -2566,7 +2566,7 @@ pub extern \"C\" fn main() -> i32 {
     };
     let entry = whole.function(entry_row).key;
     let producer = Producers::for_tests(b"for-fields lazy").get::<CodeBuilder>();
-    let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
+    let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let Ok(pkg_ed) = edition::PackageEdition::of_manifest("blaze-2026.11") else {
         assert!(false, "blaze edition");
         return;
@@ -3074,7 +3074,7 @@ pub extern \"C\" fn main() -> i32 {
     let whole = Front2Program::new(&names, &frame, &files, alloc).expect("whole program");
     let entry = whole.function(whole.entry().expect("entry")).key;
     let producer = Producers::for_tests(b"enum-reflect lazy").get::<CodeBuilder>();
-    let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
+    let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
         isa,
         tier: TierName::Reference,
@@ -3697,7 +3697,7 @@ pub extern "C" fn main() -> i32 {
     let whole = Front2Program::new(&names, &frame, &files, alloc).expect("whole program");
     let entry = whole.function(whole.entry().expect("entry")).key;
     let producer = Producers::for_tests(b"enum-traits lazy").get::<CodeBuilder>();
-    let isa = Isa { lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
+    let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let builder = Builder {
         isa,
         tier: TierName::Reference,

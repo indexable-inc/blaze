@@ -73,6 +73,11 @@ impl Machine {
     pub const SME: u64 = 1 << 12;
     /// AArch64 Scalable Matrix Extension 2 (`FEAT_SME2`: multi-vector `ld1w`/`st1w`, `mova` tiles, `fmopa` 2x/4x groups on Apple M4/M5).
     pub const SME2: u64 = 1 << 13;
+    /// The x86-64 features blaze's x86-64 code may use: x86-64-v3's AVX2 and FMA (every x86-64
+    /// processor since 2013). One level for every build, never the building machine's: a
+    /// `#[target_feature(enable = "avx2")]` function (memchr's `find_avx2`) needs its 256-bit
+    /// vectors, and a key holds nothing of the machine.
+    pub const X64_LEVEL: u64 = Machine::AVX2 | Machine::FMA;
 }
 
 /// Interprocedural Register Allocation (IPRA) clobber summary for a compiled callee:
