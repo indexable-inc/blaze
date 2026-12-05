@@ -776,8 +776,8 @@ fn lock_contention_and_unlock_and_fs_ops_over_sim() {
         match lock_res {
             LockOutcome::Contended => {}
             LockOutcome::Acquired(lock) => {
-                _ = handler.perform(IoRequest::Unlock(lock.unlock()), |p| match p {
-                    Perform::Answered(r) => r,
+                let _ = handler.perform(IoRequest::Unlock(lock.unlock()), |p| match p {
+                    Perform::Answered(IoAnswer::Unlocked(r)) => r,
                     _ => unreachable!(),
                 });
                 panic!("lock must be contended while sim.hold_lock holds it");
@@ -818,7 +818,16 @@ fn lock_contention_and_unlock_and_fs_ops_over_sim() {
             )
             .unwrap()
             .unwrap();
-        assert!(matches!(second, LockOutcome::Contended));
+        match second {
+            LockOutcome::Contended => {}
+            LockOutcome::Acquired(lock) => {
+                let _ = handler.perform(IoRequest::Unlock(lock.unlock()), |p| match p {
+                    Perform::Answered(IoAnswer::Unlocked(r)) => r,
+                    _ => unreachable!(),
+                });
+                panic!("second exclusive lock on same file while we hold it must contend");
+            }
+        }
 
         // Unlock cleanly.
         let unlocked = handler

@@ -1432,8 +1432,15 @@ fn process_cluster_actions<'id, A: Allocator>(
     actions.free(alloc);
     let mut act_guard = LinearGuard::new(rev_actions, |v| drop_vec_with(v, alloc));
 
+    enum CopyAction {
+        ShipBlob { peer_id: PeerId, digest: Digest },
+        CancelSlice { peer_id: PeerId, slice_id: u64 },
+        QuarantinePeer { peer_id: PeerId, reason: QuarantineReason },
+        Ignore,
+    }
+
     while let Some(action) = act_guard.pop() {
-        match action {
+        let copy_action = match action {
             ClusterAction::SendFrame { peer_id, frame } => {
                 let wire = match encode_frame(&frame, alloc) {
                     Ok(w) => {
@@ -1470,8 +1477,30 @@ fn process_cluster_actions<'id, A: Allocator>(
                         alloc,
                     )?;
                 }
+                continue;
             }
-            ClusterAction::ShipBlob { peer_id, slice_id: _, digest } => {
+            other => {
+                let copy = match &other {
+                    ClusterAction::ShipBlob { peer_id, digest, .. } => {
+                        CopyAction::ShipBlob { peer_id: *peer_id, digest: *digest }
+                    }
+                    ClusterAction::CancelSlice { peer_id, slice_id } => {
+                        CopyAction::CancelSlice { peer_id: *peer_id, slice_id: *slice_id }
+                    }
+                    ClusterAction::QuarantinePeer { peer_id, reason } => {
+                        CopyAction::QuarantinePeer { peer_id: *peer_id, reason: *reason }
+                    }
+                    ClusterAction::SendFrame { .. }
+                    | ClusterAction::TaskCompleted { .. }
+                    | ClusterAction::ClusterCompleted
+                    | ClusterAction::ClusterFailed(_) => CopyAction::Ignore,
+                };
+                other.drop_with(alloc);
+                copy
+            }
+        };
+        match copy_action {
+            CopyAction::ShipBlob { peer_id, digest } => {
                 let inserted = sorted_set_try_insert(shipped_log, (peer_id, digest), alloc)
                     .map_err(OracleBroken::Alloc)?;
                 if !inserted {
@@ -1503,25 +1532,23 @@ fn process_cluster_actions<'id, A: Allocator>(
                     )?;
                 }
             }
-            ClusterAction::CancelSlice { peer_id, slice_id } => {
-                for worker in workers.iter_mut() {
-                    if worker.desc.peer_id == peer_id {
-                        sorted_set_try_insert(&mut worker.cancelled_slices, slice_id, alloc)
+            CopyAction::CancelSlice { peer_id, slice_id } => {
+                for wi in 0..workers.len() {
+                    if workers[wi].desc.peer_id == peer_id {
+                        sorted_set_try_insert(&mut workers[wi].cancelled_slices, slice_id, alloc)
                             .map_err(OracleBroken::Alloc)?;
                         break;
                     }
                 }
             }
-            ClusterAction::QuarantinePeer { peer_id, reason } => {
+            CopyAction::QuarantinePeer { peer_id, reason } => {
                 if let Some(worker) = workers.iter().find(|w| w.desc.peer_id == peer_id) {
                     if worker.behavior == PeerBehavior::Honest {
                         return Err(OracleBroken::UnexpectedQuarantine { peer_id, reason });
                     }
                 }
             }
-            ClusterAction::TaskCompleted { .. }
-            | ClusterAction::ClusterCompleted
-            | ClusterAction::ClusterFailed(_) => {}
+            CopyAction::Ignore => {}
         }
     }
     Ok(())
@@ -1764,6 +1791,8 @@ fn run_cluster_dst(
             let spec = make_task_spec(kind, cost, input_root, policy);
             let (expected_bytes, expected_digest) =
                 reference_compute(&spec, req_blobs.as_slice(), &coordinator_cas, &alloc);
+            let req_blobs = LinearGuard::new(req_blobs, |v| v.free(&alloc));
+            let expected_bytes = LinearGuard::new(expected_bytes, |v| v.free(&alloc));
 
             let sub = TaskSubmission {
                 spec,
@@ -1782,8 +1811,8 @@ fn run_cluster_dst(
                 &mut all_refs,
                 TaskRecordRef {
                     spec,
-                    required_blobs: req_blobs,
-                    expected_bytes,
+                    required_blobs: LinearGuard::dismiss(req_blobs),
+                    expected_bytes: LinearGuard::dismiss(expected_bytes),
                     expected_digest,
                 },
                 &alloc,
@@ -1820,17 +1849,23 @@ fn run_cluster_dst(
             now_ms = now_ms.saturating_add(15);
 
             while let Some(ev) = pop_next_due(&mut queue, now_ms) {
-                match ev.msg {
-                    NetMessage::DisconnectPeer { peer_id } => {
-                        for worker in workers.as_mut_slice() {
-                            if worker.desc.peer_id == peer_id {
-                                worker.disconnected = true;
+                let ScheduledEvent { deliver_at_ms, seq: _, msg } = ev;
+                match msg {
+                    other @ NetMessage::DisconnectPeer { .. } => {
+                        let peer_id = match &other {
+                            NetMessage::DisconnectPeer { peer_id } => *peer_id,
+                            _ => unreachable!(),
+                        };
+                        other.drop_with(&alloc);
+                        for wi in 0..workers.len() {
+                            if workers[wi].desc.peer_id == peer_id {
+                                workers[wi].disconnected = true;
                                 break;
                             }
                         }
                         let actions = cluster
                             .step_planted(
-                                ev.deliver_at_ms,
+                                deliver_at_ms,
                                 ClusterEvent::PeerDisconnected { peer_id },
                                 &*verifier,
                                 plant,
@@ -1839,7 +1874,7 @@ fn run_cluster_dst(
                             .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
                         process_cluster_actions(
                             tape,
-                            ev.deliver_at_ms,
+                            deliver_at_ms,
                             actions,
                             &coordinator_cas,
                             &mut shipped_log,
@@ -1905,7 +1940,7 @@ fn run_cluster_dst(
                                 let lat = tape.range(2..21, "reply_lat");
                                 enqueue_net(
                                     &mut queue,
-                                    ev.deliver_at_ms.saturating_add(lat),
+                                    deliver_at_ms.saturating_add(lat),
                                     &mut seq_counter,
                                     NetMessage::ToCoordinator { peer_id, wire_bytes: reply_wire },
                                     &alloc,
@@ -1945,7 +1980,7 @@ fn run_cluster_dst(
                                 let exec_lat = tape.range(5..31, "exec_lat");
                                 enqueue_net(
                                     &mut queue,
-                                    ev.deliver_at_ms.saturating_add(exec_lat),
+                                    deliver_at_ms.saturating_add(exec_lat),
                                     &mut seq_counter,
                                     NetMessage::ToCoordinator { peer_id, wire_bytes: resp_wire },
                                     &alloc,
@@ -1964,7 +1999,7 @@ fn run_cluster_dst(
                             .map_err(|err| Broken::Oracle(OracleBroken::WireDecode(err)))?;
                         let actions = cluster
                             .step_planted(
-                                ev.deliver_at_ms,
+                                deliver_at_ms,
                                 ClusterEvent::FrameReceived { peer_id, frame },
                                 &*verifier,
                                 plant,
@@ -1973,7 +2008,7 @@ fn run_cluster_dst(
                             .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
                         process_cluster_actions(
                             tape,
-                            ev.deliver_at_ms,
+                            deliver_at_ms,
                             actions,
                             &coordinator_cas,
                             &mut shipped_log,
