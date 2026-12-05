@@ -83,7 +83,10 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("linux/task.rs"),
     include_bytes!("linux/fs.rs"),
     include_bytes!("linux/uring.rs"),
+    include_bytes!("linux/xdp.rs"),
+    include_bytes!("linux/rdma.rs"),
     include_bytes!("linux/vfork.rs"),
+    include_bytes!("linux_net_abi.rs"),
     include_bytes!("seatbelt.rs"),
     include_bytes!("macos.rs"),
     include_bytes!("macos_kernel.rs"),
@@ -99,6 +102,7 @@ mod flags;
 pub mod cpu;
 pub mod effects;
 pub mod fs_watch;
+pub mod linux_net_abi;
 pub mod live_proc;
 pub mod per_core;
 pub mod proc_telemetry;

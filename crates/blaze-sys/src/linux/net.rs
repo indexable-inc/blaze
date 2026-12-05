@@ -394,11 +394,16 @@ pub enum SockOpt {
     KeepCount(u32),
     /// `IPPROTO_IPV6`, `IPV6_V6ONLY`.
     V6Only(bool),
+    /// `SOL_UDP`, `UDP_SEGMENT` (`103`): UDP GSO segment size in bytes (`0` disables).
+    UdpSegment(u16),
+    /// `SOL_UDP`, `UDP_GRO` (`104`): enable UDP Generic Receive Offload.
+    UdpGro(bool),
 }
 
-/// `SOL_SOCKET`, `IPPROTO_TCP` and `IPPROTO_IPV6`.
+/// `SOL_SOCKET`, `IPPROTO_TCP`, `SOL_UDP` and `IPPROTO_IPV6`.
 const SOL_SOCKET: usize = 1;
 const IPPROTO_TCP: usize = 6;
+const SOL_UDP: usize = crate::linux_net_abi::SOL_UDP as usize;
 const IPPROTO_IPV6: usize = 41;
 
 /// An `int` option's value of `on`.
@@ -440,6 +445,18 @@ impl SockOpt {
             SockOpt::KeepInterval(secs) => (IPPROTO_TCP, 5, count(secs), INT),
             SockOpt::KeepCount(n) => (IPPROTO_TCP, 6, count(n), INT),
             SockOpt::V6Only(on) => (IPPROTO_IPV6, 26, flag(on), INT),
+            SockOpt::UdpSegment(seg) => (
+                SOL_UDP,
+                crate::linux_net_abi::UDP_SEGMENT as usize,
+                Ok([i32::from(seg), 0]),
+                INT,
+            ),
+            SockOpt::UdpGro(on) => (
+                SOL_UDP,
+                crate::linux_net_abi::UDP_GRO as usize,
+                flag(on),
+                INT,
+            ),
         };
         match value {
             Ok(value) => Ok((level, name, value, len)),

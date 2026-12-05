@@ -472,8 +472,12 @@ const OP_LINK_TIMEOUT: u8 = 15;
 const OP_FILES_UPDATE: u8 = 20;
 /// `IORING_OP_URING_CMD`.
 const OP_URING_CMD: u8 = 46;
-/// `IORING_OP_SEND_ZC`.
-const OP_SEND_ZC: u8 = 47;
+/// `IORING_OP_SEND_ZC` (from canonical `crate::linux_net_abi`).
+const OP_SEND_ZC: u8 = crate::linux_net_abi::OP_SEND_ZC;
+/// `IORING_OP_RECVMSG` multishot opcode (from canonical `crate::linux_net_abi`).
+const OP_RECVMSG_MULTISHOT: u8 = crate::linux_net_abi::OP_RECVMSG_MULTISHOT;
+/// `IORING_OP_RECV_ZC` (Linux 6.15+, from canonical `crate::linux_net_abi`).
+const OP_RECV_ZC: u8 = crate::linux_net_abi::IORING_OP_RECV_ZC;
 /// `IORING_OP_WAITID`.
 const OP_WAITID: u8 = 50;
 /// `IORING_OP_FUTEX_WAIT`.
@@ -606,6 +610,20 @@ impl RingFacts {
     #[blaze::nopanic]
     pub fn send_zc(&self) -> bool {
         self.op(OP_SEND_ZC)
+    }
+
+    /// Multishot `recvmsg` (`IORING_OP_RECVMSG`, 6.0, paired with `IORING_RECV_MULTISHOT`).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn recvmsg_multishot(&self) -> bool {
+        self.op(OP_RECVMSG_MULTISHOT)
+    }
+
+    /// Hardware zero-copy receive (`IORING_OP_RECV_ZC`, 6.15+).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn recv_zc(&self) -> bool {
+        self.op(OP_RECV_ZC)
     }
 
     /// A child's exit as a request (`IORING_OP_WAITID`, 6.7).

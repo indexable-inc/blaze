@@ -45,6 +45,7 @@ pub mod soa;
 pub mod speculate;
 pub mod sroa;
 mod stage;
+pub mod stream_fusion;
 pub mod superopt;
 pub mod taildup;
 pub mod unroll;
@@ -109,7 +110,8 @@ pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
 pub use semproof::{
     CertifiedParamProof, CertifiedSemProofOutput, ParamProof, SemProofOutput, SemProofStats,
-    apply_certified_semantic_proofs, apply_semantic_proofs,
+    apply_certified_semantic_proofs, apply_semantic_proofs, apply_semantic_proofs_auto,
+    extract_param_proofs_from_view,
 };
 pub use simd_idioms::{
     A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC, A64_CRC32CX_INTRINSIC, A64_CRC32X_INTRINSIC, NEON_SDOT_INTRINSIC,
@@ -118,13 +120,17 @@ pub use simd_idioms::{
     lower_crc32_table_loops, lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks,
 };
 pub use slp::{MemchrOutput, MemchrStats, SlpOutput, SlpStats, slp_vectorize, vectorize_memchr_loops};
-pub use soa::{SoaAnalysis, SoaOutput, SoaStats, StructField, analyze_aos_loop, rewrite_aos_to_soa};
+pub use soa::{
+    SoaAnalysis, SoaOutput, SoaStats, StructField, analyze_aos_loop, rewrite_aos_to_soa,
+    rewrite_local_aos_to_soa,
+};
 pub use speculate::{
     OsrPlan, SpeculateOutput, SpeculateStats, ValueSpecHint, guard_alias_for_simd, specialize_guarded_value,
     synthesize_osr_entry,
 };
 pub use sroa::scalar_replace;
 pub use stage::{simplify, simplify_linear};
+pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
 pub use unroll::{
@@ -140,6 +146,8 @@ pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_
 
 #[cfg(test)]
 mod diff_fuzz_tests;
+#[cfg(test)]
+mod functional_opt_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]

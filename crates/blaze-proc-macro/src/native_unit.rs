@@ -1251,8 +1251,19 @@ pub fn native_outputs<'a>(
         limits: RunLimits::STANDARD,
         deadline: native.deadline,
     };
+    let probe_rpc = match &setting.probes {
+        Some(probes) => Some(
+            native_facts::ProbeRpcServer::start(&facts, setting.host, probes.clone(), native.deadline)
+                .map_err(facts_error)?,
+        ),
+        None => None,
+    };
     let ran = run_script(&run, alloc);
-    let asked = native_facts::reads(&facts, pins, alloc).map_err(facts_error)?;
+    let rpc_report = match probe_rpc {
+        Some(server) => Some(server.finish().map_err(facts_error)?),
+        None => None,
+    };
+    let asked = native_facts::reads_with_rpc(&facts, pins, rpc_report.as_ref(), alloc).map_err(facts_error)?;
     let ran = match ran {
         Ok(ran) => ran,
         Err(run) if !asked.refused.is_empty() => return Err(NativeUnitError::FactRefused { package: pkg(), refused: asked.refused, run }),
@@ -1278,6 +1289,7 @@ pub fn native_outputs<'a>(
                 pins,
                 host: setting.host,
                 table: &probe_table,
+                probes: setting.probes.as_ref(),
                 ran: &ran,
                 asked: &asked,
             },
@@ -1437,6 +1449,7 @@ pub struct CertifyInput<'a, 's> {
     pub pins: Option<&'s crate::spawn_route::FactPins>,
     pub host: &'s str,
     pub table: &'s Table<'s>,
+    pub probes: Option<&'s crate::script_probes::ScriptProbes>,
     pub ran: &'s NativeScriptRun<'a>,
     pub asked: &'s native_facts::Asked,
 }
@@ -1598,12 +1611,25 @@ pub fn certify_member_reads<'a>(
             confined: Some(ConfinedFiles { workspace: input.ws_real, files: &confined_refs }),
             ..*input.run
         };
+        let cert_rpc = match (&cert_facts, input.probes) {
+            (Some(cf), Some(probes)) => {
+                Some(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline).ok()?)
+            }
+            _ => None,
+        };
         let cert_res = run_script(&cert_run, alloc);
+        let cert_rpc_report = match cert_rpc {
+            Some(server) => Some(server.finish().ok()?),
+            None => None,
+        };
         cleanup_cert_dir(&cert_out_dir);
         let cert = cert_res.ok()?;
         if let Some(ref cf) = cert_facts {
-            let cert_asked = native_facts::reads(cf, input.pins, alloc).ok()?;
-            if !cert_asked.refused.is_empty() || cert_asked.reads != input.asked.reads {
+            let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
+            if !cert_asked.refused.is_empty()
+                || cert_asked.reads != input.asked.reads
+                || cert_asked.probes != input.asked.probes
+            {
                 return None;
             }
         }
@@ -1627,12 +1653,25 @@ pub fn certify_member_reads<'a>(
             confined: None,
             ..*input.run
         };
+        let cert_rpc = match (&cert_facts, input.probes) {
+            (Some(cf), Some(probes)) => {
+                Some(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline).ok()?)
+            }
+            _ => None,
+        };
         let cert_res = run_script(&cert_run, alloc);
+        let cert_rpc_report = match cert_rpc {
+            Some(server) => Some(server.finish().ok()?),
+            None => None,
+        };
         cleanup_cert_dir(&cert_out_dir);
         let cert = cert_res.ok()?;
         if let Some(ref cf) = cert_facts {
-            let cert_asked = native_facts::reads(cf, input.pins, alloc).ok()?;
-            if !cert_asked.refused.is_empty() || cert_asked.reads != input.asked.reads {
+            let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
+            if !cert_asked.refused.is_empty()
+                || cert_asked.reads != input.asked.reads
+                || cert_asked.probes != input.asked.probes
+            {
                 return None;
             }
         }

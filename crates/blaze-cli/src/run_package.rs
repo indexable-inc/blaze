@@ -191,6 +191,31 @@ pub enum PickError {
     /// `blaze test --bin <asked>`: no selected package has a binary `asked`; the binaries of
     /// the selected packages, each `package/bin`.
     TestBin { asked: Owned, bins: Owneds },
+    /// A positional checkout path was given, and no such directory exists beneath the start folder.
+    NoSuchDir { dir: Owned },
+    /// A positional checkout path was given, and it names a non-directory file.
+    NotADirectory { path: Owned },
+}
+
+/// Suggests remote-spec syntax when a missing positional directory looks like a truncated remote
+/// specifier (`github`, `crate`, `https`, etc.).
+fn missing_dir_remote_hint(dir: &str) -> Option<&'static str> {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.eq_ignore_ascii_case("github")
+        || trimmed.eq_ignore_ascii_case("crate")
+        || trimmed.eq_ignore_ascii_case("crates")
+        || trimmed.eq_ignore_ascii_case("https")
+        || trimmed.eq_ignore_ascii_case("http")
+        || trimmed.starts_with("github/")
+        || trimmed.starts_with("crate/")
+        || trimmed.starts_with("crates/")
+        || trimmed.starts_with("https:")
+        || trimmed.starts_with("http:")
+    {
+        Some("did you mean `github:<owner>/<repo>` or `crate:<name>[@version]`?")
+    } else {
+        None
+    }
 }
 
 /// Each item, back-quoted, comma-separated.
@@ -286,6 +311,13 @@ impl core::fmt::Display for PickError {
                 write!(f, "`blaze test --bin {asked}`: no selected package has a binary `{asked}`; their binaries: ")?;
                 listed(f, bins)?;
                 write!(f, " ({rule})")
+            }
+            PickError::NoSuchDir { dir } => match missing_dir_remote_hint(dir) {
+                Some(hint) => write!(f, "`{dir}`: no such directory ({hint}) ({rule} `locate`)"),
+                None => write!(f, "`{dir}`: no such directory beneath the folder blaze was started in ({rule} `locate`)"),
+            },
+            PickError::NotADirectory { path } => {
+                write!(f, "`{path}`: is not a directory ({rule} `locate`)")
             }
         }
     }
@@ -492,6 +524,24 @@ pub(crate) fn locate<'f>(cx: &Cx, fs: &Fs, checkout: &Checkout, frame: &'f Frame
     locate_with_manifest(cx, fs, checkout, manifest_path, frame)
 }
 
+/// Verifies that an explicit positional checkout path (`Checkout::Under(dir)`) actually exists as
+/// a directory beneath the start folder (Rule 3: never silently walk up from a nonexistent path
+/// into the enclosing workspace).
+pub(crate) fn validate_checkout_dir(cx: &Cx, fs: &Fs, checkout: &Checkout) -> Result<(), CliError> {
+    let Checkout::Under(dir) = checkout else {
+        return Ok(());
+    };
+    match fs.root().stat(cx, dir) {
+        Ok(Some(meta)) if meta.dir => Ok(()),
+        Ok(Some(_)) => Err(CliError::RunPackage(PickError::NotADirectory { path: owned(dir.as_str()) })),
+        Ok(None) => Err(CliError::RunPackage(PickError::NoSuchDir { dir: owned(dir.as_str()) })),
+        Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::NotADirectory) => {
+            Err(CliError::RunPackage(PickError::NoSuchDir { dir: owned(dir.as_str()) }))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Like [`locate`], with an explicit optional `--manifest-path` (e.g. `Some("apps/Cargo.toml")`).
 /// When `manifest_path` is `Some`, keeps the checkout root anchored at the repository root (`.`)
 /// so sibling path dependencies (`../crates/*`) remain inside the anchor while `Layout::new(start, alloc)`
@@ -504,6 +554,7 @@ pub(crate) fn locate_with_manifest<'f>(
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
     let cx = cx.span("blaze: the workspace's root");
+    validate_checkout_dir(&cx, fs, checkout)?;
     if let Some(raw) = manifest_path {
         let start = crate::units::manifest_start_dir(raw, frame)?;
         let (anchor_dir, at): (Dir<ReadWrite>, &'f str) = match checkout {
@@ -1934,6 +1985,53 @@ inner = { path = \"../../../libs/inner\" }
             let iso = locate(cx, fs, &Checkout::Under(Path::new("isolated").expect("path")), cx.frame())
                 .unwrap_or_else(|e| panic!("{e}"));
             assert_eq!((iso.at, iso.member, iso.manifest), ("isolated", "", None));
+        });
+    }
+
+    #[test]
+    fn nonexistent_positional_dir_fails_immediately_with_remote_hint() {
+        let files = two_members();
+        started(&as_files(&files), std::vec::Vec::new(), |cx, fs| {
+            // `blaze run github` / `crate` / `https` inside a workspace root MUST fail immediately
+            // with `NoSuchDir` + remote-spec hint, NEVER walking up into the enclosing workspace!
+            for raw in ["github", "crate", "https"] {
+                let checkout = Checkout::Under(Path::new(raw).expect("path"));
+                match locate(cx, fs, &checkout, cx.frame()) {
+                    Err(CliError::RunPackage(PickError::NoSuchDir { dir })) => {
+                        assert_eq!(dir.as_ref(), raw);
+                        let rendered = PickError::NoSuchDir { dir }.to_string();
+                        assert!(
+                            rendered.contains("no such directory")
+                                && rendered.contains("github:<owner>/<repo>")
+                                && rendered.contains("crate:<name>[@version]"),
+                            "expected remote-spec hint for `{raw}`, got: {rendered}"
+                        );
+                    }
+                    Err(other) => panic!("expected NoSuchDir for `{raw}`, got: {other}"),
+                    Ok(located) => panic!("nonexistent `{raw}` silently fell back to {:?}", (located.at, located.member)),
+                }
+            }
+            // Any ordinary missing directory fails cleanly naming the path without falling back to `.`.
+            let missing = Checkout::Under(Path::new("does-not-exist").expect("path"));
+            match locate(cx, fs, &missing, cx.frame()) {
+                Err(CliError::RunPackage(PickError::NoSuchDir { dir })) => {
+                    assert_eq!(dir.as_ref(), "does-not-exist");
+                    let rendered = PickError::NoSuchDir { dir }.to_string();
+                    assert!(rendered.contains("does-not-exist") && rendered.contains("no such directory"), "{rendered}");
+                    assert!(!rendered.contains("github:<owner>/<repo>"), "{rendered}");
+                }
+                Err(other) => panic!("expected NoSuchDir for `does-not-exist`, got: {other}"),
+                Ok(located) => panic!("nonexistent dir silently fell back to {:?}", (located.at, located.member)),
+            }
+            // Passing a regular file path fails cleanly with `NotADirectory`.
+            let file_path = Checkout::Under(Path::new("Cargo.toml").expect("path"));
+            match locate(cx, fs, &file_path, cx.frame()) {
+                Err(CliError::RunPackage(PickError::NotADirectory { path })) => {
+                    assert_eq!(path.as_ref(), "Cargo.toml");
+                }
+                Err(other) => panic!("expected NotADirectory for `Cargo.toml`, got: {other}"),
+                Ok(located) => panic!("regular file was accepted as checkout: {:?}", (located.at, located.member)),
+            }
         });
     }
 }

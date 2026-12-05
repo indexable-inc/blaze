@@ -202,7 +202,7 @@ fn asm_routes_up_front_and_internal_fast_refusal_is_an_error() {
 fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
-    let run = |plant| optimize_opt_midend(func.verified(), MAC_ARM64, 3, true, None, plant, heap.alloc()).map(|_| ());
+    let run = |plant| optimize_opt_midend(func.verified(), None, MAC_ARM64, 3, true, None, plant, heap.alloc()).map(|_| ());
     run(Plant::None).expect("control: nothing planted, the mid-end runs");
     let err = run(Plant::PassFails(MidendPass::OptOptimizeFixpoint))
         .map_err(super::MidendError::into_tier)

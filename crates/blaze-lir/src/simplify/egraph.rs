@@ -824,6 +824,98 @@ fn csr_slice<'a>(off: &[u32], data: &'a [u32], idx: usize) -> &'a [u32] {
 }
 
 #[inline]
+fn is_pure_non_sret_call(view: &View<'_>, inst: usize) -> bool {
+    if view.op(inst) != Op::Call {
+        return false;
+    }
+    let flags = Flags(get_u8(view.flags, inst).unwrap_or(0));
+    if !flags.contains(Flags::PURE) {
+        return false;
+    }
+    let Some(at) = get_u32(view.data, inst).map(u32_ix) else {
+        return false;
+    };
+    let Some(sig_id) = get_u32(view.extra, at.saturating_add(1)) else {
+        return false;
+    };
+    let sig = view.sig(crate::func::SigId(sig_id));
+    !sig.params
+        .iter()
+        .any(|p| crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Sret))
+}
+
+/// Verified `#[blaze::pure]` (`Flags::PURE`) non-void, non-sret direct `Op::Call` taking only
+/// non-pointer scalar/vector arguments: total, deterministic, and completely immune to memory
+/// stores (safe for dominator GVN and LICM across arbitrary stores).
+#[inline]
+fn is_value_only_pure_call(view: &View<'_>, inst: usize) -> bool {
+    if !is_pure_non_sret_call(view, inst) {
+        return false;
+    }
+    let Some(ty) = inst_ty(view, inst) else {
+        return false;
+    };
+    if ty == Ty::NONE {
+        return false;
+    }
+    let Some(at) = get_u32(view.data, inst).map(u32_ix) else {
+        return false;
+    };
+    let Some(argc) = get_u32(view.extra, at.saturating_add(2)).map(u32_ix) else {
+        return false;
+    };
+    let args_start = at.saturating_add(3);
+    for k in 0..argc {
+        let Some(arg) = get_u32(view.extra, args_start.saturating_add(k)) else {
+            return false;
+        };
+        let Some(arg_ty) = inst_ty(view, u32_ix(arg)) else {
+            return false;
+        };
+        if arg_ty.is_ptr() || (!arg_ty.is_scalar() && !arg_ty.is_vector()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_pure_call(view: &View<'_>, stands: &[u32], prev: usize, cur: usize) -> bool {
+    let (Some(at_p), Some(at_c)) = (
+        get_u32(view.data, prev).map(u32_ix),
+        get_u32(view.data, cur).map(u32_ix),
+    ) else {
+        return false;
+    };
+    if get_u32(view.extra, at_p) != get_u32(view.extra, at_c)
+        || get_u32(view.extra, at_p.saturating_add(1))
+            != get_u32(view.extra, at_c.saturating_add(1))
+    {
+        return false;
+    }
+    let (Some(argc_p), Some(argc_c)) = (
+        get_u32(view.extra, at_p.saturating_add(2)).map(u32_ix),
+        get_u32(view.extra, at_c.saturating_add(2)).map(u32_ix),
+    ) else {
+        return false;
+    };
+    if argc_p != argc_c {
+        return false;
+    }
+    for k in 0..argc_p {
+        let (Some(vp), Some(vc)) = (
+            get_u32(view.extra, at_p.saturating_add(3).saturating_add(k)),
+            get_u32(view.extra, at_c.saturating_add(3).saturating_add(k)),
+        ) else {
+            return false;
+        };
+        if stand_of(stands, vp) != stand_of(stands, vc) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
 fn inst_writes_mem(op: Op, flags: Flags) -> bool {
     match op {
         Op::Load => flags.contains(Flags::VOLATILE),
@@ -895,7 +987,7 @@ fn compute_can_inherit_idom_mem<A: Allocator + Copy>(
         for inst in view.block(Block(blk)) {
             let op = view.op(inst);
             let flags = Flags(get_u8(view.flags, inst).unwrap_or(0));
-            if inst_writes_mem(op, flags) {
+            if inst_writes_mem(op, flags) && !is_pure_non_sret_call(view, inst) {
                 writes = true;
                 break;
             }
@@ -1030,13 +1122,15 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
     // `(ptr, off, ty, align, range, val)` for sound store-to-load forwarding & load GVN.
     let mut mem_known: Vec<(u32, i32, u16, u8, u32, u32), A> = Vec::new_in(alloc);
     let mut mem_saved: Vec<(u32, i32, u16, u8, u32, u32), A> = Vec::new_in(alloc);
+    // Dominator-scoped verified `Flags::PURE` value-only `Op::Call` GVN stack.
+    let mut pure_calls: Vec<u32, A> = Vec::new_in(alloc);
 
     let can_inherit_idom_mem = compute_can_inherit_idom_mem(&view, &reached, &dom, &alloc);
 
     // Explicit DFS over the dominator tree with scoped hash-consing and memory-state rollback.
     enum Frame {
         Enter(u32),
-        Exit { table_mark: usize, mem_mark: usize },
+        Exit { table_mark: usize, mem_mark: usize, pure_mark: usize },
     }
     let mut dfs: Vec<Frame, A> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
     if reached.first().copied().unwrap_or(false) {
@@ -1045,8 +1139,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
 
     while let Some(frame) = dfs.pop() {
         match frame {
-            Frame::Exit { table_mark, mem_mark } => {
+            Frame::Exit { table_mark, mem_mark, pure_mark } => {
                 table.rollback(table_mark);
+                pure_calls.truncate(pure_mark);
                 mem_known.clear();
                 if let Some(saved) = mem_saved.get(mem_mark..) {
                     mem_known.extend_from_slice(saved);
@@ -1056,8 +1151,9 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
             Frame::Enter(b) => {
                 let table_mark = table.mark();
                 let mem_mark = mem_saved.len();
+                let pure_mark = pure_calls.len();
                 mem_saved.extend_from_slice(&mem_known);
-                dfs.push(Frame::Exit { table_mark, mem_mark });
+                dfs.push(Frame::Exit { table_mark, mem_mark, pure_mark });
                 // Push children in reverse so they visit in forward order.
                 for &child in dom.dom_children(b).iter().rev() {
                     dfs.push(Frame::Enter(child));
@@ -1122,6 +1218,26 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             // Conservative alias flush, then record exact forwarded store.
                             mem_known.clear();
                             mem_known.push((ptr, off, val_ty, align, 0, val));
+                            continue;
+                        }
+                        Op::Call if is_pure_non_sret_call(&view, inst) => {
+                            // Verified `#[blaze::pure]` calls write zero memory (preserve `mem_known`).
+                            // Value-only pure calls (no pointer/compound args) also GVN across the
+                            // dominator tree regardless of intervening memory stores!
+                            if is_value_only_pure_call(&view, inst) {
+                                if let Some(&prev) = pure_calls
+                                    .iter()
+                                    .find(|&&p| same_pure_call(&view, &stands, u32_ix(p), inst))
+                                {
+                                    set_at(&mut stands, inst, prev);
+                                    if let Some(k) = inst_kept.get_mut(inst) {
+                                        *k = false;
+                                    }
+                                    stats.gvn_hits += 1;
+                                } else {
+                                    pure_calls.push(usize_u32(inst));
+                                }
+                            }
                             continue;
                         }
                         Op::Load
@@ -2741,7 +2857,9 @@ fn analyze_loops<A: Allocator + Copy>(
         for &bb in &body_blocks {
             for inst in view.block(Block(bb)) {
                 let op = view.op(inst);
-                if op == Op::Param || !inst_flags_zero(view, inst) || !is_licm_pure(op) {
+                if !is_value_only_pure_call(view, inst)
+                    && (op == Op::Param || !inst_flags_zero(view, inst) || !is_licm_pure(op))
+                {
                     continue;
                 }
                 let mut all_invariant = true;
@@ -5920,7 +6038,8 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let op = view.op(inst);
-                if op == Op::Param || !inst_flags_zero(&view, inst) || !is_licm_pure(op) {
+                let pure_call = is_value_only_pure_call(&view, inst);
+                if !pure_call && (op == Op::Param || !inst_flags_zero(&view, inst) || !is_licm_pure(op)) {
                     continue;
                 }
                 // Step 2 already hoisted expensive 3-4-chunk 64-bit `IconstWide` constants out of

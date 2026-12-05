@@ -18,6 +18,7 @@
 //! effects (a bind of a UDP socket, a send to an address, a receive with its sender).
 
 mod datagrams;
+pub mod fast;
 pub mod options;
 pub mod req;
 

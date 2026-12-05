@@ -851,6 +851,30 @@ fn const_rhs_int(view: &View<'_>, rhs_inst: u32) -> Option<(u128, u32)> {
     }
 }
 
+/// Whether `inst` is a verified `#[blaze::pure]` direct `Op::Call` (`Flags::PURE`) with no `sret`
+/// output parameter: total, non-trapping, zero side effects, and safe to drop when unused.
+fn is_pure_removable_call(view: &View<'_>, inst: usize) -> bool {
+    if view.ops.get(inst).copied().and_then(Op::from_byte) != Some(Op::Call) {
+        return false;
+    }
+    let Some(flags) = view.flags.get(inst).copied().map(Flags) else {
+        return false;
+    };
+    if !flags.contains(Flags::PURE) {
+        return false;
+    }
+    let Some(at) = view.data.get(inst).copied().and_then(|d| usize::try_from(d).ok()) else {
+        return false;
+    };
+    let Some(&sig_word) = at.checked_add(1).and_then(|i| view.extra.get(i)) else {
+        return false;
+    };
+    let sig = view.sig(crate::func::SigId(sig_word));
+    !sig.params
+        .iter()
+        .any(|p| crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Sret))
+}
+
 /// Whether `inst` is a scalar integer division or remainder whose compile-time constant divisor
 /// cannot trap:
 /// - `Op::Udiv | Op::Urem`: `rhs != 0` (masked to type width)
@@ -974,7 +998,11 @@ fn dead_inner<A: Allocator + Copy>(
             let root = match view.op(inst) {
                 Op::Param => !into.targets_only[b],
                 Op::Assume if strip_assumes => false,
-                op => !removable(op) && !is_trap_free_div_rem(&view, inst),
+                op => {
+                    !removable(op)
+                        && !is_trap_free_div_rem(&view, inst)
+                        && !is_pure_removable_call(&view, inst)
+                }
             };
             if root {
                 mark(&mut live, &mut work, &mut live_count, inst as u32);

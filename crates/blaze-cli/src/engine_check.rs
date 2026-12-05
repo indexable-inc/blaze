@@ -1078,9 +1078,10 @@ pub(crate) struct Edge<'f> {
     /// The member's folder the command was given, relative to the root (run_package.rs
     /// `Located::member`).
     pub(crate) member: &'f str,
-    /// True when this checkout came from a remote GitHub repo (`github:owner/repo[@rev]` or
-    /// `https://github.com/owner/repo[@rev]`): defaults `unsafe_policy` to `ForbidNonBlessed`
-    /// unless `--allow-unsafe` or `GrantSpec.allow_unsafe` is set.
+    /// True when this checkout came from a remote specifier (`github:owner/repo[@rev]`,
+    /// `https://github.com/owner/repo[@rev]`, or `crate:<name>[@version]`). Isolation is enforced
+    /// by the fail-closed OS/capability sandbox (`blaze-cap` / Seatbelt / Landlock / seccomp) +
+    /// SFI, so `unsafe_policy` defaults to [`crate::names::UnsafePolicy::Allow`] globally.
     pub(crate) is_remote: bool,
     /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` across Stages 1, 2, and 3.
     pub(crate) unsafe_policy: crate::names::UnsafePolicy,
@@ -1202,13 +1203,14 @@ fn edge_at<'l, R>(
     let (located, is_remote) = match located_override {
         Some(located) => (located, false),
         None => match flags.dir {
-            Some(raw) if why.is_none() && blaze_fetch::github::is_remote_spec(raw) => {
+            Some(raw) if why.is_none() && blaze_fetch::remote_spec::is_any_remote_spec(raw) => {
                 let located = crate::remote_checkout::prepare(
                     cx,
                     fs,
                     user_home_dir,
                     var("SSL_CERT_FILE")?,
                     var("SSL_CERT_DIR")?,
+                    var(crate::remote_checkout::BLAZE_CRATES_INDEX_URL_VAR)?,
                     raw,
                     err,
                     heap,
@@ -1231,22 +1233,19 @@ fn edge_at<'l, R>(
     } else {
         None
     };
-    let mut spec_allow_unsafe = false;
     if !flags.grants_specs.is_empty() {
         let spec_erased = blaze_own::Erased::new(frame);
         for spec_raw in flags.grants_specs.iter() {
-            let spec = crate::grant_spec::load_grants_spec(spec_raw, spec_erased.handle())
+            let _spec = crate::grant_spec::load_grants_spec(spec_raw, spec_erased.handle())
                 .map_err(CliError::GrantSpec)?;
-            if spec.allow_unsafe {
-                spec_allow_unsafe = true;
-            }
         }
     }
-    let unsafe_policy = if is_remote && !(flags.allow_unsafe || spec_allow_unsafe) {
-        crate::names::UnsafePolicy::ForbidNonBlessed
-    } else {
-        crate::names::UnsafePolicy::Allow
-    };
+    // Allow `unsafe` globally by default (including remote `github:` and `crate:` runs): the
+    // isolation boundary is the fail-closed OS/capability sandbox (`blaze-cap` / Seatbelt /
+    // Landlock / seccomp) + SFI, not forbidding `unsafe` in source code. `--allow-unsafe` remains
+    // accepted cleanly for compatibility.
+    let _ = flags.allow_unsafe;
+    let unsafe_policy = crate::names::UnsafePolicy::Allow;
     phases.mark_cx(cx, "open checkout: the workspace's root (run_package.rs `locate`: one manifest at a `[workspace]` root, else the layout whole)", frame);
     let (checkout_at, member): (&str, &str) = (located.at, located.member);
     let root = located.root;

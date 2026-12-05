@@ -145,6 +145,11 @@ required-features = ["runtime"]
 name = "confined_proc_macro"
 required-features = ["runtime"]
 
+# HermeticNative parent<->shim dynamic `rustc` probe RPC (`ProbeRpcServer` + `rpc_ask_rustc_probe` + CAS).
+[[test]]
+name = "native_probe_rpc"
+required-features = ["runtime"]
+
 [[example]]
 name = "clang_shelf"
 required-features = ["runtime", "clang-fetch"]

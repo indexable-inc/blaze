@@ -7,8 +7,278 @@
 use blaze_lir::{
     Block, Op, Ty, View,
     func::{Conv, ParamKind, SigId},
+    op::{Field, Layout},
 };
 use blaze_own::{Alloc, Vec};
+
+/// Sound monotone escape analysis over local stack slots (`Op::SlotAddr`): returns `true` iff any
+/// pointer derived from any `Op::SlotAddr` in `view` may escape into memory, a cast/expose, a
+/// return value, or ANY call (including a candidate tail call).
+///
+/// When `false` is returned (including dead/unused slots after SROA or purely local scratch slots
+/// whose addresses are only ever loaded/stored through and never leaked), tearing down the caller's
+/// stack frame before an implicit tail call is 100% sound.
+pub(crate) fn any_slot_escapes(view: &View<'_>, alloc: Alloc<'_>) -> bool {
+    if view.slots.is_empty() {
+        return false;
+    }
+    let len = view.len();
+    let mut has_slot_addr = false;
+    for inst in 0..len {
+        if view.op(inst) == Op::SlotAddr {
+            has_slot_addr = true;
+            break;
+        }
+    }
+    if !has_slot_addr {
+        return false;
+    }
+
+    let mut taint: Vec<bool, Alloc<'_>> = Vec::from_elem_in(false, len, alloc);
+    for inst in 0..len {
+        if view.op(inst) == Op::SlotAddr
+            && let Some(slot) = taint.get_mut(inst)
+        {
+            *slot = true;
+        }
+    }
+
+    let at_u32 = |s: &[u32], i: usize| -> u32 { s.get(i).copied().unwrap_or(0) };
+    let is_tainted = |t: &[bool], v: u32| -> bool { t.get(idx(v)).copied().unwrap_or(false) };
+
+    // Helper: visit all value operands and target edges of `inst`.
+    let propagate_edge = |view: &View<'_>, blk: u32, args_start: usize, argc: usize, taint: &mut [bool]| -> bool {
+        let params = view.params(Block(blk));
+        let mut changed = false;
+        for k in 0..argc {
+            let arg = at_u32(view.extra, args_start + k);
+            if is_tainted(taint, arg)
+                && let Some(p_slot) = taint.get_mut(params.start + k)
+                && !*p_slot
+            {
+                *p_slot = true;
+                changed = true;
+            }
+        }
+        changed
+    };
+
+    // Phase 1: monotone fixed-point propagation of slot-address provenance.
+    for _ in 0..=len {
+        let mut changed = false;
+        for inst in 0..len {
+            let op = view.op(inst);
+            match op {
+                Op::PtrAdd | Op::PtrWithAddr => {
+                    let base = at_u32(view.extra, idx(at_u32(view.data, inst)));
+                    if is_tainted(&taint, base)
+                        && let Some(slot) = taint.get_mut(inst)
+                        && !*slot
+                    {
+                        *slot = true;
+                        changed = true;
+                    }
+                }
+                Op::Freeze => {
+                    let v = at_u32(view.data, inst);
+                    if is_tainted(&taint, v)
+                        && let Some(slot) = taint.get_mut(inst)
+                        && !*slot
+                    {
+                        *slot = true;
+                        changed = true;
+                    }
+                }
+                Op::Select => {
+                    let at = idx(at_u32(view.data, inst));
+                    let a = at_u32(view.extra, at + 1);
+                    let b = at_u32(view.extra, at + 2);
+                    if (is_tainted(&taint, a) || is_tainted(&taint, b))
+                        && let Some(slot) = taint.get_mut(inst)
+                        && !*slot
+                    {
+                        *slot = true;
+                        changed = true;
+                    }
+                }
+                Op::Jump => {
+                    let at = idx(at_u32(view.data, inst));
+                    let blk = at_u32(view.extra, at);
+                    let argc = idx(at_u32(view.extra, at + 1));
+                    if propagate_edge(view, blk, at + 2, argc, &mut taint) {
+                        changed = true;
+                    }
+                }
+                Op::Br => {
+                    let at = idx(at_u32(view.data, inst));
+                    let t_blk = at_u32(view.extra, at + 1);
+                    let t_argc = idx(at_u32(view.extra, at + 2));
+                    let f_at = at + 3 + t_argc;
+                    let f_blk = at_u32(view.extra, f_at);
+                    let f_argc = idx(at_u32(view.extra, f_at + 1));
+                    if propagate_edge(view, t_blk, at + 3, t_argc, &mut taint) {
+                        changed = true;
+                    }
+                    if propagate_edge(view, f_blk, f_at + 2, f_argc, &mut taint) {
+                        changed = true;
+                    }
+                }
+                Op::Switch => {
+                    let at = idx(at_u32(view.data, inst));
+                    let scrut = at_u32(view.extra, at);
+                    let def_blk = at_u32(view.extra, at + 1);
+                    let def_argc = idx(at_u32(view.extra, at + 2));
+                    if propagate_edge(view, def_blk, at + 3, def_argc, &mut taint) {
+                        changed = true;
+                    }
+                    let cases_at = at + 3 + def_argc;
+                    let n_cases = idx(at_u32(view.extra, cases_at));
+                    let width = idx(Ty(view.tys.get(idx(scrut)).copied().unwrap_or(0)).const_words());
+                    let mut p = cases_at + 1;
+                    for _ in 0..n_cases {
+                        p += width;
+                        let c_blk = at_u32(view.extra, p);
+                        let c_argc = idx(at_u32(view.extra, p + 1));
+                        if propagate_edge(view, c_blk, p + 2, c_argc, &mut taint) {
+                            changed = true;
+                        }
+                        p += 2 + c_argc;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Phase 2: audit every use of every tainted value. Any non-local use conservatively escapes.
+    for inst in 0..len {
+        let op = view.op(inst);
+        match op {
+            Op::Param | Op::SlotAddr | Op::SlotLive | Op::SlotDead => {}
+            Op::Load | Op::AtomicLoad | Op::MaskedLoad => {}
+            Op::Store | Op::AtomicStore | Op::MaskedStore => {
+                // Storing a slot pointer as the *value* escapes it into memory!
+                let val = at_u32(view.extra, idx(at_u32(view.data, inst)));
+                if is_tainted(&taint, val) {
+                    return true;
+                }
+            }
+            Op::PtrAdd => {
+                let off = at_u32(view.extra, idx(at_u32(view.data, inst)) + 1);
+                if is_tainted(&taint, off) {
+                    return true;
+                }
+            }
+            Op::PtrWithAddr => {
+                let addr = at_u32(view.extra, idx(at_u32(view.data, inst)) + 1);
+                if is_tainted(&taint, addr) {
+                    return true;
+                }
+            }
+            Op::Freeze | Op::Icmp | Op::Assume | Op::Jump => {}
+            Op::Select => {
+                let cond = at_u32(view.extra, idx(at_u32(view.data, inst)));
+                if is_tainted(&taint, cond) {
+                    return true;
+                }
+            }
+            Op::Br | Op::Switch => {
+                let cond = at_u32(view.extra, idx(at_u32(view.data, inst)));
+                if is_tainted(&taint, cond) {
+                    return true;
+                }
+            }
+            Op::Memcpy | Op::Memmove | Op::Memcmp => {
+                let len_v = at_u32(view.extra, idx(at_u32(view.data, inst)) + 2);
+                if is_tainted(&taint, len_v) {
+                    return true;
+                }
+            }
+            Op::Memset => {
+                let at = idx(at_u32(view.data, inst));
+                if is_tainted(&taint, at_u32(view.extra, at + 1))
+                    || is_tainted(&taint, at_u32(view.extra, at + 2))
+                {
+                    return true;
+                }
+            }
+            // Calls, invokes, returns, pointer-to-int casts, asm, atomics, etc.: any tainted operand escapes!
+            _ => match op.info().layout {
+                Layout::None => {}
+                Layout::Data(Field::Value) => {
+                    if is_tainted(&taint, at_u32(view.data, inst)) {
+                        return true;
+                    }
+                }
+                Layout::Data(_) => {}
+                Layout::Extra(fields) => {
+                    let mut p = idx(at_u32(view.data, inst));
+                    let mut scrut: Option<u32> = None;
+                    for &field in fields {
+                        match field {
+                            Field::Value => {
+                                let v = at_u32(view.extra, p);
+                                scrut = Some(v);
+                                if is_tainted(&taint, v) {
+                                    return true;
+                                }
+                                p += 1;
+                            }
+                            Field::Values => {
+                                let n = idx(at_u32(view.extra, p));
+                                for k in 0..n {
+                                    if is_tainted(&taint, at_u32(view.extra, p + 1 + k)) {
+                                        return true;
+                                    }
+                                }
+                                p += 1 + n;
+                            }
+                            Field::Target => {
+                                let n = idx(at_u32(view.extra, p + 1));
+                                for k in 0..n {
+                                    if is_tainted(&taint, at_u32(view.extra, p + 2 + k)) {
+                                        return true;
+                                    }
+                                }
+                                p += 2 + n;
+                            }
+                            Field::Cases => {
+                                let width = scrut.map_or(0, |s| {
+                                    idx(Ty(view.tys.get(idx(s)).copied().unwrap_or(0)).const_words())
+                                });
+                                let n = idx(at_u32(view.extra, p));
+                                p += 1;
+                                for _ in 0..n {
+                                    p += width;
+                                    let argc = idx(at_u32(view.extra, p + 1));
+                                    for k in 0..argc {
+                                        if is_tainted(&taint, at_u32(view.extra, p + 2 + k)) {
+                                            return true;
+                                        }
+                                    }
+                                    p += 2 + argc;
+                                }
+                            }
+                            Field::Blocks | Field::Mask => {
+                                let n = idx(at_u32(view.extra, p));
+                                p += 1 + n;
+                            }
+                            Field::Const => {
+                                let w = idx(Ty(view.tys.get(inst).copied().unwrap_or(0)).const_words());
+                                p += w;
+                            }
+                            _ => p += 1,
+                        }
+                    }
+                }
+            },
+        }
+    }
+    false
+}
 
 #[inline]
 fn idx(n: u32) -> usize {
@@ -100,10 +370,11 @@ pub(crate) fn detect_tail_calls<'a>(
     for inst in 0..len {
         is_tail.push(matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect));
     }
-    // Never implicitly tail-call if the function allocates local stack slots (a slot address might be passed).
-    // Explicit `Op::TailCall`/`Op::TailCallIndirect` (RFC 3407 `become`) already dropped all locals and
-    // stays marked true above.
-    if !view.slots.is_empty() {
+    // Only bail on implicit TCO when a local stack slot's address can actually escape into memory
+    // or a call (dead/SROA'd slots and purely local non-escaping scratch slots do NOT block TCO!).
+    // Explicit `Op::TailCall`/`Op::TailCallIndirect` (RFC 3407 `become`) already dropped all locals
+    // and stays marked true above.
+    if any_slot_escapes(view, alloc) {
         return is_tail;
     }
     let func_sig_id = SigId(view.head.sig);
@@ -117,7 +388,8 @@ pub(crate) fn detect_tail_calls<'a>(
             if ParamKind::from_byte(p.kind) == Some(ParamKind::Sret) {
                 continue;
             }
-            if regs.next(Ty(p.ty)).is_none() {
+            let pty = Ty(p.ty);
+            if !pty.is_scalar() || regs.next(pty).is_none() {
                 return true;
             }
         }
@@ -212,7 +484,7 @@ pub(crate) fn detect_tail_calls_x64<'a>(
     for inst in 0..len {
         is_tail.push(matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect));
     }
-    if !view.slots.is_empty() {
+    if any_slot_escapes(view, alloc) {
         return is_tail;
     }
     let abi_of = |conv_byte: u8| -> Option<bool> {

@@ -20,6 +20,12 @@ use blaze_fetch::github::{
     RemoteEffect, RemoteEvent, RemoteResolveError, RemoteResolveMachine, RemoteRev,
     parse_remote_spec,
 };
+use blaze_fetch::index::request::{INDEX_HEADERS, RegistryConfig, config_in};
+use blaze_fetch::remote_spec::{
+    CRATES_IO_SPARSE_BASE, CRATES_IO_STATIC_DL, MAX_CRATE_CONFIG_BYTES, MAX_CRATE_INDEX_BYTES,
+    MAX_CRATE_TARBALL_BYTES, crate_checkout_leaf_in, crate_download_url_in, is_crate_spec,
+    parse_crate_spec, select_crate_version, sparse_index_url_in, verify_crate_tarball_sha256,
+};
 use blaze_fetch::unpack::{
     Limits as UnpackLimits, TarGzError, TarGzEvent, stream_tar_gz_strip_first,
 };
@@ -38,8 +44,12 @@ use crate::CliError;
 use crate::run_package::Located;
 
 /// Machine-wide cache of content-addressed remote repository checkouts, beneath the user's home
-/// (`<home>/.blaze/remote-checkouts/<40-hex-commit-sha>`).
+/// (`<home>/.blaze/remote-checkouts/<40-hex-commit-sha>` or `crate-<name>-<ver>-<sha256>`).
 pub(crate) const REMOTE_CHECKOUTS: &str = blaze_paths::home::REMOTE_CHECKOUTS;
+
+/// Optional environment variable overriding the crates.io sparse index base URL
+/// (default `https://index.crates.io/`), used for custom registries and loopback E2E tests.
+pub(crate) const BLAZE_CRATES_INDEX_URL_VAR: &str = "BLAZE_CRATES_INDEX_URL";
 
 /// Sentinel file written into a staged checkout directory only after every entry in the tarball
 /// has been unpacked cleanly; its presence under `<sha>/` proves a complete, reusable checkout.
@@ -164,10 +174,11 @@ fn make_path(raw: &str, alloc: Alloc<'static>) -> Result<Path, RemoteCheckoutErr
     Path::new(raw).map_err(|error| RemoteCheckoutError::Path { raw: owned_str(raw, alloc), error })
 }
 
-/// Resolves a remote GitHub specifier (`github:owner/repo[@rev]`,
-/// `https://github.com/owner/repo[/tree/<ref>|/commit/<40-hex>]`), ensures its immutable commit
-/// checkout exists under `<home>/.blaze/remote-checkouts/<40-hex>`, and returns a [`Located`]
-/// workspace root ready for `blaze run`, `blaze check`, or `blaze test`.
+/// Resolves a remote GitHub (`github:owner/repo[@rev]`,
+/// `https://github.com/owner/repo[/tree/<ref>|/commit/<40-hex>]`) or crates.io
+/// (`crate:<name>[@version]`) specifier, ensures its immutable checkout exists under
+/// `<home>/.blaze/remote-checkouts/`, and returns a [`Located`] workspace root ready for
+/// `blaze run`, `blaze check`, or `blaze test`.
 #[expect(clippy::too_many_arguments, reason = "explicit capability arguments handed down from main.rs (rule 75)")]
 pub(crate) fn prepare<'f>(
     cx: &Cx,
@@ -175,12 +186,13 @@ pub(crate) fn prepare<'f>(
     home_var: Option<&str>,
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
+    crates_index_override: Option<&str>,
     raw: &str,
     err: &Out,
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
-    prepare_inner(cx, fs, home_var, cert_file, cert_dir, raw, err, heap, frame)
+    prepare_inner(cx, fs, home_var, cert_file, cert_dir, crates_index_override, raw, err, heap, frame)
         .map_err(|error| CliError::RemoteCheckout(blaze_own::Box::new_in(error, heap.alloc())))
 }
 
@@ -192,11 +204,26 @@ pub(crate) fn prepare_inner<'f>(
     home_var: Option<&str>,
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
+    crates_index_override: Option<&str>,
     raw: &str,
     err: &Out,
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<Located<'f>, RemoteCheckoutError> {
+    if is_crate_spec(raw) {
+        return prepare_crate_checkout(
+            cx,
+            fs,
+            home_var,
+            cert_file,
+            cert_dir,
+            crates_index_override,
+            raw,
+            err,
+            heap,
+            frame,
+        );
+    }
     let alloc = heap.alloc();
 
     let spec = parse_remote_spec(raw).map_err(|spec_err| RemoteCheckoutError::Spec {
@@ -236,7 +263,7 @@ pub(crate) fn prepare_inner<'f>(
             RemoteEffect::HttpGet { url, headers, max_bytes } => {
                 last_url.clear();
                 last_url.push_str(url.as_str());
-                match http.execute(HttpMethod::Get, url.as_str(), headers, &[], max_bytes)? {
+                match http.execute(HttpMethod::Get, url.as_str(), headers, &[], max_bytes, true)? {
                     HttpReply::Response { status, body } => {
                         RemoteEvent::HttpResponse { status, body }
                     }
@@ -251,7 +278,7 @@ pub(crate) fn prepare_inner<'f>(
             RemoteEffect::HttpPost { url, headers, body, max_bytes } => {
                 last_url.clear();
                 last_url.push_str(url.as_str());
-                match http.execute(HttpMethod::Post, url.as_str(), headers, body.as_slice(), max_bytes)? {
+                match http.execute(HttpMethod::Post, url.as_str(), headers, body.as_slice(), max_bytes, true)? {
                     HttpReply::Response { status, body } => {
                         RemoteEvent::HttpResponse { status, body }
                     }
@@ -321,6 +348,219 @@ pub(crate) fn prepare_inner<'f>(
     open_located(cx, fs, home, checkout_rel.as_str(), alloc, frame)
 }
 
+/// Returns `true` only for explicit loopback plain-HTTP overrides (`http://127.0.0.1...`,
+/// `http://[::1]...`, `http://localhost...`) used in local E2E tests.
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+/// Resolves `crate:<name>[@version]` via the crates.io sparse index, verifies the `.crate`
+/// tarball SHA-256 against the index checksum before unpacking (Rule 74), and unpacks into
+/// `<home>/.blaze/remote-checkouts/crate-<name>-<ver>-<sha256>` with `.blaze-remote-complete`.
+#[expect(clippy::too_many_arguments, reason = "explicit capabilities handed down from command edge (rule 75)")]
+fn prepare_crate_checkout<'f>(
+    cx: &Cx,
+    fs: &Fs,
+    home_var: Option<&str>,
+    cert_file: Option<&str>,
+    cert_dir: Option<&str>,
+    crates_index_override: Option<&str>,
+    raw: &str,
+    err: &Out,
+    heap: &'static blaze_own::Heap,
+    frame: &'f Frame,
+) -> Result<Located<'f>, RemoteCheckoutError> {
+    let alloc = heap.alloc();
+    let spec = parse_crate_spec(raw).map_err(|spec_err| RemoteCheckoutError::Spec {
+        raw: owned_str(raw, alloc),
+        why: format_owned(format_args!("{spec_err}"), alloc),
+    })?;
+
+    let home = home_var.ok_or_else(|| RemoteCheckoutError::NoHome {
+        home: None,
+        why: owned_str("set HOME to use remote crate checkouts", alloc),
+    })?;
+    let checkouts_path = make_path(REMOTE_CHECKOUTS, alloc)?;
+    let checkouts_dir = fs.home(cx, home, &checkouts_path).map_err(|home_err| {
+        RemoteCheckoutError::NoHome {
+            home: Some(owned_str(home, alloc)),
+            why: format_owned(format_args!("{home_err}"), alloc),
+        }
+    })?;
+
+    let custom_base = crates_index_override.map(str::trim).filter(|s| !s.is_empty());
+    let index_base = custom_base.unwrap_or(CRATES_IO_SPARSE_BASE);
+    let allow_loopback = custom_base.is_some_and(is_loopback_http);
+    let index_https_only = !allow_loopback;
+
+    let index_url = sparse_index_url_in(index_base, spec.name, alloc).map_err(|resolve_err| {
+        RemoteCheckoutError::Resolve {
+            raw: owned_str(raw, alloc),
+            why: format_owned(format_args!("{resolve_err}"), alloc),
+        }
+    })?;
+
+    let mut http = HttpClient::new(cert_file, cert_dir, heap);
+    let index_body = match http.execute(
+        HttpMethod::Get,
+        index_url.as_str(),
+        &INDEX_HEADERS,
+        &[],
+        MAX_CRATE_INDEX_BYTES,
+        index_https_only,
+    )? {
+        HttpReply::Response { status: 200, body } => body,
+        HttpReply::Response { status: 404 | 410 | 451, .. } => {
+            return Err(RemoteCheckoutError::Resolve {
+                raw: owned_str(raw, alloc),
+                why: format_owned(
+                    format_args!("crate `{}` was not found on crates.io sparse index (`{}`)", spec.name, index_url.as_str()),
+                    alloc,
+                ),
+            });
+        }
+        HttpReply::Response { status, .. } => {
+            return Err(RemoteCheckoutError::Http {
+                url: owned_str(index_url.as_str(), alloc),
+                why: format_owned(format_args!("crates.io sparse index returned HTTP status {status}"), alloc),
+            });
+        }
+        HttpReply::TransportError { detail, .. } => {
+            return Err(RemoteCheckoutError::Http { url: owned_str(index_url.as_str(), alloc), why: detail });
+        }
+    };
+
+    let resolved = select_crate_version(spec.name, spec.version, index_body.as_slice(), alloc)
+        .map_err(|resolve_err| RemoteCheckoutError::Resolve {
+            raw: owned_str(raw, alloc),
+            why: format_owned(format_args!("{resolve_err}"), alloc),
+        })?;
+
+    if spec.version.is_none() {
+        err.line(cx, format_args!("resolved {raw} -> {}@{}", resolved.name.as_str(), resolved.version.as_str()))
+            .map_err(|out_err| RemoteCheckoutError::Resolve {
+                raw: owned_str(raw, alloc),
+                why: format_owned(format_args!("writing resolution note to stderr: {out_err}"), alloc),
+            })?;
+    }
+
+    let leaf = crate_checkout_leaf_in(
+        resolved.name.as_str(),
+        resolved.version.as_str(),
+        &resolved.sha256,
+        alloc,
+    )
+    .map_err(|alloc_err| RemoteCheckoutError::Resolve {
+        raw: owned_str(raw, alloc),
+        why: format_owned(format_args!("{alloc_err}"), alloc),
+    })?;
+    let checkout_rel = checkout_rel_dir(leaf.as_str(), alloc);
+
+    if !has_complete_checkout(cx, &checkouts_dir, leaf.as_str(), alloc)? {
+        // Resolve the registry `dl` template (`config.json` when using a custom/loopback index,
+        // or canonical crates.io static CDN template by default).
+        let dl_template: AString<'static> = if custom_base.is_some() {
+            let mut cfg_url = AString::with_capacity_in(index_base.len() + 16, alloc);
+            cfg_url.push_str(index_base.trim_end_matches('/'));
+            cfg_url.push('/');
+            cfg_url.push_str(RegistryConfig::NAME);
+            match http.execute(
+                HttpMethod::Get,
+                cfg_url.as_str(),
+                &[],
+                &[],
+                MAX_CRATE_CONFIG_BYTES,
+                index_https_only,
+            )? {
+                HttpReply::Response { status: 200, body } => {
+                    let parsed_cfg = config_in(body.as_slice(), alloc).map_err(|cfg_err| {
+                        RemoteCheckoutError::Resolve {
+                            raw: owned_str(raw, alloc),
+                            why: format_owned(format_args!("invalid registry config.json: {cfg_err:?}"), alloc),
+                        }
+                    })?;
+                    parsed_cfg.dl
+                }
+                HttpReply::Response { status, .. } => {
+                    return Err(RemoteCheckoutError::Http {
+                        url: cfg_url,
+                        why: format_owned(format_args!("registry config.json returned HTTP status {status}"), alloc),
+                    });
+                }
+                HttpReply::TransportError { detail, .. } => {
+                    return Err(RemoteCheckoutError::Http { url: cfg_url, why: detail });
+                }
+            }
+        } else {
+            owned_str(CRATES_IO_STATIC_DL, alloc)
+        };
+
+        let dl_url = crate_download_url_in(
+            dl_template.as_str(),
+            resolved.name.as_str(),
+            resolved.version.as_str(),
+            &resolved.sha256,
+            alloc,
+        )
+        .map_err(|resolve_err| RemoteCheckoutError::Resolve {
+            raw: owned_str(raw, alloc),
+            why: format_owned(format_args!("{resolve_err}"), alloc),
+        })?;
+        let dl_https_only = !(allow_loopback && is_loopback_http(dl_url.as_str()));
+
+        let crate_bytes = match http.execute(
+            HttpMethod::Get,
+            dl_url.as_str(),
+            &[],
+            &[],
+            MAX_CRATE_TARBALL_BYTES,
+            dl_https_only,
+        )? {
+            HttpReply::Response { status: 200, body } => body,
+            HttpReply::Response { status, .. } => {
+                return Err(RemoteCheckoutError::Http {
+                    url: owned_str(dl_url.as_str(), alloc),
+                    why: format_owned(format_args!("crate download returned HTTP status {status}"), alloc),
+                });
+            }
+            HttpReply::TransportError { detail, .. } => {
+                return Err(RemoteCheckoutError::Http { url: owned_str(dl_url.as_str(), alloc), why: detail });
+            }
+        };
+
+        // Rule 74: verify exact SHA-256 against the sparse index BEFORE unpacking a single byte!
+        verify_crate_tarball_sha256(crate_bytes.as_slice(), &resolved.sha256).map_err(|err_verify| {
+            RemoteCheckoutError::Unpack {
+                sha: owned_str(leaf.as_str(), alloc),
+                url: owned_str(dl_url.as_str(), alloc),
+                why: format_owned(format_args!("{err_verify}"), alloc),
+            }
+        })?;
+
+        materialize_tarball(
+            cx,
+            &checkouts_dir,
+            home,
+            leaf.as_str(),
+            dl_url.as_str(),
+            crate_bytes.as_slice(),
+            alloc,
+            frame,
+        )?;
+    }
+
+    open_located(cx, fs, home, checkout_rel.as_str(), alloc, frame)
+}
+
 /// Maps a [`RemoteResolveError`] to [`RemoteCheckoutError::Http`] (when HTTP-caused) or
 /// [`RemoteCheckoutError::Resolve`], preserving the exact URL or specifier.
 fn map_resolve_error(
@@ -330,6 +570,17 @@ fn map_resolve_error(
     alloc: Alloc<'static>,
 ) -> RemoteCheckoutError {
     match err {
+        RemoteResolveError::HttpStatus { status: 401 }
+            if last_url.contains("info/refs?service=git-upload-pack") =>
+        {
+            RemoteCheckoutError::Http {
+                url: owned_str(last_url, alloc),
+                why: owned_str(
+                    "GitHub returned HTTP status 401 (repository not found or private — check owner/repo or set GITHUB_TOKEN)",
+                    alloc,
+                ),
+            }
+        }
         RemoteResolveError::HttpStatus { status } => RemoteCheckoutError::Http {
             url: owned_str(last_url, alloc),
             why: format_owned(format_args!("GitHub returned HTTP status {status}"), alloc),
@@ -814,7 +1065,9 @@ struct HttpClient<'a> {
     #[cfg(feature = "fetch")]
     shared: blaze_own::SharedAlloc<'static>,
     #[cfg(feature = "fetch")]
-    handle: Option<blaze_http::driver::Handle>,
+    http_handle: Option<blaze_http::driver::Handle>,
+    #[cfg(feature = "fetch")]
+    https_handle: Option<blaze_http::driver::Handle>,
     #[cfg(feature = "fetch")]
     next_key: u64,
 }
@@ -828,7 +1081,9 @@ impl<'a> HttpClient<'a> {
             #[cfg(feature = "fetch")]
             shared: heap.shared(),
             #[cfg(feature = "fetch")]
-            handle: None,
+            http_handle: None,
+            #[cfg(feature = "fetch")]
+            https_handle: None,
             #[cfg(feature = "fetch")]
             next_key: 1,
         }
@@ -836,15 +1091,26 @@ impl<'a> HttpClient<'a> {
 
     #[cfg(feature = "fetch")]
     fn ensure_handle(&mut self, url: &str) -> Result<&blaze_http::driver::Handle, RemoteCheckoutError> {
-        if self.handle.is_none() {
-            let places = blaze_http::roots::Places {
-                cert_file: self.cert_file.map(std::ffi::OsStr::new),
-                cert_dir: self.cert_dir.map(std::ffi::OsStr::new),
+        let https = url.starts_with("https://");
+        let slot = if https { &mut self.https_handle } else { &mut self.http_handle };
+        if slot.is_none() {
+            let tls = if https {
+                let places = blaze_http::roots::Places {
+                    cert_file: self.cert_file.map(std::ffi::OsStr::new),
+                    cert_dir: self.cert_dir.map(std::ffi::OsStr::new),
+                };
+                blaze_http::roots::system(places, self.alloc).map_err(|tls_err| RemoteCheckoutError::Http {
+                    url: owned_str(url, self.alloc),
+                    why: format_owned(format_args!("HTTPS TLS roots setup failed: {tls_err}"), self.alloc),
+                })?
+            } else {
+                blaze_http::roots::with_roots(blaze_http::roots::empty_roots()).map_err(|tls_err| {
+                    RemoteCheckoutError::Http {
+                        url: owned_str(url, self.alloc),
+                        why: format_owned(format_args!("HTTP TLS config setup failed: {tls_err}"), self.alloc),
+                    }
+                })?
             };
-            let tls = blaze_http::roots::system(places, self.alloc).map_err(|tls_err| RemoteCheckoutError::Http {
-                url: owned_str(url, self.alloc),
-                why: format_owned(format_args!("HTTPS TLS roots setup failed: {tls_err}"), self.alloc),
-            })?;
             let config = blaze_http::Config::new(blaze_http::ConfigOpts {
                 tls,
                 user_agent: USER_AGENT,
@@ -858,9 +1124,9 @@ impl<'a> HttpClient<'a> {
                     why: format_owned(format_args!("blaze-http driver thread failed to start: {io_err}"), self.alloc),
                 }
             })?;
-            self.handle = Some(handle);
+            *slot = Some(handle);
         }
-        self.handle.as_ref().ok_or_else(|| RemoteCheckoutError::Http {
+        slot.as_ref().ok_or_else(|| RemoteCheckoutError::Http {
             url: owned_str(url, self.alloc),
             why: owned_str("blaze-http handle missing after initialization", self.alloc),
         })
@@ -874,6 +1140,7 @@ impl<'a> HttpClient<'a> {
         headers: &[(&str, &str)],
         body: &[u8],
         max_bytes: u64,
+        https_only: bool,
     ) -> Result<HttpReply, RemoteCheckoutError> {
         use blaze_http::driver::Fetched;
         use blaze_http::{Kind, Request, Step, mailbox};
@@ -903,7 +1170,7 @@ impl<'a> HttpClient<'a> {
             body: blaze_own::Vec::from_slice_in(body, shared),
             gzip: false,
             most: max_bytes,
-            https_only: true,
+            https_only,
         };
         handle.fetch(request, within, key, &to);
         drop(to);
@@ -961,6 +1228,7 @@ impl<'a> HttpClient<'a> {
         _headers: &[(&str, &str)],
         _body: &[u8],
         _max_bytes: u64,
+        _https_only: bool,
     ) -> Result<HttpReply, RemoteCheckoutError> {
         let _ = (self.cert_file, self.cert_dir);
         Err(RemoteCheckoutError::Http {
@@ -1110,6 +1378,7 @@ mod tests {
             Some(TEST_HOME),
             None,
             None,
+            None,
             spec_raw.as_str(),
             &err,
             heap,
@@ -1131,7 +1400,7 @@ mod tests {
         assert_eq!(read_back.as_slice(), manifest);
 
         // Missing HOME fails cleanly before any network activity.
-        let missing_home = prepare_inner(&cx, &fs, None, None, None, spec_raw.as_str(), &err, heap, &frame);
+        let missing_home = prepare_inner(&cx, &fs, None, None, None, None, spec_raw.as_str(), &err, heap, &frame);
         assert!(matches!(missing_home, Err(RemoteCheckoutError::NoHome { home: None, .. })));
 
         // Plain HTTP spec is refused at parse time.
@@ -1141,11 +1410,246 @@ mod tests {
             Some(TEST_HOME),
             None,
             None,
+            None,
             "http://github.com/acme/demo",
             &err,
             heap,
             &frame,
         );
         assert!(matches!(plain_http, Err(RemoteCheckoutError::Spec { .. })));
+
+        // Invalid crate spec is refused at parse time before any network activity.
+        let bad_crate = prepare_inner(
+            &cx,
+            &fs,
+            Some(TEST_HOME),
+            None,
+            None,
+            None,
+            "crate:ripgrep@not-semver",
+            &err,
+            heap,
+            &frame,
+        );
+        assert!(matches!(bad_crate, Err(RemoteCheckoutError::Spec { .. })));
+    }
+
+    #[test]
+    fn github_401_on_info_refs_includes_helpful_repo_or_token_hint() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let url = "https://github.com/ripgrep/ripgrep.git/info/refs?service=git-upload-pack";
+        let err = map_resolve_error(
+            RemoteResolveError::HttpStatus { status: 401 },
+            "github:ripgrep/ripgrep",
+            url,
+            alloc,
+        );
+        let rendered = format_owned(format_args!("{err}"), alloc);
+        assert!(
+            rendered.contains("401")
+                && rendered.contains("repository not found or private — check owner/repo or set GITHUB_TOKEN"),
+            "expected helpful 401 hint, got: {rendered}"
+        );
+    }
+
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn crate_spec_loopback_http_e2e_resolves_verifies_sha256_unpacks_and_hits_cas() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        fn crc32_ieee(bytes: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn make_tar_gz(files: &[(&str, &[u8])]) -> std::vec::Vec<u8> {
+            let mut tar = std::vec::Vec::new();
+            for &(path, data) in files {
+                let mut hdr = [0u8; 512];
+                let pbytes = path.as_bytes();
+                hdr[..pbytes.len()].copy_from_slice(pbytes);
+                hdr[100..108].copy_from_slice(b"0000644\0");
+                hdr[108..116].copy_from_slice(b"0000000\0");
+                hdr[116..124].copy_from_slice(b"0000000\0");
+                let size_oct = std::format!("{:011o}\0", data.len());
+                hdr[124..136].copy_from_slice(size_oct.as_bytes());
+                hdr[136..148].copy_from_slice(b"00000000000\0");
+                hdr[148..156].copy_from_slice(b"        ");
+                hdr[156] = b'0';
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[263..265].copy_from_slice(b"00");
+                let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+                let csum_oct = std::format!("{csum:06o}\0 ");
+                hdr[148..156].copy_from_slice(csum_oct.as_bytes());
+                tar.extend_from_slice(&hdr);
+                tar.extend_from_slice(data);
+                let pad = (512 - (data.len() % 512)) % 512;
+                tar.resize(tar.len() + pad, 0);
+            }
+            tar.resize(tar.len() + 1024, 0);
+
+            // RFC 1952 gzip with uncompressed (stored) DEFLATE blocks.
+            let mut gz = std::vec::Vec::with_capacity(tar.len() + 64);
+            gz.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03]);
+            let mut pos = 0usize;
+            loop {
+                let remaining = tar.len() - pos;
+                let chunk = remaining.min(65_535);
+                let is_final = pos + chunk == tar.len();
+                gz.push(if is_final { 0x01 } else { 0x00 });
+                let len16 = u16::try_from(chunk).expect("chunk <= 65535");
+                gz.extend_from_slice(&len16.to_le_bytes());
+                gz.extend_from_slice(&(!len16).to_le_bytes());
+                gz.extend_from_slice(&tar[pos..pos + chunk]);
+                pos += chunk;
+                if is_final {
+                    break;
+                }
+            }
+            gz.extend_from_slice(&crc32_ieee(&tar).to_le_bytes());
+            gz.extend_from_slice(&u32::try_from(tar.len()).expect("tar len u32").to_le_bytes());
+            gz
+        }
+
+        let manifest = b"[package]\nname = \"mini-cli\"\nversion = \"1.2.3\"\nedition = \"2024\"\n";
+        let main_rs = b"fn main() {}\n";
+        let crate_bytes = make_tar_gz(&[
+            ("mini-cli-1.2.3/Cargo.toml", manifest),
+            ("mini-cli-1.2.3/src/main.rs", main_rs),
+        ]);
+        let hashed = blaze_fetch::digest::Hashed::of(blaze_fetch::digest::Algo::Sha256, &crate_bytes);
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(hashed.digest.bytes());
+        let mut hex_buf = [0u8; 64];
+        let sha_hex = blaze_hex::encode_array_str::<32, 64>(&sha256, &mut hex_buf).to_owned();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let base_url = std::format!("http://127.0.0.1:{port}");
+        let index_body = std::format!(
+            "{{\"name\":\"mini-cli\",\"vers\":\"1.2.3\",\"deps\":[],\"cksum\":\"{sha_hex}\",\"features\":{{}},\"yanked\":false}}\n"
+        )
+        .into_bytes();
+        let cfg_body = std::format!(
+            "{{\"dl\":\"http://127.0.0.1:{port}/dl/{{crate}}/{{version}}.crate\"}}"
+        )
+        .into_bytes();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let dl_hits_srv = Arc::clone(&dl_hits);
+        let crate_bytes_srv = crate_bytes.clone();
+
+        let srv = std::thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream_res else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req = [0u8; 4096];
+                let Ok(n) = stream.read(&mut req) else { continue };
+                if n == 0 {
+                    continue;
+                }
+                let Ok(head) = core::str::from_utf8(&req[..n]) else { continue };
+                let Some(path) = head.lines().next().and_then(|l| l.split(' ').nth(1)) else { continue };
+                let (status, body): (&str, &[u8]) = match path {
+                    "/mi/ni/mini-cli" => ("200 OK", index_body.as_slice()),
+                    "/config.json" => ("200 OK", cfg_body.as_slice()),
+                    "/dl/mini-cli/1.2.3.crate" => {
+                        dl_hits_srv.fetch_add(1, Ordering::Relaxed);
+                        ("200 OK", crate_bytes_srv.as_slice())
+                    }
+                    _ => ("404 Not Found", &[]),
+                };
+                let reply = std::format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let home_dir = std::path::PathBuf::from(std::format!("/tmp/blaze-e2e-crate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        std::fs::create_dir_all(&home_dir).expect("create crate e2e home");
+        let home_str = home_dir.to_str().expect("utf8 home");
+
+        let heap = blaze_own::testing::heap();
+        let io = bstd::test::native(home_dir.as_path()).expect("native io");
+        let cx = io
+            .cx(Duration::from_secs(180), TASK_FRAME)
+            .expect("native cx");
+        let fs = io.need_fs().expect("native fs");
+        let err = io.need_err().expect("native err");
+        let frame = Frame::new(Tag::Other).expect("frame");
+
+        // 1st run: resolves latest 1.2.3 from sparse index, downloads .crate, verifies SHA-256,
+        // unpacks into `<home>/.blaze/remote-checkouts/crate-mini-cli-1.2.3-<sha>`, writes sentinel!
+        let located = prepare_inner(
+            &cx,
+            &fs,
+            Some(home_str),
+            None,
+            None,
+            Some(base_url.as_str()),
+            "crate:mini-cli",
+            &err,
+            heap,
+            &frame,
+        )
+        .expect("crate:mini-cli loopback checkout must succeed");
+        assert_eq!(dl_hits.load(Ordering::Relaxed), 1);
+        assert!(located.at.contains(&std::format!("crate-mini-cli-1.2.3-{sha_hex}")), "{}", located.at);
+
+        let mut got_manifest = Bytes::new_in(&frame, "read unpacked Cargo.toml");
+        located
+            .root
+            .read_all(&cx, &Path::new("Cargo.toml").expect("p"), &mut got_manifest)
+            .expect("read Cargo.toml");
+        assert_eq!(got_manifest.as_slice(), manifest);
+        assert!(
+            located
+                .root
+                .stat(&cx, &Path::new(COMPLETE_SENTINEL).expect("sentinel"))
+                .expect("stat sentinel")
+                .is_some(),
+            "complete sentinel must exist for fail-closed remote sandbox"
+        );
+
+        // 2nd run: hits `<home>/.blaze/remote-checkouts/crate-mini-cli-1.2.3-<sha>` with 0 tarball downloads!
+        let _located2 = prepare_inner(
+            &cx,
+            &fs,
+            Some(home_str),
+            None,
+            None,
+            Some(base_url.as_str()),
+            "crate:mini-cli@1.2.3",
+            &err,
+            heap,
+            &frame,
+        )
+        .expect("2nd run hits CAS without re-downloading");
+        assert_eq!(dl_hits.load(Ordering::Relaxed), 1, "2nd run must not re-download .crate");
+
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(std::format!("127.0.0.1:{port}"));
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

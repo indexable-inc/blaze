@@ -48,16 +48,34 @@ pub const SHIM_NAME: &str = "blaze-fact-shim";
 /// environment; children inherit it).
 pub const FOLDER_VAR: &str = "BLAZE_FACT_SHIM_RUN";
 
-/// Under the run's facts folder: the links, the pins file, the probe table file, the log folder
-/// and the log.
+/// Under the run's facts folder: the links, the pins file, the probe table file, the log folder,
+/// the log, and the bounded parent↔shim probe RPC channel folder (`rpc/`).
 pub const BIN_DIR: &str = "bin";
 pub const PINS_FILE: &str = "pins";
 pub const PROBES_FILE: &str = "probes";
 pub const LOG_DIR: &str = "log";
 pub const LOG_FILE: &str = "asked";
+pub const RPC_DIR: &str = "rpc";
+pub const RPC_REQ_FIFO: &str = "req.fifo";
+pub const RPC_READY_FILE: &str = "ready";
+
+/// Per-run authentication token length for the parent↔shim probe RPC channel.
+pub const RPC_TOKEN_LEN: usize = 16;
+
+/// Doorbell message kind tags written atomically (`<< PIPE_BUF`) to `rpc/req.fifo`.
+pub const DOORBELL_PROBE: u8 = b'P';
+pub const DOORBELL_QUIT: u8 = b'Q';
+
+/// Explicit bounds for parent↔shim probe RPC messages (Rule 18).
+pub const MAX_RPC_REQ_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_RPC_RES_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_RPC_ARGS: usize = 1024;
+pub const MAX_RPC_ENV: usize = 256;
+pub const MAX_RPC_ID_LEN: usize = 48;
+pub const MAX_PROBE_RPCS: usize = 512;
 
 /// Logged subject prefix for an answered `rustc` try-compile probe (keyed by the command's
-/// `Table::id()` in `KeyInputs::answers`, identical to the Wasm runner).
+/// `Table::id()` + `ProbeChecker::id()` in `KeyInputs::answers`, identical to the Wasm runner).
 pub const RUSTC_PROBE_PREFIX: &str = "rustc-probe\n";
 
 /// The exit code of a refused question (a shell's "command not found", so a script that
@@ -68,7 +86,7 @@ const PINS_HEAD: &str = "blaze fact pins 1\n";
 const NO_PINS: &str = "blaze fact pins none\n";
 const FIELDS: [&str; 3] = ["clang_version_text", "macos_product_version", "macos_build_version"];
 
-/// Why the pins file or the log cannot be read: each names the file's part.
+/// Why the pins file, probe RPC frame, or log cannot be read: each names the part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShimError {
     /// The pins file does not start with either head.
@@ -79,6 +97,14 @@ pub enum ShimError {
     PinsTrailing,
     /// The probe table file (`probes`) is malformed.
     Probes,
+    /// The probe RPC readiness/config file (`rpc/ready`) is malformed.
+    RpcReady,
+    /// A probe RPC doorbell frame on `rpc/req.fifo` is malformed or has an invalid request id.
+    RpcDoorbell,
+    /// A probe RPC request file is malformed or exceeds bounds.
+    RpcRequest,
+    /// A probe RPC response file is malformed or exceeds bounds.
+    RpcResponse,
     /// A log entry with no kind byte, no NUL end, or a subject not UTF-8.
     LogEntry { at: usize },
 }
@@ -90,6 +116,10 @@ impl core::fmt::Display for ShimError {
             ShimError::PinsField { field } => write!(f, "the fact shim's {PINS_FILE} file: field `{field}` is missing or malformed (D112)"),
             ShimError::PinsTrailing => write!(f, "the fact shim's {PINS_FILE} file has bytes after its last field (D112)"),
             ShimError::Probes => f.write_str("the fact shim's probes file is malformed (D112)"),
+            ShimError::RpcReady => f.write_str("the fact shim's rpc/ready file is malformed"),
+            ShimError::RpcDoorbell => f.write_str("a probe RPC doorbell frame is malformed"),
+            ShimError::RpcRequest => f.write_str("a probe RPC request frame is malformed or exceeds bounds"),
+            ShimError::RpcResponse => f.write_str("a probe RPC response frame is malformed or exceeds bounds"),
             ShimError::LogEntry { at } => write!(f, "the fact shim's {LOG_DIR}/{LOG_FILE}: entry at byte {at} is malformed (D112)"),
         }
     }
@@ -157,7 +187,9 @@ fn push_hex32(bytes: &[u8; 32], out: &mut AString<'_>) {
 /// - `--emit` is strictly within `{dep-info, llvm-ir, metadata}` (never `link`, `obj`, `asm`,
 ///   `llvm-bc`, `mir`, or default `link`),
 /// - `-o` is absent or `/dev/null` (never a named output file or `-` stdout),
-/// - `--out-dir` is absent (never writes artifacts into an output directory),
+/// - `--out-dir` is permitted for these metadata/dep-info/llvm-ir probes (`autocfg`, `anyhow`,
+///   `thiserror`, `proc-macro2`, and `eyre` all pass `--out-dir <OUT_DIR>` and inspect only exit
+///   status, matching `probe_check::DROPPED`),
 /// - no `--emit` item specifies a per-kind output path other than `/dev/null`,
 /// - `--test` is not requested.
 /// Returns `Some(reason)` when the invocation asks for a real artifact the shim does not
@@ -181,9 +213,6 @@ fn compile_output_refusal(args: &[&str], compile: &probe_ask::Compile<'_, '_>) -
         && out != "/dev/null"
     {
         return Some("`-o <path>` requests a named output artifact the fact shim does not materialize");
-    }
-    if compile.out_dir.is_some() {
-        return Some("`--out-dir <path>` requests output files in a directory the fact shim does not materialize");
     }
     let mut i = 0;
     while i < args.len() {
@@ -453,6 +482,295 @@ pub fn log_entries<'l, 'a>(log: &'l [u8], alloc: Alloc<'a>) -> Result<AVec<'a, (
     Ok(out)
 }
 
+const RPC_READY_HEAD: &[u8] = b"blaze probe rpc ready 1\n";
+const RPC_REQ_MAGIC: &[u8] = b"BLZP_REQ1";
+const RPC_RES_MAGIC: &[u8] = b"BLZP_RES1";
+
+/// Parent-written RPC readiness config in `<facts.folder>/rpc/ready`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RpcReady {
+    pub token: [u8; RPC_TOKEN_LEN],
+    pub timeout_ms: u64,
+}
+
+/// Encodes [`RpcReady`] into `out`.
+pub fn encode_rpc_ready(ready: &RpcReady, out: &mut AVec<'_, u8>) {
+    out.extend_from_slice(RPC_READY_HEAD);
+    out.extend_from_slice(&ready.token);
+    out.extend_from_slice(&ready.timeout_ms.to_le_bytes());
+}
+
+/// Decodes [`RpcReady`] written by [`encode_rpc_ready`].
+pub fn decode_rpc_ready(bytes: &[u8]) -> Result<RpcReady, ShimError> {
+    let rest = bytes.strip_prefix(RPC_READY_HEAD).ok_or(ShimError::RpcReady)?;
+    if rest.len() != RPC_TOKEN_LEN + 8 {
+        return Err(ShimError::RpcReady);
+    }
+    let token: [u8; RPC_TOKEN_LEN] = rest
+        .get(..RPC_TOKEN_LEN)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ShimError::RpcReady)?;
+    let timeout_bytes: [u8; 8] = rest
+        .get(RPC_TOKEN_LEN..RPC_TOKEN_LEN + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ShimError::RpcReady)?;
+    let timeout_ms = u64::from_le_bytes(timeout_bytes);
+    if timeout_ms == 0 {
+        return Err(ShimError::RpcReady);
+    }
+    Ok(RpcReady { token, timeout_ms })
+}
+
+/// Whether `id` is a safe single-component ASCII request identifier (no `/`, no `.`, bounded len).
+pub fn valid_rpc_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_RPC_ID_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// One doorbell frame sent atomically (`<< PIPE_BUF`) over `rpc/req.fifo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcDoorbell<'b> {
+    Probe { token: [u8; RPC_TOKEN_LEN], id: &'b str },
+    Quit,
+}
+
+/// Encodes a probe doorbell message (`<= 67` bytes, strictly below POSIX 512-byte `PIPE_BUF`).
+pub fn encode_rpc_doorbell(token: &[u8; RPC_TOKEN_LEN], id: &str, out: &mut AVec<'_, u8>) -> Result<(), ShimError> {
+    if !valid_rpc_id(id) {
+        return Err(ShimError::RpcDoorbell);
+    }
+    let id_len = u8::try_from(id.len()).map_err(|_| ShimError::RpcDoorbell)?;
+    out.push(DOORBELL_PROBE);
+    out.extend_from_slice(token);
+    out.push(id_len);
+    out.extend_from_slice(id.as_bytes());
+    out.push(b'\n');
+    Ok(())
+}
+
+/// Decodes the next complete doorbell message from the prefix of `buf`, returning
+/// `Ok(Some((msg, consumed)))`, `Ok(None)` when more bytes are needed, or `Err(ShimError::RpcDoorbell)`.
+pub fn decode_rpc_doorbell(buf: &[u8]) -> Result<Option<(RpcDoorbell<'_>, usize)>, ShimError> {
+    let Some(&kind) = buf.first() else {
+        return Ok(None);
+    };
+    if kind == DOORBELL_QUIT {
+        return Ok(Some((RpcDoorbell::Quit, 1)));
+    }
+    if kind != DOORBELL_PROBE {
+        return Err(ShimError::RpcDoorbell);
+    }
+    let header_len = 1 + RPC_TOKEN_LEN + 1;
+    if buf.len() < header_len {
+        return Ok(None);
+    }
+    let id_len = usize::from(*buf.get(1 + RPC_TOKEN_LEN).ok_or(ShimError::RpcDoorbell)?);
+    if id_len == 0 || id_len > MAX_RPC_ID_LEN {
+        return Err(ShimError::RpcDoorbell);
+    }
+    let total = header_len + id_len + 1;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    if buf.get(total - 1) != Some(&b'\n') {
+        return Err(ShimError::RpcDoorbell);
+    }
+    let token: [u8; RPC_TOKEN_LEN] = buf
+        .get(1..1 + RPC_TOKEN_LEN)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ShimError::RpcDoorbell)?;
+    let id_bytes = buf.get(header_len..header_len + id_len).ok_or(ShimError::RpcDoorbell)?;
+    let id = core::str::from_utf8(id_bytes).map_err(|_| ShimError::RpcDoorbell)?;
+    if !valid_rpc_id(id) {
+        return Err(ShimError::RpcDoorbell);
+    }
+    Ok(Some((RpcDoorbell::Probe { token, id }, total)))
+}
+
+/// Decoded probe RPC request sent by `blaze-fact-shim` to the parent `ProbeRpcServer`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProbeRpcRequest<'a, 'b> {
+    pub token: [u8; RPC_TOKEN_LEN],
+    pub stdout_read: bool,
+    pub args: AVec<'a, &'b str>,
+    pub env: AVec<'a, (&'b str, &'b str)>,
+    pub snippet: &'b [u8],
+}
+
+fn push_bytes_u32(bytes: &[u8], out: &mut AVec<'_, u8>) -> Result<(), ShimError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| ShimError::RpcRequest)?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn read_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<usize, ShimError> {
+    let raw: [u8; 4] = cur.get(..4).and_then(|s| s.try_into().ok()).ok_or(err)?;
+    *cur = cur.get(4..).ok_or(err)?;
+    usize::try_from(u32::from_le_bytes(raw)).map_err(|_| err)
+}
+
+fn read_bytes_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b [u8], ShimError> {
+    let len = read_u32(cur, err)?;
+    let bytes = cur.get(..len).ok_or(err)?;
+    *cur = cur.get(len..).ok_or(err)?;
+    Ok(bytes)
+}
+
+fn read_str_u32<'b>(cur: &mut &'b [u8], err: ShimError) -> Result<&'b str, ShimError> {
+    let bytes = read_bytes_u32(cur, err)?;
+    core::str::from_utf8(bytes).map_err(|_| err)
+}
+
+/// Encodes a probe RPC request into `out`.
+pub fn encode_probe_rpc_request(
+    token: &[u8; RPC_TOKEN_LEN],
+    stdout_read: bool,
+    args: &[&str],
+    env: &[(&str, &str)],
+    snippet: &[u8],
+    out: &mut AVec<'_, u8>,
+) -> Result<(), ShimError> {
+    if args.len() > MAX_RPC_ARGS || env.len() > MAX_RPC_ENV {
+        return Err(ShimError::RpcRequest);
+    }
+    let start = out.len();
+    out.extend_from_slice(RPC_REQ_MAGIC);
+    out.extend_from_slice(token);
+    out.push(u8::from(stdout_read));
+    let argc = u32::try_from(args.len()).map_err(|_| ShimError::RpcRequest)?;
+    out.extend_from_slice(&argc.to_le_bytes());
+    for arg in args {
+        push_bytes_u32(arg.as_bytes(), out)?;
+    }
+    let envc = u32::try_from(env.len()).map_err(|_| ShimError::RpcRequest)?;
+    out.extend_from_slice(&envc.to_le_bytes());
+    for (k, v) in env {
+        push_bytes_u32(k.as_bytes(), out)?;
+        push_bytes_u32(v.as_bytes(), out)?;
+    }
+    push_bytes_u32(snippet, out)?;
+    if out.len().saturating_sub(start) > MAX_RPC_REQ_BYTES {
+        out.truncate(start);
+        return Err(ShimError::RpcRequest);
+    }
+    Ok(())
+}
+
+/// Decodes a probe RPC request written by [`encode_probe_rpc_request`].
+pub fn decode_probe_rpc_request<'a, 'b>(
+    bytes: &'b [u8],
+    alloc: Alloc<'a>,
+) -> Result<ProbeRpcRequest<'a, 'b>, ShimError> {
+    if bytes.len() > MAX_RPC_REQ_BYTES {
+        return Err(ShimError::RpcRequest);
+    }
+    let mut cur = bytes.strip_prefix(RPC_REQ_MAGIC).ok_or(ShimError::RpcRequest)?;
+    let token: [u8; RPC_TOKEN_LEN] = cur
+        .get(..RPC_TOKEN_LEN)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ShimError::RpcRequest)?;
+    cur = cur.get(RPC_TOKEN_LEN..).ok_or(ShimError::RpcRequest)?;
+    let stdout_read = match cur.first().copied() {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return Err(ShimError::RpcRequest),
+    };
+    cur = cur.get(1..).ok_or(ShimError::RpcRequest)?;
+    let argc = read_u32(&mut cur, ShimError::RpcRequest)?;
+    if argc > MAX_RPC_ARGS {
+        return Err(ShimError::RpcRequest);
+    }
+    let mut args = Vec::with_capacity_in(argc, alloc);
+    for _ in 0..argc {
+        args.push(read_str_u32(&mut cur, ShimError::RpcRequest)?);
+    }
+    let envc = read_u32(&mut cur, ShimError::RpcRequest)?;
+    if envc > MAX_RPC_ENV {
+        return Err(ShimError::RpcRequest);
+    }
+    let mut env = Vec::with_capacity_in(envc, alloc);
+    for _ in 0..envc {
+        let k = read_str_u32(&mut cur, ShimError::RpcRequest)?;
+        let v = read_str_u32(&mut cur, ShimError::RpcRequest)?;
+        env.push((k, v));
+    }
+    let snippet = read_bytes_u32(&mut cur, ShimError::RpcRequest)?;
+    if !cur.is_empty() {
+        return Err(ShimError::RpcRequest);
+    }
+    Ok(ProbeRpcRequest { token, stdout_read, args, env, snippet })
+}
+
+/// Probe RPC response returned by the parent `ProbeRpcServer` to `blaze-fact-shim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeRpcResponse<'b> {
+    pub answered: bool,
+    pub code: i32,
+    pub probe_key: [u8; 32],
+    pub digest: [u8; 32],
+    pub stdout: &'b [u8],
+    pub stderr: &'b [u8],
+}
+
+/// Encodes a [`ProbeRpcResponse`] into `out`.
+pub fn encode_probe_rpc_response(resp: &ProbeRpcResponse<'_>, out: &mut AVec<'_, u8>) -> Result<(), ShimError> {
+    let start = out.len();
+    out.extend_from_slice(RPC_RES_MAGIC);
+    out.push(u8::from(resp.answered));
+    out.extend_from_slice(&resp.code.to_le_bytes());
+    out.extend_from_slice(&resp.probe_key);
+    out.extend_from_slice(&resp.digest);
+    let out_len = u32::try_from(resp.stdout.len()).map_err(|_| ShimError::RpcResponse)?;
+    out.extend_from_slice(&out_len.to_le_bytes());
+    out.extend_from_slice(resp.stdout);
+    let err_len = u32::try_from(resp.stderr.len()).map_err(|_| ShimError::RpcResponse)?;
+    out.extend_from_slice(&err_len.to_le_bytes());
+    out.extend_from_slice(resp.stderr);
+    if out.len().saturating_sub(start) > MAX_RPC_RES_BYTES {
+        out.truncate(start);
+        return Err(ShimError::RpcResponse);
+    }
+    Ok(())
+}
+
+/// Decodes a [`ProbeRpcResponse`] written by [`encode_probe_rpc_response`].
+pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, ShimError> {
+    if bytes.len() > MAX_RPC_RES_BYTES {
+        return Err(ShimError::RpcResponse);
+    }
+    let mut cur = bytes.strip_prefix(RPC_RES_MAGIC).ok_or(ShimError::RpcResponse)?;
+    let answered = match cur.first().copied() {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return Err(ShimError::RpcResponse),
+    };
+    cur = cur.get(1..).ok_or(ShimError::RpcResponse)?;
+    let code_bytes: [u8; 4] = cur
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ShimError::RpcResponse)?;
+    let code = i32::from_le_bytes(code_bytes);
+    cur = cur.get(4..).ok_or(ShimError::RpcResponse)?;
+    let probe_key: [u8; 32] = cur
+        .get(..32)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ShimError::RpcResponse)?;
+    cur = cur.get(32..).ok_or(ShimError::RpcResponse)?;
+    let digest: [u8; 32] = cur
+        .get(..32)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ShimError::RpcResponse)?;
+    cur = cur.get(32..).ok_or(ShimError::RpcResponse)?;
+    let stdout = read_bytes_u32(&mut cur, ShimError::RpcResponse)?;
+    let stderr = read_bytes_u32(&mut cur, ShimError::RpcResponse)?;
+    if !cur.is_empty() {
+        return Err(ShimError::RpcResponse);
+    }
+    Ok(ProbeRpcResponse { answered, code, probe_key, digest, stdout, stderr })
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::{String, Vec};
@@ -660,9 +978,6 @@ mod tests {
         for artifact_args in [
             &["--crate-type=lib", "--emit=metadata", "-o", "/out/libfoo.rmeta", "-"][..],
             &["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"][..],
-            &["--crate-type=lib", "--emit=metadata", "--out-dir", "/tmp/out", "-"][..],
-            &["--crate-type=lib", "--emit=metadata", "--out-dir=/tmp/out", "-"][..],
-            &["--crate-type=lib", "--emit=llvm-ir", "--out-dir", "/tmp/out", "-"][..],
             &["--crate-type=lib", "-"][..],
             &["--crate-type=lib", "--emit=link", "-"][..],
             &["--crate-type=lib", "--emit=obj", "-"][..],
@@ -677,15 +992,79 @@ mod tests {
             );
         }
 
-        // Control: `-o /dev/null` explicitly discards outputs and is allowed for metadata probes.
-        let devnull = super::ask_rustc_probe(
-            &["--crate-type=rlib", "--emit=metadata", "-o", "/dev/null", "-"],
-            b"#![no_std]\n",
-            HOST,
-            &decoded_table,
-            alloc,
+        // Control: `-o /dev/null` and `--out-dir` on exit-status-only metadata/dep-info/llvm-ir
+        // probes (`anyhow`, `thiserror`, `autocfg`) are allowed.
+        for ok_probe_args in [
+            &["--crate-type=rlib", "--emit=metadata", "-o", "/dev/null", "-"][..],
+            &["--crate-type=lib", "--emit=metadata", "--out-dir", "/tmp/out", "-"][..],
+            &["--crate-type=lib", "--emit=dep-info,metadata", "--out-dir=/tmp/out", "--cfg=anyhow_build_probe", "-"][..],
+            &["--crate-type=lib", "--emit=llvm-ir", "--out-dir", "/tmp/out", "-"][..],
+        ] {
+            let ok = super::ask_rustc_probe(ok_probe_args, b"#![no_std]\n", HOST, &decoded_table, alloc);
+            assert_eq!((ok.code, ok.answered), (0, true), "probe args should be accepted: {ok_probe_args:?}");
+        }
+    }
+
+    #[test]
+    fn probe_rpc_wire_codecs_round_trip_and_reject_malformed_frames() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let token = [0x5au8; super::RPC_TOKEN_LEN];
+
+        // 1. RpcReady round-trip + truncation + zero timeout rejected.
+        let ready = super::RpcReady { token, timeout_ms: 45_000 };
+        let mut ready_buf = Vec::new_in(alloc);
+        super::encode_rpc_ready(&ready, &mut ready_buf);
+        assert_eq!(super::decode_rpc_ready(ready_buf.as_slice()), Ok(ready));
+        assert_eq!(super::decode_rpc_ready(&ready_buf.as_slice()[..ready_buf.len() - 1]), Err(ShimError::RpcReady));
+        let mut zero_timeout = Vec::new_in(alloc);
+        super::encode_rpc_ready(&super::RpcReady { token, timeout_ms: 0 }, &mut zero_timeout);
+        assert_eq!(super::decode_rpc_ready(zero_timeout.as_slice()), Err(ShimError::RpcReady));
+
+        // 2. Doorbell round-trip (Probe + Quit) + path-traversal id rejected.
+        let mut db_buf = Vec::new_in(alloc);
+        super::encode_rpc_doorbell(&token, "1234-0", &mut db_buf).expect("encode probe doorbell");
+        assert!(db_buf.len() < 512, "doorbell must stay strictly under POSIX PIPE_BUF");
+        db_buf.push(super::DOORBELL_QUIT);
+        let (msg1, used1) = super::decode_rpc_doorbell(db_buf.as_slice()).expect("decode probe").expect("complete");
+        assert_eq!(msg1, super::RpcDoorbell::Probe { token, id: "1234-0" });
+        let (msg2, used2) = super::decode_rpc_doorbell(&db_buf.as_slice()[used1..]).expect("decode quit").expect("complete");
+        assert_eq!(msg2, super::RpcDoorbell::Quit);
+        assert_eq!(used1 + used2, db_buf.len());
+        assert_eq!(super::decode_rpc_doorbell(&db_buf.as_slice()[..used1 - 1]), Ok(None));
+        let mut bad_db = Vec::new_in(alloc);
+        assert_eq!(super::encode_rpc_doorbell(&token, "../escape", &mut bad_db), Err(ShimError::RpcDoorbell));
+
+        // 3. ProbeRpcRequest round-trip + trailing/truncated bytes rejected.
+        let args = ["--cfg=anyhow_build_probe", "--edition=2018", "--crate-type=lib", "--emit=dep-info,metadata", "nightly.rs"];
+        let env = [("RUSTC_BOOTSTRAP", "-1")];
+        let snippet = b"#![feature(error_generic_member_access)]\n";
+        let mut req_buf = Vec::new_in(alloc);
+        super::encode_probe_rpc_request(&token, false, &args, &env, snippet, &mut req_buf).expect("encode request");
+        let req = super::decode_probe_rpc_request(req_buf.as_slice(), alloc).expect("decode request");
+        assert_eq!(req.token, token);
+        assert!(!req.stdout_read);
+        assert_eq!(req.args.as_slice(), &args);
+        assert_eq!(req.env.as_slice(), &env);
+        assert_eq!(req.snippet, snippet);
+        assert_eq!(
+            super::decode_probe_rpc_request(&req_buf.as_slice()[..req_buf.len() - 1], alloc),
+            Err(ShimError::RpcRequest)
         );
-        assert_eq!((devnull.code, devnull.answered), (0, true));
+
+        // 4. ProbeRpcResponse round-trip + truncation rejected.
+        let resp_in = super::ProbeRpcResponse {
+            answered: true,
+            code: 1,
+            probe_key: [0x11; 32],
+            digest: [0x22; 32],
+            stdout: b"",
+            stderr: b"error[E0554]: `#![feature]` may not be used on the stable release channel\n",
+        };
+        let mut res_buf = Vec::new_in(alloc);
+        super::encode_probe_rpc_response(&resp_in, &mut res_buf).expect("encode response");
+        let resp_out = super::decode_probe_rpc_response(res_buf.as_slice()).expect("decode response");
+        assert_eq!(resp_out, resp_in);
+        assert_eq!(super::decode_probe_rpc_response(&res_buf.as_slice()[..res_buf.len() - 1]), Err(ShimError::RpcResponse));
     }
 
     #[test]

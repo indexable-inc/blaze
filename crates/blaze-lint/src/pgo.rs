@@ -207,6 +207,11 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::BranchDivergentInnerLoop
             | Rule::DynDispatchInHotLoop
             | Rule::AosHotTraversal
+            | Rule::ManualAnyAllFind
+            | Rule::ManualMapFilterPush
+            | Rule::ManualFoldReduce
+            | Rule::TempVecBetweenLoops
+            | Rule::ImpureCombinatorCapture
     )
 }
 

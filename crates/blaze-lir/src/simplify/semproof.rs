@@ -599,7 +599,32 @@ fn eval_semantic_icmp(
     None
 }
 
-/// Checks whether instruction `inst` is a pure, non-void, non-sret direct `Op::Call`.
+/// Checks whether instruction `inst` is a verified `#[blaze::pure]` (`Flags::PURE`) non-void,
+/// non-sret direct `Op::Call` taking zero pointer/compound arguments (total, non-trapping, and
+/// completely independent of memory state — safe to CSE, hoist across arbitrary stores, and
+/// hoist out of any loop body block).
+#[inline]
+fn is_verified_total_pure_call(view: &View<'_>, inst: usize) -> bool {
+    if view.op(inst) != Op::Call {
+        return false;
+    }
+    if !crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::PURE) {
+        return false;
+    }
+    if Ty(at_u16(view.tys, inst)).is_none() {
+        return false;
+    }
+    let at = to_idx(at_u32(view.data, inst));
+    let sig_id = at_u32(view.extra, at + 1);
+    let sig = view.sig(SigId(sig_id));
+    if sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret)) {
+        return false;
+    }
+    !call_takes_ptr(view, inst)
+}
+
+/// Checks whether instruction `inst` is a pure, non-void, non-sret direct `Op::Call` (either
+/// carrying `Flags::PURE` minted from `PureProof`/`FnAttrs::PURE` or approved by `is_pure_callee`).
 #[inline]
 fn is_eligible_pure_call(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) -> bool) -> bool {
     if view.op(inst) != Op::Call {
@@ -611,22 +636,24 @@ fn is_eligible_pure_call(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(
     let at = to_idx(at_u32(view.data, inst));
     let ref_id = at_u32(view.extra, at);
     let sig_id = at_u32(view.extra, at + 1);
-    if !is_pure_callee(ref_id) {
+    let has_pure_flag = crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::PURE);
+    if !has_pure_flag && !is_pure_callee(ref_id) {
         return false;
     }
     let sig = view.sig(SigId(sig_id));
     !sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
 }
 
-/// Returns `true` if `Op::Call` at `inst` passes any pointer argument (so the pure callee may
-/// read memory through that pointer and depends on memory state).
+/// Returns `true` if `Op::Call` at `inst` passes any pointer or compound argument (so the pure
+/// callee may read memory through that pointer/compound and depends on memory state).
 #[inline]
 fn call_takes_ptr(view: &View<'_>, inst: usize) -> bool {
     let at = to_idx(at_u32(view.data, inst));
     let argc = to_idx(at_u32(view.extra, at + 2));
     for k in 0..argc {
         let arg = to_idx(at_u32(view.extra, at + 3 + k));
-        if Ty(at_u16(view.tys, arg)).is_ptr() {
+        let ty = Ty(at_u16(view.tys, arg));
+        if ty.is_ptr() || (!ty.is_scalar() && !ty.is_vector()) {
             return true;
         }
     }
@@ -665,7 +692,13 @@ fn op_may_write_mem(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) 
         Op::Call => {
             let at = to_idx(at_u32(view.data, inst));
             let ref_id = at_u32(view.extra, at);
-            !is_pure_callee(ref_id)
+            let sig_id = at_u32(view.extra, at + 1);
+            let sig = view.sig(SigId(sig_id));
+            let has_sret =
+                sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret));
+            let has_pure_flag =
+                crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::PURE) && !has_sret;
+            !has_pure_flag && !is_pure_callee(ref_id)
         }
         _ => false,
     }
@@ -818,6 +851,63 @@ fn def_block_of(view: &View<'_>, block_of: &[u32], v: usize) -> u32 {
     } else {
         at_u32(block_of, v)
     }
+}
+
+/// Extracts entry [`ParamProof`]s directly from LIR's verified signature `param_facts` and
+/// `ranges` tables (`ParamFactsRec::NONNULL`, `ParamFactsRec::NOALIAS`, non-wrapping `RangeRec`).
+pub fn extract_param_proofs_from_view<A: Allocator + Copy>(
+    view: &View<'_>,
+    alloc: A,
+) -> Vec<ParamProof, A> {
+    let mut out: Vec<ParamProof, A> = Vec::new_in(alloc);
+    if view.blocks() == 0 {
+        return out;
+    }
+    let sig = view.sig(SigId(view.head.sig));
+    let entry_params = view.params(Block(0)).len();
+    for (param_idx, prec) in sig.params.iter().enumerate() {
+        if param_idx >= entry_params {
+            break;
+        }
+        let Some(fact_idx) = prec.facts.checked_sub(1) else {
+            continue;
+        };
+        let Some(&facts) = view.param_facts.get(to_idx(fact_idx)) else {
+            continue;
+        };
+        let mut non_zero = (facts.bits & crate::func::ParamFactsRec::NONNULL) != 0;
+        let no_alias = (facts.bits & crate::func::ParamFactsRec::NOALIAS) != 0;
+        let range = facts
+            .range
+            .checked_sub(1)
+            .and_then(|ri| view.ranges.get(to_idx(ri)))
+            .and_then(|r| {
+                if r.start <= r.end {
+                    let lo = u64::try_from(r.start).ok()?;
+                    let hi = u64::try_from(r.end).ok()?;
+                    if lo >= 1 {
+                        non_zero = true;
+                    }
+                    Some((lo, hi))
+                } else {
+                    None
+                }
+            });
+        if non_zero || no_alias || range.is_some() {
+            out.push(ParamProof { param_idx, non_zero, range, no_alias });
+        }
+    }
+    out
+}
+
+/// Applies Rust-semantic parameter proofs automatically extracted from LIR's `param_facts` table
+/// together with verified `Flags::PURE` (`#[blaze::pure]` `PureProof`) call GVN + LICM.
+pub fn apply_semantic_proofs_auto<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<SemProofOutput<A>, SimplifyError> {
+    let proofs = extract_param_proofs_from_view(&view, alloc);
+    apply_semantic_proofs(view, proofs.as_slice(), |_| false, alloc)
 }
 
 /// Applies Rust-semantic parameter proofs (`NonZero`, enum niche `[lo, hi]` ranges, `NoAlias`)
@@ -1229,6 +1319,71 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                     bpc.push(to_u32(inst));
                 }
                 stats.pure_calls_hoisted += 1;
+            }
+        }
+
+        // Phase 4b: Verified `#[blaze::pure]` (`Flags::PURE`) value-only calls are total
+        // (`EffectSet::PURE`: zero panic/trap, zero diverge, zero memory reads/writes), so they
+        // hoist safely out of ANY block in the natural loop body even across arbitrary memory
+        // stores!
+        for b_idx in 0..blocks {
+            if !at_bool(&in_loop, b_idx) {
+                continue;
+            }
+            for inst in view.block(Block(to_u32(b_idx))) {
+                if at_bool(&removed, inst) || at_bool(&hoisted, inst) {
+                    continue;
+                }
+                if !is_verified_total_pure_call(&view, inst) {
+                    continue;
+                }
+                let at = to_idx(at_u32(view.data, inst));
+                let argc = to_idx(at_u32(view.extra, at + 2));
+                let mut all_invariant = true;
+                for k in 0..argc {
+                    let arg = to_idx(resolve_alias(&alias, at_u32(view.extra, at + 3 + k)));
+                    let arg_blk = at_u32(&effective_block, arg);
+                    if at_bool(&in_loop, to_idx(arg_blk)) {
+                        all_invariant = false;
+                        break;
+                    }
+                    if arg_blk == outside_pre {
+                        if !at_bool(&hoisted, arg) && arg >= pre_term {
+                            all_invariant = false;
+                            break;
+                        }
+                    } else if !dom.dominates(arg_blk, outside_pre) {
+                        all_invariant = false;
+                        break;
+                    }
+                }
+                if !all_invariant {
+                    continue;
+                }
+                let mut dup_in_pre = NONE;
+                if let Some(pre_calls) = block_pure_calls.get(pre) {
+                    for &prev in pre_calls {
+                        if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
+                            dup_in_pre = prev;
+                            break;
+                        }
+                    }
+                }
+                if dup_in_pre != NONE {
+                    set_at(&mut alias, inst, dup_in_pre);
+                    set_at(&mut removed, inst, true);
+                    stats.pure_calls_deduped += 1;
+                } else {
+                    set_at(&mut hoisted, inst, true);
+                    set_at(&mut effective_block, inst, outside_pre);
+                    if let Some(hi_vec) = hoist_into.get_mut(pre) {
+                        hi_vec.push(to_u32(inst));
+                    }
+                    if let Some(bpc) = block_pure_calls.get_mut(pre) {
+                        bpc.push(to_u32(inst));
+                    }
+                    stats.pure_calls_hoisted += 1;
+                }
             }
         }
     }

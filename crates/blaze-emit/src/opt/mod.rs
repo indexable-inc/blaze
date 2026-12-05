@@ -70,7 +70,9 @@ use blaze_lir::{
     bce::eliminate_redundant_checks,
     bce_hoist::{BceHoistOpts, hoist_loop_bounds_checks},
     coldsplit::{partition_cold_blocks, reorder_blocks_rpo},
+    defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, defunctionalize_auto},
     egraph::{RegBudget, opt_optimize_fixpoint_core},
+    escape::{AllocRole, promote_heap_to_stack},
     func::{FnAttrs, RefId, RefKind},
     gemm::{GemmOpts, optimize_gemm_loops},
     ifconv::if_convert,
@@ -80,9 +82,12 @@ use blaze_lir::{
     modulo_sched::{ModuloSchedOpts, swing_modulo_schedule},
     prefetch::insert_software_prefetch,
     sched::schedule_dag,
+    semproof::apply_semantic_proofs_auto,
     simd_idioms::{SimdIdiomOpts, lower_simd_idioms},
     simplify::{coalesce_cfg, dead, propagate, scalar_replace},
     slp::{slp_vectorize, vectorize_memchr_loops},
+    soa::rewrite_local_aos_to_soa,
+    stream_fusion::fuse_streams,
     superopt::{SuperoptOpts, superopt_a64},
     taildup::tail_duplicate_dispatch,
     thread_jumps,
@@ -412,6 +417,8 @@ fn has_slot_addr(view: blaze_lir::View<'_>) -> bool {
 /// [`EmitError::Pass`], [`EmitError::PassBrokeVerify`] and their [`TierError`] twins name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MidendPass {
+    DefunctionalizeAuto,
+    PromoteHeapToStack,
     ScalarizeSmallMemops,
     ScalarReplace,
     Propagate,
@@ -419,6 +426,8 @@ pub enum MidendPass {
     Dead,
     CoalesceCfg,
     ReorderBlocksRpo,
+    StreamFusion,
+    ApplySemanticProofs,
     OptOptimizeFixpoint,
     EliminateRedundantChecks,
     HoistLoopBoundsChecks,
@@ -426,6 +435,7 @@ pub enum MidendPass {
     UnswitchLoops,
     IfConvert,
     OptimizeMemory,
+    RewriteLocalAosToSoa,
     FuseAdjacentLoops,
     InterchangeAndTileLoops,
     LowerSimdIdioms,
@@ -452,6 +462,8 @@ impl MidendPass {
     /// The pass's blaze-lir function name.
     pub const fn as_str(self) -> &'static str {
         match self {
+            MidendPass::DefunctionalizeAuto => "defunctionalize_auto",
+            MidendPass::PromoteHeapToStack => "promote_heap_to_stack",
             MidendPass::ScalarizeSmallMemops => "scalarize_small_memops",
             MidendPass::ScalarReplace => "scalar_replace",
             MidendPass::Propagate => "propagate",
@@ -459,6 +471,8 @@ impl MidendPass {
             MidendPass::Dead => "dead",
             MidendPass::CoalesceCfg => "coalesce_cfg",
             MidendPass::ReorderBlocksRpo => "reorder_blocks_rpo",
+            MidendPass::StreamFusion => "fuse_streams",
+            MidendPass::ApplySemanticProofs => "apply_semantic_proofs",
             MidendPass::OptOptimizeFixpoint => "opt_optimize_fixpoint",
             MidendPass::EliminateRedundantChecks => "eliminate_redundant_checks",
             MidendPass::HoistLoopBoundsChecks => "hoist_loop_bounds_checks",
@@ -466,6 +480,7 @@ impl MidendPass {
             MidendPass::UnswitchLoops => "unswitch_loops",
             MidendPass::IfConvert => "if_convert",
             MidendPass::OptimizeMemory => "optimize_memory",
+            MidendPass::RewriteLocalAosToSoa => "rewrite_local_aos_to_soa",
             MidendPass::FuseAdjacentLoops => "fuse_adjacent_loops",
             MidendPass::InterchangeAndTileLoops => "interchange_and_tile_loops",
             MidendPass::LowerSimdIdioms => "lower_simd_idioms",
@@ -790,6 +805,27 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
         run_post_fixpoint_thread_cleanup(st, alloc)?;
     }
 
+    // Stage 1a-ii: Post-SROA/threading algebraic stream canonicalization (`fuse_streams`) +
+    // semantic proofs (`apply_semantic_proofs_auto`) so `Option`-tagged iterator loops and pure
+    // filter diamonds collapse into canonical `HeaderBody`/`SingleBlock` loops BEFORE BCE
+    // hoisting, loop fusion, and auto-vectorization inspect the CFG!
+    let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
+    if sf.stats.tag_checks_folded > 0
+        || sf.stats.branches_canonicalized > 0
+        || sf.stats.filter_diamonds_folded > 0
+    {
+        st.take(MidendPass::StreamFusion, sf.func)?;
+    }
+    let sp = st.ran(MidendPass::ApplySemanticProofs, apply_semantic_proofs_auto(st.view(), alloc))?;
+    if sp.stats.nonzero_guards_elided > 0
+        || sp.stats.range_checks_elided > 0
+        || sp.stats.switch_defaults_elided > 0
+        || sp.stats.pure_calls_deduped > 0
+        || sp.stats.pure_calls_hoisted > 0
+    {
+        st.take(MidendPass::ApplySemanticProofs, sp.func)?;
+    }
+
     // Stage 1b-0: Dominating BCE + Safe-Rust Loop-Versioning Bounds-Check Hoisting + Triple-Nested
     // GEMM recognition (Auto-SME2 FMOPA / 4x16 NEON register blocking) run BEFORE `unswitch_loops`
     // so safe Rust slice loops hoist their panic checks and expose clean 1D/3D fast-path loops!
@@ -861,6 +897,15 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     if mem_changed {
         gemm_ir_changed = true;
         run_sroa_thread_cleanup(st, alloc)?;
+    }
+    // ABI-preserving local-slot AoS -> SoA splitting BEFORE loop fusion / interchange / SIMD
+    // auto-vectorization so local (or heap-promoted) struct arrays stream at unit stride!
+    if has_loops && auto_vectorize && !st.view().slots.is_empty() {
+        let o = st.ran(MidendPass::RewriteLocalAosToSoa, rewrite_local_aos_to_soa(st.view(), alloc))?;
+        if o.stats.columns_created > 0 {
+            gemm_ir_changed = true;
+            st.take(MidendPass::RewriteLocalAosToSoa, o.func)?;
+        }
     }
     if has_loops && auto_vectorize {
         let o = st.ran(MidendPass::FuseAdjacentLoops, fuse_adjacent_loops(st.view(), alloc))?;
@@ -1093,10 +1138,36 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     Ok(())
 }
 
+/// Classifies a LIR function `RefId` for sound heap-to-stack escape promotion using external
+/// symbol names (`__rust_alloc`/`malloc` -> `Alloc`, `__rust_dealloc`/`free` -> `Dealloc`;
+/// zeroing allocators like `__rust_alloc_zeroed`/`calloc` are intentionally excluded because
+/// `SlotAddr` memory is uninitialized).
+fn classify_alloc_ref(view: View<'_>, names: &dyn Names, ref_id: u32) -> AllocRole {
+    let Some(row) = view.refs.get(RefId(ref_id).index()) else {
+        return AllocRole::EscapingCall;
+    };
+    if RefKind::from_word(row.kind) != Some(RefKind::Func) {
+        return AllocRole::EscapingCall;
+    }
+    let Some(blaze_tier::Named::C(sym)) = names.name(blaze_tier::Outside::Func(row.place))
+    else {
+        return AllocRole::EscapingCall;
+    };
+    match sym {
+        "__rust_alloc" | "_rust_alloc" => AllocRole::Alloc { size_arg: 0, align_arg: Some(1) },
+        "__rust_dealloc" | "_rust_dealloc" => AllocRole::Dealloc { ptr_arg: 0 },
+        "malloc" | "_malloc" => AllocRole::Alloc { size_arg: 0, align_arg: None },
+        "free" | "_free" => AllocRole::Dealloc { ptr_arg: 0 },
+        _ => AllocRole::EscapingCall,
+    }
+}
+
 /// Canonical opt mid-end optimization stack shared by single-function `Optimizer::emit`,
 /// `emit_opt_record_measured`, and whole-program `compile_module_a64`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_opt_midend<'i, 'a>(
     input: Verified<'i>,
+    names: Option<&dyn Names>,
     machine: Machine,
     max_rounds: u32,
     auto_vectorize: bool,
@@ -1111,10 +1182,45 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
     };
     let mut st = Staged::new(input, plant);
 
-    // Stage 0: Small-constant `Memcpy`/`Memmove` scalarization + SROA + copy/const propagation +
-    // phi-discriminant jump threading + DCE + CFG coalescing promotes swap temporaries and
-    // non-escaping local stack slots into SSA registers and collapses `Option`/iterator
-    // discriminants before Aegraph + LICM + Strength Reduction.
+    // Stage 0a: Automatic closed-world defunctionalization (`defunctionalize_auto`) collapses
+    // provably closed `Op::CallIndirect` sites into direct calls / dense switches (leaving open
+    // indirect calls untouched).
+    if (0..st.view().len()).any(|i| st.view().op(i) == Op::CallIndirect) {
+        let (f, stats) = st.ran(
+            MidendPass::DefunctionalizeAuto,
+            defunctionalize_auto(
+                st.view(),
+                DEFAULT_MAX_AUTO_TARGETS,
+                ClosedDefault::LastCandidate,
+                alloc,
+            ),
+        )?;
+        if stats.indirect_calls_eliminated > 0 {
+            st.take(MidendPass::DefunctionalizeAuto, f)?;
+        }
+    }
+
+    // Stage 0b: Sound Heap-to-Stack Escape Promotion (`promote_heap_to_stack`) right BEFORE
+    // SROA (`scalar_replace`), turning non-escaping fixed-size `__rust_alloc`/`malloc` buffers
+    // into local stack slots so SROA scalarizes them completely into SSA registers!
+    if let Some(names) = names
+        && (0..st.view().len()).any(|i| st.view().op(i) == Op::Call)
+    {
+        let view = st.view();
+        let o = st.ran(
+            MidendPass::PromoteHeapToStack,
+            promote_heap_to_stack(view, |r| classify_alloc_ref(view, names, r), alloc),
+        )?;
+        if o.stats.promoted_to_stack > 0 {
+            st.take(MidendPass::PromoteHeapToStack, o.func)?;
+        }
+    }
+
+    // Stage 0c: Small-constant `Memcpy`/`Memmove` scalarization + SROA + copy/const propagation +
+    // phi-discriminant jump threading + DCE + CFG coalescing + algebraic stream fusion +
+    // semantic proof folding promotes swap temporaries, heap-promoted buffers, and non-escaping
+    // local stack slots into SSA registers and collapses `Option`/iterator discriminants and
+    // pure calls before Aegraph + LICM + Strength Reduction.
     if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
         st.take(MidendPass::ScalarizeSmallMemops, f)?;
     }
@@ -1122,6 +1228,24 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
 
     if is_mega_fn(st.view()) {
         return Ok(st);
+    }
+
+    let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
+    if sf.stats.tag_checks_folded > 0
+        || sf.stats.branches_canonicalized > 0
+        || sf.stats.filter_diamonds_folded > 0
+    {
+        st.take(MidendPass::StreamFusion, sf.func)?;
+    }
+
+    let sp = st.ran(MidendPass::ApplySemanticProofs, apply_semantic_proofs_auto(st.view(), alloc))?;
+    if sp.stats.nonzero_guards_elided > 0
+        || sp.stats.range_checks_elided > 0
+        || sp.stats.switch_defaults_elided > 0
+        || sp.stats.pure_calls_deduped > 0
+        || sp.stats.pure_calls_hoisted > 0
+    {
+        st.take(MidendPass::ApplySemanticProofs, sp.func)?;
     }
 
     // Stage 1: Fixed-point Aegraph + Reassociation + Strength Reduction + LICM + DCE.
@@ -1205,6 +1329,7 @@ impl Tier for Optimizer {
         } else {
             optimize_opt_midend(
                 input,
+                Some(names),
                 machine,
                 self.max_rounds,
                 self.auto_vectorize,
@@ -1836,7 +1961,7 @@ fn try_emit_opt_a64_core<'a>(
     let mut st = if fast_mode {
         Staged::new(func, plant)
     } else {
-        optimize_opt_midend(func, machine, 3, true, Some(SuperoptOpts::apple_silicon()), plant, alloc)
+        optimize_opt_midend(func, Some(names), machine, 3, true, Some(SuperoptOpts::apple_silicon()), plant, alloc)
             .map_err(MidendError::into_record)?
     };
 

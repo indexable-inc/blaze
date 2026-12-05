@@ -81,6 +81,10 @@ impl Flags {
     pub const UNPREDICTABLE: Flags = Flags(1 << 2);
     /// The callee is `#[cold]`.
     pub const COLD: Flags = Flags(1 << 0);
+    /// The callee carries a verified `#[blaze::pure]` witness (`FnAttrs::PURE`, Rule 74):
+    /// `EffectSet::PURE` (no panic/trap, no diverge, no alloc, no block, no mutable statics,
+    /// no memory writes), deterministic and safe for CSE, LICM, PRE, and DCE.
+    pub const PURE: Flags = Flags(1 << 1);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -488,7 +492,7 @@ impl FlagClass {
                 (Flags::UNPREDICTABLE, "unpredictable", H),
             ],
             FlagClass::Select => &[(Flags::UNPREDICTABLE, "unpredictable", H)],
-            FlagClass::Call => &[(Flags::COLD, "cold", H)],
+            FlagClass::Call => &[(Flags::COLD, "cold", H), (Flags::PURE, "pure", P)],
         }
     }
 

@@ -110,11 +110,12 @@ pub(crate) const RULE: &str = "names.rs";
 /// `--allow-unsafe` never reuses a cached verdict from the opposite policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum UnsafePolicy {
-    /// Standard Rust semantics: every crate may use `unsafe`, FFI, and inline assembly.
+    /// Standard Rust semantics (global default for local workspaces and remote runs; isolation is
+    /// enforced by the fail-closed OS/capability sandbox + SFI): every crate may use `unsafe`,
+    /// FFI, and inline assembly.
     #[default]
     Allow,
-    /// Default for remote GitHub repositories unless `--allow-unsafe` (or `"allow_unsafe": true`
-    /// in a grant spec) is passed: non-blessed crates may not use `unsafe`, `extern` blocks,
+    /// Opt-in strict policy: non-blessed crates may not use `unsafe`, `extern` blocks,
     /// `#[no_mangle]`, `#[export_name]`, `#[link_section]`, `static mut`, or `asm!`.
     ForbidNonBlessed,
 }

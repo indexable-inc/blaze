@@ -46,6 +46,14 @@ use core::mem::size_of;
 use blaze_int::Cast;
 use blaze_text::{Put, Show, Writes};
 
+pub use crate::net::fast::{
+    AfXdpRingState, BlueFlameSubmission, DEFAULT_TOEPLITZ_RSS_KEY, FastDatapathCap,
+    FastDatapathTier, FastNetError, IoUringUdpConfig, ProbeInputs, RdmaNativeEscape,
+    RdmaTransportMode, SpscRingCursor, UdpGroSliceIter, UdpGsoBatch, UmemSlabSpec, ZcrxConfig,
+    ecmp_src_port, probe_fast_datapath_simulated, solve_rss_src_port_for_queue,
+    steer_actor_shard_port, toeplitz_rss_hash_v4,
+};
+
 // ============================================================================
 // Part 1: Strong Newtypes, Policy Enums, and Typed Errors (Rule 3, 19, 73)
 // ============================================================================
@@ -846,6 +854,20 @@ impl Show for NetDatapath {
 }
 
 impl NicCaps {
+    /// Projects a probed [`FastDatapathCap`] (from `bstd::net::fast::probe_fast_datapath`) into
+    /// a [`NicCaps`] profile ready for [`NicCaps::plan_datapath`] and [`RdmaSqBatch::try_new`].
+    #[inline]
+    #[must_use]
+    pub const fn from_fast_datapath(
+        cap: &FastDatapathCap,
+        link_gbps: u16,
+        mtu: u16,
+        queues: u16,
+        numa_node: NumaNode,
+    ) -> Self {
+        cap.to_nic_caps(link_gbps, mtu, queues, numa_node)
+    }
+
     /// Returns `true` when this NIC supports true hardware kernel bypass (`RDMA verbs` or
     /// `AF_XDP` zero-copy).
     #[inline]

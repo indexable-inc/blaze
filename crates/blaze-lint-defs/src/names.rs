@@ -124,6 +124,12 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::dyn_dispatch_in_hot_loop",
             "blaze::aos_hot_traversal",
             "blaze::unproven_unsafe",
+            "blaze::manual_any_all_find",
+            "blaze::manual_map_filter_push",
+            "blaze::manual_fold_reduce",
+            "blaze::temp_vec_between_loops",
+            "blaze::impure_combinator_capture",
+            "blaze::manual_option_result_combinator",
         ],
     ),
     (

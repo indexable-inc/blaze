@@ -114,10 +114,7 @@ blaze-cad-picture = { workspace = true, optional = true }
 blaze-cad-print = { workspace = true, optional = true }
 blaze-pbr = { workspace = true, optional = true }
 
-# bstd::video's VideoToolbox provider (src/video/videotoolbox.rs).
-# The runtime's own system calls (a stream's terminal facts; on macOS the topology and QoS,
-# through the table of calls found at first use).
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# The runtime's own system calls and pure kernel ABI layouts (`blaze-sys`: zero deps, core-only).
 blaze-sys.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -1,0 +1,623 @@
+#![blaze::spelling_table = "keyword and Vec constructor spellings shared by the functional-style lint rules"]
+//! Shared zero-allocation token-scan helpers for the functional-style lint pack:
+//! `manual_any_all_find`, `manual_map_filter_push`, `manual_fold_reduce`,
+//! `temp_vec_between_loops`, `impure_combinator_capture`, and `manual_option_result_combinator`.
+//!
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation, zero `as` casts,
+//! bounded scans only, `whole == split` safe.
+
+use crate::engine::K;
+use crate::rules::scope_track::matching_angle_close;
+use crate::rules::{View, find_loop_body_open, nested_item_end};
+
+const VEC_TYPES: [&str; 5] = ["Vec", "AVec", "FrameVec", "UnmanagedVec", "SVec"];
+const VEC_CTORS: [&str; 4] = ["new", "new_in", "with_capacity", "with_capacity_in"];
+
+/// True when token `i` starts a runtime `for` loop (`for <pat> in <iter> { ... }`), excluding
+/// attributes, `.for`, `::for`, `impl ... for`, `for<'a>`, and `for const`.
+#[inline]
+pub(crate) fn is_for_loop_start(view: &View<'_>, i: usize) -> bool {
+    let Some(tok) = view.tok(i) else { return false };
+    !tok.in_attr()
+        && !tok.after_dot()
+        && !tok.after_colons()
+        && !tok.in_impl_hdr()
+        && view.is_ident(i, "for")
+        && !view.punct(i + 1, b'<')
+        && !view.is_ident(i + 1, "const")
+}
+
+/// Extracts `<name>` from a simple `let [mut] <name> ...` binding (ignoring `_`).
+#[inline]
+pub(crate) fn parse_let_binding_name<'u>(view: &View<'u>, let_idx: usize) -> Option<&'u str> {
+    let idx = if view.is_ident(let_idx + 1, "mut") { let_idx + 2 } else { let_idx + 1 };
+    let name = view.ident(idx)?;
+    if name == "_" { None } else { Some(name) }
+}
+
+/// Given the token index immediately after `let mut <name>` (`let_idx + 3`), skips an optional
+/// `: <ty>` annotation and returns the token index of the single `=` initializer operator.
+pub(crate) fn skip_let_type_to_eq(view: &View<'_>, start: usize) -> Option<usize> {
+    let mut cur = start;
+    if view.punct(cur, b':') && !view.colons(cur) {
+        cur += 1;
+        let len = view.len();
+        let mut group = 0u32;
+        // Bounded: advances `cur` strictly forward up to `len`.
+        while cur < len {
+            if view.punct(cur, b'<') {
+                if let Some(gt) = matching_angle_close(view, cur) {
+                    cur = gt + 1;
+                    continue;
+                }
+                return None;
+            }
+            if view.punct(cur, b'(') || view.punct(cur, b'[') {
+                group = group.saturating_add(1);
+            } else if view.punct(cur, b')') || view.punct(cur, b']') {
+                group = group.checked_sub(1)?;
+            } else if group == 0 {
+                if view.punct(cur, b'=') && !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') {
+                    break;
+                }
+                if view.punct(cur, b';') || view.punct(cur, b'{') || view.punct(cur, b'}') {
+                    return None;
+                }
+            }
+            cur += 1;
+        }
+    }
+    if view.punct(cur, b'=') && !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
+/// Finds the first `;` at delimiter depth 0 in `start..limit`, jumping over balanced `()`/`[]`/`{}`
+/// groups in O(1). Returns `None` if an unmatched `}` or `limit` is reached first.
+pub(crate) fn find_stmt_semi(view: &View<'_>, start: usize, limit: usize) -> Option<usize> {
+    let end = limit.min(view.len());
+    let mut cur = start;
+    // Bounded: advances `cur` strictly forward up to `end`.
+    while cur < end {
+        let Some(tok) = view.tok(cur) else { break };
+        match tok.k {
+            K::P(b'(' | b'[' | b'{') => {
+                let close = view.closing(cur)?;
+                if close >= end {
+                    return None;
+                }
+                cur = close + 1;
+                continue;
+            }
+            K::P(b';') => return Some(cur),
+            K::P(b')' | b']' | b'}') => return None,
+            _ => {}
+        }
+        cur += 1;
+    }
+    None
+}
+
+/// Finds the top-level `in` keyword in a `for <pat> in <iter>` header before `body_open`.
+pub(crate) fn find_for_in_kw(view: &View<'_>, for_idx: usize, body_open: usize) -> Option<usize> {
+    let mut cur = for_idx + 1;
+    // Bounded: advances `cur` strictly forward up to `body_open`.
+    while cur < body_open {
+        let Some(tok) = view.tok(cur) else { break };
+        match tok.k {
+            K::P(b'(' | b'[' | b'{') => {
+                let close = view.closing(cur)?;
+                if close >= body_open {
+                    return None;
+                }
+                cur = close + 1;
+                continue;
+            }
+            K::Ident if !tok.in_attr() && !tok.after_dot() && !tok.after_colons() && view.is_ident(cur, "in") => {
+                return Some(cur);
+            }
+            _ => {}
+        }
+        cur += 1;
+    }
+    None
+}
+
+/// True when `for_idx` is a manual indexed slice loop (`for <idx> in 0..<s >.len() { ... [<idx>] ... }`)
+/// already covered by `blaze::indexed_slice_loop`, ensuring zero duplicate findings.
+pub(crate) fn is_indexed_len_loop(
+    view: &View<'_>,
+    for_idx: usize,
+    body_open: usize,
+    body_close: usize,
+) -> bool {
+    let Some(idx_name) = view.ident(for_idx + 1) else { return false };
+    if !view.is_ident(for_idx + 2, "in") {
+        return false;
+    }
+    let mut has_dotdot = false;
+    let mut has_len = false;
+    let mut k = for_idx + 3;
+    // Bounded: scans `for` header up to `body_open`.
+    while k < body_open {
+        if view.pair(k, b'.', b'.') {
+            has_dotdot = true;
+        } else if let Some(tok) = view.tok(k)
+            && tok.after_dot()
+            && view.is_ident(k, "len")
+            && view.punct(k + 1, b'(')
+            && view.punct(k + 2, b')')
+        {
+            has_len = true;
+        }
+        k += 1;
+    }
+    if !has_dotdot || !has_len {
+        return false;
+    }
+    // Check if the body indexes with `[<idx_name> ...]`.
+    let mut j = body_open + 1;
+    // Bounded: scans loop body up to `body_close`.
+    while j < body_close {
+        if let Some(end) = nested_item_end(view, j) {
+            j = (end + 1).min(body_close);
+            continue;
+        }
+        if view.punct(j, b'[')
+            && let Some(close) = view.closing(j)
+            && close < body_close
+            && range_mentions_ident(view, j + 1, close, idx_name)
+        {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// True when `from..to` is a fresh empty Vec-like constructor:
+/// `Vec::new()`, `Vec::with_capacity(..)`, `AVec::new_in(..)`, `FrameVec::new_in(..)`,
+/// `UnmanagedVec::new()`, `SVec::new_in(..)`, or `vec![]` (with optional path prefix and turbofish).
+pub(crate) fn is_vec_ctor_expr(view: &View<'_>, from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    // Skip leading path segments ending at `<ident>` (`alloc::vec::Vec` or `alloc::vec`).
+    let mut cur = from;
+    if view.colons(cur) {
+        cur += 2;
+    }
+    // Handle `[path::]vec![]` or `[path::]vec!()`.
+    if to >= from + 4
+        && let Some(open_m) = to.checked_sub(2)
+        && ((view.punct(open_m, b'[') && view.punct(to - 1, b']'))
+            || (view.punct(open_m, b'(') && view.punct(to - 1, b')')))
+        && open_m >= 2
+        && view.punct(open_m - 1, b'!')
+        && view.is_ident(open_m - 2, "vec")
+    {
+        // Verify everything before `vec` is only `ident ::` path segments.
+        let vec_idx = open_m - 2;
+        if is_simple_path_prefix(view, cur, vec_idx) {
+            return true;
+        }
+    }
+
+    // Handle `[path::]<VecType>[::<...>]::<ctor>[::<...>](<args>)`.
+    // Walk forward over `ident ::` segments until finding a `<VecType>`.
+    // Bounded: `cur` strictly increases up to `to`.
+    while cur < to {
+        let Some(name) = view.ident(cur) else {
+            return false;
+        };
+        let mut next = cur + 1;
+        if VEC_TYPES.contains(&name) {
+            // Optional turbofish `::<...>` on the Vec type.
+            if next + 2 < to && view.colons(next) && view.punct(next + 2, b'<') {
+                let Some(gt) = matching_angle_close(view, next + 2) else { return false };
+                next = gt + 1;
+            }
+            if next + 2 >= to || !view.colons(next) {
+                return false;
+            }
+            let ctor_idx = next + 2;
+            let Some(ctor) = view.ident(ctor_idx) else { return false };
+            if !VEC_CTORS.contains(&ctor) {
+                return false;
+            }
+            let mut arg_open = ctor_idx + 1;
+            if arg_open + 2 < to && view.colons(arg_open) && view.punct(arg_open + 2, b'<') {
+                let Some(gt) = matching_angle_close(view, arg_open + 2) else { return false };
+                arg_open = gt + 1;
+            }
+            if arg_open >= to || !view.punct(arg_open, b'(') {
+                return false;
+            }
+            let Some(arg_close) = view.closing(arg_open) else { return false };
+            return arg_close + 1 == to;
+        }
+        if next + 1 < to && view.colons(next) {
+            cur = next + 2;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn is_simple_path_prefix(view: &View<'_>, from: usize, end: usize) -> bool {
+    let mut k = from;
+    // Bounded: advances `k` strictly forward up to `end`.
+    while k < end {
+        if view.ident(k).is_none() || k + 2 > end || !view.colons(k + 1) {
+            return false;
+        }
+        k += 3;
+    }
+    k == end
+}
+
+/// True when `from..to` (skipping nested items and attributes) contains early control flow:
+/// `return`, `break`, `continue`, `yield`, `?`, or `.await`.
+pub(crate) fn range_has_early_exit(view: &View<'_>, from: usize, to: usize) -> bool {
+    let mut k = from;
+    // Bounded: advances `k` strictly forward up to `to`.
+    while k < to {
+        if let Some(end) = nested_item_end(view, k) {
+            k = (end + 1).min(to);
+            continue;
+        }
+        let Some(tok) = view.tok(k) else { break };
+        if tok.in_attr() {
+            k += 1;
+            continue;
+        }
+        if tok.k == K::P(b'?') {
+            return true;
+        }
+        if tok.k == K::Ident {
+            if tok.after_dot() {
+                if view.is_ident(k, "await") {
+                    return true;
+                }
+            } else if !tok.after_colons()
+                && matches!(view.str_at(k), "return" | "break" | "continue" | "yield")
+            {
+                return true;
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+/// True when `from..to` (skipping nested items and attributes) contains a diverging panic macro
+/// (`panic!`, `unreachable!`, `todo!`, `unimplemented!`).
+pub(crate) fn range_has_diverge_macro(view: &View<'_>, from: usize, to: usize) -> bool {
+    let mut k = from;
+    // Bounded: advances `k` strictly forward up to `to`.
+    while k < to {
+        if let Some(end) = nested_item_end(view, k) {
+            k = (end + 1).min(to);
+            continue;
+        }
+        let Some(tok) = view.tok(k) else { break };
+        if !tok.in_attr()
+            && !tok.after_dot()
+            && tok.k == K::Ident
+            && matches!(view.str_at(k), "panic" | "unreachable" | "todo" | "unimplemented")
+            && k + 1 < to
+            && view.punct(k + 1, b'!')
+        {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// True when `from..to` (skipping nested items and attributes) contains any assignment operator
+/// (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), excluding `==`, `!=`,
+/// `<=`, `>=`, and `=>`.
+pub(crate) fn range_has_assignment(view: &View<'_>, from: usize, to: usize) -> bool {
+    let mut k = from;
+    // Bounded: advances `k` strictly forward up to `to`.
+    while k < to {
+        if let Some(end) = nested_item_end(view, k) {
+            k = (end + 1).min(to);
+            continue;
+        }
+        let Some(tok) = view.tok(k) else { break };
+        if !tok.in_attr() && tok.k == K::P(b'=') {
+            let is_eq_eq = view.pair(k, b'=', b'=') || (k > from && view.pair(k - 1, b'=', b'='));
+            let is_fat_arrow = view.pair(k, b'=', b'>');
+            let is_cmp_eq = k > from
+                && (view.pair(k - 1, b'!', b'=')
+                    || view.pair(k - 1, b'<', b'=')
+                    || view.pair(k - 1, b'>', b'='));
+            // `<<=` and `>>=` have `<` / `>` right before `=`, distinguish by checking `k >= from + 2` for `<<` / `>>`.
+            let is_shift_assign = k >= from + 2
+                && ((view.pair(k - 2, b'<', b'<') && view.pair(k - 1, b'<', b'='))
+                    || (view.pair(k - 2, b'>', b'>') && view.pair(k - 1, b'>', b'=')));
+            if is_shift_assign || (!is_eq_eq && !is_fat_arrow && !is_cmp_eq) {
+                return true;
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+/// True when `from..to` (skipping nested items and attributes) references `name` as a variable
+/// (not `.field`, not `::path`, not declaration name).
+pub(crate) fn range_mentions_ident(view: &View<'_>, from: usize, to: usize, name: &str) -> bool {
+    let mut k = from;
+    // Bounded: advances `k` strictly forward up to `to`.
+    while k < to {
+        if let Some(end) = nested_item_end(view, k) {
+            k = (end + 1).min(to);
+            continue;
+        }
+        if let Some(tok) = view.tok(k)
+            && !tok.in_attr()
+            && !tok.after_dot()
+            && !tok.after_colons()
+            && !tok.is_decl_name()
+            && view.is_ident(k, name)
+        {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Like [`range_mentions_ident`], but stops scanning at top-level shadowing `let [mut] <name> = <rhs>;`
+/// (still checking `<rhs>` for reads of `<name>` before the shadow takes effect).
+pub(crate) fn range_mentions_ident_before_shadow(
+    view: &View<'_>,
+    from: usize,
+    to: usize,
+    name: &str,
+) -> bool {
+    let mut k = from;
+    let mut brace_depth = 0u32;
+    // Bounded: advances `k` strictly forward up to `to`.
+    while k < to {
+        if let Some(end) = nested_item_end(view, k) {
+            k = (end + 1).min(to);
+            continue;
+        }
+        let Some(tok) = view.tok(k) else { break };
+        if tok.in_attr() {
+            k += 1;
+            continue;
+        }
+        match tok.k {
+            K::P(b'{') => brace_depth = brace_depth.saturating_add(1),
+            K::P(b'}') => brace_depth = brace_depth.saturating_sub(1),
+            K::Ident if !tok.after_dot() && !tok.after_colons() && !tok.is_decl_name() => {
+                if brace_depth == 0
+                    && view.is_ident(k, "let")
+                    && parse_let_binding_name(view, k) == Some(name)
+                {
+                    // Check initializer before the shadow takes effect.
+                    let after_name = if view.is_ident(k + 1, "mut") { k + 3 } else { k + 2 };
+                    if let Some(eq) = skip_let_type_to_eq(view, after_name)
+                        && let Some(semi) = find_stmt_semi(view, eq + 1, to)
+                    {
+                        return range_mentions_ident(view, eq + 1, semi, name);
+                    }
+                    return false;
+                }
+                if view.is_ident(k, name) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
+/// True when `from..to` (the iterator expression of a `for` loop) directly iterates over `buf`:
+/// `buf`, `&buf`, `&mut buf`, `&uniq buf`, `buf.iter()`, `buf.iter_mut()`, or `buf.into_iter()`.
+pub(crate) fn iter_expr_consumes_buf(view: &View<'_>, from: usize, to: usize, buf: &str) -> bool {
+    if from >= to {
+        return false;
+    }
+    // `buf`
+    if from + 1 == to && view.is_ident(from, buf) {
+        return true;
+    }
+    // `&buf`
+    if from + 2 == to && view.punct(from, b'&') && view.is_ident(from + 1, buf) {
+        return true;
+    }
+    // `&mut buf` / `&uniq buf`
+    if from + 3 == to
+        && view.punct(from, b'&')
+        && matches!(view.ident(from + 1), Some("mut" | "uniq"))
+        && view.is_ident(from + 2, buf)
+    {
+        return true;
+    }
+    // `buf.iter()` / `buf.iter_mut()` / `buf.into_iter()`
+    if from + 5 == to
+        && view.is_ident(from, buf)
+        && view.punct(from + 1, b'.')
+        && matches!(view.ident(from + 2), Some("iter" | "iter_mut" | "into_iter"))
+        && view.punct(from + 3, b'(')
+        && view.punct(from + 4, b')')
+    {
+        return true;
+    }
+    false
+}
+
+/// True when `from..to` (loop 1 body) populates `buf` at least once, and EVERY occurrence of
+/// `buf` is a `.push(...)`, `.try_push(...)`, or `.extend(...)` call (no `.sort()`, `.len()`,
+/// indexing, passing `buf` to a function, or shadowing).
+pub(crate) fn is_pure_vec_populate_loop(view: &View<'_>, from: usize, to: usize, buf: &str) -> bool {
+    let mut pushes = 0usize;
+    let mut k = from;
+    // Bounded: advances `k` strictly forward up to `to`.
+    while k < to {
+        if let Some(end) = nested_item_end(view, k) {
+            k = (end + 1).min(to);
+            continue;
+        }
+        if let Some(tok) = view.tok(k)
+            && !tok.in_attr()
+            && !tok.after_dot()
+            && !tok.after_colons()
+            && !tok.is_decl_name()
+            && view.is_ident(k, buf)
+        {
+            let shadowed = k > from && (view.is_ident(k - 1, "let") || view.is_ident(k - 1, "mut"));
+            if shadowed {
+                return false;
+            }
+            if k + 3 < to
+                && view.punct(k + 1, b'.')
+                && matches!(view.ident(k + 2), Some("push" | "try_push" | "extend"))
+                && view.punct(k + 3, b'(')
+                && let Some(close) = view.closing(k + 3)
+                && close < to
+            {
+                // Argument must not itself reference `buf` (e.g. `buf.push(buf.len())`).
+                if range_mentions_ident(view, k + 4, close, buf) {
+                    return false;
+                }
+                pushes += 1;
+                k = close + 1;
+                continue;
+            }
+            return false;
+        }
+        k += 1;
+    }
+    pushes > 0
+}
+
+/// Checks whether the statement immediately after `loop1_close` (within `block_close`) is a second
+/// `for` loop linearly consuming `buf`, with no reference to `buf` inside loop 2's body and no
+/// reference to `buf` anywhere after loop 2 in the enclosing block.
+///
+/// Shared by `temp_vec_between_loops` (which reports it) and `manual_map_filter_push` (which
+/// defers to `temp_vec_between_loops` so users never receive contradictory advice).
+pub(crate) fn matches_temp_vec_second_loop(
+    view: &View<'_>,
+    buf: &str,
+    loop1_close: usize,
+    block_close: usize,
+) -> Option<usize> {
+    let mut next = loop1_close + 1;
+    if next < block_close && view.punct(next, b';') {
+        next += 1;
+    }
+    if next >= block_close || !is_for_loop_start(view, next) {
+        return None;
+    }
+    let loop2_open = find_loop_body_open(view, next + 1)?;
+    let loop2_close = view.closing(loop2_open)?;
+    if loop2_close >= block_close {
+        return None;
+    }
+    let in_kw = find_for_in_kw(view, next, loop2_open)?;
+    if !iter_expr_consumes_buf(view, in_kw + 1, loop2_open, buf) {
+        return None;
+    }
+    if range_mentions_ident(view, loop2_open + 1, loop2_close, buf) {
+        return None;
+    }
+    if range_mentions_ident_before_shadow(view, loop2_close + 1, block_close, buf) {
+        return None;
+    }
+    Some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec as StdVec;
+
+    use crate::rules::tests::FILE;
+    use crate::{Findings, Rule, RuleSet, Unit, lint};
+
+    fn rules_fired(rules: &[Rule], text: &str) -> StdVec<Rule> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: FILE };
+        assert!(lint(&RuleSet::only(rules), &unit, alloc, &mut out).is_ok());
+        out.list.iter().map(|f| f.template.rule()).collect()
+    }
+
+    #[test]
+    fn zero_overlap_across_functional_and_existing_rules() {
+        let pack = [
+            Rule::SequentialFloatAccum,
+            Rule::CollectThenIter,
+            Rule::IndexedSliceLoop,
+            Rule::ManualAnyAllFind,
+            Rule::ManualMapFilterPush,
+            Rule::ManualFoldReduce,
+            Rule::TempVecBetweenLoops,
+            Rule::ImpureCombinatorCapture,
+            Rule::ManualOptionResultCombinator,
+        ];
+
+        // 1. Float accumulator -> only `SequentialFloatAccum`, never `ManualFoldReduce`.
+        assert!(
+            rules_fired(&pack, "fn sum(xs: &[f32]) -> f32 { let mut acc = 0.0; for &x in xs { acc += x; } acc }")
+                == [Rule::SequentialFloatAccum]
+        );
+        // 2. Integer accumulator -> only `ManualFoldReduce`, never `SequentialFloatAccum`.
+        assert!(
+            rules_fired(&pack, "fn sum(xs: &[u64]) -> u64 { let mut acc = 0; for &x in xs { acc += x; } acc }")
+                == [Rule::ManualFoldReduce]
+        );
+        // 3. Temp vec between two loops -> only `TempVecBetweenLoops`, never `ManualMapFilterPush`.
+        assert!(
+            rules_fired(
+                &pack,
+                "fn f(xs: &[u32]) { let mut tmp = Vec::new(); for &x in xs { tmp.push(x * 2); } for y in tmp { emit(y); } }",
+            ) == [Rule::TempVecBetweenLoops]
+        );
+        // 4. Returned vec after two loops -> only `ManualMapFilterPush`, never `TempVecBetweenLoops`.
+        assert!(
+            rules_fired(
+                &pack,
+                "fn f(xs: &[u32]) -> Vec<u32> { let mut tmp = Vec::new(); for &x in xs { tmp.push(x * 2); } for &y in &tmp { emit(y); } tmp }",
+            ) == [Rule::ManualMapFilterPush]
+        );
+        // 5. Indexed slice loops -> only `IndexedSliceLoop`, never the manual loop rules.
+        assert!(
+            rules_fired(
+                &pack,
+                "fn f(xs: &[u32]) -> bool { let mut found = false; for i in 0..xs.len() { if xs[i] == 0 { found = true; break; } } found }",
+            ) == [Rule::IndexedSliceLoop]
+        );
+        assert!(
+            rules_fired(
+                &pack,
+                "fn f(xs: &[u32]) -> Vec<u32> { let mut out = Vec::new(); for i in 0..xs.len() { out.push(xs[i] * 2); } out }",
+            ) == [Rule::IndexedSliceLoop]
+        );
+        assert!(
+            rules_fired(
+                &pack,
+                "fn f(xs: &[u64]) -> u64 { let mut acc = 0; for i in 0..xs.len() { acc += xs[i]; } acc }",
+            ) == [Rule::IndexedSliceLoop]
+        );
+        // 6. `.collect().into_iter()` -> only `CollectThenIter`, never `TempVecBetweenLoops`.
+        assert!(
+            rules_fired(
+                &pack,
+                "fn f(xs: &[u32]) { for y in xs.iter().map(|x| x + 1).collect::<Vec<_>>().into_iter() { emit(y); } }",
+            ) == [Rule::CollectThenIter]
+        );
+    }
+}

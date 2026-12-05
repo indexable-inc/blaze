@@ -42,9 +42,15 @@ pub(crate) mod discarded_error;
 pub(crate) mod dyn_dispatch_in_hot_loop;
 pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
+pub(crate) mod func_scan;
 pub(crate) mod host_target_fact;
+pub(crate) mod impure_combinator_capture;
 pub(crate) mod indexed_slice_loop;
+pub(crate) mod manual_any_all_find;
 pub(crate) mod manual_cap_threading;
+pub(crate) mod manual_fold_reduce;
+pub(crate) mod manual_map_filter_push;
+pub(crate) mod manual_option_result_combinator;
 pub(crate) mod manual_state_machine;
 pub(crate) mod manual_wire_codec;
 pub(crate) mod no_expect_many_args;
@@ -61,6 +67,7 @@ pub(crate) mod scope_track;
 pub(crate) mod sequential_float_accum;
 pub(crate) mod shared_lock;
 pub(crate) mod string_dispatch;
+pub(crate) mod temp_vec_between_loops;
 pub(crate) mod thread_bound_cache;
 pub(crate) mod verified_by_construction;
 pub(crate) mod zip_truncating;
@@ -105,6 +112,12 @@ pub(crate) const MODULES: &[&Module] = &[
     &manual_state_machine::RULE,
     &manual_cap_threading::RULE,
     &non_linear_transfer::RULE,
+    &manual_any_all_find::RULE,
+    &manual_map_filter_push::RULE,
+    &manual_fold_reduce::RULE,
+    &temp_vec_between_loops::RULE,
+    &impure_combinator_capture::RULE,
+    &manual_option_result_combinator::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -468,6 +481,32 @@ pub(crate) fn run_residual(
     if rules.runs(Rule::NonLinearTransfer) {
         let mut sink = Sink { cands, template: Template::NonLinearTransfer };
         non_linear_transfer::check(view, &mut sink);
+    }
+    let has_mut_and_loop = (saw & (crate::sequences::SAW_MUT | crate::sequences::SAW_LOOP))
+        == (crate::sequences::SAW_MUT | crate::sequences::SAW_LOOP);
+    if has_mut_and_loop && rules.runs(Rule::ManualAnyAllFind) {
+        let mut sink = Sink { cands, template: Template::ManualAnyAllFind };
+        manual_any_all_find::check(view, &mut sink);
+    }
+    if has_mut_and_loop && rules.runs(Rule::ManualMapFilterPush) {
+        let mut sink = Sink { cands, template: Template::ManualMapFilterPush };
+        manual_map_filter_push::check(view, &mut sink);
+    }
+    if has_mut_and_loop && rules.runs(Rule::ManualFoldReduce) {
+        let mut sink = Sink { cands, template: Template::ManualFoldReduce };
+        manual_fold_reduce::check(view, &mut sink);
+    }
+    if has_mut_and_loop && rules.runs(Rule::TempVecBetweenLoops) {
+        let mut sink = Sink { cands, template: Template::TempVecBetweenLoops };
+        temp_vec_between_loops::check(view, &mut sink);
+    }
+    if (saw & crate::sequences::SAW_MUT) != 0 && rules.runs(Rule::ImpureCombinatorCapture) {
+        let mut sink = Sink { cands, template: Template::ImpureCombinatorCapture };
+        impure_combinator_capture::check(view, &mut sink);
+    }
+    if (saw & crate::sequences::SAW_MATCH) != 0 && rules.runs(Rule::ManualOptionResultCombinator) {
+        let mut sink = Sink { cands, template: Template::ManualOptionResultCombinator };
+        manual_option_result_combinator::check(view, &mut sink);
     }
 }
 

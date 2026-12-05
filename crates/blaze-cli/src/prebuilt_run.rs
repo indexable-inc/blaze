@@ -26,20 +26,25 @@ use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, Namespace as CasNamespace};
 use blaze_core::Driver;
 use blaze_fetch::attested::{
-    FetchOutcome, IX_REGISTRY_DEFAULT_URL, LocalCompileReason, ManifestBuildError, PrebuiltPolicy,
-    PrebuiltResolveError, PrebuiltRunResolver, PrebuiltSource, PrebuiltStep, PrebuiltTargetInput,
-    PrebuiltTargetSpec, UnattestedWarning, VerifiedPrebuiltArtifact, write_unattested_warning,
+    ArtifactKind, AttestedBuildManifest, AttestedManifestInput, EntryKind, FetchOutcome,
+    IX_REGISTRY_DEFAULT_URL, LocalCompileReason, MAX_MINIMAL_ENTRIES, ManifestBuildError,
+    MinimalEntry, OidcSlsaAttestation, OidcSlsaInput, PrebuiltPolicy, PrebuiltResolveError,
+    PrebuiltRunResolver, PrebuiltSource, PrebuiltStep, PrebuiltTargetInput, PrebuiltTargetSpec,
+    ProbeTransportError, UnattestedReason, UnattestedWarning, VerifiedPrebuiltArtifact,
+    write_unattested_warning,
 };
+use blaze_fetch::digest::Blake3;
 use blaze_fetch::github::{RemoteRev, is_remote_spec, parse_remote_spec};
 use blaze_fetch::p2p_swarm::{
     ChunkSource, PeerId, PeerStats, SwarmPeerScheduler, SwarmStartOutcome,
 };
 use blaze_fetch::peer::is_lan_ip;
 use blaze_fetch::stream_exec::{
-    BootStreamDecoder, BootStreamEvent, ByteRange, ChunkPriority, ChunkState, FaultResolution,
-    LaunchMode, MAX_IDENT_BYTES, MAX_MONOREPO_BINARIES, MAX_URL_BYTES, MonorepoIndex,
-    PgoSlotWeight, STREAM_CHUNK_SIZE, SlotPayload, StreamAction, StreamBinaryRef, StreamExecError,
-    build_merkle_proof, encode_boot_stream, pack_stream_bundle, verify_stream_header,
+    BOOT_STREAM_MAGIC, BootStreamDecoder, BootStreamEvent, ByteRange, ChunkPriority, ChunkState,
+    FaultResolution, LaunchMode, MAX_IDENT_BYTES, MAX_MONOREPO_BINARIES, MAX_URL_BYTES,
+    MonorepoIndex, PgoSlotWeight, STREAM_CHUNK_SIZE, STREAM_MAGIC, SlotPayload, StreamAction,
+    StreamBinaryRef, StreamExecError, build_merkle_proof, encode_boot_stream, pack_stream_bundle,
+    verify_stream_header,
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
@@ -47,8 +52,12 @@ use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
 use blaze_text::{Put, Show, Writes};
 use bstd::Cx;
 use bstd::clock::Clock;
+use bstd::entry::Status;
+use bstd::env::Env;
 use bstd::fs::{Content, Durable, Fs, FsError, FsKind, HomeError};
+use bstd::host::Host;
 use bstd::mem::Frame;
+use bstd::net::Net;
 use bstd::out::Out;
 use bstd::path::{Path, PathError as BstdPathError};
 
@@ -77,7 +86,43 @@ pub(crate) const fn host_target_triple() -> &'static str {
     }
 }
 
+/// Environment variable overriding the prebuilt artifact origin (edge + releases) for custom
+/// mirrors and loopback E2E tests.
+pub(crate) const BLAZE_PREBUILT_ORIGIN_VAR: &str = "BLAZE_PREBUILT_ORIGIN";
+
+/// Environment variable overriding the ix prebuilt edge registry URL (default `https://pkg.ix.dev`).
+pub(crate) const BLAZE_IX_REGISTRY_URL_VAR: &str = "BLAZE_IX_REGISTRY_URL";
+
+/// Wire magic for canonical `BZPA01` attested prebuilt envelopes (`manifest + attestation + mode + payload`).
+pub(crate) const PREBUILT_ENVELOPE_MAGIC: [u8; 6] = *b"BZPA01";
+
+/// Current `BZPA01` wire format version.
+pub(crate) const PREBUILT_ENVELOPE_VERSION: u16 = 1;
+
+/// Domain prefix for verified `BZPA01` prebuilt envelopes persisted in `~/.blaze/store`.
+const PREBUILT_ENVELOPE_CAS_DOMAIN: &str = "blaze-cli bzpa01 prebuilt envelope v1";
+
+/// Maximum `BZPA01` attested prebuilt envelope accepted over HTTP (128 MiB + 1 MiB header, Rule 18).
+const MAX_PREBUILT_ENVELOPE_BYTES: u64 = 129 * 1024 * 1024;
+
+/// Maximum `BZBT01` single-flight boot stream accepted over HTTP (128 MiB, Rule 18).
+const MAX_BOOT_STREAM_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum `BZMI01` monorepo index wire size accepted over HTTP (4 MiB, Rule 18).
+const MAX_MONOREPO_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Incremental slice size fed into [`BootStreamSession::feed_network_slice`] (64 KiB).
+const BOOT_FEED_SLICE_BYTES: usize = 64 * 1024;
+
+/// Directory beneath `<home>/.blaze/` holding verified materialized prebuilt executables.
+const PREBUILT_BINS_DIR: &str = ".blaze/prebuilt-bins";
+
+/// Directory beneath `<home>/.blaze/` holding materialized `.blzcap` capability manifests for
+/// prebuilt runs.
+const PREBUILT_CAPS_DIR: &str = ".blaze/prebuilt-caps";
+
 /// Decision produced by prebuilt resolution for one `blaze run` invocation.
+#[must_use = "PrebuiltRunDecision must be matched: never discard RunVerifiedPrebuilt"]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrebuiltRunDecision {
     /// Local Cargo workspace run: build and run locally with zero warning and zero prebuilt probe.
@@ -86,6 +131,90 @@ pub(crate) enum PrebuiltRunDecision {
     RunVerifiedPrebuilt { source: PrebuiltSource, artifact: VerifiedPrebuiltArtifact },
     /// Compile safely from source via Blaze JIT, with optional unattested warning.
     CompileFromSource { reason: LocalCompileReason, warning: Option<UnattestedWarning> },
+}
+
+/// How a verified prebuilt artifact is streamed/decoded before launch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrebuiltStreamMode {
+    /// Single-flight `BZBT01` framed boot stream verified incrementally via [`BootStreamSession`].
+    BootStreamBzbt01,
+    /// `BZST01` header + `Range`-GET / `--peer` P2P swarm chunks via [`StreamExecDriver`].
+    StreamBundleBzst01,
+    /// Standalone attested executable bytes carried directly in the verified `BZPA01` envelope.
+    StandaloneBinary,
+}
+
+impl PrebuiltStreamMode {
+    #[inline]
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            PrebuiltStreamMode::StandaloneBinary => 0,
+            PrebuiltStreamMode::BootStreamBzbt01 => 1,
+            PrebuiltStreamMode::StreamBundleBzst01 => 2,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_u8(raw: u8) -> Result<PrebuiltStreamMode, StreamDriverError> {
+        match raw {
+            0 => Ok(PrebuiltStreamMode::StandaloneBinary),
+            1 => Ok(PrebuiltStreamMode::BootStreamBzbt01),
+            2 => Ok(PrebuiltStreamMode::StreamBundleBzst01),
+            _ => Err(StreamDriverError::InvalidPrebuiltEnvelope),
+        }
+    }
+}
+
+/// Metadata header of a canonical `BZPA01` attested prebuilt envelope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrebuiltEnvelopeHeader {
+    pub(crate) manifest: AttestedBuildManifest,
+    pub(crate) attestation: OidcSlsaAttestation,
+    pub(crate) stream_mode: PrebuiltStreamMode,
+    pub(crate) boot_stream_url: FixedString<MAX_URL_BYTES>,
+    pub(crate) header_url: FixedString<MAX_URL_BYTES>,
+    pub(crate) payload_url: FixedString<MAX_URL_BYTES>,
+    pub(crate) monorepo_index_url: FixedString<MAX_URL_BYTES>,
+}
+
+/// Verified delivery plan handed from [`resolve_for_run`] to [`execute_verified_prebuilt`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedStreamPlan {
+    pub(crate) stream_mode: PrebuiltStreamMode,
+    pub(crate) boot_stream_url: FixedString<MAX_URL_BYTES>,
+    pub(crate) header_url: FixedString<MAX_URL_BYTES>,
+    pub(crate) payload_url: FixedString<MAX_URL_BYTES>,
+    pub(crate) monorepo_index_url: FixedString<MAX_URL_BYTES>,
+    pub(crate) cas_envelope_key: CasKey,
+}
+
+/// Live end-to-end prebuilt resolution decision returned by [`resolve_for_run`].
+#[must_use = "LivePrebuiltDecision must be matched: RunVerifiedPrebuilt must stream and launch the attested binary"]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LivePrebuiltDecision {
+    /// Local Cargo workspace run: build and run locally with zero warning and zero prebuilt probe.
+    LocalWorkspace,
+    /// Verified GitHub Actions OIDC SLSA v1 minimal prebuilt ready for direct streamed launch
+    /// WITHOUT running `check_for_start` or local source compile.
+    RunVerifiedPrebuilt {
+        source: PrebuiltSource,
+        artifact: VerifiedPrebuiltArtifact,
+        plan: VerifiedStreamPlan,
+    },
+    /// Compile safely from source via Blaze JIT, with optional unattested warning.
+    CompileFromSource { reason: LocalCompileReason, warning: Option<UnattestedWarning> },
+}
+
+/// Live metrics returned by [`stream_and_verify_prebuilt_payload`] after streaming & Merkle-verifying
+/// a prebuilt binary into [`StreamChunkStore`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamedPrebuiltReport {
+    pub(crate) launch_mode: LaunchMode,
+    pub(crate) chunks_verified: u32,
+    pub(crate) bytes_downloaded: u64,
+    pub(crate) bytes_from_local_store: u64,
+    pub(crate) peer_count: u32,
+    pub(crate) total_binary_bytes: u64,
 }
 
 /// Target coordinates extracted for a remote `blaze run` invocation.
@@ -152,6 +281,26 @@ pub(crate) fn classify_run_target(
     bin_override: Option<&str>,
     target_triple: &str,
 ) -> Result<RunTargetKind, PrebuiltRunError> {
+    classify_run_target_with_origin(
+        dir_arg,
+        resolved_commit_sha,
+        package_override,
+        bin_override,
+        target_triple,
+        None,
+    )
+}
+
+/// Like [`classify_run_target`], applying an optional `BLAZE_PREBUILT_ORIGIN` /
+/// `BLAZE_IX_REGISTRY_URL` base URL override for custom mirrors and loopback testing.
+pub(crate) fn classify_run_target_with_origin(
+    dir_arg: Option<&str>,
+    resolved_commit_sha: Option<&str>,
+    package_override: Option<&str>,
+    bin_override: Option<&str>,
+    target_triple: &str,
+    ix_registry_override: Option<&str>,
+) -> Result<RunTargetKind, PrebuiltRunError> {
     let Some(raw) = dir_arg else {
         return Ok(RunTargetKind::LocalWorkspace);
     };
@@ -179,13 +328,17 @@ pub(crate) fn classify_run_target(
 
     let package = package_override.unwrap_or(parsed.repo);
     let bin = bin_override.or(package_override).unwrap_or(parsed.repo);
+    let ix_registry_url = ix_registry_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(IX_REGISTRY_DEFAULT_URL);
     let spec = PrebuiltTargetSpec::try_new(PrebuiltTargetInput {
         repo: repo_buf.as_str(),
         commit_sha,
         target_triple,
         package,
         bin,
-        ix_registry_url: IX_REGISTRY_DEFAULT_URL,
+        ix_registry_url,
     })
     .map_err(PrebuiltRunError::Manifest)?;
     Ok(RunTargetKind::Remote(spec))
@@ -233,19 +386,344 @@ pub(crate) fn format_unattested_warning(warning: &UnattestedWarning) -> FixedStr
     out
 }
 
-/// Evaluates attested prebuilt resolution for a `blaze run` command.
+/// Computes the `~/.blaze/store` CAS key for a verified `BZPA01` prebuilt envelope.
+#[inline]
+pub(crate) fn envelope_cas_key(spec: &PrebuiltTargetSpec) -> CasKey {
+    CasKey(blaze_ids::ContentId::of(PREBUILT_ENVELOPE_CAS_DOMAIN, &spec.local_cas_key().0))
+}
+
+/// Formats the `IxEdgeR2` `BZPA01` attestation envelope URL:
+/// `<ix_registry_url>/v1/artifacts/<repo>/<commit_sha>/<target_triple>/<bin>/attestation.bzpa`.
+pub(crate) fn format_ix_attestation_url(spec: &PrebuiltTargetSpec) -> Result<FixedString<512>, StreamDriverError> {
+    let base = spec.ix_registry_url.as_str().trim_end_matches('/');
+    let mut out = FixedString::<512>::new();
+    let _ = out
+        .str(base)
+        .str("/v1/artifacts/")
+        .str(spec.repo.as_str())
+        .str("/")
+        .str(spec.commit_sha.as_str())
+        .str("/")
+        .str(spec.target_triple.as_str())
+        .str("/")
+        .str(spec.bin.as_str())
+        .str("/attestation.bzpa");
+    if out.is_refused() {
+        return Err(StreamDriverError::InvalidPeerUrl);
+    }
+    Ok(out)
+}
+
+/// Formats the `GitHubRelease` `BZPA01` attestation envelope URL (respecting an optional
+/// `BLAZE_PREBUILT_ORIGIN` loopback/mirror override).
+pub(crate) fn format_github_attestation_url(
+    spec: &PrebuiltTargetSpec,
+    origin_override: Option<&str>,
+) -> Result<FixedString<512>, StreamDriverError> {
+    let mut out = FixedString::<512>::new();
+    if let Some(origin) = origin_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = out
+            .str(origin.trim_end_matches('/'))
+            .str("/v1/releases/")
+            .str(spec.repo.as_str())
+            .str("/")
+            .str(spec.commit_sha.as_str())
+            .str("/")
+            .str(spec.bin.as_str())
+            .str("-")
+            .str(spec.target_triple.as_str())
+            .str(".bzpa");
+    } else {
+        let base_bundle = spec.github_release_bundle_url();
+        let _ = out.str(base_bundle.as_str()).str(".bzpa");
+    }
+    if out.is_refused() {
+        return Err(StreamDriverError::InvalidPeerUrl);
+    }
+    Ok(out)
+}
+
+fn push_len16_str<'id, A: Allocator>(
+    out: &mut UnmanagedVec<'id, u8>,
+    s: &str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<(), StreamDriverError> {
+    let bytes = s.as_bytes();
+    let len = u16::try_from(bytes.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+    out.try_extend_from_slice(alloc, &len.to_le_bytes())
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, bytes)
+        .map_err(|_| StreamDriverError::AllocFailure)
+}
+
+fn take_len16_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str, StreamDriverError> {
+    let len_end = pos.checked_add(2).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let len_slice = bytes.get(*pos..len_end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let len = usize::from(u16::from_le_bytes([len_slice[0], len_slice[1]]));
+    *pos = len_end;
+    let str_end = pos.checked_add(len).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let raw = bytes.get(*pos..str_end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    *pos = str_end;
+    core::str::from_utf8(raw).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)
+}
+
+fn take_32(bytes: &[u8], pos: &mut usize) -> Result<[u8; 32], StreamDriverError> {
+    let end = pos.checked_add(32).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let raw = bytes.get(*pos..end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    *pos = end;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(raw);
+    Ok(out)
+}
+
+fn take_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, StreamDriverError> {
+    let b = *bytes.get(*pos).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    *pos += 1;
+    Ok(b)
+}
+
+fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, StreamDriverError> {
+    let end = pos.checked_add(4).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let raw = bytes.get(*pos..end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    *pos = end;
+    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+fn take_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, StreamDriverError> {
+    let end = pos.checked_add(8).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let raw = bytes.get(*pos..end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    *pos = end;
+    Ok(u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]))
+}
+
+fn copy_fixed_url(raw: &str) -> Result<FixedString<MAX_URL_BYTES>, StreamDriverError> {
+    let mut out = FixedString::<MAX_URL_BYTES>::new();
+    if out.try_push_str(raw).is_err() {
+        return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+    }
+    Ok(out)
+}
+
+/// Encodes a canonical `BZPA01` attested prebuilt envelope (`manifest + attestation + stream URLs
+/// + attested payload bytes`).
+pub(crate) fn encode_prebuilt_envelope<'id, A: Allocator>(
+    hdr: &PrebuiltEnvelopeHeader,
+    payload: &[u8],
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedVec<'id, u8>, StreamDriverError> {
+    let entries = hdr.manifest.entries();
+    let entry_count =
+        u16::try_from(entries.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+
+    let mut out = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, 1024usize.saturating_add(payload.len()))
+            .map_err(|_| StreamDriverError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+    );
+    out.try_extend_from_slice(alloc, &PREBUILT_ENVELOPE_MAGIC)
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &PREBUILT_ENVELOPE_VERSION.to_le_bytes())
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_push(alloc, hdr.stream_mode.to_u8())
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    let kind_byte: u8 = match hdr.manifest.artifact_kind {
+        ArtifactKind::StandaloneAot => 0,
+        ArtifactKind::SignedJitRecords => 1,
+    };
+    out.try_push(alloc, kind_byte).map_err(|_| StreamDriverError::AllocFailure)?;
+
+    // AttestedBuildManifest fields.
+    push_len16_str(&mut out, hdr.manifest.repo.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.manifest.commit_sha.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.manifest.workflow_ref.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.manifest.target_triple.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.manifest.blaze_version.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.manifest.package.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.manifest.bin.as_str(), alloc)?;
+    out.try_extend_from_slice(alloc, &hdr.manifest.bundle_blake3.0)
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &hdr.manifest.slsa_predicate_digest)
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &entry_count.to_le_bytes())
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    for entry in entries {
+        let ek: u8 = match entry.kind {
+            EntryKind::RegularFile => 0,
+            EntryKind::Executable => 1,
+            EntryKind::Symlink => 2,
+        };
+        out.try_push(alloc, ek).map_err(|_| StreamDriverError::AllocFailure)?;
+        push_len16_str(&mut out, entry.path.as_str(), alloc)?;
+        out.try_extend_from_slice(alloc, &entry.size_bytes.to_le_bytes())
+            .map_err(|_| StreamDriverError::AllocFailure)?;
+        out.try_extend_from_slice(alloc, &entry.blake3.0)
+            .map_err(|_| StreamDriverError::AllocFailure)?;
+    }
+
+    // OidcSlsaAttestation fields.
+    push_len16_str(&mut out, hdr.attestation.oidc_issuer.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.attestation.predicate_type.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.attestation.repo.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.attestation.commit_sha.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.attestation.workflow_ref.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.attestation.target_triple.as_str(), alloc)?;
+    out.try_extend_from_slice(alloc, &hdr.attestation.subject_sha256)
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &hdr.attestation.subject_blake3.0)
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, &hdr.attestation.slsa_predicate_digest)
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+
+    // Optional stream URLs + attested payload bytes.
+    push_len16_str(&mut out, hdr.boot_stream_url.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.header_url.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.payload_url.as_str(), alloc)?;
+    push_len16_str(&mut out, hdr.monorepo_index_url.as_str(), alloc)?;
+    out.try_extend_from_slice(alloc, &payload_len.to_le_bytes())
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    out.try_extend_from_slice(alloc, payload)
+        .map_err(|_| StreamDriverError::AllocFailure)?;
+    Ok(LinearGuard::dismiss(out))
+}
+
+/// Zero-copy decoder for a canonical `BZPA01` attested prebuilt envelope.
+pub(crate) fn decode_prebuilt_envelope<'a>(
+    bytes: &'a [u8],
+) -> Result<(PrebuiltEnvelopeHeader, &'a [u8]), StreamDriverError> {
+    if bytes.len() < 10 || bytes.get(0..6) != Some(&PREBUILT_ENVELOPE_MAGIC[..]) {
+        return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+    }
+    let ver = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if ver != PREBUILT_ENVELOPE_VERSION {
+        return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+    }
+    let mut pos = 8usize;
+    let stream_mode = PrebuiltStreamMode::from_u8(take_u8(bytes, &mut pos)?)?;
+    let artifact_kind = match take_u8(bytes, &mut pos)? {
+        0 => ArtifactKind::StandaloneAot,
+        1 => ArtifactKind::SignedJitRecords,
+        _ => return Err(StreamDriverError::InvalidPrebuiltEnvelope),
+    };
+
+    let m_repo = take_len16_str(bytes, &mut pos)?;
+    let m_sha = take_len16_str(bytes, &mut pos)?;
+    let m_wf = take_len16_str(bytes, &mut pos)?;
+    let m_target = take_len16_str(bytes, &mut pos)?;
+    let m_ver = take_len16_str(bytes, &mut pos)?;
+    let m_pkg = take_len16_str(bytes, &mut pos)?;
+    let m_bin = take_len16_str(bytes, &mut pos)?;
+    let m_b3 = Blake3(take_32(bytes, &mut pos)?);
+    let m_pred = take_32(bytes, &mut pos)?;
+
+    let cnt_end = pos.checked_add(2).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let cnt_raw = bytes.get(pos..cnt_end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let entry_count = usize::from(u16::from_le_bytes([cnt_raw[0], cnt_raw[1]]));
+    pos = cnt_end;
+    if entry_count > MAX_MINIMAL_ENTRIES {
+        return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+    }
+    let mut entries = [MinimalEntry::EMPTY; MAX_MINIMAL_ENTRIES];
+    let mut idx = 0usize;
+    while idx < entry_count {
+        let ek = match take_u8(bytes, &mut pos)? {
+            0 => EntryKind::RegularFile,
+            1 => EntryKind::Executable,
+            2 => EntryKind::Symlink,
+            _ => return Err(StreamDriverError::InvalidPrebuiltEnvelope),
+        };
+        let ep = take_len16_str(bytes, &mut pos)?;
+        let esz = take_u64(bytes, &mut pos)?;
+        let eb3 = Blake3(take_32(bytes, &mut pos)?);
+        entries[idx] = MinimalEntry::try_new(ep, ek, esz, eb3)
+            .map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+        idx += 1;
+    }
+
+    let manifest = AttestedBuildManifest::try_new(
+        AttestedManifestInput {
+            repo: m_repo,
+            commit_sha: m_sha,
+            workflow_ref: m_wf,
+            target_triple: m_target,
+            blaze_version: m_ver,
+            package: m_pkg,
+            bin: m_bin,
+            artifact_kind,
+            bundle_blake3: m_b3,
+            slsa_predicate_digest: m_pred,
+        },
+        &entries[..entry_count],
+    )
+    .map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+
+    let a_iss = take_len16_str(bytes, &mut pos)?;
+    let a_pred_ty = take_len16_str(bytes, &mut pos)?;
+    let a_repo = take_len16_str(bytes, &mut pos)?;
+    let a_sha = take_len16_str(bytes, &mut pos)?;
+    let a_wf = take_len16_str(bytes, &mut pos)?;
+    let a_target = take_len16_str(bytes, &mut pos)?;
+    let a_sha256 = take_32(bytes, &mut pos)?;
+    let a_b3 = Blake3(take_32(bytes, &mut pos)?);
+    let a_pred = take_32(bytes, &mut pos)?;
+    let attestation = OidcSlsaAttestation::try_new(OidcSlsaInput {
+        oidc_issuer: a_iss,
+        predicate_type: a_pred_ty,
+        repo: a_repo,
+        commit_sha: a_sha,
+        workflow_ref: a_wf,
+        target_triple: a_target,
+        subject_sha256: a_sha256,
+        subject_blake3: a_b3,
+        slsa_predicate_digest: a_pred,
+    })
+    .map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+
+    let boot_stream_url = copy_fixed_url(take_len16_str(bytes, &mut pos)?)?;
+    let header_url = copy_fixed_url(take_len16_str(bytes, &mut pos)?)?;
+    let payload_url = copy_fixed_url(take_len16_str(bytes, &mut pos)?)?;
+    let monorepo_index_url = copy_fixed_url(take_len16_str(bytes, &mut pos)?)?;
+
+    let payload_len = usize::try_from(take_u32(bytes, &mut pos)?)
+        .map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+    let payload_end = pos.checked_add(payload_len).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+    if payload_end != bytes.len() {
+        return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+    }
+    let payload = bytes.get(pos..payload_end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+
+    Ok((
+        PrebuiltEnvelopeHeader {
+            manifest,
+            attestation,
+            stream_mode,
+            boot_stream_url,
+            header_url,
+            payload_url,
+            monorepo_index_url,
+        },
+        payload,
+    ))
+}
+
+/// Evaluates attested prebuilt resolution for a `blaze run` command across live
+/// `LocalCas -> IxEdgeR2 -> GitHubRelease` using [`LocalCasChunkStore`] and [`HttpStreamTransport`].
 ///
-/// - Local workspace runs return `Ok(PrebuiltRunDecision::LocalWorkspace)` with zero warning.
+/// - Local workspace runs return `Ok(LivePrebuiltDecision::LocalWorkspace)` with zero warning.
 /// - Remote runs drive [`PrebuiltRunResolver`] against `LocalCas -> IxEdgeR2 -> GitHubRelease`:
-///   - Verified GitHub Actions SLSA v1 minimal prebuilt -> `Ok(RunVerifiedPrebuilt { .. })`.
+///   - Verified GitHub Actions SLSA v1 minimal prebuilt -> persists the verified `BZPA01` envelope
+///     into `chunk_store` and returns `Ok(LivePrebuiltDecision::RunVerifiedPrebuilt { .. })`.
 ///   - Missing / unattested under `PreferPrebuilt` -> prints [`write_unattested_warning`] to `err`
-///     (unless `quiet`) and returns `Ok(CompileFromSource { .. })`.
+///     (unless `quiet`) and returns `Ok(LivePrebuiltDecision::CompileFromSource { .. })`.
 ///   - Missing / unattested under `--require-attested` -> prints refusal + workflow setup snippet
 ///     to `err` and returns `Err(CliError::Prebuilt(_))` (exits non-zero).
 ///   - Tampered / forged attestation -> prints `SECURITY REFUSAL` to `err` and returns
 ///     `Err(CliError::Prebuilt(_))` immediately (NEVER falls back to local compile).
 #[expect(clippy::too_many_arguments, reason = "explicit capabilities and CLI inputs at command edge (rule 75)")]
-pub(crate) fn resolve_for_run(
+pub(crate) fn resolve_for_run<D: Driver>(
     cx: &Cx,
     err: &Out,
     dir_arg: Option<&str>,
@@ -254,37 +732,243 @@ pub(crate) fn resolve_for_run(
     bin_override: Option<&str>,
     policy: PrebuiltPolicy,
     quiet: bool,
-) -> Result<PrebuiltRunDecision, CliError> {
-    let target_kind = classify_run_target(
+    offline: bool,
+    net: Option<&Net>,
+    origin_override: Option<&str>,
+    ix_registry_override: Option<&str>,
+    transport: &mut HttpStreamTransport<'_>,
+    chunk_store: Option<&mut LocalCasChunkStore<'_, D>>,
+    frame: &Frame,
+) -> Result<LivePrebuiltDecision, CliError> {
+    let effective_origin = origin_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_registry = effective_origin.or_else(|| {
+        ix_registry_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
+    let target_kind = classify_run_target_with_origin(
         dir_arg,
         resolved_commit_sha,
         package_override,
         bin_override,
         host_target_triple(),
+        effective_registry,
     )
     .map_err(|e| to_cli_error(&e))?;
 
     let RunTargetKind::Remote(spec) = target_kind else {
-        return Ok(PrebuiltRunDecision::LocalWorkspace);
+        return Ok(LivePrebuiltDecision::LocalWorkspace);
     };
 
-    // Probe sources in deterministic order (`LocalCas -> IxEdgeR2 -> GitHubRelease`).
-    // Until remote edge/release HTTP prebuilt bundles are published and fetched over attested
-    // transport, misses report `FetchOutcome::NotFound` so `PrebuiltRunResolver` enforces the
-    // exact GitHub Actions-only policy (`UnattestedWarning` + safe JIT compile under
-    // `PreferPrebuilt`, loud `UnattestedRefusal` under `--require-attested`, zero probes under
-    // `--from-source`).
-    let decision = resolve_prebuilt_with_probes(spec, policy, |_source, _target| FetchOutcome::NotFound);
+    // Allow live HTTP probing whenever online and network capability is granted (or an explicit
+    // loopback origin override is configured for testing); simulated worlds without an explicit
+    // loopback origin stay offline and only probe `LocalCas`.
+    let allow_remote_http =
+        !offline && (effective_registry.is_some() || (net.is_some() && !cx.is_simulated()));
 
-    match decision {
-        Ok(PrebuiltRunDecision::CompileFromSource { reason, warning }) => {
+    resolve_spec_live(
+        cx,
+        err,
+        spec,
+        policy,
+        quiet,
+        allow_remote_http,
+        effective_origin,
+        transport,
+        chunk_store,
+        frame,
+    )
+}
+
+/// Core live `LocalCas -> IxEdgeR2 -> GitHubRelease` probe driver over any [`StreamTransport`]
+/// and optional [`LocalCasChunkStore`].
+#[expect(clippy::too_many_arguments, reason = "explicit sans-IO transport, store, and policy inputs (rule 75)")]
+pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
+    cx: &Cx,
+    err: &Out,
+    spec: PrebuiltTargetSpec,
+    policy: PrebuiltPolicy,
+    quiet: bool,
+    allow_remote_http: bool,
+    origin_override: Option<&str>,
+    transport: &mut T,
+    mut chunk_store: Option<&mut LocalCasChunkStore<'_, D>>,
+    frame: &Frame,
+) -> Result<LivePrebuiltDecision, CliError> {
+    let cas_key = envelope_cas_key(&spec);
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+
+    let resolved = with_brand(move |brand| -> Result<LivePrebuiltDecision, PrebuiltResolveError> {
+        let ba = BrandedAlloc::new(alloc, brand);
+        let mut resolver = PrebuiltRunResolver::new(spec, policy);
+        let mut matched_header: Option<PrebuiltEnvelopeHeader> = None;
+        let mut matched_wire = LinearGuard::new(
+            UnmanagedVec::new(),
+            |v: UnmanagedVec<'_, u8>| v.free(&ba),
+        );
+
+        for _ in 0..MAX_RESOLVE_STEPS {
+            match resolver.step() {
+                PrebuiltStep::NeedProbe(source) => {
+                    let mut wire = LinearGuard::new(
+                        UnmanagedVec::new(),
+                        |v: UnmanagedVec<'_, u8>| v.free(&ba),
+                    );
+                    let mut decoded_for_hit: Option<PrebuiltEnvelopeHeader> = None;
+                    let step_after = match source {
+                        PrebuiltSource::LocalCas => {
+                            let hit = match chunk_store.as_deref() {
+                                Some(store) => store.get_envelope(&cas_key, &mut wire, &ba).unwrap_or(false),
+                                None => false,
+                            };
+                            if !hit {
+                                resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
+                            } else {
+                                match decode_prebuilt_envelope(wire.as_slice()) {
+                                    Ok((hdr, payload)) => {
+                                        decoded_for_hit = Some(hdr);
+                                        resolver.on_fetch_outcome(
+                                            source,
+                                            FetchOutcome::Attested {
+                                                manifest: &hdr.manifest,
+                                                attestation: &hdr.attestation,
+                                                payload_bytes: payload,
+                                            },
+                                        )
+                                    }
+                                    Err(_) => resolver.on_fetch_outcome(
+                                        source,
+                                        FetchOutcome::Unattested {
+                                            reason: UnattestedReason::MissingAttestationBundle,
+                                        },
+                                    ),
+                                }
+                            }
+                        }
+                        PrebuiltSource::IxEdgeR2 | PrebuiltSource::GitHubRelease => {
+                            if !allow_remote_http {
+                                resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
+                            } else {
+                                let url_res = match source {
+                                    PrebuiltSource::IxEdgeR2 => format_ix_attestation_url(&spec),
+                                    PrebuiltSource::GitHubRelease => {
+                                        format_github_attestation_url(&spec, origin_override)
+                                    }
+                                    PrebuiltSource::LocalCas => Err(StreamDriverError::InvalidPeerUrl),
+                                };
+                                match url_res {
+                                    Err(_) => resolver.on_fetch_outcome(
+                                        source,
+                                        FetchOutcome::TransportError(ProbeTransportError::Io),
+                                    ),
+                                    Ok(url) => match transport.fetch_bytes(
+                                        url.as_str(),
+                                        MAX_PREBUILT_ENVELOPE_BYTES,
+                                        &mut wire,
+                                        &ba,
+                                    ) {
+                                        Ok(()) => match decode_prebuilt_envelope(wire.as_slice()) {
+                                            Ok((hdr, payload)) => {
+                                                decoded_for_hit = Some(hdr);
+                                                resolver.on_fetch_outcome(
+                                                    source,
+                                                    FetchOutcome::Attested {
+                                                        manifest: &hdr.manifest,
+                                                        attestation: &hdr.attestation,
+                                                        payload_bytes: payload,
+                                                    },
+                                                )
+                                            }
+                                            Err(_) => {
+                                                let reason = if source == PrebuiltSource::GitHubRelease {
+                                                    UnattestedReason::ManualReleaseUpload
+                                                } else {
+                                                    UnattestedReason::MissingAttestationBundle
+                                                };
+                                                resolver.on_fetch_outcome(
+                                                    source,
+                                                    FetchOutcome::Unattested { reason },
+                                                )
+                                            }
+                                        },
+                                        Err(StreamDriverError::HttpStatus { status: 404 | 410 }) => {
+                                            resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
+                                        }
+                                        Err(StreamDriverError::TransportTimedOut) => resolver
+                                            .on_fetch_outcome(
+                                                source,
+                                                FetchOutcome::TransportError(
+                                                    ProbeTransportError::Timeout,
+                                                ),
+                                            ),
+                                        Err(StreamDriverError::HttpStatus { status }) => resolver
+                                            .on_fetch_outcome(
+                                                source,
+                                                FetchOutcome::TransportError(
+                                                    ProbeTransportError::HttpStatus(status),
+                                                ),
+                                            ),
+                                        Err(_) => resolver.on_fetch_outcome(
+                                            source,
+                                            FetchOutcome::TransportError(ProbeTransportError::Io),
+                                        ),
+                                    },
+                                }
+                            }
+                        }
+                    };
+                    if matches!(step_after, PrebuiltStep::ReadyPrebuilt { .. }) {
+                        matched_header = decoded_for_hit;
+                        matched_wire.clear();
+                        let _ = matched_wire.try_extend_from_slice(&ba, wire.as_slice());
+                    }
+                }
+                PrebuiltStep::ReadyPrebuilt { source, artifact } => {
+                    let Some(hdr) = matched_header else {
+                        return Err(PrebuiltResolveError::ProtocolViolation);
+                    };
+                    // Cache verified BZPA01 envelope in LocalCasChunkStore on remote hit so the
+                    // next run hits LocalCas with zero HTTP requests (Rule 74: verified first!).
+                    if source != PrebuiltSource::LocalCas
+                        && !matched_wire.is_empty()
+                        && let Some(store) = chunk_store.as_deref_mut()
+                    {
+                        let _ = store.put_envelope(&cas_key, matched_wire.as_slice());
+                    }
+                    let plan = VerifiedStreamPlan {
+                        stream_mode: hdr.stream_mode,
+                        boot_stream_url: hdr.boot_stream_url,
+                        header_url: hdr.header_url,
+                        payload_url: hdr.payload_url,
+                        monorepo_index_url: hdr.monorepo_index_url,
+                        cas_envelope_key: cas_key,
+                    };
+                    return Ok(LivePrebuiltDecision::RunVerifiedPrebuilt { source, artifact, plan });
+                }
+                PrebuiltStep::UseLocalJitCompile { reason, warning } => {
+                    return Ok(LivePrebuiltDecision::CompileFromSource { reason, warning });
+                }
+                PrebuiltStep::Failed(resolve_err) => {
+                    return Err(resolve_err);
+                }
+            }
+        }
+        Err(PrebuiltResolveError::ProtocolViolation)
+    });
+
+    match resolved {
+        Ok(LivePrebuiltDecision::CompileFromSource { reason, warning }) => {
             if let Some(ref w) = warning
                 && !quiet
             {
                 let text = format_unattested_warning(w);
                 err.write_all(cx, text.as_bytes()).map_err(CliError::Out)?;
             }
-            Ok(PrebuiltRunDecision::CompileFromSource { reason, warning })
+            Ok(LivePrebuiltDecision::CompileFromSource { reason, warning })
         }
         Ok(other) => Ok(other),
         Err(resolve_err) => {
@@ -346,6 +1030,7 @@ const STREAM_HTTP_WAIT_SLACK: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamDriverError {
     Stream(StreamExecError),
+    InvalidPrebuiltEnvelope,
     InvalidMonorepoIndex,
     MonorepoIndexDigestMismatch,
     HeaderDigestMismatch,
@@ -357,6 +1042,7 @@ pub(crate) enum StreamDriverError {
     ChunkStoreFailed,
     BundleIoFailed,
     BundleEmptyArtifact,
+    LaunchFailed,
     PumpStalled,
     AllocFailure,
 }
@@ -366,6 +1052,9 @@ impl Show for StreamDriverError {
         match *self {
             StreamDriverError::Stream(ref err) => {
                 out.str("streaming exec refused: ").show(err);
+            }
+            StreamDriverError::InvalidPrebuiltEnvelope => {
+                out.str("BZPA01 prebuilt attestation envelope is malformed or truncated");
             }
             StreamDriverError::InvalidMonorepoIndex => {
                 out.str("monorepo-index.bzmi is malformed or truncated");
@@ -403,6 +1092,9 @@ impl Show for StreamDriverError {
             }
             StreamDriverError::BundleEmptyArtifact => {
                 out.str("cannot emit BZST01 stream bundle from empty built artifact");
+            }
+            StreamDriverError::LaunchFailed => {
+                out.str("failed to materialize or launch verified prebuilt executable");
             }
             StreamDriverError::PumpStalled => {
                 out.str("streaming startup pump exceeded bounded step limit without completing StartupSpine");
@@ -755,7 +1447,9 @@ pub(crate) struct HttpStreamTransport<'c> {
     #[cfg(feature = "fetch")]
     shared: blaze_own::SharedAlloc<'static>,
     #[cfg(feature = "fetch")]
-    handle: Option<blaze_http::driver::Handle>,
+    http_handle: Option<blaze_http::driver::Handle>,
+    #[cfg(feature = "fetch")]
+    https_handle: Option<blaze_http::driver::Handle>,
     #[cfg(feature = "fetch")]
     next_key: u64,
 }
@@ -771,18 +1465,26 @@ impl<'c> HttpStreamTransport<'c> {
             #[cfg(feature = "fetch")]
             shared: heap.shared(),
             #[cfg(feature = "fetch")]
-            handle: None,
+            http_handle: None,
+            #[cfg(feature = "fetch")]
+            https_handle: None,
             #[cfg(feature = "fetch")]
             next_key: 1,
         }
     }
 
     #[cfg(feature = "fetch")]
-    fn ensure_handle(&mut self) -> Result<&blaze_http::driver::Handle, StreamDriverError> {
-        if self.handle.is_none() {
-            let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
-            let tls = blaze_http::roots::system(places, self.alloc)
-                .map_err(|_| StreamDriverError::TransportFailed)?;
+    fn ensure_handle(&mut self, https: bool) -> Result<&blaze_http::driver::Handle, StreamDriverError> {
+        let slot = if https { &mut self.https_handle } else { &mut self.http_handle };
+        if slot.is_none() {
+            let tls = if https {
+                let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
+                blaze_http::roots::system(places, self.alloc)
+                    .map_err(|_| StreamDriverError::TransportFailed)?
+            } else {
+                blaze_http::roots::with_roots(blaze_http::roots::empty_roots())
+                    .map_err(|_| StreamDriverError::TransportFailed)?
+            };
             let config = blaze_http::Config::new(blaze_http::ConfigOpts {
                 tls,
                 user_agent: STREAM_HTTP_USER_AGENT,
@@ -791,9 +1493,9 @@ impl<'c> HttpStreamTransport<'c> {
             });
             let handle = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), 8)
                 .map_err(|_| StreamDriverError::TransportFailed)?;
-            self.handle = Some(handle);
+            *slot = Some(handle);
         }
-        self.handle.as_ref().ok_or(StreamDriverError::TransportFailed)
+        slot.as_ref().ok_or(StreamDriverError::TransportFailed)
     }
 }
 
@@ -813,8 +1515,8 @@ impl StreamTransport for HttpStreamTransport<'_> {
             let shared = self.shared;
             let key = self.next_key;
             self.next_key = self.next_key.wrapping_add(1);
-            let handle = self.ensure_handle()?;
             let https_only = url.starts_with("https://");
+            let handle = self.ensure_handle(https_only)?;
             let request = Request {
                 method: Method::Get,
                 url: blaze_own::String::from_str_in(url, shared),
@@ -870,7 +1572,6 @@ impl StreamTransport for HttpStreamTransport<'_> {
             let shared = self.shared;
             let key = self.next_key;
             self.next_key = self.next_key.wrapping_add(1);
-            let handle = self.ensure_handle()?;
 
             let (req_url, req_range) = match source {
                 ChunkSource::OriginCdn => {
@@ -891,6 +1592,7 @@ impl StreamTransport for HttpStreamTransport<'_> {
             };
 
             let https_only = req_url.as_str().starts_with("https://");
+            let handle = self.ensure_handle(https_only)?;
             let request = Request {
                 method: Method::Get,
                 url: blaze_own::String::from_str_in(req_url.as_str(), shared),
@@ -940,6 +1642,14 @@ pub(crate) trait StreamChunkStore {
     /// Returns `true` if the verified 64 KiB chunk with BLAKE3 `digest` is already cached locally.
     fn has_chunk(&self, digest: &[u8; 32]) -> bool;
 
+    /// Appends the verified chunk bytes for `digest` into `out_buf`; returns `Ok(true)` on hit.
+    fn get_chunk<'id, A: Allocator>(
+        &self,
+        digest: &[u8; 32],
+        out_buf: &mut UnmanagedVec<'id, u8>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, StreamDriverError>;
+
     /// Persists a newly BLAKE3+Merkle-verified chunk under `digest`.
     fn put_chunk(&mut self, digest: &[u8; 32], bytes: &[u8]) -> Result<(), StreamDriverError>;
 
@@ -968,6 +1678,43 @@ impl<'l, D: Driver> LocalCasChunkStore<'l, D> {
     pub(crate) const fn advertised_count(&self) -> u64 {
         self.advertised_count
     }
+
+    /// Reads a cached `BZPA01` prebuilt envelope under `cas_key` into `out_buf`.
+    pub(crate) fn get_envelope<'id, A: Allocator>(
+        &self,
+        cas_key: &CasKey,
+        out_buf: &mut UnmanagedVec<'id, u8>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, StreamDriverError> {
+        match self.lent.get(cas_key) {
+            Ok(Some(held)) => {
+                out_buf
+                    .try_extend_from_slice(alloc, held.bytes)
+                    .map_err(|_| StreamDriverError::AllocFailure)?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::ChunkStoreErrorTranslated);
+                Err(StreamDriverError::ChunkStoreFailed)
+            }
+        }
+    }
+
+    /// Persists a verified `BZPA01` prebuilt envelope under `cas_key`.
+    pub(crate) fn put_envelope(
+        &mut self,
+        cas_key: &CasKey,
+        bytes: &[u8],
+    ) -> Result<(), StreamDriverError> {
+        match self.lent.put(cas_key, CasNamespace::LOCAL, ReservedTag::Drive.tag(), bytes) {
+            Ok(_) => Ok(()),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::ChunkStoreErrorTranslated);
+                Err(StreamDriverError::ChunkStoreFailed)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -991,6 +1738,28 @@ impl<D: Driver> StreamChunkStore for LocalCasChunkStore<'_, D> {
             Err(why) => {
                 bstd::error::ignored(why, Ignore::ChunkStoreErrorTranslated);
                 false
+            }
+        }
+    }
+
+    fn get_chunk<'id, A: Allocator>(
+        &self,
+        digest: &[u8; 32],
+        out_buf: &mut UnmanagedVec<'id, u8>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, StreamDriverError> {
+        let key = Self::chunk_cas_key(digest);
+        match self.lent.get(&key) {
+            Ok(Some(held)) => {
+                out_buf
+                    .try_extend_from_slice(alloc, held.bytes)
+                    .map_err(|_| StreamDriverError::AllocFailure)?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::ChunkStoreErrorTranslated);
+                Err(StreamDriverError::ChunkStoreFailed)
             }
         }
     }
@@ -2188,13 +2957,470 @@ pub(crate) fn emit_stream_bundle_to_dir(
     Ok(emitted)
 }
 
+/// Streams, Merkle-verifies, and reassembles a verified prebuilt executable using
+/// [`BootStreamSession`] (`BZBT01`), [`StreamExecDriver`] (`BZST01` + `--peer` P2P swarm),
+/// or direct `LocalCas` verified bytes, persisting every verified chunk into `chunk_store`.
+#[expect(clippy::too_many_arguments, reason = "explicit sans-IO transport, store, peers, and branded allocator")]
+pub(crate) fn stream_and_verify_prebuilt_payload<'id, D: Driver, T: StreamTransport, A: Allocator>(
+    artifact: &VerifiedPrebuiltArtifact,
+    plan: &VerifiedStreamPlan,
+    peers: &[ConfiguredSwarmPeer],
+    transport: &mut T,
+    chunk_store: &mut LocalCasChunkStore<'_, D>,
+    out_binary: &mut UnmanagedVec<'id, u8>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<StreamedPrebuiltReport, StreamDriverError> {
+    let peer_count = u32::try_from(peers.len()).unwrap_or(u32::MAX);
+
+    match plan.stream_mode {
+        PrebuiltStreamMode::BootStreamBzbt01 => {
+            // Prefer cached BZBT01 bytes from the already-verified envelope, or fetch live from
+            // `boot_stream_url` over `HttpStreamTransport`.
+            let mut boot_wire = LinearGuard::new(
+                UnmanagedVec::new(),
+                |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            );
+            let mut env_buf = LinearGuard::new(
+                UnmanagedVec::new(),
+                |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            );
+            let mut used_cached_boot = false;
+            if chunk_store.get_envelope(&plan.cas_envelope_key, &mut env_buf, alloc)?
+                && let Ok((_, payload)) = decode_prebuilt_envelope(env_buf.as_slice())
+                && payload.starts_with(&BOOT_STREAM_MAGIC)
+            {
+                boot_wire
+                    .try_extend_from_slice(alloc, payload)
+                    .map_err(|_| StreamDriverError::AllocFailure)?;
+                used_cached_boot = true;
+            }
+            drop(env_buf);
+
+            if !used_cached_boot {
+                if plan.boot_stream_url.is_empty() {
+                    return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+                }
+                transport.fetch_bytes(
+                    plan.boot_stream_url.as_str(),
+                    MAX_BOOT_STREAM_BYTES,
+                    &mut boot_wire,
+                    alloc,
+                )?;
+            }
+
+            let session_url = if !plan.payload_url.is_empty() {
+                plan.payload_url.as_str()
+            } else if !plan.boot_stream_url.is_empty() {
+                plan.boot_stream_url.as_str()
+            } else {
+                "https://pkg.ix.dev/v1/stream/local.bzst01.boot"
+            };
+            let mut session = LinearGuard::new(
+                BootStreamSession::new(session_url)?,
+                |s: BootStreamSession<'id>| s.free(alloc),
+            );
+
+            let mut launch_ready: Option<StreamLaunchReady> = None;
+            let mut off = 0usize;
+            let mut now_us = 0u64;
+            while off < boot_wire.len() {
+                let end = off.saturating_add(BOOT_FEED_SLICE_BYTES).min(boot_wire.len());
+                now_us = now_us.saturating_add(100);
+                let slice = boot_wire
+                    .as_slice()
+                    .get(off..end)
+                    .ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+                let ready = session.feed_network_slice(
+                    slice,
+                    true,
+                    PeerStats::default_origin_cdn(),
+                    peers,
+                    chunk_store,
+                    100,
+                    now_us,
+                    alloc,
+                )?;
+                if launch_ready.is_none() && ready.is_some() {
+                    launch_ready = ready;
+                }
+                off = end;
+            }
+            if !session.is_finished() || !session.is_complete() {
+                return Err(StreamDriverError::PumpStalled);
+            }
+            let Some(drv) = session.driver() else {
+                return Err(StreamDriverError::Stream(StreamExecError::InvalidHeader));
+            };
+            let chunks = drv.scheduler().machine().header().chunks();
+            for desc in chunks {
+                let found = chunk_store.get_chunk(&desc.digest, out_binary, alloc)?;
+                if !found {
+                    return Err(StreamDriverError::ChunkStoreFailed);
+                }
+            }
+            let launch_mode = launch_ready
+                .map(|r| r.launch_mode)
+                .unwrap_or_else(|| drv.initial_launch_mode());
+            let bytes_downloaded = drv.scheduler().machine().bytes_downloaded();
+            let bytes_from_local_store = drv.scheduler().machine().bytes_from_local_store();
+            let chunks_verified = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+            let total_binary_bytes = u64::try_from(out_binary.len()).unwrap_or(u64::MAX);
+            Ok(StreamedPrebuiltReport {
+                launch_mode,
+                chunks_verified,
+                bytes_downloaded,
+                bytes_from_local_store,
+                peer_count,
+                total_binary_bytes,
+            })
+        }
+
+        PrebuiltStreamMode::StreamBundleBzst01 => {
+            if plan.payload_url.is_empty() {
+                return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+            }
+            let raw_driver = if !plan.monorepo_index_url.is_empty() {
+                let mut bzmi_bytes = LinearGuard::new(
+                    UnmanagedVec::new(),
+                    |v: UnmanagedVec<'id, u8>| v.free(alloc),
+                );
+                transport.fetch_bytes(
+                    plan.monorepo_index_url.as_str(),
+                    MAX_MONOREPO_INDEX_BYTES,
+                    &mut bzmi_bytes,
+                    alloc,
+                )?;
+                let index = LinearGuard::new(
+                    decode_monorepo_index(bzmi_bytes.as_slice(), alloc)?,
+                    |m: MonorepoIndex<'id>| m.free(alloc),
+                );
+                StreamExecDriver::start_from_monorepo_index(
+                    &index,
+                    artifact.package(),
+                    artifact.bin(),
+                    artifact.target_triple(),
+                    plan.payload_url.as_str(),
+                    true,
+                    PeerStats::default_origin_cdn(),
+                    peers,
+                    transport,
+                    chunk_store,
+                    alloc,
+                )?
+            } else {
+                let mut hdr_bytes = LinearGuard::new(
+                    UnmanagedVec::new(),
+                    |v: UnmanagedVec<'id, u8>| v.free(alloc),
+                );
+                let mut env_buf = LinearGuard::new(
+                    UnmanagedVec::new(),
+                    |v: UnmanagedVec<'id, u8>| v.free(alloc),
+                );
+                let mut used_cached_hdr = false;
+                if chunk_store.get_envelope(&plan.cas_envelope_key, &mut env_buf, alloc)?
+                    && let Ok((_, payload)) = decode_prebuilt_envelope(env_buf.as_slice())
+                    && payload.starts_with(&STREAM_MAGIC)
+                {
+                    hdr_bytes
+                        .try_extend_from_slice(alloc, payload)
+                        .map_err(|_| StreamDriverError::AllocFailure)?;
+                    used_cached_hdr = true;
+                }
+                drop(env_buf);
+                if !used_cached_hdr {
+                    if plan.header_url.is_empty() {
+                        return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+                    }
+                    transport.fetch_bytes(
+                        plan.header_url.as_str(),
+                        MAX_STREAM_HEADER_BYTES,
+                        &mut hdr_bytes,
+                        alloc,
+                    )?;
+                }
+                StreamExecDriver::start_from_header(
+                    hdr_bytes.as_slice(),
+                    plan.payload_url.as_str(),
+                    true,
+                    PeerStats::default_origin_cdn(),
+                    peers,
+                    chunk_store,
+                    alloc,
+                )?
+            };
+            let mut driver = LinearGuard::new(
+                raw_driver,
+                |d: StreamExecDriver<'id>| d.free(alloc),
+            );
+
+            let mut now_us = 0u64;
+            let ready = driver.pump_until_launch(transport, chunk_store, &mut now_us, alloc)?;
+            while driver.step_background_chunk(transport, chunk_store, &mut now_us, alloc)? {}
+
+            let chunks = driver.scheduler().machine().header().chunks();
+            for desc in chunks {
+                let found = chunk_store.get_chunk(&desc.digest, out_binary, alloc)?;
+                if !found {
+                    return Err(StreamDriverError::ChunkStoreFailed);
+                }
+            }
+            let chunks_verified = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+            let bytes_downloaded = driver.scheduler().machine().bytes_downloaded();
+            let bytes_from_local_store = driver.scheduler().machine().bytes_from_local_store();
+            let total_binary_bytes = u64::try_from(out_binary.len()).unwrap_or(u64::MAX);
+            Ok(StreamedPrebuiltReport {
+                launch_mode: ready.launch_mode,
+                chunks_verified,
+                bytes_downloaded,
+                bytes_from_local_store,
+                peer_count,
+                total_binary_bytes,
+            })
+        }
+
+        PrebuiltStreamMode::StandaloneBinary => {
+            let mut env_buf = LinearGuard::new(
+                UnmanagedVec::new(),
+                |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            );
+            if !chunk_store.get_envelope(&plan.cas_envelope_key, &mut env_buf, alloc)? {
+                return Err(StreamDriverError::ChunkStoreFailed);
+            }
+            let (_, payload) = decode_prebuilt_envelope(env_buf.as_slice())?;
+            if payload.is_empty() {
+                return Err(StreamDriverError::BundleEmptyArtifact);
+            }
+            out_binary
+                .try_extend_from_slice(alloc, payload)
+                .map_err(|_| StreamDriverError::AllocFailure)?;
+            let total_binary_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+            Ok(StreamedPrebuiltReport {
+                launch_mode: LaunchMode::DirectMmap,
+                chunks_verified: 1,
+                bytes_downloaded: 0,
+                bytes_from_local_store: total_binary_bytes,
+                peer_count,
+                total_binary_bytes,
+            })
+        }
+    }
+}
+
+/// Marks a materialized prebuilt executable path `0o755` via `blaze_sys::posix` (`openat` +
+/// `fchmod`, zero `unsafe`).
+#[cfg(unix)]
+fn chmod_prebuilt_executable(abs_path: &str) -> Result<(), StreamDriverError> {
+    use blaze_sys::posix::io::{CWD, OpenFlags, openat};
+    use blaze_sys::posix::proc::change_mode;
+
+    let bytes = abs_path.as_bytes();
+    let mut buf = [0u8; 4096];
+    if bytes.len() >= buf.len() || bytes.contains(&0) {
+        return Err(StreamDriverError::LaunchFailed);
+    }
+    let Some(dst) = buf.get_mut(..bytes.len()) else {
+        return Err(StreamDriverError::LaunchFailed);
+    };
+    dst.copy_from_slice(bytes);
+    let Some(with_nul) = buf.get(..=bytes.len()) else {
+        return Err(StreamDriverError::LaunchFailed);
+    };
+    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(with_nul) else {
+        return Err(StreamDriverError::LaunchFailed);
+    };
+    let fd = openat(
+        CWD,
+        blaze_sys::Path::new(cstr),
+        OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC),
+        0,
+    )
+    .map_err(|_| StreamDriverError::LaunchFailed)?;
+    change_mode(fd.fd(), 0o755).map_err(|_| StreamDriverError::LaunchFailed)?;
+    Ok(())
+}
+
+/// Streams, verifies, materializes, sandboxes, and directly launches a verified GitHub Actions
+/// attested prebuilt binary WITHOUT invoking `check_for_start` or local source compilation!
+#[expect(clippy::too_many_arguments, reason = "explicit capabilities and verified launch plan at command edge (rule 75)")]
+pub(crate) fn execute_verified_prebuilt<D: Driver>(
+    cx: &Cx,
+    fs: &Fs,
+    env: Option<&Env>,
+    host: &Host,
+    err: &Out,
+    home_str: Option<&str>,
+    flags: &crate::Flags<'_>,
+    source: PrebuiltSource,
+    artifact: &VerifiedPrebuiltArtifact,
+    plan: &VerifiedStreamPlan,
+    peers: &[ConfiguredSwarmPeer],
+    transport: &mut HttpStreamTransport<'_>,
+    chunk_store: &mut LocalCasChunkStore<'_, D>,
+    frame: &Frame,
+) -> Result<(Status, StreamedPrebuiltReport), CliError> {
+    let Some(home) = home_str else {
+        return Err(stream_error_to_cli(&StreamDriverError::LaunchFailed));
+    };
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+
+    let (bin_abs_path, report) = with_brand(move |brand| -> Result<(FixedString<512>, StreamedPrebuiltReport), StreamDriverError> {
+        let ba = BrandedAlloc::new(alloc, brand);
+        let mut binary_bytes = LinearGuard::new(
+            UnmanagedVec::new(),
+            |v: UnmanagedVec<'_, u8>| v.free(&ba),
+        );
+        let report = stream_and_verify_prebuilt_payload(
+            artifact,
+            plan,
+            peers,
+            transport,
+            chunk_store,
+            &mut binary_bytes,
+            &ba,
+        )?;
+        if binary_bytes.is_empty() {
+            return Err(StreamDriverError::BundleEmptyArtifact);
+        }
+
+        // Materialize verified binary under `<home>/.blaze/prebuilt-bins/<blake3_hex>/<bin>`.
+        let bin_digest = blaze_ids::b3::hash(binary_bytes.as_slice());
+        let mut digest_hex_buf = [0u8; 64];
+        let digest_hex = blaze_hex::encode_array_str::<32, 64>(&bin_digest, &mut digest_hex_buf);
+
+        let mut dir_rel = FixedString::<256>::new();
+        let _ = dir_rel.str(PREBUILT_BINS_DIR).str("/").str(digest_hex);
+        if dir_rel.is_refused() {
+            return Err(StreamDriverError::LaunchFailed);
+        }
+        let dir_rel_path =
+            Path::new(dir_rel.as_str()).map_err(|_: BstdPathError| StreamDriverError::LaunchFailed)?;
+        let bin_dir = fs
+            .home(cx, home, &dir_rel_path)
+            .map_err(|_: HomeError| StreamDriverError::LaunchFailed)?;
+        let bin_name = artifact.bin();
+        let bin_rel =
+            Path::new(bin_name).map_err(|_: BstdPathError| StreamDriverError::LaunchFailed)?;
+        let already_exists = bin_dir
+            .stat(cx, &bin_rel)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| !meta.dir && meta.len == report.total_binary_bytes);
+        if !already_exists {
+            bin_dir
+                .publish(cx, &bin_rel, Content::bytes(binary_bytes.as_slice()), Durable::No)
+                .map_err(|_: FsError| StreamDriverError::LaunchFailed)?;
+        }
+
+        let mut abs_bin = FixedString::<512>::new();
+        let _ = abs_bin
+            .str(home.trim_end_matches('/'))
+            .str("/")
+            .str(dir_rel.as_str())
+            .str("/")
+            .str(bin_name);
+        if abs_bin.is_refused() {
+            return Err(StreamDriverError::LaunchFailed);
+        }
+        #[cfg(unix)]
+        if !cx.is_simulated() {
+            chmod_prebuilt_executable(abs_bin.as_str())?;
+        }
+        Ok((abs_bin, report))
+    })
+    .map_err(|e| stream_error_to_cli(&e))?;
+
+    if !flags.quiet {
+        let mut note = FixedString::<256>::new();
+        let _ = note
+            .str("verified prebuilt ")
+            .str(artifact.bin())
+            .str(" (")
+            .show(&source)
+            .str(", ")
+            .show(&report.launch_mode)
+            .str(", ")
+            .int(report.chunks_verified)
+            .str(" chunks)\n");
+        let _ = err.write_all(cx, note.as_bytes());
+    }
+
+    // Prepare fail-closed remote capability sandbox (`CapRunKind::RemoteRun` + `__BLAZE_GRANTS`).
+    let mut launch_env: blaze_own::Vec<(&str, &str), &Frame> = blaze_own::Vec::new_in(frame);
+    let inherited_cap = crate::env_var(env, crate::cap_sandbox::BLAZE_CAP_MANIFEST_VAR)?;
+    let cap_flags = crate::cap_sandbox::CapCliFlags {
+        allow_read: flags.cap_allow_read.as_slice(),
+        allow_write: flags.cap_allow_write.as_slice(),
+        allow_net: flags.cap_allow_net.as_slice(),
+        allow_env: flags.cap_allow_env.as_slice(),
+        allow_run: flags.cap_allow_run.as_slice(),
+        allow_all: flags.cap_allow_all,
+    };
+    let caps_rel = Path::new(PREBUILT_CAPS_DIR)
+        .map_err(|_: BstdPathError| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
+    let caps_dir = fs
+        .home(cx, home, &caps_rel)
+        .map_err(|_: HomeError| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
+    let mut caps_abs = FixedString::<512>::new();
+    let _ = caps_abs.str(home.trim_end_matches('/')).str("/").str(PREBUILT_CAPS_DIR);
+    let cap_paths = crate::cap_sandbox::materialize_cap_launch_paths(
+        cx,
+        fs,
+        &caps_dir,
+        caps_abs.as_str(),
+        inherited_cap,
+        crate::cap_sandbox::CapRunKind::RemoteRun,
+        cap_flags,
+        true,
+        frame,
+    )
+    .map_err(|e| crate::cap_sandbox::to_cli_error(&e))?;
+    crate::cap_sandbox::apply_cap_env(&mut launch_env, cap_paths);
+
+    let grants_erased = blaze_own::Erased::new(frame);
+    let grants_wire = crate::program::encode_grants_wire(flags, true, grants_erased.handle())?;
+    if let Some(ref wire) = grants_wire {
+        launch_env.push(("__BLAZE_GRANTS", frame.alloc_str(wire.as_str())));
+    }
+
+    // Spawn the verified executable with inherited stdio via `bstd::procs::Spawner` and wait!
+    let spawner = host
+        .spawner()
+        .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
+    let spec = bstd::procs::RunSpec {
+        program: bin_abs_path.as_str(),
+        arg0: Some(artifact.bin()),
+        args: flags.program.as_slice(),
+        env: launch_env.as_slice(),
+        dir: ".",
+        streams: bstd::procs::Streams::INHERIT,
+        own_group: false,
+        parent_death: bstd::procs::ParentDeath::STRONGEST,
+    };
+    let bstd::procs::Started { mut child, pipes: _ } = spawner
+        .start(cx, &spec)
+        .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
+    let held = bstd::procs::ForegroundGuard::enter()
+        .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
+    let exit = loop {
+        match child
+            .wait(bstd::Deadline::NEVER)
+            .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?
+        {
+            bstd::procs::Waited::Ended(exit) => break exit,
+            bstd::procs::Waited::Running(still) => child = still,
+        }
+    };
+    drop(held);
+    let code = crate::run_parent::status_of(exit);
+    Ok((Status(code), report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use blaze_fetch::attested::{
-        ArtifactKind, AttestedBuildManifest, AttestedManifestInput, EntryKind, GITHUB_OIDC_ISSUER,
-        MinimalEntry, OidcSlsaAttestation, OidcSlsaInput, SLSA_PROVENANCE_PREDICATE_V1,
-        UnattestedReason, compute_slsa_predicate_digest,
+        GITHUB_OIDC_ISSUER, SLSA_PROVENANCE_PREDICATE_V1, compute_slsa_predicate_digest,
     };
     use blaze_fetch::digest::{Algo, Hashed};
 
@@ -2465,6 +3691,23 @@ mod tests {
             self.items.as_slice().iter().any(|c| &c.digest == digest)
         }
 
+        fn get_chunk<'id, A: Allocator>(
+            &self,
+            digest: &[u8; 32],
+            out_buf: &mut UnmanagedVec<'id, u8>,
+            alloc: &BrandedAlloc<'id, A>,
+        ) -> Result<bool, StreamDriverError> {
+            for c in self.items.as_slice() {
+                if &c.digest == digest {
+                    out_buf
+                        .try_extend_from_slice(alloc, &c.buf[..c.len])
+                        .map_err(|_| StreamDriverError::AllocFailure)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
         fn put_chunk(&mut self, digest: &[u8; 32], bytes: &[u8]) -> Result<(), StreamDriverError> {
             if self.has_chunk(digest) {
                 return Ok(());
@@ -2645,16 +3888,16 @@ mod tests {
     use blaze_fetch::p2p_swarm::PeerState;
     use blaze_fetch::stream_exec::SecurityFailure;
 
-    fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
+    fn must_ok<#[blaze::linear] T, #[blaze::linear] E>(res: Result<T, E>, msg: &str) -> T {
         match res {
             Ok(v) => v,
-            Err(_) => panic!("{msg}"),
+            Err(_e) => panic!("{msg}"),
         }
     }
 
-    fn must_err<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> E {
+    fn must_err<#[blaze::linear] T, #[blaze::linear] E>(res: Result<T, E>, msg: &str) -> E {
         match res {
-            Ok(_) => panic!("{msg}"),
+            Ok(_v) => panic!("{msg}"),
             Err(e) => e,
         }
     }
@@ -3495,5 +4738,598 @@ mod tests {
             assert_eq!(store.len(), 4);
         });
         counting.assert_empty();
+    }
+
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn live_loopback_http_e2e_bzbt01_and_bzst01_p2p_resolve_stream_verify_cache_and_launch() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let host_target = host_target_triple();
+        let pid = std::process::id();
+        let mut root_dir_str = FixedString::<256>::new();
+        let _ = root_dir_str
+            .str("/tmp/blaze-e2e-prebuilt-")
+            .int(pid);
+        let root_path = std::path::PathBuf::from(root_dir_str.as_str());
+        let _ = std::fs::remove_dir_all(&root_path);
+        let bundle_dir_boot = root_path.join("bundle-boot");
+        let bundle_dir_swarm = root_path.join("bundle-swarm");
+        let home_dir = root_path.join("home");
+        std::fs::create_dir_all(&bundle_dir_boot).expect("create bundle-boot dir");
+        std::fs::create_dir_all(&bundle_dir_swarm).expect("create bundle-swarm dir");
+        std::fs::create_dir_all(&home_dir).expect("create home dir");
+
+        // Build a real multi-chunk (> 130 KiB -> 3 x 64 KiB chunks) POSIX shell executable so
+        // `emit_stream_bundle_to_dir` produces 2 StartupSpine + 1 background chunk AND the OS can
+        // actually execute the reassembled verified binary!
+        let mut exe_payload = std::vec::Vec::with_capacity(140_000);
+        exe_payload.extend_from_slice(b"#!/bin/sh\nexit 0\n");
+        let pad_line = b"# blaze-e2e-stream-exec-padding-0123456789abcdef0123456789abcdef\n";
+        while exe_payload.len() < 135_000 {
+            exe_payload.extend_from_slice(pad_line);
+        }
+
+        let io = bstd::test::native(root_path.as_path()).expect("native io");
+        let cx = io
+            .cx(Duration::from_secs(60), bstd::mem::TASK_FRAME)
+            .expect("native cx");
+        let fs = io.need_fs().expect("native fs");
+        let host = io.need_host().expect("native host");
+        let clock = io.need_clock().expect("native clock");
+        let net = io.need_net().expect("native net");
+        let err = io.need_err().expect("native err");
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("e2e frame");
+        let heap = blaze_own::testing::heap();
+
+        let emitted_boot = must_ok(
+            emit_stream_bundle_to_dir(
+                &cx,
+                &fs,
+                bundle_dir_boot.to_str().expect("utf8 boot dir"),
+                "live-boot",
+                "live-boot",
+                host_target,
+                exe_payload.as_slice(),
+                &[],
+                &frame,
+            ),
+            "emit BZST01/BZBT01 bundle for boot scenario",
+        );
+        assert!(emitted_boot.chunk_count >= 3, "expected >=3 chunks for multi-chunk E2E");
+
+        let emitted_swarm = must_ok(
+            emit_stream_bundle_to_dir(
+                &cx,
+                &fs,
+                bundle_dir_swarm.to_str().expect("utf8 swarm dir"),
+                "live-swarm",
+                "live-swarm",
+                host_target,
+                exe_payload.as_slice(),
+                &[],
+                &frame,
+            ),
+            "emit BZST01/BZBT01 bundle for swarm scenario",
+        );
+        assert!(emitted_swarm.chunk_count >= 3);
+
+        // Read emitted bundle artifacts from disk to serve over real loopback HTTP.
+        let mut boot_file_name = FixedString::<224>::new();
+        let _ = boot_file_name.str("live-boot-").str(host_target).str(".bzst01.boot");
+        let boot_bytes =
+            std::fs::read(bundle_dir_boot.join(boot_file_name.as_str())).expect("read .bzst01.boot");
+
+        let mut swarm_hdr_name = FixedString::<224>::new();
+        let _ = swarm_hdr_name.str("live-swarm-").str(host_target).str(".bzst01.hdr");
+        let mut swarm_bin_name = FixedString::<224>::new();
+        let _ = swarm_bin_name.str("live-swarm-").str(host_target).str(".bzst01.bin");
+        let swarm_hdr_bytes =
+            std::fs::read(bundle_dir_swarm.join(swarm_hdr_name.as_str())).expect("read .bzst01.hdr");
+        let swarm_bin_bytes =
+            std::fs::read(bundle_dir_swarm.join(swarm_bin_name.as_str())).expect("read .bzst01.bin");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let port = listener.local_addr().expect("local addr").port();
+        let mut origin_url = FixedString::<64>::new();
+        let _ = origin_url.str("http://127.0.0.1:").int(port);
+
+        let make_envelope = |repo: &str,
+                             bin: &str,
+                             mode: PrebuiltStreamMode,
+                             boot_url: &str,
+                             hdr_url: &str,
+                             pay_url: &str,
+                             attested_bytes: &[u8],
+                             tamper: bool|
+         -> std::vec::Vec<u8> {
+            let mut wf = FixedString::<256>::new();
+            let _ = wf.str(repo).str("/.github/workflows/release.yml@refs/tags/v1.0.0");
+            let hashed = Hashed::of(Algo::Sha256, attested_bytes);
+            let blake3 = hashed.blake3;
+            let mut sha256 = [0u8; 32];
+            sha256.copy_from_slice(hashed.digest.bytes());
+            let predicate = compute_slsa_predicate_digest(
+                repo,
+                SAMPLE_SHA,
+                wf.as_str(),
+                host_target,
+                ArtifactKind::StandaloneAot,
+                &blake3,
+            );
+            let mut bin_entry_path = FixedString::<128>::new();
+            let _ = bin_entry_path.str("bin/").str(bin);
+            let e0 = must_ok(
+                MinimalEntry::try_new(
+                    bin_entry_path.as_str(),
+                    EntryKind::Executable,
+                    u64::try_from(exe_payload.len()).unwrap_or(0),
+                    blake3,
+                ),
+                "e0",
+            );
+            let e1 = must_ok(
+                MinimalEntry::try_new("manifest.json", EntryKind::RegularFile, 128, blake3),
+                "e1",
+            );
+            let e2 = must_ok(
+                MinimalEntry::try_new("SHA256SUMS", EntryKind::RegularFile, 64, blake3),
+                "e2",
+            );
+            let manifest = must_ok(
+                AttestedBuildManifest::try_new(
+                    AttestedManifestInput {
+                        repo,
+                        commit_sha: SAMPLE_SHA,
+                        workflow_ref: wf.as_str(),
+                        target_triple: host_target,
+                        blaze_version: "0.2-dev",
+                        package: bin,
+                        bin,
+                        artifact_kind: ArtifactKind::StandaloneAot,
+                        bundle_blake3: blake3,
+                        slsa_predicate_digest: predicate,
+                    },
+                    &[e0, e1, e2],
+                ),
+                "manifest",
+            );
+            let attestation = must_ok(
+                OidcSlsaAttestation::try_new(OidcSlsaInput {
+                    oidc_issuer: GITHUB_OIDC_ISSUER,
+                    predicate_type: SLSA_PROVENANCE_PREDICATE_V1,
+                    repo,
+                    commit_sha: SAMPLE_SHA,
+                    workflow_ref: wf.as_str(),
+                    target_triple: host_target,
+                    subject_sha256: sha256,
+                    subject_blake3: blake3,
+                    slsa_predicate_digest: predicate,
+                }),
+                "attestation",
+            );
+            let mut wire_payload = attested_bytes.to_vec();
+            if tamper && !wire_payload.is_empty() {
+                wire_payload[0] ^= 0x01;
+            }
+            let hdr = PrebuiltEnvelopeHeader {
+                manifest,
+                attestation,
+                stream_mode: mode,
+                boot_stream_url: must_ok(copy_fixed_url(boot_url), "boot url"),
+                header_url: must_ok(copy_fixed_url(hdr_url), "hdr url"),
+                payload_url: must_ok(copy_fixed_url(pay_url), "pay url"),
+                monorepo_index_url: FixedString::new(),
+            };
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            with_brand(|brand| {
+                let ba = BrandedAlloc::new(alloc, brand);
+                let encoded = LinearGuard::new(
+                    must_ok(encode_prebuilt_envelope(&hdr, wire_payload.as_slice(), &ba), "encode bzpa"),
+                    |v: UnmanagedVec<'_, u8>| v.free(&ba),
+                );
+                encoded.as_slice().to_vec()
+            })
+        };
+
+        let boot_stream_url = must_ok(
+            format_boot_stream_url(
+                origin_url.as_str(),
+                "indexable-inc/live-boot",
+                "live-boot",
+                host_target,
+            ),
+            "boot stream url",
+        );
+        let mut swarm_hdr_url = FixedString::<MAX_URL_BYTES>::new();
+        let _ = swarm_hdr_url.str(origin_url.as_str()).str("/bundle/").str(swarm_hdr_name.as_str());
+        let mut swarm_bin_url = FixedString::<MAX_URL_BYTES>::new();
+        let _ = swarm_bin_url.str(origin_url.as_str()).str("/bundle/").str(swarm_bin_name.as_str());
+
+        // Scenario A: BZBT01 envelope carries small attested descriptor bytes while `boot_stream_url`
+        // points at the live loopback HTTP `.bzst01.boot` endpoint so `BootStreamSession` fetches
+        // it live over HTTP!
+        let boot_env_bytes = make_envelope(
+            "indexable-inc/live-boot",
+            "live-boot",
+            PrebuiltStreamMode::BootStreamBzbt01,
+            boot_stream_url.as_str(),
+            "",
+            boot_stream_url.as_str(),
+            b"attested-boot-stream-descriptor",
+            false,
+        );
+        // Scenario B: BZST01 envelope points at live loopback `.bzst01.hdr` + `.bzst01.bin` + P2P
+        // `/v1/chunk/<64-hex>` served by the loopback peer!
+        let swarm_env_bytes = make_envelope(
+            "indexable-inc/live-swarm",
+            "live-swarm",
+            PrebuiltStreamMode::StreamBundleBzst01,
+            "",
+            swarm_hdr_url.as_str(),
+            swarm_bin_url.as_str(),
+            swarm_hdr_bytes.as_slice(),
+            false,
+        );
+        // Scenario C: 1-bit tampered BZPA01 envelope -> MUST abort with SecurityRefusal!
+        let tamper_env_bytes = make_envelope(
+            "indexable-inc/live-tamper",
+            "live-tamper",
+            PrebuiltStreamMode::StandaloneBinary,
+            "",
+            "",
+            "",
+            b"tampered-attested-payload",
+            true,
+        );
+
+        let mut boot_att_path = FixedString::<256>::new();
+        let _ = boot_att_path
+            .str("/v1/artifacts/indexable-inc/live-boot/")
+            .str(SAMPLE_SHA)
+            .str("/")
+            .str(host_target)
+            .str("/live-boot/attestation.bzpa");
+        let mut swarm_att_path = FixedString::<256>::new();
+        let _ = swarm_att_path
+            .str("/v1/artifacts/indexable-inc/live-swarm/")
+            .str(SAMPLE_SHA)
+            .str("/")
+            .str(host_target)
+            .str("/live-swarm/attestation.bzpa");
+        let mut tamper_att_path = FixedString::<256>::new();
+        let _ = tamper_att_path
+            .str("/v1/artifacts/indexable-inc/live-tamper/")
+            .str(SAMPLE_SHA)
+            .str("/")
+            .str(host_target)
+            .str("/live-tamper/attestation.bzpa");
+        let mut boot_stream_path = FixedString::<256>::new();
+        let _ = boot_stream_path
+            .str("/v1/stream/indexable-inc/live-boot/live-boot-")
+            .str(host_target)
+            .str(".bzst01.boot");
+        let mut swarm_hdr_path = FixedString::<256>::new();
+        let _ = swarm_hdr_path.str("/bundle/").str(swarm_hdr_name.as_str());
+        let mut swarm_bin_path = FixedString::<256>::new();
+        let _ = swarm_bin_path.str("/bundle/").str(swarm_bin_name.as_str());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let att_hits = Arc::new(AtomicUsize::new(0));
+        let boot_hits = Arc::new(AtomicUsize::new(0));
+        let peer_chunk_hits = Arc::new(AtomicUsize::new(0));
+
+        let stop_srv = Arc::clone(&stop);
+        let att_hits_srv = Arc::clone(&att_hits);
+        let boot_hits_srv = Arc::clone(&boot_hits);
+        let peer_chunk_hits_srv = Arc::clone(&peer_chunk_hits);
+        let chunks_dir_swarm = bundle_dir_swarm.join("chunks");
+
+        let server_thread = std::thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream_res else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut req_buf) else { continue };
+                if n == 0 {
+                    continue;
+                }
+                let Ok(head) = core::str::from_utf8(&req_buf[..n]) else { continue };
+                let Some(path) = head.lines().next().and_then(|l| l.split(' ').nth(1)) else {
+                    continue;
+                };
+                let range_hdr = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("range") { Some(v.trim()) } else { None }
+                });
+
+                let mut send_reply = |status_line: &str, body: &[u8], extra_hdr: Option<&str>| {
+                    let mut hdr_str = FixedString::<256>::new();
+                    let _ = hdr_str
+                        .str("HTTP/1.1 ")
+                        .str(status_line)
+                        .str("\r\nContent-Length: ")
+                        .int(body.len())
+                        .str("\r\nConnection: close\r\n");
+                    if let Some(ex) = extra_hdr {
+                        let _ = hdr_str.str(ex).str("\r\n");
+                    }
+                    let _ = hdr_str.str("\r\n");
+                    let _ = stream.write_all(hdr_str.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                };
+
+                if path == boot_att_path.as_str() {
+                    att_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    send_reply("200 OK", boot_env_bytes.as_slice(), None);
+                } else if path == swarm_att_path.as_str() {
+                    att_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    send_reply("200 OK", swarm_env_bytes.as_slice(), None);
+                } else if path == tamper_att_path.as_str() {
+                    att_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    send_reply("200 OK", tamper_env_bytes.as_slice(), None);
+                } else if path == boot_stream_path.as_str() {
+                    boot_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    send_reply("200 OK", boot_bytes.as_slice(), None);
+                } else if path == swarm_hdr_path.as_str() {
+                    send_reply("200 OK", swarm_hdr_bytes.as_slice(), None);
+                } else if path == swarm_bin_path.as_str() {
+                    if let Some(r) = range_hdr.and_then(|v| v.strip_prefix("bytes="))
+                        && let Some((a, b)) = r.split_once('-')
+                        && let (Ok(first), Ok(last)) = (a.parse::<usize>(), b.parse::<usize>())
+                        && first < swarm_bin_bytes.len()
+                    {
+                        let end = last.saturating_add(1).min(swarm_bin_bytes.len());
+                        let slice = &swarm_bin_bytes[first..end];
+                        let mut cr = FixedString::<128>::new();
+                        let _ = cr
+                            .str("Content-Range: bytes ")
+                            .int(first)
+                            .str("-")
+                            .int(end.saturating_sub(1))
+                            .str("/")
+                            .int(swarm_bin_bytes.len());
+                        send_reply("206 Partial Content", slice, Some(cr.as_str()));
+                    } else {
+                        send_reply("200 OK", swarm_bin_bytes.as_slice(), None);
+                    }
+                } else if let Some(hex) = path.strip_prefix("/v1/chunk/") {
+                    peer_chunk_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    let mut fname = FixedString::<96>::new();
+                    let _ = fname.str(hex).str(".blzchk");
+                    match std::fs::read(chunks_dir_swarm.join(fname.as_str())) {
+                        Ok(chunk_data) => send_reply("200 OK", chunk_data.as_slice(), None),
+                        Err(_) => send_reply("404 Not Found", &[], None),
+                    }
+                } else {
+                    send_reply("404 Not Found", &[], None);
+                }
+            }
+        });
+
+        let home_str = home_dir.to_str().expect("utf8 home");
+        let home = must_ok(crate::store::Home::of(&cx, &fs, Some(home_str)), "open e2e home");
+        let lent = must_ok(
+            home.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 777 }, heap.alloc()),
+            "open e2e store",
+        );
+        let mut chunk_store = LocalCasChunkStore::new(&lent);
+        let mut transport = HttpStreamTransport::new(&clock, heap);
+        let mut flags = crate::Flags::empty();
+        flags.quiet = true;
+
+        // --- Scenario A: Live loopback HTTP BZBT01 -> BootStreamSession -> LocalCasChunkStore -> real OS launch! ---
+        let mut boot_spec_arg = FixedString::<160>::new();
+        let _ = boot_spec_arg.str("github:indexable-inc/live-boot@").str(SAMPLE_SHA);
+        let decision_a = must_ok(
+            resolve_for_run(
+                &cx,
+                &err,
+                Some(boot_spec_arg.as_str()),
+                None,
+                None,
+                None,
+                PrebuiltPolicy::PreferPrebuilt,
+                true,
+                false,
+                Some(&net),
+                Some(origin_url.as_str()),
+                None,
+                &mut transport,
+                Some(&mut chunk_store),
+                &frame,
+            ),
+            "live loopback resolve_for_run (BZBT01) must succeed",
+        );
+
+        let LivePrebuiltDecision::RunVerifiedPrebuilt { source: src_a, artifact: art_a, plan: plan_a } = decision_a else {
+            panic!("expected RunVerifiedPrebuilt for Scenario A");
+        };
+        assert!(src_a == PrebuiltSource::IxEdgeR2);
+        assert_eq!(att_hits.load(Ordering::Relaxed), 1);
+
+        let (status_a, report_a) = must_ok(
+            execute_verified_prebuilt(
+                &cx,
+                &fs,
+                None,
+                &host,
+                &err,
+                Some(home_str),
+                &flags,
+                src_a,
+                &art_a,
+                &plan_a,
+                &[],
+                &mut transport,
+                &mut chunk_store,
+                &frame,
+            ),
+            "live execute_verified_prebuilt (BZBT01) must succeed",
+        );
+        assert!(status_a == Status::OK);
+        assert_eq!(boot_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(report_a.chunks_verified, emitted_boot.chunk_count);
+        assert_eq!(report_a.total_binary_bytes, u64::try_from(exe_payload.len()).unwrap_or(0));
+
+        // 2nd run of Scenario A: hits LocalCas with ZERO additional attestation HTTP requests!
+        let decision_a2 = must_ok(
+            resolve_for_run(
+                &cx,
+                &err,
+                Some(boot_spec_arg.as_str()),
+                None,
+                None,
+                None,
+                PrebuiltPolicy::PreferPrebuilt,
+                true,
+                false,
+                Some(&net),
+                Some(origin_url.as_str()),
+                None,
+                &mut transport,
+                Some(&mut chunk_store),
+                &frame,
+            ),
+            "2nd resolve_for_run must hit LocalCas",
+        );
+        let LivePrebuiltDecision::RunVerifiedPrebuilt { source: src_a2, .. } = decision_a2 else {
+            panic!("expected RunVerifiedPrebuilt on 2nd run");
+        };
+        assert!(src_a2 == PrebuiltSource::LocalCas);
+        assert_eq!(att_hits.load(Ordering::Relaxed), 1, "2nd run must hit LocalCas with 0 HTTP attestation requests");
+
+        // --- Scenario B: Live loopback HTTP BZST01 + `--peer` P2P swarm -> StreamExecDriver -> real OS launch! ---
+        let mut swarm_spec_arg = FixedString::<160>::new();
+        let _ = swarm_spec_arg.str("github:indexable-inc/live-swarm@").str(SAMPLE_SHA);
+        let decision_b = must_ok(
+            resolve_for_run(
+                &cx,
+                &err,
+                Some(swarm_spec_arg.as_str()),
+                None,
+                None,
+                None,
+                PrebuiltPolicy::PreferPrebuilt,
+                true,
+                false,
+                Some(&net),
+                Some(origin_url.as_str()),
+                None,
+                &mut transport,
+                Some(&mut chunk_store),
+                &frame,
+            ),
+            "live loopback resolve_for_run (BZST01 + P2P) must succeed",
+        );
+        let LivePrebuiltDecision::RunVerifiedPrebuilt { source: src_b, artifact: art_b, plan: plan_b } = decision_b else {
+            panic!("expected RunVerifiedPrebuilt for Scenario B");
+        };
+        assert!(src_b == PrebuiltSource::IxEdgeR2);
+
+        let erased_p = blaze_own::Erased::new(&frame);
+        let p_alloc = erased_p.handle();
+        let mut peers_vec: blaze_own::Vec<ConfiguredSwarmPeer, &Frame> = blaze_own::Vec::new_in(&frame);
+        with_brand(|brand| {
+            let ba = BrandedAlloc::new(p_alloc, brand);
+            let parsed = must_ok(
+                collect_configured_peers(&[origin_url.as_str()], None, &ba),
+                "parse loopback peer",
+            );
+            assert_eq!(parsed.len(), 1);
+            assert!(parsed.as_slice()[0].is_lan);
+            for &p in parsed.as_slice() {
+                peers_vec.push(p);
+            }
+            parsed.free(&ba);
+        });
+
+        // Use a fresh store for Scenario B so chunks MUST stream over the live P2P loopback peer!
+        let home_dir_b = root_path.join("home-swarm");
+        std::fs::create_dir_all(&home_dir_b).expect("create home-swarm");
+        let home_b_str = home_dir_b.to_str().expect("utf8 home-swarm");
+        let home_b = must_ok(crate::store::Home::of(&cx, &fs, Some(home_b_str)), "open home-swarm");
+        let lent_b = must_ok(
+            home_b.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 778 }, heap.alloc()),
+            "open store-swarm",
+        );
+        let mut chunk_store_b = LocalCasChunkStore::new(&lent_b);
+
+        let (status_b, report_b) = must_ok(
+            execute_verified_prebuilt(
+                &cx,
+                &fs,
+                None,
+                &host,
+                &err,
+                Some(home_b_str),
+                &flags,
+                src_b,
+                &art_b,
+                &plan_b,
+                peers_vec.as_slice(),
+                &mut transport,
+                &mut chunk_store_b,
+                &frame,
+            ),
+            "live execute_verified_prebuilt (BZST01 + P2P peer) must succeed",
+        );
+        assert!(status_b == Status::OK);
+        assert_eq!(report_b.chunks_verified, emitted_swarm.chunk_count);
+        assert_eq!(report_b.peer_count, 1);
+        assert!(peer_chunk_hits.load(Ordering::Relaxed) >= 1, "P2P loopback peer must serve chunks");
+
+        // --- Scenario C: Tampered attestation over live loopback HTTP MUST abort with SecurityRefusal! ---
+        let mut tamper_spec_arg = FixedString::<160>::new();
+        let _ = tamper_spec_arg.str("github:indexable-inc/live-tamper@").str(SAMPLE_SHA);
+        let err_c = must_err(
+            resolve_for_run(
+                &cx,
+                &err,
+                Some(tamper_spec_arg.as_str()),
+                None,
+                None,
+                None,
+                PrebuiltPolicy::PreferPrebuilt,
+                true,
+                false,
+                Some(&net),
+                Some(origin_url.as_str()),
+                None,
+                &mut transport,
+                Some(&mut chunk_store),
+                &frame,
+            ),
+            "tampered loopback attestation MUST abort with SecurityRefusal",
+        );
+        match err_c {
+            CliError::Prebuilt(msg) => {
+                assert!(msg.as_str().contains("SECURITY REFUSAL"), "expected SECURITY REFUSAL");
+            }
+            other => {
+                let _ = other;
+                panic!("expected CliError::Prebuilt for tampered attestation");
+            }
+        }
+
+        // Clean shutdown of loopback server & temp directories.
+        stop.store(true, Ordering::Release);
+        let mut wake_addr = FixedString::<64>::new();
+        let _ = wake_addr.str("127.0.0.1:").int(port);
+        let _ = TcpStream::connect(wake_addr.as_str());
+        let _ = server_thread.join();
+        drop(chunk_store);
+        drop(lent);
+        drop(chunk_store_b);
+        drop(lent_b);
+        let _ = std::fs::remove_dir_all(&root_path);
     }
 }

@@ -2463,6 +2463,7 @@ mod std_readiness_tests {
         ));
         let late = crate::opt::optimize_opt_midend(
             verify(func.view()).unwrap(),
+            None,
             MAC_ARM64,
             3,
             true,
@@ -3270,5 +3271,211 @@ block4 normal:
             assert_eq!(ret, base_ret, "{label}: isel's call returns what the baseline's does");
             assert_eq!(buf, base_buf, "{label}: isel's call writes what the baseline's does");
         }
+    }
+
+    #[test]
+    fn func_opt_midend_promotes_non_escaping_rust_alloc_to_stack_and_scalarizes() {
+        struct AllocNames;
+        impl Names for AllocNames {
+            fn name(&self, of: Outside) -> Option<blaze_tier::Named<'_>> {
+                match of {
+                    Outside::Func(0) => Some(blaze_tier::Named::C("__rust_alloc")),
+                    Outside::Func(1) => Some(blaze_tier::Named::C("__rust_dealloc")),
+                    _ => None,
+                }
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let func = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            let alloc_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::PTR)],
+            );
+            let dealloc_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[],
+            );
+            b.set_signature(sig);
+            let alloc_ref = b.reference(RefKind::Func, 0);
+            let dealloc_ref = b.reference(RefKind::Func, 1);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let sz = b.iconst(Ty::I64, 16);
+            let al = b.iconst(Ty::I64, 8);
+            let p = b.call(Flags::NONE, alloc_ref, alloc_sig, &[sz, al]);
+            b.store(Flags::NONE, x, p, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, y, p, 8, MemAttrs::aligned(3));
+            let lx = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+            let ly = b.load(Ty::I64, Flags::NONE, p, 8, MemAttrs::aligned(3));
+            b.call(Flags::NONE, dealloc_ref, dealloc_sig, &[p, sz, al]);
+            let sum = b.binary(Op::Add, Flags::NONE, lx, ly);
+            b.ret(&[sum]);
+            b.finish_checked().unwrap()
+        };
+
+        // Before: 2 heap calls + 2 stores + 2 loads.
+        let before = func.view();
+        assert_eq!((0..before.len()).filter(|&i| before.op(i) == Op::Call).count(), 2);
+
+        let staged = crate::opt::optimize_opt_midend(
+            verify(before).unwrap(),
+            Some(&AllocNames),
+            MAC_ARM64,
+            3,
+            true,
+            None,
+            crate::opt::Plant::None,
+            alloc,
+        )
+        .expect("mid-end optimizes non-escaping __rust_alloc");
+        let after = staged.view();
+        assert_eq!(
+            (0..after.len()).filter(|&i| after.op(i) == Op::Call).count(),
+            0,
+            "__rust_alloc and __rust_dealloc must be promoted and elided"
+        );
+        assert_eq!(
+            (0..after.len()).filter(|&i| matches!(after.op(i), Op::Load | Op::Store)).count(),
+            0,
+            "promoted stack slot must scalarize cleanly into SSA registers"
+        );
+
+        // Emit native AArch64 code (no allocator symbols even needed!) and run it!
+        let em = Optimizer::standalone()
+            .emit(verify(before).unwrap(), &AllocNames, MAC_ARM64, alloc)
+            .expect("Optimizer emits promoted function");
+        assert!(em.relocs.is_empty(), "zero external allocator relocs must remain");
+        let (ex, _) = load_exec(em);
+        let f: extern "C" fn(i64, i64) -> i64 = unsafe { ex.as_fn() };
+        assert_eq!(f(17, 25), 42);
+        assert_eq!(f(-100, 333), 233);
+    }
+
+    #[test]
+    fn func_opt_smart_tco_with_non_escaping_local_stack_slot_emits_tail_branch_and_rejects_escaping_slot() {
+        extern "C" fn helper_add(a: i64, b: i64) -> i64 {
+            a.wrapping_mul(3).wrapping_add(b)
+        }
+        struct HelperNames;
+        impl Names for HelperNames {
+            fn name(&self, of: Outside) -> Option<blaze_tier::Named<'_>> {
+                match of {
+                    Outside::Func(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("helper_add"))),
+                    _ => None,
+                }
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        // 1. Non-escaping local stack slot (`!view.slots.is_empty()`, volatile store+load keeps slot live)
+        //    followed by `r = call helper_add(loaded, y); return r` -> MUST get TCO (`b helper_add`)!
+        let non_escaping = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let helper = b.reference(RefKind::Func, 0);
+            let slot = b.slot(16, 3, SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let sp = b.slot_addr(slot);
+            b.store(Flags::VOLATILE, x, sp, 0, MemAttrs::aligned(3));
+            let loaded = b.load(Ty::I64, Flags::VOLATILE, sp, 0, MemAttrs::aligned(3));
+            let res = b.call(Flags::NONE, helper, sig, &[loaded, y]);
+            b.ret(&[res]);
+            b.finish_checked().unwrap()
+        };
+        let nv = non_escaping.view();
+        assert!(!nv.slots.is_empty());
+        assert!(!crate::opt::release_opts::any_slot_escapes(&nv, alloc));
+        let a64_tails = crate::opt::release_opts::detect_tail_calls(&nv, true, crate::Os::MacOs, alloc);
+        let x64_tails = crate::opt::release_opts::detect_tail_calls_x64(&nv, true, alloc);
+        let call_idx = (0..nv.len()).find(|&i| nv.op(i) == Op::Call).unwrap();
+        assert!(a64_tails[call_idx], "AArch64 detect_tail_calls must allow TCO with non-escaping local slot");
+        assert!(x64_tails[call_idx], "x86-64 detect_tail_calls_x64 must allow TCO with non-escaping local slot");
+
+        // Emit in DirectBl mode: must emit `Branch26` tail branch (`b` = opcode 0x1400_0000, NOT `bl` 0x9400_0000)!
+        let em_bl = Optimizer::for_export()
+            .emit(verify(nv).unwrap(), &HelperNames, MAC_ARM64, alloc)
+            .expect("DirectBl emits implicit tail call with non-escaping slot");
+        let b26 = em_bl
+            .relocs
+            .iter()
+            .find(|r| r.kind == blaze_tier::RelocKind::Branch26)
+            .expect("DirectBl implicit TCO must emit a Branch26 relocation");
+        let insn_at = usize::try_from(b26.at).unwrap();
+        let word = u32::from_le_bytes(em_bl.code[insn_at..insn_at + 4].try_into().unwrap());
+        assert_eq!(
+            word >> 26,
+            0x05,
+            "expected unconditional tail branch `b` (0x05), got opcode {:#x} (bl is 0x25)",
+            word >> 26
+        );
+
+        // Execute natively in GotSlot mode to verify exact runtime semantics!
+        let em_run = Optimizer::standalone()
+            .emit(verify(nv).unwrap(), &HelperNames, MAC_ARM64, alloc)
+            .expect("GotSlot emits function");
+        let (ex, ()) = load_exec_with_syms(em_run, &[(Symbol::of_name("helper_add"), helper_add as *const () as usize as u64)]);
+        let f: extern "C" fn(i64, i64) -> i64 = unsafe { ex.as_fn() };
+        assert_eq!(f(10, 7), 37);
+
+        // 2. Negative soundness control: passing `SlotAddr(slot)` directly into the tail call MUST
+        //    refuse implicit TCO (otherwise tearing down the frame leaves a dangling pointer!).
+        let escaping = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let callee_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let helper = b.reference(RefKind::Func, 0);
+            let slot = b.slot(16, 3, SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let sp = b.slot_addr(slot);
+            b.store(Flags::NONE, x, sp, 0, MemAttrs::aligned(3));
+            let res = b.call(Flags::NONE, helper, callee_sig, &[sp, x]);
+            b.ret(&[res]);
+            b.finish_checked().unwrap()
+        };
+        let ev = escaping.view();
+        assert!(crate::opt::release_opts::any_slot_escapes(&ev, alloc), "passing SlotAddr to call must be detected as escaping");
+        let esc_call_idx = (0..ev.len()).find(|&i| ev.op(i) == Op::Call).unwrap();
+        assert!(
+            !crate::opt::release_opts::detect_tail_calls(&ev, true, crate::Os::MacOs, alloc)[esc_call_idx],
+            "AArch64 TCO must refuse call taking local SlotAddr"
+        );
+        assert!(
+            !crate::opt::release_opts::detect_tail_calls_x64(&ev, true, alloc)[esc_call_idx],
+            "x86-64 TCO must refuse call taking local SlotAddr"
+        );
     }
 }

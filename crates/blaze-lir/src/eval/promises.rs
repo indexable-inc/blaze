@@ -41,6 +41,15 @@ pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {
             Some("`nuw` on a `ptr_add` (its promise is about the absolute address, which a run does not hold)")
         }
         Op::PtrAdd if flags.without(Flags::INBOUNDS) == Flags::NONE => None,
+        Op::Call
+        | Op::CallIndirect
+        | Op::Invoke
+        | Op::TailCall
+        | Op::TailCallIndirect
+            if flags.without(Flags::PURE) == Flags::NONE =>
+        {
+            None
+        }
         _ => Some("an instruction with flags"),
     }
 }

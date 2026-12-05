@@ -338,6 +338,7 @@ fn cert_scenario<'a>(
             pins: None,
             host: "",
             table: &blaze_build_script::probe::Table::EMPTY,
+            probes: None,
             ran: &ran,
             asked: &asked,
         },

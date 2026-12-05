@@ -676,4 +676,16 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::unused_dependency", Deny, "detects a dependency declared in `Cargo.toml` that contributes zero semantically resolved items, traits, macros, externs, or link inputs")
         .crate_level()
         .externally_loaded(),
+    l("blaze::manual_any_all_find", Warn, "detects imperative search and predicate-flag loops (`let mut found = false; for ... { if ... { found = true; break; } }` and `let mut res = None; ...`) where `.iter().any(...)`, `.all(...)`, or `.find(...)` / `.find_map(...)` belongs")
+        .externally_loaded(),
+    l("blaze::manual_map_filter_push", Warn, "detects imperative map-and-push or filter-and-push loops (`let mut out = Vec/AVec/FrameVec::new...; for x in xs { [if p(x) {] out.push(f(x)); [}] }`) where `.iter().filter(...).map(...).collect_in(...)` belongs")
+        .externally_loaded(),
+    l("blaze::manual_fold_reduce", Warn, "detects imperative scalar/monoid accumulator loops (excluding floats handled by `blaze::sequential_float_accum`) where `.iter().fold(...)` / `.sum()` / associative `reduce` exposes reduction semantics for vectorization")
+        .externally_loaded(),
+    l("blaze::temp_vec_between_loops", Warn, "detects allocating a temporary `Vec`/`AVec`/`FrameVec` populated in one `for` loop and immediately consumed linearly in the next `for` loop without later use, where fusing into a single lazy iterator pipeline avoids intermediate allocation")
+        .externally_loaded(),
+    l("blaze::impure_combinator_capture", Warn, "detects closures inside functional combinators (`.map`, `.filter`, `.filter_map`, `.any`, `.all`, `.find`) that mutate an outer `let mut` local, breaking purity, iterator fusion, and vectorization")
+        .externally_loaded(),
+    l("blaze::manual_option_result_combinator", Warn, "detects trivial 2-arm `match` expressions re-wrapping `Option` (`Some`/`None`) or `Result` (`Ok`/`Err`) with single-expression bodies and no early exits, where `.map(...)` or `.and_then(...)` belongs")
+        .externally_loaded(),
 ];

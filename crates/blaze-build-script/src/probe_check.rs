@@ -380,6 +380,13 @@ fn stem(path: &str) -> &str {
 }
 
 /// The names the snippet holds in quotes (`"NAME"`, an identifier between two quotes), sorted,
+/// each once: a superset of the literal names `env!` and `option_env!` read. Returns `None` when
+/// the snippet holds more than [`MOST_NAMES`] quoted names.
+pub fn needed_env_names<'a, 's>(source: &'s [u8], alloc: Alloc<'a>) -> Option<AVec<'a, &'s str>> {
+    quoted_names(source, alloc)
+}
+
+/// The names the snippet holds in quotes (`"NAME"`, an identifier between two quotes), sorted,
 /// each once: a superset of the literal names `env!` and `option_env!` read.
 fn quoted_names<'a, 's>(source: &'s [u8], alloc: Alloc<'a>) -> Option<AVec<'a, &'s str>> {
     let mut names: AVec<'a, &'s str> = Vec::new_in(alloc);
