@@ -324,6 +324,7 @@ fn main() {
         spawn_setting: Arc::clone(&setup.spawn),
         files_digest: None,
         deps_digest: None,
+        producer: None,
     };
     let units = &graph.units;
     let mut trees: BTreeMap<LockId, (Tree, ScriptRoot)> = BTreeMap::new();

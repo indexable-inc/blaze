@@ -2368,6 +2368,7 @@ fn member_script_files_digest<'a>(
     Ok(Some(blaze_own::String::from_str_in(hex.as_str(), alloc)))
 }
 
+#[expect(clippy::too_many_arguments, reason = "build-script module cache lookup takes store, crate coords, host, files digest, producer id, and alloc")]
 fn lookup_cached_build_script_module<'a>(
     store: &Path,
     name: &str,
@@ -2375,9 +2376,10 @@ fn lookup_cached_build_script_module<'a>(
     feats: &[&str],
     host: &str,
     files_digest: Option<&str>,
+    producer_id: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
-    match script_unit::module_of_native_files(store, name, version, feats, host, files_digest) {
+    match script_unit::module_of_native_files(store, name, version, feats, host, files_digest, Some(producer_id)) {
         Ok(Some(record_dir)) => {
             let digest = std::fs::read_to_string(record_dir.join("bin-sha256")).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(alloc);
@@ -2491,6 +2493,10 @@ fn ensure_build_script_unit(
         return Err(SelfCompileError::Failed(msg.as_str().into()));
     }
 
+    let producer_id = crate::producers::proc_macro_compiler_id(
+        producers.get::<blaze_ids::producer::Scripts>(),
+    );
+
     if let Some(cached) = lookup_cached_build_script_module(
         store,
         unit.name.as_str(),
@@ -2498,6 +2504,7 @@ fn ensure_build_script_unit(
         &feats,
         host,
         files_digest,
+        producer_id.as_str(),
         heap.alloc(),
     )? {
         return Ok(std::string::String::from(cached.as_str()));
@@ -2540,7 +2547,8 @@ fn ensure_build_script_unit(
         let _ = writeln!(id_text, "build-deps {hex}");
     }
     let _ = writeln!(id_text, "toolchain {}", blaze_toolchain::PINNED);
-    let _ = writeln!(id_text, "builder blaze-native");
+    let _ = writeln!(id_text, "{}{}", script_unit::PRODUCER_LINE_PREFIX, producer_id.as_str());
+    let _ = writeln!(id_text, "{}", script_unit::NATIVE_SELF_BUILDER_LINE);
 
     let key = sha256_hex(id_text.as_bytes());
     let bin_sha256 = sha256_hex(&built.bytes);
@@ -3144,6 +3152,9 @@ fn run_dep_build_script(
         }
         None => (None, None, SpawnSetting::off(), None),
     };
+    let producer_id = crate::producers::proc_macro_compiler_id(
+        producers.get::<blaze_ids::producer::Scripts>(),
+    );
     let setting = Setting {
         store,
         target: host,
@@ -3157,6 +3168,7 @@ fn run_dep_build_script(
         spawn_setting: Arc::new(spawn_setting),
         files_digest: files_digest.as_deref(),
         deps_digest: deps_digest.as_deref(),
+        producer: Some(producer_id.as_str()),
     };
     let mut side_cfg: AVec<'_, CfgAtom<'_>> = OwnVec::with_capacity_in(tc_cfg.len(), alloc);
     for (k, v) in tc_cfg {
@@ -6837,6 +6849,7 @@ mod tests {
             spawn_setting: std::sync::Arc::new(SpawnSetting::off()),
             files_digest: None,
             deps_digest: None,
+            producer: None,
         };
         let err = script_unit::outputs_given(
             &rt,
@@ -6855,5 +6868,130 @@ mod tests {
             matches!(err, UnitScriptError::Native(NativeUnitError::NoNativeSetting { ref package, .. }) if package == "ring 0.17.14"),
             "expected NoNativeSetting for ring 0.17.14, got: {err}"
         );
+    }
+
+    /// Causal regression for Issue #3075 (Rule 21, Rule 23):
+    /// Two distinct `ProducerId<Scripts>` (`old` vs `new`) publish to distinct content-addressed
+    /// keys under `<store>/build-script/modules/` and `lookup_cached_build_script_module` never
+    /// collides or reuses another producer's `builder blaze-native` build-script binary.
+    #[test]
+    fn build_script_module_cache_isolates_distinct_scripts_producers() {
+        use super::{PublishedSafety, lookup_cached_build_script_module, publish_build_script_module};
+        use blaze_proc_macro::module::sha256_hex;
+        use blaze_proc_macro::script_unit;
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let store = std::env::temp_dir().join(std::format!(
+            "blaze-issue-3075-bs-producer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&store);
+        let host = crate::graph::TRIPLE;
+
+        let prod_old = crate::producers::proc_macro_compiler_id(
+            blaze_ids::producer::Producers::for_tests(b"blaze-old-v1")
+                .get::<blaze_ids::producer::Scripts>(),
+        );
+        let prod_new = crate::producers::proc_macro_compiler_id(
+            blaze_ids::producer::Producers::for_tests(b"blaze-new-v2")
+                .get::<blaze_ids::producer::Scripts>(),
+        );
+        assert_ne!(prod_old, prod_new, "distinct Scripts producers must have distinct hex IDs");
+
+        let make_id_text = |producer: &str| {
+            std::format!(
+                "{}\nname serde\nversion 1.0.219\nfeatures default\ntarget {host}\ntoolchain {}\n{}{producer}\n{}\n",
+                script_unit::NATIVE_BOOTSTRAP_HEADER,
+                blaze_toolchain::PINNED,
+                script_unit::PRODUCER_LINE_PREFIX,
+                script_unit::NATIVE_SELF_BUILDER_LINE,
+            )
+        };
+        let id_old = make_id_text(prod_old.as_str());
+        let id_new = make_id_text(prod_new.as_str());
+        let key_old = sha256_hex(id_old.as_bytes());
+        let key_new = sha256_hex(id_new.as_bytes());
+        assert_ne!(key_old, key_new, "distinct producers must hash to distinct module store keys");
+
+        let sha_old = sha256_hex(b"old-script-bin");
+        let sha_new = sha256_hex(b"new-script-bin");
+        publish_build_script_module(
+            &store,
+            &key_old,
+            &id_old,
+            b"old-script-bin",
+            &sha_old,
+            PublishedSafety::NativeFfi,
+        )
+        .expect("publish old");
+
+        // Old hits its own cached binary; upgraded producer MUST miss cleanly.
+        let hit_old = lookup_cached_build_script_module(
+            &store,
+            "serde",
+            "1.0.219",
+            &["default"],
+            host,
+            None,
+            prod_old.as_str(),
+            alloc,
+        )
+        .expect("lookup old");
+        assert_eq!(hit_old.as_deref(), Some(sha_old.as_str()));
+
+        let miss_new = lookup_cached_build_script_module(
+            &store,
+            "serde",
+            "1.0.219",
+            &["default"],
+            host,
+            None,
+            prod_new.as_str(),
+            alloc,
+        )
+        .expect("lookup new before publish");
+        assert_eq!(
+            miss_new.as_deref(),
+            None,
+            "upgraded producer must NOT reuse older producer's `builder blaze-native` module"
+        );
+
+        // Publish upgraded producer alongside old: both hit their own binary with zero Ambiguous.
+        publish_build_script_module(
+            &store,
+            &key_new,
+            &id_new,
+            b"new-script-bin",
+            &sha_new,
+            PublishedSafety::NativeFfi,
+        )
+        .expect("publish new");
+        let hit_old_again = lookup_cached_build_script_module(
+            &store,
+            "serde",
+            "1.0.219",
+            &["default"],
+            host,
+            None,
+            prod_old.as_str(),
+            alloc,
+        )
+        .expect("lookup old with both present");
+        let hit_new = lookup_cached_build_script_module(
+            &store,
+            "serde",
+            "1.0.219",
+            &["default"],
+            host,
+            None,
+            prod_new.as_str(),
+            alloc,
+        )
+        .expect("lookup new with both present");
+        assert_eq!(hit_old_again.as_deref(), Some(sha_old.as_str()));
+        assert_eq!(hit_new.as_deref(), Some(sha_new.as_str()));
+
+        let _ = std::fs::remove_dir_all(&store);
     }
 }

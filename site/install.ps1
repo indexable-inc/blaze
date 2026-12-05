@@ -24,8 +24,9 @@
       BLAZE_CHANNEL         'stable' (default) or 'canary'
       BLAZE_VERSION         Specific release version (e.g. '0.2' or 'v0.2.0')
       BLAZE_HOME            Installation root (default: %USERPROFILE%\.blaze)
-      BLAZE_ARCHIVE         Local .zip or .tar.gz release archive to install directly
+      BLAZE_ARCHIVE         Local .zip, .tar.gz, or .tar.xz release archive to install directly
       BLAZE_NO_TOOLCHAIN    Set to '1' to skip initial toolchain warm-up
+      BLAZE_NO_COMPLETIONS  Set to '1' to skip installing shell completions
 
 .NOTES
     Windows (x86_64 & ARM64) tracking and community support:
@@ -41,7 +42,9 @@ param(
     [ValidateSet('releases', 'github')]
     [string]$Source = $(if ($env:BLAZE_RELEASE_SOURCE) { $env:BLAZE_RELEASE_SOURCE } else { 'releases' }),
     [switch]$NoToolchain,
-    [switch]$NoPathUpdate
+    [switch]$NoCompletions,
+    [switch]$NoPathUpdate,
+    [switch]$Yes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,7 +58,14 @@ $Repo = if ($env:BLAZE_REPO) { $env:BLAZE_REPO } else { 'indexable-inc/blaze' }
 $Releases = if ($env:BLAZE_RELEASES) { $env:BLAZE_RELEASES.TrimEnd('/') } else { 'https://blaze-releases.ix.dev' }
 $ArchiveOverride = $env:BLAZE_ARCHIVE
 $SkipToolchain = $NoToolchain.IsPresent -or ($env:BLAZE_NO_TOOLCHAIN -eq '1')
+$SkipCompletions = $NoCompletions.IsPresent -or ($env:BLAZE_NO_COMPLETIONS -eq '1')
+$null = $Yes
 $IsVerbose = ($VerbosePreference -ne 'SilentlyContinue')
+
+function Write-Utf8NoBom([string]$FilePath, [string]$Text) {
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($FilePath, $Text, $Utf8NoBom)
+}
 
 function Fail([string]$Headline, [string]$Detail = '') {
     Write-Host "error: $Headline" -ForegroundColor Red
@@ -201,7 +211,7 @@ try {
         }
 
         $Sums = Parse-Sha256Sums (Get-Content -LiteralPath $SumsPath -Raw)
-        $Candidates = @("blaze-$Tag-$Target.zip", "blaze-$Tag-$Target.tar.gz")
+        $Candidates = @("blaze-$Tag-$Target.zip", "blaze-$Tag-$Target.tar.xz", "blaze-$Tag-$Target.tar.gz")
         $WantHash = ''
         foreach ($cand in $Candidates) {
             if ($Sums.ContainsKey($cand)) {
@@ -271,19 +281,39 @@ try {
             $Shown = "$Shown (canary)"
         }
         Write-Host "Installing $Shown for $Machine..."
+        $WantHash = ''
         Step "downloading checksum $ShaUrl"
         try {
             Invoke-WebRequest -Uri $ShaUrl -OutFile $ShaPath -Headers $Headers -UseBasicParsing -TimeoutSec 60
+            $ShaText = (Get-Content -LiteralPath $ShaPath -Raw).Trim()
+            if ($ShaText -match '^([0-9a-fA-F]{64})\b') {
+                $WantHash = $Matches[1].ToLowerInvariant()
+            } else {
+                Fail "unexpected SHA-256 file format in $ShaName." $ShaText
+            }
         } catch {
-            Fail "blaze release $Tag has no GitHub Releases build for $Machine ($AssetName)." `
-                "Check https://github.com/$Repo/releases/tag/$Tag or follow https://github.com/$Repo/issues/1389."
-        }
-
-        $ShaText = (Get-Content -LiteralPath $ShaPath -Raw).Trim()
-        if ($ShaText -match '^([0-9a-fA-F]{64})\b') {
-            $WantHash = $Matches[1].ToLowerInvariant()
-        } else {
-            Fail "unexpected SHA-256 file format in $ShaName." $ShaText
+            # Also check combined SHA256SUMS (matching release.yaml layout).
+            $SumsUrl = "$BaseUrl/SHA256SUMS"
+            $SumsPath = Join-Path $TempDir 'SHA256SUMS'
+            Step "trying $SumsUrl"
+            try {
+                Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath -Headers $Headers -UseBasicParsing -TimeoutSec 60
+            } catch {
+                Fail "blaze release $Tag has no GitHub Releases build for $Machine ($AssetName)." `
+                    "Check https://github.com/$Repo/releases/tag/$Tag or follow https://github.com/$Repo/issues/1389."
+            }
+            $Sums = Parse-Sha256Sums (Get-Content -LiteralPath $SumsPath -Raw)
+            foreach ($cand in @("blaze-$Tag-$Target.zip", "blaze-$Tag-$Target.tar.xz", "blaze-$Tag-$Target.tar.gz")) {
+                if ($Sums.ContainsKey($cand)) {
+                    $AssetName = $cand
+                    $WantHash = $Sums[$cand]
+                    break
+                }
+            }
+            if (-not $WantHash) {
+                Fail "blaze release $Tag has no GitHub Releases build for $Machine ($Target)." `
+                    "Check https://github.com/$Repo/releases/tag/$Tag or follow https://github.com/$Repo/issues/1389."
+            }
         }
 
         $AssetUrl = "$BaseUrl/$AssetName"
@@ -418,6 +448,9 @@ try {
         } else {
             ''
         }
+        if ($null -eq $ConfigText) {
+            $ConfigText = ''
+        }
         $HasChannel = ($ConfigText -match '(?m)^[ \t]*update[ \t]*\.[ \t]*channel[ \t]*=') -or
             ($ConfigText -match '(?ms)^[ \t]*\[[ \t]*update[ \t]*\][ \t]*(#[^\r\n]*)?\r?\n(?:(?![ \t]*\[)[^\r\n]*\r?\n)*?[ \t]*channel[ \t]*=')
         if (-not $HasChannel) {
@@ -425,12 +458,14 @@ try {
                 $Updated = [regex]::Replace(
                     $ConfigText,
                     '(?m)^([ \t]*\[[ \t]*update[ \t]*\][ \t]*(?:#[^\r\n]*)?)$',
-                    "`$1`r`nchannel = `"canary`"",
+                    "`$1`nchannel = `"canary`"",
                     1
                 )
-                Set-Content -LiteralPath $ConfigPath -Value $Updated -Encoding utf8 -NoNewline
+                Write-Utf8NoBom -FilePath $ConfigPath -Text $Updated
             } else {
-                Add-Content -LiteralPath $ConfigPath -Value "`r`n[update]`r`nchannel = `"canary`"" -Encoding utf8
+                $Prefix = if ($ConfigText.Length -gt 0 -and -not $ConfigText.EndsWith("`n")) { "`n" } else { '' }
+                $Sep = if ($ConfigText.Length -gt 0) { "`n" } else { '' }
+                Write-Utf8NoBom -FilePath $ConfigPath -Text ($ConfigText + $Prefix + $Sep + "[update]`nchannel = `"canary`"`n")
             }
             Step "blaze update follows canary: [update] channel in $ConfigPath"
         }
@@ -462,14 +497,65 @@ try {
         Step 'Rust (the nightly blaze pins) is downloaded at the first build'
     } else {
         Step 'checking toolchain via blaze.exe toolchain'
-        & $BlazeExe toolchain | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            Fail 'blaze is installed, but the Rust it builds with could not be prepared; the first build tries again.'
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $TcOut = (& $BlazeExe toolchain 2>&1 | Out-String).Trim()
+            $TcCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $PrevEap
         }
+        if ($TcCode -ne 0) {
+            Fail 'blaze is installed, but the Rust it builds with could not be prepared; the first build tries again.' $TcOut
+        }
+        if ($TcOut) {
+            Step $TcOut
+        }
+    }
+
+    if (-not $SkipCompletions) {
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $BlazeExe completions --install 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Step 'installed shell completions'
+            }
+        } catch {
+            # Best-effort, matching site/install.sh.
+        } finally {
+            $ErrorActionPreference = $PrevEap
+        }
+    }
+
+    # Check for MSVC C/C++ build tools (cl.exe or vswhere.exe), matching install.sh's cc check.
+    $LinkerNote = ''
+    $HasMsvc = $null -ne (Get-Command cl.exe -ErrorAction SilentlyContinue)
+    if (-not $HasMsvc -and ${env:ProgramFiles(x86)}) {
+        $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $VsWhere -PathType Leaf) {
+            $PrevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $VsInstall = (& $VsWhere -latest -products * -requiresAny -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath 2>$null | Out-String).Trim()
+            } finally {
+                $ErrorActionPreference = $PrevEap
+            }
+            if ($VsInstall) {
+                $HasMsvc = $true
+            }
+        }
+    }
+    if (-not $HasMsvc) {
+        $LinkerNote = "Native C/C++ crates need Visual Studio Build Tools (MSVC). Install them if needed:`n`n    winget install Microsoft.VisualStudio.2022.BuildTools"
     }
 
     Write-Host ''
     Write-Host "$Shown is installed at $BlazeExe" -ForegroundColor Green
+    if ($LinkerNote) {
+        Write-Host ''
+        Write-Host $LinkerNote
+    }
     if ($PathUpdated) {
         Write-Host "Added $BinDir to your user PATH. Open a new terminal for PATH changes to apply everywhere."
     }

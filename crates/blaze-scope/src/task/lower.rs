@@ -194,6 +194,40 @@ impl Target<'static> {
         target_features: &["fxsr", "sse", "sse2"],
     };
 
+    /// `x86_64-pc-windows-msvc`, a dev build (from pinned `rustc --print cfg`).
+    pub const X86_64_PC_WINDOWS_MSVC: Target<'static> = Target {
+        os: "windows",
+        arch: "x86_64",
+        family: "windows",
+        pointer_width: "64",
+        endian: "little",
+        env: "msvc",
+        vendor: "pc",
+        debug_assertions: true,
+        reliable_f16: true,
+        reliable_f128: true,
+        reliable_f128_math: false,
+        atomic_widths: &["8", "16", "32", "64", "128", "ptr"],
+        target_features: &["cmpxchg16b", "fxsr", "lahfsahf", "sse", "sse2", "sse3", "x87"],
+    };
+
+    /// `aarch64-pc-windows-msvc`, a dev build (from pinned `rustc --print cfg`).
+    pub const AARCH64_PC_WINDOWS_MSVC: Target<'static> = Target {
+        os: "windows",
+        arch: "aarch64",
+        family: "windows",
+        pointer_width: "64",
+        endian: "little",
+        env: "msvc",
+        vendor: "pc",
+        debug_assertions: true,
+        reliable_f16: true,
+        reliable_f128: true,
+        reliable_f128_math: false,
+        atomic_widths: &["8", "16", "32", "64", "128", "ptr"],
+        target_features: &["neon"],
+    };
+
     /// The host's own target.
     pub const fn host() -> Target<'static> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -207,6 +241,14 @@ impl Target<'static> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             Self::X86_64_UNKNOWN_LINUX_GNU
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            Self::X86_64_PC_WINDOWS_MSVC
+        }
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        {
+            Self::AARCH64_PC_WINDOWS_MSVC
         }
     }
 }

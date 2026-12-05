@@ -5413,8 +5413,7 @@ mod native_tests {
         use bstd::procs::{By, CommandInterrupt, CommandInterruptOpts};
 
         // Ensure SIGINT starts as SIG_DFL (e.g. if an older test runner spawned us with SIG_IGN).
-        // SAFETY: SIG_DFL is always valid for SIGINT.
-        let _ = unsafe { sig::set_action(sig::SIGINT, &sig::sigaction::DEFAULT) };
+        let _ = sig::reset_default(sig::SIGINT);
 
         let Ok(cmd) = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }) else {
             panic!("install CommandInterrupt");
@@ -6290,8 +6289,7 @@ mod zero_spawn_tests {
         use bstd::procs::{CommandInterrupt, CommandInterruptOpts};
 
         // Ensure SIGINT starts as SIG_DFL (e.g. if an older test runner spawned us with SIG_IGN).
-        // SAFETY: SIG_DFL is always valid for SIGINT.
-        let _ = unsafe { sig::set_action(sig::SIGINT, &sig::sigaction::DEFAULT) };
+        let _ = sig::reset_default(sig::SIGINT);
 
         const TOTAL: u32 = 8;
         const WIDTH: u32 = 2;
@@ -6893,72 +6891,17 @@ mod process_per_test_tests {
     use blaze_core::sim::{Faults, Sim};
     use blaze_run::plan::{Asked, Config, FailFast, Filter, Ignored, ShouldPanic};
     use blaze_run::zygote::ProcessMode;
-    use blaze_sys::posix::{io as sys_io, proc as sys_proc, signal as sys_sig};
+    use blaze_sys::posix::proc as sys_proc;
 
     use super::*;
 
-    /// Pre-warms every JIT slot used on the child side of `fork()`, then forks a real OS child
-    /// process that swaps `counter` to `42`, writes `[prev, after]` to its pipe, and terminates
-    /// cleanly via an already-warm `raise_signal(SIGKILL)` without touching any uncompiled slot.
-    fn probe_static_in_forked_child(counter: &AtomicUsize) -> (u8, u8) {
-        let (rd, wr) = match sys_io::pipe() {
+    /// Forks a real OS child process that swaps `counter` to `42` and returns `(prev, after)`
+    /// via `blaze_sys::posix::proc::fork_atomic_swap` without touching any uncompiled JIT slot.
+    fn probe_static_in_forked_child(counter: &AtomicUsize) -> (usize, usize) {
+        match sys_proc::fork_atomic_swap(counter, 42) {
             Ok(pair) => pair,
-            Err(err) => panic!("pipe failed: {err:?}"),
-        };
-        // Pre-warm every function called in the forked child before `fork()` (lazy slot JIT).
-        let wr_fd = wr.fd();
-        let _ = sys_io::write(wr_fd, &[]);
-        let _ = sys_sig::raise_signal(0);
-        let init = counter.load(Ordering::SeqCst);
-        let _ = counter.swap(init, Ordering::SeqCst);
-
-        #[cfg(target_os = "macos")]
-        let pid = {
-            // SAFETY: child executes only pre-warmed async-signal-safe syscalls and atomics.
-            let pid = unsafe { sys_proc::fork() };
-            assert!(pid >= 0, "fork failed");
-            pid
-        };
-        #[cfg(target_os = "linux")]
-        let pid = {
-            // SAFETY: child executes only pre-warmed async-signal-safe syscalls and atomics.
-            match unsafe { sys_proc::fork() } {
-                Ok(blaze_sys::linux::Cloned::Child) => 0,
-                Ok(blaze_sys::linux::Cloned::Parent(pid)) => pid,
-                Err(err) => panic!("fork failed: {err:?}"),
-            }
-        };
-        if pid == 0 {
-            let prev = counter.swap(42, Ordering::SeqCst);
-            let after = counter.load(Ordering::SeqCst);
-            let tag = [prev as u8, after as u8];
-            let _ = sys_io::write(wr_fd, &tag);
-            let _ = sys_sig::raise_signal(sys_sig::SIGKILL);
-            loop {}
+            Err(err) => panic!("fork_atomic_swap failed: {err:?}"),
         }
-        drop(wr);
-        let mut buf = [0u8; 8];
-        let mut got = 0usize;
-        while got < 2 {
-            let Some(dst) = buf.get_mut(got..) else { break };
-            match sys_io::read(rd.fd(), dst) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(blaze_sys::Errno::Intr) => continue,
-                Err(err) => panic!("read child pipe failed: {err:?}"),
-            }
-        }
-        drop(rd);
-        let _ = loop {
-            match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
-                Ok(Some((_, status))) => break status,
-                Ok(None) => continue,
-                Err(blaze_sys::Errno::Intr) => continue,
-                Err(err) => panic!("wait_pid failed: {err:?}"),
-            }
-        };
-        assert_eq!(got, 2, "forked child must write [prev, after]");
-        (buf[0], buf[1])
     }
 
     /// Runs `script` in a real isolated OS child process (`/bin/sh -c`) via `bstd::procs::Spawner`,
@@ -7208,7 +7151,7 @@ mod process_per_test_tests {
                 //    it observed BEFORE mutating; sibling child must also observe 0!
                 let (prev, after) = probe_static_in_forked_child(&SHARED_STATIC);
                 if let Some(slot) = self.seen_before.get(usize::try_from(row).unwrap_or(usize::MAX)) {
-                    slot.set(usize::from(prev));
+                    slot.set(prev);
                 }
                 assert_eq!(after, 42, "child {row} must see its own static mutation");
                 // 2. Real spawned child process mutates an environment variable and cwd in row 0;

@@ -63,10 +63,6 @@ blaze-proc-macro = { workspace = true, optional = true }
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# examples/names.rs `--procs`: the proc-macro runner (its hook) and the definition types.
-blaze-proc-macro = { workspace = true, features = ["runtime"] }
-# examples/names.rs: the registration (src/procs.rs) behind its feature.
-blaze-world = { workspace = true, features = ["procs-run"] }
 blaze-expand.workspace = true
 # examples/names.rs: every producer's id (D105).
 blaze-ids.workspace = true
@@ -74,6 +70,12 @@ blaze-ids.workspace = true
 blaze-file-items.workspace = true
 # examples/names.rs: home toolchain shelf path (`blaze_paths::home::TOOLCHAIN`).
 blaze-paths.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# examples/names.rs `--procs`: the proc-macro runner (its hook) and the definition types.
+blaze-proc-macro = { workspace = true, features = ["runtime"] }
+# examples/names.rs: the registration (src/procs.rs) behind its feature.
+blaze-world = { workspace = true, features = ["procs-run"] }
 
 [lints]
 workspace = true

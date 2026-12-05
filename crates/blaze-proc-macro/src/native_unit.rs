@@ -37,7 +37,6 @@ use crate::{
         NOT_A_FILE, Read, Tree, TreeRead, answer_now,
         dep_mount::{self, DepProducer, native::LayError},
     },
-    script_unit::module_of_native,
 };
 
 /// The deployment target every native script compiles for: its one home is blaze-build-script
@@ -919,7 +918,7 @@ pub fn native_outputs<'a>(
 
     // The host binary the interim builder made with exactly the unit's features.
     let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-    let module = crate::script_unit::module_of_native_files(setting.store, name, version, &features, setting.host, setting.files_digest).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
+    let module = crate::script_unit::module_of_native_files(setting.store, name, version, &features, setting.host, setting.files_digest, setting.producer).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
         package: pkg(),
         features: features.iter().map(|f| (*f).to_owned()).collect(),
         store: setting.store.display().to_string(),
@@ -1924,6 +1923,7 @@ mod tests {
             spawn_setting: std::sync::Arc::new(crate::spawn_route::SpawnSetting::off()),
             files_digest: None,
             deps_digest: None,
+            producer: None,
         };
 
         assert_eq!(placed(&graph, UnitId(0), Mode::Build, alloc), Runner::Native { because: UnitId(1) });

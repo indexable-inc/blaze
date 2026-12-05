@@ -16,7 +16,11 @@ use core::panic::Location;
 use core::sync::atomic::Ordering;
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::sync::Once;
-use std::{env, fs::File, os::unix::fs::FileExt};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
+use std::{env, fs::File, io};
 
 use crate::board::{
     self, BoardError, CaseOrigin, Declared, Ending, Page, PageError, Plan, Seeds, Shape, Tally,
@@ -642,6 +646,68 @@ struct FilePage {
     file: File,
 }
 
+#[cfg(unix)]
+#[expect(
+    blaze::std_use,
+    reason = "the board is a descriptor the runner gave: a positioned write is the one way to it without unsafe code, which this crate forbids"
+)]
+fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    file.write_all_at(bytes, offset)
+}
+
+#[cfg(windows)]
+#[expect(
+    blaze::std_use,
+    reason = "the board is a handle the runner gave: a positioned seek_write is the one way to it without unsafe code, which this crate forbids"
+)]
+fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let written = file.seek_write(bytes, offset)?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer to case board",
+            ));
+        }
+        bytes = &bytes[written..];
+        offset = offset
+            .checked_add(written as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[expect(
+    blaze::std_use,
+    reason = "the board is a descriptor the runner gave: a positioned read is the one way to it without unsafe code, which this crate forbids"
+)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+#[expect(
+    blaze::std_use,
+    reason = "the board is a handle the runner gave: a positioned seek_read is the one way to it without unsafe code, which this crate forbids"
+)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let read = file.seek_read(buf, offset)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer from case board",
+            ));
+        }
+        buf = &mut buf[read..];
+        offset = offset
+            .checked_add(read as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
+    }
+    Ok(())
+}
+
 impl Page for FilePage {
     #[expect(
         blaze::std_use,
@@ -650,7 +716,7 @@ impl Page for FilePage {
     fn put(&mut self, at: usize, bytes: &[u8]) -> Result<(), PageError> {
         let refused = |os: Option<i32>| PageError { at, len: bytes.len(), os };
         let Ok(offset) = u64::try_from(at) else { return Err(refused(None)) };
-        self.file.write_all_at(bytes, offset).map_err(|error| refused(error.raw_os_error()))
+        write_all_at(&self.file, bytes, offset).map_err(|error| refused(error.raw_os_error()))
     }
 }
 
@@ -717,7 +783,7 @@ fn check_on_board<O: Outcome>(
     };
     let mut head = [0u8; board::HEADER];
     let head_len = page_len.min(board::HEADER);
-    if let Err(error) = file.read_exact_at(&mut head[..head_len], 0) {
+    if let Err(error) = read_exact_at(&file, &mut head[..head_len], 0) {
         board_refused("its header did not read", &error);
     }
     let shape = match Shape::open(&head[..head_len], page_len) {
@@ -725,7 +791,7 @@ fn check_on_board<O: Outcome>(
         Err(error) => board_refused("its header", &error),
     };
     let mut front = vec![0u8; shape.tape_at()];
-    if let Err(error) = file.read_exact_at(&mut front, 0) {
+    if let Err(error) = read_exact_at(&file, &mut front, 0) {
         board_refused("its plan did not read", &error);
     }
     let plan = match Plan::open(&shape, &front) {

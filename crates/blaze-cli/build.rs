@@ -97,14 +97,19 @@ const SCRIPTS_ROOTS: [&str; 8] = [
     "blaze-emit",
     "blaze-export",
 ];
-const SCRIPTS_CLI_FILES: [&str; 8] = [
+const SCRIPTS_CLI_FILES: [&str; 13] = [
+    "crates/blaze-cli/src/engine_native.rs",
     "crates/blaze-cli/src/engine_scripts.rs",
     "crates/blaze-cli/src/engine_script_reads.rs",
     "crates/blaze-cli/src/macros.rs",
+    "crates/blaze-cli/src/native_image.rs",
+    "crates/blaze-cli/src/native_module_compile.rs",
+    "crates/blaze-cli/src/native_sysroot.rs",
+    "crates/blaze-cli/src/proc_env.rs",
+    "crates/blaze-cli/src/proc_runner.rs",
     "crates/blaze-cli/src/script_modules.rs",
     "crates/blaze-cli/src/scripts.rs",
     "crates/blaze-cli/src/sdk.rs",
-    "crates/blaze-cli/src/native_module_compile.rs",
     "crates/blaze-cli/src/unbuilt_stub.rs",
 ];
 const LINT_ROOTS: [&str; 3] = ["blaze-lint", "blaze-effects", "blaze-drive"];
@@ -283,8 +288,11 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         cargo_directive(format_args!("rerun-if-changed={}", workspace_root.join(rel.as_str()).display()));
     }
     let mut stage_generated = blaze_own::String::new_in(alloc);
+    let mut expander_mixed = [0u8; 32];
+    let mut lowering_mixed = [0u8; 32];
     let mut body_checker_mixed = [0u8; 32];
     let mut names_mixed = [0u8; 32];
+    let mut code_builder_mixed = [0u8; 32];
     for (row, digest) in digests.rows {
         let row_digest = match digest {
             Digest::Source(bytes) => bytes,
@@ -298,10 +306,13 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             .part(env_name.as_bytes())
             .part(&[u8::from(debug_assertions)]);
         let mixed = hasher.finish().0;
-        if row == Row::BodyChecker {
-            body_checker_mixed = mixed;
-        } else if row == Row::Names {
-            names_mixed = mixed;
+        match row {
+            Row::Expander => expander_mixed = mixed,
+            Row::Lowering => lowering_mixed = mixed,
+            Row::BodyChecker => body_checker_mixed = mixed,
+            Row::Names => names_mixed = mixed,
+            Row::CodeBuilder => code_builder_mixed = mixed,
+            _ => {}
         }
         let doc = format!(
             "/// Compile-time `ProducerId` digest for `{}` from `blaze-producers` + build cfg (Rule 21).\n",
@@ -382,7 +393,22 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         &units_digest,
     );
 
-    let scripts_digest = compute_crates_closure("scripts", SCRIPTS_CFG_DOMAIN, &SCRIPTS_ROOTS, &SCRIPTS_CLI_FILES)?;
+    // Fold all 5 compiler-stage digests (`Expander`, `Lowering`, `BodyChecker`, `Names`,
+    // `CodeBuilder`) alongside the `SCRIPTS_ROOTS` closure (`blaze-export`, `blaze-emit`,
+    // `blaze-ladder`, `blaze-proc-macro`, `blaze-build-script`, etc.) and `SCRIPTS_CLI_FILES`
+    // (including `unbuilt_stub.rs`, `native_module_compile.rs`, `native_sysroot.rs`,
+    // `proc_runner.rs`) so ANY compiler pipeline change invalidates `ProducerId<Scripts>`
+    // for both proc-macro and build-script native modules (Issue #3075, Rule 21).
+    let scripts_closure_digest = compute_crates_closure("scripts", SCRIPTS_CFG_DOMAIN, &SCRIPTS_ROOTS, &SCRIPTS_CLI_FILES)?;
+    let mut scripts_hasher = Hasher::new(SCRIPTS_CFG_DOMAIN);
+    scripts_hasher
+        .part(&scripts_closure_digest)
+        .part(&expander_mixed)
+        .part(&lowering_mixed)
+        .part(&body_checker_mixed)
+        .part(&names_mixed)
+        .part(&code_builder_mixed);
+    let scripts_digest = scripts_hasher.finish().0;
     append_const(
         &mut stage_generated,
         "/// Compile-time `ProducerId` digest for `scripts` (`MacroModule`/`Script`; Rule 21).\n",

@@ -168,11 +168,12 @@ pub(crate) struct Wanted<'w> {
 /// `<home>/.blaze/build-script/modules/<key>` matching `wanted`, and on a cache miss
 /// self-compiles the build script directly to a signed native host executable (`script.bin`)
 /// via `blaze-ladder -> blaze-emit -> blaze-export` (zero `rustc`).
-#[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, compile inputs, live slot handle, task, and frame")]
+#[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, scripts_producer, compile inputs, live slot handle, task, and frame")]
 pub(crate) fn run<'b>(
     cx: &Cx,
     home: Option<&str>,
     wanted: Wanted<'_>,
+    scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     compile: Option<crate::native_module_compile::CompileInputs<'_>>,
     slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
@@ -187,7 +188,16 @@ pub(crate) fn run<'b>(
     let store = std::path::Path::new(home).join(blaze_paths::home::ROOT);
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
     let host = crate::graph::TRIPLE;
-    let found = blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files);
+    let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
+    let found = blaze_proc_macro::script_unit::module_of_native_files(
+        &store,
+        package,
+        version,
+        features,
+        host,
+        files,
+        Some(producer_id.as_str()),
+    );
     let digest_file = "bin-sha256";
     let unread = |error: &blaze_proc_macro::script_unit::ModuleLookupError| {
         let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");
@@ -229,7 +239,7 @@ pub(crate) fn run<'b>(
                 }
             }
         }
-        let asked = asked_lines(ran_as, package, version, features, host, files, deps);
+        let asked = asked_lines(ran_as, package, version, features, host, files, deps, Some(producer_id.as_str()));
         let nearest = match blaze_proc_macro::script_unit::records_named(&store, package, version) {
             Ok(nearest) => nearest,
             Err(error) => return Ok(unread(&error)),
@@ -275,8 +285,9 @@ pub(crate) fn run<'b>(
 }
 
 /// The identity lines a lookup asks a record for (what `script_unit::module_where` matches):
-/// name, version, the sorted features, optional `files` and `deps` digests, and for a native run
-/// `NATIVE_MODULE_HEADER` + `target <host>`.
+/// name, version, the sorted features, optional `files`, `deps`, and `producer` digests, and for a
+/// native run `NATIVE_MODULE_HEADER` + `target <host>`.
+#[expect(clippy::too_many_arguments, reason = "formats the exact identity lines checked by module_where")]
 pub(crate) fn asked_lines(
     ran_as: RanAs,
     package: &str,
@@ -285,6 +296,7 @@ pub(crate) fn asked_lines(
     host: &str,
     files: Option<&str>,
     deps: Option<&str>,
+    producer: Option<&str>,
 ) -> std::vec::Vec<std::string::String> {
     let mut sorted = features.to_vec();
     sorted.sort_unstable();
@@ -294,6 +306,9 @@ pub(crate) fn asked_lines(
     }
     if let Some(hex) = deps {
         lines.push(std::format!("deps {hex}"));
+    }
+    if let Some(hex) = producer {
+        lines.push(std::format!("{}{hex}", blaze_proc_macro::script_unit::PRODUCER_LINE_PREFIX));
     }
     match ran_as {
         RanAs::Native => {
@@ -329,20 +344,28 @@ mod tests {
         let native_header = blaze_proc_macro::script_unit::NATIVE_MODULE_HEADER;
         let libproc = std::format!("{native_header}\nname libproc\nversion 0.14.11\nfeatures \ntoolchain nightly-2026-10-27\ntarget aarch64-apple-darwin\nbuilder bootstrap\n");
         let host = "aarch64-apple-darwin";
-        let native = asked_lines(RanAs::Native, "libproc", "0.14.11", &[], host, None, None);
+        let native = asked_lines(RanAs::Native, "libproc", "0.14.11", &[], host, None, None, None);
         assert_eq!(differing(&native, RanAs::Native, &libproc).count(), 0);
         let stale_native_v2 = "blaze build-script module 2\nname libproc\nversion 0.14.11\nfeatures \ntoolchain nightly-2026-10-27\ntarget aarch64-apple-darwin\nbuilder bootstrap\n";
         let said_native_v2: std::vec::Vec<_> = differing(&native, RanAs::Native, stale_native_v2).collect();
         assert_eq!(said_native_v2, [std::format!("blaze build-script module 2 (asked: {native_header})")]);
         let nix = std::format!("{native_header}\nname nix\nversion 0.31.3\nfeatures default,ioctl,memoffset,socket\ntarget {host}\nbuilder bootstrap\n");
-        let asked = asked_lines(RanAs::Native, "nix", "0.31.3", &["time", "default", "ioctl", "memoffset", "socket"], host, None, None);
+        let asked = asked_lines(RanAs::Native, "nix", "0.31.3", &["time", "default", "ioctl", "memoffset", "socket"], host, None, None, None);
         let said: std::vec::Vec<_> = differing(&asked, RanAs::Native, &nix).collect();
         assert_eq!(said, ["features default,ioctl,memoffset,socket (asked: features default,ioctl,memoffset,socket,time)"]);
         let other_target = std::format!("{native_header}\nname nix\nversion 0.31.3\nfeatures default,ioctl,memoffset,socket\ntarget x86_64-unknown-linux-gnu\nbuilder bootstrap\n");
-        let asked = asked_lines(RanAs::Native, "nix", "0.31.3", &["default", "ioctl", "memoffset", "socket"], host, None, None);
+        let asked = asked_lines(RanAs::Native, "nix", "0.31.3", &["default", "ioctl", "memoffset", "socket"], host, None, None, None);
         let said: std::vec::Vec<_> = differing(&asked, RanAs::Native, &other_target).collect();
         assert_eq!(said, ["target x86_64-unknown-linux-gnu (asked: target aarch64-apple-darwin)"]);
         assert_eq!(differing(&asked, RanAs::Native, &nix).count(), 0, "CONTROL: the record with this host's header and target answers the ask");
+
+        // Producer mismatch is also named explicitly (Issue #3075, Rule 19).
+        let old_prod = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new_prod = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let old_record = std::format!("{native_header}\nname nix\nversion 0.31.3\nfeatures default\ntarget {host}\nproducer {old_prod}\nbuilder blaze-native\n");
+        let asked_new = asked_lines(RanAs::Native, "nix", "0.31.3", &["default"], host, None, None, Some(new_prod));
+        let said_prod: std::vec::Vec<_> = differing(&asked_new, RanAs::Native, &old_record).collect();
+        assert_eq!(said_prod, [std::format!("producer {old_prod} (asked: producer {new_prod})")]);
     }
 
     /// Rule 21, the subject in the crate list: a module's subject is the graph's facts alone,
@@ -373,5 +396,128 @@ mod tests {
             assert_eq!(proof.key(), part_source(graph, one, before));
             proof.discard();
         });
+    }
+
+    /// Causal regression for Issue #3075 (Rule 21, Rule 23, Rule 102):
+    /// Calling `script_modules::run` with two distinct `ProducerId<Scripts>` (`prod_a` vs `prod_b`):
+    /// - `prod_a` hits its own published `builder blaze-native` build-script record (`Did::Done`).
+    /// - `prod_b` misses `prod_a`'s record (never reuses it) and names the differing `producer` line.
+    /// - Neither hits a legacy untagged `builder blaze-native` record lacking a `producer` line.
+    #[test]
+    fn script_modules_run_isolates_native_build_script_records_by_scripts_producer() {
+        use super::{OUT_DOMAIN, Wanted, name, run, subject};
+        use crate::work::Did;
+        use blaze_drive::Key;
+        use blaze_ids::ContentId;
+        use blaze_ids::producer::{Producers, Scripts};
+        use blaze_proc_macro::script_unit::{
+            NATIVE_BOOTSTRAP_HEADER, NATIVE_SELF_BUILDER_LINE, PRODUCER_LINE_PREFIX,
+        };
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let home = std::env::temp_dir().join(std::format!(
+            "blaze-script-modules-producer-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let modules = home.join(blaze_paths::home::ROOT).join("build-script/modules");
+        let host = crate::graph::TRIPLE;
+
+        let prod_a = Producers::for_tests(b"script-modules-prod-a").get::<Scripts>();
+        let prod_b = Producers::for_tests(b"script-modules-prod-b").get::<Scripts>();
+        let hex_a = crate::producers::proc_macro_compiler_id(prod_a);
+        let hex_b = crate::producers::proc_macro_compiler_id(prod_b);
+        assert_ne!(hex_a, hex_b);
+
+        // Seed a legacy untagged `builder blaze-native` record AND a `prod_a` record.
+        let stale = modules.join("stale-untagged");
+        std::fs::create_dir_all(&stale).expect("stale dir");
+        std::fs::write(
+            stale.join("identity"),
+            std::format!(
+                "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{NATIVE_SELF_BUILDER_LINE}\n"
+            ),
+        )
+        .expect("stale identity");
+        std::fs::write(stale.join("bin-sha256"), "0000stale\n").expect("stale sha");
+
+        let dir_a = modules.join("prod-a-record");
+        std::fs::create_dir_all(&dir_a).expect("dir_a");
+        std::fs::write(
+            dir_a.join("identity"),
+            std::format!(
+                "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{PRODUCER_LINE_PREFIX}{hex_a}\n{NATIVE_SELF_BUILDER_LINE}\n"
+            ),
+        )
+        .expect("dir_a identity");
+        std::fs::write(dir_a.join("bin-sha256"), "aaaa1111\n").expect("dir_a sha");
+
+        let io = Io::simulated(SimWorld::new(3075, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let alloc = erased.handle();
+        let subj = subject(RanAs::Native, "demo", "0.1.0", &["default"]);
+        let task = crate::engine_units::drive_task(
+            name(subj),
+            Key(subj),
+            subj,
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::Vec::new_in(alloc),
+            alloc,
+        );
+        let home_s = home.to_str().expect("utf8 home");
+        let make_wanted = || Wanted {
+            script_unit: blaze_unit_graph::UnitId(0),
+            ran_as: RanAs::Native,
+            package: "demo",
+            version: "0.1.0",
+            features: &["default"],
+            files: None,
+            deps: None,
+            expected_probes: None,
+        };
+
+        // `prod_a` hits its exact record and returns its `bin-sha256` output digest.
+        let res_a = run(
+            &cx,
+            Some(home_s),
+            make_wanted(),
+            prod_a,
+            None,
+            crate::engine_status::SlotHandle::NONE,
+            &task,
+            frame,
+        )
+        .expect("run prod_a");
+        match res_a {
+            Did::Done(made) => assert_eq!(made.out, ContentId::of(OUT_DOMAIN, b"aaaa1111")),
+            _ => panic!("expected Did::Done for prod_a"),
+        }
+
+        // `prod_b` MUST NOT reuse `prod_a` or the stale untagged record; with `compile: None` it
+        // misses and reports the differing `producer` line.
+        let res_b = run(
+            &cx,
+            Some(home_s),
+            make_wanted(),
+            prod_b,
+            None,
+            crate::engine_status::SlotHandle::NONE,
+            &task,
+            frame,
+        )
+        .expect("run prod_b");
+        match res_b {
+            Did::FailedSaying(_, words) => {
+                assert!(
+                    words.contains(&std::format!("producer {hex_b}")),
+                    "expected refusal to name asked producer `{hex_b}`, got: {words}"
+                );
+            }
+            _ => panic!("expected Did::FailedSaying miss for upgraded prod_b"),
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

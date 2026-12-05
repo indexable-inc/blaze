@@ -600,6 +600,30 @@ pub fn get_current_process_id() -> u32 {
     unsafe { GetCurrentProcessId() }
 }
 
+/// `GetCurrentThreadId`: the calling thread's OS thread identifier.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_current_thread_id() -> u32 {
+    // SAFETY: `GetCurrentThreadId` reads the calling thread's TEB TID and takes no arguments.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Immediately aborts the calling process without running destructors or DLL unload handlers
+/// (Windows counterpart to POSIX `abort(3)`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn abort() -> ! {
+    // `STATUS_FATAL_APP_EXIT` / CRT abort exit code `3`.
+    const ABORT_EXIT_CODE: u32 = 3;
+    // SAFETY: `GetCurrentProcess()` returns the current-process pseudo-handle and
+    // `TerminateProcess` terminates the calling process immediately; `ExitProcess` is an
+    // unreachable fallback to satisfy the `!` return type.
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), ABORT_EXIT_CODE);
+        ExitProcess(ABORT_EXIT_CODE)
+    }
+}
+
 /// `ExitProcess`: immediately terminates the calling process with exit code `code`.
 #[blaze::noalloc]
 #[blaze::nopanic]

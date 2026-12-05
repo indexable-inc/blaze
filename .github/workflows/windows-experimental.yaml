@@ -9,7 +9,13 @@ on:
     paths:
       - 'crates/blaze-sys/**'
       - 'crates/blaze-paths/**'
-      - 'crates/blaze-world/src/toolchain.rs'
+      - 'crates/blaze-world/**'
+      - 'crates/blaze-core/**'
+      - 'crates/blaze-cas/**'
+      - 'crates/blaze-std/**'
+      - 'crates/blaze-scope/**'
+      - 'crates/blaze-sim/**'
+      - 'crates/blaze-export/**'
       - 'crates/blaze-launcher/**'
       - 'crates/blaze-cli/src/launcher_stub.rs'
       - 'crates/blaze-cli/src/graph.rs'
@@ -38,11 +44,13 @@ jobs:
     name: check windows crates & install.ps1 (x86_64-pc-windows-msvc)
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: "--cfg blaze_stage0_rustc"
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - name: Validate site/install.ps1 PowerShell syntax
+      - name: Validate site/install.ps1 PowerShell syntax & archive smoke
         shell: pwsh
         timeout-minutes: 2
         run: |
@@ -60,6 +68,56 @@ jobs:
             exit 1
           }
           Write-Host "site/install.ps1 parsed cleanly with zero syntax errors."
+
+          # End-to-end smoke of site/install.ps1 against a synthetic .zip archive + toolchain shelf.
+          $smokeRoot = Join-Path $env:RUNNER_TEMP ("install-ps1-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+          $stageDir = Join-Path $smokeRoot 'blaze-v0.2-x86_64-pc-windows-msvc'
+          $stageTc = Join-Path $stageDir 'toolchain'
+          $blazeHome = Join-Path $smokeRoot 'home'
+          New-Item -ItemType Directory -Path $stageTc -Force | Out-Null
+          $pinned = (Get-Content -Raw 'crates/blaze-toolchain/PINNED').Trim()
+          Set-Content -Path (Join-Path $stageDir 'blaze.exe') -Value 'mock-blaze-v1' -Encoding ascii
+          Set-Content -Path (Join-Path $stageDir 'blaze-launcher.exe') -Value 'mock-launcher-v1' -Encoding ascii
+          Set-Content -Path (Join-Path $stageTc $pinned) -Value 'mock-toolchain-manifest' -Encoding ascii
+          $zipPath = Join-Path $smokeRoot 'blaze-v0.2-x86_64-pc-windows-msvc.zip'
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+
+          $env:BLAZE_ARCHIVE = $zipPath
+          $env:BLAZE_HOME = $blazeHome
+          try {
+            & pwsh -NoProfile -File ./site/install.ps1 -Channel canary -NoToolchain -NoPathUpdate -NoCompletions
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # Re-install over existing binaries to verify atomic replace path.
+            & pwsh -NoProfile -File ./site/install.ps1 -Channel canary -NoToolchain -NoPathUpdate -NoCompletions
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:BLAZE_HOME -ErrorAction SilentlyContinue
+          }
+
+          foreach ($expected in @(
+            (Join-Path $blazeHome 'bin\blaze.exe'),
+            (Join-Path $blazeHome 'bin\blaze-launcher.exe'),
+            (Join-Path $blazeHome "toolchain\$pinned"),
+            (Join-Path $blazeHome 'config.toml')
+          )) {
+            if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) {
+              Write-Error "install.ps1 smoke missing expected file: $expected"
+              exit 1
+            }
+          }
+          $cfgBytes = [System.IO.File]::ReadAllBytes((Join-Path $blazeHome 'config.toml'))
+          if ($cfgBytes.Length -ge 3 -and $cfgBytes[0] -eq 0xEF -and $cfgBytes[1] -eq 0xBB -and $cfgBytes[2] -eq 0xBF) {
+            Write-Error "config.toml must not contain a UTF-8 BOM"
+            exit 1
+          }
+          $cfgText = [System.IO.File]::ReadAllText((Join-Path $blazeHome 'config.toml'))
+          if ($cfgText -notmatch 'channel\s*=\s*"canary"') {
+            Write-Error "config.toml missing canary channel: $cfgText"
+            exit 1
+          }
+          Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "site/install.ps1 E2E archive + toolchain shelf + BOM-free config.toml smoke passed."
       - name: Install pinned nightly toolchain (Stage 0 bootstrap)
         shell: pwsh
         timeout-minutes: 10
@@ -68,12 +126,12 @@ jobs:
           Write-Host "Installing pinned nightly toolchain: $tc"
           rustup toolchain install $tc --profile minimal
           "PINNED_TC=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Compile-check Windows OS, paths, world, and launcher crates
+      - name: Compile-check Windows OS, paths, world, core, export, and launcher crates
         shell: pwsh
         timeout-minutes: 15
         run: |
-          cargo "+$env:PINNED_TC" check -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher
-          cargo "+$env:PINNED_TC" test -p blaze-sys -p blaze-paths -p blaze-world --lib
+          cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std
+          cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export --lib
 
   build-experimental-release:
     name: build experimental Windows archive (x86_64-pc-windows-msvc)
@@ -85,6 +143,7 @@ jobs:
       contents: write
     env:
       TARGET: x86_64-pc-windows-msvc
+      RUSTFLAGS: "--cfg blaze_stage0_rustc"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -105,10 +164,12 @@ jobs:
           } else {
             "v0.2-experimental-$($env:GITHUB_SHA.Substring(0, 8))"
           }
+          $ver = $tag.TrimStart('v')
           $attach = if ($env:EVENT_NAME -eq 'release' -or $env:INPUT_TAG) { 'true' } else { 'false' }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "attach=$attach" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Resolved tag=$tag attach=$attach"
+          Write-Host "Resolved tag=$tag version=$ver attach=$attach"
       - name: Install pinned nightly toolchain (Stage 0 bootstrap)
         shell: pwsh
         timeout-minutes: 10
@@ -121,9 +182,12 @@ jobs:
         timeout-minutes: 60
         env:
           BLAZE_GIT_SHA: ${{ github.sha }}
+          BLAZE_RELEASE: ${{ steps.meta.outputs.version }}
         run: |
-          cargo "+$env:PINNED_TC" build --release -p blaze-cli --bin blaze --no-default-features --features fetch
-          cargo "+$env:PINNED_TC" build --release -p blaze-launcher --bin blaze-launcher
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Resolve-Path 'crates/blaze-cli/RELEASE').Path, "$($env:BLAZE_RELEASE)`n", $utf8NoBom)
+          cargo "+$env:PINNED_TC" build --locked --release -p blaze-cli --bin blaze --no-default-features --features fetch
+          cargo "+$env:PINNED_TC" build --locked --release -p blaze-launcher --bin blaze-launcher
       - name: Package experimental ZIP and SHA-256 checksum
         shell: pwsh
         timeout-minutes: 5
@@ -136,6 +200,13 @@ jobs:
           Copy-Item LICENSE-APACHE, LICENSE-MIT, README.md -Destination $dir
           Copy-Item target/release/blaze.exe -Destination $dir
           Copy-Item target/release/blaze-launcher.exe -Destination $dir
+          if (Test-Path -LiteralPath 'target/release/blaze-fact-shim.exe' -PathType Leaf) {
+            Copy-Item target/release/blaze-fact-shim.exe -Destination $dir
+          }
+          $localShelf = Join-Path $env:USERPROFILE '.blaze\toolchain'
+          if (Test-Path -LiteralPath $localShelf -PathType Container) {
+            Copy-Item -LiteralPath $localShelf -Destination (Join-Path $dir 'toolchain') -Recurse -Force
+          }
           @(
             "Blaze Experimental Windows Build ($($env:TAG), $($env:TARGET))"
             ""
@@ -157,6 +228,21 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name.zip" | Set-Content -Path "$zipPath.sha256" -Encoding ascii -NoNewline
           Write-Host "Built $zipPath ($hash)"
+
+          # Verify site/install.ps1 installs the packaged archive cleanly into an isolated BLAZE_HOME.
+          $verifyHome = Join-Path $env:RUNNER_TEMP 'verify-install-home'
+          $env:BLAZE_ARCHIVE = $zipPath
+          $env:BLAZE_HOME = $verifyHome
+          try {
+            & pwsh -NoProfile -File ./site/install.ps1 -NoToolchain -NoPathUpdate -NoCompletions
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $verifyHome 'bin\blaze.exe') --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:BLAZE_HOME -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $verifyHome -Recurse -Force -ErrorAction SilentlyContinue
+          }
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
         with:

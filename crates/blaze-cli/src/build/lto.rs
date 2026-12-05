@@ -1323,10 +1323,22 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             if let Some(cache_err) = lto_cache.take_error() {
                 return box_err(ExportCliError::LtoCache(cache_err), heap);
             }
-            box_err(
-                ExportCliError::Lto { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
+            let shown = if let blaze_ladder::run::make_one::export_lto::ExportLtoError::Record { symbol, .. } = &why {
+                use blaze_ladder::front2::source::NamesSource as _;
+                if let Some(lib) = (0..walk.len())
+                    .find(|&r| walk.symbol(r).0 == *symbol)
+                    .and_then(|r| records.key_beginning(walk.tabled(r).0.to_be_bytes()))
+                    && let item = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib)
+                    && let Some(path) = item.path()
+                {
+                    owned_fmt(format_args!("{why} (item `{path}`)"), frame, heap.alloc())
+                } else {
+                    owned_fmt(format_args!("{why}"), frame, heap.alloc())
+                }
+            } else {
+                owned_fmt(format_args!("{why}"), frame, heap.alloc())
+            };
+            box_err(ExportCliError::Lto { shown }, heap)
         })?
     };
     crate::check_cancelled()?;

@@ -243,9 +243,9 @@ pub fn wall_clock_ms() -> u64 {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn display_clock_hms(wall_ms: u64) -> (u8, u8, u8) {
-    let epoch_secs = (wall_ms / 1_000) as i64;
     #[cfg(target_os = "macos")]
     {
+        let epoch_secs = (wall_ms / 1_000) as i64;
         if let Ok(tm) = crate::posix::io::localtime(epoch_secs) {
             let h = if tm.hour <= 0 { 0 } else if tm.hour >= 23 { 23 } else { tm.hour as u8 };
             let m = if tm.min <= 0 { 0 } else if tm.min >= 59 { 59 } else { tm.min as u8 };
