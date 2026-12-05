@@ -80,15 +80,84 @@ use crate::symbols::{static_symbol, tls_symbol};
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25).
-/// Bumped to v6 for zero-PGO `NoPgoBehavior::OptAll` default promotion (preventing silent
-/// `EmitProfile::Fast` cold-tier emission on unprofiled `--aot-experimental` builds).
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 6";
+/// Bumped to v7 after closing cross-SCC/non-`adj` inlining, devirt, Zero-ABI, IPRA, and
+/// `force_emitted` `InlineBody` Rule-21 leaks (`#3076`), plus hashing PGO indirect sites.
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 7";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
 /// despite normally being skipped (cold/oversized), avoiding `TwoValues` collisions (Rule 21)
 /// with a `CachedLtoStatus::Skipped` tombstone written under the regular member key.
 const EXPORT_LTO_FORCE_EMIT_KEY_DOMAIN: &str = "blaze v2 export lto force emit 1";
+
+/// Returns `true` iff `(from_node -> to_node)` is a sorted direct-call edge in the CSR call graph
+/// `adj` hashed by [`compute_scc_lto_keys`] (Rule 21: O(log deg), zero allocations).
+#[inline]
+fn has_adj_edge(adj_offsets: &[u32], adj: &[u32], from_node: usize, to_node: usize) -> bool {
+    let Ok(target_u32) = u32::try_from(to_node) else {
+        return false;
+    };
+    let start = usize::try_from(adj_offsets.get(from_node).copied().unwrap_or(0)).unwrap_or(0);
+    let end = usize::try_from(adj_offsets.get(from_node.saturating_add(1)).copied().unwrap_or(0))
+        .unwrap_or(start);
+    adj.get(start..end).is_some_and(|edges| edges.binary_search(&target_u32).is_ok())
+}
+
+/// Returns `true` iff `to_node` is reachable from `from_node` in `adj` within `max_hops` edges
+/// (`max_hops == 1` reduces to [`has_adj_edge`]), proving `to_node`'s `lto_key` is transitively
+/// hashed into `from_node`'s Merkle `BLZOLT01` key (Rule 21). Bounded, zero heap allocation.
+fn is_adj_reachable(
+    adj_offsets: &[u32],
+    adj: &[u32],
+    from_node: usize,
+    to_node: usize,
+    max_hops: u8,
+) -> bool {
+    if has_adj_edge(adj_offsets, adj, from_node, to_node) {
+        return true;
+    }
+    if max_hops <= 1 {
+        return false;
+    }
+    let mut stack: [(usize, u8); 64] = [(0, 0); 64];
+    let mut sp = 0usize;
+    let start = usize::try_from(adj_offsets.get(from_node).copied().unwrap_or(0)).unwrap_or(0);
+    let end = usize::try_from(adj_offsets.get(from_node.saturating_add(1)).copied().unwrap_or(0))
+        .unwrap_or(start);
+    for &next_u32 in adj.get(start..end).unwrap_or(&[]) {
+        if let Ok(next) = usize::try_from(next_u32)
+            && next != from_node
+            && sp < stack.len()
+        {
+            stack[sp] = (next, max_hops - 1);
+            sp += 1;
+        }
+    }
+    while sp > 0 {
+        sp -= 1;
+        let (cur, rem) = stack[sp];
+        if has_adj_edge(adj_offsets, adj, cur, to_node) {
+            return true;
+        }
+        if rem <= 1 {
+            continue;
+        }
+        let s = usize::try_from(adj_offsets.get(cur).copied().unwrap_or(0)).unwrap_or(0);
+        let e = usize::try_from(adj_offsets.get(cur.saturating_add(1)).copied().unwrap_or(0))
+            .unwrap_or(s);
+        for &next_u32 in adj.get(s..e).unwrap_or(&[]) {
+            if let Ok(next) = usize::try_from(next_u32)
+                && next != cur
+                && next != from_node
+                && sp < stack.len()
+            {
+                stack[sp] = (next, rem - 1);
+                sp += 1;
+            }
+        }
+    }
+    false
+}
 
 fn force_emit_lto_key(lto_key: [u8; 32]) -> [u8; 32] {
     let mut h = blaze_ids::Hasher::new(EXPORT_LTO_FORCE_EMIT_KEY_DOMAIN);
@@ -1475,7 +1544,7 @@ fn compute_scc_lto_keys<'a>(
             h.update(&sym.0);
             h.update(&lk);
             h.update(&[member_flags]);
-            let (bw, sites_slice) = match persisted_pgo {
+            let (bw, sites_slice, indirect_slice) = match persisted_pgo {
                 Some(pgo) => {
                     let bid = BodyId(sym.0);
                     let bw = pgo.body_weight(bid);
@@ -1485,15 +1554,24 @@ fn compute_scc_lto_keys<'a>(
                     while sites.get(end).is_some_and(|s| s.caller == bid) {
                         end += 1;
                     }
-                    (bw, sites.get(start..end).unwrap_or(&[]))
+                    (bw, sites.get(start..end).unwrap_or(&[]), pgo.indirect_sites_for(bid))
                 }
-                None => (0u64, &[][..]),
+                None => (0u64, &[][..], &[][..]),
             };
             h.update(&bw.to_le_bytes());
             h.update(&u64::try_from(sites_slice.len()).unwrap_or(u64::MAX).to_le_bytes());
             for s in sites_slice {
                 h.update(&s.site_inst.to_le_bytes());
                 h.update(&s.weight.to_le_bytes());
+            }
+            h.update(&u64::try_from(indirect_slice.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for ind in indirect_slice {
+                h.update(&ind.site_inst.to_le_bytes());
+                h.update(&ind.total_count.to_le_bytes());
+                for t in ind.top_targets {
+                    h.update(&t.target.0);
+                    h.update(&t.count.to_le_bytes());
+                }
             }
         }
         h.update(&u64::try_from(ext_callees.len()).unwrap_or(u64::MAX).to_le_bytes());
@@ -1830,9 +1908,20 @@ impl HasLirView for BatchLtoBody {
 
 /// `Bodies + Sync` overlay combining the current wavefront batch's pre-LTO ref tables with the
 /// already-optimized self-contained lower-SCC `InlineBody` frontier.
+///
+/// Strictly enforces Rule-21 Merkle isolation (`#3076`):
+/// - intra-batch callees are visible ONLY within the caller's own Tarjan SCC (`node_sccs`), never
+///   across unrelated SCCs that happen to share a Kahn batch;
+/// - lower-SCC `frontier` callees are visible ONLY when reachable via `adj` (the exact call-graph
+///   edges hashed into `compute_scc_lto_keys`).
 struct LtoFrontierBodies<'b> {
     batch_origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
+    node_by_sym: &'b SymIndexMap,
+    node_sccs: &'b [u32],
+    adj_offsets: &'b [u32],
+    adj: &'b [u32],
+    max_adj_hops: u8,
     /// `Some(&func)` for cold batch bodies bypassed around `lto_optimize_module_par`, so any
     /// same-SCC hot caller can still read (and inline) them without seeing `empty_func`.
     cold_batch_funcs: &'b [Option<blaze_lir::Func<SharedAlloc<'static>>>],
@@ -1859,6 +1948,10 @@ impl Bodies for LtoFrontierBodies<'_> {
                 if !self.allow_intra_batch {
                     return None;
                 }
+                let callee_orig = self.batch_origins.get(callee_bidx)?;
+                if self.node_sccs.get(caller.node_idx) != self.node_sccs.get(callee_orig.node_idx) {
+                    return None;
+                }
                 if let Some(Some(cold_func)) = self.cold_batch_funcs.get(callee_bidx) {
                     return Some((BodyId(callee_sym.0), cold_func.view()));
                 }
@@ -1866,10 +1959,15 @@ impl Bodies for LtoFrontierBodies<'_> {
                 // `module[idx].func.view()`, and `build_module_call_graph` only checks `id_to_index`.
                 return Some((BodyId(callee_sym.0), self.empty_func.view()));
             }
+            let callee_node = find_body_idx(self.node_by_sym, callee_sym.0)?;
+            if !has_adj_edge(self.adj_offsets, self.adj, caller.node_idx, callee_node) {
+                return None;
+            }
             let ib = self.frontier.get(&callee_sym.0)?;
             return Some((BodyId(callee_sym.0), ib.func.view()));
         }
         let caller = self.frontier.get(&from.0)?;
+        let caller_node = find_body_idx(self.node_by_sym, from.0)?;
         let rec = caller.func.view().refs.get(reference.index())?;
         if RefKind::from_word(rec.kind)? != RefKind::Func {
             return None;
@@ -1878,6 +1976,16 @@ impl Bodies for LtoFrontierBodies<'_> {
         let BuiltCallee::Symbol(callee_sym) = *caller.funcs.get(place)? else {
             return None;
         };
+        let callee_node = find_body_idx(self.node_by_sym, callee_sym.0)?;
+        if !is_adj_reachable(
+            self.adj_offsets,
+            self.adj,
+            caller_node,
+            callee_node,
+            self.max_adj_hops,
+        ) {
+            return None;
+        }
         let ib = self.frontier.get(&callee_sym.0)?;
         Some((BodyId(callee_sym.0), ib.func.view()))
     }
@@ -1976,12 +2084,16 @@ impl ColdFuncSource<'_> {
 /// Returns one entry per `cold_indices` slot: `Some(BatchLtoBody::ColdFast { .. })` when
 /// optimized, or `None` when untouched (`#[cold]`/`#[noreturn]`, keeping the caller's original
 /// `Func` with zero extra copy).
-#[expect(clippy::too_many_arguments, reason = "parallel ColdFast trivial-leaf inline + linear simplify over cold slice, origins, frontier, progress sink, alloc, and runner")]
+#[expect(clippy::too_many_arguments, reason = "parallel ColdFast trivial-leaf inline + linear simplify over cold slice, origins, adj graph, frontier, progress sink, alloc, and runner")]
 fn optimize_cold_fast_bodies_par<R: LtoRunner>(
     cold_indices: &[usize],
     source: ColdFuncSource<'_>,
     batch_origins: &[BatchOrigin],
     batch_by_sym: &SymIndexMap,
+    node_by_sym: &SymIndexMap,
+    node_sccs: &[u32],
+    adj_offsets: &[u32],
+    adj: &[u32],
     frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     empty_func: &blaze_lir::Func<SharedAlloc<'static>>,
     progress: Option<&dyn super::LtoProgressSink>,
@@ -1994,6 +2106,11 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner>(
     let bodies_overlay = LtoFrontierBodies {
         batch_origins,
         batch_by_sym,
+        node_by_sym,
+        node_sccs,
+        adj_offsets,
+        adj,
+        max_adj_hops: COLD_LEAF_INLINE_POLICY.max_depth.saturating_add(1),
         cold_batch_funcs: &[],
         allow_intra_batch: false,
         frontier,
@@ -2140,11 +2257,15 @@ fn cache_get_slice_or_copy<C: ExportLtoCache>(
 /// Loads the transitive closure (bounded by `max_depth`) of lower-SCC `InlineBody`s reachable from
 /// `seed_syms`, gathering raw `BLZOLT01` inline-body payloads per BFS wave and decoding all missing
 /// `InlineBody`s in parallel across `runner` (Rule 16).
-#[expect(clippy::too_many_arguments, reason = "bounded parallel lazy frontier loader threading cache, runner, symbol index, node flags, frontier map, and byte cap")]
+#[expect(clippy::too_many_arguments, reason = "bounded parallel lazy frontier loader threading cache, runner, symbol index, CSR adj, node flags, frontier map, and byte cap")]
 fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
     seed_syms: &[Symbol],
     max_depth: u32,
     node_by_sym: &SymIndexMap,
+    node_symbols: &[Symbol],
+    node_sccs: &[u32],
+    adj_offsets: &[u32],
+    adj: &[u32],
     node_flags: &[NodeFlags],
     node_lto_keys: &[Option<[u8; 32]>],
     frontier: &mut Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
@@ -2239,13 +2360,20 @@ fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
         if depth < max_depth {
             next_wave.clear();
             for &sym in present_syms.iter() {
-                if let Some(ib) = frontier.get(&sym.0) {
-                    for callee in ib.funcs.iter() {
-                        if let BuiltCallee::Symbol(next_sym) = *callee
-                            && seen.insert(next_sym.0)
-                        {
-                            next_wave.push(next_sym);
-                        }
+                let Some(node_idx) = find_body_idx(node_by_sym, sym.0) else {
+                    continue;
+                };
+                let my_scc = node_sccs.get(node_idx).copied();
+                let start = usize::try_from(adj_offsets.get(node_idx).copied().unwrap_or(0)).unwrap_or(0);
+                let end = usize::try_from(adj_offsets.get(node_idx.saturating_add(1)).copied().unwrap_or(0))
+                    .unwrap_or(start);
+                for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                    if let Ok(callee_idx) = usize::try_from(callee_u32)
+                        && node_sccs.get(callee_idx).copied() != my_scc
+                        && let Some(&next_sym) = node_symbols.get(callee_idx)
+                        && seen.insert(next_sym.0)
+                    {
+                        next_wave.push(next_sym);
                     }
                 }
             }
@@ -2363,18 +2491,16 @@ fn ensure_batch_callee_ref(
     Some(RefId(ref_idx))
 }
 
-/// Looks up a `(ItemKey, name_bytes)` declaration for `sym` from `walk`, the current SCC's
-/// `batch_origins`, or the `frontier` `InlineBody`s.
+/// Looks up a `(ItemKey, name_bytes)` declaration for `sym` strictly from the current SCC's
+/// `batch_origins` or its Merkle-hashed `adj` external callees in `frontier` (Rule 21: never
+/// consults unrelated `walk` rows or unkeyed `frontier` entries).
 fn find_callee_decl<'a>(
     sym: Symbol,
-    walk: &'a Walk<'_>,
     batch_origins: &'a [BatchOrigin],
     scc_members: &[usize],
+    adj_callee_syms: &[Symbol],
     frontier: &'a Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
 ) -> Option<(ItemKey, &'a [u8])> {
-    if let Some(wrow) = walk.row_of(&sym) {
-        return Some((walk.tabled(wrow), walk.name(wrow)));
-    }
     for &m in scc_members {
         if let Some(orig) = batch_origins.get(m) {
             for (t, n) in orig.declared.iter() {
@@ -2384,7 +2510,9 @@ fn find_callee_decl<'a>(
             }
         }
     }
-    if let Some(ib) = frontier.get(&sym.0) {
+    if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok()
+        && let Some(ib) = frontier.get(&sym.0)
+    {
         for (t, n) in ib.declared.iter() {
             if crate::symbols::fn_symbol_of_name(n.as_slice()) == sym {
                 return Some((*t, n.as_slice()));
@@ -2397,33 +2525,31 @@ fn find_callee_decl<'a>(
 /// SCC-pure, deterministic whole-program CHA + vtable + PGO devirtualization over the current
 /// wavefront batch BEFORE `lto_optimize_module_par`.
 ///
-/// For each body containing a non-cold `Op::CallIndirect`, collects only SCC-local + lower-SCC
-/// direct-callee `frontier` vtables and address-taken functions (100% invariant under `BLZOLT01`
-/// cache hits/misses, Rule 21 & Rule 25):
+/// For each body containing a non-cold `Op::CallIndirect`, collects ONLY SCC-local + Merkle-hashed
+/// `adj` external-callee `frontier` vtables and address-taken functions (100% invariant under
+/// `BLZOLT01` cache hits/misses and cross-worktree builds, Rule 21 & Rule 25):
 /// 1. Direct (`Op::Call`, zero guard) for `Op::FuncAddr` and concrete `Op::DataAddr(vtable)` slot
 ///    loads resolved from `vtable_data` `DatumView`s.
 /// 2. Guarded mono/bimorphic `speculative_devirt` (with exact `ptr_addr(fp) == ptr_addr(callee)`
 ///    guard + cold `CallIndirect` fallback) for dynamic vtable loads and signature-matched
 ///    address-taken candidates.
-///
-/// Returns any newly referenced lower-SCC symbols so the caller can load their `InlineBody`s into
-/// `frontier` before `lto_optimize_module_par` inlines the devirtualized calls!
-#[expect(clippy::too_many_arguments, reason = "SCC-pure devirt over walk, mod_bodies, batch_origins, SCC map, hot mask, frontier, and allocators")]
+#[expect(clippy::too_many_arguments, reason = "SCC-pure devirt over mod_bodies, batch_origins, SCC/adj graph, hot mask, frontier, and allocators")]
 fn devirt_batch_cha_and_vtable<'a>(
-    walk: &Walk<'_>,
     mod_bodies: &mut [ModuleBody<SharedAlloc<'static>>],
     batch_origins: &mut [BatchOrigin],
     batch_by_sym: &SymIndexMap,
+    node_symbols: &[Symbol],
     node_scc: &[u32],
+    adj_offsets: &[u32],
+    adj: &[u32],
     batch_hot: &[bool],
     frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, Symbol>, ExportLtoError> {
+) -> Result<(), ExportLtoError> {
     let bn = mod_bodies.len().min(batch_origins.len());
-    let mut new_lower_seeds: AVec<'a, Symbol> = Vec::new_in(alloc);
     if bn == 0 {
-        return Ok(new_lower_seeds);
+        return Ok(());
     }
 
     // Fast path: skip all work when no hot body in this batch has a non-cold `Op::CallIndirect`.
@@ -2444,16 +2570,22 @@ fn devirt_batch_cha_and_vtable<'a>(
         }
     }
     if !any_indirect {
-        return Ok(new_lower_seeds);
+        return Ok(());
     }
 
-    // Precompute per-body signature fingerprints in the batch for exact CHA matching.
+    // Precompute per-body signature fingerprints and SCC ids in the batch for exact CHA matching
+    // (avoiding borrowing `batch_origins` inside `lookup_sig_fp` across in-place ref mutations).
     let mut batch_sig_fps: AVec<'a, Option<u64>> = Vec::with_capacity_in(bn, alloc);
+    let mut batch_sccs: AVec<'a, Option<u32>> = Vec::with_capacity_in(bn, alloc);
     for b_idx in 0..bn {
         let fp = mod_bodies
             .get(b_idx)
             .and_then(|mb| sig_fingerprint(mb.func.view(), SigId(mb.func.view().head.sig)));
         batch_sig_fps.push(fp);
+        let scc_id = batch_origins
+            .get(b_idx)
+            .and_then(|o| node_scc.get(o.node_idx).copied());
+        batch_sccs.push(scc_id);
     }
 
     // Pre-index batch members by SCC in `O(bn)` so each indirect-call site looks up its SCC
@@ -2472,6 +2604,7 @@ fn devirt_batch_cha_and_vtable<'a>(
     let mut exact_vt_slots: AVec<'a, (Symbol, i32, Symbol)> = Vec::new_in(alloc);
     let mut dyn_vt_slots: AVec<'a, (i32, Symbol)> = Vec::new_in(alloc);
     let mut addr_taken_by_sig: AVec<'a, (u64, Symbol)> = Vec::new_in(alloc);
+    let mut adj_callee_syms: AVec<'a, Symbol> = Vec::new_in(alloc);
 
     for b_idx in 0..bn {
         if !batch_hot.get(b_idx).copied().unwrap_or(false) {
@@ -2497,6 +2630,28 @@ fn devirt_batch_cha_and_vtable<'a>(
         let scc_members: &[usize] = scc_member_map
             .get(&my_scc)
             .map_or(&[], Vec::as_slice);
+
+        // Collect sorted, deduplicated cross-SCC `adj` callees of this SCC (the exact external
+        // symbols hashed by `compute_scc_lto_keys`, Rule 21).
+        adj_callee_syms.clear();
+        for &m in scc_members.iter() {
+            let Some(m_orig) = batch_origins.get(m) else {
+                continue;
+            };
+            let start = usize::try_from(adj_offsets.get(m_orig.node_idx).copied().unwrap_or(0)).unwrap_or(0);
+            let end = usize::try_from(adj_offsets.get(m_orig.node_idx.saturating_add(1)).copied().unwrap_or(0))
+                .unwrap_or(start);
+            for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                if let Ok(callee_idx) = usize::try_from(callee_u32)
+                    && node_scc.get(callee_idx).copied() != Some(my_scc)
+                    && let Some(&csym) = node_symbols.get(callee_idx)
+                {
+                    adj_callee_syms.push(csym);
+                }
+            }
+        }
+        adj_callee_syms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        adj_callee_syms.dedup();
 
         exact_vt_slots.clear();
         dyn_vt_slots.clear();
@@ -2535,29 +2690,32 @@ fn devirt_batch_cha_and_vtable<'a>(
         };
 
         let lookup_sig_fp = |sym: Symbol| -> Option<u64> {
-            if let Some(bi) = find_body_idx(batch_by_sym, sym.0) {
+            if let Some(bi) = find_body_idx(batch_by_sym, sym.0)
+                && batch_sccs.get(bi).copied().flatten() == Some(my_scc)
+            {
                 return batch_sig_fps.get(bi).copied().flatten();
             }
-            frontier
-                .get(&sym.0)
-                .and_then(|ib| sig_fingerprint(ib.func.view(), SigId(ib.func.view().head.sig)))
+            if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok() {
+                return frontier
+                    .get(&sym.0)
+                    .and_then(|ib| sig_fingerprint(ib.func.view(), SigId(ib.func.view().head.sig)));
+            }
+            None
         };
 
+        for &csym in adj_callee_syms.iter() {
+            if let Some(ib) = frontier.get(&csym.0) {
+                for (vsym, bytes) in ib.vtable_data.iter() {
+                    absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots, &mut dyn_vt_slots);
+                }
+            }
+        }
         for &m in scc_members.iter() {
             let Some(m_orig) = batch_origins.get(m) else {
                 continue;
             };
             for (vsym, bytes) in m_orig.vtable_data.iter() {
                 absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots, &mut dyn_vt_slots);
-            }
-            for callee in m_orig.funcs.iter() {
-                if let BuiltCallee::Symbol(csym) = *callee
-                    && let Some(ib) = frontier.get(&csym.0)
-                {
-                    for (vsym, bytes) in ib.vtable_data.iter() {
-                        absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots, &mut dyn_vt_slots);
-                    }
-                }
             }
             if let Some(m_mb) = mod_bodies.get(m) {
                 let mv = m_mb.func.view();
@@ -2628,7 +2786,7 @@ fn devirt_batch_cha_and_vtable<'a>(
             Vec::new_in(alloc);
         for &(inst_u32, sig_id, callee_sym) in direct_syms.iter() {
             if let Some((tabled, name_bytes)) =
-                find_callee_decl(callee_sym, walk, batch_origins, scc_members, frontier)
+                find_callee_decl(callee_sym, batch_origins, scc_members, adj_callee_syms.as_slice(), frontier)
             {
                 let mut name_copy = Vec::with_capacity_in(name_bytes.len(), shared);
                 name_copy.extend_from_slice(name_bytes);
@@ -2645,9 +2803,6 @@ fn devirt_batch_cha_and_vtable<'a>(
                     shared,
                 ) {
                     direct_ready.push(DirectTarget::new(*inst_u32, callee_ref, *sig_id));
-                    if find_body_idx(batch_by_sym, callee_sym.0).is_none() {
-                        new_lower_seeds.push(*callee_sym);
-                    }
                 }
             }
             if !direct_ready.is_empty() {
@@ -2749,7 +2904,7 @@ fn devirt_batch_cha_and_vtable<'a>(
         > = Vec::new_in(alloc);
         for &(inst_u32, sig_id, c1, c2_opt) in guarded_syms.iter() {
             let Some((t1, n1)) =
-                find_callee_decl(c1, walk, batch_origins, scc_members, frontier)
+                find_callee_decl(c1, batch_origins, scc_members, adj_callee_syms.as_slice(), frontier)
             else {
                 continue;
             };
@@ -2757,7 +2912,7 @@ fn devirt_batch_cha_and_vtable<'a>(
             copy1.extend_from_slice(n1);
             let second = c2_opt.and_then(|c2| {
                 let (t2, n2) =
-                    find_callee_decl(c2, walk, batch_origins, scc_members, frontier)?;
+                    find_callee_decl(c2, batch_origins, scc_members, adj_callee_syms.as_slice(), frontier)?;
                 let mut copy2 = Vec::with_capacity_in(n2.len(), shared);
                 copy2.extend_from_slice(n2);
                 Some((c2, t2, copy2))
@@ -2770,15 +2925,9 @@ fn devirt_batch_cha_and_vtable<'a>(
                 let Some(r1) = ensure_batch_callee_ref(mb, orig, *c1, &(*t1, n1.as_slice()), shared) else {
                     continue;
                 };
-                if find_body_idx(batch_by_sym, c1.0).is_none() {
-                    new_lower_seeds.push(*c1);
-                }
                 if let Some((c2, t2, n2)) = second
                     && let Some(r2) = ensure_batch_callee_ref(mb, orig, *c2, &(*t2, n2.as_slice()), shared)
                 {
-                    if find_body_idx(batch_by_sym, c2.0).is_none() {
-                        new_lower_seeds.push(*c2);
-                    }
                     targets.push(IndirectTarget::bimorphic(*inst_u32, r1, 50, r2, 50, *sig_id));
                 } else {
                     targets.push(IndirectTarget::monomorphic(*inst_u32, r1, *sig_id, 100));
@@ -2794,7 +2943,7 @@ fn devirt_batch_cha_and_vtable<'a>(
         }
     }
 
-    Ok(new_lower_seeds)
+    Ok(())
 }
 
 /// Estimates caller live-register pressure `(gpr_pressure, fp_pressure)` from post-LTO LIR before
@@ -3010,6 +3159,7 @@ fn plan_batch_zero_abi<'a>(
     origins_slice: &[BatchOrigin],
     batch_by_sym: &SymIndexMap,
     frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    node_sccs: &[u32],
     node_flags: &[NodeFlags],
     batch_hot: &[bool],
     machine: Machine,
@@ -3029,6 +3179,12 @@ fn plan_batch_zero_abi<'a>(
         return decisions;
     }
 
+    let same_scc = |src_b: usize, dst_b: usize| -> bool {
+        let Some(src_orig) = origins_slice.get(src_b) else { return false };
+        let Some(dst_orig) = origins_slice.get(dst_b) else { return false };
+        node_sccs.get(src_orig.node_idx) == node_sccs.get(dst_orig.node_idx)
+    };
+
     let resolve_batch_callee = |b_idx: usize, ref_id: RefId| -> Option<usize> {
         let resolved = resolve_batch_or_frontier_ref(
             b_idx,
@@ -3046,10 +3202,13 @@ fn plan_batch_zero_abi<'a>(
         let Callee::Symbol(csym) = callee else {
             return None;
         };
-        find_body_idx(batch_by_sym, csym.0)
+        let target_b = find_body_idx(batch_by_sym, csym.0)?;
+        same_scc(b_idx, target_b).then_some(target_b)
     };
 
-    // 1. Build intra-batch call edges, intra-batch caller lists, and address-taken flags.
+    // 1. Build intra-SCC call edges, intra-SCC caller lists, and address-taken flags
+    //    (strictly isolated per Tarjan SCC so unrelated SCCs sharing a Kahn batch never affect
+    //    each other's ABI decisions, Rule 21).
     let mut direct_callees: AVec<'a, AVec<'a, usize>> = Vec::with_capacity_in(bn, alloc);
     let mut intra_callers: AVec<'a, AVec<'a, usize>> = Vec::with_capacity_in(bn, alloc);
     let mut address_taken: AVec<'a, bool> = Vec::with_capacity_in(bn, alloc);
@@ -3070,6 +3229,7 @@ fn plan_batch_zero_abi<'a>(
                     let t = dv.target(ti);
                     if t.space == Space::Func
                         && let Some(target_b) = find_body_idx(batch_by_sym, t.symbol.0)
+                        && same_scc(b_idx, target_b)
                         && let Some(slot) = address_taken.get_mut(target_b)
                     {
                         *slot = true;
@@ -4393,9 +4553,17 @@ where
                 }
                 let mut lower_callee_seeds: AVec<'a, Symbol> = Vec::new_in(alloc);
                 for orig in batch_origins.iter() {
-                    if nodes.sccs().get(orig.node_idx).is_some_and(|s| hot_sccs.contains(s)) {
-                        for callee in orig.funcs.iter() {
-                            if let BuiltCallee::Symbol(csym) = *callee {
+                    if let Some(&my_scc) = nodes.sccs().get(orig.node_idx)
+                        && hot_sccs.contains(&my_scc)
+                    {
+                        let start = usize::try_from(adj_offsets.get(orig.node_idx).copied().unwrap_or(0)).unwrap_or(0);
+                        let end = usize::try_from(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0))
+                            .unwrap_or(start);
+                        for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                            if let Ok(callee_idx) = usize::try_from(callee_u32)
+                                && nodes.sccs().get(callee_idx).copied() != Some(my_scc)
+                                && let Some(&csym) = nodes.symbols().get(callee_idx)
+                            {
                                 lower_callee_seeds.push(csym);
                             }
                         }
@@ -4406,6 +4574,10 @@ where
                         lower_callee_seeds.as_slice(),
                         u32::from(opts.policy.max_depth),
                         &node_by_sym,
+                        nodes.symbols(),
+                        nodes.sccs(),
+                        adj_offsets.as_slice(),
+                        adj.as_slice(),
                         nodes.flags(),
                         node_lto_keys.as_slice(),
                         &mut frontier,
@@ -4424,9 +4596,16 @@ where
                         && let Some(mb) = mod_bodies.get(b_idx)
                         && (mb.func.view().head.attrs & (FnAttrs::COLD | FnAttrs::NORETURN)) == 0
                         && let Some(orig) = batch_origins.get(b_idx)
+                        && let Some(&my_scc) = nodes.sccs().get(orig.node_idx)
                     {
-                        for callee in orig.funcs.iter() {
-                            if let BuiltCallee::Symbol(csym) = *callee {
+                        let start = usize::try_from(adj_offsets.get(orig.node_idx).copied().unwrap_or(0)).unwrap_or(0);
+                        let end = usize::try_from(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0))
+                            .unwrap_or(start);
+                        for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                            if let Ok(callee_idx) = usize::try_from(callee_u32)
+                                && nodes.sccs().get(callee_idx).copied() != Some(my_scc)
+                                && let Some(&csym) = nodes.symbols().get(callee_idx)
+                            {
                                 cold_callee_seeds.push(csym);
                             }
                         }
@@ -4437,6 +4616,10 @@ where
                         cold_callee_seeds.as_slice(),
                         u32::from(COLD_LEAF_INLINE_POLICY.max_depth),
                         &node_by_sym,
+                        nodes.symbols(),
+                        nodes.sccs(),
+                        adj_offsets.as_slice(),
+                        adj.as_slice(),
                         nodes.flags(),
                         node_lto_keys.as_slice(),
                         &mut frontier,
@@ -4465,6 +4648,10 @@ where
                     ColdFuncSource::All(mod_bodies.as_slice()),
                     batch_origins.as_slice(),
                     &batch_by_sym,
+                    &node_by_sym,
+                    nodes.sccs(),
+                    adj_offsets.as_slice(),
+                    adj.as_slice(),
                     &frontier,
                     &empty_func,
                     progress,
@@ -4485,32 +4672,19 @@ where
                 }
                 out
             } else {
-                let devirt_lower_seeds = devirt_batch_cha_and_vtable(
-                    walk,
+                devirt_batch_cha_and_vtable(
                     mod_bodies.as_mut_slice(),
                     batch_origins.as_mut_slice(),
                     &batch_by_sym,
+                    nodes.symbols(),
                     nodes.sccs(),
+                    adj_offsets.as_slice(),
+                    adj.as_slice(),
                     batch_hot.as_slice(),
                     &frontier,
                     shared,
                     alloc,
                 )?;
-                if !devirt_lower_seeds.is_empty() {
-                    ensure_frontier_inline_bodies(
-                        devirt_lower_seeds.as_slice(),
-                        u32::from(opts.policy.max_depth),
-                        &node_by_sym,
-                        nodes.flags(),
-                        node_lto_keys.as_slice(),
-                        &mut frontier,
-                        &mut frontier_bytes,
-                        cache,
-                        runner,
-                        shared,
-                        alloc,
-                    )?;
-                }
                 if hot_count == bn {
                     let mut hot_rows: AVec<'a, usize> = Vec::with_capacity_in(bn, alloc);
                     for orig in batch_origins.iter() {
@@ -4523,6 +4697,11 @@ where
                     let bodies_overlay = LtoFrontierBodies {
                         batch_origins: batch_origins.as_slice(),
                         batch_by_sym: &batch_by_sym,
+                        node_by_sym: &node_by_sym,
+                        node_sccs: nodes.sccs(),
+                        adj_offsets: adj_offsets.as_slice(),
+                        adj: adj.as_slice(),
+                        max_adj_hops: opts.policy.max_depth.saturating_add(1),
                         cold_batch_funcs: &[],
                         allow_intra_batch: true,
                         frontier: &frontier,
@@ -4573,6 +4752,11 @@ where
                         let bodies_overlay = LtoFrontierBodies {
                             batch_origins: batch_origins.as_slice(),
                             batch_by_sym: &batch_by_sym,
+                            node_by_sym: &node_by_sym,
+                            node_sccs: nodes.sccs(),
+                            adj_offsets: adj_offsets.as_slice(),
+                            adj: adj.as_slice(),
+                            max_adj_hops: opts.policy.max_depth.saturating_add(1),
                             cold_batch_funcs: cold_batch_funcs.as_slice(),
                             allow_intra_batch: true,
                             frontier: &frontier,
@@ -4594,6 +4778,10 @@ where
                         ColdFuncSource::Filtered(cold_batch_funcs.as_slice()),
                         batch_origins.as_slice(),
                         &batch_by_sym,
+                        &node_by_sym,
+                        nodes.sccs(),
+                        adj_offsets.as_slice(),
+                        adj.as_slice(),
                         &frontier,
                         &empty_func,
                         progress,
@@ -4647,12 +4835,16 @@ where
             let node_by_sym_ref = &node_by_sym;
             let known_clobbers_slice = nodes.clobbers();
             let node_scc_slice = nodes.sccs();
+            let adj_offsets_slice = adj_offsets.as_slice();
+            let adj_slice = adj.as_slice();
+            let max_adj_hops = opts.policy.max_depth.saturating_add(1);
             let batch_abi_decisions = plan_batch_zero_abi(
                 walk,
                 lto_slice,
                 origins_slice,
                 batch_by_sym_ref,
                 frontier_ref,
+                node_scc_slice,
                 nodes.flags(),
                 batch_hot_slice,
                 machine,
@@ -5061,7 +5253,15 @@ where
                                 let Ok(place) = usize::try_from(rec.place) else { continue };
                                 if let Some(&Callee::Symbol(csym)) = funcs_ref.get(place)
                                     && csym != orig.symbol
-                                    && find_body_idx(node_by_sym_ref, csym.0).is_some()
+                                    && let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
+                                    && (node_scc_slice.get(c_node).copied() == Some(my_scc)
+                                        || is_adj_reachable(
+                                            adj_offsets_slice,
+                                            adj_slice,
+                                            orig.node_idx,
+                                            c_node,
+                                            max_adj_hops,
+                                        ))
                                 {
                                     hot_callees.push(csym);
                                 }
@@ -5072,13 +5272,22 @@ where
                     }
 
                     // Bottom-up IPRA: gather finalized `CallClobbers` strictly from lower SCCs
-                    // for hot opt bodies (cold Fast-tier bodies use sound C-ABI upper bound).
+                    // reachable in `adj` (hashed into `compute_scc_lto_keys`, Rule 21) for hot opt
+                    // bodies; unkeyed/non-`adj` targets and cold Fast-tier bodies use the sound
+                    // C-ABI upper bound.
                     let mut callee_clobbers_buf: AVec<'_, (u32, CallClobbers)> = Vec::new_in(fn_alloc);
                     if is_arm64 && is_hot {
                         for (place, callee) in funcs_ref.iter().enumerate() {
                             if let &Callee::Symbol(csym) = callee
                                 && let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
                                 && node_scc_slice.get(c_node).copied() != Some(my_scc)
+                                && is_adj_reachable(
+                                    adj_offsets_slice,
+                                    adj_slice,
+                                    orig.node_idx,
+                                    c_node,
+                                    max_adj_hops,
+                                )
                                 && let Some(&clob) = known_clobbers_slice.get(c_node)
                                 && let Ok(place_u32) = u32::try_from(place)
                             {
@@ -5097,6 +5306,10 @@ where
                         for (place, callee) in funcs_ref.iter().enumerate() {
                             if let &Callee::Symbol(csym) = callee
                                 && let Some(c_bidx) = find_body_idx(batch_by_sym_ref, csym.0)
+                                && origins_slice
+                                    .get(c_bidx)
+                                    .and_then(|o| node_scc_slice.get(o.node_idx).copied())
+                                    == Some(my_scc)
                                 && batch_abi_slice.get(c_bidx).is_some_and(|d| d.internal_fast)
                                 && let Ok(place_u32) = u32::try_from(place)
                             {
@@ -5287,8 +5500,13 @@ where
                     target_statics.sort_unstable();
                     target_tls.sort_unstable();
 
-                    // Build self-contained `InlineBody` iff this function is inlineable into callers.
-                    let inline_body = if is_inlineable_post_lto(view, &opts) {
+                    // Build self-contained `InlineBody` iff this function is inlineable into callers
+                    // and was NOT force-emitted (a force-emitted LIR-only row corresponds to a
+                    // `Skipped` tombstone in Full mode, which has `has_inline_body = false`; emitting
+                    // an `InlineBody` here would cause higher SCCs to inline differently across
+                    // Full vs LirOnly runs and collide on `BLZOLT01` byte 17 `inlined_bodies`,
+                    // Rule 21 / Issue #3076).
+                    let inline_body = if !orig.force_emitted && is_inlineable_post_lto(view, &opts) {
                         let mut ib_vt: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
                             Vec::with_capacity_in(vtable_data.len(), shared);
                         for (vsym, bytes) in vtable_data.iter() {
@@ -7742,5 +7960,356 @@ mod tests {
             (0..view.relocs()).any(|i| view.reloc(i).kind == RelocKind::Pc32),
             "x86-64 export_lto_all must emit CallMode::DirectBl Pc32 calls"
         );
+    }
+
+    /// Regression for indexable-inc/blaze#3076 (`HomeLtoCache` Rule-21 `TwoValues` at byte 17
+    /// `inlined_bodies` across two worktrees sharing one `~/.blaze`):
+    ///
+    /// 1. End-to-end two-worktree proof: `caller` calls `leaf` via `Op::FuncAddr` +
+    ///    `Op::CallIndirect` (NOT a direct call in `adj`, so `leaf` is not hashed into
+    ///    `caller`'s `BLZOLT01` key). Worktree 1 has `leaf_v1` in the same wave; Worktree 2
+    ///    edits `leaf` to `leaf_v2` and adds an unrelated `extra_caller -> leaf_v2` so `leaf_v2`
+    ///    is already in `frontier` when `caller` runs (and forces `caller` to re-emit via a
+    ///    write-through check). Both worktrees must produce bit-identical `BLZOLT01` bytes for
+    ///    `caller` (including byte 17 `inlined_bodies`) with ZERO `TwoValues` collision!
+    /// 2. Direct isolation & planted-control proof: `LtoFrontierBodies::callee` refuses both
+    ///    cross-SCC batch neighbors and non-`adj` frontier entries, while permitting `adj`-keyed
+    ///    frontier entries and same-SCC batch peers.
+    /// 3. Key completeness proof: `compute_scc_lto_keys` moves when `persisted_pgo` indirect
+    ///    call-site profiles change.
+    #[test]
+    fn blzolt01_no_two_values_across_worktrees_on_non_adj_devirt_and_cross_scc_batch() {
+        use blaze_lir::lto::SequentialLtoRunner;
+        use blaze_lir::pgo::IndirectSiteEntry;
+        use core::cell::RefCell;
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let build_leaf = |add_const: u128| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let k = b.iconst(Ty::I64, add_const);
+            let sum = b.binary(Op::Add, Flags::NONE, x, k);
+            b.ret(&[sum]);
+            let func = b.finish_checked().expect("valid leaf func");
+            BuiltLir {
+                func,
+                funcs: Vec::new_in(shared),
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+
+        let build_indirect_caller = |leaf_sym: Symbol| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let ref_leaf = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let fp = b.func_addr(ref_leaf);
+            let res = b.call_indirect(Flags::NONE, fp, sig, &[x]);
+            b.ret(&[res]);
+            let func = b.finish_checked().expect("valid indirect caller func");
+            let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(leaf_sym));
+            BuiltLir {
+                func,
+                funcs,
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+
+        let build_direct_caller = |leaf_sym: Symbol| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let ref_leaf = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let res = b.call(Flags::NONE, ref_leaf, sig, &[x]);
+            b.ret(&[res]);
+            let func = b.finish_checked().expect("valid direct caller func");
+            let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(leaf_sym));
+            BuiltLir {
+                func,
+                funcs,
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+
+        // Strict shared cache emulating `HomeLtoCache` Rule-21 `TwoValues` rejection.
+        struct StrictTwoTreeCache {
+            producer: [u8; 32],
+            row_lir_keys: Vec<[u8; 32], SharedAlloc<'static>>,
+            row_lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+            /// When `true`, `get` returns `None` for `hide_key` so the second worktree must
+            /// re-emit `caller` and write it back to `records`, proving byte-for-byte identity
+            /// (simulating an interleaved/cold-put race or cross-tree re-emission).
+            hide_key: RefCell<Option<[u8; 32]>>,
+            records: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            two_values: RefCell<Option<([u8; 32], usize, usize, usize)>>,
+            shared: SharedAlloc<'static>,
+        }
+
+        impl ExportLtoCache for StrictTwoTreeCache {
+            fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> {
+                self.row_lir_keys.get(row).copied()
+            }
+            fn unkeyed_lir(&self, row: usize) -> Option<&[u8]> {
+                self.row_lir_bytes.get(row).map(Vec::as_slice)
+            }
+            fn producer_digest(&self) -> Option<[u8; 32]> {
+                Some(self.producer)
+            }
+            fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
+                if *self.hide_key.borrow() == Some(key) {
+                    return None;
+                }
+                if let Some(found) = self.records.borrow().get(&key) {
+                    let mut copy = Vec::with_capacity_in(found.len(), alloc);
+                    copy.extend_from_slice(found.as_slice());
+                    return Some(copy);
+                }
+                for (lk, bytes) in self.row_lir_keys.iter().zip(self.row_lir_bytes.iter()) {
+                    if *lk == key {
+                        let mut copy = Vec::with_capacity_in(bytes.len(), alloc);
+                        copy.extend_from_slice(bytes.as_slice());
+                        return Some(copy);
+                    }
+                }
+                None
+            }
+            fn put(&self, key: [u8; 32], bytes: &[u8]) {
+                let mut map = self.records.borrow_mut();
+                if let Some(existing) = map.get(&key) {
+                    if existing.as_slice() != bytes {
+                        let diff_at = existing
+                            .iter()
+                            .zip(bytes.iter())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or_else(|| existing.len().min(bytes.len()));
+                        *self.two_values.borrow_mut() = Some((key, existing.len(), bytes.len(), diff_at));
+                    }
+                    return;
+                }
+                let mut copy = Vec::with_capacity_in(bytes.len(), self.shared);
+                copy.extend_from_slice(bytes);
+                map.insert(key, copy);
+            }
+        }
+
+        struct UnusedBuilder;
+        impl ExportLirBuilder for UnusedBuilder {
+            fn build_lir_batch(
+                &mut self,
+                _rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<
+                Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>,
+                ExportLtoError,
+            > {
+                panic!("pre-encoded BLZLIR02 must satisfy all misses");
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> {
+                Ok(None)
+            }
+        }
+
+        // Worktree 1: `[caller, leaf_v1]` with empty `adj` (FuncAddr is NOT in `adj`).
+        let mut walk1 = Walk::new_in(alloc);
+        let r_caller1 = walk1.root::<()>((ItemKey(9001), b"caller_3076"), 16).unwrap();
+        let r_leaf1 = walk1.root::<()>((ItemKey(9002), b"leaf_3076"), 16).unwrap();
+        let sym_leaf = walk1.symbol(r_leaf1);
+
+        let caller_lir = encode_built_lir(&build_indirect_caller(sym_leaf), &[], shared).expect("encode caller");
+        let leaf_v1_lir = encode_built_lir(&build_leaf(1), &[], shared).expect("encode leaf v1");
+        let leaf_v2_lir = encode_built_lir(&build_leaf(99), &[], shared).expect("encode leaf v2");
+        let extra_lir = encode_built_lir(&build_direct_caller(sym_leaf), &[], shared).expect("encode extra");
+
+        let mut row_lir_keys1 = Vec::new_in(shared);
+        row_lir_keys1.push([0x10; 32]); // caller (identical across both worktrees!)
+        row_lir_keys1.push([0x21; 32]); // leaf v1
+        let mut row_lir_bytes1 = Vec::new_in(shared);
+        let mut caller_lir_copy = Vec::with_capacity_in(caller_lir.len(), shared);
+        caller_lir_copy.extend_from_slice(caller_lir.as_slice());
+        row_lir_bytes1.push(caller_lir_copy);
+        row_lir_bytes1.push(leaf_v1_lir);
+
+        let cache = StrictTwoTreeCache {
+            producer: [0x77; 32],
+            row_lir_keys: row_lir_keys1,
+            row_lir_bytes: row_lir_bytes1,
+            hide_key: RefCell::new(None),
+            records: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(16) })),
+            two_values: RefCell::new(None),
+            shared,
+        };
+
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
+        opts.machine = arm64_machine();
+        opts.tier_policy = AotTierPolicy::OptAll;
+
+        let mut builder = UnusedBuilder;
+        let out1 = optimize_export_all_par_with_calls(
+            &walk1,
+            &[r_caller1, r_leaf1],
+            |_| true,
+            |_| false,
+            |_| true,
+            |_, _, calls| calls.clear(),
+            &mut builder,
+            opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &cache,
+        )
+        .expect("worktree 1 LTO");
+        assert!(cache.two_values.borrow().is_none());
+
+        let caller_key = out1
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                LtoRowResult::Cached { row, cache_key, inlined_bodies, .. } if *row == r_caller1 => {
+                    assert_eq!(
+                        *inlined_bodies, 0,
+                        "non-adj FuncAddr devirt target must NOT be inlined under unkeyed BLZOLT01 (Issue #3076)"
+                    );
+                    Some(*cache_key)
+                }
+                _ => None,
+            })
+            .expect("caller cached key");
+
+        // Worktree 2: leaf changed to `leaf_v2` AND `extra_caller` directly calls `leaf_v2`
+        // (so `leaf_v2` is processed in wave 0 and placed into `frontier` BEFORE `caller` runs!).
+        // Hide `caller_key` on read so worktree 2 re-emits `caller` and verifies exact byte equality
+        // against worktree 1's committed `BLZOLT01` record.
+        let mut walk2 = Walk::new_in(alloc);
+        let r_caller2 = walk2.root::<()>((ItemKey(9001), b"caller_3076"), 16).unwrap();
+        let r_leaf2 = walk2.root::<()>((ItemKey(9002), b"leaf_3076"), 16).unwrap();
+        let r_extra2 = walk2.root::<()>((ItemKey(9003), b"extra_3076"), 16).unwrap();
+        assert_eq!(walk2.symbol(r_leaf2), sym_leaf);
+
+        let mut row_lir_keys2 = Vec::new_in(shared);
+        row_lir_keys2.push([0x10; 32]); // SAME caller LIR key
+        row_lir_keys2.push([0x22; 32]); // CHANGED leaf_v2 LIR key
+        row_lir_keys2.push([0x33; 32]); // extra_caller
+        let mut row_lir_bytes2 = Vec::new_in(shared);
+        row_lir_bytes2.push(caller_lir);
+        row_lir_bytes2.push(leaf_v2_lir);
+        row_lir_bytes2.push(extra_lir);
+
+        let cache2 = StrictTwoTreeCache {
+            producer: [0x77; 32],
+            row_lir_keys: row_lir_keys2,
+            row_lir_bytes: row_lir_bytes2,
+            hide_key: RefCell::new(Some(caller_key)),
+            records: cache.records,
+            two_values: RefCell::new(None),
+            shared,
+        };
+
+        let out2 = optimize_export_all_par_with_calls(
+            &walk2,
+            &[r_caller2, r_leaf2, r_extra2],
+            |_| true,
+            |_| false,
+            |_| true,
+            |row, node_by_sym, calls| {
+                calls.clear();
+                // Only `extra_caller -> leaf_v2` is a direct `adj` call; `caller` uses FuncAddr.
+                if row == r_extra2
+                    && let Some(&leaf_node) = node_by_sym.get(&sym_leaf.0)
+                    && let Ok(u) = u32::try_from(leaf_node)
+                {
+                    calls.push(u);
+                }
+            },
+            &mut builder,
+            opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &cache2,
+        )
+        .expect("worktree 2 LTO");
+        assert!(
+            cache2.two_values.borrow().is_none(),
+            "Worktree 2 produced TwoValues collision under same BLZOLT01 key: {:?}",
+            *cache2.two_values.borrow()
+        );
+        // Confirm `extra_caller` (which HAS the `adj` edge `extra_caller -> leaf_v2`) DID inline `leaf_v2`
+        // (planted-control proof: keyed `adj` inlining still fires!).
+        let extra_inlined = out2
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                LtoRowResult::Cached { row, inlined_bodies, .. } if *row == r_extra2 => Some(*inlined_bodies),
+                LtoRowResult::Inline(b) if b.row == r_extra2 => Some(b.inlined_bodies),
+                _ => None,
+            })
+            .expect("extra_caller row");
+        assert_eq!(extra_inlined, 1, "keyed adj direct caller must still inline leaf_v2");
+
+        // 2. Key completeness: `compute_scc_lto_keys` must move when `persisted_pgo` indirect
+        //    call-site entries change.
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut nodes = LinearGuard::new(
+                NodeTable::with_capacity_in(&balloc, 1),
+                move |t| t.free(&balloc),
+            );
+            let sym_c = walk1.symbol(r_caller1);
+            let mut f = NodeFlags::EMPTY;
+            f.set(NodeFlags::WORKSPACE | NodeFlags::ROOT | NodeFlags::EXTERNAL_REF);
+            nodes.push(
+                &balloc,
+                NodeRow {
+                    symbol: sym_c,
+                    lir_key: Some([0x10; 32]),
+                    clobbers: CallClobbers::C_ABI_ARM64,
+                    scc: 0,
+                    remaining_callers: 0,
+                    flags: f,
+                },
+            );
+            let sccs = tarjan_sccs(1, &[0, 0], &[], alloc);
+            let pgo_empty = PgoSiteTable::new_in(&[], &[], 1, shared);
+            let ind = IndirectSiteEntry::monomorphic(BodyId(sym_c.0), 1, BodyId(sym_leaf.0), 100, 100);
+            let pgo_ind = PgoSiteTable::new_with_indirect_in(&[], &[], &[ind], 1, shared);
+            let k_no_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, Some([0x77; 32]), &opts, None, Some(&pgo_empty), alloc);
+            let k_with_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, Some([0x77; 32]), &opts, None, Some(&pgo_ind), alloc);
+            assert_ne!(k_no_ind[0], k_with_ind[0], "persisted PGO indirect-site entries must move BLZOLT01 key (Rule 21)");
+        });
     }
 }

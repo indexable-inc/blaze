@@ -20,7 +20,8 @@ use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::{List, PNode, PTy, PTys};
 
-use super::body::{Body, identifiers};
+use super::body::Body;
+use super::const_words::identifiers;
 use super::check::{CheckFail, Records, const_eval_fail, const_nested_fail, eval_len};
 use super::locals::LocalNs;
 use super::source::NamesSource;
@@ -94,17 +95,18 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
 
-        let self_ = super::const_open::ground_self_in(r.store.tys.view(), body.self_, &body.params, inner);
-        if self_.is_none() && super::anon::mentions(inner, &body.params) {
+        let edition = super::const_words::module_edition(r.names, types_at);
+        let self_ = super::const_open::ground_self_in(r.store.tys.view(), body.self_, &body.params, edition, inner);
+        if self_.is_none() && super::anon::named(edition, inner, &body.params).any() {
             continue;
         }
         let local = expr_scope.is_some_and(|scope| {
-            identifiers(inner).any(|ident| {
+            identifiers(edition, inner).any(|ident| {
                 r.store.locals.find(body.owner, Some(scope.0), ident, LocalNs::Value).is_some()
                     || r.store.locals.find(body.owner, Some(scope.0), ident, LocalNs::Type).is_some()
             })
         });
-        let use_body = local || (!marks.is_empty() && identifiers(inner).next().is_some());
+        let use_body = local || (!marks.is_empty() && identifiers(edition, inner).next().is_some());
         let ask = if use_body {
             let Some(scope) = expr_scope else { continue };
             let Ok(leading) = u32::try_from(source.len().saturating_sub(source.trim_start().len())) else { continue };
@@ -116,11 +118,11 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
                 *start -= leading;
                 true
             });
-            super::anon::Ask::in_body(types_at, ty_node, text, body.owner, scope.0, self_).map(|a| a.carry_marks(marks))
+            super::anon::Ask::in_body(types_at, ty_node, edition, text, body.owner, scope.0, self_).map(|a| a.carry_marks(marks))
         } else if let Some((self_ty, self_node)) = self_ {
-            super::anon::Ask::of_self(types_at, ty_node, inner, self_ty, self_node)
+            super::anon::Ask::of_self(types_at, ty_node, edition, inner, self_ty, self_node)
         } else {
-            super::anon::Ask::of(types_at, ty_node, inner)
+            super::anon::Ask::of(types_at, ty_node, edition, inner)
         };
         let Some(ask) = ask else { continue };
         let need = ask.need;

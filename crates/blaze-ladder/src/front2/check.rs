@@ -1161,6 +1161,23 @@ pub(crate) fn rounds_fail<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner:
 /// The most holes a [`CheckFail::Rounds`] names.
 const MOST_HOLES_SHOWN: usize = 4;
 
+/// What a check refusal says to the person whose program stopped on it (rule 19: by path,
+/// never a key's `Debug`), over the parts a body's world holds: [`CheckFail::Rounds`] in its
+/// own words ([`rounds_fail`] made them by path); [`CheckFail::Head`] as `checking <owner>:
+/// <the head error>`, each item by its path ([`key_shown_in`], item_shown.rs
+/// [`head_error_shown`](super::item_shown::head_error_shown), the one printer of a head error by
+/// path; issue #3043 printed `Head { owner: ItemKey(..), error: Item(ItemKey(..` cut short).
+/// Every other variant still its `Debug` (not yet said by path).
+pub(crate) fn check_fail_shown<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, e: &CheckFail) -> Box<str, Global> {
+    match e {
+        CheckFail::Rounds { .. } => format!("{e}").into_boxed_str(),
+        CheckFail::Head { owner, error } => {
+            format!("checking {}: {}", key_shown_in(names, keys, store, *owner), super::item_shown::head_error_shown(names, error)).into_boxed_str()
+        }
+        other => format!("{other:?}").into_boxed_str(),
+    }
+}
+
 /// A future-like opaque can make the same auto-trait obligation surface once through its
 /// opaque and once through its coroutine interior. They are one obligation at one place, so
 /// retain the first diagnostic and do not report a duplicate.

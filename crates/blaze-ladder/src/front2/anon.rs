@@ -221,6 +221,8 @@ pub struct Ask {
     pub module: LibKey,
     /// Its type: `bool`, `char` or an integer.
     pub ty: PNode,
+    /// Originating crate's Rust edition for lexing `text` (PR #3072 / `#3043`).
+    pub edition: parser::Edition,
     /// Its member name under the module: the type's name, then the text.
     pub name: Box<str, Global>,
     /// The expression as written, trimmed.
@@ -289,9 +291,9 @@ pub fn prim_name(ty: PNode) -> Option<&'static str> {
 /// expression alone, as for `let n = U96::BYTES;`, and the value is in that type's width.
 /// `None` for every other type, and for an unknown type of an expression that is not
 /// self-typed (`1 << 3` would be an `i32` without the parameter's type: a wrong width).
-pub fn written_ty(ty: PNode, text: &str) -> Option<&'static str> {
+pub fn written_ty(ty: PNode, edition: parser::Edition, text: &str) -> Option<&'static str> {
     match ty {
-        PNode::Infer if self_typed(text) => Some("_"),
+        PNode::Infer if self_typed(edition, text) => Some("_"),
         _ => prim_name(ty),
     }
 }
@@ -307,59 +309,52 @@ const INT_SUFFIXES: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i
 /// anonymous constant with no expected type would make it `i32`. A `_` (`as _`, `::<_>`) asks
 /// the same of the context. Every other part of an expression (a path to a constant, a call,
 /// a method call, an operator over such parts) has its type from what its names resolve to.
-/// Careful by construction: a tuple index (`x.0`) or a number inside a string literal is
+/// The words are front2/const_words.rs `words`', so a literal's text (`"1".len()`) holds no
+/// number. Careful by construction: a tuple index (`x.0`) or a float with no suffix (`1.5`) is
 /// taken for an unsuffixed number, and the expression is not self-typed.
-pub fn self_typed(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    while i < bytes.len() {
-        if !word(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && word(bytes[i]) {
-            i += 1;
-        }
-        // `word` splits only at ASCII bytes, so both ends are char boundaries.
-        let Some(w) = text.get(start..i) else { return false };
-        if w == "_" {
-            return false;
-        }
-        if bytes[start].is_ascii_digit() && !INT_SUFFIXES.iter().any(|s| w.len() > s.len() && w.ends_with(s)) {
-            return false;
-        }
-    }
-    true
+pub fn self_typed(edition: parser::Edition, text: &str) -> bool {
+    use super::const_words::Word;
+    super::const_words::words(edition, text).all(|w| match w {
+        Word::Head(n) | Word::Tail(n) => n != "_",
+        Word::Number(n) => INT_SUFFIXES.iter().any(|s| n.len() > s.len() && n.ends_with(s)),
+    })
 }
 
-/// Whether `text` names `Self` or one of `params` (the generic parameters in scope) as an
-/// identifier: such an expression has no value at the head. A number's suffix (`1usize`) and
-/// its digits are one token, never an identifier.
-pub fn mentions(text: &str, params: &[(Name, u32)]) -> bool {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    while i < bytes.len() {
-        if !word(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && word(bytes[i]) {
-            i += 1;
-        }
-        if bytes[start].is_ascii_digit() {
-            continue;
-        }
-        // `word` splits only at ASCII bytes, so both ends are char boundaries.
-        let Some(ident) = text.get(start..i) else { return true };
-        if ident == "Self" || params.iter().any(|(n, _)| *n == Name::of(ident)) {
-            return true;
+/// What a constant expression names that has no value at the head: `Self`, and one of the
+/// generic parameters in scope ([`named`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// `Self` is a path head of the expression (`Self::BITS`, `size_of::<Self>()`).
+    pub self_ty: bool,
+    /// A generic parameter in scope is a path head of the expression (`N + 1`, `<T as Tr>::K`).
+    pub param: bool,
+}
+
+impl Named {
+    /// Whether the expression names `Self` or a parameter: it has no value at the head unless
+    /// `Self` is ground (front2/const_open.rs `ground_self`).
+    pub fn any(self) -> bool {
+        self.self_ty || self.param
+    }
+}
+
+/// Which of `Self` and `params` (the generic parameters in scope) the constant expression
+/// `text` names. Only a PATH HEAD names anything in scope (front2/const_words.rs): in
+/// unsynn 0.3.0's `const MAX: usize = { usize::MAX }` the `MAX` after `::` is the associated
+/// constant of `usize`, not the parameter `MAX`, so the default has its value (it was refused
+/// as an expression over a parameter, indexable-inc/blaze#3043). A word in a literal, a
+/// lifetime, a comment and a number's digits and suffix (`1usize`) name nothing.
+pub fn named(edition: parser::Edition, text: &str, params: &[(Name, u32)]) -> Named {
+    let mut found = Named { self_ty: false, param: false };
+    for w in super::const_words::words(edition, text) {
+        let super::const_words::Word::Head(head) = w else { continue };
+        if head == "Self" {
+            found.self_ty = true;
+        } else if params.iter().any(|(n, _)| *n == Name::of(head)) {
+            found.param = true;
         }
     }
-    false
+    found
 }
 
 /// The need key of the anonymous constant whose checker key is `key`: its first 16 bytes are
@@ -389,15 +384,15 @@ fn request_key(key: ItemKey, domain: &'static str) -> LibKey {
 impl Ask {
     /// The anonymous constant `text` of type `ty` written in `module`; `None` when `ty` has no
     /// written name ([`written_ty`]) or the text is empty.
-    pub fn of(module: LibKey, ty: PNode, text: &str) -> Option<Ask> {
+    pub fn of(module: LibKey, ty: PNode, edition: parser::Edition, text: &str) -> Option<Ask> {
         let text = text.trim();
-        let prim = written_ty(ty, text)?;
+        let prim = written_ty(ty, edition, text)?;
         if text.is_empty() {
             return None;
         }
         let name = format!("{prim}: {text}").into_boxed_str();
         let need = need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: None, body: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: None, body: None, head_owner: None, marked: None })
     }
 
     /// The anonymous constant `text` of type `ty` written in block `scope` of the body `owner`
@@ -415,9 +410,9 @@ impl Ask {
     /// UNSIGNED_HEADROOM`): the head is filed with both the block and that `Self` in scope,
     /// and the key says what `Self` is as [`Ask::of_self`]'s does. `None` as [`Ask::of`], or
     /// when `self_`'s node is neither a built-in type nor an ADT with no arguments.
-    pub fn in_body(module: LibKey, ty: PNode, text: &str, owner: ItemKey, scope: u32, self_: Option<(tc::PTy, PNode)>) -> Option<Ask> {
+    pub fn in_body(module: LibKey, ty: PNode, edition: parser::Edition, text: &str, owner: ItemKey, scope: u32, self_: Option<(tc::PTy, PNode)>) -> Option<Ask> {
         let text = text.trim();
-        let prim = written_ty(ty, text)?;
+        let prim = written_ty(ty, edition, text)?;
         if text.is_empty() {
             return None;
         }
@@ -428,7 +423,7 @@ impl Ask {
         }
         .into_boxed_str();
         let need = body_need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: self_.map(|(t, _)| t), body: Some((owner, scope)), head_owner: None, marked: None })
+        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: self_.map(|(t, _)| t), body: Some((owner, scope)), head_owner: None, marked: None })
     }
 
     /// The anonymous constant `text` of type `ty` written in `module` where `Self` is the
@@ -441,9 +436,9 @@ impl Ask {
     /// name or its ADT's key (a key from text), so `size_of::<Self>()` of `impl u16` and of
     /// `impl u32` in one module are two records (rule 21), and one head asked from two
     /// places is one. `None` as [`Ask::of`], or when `self_node` is neither.
-    pub fn of_self(module: LibKey, ty: PNode, text: &str, self_ty: tc::PTy, self_node: PNode) -> Option<Ask> {
+    pub fn of_self(module: LibKey, ty: PNode, edition: parser::Edition, text: &str, self_ty: tc::PTy, self_node: PNode) -> Option<Ask> {
         let text = text.trim();
-        let prim = written_ty(ty, text)?;
+        let prim = written_ty(ty, edition, text)?;
         if text.is_empty() {
             return None;
         }
@@ -453,7 +448,7 @@ impl Ask {
         }
         .into_boxed_str();
         let need = need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, name, text: text.into(), self_ty: Some(self_ty), body: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: Some(self_ty), body: None, head_owner: None, marked: None })
     }
 
     pub(super) fn in_head_item(
@@ -648,6 +643,7 @@ fn file_marks<'n>(
 pub fn self_value_typed<H: super::types::Heads + ?Sized>(
     heads: &H,
     module: LibKey,
+    edition: parser::Edition,
     ty: Option<PNode>,
     orig_source: &str,
     text: &str,
@@ -659,7 +655,7 @@ pub fn self_value_typed<H: super::types::Heads + ?Sized>(
     r: blaze_surface::Range,
 ) -> Result<(u128, Option<PNode>), Why> {
     let source = text.trim();
-    let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, source, self_ty, self_node)) else { return Err(Why::ConstPath(source.into(), r)) };
+    let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, edition, source, self_ty, self_node)) else { return Err(Why::ConstPath(source.into(), r)) };
     if let Some(alloc) = heads.mark_alloc() {
         let carried_marks = if let Some(marks) = marks {
             let mark_edits = edits.as_deref().unwrap_or(&[]);
@@ -810,7 +806,7 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
         if let Some((owner, scope)) = a.body {
             store.locals.file_anon(key, owner, scope);
         }
-        let prim = written_ty(a.ty, &a.text).ok_or(FileFail::NoName(a.ty))?;
+        let prim = written_ty(a.ty, a.edition, &a.text).ok_or(FileFail::NoName(a.ty))?;
         if let Some((owner, exp_text, edits)) = a.head_owner() {
             let prefix = "const _: ".len() + prim.len() + " = { ".len();
             if let Ok(prefix) = u32::try_from(prefix) {
@@ -894,7 +890,7 @@ mod tests {
         // A rendered foreign `$crate` is the word `crate` with an opaque root mark.
         // Either of these roots can be foreign, and the other can belong to the caller.
         let expr = "crate::A == crate::B";
-        let ask = Ask::in_body(LibKey(ContentId([3; 32])), PNode::Bool, expr, ItemKey(7), 1, None).expect("a bool constant in block 1");
+        let ask = Ask::in_body(LibKey(ContentId([3; 32])), PNode::Bool, parser::Edition::Edition2021, expr, ItemKey(7), 1, None).expect("a bool constant in block 1");
         let key = |offset: u32, defining_crate: u8| {
             let mut marks = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
             marks.push((
@@ -921,7 +917,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let module = LibKey(ContentId([1; 32]));
         let expr = "pub enum Tag { A } core::mem::size_of::<Tag>()";
-        let base = Ask::of(module, PNode::Uint(tc::UintTy::Usize), expr).expect("usize anon const");
+        let base = Ask::of(module, PNode::Uint(tc::UintTy::Usize), parser::Edition::Edition2021, expr).expect("usize anon const");
         let item_a = LibKey(ContentId([2; 32]));
         let item_b = LibKey(ContentId([3; 32]));
         let owner = |item, offset| HeadOwner { item, offset, len: expr.len() as u32, expansion: None };

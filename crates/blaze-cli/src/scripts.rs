@@ -2176,7 +2176,10 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     let failed_hole = is_checkout && matches!(job.checkout, CheckoutReads::Kept { .. });
     let ran = match script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), tree, root, &given, alloc) {
         Ok(ran) => ran,
-        Err(error) => return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), failed_hole),
+        Err(error) => {
+            let hole = failed_hole || error.is_host_environment_failure();
+            return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), hole);
+        }
     };
     if let Some(linux) = shared.linux_sysroot
         && let Err(why) = linux.verify_unchanged(crate::graph::TRIPLE, alloc)

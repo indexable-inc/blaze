@@ -1213,7 +1213,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
             segs.push(s);
         }
-        if super::anon::mentions(text, env.params) {
+        let edition = super::const_words::module_edition(self.resolver.names, env.module);
+        if super::anon::named(edition, text, env.params).any() {
             return Err(Why::Unsupported("a constant expression over a generic parameter", r));
         }
         // Each qualified leaf `<T as Trait>::NAME` is answered by selection first
@@ -1262,7 +1263,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 return Ok((bits, self.heads.const_ty(found.key)));
             }
         }
-        let Some(mut ask) = ty.and_then(|ty| super::anon::Ask::of(env.module, ty, text)) else { return Err(other()) };
+        let Some(mut ask) = ty.and_then(|ty| super::anon::Ask::of(env.module, ty, edition, text)) else { return Err(other()) };
         if let Some(alloc) = self.heads.mark_alloc() {
             let final_edits = match (carried_edits, qpath_edits) {
                 (Some(first_edits), Some(second_edits)) if with_values.is_some() && !second_edits.is_empty() => {
@@ -1442,8 +1443,9 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // (`[u8; size_of::<Self>()]` in `impl u16`: front2/const_open.rs, state one): its
         // anonymous constant is filed with that `Self` in scope. Every other expression is
         // read as before; one over a generic parameter is refused there by name.
-        let (bits, eval_ty) = match super::const_open::ground_self(tys.view(), env, text) {
-            Some((self_ty, self_node)) => super::anon::self_value_typed(self.heads, env.module, node, orig_text, text, self_ty, self_node, active_marks, orig_owner, inherent_edits, r)?,
+        let edition = super::const_words::module_edition(self.resolver.names, env.module);
+        let (bits, eval_ty) = match super::const_open::ground_self(tys.view(), env, edition, text) {
+            Some((self_ty, self_node)) => super::anon::self_value_typed(self.heads, env.module, edition, node, orig_text, text, self_ty, self_node, active_marks, orig_owner, inherent_edits, r)?,
             None => self.const_value_bits_owned_typed(env, orig_text, text, r, node, orig_owner, inherent_edits)?,
         };
         let ty = if node == Some(PNode::Infer) {

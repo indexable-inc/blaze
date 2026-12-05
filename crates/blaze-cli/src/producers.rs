@@ -38,6 +38,15 @@ pub fn table(build_id: &[u8]) -> Producers {
     )
 }
 
+/// Canonical 64-hex compiler/producer identity folded into `<store>/proc-macro/modules/<key>`
+/// (`blaze_proc_macro::module::CrateId::compiler`, Issue #3075, Rule 21) so upgrading `blaze`
+/// never reuses an older `blaze`'s compiled proc-macro shared library or baked-in stubs.
+pub(crate) fn proc_macro_compiler_id(
+    producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
+) -> std::string::String {
+    std::format!("{}", blaze_hex::Hex(&producer.id().0))
+}
+
 /// Short 4-byte content tag folded from all 5 compiler-stage source digests so dev banners
 /// distinguish exact compiler source revisions without spawning git in sandboxed `build.rs`.
 pub(crate) const fn compiler_source_tag() -> [u8; 4] {

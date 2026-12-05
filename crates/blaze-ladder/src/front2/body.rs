@@ -32,6 +32,7 @@ use blaze_surface::Range;
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
 
 use super::check::{BodyScope, MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
+use super::const_words::identifiers;
 use super::heads::{CrateCfg, FnHead, HeadError, Maps, Store, Want};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::scoped::ScopedBy;
@@ -1476,17 +1477,18 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// item declared in the body ([`super::locals::Locals::find`] in either namespace, from
     /// that block outwards). Each identifier is asked (a number's digits and suffix are one
     /// token, never an identifier); one that only a block's glob `use` gives is not seen.
-    fn names_body_item(&self, text: &str, scope: u32) -> bool {
+    fn names_body_item(&self, edition: parser::Edition, text: &str, scope: u32) -> bool {
         use super::locals::LocalNs;
-        identifiers(text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
+        identifiers(edition, text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
     }
 
     /// File a constant with its enclosing scope when it refers to a block item or carries
     /// expansion marks. The marks start relative to `source`, including its whitespace.
     fn body_anon(&self, source: &str, mut marks: blaze_own::AVec<'static, (u32, blaze_lower::mark_site::TextMark)>, scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
+        let edition = super::const_words::module_edition(self.builder.resolver.names, self.env.module);
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
-        let local = scope.is_some_and(|scope| self.names_body_item(inner, scope.0));
+        let local = scope.is_some_and(|scope| self.names_body_item(edition, inner, scope.0));
         if !local && marks.is_empty() {
             return None;
         }
@@ -1496,7 +1498,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             let digits = inner.strip_prefix('-').map_or(inner, str::trim_start);
             if matches!(inner, "_" | "true" | "false")
                 || self.env.params.iter().any(|(n, _)| *n == Name::of(inner))
-                || parser::LexedStr::single_token(parser::Edition::CURRENT, digits).is_some_and(|(kind, _)| kind.is_literal())
+                || parser::LexedStr::single_token(edition, digits).is_some_and(|(kind, _)| kind.is_literal())
             {
                 return None;
             }
@@ -1506,7 +1508,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             // is about where names resolve. Before (tempo t1935d, 7 lines; ladder
             // legacy_const_anon_arg_run), such an argument had no path to take a block from
             // (`scope_within`) and was refused "whose enclosing block is missing".
-            if identifiers(inner).next().is_none() {
+            if identifiers(edition, inner).next().is_none() {
                 return None;
             }
         }
@@ -1525,11 +1527,11 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         // `Self` where it is a ground type (`Self::BITS` in `impl DecodeValue for u128`) is no
         // parameter: the constant is filed with it in scope. A generic parameter, or a `Self`
         // that is not ground, leaves the expression with no value here.
-        let self_ = super::const_open::ground_self(tys.view(), &self.env, text);
-        if self_.is_none() && super::anon::mentions(text, self.env.params) {
+        let self_ = super::const_open::ground_self(tys.view(), &self.env, edition, text);
+        if self_.is_none() && super::anon::named(edition, text, self.env.params).any() {
             return Some(Err(Why::Unsupported("a constant expression over a generic parameter", range)));
         }
-        let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, text, self.owner, scope.0, self_) else {
+        let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, edition, text, self.owner, scope.0, self_) else {
             // A type with no written name (not `bool`, `char` or an integer): no item text
             // can be made of it, refused by the expression's name.
             return Some(Err(Why::ConstPath(Box::from(text), range)));
@@ -1670,35 +1672,6 @@ fn gat_segment(view: &View<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathI
 /// The block of the first path written inside `at` (an expression's range), which is the
 /// block the expression's names are read in; `None` when no path is written there (the
 /// expression names nothing).
-/// The words of the constant expression `text` that may be names: each run of identifier
-/// bytes not starting with a digit (a number's digits and suffix are one token, never an
-/// identifier). A word inside a string literal is one too: a superset, never short of a name.
-pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    core::iter::from_fn(move || {
-        while i < bytes.len() {
-            if !word(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && word(bytes[i]) {
-                i += 1;
-            }
-            if bytes[start].is_ascii_digit() {
-                continue;
-            }
-            // `word` splits only at ASCII bytes, so both ends are char boundaries.
-            if let Some(ident) = text.get(start..i) {
-                return Some(ident);
-            }
-        }
-        None
-    })
-}
-
 fn scope_within(view: &View<'_>, at: blaze_lower::BodyRange) -> Result<Option<lf::ScopeId>, Refused> {
     for p in 0..view.paths.len() {
         let p = blaze_typeck::PathIdx(p as u32);

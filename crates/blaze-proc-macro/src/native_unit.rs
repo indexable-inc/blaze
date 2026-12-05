@@ -209,6 +209,27 @@ pub enum NativeUnitError {
     DepLinks { package: String, why: LayError },
 }
 
+impl NativeUnitError {
+    /// Whether this failure stems from a missing host tool, fact shim, SDK/shelf, jobserver, or
+    /// host-environment capability rather than a deterministic crate/script failure (Issue #3075,
+    /// Rule 21: host environment failures must never be persisted as cached module refusals).
+    pub fn is_host_environment_failure(&self) -> bool {
+        matches!(
+            self,
+            NativeUnitError::NoNativeSetting { .. }
+                | NativeUnitError::Lookup(_)
+                | NativeUnitError::Read { .. }
+                | NativeUnitError::PinTable { .. }
+                | NativeUnitError::ToolNotReal { .. }
+                | NativeUnitError::MissingHostTool { .. }
+                | NativeUnitError::Shelf { .. }
+                | NativeUnitError::Files { .. }
+                | NativeUnitError::Facts { .. }
+                | NativeUnitError::Run(NativeScriptError::NoHost { .. } | NativeScriptError::Jobs { .. })
+        )
+    }
+}
+
 impl core::fmt::Display for NativeUnitError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {

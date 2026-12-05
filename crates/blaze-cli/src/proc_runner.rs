@@ -45,6 +45,9 @@ pub(crate) struct MacroSide<'s, 'p, 'r> {
     /// Shared lazy command-level probe/pin handle so proc-macro module lookup matches
     /// `macros::list` and `native_module_compile` when a proc-macro has dependency build scripts.
     pub probes: crate::scripts::CommandProbes<'s>,
+    /// Producer identity of the `Scripts` compiler pipeline (folded into proc-macro module keys
+    /// so upgraded `blaze` builds never reuse an older `blaze`'s shared libraries, Issue #3075).
+    pub scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     /// The process's heap, handed from `main` (`FetchEnv::heap`): the runtime's.
     pub heap: &'static blaze_own::Heap,
 }
@@ -443,6 +446,7 @@ mod with_sandbox {
         let mut keys = std::vec::Vec::new_in(Global);
         let mut crate_names = blaze_own::Vec::new_in(side.heap.shared());
         let callers = LazyCallers::new(list, names, side.place.checkout, side.heap)?;
+        let compiler_id = crate::producers::proc_macro_compiler_id(side.scripts_producer);
         for (at, krate) in world.crates.iter().enumerate() {
             let blaze_world::Origin::Unit(unit) = krate.origin else { continue };
             if !krate.proc_macro {
@@ -450,7 +454,7 @@ mod with_sandbox {
             }
             let unit_id = unit;
             let unit = &graph.units[unit.0 as usize];
-            let identity = identify(side.lock.lock, &locked, &folders, graph, unit, |id| Ok(side.place.member_files(id)), side.heap.alloc()).map_err(|e| MakeError::Store(e.to_string()))?;
+            let identity = identify(side.lock.lock, &locked, &folders, graph, unit, compiler_id.as_str(), |id| Ok(side.place.member_files(id)), side.heap.alloc()).map_err(|e| MakeError::Store(e.to_string()))?;
             // No identity: the `MacroModule` task's failure names the crate; it gets no key.
             let Ok(identity) = identity else { continue };
             let Ok(identity) = identity.with_unit_features(side.lock.lock, graph, unit.package, |dep_id| side.place.member_files(dep_id), side.heap.alloc()) else {

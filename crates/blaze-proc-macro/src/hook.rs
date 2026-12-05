@@ -58,6 +58,8 @@ pub struct Reached<'c> {
     pub source: crate::module::Source<'c>,
     /// The host features the unit graph unified it to.
     pub features: &'c [&'c str],
+    /// Identity of the producing compiler/builder (`CrateId::compiler`, Rule 21).
+    pub compiler: &'c str,
 }
 
 /// A macro crate [`ProcMacros::add_reached`] could not register.
@@ -614,7 +616,14 @@ impl<'r> ProcMacros<'r> {
     pub fn add_reached(&mut self, store: &std::path::Path, locked: &crate::module::LockedPackages<'_, '_>, reached: &Reached<'_>) -> Result<CrateItemKey, AddError> {
         let named = |why| AddError { name: reached.name.to_owned(), version: reached.version.to_owned(), why };
         let deps = locked.closure(reached.name, reached.version).map_err(|e| named(AddWhy::Closure(e)))?;
-        let id = crate::module::CrateId { name: reached.name, version: reached.version, source: reached.source, deps: &deps, features: reached.features };
+        let id = crate::module::CrateId {
+            name: reached.name,
+            version: reached.version,
+            source: reached.source,
+            deps: &deps,
+            features: reached.features,
+            compiler: reached.compiler,
+        };
         let key = crate_key(&crate::module::module_key(&id));
         match crate::module::read_module(store, &id) {
             Err(e) if !matches!(e, ModuleError::Missing { .. }) => Err(named(AddWhy::Module(e))),
