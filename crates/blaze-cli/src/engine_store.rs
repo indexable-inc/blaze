@@ -433,7 +433,9 @@ impl Ledger {
     /// `held` bytes of a task's sidecar buffers still held in its result until
     /// [`Ledger::released`] (work.rs `Record::release_handed`).
     pub(crate) fn hold_result(&mut self, stage: Stage, held: usize) {
-        self.results[stage.index()] += held as u64;
+        if let Some(slot) = self.results.get_mut(stage.index()) {
+            *slot += u64::try_from(held).unwrap_or(0);
+        }
     }
 
     /// An extra record of `stage`'s task put under `key` after its owner ([`put_all`]), the
@@ -441,10 +443,11 @@ impl Ledger {
     /// counted when written.
     pub(crate) fn put_extra(&mut self, stage: Stage, key: Key, bytes: &[u8], put: blaze_keyed::store::Put) {
         self.put_sidecar(stage, key, bytes, put);
-        if put == blaze_keyed::store::Put::Written {
-            let line = &mut self.extras[stage.index()];
+        if put == blaze_keyed::store::Put::Written
+            && let Some(line) = self.extras.get_mut(stage.index())
+        {
             line.puts += 1;
-            line.bytes += bytes.len() as u64;
+            line.bytes += u64::try_from(bytes.len()).unwrap_or(0);
         }
     }
 
