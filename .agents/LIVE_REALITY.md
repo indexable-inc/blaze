@@ -4,16 +4,16 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (272):** W1 `Cargo.toml` (Stage-0 compiler) 182 · W2 `apps/Cargo.toml` 90
-- **Roles:** `crates/*` 219 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 2
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 165 · `std-allow-rust` 106 · `std-vendored-upstream` 1
-- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 25 active switches · `tools/ratchets/orphans.txt` 30 orphans
+- **Members (266):** W1 `Cargo.toml` (Stage-0 compiler) 176 · W2 `apps/Cargo.toml` 90
+- **Roles:** `crates/*` 213 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 2
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 161 · `std-allow-rust` 104 · `std-vendored-upstream` 1
+- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 22 active switches · `tools/ratchets/orphans.txt` 26 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
 | Tier | Defined | `impl Tier` | CLI-Wired |
 |---|---|---|---|
 | `Reference` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | yes (`native_module_compile.rs`, `run_parent.rs`) |
-| `Fast` | `crates/blaze-tier/src/seam.rs` | - | no |
+| `Fast` | `crates/blaze-tier/src/seam.rs` | no | no |
 | `Optimized` | `crates/blaze-tier/src/seam.rs` | no | no |
 | `Optimizer` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/opt/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
 
@@ -35,5 +35,5 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 ## Built vs. Unbuilt Rollup
 - **Unwired tiers:** 2/4 (`Fast`, `Optimized`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
-- **Active replacement switches (`tools/switches.txt`):** 25
-- **Docs front matter (`docs/`):** `current` 40 · `plan` 118 (7 with `unbuilt:`) · `record` 10 · `superseded` 0
+- **Active replacement switches (`tools/switches.txt`):** 22
+- **Docs front matter (`docs/`):** `current` 39 · `plan` 118 (7 with `unbuilt:`) · `record` 4 · `superseded` 0
