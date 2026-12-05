@@ -32,6 +32,7 @@ use blaze_surface::Range;
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
 
 use super::check::{BodyScope, MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
+use super::const_words::identifiers;
 use super::heads::{CrateCfg, FnHead, HeadError, Maps, Store, Want};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::scoped::ScopedBy;
@@ -1526,7 +1527,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         // parameter: the constant is filed with it in scope. A generic parameter, or a `Self`
         // that is not ground, leaves the expression with no value here.
         let self_ = super::const_open::ground_self(tys.view(), &self.env, text);
-        if self_.is_none() && super::anon::mentions(text, self.env.params) {
+        if self_.is_none() && super::anon::named(text, self.env.params).any() {
             return Some(Err(Why::Unsupported("a constant expression over a generic parameter", range)));
         }
         let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, text, self.owner, scope.0, self_) else {
@@ -1670,35 +1671,6 @@ fn gat_segment(view: &View<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathI
 /// The block of the first path written inside `at` (an expression's range), which is the
 /// block the expression's names are read in; `None` when no path is written there (the
 /// expression names nothing).
-/// The words of the constant expression `text` that may be names: each run of identifier
-/// bytes not starting with a digit (a number's digits and suffix are one token, never an
-/// identifier). A word inside a string literal is one too: a superset, never short of a name.
-pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    core::iter::from_fn(move || {
-        while i < bytes.len() {
-            if !word(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && word(bytes[i]) {
-                i += 1;
-            }
-            if bytes[start].is_ascii_digit() {
-                continue;
-            }
-            // `word` splits only at ASCII bytes, so both ends are char boundaries.
-            if let Some(ident) = text.get(start..i) {
-                return Some(ident);
-            }
-        }
-        None
-    })
-}
-
 fn scope_within(view: &View<'_>, at: blaze_lower::BodyRange) -> Result<Option<lf::ScopeId>, Refused> {
     for p in 0..view.paths.len() {
         let p = blaze_typeck::PathIdx(p as u32);

@@ -50,6 +50,7 @@ mod const_args_in_bounds;
 mod const_enum;
 mod const_open;
 mod const_param_ty;
+mod const_words;
 pub mod const_inherent;
 pub mod const_project;
 pub mod const_fn_fact;

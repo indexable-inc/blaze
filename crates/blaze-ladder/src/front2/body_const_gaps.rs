@@ -20,7 +20,8 @@ use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::{List, PNode, PTy, PTys};
 
-use super::body::{Body, identifiers};
+use super::body::Body;
+use super::const_words::identifiers;
 use super::check::{CheckFail, Records, const_eval_fail, const_nested_fail, eval_len};
 use super::locals::LocalNs;
 use super::source::NamesSource;
@@ -95,7 +96,7 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
 
         let self_ = super::const_open::ground_self_in(r.store.tys.view(), body.self_, &body.params, inner);
-        if self_.is_none() && super::anon::mentions(inner, &body.params) {
+        if self_.is_none() && super::anon::named(inner, &body.params).any() {
             continue;
         }
         let local = expr_scope.is_some_and(|scope| {

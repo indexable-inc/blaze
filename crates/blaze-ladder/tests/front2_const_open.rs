@@ -174,6 +174,59 @@ fn main() {}
     }
 }
 
+/// A path TAIL is no generic parameter (indexable-inc/blaze#3043). unsynn 0.3.0 (under
+/// bevy's `variadics_please`) declares "pub struct DelimitedVec<T, D, P = .., const MIN:
+/// usize = 0, const MAX: usize = { usize::MAX }>" and "pub type CommaDelimitedVec<T, P = ..,
+/// const MIN: usize = 0, const MAX: usize = { usize::MAX }> = DelimitedVec<T, Comma, P, MIN,
+/// MAX>". The Reference, "Paths", "Paths in expressions": only a path's first segment is read
+/// in scope; `MAX` after `usize::` is `usize`'s associated constant. The `MAX` there was taken
+/// for the parameter `const MAX` and both heads were refused "a constant expression over a
+/// generic parameter" (with the parameter renamed `M` they checked clean). `comma` and
+/// `small` use the defaults and must check clean; `comma_seven` and `small_254` write a
+/// length other than the default's value and must be type mismatches of the program, so a
+/// default that became a hole (a const variable takes any value) fails here. Expected lines:
+/// "path tail: comma: clean", "path tail: comma_seven: diags [..]", "path tail: small: clean",
+/// "path tail: small_254: diags [..]".
+#[test]
+fn a_path_tail_named_as_a_parameter_has_its_value() {
+    const TEXT: &str = "use core::marker::PhantomData;
+pub struct Comma;
+pub struct Optional;
+pub struct DelimitedVec<T, D, P = Optional, const MIN: usize = 0, const MAX: usize = { usize::MAX }>(PhantomData<(T, D, P)>);
+pub type CommaDelimitedVec<T, P = Optional, const MIN: usize = 0, const MAX: usize = { usize::MAX }> = DelimitedVec<T, Comma, P, MIN, MAX>;
+pub struct Small<const MAX: usize = { u8::MAX as usize }>(PhantomData<u8>);
+fn comma(v: CommaDelimitedVec<u32>) -> DelimitedVec<u32, Comma, Optional, 0, { usize::MAX }> { v }
+fn comma_seven(v: CommaDelimitedVec<u32>) -> DelimitedVec<u32, Comma, Optional, 0, 7> { v }
+fn small(s: Small) -> Small<255> { s }
+fn small_254(s: Small) -> Small<254> { s }
+fn main() {}
+";
+    let got = check_fns(TEXT, &["comma", "comma_seven", "small", "small_254"]);
+    expect("path tail", &got, &[true, false, true, false]);
+}
+
+/// A parameter at a path HEAD is still state three, beside a tail of the same name: `{ MAX + 1
+/// }` names the parameter `MAX`, `{ usize::MAX - MAX }` names it after a tail, and `{ <T as
+/// Tr>::K }` names the parameter `T` (the qualified path's type is read in scope; `K` is its
+/// tail). Expected lines: each outcome contains "a constant expression over a generic
+/// parameter".
+#[test]
+fn a_parameter_at_a_path_head_is_refused_by_name() {
+    const TEXT: &str = "pub trait Tr { const K: usize; }
+fn plus<const MAX: usize>() -> [u8; { MAX + 1 }] { loop {} }
+fn tail_then_head<const MAX: usize>() -> [u8; { usize::MAX - MAX }] { loop {} }
+fn qualified<T: Tr>() -> [u8; { <T as Tr>::K }] { loop {} }
+fn main() {}
+";
+    let got = check_fns(TEXT, &["plus", "tail_then_head", "qualified"]);
+    for (n, o) in &got {
+        println!("head: {n}: {o}");
+    }
+    for (n, o) in &got {
+        assert!(o.contains("a constant expression over a generic parameter"), "`{n}`: {got:?}");
+    }
+}
+
 /// Face (b): an impl header whose array length calls `size_of` at a ground type is a
 /// candidate with the length's value. Package 93 (zerocopy), src/byteorder.rs:804, as the
 /// walk printed its header: "( mem:: size_of::< usize> ( ) )" in the array length of the

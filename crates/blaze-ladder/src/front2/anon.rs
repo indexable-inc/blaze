@@ -307,59 +307,52 @@ const INT_SUFFIXES: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i
 /// anonymous constant with no expected type would make it `i32`. A `_` (`as _`, `::<_>`) asks
 /// the same of the context. Every other part of an expression (a path to a constant, a call,
 /// a method call, an operator over such parts) has its type from what its names resolve to.
-/// Careful by construction: a tuple index (`x.0`) or a number inside a string literal is
+/// The words are front2/const_words.rs `words`', so a literal's text (`"1".len()`) holds no
+/// number. Careful by construction: a tuple index (`x.0`) or a float with no suffix (`1.5`) is
 /// taken for an unsuffixed number, and the expression is not self-typed.
 pub fn self_typed(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    while i < bytes.len() {
-        if !word(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && word(bytes[i]) {
-            i += 1;
-        }
-        // `word` splits only at ASCII bytes, so both ends are char boundaries.
-        let Some(w) = text.get(start..i) else { return false };
-        if w == "_" {
-            return false;
-        }
-        if bytes[start].is_ascii_digit() && !INT_SUFFIXES.iter().any(|s| w.len() > s.len() && w.ends_with(s)) {
-            return false;
-        }
-    }
-    true
+    use super::const_words::Word;
+    super::const_words::words(text).all(|w| match w {
+        Word::Head(n) | Word::Tail(n) => n != "_",
+        Word::Number(n) => INT_SUFFIXES.iter().any(|s| n.len() > s.len() && n.ends_with(s)),
+    })
 }
 
-/// Whether `text` names `Self` or one of `params` (the generic parameters in scope) as an
-/// identifier: such an expression has no value at the head. A number's suffix (`1usize`) and
-/// its digits are one token, never an identifier.
-pub fn mentions(text: &str, params: &[(Name, u32)]) -> bool {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    while i < bytes.len() {
-        if !word(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && word(bytes[i]) {
-            i += 1;
-        }
-        if bytes[start].is_ascii_digit() {
-            continue;
-        }
-        // `word` splits only at ASCII bytes, so both ends are char boundaries.
-        let Some(ident) = text.get(start..i) else { return true };
-        if ident == "Self" || params.iter().any(|(n, _)| *n == Name::of(ident)) {
-            return true;
+/// What a constant expression names that has no value at the head: `Self`, and one of the
+/// generic parameters in scope ([`named`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// `Self` is a path head of the expression (`Self::BITS`, `size_of::<Self>()`).
+    pub self_ty: bool,
+    /// A generic parameter in scope is a path head of the expression (`N + 1`, `<T as Tr>::K`).
+    pub param: bool,
+}
+
+impl Named {
+    /// Whether the expression names `Self` or a parameter: it has no value at the head unless
+    /// `Self` is ground (front2/const_open.rs `ground_self`).
+    pub fn any(self) -> bool {
+        self.self_ty || self.param
+    }
+}
+
+/// Which of `Self` and `params` (the generic parameters in scope) the constant expression
+/// `text` names. Only a PATH HEAD names anything in scope (front2/const_words.rs): in
+/// unsynn 0.3.0's `const MAX: usize = { usize::MAX }` the `MAX` after `::` is the associated
+/// constant of `usize`, not the parameter `MAX`, so the default has its value (it was refused
+/// as an expression over a parameter, indexable-inc/blaze#3043). A word in a literal, a
+/// lifetime, a comment and a number's digits and suffix (`1usize`) name nothing.
+pub fn named(text: &str, params: &[(Name, u32)]) -> Named {
+    let mut found = Named { self_ty: false, param: false };
+    for w in super::const_words::words(text) {
+        let super::const_words::Word::Head(head) = w else { continue };
+        if head == "Self" {
+            found.self_ty = true;
+        } else if params.iter().any(|(n, _)| *n == Name::of(head)) {
+            found.param = true;
         }
     }
-    false
+    found
 }
 
 /// The need key of the anonymous constant whose checker key is `key`: its first 16 bytes are
