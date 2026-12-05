@@ -261,6 +261,7 @@ pub(crate) fn list(
     lock: &crate::fetch::Lockfile<'_>,
     modules: &std::path::Path,
     place: &Place<'_, '_>,
+    scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     probes: Option<crate::scripts::CommandProbes<'_>>,
     planned_probes: Option<&[(blaze_unit_graph::UnitId, crate::engine_scripts::PlannedProbe)]>,
     scratch: Alloc<'_>,
@@ -268,6 +269,7 @@ pub(crate) fn list(
     let decoded = blaze_unit_graph::record::decode(sections.graph, scratch).map_err(MacrosError::Graph)?;
     let locked = LockedPackages::of(lock.lock);
     let folders = git_folders(modules).map_err(MacrosError::Procs)?;
+    let compiler_id = crate::producers::proc_macro_compiler_id(scripts_producer);
     let mut crates = std::vec::Vec::new_in(Global);
     for (idx, unit) in decoded.graph.units.iter().enumerate() {
         if !matches!(unit.kind, UnitKind::ProcMacro) {
@@ -276,7 +278,7 @@ pub(crate) fn list(
         let subj = subject(unit);
         // A member macro crate's identity is its files' digest, read from its folder; a path
         // package that is no member has no folder here and is named as not identified.
-        let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, |id| Ok(place.member_files(id)), scratch).map_err(MacrosError::Procs)?;
+        let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, compiler_id.as_str(), |id| Ok(place.member_files(id)), scratch).map_err(MacrosError::Procs)?;
         let identity = match identity {
             Ok(id) => id.with_unit_features(lock.lock, &decoded.graph, unit.package, |dep_id| place.member_files(dep_id), scratch),
             other => other,
@@ -372,6 +374,37 @@ pub(crate) fn list(
     Ok(crates)
 }
 
+/// Maps a proc-macro self-compilation failure into a drive outcome: store or missing-host-tool
+/// errors (`why.is_hole()`) return [`Did::Hole`] so they are NEVER persisted as reusable cached
+/// refusal records (Issue #3075, Rule 21); deterministic crate/compiler failures return
+/// [`Did::FailedSaying`].
+pub(crate) fn classify_self_compile_error<'b>(
+    name: Name,
+    package: &str,
+    version: &str,
+    key: &str,
+    why: &crate::native_module_compile::SelfCompileError,
+    held: &'b Frame,
+) -> Did<'b> {
+    let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
+    let words = bstd::mem::format_in!(
+        held,
+        "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
+    );
+    if why.is_hole() {
+        return Did::Hole(
+            refused("a required host tool, sysroot, or module store could not be read"),
+            held_str(words.as_str(), held),
+        );
+    }
+    let what = if why.is_tier2() {
+        "proc-macro requires unsupported native/host build features"
+    } else {
+        "proc-macro native self-compilation failed"
+    };
+    Did::FailedSaying(refused(what), held_str(words.as_str(), held))
+}
+
 /// One `MacroModule` task: asks for the graph's record, then looks its crate's module up.
 #[expect(clippy::too_many_arguments, reason = "a task's edge: each argument one handle or frame of it")]
 pub(crate) fn run<'b>(
@@ -380,6 +413,7 @@ pub(crate) fn run<'b>(
     lock: Option<&crate::fetch::Lockfile<'_>>,
     crates: &mut Option<std::sync::Arc<MacroCrates>>,
     place: Place<'_, '_>,
+    scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     compile: Option<crate::native_module_compile::CompileInputs<'_>>,
     slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
@@ -403,7 +437,7 @@ pub(crate) fn run<'b>(
         // The task's frame carries no header: erased here, for this task's scratch.
         let scratch = blaze_own::Erased::new(frame);
         let listed = match lock {
-            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, compile.and_then(|c| c.probes), None, scratch.handle()),
+            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, scratch.handle()),
             None => Err(MacrosError::NoLock),
         };
         match listed {
@@ -454,25 +488,7 @@ pub(crate) fn run<'b>(
                         return Ok(Did::Done(made));
                     }
                     Err(why) => {
-                        let words = bstd::mem::format_in!(
-                            held,
-                            "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
-                        );
-                        if why.is_hole() {
-                            return Ok(Did::Hole(
-                                refused("the host sysroot/module store could not be read"),
-                                held_str(words.as_str(), held),
-                            ));
-                        }
-                        let what = if why.is_tier2() {
-                            "proc-macro requires unsupported native/host build features"
-                        } else {
-                            "proc-macro native self-compilation failed"
-                        };
-                        return Ok(Did::FailedSaying(
-                            refused(what),
-                            held_str(words.as_str(), held),
-                        ));
+                        return Ok(classify_self_compile_error(name, &package, &version, &key, &why, held));
                     }
                 }
             }
@@ -533,5 +549,101 @@ mod tracked_key_tests {
             assert_eq!(p2.key(), wf_a);
             p2.discard();
         });
+    }
+
+    /// Regression for indexable-inc/blaze#3075 (Rule 21):
+    /// (a) changing the `Scripts` compiler/producer identity moves `proc_macro_compiler_id` and
+    ///     `blaze_proc_macro::module::module_key`, so upgrading `blaze` never reuses an older
+    ///     `blaze`'s compiled proc-macro shared library;
+    /// (b) a missing host tool (`blaze-fact-shim` / `HostToolUnavailable`) maps to `Did::Hole`,
+    ///     never `Did::FailedSaying`, so it is never persisted as a cached refusal record;
+    ///     deterministic compile failures still map to `Did::FailedSaying`.
+    #[test]
+    fn compiler_identity_moves_module_key_and_missing_host_tool_is_never_cached_refusal() {
+        use blaze_drive::{Kind, Name};
+        use blaze_ids::producer::{Producers, Scripts};
+        use blaze_proc_macro::module::{CrateId, Source, module_key};
+        use blaze_proc_macro::native_unit::NativeUnitError;
+        use blaze_proc_macro::script_unit::UnitScriptError;
+        use bstd::mem::Frame;
+
+        use crate::native_module_compile::SelfCompileError;
+        use crate::work::Did;
+
+        // (a) Changing compiler/producer identity moves the proc-macro module key.
+        let prod_a = Producers::for_tests(b"blaze-old").get::<Scripts>();
+        let prod_b = Producers::for_tests(b"blaze-new").get::<Scripts>();
+        let comp_a = crate::producers::proc_macro_compiler_id(prod_a);
+        let comp_b = crate::producers::proc_macro_compiler_id(prod_b);
+        assert_ne!(comp_a, comp_b, "distinct compiler producers must yield distinct compiler IDs");
+        let base = CrateId {
+            name: "variadics_please",
+            version: "1.1.0",
+            source: Source::Registry { checksum: "a0" },
+            deps: "deps-hash",
+            features: &["default"],
+            compiler: comp_a.as_str(),
+        };
+        let upgraded = CrateId { compiler: comp_b.as_str(), ..base.clone() };
+        assert_ne!(
+            module_key(&base),
+            module_key(&upgraded),
+            "upgrading blaze compiler identity must change proc-macro module key (Rule 21)",
+        );
+
+        // (b) Missing host tool (`blaze-fact-shim` / probe open / MissingHostTool) must return
+        // `Did::Hole` (never persisted as a cached refusal), while deterministic compile errors
+        // still return `Did::FailedSaying`.
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let task_name = Name::new(Kind::MacroModule, subject_of("variadics_please", "1.1.0"));
+
+        let missing_shim = UnitScriptError::Native(NativeUnitError::Facts {
+            package: "proc-macro2 1.0.0".to_owned(),
+            why: "no blaze-fact-shim beside blaze".to_owned(),
+        });
+        assert!(
+            missing_shim.is_host_environment_failure(),
+            "missing blaze-fact-shim must classify as a host environment failure",
+        );
+        let missing_tool = UnitScriptError::Native(NativeUnitError::MissingHostTool {
+            package: "cc 1.0.0".to_owned(),
+            tool: "cmake",
+        });
+        assert!(
+            missing_tool.is_host_environment_failure(),
+            "missing host tool must classify as a host environment failure",
+        );
+
+        let hole_err = SelfCompileError::HostToolUnavailable(
+            "dep build-script native setting for proc-macro2: missing blaze-fact-shim".to_owned(),
+        );
+        assert!(hole_err.is_hole());
+        let did_hole = super::classify_self_compile_error(
+            task_name,
+            "variadics_please",
+            "1.1.0",
+            "deadbeef",
+            &hole_err,
+            &frame,
+        );
+        assert!(
+            matches!(did_hole, Did::Hole(_, words) if words.contains("blaze-fact-shim")),
+            "missing-host-tool failure must return Did::Hole (never cached as a refusal)",
+        );
+
+        let crate_err = SelfCompileError::Failed("front2: type mismatch in crate body".to_owned());
+        assert!(!crate_err.is_hole());
+        let did_failed = super::classify_self_compile_error(
+            task_name,
+            "variadics_please",
+            "1.1.0",
+            "deadbeef",
+            &crate_err,
+            &frame,
+        );
+        assert!(
+            matches!(did_failed, Did::FailedSaying(_, words) if words.contains("type mismatch")),
+            "deterministic crate compile failure must still return Did::FailedSaying",
+        );
     }
 }

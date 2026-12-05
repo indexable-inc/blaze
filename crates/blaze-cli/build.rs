@@ -87,14 +87,17 @@ const UNITS_CLI_FILES: [&str; 10] = [
     "crates/blaze-cli/src/test_args.rs",
     "crates/blaze-cli/src/test_cache.rs",
 ];
-const SCRIPTS_ROOTS: [&str; 5] = [
+const SCRIPTS_ROOTS: [&str; 8] = [
     "blaze-proc-macro",
     "blaze-build-script",
     "blaze-drive",
     "blaze-world",
     "blaze-apple-sdk",
+    "blaze-ladder",
+    "blaze-emit",
+    "blaze-export",
 ];
-const SCRIPTS_CLI_FILES: [&str; 7] = [
+const SCRIPTS_CLI_FILES: [&str; 8] = [
     "crates/blaze-cli/src/engine_scripts.rs",
     "crates/blaze-cli/src/engine_script_reads.rs",
     "crates/blaze-cli/src/macros.rs",
@@ -102,6 +105,7 @@ const SCRIPTS_CLI_FILES: [&str; 7] = [
     "crates/blaze-cli/src/scripts.rs",
     "crates/blaze-cli/src/sdk.rs",
     "crates/blaze-cli/src/native_module_compile.rs",
+    "crates/blaze-cli/src/unbuilt_stub.rs",
 ];
 const LINT_ROOTS: [&str; 3] = ["blaze-lint", "blaze-effects", "blaze-drive"];
 const LINT_CLI_FILES: [&str; 2] = [

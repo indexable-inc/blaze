@@ -189,6 +189,7 @@ pub(crate) struct RunProcs<'n, 'e> {
     /// so start-time proc-macro runners reuse the exact probe snapshot that keyed and produced
     /// the `MacroModule` records.
     pub(crate) probes: &'e crate::scripts::SharedCommandProbes,
+    pub(crate) scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     pub(crate) frame: &'n bstd::mem::Frame,
 }
 
@@ -248,6 +249,7 @@ impl<'n> RunProcs<'n, '_> {
             lock: lockfile,
             place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
             probes: self.probes.with_env(env).with_sdk(resolved_sdk).with_checked_snapshot(),
+            scripts_producer: self.scripts_producer,
             heap: env.heap,
         };
         crate::proc_runner::make(cx, world, *names.list(), &side).map_err(|error| said(format_args!("no proc-macro runner: {error} (proc_runner.rs `make`)")))
@@ -2439,7 +2441,7 @@ fn run_program_with(
     // The runner, made at a body's first proc-macro call ([`RunProcs`]; C9).
     let sdk = standing.sdk_for_procs();
     let probes = standing.probes_for_procs();
-    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, frame };
+    let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame };
     let maker = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker);
     let scope_records = crate::front_load::ScopeRecords::new(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
@@ -2936,7 +2938,7 @@ pub(crate) fn run_tests_status(
                 // ([`RunProcs`]; C9). Before `runnable` and `bin_suites`, whose names records borrow it.
                 let sdk = standing.sdk_for_procs();
                 let probes = standing.probes_for_procs();
-                let inputs = inventory.suites.first().map(|(found, _)| RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env: &facts.fetch_env, sdk, probes, frame });
+                let inputs = inventory.suites.first().map(|(found, _)| RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env: &facts.fetch_env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame });
                 let maker = crate::job_texts::MadeOnce::new(|| match &inputs {
                     Some(inputs) => inputs.make(),
                     None => Err("no proc-macro runner: this command has no test suite (engine_start.rs `run_tests`)"),
