@@ -267,6 +267,24 @@ impl Show for CredentialSource {
     }
 }
 
+impl DebugForm for CredentialSource {
+    fn debug_form(&self, out: &mut dyn Put) {
+        match self {
+            CredentialSource::EnvVar { name } => {
+                let _ = out.debug_struct("EnvVar", |s| s.field("name", &name.as_str()));
+            }
+            CredentialSource::CredentialsToml => out.put_str("CredentialsToml"),
+            CredentialSource::LegacyCredentials => out.put_str("LegacyCredentials"),
+            CredentialSource::TokenFromStdout { program } => {
+                let _ = out.debug_struct("TokenFromStdout", |s| s.field("program", &program.as_str()));
+            }
+            CredentialSource::CredentialProcess { program } => {
+                let _ = out.debug_struct("CredentialProcess", |s| s.field("program", &program.as_str()));
+            }
+        }
+    }
+}
+
 /// A resolved registry credential: its registry name, redacted token, and human-readable source.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedCredential {

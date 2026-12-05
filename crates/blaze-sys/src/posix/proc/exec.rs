@@ -366,3 +366,127 @@ pub use crate::macos::cold::_NSGetArgv;
 /// replaces libc::_NSGetEnviron
 #[cfg(target_os = "macos")]
 pub use crate::macos::cold::_NSGetEnviron;
+
+/// Forks an isolated child process that atomically swaps `target` to `new` (observing its
+/// prior and post values), writes both `usize` words to a pipe, and terminates immediately
+/// via `SIGKILL` without allocating or taking locks.
+///
+/// Pre-warms every function executed in the child before `fork()` so this works cleanly under
+/// lazy slot JIT as well as AOT.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fork_atomic_swap(
+    target: &core::sync::atomic::AtomicUsize,
+    new: usize,
+) -> Result<(usize, usize), crate::Errno> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use crate::posix::{io as sys_io, proc as sys_proc, signal as sys_sig};
+
+    const WORD: usize = core::mem::size_of::<usize>();
+    const LEN: usize = WORD * 2;
+
+    let (rd, wr) = sys_io::pipe()?;
+    let wr_fd = wr.fd();
+    // Pre-warm every function executed in the child before `fork()` (lazy slot JIT) using a
+    // local atomic so `target` is never written in the parent.
+    let _ = sys_io::write(wr_fd, &[]);
+    let _ = sys_sig::raise_signal(0);
+    let warm = AtomicUsize::new(0);
+    let _ = warm.load(Ordering::SeqCst);
+    let _ = warm.swap(0, Ordering::SeqCst);
+
+    #[cfg(target_os = "macos")]
+    let pid = {
+        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
+        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
+        let pid = unsafe { fork() };
+        if pid < 0 {
+            return Err(sys_sig::errno());
+        }
+        pid
+    };
+    #[cfg(target_os = "linux")]
+    let pid = {
+        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
+        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
+        match unsafe { fork() }? {
+            crate::linux::Cloned::Child => 0,
+            crate::linux::Cloned::Parent(pid) => pid,
+        }
+    };
+
+    if pid == 0 {
+        let prev = target.swap(new, Ordering::SeqCst);
+        let after = target.load(Ordering::SeqCst);
+        let prev_bytes = prev.to_ne_bytes();
+        let after_bytes = after.to_ne_bytes();
+        let mut msg = [0u8; LEN];
+        let mut i = 0;
+        while i < WORD {
+            if let (Some(dst), Some(&b)) = (msg.get_mut(i), prev_bytes.get(i)) {
+                *dst = b;
+            }
+            if let (Some(dst), Some(&b)) = (msg.get_mut(WORD + i), after_bytes.get(i)) {
+                *dst = b;
+            }
+            i += 1;
+        }
+        let mut sent = 0;
+        while sent < LEN {
+            let Some(rest) = msg.get(sent..) else { break };
+            match sys_io::write(wr_fd, rest) {
+                Ok(0) => break,
+                Ok(n) => sent = sent.saturating_add(n),
+                Err(crate::Errno::Intr) => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = sys_sig::raise_signal(sys_sig::SIGKILL);
+        loop {}
+    }
+
+    drop(wr);
+    let mut buf = [0u8; LEN];
+    let mut got = 0usize;
+    let mut read_err = None;
+    while got < LEN {
+        let Some(dst) = buf.get_mut(got..) else { break };
+        match sys_io::read(rd.fd(), dst) {
+            Ok(0) => break,
+            Ok(n) => got = got.saturating_add(n),
+            Err(crate::Errno::Intr) => continue,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
+        }
+    }
+    drop(rd);
+    loop {
+        match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
+            Ok(Some(_)) => break,
+            Ok(None) => continue,
+            Err(crate::Errno::Intr) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    if got != LEN {
+        return Err(crate::Errno::Io);
+    }
+    let mut prev_bytes = [0u8; WORD];
+    let mut after_bytes = [0u8; WORD];
+    let mut i = 0;
+    while i < WORD {
+        if let (Some(dst), Some(&b)) = (prev_bytes.get_mut(i), buf.get(i)) {
+            *dst = b;
+        }
+        if let (Some(dst), Some(&b)) = (after_bytes.get_mut(i), buf.get(WORD + i)) {
+            *dst = b;
+        }
+        i += 1;
+    }
+    Ok((usize::from_ne_bytes(prev_bytes), usize::from_ne_bytes(after_bytes)))
+}

@@ -272,13 +272,13 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         self.inner.drop_with_types()
     }
 
-    fn drop_with_impls<'a>(
+    fn drop_with_impls<'b>(
         &self,
         i: usize,
         drop_with_trait: ItemKey,
         shape: blaze_typeck::Shape,
-        alloc: Alloc<'a>,
-    ) -> Result<blaze_own::Vec<blaze_ladder::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+        alloc: Alloc<'b>,
+    ) -> Result<blaze_own::Vec<blaze_ladder::front2::drop_with::ImplPattern, Alloc<'b>>, ResolveError> {
         self.inner.drop_with_impls(i, drop_with_trait, shape, alloc)
     }
 

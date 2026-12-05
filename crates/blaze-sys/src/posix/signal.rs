@@ -1401,6 +1401,15 @@ pub unsafe fn set_handler(signal: c_int, handler: sighandler_t) -> Result<sighan
     unsafe { set_action(signal, &action) }.map(|before| before.sa_sigaction)
 }
 
+/// Restores `signal`'s action to the default (`SIG_DFL`), returning the previous action.
+/// [`Errno::Inval`] as [`set_action`]. Async-signal-safe.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn reset_default(signal: c_int) -> Result<sigaction, Errno> {
+    // SAFETY: `sigaction::DEFAULT` installs `SIG_DFL`, which invokes no user handler pointer.
+    unsafe { set_action(signal, &sigaction::DEFAULT) }
+}
+
 /// The calling thread's alternate signal stack ([`stack_t::DISABLED`]'s flag when it has
 /// none). Async-signal-safe.
 /// replaces libc::sigaltstack (a read: null `ss`)
