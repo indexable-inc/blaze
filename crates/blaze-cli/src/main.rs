@@ -34,6 +34,7 @@ mod checkout;
 mod clean;
 mod data_include;
 mod deploy;
+mod env_cmd;
 mod fetch;
 mod fix;
 mod front_load;
@@ -372,6 +373,8 @@ pub enum CliError {
     Peer(peer::PeerError),
     /// `blaze deploy` failed (deploy.rs). Boxed in the process heap (`CliError`'s size cap).
     Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
+    /// `blaze update` / `blaze env` / `blaze home` / `blaze os` failed (env_cmd.rs). Boxed in the process heap (`CliError`'s size cap).
+    Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
@@ -498,6 +501,7 @@ impl fmt::Display for CliError {
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
             CliError::Deploy(error) => write!(f, "{error}"),
+            CliError::Env(error) => write!(f, "{error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
@@ -1580,6 +1584,7 @@ fn command(
     {
         return print_help(cx, Some(spec.name), out);
     }
+    env_cmd::maybe_warn_outdated_blaze(cx, args, fs, env, &clock, err);
     let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why") {
         let path = extract_manifest_path(args)?;
         if let Some(raw) = path {
@@ -1635,6 +1640,10 @@ fn command(
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
+        "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
+        "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
+        "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
+        "os" => env_cmd::run_os(cx, args, fs, env, out, heap),
         "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
         _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
             name: sub,
@@ -2038,6 +2047,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Lints(_)
         | CliError::Peer(_)
         | CliError::Deploy(_)
+        | CliError::Env(_)
         | CliError::Inspect(_)
         | CliError::ShellAssets(_)
         | CliError::ClangShelf(_)

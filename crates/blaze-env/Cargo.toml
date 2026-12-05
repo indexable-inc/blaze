@@ -1,0 +1,29 @@
+[package]
+name = "blaze-env"
+description = "Pure deterministic Blaze configuration DSL (`blaze.rs` / `home.rs` / `system.rs`), canonical `BLZENV01` lockfiles with mandatory Git-repo verification, sub-millisecond built-in direnv delta engine, non-blocking loud outdated-Blaze freshness detector, verified update planner, and `blazeOS` atomic transactional generations with O(1) rollback (`no_std`, `sans_io`, zero stored allocators, zero unsafe)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-hex.workspace = true
+blaze-lex.workspace = true
+blaze-own.workspace = true
+blaze-sha256.workspace = true
+blaze-text.workspace = true
+
+[dev-dependencies]
+blaze-mem.workspace = true
+blaze-sim.workspace = true
+
+[lints]
+workspace = true
