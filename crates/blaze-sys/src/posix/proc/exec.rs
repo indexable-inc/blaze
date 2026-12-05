@@ -426,10 +426,10 @@ pub fn fork_atomic_swap(
             if let (Some(dst), Some(&b)) = (msg.get_mut(i), prev_bytes.get(i)) {
                 *dst = b;
             }
-            if let (Some(dst), Some(&b)) = (msg.get_mut(WORD + i), after_bytes.get(i)) {
+            if let (Some(dst), Some(&b)) = (msg.get_mut(WORD.wrapping_add(i)), after_bytes.get(i)) {
                 *dst = b;
             }
-            i += 1;
+            i = i.wrapping_add(1);
         }
         let mut sent = 0;
         while sent < LEN {
@@ -483,10 +483,10 @@ pub fn fork_atomic_swap(
         if let (Some(dst), Some(&b)) = (prev_bytes.get_mut(i), buf.get(i)) {
             *dst = b;
         }
-        if let (Some(dst), Some(&b)) = (after_bytes.get_mut(i), buf.get(WORD + i)) {
+        if let (Some(dst), Some(&b)) = (after_bytes.get_mut(i), buf.get(WORD.wrapping_add(i))) {
             *dst = b;
         }
-        i += 1;
+        i = i.wrapping_add(1);
     }
     Ok((usize::from_ne_bytes(prev_bytes), usize::from_ne_bytes(after_bytes)))
 }
