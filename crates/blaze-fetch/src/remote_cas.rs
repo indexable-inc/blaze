@@ -194,7 +194,7 @@ impl Show for RemoteCasPlant {
 }
 
 impl DebugForm for RemoteCasPlant {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -375,7 +375,7 @@ impl Show for RemoteCasError {
 }
 
 impl DebugForm for RemoteCasError {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -909,7 +909,7 @@ impl Show for RecordNamespace {
 }
 
 impl DebugForm for RecordNamespace {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -2344,7 +2344,7 @@ impl Show for KeyResolution {
 }
 
 impl DebugForm for KeyResolution {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -2371,7 +2371,7 @@ impl Show for PushEnqueueOutcome {
 }
 
 impl DebugForm for PushEnqueueOutcome {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -2499,7 +2499,7 @@ impl Show for RemoteCasStats {
 }
 
 impl DebugForm for RemoteCasStats {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }

@@ -41,6 +41,7 @@ pub mod fetch;
 pub mod id;
 pub(crate) mod map;
 pub mod observer;
+#[cfg(not(blaze_stage0_rustc))]
 pub mod pipeline;
 pub mod query;
 #[macro_use]
@@ -67,6 +68,7 @@ pub use explorer::{
 pub use fetch::{FetchIds, QueryFetch, TypedQuery};
 pub use id::{Builtins, ComponentId, Entity, Id, TableId};
 pub use observer::{DEFAULT_OBSERVER_CAP, Event, EventKind, ObserverCallback, ObserverId};
+#[cfg(not(blaze_stage0_rustc))]
 pub use pipeline::{Batch, Batches, Phase, PhaseSchedule, Pipeline, SystemDesc, SystemFn};
 pub use query::{CachedQuery, QuerySpec, QueryTerm};
 pub use reactive::{

@@ -54,8 +54,8 @@ mod sim_tests;
 pub use datalog::{
     Atom, ColFilter, DatalogLimits, DatalogResult, EDB_ATTESTATION, EDB_EDGE, EDB_FIELD, EDB_IMPL,
     EDB_ITEM, EDB_ITEM_PUB, EDB_PARAM, EDB_PARAM_TY, FIRST_USER_PRED, FilterOp, PredId,
-    RelationMeta, Row, Rule, SelectSpec, SnapshotColumns, SortDir, StrId, StrInterner, Term, Val,
-    evaluate_datalog,
+    RelationMeta, Row, Rule, SelectSpec, SnapshotColumns, SortDir, StrId, StrInterner, Term,
+    Val as DatalogVal, evaluate_datalog,
 };
 pub use format::{
     ATTESTATION_HEADER_SIZE, ATTESTATION_MAGIC, ATTESTATION_NAMESPACE, ATTESTATION_VERSION,
@@ -79,7 +79,7 @@ pub use ingest::{
 pub use nbe::{
     DOMAIN_NBE_NORMAL_TERM, DOMAIN_NBE_TYPE, EnvId, FieldTag, NbeArena, NbeEngine, NbeError,
     NbeLimits, NbeTerm, NbeTermField, NbeType, NbeTypeField, NbeTypeId, Neu, NeuId, NormalField,
-    NormalId, NormalTerm, TermId, Val, ValField, ValId,
+    NormalId, NormalTerm, TermId, Val as NbeVal, ValField, ValId,
 };
 pub use plant::CodeDbPlant;
 pub use query::{

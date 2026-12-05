@@ -5406,7 +5406,7 @@ fn emit_native_from_records<'a, 'p>(
     shim_idx: Option<usize>,
     module_name: &str,
     pm_crate_key: Option<CrateItemKey>,
-    native_export: Option<&'a crate::engine_native::ExportNative<'a>>,
+    native_export: Option<&crate::engine_native::ExportNative<'a>>,
     worker_budget: usize,
     wave: Option<&NativeWaveCache>,
     slot: crate::engine_status::SlotHandle<'_>,
