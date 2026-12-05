@@ -105,12 +105,12 @@ pub(super) fn local_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, ite
 /// that does not name `Self` (the module's anonymous constant, as before), and an OPEN one
 /// (a parameter named; `Self` in a trait, where it is a parameter; a `Self` with generic
 /// arguments, whose identity is not one key), which the caller refuses by name.
-pub(super) fn ground_self(tys: PTys<'_>, env: &Env<'_>, text: &str) -> Option<(PTy, PNode)> {
-    ground_self_in(tys, env.self_, env.params, text)
+pub(super) fn ground_self(tys: PTys<'_>, env: &Env<'_>, edition: parser::Edition, text: &str) -> Option<(PTy, PNode)> {
+    ground_self_in(tys, env.self_, env.params, edition, text)
 }
 
-pub(super) fn ground_self_in(tys: PTys<'_>, self_: SelfTy, params: &[(Name, u32)], text: &str) -> Option<(PTy, PNode)> {
-    let named = super::anon::named(text, params);
+pub(super) fn ground_self_in(tys: PTys<'_>, self_: SelfTy, params: &[(Name, u32)], edition: parser::Edition, text: &str) -> Option<(PTy, PNode)> {
+    let named = super::anon::named(edition, text, params);
     if !named.self_ty || named.param {
         return None;
     }

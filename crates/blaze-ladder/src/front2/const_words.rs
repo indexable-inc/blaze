@@ -20,8 +20,34 @@
 //! the type `T` is a head and `K` a tail. A global path's first segment (`::core` in
 //! `::core::u8::MAX`) follows `::` too: "Paths", "Path qualifiers", "`::`": it is resolved
 //! from the extern prelude, never from the generic parameters in scope, so it is a tail.
+//!
+//! Inside a macro invocation's token tree (`pick!(usize::MAX)`, `pick![a.b]`, `pick!{ x::y }`),
+//! punctuation is not guaranteed to be path or member syntax (a macro can pick `$b` out of
+//! `$a:ident :: $b:ident` and emit it in scope), so every identifier inside a macro token tree
+//! is classified conservatively as a [`Word::Head`].
+//!
+//! Callers pass the originating crate's [`Edition`] so edition-dependent tokens (such as `c"x"`
+//! in 2015/2018 vs 2021+, or `try!(` in 2015) lex identically to the parser.
 
+use blaze_id::ItemKey as LibKey;
+use blaze_surface::Edition as SurfaceEdition;
 use parser::{Edition, LexedStr, SyntaxKind};
+
+/// Maps the front end's [`SurfaceEdition`] to [`parser::Edition`].
+pub(super) const fn parser_edition(edition: SurfaceEdition) -> Edition {
+    match edition {
+        SurfaceEdition::E2015 => Edition::Edition2015,
+        SurfaceEdition::E2018 => Edition::Edition2018,
+        SurfaceEdition::E2021 => Edition::Edition2021,
+        SurfaceEdition::E2024 => Edition::Edition2024,
+    }
+}
+
+/// The parser [`Edition`] of `module`'s owning crate (falling back to [`Edition::CURRENT`] only
+/// when a synthetic test source reports no crate edition).
+pub(super) fn module_edition<'n, S: super::source::NamesSource<'n>>(names: S, module: LibKey) -> Edition {
+    names.crate_of(module).and_then(|c| names.edition_of(c)).map_or(Edition::CURRENT, parser_edition)
+}
 
 /// One word of a constant expression's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,15 +75,25 @@ impl<'t> Word<'t> {
     }
 }
 
-/// Each word of the constant expression `text`, in order: names (heads and tails, per the
-/// module's rules) and numbers. Nothing inside a literal, a lifetime or a comment.
-pub(super) fn words(text: &str) -> impl Iterator<Item = Word<'_>> {
-    let lexed = LexedStr::new(Edition::CURRENT, text);
+/// Each word of the constant expression `text` lexed under `edition`, in order: names (heads
+/// and tails, per the module's rules) and numbers. Nothing inside a literal, a lifetime or a
+/// comment. Identifiers inside macro-invocation token trees are classified conservatively as
+/// [`Word::Head`].
+pub(super) fn words(edition: Edition, text: &str) -> impl Iterator<Item = Word<'_>> {
+    let lexed = LexedStr::new(edition, text);
     let mut i = 0;
     // Whether the significant token before is `::` or a lone `.`: the next name is a tail.
     let mut member = false;
     // The previous token when nothing came between: `::` and `..` are each two joint tokens.
     let mut joint: Option<SyntaxKind> = None;
+    // Whether the previous significant token was an identifier that can end a macro path.
+    let mut prev_ident = false;
+    // Whether the previous significant token was `!` directly after such an identifier (`path!`).
+    let mut after_macro_bang = false;
+    // Nesting depth inside a macro invocation's token tree (`path!(...)`, `path![...]`,
+    // `path!{...}`): punctuation inside a macro token tree need not be path/member syntax, so
+    // identifiers inside are yielded conservatively as `Word::Head`.
+    let mut macro_depth: u32 = 0;
     core::iter::from_fn(move || {
         while i < lexed.len() {
             let (kind, range) = (lexed.kind(i), lexed.text_range(i));
@@ -68,16 +104,31 @@ pub(super) fn words(text: &str) -> impl Iterator<Item = Word<'_>> {
             }
             let prev = joint.replace(kind);
             let after_member = core::mem::replace(&mut member, false);
+            let was_ident = core::mem::replace(&mut prev_ident, false);
+            let was_macro_bang = core::mem::replace(&mut after_macro_bang, false);
+            if macro_depth > 0 {
+                if kind.is_l_delimiter() {
+                    macro_depth = macro_depth.saturating_add(1);
+                } else if kind.is_r_delimiter() {
+                    macro_depth -= 1;
+                }
+            } else if was_macro_bang && kind.is_l_delimiter() {
+                macro_depth = 1;
+            } else if kind == SyntaxKind::BANG && was_ident {
+                after_macro_bang = true;
+            }
+            let in_macro = macro_depth > 0;
             match kind {
                 // The second of two joint `:` (a third starts over).
-                SyntaxKind::COLON => member = prev == Some(SyntaxKind::COLON) && !after_member,
+                SyntaxKind::COLON if !in_macro => member = prev == Some(SyntaxKind::COLON) && !after_member,
                 // A `.` joint to a `.` is a range (`..`, `..=`), after which a head starts.
-                SyntaxKind::DOT => member = prev != Some(SyntaxKind::DOT),
+                SyntaxKind::DOT if !in_macro => member = prev != Some(SyntaxKind::DOT),
                 SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER => return text.get(range).map(Word::Number),
                 k if k == SyntaxKind::IDENT || k == SyntaxKind::UNDERSCORE || k.is_any_identifier() => {
+                    prev_ident = k == SyntaxKind::IDENT;
                     let Some(w) = text.get(range) else { continue };
                     let w = w.strip_prefix("r#").unwrap_or(w);
-                    return Some(if after_member { Word::Tail(w) } else { Word::Head(w) });
+                    return Some(if after_member && !in_macro { Word::Tail(w) } else { Word::Head(w) });
                 }
                 _ => {}
             }
@@ -86,19 +137,26 @@ pub(super) fn words(text: &str) -> impl Iterator<Item = Word<'_>> {
     })
 }
 
-/// Every identifier of the constant expression `text`, head or tail: the words that may name
-/// an item declared in a body (a superset: a tail is a member, but asking it costs nothing and
-/// is never short of a name). Nothing inside a literal, a lifetime or a comment, and no number.
-pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    words(text).filter_map(Word::name)
+/// Every identifier of the constant expression `text` lexed under `edition`, head or tail: the
+/// words that may name an item declared in a body (a superset: a tail is a member, but asking
+/// it costs nothing and is never short of a name). Nothing inside a literal, a lifetime or a
+/// comment, and no number.
+pub(super) fn identifiers(edition: Edition, text: &str) -> impl Iterator<Item = &str> {
+    words(edition, text).filter_map(Word::name)
 }
 
 #[cfg(test)]
 mod tests {
+    use parser::Edition;
+
     use super::{Word, words};
 
     fn all(text: &str) -> Vec<Word<'_>> {
-        words(text).collect()
+        words(Edition::CURRENT, text).collect()
+    }
+
+    fn all_in(edition: Edition, text: &str) -> Vec<Word<'_>> {
+        words(edition, text).collect()
     }
 
     /// The cause of indexable-inc/blaze#3043: unsynn 0.3.0's `const MAX: usize = { usize::MAX }`.
@@ -135,5 +193,49 @@ mod tests {
         assert_eq!(all("/* MAX */ 1usize // N"), [Word::Number("1usize")]);
         assert_eq!(all("r#MAX + 0x1F_u8"), [Word::Head("MAX"), Word::Number("0x1F_u8")]);
         assert_eq!(all("_"), [Word::Head("_")]);
+    }
+
+    /// Regression for PR #3072 Codex review (P2): punctuation inside a macro invocation's token
+    /// tree need not be path/member syntax (`pick!(usize::MAX)` can expand to `MAX`), so every
+    /// identifier inside is classified conservatively as `Word::Head`, while non-macro `!`
+    /// (`!(usize::MAX)`, `x != (usize::MAX)`, `if !(usize::MAX == 0)`) and code after the
+    /// macro's closing delimiter still classify path/member tails accurately.
+    #[test]
+    fn macro_token_tree_identifiers_are_conservative_heads() {
+        assert_eq!(all("pick!(usize::MAX)"), [Word::Head("pick"), Word::Head("usize"), Word::Head("MAX")]);
+        assert_eq!(all("m::pick!(usize::MAX)"), [Word::Head("m"), Word::Tail("pick"), Word::Head("usize"), Word::Head("MAX")]);
+        assert_eq!(all("pick![a.b]"), [Word::Head("pick"), Word::Head("a"), Word::Head("b")]);
+        assert_eq!(all("pick! { x::y.z }"), [Word::Head("pick"), Word::Head("x"), Word::Head("y"), Word::Head("z")]);
+        assert_eq!(
+            all("pick!((usize::MAX), foo!(a::b)) + usize::MAX"),
+            [Word::Head("pick"), Word::Head("usize"), Word::Head("MAX"), Word::Head("foo"), Word::Head("a"), Word::Head("b"), Word::Head("usize"), Word::Tail("MAX")],
+        );
+        assert_eq!(
+            all("pick!(usize::MAX).len()"),
+            [Word::Head("pick"), Word::Head("usize"), Word::Head("MAX"), Word::Tail("len")],
+        );
+        assert_eq!(all("!(usize::MAX)"), [Word::Head("usize"), Word::Tail("MAX")]);
+        assert_eq!(all("x != (usize::MAX)"), [Word::Head("x"), Word::Head("usize"), Word::Tail("MAX")]);
+        assert_eq!(
+            all("if !(usize::MAX == 0)"),
+            [Word::Head("if"), Word::Head("usize"), Word::Tail("MAX"), Word::Number("0")],
+        );
+    }
+
+    /// Regression for PR #3072 Codex review (P2): `words` lexes using the originating crate's
+    /// edition so edition-dependent tokens such as `c"x"` in 2015/2018 (split into identifier `c`
+    /// plus string `"x"`) and `try!(...)` in 2015 match the parser's tokenization.
+    #[test]
+    fn source_edition_controls_c_string_and_try_lexing() {
+        for old in [Edition::Edition2015, Edition::Edition2018] {
+            assert_eq!(all_in(old, r#"pick!(c"x")"#), [Word::Head("pick"), Word::Head("c")]);
+        }
+        for modern in [Edition::Edition2021, Edition::Edition2024] {
+            assert_eq!(all_in(modern, r#"pick!(c"x")"#), [Word::Head("pick")]);
+        }
+        assert_eq!(
+            all_in(Edition::Edition2015, "try!(usize::MAX)"),
+            [Word::Head("try"), Word::Head("usize"), Word::Head("MAX")],
+        );
     }
 }
