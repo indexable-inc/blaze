@@ -3814,14 +3814,31 @@ mod tests {
         let workers_4 = core::num::NonZeroU32::new(4).expect("4 workers");
 
         let shape = blaze_ids::ContentId::of("test prefetch pgo shape", b"s1");
-        let ext_bpg1 = crate::pgo_store::merge_jit_call_counts(
-            None,
-            &[([0x33; 32], 128)],
-            &[[0x33; 32]],
-            heap.alloc(),
-        )
-        .expect("encode BPG1");
-        let ext_bpg1_slice = ext_bpg1.as_slice();
+        let ext_blzpgo = blaze_own::with_brand(|brand| {
+            use blaze_lir::portable_pgo::{
+                BodyObservation, PgoSourceBucket, PortablePgo, encode_blzpgo,
+            };
+            let ba = blaze_own::BrandedAlloc::new(heap.alloc(), brand);
+            let obs = [BodyObservation {
+                key: crate::pgo_store::portable_body_key([0x33; 32], [0x07; 32]),
+                source: PgoSourceBucket::CiShard(1),
+                count: 128,
+            }];
+            let Ok(pgo_raw) = PortablePgo::from_observations(&obs, &[], &[], &[], &ba) else {
+                panic!("portable pgo");
+            };
+            let pgo = blaze_own::LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
+            let Ok(bytes_raw) = encode_blzpgo(&pgo, &ba) else {
+                panic!("encode BLZPGO");
+            };
+            let bytes = blaze_own::LinearGuard::new(bytes_raw, |v: blaze_own::UnmanagedVec<'_, u8>| {
+                v.free(&ba)
+            });
+            let mut owned = blaze_own::Vec::with_capacity_in(bytes.len(), heap.alloc());
+            owned.extend_from_slice(bytes.as_slice());
+            owned
+        });
+        let ext_bpg1_slice = ext_blzpgo.as_slice();
 
         io.with_test_workers(workers_4, |cx| {
             assert_eq!(cx.workers(), 4);

@@ -3129,9 +3129,10 @@ fn x86_64_bzcode10_opt_cas_persists_positionless_and_rejects_position_slots() {
     // 4. End-to-end persistence through `persist_public_toolchain_opt_record` into a simulated
     //    `Lent` store under `Namespace::PUBLIC` + `ReservedTag::Code`.
     let sim = Sim::new(404, Faults::default());
+    let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
     let cfg = config(
         FileName::new("store").expect("dir"),
-        &StoreSettings::default(),
+        &settings,
         Facts { boot: Some(1), nonce: 1 },
         heap.alloc(),
     );
