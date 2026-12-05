@@ -48,10 +48,10 @@ thread or a process, opens a socket, sleeps) is not finished work, whoever wrote
 it has been there. When you meet such code in what you are changing, cut the seam in the same change
 without being asked: the decisions go into a core, the IO into a driver that only performs effects
 and returns completions; when it is too large for the change, record a fact/gotcha in
-`agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` naming the file and what blocks it, and record a
-decision row if it needs one. One implementation, the real one: the code that ships is the code the
-simulation runs. A fake, mock, stub, test double or second model written because the real code could
-not run in a test (a simulated request loop beside the real one, a toy scheduler in a test, a
+`.agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` naming the file and what blocks it, and record
+a decision row if it needs one. One implementation, the real one: the code that ships is the code
+the simulation runs. A fake, mock, stub, test double or second model written because the real code
+could not run in a test (a simulated request loop beside the real one, a toy scheduler in a test, a
 hand-written in-memory store with its own logic) is a duplicate (`one-concept-one-home`) that proves
 nothing about what ships: make the real code sans-IO, drive it with `Sim`, and delete the fake in
 the same change. What stays outside the cores is only the drivers, and a driver holds no decision:
@@ -186,7 +186,7 @@ success` is a property). Then name the class (every instance that property allow
 met), choose the highest rung on the ladder, build it, sweep the tree, and land it. The size of the
 right fix is not a reason to prefer the wrong one: if it is large, say so
 (`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
-`agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
+`.agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
 `dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
 anecdote. When several entries share a class, that class is the work: one architectural change, not
 one patch per entry.
@@ -310,11 +310,11 @@ See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run
 
 ## agents-json (rule 63)
 
-`agents/kb/` holds three git-tracked, code-anchored JSONL tables managed by `scripts/src/bin/kb.rs`
-(canonical 1-line JSON, sorted by `id`): `agents/kb/facts.jsonl` (operational, build, test, and
+`.agents/kb/` holds three git-tracked, code-anchored JSONL tables managed by `scripts/src/bin/kb.rs`
+(canonical 1-line JSON, sorted by `id`): `.agents/kb/facts.jsonl` (operational, build, test, and
 codebase facts, gotchas, and how-tos anchored to file SHA-256 `path_hashes`),
-`agents/kb/dead_ends.jsonl` (tried-and-reverted experiments with measured effect, root cause, and
-failure class so agents never repeat dead ends), and `agents/kb/baselines.jsonl` (measured
+`.agents/kb/dead_ends.jsonl` (tried-and-reverted experiments with measured effect, root cause, and
+failure class so agents never repeat dead ends), and `.agents/kb/baselines.jsonl` (measured
 hardware-floor and Amdahl decompositions per machine/workload/commit, also populated by
 `bench_wave.rs`). Before working in an area, query the knowledge base by target paths, crates,
 symbols, or keywords: `blaze run -q -p scripts --bin kb --

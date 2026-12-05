@@ -26,8 +26,9 @@ die() { echo "::error::$*" >&2; echo "key.sh: $*" >&2; exit 1; }
 [ $# = 1 ] || die "takes JOB (scripts, lean, or release), not: $*"
 job=$1
 pkg=$("$here/bins.sh" --package "$job")
+dir=$("$here/bins.sh" --dir "$job")
 
-for need in .github/blaze-cli-version pins/toolchain Cargo.toml Cargo.lock .cargo/config.toml "$pkg/Cargo.toml"; do
+for need in .github/blaze-cli-version pins/toolchain Cargo.toml Cargo.lock .cargo/config.toml "$dir/Cargo.toml"; do
   [ -f "$need" ] || die "no $need in $(pwd -P): run from the checkout's top, with this file checked out"
 done
 export LC_ALL=C
@@ -75,14 +76,14 @@ fi
 path_pkg_names=$(printf '%s\n' "$walk" | sed -n 's/^__PATH__ //p' | sort -u)
 closure=$(printf '%s\n' "$walk" | awk 'seen { print } /^__CLOSURE__$/ { seen = 1 }')
 
-# Map every package name in `scripts/`, `scripts-release/`, `crates/**/` (flat or nested up to
+# Map every package name in `scripts/`, `scripts/release/`, `crates/**/` (flat or nested up to
 # `crates/<cat>/<group>/<name>`), `apps/**/`, and `vendor/*/` to its directory.
 pkg_manifests=()
 while IFS= read -r m; do
   [ -n "$m" ] && pkg_manifests+=("$m")
 done < <(
   {
-    for m in scripts/Cargo.toml scripts-release/Cargo.toml; do
+    for m in scripts/Cargo.toml scripts/release/Cargo.toml; do
       [ -f "$m" ] && printf '%s\n' "$m"
     done
     find crates -maxdepth 4 -name Cargo.toml \
@@ -114,8 +115,10 @@ source_dirs=()
 manifest_files=()
 while IFS= read -r path_pkg; do
   [ -n "$path_pkg" ] || continue
-  dir=$(printf '%s\n' "$pkg_map" | awk -F'\t' -v p="$path_pkg" '$1 == p { print $2; exit }')
-  [ -n "$dir" ] && [ -d "$dir" ] || die "unchecksummed package '$path_pkg' in $pkg's Cargo.lock closure has no Cargo.toml under scripts/, scripts-release/, crates/**/, apps/**/, or vendor/*/"
+  dir=$(printf '%s\n' "$pkg_map" | awk -F'\t' -v p="$path_pkg" '$1 == p && !found { print $2; found = 1 }')
+  # (awk reads to the end: an early `exit` closed the pipe under `printf`, and pipefail turned
+  # that SIGPIPE into an exit of 141 whenever the map outran the pipe buffer.)
+  [ -n "$dir" ] && [ -d "$dir" ] || die "unchecksummed package '$path_pkg' in $pkg's Cargo.lock closure has no Cargo.toml under scripts/, scripts/release/, crates/**/, apps/**/, or vendor/*/"
   source_dirs+=("$dir")
   manifest_files+=("$dir/Cargo.toml")
 done <<< "$path_pkg_names"

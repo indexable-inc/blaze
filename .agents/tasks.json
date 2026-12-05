@@ -1,0 +1,331 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "agents-task-dag-queue",
+      "title": "Add DAG task queue (.agents/tasks.json, tools/tasks.py, AGENTS.md rule)",
+      "status": "done",
+      "priority": 0,
+      "deps": [],
+      "touches": [
+        "AGENTS.md",
+        ".agents/tasks.json",
+        "tools/tasks.py"
+      ]
+    },
+    {
+      "id": "delete-legacy-isel-regalloc",
+      "title": "Complete misel and delete legacy isel/regalloc",
+      "status": "staged",
+      "priority": 1,
+      "deps": [],
+      "touches": [
+        "crates/blaze-emit/src/opt/",
+        "tools/switches.txt"
+      ],
+      "branch": "feat/misel-complete-and-delete-legacy-isel-regalloc",
+      "commit": "e3fe1611ac",
+      "notes": "-35,009 net LOC deleted; 371 hardware tests pass"
+    },
+    {
+      "id": "fix-bsd1-twovalues",
+      "title": "Fix BSD1 semantic deps TwoValues key bug",
+      "status": "staged",
+      "priority": 0,
+      "deps": [],
+      "touches": [
+        "crates/blaze-cli/src/engine_",
+        "crates/blaze-cli/src/unused_deps.rs"
+      ],
+      "branch": "fix/bsd1-semantic-deps-two-values-key",
+      "commit": "e8160111e6"
+    },
+    {
+      "id": "jit-aot-unification-pr2-3",
+      "title": "Unify JIT/AOT pipeline (PRs 2-3) and unlock x86_64 Linux AOT",
+      "status": "pending",
+      "priority": 1,
+      "deps": [
+        "merge-train-batch-15b"
+      ],
+      "touches": [
+        "crates/blaze-cli/src/build/",
+        "crates/blaze-code/",
+        "crates/blaze-export/"
+      ],
+      "notes": "Delete bzcode09, Reference -O0 tier, flip export_lto_all to CallMode::DirectBl, unify build/mod.rs (-9,200 LOC) + unlock x86_64 Linux AOT"
+    },
+    {
+      "id": "lang-2040-wave2a",
+      "title": "Land Lang 2040 Wave 2A (effects, repr, become)",
+      "status": "staged",
+      "priority": 1,
+      "deps": [],
+      "touches": [
+        "crates/blaze-build/src/walk/tail_call.rs",
+        "crates/blaze-effects/",
+        "crates/blaze-ty/src/effect_ty.rs"
+      ],
+      "branch": "feat/lang-2040-wave2a-effects-repr-become",
+      "commit": "09c7629683"
+    },
+    {
+      "id": "lang-2040-wave2b",
+      "title": "Land Lang 2040 Wave 2B (&out placement and linear G4)",
+      "status": "staged",
+      "priority": 1,
+      "deps": [],
+      "touches": [
+        "crates/blaze-body-drops/",
+        "crates/blaze-ladder/src/front2/borrow_linear.rs",
+        "crates/blaze-ladder/src/front2/drop_with.rs",
+        "crates/blaze-ty/src/out_ref_ty.rs",
+        "crates/blaze-typeck/src/rules/out_init.rs"
+      ],
+      "branch": "feat/lang-2040-wave2b-out-placement-and-linear-g4",
+      "commit": "447fc0499f"
+    },
+    {
+      "id": "lang-2040-wave3-formal-nbe-machine",
+      "title": "Wire Lang 2040 Wave 3 (F2 Octagon DBM, F6 NbE, F7b MachineGraph)",
+      "status": "pending",
+      "priority": 1,
+      "deps": [
+        "merge-train-batch-15b"
+      ],
+      "touches": [
+        "crates/blaze-code-db/",
+        "crates/blaze-formal/",
+        "crates/blaze-ladder/src/front2/",
+        "crates/blaze-machine/",
+        "crates/blaze-typeck/"
+      ],
+      "notes": "Wire F2 Octagon DBM requires/ensures, F6 NbE comptime type normalization, F7b machine AST -> MachineGraph + Myhill-Nerode + Buchi"
+    },
+    {
+      "id": "merge-train-batch-15b",
+      "title": "Integrate and admin-merge Batch #15B on shared warm store",
+      "status": "pending",
+      "priority": 0,
+      "deps": [
+        "delete-legacy-isel-regalloc",
+        "fix-bsd1-twovalues",
+        "lang-2040-wave2a",
+        "lang-2040-wave2b",
+        "p0-opt-all-blaze",
+        "pipeline-ci-streaming-setup",
+        "pipeline-store-take-hydrate",
+        "split-scripts-release",
+        "wire-p2p-stream-exec-and-remote-cas"
+      ],
+      "touches": [
+        "*"
+      ],
+      "notes": "Single warm-store build+test+smoke+admin-merge of all staged Batch #15B cars on 8x-faster blaze"
+    },
+    {
+      "id": "option-a-container-sweep",
+      "title": "Sweep generic A: Allocator ADTs and delete 29 legacy container families",
+      "status": "pending",
+      "priority": 2,
+      "deps": [
+        "merge-train-batch-15b"
+      ],
+      "touches": [
+        "crates/blaze-own/",
+        "crates/blaze-std/"
+      ],
+      "notes": "Sweep 1,441 -> 0 generic A: Allocator ADTs and delete 29 legacy container families"
+    },
+    {
+      "id": "p0-opt-all-blaze",
+      "title": "Build first --opt-all pure-blaze binary and refresh ~/.blaze/bin/blaze",
+      "status": "in_progress",
+      "priority": 0,
+      "deps": [],
+      "touches": [
+        ".github/actions/publish-artifact/action.yml",
+        ".github/workflows/release.yaml",
+        "crates/blaze-cli/src/build/lto.rs",
+        "crates/blaze-cli/src/native_module_compile.rs",
+        "docs/philosophy.md"
+      ],
+      "owner": "c96b0197",
+      "branch": "feat/p0-fix-7x-aot-unoptimized-blaze",
+      "commit": "1d979fddb8",
+      "notes": "Merging 1d979fddb8 + 0cbd04955e; building first --opt-all pure-blaze binary (in LTO), refreshing ~/.blaze/bin/blaze, triggering v0.20261203.0"
+    },
+    {
+      "id": "pipeline-ci-streaming-setup",
+      "title": "Pipeline CI streaming setup and single-pass test",
+      "status": "staged",
+      "priority": 1,
+      "deps": [],
+      "touches": [
+        ".github/actions/ci/",
+        "scripts/ensure-clang.sh"
+      ],
+      "branch": "feat/pipeline-ci-streaming-setup-and-single-pass-test",
+      "commit": "cb623fbd06"
+    },
+    {
+      "id": "pipeline-compiler-fixes-1-2-4",
+      "title": "Overlap engine_start, engine_check, and export_program (Rule 100)",
+      "status": "pending",
+      "priority": 1,
+      "deps": [
+        "merge-train-batch-15b"
+      ],
+      "touches": [
+        "crates/blaze-cli/src/engine_check.rs",
+        "crates/blaze-cli/src/engine_start.rs"
+      ],
+      "notes": "Rule 100 compiler pipelining: overlap engine_start, engine_check, and export_program"
+    },
+    {
+      "id": "pipeline-store-take-hydrate",
+      "title": "Overlap store::take hydration IO with work",
+      "status": "staged",
+      "priority": 1,
+      "deps": [],
+      "touches": [
+        "crates/blaze-cli/src/store/take.rs"
+      ],
+      "branch": "feat/pipeline-store-take-overlapped-hydrate",
+      "commit": "3cde2c1b16"
+    },
+    {
+      "id": "publish-v0-20261203-and-verify-ci",
+      "title": "Publish v0.20261203.0 and verify live sub-60s PR CI",
+      "status": "pending",
+      "priority": 0,
+      "deps": [
+        "p0-opt-all-blaze"
+      ],
+      "touches": [
+        ".github/blaze-cli-version",
+        ".github/workflows/release.yaml"
+      ],
+      "notes": "Publish v0.20261203.0 to GitHub+R2, bump .github/blaze-cli-version, delete 0.20261202.1 hop & dead rustc bootstrap_stage0, verify live sub-60s PR CI"
+    },
+    {
+      "id": "remote-cas-bloom-batch-oidc",
+      "title": "Implement BLZBLM01 Remote CAS bloom batch + OIDC",
+      "status": "staged",
+      "priority": 0,
+      "deps": [],
+      "touches": [
+        "crates/blaze-fetch/src/remote_cas.rs"
+      ],
+      "branch": "feat/remote-cas-bloom-batch-oidc",
+      "commit": "5470d1e204",
+      "notes": "11/11 tests + 256-seed DST + 4 planted controls pass"
+    },
+    {
+      "id": "rule-100-pipeline-dont-barrier",
+      "title": "Add Rule 100 pipeline-dont-barrier to rules.rs and AGENTS.md",
+      "status": "done",
+      "priority": 0,
+      "deps": [],
+      "touches": [
+        "AGENTS.md",
+        "scripts/src/bin/rules.rs"
+      ],
+      "commit": "d6ceb8bc60"
+    },
+    {
+      "id": "split-scripts-release",
+      "title": "Split scripts-release crate from scripts gate",
+      "status": "staged",
+      "priority": 1,
+      "deps": [],
+      "touches": [
+        "scripts/release/",
+        "scripts/"
+      ],
+      "branch": "feat/split-scripts-release-from-gate",
+      "commit": "baf9e68358"
+    },
+    {
+      "id": "stream-exec-bzst01-monorepo",
+      "title": "Implement BZST01 streaming exec with monorepo isolation",
+      "status": "staged",
+      "priority": 0,
+      "deps": [],
+      "touches": [
+        "crates/blaze-fetch/src/stream_exec.rs"
+      ],
+      "branch": "feat/stream-exec-bzst01-monorepo",
+      "commit": "9c3569f436",
+      "notes": "12/12 tests + 256-seed DST + 4 planted controls pass"
+    },
+    {
+      "id": "windows-waves-3-5-closure-1389",
+      "title": "Close #1389: Windows Waves 3-5 PE/COFF, runtime, and CI",
+      "status": "pending",
+      "priority": 2,
+      "deps": [
+        "merge-train-batch-15b"
+      ],
+      "touches": [
+        "crates/blaze-launch-rt/",
+        "crates/blaze-link/",
+        "crates/blaze-sys/"
+      ],
+      "notes": "Close #1389: Windows Waves 3-5 PE/COFF + runtime + CI"
+    },
+    {
+      "id": "wire-2040-cli-e2e",
+      "title": "Wire 2040 CLI attested prebuilt run, cap sandbox, and PGO store E2E",
+      "status": "staged",
+      "priority": 0,
+      "deps": [],
+      "touches": [
+        "crates/blaze-cli-spec/src/blaze_app.rs",
+        "crates/blaze-cli/src/cap_sandbox.rs",
+        "crates/blaze-cli/src/own_process.rs",
+        "crates/blaze-cli/src/pgo_store.rs",
+        "crates/blaze-cli/src/prebuilt_run.rs"
+      ],
+      "branch": "feat/wire-2040-cli-attested-warm-cap-e2e",
+      "commit": "64f99b48b3"
+    },
+    {
+      "id": "wire-p2p-stream-exec-and-remote-cas",
+      "title": "Wire P2P BZST01 streaming exec and BLZBLM01 Remote CAS E2E",
+      "status": "in_progress",
+      "priority": 0,
+      "deps": [
+        "remote-cas-bloom-batch-oidc",
+        "stream-exec-bzst01-monorepo",
+        "wire-2040-cli-e2e"
+      ],
+      "touches": [
+        ".github/actions/publish-artifact/action.yml",
+        "crates/blaze-cli-spec/src/blaze_app.rs",
+        "crates/blaze-cli/src/build/mod.rs",
+        "crates/blaze-cli/src/own_process.rs",
+        "crates/blaze-cli/src/prebuilt_run.rs",
+        "crates/blaze-cli/src/store/remote_cas_client.rs",
+        "crates/blaze-fetch/src/"
+      ],
+      "owner": "afbb3db7",
+      "branch": "feat/wire-stream-exec-and-remote-cas-e2e",
+      "notes": "Zero-CPU E2E wiring of BZST01 streaming blaze run + P2P speed-ranked cryptographic chunk swarming + monorepo isolation + BLZBLM01 Remote CAS"
+    },
+    {
+      "id": "x86-64-linux-ci-closure-2919",
+      "title": "Close #2919: ubuntu-24.04 x86_64 Linux CI and launch-rt stub",
+      "status": "pending",
+      "priority": 2,
+      "deps": [
+        "jit-aot-unification-pr2-3"
+      ],
+      "touches": [
+        ".github/workflows/",
+        "crates/blaze-launch-rt/"
+      ],
+      "notes": "Close #2919: ubuntu-24.04 x86_64 CI + launch-rt stub"
+    }
+  ]
+}

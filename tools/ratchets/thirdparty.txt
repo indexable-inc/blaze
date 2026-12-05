@@ -3,7 +3,7 @@
 # `blaze` by normal and build edges, every platform; `(with tests)`: from every member, dev
 # edges too; then `<our crate><TAB><third-party name>` for each name a reached crate of ours
 # names directly (a package under vendor/ is third-party unless tools/ratchets/vendored.txt
-# names it). Only falls: `just lint-write` lowers it; a new pair or a higher count is refused.
+# names it). Only falls: `thirdparty` `reach-write` lowers it; a new pair or a higher count is refused.
 # Empty or absent, the gate refuses every third-party package outright. Checked by
 # scripts/src/bin/thirdparty.rs (`reach-check`), a row of tools/gate.txt.
 (reached)	205

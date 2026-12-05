@@ -208,7 +208,7 @@ what in scope has that type: "`todo!()` in `open`: needs `Result<Dir, FsError>`;
   Where the level is passed today: the `lint-baselines` job of `.github/workflows/blaze.yaml`,
   the one step that checks with the blaze built from the tree (that job is not yet among the
   gate's required ones). The `workspace-check` steps and `release.yaml` run the released
-  blaze (`.github/blaze-version`), which has neither the option nor the lint: each carries a
+  blaze (`.github/blaze-cli-version`), which has neither the option nor the lint: each carries a
   comment saying what to add once a release has them, and nothing in the release workflow
   denies `blaze::todo` yet. A lint flag in `RUSTFLAGS` still comes after the command line's
   (`blaze-lower`'s `lint_flags`), so `-A blaze::todo` there would undo the gate's level:

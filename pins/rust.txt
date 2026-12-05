@@ -1,5 +1,5 @@
 # The Rust nightly blaze downloads as its own toolchain: written by
-# harness/toolchain_pins.py '{"write": true}' from https://static.rust-lang.org/dist/2026-10-27/channel-rust-nightly.toml.
+# tools/toolchain_pins.py '{"write": true}' from https://static.rust-lang.org/dist/2026-10-27/channel-rust-nightly.toml.
 # release <toolchain> <date> <channel>; rustc <what `rustc -V` says after `rustc `>;
 # cargo <what `cargo -V` says after `cargo `>;
 # commit <rust-lang/rust commit>; manifest <sha256> <bytes>; then per host

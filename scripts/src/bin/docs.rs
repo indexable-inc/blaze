@@ -1216,7 +1216,7 @@ fn plan_ratchet_after(docs: &[Doc], listed: &[String]) -> String {
 
 /// Whether `path` is a source file of blaze itself whose settings a person sets: under crates/
 /// or harness/, and not a test, a bench, an example, a build script or a frontend case (a
-/// program blaze builds, whose variables are its own). demo/ is left out for the same reason.
+/// program blaze builds, whose variables are its own).
 fn own_source(path: &str) -> bool {
     const OUT: [&str; 4] = ["/tests/", "/benches/", "/examples/", "/cases/"];
     path.ends_with(".rs")
@@ -1255,7 +1255,7 @@ fn undocumented(read: &BTreeMap<String, String>, documented: &BTreeSet<&str>) ->
 
 fn check(root: &Path, p: &Patterns) -> Vec<String> {
     let (docs, mut errors) = load(root, p);
-    // A check of no doc holds nothing (vacuous success, agents/kb/facts.jsonl vac-2): the wrong
+    // A check of no doc holds nothing (vacuous success, .agents/kb/facts.jsonl vac-2): the wrong
     // root, or a tree without docs/, is a failure and never an empty list of problems.
     if docs.is_empty() {
         errors.push(format!("{}: no doc was found under docs/: nothing was checked", root.display()));
@@ -1456,7 +1456,6 @@ fn selftest(p: &Patterns) {
             && !own_source("crates/a/tests/t.rs")
             && !own_source("crates/a/build.rs")
             && !own_source("harness/frontend/cases/c/main.rs")
-            && !own_source("demo/life/src/window.rs")
             && !own_source("scripts/src/bin/docs.rs"),
         "a setting is read by blaze's own non-test sources",
     );
@@ -1516,7 +1515,7 @@ fn selftest(p: &Patterns) {
                 }),
         "front matter is read, and the body's first line counted",
     );
-    // A crate path that is gone, in a current or a plan doc (agents/feature-requests.md,
+    // A crate path that is gone, in a current or a plan doc (.agents/feature-requests.md,
     // 2026-11-27: docs went on calling deleted crates built). The tree here has crates/a alone.
     let exists = |named: &str| named == "crates/a" || named.starts_with("crates/a/");
     let doc_of = |text: &str| {

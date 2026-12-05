@@ -70,7 +70,7 @@ below still finds is the list after it.
 
 `scripts/src/bin/rustcsites.rs` (the gate's `rustc sites` row) counts, per file under `crates/`,
 the places that start rustc, rustdoc, cargo or rustup or read which one to start, and holds them
-to the counts in `harness/norustc/sites.json`: one more in a file fails, and a place that goes
+to the counts in `tools/rustc-sites.json`: one more in a file fails, and a place that goes
 lowers the count (`--record`). It holds four places in three files: `crates/blaze-bstd-convert/src/tests.rs`
 2, `crates/blaze-std/build.rs` 1 and `crates/blaze-std/tests/refusals.rs` 1. `crates/blaze-proc-macro`
 holds none: its host proc-macro route (`native_bridge.rs`, the toolchain's

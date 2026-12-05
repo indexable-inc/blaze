@@ -8,7 +8,7 @@
 //! and `pins/rust.txt`; rustc's version line and commit in `pins/rust.txt` and in the recorded
 //! answers): nothing is copied, so no test holds copies equal.
 //!
-//! - [`RUST`]: `pins/rust.txt`, written by `harness/toolchain_pins.py` from the nightly's channel
+//! - [`RUST`]: `pins/rust.txt`, written by `tools/toolchain_pins.py` from the nightly's channel
 //!   manifest: the toolchain's name ([`TOOLCHAIN`]), `rustc -V` ([`RUSTC_V`]) and its parts
 //!   ([`RUSTC_VERSION`], [`RELEASE`], [`COMMIT_HASH`], [`COMMIT_DATE`]), `cargo -V` ([`CARGO_V`],
 //!   [`CARGO_VERSION`]), and [`ARCHIVES`]: each file blaze downloads with its SHA-256 and size.
@@ -179,7 +179,7 @@ const _: () = {
             .s(RUST.toolchain)
             .s("` and a line feed, the nightly ")
             .s(RUST_PATH)
-            .s("'s `release` line names: harness/toolchain_pins.py '{\"write\": true}' writes ")
+            .s("'s `release` line names: tools/toolchain_pins.py '{\"write\": true}' writes ")
             .s(RUST_PATH)
             .s(" from ")
             .s(TOOLCHAIN_PATH)

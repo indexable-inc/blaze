@@ -34,7 +34,7 @@ The input is one JSON object (rule 42, unknown fields refused):
                   (default ["smoke", "cold_hello", "mod500"])
     timeout_secs  per-command timeout in seconds (default 120, capped 1..=3600; rule 69)
     record_kb     optional bool (default false): upsert measured `new` rows into
-                  `<kb_root>/agents/kb/baselines.jsonl`
+                  `<kb_root>/.agents/kb/baselines.jsonl`
     kb_root       optional repo root for KB baselines (default ".")
 "#;
 
@@ -1971,7 +1971,7 @@ fn run_wave_inner(args: &Args, work_root: &WorkRoot) -> Result<i32, String> {
     Ok(exit_code)
 }
 
-/// Context needed to serialize measured `new` workload rows into `agents/kb/baselines.jsonl`.
+/// Context needed to serialize measured `new` workload rows into `.agents/kb/baselines.jsonl`.
 struct KbRecordMeta<'a> {
     machine: &'a str,
     cores: usize,
@@ -2025,7 +2025,7 @@ fn git_head_short(root: &Path) -> String {
     }
 }
 
-/// Canonical KB workload slug for `agents/kb/baselines.jsonl` (safe for `<machine>-<workload>-<commit>` IDs).
+/// Canonical KB workload slug for `.agents/kb/baselines.jsonl` (safe for `<machine>-<workload>-<commit>` IDs).
 fn kb_workload_slug(label: &str) -> String {
     match label {
         "cold_hello (check)" => return "cold_hello".to_owned(),
@@ -2088,7 +2088,7 @@ fn float_unlike_serde(value: &Value, at: &str) -> Option<(String, f64)> {
     }
 }
 
-/// Build one canonical JSONL line for `<kb_root>/agents/kb/baselines.jsonl` from a measured `new` row.
+/// Build one canonical JSONL line for `<kb_root>/.agents/kb/baselines.jsonl` from a measured `new` row.
 fn build_baseline_entry(
     row: &RowSummary,
     meta: &KbRecordMeta<'_>,
@@ -2152,7 +2152,7 @@ fn build_baseline_entry(
     (id, line)
 }
 
-/// Upsert measured `new` workload rows into `<kb_root>/agents/kb/baselines.jsonl`, keeping
+/// Upsert measured `new` workload rows into `<kb_root>/.agents/kb/baselines.jsonl`, keeping
 /// lines canonically sorted by `id` (1 JSON object per line, trailing newline) so `kb check` passes.
 fn upsert_kb_baselines(
     kb_root: &Path,

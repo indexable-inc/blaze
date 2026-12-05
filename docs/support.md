@@ -102,7 +102,7 @@ another blaze ([toolchain.md](toolchain.md)).
    project and on ripgrep 15.1.0.
 9. `blaze` links ELF, Mach-O and COFF executables (`unsupported_target` in
    `cargo/cli.rs`). On Windows x86-64 MSVC it links with `rust-lld` and was run by hand on a
-   toy crate and `demo/life` ([platforms.md](platforms.md#windows-x86-64-msvc)). On macOS
+   toy crate and a small demo ([platforms.md](platforms.md#windows-x86-64-msvc)). On macOS
    arm64 it was run by hand on bun 1.4.3's dev loop (research/bun.md).
    Nobody recorded running it on Linux AArch64.
 10. CI: `storekills.py`, `storecorrupts.py` and `storeshared.py` on all four platforms.

@@ -27,17 +27,18 @@ one level down:
     crates/                   blaze's crates, and the front end's (below)
     library/                  the standard library blaze builds, upstream's sources with blaze's changes
     vendor/                   third-party crates blaze patches or builds as dependencies
-    harness/                  the test harnesses and their fixtures
-    tools/                    what builds, releases and measures blaze: nix/ (the flake's unit graphs), pgo/
-                              (the pinned PGO profiles), typed-input/ (the Python workspace's shared
-                              helper), v2/ (the lanes' scripts and queue)
+    scripts/                  the repository's scripts, one binary each (release-only ones in scripts/release/)
+    tests/                    fixture projects blaze builds in tests: smoke/ (run and compared) and versus/
+    tools/                    the gate's list and ratchets, astlog, bfind, sweeps, pin writers
+    lean/                     the Lean 4 proofs and checkers
+    pins/                     every pinned input (toolchain, LLVM, clang) and what writes each
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
                               historical working reports
-    demo/                     small projects the harnesses build, and the live-reload demo
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     licenses/                 NOTICE and the license texts of code blaze includes
-    Cargo.toml, flake.nix     the Rust and Nix workspaces, each with its lock
+    .agents/                  agent skills, the knowledge base (kb/), the task queue, feature requests, plugins
+    Cargo.toml, blaze.lock    the workspace and its locks; flake.nix only wraps a published release
 
 The crates to know first:
 
@@ -68,7 +69,7 @@ repository, and keep rust-analyzer's crate names. Edit them, build and test from
 commit like any other file. A plain clone builds:
 
     git clone https://github.com/indexable-inc/blaze && cd blaze
-    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with; .github/blaze-version is only fmt.yaml's
+    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with
     blaze build --release -p blaze-cli
 
 The fork repositories (indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
@@ -169,7 +170,7 @@ itself is built with that nightly by blaze, which brings it (`blaze toolchain`):
 no `cargo` or `rustc` of it is run. The pin is written in that
 one file; everything else reads it or is written from it:
 
-- `pins/rust.txt` (by `harness/toolchain_pins.py '{"write": true}'`): the
+- `pins/rust.txt` (by `tools/toolchain_pins.py '{"write": true}'`): the
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
@@ -180,7 +181,7 @@ one file; everything else reads it or is written from it:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
-  `pins/`, [pins/README.md](../pins/README.md)) and Python from `harness/toolchain_pins.py`; no
+  `pins/`, [pins/README.md](../pins/README.md)) and Python from `tools/toolchain_pins.py`; no
   copy of a pinned value is kept anywhere else.
 - `site/install.sh` (which names `pins/toolchain` and lets blaze fetch it), the flake (`rust-bin.nightly.<date>`, for the dev shells and the
   bench nightly alike) and `Cargo.toml`'s `rust-version`.
@@ -241,7 +242,7 @@ match by the whole version line.
 
 Style follows rust-analyzer's guide
 ([style.md](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/style.md)): formatting by
-`fmt.yaml` after the merge, no new
+`blaze fmt --all` before pushing, no new
 dependencies without a reason, small focused changes. Comments say what the code is for and
 why, not what was changed. Messages printed to the user say what happened and what blaze
 did about it in one line.
@@ -261,21 +262,16 @@ records, how to read it and the method.
   catches ([Tests](#tests)). A review does not stand in for it.
 - The gate, on the platform you have. Say which platforms
   you did not run. CI's merge gate (`.github/workflows/blaze.yaml`, ix runners, Linux arm64) is the gate
-  checks (`tools/gate.txt`), the Lean proofs, actionlint, and, for a change to code, incremental
+  checks (`tools/gate.txt`), the Lean proofs, and, for a change to code, incremental
   `blaze check . --stats` and `blaze test . --stats` with pinned v2 `blaze`
   (`.github/blaze-cli-version`, `.github/actions/blaze`). Its `ci` job is the one required check.
   The gate letting a change through is not the harnesses passing on it.
 - blaze builds blaze, never cargo or rustc: with the release `.github/blaze-cli-version` names as
   stage 0 (`sh site/install.sh --version "$(cat .github/blaze-cli-version)"`, as
   `.github/actions/blaze` installs it), `blaze build --release -p blaze-cli`.
-- Formatting: `fmt.yaml` runs the pinned release's `blaze fmt --all` on main after each merge and
-  commits what it changes; the CLI built from this tree has no `fmt` command yet
-  (`crates/blaze-fmt` is a library nothing calls), so nothing formats a pull request before it.
-- `blaze test -p blaze-engine -p parser -p syntax` from the root (or
-  `python3 harness/unittests.py`: every test of the workspace, with the failures it expects).
-  A test that fails is new unless `harness/known-failures.toml` lists it:
-  `uv run --frozen harness/failures.py '{"run": {"packages": [...]}}'` runs the
-  crates you touched and says which failures are new ([harness.md](harness.md#ci)).
+- Formatting: the pinned release's `blaze fmt --all` before pushing (the CLI built from this tree
+  has no `fmt` command yet; `crates/blaze-fmt` is a library nothing calls).
+- `blaze test -p blaze-engine -p parser -p syntax` from the root, for the crates you touched.
 - For anything that changes numbers in [results.md](results.md): the command, the commit
   and the machine, so the entry can be replaced and not just appended to.
 

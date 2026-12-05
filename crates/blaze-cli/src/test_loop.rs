@@ -204,7 +204,7 @@ pub(crate) struct Status {
     pub not_run: u32,
     /// The check's error findings.
     pub check_errors: u32,
-    /// The filters left out every test and none was asked (agents/kb/facts.jsonl vac-*): a
+    /// The filters left out every test and none was asked (.agents/kb/facts.jsonl vac-*): a
     /// request that ran nothing it was asked for is not a pass. A workspace with no test at all
     /// filters nothing out, so it stays a pass.
     pub matched_none: bool,

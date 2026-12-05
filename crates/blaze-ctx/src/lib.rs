@@ -3,7 +3,7 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero third-party
 //! dependencies, explicit allocators (`blaze_own::Alloc`).
 //!
-//! - **Level 0** ([`DomainSummary`]): grouped architectural domain map across crates, docs, and `agents/`.
+//! - **Level 0** ([`DomainSummary`]): grouped architectural domain map across crates, docs, and `.agents/`.
 //! - **Level 1** ([`CrateNode`], [`DocNode`], [`AgentNoteNode`]): unified concept nodes with status badges.
 //! - **Level 2** ([`SlicePtr`]): exact `file#Lstart-Lend` pointers on headings, exports, and notes.
 //! - **Hybrid Retrieval** ([`search`]): identifier-aware BM25 + character 3-gram overlap + optional

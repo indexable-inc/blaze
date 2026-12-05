@@ -1,11 +1,3 @@
-[alias]
-tq = "test -- -q"
-qt = "tq"
-lint = "clippy --all-targets -- --cap-lints warn"
-
-[target.x86_64-pc-windows-msvc]
-linker = "rust-lld"
-
 # Rust defaults to `MACOSX_DEPLOYMENT_TARGET=11.0`, emitting legacy opcode `LC_DYLD_INFO_ONLY`
 # which forces dyld to eagerly rebase ~49,830 pointers before `main()`. Passing `-Wl,-fixup_chains`
 # emits `LC_DYLD_CHAINED_FIXUPS` for XNU lazy page-in linking, cutting warm and cold startup time.
@@ -22,11 +14,7 @@ rustflags = ["-C", "force-frame-pointers=yes"]
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "force-frame-pointers=yes"]
 
-[target.arm-unknown-linux-gnueabihf]
-linker = "arm-linux-gnueabihf-gcc-8"
-
 [env]
-CARGO_WORKSPACE_DIR = { value = "", relative = true }
 # libghostty-vt-sys (under harness-vt) builds Ghostty's terminal core with zig; this shim fetches the pinned one.
 ZIG = { value = "crates/harness/scripts/zig", relative = true }
 
