@@ -1,8 +1,9 @@
 name: release
 
 # Builds and publishes self-contained v2 `blaze` (`blaze-cli`), `blaze-launcher`, `blaze-fact-shim`,
-# and the pinned v2 toolchain shelf (`crates/blaze-toolchain/PINNED` + source packs) for macOS ARM64
-# and Linux ARM64 using pinned v2 `blaze` (zero cargo, zero rustc).
+# and the pinned v2 toolchain shelf (`crates/blaze-toolchain/PINNED` + source packs) for macOS ARM64,
+# Linux ARM64, and Linux x86-64 using pinned v2 `blaze` (with a one-time Stage-0 bootstrap hop on
+# Linux x86-64 until its first release is published).
 # Uploads all release assets + SHA256SUMS + B3SUMS + library archive to Cloudflare R2
 # (`blaze-releases`, served at https://blaze-releases.ix.dev) and GitHub Releases, and updates
 # the `canary` (and optionally `stable`) channel pointers.
@@ -142,8 +143,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: [macos-15] }
-          - { target: aarch64-unknown-linux-gnu, os: [self-hosted, arm64, ix, ix-cpu-32] }
+          - { target: aarch64-apple-darwin, os: [macos-15], stage0: false }
+          - { target: aarch64-unknown-linux-gnu, os: [self-hosted, arm64, ix, ix-cpu-32], stage0: false }
+          # One-time Stage-0 bootstrap hop until v0.20261205.0 publishes the first x86-64 Linux release;
+          # removed immediately in the post-release .github/blaze-cli-version bump PR.
+          - { target: x86_64-unknown-linux-gnu, os: [ubuntu-24.04], stage0: true }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
@@ -172,10 +176,36 @@ jobs:
         id: blaze-setup
         uses: ./.github/actions/blaze
         with:
+          install-pinned: ${{ matrix.stage0 && 'false' || 'true' }}
           version: ${{ needs.prepare.outputs.blaze_version }}
-          warm-toolchain: "true"
-          cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
-          save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+          warm-toolchain: ${{ !matrix.stage0 && 'true' || 'false' }}
+          need-clang: "true"
+          cache-store: ${{ (!matrix.stage0 && runner.environment != 'self-hosted') && 'true' || 'false' }}
+          save-store: ${{ (!matrix.stage0 && runner.environment != 'self-hosted') && 'true' || 'false' }}
+      - name: Build Stage-0 blaze via pinned nightly (one-time x86-64 bootstrap hop)
+        if: matrix.stage0
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
+          tc="$(tr -d '[:space:]' < pins/toolchain)"
+          timeout -k 30 600 rustup toolchain install "$tc" --profile minimal --no-self-update
+          timeout -k 30 3600 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release --target-dir target/stage0 \
+            -p blaze-cli --bin blaze --bin blaze-fact-shim \
+            -p blaze-launcher --bin blaze-launcher
+          bin="$HOME/.blaze/bin"
+          mkdir -p "$bin" "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
+          for name in blaze blaze-fact-shim blaze-launcher; do
+            cp "target/stage0/release/$name" "$bin/$name.stage0"
+            chmod 755 "$bin/$name.stage0"
+            mv -f "$bin/$name.stage0" "$bin/$name"
+          done
+          cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
+          if [ ! -e "$HOME/.blaze/v2/toolchain" ]; then
+            ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+          fi
+          rm -rf target/stage0
+          blaze --version
+          timeout -k 30 600 blaze warm-toolchain
       - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -262,7 +292,7 @@ jobs:
             ${{ env.NAME }}.tar.gz*
           if-no-files-found: error
       - name: save incremental blaze store
-        if: always() && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        if: always() && !matrix.stage0 && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
         uses: actions/cache/save@v6
         with:
           path: |
@@ -322,7 +352,7 @@ jobs:
         run: |
           shopt -s nullglob
           ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/blaze-*.tar.gz out/blaze-*.tar.gz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
-          NOTES="Blaze $TAG — native zero-Wasm proc-macro & hermetic build-script pipeline, Optimizer AArch64 backend (memory, spilling, scalar FP), ThinArc/ThinVec, Rust Lean 4 kernel checker, and blaze-lint jank rules."
+          NOTES="Blaze $TAG — self-hosted macOS ARM64, Linux ARM64, and Linux x86-64 (#2919), Tier-0 JIT worker deadlock fix (#3085), CAS ENOSPC/GC safety (#3074), streaming Remote CAS, and pure-Blaze CI."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
             if [ "$PROMOTE_STABLE" = "true" ]; then

@@ -954,8 +954,8 @@ mod linux_sysroot_defer_tests {
         assert!(!should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", false));
         assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", false));
         assert!(should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", true));
-        // `pins/clang.json` pins `null` for x86_64-unknown-linux-gnu (no Linux x86_64 sysroot yet).
-        assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
+        // `pins/clang.json` pins `linux-host` for x86_64-unknown-linux-gnu.
+        assert!(should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
         assert!(!should_resolve_linux_sysroot("aarch64-apple-darwin", true));
     }
 }

@@ -140,7 +140,7 @@ impl Show for ChunkPriority {
 }
 
 impl DebugForm for ChunkPriority {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -171,7 +171,7 @@ impl Show for ChunkDesc {
 }
 
 impl DebugForm for ChunkDesc {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -190,7 +190,7 @@ impl Show for SlotChunkMap {
 }
 
 impl DebugForm for SlotChunkMap {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -252,7 +252,7 @@ impl Show for ByteRange {
 }
 
 impl DebugForm for ByteRange {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -345,7 +345,7 @@ impl Show for LaunchMode {
 }
 
 impl DebugForm for LaunchMode {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -441,7 +441,7 @@ impl Show for StreamAction {
 }
 
 impl DebugForm for StreamAction {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -503,7 +503,7 @@ impl Show for SecurityFailure {
 }
 
 impl DebugForm for SecurityFailure {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -647,7 +647,7 @@ impl Show for StreamExecError {
 }
 
 impl DebugForm for StreamExecError {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }

@@ -20,12 +20,16 @@
 
 pub mod diff;
 pub mod layout;
+#[cfg(not(blaze_stage0_rustc))]
 pub mod migrate;
 pub mod patch;
 pub mod plant;
+#[cfg(not(blaze_stage0_rustc))]
 pub mod reload;
+#[cfg(not(blaze_stage0_rustc))]
 pub mod root;
 pub mod schema;
+#[cfg(not(blaze_stage0_rustc))]
 pub mod vfs_tx;
 
 #[cfg(test)]
@@ -45,14 +49,17 @@ pub use diff::{
 pub use layout::{
     AlignmentPolicy, ConverterEntry, ConverterRegistry, ConverterSlice, FieldFlags,
     HotReloadRefused, HotState, HotStateSlot, LayoutFieldDesc, LayoutFlags, MAX_LAYOUT_FIELDS,
-    MAX_LAYOUT_VARIANTS, NoConverters, PodOnlyHooks, RAW_PLAN_DOMAIN, RawEnumLayout, RawFieldOp,
-    RawMigrationHooks, RawMigrationPlan, RawMigrationReport, RawStructLayout, RawVariantLayout,
-    RawVariantSpec, ReflectedFieldInfo, TYPE_LAYOUT_DOMAIN, TypeLayoutId, VerifiedRawBuf,
+    MAX_LAYOUT_VARIANTS, NoConverters, PodOnlyHooks, RAW_PLAN_DOMAIN, RawFieldOp,
+    RawMigrationHooks, RawMigrationPlan, RawMigrationReport, RawStructLayout,
+    ReflectedFieldInfo, TYPE_LAYOUT_DOMAIN, TypeLayoutId, VerifiedRawBuf,
     VerifiedRawBufMut,
     compute_raw_layout_id, diff_raw_layout, diff_raw_layout_planted, diff_raw_layout_strict,
     migrate_raw_layout, migrate_raw_layout_planted, migrate_raw_layout_verified,
     migrate_raw_layout_verified_planted,
 };
+#[cfg(not(blaze_stage0_rustc))]
+pub use layout::{RawEnumLayout, RawVariantLayout, RawVariantSpec};
+#[cfg(not(blaze_stage0_rustc))]
 pub use migrate::{
     MigratedSnapshot, VerifiedMigration, build_migration_prompt_tab, migrate_auto,
     migrate_auto_planted, verify_synthesized_migration, verify_synthesized_migration_planted,
@@ -64,10 +71,12 @@ pub use patch::{
     SlotId, StagedReload, StateId, StateLayoutUpdate,
 };
 pub use plant::{HotPatchPlant, StatePlant};
+#[cfg(not(blaze_stage0_rustc))]
 pub use reload::{
     FinishedTurn, ReloadBatch, ReloadEffect, ReloadEvent, ReloadHost, ReloadLimits, ReloadPhase,
     StagedJitToken, TurnPermit,
 };
+#[cfg(not(blaze_stage0_rustc))]
 pub use root::{
     SNAPSHOT_DOMAIN, StateQuery, StateRoot, StateSnapshot, ValueDiffEntry, ValueDiffKind,
     diff_state_values, diff_state_values_tab,
@@ -76,6 +85,7 @@ pub use schema::{
     EnumDesc, EnumVariantDesc, FIELD_ID_DOMAIN, FieldDesc, FieldId, PrimTy, ReflectedSchemaField,
     SchemaDesc, StateBytes, StateFieldType, StateSchema, StateValueCodec, TypeDesc,
 };
+#[cfg(not(blaze_stage0_rustc))]
 pub use vfs_tx::{
     CommittedGen, TxLease, VfsGeneration, VfsTxEffect, VfsTxEvent, VfsTxGate, VfsTxPhase,
 };
@@ -92,6 +102,7 @@ pub enum StateError {
     /// Deterministic CBOR encoding or decoding failed.
     Cbor(blaze_cbor::Error),
     /// RFC 6901 JSON Pointer or bounded JSONPath query failed.
+    #[cfg(not(blaze_stage0_rustc))]
     Pointer(blaze_data::pointer::PointerError),
     /// `blaze-tab` writer rejected the value (e.g. exceeded nesting depth).
     TabWrite { path: TextHead<96>, what: blaze_tab::WriteWhat },
@@ -205,6 +216,7 @@ impl From<blaze_cbor::Error> for StateError {
     }
 }
 
+#[cfg(not(blaze_stage0_rustc))]
 impl From<blaze_data::pointer::PointerError> for StateError {
     #[inline]
     fn from(err: blaze_data::pointer::PointerError) -> Self {
@@ -224,6 +236,7 @@ impl fmt::Display for StateError {
         match *self {
             StateError::Alloc(err) => write!(f, "blaze-state: allocation failed ({err})"),
             StateError::Cbor(err) => write!(f, "blaze-state: CBOR error ({err})"),
+            #[cfg(not(blaze_stage0_rustc))]
             StateError::Pointer(err) => write!(f, "blaze-state: query error ({err})"),
             StateError::TabWrite { path, what } => {
                 write!(f, "blaze-state: tab write failed at {path}: {what:?}")
