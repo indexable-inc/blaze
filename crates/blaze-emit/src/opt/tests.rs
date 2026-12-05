@@ -3284,6 +3284,9 @@ block4 normal:
                     _ => None,
                 }
             }
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
+            }
         }
 
         let heap = blaze_own::testing::heap();
@@ -3378,6 +3381,9 @@ block4 normal:
                     Outside::Func(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("helper_add"))),
                     _ => None,
                 }
+            }
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
             }
         }
 
