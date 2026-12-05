@@ -410,7 +410,7 @@ fi
 ver_tag="${version}-${pinned_short}"
 tools_key="blaze-tools-v2-${os}-${arch}-${ver_tag}"
 warm_key="blaze-warm-stdlib-v1-${os}-${arch}-${ver_tag}"
-clang_key="blaze-clang-${os}-${arch}-${clang_hash}"
+clang_key="blaze-clang-v2-${os}-${arch}-${clang_hash}"
 store_prefix="blaze-store-v2-${os}-${arch}-${ver_tag}"
 store_key="${store_prefix}-${safe_ref}-${sha}${scope_suffix}"
 
