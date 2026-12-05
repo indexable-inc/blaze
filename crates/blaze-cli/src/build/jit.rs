@@ -697,6 +697,144 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     Ok((summary, budget.committed_via_checkpoint()))
 }
 
+const JIT_LAUNCHER_BINARY_DOMAIN: &str = "blaze-cli jit launcher binary 1";
+
+/// Prefetched `blaze-launcher` binary path, cached/fresh 128-byte geometry (and optional ~25 MB
+/// raw bytes when cold-scanned), resolved concurrently with crates/native/body_ids/walk/roots
+/// (`Max`, never `Sum`, Rule 100).
+struct PrefetchedJitLauncher {
+    blaze_exe: String<SharedAlloc<'static>>,
+    launcher_path: String<SharedAlloc<'static>>,
+    geom: crate::launcher_stub::LauncherGeometry,
+    cached_launcher_bytes: Option<Vec<u8, SharedAlloc<'static>>>,
+    pid: u32,
+}
+
+/// `Send`-safe typed error returned by [`prepare_jit_launcher_geometry`] when overlapping
+/// `blaze-launcher` discovery/geometry prefetch on a worker (Rule 3, Rule 20).
+enum LauncherPrefetchError {
+    JitLauncher(String<SharedAlloc<'static>>),
+    /// `launcher_beside` returns `!Send` `OwnError`: recomputed on the coordinator to preserve
+    /// the exact `ExportCliError::LauncherBeside(OwnError)` variant losslessly.
+    RecomputeLauncherBeside(String<SharedAlloc<'static>>),
+    OutputPath(bstd::path::PathError),
+}
+
+impl LauncherPrefetchError {
+    fn jit(args: core::fmt::Arguments<'_>, frame: &Frame, shared: SharedAlloc<'static>) -> Self {
+        let formatted = bstd::mem::format_in!(frame, "{args}");
+        Self::JitLauncher(String::from_str_in(formatted.as_str(), shared))
+    }
+
+    fn into_cli_error(self, frame: &Frame, heap: &'static blaze_own::Heap) -> CliError {
+        let err = match self {
+            Self::JitLauncher(shown) => ExportCliError::JitLauncher {
+                shown: owned_str(shown.as_str(), heap.alloc()),
+            },
+            Self::RecomputeLauncherBeside(blaze_exe) => match crate::own_process::launcher_beside(blaze_exe.as_str(), frame) {
+                Err(why) => ExportCliError::LauncherBeside(why),
+                Ok(_) => ExportCliError::JitLauncher {
+                    shown: owned_str("launcher_beside failed on prefetch worker", heap.alloc()),
+                },
+            },
+            Self::OutputPath(why) => ExportCliError::OutputPath(why),
+        };
+        box_err(err, heap)
+    }
+}
+
+fn prepare_jit_launcher_geometry(
+    cx: &Cx,
+    fs: &Fs,
+    host: &bstd::host::Host,
+    store_home: &str,
+    heap: &'static blaze_own::Heap,
+    frame: &Frame,
+) -> Result<PrefetchedJitLauncher, LauncherPrefetchError> {
+    let shared = heap.shared();
+    let erased = Erased::new(frame);
+    let alloc = erased.handle();
+    let blaze_exe = host.exe().map_err(|why| {
+        LauncherPrefetchError::jit(format_args!("current blaze executable path unavailable: {why}"), frame, shared)
+    })?;
+    let launcher_path = crate::own_process::launcher_beside(&blaze_exe, frame)
+        .map_err(|_| LauncherPrefetchError::RecomputeLauncherBeside(String::from_str_in(&blaze_exe, shared)))?;
+    let (mtime_ns, size) = crate::launcher_stub::stat_file(launcher_path.as_str()).map_err(|why| {
+        LauncherPrefetchError::jit(format_args!("stat `{}` failed: {why}", launcher_path.as_str()), frame, shared)
+    })?;
+    // Ensure `<store_home>/.blaze/run` exists and compute the deterministic geometry sidecar path.
+    let run_dir_rel = Path::new(blaze_paths::home::RUN).map_err(LauncherPrefetchError::OutputPath)?;
+    let _ = fs.home(cx, store_home, &run_dir_rel);
+    let path_hash = blaze_blake3::hash(launcher_path.as_str().as_bytes());
+    let sidecar_path = bstd::mem::format_in!(
+        frame,
+        "{}/{}/launcher-geom-{}.bin",
+        store_home.trim_end_matches(['/', '\\']),
+        blaze_paths::home::RUN,
+        blaze_hex::Hex(&path_hash[..8]),
+    );
+    #[cfg(unix)]
+    let pid = u32::try_from(blaze_sys::posix::thread::getpid()).unwrap_or(0);
+    #[cfg(windows)]
+    let pid = blaze_sys::windows::threading::get_current_process_id();
+    #[cfg(not(any(unix, windows)))]
+    let pid = 0u32;
+    // Load cached 128-byte geometry keyed by `(mtime_ns, size)` so repeat builds NEVER
+    // re-read, re-hash, or re-scan the ~25 MB template `blaze-launcher` binary.
+    let mut cached_launcher_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
+    let geom = if let Some(hit) = crate::launcher_stub::read_geometry_sidecar(sidecar_path.as_str())
+        .filter(|g| g.matches(mtime_ns, size))
+    {
+        hit
+    } else {
+        let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), heap.alloc()).map_err(|why| {
+            LauncherPrefetchError::jit(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, shared)
+        })?;
+        let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, bytes.as_slice()).0;
+        let slot_offset = crate::launcher_stub::find_stub_slot(bytes.as_slice()).map_err(|why| {
+            LauncherPrefetchError::jit(format_args!("locating EMBEDDED_STUB_SLOT in `{}`: {why}", launcher_path.as_str()), frame, shared)
+        })?;
+        let (codesig_off, page_hashes_off, page_size) = {
+            #[cfg(target_os = "macos")]
+            {
+                match crate::launcher_stub::inspect_macho_fast_resign(
+                    bytes.as_slice(),
+                    slot_offset,
+                    crate::launcher_stub::STUB_SLOT_SIZE,
+                ) {
+                    Ok(Some(info)) => (info.codesig_off, info.page_hashes_off, info.page_size),
+                    Ok(None) | Err(_) => (0, 0, 0),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (0u64, 0u64, 0u32)
+            }
+        };
+        let fresh = crate::launcher_stub::LauncherGeometry {
+            mtime_ns,
+            size,
+            slot_off: u64::try_from(slot_offset).unwrap_or(0),
+            codesig_off,
+            page_hashes_off,
+            page_size,
+            launcher_digest,
+        };
+        let _ = crate::launcher_stub::write_geometry_sidecar(sidecar_path.as_str(), &fresh, pid, alloc);
+        let mut shared_bytes = Vec::with_capacity_in(bytes.len(), shared);
+        shared_bytes.extend_from_slice(bytes.as_slice());
+        cached_launcher_bytes = Some(shared_bytes);
+        fresh
+    };
+    Ok(PrefetchedJitLauncher {
+        blaze_exe: String::from_str_in(&blaze_exe, shared),
+        launcher_path: String::from_str_in(launcher_path.as_str(), shared),
+        geom,
+        cached_launcher_bytes,
+        pid,
+    })
+}
+
 /// Summary metrics collected during one default JIT-on-call `blaze build`.
 pub(super) struct JitBuildSummary<'f> {
     pub(super) output: &'f str,
@@ -737,254 +875,329 @@ pub(super) fn build_jit_program<'f>(
 
     let front_began = phases.now();
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Crates));
-    if compile_all {
-        // Ensure the store is mapped before reading records: on a warm certificate hit,
-        // `engine_check` skipped pool tasks and never triggered `Store::map_all`.
-        let _mapped: StoreMapped = standing.map_all(cx)?;
-    }
     let mut read = EngineRecords::new(heap.alloc());
     let seen = TreesSeen::default();
     let root = standing.checkout;
-    let lints = if compile_all {
-        crate::lints::of_root(cx, root, frame)?
-    } else {
-        crate::lints::Lints::NONE
-    };
-    let mut facts = start_facts(&standing, fs, phases, lints);
+    // The JIT build path does not run lints (`Standing::tools` already uses `Lints::NONE`);
+    // skip reading and parsing the root `Cargo.toml` just to build unused lint rules.
+    let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
-    let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame)
-        .map_err(CliError::RunNames)?;
-    let owner = run_names::Owner::At(at);
-    let mut found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
-        .map_err(CliError::RunNames)?;
-    let (closure, native, workspace_id, build_shape) = {
-        let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+    let prefetch_store_home = standing.place.home;
+
+    let mut run_front_and_roots = || -> Result<_, CliError> {
+        if compile_all {
+            // Ensure the store is mapped before reading records: on a warm certificate hit,
+            // `engine_check` skipped pool tasks and never triggered `Store::map_all`.
+            let _mapped: StoreMapped = standing.map_all(cx)?;
+        }
+        let mut run_crates_and_native = || -> Result<_, CliError> {
+            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame)
+                .map_err(CliError::RunNames)?;
+            let owner = run_names::Owner::At(at);
+            let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
+                .map_err(CliError::RunNames)?;
+            let (native, build_shape) = {
+                let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+                let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+                let closure = program_found.closure_in(alloc);
+                let native = crate::engine_start::native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame).map_err(|error| {
+                    let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+                    bstd::error::ignored(error, Ignore::KeptAsWords);
+                    CliError::Start(StartError::Native { shown })
+                })?;
+                let workspace_id = crate::engine_start::workspace_anchor_id(list, alloc);
+                let build_shape = build_program_shape(picked, workspace_id, list.key(at));
+                (native, build_shape)
+            };
+            Ok((owner, found, native, build_shape))
+        };
+        let (early_res, ext_pgo_prefetched) = if cx.workers() > 1
+            && let Some(ext_path) = pgo_profile
+        {
+            let pgo_scope = cx.scope();
+            let pgo_handle = pgo_scope.may_overlap(
+                "build: prefetch external blzpgo",
+                1 << 20,
+                move |wcx: &Cx| -> Result<Result<Vec<u8, SharedAlloc<'static>>, crate::engine_start::StartupPrefetchError>, core::convert::Infallible> {
+                    Ok(crate::pgo_store::load_external_blzpgo(wcx, fs, ext_path, wcx.frame())
+                        .map(|(bytes, _)| {
+                            let mut copied = Vec::with_capacity_in(bytes.len(), heap.shared());
+                            copied.extend_from_slice(bytes.as_slice());
+                            copied
+                        })
+                        .map_err(crate::engine_start::StartupPrefetchError::from_cli))
+                },
+            );
+            let early_res = run_crates_and_native();
+            let pgo_res = match pgo_handle.join(cx) {
+                Ok(res) => Some(res),
+                Err(_) => None,
+            };
+            let _ = pgo_scope.join(cx);
+            (early_res, pgo_res)
+        } else {
+            (run_crates_and_native(), None)
+        };
+        let (owner, mut found, native, build_shape) = early_res?;
+        phases.mark_cx(cx, "build_jit_crates", frame);
+
+        let run_shape = blaze_ids::ContentId::of(crate::engine_start::RUN_SHAPE, picked.root.as_bytes());
+        let run_list_name = crate::start_list::ListName::of(&run_shape);
+        let native_cas = blaze_cas::Key(native.key.0);
+        let native_export_items: &[blaze_id::ItemKey] = native.send.map_or(&[], |s| s.items);
+        let jit_boot_shape = blaze_ids::ContentId::of(JIT_BUILD_SHAPE, &build_shape.0);
+        let pgo_key = crate::pgo_store::pgo_ptr_key(build_shape);
+
+        let lent = standing.lent;
+        let mut extra_keys: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
+        let pgo_bytes_cas = match crate::pgo_store::load_pgo(lent, &pgo_key) {
+            Ok(Some((pgo_rec_key, bytes))) => {
+                extra_keys.push(pgo_key);
+                extra_keys.push(pgo_rec_key);
+                Some(bytes)
+            }
+            Ok(None) => None,
+            Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
+        };
+        let merged_ext_pgo = match pgo_profile {
+            Some(ext_path) => {
+                let ext_bytes: Vec<u8, SharedAlloc<'static>> = match ext_pgo_prefetched {
+                    Some(Ok(bytes)) => bytes,
+                    Some(Err(err)) => err.into_cli_or(|| {
+                        crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame).map(|(bytes, _)| {
+                            let mut copied = Vec::with_capacity_in(bytes.len(), heap.shared());
+                            copied.extend_from_slice(bytes.as_slice());
+                            copied
+                        })
+                    })?,
+                    None => {
+                        let (bytes, _) = crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)?;
+                        let mut copied = Vec::with_capacity_in(bytes.len(), heap.shared());
+                        copied.extend_from_slice(bytes.as_slice());
+                        copied
+                    }
+                };
+                Some(
+                    crate::pgo_store::merge_bpg1_with_blzpgo(
+                        pgo_bytes_cas,
+                        ext_bytes.as_slice(),
+                        blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT,
+                        alloc,
+                    )
+                    .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?,
+                )
+            }
+            None => None,
+        };
+        let pgo_bytes = merged_ext_pgo.as_deref().or(pgo_bytes_cas);
+        let has_pgo = pgo_bytes.is_some();
+        let pgo_candidates: AVec<'_, blaze_run::pgo_warmup::WarmupCandidate> = if !compile_all
+            && let Some(bytes) = pgo_bytes
+        {
+            plan_jit_build_pgo_warmup(bytes, alloc).map_err(|why| box_err(ExportCliError::Pgo(why), heap))?
+        } else {
+            Vec::new_in(alloc)
+        };
+        if !compile_all && !pgo_candidates.is_empty() {
+            let _mapped: StoreMapped = standing.map_all(cx)?;
+            found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
+                .map_err(CliError::RunNames)?;
+        }
         let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
-        let closure = program_found.closure_in(alloc);
-        let native = crate::engine_start::native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame).map_err(|error| {
+        let need_walk_ids = compile_all || !pgo_candidates.is_empty();
+
+        watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
+        let asked = crate::run_ids::Asked::default();
+        let ids_snap = standing.store.snapshot()?;
+        let cert = crate::engine_start::body_ids_cert(standing.root, standing.scope);
+        let whole_cert = blaze_drive::Key(standing.root);
+        let is_scoped = !matches!(standing.scope, crate::engine_check::CheckScope::Whole);
+        let refused_ids = |error: crate::run_ids::RunIdsError<'_>| {
             let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
             bstd::error::ignored(error, Ignore::KeptAsWords);
-            CliError::Start(StartError::Native { shown })
-        })?;
-        let workspace_id = crate::engine_start::workspace_anchor_id(list, alloc);
-        let build_shape = build_program_shape(picked, workspace_id, list.key(at));
-        (closure, native, workspace_id, build_shape)
-    };
-    let _ = (&closure, workspace_id);
-    phases.mark_cx(cx, "build_jit_crates", frame);
-
-    let run_shape = blaze_ids::ContentId::of(crate::engine_start::RUN_SHAPE, picked.root.as_bytes());
-    let run_list_name = crate::start_list::ListName::of(&run_shape);
-    let native_cas = blaze_cas::Key(native.key.0);
-    let native_export_items: &[blaze_id::ItemKey] = native.send.map_or(&[], |s| s.items);
-    let jit_boot_shape = blaze_ids::ContentId::of(JIT_BUILD_SHAPE, &build_shape.0);
-    let pgo_key = crate::pgo_store::pgo_ptr_key(build_shape);
-
-    let lent = standing.lent;
-    let mut extra_keys: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
-    let pgo_bytes_cas = match crate::pgo_store::load_pgo(lent, &pgo_key) {
-        Ok(Some((pgo_rec_key, bytes))) => {
-            extra_keys.push(pgo_key);
-            extra_keys.push(pgo_rec_key);
-            Some(bytes)
-        }
-        Ok(None) => None,
-        Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
-    };
-    let merged_ext_pgo = match pgo_profile {
-        Some(ext_path) => {
-            let (ext_bytes, _digest) = crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)?;
-            Some(
-                crate::pgo_store::merge_bpg1_with_blzpgo(
-                    pgo_bytes_cas,
-                    ext_bytes.as_slice(),
-                    blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT,
-                    alloc,
-                )
-                .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?,
-            )
-        }
-        None => None,
-    };
-    let pgo_bytes = merged_ext_pgo.as_deref().or(pgo_bytes_cas);
-    let has_pgo = pgo_bytes.is_some();
-    let pgo_candidates: AVec<'_, blaze_run::pgo_warmup::WarmupCandidate> = if !compile_all
-        && let Some(bytes) = pgo_bytes
-    {
-        plan_jit_build_pgo_warmup(bytes, alloc).map_err(|why| box_err(ExportCliError::Pgo(why), heap))?
-    } else {
-        Vec::new_in(alloc)
-    };
-    if !compile_all && !pgo_candidates.is_empty() {
-        let _mapped: StoreMapped = standing.map_all(cx)?;
-        found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
-            .map_err(CliError::RunNames)?;
-    }
-    let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
-    let need_walk_ids = compile_all || !pgo_candidates.is_empty();
-
-    watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
-    let asked = crate::run_ids::Asked::default();
-    let ids_snap = standing.store.snapshot()?;
-    let cert = crate::engine_start::body_ids_cert(standing.root, standing.scope);
-    let whole_cert = blaze_drive::Key(standing.root);
-    let is_scoped = !matches!(standing.scope, crate::engine_check::CheckScope::Whole);
-    let refused_ids = |error: crate::run_ids::RunIdsError<'_>| {
-        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
-        bstd::error::ignored(error, Ignore::KeptAsWords);
-        CliError::Start(StartError::BodyIds { shown })
-    };
-    let began_ids = phases.now();
-    let mut walk_ids: Option<crate::run_ids::ReadableRunIds<'_>> = None;
-    let (ids_ns, ids_line, matched_ids_table) = if need_walk_ids {
-        let ids = body_ids(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
-        let ids_ns = phases.since(began_ids);
-        let ids_line = ids.line(&asked, ids_ns);
-        walk_ids = Some(ids);
-        (
-            ids_ns,
-            ids_line,
-            Some(blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0)),
-        )
-    } else {
-        // Phase 1A: probe an already-materialized `BZRM` manifest in ~0.4ms (whole-workspace first
-        // when scoped, then exact scope); on miss, do NOT eagerly walk or materialize `RunIds` at
-        // `blaze build --jit` time — `pin_jit_cert_roots` keeps the answer pages alive so the first
-        // invocation builds `RunIds` lazily only if needed.
-        let mut matched_ids: Option<(crate::run_ids::RunIds<'_>, blaze_drive::Key)> = None;
-        if is_scoped {
-            let whole_existing = match ids_snap.as_deref() {
-                Some(snap) => crate::run_ids::RunIds::from_record_with_snapshot(
-                    cx,
-                    &mut *standing.store,
-                    snap,
-                    whole_cert,
-                    standing.toolchain,
-                    &standing.tools,
-                    bump,
-                )
-                .map_err(refused_ids)?,
-                None => crate::run_ids::RunIds::from_record(
-                    cx,
-                    &mut *standing.store,
-                    whole_cert,
-                    standing.toolchain,
-                    &standing.tools,
-                    bump,
-                )
-                .map_err(refused_ids)?,
-            };
-            if let Some(ids) = whole_existing {
-                matched_ids = Some((ids, whole_cert));
-            }
-        }
-        if matched_ids.is_none() {
-            let existing = match ids_snap.as_deref() {
-                Some(snap) => crate::run_ids::RunIds::from_record_with_snapshot(
-                    cx,
-                    &mut *standing.store,
-                    snap,
-                    cert,
-                    standing.toolchain,
-                    &standing.tools,
-                    bump,
-                )
-                .map_err(refused_ids)?,
-                None => crate::run_ids::RunIds::from_record(
-                    cx,
-                    &mut *standing.store,
-                    cert,
-                    standing.toolchain,
-                    &standing.tools,
-                    bump,
-                )
-                .map_err(refused_ids)?,
-            };
-            if let Some(ids) = existing {
-                matched_ids = Some((ids, cert));
-            }
-        }
-        let ids_ns = phases.since(began_ids);
-        let (ids_line, matched_ids_table) = match matched_ids {
-            Some((ids, matched_cert)) => (
-                ids.line(&asked, ids_ns),
-                Some(blaze_cas::Key(crate::run_ids::table_key(matched_cert, standing.toolchain, &standing.tools).0)),
-            ),
-            None => (crate::run_ids::IdsLine { rows: 0, read: 0, folded: 0, bytes: 0, ns: ids_ns }, None),
+            CliError::Start(StartError::BodyIds { shown })
         };
-        (ids_ns, ids_line, matched_ids_table)
-    };
-    phases.mark_cx(cx, "build_jit_body_ids", frame);
+        let began_ids = phases.now();
+        let mut walk_ids: Option<crate::run_ids::ReadableRunIds<'_>> = None;
+        let (ids_ns, ids_line, matched_ids_table) = if need_walk_ids {
+            let ids = body_ids(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
+            let ids_ns = phases.since(began_ids);
+            let ids_line = ids.line(&asked, ids_ns);
+            walk_ids = Some(ids);
+            (
+                ids_ns,
+                ids_line,
+                Some(blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0)),
+            )
+        } else {
+            // Phase 1A: probe an already-materialized `BZRM` manifest in ~0.4ms (whole-workspace first
+            // when scoped, then exact scope); on miss, do NOT eagerly walk or materialize `RunIds` at
+            // `blaze build --jit` time — `pin_jit_cert_roots` keeps the answer pages alive so the first
+            // invocation builds `RunIds` lazily only if needed.
+            let mut matched_ids: Option<(crate::run_ids::RunIds<'_>, blaze_drive::Key)> = None;
+            if is_scoped {
+                let whole_existing = match ids_snap.as_deref() {
+                    Some(snap) => crate::run_ids::RunIds::from_record_with_snapshot(
+                        cx,
+                        &mut *standing.store,
+                        snap,
+                        whole_cert,
+                        standing.toolchain,
+                        &standing.tools,
+                        bump,
+                    )
+                    .map_err(refused_ids)?,
+                    None => crate::run_ids::RunIds::from_record(
+                        cx,
+                        &mut *standing.store,
+                        whole_cert,
+                        standing.toolchain,
+                        &standing.tools,
+                        bump,
+                    )
+                    .map_err(refused_ids)?,
+                };
+                if let Some(ids) = whole_existing {
+                    matched_ids = Some((ids, whole_cert));
+                }
+            }
+            if matched_ids.is_none() {
+                let existing = match ids_snap.as_deref() {
+                    Some(snap) => crate::run_ids::RunIds::from_record_with_snapshot(
+                        cx,
+                        &mut *standing.store,
+                        snap,
+                        cert,
+                        standing.toolchain,
+                        &standing.tools,
+                        bump,
+                    )
+                    .map_err(refused_ids)?,
+                    None => crate::run_ids::RunIds::from_record(
+                        cx,
+                        &mut *standing.store,
+                        cert,
+                        standing.toolchain,
+                        &standing.tools,
+                        bump,
+                    )
+                    .map_err(refused_ids)?,
+                };
+                if let Some(ids) = existing {
+                    matched_ids = Some((ids, cert));
+                }
+            }
+            let ids_ns = phases.since(began_ids);
+            let (ids_line, matched_ids_table) = match matched_ids {
+                Some((ids, matched_cert)) => (
+                    ids.line(&asked, ids_ns),
+                    Some(blaze_cas::Key(crate::run_ids::table_key(matched_cert, standing.toolchain, &standing.tools).0)),
+                ),
+                None => (crate::run_ids::IdsLine { rows: 0, read: 0, folded: 0, bytes: 0, ns: ids_ns }, None),
+            };
+            (ids_ns, ids_line, matched_ids_table)
+        };
+        phases.mark_cx(cx, "build_jit_body_ids", frame);
 
-    let jit_today = crate::start_list::Today {
-        certificate: crate::start_list::Certificate::of_answer(&standing),
-        name: crate::start_list::ListName::of(&jit_boot_shape),
-        // Root `native_cas` (plus `ids_table` only when already present; `keep_program` dedups).
-        tables: [matched_ids_table.unwrap_or(native_cas), native_cas],
-    };
-    let root_budget = JitRootBudget::new(jit_today, extra_keys);
+        let jit_today = crate::start_list::Today {
+            certificate: crate::start_list::Certificate::of_answer(&standing),
+            name: crate::start_list::ListName::of(&jit_boot_shape),
+            // Root `native_cas` (plus `ids_table` only when already present; `keep_program` dedups).
+            tables: [matched_ids_table.unwrap_or(native_cas), native_cas],
+        };
+        let root_budget = JitRootBudget::new(jit_today, extra_keys);
 
-    let mut stub_walk: Option<StubCheckWalkSummary> = None;
-    let mut pgo_prewarm: Option<PgoPrewarmSummary> = None;
-    let _roots_committed: JitRootsCommitted = if compile_all
-        && let Some(ids) = walk_ids
+        let mut stub_walk: Option<StubCheckWalkSummary> = None;
+        let mut pgo_prewarm: Option<PgoPrewarmSummary> = None;
+        let _roots_committed: JitRootsCommitted = if compile_all
+            && let Some(ids) = walk_ids
+        {
+            let (summary, committed) = run_parallel_stub_check_walk(
+                cx,
+                &mut standing,
+                picked,
+                &found,
+                owner,
+                list,
+                native_export_items,
+                ids,
+                &mut facts,
+                &mut read,
+                &seen,
+                jit_boot_shape,
+                root_budget,
+                phases,
+                watch,
+            )?;
+            stub_walk = Some(summary);
+            committed
+        } else if !pgo_candidates.is_empty()
+            && let Some(ids) = walk_ids
+        {
+            let (summary, committed) = run_bounded_pgo_prewarm(
+                cx,
+                &mut standing,
+                picked,
+                &found,
+                owner,
+                list,
+                native_export_items,
+                ids,
+                &mut facts,
+                &mut read,
+                &seen,
+                jit_boot_shape,
+                root_budget,
+                pgo_candidates.as_slice(),
+                phases,
+                watch,
+            )?;
+            pgo_prewarm = Some(summary);
+            committed
+        } else {
+            // Root JIT boot tables (`ids_table`, `native.key`, `pgo`) under `JIT_BUILD_SHAPE` once via
+            // the linear `JitRootBudget` token when neither `--compile-all` nor PGO pre-warm ran.
+            root_budget.commit_boot_only(lent, heap)?
+        };
+        // Pin this cert's `.answer`/`.reach*` roots so GC can never sweep its `UnitGraph` page, and
+        // renew `RUN_SHAPE` + `toolchain` in O(1) without overwriting or unrooting `blaze run` /
+        // `jit-exec`'s JIT code/start-list root or `--aot-experimental`'s code root.
+        crate::engine_check::pin_jit_cert_roots(lent, standing.answer_root, standing.root, frame)?;
+        crate::store::roots::renew_program(lent, &run_list_name);
+        crate::store::roots::keep_toolchain(lent, standing.toolchain, &[], &[])
+            .map_err(|why| box_err(ExportCliError::KeepRoots { class: "toolchain", why }, heap))?;
+        let front_ns = phases.since(front_began);
+        phases.mark_cx(cx, "build_jit_roots", frame);
+        let ids_line = crate::run_ids::IdsLine { read: asked.bodies(), folded: asked.reads(), ..ids_line };
+        Ok((pgo_key, has_pgo, ids_ns, ids_line, front_ns, stub_walk, pgo_prewarm))
+    };
+
+    // Overlap `blaze-launcher` binary discovery + geometry sidecar (or cold ~25 MB read + BLAKE3
+    // hash + Mach-O code-signature inspect) concurrently across the entire front + native +
+    // body_ids + walk/roots pipeline (`Max`, never `Sum`, Rule 100).
+    let (front_res, prefetched_launcher) = if !cx.is_simulated()
+        && cx.workers() > 1
+        && let Some(home_for_launcher) = prefetch_store_home
     {
-        let (summary, committed) = run_parallel_stub_check_walk(
-            cx,
-            &mut standing,
-            picked,
-            &found,
-            owner,
-            list,
-            native_export_items,
-            ids,
-            &mut facts,
-            &mut read,
-            &seen,
-            jit_boot_shape,
-            root_budget,
-            phases,
-            watch,
-        )?;
-        stub_walk = Some(summary);
-        committed
-    } else if !pgo_candidates.is_empty()
-        && let Some(ids) = walk_ids
-    {
-        let (summary, committed) = run_bounded_pgo_prewarm(
-            cx,
-            &mut standing,
-            picked,
-            &found,
-            owner,
-            list,
-            native_export_items,
-            ids,
-            &mut facts,
-            &mut read,
-            &seen,
-            jit_boot_shape,
-            root_budget,
-            pgo_candidates.as_slice(),
-            phases,
-            watch,
-        )?;
-        pgo_prewarm = Some(summary);
-        committed
+        let scope = cx.scope();
+        let launcher_handle = scope.may_overlap(
+            "build: prefetch jit launcher geometry",
+            4 << 20,
+            move |wcx: &Cx| -> Result<Result<PrefetchedJitLauncher, LauncherPrefetchError>, core::convert::Infallible> {
+                Ok(prepare_jit_launcher_geometry(wcx, fs, host, home_for_launcher, heap, wcx.frame()))
+            },
+        );
+        let front_res = run_front_and_roots();
+        let prefetched = match launcher_handle.join(cx) {
+            Ok(res) => Some(res),
+            Err(_) => None,
+        };
+        let _ = scope.join(cx);
+        (front_res, prefetched)
     } else {
-        // Root JIT boot tables (`ids_table`, `native.key`, `pgo`) under `JIT_BUILD_SHAPE` once via
-        // the linear `JitRootBudget` token when neither `--compile-all` nor PGO pre-warm ran.
-        root_budget.commit_boot_only(lent, heap)?
+        (run_front_and_roots(), None)
     };
-    // Pin this cert's `.answer`/`.reach*` roots so GC can never sweep its `UnitGraph` page, and
-    // renew `RUN_SHAPE` + `toolchain` in O(1) without overwriting or unrooting `blaze run` /
-    // `jit-exec`'s JIT code/start-list root or `--aot-experimental`'s code root.
-    crate::engine_check::pin_jit_cert_roots(lent, standing.answer_root, standing.root, frame)?;
-    crate::store::roots::renew_program(lent, &run_list_name);
-    crate::store::roots::keep_toolchain(lent, standing.toolchain, &[], &[])
-        .map_err(|why| box_err(ExportCliError::KeepRoots { class: "toolchain", why }, heap))?;
-    let front_ns = phases.since(front_began);
-    phases.mark_cx(cx, "build_jit_roots", frame);
+    let (pgo_key, has_pgo, ids_ns, ids_line, front_ns, stub_walk, pgo_prewarm) = front_res?;
 
     let emit_began = phases.now();
     report_build_activity(watch, "building", picked.bin, None, 1, "jit launcher", 0);
@@ -998,14 +1211,6 @@ pub(super) fn build_jit_program<'f>(
             ));
         }
     };
-    let blaze_exe = host.exe().map_err(|why| {
-        box_err(
-            ExportCliError::JitLauncher { shown: owned_fmt(format_args!("current blaze executable path unavailable: {why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
-    let launcher_path =
-        crate::own_process::launcher_beside(&blaze_exe, frame).map_err(|why| box_err(ExportCliError::LauncherBeside(why), heap))?;
     let checkout_abs = standing.place.served.root_text().ok_or_else(|| {
         box_err(
             ExportCliError::JitLauncher { shown: owned_str("checkout absolute path is unavailable for JIT executable", heap.alloc()) },
@@ -1019,92 +1224,22 @@ pub(super) fn build_jit_program<'f>(
         )
     })?;
 
-    const JIT_LAUNCHER_BINARY_DOMAIN: &str = "blaze-cli jit launcher binary 1";
-
     let (bytes_written, unchanged) = if !cx.is_simulated() {
-        let (mtime_ns, size) = crate::launcher_stub::stat_file(launcher_path.as_str()).map_err(|why| {
-            box_err(
-                ExportCliError::JitLauncher {
-                    shown: owned_fmt(format_args!("stat `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?;
-        // Ensure `<store_home>/.blaze/run` exists and compute the deterministic geometry sidecar path.
-        let run_dir_rel = Path::new(blaze_paths::home::RUN).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-        let _ = fs.home(cx, store_home, &run_dir_rel);
-        let path_hash = blaze_blake3::hash(launcher_path.as_str().as_bytes());
-        let sidecar_path = bstd::mem::format_in!(
-            frame,
-            "{}/{}/launcher-geom-{}.bin",
-            store_home.trim_end_matches(['/', '\\']),
-            blaze_paths::home::RUN,
-            blaze_hex::Hex(&path_hash[..8]),
-        );
-        #[cfg(unix)]
-        let pid = u32::try_from(blaze_sys::posix::thread::getpid()).unwrap_or(0);
-        #[cfg(windows)]
-        let pid = blaze_sys::windows::threading::get_current_process_id();
-        #[cfg(not(any(unix, windows)))]
-        let pid = 0u32;
-        // Load cached 128-byte geometry keyed by `(mtime_ns, size)` so repeat builds NEVER
-        // re-read, re-hash, or re-scan the ~25 MB template `blaze-launcher` binary.
-        let mut cached_launcher_bytes: Option<AVec<'_, u8>> = None;
-        let geom = if let Some(hit) = crate::launcher_stub::read_geometry_sidecar(sidecar_path.as_str())
-            .filter(|g| g.matches(mtime_ns, size))
-        {
-            hit
-        } else {
-            let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
-                box_err(
-                    ExportCliError::JitLauncher {
-                        shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
-            let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, bytes.as_slice()).0;
-            let slot_offset = crate::launcher_stub::find_stub_slot(bytes.as_slice()).map_err(|why| {
-                box_err(
-                    ExportCliError::JitLauncher {
-                        shown: owned_fmt(format_args!("locating EMBEDDED_STUB_SLOT in `{}`: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
-            let (codesig_off, page_hashes_off, page_size) = {
-                #[cfg(target_os = "macos")]
-                {
-                    match crate::launcher_stub::inspect_macho_fast_resign(
-                        bytes.as_slice(),
-                        slot_offset,
-                        crate::launcher_stub::STUB_SLOT_SIZE,
-                    ) {
-                        Ok(Some(info)) => (info.codesig_off, info.page_hashes_off, info.page_size),
-                        Ok(None) | Err(_) => (0, 0, 0),
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    (0u64, 0u64, 0u32)
-                }
-            };
-            let fresh = crate::launcher_stub::LauncherGeometry {
-                mtime_ns,
-                size,
-                slot_off: slot_offset as u64,
-                codesig_off,
-                page_hashes_off,
-                page_size,
-                launcher_digest,
-            };
-            let _ = crate::launcher_stub::write_geometry_sidecar(sidecar_path.as_str(), &fresh, pid, alloc);
-            cached_launcher_bytes = Some(bytes);
-            fresh
+        let prepared = match prefetched_launcher {
+            Some(res) => res.map_err(|err| err.into_cli_error(frame, heap))?,
+            None => prepare_jit_launcher_geometry(cx, fs, host, store_home, heap, frame)
+                .map_err(|err| err.into_cli_error(frame, heap))?,
         };
+        let PrefetchedJitLauncher {
+            blaze_exe,
+            launcher_path,
+            geom,
+            cached_launcher_bytes,
+            pid,
+        } = prepared;
 
         let manifest = crate::launcher_stub::JitBuildManifest {
-            blaze: String::from_str_in(&blaze_exe, alloc),
+            blaze: String::from_str_in(blaze_exe.as_str(), alloc),
             checkout: String::from_str_in(checkout_abs, alloc),
             store_home: String::from_str_in(store_home, alloc),
             cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
@@ -1147,8 +1282,12 @@ pub(super) fn build_jit_program<'f>(
                 }
                 Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullResign) => {
                     // Non-1-blob Mach-O signature: full read + patch + full ad-hoc resign.
-                    let mut launcher_bytes = match cached_launcher_bytes {
-                        Some(bytes) => bytes,
+                    let mut launcher_bytes: AVec<'_, u8> = match cached_launcher_bytes {
+                        Some(bytes) => {
+                            let mut copied = Vec::with_capacity_in(bytes.len(), alloc);
+                            copied.extend_from_slice(bytes.as_slice());
+                            copied
+                        }
                         None => crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
                             box_err(
                                 ExportCliError::JitLauncher {
@@ -1186,6 +1325,14 @@ pub(super) fn build_jit_program<'f>(
             }
         }
     } else {
+        let blaze_exe = host.exe().map_err(|why| {
+            box_err(
+                ExportCliError::JitLauncher { shown: owned_fmt(format_args!("current blaze executable path unavailable: {why}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+        let launcher_path =
+            crate::own_process::launcher_beside(&blaze_exe, frame).map_err(|why| box_err(ExportCliError::LauncherBeside(why), heap))?;
         let mut launcher_bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
             box_err(
                 ExportCliError::JitLauncher {
@@ -1257,7 +1404,6 @@ pub(super) fn build_jit_program<'f>(
         unkeyed,
         ..crate::phases::ExportProfile::default()
     });
-    let ids_line = crate::run_ids::IdsLine { read: asked.bodies(), folded: asked.reads(), ..ids_line };
     phases.run_names = Some(run_names::NamesRead::of(read.counts(), &seen).with_ids(ids_line));
     if let Some(why) = seen.refused() {
         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));

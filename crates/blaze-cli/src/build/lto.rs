@@ -1130,6 +1130,39 @@ pub(super) const fn select_export_tier_policy(
     }
 }
 
+/// Returns `true` iff `bytes` is a valid sealed `bzcode10` code record with zero unresolved
+/// source-position slots, so it is safe to persist into `Namespace::PUBLIC` opt CAS.
+pub(super) fn is_positionless_opt_record(bytes: &[u8]) -> bool {
+    read_record(bytes).is_ok_and(|v| v.position_slots() == 0)
+}
+
+/// Persists a position-free `bzcode10` (V2) or `bzcode09` (V1) toolchain opt record into
+/// `Namespace::PUBLIC` CAS at `opt_key` and records the saved key in `dep_typed_toolchain` for
+/// GC rooting. Returns `Ok(true)` when the key was persisted or confirmed already present under
+/// `ReservedTag::Code`, and `Ok(false)` when `record` is invalid or carries unresolved position
+/// slots.
+pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    opt_key: blaze_cas::Key,
+    record: &[u8],
+    dep_typed_toolchain: &mut AVec<'_, blaze_cas::Key>,
+    heap: &'static blaze_own::Heap,
+) -> Result<bool, CliError> {
+    if !is_positionless_opt_record(record) {
+        return Ok(false);
+    }
+    if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
+        lent.commit().map_err(|why| {
+            box_err(ExportCliError::KeepStore { class: "public toolchain opt commit", why }, heap)
+        })?;
+    }
+    let (saved, _) = crate::own_process::save_opt_cas_public(lent, opt_key, record).map_err(|why| {
+        box_err(ExportCliError::KeepStore { class: "public toolchain opt code", why }, heap)
+    })?;
+    dep_typed_toolchain.push(saved);
+    Ok(true)
+}
+
 /// Outputs of whole-program all-crate ThinLTO + post-LTO extra walk ([`run_export_lto_phase`]).
 pub(super) struct ExportLtoPhaseOut {
     pub(super) lto_times: ExportLtoTimes,
@@ -1361,6 +1394,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     let lto_profile_digest = lto_out.profile_digest;
     let mut extra_roots: Vec<(Option<usize>, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
         Vec::new_in(heap.shared());
+    let code_tag = blaze_keyed::kind::ReservedTag::Code.tag();
     for row_res in lto_out.rows {
         match row_res {
             LtoRowResult::Cached { row, cache_key, .. } => {
@@ -1369,28 +1403,35 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     && ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Toolchain)
                     && let Some(base_key) = walk.key(row)
                 {
-                    let held = lent.get(&cas_key).map_err(|why| {
-                        box_err(ExportCliError::KeepStore { class: "public toolchain opt code read", why }, heap)
-                    })?;
-                    if let Some(held) = held
-                        && let Some(hdr) = decode_lto_scc_header(held.bytes)
-                        && read_record(hdr.record).is_ok_and(|v| v.position_slots() == 0)
-                    {
-                        let opt_key = crate::own_process::opt_ptr_key(
-                            walk.symbol(row).0,
-                            base_key.0.0,
-                            isa,
-                            lto_machine_features,
-                        );
-                        if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
-                            lent.commit().map_err(|why| {
-                                box_err(ExportCliError::KeepStore { class: "public toolchain opt commit", why }, heap)
-                            })?;
-                        }
-                        let (saved, _) = crate::own_process::save_opt_cas_public(lent, opt_key, hdr.record).map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain opt code", why }, heap)
+                    let opt_key = crate::own_process::opt_ptr_key(
+                        walk.symbol(row).0,
+                        base_key.0.0,
+                        isa,
+                        lto_machine_features,
+                    );
+                    let already_saved = lent
+                        .tag_of(&opt_key)
+                        .map_err(|why| {
+                            box_err(ExportCliError::KeepStore { class: "public toolchain opt probe", why }, heap)
+                        })?
+                        == Some(code_tag);
+                    if already_saved {
+                        dep_typed_toolchain.push(opt_key);
+                    } else {
+                        let held = lent.get(&cas_key).map_err(|why| {
+                            box_err(ExportCliError::KeepStore { class: "public toolchain opt code read", why }, heap)
                         })?;
-                        dep_typed_toolchain.push(saved);
+                        if let Some(held) = held
+                            && let Some(hdr) = decode_lto_scc_header(held.bytes)
+                        {
+                            let _ = persist_public_toolchain_opt_record(
+                                lent,
+                                opt_key,
+                                hdr.record,
+                                dep_typed_toolchain,
+                                heap,
+                            )?;
+                        }
                     }
                 }
                 if let Some(slot) = outcomes.get_mut(row) {
@@ -1401,7 +1442,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                 if crate::store::TRUSTED_BUILDER
                     && ids.grain(walk.tabled(body.row)) == Some(crate::run_ids::Grain::Toolchain)
                     && let Some(base_key) = walk.key(body.row)
-                    && read_record(body.record.as_slice()).is_ok_and(|v| v.position_slots() == 0)
                 {
                     let opt_key = crate::own_process::opt_ptr_key(
                         walk.symbol(body.row).0,
@@ -1409,16 +1449,13 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                         isa,
                         lto_machine_features,
                     );
-                    if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
-                        lent.commit().map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain opt commit", why }, heap)
-                        })?;
-                    }
-                    let (saved, _) =
-                        crate::own_process::save_opt_cas_public(lent, opt_key, body.record.as_slice()).map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain opt code", why }, heap)
-                        })?;
-                    dep_typed_toolchain.push(saved);
+                    let _ = persist_public_toolchain_opt_record(
+                        lent,
+                        opt_key,
+                        body.record.as_slice(),
+                        dep_typed_toolchain,
+                        heap,
+                    )?;
                 }
                 if let Some(slot) = outcomes.get_mut(body.row) {
                     *slot = RowOutcome::Lto {

@@ -2209,28 +2209,16 @@ pub(crate) fn run_jit_built(
     run_program_with(cx, standing, picked, launch, overrides, phases, &blaze_screen::Unwatched, None)
 }
 
-#[expect(clippy::too_many_arguments, reason = "isolated warm direct-mmap probe helper keeping run_program_with borrows disjoint")]
-fn probe_warm_direct_mmap<'r>(
+/// Loads and decodes any home `.blzpgo` portable PGO profile digest for `pgo_shape`, returning
+/// `None` on miss or optional-warm-reuse error (matching `probe_warm_direct_mmap`).
+fn load_home_blzpgo_digest(
     cx: &Cx,
     fs: &bstd::fs::Fs,
-    lent: &'r crate::store::CommandLent,
     home_dir: Option<&str>,
-    scope_is_whole: bool,
-    root: ContentId,
-    cert: Key,
-    toolchain: blaze_toolchain::ToolchainId,
-    tools: &[Tool; KINDS],
-    today: &crate::start_list::Today,
-    builder: &blaze_ladder::code_records::Builder,
-    native_library: Option<[u8; 32]>,
     pgo_shape: ContentId,
-    pgo_key: Option<&blaze_cas::Key>,
-    overrides_pgo_shape: Option<ContentId>,
-    external_blzpgo_digest: Option<[u8; 32]>,
-    alloc: Alloc<'_>,
     frame: &bstd::mem::Frame,
-) -> Option<([u8; 32], &'r [u8])> {
-    let home_blzpgo_digest = home_dir.and_then(|home| {
+) -> Option<[u8; 32]> {
+    home_dir.and_then(|home| {
         let raw_opt = match crate::pgo_store::load_home_blzpgo(cx, fs, home, pgo_shape, frame) {
             Ok(opt) => opt,
             Err(why) => {
@@ -2246,7 +2234,104 @@ fn probe_warm_direct_mmap<'r>(
                 None
             }
         }
-    });
+    })
+}
+
+/// `Send`-safe subset of [`CliError`] returned by overlapped startup prefetch workers
+/// (`run_program_with`, `run_tests_status`, `export_program`, `build_jit_program`), converting
+/// losslessly back into the exact [`CliError`] variant on join (Rule 3, Rule 20).
+pub(crate) enum StartupPrefetchError {
+    Path(bstd::path::PathError),
+    Fs(bstd::fs::FsError),
+    Text { what: &'static str },
+    Program(crate::ManifestRefused),
+    PgoProfile(blaze_own::fixed::FixedString<256>),
+    GrantSpec(crate::grant_spec::GrantSpecError),
+    Usage(&'static str),
+    /// Any non-Send variant triggers exact recomputation on the coordinator so typed `CliError`
+    /// variants are never degraded.
+    RecomputeOnCoordinator,
+}
+
+impl StartupPrefetchError {
+    pub(crate) fn from_cli(err: CliError) -> Self {
+        match err {
+            CliError::Path(e) => Self::Path(e),
+            CliError::Fs(e) => Self::Fs(e),
+            CliError::Text { what } => Self::Text { what },
+            CliError::Program(e) => Self::Program(e),
+            CliError::PgoProfile(e) => Self::PgoProfile(e),
+            CliError::GrantSpec(e) => Self::GrantSpec(e),
+            CliError::Usage(u) => Self::Usage(u),
+            _ => Self::RecomputeOnCoordinator,
+        }
+    }
+
+    pub(crate) fn into_cli_or<T>(self, recompute: impl FnOnce() -> Result<T, CliError>) -> Result<T, CliError> {
+        match self {
+            Self::Path(e) => Err(CliError::Path(e)),
+            Self::Fs(e) => Err(CliError::Fs(e)),
+            Self::Text { what } => Err(CliError::Text { what }),
+            Self::Program(e) => Err(CliError::Program(e)),
+            Self::PgoProfile(e) => Err(CliError::PgoProfile(e)),
+            Self::GrantSpec(e) => Err(CliError::GrantSpec(e)),
+            Self::Usage(u) => Err(CliError::Usage(u)),
+            Self::RecomputeOnCoordinator => recompute(),
+        }
+    }
+}
+
+/// Startup disk I/O prefetched concurrently with `native_image_for_cached` in `run_program_with`
+/// (`Max`, never `Sum`, Rule 100): single-pass `[profile.dev]` manifest parse, optional external
+/// `--pgo-profile` read, and optional home `.blzpgo` digest decode.
+struct RunStartupPrefetch {
+    profile_settings: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), StartupPrefetchError>,
+    ext_pgo: Result<Option<(blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>, [u8; 32])>, StartupPrefetchError>,
+    home_blzpgo_digest: Option<[u8; 32]>,
+}
+
+fn prefetch_run_startup(
+    cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    fs: &bstd::fs::Fs,
+    home_dir: Option<&str>,
+    pgo_shape: ContentId,
+    pgo_profile: Option<&str>,
+    heap: &'static blaze_own::Heap,
+    frame: &bstd::mem::Frame,
+) -> RunStartupPrefetch {
+    let profile_settings = dev_profile_settings(cx, root, frame).map_err(StartupPrefetchError::from_cli);
+    let ext_pgo = match pgo_profile {
+        Some(path) => crate::pgo_store::load_external_blzpgo(cx, fs, path, frame)
+            .map(|(bytes, digest)| {
+                let mut copied = blaze_own::Vec::with_capacity_in(bytes.len(), heap.shared());
+                copied.extend_from_slice(bytes.as_slice());
+                Some((copied, digest))
+            })
+            .map_err(StartupPrefetchError::from_cli),
+        None => Ok(None),
+    };
+    let home_blzpgo_digest = load_home_blzpgo_digest(cx, fs, home_dir, pgo_shape, frame);
+    RunStartupPrefetch { profile_settings, ext_pgo, home_blzpgo_digest }
+}
+
+#[expect(clippy::too_many_arguments, reason = "isolated warm direct-mmap probe helper keeping run_program_with borrows disjoint")]
+fn probe_warm_direct_mmap<'r>(
+    lent: &'r crate::store::CommandLent,
+    scope_is_whole: bool,
+    root: ContentId,
+    cert: Key,
+    toolchain: blaze_toolchain::ToolchainId,
+    tools: &[Tool; KINDS],
+    today: &crate::start_list::Today,
+    builder: &blaze_ladder::code_records::Builder,
+    native_library: Option<[u8; 32]>,
+    pgo_key: Option<&blaze_cas::Key>,
+    overrides_pgo_shape: Option<ContentId>,
+    home_blzpgo_digest: Option<[u8; 32]>,
+    external_blzpgo_digest: Option<[u8; 32]>,
+    alloc: Alloc<'_>,
+) -> Option<([u8; 32], &'r [u8])> {
     let cached_closed = crate::own_process::probe_direct_mmap_for_start(
         lent,
         today,
@@ -2342,15 +2427,50 @@ fn run_program_with(
     // The program's crate first, then its scope's: from the crate list the walk read, so the
     // unit graph is not read again here (pure-Rust programs hit the CAS memo with zero store reads).
     let closure = program_found.closure_in(alloc);
-    let native = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame)
-        .map_err(|error| {
-            let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
-            bstd::error::ignored(error, Ignore::KeptAsWords);
-            CliError::Start(StartError::Native { shown })
-        })?;
+    let workspace_id = workspace_anchor_id(list, alloc);
+    let pgo_shape = crate::build::build_program_shape(picked, workspace_id, list.key(at));
+    let home_dir = standing.place.home;
+    let pgo_profile = launch.pgo_profile;
+    let launch_fs = launch.fs;
+    // Overlap independent startup disk I/O (single-pass `[profile.dev]` manifest parse,
+    // external `--pgo-profile` read, and home `.blzpgo` digest decode) with
+    // `native_image_for_cached` (`Max`, never `Sum`, Rule 100).
+    let (native_res, prefetch) = if cx.workers() > 1 {
+        let scope = cx.scope();
+        let prefetch_handle = scope.may_overlap(
+            "run: prefetch manifest and pgo",
+            2 << 20,
+            move |wcx: &Cx| -> Result<RunStartupPrefetch, core::convert::Infallible> {
+                Ok(prefetch_run_startup(wcx, root, launch_fs, home_dir, pgo_shape, pgo_profile, heap, wcx.frame()))
+            },
+        );
+        let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
+        let prefetch = match prefetch_handle.join(cx) {
+            Ok(p) => p,
+            Err(_) => prefetch_run_startup(cx, root, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame),
+        };
+        let _ = scope.join(cx);
+        (native_res, prefetch)
+    } else {
+        let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
+        let prefetch = prefetch_run_startup(cx, root, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame);
+        (native_res, prefetch)
+    };
+    let native = native_res.map_err(|error| {
+        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+        bstd::error::ignored(error, Ignore::KeptAsWords);
+        CliError::Start(StartError::Native { shown })
+    })?;
     phases.mark_cx(cx, "run_inventory", frame);
+    let (profile_panic, overflow) = match prefetch.profile_settings {
+        Ok(v) => v,
+        Err(err) => err.into_cli_or(|| dev_profile_settings(cx, root, frame))?,
+    };
+    let panic = blaze_ladder::panic_strategy::of_profile(profile_panic);
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-    let builder = program::run_builder(cx, root, picked.edition, producer, heap, frame)?;
+    let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
+    let isa = crate::run_parent::isa().map_err(parent)?;
+    let builder = crate::run_parent::builder_for(picked.edition, overflow, panic, producer, isa).map_err(parent)?;
     // The start list (start_list.rs): under the answer's root, named by the program; its
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
     let cert = body_ids_cert(standing.root, standing.scope);
@@ -2360,8 +2480,6 @@ fn run_program_with(
         name: crate::start_list::ListName::of(&shape),
         tables: [blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0), blaze_cas::Key(native.key.0)],
     };
-    let workspace_id = workspace_anchor_id(list, alloc);
-    let pgo_shape = crate::build::build_program_shape(picked, workspace_id, list.key(at));
     if overrides.pgo_key.is_none() {
         overrides.pgo_key = Some(crate::pgo_store::pgo_ptr_key(pgo_shape));
     }
@@ -2372,8 +2490,18 @@ fn run_program_with(
     if overrides.workspace_root.is_none() {
         overrides.workspace_root = standing.place.served.root_text();
     }
-    if let Some(path) = launch.pgo_profile {
-        let (ext_bytes, ext_digest) = crate::pgo_store::load_external_blzpgo(cx, launch.fs, path, frame)?;
+    let ext_pgo_val = match prefetch.ext_pgo {
+        Ok(v) => v,
+        Err(err) => err.into_cli_or(|| match pgo_profile {
+            Some(path) => crate::pgo_store::load_external_blzpgo(cx, launch.fs, path, frame).map(|(bytes, digest)| {
+                let mut copied = blaze_own::Vec::with_capacity_in(bytes.len(), heap.shared());
+                copied.extend_from_slice(bytes.as_slice());
+                Some((copied, digest))
+            }),
+            None => Ok(None),
+        })?,
+    };
+    if let Some((ext_bytes, ext_digest)) = ext_pgo_val {
         let ext_slice: &[u8] = frame.alloc_slice_copy(ext_bytes.as_slice());
         drop(ext_bytes);
         overrides.external_blzpgo = Some(ext_slice);
@@ -2382,10 +2510,7 @@ fn run_program_with(
     let native_library = native.send.map(|s| s.library.0);
     let scope_is_whole = matches!(standing.scope, crate::engine_check::CheckScope::Whole);
     let direct_mmap_hit = probe_warm_direct_mmap(
-        cx,
-        launch.fs,
         standing.lent,
-        standing.place.home,
         scope_is_whole,
         standing.root,
         cert,
@@ -2394,12 +2519,11 @@ fn run_program_with(
         &today,
         &builder,
         native_library,
-        pgo_shape,
         overrides.pgo_key.as_ref(),
         overrides.pgo_shape,
+        prefetch.home_blzpgo_digest,
         overrides.external_blzpgo_digest,
         alloc,
-        frame,
     );
     let asked = crate::run_ids::Asked::default();
     let ids_snap = if direct_mmap_hit.is_some() {
@@ -2519,15 +2643,16 @@ fn suite_closure<'a>(list: &blaze_world::crate_list::CrateList<'_>, test: usize,
     closure
 }
 
-/// Parses both `[profile.dev]` `panic` and `overflow-checks` from root `Cargo.toml` text in a
-/// single `blaze_toml::Document::parse_in` pass (matching `blaze_manifest::layout::panic::panic_strategy`
-/// and `blaze_manifest::layout::profile::overflow_checks` identically).
-fn parse_dev_profile_settings(
+/// Parses both `panic` and `overflow-checks` for `profile` (`[profile.dev]` or
+/// `[profile.release]`) from root `Cargo.toml` text in a single `blaze_toml::Document::parse_in`
+/// pass (matching `blaze_manifest::layout::panic::panic_strategy` and
+/// `blaze_manifest::layout::profile::overflow_checks` identically; Rule 30).
+pub(crate) fn parse_profile_settings(
     text: &str,
+    profile: blaze_manifest::layout::profile::BuiltinProfile,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
     use blaze_manifest::layout::panic::{PanicError, ProfilePanic};
-    use blaze_manifest::layout::profile::BuiltinProfile;
     use blaze_manifest::layout::{LayoutError, ManifestId, Span};
     use blaze_toml::{Document, Kind, Limits};
 
@@ -2536,7 +2661,6 @@ fn parse_dev_profile_settings(
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
     let id = ManifestId(0);
-    let profile = BuiltinProfile::Dev;
     let name = profile.name();
     let span_of = |r: core::ops::Range<usize>| Span {
         manifest: id,
@@ -2618,18 +2742,47 @@ fn parse_dev_profile_settings(
     .map_err(|error| refused(&LayoutError::Toml { manifest: manifest(), error }))?
 }
 
-/// Reads both `[profile.dev]` `panic` and `overflow-checks` from the root `Cargo.toml` in a
-/// single read and single TOML parse on `blaze test`.
-fn dev_profile_settings(
+#[cfg(test)]
+fn parse_dev_profile_settings(
+    text: &str,
+    frame: &bstd::mem::Frame,
+) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
+    parse_profile_settings(text, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
+}
+
+/// Reads both `panic` and `overflow-checks` for `profile` from the root `Cargo.toml` in a single
+/// disk read and single TOML parse (Rule 30, Rule 100).
+pub(crate) fn profile_settings(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    profile: blaze_manifest::layout::profile::BuiltinProfile,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
     const ROOT_MANIFEST: &str = "Cargo.toml";
     let mut bytes = bstd::mem::Bytes::new_in(frame, "the root manifest");
     root.read_all(cx, &bstd::path::Path::new(ROOT_MANIFEST)?, &mut bytes)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
-    parse_dev_profile_settings(text, frame)
+    parse_profile_settings(text, profile, frame)
+}
+
+/// Reads both `[profile.dev]` `panic` and `overflow-checks` from the root `Cargo.toml` in a
+/// single read and single TOML parse on `blaze run` / `blaze test`.
+fn dev_profile_settings(
+    cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    frame: &bstd::mem::Frame,
+) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
+    profile_settings(cx, root, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
+}
+
+/// Reads both `[profile.release]` `panic` and `overflow-checks` from the root `Cargo.toml` in a
+/// single read and single TOML parse on `blaze build --aot-experimental`.
+pub(crate) fn release_profile_settings(
+    cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    frame: &bstd::mem::Frame,
+) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
+    profile_settings(cx, root, blaze_manifest::layout::profile::BuiltinProfile::Release, frame)
 }
 
 const TEST_INVENTORY_PTR_DOMAIN: &str = "blaze-cli test inventory delta ptr 1";
@@ -2682,6 +2835,32 @@ pub(crate) fn run_tests(
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
+/// Startup disk I/O + digest work prefetched concurrently with test-inventory resolution in
+/// `run_tests_status` (`Max`, never `Sum`, Rule 100): single-pass `[profile.dev]` manifest parse,
+/// `tools_digest`, and remote-checkout sentinel + launch grant wire encoding.
+struct TestStartupPrefetch {
+    profile_settings: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), StartupPrefetchError>,
+    grants_wire: Result<Option<blaze_own::String<blaze_own::SharedAlloc<'static>>>, StartupPrefetchError>,
+    tools_digest: [u8; 32],
+}
+
+fn prefetch_test_startup(
+    cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    launch: &program::Launch<'_>,
+    tools: &[Tool; KINDS],
+    heap: &'static blaze_own::Heap,
+    frame: &bstd::mem::Frame,
+) -> TestStartupPrefetch {
+    let profile_settings = dev_profile_settings(cx, root, frame).map_err(StartupPrefetchError::from_cli);
+    let erased = blaze_own::Erased::new(frame);
+    let grants_wire = crate::program::encode_launch_grants_wire_for(cx, root, launch, erased.handle())
+        .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())))
+        .map_err(StartupPrefetchError::from_cli);
+    let tools_digest = crate::test_cache::tools_digest(tools);
+    TestStartupPrefetch { profile_settings, grants_wire, tools_digest }
+}
+
 /// [`run_tests`], returning the structured [`crate::test_loop::Status`] (passed/failed/ignored/not_run
 /// counts) for `blaze ci` without duplicating the suite runner.
 #[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
@@ -2720,25 +2899,74 @@ pub(crate) fn run_tests_status(
         }
         _ => (bin, &[]),
     };
-    let prev_inventory = load_test_inventory_cache(standing.lent, standing.graph.out, bump).map_err(CliError::Start)?;
-    let (inventory, updated_inventory) = run_names::found_tests_answered_cached(
-        cx,
-        root,
-        &answered,
-        &mut *standing.store,
-        &mut facts,
-        &mut read,
-        packages,
-        effective_bin,
-        target_roots,
-        prev_inventory,
-        heap,
-        frame,
-    )
-    .map_err(CliError::RunNames)?;
-    if let Some(updated) = updated_inventory {
-        save_test_inventory_cache(standing.lent, standing.graph.out, updated.as_slice()).map_err(CliError::Start)?;
-    }
+    // Overlap independent test startup I/O (`[profile.dev]` manifest parse, remote-checkout
+    // sentinel + grant encoding, and `tools_digest`) with test-inventory loading (`Max`, never
+    // `Sum`, Rule 100). Results are only consumed when `!args.list`, preserving identical error
+    // behavior for `--list`.
+    let tools_copy = standing.tools;
+    let (inventory_res, test_prefetch) = if cx.workers() > 1 {
+        let scope = cx.scope();
+        let prefetch_handle = scope.may_overlap(
+            "test: prefetch manifest, grants, tools digest",
+            2 << 20,
+            move |wcx: &Cx| -> Result<TestStartupPrefetch, core::convert::Infallible> {
+                Ok(prefetch_test_startup(wcx, root, launch, &tools_copy, heap, wcx.frame()))
+            },
+        );
+        let inventory_res = (|| -> Result<_, CliError> {
+            let prev_inventory = load_test_inventory_cache(standing.lent, standing.graph.out, bump).map_err(CliError::Start)?;
+            let (inventory, updated_inventory) = run_names::found_tests_answered_cached(
+                cx,
+                root,
+                &answered,
+                &mut *standing.store,
+                &mut facts,
+                &mut read,
+                packages,
+                effective_bin,
+                target_roots,
+                prev_inventory,
+                heap,
+                frame,
+            )
+            .map_err(CliError::RunNames)?;
+            if let Some(updated) = updated_inventory {
+                save_test_inventory_cache(standing.lent, standing.graph.out, updated.as_slice()).map_err(CliError::Start)?;
+            }
+            Ok(inventory)
+        })();
+        let prefetch = match prefetch_handle.join(cx) {
+            Ok(p) => Some(p),
+            Err(_) => None,
+        };
+        let _ = scope.join(cx);
+        (inventory_res, prefetch)
+    } else {
+        let inventory_res = (|| -> Result<_, CliError> {
+            let prev_inventory = load_test_inventory_cache(standing.lent, standing.graph.out, bump).map_err(CliError::Start)?;
+            let (inventory, updated_inventory) = run_names::found_tests_answered_cached(
+                cx,
+                root,
+                &answered,
+                &mut *standing.store,
+                &mut facts,
+                &mut read,
+                packages,
+                effective_bin,
+                target_roots,
+                prev_inventory,
+                heap,
+                frame,
+            )
+            .map_err(CliError::RunNames)?;
+            if let Some(updated) = updated_inventory {
+                save_test_inventory_cache(standing.lent, standing.graph.out, updated.as_slice()).map_err(CliError::Start)?;
+            }
+            Ok(inventory)
+        })();
+        (inventory_res, None)
+    };
+    let inventory = inventory_res?;
     // A custom harness owns its arguments. Listing is a command operation, even for a selection
     // consisting entirely of custom harnesses.
     let harness_args: &[&str] = if inventory.suites.iter().any(|(_, unit)| unit.tests.harnessed()) || inventory.suites.is_empty() {
@@ -2785,7 +3013,15 @@ pub(crate) fn run_tests_status(
         let list = inventory.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
         // Up front, before a body id is walked: a test program over dependencies built to abort
         // is refused by name (rule 3), never linked into an unwinding image.
-        let (profile, overflow) = dev_profile_settings(cx, root, frame)?;
+        let (prefetched_profile, prefetched_grants, prefetched_tools_digest) = match test_prefetch {
+            Some(p) => (Some(p.profile_settings), Some(p.grants_wire), Some(p.tools_digest)),
+            None => (None, None, None),
+        };
+        let (profile, overflow) = match prefetched_profile {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => err.into_cli_or(|| dev_profile_settings(cx, root, frame))?,
+            None => dev_profile_settings(cx, root, frame)?,
+        };
         if let Some((test, dependency)) = abort_dependency(profile, list, inventory.suites.iter().map(|(_, unit)| unit.at)) {
             use blaze_world::crate_list::CrateGraph as _;
             let shown = |at: usize| -> std::boxed::Box<str> { std::boxed::Box::from(bstd::mem::format_in!(frame, "{} {}", list.name(at), list.version(at)).as_str()) };
@@ -2805,8 +3041,16 @@ pub(crate) fn run_tests_status(
         let isa = crate::run_parent::isa().map_err(parent)?;
         let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
         let certificate = crate::start_list::Certificate::of_answer(&standing);
-        let test_grants_wire = crate::program::encode_launch_grants_wire_for(cx, root, launch, alloc)?;
-        let tools_digest = crate::test_cache::tools_digest(&standing.tools);
+        let test_grants_wire = match prefetched_grants {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => err.into_cli_or(|| {
+                crate::program::encode_launch_grants_wire_for(cx, root, launch, alloc)
+                    .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())))
+            })?,
+            None => crate::program::encode_launch_grants_wire_for(cx, root, launch, alloc)?
+                .map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())),
+        };
+        let tools_digest = prefetched_tools_digest.unwrap_or_else(|| crate::test_cache::tools_digest(&standing.tools));
         let grants_digest = crate::test_cache::grants_digest(test_grants_wire.as_deref());
         let curr_root = match decoded_curr_root {
             Some(root) => Some(root),
@@ -3517,5 +3761,146 @@ mod tests {
         let pwd_io = Io::simulated(pwd_world);
         let pwd_env = pwd_io.env();
         assert_eq!(super::checking_target(&bare, pwd_env.as_ref(), &frame).as_str(), "my-app");
+    }
+
+    #[test]
+    fn parse_profile_settings_supports_release_and_dev_in_one_parse() {
+        use blaze_ladder::run::OverflowChecks;
+        use blaze_manifest::layout::panic::ProfilePanic;
+        use blaze_manifest::layout::profile::BuiltinProfile;
+
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+        assert_eq!(
+            super::parse_profile_settings("[package]\nname = \"a\"\n", BuiltinProfile::Release, &frame).expect("release defaults"),
+            (ProfilePanic::Unwind, OverflowChecks::Off)
+        );
+        assert_eq!(
+            super::parse_profile_settings(
+                "[profile.release]\npanic = \"abort\"\noverflow-checks = true\n",
+                BuiltinProfile::Release,
+                &frame,
+            )
+            .expect("custom release"),
+            (ProfilePanic::Abort, OverflowChecks::On)
+        );
+        // Dev settings in the same manifest must not affect `[profile.release]` and vice versa.
+        let both = "[profile.dev]\npanic = \"abort\"\noverflow-checks = false\n[profile.release]\npanic = \"unwind\"\noverflow-checks = true\n";
+        assert_eq!(
+            super::parse_profile_settings(both, BuiltinProfile::Dev, &frame).expect("dev"),
+            (ProfilePanic::Abort, OverflowChecks::Off)
+        );
+        assert_eq!(
+            super::parse_profile_settings(both, BuiltinProfile::Release, &frame).expect("release"),
+            (ProfilePanic::Unwind, OverflowChecks::On)
+        );
+        match super::parse_profile_settings("[profile.release]\noverflow-checks = \"bad\"\n", BuiltinProfile::Release, &frame) {
+            Err(crate::CliError::Program(_)) => {}
+            other => panic!("expected CliError::Program for bad release overflow-checks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prefetch_run_startup_overlapped_matches_inline_and_preserves_errors() {
+        use blaze_ladder::run::OverflowChecks;
+        use blaze_manifest::layout::panic::ProfilePanic;
+        use bstd::fs::{Content, Durable};
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::path::Path;
+
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(707, Limits::USUAL));
+        let fs = io.fs().expect("sim fs");
+        let workers_4 = core::num::NonZeroU32::new(4).expect("4 workers");
+
+        let shape = blaze_ids::ContentId::of("test prefetch pgo shape", b"s1");
+        let ext_bpg1 = crate::pgo_store::merge_jit_call_counts(
+            None,
+            &[([0x33; 32], 128)],
+            &[[0x33; 32]],
+            heap.alloc(),
+        )
+        .expect("encode BPG1");
+        let ext_bpg1_slice = ext_bpg1.as_slice();
+
+        io.with_test_workers(workers_4, |cx| {
+            assert_eq!(cx.workers(), 4);
+            let root = fs.root();
+            root.publish(
+                cx,
+                &Path::new("Cargo.toml").expect("Cargo.toml"),
+                Content::bytes(b"[package]\nname = \"demo\"\n[profile.dev]\npanic = \"abort\"\noverflow-checks = false\n"),
+                Durable::No,
+            )
+            .expect("write Cargo.toml");
+            root.publish(
+                cx,
+                &Path::new("custom.blzpgo").expect("custom.blzpgo"),
+                Content::bytes(ext_bpg1_slice),
+                Durable::No,
+            )
+            .expect("write custom.blzpgo");
+
+            // Overlapped worker execution via `cx.scope().may_overlap`.
+            let scope = cx.scope();
+            let root_ref = &root;
+            let fs_ref = &fs;
+            let handle = scope.may_overlap(
+                "test: prefetch_run_startup",
+                2 << 20,
+                move |wcx: &bstd::Cx| -> Result<super::RunStartupPrefetch, core::convert::Infallible> {
+                    Ok(super::prefetch_run_startup(
+                        wcx,
+                        root_ref,
+                        fs_ref,
+                        None,
+                        shape,
+                        Some("custom.blzpgo"),
+                        heap,
+                        wcx.frame(),
+                    ))
+                },
+            );
+            let overlapped = handle.join(cx).expect("join overlapped prefetch");
+            let _ = scope.join(cx);
+
+            // Inline execution on coordinator.
+            let inline = super::prefetch_run_startup(
+                cx,
+                &root,
+                &fs,
+                None,
+                shape,
+                Some("custom.blzpgo"),
+                heap,
+                &frame,
+            );
+
+            let Ok(ov_prof) = overlapped.profile_settings else { panic!("overlapped profile failed") };
+            let Ok(in_prof) = inline.profile_settings else { panic!("inline profile failed") };
+            assert_eq!(ov_prof, (ProfilePanic::Abort, OverflowChecks::Off));
+            assert_eq!(ov_prof, in_prof);
+
+            let Ok(Some((ov_bytes, ov_digest))) = overlapped.ext_pgo else { panic!("overlapped pgo failed") };
+            let Ok(Some((in_bytes, in_digest))) = inline.ext_pgo else { panic!("inline pgo failed") };
+            assert_eq!(ov_bytes.as_slice(), ext_bpg1_slice);
+            assert_eq!(ov_bytes.as_slice(), in_bytes.as_slice());
+            assert_eq!(ov_digest, in_digest);
+            assert_eq!(overlapped.home_blzpgo_digest, inline.home_blzpgo_digest);
+
+            // Lossless error round-trip through `StartupPrefetchError`.
+            let usage_err = super::StartupPrefetchError::from_cli(crate::CliError::Usage("bad flag"));
+            match usage_err.into_cli_or(|| Ok(())) {
+                Err(crate::CliError::Usage("bad flag")) => {}
+                other => panic!("expected Usage round-trip, got {other:?}"),
+            }
+            let mut pgo_msg = blaze_own::fixed::FixedString::<256>::new();
+            let _ = pgo_msg.try_push_str("bad pgo");
+            let pgo_err = super::StartupPrefetchError::from_cli(crate::CliError::PgoProfile(pgo_msg));
+            match pgo_err.into_cli_or(|| Ok(())) {
+                Err(crate::CliError::PgoProfile(msg)) => assert_eq!(msg.as_str(), "bad pgo"),
+                other => panic!("expected PgoProfile round-trip, got {other:?}"),
+            }
+        });
     }
 }
