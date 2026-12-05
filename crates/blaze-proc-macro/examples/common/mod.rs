@@ -68,7 +68,7 @@ pub fn modules(
             Source::Registry { checksum: &checksum }
         };
         let deps = locked.closure(&name, &version).expect("the macro crate's closure in the lock");
-        let id = CrateId { name: &name, version: &version, source, deps: &deps, features: &features };
+        let id = CrateId { name: &name, version: &version, source, deps: &deps, features: &features, compiler: "" };
         match read_module(store, &id) {
             // The identity of a record an older builder keyed otherwise now names another
             // folder of the store (visited in its own turn): this one is no module of today's.

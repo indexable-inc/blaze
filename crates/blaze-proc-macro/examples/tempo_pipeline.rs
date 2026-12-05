@@ -715,7 +715,7 @@ fn main() -> Result<(), RunError> {
         } else {
             Source::Registry { checksum: &checksum }
         };
-        let key = procs.add_reached(store, &locked, &Reached { name, version, source, features: &features }).unwrap_or_else(|e| panic!("{e}"));
+        let key = procs.add_reached(store, &locked, &Reached { name, version, source, features: &features, compiler: "" }).unwrap_or_else(|e| panic!("{e}"));
         // The builder's key and this crate's agree, or the module reads as missing.
         if let Some(at) = built.iter().position(|m| m.name == name && m.version == version) {
             assert_eq!(crate_key(&built.swap_remove(at).key), key, "{name} {version}: the builder's module key is the crate's");

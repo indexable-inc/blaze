@@ -7438,6 +7438,7 @@ fn checking<'f, 's: 'f>(
         lock: lockfile,
         place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
         probes: command_probes.with_env(&env),
+        scripts_producer: producers.get::<blaze_ids::producer::Scripts>(),
         // PHASE-MEM-DEBT(Names): the proc macros' expansions on the process heap
         // (proc_runner.rs `MacroSide::heap`, `&'static Heap`): made in a Names phase, read by
         // the Scripts and Names phases after; the record is what should cross.

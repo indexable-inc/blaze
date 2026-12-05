@@ -126,6 +126,7 @@ enum ModuleJob<'a> {
         home: Option<&'a str>,
         checkout: &'a str,
         graph: Option<Input>,
+        scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
         compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
     #[cfg(test)]
@@ -206,13 +207,13 @@ impl ModuleJob<'_> {
             }
             #[cfg(test)]
             Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found(name.subject))),
-            Self::Proc { mut crates, home, checkout, graph, compile } => {
+            Self::Proc { mut crates, home, checkout, graph, scripts_producer, compile } => {
                 let mut handed = LookupStore { name, graph: None };
                 let mut inputs = Vec::new_in(alloc);
                 inputs.extend(graph);
                 let rows = crate::sweep::Rows::new_in(frame);
                 let place = crate::macros::Place { home, checkout, members: None, rows: &rows };
-                crate::macros::run(cx, &mut handed, None, &mut crates, place, compile, slot, &drive(inputs), frame, frame)?
+                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, slot, &drive(inputs), frame, frame)?
             }
         };
         let answer = match did {
@@ -2070,12 +2071,14 @@ impl<'f> ScriptsStage<'f> {
             let read = work::payload(cx, store, &graph, &scratch)?;
             let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
             let erased = blaze_own::Erased::new(&scratch);
+            let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
             match crate::macros::list(
                 cx,
                 read.unit_graph(graph.name)?,
                 &side.lock,
                 &modules,
                 &side.place,
+                scripts_producer,
                 Some(handles.probes),
                 Some(self.planned_macro_probes.as_slice()),
                 erased.handle(),
@@ -2094,7 +2097,15 @@ impl<'f> ScriptsStage<'f> {
             graph_key,
             handles,
         )?;
-        let lookup = ModuleJob::Proc { crates: self.macros.as_ref().map(std::sync::Arc::clone), home: side.place.home, checkout: side.place.checkout, graph, compile };
+        let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
+        let lookup = ModuleJob::Proc {
+            crates: self.macros.as_ref().map(std::sync::Arc::clone),
+            home: side.place.home,
+            checkout: side.place.checkout,
+            graph,
+            scripts_producer,
+            compile,
+        };
         Ok(Dispatch::Run(ScriptWork::Module(lookup), drive))
     }
 

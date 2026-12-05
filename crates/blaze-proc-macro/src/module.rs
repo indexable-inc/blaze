@@ -37,6 +37,10 @@ pub struct CrateId<'s> {
     pub deps: &'s str,
     /// The features the host side of the graph unifies to.
     pub features: &'s [&'s str],
+    /// Identity of the compiler/producer (`blaze` front-end + codegen + native module builder)
+    /// that compiled this proc-macro module (Rule 21: upgrading `blaze` never reuses an older
+    /// `blaze`'s `module.dylib`/`module.so` or baked-in unbuilt-function stubs).
+    pub compiler: &'s str,
 }
 
 /// What pins a proc-macro crate's sources: the line of [`identity`] that names them.
@@ -753,9 +757,9 @@ pub fn identity(id: &CrateId<'_>) -> String {
     };
     format!(
         // Native form 1: direct in-process native shared library (`module.dylib` on macOS,
-        // `module.so` on Linux), keyed by host arch+OS so stale `.wasm` files from older homes
-        // or cross-architecture libraries never collide (Rule 21).
-        "{MODULE_HEADER}\nhost {}-{}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\nprofile debug-assertions std-release ub-checks-off\nbuilder native\n",
+        // `module.so` on Linux), keyed by host arch+OS and the producing compiler identity so stale
+        // `.wasm` files, cross-architecture libraries, or older blaze builds never collide (Rule 21).
+        "{MODULE_HEADER}\nhost {}-{}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\ncompiler {}\nprofile debug-assertions std-release ub-checks-off\nbuilder native\n",
         std::env::consts::ARCH,
         std::env::consts::OS,
         id.name,
@@ -764,6 +768,7 @@ pub fn identity(id: &CrateId<'_>) -> String {
         features.join(","),
         // The pinned nightly: the bridge's sources and the std a module is built with.
         blaze_pins::TOOLCHAIN,
+        id.compiler,
     )
 }
 
@@ -1031,12 +1036,14 @@ mod header_tests {
             source: Source::Registry { checksum: "a0" },
             deps: "deps-hash",
             features: &["default"],
+            compiler: "compiler-v1",
         };
         let native_identity = identity(&id);
         assert_eq!(MODULE_HEADER, "blaze proc-macro module native 1");
         assert_eq!(native_identity.lines().next(), Some(MODULE_HEADER));
         let host_line = format!("host {}-{}", std::env::consts::ARCH, std::env::consts::OS);
         assert!(native_identity.lines().any(|l| l == host_line), "native identity must carry host arch+os");
+        assert!(native_identity.lines().any(|l| l == "compiler compiler-v1"), "native identity must carry compiler identity");
         let stale_headers = [
             "blaze proc-macro module wasm64 12",
             "blaze proc-macro module wasm64 11",
@@ -1094,6 +1101,55 @@ mod header_tests {
         assert_eq!(rec.module_path(), native_dir.join(NATIVE_MODULE_FILE));
         assert_eq!(rec.macros.len(), 1);
         assert_eq!(rec.macros[0].name, "Demo");
+
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    /// Regression for indexable-inc/blaze#3075 (Rule 21): changing the producing compiler identity
+    /// moves the proc-macro module key so upgrading `blaze` never reuses an older `blaze`'s
+    /// compiled `module.dylib`/`module.so` (or baked-in unbuilt-function stubs).
+    #[test]
+    fn proc_macro_module_key_changes_with_compiler_identity() {
+        let base = CrateId {
+            name: "variadics_please",
+            version: "1.1.0",
+            source: Source::Registry { checksum: "a0" },
+            deps: "deps-hash",
+            features: &["default"],
+            compiler: "blaze-compiler-old-0001",
+        };
+        let upgraded = CrateId { compiler: "blaze-compiler-new-0002", ..base.clone() };
+        let old_identity = identity(&base);
+        let new_identity = identity(&upgraded);
+        let old_key = module_key(&base);
+        let new_key = module_key(&upgraded);
+        assert_ne!(old_identity, new_identity, "identity text must include compiler identity");
+        assert_ne!(old_key, new_key, "module_key must change when compiler identity changes (Rule 21)");
+        assert_eq!(module_key(&base), old_key, "identical compiler identity must be deterministic");
+
+        // Publish under the old compiler; lookup under the upgraded compiler must miss cleanly.
+        let store = env::temp_dir().join(format!("blaze-pm-module-compiler-id-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
+        let old_dir = store.join("proc-macro/modules").join(&old_key);
+        fs::create_dir_all(&old_dir).expect("create old module dir");
+        for (name, body) in [
+            ("identity", old_identity.as_str()),
+            ("module-sha256", "deadbeef\n"),
+            ("macros", "0 bang all_tuples\n"),
+            ("decls", "__rustc_proc_macro_decls_blaze__\n"),
+        ] {
+            fs::write(old_dir.join(name), body).expect(name);
+        }
+
+        assert!(find_module(&store, &base).is_ok(), "old compiler hits its own cached module");
+        assert!(
+            matches!(find_module(&store, &upgraded), Err(ModuleError::Missing { ref key, .. }) if key == &new_key),
+            "upgraded compiler must NOT reuse older compiler's module record",
+        );
+        assert!(
+            matches!(read_module(&store, &upgraded), Err(ModuleError::Missing { ref key, .. }) if key == &new_key),
+            "read_module under upgraded compiler must miss older compiler's module record",
+        );
 
         let _ = fs::remove_dir_all(&store);
     }

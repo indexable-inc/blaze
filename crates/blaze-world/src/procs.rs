@@ -53,6 +53,7 @@ pub struct MacroIdentity {
     source: OwnedSource,
     deps: String,
     features: Vec<String>,
+    compiler: String,
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +72,14 @@ impl MacroIdentity {
             OwnedSource::Git { commit, path } => Source::Git { commit, path },
             OwnedSource::Path(files_sha256) => Source::Path { files_sha256 },
         };
-        f(&CrateId { name: &self.package, version: &self.version, source, deps: &self.deps, features: &features })
+        f(&CrateId {
+            name: &self.package,
+            version: &self.version,
+            source,
+            deps: &self.deps,
+            features: &features,
+            compiler: &self.compiler,
+        })
     }
 
     /// Folds the resolved host-unit dependency closure's unified features (bound to
@@ -147,6 +155,7 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     git_folders: &BTreeMap<String, String>,
     graph: &blaze_unit_graph::UnitGraph<'_>,
     unit: &Unit<'_>,
+    compiler: &str,
     mut path_files: impl FnMut(LockId) -> Result<Option<D>, ProcsError>,
     alloc: A,
 ) -> Result<Result<MacroIdentity, Unidentified>, ProcsError> {
@@ -192,7 +201,14 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
         }
     };
     let features = unit.features.iter().map(|f| f.as_str().to_string()).collect();
-    Ok(Ok(MacroIdentity { package: package.to_string(), version: version.to_string(), source, deps, features }))
+    Ok(Ok(MacroIdentity {
+        package: package.to_string(),
+        version: version.to_string(),
+        source,
+        deps,
+        features,
+        compiler: compiler.to_string(),
+    }))
 }
 
 /// Every `LockId` transitively depended on by `unit` in `graph` (normal deps and build scripts).
@@ -293,6 +309,7 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
     lock: &Lock<'_>,
     graph: &blaze_unit_graph::UnitGraph<'_>,
     crates: impl IntoIterator<Item = (usize, &'u Unit<'u>)>,
+    compiler: &str,
     path_dir: impl Fn(LockId) -> Option<PathBuf>,
     alloc: A,
 ) -> Result<Registered, ProcsError> {
@@ -309,7 +326,7 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
                 Ok(Some(hex))
             }
         };
-        let identity = match identify(lock, &locked, &git_folders, graph, unit, path_files, alloc)? {
+        let identity = match identify(lock, &locked, &git_folders, graph, unit, compiler, path_files, alloc)? {
             Ok(identity) => identity,
             Err(why) => {
                 made.unregistered.push((index, Unregistered::Unidentified(why)));

@@ -105,6 +105,19 @@ pub enum UnitScriptError {
     NativeOnSide { package: String, target: String },
 }
 
+impl UnitScriptError {
+    /// Whether this failure stems from a missing host tool, fact shim, SDK/shelf, store read
+    /// error, or host-environment capability rather than a deterministic crate/script failure
+    /// (Issue #3075, Rule 21: never persist as a cached refusal record).
+    pub fn is_host_environment_failure(&self) -> bool {
+        match self {
+            UnitScriptError::Lookup(_) | UnitScriptError::ReadModule { .. } => true,
+            UnitScriptError::Native(err) => err.is_host_environment_failure(),
+            _ => false,
+        }
+    }
+}
+
 impl core::fmt::Display for UnitScriptError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {

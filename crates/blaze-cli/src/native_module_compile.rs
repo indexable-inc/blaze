@@ -1177,7 +1177,7 @@ fn verify_dep_probe_unchanged(
         expected.as_str(),
         current.as_str()
     );
-    Err(SelfCompileError::Failed(msg.as_str().into()))
+    Err(SelfCompileError::HostToolUnavailable(msg.as_str().into()))
 }
 
 /// Revalidates `expected` against the live `CProbeSetting` and `SpawnSetting` under `cx` before
@@ -1197,7 +1197,7 @@ pub(crate) fn revalidate_dep_probe_setting(
     let current = dep_probe_identity_from_setting(cx, host, spawn, c_probes, env_sdk_id, alloc, shared).map_err(|e| {
         let mut msg = blaze_own::String::new_in(alloc);
         let _ = write!(msg, "revalidating live C-probe identity of {unit_name}: {e}");
-        SelfCompileError::Failed(msg.as_str().into())
+        SelfCompileError::HostToolUnavailable(msg.as_str().into())
     })?;
     verify_dep_probe_unchanged(expected, current, unit_name, alloc)
 }
@@ -1212,7 +1212,7 @@ fn revalidate_dep_probes(
     let current = probes.dep_probe_identity_hex(cx).map_err(|e| {
         let mut msg = blaze_own::String::new_in(alloc);
         let _ = write!(msg, "revalidating live C-probe identity of {unit_name}: {e}");
-        SelfCompileError::Failed(msg.as_str().into())
+        SelfCompileError::HostToolUnavailable(msg.as_str().into())
     })?;
     verify_dep_probe_unchanged(expected, current, unit_name, alloc)
 }
@@ -2195,6 +2195,11 @@ pub(crate) enum SelfCompileError {
     /// Transient local cache/store record read error: outside the task's key and reads, so callers
     /// return `Did::Hole` and never persist it as a cached `MacroModule` failure.
     StoreError(std::string::String),
+    /// Missing host tool or host environment setup failure (e.g. `blaze-fact-shim` missing beside
+    /// `blaze`, clang/SDK shelf unavailable, jobserver/probe setup failure): outside the crate's
+    /// deterministic inputs, so callers return `Did::Hole` and NEVER persist it as a cached
+    /// `MacroModule` / `ScriptModule` refusal record (Issue #3075, Rule 21).
+    HostToolUnavailable(std::string::String),
     /// Any compilation, resolution, linking, validation, or publication failure.
     Failed(std::string::String),
 }
@@ -2205,7 +2210,7 @@ impl SelfCompileError {
     }
 
     pub(crate) fn is_hole(&self) -> bool {
-        matches!(self, SelfCompileError::StoreError(_))
+        matches!(self, SelfCompileError::StoreError(_) | SelfCompileError::HostToolUnavailable(_))
     }
 }
 
@@ -2225,7 +2230,9 @@ impl core::fmt::Display for SelfCompileError {
                     )
                 }
             }
-            SelfCompileError::StoreError(msg) | SelfCompileError::Failed(msg) => f.write_str(msg),
+            SelfCompileError::StoreError(msg)
+            | SelfCompileError::HostToolUnavailable(msg)
+            | SelfCompileError::Failed(msg) => f.write_str(msg),
         }
     }
 }
@@ -2446,13 +2453,13 @@ fn ensure_build_script_unit(
         let has_dep_scripts = unit_has_dep_build_scripts(graph, script_id, false, shared.shared()).map_err(|e| {
             let mut msg = blaze_own::String::new_in(heap.alloc());
             let _ = write!(msg, "build-script dep lookup of {}: {e}", unit.name.as_str());
-            SelfCompileError::Failed(msg.as_str().into())
+            SelfCompileError::HostToolUnavailable(msg.as_str().into())
         })?;
         if has_dep_scripts {
             let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(heap.alloc());
                 let _ = write!(msg, "build-script dep probe identity of {}: {e}", unit.name.as_str());
-                SelfCompileError::Failed(msg.as_str().into())
+                SelfCompileError::HostToolUnavailable(msg.as_str().into())
             })?;
             if let Some(expected) = dep_probes.expected_probes {
                 verify_dep_probe_unchanged(expected, probes_hex, unit.name.as_str(), heap.alloc())?;
@@ -2576,12 +2583,16 @@ fn ensure_proc_macro_unit(
     let locked = blaze_proc_macro::module::LockedPackages::of(lock);
     let folders = blaze_world::procs::git_folders(store)
         .map_err(|e| std::format!("listing proc-macro git folders: {e}"))?;
+    let compiler_id = crate::producers::proc_macro_compiler_id(
+        producers.get::<blaze_ids::producer::Scripts>(),
+    );
     let identity = blaze_world::procs::identify(
         lock,
         &locked,
         &folders,
         graph,
         unit,
+        compiler_id.as_str(),
         |pkg_id| {
             let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == pkg_id) else {
                 return Ok(None);
@@ -2609,13 +2620,13 @@ fn ensure_proc_macro_unit(
         let has_dep_scripts = unit_has_dep_build_scripts(graph, pm_id, true, shared.shared()).map_err(|e| {
             let mut msg = blaze_own::String::new_in(heap.alloc());
             let _ = write!(msg, "proc-macro dep lookup of {}: {e}", unit.name.as_str());
-            SelfCompileError::Failed(msg.as_str().into())
+            SelfCompileError::HostToolUnavailable(msg.as_str().into())
         })?;
         if has_dep_scripts {
             let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(heap.alloc());
                 let _ = write!(msg, "proc-macro dep probe identity of {}: {e}", unit.name.as_str());
-                SelfCompileError::Failed(msg.as_str().into())
+                SelfCompileError::HostToolUnavailable(msg.as_str().into())
             })?;
             if let Some(expected) = dep_probes.expected_probes {
                 verify_dep_probe_unchanged(expected, probes_hex, unit.name.as_str(), heap.alloc())?;
@@ -2745,13 +2756,13 @@ pub(crate) fn compile_proc_macro(
             let has_dep_scripts = unit_has_dep_build_scripts(&decoded.graph, pm_id, true, shared.shared()).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(inputs.heap.alloc());
                 let _ = write!(msg, "proc-macro dep lookup of {}: {e}", identity.package);
-                SelfCompileError::Failed(msg.as_str().into())
+                SelfCompileError::HostToolUnavailable(msg.as_str().into())
             })?;
             if has_dep_scripts {
                 Some(shared.dep_probe_identity_hex(cx).map_err(|e| {
                     let mut msg = blaze_own::String::new_in(inputs.heap.alloc());
                     let _ = write!(msg, "proc-macro dep probe identity of {}: {e}", identity.package);
-                    SelfCompileError::Failed(msg.as_str().into())
+                    SelfCompileError::HostToolUnavailable(msg.as_str().into())
                 })?)
             } else {
                 None
@@ -3073,7 +3084,7 @@ fn run_dep_build_script(
     })?;
     let deps_digest = if let Some(shared) = dep_probes.shared {
         let has_dep_scripts = unit_has_dep_build_scripts(graph, bs_id, false, shared.shared()).map_err(|e| {
-            SelfCompileError::Failed(
+            SelfCompileError::HostToolUnavailable(
                 bstd::mem::format_in!(&frame, "dep build-script dep lookup of {}: {e}", unit.name.as_str())
                     .as_str()
                     .into(),
@@ -3081,7 +3092,7 @@ fn run_dep_build_script(
         })?;
         if has_dep_scripts {
             let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
-                SelfCompileError::Failed(
+                SelfCompileError::HostToolUnavailable(
                     bstd::mem::format_in!(&frame, "dep build-script probe identity of {}: {e}", unit.name.as_str())
                         .as_str()
                         .into(),
@@ -3098,28 +3109,28 @@ fn run_dep_build_script(
     let (c_probes, rustc_probes, spawn_setting, native_run) = match dep_probes.shared {
         Some(shared) => {
             let cp = shared.c_probes(cx).map_err(|e| {
-                SelfCompileError::Failed(
+                SelfCompileError::HostToolUnavailable(
                     bstd::mem::format_in!(&frame, "dep build-script C probes for {}: {e}", unit.name.as_str())
                         .as_str()
                         .into(),
                 )
             })?;
             let rp = shared.rustc_probes(cx, Some(producers)).map_err(|e| {
-                SelfCompileError::Failed(
+                SelfCompileError::HostToolUnavailable(
                     bstd::mem::format_in!(&frame, "dep build-script rustc probes for {}: {e}", unit.name.as_str())
                         .as_str()
                         .into(),
                 )
             })?;
             let sp = shared.spawn_setting(cx).map_err(|e| {
-                SelfCompileError::Failed(
+                SelfCompileError::HostToolUnavailable(
                     bstd::mem::format_in!(&frame, "dep build-script spawn pins for {}: {e}", unit.name.as_str())
                         .as_str()
                         .into(),
                 )
             })?;
             let nr = shared.native_run(cx, cx.workers().max(1)).map_err(|e| {
-                SelfCompileError::Failed(
+                SelfCompileError::HostToolUnavailable(
                     bstd::mem::format_in!(&frame, "dep build-script native setting for {}: {e}", unit.name.as_str())
                         .as_str()
                         .into(),
@@ -3171,7 +3182,14 @@ fn run_dep_build_script(
         given,
         alloc,
     )
-    .map_err(|e| std::format!("run dep build script {}: {e}", unit.name.as_str()))?;
+    .map_err(|e| {
+        let msg = std::format!("run dep build script {}: {e}", unit.name.as_str());
+        if e.is_host_environment_failure() {
+            SelfCompileError::HostToolUnavailable(msg)
+        } else {
+            SelfCompileError::Failed(msg)
+        }
+    })?;
     if let Some(error) = ran.outputs.errors.first() {
         return Err(SelfCompileError::Failed(std::format!(
             "dep build script {} printed cargo::error={}",
