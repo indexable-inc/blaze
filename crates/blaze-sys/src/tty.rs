@@ -55,7 +55,7 @@ pub struct PtyPair {
 #[cfg(not(unix))]
 #[derive(Debug)]
 pub struct PtyPair {
-    never: core::convert::Infallible,
+    _never: core::convert::Infallible,
 }
 
 /// How [`TermiosGuard::enter_raw`] handles terminal-generated signals (`Ctrl-C` / `Ctrl-\`).

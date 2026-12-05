@@ -51,6 +51,31 @@ pub struct LocalDir {
     dir: PathBuf,
 }
 
+#[cfg(unix)]
+fn file_read_exact_at(file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(out, at)
+}
+
+#[cfg(windows)]
+fn file_read_exact_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !out.is_empty() {
+        let n = file.seek_read(out, at)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer on positioned read",
+            ));
+        }
+        out = &mut out[n..];
+        at = at.checked_add(n as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "positioned read offset overflow")
+        })?;
+    }
+    Ok(())
+}
+
 impl LocalDir {
     pub fn new(dir: impl Into<PathBuf>) -> LocalDir {
         LocalDir { dir: dir.into() }
@@ -72,9 +97,8 @@ impl LocalDir {
 
     /// `out.len()` bytes at `at` of the segment `digest`: one `pread`.
     fn read_at(&self, digest: &ContentId, at: u64, out: &mut [u8]) -> Result<(), StoreError> {
-        use std::os::unix::fs::FileExt;
         let file = std::fs::File::open(self.path(digest, "seg")).map_err(|e| os("open", "a local source's segment", &e))?;
-        file.read_exact_at(out, at).map_err(|e| os("pread", "a local source's segment", &e))
+        file_read_exact_at(&file, out, at).map_err(|e| os("pread", "a local source's segment", &e))
     }
 }
 
@@ -256,7 +280,6 @@ impl<A: Allocator + Clone> Driven<Native, A> {
     /// The record under `key` read into `out` by one `pread` of its proved segment (no mapping
     /// is touched, nothing is checked); its tag, or `None` when no namespace read holds it.
     pub fn get_into(&mut self, key: &Key, out: &mut Vec<u8>) -> Result<Option<Tag>, StoreError> {
-        use std::os::unix::fs::FileExt;
         let Some(found) = self.get(key)? else { return Ok(None) };
         let Some(placed) = self.core.placed(found) else {
             // Put and not yet committed: in memory.
@@ -269,7 +292,7 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         self.open_files()?;
         let file = self.files.get(&placed.file).ok_or(StoreError::Other { what: "a segment mapped and not opened for pread" })?;
         out.resize(placed.len as usize, 0);
-        file.read_exact_at(out, placed.at).map_err(|e| os("pread", "a plain store's segment", &e))?;
+        file_read_exact_at(file, out, placed.at).map_err(|e| os("pread", "a plain store's segment", &e))?;
         Ok(Some(placed.tag))
     }
 

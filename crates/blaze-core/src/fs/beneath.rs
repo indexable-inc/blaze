@@ -796,14 +796,14 @@ pub(crate) fn sweep_parts_confined(
     Ok(removed)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub(crate) fn entries_confined(
     _root_dir: &RootDir,
     root: &Path,
     rel: &FileName,
     name: &crate::DirName,
 ) -> io::Result<crate::Listing> {
-    super::entries(&root.join(rel.as_str()), name)
+    crate::iocp::entries(&root.join(rel.as_str()), name)
 }
 
 #[cfg(not(unix))]

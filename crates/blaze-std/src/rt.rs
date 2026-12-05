@@ -357,7 +357,14 @@ pub(crate) fn hang(scope: &'static str, task: &'static str) -> ! {
          scope cancelled: a hang (rule bounded-progress); the process stops rather than free what the task borrows"
     );
     error_line(&said);
-    blaze_sys::posix::signal::abort()
+    #[cfg(unix)]
+    {
+        blaze_sys::posix::signal::abort()
+    }
+    #[cfg(windows)]
+    {
+        blaze_sys::windows::threading::abort()
+    }
 }
 
 /// The machine as the pool sees it (task/threads.rs, `Topology`): its cores in groups that
@@ -1083,8 +1090,15 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn process_id() -> u32 {
-    // A process id is never negative (`getpid` cannot fail): the bits as they are.
-    blaze_sys::posix::thread::getpid().cast_unsigned()
+    #[cfg(unix)]
+    {
+        // A process id is never negative (`getpid` cannot fail): the bits as they are.
+        blaze_sys::posix::thread::getpid().cast_unsigned()
+    }
+    #[cfg(windows)]
+    {
+        blaze_sys::windows::threading::get_current_process_id()
+    }
 }
 
 /// Ends the process with `status`.
@@ -1105,7 +1119,14 @@ pub(crate) type ThreadMark = u64;
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn thread_mark() -> ThreadMark {
-    blaze_sys::posix::thread::thread_id()
+    #[cfg(unix)]
+    {
+        blaze_sys::posix::thread::thread_id()
+    }
+    #[cfg(windows)]
+    {
+        u64::from(blaze_sys::windows::threading::get_current_thread_id())
+    }
 }
 
 /// Whether the calling thread is unwinding: a debug check in a destructor says nothing then,
