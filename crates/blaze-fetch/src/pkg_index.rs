@@ -215,7 +215,7 @@ impl Show for PkgIndexError {
 }
 
 impl DebugForm for PkgIndexError {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
