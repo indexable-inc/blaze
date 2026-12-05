@@ -1,0 +1,191 @@
+# Daily deduplication & cleanup audit (pure blaze, zero Python).
+#
+# Runs every 24h (and on manual dispatch) on `ix-cpu-32` using the cached `blaze-scripts`
+# multicall binary. Keeps ONE canonical tracking issue labeled `dedup-audit` up to date
+# (edits in place if already open, creates if none is open, closes automatically when clean).
+name: dedup-audit
+on:
+  schedule:
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: dedup-audit
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  BLAZE_CORES: all
+
+jobs:
+  dedup-audit:
+    name: daily deduplication audit
+    runs-on: [self-hosted, arm64, ix, ix-cpu-32]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: setup gate scripts
+        uses: ./.github/actions/script
+        with:
+          job: scripts
+      - name: run deduplication & drift audit
+        id: audit
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/dedup-audit"
+          mkdir -p "$out_dir"
+          table="$out_dir/table.md"
+          details="$out_dir/details.md"
+          : > "$table"
+          : > "$details"
+          findings=0
+
+          run_check() {
+            local name="$1"
+            local log="$out_dir/${name//[^a-zA-Z0-9_-]/_}.log"
+            shift
+            local rc=0
+            timeout -k 15 180 "$@" >"$log" 2>&1 || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              findings=$((findings + 1))
+              local first_line
+              first_line=$(awk 'NF { print; exit }' "$log" | cut -c1-120 | tr '|' '/')
+              printf '| `%s` | FAIL (exit %d) | %s |\n' "$name" "$rc" "${first_line:-see details}" >> "$table"
+              {
+                printf '<details>\n<summary><code>%s</code> (exit %d)</summary>\n\n```text\n' "$name" "$rc"
+                tail -n 60 "$log"
+                printf '\n```\n</details>\n\n'
+              } >> "$details"
+            else
+              printf '| `%s` | PASS | clean |\n' "$name" >> "$table"
+            fi
+          }
+
+          # 1. Code duplication & vocabulary drift (`dups`)
+          run_check "dups check" "$BLAZE_SCRIPTS/dups" '{"command": "check"}'
+          run_check "dups vocab-check" "$BLAZE_SCRIPTS/dups" '{"command": "vocab-check"}'
+
+          # Capture live duplication burndown summary (`dups summary`)
+          dups_summary_log="$out_dir/dups_summary.log"
+          if timeout -k 15 180 "$BLAZE_SCRIPTS/dups" '{"command": "summary"}' >"$dups_summary_log" 2>&1; then
+            {
+              printf '<details>\n<summary><code>dups summary</code> (current burndown dashboard)</summary>\n\n```text\n'
+              head -n 80 "$dups_summary_log"
+              printf '\n```\n</details>\n\n'
+            } >> "$details"
+          fi
+
+          # 2. One-concept-one-home checks (`homes`)
+          run_check "homes orphans-check" "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
+          run_check "homes switches-check" "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
+          run_check "homes homes-check" "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
+          run_check "homes maker-sites-check" "$BLAZE_SCRIPTS/homes" '{"command": "maker-sites-check"}'
+
+          # 3. Docs & frozen Python allowlist (`docs check` enforces zero new `.py` files)
+          run_check "docs & python allowlist" "$BLAZE_SCRIPTS/docs" check
+
+          # 4. Version pin uniqueness & deleted legacy surface guard
+          legacy_log="$out_dir/legacy_guard.log"
+          : > "$legacy_log"
+          for forbidden in \
+            .github/blaze-version \
+            .github/workflows/fmt.yaml \
+            .github/actionlint.yaml \
+            .github/actions/ci \
+            justfile \
+            crates/blaze-boot; do
+            if [ -e "$forbidden" ]; then
+              printf 'reintroduced dead path: %s\n' "$forbidden" >> "$legacy_log"
+            fi
+          done
+          if [ ! -f .github/blaze-cli-version ]; then
+            printf 'missing canonical pin: .github/blaze-cli-version\n' >> "$legacy_log"
+          fi
+          if [ -s "$legacy_log" ]; then
+            findings=$((findings + 1))
+            count_legacy=$(wc -l < "$legacy_log" | tr -d ' ')
+            printf '| `version-pin & legacy guard` | FAIL | %s violation(s) |\n' "$count_legacy" >> "$table"
+            {
+              printf '<details>\n<summary><code>version-pin &amp; legacy guard</code> (%s violation(s))</summary>\n\n```text\n' "$count_legacy"
+              cat "$legacy_log"
+              printf '\n```\n</details>\n\n'
+            } >> "$details"
+          else
+            printf '| `version-pin & legacy guard` | PASS | single pin `.github/blaze-cli-version`; no dead files reintroduced |\n' >> "$table"
+          fi
+
+          # 5. Burndown backlog counters (`tools/switches.txt`, `tools/ratchets/orphans.txt`, `tools/ratchets/dups.txt`)
+          switches_count=$(grep -cvE '^[[:space:]]*(#|$)' tools/switches.txt || true)
+          orphans_count=$(grep -cvE '^[[:space:]]*(#|$)' tools/ratchets/orphans.txt || true)
+          dups_crates=$(grep -cvE '^[[:space:]]*(#|$)' tools/ratchets/dups.txt || true)
+          if [ "${switches_count:-0}" -gt 0 ] || [ "${orphans_count:-0}" -gt 0 ] || [ "${dups_crates:-0}" -gt 0 ]; then
+            findings=$((findings + 1))
+            printf '| `burndown backlog` | TRACKING | %s open switches (`tools/switches.txt`), %s orphan crates (`tools/ratchets/orphans.txt`), %s crates with dups (`tools/ratchets/dups.txt`) |\n' \
+              "$switches_count" "$orphans_count" "$dups_crates" >> "$table"
+          else
+            printf '| `burndown backlog` | PASS | 0 open switches, 0 orphan crates, 0 dup crates |\n' >> "$table"
+          fi
+
+          short_sha="${GITHUB_SHA:0:10}"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="$out_dir/issue-body.md"
+          {
+            printf '> **Automated daily deduplication audit** — generated by [`.github/workflows/dedup-audit.yaml`](%s/%s/blob/%s/.github/workflows/dedup-audit.yaml) (pure Blaze, zero Python).\n\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+            printf '**Commit:** [`%s`](%s/%s/commit/%s) · **Workflow run:** [Run #%s](%s) · **Findings:** `%d`\n\n' \
+              "$short_sha" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$run_url" "$findings"
+            printf '| Check | Status | Summary |\n'
+            printf '| --- | --- | --- |\n'
+            cat "$table"
+            printf '\n'
+            if [ -s "$details" ]; then
+              printf '### Details\n\n'
+              cat "$details"
+            fi
+          } > "$body"
+
+          echo "findings=$findings" >> "$GITHUB_OUTPUT"
+          echo "body=$body" >> "$GITHUB_OUTPUT"
+          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+      - name: sync single canonical dedup-audit issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINDINGS: ${{ steps.audit.outputs.findings }}
+          BODY_FILE: ${{ steps.audit.outputs.body }}
+        run: |
+          set -euo pipefail
+          gh label create dedup-audit \
+            --description "Automated daily deduplication audit" \
+            --color "d93f0b" \
+            --force || true
+
+          open_issue=$(gh issue list \
+            --label dedup-audit \
+            --state open \
+            --limit 1 \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ "$FINDINGS" -gt 0 ]; then
+            if [ -z "$open_issue" ]; then
+              gh issue create \
+                --title "Daily deduplication & cleanup audit" \
+                --label dedup-audit \
+                --body-file "$BODY_FILE"
+            else
+              gh issue edit "$open_issue" --body-file "$BODY_FILE"
+              echo "Updated existing canonical dedup-audit issue #$open_issue in place"
+            fi
+          elif [ -n "$open_issue" ]; then
+            short_sha="${GITHUB_SHA:0:10}"
+            run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            gh issue close "$open_issue" \
+              --comment "All daily deduplication & cleanup audit checks passed with 0 findings at \`${short_sha}\` ([workflow run](${run_url})). Closing automatically."
+          else
+            echo "0 findings and no open dedup-audit issue; nothing to do."
+          fi

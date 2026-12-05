@@ -276,18 +276,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-boot"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-hex",
- "blaze-own",
- "blaze-sha256",
- "blaze-sys",
- "blaze-text",
-]
-
-[[package]]
 name = "blaze-borrow"
 version = "0.0.0"
 dependencies = [

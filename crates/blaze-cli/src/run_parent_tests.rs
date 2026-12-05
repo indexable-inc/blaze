@@ -1888,6 +1888,159 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
     assert_eq!(lazy.in_flight_len(), 0);
 }
 
+/// Regression for Root Cause B (`run_parent.rs::begin_pooled_demand`): probing an unknown symbol
+/// while speculative jobs are in flight must NOT upgrade those speculative jobs to `Demand`, and
+/// must settle `PooledLookup::Unknown` (and `Needs::answer` -> `Resolved::Unknown`) promptly once
+/// the in-flight window drains instead of re-chaining indefinitely onto unrelated speculative work.
+#[test]
+fn begin_pooled_demand_unknown_symbol_settles_promptly_after_in_flight_window_drains() {
+    let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
+    let cx = match io.cx(BUDGET, TASK_FRAME) {
+        Ok(c) => c,
+        Err(err) => panic!("cx: {err:?}"),
+    };
+    let heap = blaze_own::testing::heap();
+    let shared = heap.shared();
+    let frame = match bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other) {
+        Ok(f) => f,
+        Err(err) => panic!("frame: {err:?}"),
+    };
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+
+    let mut store = MemoryStore::new_in(alloc);
+    let mut folder = ToyFolder::default();
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
+    lazy.make_by(Codes::Pooled);
+
+    // 1. Begin and finish MAIN so B and A are both speculatively in_flight.
+    let main_sym = symbol_of(MAIN);
+    let PooledLookup::Begun(main_job) = must_ok(lazy.begin_pooled_demand(&main_sym, shared), "begin MAIN") else {
+        panic!("expected Begun(MAIN)");
+    };
+    let worker_calls = Cell::new(0);
+    let mut worker_maker = ToyMaker { calls: &worker_calls, typed: true };
+    let mut main_entry = Vec::new_in(alloc);
+    main_job.order.make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(main_job.proof), main_job.name.as_slice(), &mut main_entry).expect("make MAIN");
+    let mut callees = Vec::new_in(alloc);
+    let mut cached_ready = Vec::new_in(alloc);
+    assert!(
+        must_ok(
+            lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, None, 64, shared, &mut callees, &mut cached_ready),
+            "finish MAIN",
+        )
+    );
+    assert_eq!(callees.len(), 2, "MAIN prefetches A and B speculatively");
+
+    // 2. Probe an unknown symbol while A and B are speculatively in_flight: waits on the oldest
+    //    in-flight job WITHOUT upgrading speculative jobs to `Demand`.
+    let unknown_sym = Symbol([0xFE; 32]);
+    let first_wait = match must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "probe unknown 1") {
+        PooledLookup::AlreadyInFlight { waiting_on } => waiting_on,
+        _ => panic!("expected AlreadyInFlight while in_flight is non-empty"),
+    };
+
+    // Finish `first_wait` cleanly so its row transitions `How::Making -> How::Done`.
+    let first_pos = callees
+        .iter()
+        .position(|(j, _)| j.symbol == first_wait)
+        .expect("first_wait in callees");
+    let first_job = callees.remove_shift(first_pos).0;
+    let second_job = callees.remove_shift(0).0;
+    let second_sym = second_job.symbol;
+    let mut first_entry = Vec::new_in(alloc);
+    first_job
+        .order
+        .make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(first_job.proof), first_job.name.as_slice(), &mut first_entry)
+        .expect("make first");
+    let mut next_callees = Vec::new_in(alloc);
+    cached_ready.clear();
+    assert!(
+        must_ok(
+            lazy.finish_pooled_symbol(first_wait, first_entry.as_slice(), None, None, 64, shared, &mut next_callees, &mut cached_ready),
+            "finish first",
+        )
+    );
+
+    // Next probe waits on `second_sym` (still in the original in-flight window).
+    let second_wait = match must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "probe unknown 2") {
+        PooledLookup::AlreadyInFlight { waiting_on } => waiting_on,
+        _ => panic!("expected AlreadyInFlight on remaining original in-flight job"),
+    };
+    assert_eq!(second_wait, second_sym);
+
+    // Finish `second_sym` (still does not declare `unknown_sym`).
+    let mut second_entry = Vec::new_in(alloc);
+    second_job
+        .order
+        .make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(second_job.proof), second_job.name.as_slice(), &mut second_entry)
+        .expect("make second");
+    let mut second_callees = Vec::new_in(alloc);
+    cached_ready.clear();
+    assert!(
+        must_ok(
+            lazy.finish_pooled_symbol(second_sym, second_entry.as_slice(), None, None, 64, shared, &mut second_callees, &mut cached_ready),
+            "finish second",
+        )
+    );
+
+    // Finish any leaf prefetched by A (e.g. LEAF) so all reachable rows are done, and verify
+    // probing an unknown symbol while a speculative job is in flight NEVER upgrades it to Demand:
+    // if `next_callees` or `second_callees` has a speculative callee (LEAF), probe once, fail it
+    // speculatively -> must return Ok(None) (held), then re-finish or drain and settle Unknown.
+    for (job, _) in next_callees.into_iter().chain(second_callees.into_iter()) {
+        let sym = job.symbol;
+        let _ = must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "probe with leaf in_flight");
+        let mut msg = blaze_own::String::new_in(shared);
+        msg.push_str("speculative dead-code refusal");
+        match lazy.fail_pooled_demand(
+            sym,
+            CodeRefusal { at: None, cause: None, walk: msg, instance: None, site: None, whole: true },
+        ) {
+            Ok(None) => {}
+            Ok(Some(err)) => {
+                panic!("unknown-symbol wait must not upgrade speculative job to Demand, got {err:?}");
+            }
+            Err(err) => panic!("fail speculative leaf: {err:?}"),
+        }
+        match lazy.begin_pooled_demand(&Symbol(sym), shared) {
+            Err(ParentError::CodeRefused { symbol, .. }) => assert_eq!(symbol, sym),
+            Err(other) => panic!("expected CodeRefused for held leaf, got {other:?}"),
+            Ok(_) => panic!("expected held speculative refusal for leaf"),
+        }
+        let PooledLookup::Begun(re_job) = must_ok(lazy.begin_pooled_demand(&Symbol(sym), shared), "re-begin leaf") else {
+            panic!("expected Begun(leaf)");
+        };
+        let mut leaf_entry = Vec::new_in(alloc);
+        re_job
+            .order
+            .make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(re_job.proof), re_job.name.as_slice(), &mut leaf_entry)
+            .expect("make leaf");
+        let mut c3 = Vec::new_in(alloc);
+        let mut r3 = Vec::new_in(alloc);
+        assert!(
+            must_ok(
+                lazy.finish_pooled_symbol(sym, leaf_entry.as_slice(), None, None, 64, shared, &mut c3, &mut r3),
+                "finish leaf",
+            )
+        );
+    }
+
+    // Once the in-flight window drains without discovering `unknown_sym`, `begin_pooled_demand`
+    // MUST settle `PooledLookup::Unknown` promptly AND `Needs::answer` MUST settle `Ok(true)`.
+    assert!(
+        matches!(must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "settle unknown"), PooledLookup::Unknown),
+        "unknown symbol must settle PooledLookup::Unknown once original in-flight window drains"
+    );
+    let mut needs = Needs::new(alloc);
+    let mut out = wire_out(alloc);
+    assert!(
+        must_ok(needs.answer(Needed::Symbol(unknown_sym), &mut lazy, &mut out), "answer unknown"),
+        "Needs::answer must emit Unknown failure immediately instead of returning Waiting"
+    );
+}
+
 #[test]
 fn needs_o1_symbol_slot_key_try_answer_settled_and_fail_overran() {
     let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");

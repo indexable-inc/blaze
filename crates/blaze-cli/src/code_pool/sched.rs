@@ -488,6 +488,9 @@ impl<'a> TieredJitScheduler<'a> {
 #[derive(Debug)]
 pub(crate) enum TieredJitError {
     NoCompileWorkers { wanted: usize, scope_workers: u32 },
+    InsufficientCompileWorkers { wanted: usize, spawned: usize, scope_workers: u32 },
+    InvalidCompileWorker { worker: u32, spawned: usize },
+    InvalidTierUpWorker { worker: u32, spawned: usize },
     WakePipe(ChannelError),
     Procs(ProcsRelayError),
     HandOff { channel: &'static str, worker: usize, why: String<SharedAlloc<'static>> },
@@ -499,6 +502,18 @@ impl fmt::Display for TieredJitError {
             TieredJitError::NoCompileWorkers { wanted, scope_workers } => write!(
                 f,
                 "code_pool tiered JIT pool spawned 0 Tier-0 workers (wanted {wanted}, scope workers {scope_workers})"
+            ),
+            TieredJitError::InsufficientCompileWorkers { wanted, spawned, scope_workers } => write!(
+                f,
+                "code_pool tiered JIT pool spawned {spawned} Tier-0 workers, fewer than scheduler-expected {wanted} (scope workers {scope_workers})"
+            ),
+            TieredJitError::InvalidCompileWorker { worker, spawned } => write!(
+                f,
+                "code_pool tiered JIT dispatch requested Tier-0 worker {worker} outside spawned range 0..{spawned}"
+            ),
+            TieredJitError::InvalidTierUpWorker { worker, spawned } => write!(
+                f,
+                "code_pool tiered JIT dispatch requested Tier-1 worker {worker} outside spawned range 0..{spawned}"
             ),
             TieredJitError::WakePipe(err) => write!(
                 f,
@@ -622,6 +637,9 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     }
 
     /// Dispatches one Tier-0 [`CompileRequest`] onto worker `worker` (bounded by `hand_wait`).
+    ///
+    /// Rule 3: never silently wraps `worker.0 % self.compile_spawned` — an out-of-range worker ID
+    /// would report completion under a different `JitWorkerId` and orphan `JitScheduler`'s slot.
     pub(crate) fn dispatch_compile(
         &self,
         worker: JitWorkerId,
@@ -630,12 +648,17 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         if self.compile_spawned == 0 {
             return Err(TieredJitError::NoCompileWorkers { wanted: 1, scope_workers: 0 });
         }
-        let slot = (worker.0 as usize) % self.compile_spawned;
+        let slot = worker.0 as usize;
+        if slot >= self.compile_spawned {
+            return Err(TieredJitError::InvalidCompileWorker {
+                worker: worker.0,
+                spawned: self.compile_spawned,
+            });
+        }
         let Some(ch) = self.channels.compile_inboxes.get(slot) else {
-            return Err(TieredJitError::HandOff {
-                channel: "compile_inbox",
-                worker: slot,
-                why: shared_fmt(format_args!("worker slot {slot} out of range"), self.shared),
+            return Err(TieredJitError::InvalidCompileWorker {
+                worker: worker.0,
+                spawned: self.compile_spawned,
             });
         };
         let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
@@ -660,12 +683,17 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         if self.tier_up_spawned == 0 {
             return Ok(false);
         }
-        let slot = (worker.0 as usize) % self.tier_up_spawned;
+        let slot = worker.0 as usize;
+        if slot >= self.tier_up_spawned {
+            return Err(TieredJitError::InvalidTierUpWorker {
+                worker: worker.0,
+                spawned: self.tier_up_spawned,
+            });
+        }
         let Some(ch) = self.channels.tier_up_inboxes.get(slot) else {
-            return Err(TieredJitError::HandOff {
-                channel: "tier_up_inbox",
-                worker: slot,
-                why: shared_fmt(format_args!("tier-up worker slot {slot} out of range"), self.shared),
+            return Err(TieredJitError::InvalidTierUpWorker {
+                worker: worker.0,
+                spawned: self.tier_up_spawned,
             });
         };
         let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
@@ -1009,9 +1037,18 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
         if self.spawned == 0 {
             return Ok(false);
         }
-        let slot = (worker.0 as usize) % self.spawned;
+        let slot = worker.0 as usize;
+        if slot >= self.spawned {
+            return Err(TieredJitError::InvalidTierUpWorker {
+                worker: worker.0,
+                spawned: self.spawned,
+            });
+        }
         let Some(ch) = self.channels.inboxes.get(slot) else {
-            return Ok(false);
+            return Err(TieredJitError::InvalidTierUpWorker {
+                worker: worker.0,
+                spawned: self.spawned,
+            });
         };
         let by = self.cx.until(self.clock.deadline_after(self.hand_wait));
         let handing = by.span("blaze code_pool: hand cached-LIR Tier-1 opt work");
@@ -1658,5 +1695,274 @@ mod tests {
         );
         assert!(sched.home_compile_worker(ItemKey(99)).0 < 2);
         assert_eq!(sched.home_tier_up_worker(ItemKey(99)), Some(TierUpWorkerId(0)));
+    }
+
+    #[test]
+    fn cached_lir_pool_before_tiered_jit_preserves_exact_compile_worker_ids_and_rejects_out_of_range() {
+        use core::num::NonZeroU32;
+        use blaze_ids::producer::CodeBuilder;
+        use blaze_ladder::body_ids::{LocalEnclosers, Order, RowKind};
+        use blaze_ladder::code_records::{Builder, export_machine};
+        use blaze_ladder::front2::program::lazy::SharedLazyFront;
+        use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
+        use blaze_ladder::run::make_one::{NamesRecords, SecondCheck};
+        use blaze_ladder::run::special::MakerStart;
+        use blaze_ladder::run::OverflowChecks;
+        use blaze_mem::Frame;
+        use blaze_run::SlotId;
+        use crate::code_pool::unified::{UnifiedMakeOutcome, UnifiedScratch};
+        use crate::code_pool::worker::{WorkerEpochParts, WorkerInitError};
+
+        struct StubLoad;
+        impl<'n> Load<'n> for StubLoad {
+            fn names(&self, _krate: usize) -> Option<&'n [u8]> { None }
+            fn items(&self, _krate: usize) -> Option<&'n [u8]> { None }
+            fn file(&self, _krate: usize, _path: blaze_scope::package_path::PackagePath<'_>) -> Option<&'n str> { None }
+            fn expansion(&self, _krate: usize, _call: blaze_id::ItemKey) -> Option<LoadedExpansion<'n>> { None }
+        }
+
+        struct StubSource {
+            builder: Builder,
+        }
+        impl WorkerSource for StubSource {
+            type Grant = ();
+            type Typing<'w> = SecondCheck where Self: 'w;
+            type PendingBatch = ();
+
+            fn open_epoch<'w>(
+                &'w self,
+                _worker: usize,
+                _wcx: &'w Cx,
+                frame: &'w Frame,
+                _shared_front: &SharedLazyFrontHandle,
+                _procs: Procs<'w>,
+            ) -> Result<WorkerEpochParts<'w, Self::Typing<'w>>, WorkerInitError> {
+                let alloc = frame.alloc(blaze_own::Erased::new(frame)).handle();
+                let load: &'w StubLoad = frame.alloc(StubLoad);
+                let log: &'w Log<'w> = frame.alloc(Log::new(&[], alloc));
+                let records: &'w Records<'w> = frame.alloc(Records::new(&[], load, log, frame, alloc));
+                Ok(WorkerEpochParts {
+                    names: NamesRecords {
+                        records,
+                        frame,
+                        lang_crates: &[],
+                        body_sources: None,
+                        impl_shelf: None,
+                    },
+                    typing: SecondCheck,
+                })
+            }
+
+            fn builder(&self) -> &Builder { &self.builder }
+            fn maker_entry(&self) -> Option<ItemKey> { None }
+            fn maker_start(&self) -> MakerStart { MakerStart::ByRule }
+
+            fn try_make_unified<'w>(
+                &'w self,
+                _shared_front: &SharedLazyFrontHandle,
+                _records: &'w Records<'w>,
+                _tabled: ItemKey,
+                _name: &[u8],
+                entry: &mut AVec<'_, u8>,
+                _scratch: &mut UnifiedScratch,
+            ) -> UnifiedMakeOutcome {
+                entry.extend_from_slice(b"stub-entry");
+                UnifiedMakeOutcome::Made { captured_lir: None }
+            }
+        }
+
+        let heap = heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, os: blaze_emit::Os::MacOs, lse: true };
+        let machine = export_machine(isa);
+        let tier_arena = Arena::new(bstd::mem::Tag::Other);
+        let builder = match crate::run_parent::builder_for(
+            "2024",
+            OverflowChecks::On,
+            blaze_ladder::run::Panic::Abort,
+            blaze_ids::producer::Producers::for_tests(b"tiered worker id test").get::<CodeBuilder>(),
+            isa,
+        ) {
+            Ok(b) => b,
+            Err(err) => panic!("builder: {err}"),
+        };
+        let source = StubSource { builder };
+        let shared_front: SharedLazyFrontHandle =
+            std::sync::Arc::new_in(SharedLazyFront::new_in(shared), shared);
+
+        let exit = bstd::entry::run_with(bstd::entry::Os::process(), |cx, io| {
+            let clock = match io.need_clock() {
+                Ok(c) => c,
+                Err(err) => panic!("clock: {err:?}"),
+            };
+            let pool_clock = PoolClock::Bstd(&clock);
+            let scope = cx.scope();
+            // Need at least 1 coordinator + 2 Tier-0 + 1 Tier-1 = 4 workers; adapt to host cap.
+            let avail = scope.workers();
+            if avail < 4 {
+                if let Err(err) = scope.join(cx) {
+                    panic!("scope join: {err:?}");
+                }
+                return;
+            }
+            let tier_up_want = 1u32;
+            let compile_want = (avail - 1 - tier_up_want).min(4);
+            scope.narrow_workers(
+                NonZeroU32::MIN.saturating_add(compile_want + tier_up_want),
+                bstd::task::Class::Foreground,
+            );
+
+            let wake = Arc::new_in(WakePipe::new().expect("wake"), shared);
+            // 1. Spawn `CachedLirTierPool` FIRST (warm boot proactive PGO path).
+            let cached = CachedLirTierDriver::start(
+                cx,
+                &scope,
+                pool_clock,
+                tier_up_want as usize,
+                &tier_arena,
+                None,
+                machine,
+                Arc::clone(&wake),
+                heap,
+            )
+            .expect("start cached lir pool");
+            assert_eq!(cached.workers(), tier_up_want as usize);
+
+            // Out-of-range Tier-1 worker MUST error loudly instead of silently wrapping with `%`.
+            let bad_tier = cached.dispatch(
+                TierUpWorkerId(tier_up_want),
+                CachedLirWork {
+                    slot: blaze_launch::Slot(1),
+                    symbol: [0x11; 32],
+                    base_key: [0x22; 32],
+                    blzlir_bytes: &[],
+                },
+            );
+            assert!(
+                matches!(
+                    bad_tier,
+                    Err(TieredJitError::InvalidTierUpWorker { worker, spawned })
+                        if worker == tier_up_want && spawned == tier_up_want as usize
+                ),
+                "expected InvalidTierUpWorker, got {bad_tier:?}"
+            );
+
+            // 2. Spawn `TieredJitPool` AFTER `CachedLirTierPool` with `tier_up_workers = 0` and
+            //    exact immutable `compile_workers = compile_want` (matching `JitScheduler`).
+            let sched_cfg = JitConfig::new(compile_want, tier_up_want, Nanos(180_000_000_000));
+            let mut pool_cfg = sched_cfg;
+            pool_cfg.tier_up_workers = 0;
+            let pool = TieredJitDriver::start(
+                cx,
+                &scope,
+                pool_clock,
+                &source,
+                &shared_front,
+                Procs::None,
+                pool_cfg,
+                &tier_arena,
+                None,
+                machine,
+                false,
+                Some(wake),
+                heap,
+            )
+            .expect("start tiered jit pool");
+            assert_eq!(
+                pool.compile_workers(),
+                sched_cfg.compile_workers as usize,
+                "Tier-0 worker count must match JitScheduler exactly even after CachedLirTierPool started"
+            );
+
+            let make_req = |sym: [u8; 32]| CompileRequest {
+                row: 0,
+                symbol: sym,
+                order: Order { tabled: ItemKey(u128::from(sym[0])), kind: RowKind::Instance },
+                proof: (),
+                name: Vec::new_in(shared),
+                enclosers: LocalEnclosers::default(),
+                lir_key_spec: None,
+                verify_candidate: None,
+            };
+
+            // Out-of-range Tier-0 worker MUST error loudly instead of silently wrapping with `%`.
+            let bad_compile = pool.dispatch_compile(JitWorkerId(compile_want), make_req([0xEE; 32]));
+            assert!(
+                matches!(
+                    bad_compile,
+                    Err(TieredJitError::InvalidCompileWorker { worker, spawned })
+                        if worker == compile_want && spawned == compile_want as usize
+                ),
+                "expected InvalidCompileWorker, got {bad_compile:?}"
+            );
+
+            // 3. Drive `JitScheduler` with affinity landing on the HIGHEST worker ID
+            //    `JitWorkerId(compile_want - 1)` and prove it completes cleanly with 0
+            //    `CompileWorkerIdle` / `CompileWorkerMismatch` errors!
+            let mut sched = JitScheduler::new(sched_cfg, alloc).expect("scheduler");
+            let mut effects: AVec<'_, JitEffect> = Vec::new_in(alloc);
+            let run = RunId(0);
+            let sym = [0x42u8; 32];
+            let waiter = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(3)), asked_at: Nanos(1) };
+            let highest = compile_want - 1;
+            sched
+                .step_with_affinity(
+                    JitEvent::DemandTrap { run, symbol: RunSymbol(sym), waiter },
+                    Some(u64::from(highest)),
+                    &mut effects,
+                )
+                .expect("demand trap");
+            assert_eq!(
+                effects.as_slice(),
+                &[JitEffect::DispatchCompile {
+                    worker: JitWorkerId(highest),
+                    run,
+                    symbol: RunSymbol(sym),
+                    class: JobClass::Demand,
+                }]
+            );
+            pool.dispatch_compile(JitWorkerId(highest), make_req(sym)).expect("dispatch highest worker");
+
+            // Wait boundedly for completion from worker `highest` (60 s allows cold JIT
+            // compilation of the worker loop itself when running under `blaze test`).
+            let deadline = pool_clock.deadline_after(Duration::from_secs(60));
+            let (done_worker, outcome) = loop {
+                if let Some(pair) = pool.try_recv_compile() {
+                    break pair;
+                }
+                assert!(!deadline.passed(clock.now().since_start()), "timed out waiting for highest Tier-0 worker");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(done_worker, JitWorkerId(highest));
+            assert_eq!(outcome.symbol, sym);
+            assert!(outcome.result.is_ok(), "stub compile must succeed");
+
+            effects.clear();
+            sched
+                .step(
+                    JitEvent::CompileFinished {
+                        worker: done_worker,
+                        run,
+                        symbol: RunSymbol(outcome.symbol),
+                        ok: true,
+                        now: Nanos(2),
+                    },
+                    &mut effects,
+                )
+                .expect("CompileFinished on highest worker must succeed with 0 CompileWorkerIdle errors");
+            assert_eq!(
+                effects.as_slice(),
+                &[
+                    JitEffect::SettleDemand { run, symbol: RunSymbol(sym) },
+                    JitEffect::WakeWaiter { run, symbol: RunSymbol(sym), waiter },
+                ]
+            );
+
+            pool.join_and_drain(WALK_END_WAIT, |_| {}, |_| {}).expect("join pool");
+            cached.join_and_drain(WALK_END_WAIT, |_| {}).expect("join cached");
+            scope.join(cx).expect("scope join");
+        });
+        assert_eq!(exit.0.0, 0);
     }
 }

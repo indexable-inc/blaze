@@ -8,7 +8,7 @@ The long version, with the rules for code and how to change the vendored rust-an
 ```
 git clone https://github.com/indexable-inc/blaze
 cd blaze
-sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # stage 0: the release CI builds with (.github/blaze-version is only fmt.yaml's)
+sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # stage 0: the release CI builds with
 blaze build --release -p blaze-cli                            # blaze builds blaze; it fetches the pinned LLVM itself
 ```
 
@@ -20,10 +20,7 @@ blaze is never built with cargo or rustc (AGENTS.md, rule blaze-builds-blaze).
 blaze test -p blaze-engine -p parser -p syntax
 ```
 
-Formatting is not yours to run: `fmt.yaml` formats main after the merge with the pinned release's
-`blaze fmt --all`; the CLI built from this tree has no `fmt` command yet.
-
-CI (`.github/workflows/blaze.yaml`) runs, with the release `.github/blaze-cli-version` pins: the gate (`tools/gate.txt`), the Lean proofs (`lean_gate check`), actionlint, and `blaze check .` and `blaze test .` on Linux arm64.
+CI (`.github/workflows/blaze.yaml`) runs one fast `ci` job with the release `.github/blaze-cli-version` pins: the gate (`tools/gate.txt`) and `blaze test` on Linux arm64. Lean proofs run in `.github/workflows/lean.yaml` when `lean/**` changes.
 
 The real gate is real crates' own test suites passing under blaze, and tests that state their
 expected result: see [docs/harness.md](../docs/harness.md). Run what fits your change and say in the pull request

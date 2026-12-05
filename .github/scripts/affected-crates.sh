@@ -639,7 +639,7 @@ else
         full_trigger="core/manifest file changed: $f"
         break
         ;;
-      pins/*|.cargo/*|"$ws_cargo_dir"/*|library/*|vendor/*|.github/actions/blaze/*|.github/actions/ci/*)
+      pins/*|.cargo/*|"$ws_cargo_dir"/*|library/*|vendor/*|.github/actions/blaze/*)
         full_trigger="core/manifest path changed: $f"
         break
         ;;
