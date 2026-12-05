@@ -24,14 +24,17 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
-use blaze_code::unwind::{self, Action, Frame, Row};
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::unwind::{Action, Frame, Row};
 use blaze_export::{
-    Data, DataPlace, Entry, Function, Panic, Platform, ProgramIn, RecordFunction, RecordsProgramIn,
-    Tier, TlsRuntime, export, export_records, v1_to_v2,
+    Data, DataPlace, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
+    export_records,
 };
 use blaze_own::{AVec, Alloc, Vec};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, read};
+use blaze_tier::record::{
+    BasicDeclares, Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+    read, seal,
+};
 
 const STP: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
 const MOV_FP: u32 = 0x9100_03FD; // mov x29, sp
@@ -44,26 +47,39 @@ fn sym(name: &str) -> Symbol {
     Symbol::of_name(name)
 }
 
-fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
+fn push_got(r: &mut Emitted<'_>, at: u32, target: u32) {
+    r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+    r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+}
+
+fn seal_rec(mut r: Emitted<'static>, declares: &dyn Declares) -> AVec<'static, u8> {
+    declare(&mut r, declares).unwrap();
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    encode(&seal(r).unwrap(), &mut out);
+    out
+}
+
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
-    for &(at, kind, target) in sites {
+    for &(at, target) in sites {
         let index = r.target(target);
-        r.sites.push(Site { at, kind, target: index, addend: 0 });
+        push_got(&mut r, at, index);
     }
     for &(at, name) in outside {
         let index = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: index, addend: 0 });
+        push_got(&mut r, at, index);
     }
     if let Some(frame) = frame {
-        unwind::fill(&mut r, frame, rows).unwrap();
+        r.unwind_frame = Some(frame);
+        for row in rows {
+            r.unwind.push(*row);
+        }
     }
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
+    seal_rec(r, &BasicDeclares)
 }
 
 fn records() -> [AVec<'static, u8>; 3] {
@@ -77,7 +93,7 @@ fn records() -> [AVec<'static, u8>; 3] {
             0x5280_0540, // 28: mov w0, #42 (the landing)
             ADRP_X16, LDR_X16, BLR_X16, // 32: exit
         ],
-        &[(8, SiteKind::Call, Target { space: Space::Func, symbol: sym("thrower") })],
+        &[(8, Target { space: Space::Func, symbol: sym("thrower") })],
         &[(32, "exit")],
         Some(Frame::PLAIN),
         &[Row { start: 8, len: 12, landing: 28, action: Action::Cleanup }],
@@ -155,8 +171,8 @@ fn run_exported(file: &[u8], name: &str) -> Option<i32> {
 fn eh_out_exported_program_lands_and_exits_42() {
     let records = records();
     let names = ["main", "thrower", "personality"];
-    let functions: [Function<'_>; 3] = [0, 1, 2].map(|k| Function { symbol: sym(names[k]), record: CodeView::read(&records[k]).unwrap(), tier: Tier::Fast });
-    let program = ProgramIn {
+    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(&records[k]).unwrap(), tier: Tier::Fast });
+    let program = RecordsProgramIn {
         name: "eh-out-run",
         functions: &functions,
         data: &[],
@@ -173,7 +189,7 @@ fn eh_out_exported_program_lands_and_exits_42() {
         producer: None,
     };
     let mut file = Vec::new_in(blaze_own::testing::heap().alloc());
-    export(&program, Platform::MacosArm64, &mut file, blaze_own::testing::heap().alloc()).unwrap();
+    export_records(&program, Platform::MacosArm64, &mut file, blaze_own::testing::heap().alloc()).unwrap();
     let code = run_exported(&file[..], "eh-out-run");
     assert_eq!(code, Some(42), "the exported program ended with {code:?}, not by main's landing");
     println!("eh_out: the exported program unwound from thrower into main's landing and exited 42");
@@ -211,19 +227,17 @@ fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'sta
         0xA8C1_7BFD,  // 100: ldp x29, x30, [sp], #16
         RET,          // 104: ret
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let i_desc = r.target(Target { space: Space::Static, symbol: desc });
     let i_tls = r.target(tls_var);
     let i_getter = r.target(Target { space: Space::Func, symbol: getter });
-    r.sites.push(Site { at: 8, kind: SiteKind::Load, target: i_desc, addend: 0 });
-    r.sites.push(Site { at: 40, kind: SiteKind::Load, target: i_tls, addend: 0 });
-    r.sites.push(Site { at: 88, kind: SiteKind::Load, target: i_getter, addend: 0 });
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
+    push_got(&mut r, 8, i_desc);
+    push_got(&mut r, 40, i_tls);
+    push_got(&mut r, 88, i_getter);
+    seal_rec(r, &TlsTestDeclares)
 }
 
 /// Real AArch64 TLS getter (`fn(desc, index, root_at) -> *mut u8`) implementing `blaze_code::tls`
@@ -291,7 +305,7 @@ fn tls_getter_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
     let mut fixed = code;
     // Patch cbnz x21 at byte 48 to target byte 108 (+60 = +15 words -> 15 << 5 = 0x1E0).
     fixed[12] = 0xB500_01F5;
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in fixed {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -304,11 +318,9 @@ fn tls_getter_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
         (176, "memcpy"),
     ] {
         let idx = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: idx, addend: 0 });
+        push_got(&mut r, at, idx);
     }
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
+    seal_rec(r, &TlsTestDeclares)
 }
 
 /// Real AArch64 TLS destructor (`fn(table: *mut u8)`): frees slot 0, slot 1, and `table`.
@@ -334,17 +346,15 @@ fn tls_ender_rec(alloc: Alloc<'static>) -> AVec<'static, u8> {
         0xA8C2_7BFD, // 68: ldp x29, x30, [sp], #32
         RET,         // 72: ret
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     for at in [20u32, 36, 52] {
         let idx = r.outside("free");
-        r.sites.push(Site { at, kind: SiteKind::Call, target: idx, addend: 0 });
+        push_got(&mut r, at, idx);
     }
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
+    seal_rec(r, &TlsTestDeclares)
 }
 
 /// Worker pthread: reads fresh `TLS_INIT` (30) and `TLS_ZERO` (0), mutates its own copies to 99
@@ -371,17 +381,15 @@ fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -
         0xA8C2_7BFD, // 68: ldp x29, x30, [sp], #32
         RET,         // 72: ret
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let i_init = r.target(Target { space: Space::Func, symbol: addr_init });
     let i_zero = r.target(Target { space: Space::Func, symbol: addr_zero });
-    r.sites.push(Site { at: 12, kind: SiteKind::Call, target: i_init, addend: 0 });
-    r.sites.push(Site { at: 36, kind: SiteKind::Call, target: i_zero, addend: 0 });
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
+    push_got(&mut r, 12, i_init);
+    push_got(&mut r, 36, i_zero);
+    seal_rec(r, &TlsTestDeclares)
 }
 
 /// Main: mutates main thread's `TLS_INIT` (30 -> 35 -> 37, testing slow + fast path) and
@@ -451,7 +459,7 @@ fn tls_main_rec(addr_init: Symbol, addr_zero: Symbol, worker: Symbol, alloc: All
         LDR_X16,     // 200
         BLR_X16,     // 204
     ];
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
@@ -459,19 +467,17 @@ fn tls_main_rec(addr_init: Symbol, addr_zero: Symbol, worker: Symbol, alloc: All
     let i_zero = r.target(Target { space: Space::Func, symbol: addr_zero });
     let i_worker = r.target(Target { space: Space::Func, symbol: worker });
     for at in [12u32, 36, 156] {
-        r.sites.push(Site { at, kind: SiteKind::Call, target: i_init, addend: 0 });
+        push_got(&mut r, at, i_init);
     }
     for at in [60u32, 172] {
-        r.sites.push(Site { at, kind: SiteKind::Call, target: i_zero, addend: 0 });
+        push_got(&mut r, at, i_zero);
     }
-    r.sites.push(Site { at: 92, kind: SiteKind::Load, target: i_worker, addend: 0 });
+    push_got(&mut r, 92, i_worker);
     for (at, name) in [(104u32, "pthread_create"), (124, "pthread_join"), (196, "exit")] {
         let idx = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: idx, addend: 0 });
+        push_got(&mut r, at, idx);
     }
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
+    seal_rec(r, &TlsTestDeclares)
 }
 
 struct TlsTestDeclares;
@@ -520,7 +526,7 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
     ];
     let tls = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
 
-    let v1_pairs: [(Symbol, &[u8]); 6] = [
+    let pairs: [(Symbol, &[u8]); 6] = [
         (main_sym, &r_main),
         (worker_sym, &r_worker),
         (addr_init_sym, &r_addr_init),
@@ -528,43 +534,11 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
         (getter_sym, &r_getter),
         (ender_sym, &r_ender),
     ];
-    let functions: [Function<'_>; 6] = v1_pairs.map(|(symbol, bytes)| Function {
+    let funcs_v2: [RecordFunction<'_>; 6] = pairs.map(|(symbol, bytes)| RecordFunction {
         symbol,
-        record: CodeView::read(bytes).unwrap(),
+        record: read(bytes).unwrap(),
         tier: Tier::Fast,
     });
-    let prog = ProgramIn {
-        name: "rust-tls-run",
-        functions: &functions,
-        data: &data,
-        entry: Entry::CMain { main: main_sym },
-        panic: Panic::Unwind,
-        personality: None,
-        tls,
-        profile: None,
-        natives: None,
-        exports: &[],
-        inits: &[],
-        bootstrap_init: None,
-        symbol_names: &[],
-        producer: None,
-    };
-    let mut file_v1 = Vec::new_in(alloc);
-    export(&prog, Platform::MacosArm64, &mut file_v1, alloc).unwrap();
-    let code_v1 = run_exported(&file_v1[..], "rust-tls-v1");
-    assert_eq!(code_v1, Some(42), "v1 exported TLS program ended with {code_v1:?}");
-
-    // Also run the exact same program exported directly via `export_records` (`bzcode10`)!
-    let mut converted: AVec<'_, AVec<'static, u8>> = Vec::with_capacity_in(6, alloc);
-    for (_, bytes) in v1_pairs {
-        let mut out = Vec::new_in(alloc);
-        v1_to_v2(CodeView::read(bytes).unwrap(), &TlsTestDeclares, &mut out, alloc).unwrap();
-        converted.push(out);
-    }
-    let mut funcs_v2: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(6, alloc);
-    for (k, (symbol, _)) in v1_pairs.iter().enumerate() {
-        funcs_v2.push(RecordFunction { symbol: *symbol, record: read(&converted[k]).unwrap(), tier: Tier::Fast });
-    }
     let prog_v2 = RecordsProgramIn {
         name: "rust-tls-run",
         functions: &funcs_v2,
@@ -583,7 +557,6 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
     };
     let mut file_v2 = Vec::new_in(alloc);
     export_records(&prog_v2, Platform::MacosArm64, &mut file_v2, alloc).unwrap();
-    assert_eq!(file_v1.as_slice(), file_v2.as_slice(), "export and export_records must match byte-for-byte");
     let code_v2 = run_exported(&file_v2[..], "rust-tls-v2");
-    assert_eq!(code_v2, Some(42), "v2 exported TLS program ended with {code_v2:?}");
+    assert_eq!(code_v2, Some(42), "bzcode10 exported TLS program ended with {code_v2:?}");
 }

@@ -32,9 +32,9 @@
 use core::alloc::Allocator;
 use alloc::vec::Vec;
 
-use blaze_code::record::CodeRecord;
-use blaze_code::unwind::{self, Action, Frame, Row};
+use blaze_code::unwind::{Action, Frame, INST, Row};
 use blaze_lir::{Block, BlockKind, Op, Value, op::Operands};
+use blaze_tier::Emitted;
 
 use super::{EmitError, Label, Pass, unsupported};
 use crate::{
@@ -68,8 +68,14 @@ impl<A: Allocator + Clone> Rows<A> {
 }
 
 /// Writes the frame word and the rows into `record` (emit_record's one hook).
-pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut CodeRecord<'_>) -> Result<(), EmitError> {
-    unwind::fill(record, Frame::PLAIN, &rows.rows).map_err(|_| EmitError::Record { why: "the frame word of the plain frame" })
+pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>) -> Result<(), EmitError> {
+    record.frame = Frame::PLAIN.word().map_err(|_| EmitError::Record { why: "the frame word of the plain frame" })?;
+    record.unwind_frame = Some(Frame::PLAIN);
+    for &row in &rows.rows {
+        record.unwind.push(row);
+        record.pads.push(row.pad());
+    }
+    Ok(())
 }
 
 /// Calls `f` with each block `at`, a terminator, leads to by an ordinary edge.
@@ -209,7 +215,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.ld(X0, exception);
         self.call_routine(Routine::UnwindResume);
         // `call_routine` ends with the `blr`.
-        let at = self.here() - unwind::INST;
+        let at = self.here() - INST;
         if let Some(form) = self.record.as_deref_mut() {
             form.unwind.calls.push(Call { at, landing: None });
         }
@@ -223,7 +229,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         rows.rows.clear();
         for call in rows.calls.iter() {
             let row = match call.landing {
-                None => Row { start: call.at, len: unwind::INST, landing: 0, action: Action::Continue },
+                None => Row { start: call.at, len: INST, landing: 0, action: Action::Continue },
                 Some(block) => {
                     let action = match view.block_kind(block) {
                         BlockKind::Cleanup => Action::Cleanup,
@@ -237,7 +243,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     if landing == blaze_lir::func::NONE {
                         return Err(EmitError::Record { why: "an unwind edge to a block never placed" });
                     }
-                    Row { start: call.at, len: unwind::INST, landing, action }
+                    Row { start: call.at, len: INST, landing, action }
                 }
             };
             rows.rows.push(row);

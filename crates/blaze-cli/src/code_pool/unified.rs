@@ -7,7 +7,8 @@
 use core::alloc::Allocator;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use blaze_code::record::{CodeView, Subject, Symbol as CodeSymbol, TrapKind, TrapSource};
+use blaze_code::record::{Subject, Symbol as CodeSymbol, TrapKind, TrapSource};
+use blaze_tier::record::read as read_record;
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_ladder::body_ids::{DeclaredList, Grant, make_lir_stub_entry};
 use blaze_ladder::code_records::{
@@ -1539,7 +1540,7 @@ fn emit_opt_code_record_with_cache_in<'a>(
     if !extra_declared.is_empty() {
         return None;
     }
-    let _view = CodeView::read(code.as_slice()).ok()?;
+    let _view = read_record(code.as_slice()).ok()?;
     let record_id = blaze_blake3::hash(code.as_slice());
     Some((record_id, code, inlined_callees))
 }
@@ -1816,7 +1817,7 @@ mod tests {
         )
         .expect("isolated Tier-1 opt compile succeeds");
         assert!(isolated.inlined_callees.is_empty());
-        let isolated_view = CodeView::read(isolated.code_bytes).expect("valid CodeView");
+        let isolated_view = read_record(isolated.code_bytes).expect("valid RecordView");
         assert!(isolated_view.targets() >= 1, "isolated compile must keep call target to helper");
 
         // Compile `caller` WITH cache containing `helper_v1` -> inlines `helper_v1` completely!
@@ -1833,7 +1834,7 @@ mod tests {
         .expect("cross-function Tier-1 opt compile succeeds");
         let expected_v1_digest = blaze_blake3::hash(helper_v1.as_slice());
         assert_eq!(inlined_v1.inlined_callees, &[(sym_helper.0, expected_v1_digest)]);
-        let inlined_v1_view = CodeView::read(inlined_v1.code_bytes).expect("valid CodeView");
+        let inlined_v1_view = read_record(inlined_v1.code_bytes).expect("valid RecordView");
         assert_eq!(
             inlined_v1_view.targets(),
             0,

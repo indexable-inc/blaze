@@ -810,7 +810,7 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
         {
             return ToolchainRecordKind::CodeEntry;
         }
-        if blaze_code::record::CodeView::read(bytes).is_ok() {
+        if blaze_tier::record::read(bytes).is_ok() {
             return ToolchainRecordKind::OptCode;
         }
         return ToolchainRecordKind::CodeEntry;
@@ -1494,10 +1494,10 @@ mod tests {
         let mut lir_bytes = b"BLZLIR02".to_vec();
         lir_bytes.extend_from_slice(b"std-bstd-lir-payload");
 
-        let mut opt_rec = blaze_code::record::CodeRecord::new_in(alloc);
+        let mut opt_rec = blaze_tier::record::Emitted::new_in(alloc);
         opt_rec.code.extend_from_slice(&[0xc0, 0x03, 0x5f, 0xd6]); // ret
         let mut opt_buf: OwnVec<u8, _> = OwnVec::new_in(alloc);
-        opt_rec.seal().expect("seal opt code record").encode(&mut opt_buf);
+        blaze_tier::record::encode(&blaze_tier::record::seal(opt_rec).expect("seal opt code record"), &mut opt_buf);
 
         lent.put(&typed_key, Namespace::PUBLIC, ReservedTag::Drive.tag(), &typed_bytes).expect("put typed");
         lent.put(&bzir_key, Namespace::PUBLIC, ReservedTag::Drive.tag(), &bzir_bytes).expect("put bzir");

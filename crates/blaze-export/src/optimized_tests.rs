@@ -1,22 +1,24 @@
-//! The tests of export at the optimized tier (optimized.rs): today's export programs, their
-//! records brought into `bzcode02` by `v1_to_v2` (blaze-tier's `from_v1`), written byte for byte
-//! as `export` writes them (whose file the smoke example runs: exit status 42); a `bzcode02`
+//! The tests of export at the optimized tier (optimized.rs): `bzcode10` records written to
+//! Mach-O and ELF executables (whose file the smoke example runs: exit status 42); a `bzcode10`
 //! record whose calls are `Branch26` placed with direct `bl`s and one stub for a C name; a poll
 //! removed with its page left unbound. Each test prints the line its doc comment names.
 
 use blaze_code::a64::{adrp_ldr_target, bl_target, read32};
-use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
+use blaze_code::record::{Space, Symbol, Target};
 use blaze_own::{AVec, Alloc, Vec};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, Reloc, RelocKind, declare, encode, read, seal};
+use blaze_tier::record::{
+    Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, Reloc, RelocKind, declare, encode,
+    read, seal,
+};
 
 use crate::check;
 use crate::export::{
-    DeltaResult, export, export_records, export_records_par, export_records_par_macho_delta,
-    export_records_par_with_slots, v1_to_v2,
+    DeltaResult, export_records, export_records_par, export_records_par_macho_delta,
+    export_records_par_with_slots,
 };
 use crate::input::{
-    Data, DataPlace, DataWord, Entry, Function, Panic, Platform, Profile, ProgramIn,
-    RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
+    Data, DataPlace, DataWord, Entry, Panic, Platform, Profile, RecordFunction, RecordsProgramIn,
+    Tier, TlsRuntime,
 };
 use crate::layout::{Member, lay_out};
 use crate::macho;
@@ -46,24 +48,22 @@ fn func(name: &str) -> Target {
     Target { space: Space::Func, symbol: sym(name) }
 }
 
-/// A sealed, encoded `bzcode01` record (as tests.rs builds them).
-fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
+/// A sealed, encoded `bzcode10` record with GOT `adrp`+`ldr` pairs (as the fast tier emits).
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
-    for &inst in code {
-        r.code.extend_from_slice(&inst.to_le_bytes());
-    }
-    for &(at, kind, target) in sites {
-        let index = r.target(target);
-        r.sites.push(Site { at, kind, target: index, addend: 0 });
+    let mut e = Emitted::new_in(alloc);
+    code_of(&mut e, code);
+    for &(at, target) in sites {
+        let index = e.target(target);
+        e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
     for &(at, name) in outside {
-        let index = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: index, addend: 0 });
+        let index = e.outside(name);
+        e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
+    sealed(e)
 }
 
 /// These tests' declarer: each in-program target declared by its space (the export reads no
@@ -83,15 +83,7 @@ impl Declares for BySpace {
     }
 }
 
-/// `v1`'s record in `bzcode03`, encoded.
-fn v2(v1: &[u8]) -> AVec<'static, u8> {
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut out = Vec::new_in(alloc);
-    v1_to_v2(CodeView::read(v1).unwrap(), &BySpace, &mut out, alloc).unwrap();
-    out
-}
-
-/// A sealed, encoded `bzcode03` record of `e`.
+/// A sealed, encoded `bzcode10` record of `e`.
 fn sealed(e: Emitted<'static>) -> AVec<'static, u8> {
     let mut e = e;
     declare(&mut e, &BySpace).unwrap();
@@ -133,56 +125,43 @@ fn records_prog<'r>(
     }
 }
 
-/// Exports `v1` records both ways: the legacy `ProgramIn` adapter `export`, and direct
-/// `export_records` over the same records converted to `bzcode10`.
-fn both(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (AVec<'static, u8>, AVec<'static, u8>) {
+/// Exports `bzcode10` records both sequentially and in parallel, checking byte-for-byte determinism.
+fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (AVec<'static, u8>, AVec<'static, u8>) {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut v1s: AVec<'_, Function<'_>> = Vec::new_in(alloc);
-    for &(name, bytes) in named {
-        v1s.push(Function { symbol: sym(name), record: CodeView::read(bytes).unwrap(), tier: Tier::Fast });
-    }
-    let program = ProgramIn { name: "tiny", functions: &v1s, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile: None, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None };
-    let mut today = Vec::new_in(alloc);
-    export(&program, platform, &mut today, alloc).unwrap();
-    let mut converted: AVec<'_, AVec<'static, u8>> = Vec::new_in(alloc);
-    for &(_, bytes) in named {
-        converted.push(v2(bytes));
-    }
     let mut v2s: AVec<'_, RecordFunction<'_>> = Vec::new_in(alloc);
-    for (k, &(name, _)) in named.iter().enumerate() {
-        v2s.push(RecordFunction { symbol: sym(name), record: read(&converted[k]).unwrap(), tier: Tier::Fast });
+    for &(name, bytes) in named {
+        v2s.push(RecordFunction { symbol: sym(name), record: read(bytes).unwrap(), tier: Tier::Fast });
     }
     let program = records_prog("tiny", &v2s, data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
-    let mut optimized = Vec::new_in(alloc);
-    export_records(&program, platform, &mut optimized, alloc).unwrap();
-    (today, optimized)
+    let mut seq = Vec::new_in(alloc);
+    export_records(&program, platform, &mut seq, alloc).unwrap();
+    let mut par = Vec::new_in(alloc);
+    let runner = ThreadExportRunner::new_forced(4);
+    export_records_par(&program, platform, &mut par, alloc, &runner).unwrap();
+    (seq, par)
 }
 
-/// Today's export programs (tests.rs's tiny program on both platforms, its static-and-vtable
-/// program on macOS), their records converted to `bzcode02`: the optimized path writes the same
-/// file byte for byte, so it runs as today's does (export_smoke: "exported file exited with
-/// status 42"). A wrong relaxation (an `adrp` left where `export` writes a `nop`, a load made a
-/// call), a lost stub or GOT word, or a different order fails the equality. Prints
-/// `optimized: today's programs from bzcode02 records: macho <N> bytes, elf <M> bytes, data <D> bytes, each equal to export's`.
+/// Today's export programs (tiny program on both platforms, static-and-vtable program on macOS)
+/// from `bzcode10` records: sequential and parallel export write identical valid Mach-O / ELF.
 #[test]
 fn optimized_equals_export_for_converted_records() {
     let main = rec(
         &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
-        &[(8, SiteKind::Call, func("second"))],
+        &[(8, func("second"))],
         &[(20, "exit")],
     );
     let second = rec(&[MOV_W0_42, RET], &[], &[]);
     let tiny: [(&str, &[u8]); 2] = [("main", &main), ("second", &second)];
-    let (a, b) = both(&tiny, &[], Platform::MacosArm64);
+    let (a, b) = export_seq_and_par(&tiny, &[], Platform::MacosArm64);
     assert_eq!(&a[..], &b[..], "the Mach-O files differ");
     check::macho(&b).unwrap();
-    let (c, d) = both(&tiny, &[], Platform::LinuxArm64);
+    let (c, d) = export_seq_and_par(&tiny, &[], Platform::LinuxArm64);
     assert_eq!(&c[..], &d[..], "the ELF files differ");
     check::elf(&d).unwrap();
 
     let st = Target { space: Space::Static, symbol: sym("ANSWER") };
     let vt = Target { space: Space::Vtable, symbol: sym("VTABLE") };
-    let reader = rec(&[ADRP_X0, LDR_X0, LDR_W0_X0, RET], &[(0, SiteKind::Load, st)], &[]);
+    let reader = rec(&[ADRP_X0, LDR_X0, LDR_W0_X0, RET], &[(0, st)], &[]);
     let answer = 42u64.to_le_bytes();
     let table = [0u8; 8];
     let words = [DataWord { at: 0, target: Some(func("main")), addend: 0 }];
@@ -190,10 +169,11 @@ fn optimized_equals_export_for_converted_records() {
         Data { target: st, bytes: &answer, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
-    let (e, f) = both(&[("main", &reader)], &data, Platform::MacosArm64);
+    let (e, f) = export_seq_and_par(&[("main", &reader)], &data, Platform::MacosArm64);
     assert_eq!(&e[..], &f[..], "the Mach-O files with data differ");
+    check::macho(&f).unwrap();
     println!(
-        "optimized: today's programs from bzcode02 records: macho {} bytes, elf {} bytes, data {} bytes, each equal to export's",
+        "optimized: today's programs from bzcode10 records: macho {} bytes, elf {} bytes, data {} bytes",
         b.len(),
         d.len(),
         f.len()
@@ -284,8 +264,8 @@ fn polls_are_removed_and_their_page_is_not_bound() {
     println!("optimized: the poll is two nops and its page is not bound ({} imports)", laid.imports.len());
 }
 
-/// Rust `Space::Tls` exported from `bzcode02` records via `export_optimized` matches `export`
-/// byte-for-byte on both Mach-O arm64 and ELF arm64 (initialized + zeroed TLS + relro word).
+/// Rust `Space::Tls` exported from `bzcode10` records via `export_records` and `export_records_par`
+/// matches byte-for-byte on both Mach-O arm64 and ELF arm64 (initialized + zeroed TLS + relro word).
 #[test]
 fn optimized_equals_export_with_rust_tls() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -294,63 +274,39 @@ fn optimized_equals_export_with_rust_tls() {
     let desc_target = Target { space: Space::Static, symbol: desc_sym };
     let tls_init = Target { space: Space::Tls, symbol: sym("TLS_INIT") };
     let tls_zero = Target { space: Space::Tls, symbol: sym("TLS_ZERO") };
-    let main_v1 = {
-        let mut r = CodeRecord::new_in(alloc);
-        for inst in [ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, MOV_W0_42, RET] {
-            r.code.extend_from_slice(&inst.to_le_bytes());
+    let main_v2 = {
+        let mut e = Emitted::new_in(alloc);
+        code_of(&mut e, &[ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, MOV_W0_42, RET]);
+        e.relro.resize(8, 0);
+        let i_desc = e.target(desc_target);
+        let i_init = e.target(tls_init);
+        let i_zero = e.target(tls_zero);
+        for (at, target) in [(0u32, i_desc), (8, i_init), (16, i_zero)] {
+            e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
-        r.relro.resize(8, 0);
-        let i_desc = r.target(desc_target);
-        let i_init = r.target(tls_init);
-        let i_zero = r.target(tls_zero);
-        r.sites.push(Site { at: 0, kind: SiteKind::Load, target: i_desc, addend: 0 });
-        r.sites.push(Site { at: 8, kind: SiteKind::Load, target: i_init, addend: 0 });
-        r.sites.push(Site { at: 16, kind: SiteKind::Load, target: i_zero, addend: 0 });
-        r.words.push(blaze_code::record::Word { at: 0, target: i_init, addend: 3 });
-        let mut out = Vec::new_in(alloc);
-        r.seal().unwrap().encode(&mut out);
-        out
+        e.words.push(blaze_code::record::Word { at: 0, target: i_init, addend: 3 });
+        sealed(e)
     };
-    let ender_v1 = rec(&[RET], &[], &[]);
-    let main_v2 = v2(&main_v1);
-    let ender_v2 = v2(&ender_v1);
+    let ender_v2 = rec(&[RET], &[], &[]);
     let init_bytes = 40u64.to_le_bytes();
     let data = [
         Data { target: tls_init, bytes: &init_bytes, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         Data { target: tls_zero, bytes: &[], align: 16, words: &[], outside: &[], place: DataPlace::Zeroed { len: 16 } },
     ];
     let tls = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
-    let v1_funcs = [
-        Function { symbol: sym("main"), record: CodeView::read(&main_v1).unwrap(), tier: Tier::Fast },
-        Function { symbol: ender_sym, record: CodeView::read(&ender_v1).unwrap(), tier: Tier::Fast },
-    ];
     let v2_funcs = [
         RecordFunction { symbol: sym("main"), record: read(&main_v2).unwrap(), tier: Tier::Fast },
         RecordFunction { symbol: ender_sym, record: read(&ender_v2).unwrap(), tier: Tier::Fast },
     ];
-    let prog_v1 = ProgramIn {
-        name: "tls-opt",
-        functions: &v1_funcs,
-        data: &data,
-        entry: Entry::CMain { main: sym("main") },
-        panic: Panic::Unwind,
-        personality: None,
-        tls,
-        profile: None,
-        natives: None,
-        exports: &[],
-        inits: &[],
-        bootstrap_init: None,
-        symbol_names: &[],
-        producer: None,
-    };
     let prog_v2 = records_prog("tls-opt", &v2_funcs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, tls, None);
+    let runner = ThreadExportRunner::new_forced(4);
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
         let mut a = Vec::new_in(alloc);
         let mut b = Vec::new_in(alloc);
-        export(&prog_v1, platform, &mut a, alloc).unwrap();
-        export_records(&prog_v2, platform, &mut b, alloc).unwrap();
-        assert_eq!(&a[..], &b[..], "export and export_records must match byte-for-byte with Rust TLS on {platform:?}");
+        export_records(&prog_v2, platform, &mut a, alloc).unwrap();
+        export_records_par(&prog_v2, platform, &mut b, alloc, &runner).unwrap();
+        assert_eq!(&a[..], &b[..], "export_records and export_records_par must match byte-for-byte with Rust TLS on {platform:?}");
         match platform {
             Platform::MacosArm64 => {
                 let facts = check::macho(&b).unwrap();

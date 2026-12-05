@@ -149,9 +149,10 @@ fn x86_64_asm_builds_with_a_discarded_general_register() {
 /// - CONTROL: the same `Expr::Asm` without `ASM_NAKED` fails with `DiagCode::RequiresUnsafe`.
 #[test]
 fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
-    use blaze_code::record::{SiteKind, Symbol};
+    use blaze_code::record::Symbol;
     use blaze_emit::{Isa, Named, Names, Os, Outside, emit_record};
     use blaze_lir::func::AsmRec;
+    use blaze_tier::RelocKind;
     use blaze_typeck::DiagCode;
 
     let mut w = TestWorld::new();
@@ -223,10 +224,12 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     )
     .unwrap_or_else(|e| panic!("emit_record refused naked fn: {e}"));
     assert_eq!(record.code.len(), 36, "2 + 3 (bl sym) + 4 words = 36 bytes");
-    assert_eq!(record.sites.len(), 1);
-    assert_eq!(record.sites[0].at, 8);
-    assert_eq!(record.sites[0].kind, SiteKind::Call);
-    assert_eq!(record.frame, 0);
+    assert_eq!(record.relocs.len(), 2);
+    assert_eq!(record.relocs[0].at, 8);
+    assert_eq!(record.relocs[0].kind, RelocKind::GotPage21);
+    assert_eq!(record.relocs[1].at, 12);
+    assert_eq!(record.relocs[1].kind, RelocKind::GotPageOff12);
+    assert_eq!(record.unwind_frame, None);
 
     // Control: regular `asm!` without `ASM_NAKED` outside an `unsafe {}` block still fails E0133.
     let mut b_ctrl = BodyBuf::new();

@@ -489,23 +489,40 @@ fn a_planted_abi_is_caught() {
     on_big_stack(planted_abi_caught);
 }
 
-/// Execute the code and data records of this walk. The fixtures have an exported
+/// Execute the `bzcode10` code and data records of this walk. The fixtures have an exported
 /// C-unwind entry and no native imports.
 #[cfg(target_arch = "aarch64")]
-fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>, a: Alloc<'_>) -> i32 {
-    use blaze_code::image::{Image, ImageError, Kind, Member, lay_out_positions};
+fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>, _a: Alloc<'_>) -> i32 {
+    use std::collections::HashMap;
+    use blaze_code::image::ImageError;
+    use blaze_code::place::{At, Words};
     use blaze_code::record::{Space, Target};
     use blaze_ladder::body_ids::RowKind;
     use blaze_ladder::code_records::{EntryView, statics::StaticEntryView};
     use blaze_launch_rt::sys::{Code, page};
 
-    struct Statics<'i, 'a>(&'i Image<'a>);
-    impl blaze_code::place::Words for Statics<'_, '_> {
+    struct Table {
+        homes: HashMap<Target, u64>,
+        got_base: u64,
+        got_slots: HashMap<Target, u64>,
+        got_values: Vec<(u64, u64)>,
+        got_cap: usize,
+    }
+    impl Words for Table {
         fn word(&mut self, target: Target, _: bool) -> Result<u64, ImageError> {
-            Err(ImageError::Unbound { target })
+            let val = self.value(target)?;
+            if let Some(&slot) = self.got_slots.get(&target) {
+                return Ok(slot);
+            }
+            let idx = self.got_values.len();
+            assert!(idx < self.got_cap, "GOT capacity exceeded");
+            let slot = self.got_base + (idx as u64) * 8;
+            self.got_slots.insert(target, slot);
+            self.got_values.push((slot, val));
+            Ok(slot)
         }
         fn value(&mut self, target: Target) -> Result<u64, ImageError> {
-            self.0.home(target).ok_or(ImageError::Unbound { target })
+            self.homes.get(&target).copied().ok_or(ImageError::Unbound { target })
         }
     }
 
@@ -515,39 +532,72 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
         let bytes = store.get(walk.key(row).expect("fixture record key")).unwrap().expect("fixture record");
         let symbol = walk.symbol(row);
         match walk.kind(row) {
-            RowKind::Instance => members.push(Member { symbol, record: EntryView::read(bytes).unwrap().record.as_code_view().expect("v1 code record") }),
+            RowKind::Instance => members.push((symbol, EntryView::read(bytes).unwrap().record)),
             RowKind::Static => statics.push((symbol, StaticEntryView::read(bytes).unwrap().datum)),
             RowKind::ThreadLocal => panic!("unexpected thread-local in the fixture"),
         }
     }
     let page = page().unwrap();
-    let segment = lay_out_positions(&members, Kind::Bundle, page as u64, a, |_, row| {
-        Ok(front.source_position(ItemKey(row.item), row.site).expect("the call in the fixture's file"))
-    }).unwrap();
-    let mut memory = Code::map(segment.size as usize).unwrap();
-    let base = memory.base() as u64;
-    let mut image = Image::new(base, page as u64, a).unwrap();
+    let mut homes: HashMap<Target, u64> = HashMap::new();
     let mut data = Vec::new();
     for (symbol, datum) in statics {
-        // Each mapping begins on a page, which satisfies the datum's alignment.
         let mapping = Code::map((datum.len() as usize).next_multiple_of(page)).unwrap();
-        image.define(Target { space: Space::Static, symbol }, mapping.base() as u64).unwrap();
+        homes.insert(Target { space: Space::Static, symbol }, mapping.base() as u64);
         data.push((symbol, datum, mapping));
     }
-    // WORDS points into another static, so every address must exist before filling.
+    let got_cap = (members.len() + data.len()).max(16) * 4;
+    let mut off = (got_cap * 8).next_multiple_of(64);
+    let mut layout = Vec::with_capacity(members.len());
+    for &(_, view) in &members {
+        let c_align = 1usize << view.code_align();
+        let c_off = off.next_multiple_of(c_align);
+        off = c_off + view.code().len();
+        let r_align = 1usize << view.relro_align();
+        let r_off = off.next_multiple_of(r_align);
+        off = r_off + view.relro().len();
+        layout.push((c_off, r_off));
+    }
+    let mut memory = Code::map(off.next_multiple_of(page)).unwrap();
+    let base = memory.base() as u64;
+    for (i, &(symbol, _)) in members.iter().enumerate() {
+        homes.insert(Target { space: Space::Func, symbol }, base + layout[i].0 as u64);
+    }
+    let mut table = Table { homes, got_base: base, got_slots: HashMap::new(), got_values: Vec::new(), got_cap };
     for (symbol, datum, mapping) in &mut data {
         let mut bytes = vec![0; datum.bytes().len()];
-        blaze_code::datum::fill(datum, *symbol, mapping.base() as u64, &mut Statics(&image), &mut bytes).unwrap();
+        blaze_code::datum::fill(datum, *symbol, mapping.base() as u64, &mut table, &mut bytes).unwrap();
         mapping.write(0, &bytes).unwrap();
     }
-    let placed = image.append(&segment).unwrap();
-    assert!(placed.outside.is_empty(), "unexpected native import in the fixture");
-    memory.write(0, &segment.code).unwrap();
-    memory.write(segment.relro_at as usize, &segment.relro).unwrap();
-    for write in placed.writes.iter() {
-        memory.write((write.at - base) as usize, &write.value.to_le_bytes()).unwrap();
+    for (i, &(symbol, view)) in members.iter().enumerate() {
+        let (c_off, r_off) = layout[i];
+        let mut code = vec![0u8; view.code().len()];
+        let mut relro = vec![0u8; view.relro().len()];
+        let mut pos_bytes = Vec::with_capacity(view.position_slots() * 4);
+        for p in 0..view.position_slots() {
+            let row = view.position_slot(p);
+            let val = front.source_position(ItemKey(row.item), row.site).expect("the call in the fixture's file");
+            let n = row.field.value(val);
+            pos_bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        blaze_tier::record::place_resolved(
+            &view,
+            symbol,
+            At { code: base + c_off as u64, relro: base + r_off as u64 },
+            &mut table,
+            &mut code,
+            &mut relro,
+            &pos_bytes,
+        )
+        .unwrap();
+        memory.write(c_off, &code).unwrap();
+        if !relro.is_empty() {
+            memory.write(r_off, &relro).unwrap();
+        }
     }
-    let entry = image.home(Target { space: Space::Func, symbol: walk.symbol(0) }).expect("main");
+    for &(slot, val) in &table.got_values {
+        memory.write((slot - base) as usize, &val.to_le_bytes()).unwrap();
+    }
+    let entry = table.homes[&Target { space: Space::Func, symbol: walk.symbol(0) }];
     // SAFETY: row zero is the exported extern "C-unwind" fn main() -> i32 in
     // each fixture. All its imports have been bound and all mappings live across the call.
     let main: extern "C-unwind" fn() -> i32 = unsafe { std::mem::transmute(entry as usize) };

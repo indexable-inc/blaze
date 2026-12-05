@@ -223,7 +223,7 @@ pub enum ParentError {
     /// names can give it.
     NoPersonality { function: Option<ItemKey>, path: Option<Box<str>>, symbol: [u8; 32] },
     /// The code record of `symbol` does not read as a code record (asked whether it lands).
-    Decode { symbol: [u8; 32], why: blaze_code::record::DecodeError },
+    Decode { symbol: [u8; 32], why: blaze_tier::record::FormError },
     /// An item-relative slot of this code record could not be filled from today's source.
     Position { symbol: [u8; 32], row: blaze_code::record::PositionRow, why: blaze_ladder::seam::PositionGap },
     /// The code record of `symbol` has unwind rows that do not read (asked whether it lands).
@@ -1252,16 +1252,16 @@ pub(crate) fn is_monomorphic_instance(tabled: ItemKey, name: &[u8], scratch: All
 /// Returns `false` (leaving `entry` unchanged) if the record carries outside targets or source
 /// positions or fails `CodeView::read` invariants.
 pub(crate) fn encode_unified_code_entry(code_bytes: &[u8], entry: &mut AVec<'_, u8>) -> bool {
-    let Ok(view) = blaze_code::record::CodeView::read(code_bytes) else {
+    let Ok(view) = blaze_tier::record::read(code_bytes) else {
         return false;
     };
-    if view.targets() != 0 || view.positions() != 0 {
+    if view.targets() != 0 || view.position_slots() != 0 {
         return false;
     }
     let Ok(insts) = u32::try_from(view.code().len()) else {
         return false;
     };
-    if !insts.is_multiple_of(4) {
+    if !view.is_x86_64() && !insts.is_multiple_of(4) {
         return false;
     }
     let Ok(code_len) = u32::try_from(code_bytes.len()) else {
@@ -2061,11 +2061,11 @@ pub(crate) fn record_publication<'h>(
     symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut AVec<'_, u8>,
     names: impl FnOnce() -> Result<NamesRecords<'h>, ParentError>,
 ) -> Result<bool, ParentError> {
-    let view = blaze_code::record::CodeView::read(record).map_err(|why| ParentError::Decode { symbol, why })?;
-    if no_personality && blaze_code::unwind::read(view).map_err(|why| ParentError::Unwind { symbol, why })?.lands() {
+    let view = blaze_tier::record::read(record).map_err(|why| ParentError::Decode { symbol, why })?;
+    if no_personality && view.unwind().map_err(|why| ParentError::Unwind { symbol, why })?.lands() {
         return Ok(true);
     }
-    if view.positions() != 0 {
+    if view.position_slots() != 0 {
         // A store hit can be the first need of the run. Resolving the coordinates from
         // today's names records needs neither a body check nor a maker.
         let records = names()?.records;
@@ -2076,14 +2076,14 @@ pub(crate) fn record_publication<'h>(
 }
 
 fn position_values(
-    view: &blaze_code::record::CodeView<'_>,
+    view: &blaze_tier::record::RecordView<'_>,
     symbol: [u8; 32],
     values: &mut AVec<'_, u8>,
     mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
 ) -> Result<(), ParentError> {
     let mut previous = None;
-    for index in 0..view.positions() {
-        let row = view.position(index);
+    for index in 0..view.position_slots() {
+        let row = view.position_slot(index);
         let site = (ItemKey(row.item), row.site);
         let answer = match previous {
             Some((last, answer)) if last == site => answer,
@@ -5223,7 +5223,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             *last_start_record = Some(o0_id);
             let opt_id = folder.file(record_to_send)?;
             if opt_id != o0_id
-                && blaze_code::record::CodeView::read(record).is_ok_and(|view| view.positions() != 0)
+                && blaze_tier::record::read(record).is_ok_and(|view| view.position_slots() != 0)
             {
                 let _ = front.for_publication(symbol.0, record, false, last_start_values)?;
             }
@@ -5540,10 +5540,10 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
             let code = group.code();
             opt_buf.clear();
             if front.opt_record_for(code.symbol, code.key, opt_buf) && !opt_buf.is_empty() {
-                if let Ok(opt_view) = blaze_code::record::CodeView::read(opt_buf.as_slice()) {
+                if let Ok(opt_view) = blaze_tier::record::read(opt_buf.as_slice()) {
                     let mut opt_vals: AVec<'_, u8> = Vec::new_in(*alloc);
-                    let want = opt_view.positions().checked_mul(4);
-                    let vals_ok = if opt_view.positions() == 0 {
+                    let want = opt_view.position_slots().checked_mul(4);
+                    let vals_ok = if opt_view.position_slots() == 0 {
                         true
                     } else {
                         match front.for_publication(code.symbol.0, opt_buf.as_slice(), false, &mut opt_vals) {
@@ -6630,8 +6630,9 @@ mod bytes_tests;
 #[cfg(test)]
 #[test]
 fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_certificate() {
-    use blaze_code::record::{CodeRecord, CodeView, PositionField, PositionPart, PositionRow};
+    use blaze_code::record::{PositionField, PositionPart, PositionRow};
     use blaze_ladder::seam::PositionGap;
+    use blaze_tier::record::{Emitted, RecordView, encode, read as read_record, seal};
 
     const FUNCTION: Symbol = Symbol([1; 32]);
     const STATIC: Symbol = Symbol([2; 32]);
@@ -6640,17 +6641,17 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let frame = bstd::mem::Frame::with_reserve(1 << 17, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = Emitted::new_in(alloc);
     record.relro.resize(8, 0);
     let line = PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line };
-    record.positions.push(line);
-    record.positions.push(PositionRow { at: 4, field: PositionField::Col, ..line });
+    record.position_slots.push(line);
+    record.position_slots.push(PositionRow { at: 4, field: PositionField::Col, ..line });
     let mut bytes = Vec::new_in(alloc);
-    record.seal().expect("two four-byte slots").encode(&mut bytes);
-    let view = CodeView::read(&bytes).expect("sealed record");
+    encode(&seal(record).expect("two four-byte slots"), &mut bytes);
+    let view = read_record(&bytes).expect("sealed record");
 
     struct FromSource<'r> {
-        view: CodeView<'r>,
+        view: RecordView<'r>,
         at: Result<(u32, u32), PositionGap>,
         reads: usize,
     }

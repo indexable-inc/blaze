@@ -1,12 +1,13 @@
 //! The named line (run_fault.rs `report`), pure: a fault as the child tells it, the names the
 //! walk gives, and the bytes of the record the pc is in.
 
-use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_code::trap;
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::fault::{Fault, Placed, Signal, Spot};
 use blaze_launch::wire::run::Symbol;
 use blaze_own::{Erased, Inline, Vec};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 use blaze_typeck::ItemKey;
 
 use super::{Named, Places, SiteShown, report};
@@ -44,7 +45,7 @@ fn a_trap_is_said_by_its_reason_and_the_call_it_ends() {
     let inline = Inline::<16384>::new();
     let erased = Erased::new(&inline);
     let alloc = erased.handle();
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = Emitted::new_in(alloc);
     // 0xfc nops (to 0x3f0), then adrp x16; ldr x16, [x16]; blr x16 (the call at 0x3f0);
     // brk #0xff02 at 0x3fc; brk #0xfe00 at 0x400.
     for _ in 0..0xfc {
@@ -54,10 +55,12 @@ fn a_trap_is_said_by_its_reason_and_the_call_it_ends() {
         record.code.extend_from_slice(&word.to_le_bytes());
     }
     let target = record.target(Target { space: Space::Func, symbol: CodeSymbol(CALLEE) });
-    record.sites.push(Site { at: 0x3f0, kind: SiteKind::Call, target, addend: 0 });
-    let sealed = record.seal().expect("the record seals");
+    record.relocs.push(Reloc { at: 0x3f0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+    record.relocs.push(Reloc { at: 0x3f4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    declare(&mut record, &BasicDeclares).expect("the record declares");
+    let sealed = seal(record).expect("the record seals");
     let mut bytes = Vec::new_in(alloc);
-    sealed.encode(&mut bytes);
+    encode(&sealed, &mut bytes);
 
     let at = Spot { placed: Placed::Code, symbol: Symbol(FUNCTION), record: RecordId([0x2d; 32]), offset: 0x3fc };
     let fault = Fault { signal: Signal::Trap, pc: Some(0x70_02ae_a76c), at: Some(at), address: 0x70_02ae_a76c, touched: Some(at), write: None, code: None, regs: None, callers: None };

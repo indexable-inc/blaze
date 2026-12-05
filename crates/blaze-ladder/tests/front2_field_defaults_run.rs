@@ -2149,34 +2149,13 @@ pub extern \"C\" fn main() -> i32 {
         };
         #[cfg(target_arch = "aarch64")]
         {
-            use blaze_code::image::{Image, Kind, Member, lay_out_positions};
-            use blaze_code::record::{Space, Target};
-            use blaze_launch_rt::sys::{Code, page};
-
-            let mut members = blaze_own::Vec::new_in(alloc);
-            for row in 0..walk.len() {
-                assert_eq!(walk.kind(row), RowKind::Instance);
-                let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
-                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record.as_code_view().expect("v1 code record") });
-            }
-            let pg = page().expect("page size");
-            let segment = lay_out_positions(&members, Kind::Bundle, pg as u64, alloc, |_, row| {
-                Ok(lazy.source_position(ItemKey(row.item), row.site).expect("source position"))
-            })
-            .expect("lay out");
-            let mut memory = Code::map(segment.size as usize).expect("map");
-            let base = memory.base() as u64;
-            let mut image = Image::new(base, pg as u64, alloc).expect("image");
-            let placed = image.append(&segment).expect("append");
-            assert!(placed.outside.is_empty(), "{label}: unexpected native import");
-            memory.write(0, &segment.code).expect("write code");
-            memory.write(segment.relro_at as usize, &segment.relro).expect("write relro");
-            for write in placed.writes.iter() {
-                memory.write((write.at - base) as usize, &write.value.to_le_bytes()).expect("write reloc");
-            }
-            let addr = image.home(Target { space: Space::Func, symbol: walk.symbol(0) }).expect("main");
-            let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
-            assert_eq!(main_fn(), 42, "{label}: native execution returned wrong value");
+            let got = exec_bzcode10_walk(
+                &walk,
+                &store,
+                |item, site| lazy.source_position(item, site).expect("source position"),
+                label,
+            );
+            assert_eq!(got, 42, "{label}: native execution returned wrong value");
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = walk;
@@ -2184,6 +2163,105 @@ pub extern \"C\" fn main() -> i32 {
 
     run_lazy_mode("LazyProgram + SecondCheck", false);
     run_lazy_mode("LazyProgram + FromRecord (blaze check -> blaze run)", true);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn exec_bzcode10_walk(
+    walk: &blaze_ladder::body_ids::Walk<'_>,
+    store: &blaze_ladder::code_records::MemoryStore<'_>,
+    mut pos_of: impl FnMut(blaze_typeck::ItemKey, u32) -> (u32, u32),
+    label: &str,
+) -> i32 {
+    use std::collections::HashMap;
+    use blaze_code::image::ImageError;
+    use blaze_code::place::{At, Words};
+    use blaze_code::record::{Space, Target};
+    use blaze_ladder::body_ids::RowKind;
+    use blaze_ladder::code_records::{CodeStore, EntryView};
+    use blaze_launch_rt::sys::{Code, page};
+    use blaze_typeck::ItemKey;
+
+    struct Table {
+        homes: HashMap<Target, u64>,
+        got_base: u64,
+        got_slots: HashMap<Target, u64>,
+        got_values: Vec<(u64, u64)>,
+        got_cap: usize,
+    }
+    impl Words for Table {
+        fn word(&mut self, target: Target, _: bool) -> Result<u64, ImageError> {
+            let val = self.value(target)?;
+            if let Some(&slot) = self.got_slots.get(&target) {
+                return Ok(slot);
+            }
+            let idx = self.got_values.len();
+            assert!(idx < self.got_cap, "GOT capacity exceeded");
+            let slot = self.got_base + (idx as u64) * 8;
+            self.got_slots.insert(target, slot);
+            self.got_values.push((slot, val));
+            Ok(slot)
+        }
+        fn value(&mut self, target: Target) -> Result<u64, ImageError> {
+            self.homes.get(&target).copied().ok_or(ImageError::Unbound { target })
+        }
+    }
+
+    let mut members = Vec::new();
+    for row in 0..walk.len() {
+        assert_eq!(walk.kind(row), RowKind::Instance, "{label}: expected Instance row");
+        let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
+        members.push((walk.symbol(row), EntryView::read(bytes).expect("entry").record));
+    }
+    let pg = page().expect("page size");
+    let got_cap = members.len().max(16) * 4;
+    let mut off = (got_cap * 8).next_multiple_of(64);
+    let mut layout = Vec::with_capacity(members.len());
+    for &(_, view) in &members {
+        let c_off = off.next_multiple_of(1usize << view.code_align());
+        off = c_off + view.code().len();
+        let r_off = off.next_multiple_of(1usize << view.relro_align());
+        off = r_off + view.relro().len();
+        layout.push((c_off, r_off));
+    }
+    let mut memory = Code::map(off.next_multiple_of(pg)).expect("map");
+    let base = memory.base() as u64;
+    let mut homes = HashMap::new();
+    for (i, &(symbol, _)) in members.iter().enumerate() {
+        homes.insert(Target { space: Space::Func, symbol }, base + layout[i].0 as u64);
+    }
+    let mut table = Table { homes, got_base: base, got_slots: HashMap::new(), got_values: Vec::new(), got_cap };
+    for (i, &(symbol, view)) in members.iter().enumerate() {
+        let (c_off, r_off) = layout[i];
+        let mut code = vec![0u8; view.code().len()];
+        let mut relro = vec![0u8; view.relro().len()];
+        let mut pos_bytes = Vec::with_capacity(view.position_slots() * 4);
+        for p in 0..view.position_slots() {
+            let row = view.position_slot(p);
+            let val = pos_of(ItemKey(row.item), row.site);
+            let n = row.field.value(val);
+            pos_bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        blaze_tier::record::place_resolved(
+            &view,
+            symbol,
+            At { code: base + c_off as u64, relro: base + r_off as u64 },
+            &mut table,
+            &mut code,
+            &mut relro,
+            &pos_bytes,
+        )
+        .unwrap_or_else(|e| panic!("{label}: place_resolved failed: {e}"));
+        memory.write(c_off, &code).expect("write code");
+        if !relro.is_empty() {
+            memory.write(r_off, &relro).expect("write relro");
+        }
+    }
+    for &(slot, val) in &table.got_values {
+        memory.write((slot - base) as usize, &val.to_le_bytes()).expect("write got");
+    }
+    let addr = table.homes[&Target { space: Space::Func, symbol: walk.symbol(0) }];
+    let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
+    main_fn()
 }
 
 /// `ProjectWorld::check_borrows` (`blaze check`) expands concrete `inline for` loops and catches
@@ -2623,82 +2701,13 @@ pub extern \"C\" fn main() -> i32 {
         };
         #[cfg(target_arch = "aarch64")]
         {
-            use blaze_code::image::{Image, Kind, Member, lay_out_positions};
-            use blaze_code::record::{Space, Target};
-            use blaze_launch_rt::sys::{Code, page};
-
-            let mut members = AVec::new_in(alloc);
-            for row in 0..walk.len() {
-                assert_eq!(walk.kind(row), RowKind::Instance);
-                let Some(rk) = walk.key(row) else {
-                    assert!(false, "{label}: missing record key");
-                    return;
-                };
-                let Ok(Some(bytes)) = store.get(rk) else {
-                    assert!(false, "{label}: missing record");
-                    return;
-                };
-                let Ok(view) = EntryView::read(bytes) else {
-                    assert!(false, "{label}: bad entry");
-                    return;
-                };
-                members.push(Member { symbol: walk.symbol(row), record: view.record.as_code_view().expect("v1 code record") });
-            }
-            let Ok(pg) = page() else {
-                assert!(false, "{label}: page size");
-                return;
-            };
-            let Ok(pg64) = u64::try_from(pg) else {
-                assert!(false, "{label}: page size u64");
-                return;
-            };
-            let Ok(segment) = lay_out_positions(members.as_slice(), Kind::Bundle, pg64, alloc, |_, row| {
-                lazy.source_position(ItemKey(row.item), row.site)
-                    .map_err(|_| blaze_code::image::ImageError::Base { base: 0 })
-            }) else {
-                assert!(false, "{label}: lay out");
-                return;
-            };
-            let Ok(seg_size) = usize::try_from(segment.size) else {
-                assert!(false, "{label}: segment size");
-                return;
-            };
-            let Ok(mut memory) = Code::map(seg_size) else {
-                assert!(false, "{label}: map");
-                return;
-            };
-            let Ok(base) = u64::try_from(memory.base()) else {
-                assert!(false, "{label}: base");
-                return;
-            };
-            let Ok(mut image) = Image::new(base, pg64, alloc) else {
-                assert!(false, "{label}: image");
-                return;
-            };
-            let Ok(placed) = image.append(&segment) else {
-                assert!(false, "{label}: append");
-                return;
-            };
-            assert!(placed.outside.is_empty(), "{label}: unexpected native import");
-            assert!(memory.write(0, &segment.code).is_ok());
-            if let Ok(relro_at) = usize::try_from(segment.relro_at) {
-                assert!(memory.write(relro_at, &segment.relro).is_ok());
-            }
-            for write in placed.writes.iter() {
-                if let Ok(off) = usize::try_from(write.at.saturating_sub(base)) {
-                    assert!(memory.write(off, &write.value.to_le_bytes()).is_ok());
-                }
-            }
-            let Some(addr) = image.home(Target { space: Space::Func, symbol: walk.symbol(0) }) else {
-                assert!(false, "{label}: main symbol");
-                return;
-            };
-            let Ok(addr_usize) = usize::try_from(addr) else {
-                assert!(false, "{label}: addr usize");
-                return;
-            };
-            let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr_usize) };
-            assert_eq!(main_fn(), 44, "{label}: native execution returned wrong value");
+            let got = exec_bzcode10_walk(
+                &walk,
+                &store,
+                |item, site| lazy.source_position(item, site).expect("source position"),
+                label,
+            );
+            assert_eq!(got, 44, "{label}: native execution returned wrong value");
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = walk;
@@ -3121,34 +3130,13 @@ pub extern \"C\" fn main() -> i32 {
         };
         #[cfg(target_arch = "aarch64")]
         {
-            use blaze_code::image::{Image, Kind, Member, lay_out_positions};
-            use blaze_code::record::{Space, Target};
-            use blaze_launch_rt::sys::{Code, page};
-
-            let mut members = blaze_own::Vec::new_in(alloc);
-            for row in 0..walk.len() {
-                assert_eq!(walk.kind(row), RowKind::Instance);
-                let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
-                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record.as_code_view().expect("v1 code record") });
-            }
-            let pg = page().expect("page size");
-            let segment = lay_out_positions(&members, Kind::Bundle, pg as u64, alloc, |_, row| {
-                Ok(lazy.source_position(ItemKey(row.item), row.site).expect("source position"))
-            })
-            .expect("lay out");
-            let mut memory = Code::map(segment.size as usize).expect("map");
-            let base = memory.base() as u64;
-            let mut image = Image::new(base, pg as u64, alloc).expect("image");
-            let placed = image.append(&segment).expect("append");
-            assert!(placed.outside.is_empty(), "{label}: unexpected native import");
-            memory.write(0, &segment.code).expect("write code");
-            memory.write(segment.relro_at as usize, &segment.relro).expect("write relro");
-            for write in placed.writes.iter() {
-                memory.write((write.at - base) as usize, &write.value.to_le_bytes()).expect("write reloc");
-            }
-            let addr = image.home(Target { space: Space::Func, symbol: walk.symbol(0) }).expect("main");
-            let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
-            assert_eq!(main_fn(), 59, "{label}: native execution returned wrong value");
+            let got = exec_bzcode10_walk(
+                &walk,
+                &store,
+                |item, site| lazy.source_position(item, site).expect("source position"),
+                label,
+            );
+            assert_eq!(got, 59, "{label}: native execution returned wrong value");
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = walk;
@@ -3744,34 +3732,13 @@ pub extern "C" fn main() -> i32 {
         };
         #[cfg(target_arch = "aarch64")]
         {
-            use blaze_code::image::{Image, Kind, Member, lay_out_positions};
-            use blaze_code::record::{Space, Target};
-            use blaze_launch_rt::sys::{Code, page};
-
-            let mut members = blaze_own::Vec::new_in(alloc);
-            for row in 0..walk.len() {
-                assert_eq!(walk.kind(row), RowKind::Instance);
-                let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
-                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record.as_code_view().expect("v1 code record") });
-            }
-            let pg = page().expect("page size");
-            let segment = lay_out_positions(&members, Kind::Bundle, pg as u64, alloc, |_, row| {
-                Ok(lazy.source_position(ItemKey(row.item), row.site).expect("source position"))
-            })
-            .expect("lay out");
-            let mut memory = Code::map(segment.size as usize).expect("map");
-            let base = memory.base() as u64;
-            let mut image = Image::new(base, pg as u64, alloc).expect("image");
-            let placed = image.append(&segment).expect("append");
-            assert!(placed.outside.is_empty(), "{label}: unexpected native import");
-            memory.write(0, &segment.code).expect("write code");
-            memory.write(segment.relro_at as usize, &segment.relro).expect("write relro");
-            for write in placed.writes.iter() {
-                memory.write((write.at - base) as usize, &write.value.to_le_bytes()).expect("write reloc");
-            }
-            let addr = image.home(Target { space: Space::Func, symbol: walk.symbol(0) }).expect("main");
-            let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
-            assert_eq!(main_fn(), 60, "{label}: native execution returned wrong value");
+            let got = exec_bzcode10_walk(
+                &walk,
+                &store,
+                |item, site| lazy.source_position(item, site).expect("source position"),
+                label,
+            );
+            assert_eq!(got, 60, "{label}: native execution returned wrong value");
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = walk;

@@ -171,7 +171,7 @@ fn the_probe_tail_is_inside_the_record_instructions() {
         let frame = walk.touched[0] - walk.sp;
         assert!(frame > u64::from(slot), "a {slot}-byte slot's tail moves `sp` by its frame ({frame})");
         under_a_step(&format!("a {slot}-byte slot"), &walk, walk.sp);
-        record.seal().unwrap_or_else(|why| panic!("a {slot}-byte slot's record does not seal: {why}"));
+        blaze_tier::record::seal(record).unwrap_or_else(|why| panic!("a {slot}-byte slot's record does not seal: {why}"));
     }
     println!("the probe tail lies inside the record's instructions");
 }

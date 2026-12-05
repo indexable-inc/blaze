@@ -35,10 +35,6 @@ pub(crate) fn emit_class(error: &EmitError) -> Box<str> {
         EmitError::PassBrokeVerify { pass, why } => {
             format!("{BUG}: pass `{}` made a function that is not LIR: {}", pass.as_str(), why.rule)
         }
-        // The selector's code not converting into a code record is a bug of that selector.
-        EmitError::SelectorRecord { selector, why } => {
-            format!("{BUG}: selector `{}` made code that is not a code record: {}", selector.as_str(), record_fault_class(why))
-        }
         // The chosen selector refused the function: by the selector, the op where known, and the
         // selector's own reason (a pass inside it failing is still a bug, [`tier_class`]).
         EmitError::Selector { selector, inst: _, op, error } => match op {
@@ -76,17 +72,6 @@ fn tier_class(error: blaze_tier::TierError) -> String {
         blaze_tier::TierError::PassBrokeVerify { tier: _, pass, why } => {
             format!("BUG: pass `{pass}` made a function that is not LIR: {}", why.rule)
         }
-    }
-}
-
-/// A code-record fault as a class: the part, without the offset or target number.
-fn record_fault_class(why: blaze_emit::RecordFault) -> String {
-    match why {
-        blaze_emit::RecordFault::Frame => "its frame word does not decode".to_owned(),
-        blaze_emit::RecordFault::Length { what } => format!("its {what} column is past a record's u32 count"),
-        blaze_emit::RecordFault::OutsideName { target: _ } => "an outside target has no name".to_owned(),
-        blaze_emit::RecordFault::WordTarget { at: _, target: _ } => "a word names a target past the targets".to_owned(),
-        blaze_emit::RecordFault::Reloc { at: _ } => "a relocation is not a pair a record site takes".to_owned(),
     }
 }
 

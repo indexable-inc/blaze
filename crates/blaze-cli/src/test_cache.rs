@@ -25,7 +25,8 @@ use core::fmt::Write as _;
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{INDEX_KEYS_MOST, Lent, LentError, Namespace, ROOT_LIFE_NS};
 use blaze_code::datum::DatumView;
-use blaze_code::record::{CodeView, Space, Symbol as CodeSymbol};
+use blaze_code::record::{Space, Symbol as CodeSymbol};
+use blaze_tier::record::read as read_record;
 use blaze_core::Driver;
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set};
 use blaze_ids::{ContentId, Hasher};
@@ -516,8 +517,8 @@ pub(crate) fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8
     let Ok(view) = EntryView::read(entry) else {
         return false;
     };
-    for idx in 0..view.record.positions() {
-        let pos = view.record.position(idx);
+    for idx in 0..view.record.position_slots() {
+        let pos = view.record.position_slot(idx);
         if !is_closed_item(ItemKey(pos.item), ids) {
             return false;
         }
@@ -1462,7 +1463,7 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     bytes: &'a [u8],
     grant: StdPurityGrant,
 ) -> Result<(), (NotKept, PurityDetail<'a>)> {
-    let Ok(view) = CodeView::read(bytes) else {
+    let Ok(view) = read_record(bytes) else {
         return Err((NotKept::Untraced, PurityDetail::Malformed));
     };
     for i in 0..view.targets() {
@@ -1493,7 +1494,7 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     // Check 4-byte-aligned AArch64 instruction words for raw `svc` syscalls or impure `mrs`
     // system-register reads. Trailing read-only literal data at the end of `view.code()` need not
     // be 4-byte-length-aligned, so `chunks_exact(4)` covers every executable instruction word.
-    if cfg!(target_arch = "aarch64") {
+    if cfg!(target_arch = "aarch64") && !view.is_x86_64() {
         let (chunks, _) = view.code().as_chunks::<4>();
         for &chunk in chunks {
             let inst = u32::from_le_bytes(chunk);
@@ -3825,14 +3826,14 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let build_record = |code: &[u8], outside: Option<&str>| {
-            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(code);
             if let Some(name) = outside {
                 let _ = rec.outside(name);
             }
-            let sealed = rec.seal().expect("seal synthetic CodeRecord");
+            let sealed = blaze_tier::record::seal(rec).expect("seal synthetic bzcode10 record");
             let mut out = Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            blaze_tier::record::encode(&sealed, &mut out);
             out
         };
 
@@ -3865,21 +3866,21 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let ret = [0xc0, 0x03, 0x5f, 0xd6];
         let build_record = |outside: &str| {
-            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret);
             let _ = rec.outside(outside);
-            let sealed = rec.seal().expect("seal CodeRecord");
+            let sealed = blaze_tier::record::seal(rec).expect("seal bzcode10 record");
             let mut out = Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            blaze_tier::record::encode(&sealed, &mut out);
             out
         };
         let build_weak_record = |outside: &str| {
-            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&ret);
             let _ = rec.weak_outside(outside);
-            let sealed = rec.seal().expect("seal weak CodeRecord");
+            let sealed = blaze_tier::record::seal(rec).expect("seal weak bzcode10 record");
             let mut out = Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            blaze_tier::record::encode(&sealed, &mut out);
             out
         };
 
@@ -4117,16 +4118,16 @@ mod tests {
         // Pure `ret` (0xd65f03c0).
         let pure_code = 0xD65F_03C0u32.to_le_bytes();
         let build_record = |name: &str, weak: bool| {
-            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            let mut rec = blaze_tier::record::Emitted::new_in(alloc);
             rec.code.extend_from_slice(&pure_code);
             if weak {
                 let _ = rec.weak_outside(name);
             } else {
                 let _ = rec.outside(name);
             }
-            let sealed = rec.seal().expect("seal synthetic CodeRecord");
+            let sealed = blaze_tier::record::seal(rec).expect("seal synthetic bzcode10 record");
             let mut out = Vec::new_in(alloc);
-            sealed.encode(&mut out);
+            blaze_tier::record::encode(&sealed, &mut out);
             out
         };
         let build_datum = |name: &str, weak: bool| {

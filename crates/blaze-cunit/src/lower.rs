@@ -39,8 +39,9 @@ use core::fmt;
 
 use blaze_code::a64::{ADD64, ADRP, BR_X16, LDR64, read32, write32};
 use blaze_code::datum::{Datum, DatumError, OWN_DATUM, Place, SealedDatum};
-use blaze_code::record::{CodeRecord, LEAST_CODE_ALIGN, MOST_PART_ALIGN, RecordError, Sealed, Site, SiteKind, Space, Symbol, Target, Word};
+use blaze_code::record::{LEAST_CODE_ALIGN, MOST_PART_ALIGN, Space, Symbol, Target, Word};
 use blaze_own::Alloc;
+use blaze_tier::record::{BasicDeclares, Emitted, FormError, Reloc, RelocKind, Sealed, declare, seal};
 
 use crate::key::{UnitKey, global_symbol, local_symbol};
 use crate::split::{Atom, AtomKind, AtomName, Ref, RefKind, RefTo, Shown, Split};
@@ -71,7 +72,7 @@ pub enum LowerError<'s> {
     /// The atom is aligned past a page.
     Align { atom: AtomShown<'s>, align_log2: u8 },
     /// The record refused what was made (a bug of this lowering: the rule it names).
-    Record { atom: AtomShown<'s>, why: RecordError },
+    Record { atom: AtomShown<'s>, why: FormError },
     /// The datum refused what was made.
     Datum { atom: AtomShown<'s>, why: DatumError },
 }
@@ -165,7 +166,7 @@ pub fn lower<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a
 }
 
 /// The record's index of `target`, kept once a target.
-fn target_index(record: &mut CodeRecord<'_>, reach: &Reach<'_>) -> u32 {
+fn target_index(record: &mut Emitted<'_>, reach: &Reach<'_>) -> u32 {
     match *reach {
         Reach::Name(name) => record.outside(name),
         Reach::Atom(target) => record.target(target),
@@ -198,7 +199,7 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
     if atom.align_log2 > MOST_PART_ALIGN {
         return Err(LowerError::Align { atom: shown, align_log2: atom.align_log2 });
     }
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = Emitted::new_in(alloc);
     record.code.extend_from_slice(atom.bytes);
     record.code_align = atom.align_log2.max(LEAST_CODE_ALIGN);
     // One veneer a target, at the code's end, in the order first branched to.
@@ -236,7 +237,8 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
                                 for word in [ADRP_X16, LDR_X16, BR_X16] {
                                     record.code.extend_from_slice(&word.to_le_bytes());
                                 }
-                                record.sites.push(Site { at: v, kind: SiteKind::Load, target: index, addend: 0 });
+                                record.relocs.push(Reloc { at: v, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+                                record.relocs.push(Reloc { at: v + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
                                 veneers.push((target, v));
                                 u64::from(v)
                             }
@@ -274,7 +276,8 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
                     _ => return Err(not(low.at, "an adrp pair across two registers or of two kinds")),
                 }
                 let index = target_index(&mut record, &target);
-                record.sites.push(Site { at: r.at, kind: SiteKind::Load, target: index, addend: 0 });
+                record.relocs.push(Reloc { at: r.at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+                record.relocs.push(Reloc { at: r.at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
                 i += 2;
             }
             RefKind::PageOff12 { .. } | RefKind::GotPageOff12 => return Err(not(r.at, "a low-12 relocation with no adrp before it")),
@@ -282,7 +285,7 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
             RefKind::Abs64 | RefKind::Abs32 | RefKind::Rel32 | RefKind::Rel64 => return Err(not(r.at, "an address written into code")),
             RefKind::Delta32 | RefKind::Delta64 => return Err(not(r.at, "a difference of two addresses")),
             RefKind::GotRel32 | RefKind::GotPcRel32 => return Err(not(r.at, "a pointer to a GOT entry")),
-            RefKind::Plt32 => return Err(not(r.at, "an x86-64 PLT32 call (bzcode01 cunit lowering is arm64-only)")),
+            RefKind::Plt32 => return Err(not(r.at, "an x86-64 PLT32 call (cunit lowering is arm64-only)")),
             RefKind::TlvPage21
             | RefKind::TlvPageOff12
             | RefKind::TlsDescPage21
@@ -298,7 +301,9 @@ fn code<'a, 's>(split: &Split<'s>, unit: UnitKey, n: usize, alloc: Alloc<'a>) ->
             | RefKind::TlsLe32 => return Err(not(r.at, "a thread-local access")),
         }
     }
-    record.seal().map_err(|why| LowerError::Record { atom: shown, why })
+    record.relocs.sort_unstable_by_key(|r| (r.at, r.in_relro));
+    declare(&mut record, &BasicDeclares).map_err(|why| LowerError::Record { atom: shown, why })?;
+    seal(record).map_err(|why| LowerError::Record { atom: shown, why })
 }
 
 /// A data atom's datum.

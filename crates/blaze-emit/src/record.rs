@@ -10,10 +10,11 @@
 
 use core::fmt;
 
-use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, Target, TrapRow, TrapSource, Word};
+use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Target, TrapRow, TrapSource, Word};
 use blaze_lir::Verified;
 use blaze_lir::legalize::LegalizeError;
 use blaze_own::Alloc;
+use blaze_tier::{Emitted, Reloc, RelocKind};
 
 use crate::routines::{Called, RoutinePlaces};
 
@@ -83,7 +84,7 @@ pub fn emit_record<'a>(
     routines: &RoutinePlaces,
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, Called), RecordEmitError> {
+) -> Result<(Emitted<'a>, Called), RecordEmitError> {
     emit_record_up_to(func, names, routines, isa, BULK_INLINE_MOST, alloc).map(|(record, _, called)| (record, called))
 }
 
@@ -97,7 +98,7 @@ pub(crate) fn emit_record_up_to<'a>(
     isa: Isa,
     inline_most: u64,
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
     emit_record_sourced(func, names, routines, isa, inline_most, &[], alloc)
 }
 
@@ -112,10 +113,10 @@ pub(crate) fn emit_record_sourced<'a>(
     inline_most: u64,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
-    // The Reference tier emits AArch64 v1 CodeRecord only; x86-64 emits bzcode10 via Optimizer.
+) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
+    // The Reference tier emits AArch64 bzcode10 only; x86-64 emits bzcode10 via Optimizer.
     if isa.arch == blaze_tier::Arch::X86_64 {
-        let why = "the Reference tier emits AArch64 v1 CodeRecord only; use Optimizer (bzcode10) for x86-64";
+        let why = "the Reference tier emits AArch64 only; use Optimizer (bzcode10) for x86-64";
         return Err(RecordEmitError::Emit(EmitError::Record { why }));
     }
     // Below the entry the pass reads the view; the proof was the entry's to take (D163).
@@ -149,29 +150,34 @@ pub(crate) fn emit_record_sourced<'a>(
         let why = "an address word asked of placement (the record form places none)";
         return Err(RecordEmitError::Emit(EmitError::Record { why }));
     }
-    let mut record = CodeRecord::new_in(alloc);
+    let mut record = Emitted::new_in(alloc);
     record.code.extend_from_slice(&out.bytes);
     record.relro.extend_from_slice(&form.relro);
-    record.positions = form.positions;
+    record.position_slots = form.positions;
     // What each part asks of its placement: the most its data rows' alignments (pass/sites.rs).
     record.code_align = form.code_align;
     record.relro_align = form.relro_align;
     for row in form.sites.iter() {
-        let site = match row.to {
+        match row.to {
             SiteTo::Relro(index) => {
-                Site { at: row.at, kind: SiteKind::Relro, target: NO_TARGET, addend: form.data_at[index as usize] }
+                let addend = i64::from(form.data_at[index as usize]);
+                record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend });
+                record.relocs.push(Reloc {
+                    at: row.at + 4,
+                    in_relro: false,
+                    kind: RelocKind::PageOff12 { scale: 0 },
+                    target: OWN_RELRO,
+                    addend,
+                });
             }
             SiteTo::Import(to) => {
                 let target = target_of(&mut record, names, to, 0)?;
-                let kind = match row.call {
-                    true => SiteKind::Call,
-                    false => SiteKind::Load,
-                };
-                Site { at: row.at, kind, target, addend: 0 }
+                record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+                record.relocs.push(Reloc { at: row.at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
             }
-        };
-        record.sites.push(site);
+        }
     }
+    record.relocs.sort_unstable_by_key(|r| (r.at, r.in_relro));
     for row in form.words.iter() {
         let target = match row.to {
             WordTo::OwnCode => OWN_CODE,
@@ -194,7 +200,7 @@ pub(crate) fn emit_record_sourced<'a>(
 
 /// The index of `to` among `record`'s targets (added again each time: `seal` merges equal
 /// targets), for a site (`addend` 0) or a word holding its address plus `addend`.
-fn target_of(record: &mut CodeRecord<'_>, names: &dyn Names, to: RelocTo, addend: i64) -> Result<u32, RecordEmitError> {
+fn target_of(record: &mut Emitted<'_>, names: &dyn Names, to: RelocTo, addend: i64) -> Result<u32, RecordEmitError> {
     let (of, space) = match to {
         // The C library's or the compiler runtime's: the record keeps the name for `dlsym`.
         RelocTo::Routine(routine) => return Ok(record.outside(routine.symbol())),

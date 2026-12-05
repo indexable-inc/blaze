@@ -22,28 +22,34 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
-use blaze_export::{Entry, Function, Panic, Platform, ProgramIn, Tier, export};
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_export::{Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_tier::record::{BasicDeclares, Emitted, RecordView, Reloc, RelocKind, declare, encode, read as read_rec, seal};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
-fn rec<'a>(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> AVec<'a, u8> {
+    let mut r = Emitted::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
-    for &(at, kind, target) in sites {
+    for &(at, target) in sites {
         let index = r.target(target);
-        r.sites.push(Site { at, kind, target: index, addend: 0 });
+        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
     for &(at, name) in outside {
         let index = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: index, addend: 0 });
+        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+    }
+    if let Err(error) = declare(&mut r, &BasicDeclares) {
+        panic!("the smoke program's record failed declare: {error}");
     }
     let mut out = Vec::new_in(alloc);
-    match r.seal() {
-        Ok(sealed) => sealed.encode(&mut out),
+    match seal(r) {
+        Ok(sealed) => encode(&sealed, &mut out),
         Err(error) => panic!("the smoke program's record is not a record: {error}"),
     }
     out
@@ -77,23 +83,23 @@ fn main() -> ExitCode {
             0xA9BF_7BFD, 0x9100_03FD, 0x9000_0010, 0xF940_0210, 0xD63F_0200, 0x9000_0010, 0xF940_0210, 0xD63F_0200, 0xA8C1_7BFD,
             0xD65F_03C0,
         ],
-        &[(8, SiteKind::Call, func("second"))],
+        &[(8, func("second"))],
         &[(20, "exit")],
         alloc,
     );
     // mov w0, #42; ret.
     let second = rec(&[0x5280_0540, 0xD65F_03C0], &[], &[], alloc);
-    fn read(bytes: &[u8]) -> CodeView<'_> {
-        match CodeView::read(bytes) {
+    fn read(bytes: &[u8]) -> RecordView<'_> {
+        match read_rec(bytes) {
             Ok(view) => view,
             Err(error) => panic!("the smoke program's record does not read: {error}"),
         }
     }
     let functions = [
-        Function { symbol: Symbol::of_name("main"), record: read(&main), tier: Tier::Fast },
-        Function { symbol: Symbol::of_name("second"), record: read(&second), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("main"), record: read(&main), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("second"), record: read(&second), tier: Tier::Fast },
     ];
-    let program = ProgramIn {
+    let program = RecordsProgramIn {
         name: "export-smoke",
         functions: &functions,
         data: &[],
@@ -110,7 +116,7 @@ fn main() -> ExitCode {
         producer: None,
     };
     let mut file = Vec::new_in(alloc);
-    let exported = match export(&program, platform, &mut file, alloc) {
+    let exported = match export_records(&program, platform, &mut file, alloc) {
         Ok(exported) => exported,
         Err(error) => {
             eprintln!("export_smoke: {error}");

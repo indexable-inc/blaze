@@ -11,7 +11,8 @@
 
 use blaze_code::a64::adrp_ldr_target;
 use blaze_code::datum::{Datum, OWN_DATUM, Place};
-use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol, Target, Word};
+use blaze_code::record::{Space, Symbol, Target, Word};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 use blaze_launch::wire::data::Datum as Told;
 use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
 use blaze_launch::wire::{List, RecordId};
@@ -43,15 +44,17 @@ const HELLO: &[u8; 16] = b"Hello, world!\n\0\0";
 
 /// `f`: `adrp x0, S@PAGE; ldr x0, [x0, S@PAGEOFF]; ret`: `S`'s address in `x0`.
 fn code(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X0, LDR_X0, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let s = r.target(Target { space: Space::Static, symbol: S });
-    r.sites.push(Site { at: 0, kind: SiteKind::Load, target: s, addend: 0 });
-    let sealed = r.seal().expect("the record seals");
+    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: s, addend: 0 });
+    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: s, addend: 0 });
+    declare(&mut r, &BasicDeclares).expect("the record declares");
+    let sealed = seal(r).expect("the record seals");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     out
 }
 
@@ -436,15 +439,17 @@ const U: Symbol = Symbol([0x55; 32]);
 /// `h`: `adrp x0, V@PAGE; ldr x0, [x0, V@PAGEOFF]; ret`: `V`'s address in `x0`, as a `&dyn`'s
 /// metadata is made.
 fn vtable_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X0, LDR_X0, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let v = r.target(Target { space: Space::Vtable, symbol: V });
-    r.sites.push(Site { at: 0, kind: SiteKind::Load, target: v, addend: 0 });
-    let sealed = r.seal().expect("the record seals");
+    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: v, addend: 0 });
+    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: v, addend: 0 });
+    declare(&mut r, &BasicDeclares).expect("the record declares");
+    let sealed = seal(r).expect("the record seals");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     out
 }
 
@@ -498,17 +503,20 @@ const LDR_X1: u32 = 0xF940_0021;
 /// `g`: the access sequence's two loads, `adrp x0, DESC; ldr x0, [x0, DESC]` (the descriptor's
 /// address) and `adrp x1, N; ldr x1, [x1, N]` (`N`'s index), then `ret`.
 fn tls_code(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X0, LDR_X0, ADRP_X1, LDR_X1, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let desc = r.target(Target { space: Space::Static, symbol: DESC });
     let n = r.target(Target { space: Space::Tls, symbol: N });
-    r.sites.push(Site { at: 0, kind: SiteKind::Load, target: desc, addend: 0 });
-    r.sites.push(Site { at: 8, kind: SiteKind::Load, target: n, addend: 0 });
-    let sealed = r.seal().expect("the record seals");
+    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: desc, addend: 0 });
+    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: desc, addend: 0 });
+    r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: n, addend: 0 });
+    r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: n, addend: 0 });
+    declare(&mut r, &BasicDeclares).expect("the record declares");
+    let sealed = seal(r).expect("the record seals");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     out
 }
 

@@ -8,37 +8,22 @@
 use blaze_own::{AString, AVec, Alloc, CollectIn, Vec, format_in, vec_in};
 
 use crate::eh::{self, EhError, Placed};
-use crate::record::{CodeRecord, CodeView, Pad};
+use crate::record::Pad;
 use crate::unwind::{self, Action, Frame, Row, UnwindError};
 
-const NOP: u32 = 0xd503_201f;
 const ENTRY_AT: u64 = 0x7000_0000;
 const CODE_AT: u64 = 0x1_0000_4000;
 const PERSONALITY: u64 = 0x1_0000_0100;
 
-fn encoded(insts: u32, frame: Frame, rows: &[Row], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
-    for _ in 0..insts {
-        r.code.extend_from_slice(&NOP.to_le_bytes());
+/// Encodes raw 16-byte LE pad rows (the exact section layout of `bzcode10` `ROWS`).
+fn encode_raw_pads(pads: &[Pad], alloc: Alloc<'static>) -> AVec<'static, u8> {
+    let mut out = Vec::with_capacity_in(pads.len() * 16, alloc);
+    for p in pads {
+        out.extend_from_slice(&p.start.to_le_bytes());
+        out.extend_from_slice(&p.len.to_le_bytes());
+        out.extend_from_slice(&p.landing.to_le_bytes());
+        out.extend_from_slice(&p.action.to_le_bytes());
     }
-    unwind::fill(&mut r, frame, rows).unwrap();
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
-    out
-}
-
-/// A record's bytes with its rows written as raw pads, unchecked (to plant broken rows).
-fn raw(insts: u32, word: u32, pads: &[Pad], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
-    for _ in 0..insts {
-        r.code.extend_from_slice(&NOP.to_le_bytes());
-    }
-    r.frame = word;
-    for &p in pads {
-        r.pads.push(p);
-    }
-    let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
     out
 }
 
@@ -51,49 +36,36 @@ fn row(start: u32, landing: u32, action: Action) -> Row {
 fn rows_round_trip_and_every_break_is_refused() {
     let alloc = blaze_own::testing::heap().alloc();
     let frame = Frame { x_pairs: 0b10001, d_pairs: 0b0010 };
-    let rows = [row(40, 0, Action::Continue), row(24, 60, Action::Cleanup), row(48, 64, Action::Catch)];
-    let bytes = encoded(24, frame, &rows, alloc);
-    let view = CodeView::read(&bytes).unwrap();
-    let read = unwind::read(view).unwrap();
+    let rows = [row(24, 60, Action::Cleanup), row(40, 0, Action::Continue), row(48, 64, Action::Catch)];
+    let pads: AVec<'static, Pad> = rows.iter().map(|r| r.pad()).collect_in(alloc);
+    let raw_bytes = encode_raw_pads(&pads, alloc);
+    let read = unwind::from_raw_rows(Some(frame), &raw_bytes, 24 * 4, false).unwrap();
     assert_eq!(read.frame(), Some(frame));
     let back: AVec<'static, Row> = (0..read.rows()).map(|i| read.row(i)).collect_in(alloc);
-    // Sealed: sorted by start.
-    assert_eq!(back, [rows[1], rows[0], rows[2]]);
+    assert_eq!(back, rows);
     assert_eq!(Frame::of_word(frame.word().unwrap()).unwrap(), Some(frame));
 
     assert_eq!(Frame::of_word(0x2000_0000), Err(UnwindError::FrameForm { word: 0x2000_0000, form: 2 }));
     assert_eq!(Frame::of_word(0x1000_0020), Err(UnwindError::FrameBits { word: 0x1000_0020 }));
     assert!(matches!(Frame { x_pairs: 0x20, d_pairs: 0 }.word(), Err(UnwindError::FrameBits { .. })));
 
-    let word = Frame::PLAIN.word().unwrap();
     let pad = |start, len, landing, action| Pad { start, len, landing, action };
-    let cases: [(u32, AVec<'static, Pad>, UnwindError); 8] = [
-        (0, vec_in![alloc; pad(8, 4, 0, 0)], UnwindError::PadsWithoutFrame { pads: 1 }),
-        (word, vec_in![alloc; pad(8, 4, 16, 9)], UnwindError::PadAction { start: 8, action: 9 }),
-        (word, vec_in![alloc; pad(8, 0, 0, 0)], UnwindError::PadShape { start: 8, len: 0 }),
-        (word, vec_in![alloc; pad(10, 4, 0, 0)], UnwindError::PadShape { start: 10, len: 4 }),
-        (word, vec_in![alloc; pad(4, 4, 0, 0)], UnwindError::PadInPrologue { start: 4, prologue: 8 }),
-        (word, vec_in![alloc; pad(8, 8, 0, 0), pad(12, 4, 0, 0)], UnwindError::PadsOverlap { start: 12 }),
-        (word, vec_in![alloc; pad(8, 4, 0, 1)], UnwindError::PadLanding { start: 8, landing: 0, action: Action::Cleanup }),
-        (word, vec_in![alloc; pad(8, 4, 16, 0)], UnwindError::PadLanding { start: 8, landing: 16, action: Action::Continue }),
+    let cases: [(Option<Frame>, AVec<'static, Pad>, UnwindError); 8] = [
+        (None, vec_in![alloc; pad(8, 4, 0, 0)], UnwindError::PadsWithoutFrame { pads: 1 }),
+        (Some(Frame::PLAIN), vec_in![alloc; pad(8, 4, 16, 9)], UnwindError::PadAction { start: 8, action: 9 }),
+        (Some(Frame::PLAIN), vec_in![alloc; pad(8, 0, 0, 0)], UnwindError::PadShape { start: 8, len: 0 }),
+        (Some(Frame::PLAIN), vec_in![alloc; pad(10, 4, 0, 0)], UnwindError::PadShape { start: 10, len: 4 }),
+        (Some(Frame::PLAIN), vec_in![alloc; pad(4, 4, 0, 0)], UnwindError::PadInPrologue { start: 4, prologue: 8 }),
+        (Some(Frame::PLAIN), vec_in![alloc; pad(8, 8, 0, 0), pad(12, 4, 0, 0)], UnwindError::PadsOverlap { start: 12 }),
+        (Some(Frame::PLAIN), vec_in![alloc; pad(8, 4, 0, 1)], UnwindError::PadLanding { start: 8, landing: 0, action: Action::Cleanup }),
+        (Some(Frame::PLAIN), vec_in![alloc; pad(8, 4, 16, 0)], UnwindError::PadLanding { start: 8, landing: 16, action: Action::Continue }),
     ];
-    for (word, pads, want) in &cases {
-        let bytes = raw(8, *word, pads, alloc);
-        let got = unwind::read(CodeView::read(&bytes).unwrap()).err();
+    for (frame, pads, want) in &cases {
+        let bytes = encode_raw_pads(pads, alloc);
+        let got = unwind::from_raw_rows(*frame, &bytes, 8 * 4, false).err();
         assert_eq!(got, Some(*want), "rows {pads:?}");
     }
     println!("unwind rows: frame and 3 rows back as written; 3 broken words and {} broken rows refused", cases.len());
-}
-
-/// Prints `unwind rows: every one of N cuts of an encoded record refused`.
-#[test]
-fn every_cut_is_refused() {
-    let alloc = blaze_own::testing::heap().alloc();
-    let bytes = encoded(16, Frame::PLAIN, &[row(12, 40, Action::Cleanup), row(20, 0, Action::Continue)], alloc);
-    for cut in 0..bytes.len() {
-        assert!(CodeView::read(&bytes[..cut]).is_err(), "a record cut at {cut} of {} bytes was read", bytes.len());
-    }
-    println!("unwind rows: every one of {} cuts of an encoded record refused", bytes.len());
 }
 
 // The reader: DWARF 5 section 6.4 and the LSB's `.eh_frame`, then `find_eh_action`'s steps.
@@ -154,7 +126,8 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     }
     let code_align = r.uleb();
     let data_align = r.sleb();
-    assert_eq!(r.uleb(), 30, "return address register");
+    let ret_reg = r.uleb();
+    assert!(ret_reg == 30 || ret_reg == 16, "unexpected return address register {ret_reg}");
     assert_eq!(aug[0], b'z');
     let aug_len = r.uleb() as usize;
     let aug_end = r.at + aug_len;
@@ -308,8 +281,7 @@ fn expected(row: Row) -> Found {
 /// finds `Terminate`. Gives the first mismatch.
 fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u32]) -> Result<AVec<'static, u8>, AString<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
-    let bytes = encoded(insts, frame, planted, alloc);
-    let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
+    let read = unwind::of_rows(Some(frame), planted, insts * 4).unwrap();
     let mut out = Vec::new_in(alloc);
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
     let made = eh::entry(&read, placed, &mut out).unwrap();
@@ -340,8 +312,7 @@ fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u3
 fn three_functions_read_back() {
     let alloc = blaze_own::testing::heap().alloc();
     // One: a frame and no pads: `zR`, no personality, no LSDA.
-    let bytes = encoded(8, Frame::PLAIN, &[], alloc);
-    let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
+    let read = unwind::of_rows(Some(Frame::PLAIN), &[], 8 * 4).unwrap();
     let mut out = Vec::new_in(alloc);
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: None };
     let made = eh::entry(&read, placed, &mut out).unwrap();
@@ -367,13 +338,33 @@ fn three_functions_read_back() {
     assert_eq!((body.cfa, &body.saved[..]), ((29, 16), &want[..]));
 
     // No frame, no entry; a landing with no routine, refused.
-    let bytes = raw(4, 0, &[], alloc);
-    let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
+    let read = unwind::of_rows(None, &[], 4 * 4).unwrap();
     assert_eq!(eh::entry(&read, placed, &mut out), Err(EhError::NoFrame));
-    let bytes = encoded(16, Frame::PLAIN, &[row(20, 40, Action::Cleanup)], alloc);
-    let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
+    let one_row = [row(20, 40, Action::Cleanup)];
+    let read = unwind::of_rows(Some(Frame::PLAIN), &one_row, 16 * 4).unwrap();
     assert_eq!(eh::entry(&read, placed, &mut out), Err(EhError::NoPersonality));
     println!("eh: 3 functions' CIE, FDE and LSDA read back as the personality reads them");
+}
+
+#[test]
+fn x86_64_eh_entry_encodes_sysv_amd64_cfa_and_lsda() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // Saved rbx (bit 0) + r12 (bit 1): prologue is push rbp (1) + mov rbp,rsp (3) + push rbx (1) + push r12 (2) = 7 bytes.
+    let frame = Frame { x_pairs: 0b00011, d_pairs: 0 };
+    assert_eq!(frame.x64_prologue(), 7);
+    let rows = [Row { start: 7, len: 5, landing: 19, action: Action::Cleanup }];
+    let u = unwind::of_rows_x86_64(Some(frame), &rows, 32).unwrap();
+    let mut out = Vec::new_in(alloc);
+    let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
+    let made = eh::entry(&u, placed, &mut out).unwrap();
+    let entry_state = unwind_at(&out, CODE_AT);
+    assert_eq!((entry_state.cfa, &entry_state.saved[..]), ((7, 8), &[(16, -8)][..]));
+    let after_push_rbp = unwind_at(&out, CODE_AT + 1);
+    assert_eq!((after_push_rbp.cfa, &after_push_rbp.saved[..]), ((7, 16), &[(6, -16), (16, -8)][..]));
+    let body = unwind_at(&out, CODE_AT + 7);
+    assert_eq!((body.cfa, &body.saved[..]), ((6, 16), &[(3, -24), (6, -16), (12, -32), (16, -8)][..]));
+    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + at as u64));
+    assert_eq!(find_action(&out, body.lsda.unwrap(), CODE_AT, CODE_AT + 12), Found::Cleanup(CODE_AT + 19));
 }
 
 /// Prints `eh: a pad one instruction late is caught: the call at 20 finds Terminate, not Cleanup(..)`.

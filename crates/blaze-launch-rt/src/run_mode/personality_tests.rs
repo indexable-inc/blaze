@@ -15,8 +15,9 @@
 //! that fn's entry thunk.
 
 use blaze_code::eh::EhError;
-use blaze_code::record::{CodeRecord, Pad, Site, SiteKind, Space, Symbol, Target};
-use blaze_code::unwind::{Action, Frame};
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::unwind::{Action, Frame, Row};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
 use blaze_launch::wire::{List, RecordId};
 use blaze_launch::{Slot, Thread, Tier};
@@ -53,17 +54,19 @@ const ABSPTR: u8 = 0x00;
 /// at the `ret` at 12 as a cleanup (what blaze-build's `call_unwinding` makes for a call with a
 /// value live across it).
 fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let g = r.target(Target { space: Space::Func, symbol: G });
-    r.sites.push(Site { at: 0, kind: SiteKind::Call, target: g, addend: 0 });
-    r.frame = Frame::PLAIN.word().expect("the plain frame has a word");
-    r.pads.push(Pad { start: 8, len: 4, landing: 12, action: Action::Cleanup.code() });
-    let sealed = r.seal().expect("the record seals");
+    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: g, addend: 0 });
+    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: g, addend: 0 });
+    r.unwind_frame = Some(Frame::PLAIN);
+    r.unwind.push(Row { start: 8, len: 4, landing: 12, action: Action::Cleanup });
+    declare(&mut r, &BasicDeclares).expect("the record declares");
+    let sealed = seal(r).expect("the record seals");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     out
 }
 

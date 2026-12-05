@@ -28,7 +28,7 @@
 //! as byte ranges in the item's text, values by LIR index. Sorted at the boundary (rule 25), as
 //! each row's documentation says; the seal refuses an unsorted list by name.
 
-use blaze_code::record::{LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, Pad, PositionRow, Symbol, Target, TrapRow, Word};
+use blaze_code::record::{LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, Pad, PositionRow, Space, Symbol, Target, TrapRow, Word};
 use blaze_code::unwind::{Frame, Row};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_run::InstanceKey;
@@ -39,17 +39,31 @@ use crate::Reg;
 mod declared;
 mod form;
 mod place;
-mod v1;
 
 pub use declared::{Declare, Declared, DeclaredKind, DeclaredRow, Declares, declare};
-pub use form::{FormError, MAGIC, RecordView, Sealed, encode, read, seal, seal_x86_64};
-pub use place::{calls, page_offset, place, place_resolved};
-pub use v1::from_v1;
+pub use form::{FLAG_X86_64, FormError, MAGIC, RecordView, Sealed, encode, read, seal, seal_x86_64};
+pub use place::{calls, page_offset, place, place_resolved, trap_at};
 
 #[cfg(test)]
 mod declared_tests;
 #[cfg(test)]
 mod form_tests;
+
+/// Minimal [`Declares`] for standalone records (C atoms, synthetic stubs, start records, tests)
+/// whose in-program targets carry no Rust `InstanceKey` metadata.
+pub struct BasicDeclares;
+
+impl Declares for BasicDeclares {
+    fn declared(&self, t: Target) -> Option<Declare<'_>> {
+        match t.space {
+            Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 0, name: b"fn" }),
+            Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 0, name: &[] }),
+            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"vt" }),
+            Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 0, name: &[] }),
+            Space::Outside | Space::WeakOutside => None,
+        }
+    }
+}
 
 /// A relocation's kind: what instruction field or data word it completes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -198,6 +212,9 @@ pub struct Emitted<'a> {
     /// so no line or column is in a record's bytes or key. In any order; the seal sorts them by
     /// (part, offset).
     pub position_slots: AVec<'a, PositionRow>,
+    /// Whether this record holds variable-length System V AMD64 (`x86_64`) machine code.
+    /// When `true`, [`seal`] sets [`FLAG_X86_64`] automatically even for zero-reloc leaf records.
+    pub is_x86_64: bool,
 }
 
 impl<'a> Emitted<'a> {
@@ -226,7 +243,38 @@ impl<'a> Emitted<'a> {
             relro_align: LEAST_RELRO_ALIGN,
             traps: Vec::new_in(alloc),
             position_slots: Vec::new_in(alloc),
+            is_x86_64: false,
         }
+    }
+
+    /// Appends `target` and returns its index (equal targets are merged by [`seal`]).
+    pub fn target(&mut self, target: Target) -> u32 {
+        let idx = self.targets.len() as u32;
+        self.targets.push(target);
+        idx
+    }
+
+    /// Appends a strong `Space::Outside` target for C symbol `name`, recording its text, and
+    /// returns its target index.
+    pub fn outside(&mut self, name: &str) -> u32 {
+        self.outside_in_space(name, Space::Outside)
+    }
+
+    /// Appends a weak `Space::WeakOutside` target for C symbol `name`, recording its text, and
+    /// returns its target index.
+    pub fn weak_outside(&mut self, name: &str) -> u32 {
+        self.outside_in_space(name, Space::WeakOutside)
+    }
+
+    fn outside_in_space(&mut self, name: &str, space: Space) -> u32 {
+        let symbol = Symbol::of_name(name);
+        if !self.names.iter().any(|&(s, _, _)| s == symbol) {
+            let at = self.text.len() as u32;
+            let len = name.len() as u32;
+            self.text.extend_from_slice(name.as_bytes());
+            self.names.push((symbol, at, len));
+        }
+        self.target(Target { space, symbol })
     }
 
     /// Header `header`'s live values; `None` when its range is past `live` (a malformed map,
