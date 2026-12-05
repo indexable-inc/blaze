@@ -22032,7 +22032,7 @@ mod tests {
         // 3. `blaze.a64.sha256h` requires `Machine::SHA2` (refused without, accepted with).
         {
             let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
-            let mut b: Builder<_, Full> = Builder::new_in(32, alloc);
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);

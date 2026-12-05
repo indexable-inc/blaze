@@ -7709,7 +7709,7 @@ mod tests {
             }
         }
 
-        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: false, os: blaze_emit::Os::Linux });
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: Arch::X86_64, lse: false, os: blaze_emit::Os::Linux });
         opts.machine = Machine { arch: Arch::X86_64, os: TierOs::Linux, features: 0 };
         let cache = SingleCache(encoded_r0.as_slice());
         let mut builder = UnusedBuilder;

@@ -144,6 +144,19 @@ fn open_blaze_home_dir(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Option<Dir<ReadWr
     fs.home(cx, home, &rel).ok()
 }
 
+#[derive(Clone, Copy)]
+enum EnvIgnore {
+    UnreadableUserHome,
+}
+
+impl bstd::error::Why for EnvIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            EnvIgnore::UnreadableUserHome => "unreadable-user-home: fall back to relative .blaze display path when user home env var cannot be decoded",
+        }
+    }
+}
+
 fn blaze_home_path_str<'a>(env: Option<&Env>, arena: blaze_own::Arena<'a>) -> &'a str {
     if let Some(bh) = read_opt_env(env, blaze_paths::env_vars::BLAZE_HOME) {
         return arena.put_str(bh.trim_end_matches('/'));
@@ -156,7 +169,7 @@ fn blaze_home_path_str<'a>(env: Option<&Env>, arena: blaze_own::Arena<'a>) -> &'
             return s.into_str();
         }
         Ok(_) => {}
-        Err(e) => bstd::error::ignored(e),
+        Err(e) => bstd::error::ignored(e, EnvIgnore::UnreadableUserHome),
     }
     ".blaze"
 }

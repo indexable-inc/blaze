@@ -1193,7 +1193,10 @@ mod tests {
             assert!(parsed.abi() == abi, "ABI mismatch for {raw}");
             assert!(parsed.object_format() == format, "object format mismatch for {raw}");
 
-            let resolved = TargetTriple::resolve(Some(raw)).expect("resolve explicit triple");
+            let resolved = match TargetTriple::resolve(Some(raw)) {
+                Ok(t) => t,
+                Err(e) => panic!("resolve explicit triple {raw}: {e}"),
+            };
             assert!(resolved == expected, "resolved triple mismatch for {raw}");
 
             let desc = target_desc_for(parsed, "unwind", &[("feature", Some("cross"))], alloc);
@@ -1222,12 +1225,36 @@ mod tests {
 
         // Default (`None`) and `"native"` resolve to host triple; unknown triple fails loudly.
         if let Some(host) = TargetTriple::host() {
-            assert!(TargetTriple::resolve(None).expect("default host") == host);
-            assert!(TargetTriple::resolve(Some("native")).expect("native alias") == host);
+            let def = match TargetTriple::resolve(None) {
+                Ok(t) => t,
+                Err(e) => panic!("default host: {e}"),
+            };
+            let nat = match TargetTriple::resolve(Some("native")) {
+                Ok(t) => t,
+                Err(e) => panic!("native alias: {e}"),
+            };
+            assert!(def == host);
+            assert!(nat == host);
             assert!(host.is_host());
             assert_eq!(super::TRIPLE, host.as_str());
         }
+        #[derive(Clone, Copy)]
+        enum TestIgnore {
+            ExpectedUnknownTripleRefusal,
+        }
+        impl bstd::error::Why for TestIgnore {
+            fn id(self) -> &'static str {
+                match self {
+                    TestIgnore::ExpectedUnknownTripleRefusal => {
+                        "expected-unknown-triple-refusal: test asserts unsupported --target triple is refused"
+                    }
+                }
+            }
+        }
         assert!(TargetTriple::parse("riscv64-unknown-linux-gnu").is_none());
-        assert!(TargetTriple::resolve(Some("riscv64-unknown-linux-gnu")).is_err());
+        match TargetTriple::resolve(Some("riscv64-unknown-linux-gnu")) {
+            Ok(unexpected) => panic!("expected unknown triple refusal, got {}", unexpected.as_str()),
+            Err(e) => bstd::error::ignored(e, TestIgnore::ExpectedUnknownTripleRefusal),
+        }
     }
 }
