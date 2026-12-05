@@ -943,6 +943,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.renew_root(name, life_ns, now)
     }
 
+    /// Whether any root edits or fresh-shortcut relied roots are currently staged for the next
+    /// commit transaction ([`Plain::has_pending_roots`]).
+    pub fn has_pending_roots(&self) -> bool {
+        self.core.has_pending_roots()
+    }
+
     /// O(segments + roots + retired) check of whether compaction or GC housekeeping is due at
     /// `now_ns` ([`Plain::needs_housekeeping`]).
     pub fn needs_housekeeping(&self, now_ns: u64) -> bool {

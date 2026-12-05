@@ -518,7 +518,7 @@ pub enum InputWhy {
 impl core::fmt::Display for InputWhy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            InputWhy::Absent => f.write_str("the store holds no record at its key"),
+            InputWhy::Absent => f.write_str("the store holds no record at its key (run `blaze clean` if an older blaze version left a damaged cached answer)"),
             InputWhy::Malformed(error) => write!(f, "its record is not one: {error}"),
             InputWhy::Shape => f.write_str("its record is a shape, with no payload"),
             InputWhy::Graph(error) => write!(f, "{error}"),
