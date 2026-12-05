@@ -115,7 +115,9 @@ source_dirs=()
 manifest_files=()
 while IFS= read -r path_pkg; do
   [ -n "$path_pkg" ] || continue
-  dir=$(printf '%s\n' "$pkg_map" | awk -F'\t' -v p="$path_pkg" '$1 == p { print $2; exit }')
+  dir=$(printf '%s\n' "$pkg_map" | awk -F'\t' -v p="$path_pkg" '$1 == p && !found { print $2; found = 1 }')
+  # (awk reads to the end: an early `exit` closed the pipe under `printf`, and pipefail turned
+  # that SIGPIPE into an exit of 141 whenever the map outran the pipe buffer.)
   [ -n "$dir" ] && [ -d "$dir" ] || die "unchecksummed package '$path_pkg' in $pkg's Cargo.lock closure has no Cargo.toml under scripts/, scripts/release/, crates/**/, apps/**/, or vendor/*/"
   source_dirs+=("$dir")
   manifest_files+=("$dir/Cargo.toml")

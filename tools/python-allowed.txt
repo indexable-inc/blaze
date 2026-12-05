@@ -10,7 +10,6 @@ crates/harness/scripts/cef.py
 crates/harness/vendor/hyperion-ecs-sys/gen-bindings.py
 docs/brand/fire/gen.py
 docs/brand/fire/icon.py
-tools/toolchain_pins.py
 library/compiler-builtins/ci/ci-util.py
 library/compiler-builtins/etc/update-api-list.py
 site/flecs/build.py
@@ -19,9 +18,7 @@ site/renderer/fetch.py
 tools/ast_views.py
 tools/astlog/scan.py
 tools/cpus.py
-tools/hot_lint.py
-tools/solver_sync.py
-tools/test_solver_sync.py
+tools/toolchain_pins.py
 tools/typed-input/src/typed_input/__init__.py
 tools/unicode/casefold.py
 tools/vendor/sync.py
