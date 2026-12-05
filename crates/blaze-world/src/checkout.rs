@@ -54,11 +54,16 @@ impl Tree for Checkout {
         if path.split('/').any(|part| part == ".." || part == ".") {
             return Found::Absent;
         }
-        let bytes: StdBox<[u8]> = match std::fs::read(self.root.join(path)) {
+        let full = self.root.join(path);
+        let bytes: StdBox<[u8]> = match std::fs::read(&full) {
             Ok(bytes) => bytes.into_boxed_slice(),
             Err(error) => {
                 return match error.kind() {
                     ErrorKind::NotFound | ErrorKind::IsADirectory | ErrorKind::NotADirectory => Found::Absent,
+                    // On Windows, `CreateFileW` on a directory without `FILE_FLAG_BACKUP_SEMANTICS`
+                    // returns `ERROR_ACCESS_DENIED` (`PermissionDenied`) rather than `IsADirectory`.
+                    #[cfg(windows)]
+                    ErrorKind::PermissionDenied if full.is_dir() => Found::Absent,
                     _ => {
                         let mut failed = self.failed.lock();
                         failed.push(StdBox::new(Failed { path: StdBox::from(path), error }));
