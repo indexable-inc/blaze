@@ -1793,7 +1793,7 @@ pub extern "C" fn __rust_enable_lse() {}
             match walk.kind(r) {
                 blaze_ladder::body_ids::RowKind::Instance => {
                     let view = blaze_ladder::code_records::EntryView::read(entry_bytes).expect("entry view");
-                    exported_fns.push(blaze_export::Function { symbol: sym, record: view.record, tier: blaze_export::Tier::Fast });
+                    exported_fns.push(blaze_export::Function { symbol: sym, record: view.record.as_code_view().expect("v1 code record"), tier: blaze_export::Tier::Fast });
                 }
                 blaze_ladder::body_ids::RowKind::Static => {
                     let se = blaze_ladder::code_records::statics::StaticEntryView::read(entry_bytes).expect("static entry");

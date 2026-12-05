@@ -238,4 +238,43 @@ mod tests {
             [Word::Head("try"), Word::Head("usize"), Word::Head("MAX")],
         );
     }
+
+    /// Raw identifiers in tails, chained/method turbofish, qualified `Self`, nested blocks,
+    /// module qualifiers, and comments around `::` / `.` all classify path heads vs tails
+    /// accurately, and `anon::named` / `anon::self_typed` agree with them.
+    #[test]
+    fn raw_tails_turbofish_self_and_nested_blocks() {
+        use super::super::anon::{Named, named, self_typed};
+        use blaze_typeck::Name;
+
+        assert_eq!(all("usize::r#MAX"), [Word::Head("usize"), Word::Tail("MAX")]);
+        assert_eq!(all("x.r#MAX"), [Word::Head("x"), Word::Tail("MAX")]);
+        assert_eq!(all("Vec::<MAX>::new()"), [Word::Head("Vec"), Word::Head("MAX"), Word::Tail("new")]);
+        assert_eq!(all("x.foo::<N>()"), [Word::Head("x"), Word::Tail("foo"), Word::Head("N")]);
+        assert_eq!(all("foo::<{ N + 1 }>()"), [Word::Head("foo"), Word::Head("N"), Word::Number("1")]);
+        assert_eq!(all("usize::/* c */MAX"), [Word::Head("usize"), Word::Tail("MAX")]);
+        assert_eq!(all("x . /* c */ MAX"), [Word::Head("x"), Word::Tail("MAX")]);
+        assert_eq!(all("a:/* c */:N"), [Word::Head("a"), Word::Head("N")]);
+        assert_eq!(all("0..=usize::MAX"), [Word::Number("0"), Word::Head("usize"), Word::Tail("MAX")]);
+        assert_eq!(all("1..MAX"), [Word::Number("1"), Word::Head("MAX")]);
+        assert_eq!(all("self::MAX"), [Word::Head("self"), Word::Tail("MAX")]);
+        assert_eq!(all("crate::MAX"), [Word::Head("crate"), Word::Tail("MAX")]);
+        assert_eq!(all("super::MAX"), [Word::Head("super"), Word::Tail("MAX")]);
+
+        let max_param = [(Name::of("MAX"), 0u32)];
+        let ed = Edition::Edition2024;
+        assert_eq!(named(ed, "usize::MAX", &max_param), Named { self_ty: false, param: false });
+        assert_eq!(named(ed, "usize::r#MAX", &max_param), Named { self_ty: false, param: false });
+        assert_eq!(named(ed, "r#MAX", &max_param), Named { self_ty: false, param: true });
+        assert_eq!(named(ed, "Self::MAX", &max_param), Named { self_ty: true, param: false });
+        assert_eq!(named(ed, "<Self as Tr>::MAX", &max_param), Named { self_ty: true, param: false });
+        assert_eq!(named(ed, "Vec::<MAX>::new()", &max_param), Named { self_ty: false, param: true });
+        assert_eq!(named(ed, "{ let x = 1; usize::MAX }", &max_param), Named { self_ty: false, param: false });
+        assert_eq!(named(ed, "{ const A: usize = 1; A + MAX }", &max_param), Named { self_ty: false, param: true });
+
+        assert!(self_typed(ed, r#""1".len()"#));
+        assert!(self_typed(ed, "usize::MAX"));
+        assert!(!self_typed(ed, "foo::<_>()"));
+        assert!(!self_typed(ed, "1 + usize::MAX"));
+    }
 }

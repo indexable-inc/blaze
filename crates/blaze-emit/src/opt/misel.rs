@@ -21305,8 +21305,13 @@ mod tests {
         fn one(view: blaze_lir::View<'_>, names: &dyn Names, accepted: &core::cell::Cell<[u32; 2]>, corpus: usize) -> Result<(), Broke> {
             let alloc = test_alloc();
             let verified = verify(view).map_err(|why| Broke::Harness(std::format!("the generator made LIR that does not verify: {why:?}")))?;
-            for fast_mode in [false, true] {
-                let opts = MIseOpts { fast_mode, ..default_opts() };
+            let portable_linux = Machine { arch: Arch::Arm64, os: Os::Linux, features: 0 };
+            for (machine, fast_mode) in [
+                (MAC_ARM64, false),
+                (MAC_ARM64, true),
+                (portable_linux, false),
+            ] {
+                let opts = MIseOpts { machine, fast_mode, ..default_opts() };
                 if super::check_misel_subset(&view, names, opts).is_err() {
                     continue;
                 }
@@ -21315,7 +21320,8 @@ mod tests {
                 accepted.set(n);
                 if let Err(refused) = emit_mfunc_ssa_a64(verified, names, opts, alloc) {
                     return Err(Broke::Oracle(std::format!(
-                        "misel's subset check accepted the function (fast_mode {fast_mode}) and misel refused it: {refused}\n{}",
+                        "misel's subset check accepted the function (features {:#x}, fast_mode {fast_mode}) and misel refused it: {refused}\n{}",
+                        machine.features,
                         blaze_lir::print(view)
                     )));
                 }
@@ -22115,6 +22121,100 @@ mod tests {
                 (u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) & 0xffe0_fc00) == 0x5e00_4000
             });
             assert!(has_sha256h, "blaze.a64.sha256h must emit real sha256h instruction");
+        }
+    }
+
+    /// Regression for the AArch64 portable AOT release LTO blocker (`UndefinedVReg` in `mra`):
+    /// when `Machine::LSE` is unset (`features: 0`), `Op::Cmpxchg` and `Op::AtomicRmw` lower to
+    /// LL/SC `MOp::Ldxr`/`MOp::Stxr`. Pre-RA `mopt` Pass 0a (`cse_global_multi_inst_mov_imm`) and
+    /// Pass 1m (`mopt_global_wide_mov_ssa`) hoist/eliminate defining `MovImm`/`Mov` instructions
+    /// and rewrite uses via `remap_op_vreg_uses`. Skipping `MOp::Stxr`'s `src`/`base` in
+    /// `remap_op_vreg_uses` left `Stxr` reading a deleted `VReg` (`MRaError::UndefinedVReg`).
+    #[test]
+    fn portable_a64_llsc_stxr_with_hoisted_imm_and_wide_mov_does_not_fail_mra() {
+        use blaze_lir::AtomicRmw;
+
+        let alloc = test_alloc();
+        let portable_linux_a64 = Machine { arch: Arch::Arm64, os: Os::Linux, features: 0 };
+
+        // Case A: Pass 0a (`cse_global_multi_inst_mov_imm`) hoists a multi-instruction 64-bit
+        // constant used as `Op::Cmpxchg` `new_val` and `Op::AtomicRmw(Xchg)` `val` -> `MOp::Stxr.src`.
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I32)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let next = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let exp = b.param(Ty::I64);
+        let small = b.param(Ty::I32);
+        let k_big1 = b.iconst(Ty::I64, 0x1234_5678_9abc_def0);
+        let cx = b.cmpxchg(
+            Flags::NONE.with_ordering(Ordering::AcqRel).with_failure(Ordering::Acquire),
+            ptr,
+            exp,
+            k_big1,
+            MemAttrs::aligned(3),
+        );
+        let old1 = b.project(cx, 0);
+        // Case B: `u32 -> u64` zero-extend (`Mov { wide: false }` upgraded to `wide: true` by
+        // `peephole_known_zero_upper32` then globally eliminated by `mopt_global_wide_mov_ssa`)
+        // feeding `Op::AtomicRmw(Xchg)` -> `MOp::Stxr.src` in a second block.
+        let one32 = b.iconst(Ty::I32, 1);
+        let sum32 = b.binary(Op::Add, Flags::NONE, small, one32);
+        let wide_val = b.convert(Op::Zext, Flags::NONE, Ty::I64, sum32);
+        b.jump((next, &[]));
+
+        b.begin(next);
+        let k_big2 = b.iconst(Ty::I64, 0x1234_5678_9abc_def0);
+        let old2 = b.atomic_rmw(
+            AtomicRmw::Xchg,
+            Flags::NONE.with_ordering(Ordering::SeqCst),
+            ptr,
+            k_big2,
+            MemAttrs::aligned(3),
+        );
+        let old3 = b.atomic_rmw(
+            AtomicRmw::Xchg,
+            Flags::NONE.with_ordering(Ordering::SeqCst),
+            ptr,
+            wide_val,
+            MemAttrs::aligned(3),
+        );
+        let old4 = b.atomic_rmw(
+            AtomicRmw::Nand,
+            Flags::NONE.with_ordering(Ordering::SeqCst),
+            ptr,
+            wide_val,
+            MemAttrs::aligned(3),
+        );
+        let s1 = b.binary(Op::Add, Flags::NONE, old1, old2);
+        let s2 = b.binary(Op::Add, Flags::NONE, s1, old3);
+        let s3 = b.binary(Op::Add, Flags::NONE, s2, old4);
+        b.ret(&[s3]);
+
+        let func = b.finish_checked().expect("portable LL/SC LIR builds");
+        let verified = verify(func.view()).expect("portable LL/SC LIR verifies");
+
+        for (machine, fast_mode) in [
+            (portable_linux_a64, false),
+            (portable_linux_a64, true),
+            (MAC_ARM64, false),
+        ] {
+            let opts = MIseOpts { machine, fast_mode, ..default_opts() };
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "AArch64 (features={:#x}, fast_mode={fast_mode}) LL/SC Stxr must not fail mra: {e}",
+                        machine.features
+                    )
+                });
+            assert!(!emitted.code.is_empty());
         }
     }
 }
