@@ -19,7 +19,7 @@ Rust replaces Python for every script, in two tiers, because of one rule.
 ### Stage 0 for scripts (the bootstrap rule)
 
 A script that checks, tests, lands or releases blaze is built and run by the pinned released
-blaze (`.github/blaze-version`, the stage 0 that builds blaze), never by the tree under test: a
+blaze (`.github/blaze-cli-version`, the stage 0 that builds blaze), never by the tree under test: a
 tree that does not compile must still be checked, landed on and released from. So:
 
 - A script uses only the language and libraries that release has. One that needs a newer

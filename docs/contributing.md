@@ -69,7 +69,7 @@ repository, and keep rust-analyzer's crate names. Edit them, build and test from
 commit like any other file. A plain clone builds:
 
     git clone https://github.com/indexable-inc/blaze && cd blaze
-    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with; .github/blaze-version is only fmt.yaml's
+    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with
     blaze build --release -p blaze-cli
 
 The fork repositories (indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
@@ -242,7 +242,7 @@ match by the whole version line.
 
 Style follows rust-analyzer's guide
 ([style.md](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/style.md)): formatting by
-`fmt.yaml` after the merge, no new
+`blaze fmt --all` before pushing, no new
 dependencies without a reason, small focused changes. Comments say what the code is for and
 why, not what was changed. Messages printed to the user say what happened and what blaze
 did about it in one line.
@@ -262,16 +262,15 @@ records, how to read it and the method.
   catches ([Tests](#tests)). A review does not stand in for it.
 - The gate, on the platform you have. Say which platforms
   you did not run. CI's merge gate (`.github/workflows/blaze.yaml`, ix runners, Linux arm64) is the gate
-  checks (`tools/gate.txt`), the Lean proofs, actionlint, and, for a change to code, incremental
+  checks (`tools/gate.txt`), the Lean proofs, and, for a change to code, incremental
   `blaze check . --stats` and `blaze test . --stats` with pinned v2 `blaze`
   (`.github/blaze-cli-version`, `.github/actions/blaze`). Its `ci` job is the one required check.
   The gate letting a change through is not the harnesses passing on it.
 - blaze builds blaze, never cargo or rustc: with the release `.github/blaze-cli-version` names as
   stage 0 (`sh site/install.sh --version "$(cat .github/blaze-cli-version)"`, as
   `.github/actions/blaze` installs it), `blaze build --release -p blaze-cli`.
-- Formatting: `fmt.yaml` runs the pinned release's `blaze fmt --all` on main after each merge and
-  commits what it changes; the CLI built from this tree has no `fmt` command yet
-  (`crates/blaze-fmt` is a library nothing calls), so nothing formats a pull request before it.
+- Formatting: the pinned release's `blaze fmt --all` before pushing (the CLI built from this tree
+  has no `fmt` command yet; `crates/blaze-fmt` is a library nothing calls).
 - `blaze test -p blaze-engine -p parser -p syntax` from the root, for the crates you touched.
 - For anything that changes numbers in [results.md](results.md): the command, the commit
   and the machine, so the entry can be replaced and not just appended to.
