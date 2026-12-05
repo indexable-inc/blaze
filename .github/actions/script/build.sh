@@ -26,10 +26,12 @@ run_bounded() {
   fi
 }
 
-# Build scripts using Blaze's primary slot-based JIT mode (emits `<name>` + `<name>.blaze-slots`
-# sidecar in seconds with zero ThinLTO overhead; both files live in `$dir` and are cached together).
-# Run serially (default max_jobs=1) so concurrent `blaze build` processes never collide committing
-# to the shared `~/.blaze/store` (`checkpoint_export_roots`) while one process saturates all cores.
+# Build scripts as standalone AOT executables (`--aot-experimental`, zero cargo, zero rustc).
+# On Linux ARM64 `0.20261203.1`, slot-JIT binaries hit `thread_locals.rs:219` (`TlsRoot` bit-63),
+# whereas standalone AOT binaries run natively.
+# Each parallel worker gets its own isolated `BLAZE_HOME` (`store/` private per worker; read-only
+# `bin`/`toolchain`/`warm-toolchain`/`c-cache`/`native-sysroot-v1`/`sources` symlinked from the
+# primary home) so concurrent `blaze build` processes never race on `checkpoint_export_roots`.
 pkg=$("$here/bins.sh" --package "$job")
 bins_arr=()
 while IFS= read -r name; do
@@ -40,7 +42,10 @@ done <<< "$("$here/bins.sh" "$job")"
 [ "${#bins_arr[@]}" -gt 0 ] || die "bins.sh $job returned no binaries"
 
 cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-max_jobs="${BLAZE_SCRIPT_BUILD_JOBS:-1}"
+default_jobs=$(( cores / 8 ))
+if [ "$default_jobs" -lt 1 ]; then default_jobs=1; fi
+if [ "$default_jobs" -gt 4 ]; then default_jobs=4; fi
+max_jobs="${BLAZE_SCRIPT_BUILD_JOBS:-$default_jobs}"
 if [ "$max_jobs" -lt 1 ]; then max_jobs=1; fi
 
 workers_flag=()
@@ -50,23 +55,44 @@ if [ "$max_jobs" -gt 1 ] && blaze build --help 2>&1 | grep -q -- '--workers'; th
   workers_flag=(--workers "$per_job_workers")
 fi
 
+base_home="${BLAZE_HOME:-$HOME/.blaze}"
 fresh="$dir.new"
 log_dir="$dir.logs"
-rm -rf "$fresh" "$log_dir"
-mkdir -p "$fresh" "$log_dir"
-trap 'rm -rf "$log_dir"' EXIT
+work_homes="$dir.homes"
+rm -rf "$fresh" "$log_dir" "$work_homes"
+mkdir -p "$fresh" "$log_dir" "$work_homes"
+trap 'rm -rf "$log_dir" "$work_homes"' EXIT
+
+prepare_worker_home() {
+  local slot=$1
+  local wh="$work_homes/slot-$slot"
+  mkdir -p "$wh"
+  local d
+  for d in bin toolchain warm-toolchain c-cache native-sysroot-v1 sources; do
+    if [ -e "$base_home/$d" ]; then
+      ln -s "$base_home/$d" "$wh/$d"
+    fi
+  done
+  for d in proc-macro build-script sdk-answers; do
+    if [ -d "$base_home/$d" ]; then
+      cp -a "$base_home/$d" "$wh/$d"
+    fi
+  done
+  printf '%s\n' "$wh"
+}
 
 build_one() {
   local name=$1
   local use_worker_cap=$2
+  local worker_home=$3
   local t0 t1
   local wargs=()
   if [ "$use_worker_cap" = "true" ] && [ "${#workers_flag[@]}" -gt 0 ]; then
     wargs=("${workers_flag[@]}")
   fi
   t0=$(date +%s)
-  if ! run_bounded 1800 blaze build ${wargs[@]+"${wargs[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
-    echo "build.sh: blaze build -p $pkg --bin $name failed" >&2
+  if ! BLAZE_HOME="$worker_home" run_bounded 1800 blaze build --aot-experimental ${wargs[@]+"${wargs[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
+    echo "build.sh: blaze build --aot-experimental -p $pkg --bin $name failed" >&2
     return 1
   fi
   if [ ! -x "$fresh/$name" ]; then
@@ -79,51 +105,45 @@ build_one() {
 
 total_start=$(date +%s)
 
-# Stage 1: build the first script serially so shared dependencies warm ~/.blaze/store once.
+# Stage 1: build the first script serially on the primary BLAZE_HOME so shared toolchain/C/proc-macro
+# caches are warmed once before spawning isolated parallel workers.
 first_bin="${bins_arr[0]}"
-build_one "$first_bin" "false" || die "blaze build -p $pkg --bin $first_bin failed"
+build_one "$first_bin" "false" "$base_home" || die "blaze build --aot-experimental -p $pkg --bin $first_bin failed"
 
-# Stage 2: build remaining scripts against the warmed store.
+# Stage 2: build remaining scripts across persistent workers (no batch barriers, isolated store/ per slot).
 if [ "${#bins_arr[@]}" -gt 1 ]; then
-  if [ "$max_jobs" -le 1 ]; then
+  remaining=$(( ${#bins_arr[@]} - 1 ))
+  if [ "$max_jobs" -le 1 ] || [ "$remaining" -eq 1 ]; then
     for ((i = 1; i < ${#bins_arr[@]}; i++)); do
       name="${bins_arr[$i]}"
-      build_one "$name" "false" || die "blaze build -p $pkg --bin $name failed"
+      build_one "$name" "false" "$base_home" || die "blaze build --aot-experimental -p $pkg --bin $name failed"
     done
   else
-    echo "build.sh: building remaining $(( ${#bins_arr[@]} - 1 )) script(s) with max_jobs=${max_jobs} (cores=${cores})"
+    active_jobs="$max_jobs"
+    if [ "$active_jobs" -gt "$remaining" ]; then active_jobs="$remaining"; fi
+    echo "build.sh: building remaining ${remaining} script(s) across ${active_jobs} isolated worker(s) (cores=${cores}, ${workers_flag[*]:-all})"
     pids=()
-    names=()
-    failed_bin=""
-    reap_batch() {
-      local idx pid bname
-      for ((idx = 0; idx < ${#pids[@]}; idx++)); do
-        pid="${pids[$idx]}"
-        bname="${names[$idx]}"
-        if ! wait "$pid"; then
-          failed_bin="$bname"
-        fi
-        cat "$log_dir/$bname.log" 2>/dev/null || true
-      done
-      pids=()
-      names=()
-      if [ -n "$failed_bin" ]; then
-        die "blaze build -p $pkg --bin $failed_bin failed"
-      fi
-    }
-    for ((i = 1; i < ${#bins_arr[@]}; i++)); do
-      name="${bins_arr[$i]}"
+    for ((slot = 0; slot < active_jobs; slot++)); do
+      wh=$(prepare_worker_home "$slot")
       (
-        build_one "$name" "true"
-      ) > "$log_dir/$name.log" 2>&1 &
+        set -euo pipefail
+        for ((i = 1 + slot; i < ${#bins_arr[@]}; i += active_jobs)); do
+          bname="${bins_arr[$i]}"
+          build_one "$bname" "true" "$wh"
+        done
+      ) > "$log_dir/slot-$slot.log" 2>&1 &
       pids+=("$!")
-      names+=("$name")
-      if [ "${#pids[@]}" -ge "$max_jobs" ]; then
-        reap_batch
-      fi
     done
-    if [ "${#pids[@]}" -gt 0 ]; then
-      reap_batch
+    failed_slot=""
+    for ((slot = 0; slot < active_jobs; slot++)); do
+      if ! wait "${pids[$slot]}"; then
+        failed_slot="$slot"
+      fi
+      echo "=== worker slot-$slot ==="
+      cat "$log_dir/slot-$slot.log" 2>/dev/null || true
+    done
+    if [ -n "$failed_slot" ]; then
+      die "worker slot-$failed_slot failed building ${pkg} scripts"
     fi
   fi
 fi
