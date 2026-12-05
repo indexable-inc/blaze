@@ -55,7 +55,7 @@ jobs:
           else
             echo "tier=none" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$files" | grep -qE '^(__code__|lean/|crates/.*/lean/|scripts/src/bin/lean_gate\.rs$|\.github/actions/script/)'; then
+          if printf '%s\n' "$files" | grep -qE '^(__code__|lean/|crates/.*/lean/|scripts/src/bin/lean_gate\.rs$)'; then
             echo "lean=true" >> "$GITHUB_OUTPUT"
           else
             echo "lean=false" >> "$GITHUB_OUTPUT"

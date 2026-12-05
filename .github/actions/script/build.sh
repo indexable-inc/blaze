@@ -26,14 +26,10 @@ run_bounded() {
   fi
 }
 
-# Newer blaze releases (post-v0.20261127.1) use `--aot-experimental` for standalone AOT executables
-# (replacing the removed `--standalone` flag).
-if blaze build --help 2>&1 | grep -q -- '--aot-experimental'; then
-  aot_flag="--aot-experimental"
-else
-  aot_flag="--standalone"
-fi
-
+# Build scripts using Blaze's primary slot-based JIT mode (emits `<name>` + `<name>.blaze-slots`
+# sidecar in seconds with zero ThinLTO overhead; both files live in `$dir` and are cached together).
+# Run serially (default max_jobs=1) so concurrent `blaze build` processes never collide committing
+# to the shared `~/.blaze/store` (`checkpoint_export_roots`) while one process saturates all cores.
 pkg=$("$here/bins.sh" --package "$job")
 bins_arr=()
 while IFS= read -r name; do
@@ -43,12 +39,8 @@ done <<< "$("$here/bins.sh" "$job")"
 
 [ "${#bins_arr[@]}" -gt 0 ] || die "bins.sh $job returned no binaries"
 
-# Determine bounded parallel build jobs for Stage 2 (after Stage 1 warms shared `scripts` deps once).
 cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-default_jobs=$(( cores / 2 ))
-if [ "$default_jobs" -lt 2 ]; then default_jobs=2; fi
-if [ "$default_jobs" -gt 4 ]; then default_jobs=4; fi
-max_jobs="${BLAZE_SCRIPT_BUILD_JOBS:-$default_jobs}"
+max_jobs="${BLAZE_SCRIPT_BUILD_JOBS:-1}"
 if [ "$max_jobs" -lt 1 ]; then max_jobs=1; fi
 
 workers_flag=()
@@ -73,12 +65,12 @@ build_one() {
     wargs=("${workers_flag[@]}")
   fi
   t0=$(date +%s)
-  if ! run_bounded 1800 blaze build "$aot_flag" ${wargs[@]+"${wargs[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
-    echo "build.sh: blaze build $aot_flag -p $pkg --bin $name failed" >&2
+  if ! run_bounded 1800 blaze build ${wargs[@]+"${wargs[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
+    echo "build.sh: blaze build -p $pkg --bin $name failed" >&2
     return 1
   fi
   if [ ! -x "$fresh/$name" ]; then
-    echo "build.sh: blaze build $aot_flag produced no executable at $fresh/$name" >&2
+    echo "build.sh: blaze build produced no executable at $fresh/$name" >&2
     return 1
   fi
   t1=$(date +%s)
@@ -89,14 +81,14 @@ total_start=$(date +%s)
 
 # Stage 1: build the first script serially so shared dependencies warm ~/.blaze/store once.
 first_bin="${bins_arr[0]}"
-build_one "$first_bin" "false" || die "blaze build $aot_flag -p $pkg --bin $first_bin failed"
+build_one "$first_bin" "false" || die "blaze build -p $pkg --bin $first_bin failed"
 
-# Stage 2: fan out remaining scripts with bounded parallel jobs against the warmed store.
+# Stage 2: build remaining scripts against the warmed store.
 if [ "${#bins_arr[@]}" -gt 1 ]; then
   if [ "$max_jobs" -le 1 ]; then
     for ((i = 1; i < ${#bins_arr[@]}; i++)); do
       name="${bins_arr[$i]}"
-      build_one "$name" "false" || die "blaze build $aot_flag -p $pkg --bin $name failed"
+      build_one "$name" "false" || die "blaze build -p $pkg --bin $name failed"
     done
   else
     echo "build.sh: building remaining $(( ${#bins_arr[@]} - 1 )) script(s) with max_jobs=${max_jobs} (cores=${cores})"
@@ -116,7 +108,7 @@ if [ "${#bins_arr[@]}" -gt 1 ]; then
       pids=()
       names=()
       if [ -n "$failed_bin" ]; then
-        die "blaze build $aot_flag -p $pkg --bin $failed_bin failed"
+        die "blaze build -p $pkg --bin $failed_bin failed"
       fi
     }
     for ((i = 1; i < ${#bins_arr[@]}; i++)); do
