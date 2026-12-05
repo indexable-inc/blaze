@@ -33,7 +33,7 @@ A finding's kind is `<ratchet>.<kind>`. An `ambient` line is refined by tools/st
 row whose `written` form (or, for a path, the path less its root crate) is on the line, longest
 first and not overlapping, is one finding `ambient.<class>` (rename, add-arg, thread, no-form,
 missing) whose `instead` is the row's replacement and `detail` its path; a line no row matches
-stays `ambient.<kind>`. Mechanical (a rewrite from the text alone, tools/tobstd.rs's): the
+stays `ambient.<kind>`. Mechanical (a rewrite from the text alone, `blaze codemod`'s): the
 `rename` and `add-arg` classes and `clones.handle`.
 
 Rank: mechanical first, then the count of its crate's findings of its kind (most first), then
@@ -81,7 +81,7 @@ const NOT_RUN: [(&str, &str); 1] = [(
 /// Each ratchet's time to answer.
 const LIMIT: Duration = Duration::from_secs(300);
 const STD_MAP: &str = "tools/std-map.json";
-/// The std-map classes, their labels, and whether their rewrite is mechanical (tobstd.rs's).
+/// The std-map classes, their labels, and whether their rewrite is mechanical.
 const CLASSES: [(&str, &str, bool); 5] = [
     ("rename", "mechanical std renames", true),
     ("add-arg", "std uses that take an allocator argument", true),

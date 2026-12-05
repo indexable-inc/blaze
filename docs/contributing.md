@@ -204,11 +204,8 @@ installs the nightly with rustup. Each step names itself when it fails.
 
 What it leaves to a person, and prints at the end:
 
-1. `python3 harness/answers.py --write` on the Mac, where agent work runs. The target specs
-   depend on the host rustc was built for, and no CI job runs the script, so the Linux hosts'
-   answers are not refreshed by anything yet; then
-   `uv run --frozen python tools/cpus.py '{"write": true}'` for the CPU table
-   (`crates/target-features/src/cpus/table.rs`); commit both.
+1. Refresh `pins/answers/rustc.json` and the CPU table
+   (`crates/target-features/src/cpus/table.rs`) for the new nightly and commit both.
 2. `blaze build -p blaze-cli --release`, fixing what the new `rustc_abi` and standard library
    ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
    symbol names, new intrinsics and lang items. The move to `nightly-2026-10-25` needed

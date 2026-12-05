@@ -2,7 +2,7 @@
 
 Datalog over tree-sitter syntax trees. Query matches become relations, rules join them by tree position, by value or recursively, and derived rows become lint findings or rewrite edits. "An `unwrap()` inside a function returning `Result`" is one rule here. In ast-grep or Semgrep it is a join those tools cannot express.
 
-`astlog-engine` (`engine/`) is the language and its evaluator, generic over a fact source. `astlog-core` (`core/`) is the tree-sitter source: the `match` atom, the corpus, edits. blaze's rules live in `rules/`, with a good/bad fixture pair per rule under `rules/tests/`, and `scan.py` runs them over the tree (see [Rules in blaze](#rules-in-blaze)). Copied from ix; `UPSTREAM` names the commit.
+`astlog-engine` (`engine/`) is the language and its evaluator, generic over a fact source. `astlog-core` (`core/`) is the tree-sitter source: the `match` atom, the corpus, edits. blaze's rules live in `rules/`, with a good/bad fixture pair per rule under `rules/tests/` (see [Rules in blaze](#rules-in-blaze)). Copied from ix; `UPSTREAM` names the commit.
 
 ## The language
 
@@ -92,15 +92,11 @@ A comment containing `astlog-ignore` suppresses findings on its own line or the 
 
 Lints that need types (the locks, channels and hashers ports: `blaze::std_lock`, `blaze::std_mpsc`, `blaze::fx_hash`) are blaze-lints', with machine-applicable fixes that `blaze check --fix` applies, not astlog rules: syntax alone cannot tell a parking_lot lock from another.
 
-`scan.py` is the gate: every rules file over every file git has under the paths it is given, one file per `astlog scan`, since a join over one file stays small where one over the whole tree would not:
+Run a rules file directly with the Rust CLI (`astlog scan` or `astlog fix --write`):
 
 ```sh
-blaze build -p astlog
-PYTHONPATH=tools/typed-input/src python3 tools/astlog/scan.py \
-    '{"astlog": "target/debug/astlog", "rules": "tools/astlog/rules", "paths": ["crates", "tools"]}'
+blaze run -p astlog -- scan tools/astlog/rules/rust-locks.astlog crates/
 ```
-
-With `"fix": true` it applies the rules' rewrites instead, file by file, and lists the files it changed.
 
 A rule's fixtures are `rules/tests/<rules file>/`: `bad.fixture`, the findings it must report in `bad.expected` (`line:column rule`, in scan order), `good.fixture`, which is `bad.fixture` fixed (or the same rules' clean case when they have no rewrites), and any other `good*.fixture`, which must report nothing and need no fix. A `path` file there names the relative path every fixture is placed at (default `fixture.rs`), for a rule scoped by `file-path`. `core/tests/rules.rs` checks them, and a new rules file needs a test there.
 

@@ -16,8 +16,7 @@
 //! Not read: `.git/info/exclude`, `core.excludesFile` (the global excludes) and `.ignore` files.
 //! The first two are per machine, so the files a directory argument names would differ between
 //! two people's checkouts of one tree; the third is ripgrep's, not git's. No caller relies on
-//! them: blaze's gate (`scan.py`) passes git's own file list, one file at a time, and the
-//! patterns blaze's `.gitignore` files use are all in the subset above.
+//! them: the patterns blaze's `.gitignore` files use are all in the subset above.
 
 use std::alloc::Global;
 use std::fs;
