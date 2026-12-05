@@ -144,11 +144,13 @@ pub use print::print;
 pub use simplify::{
     BvTranslationCert, BvTranslationVerdict, CertifiedOptResult, CertifiedOptVerdict,
     CertifiedParamProof, CertifiedSemProofOutput, ParamProof, RewriteRuleReport, SemProofOutput,
-    SemProofStats, amac, apply_certified_semantic_proofs, apply_semantic_proofs, bce, bce_hoist,
+    SemProofStats, amac, apply_certified_semantic_proofs, apply_semantic_proofs,
+    apply_semantic_proofs_auto, bce, bce_hoist,
     cert_validate, certified_opt, coldsplit, coro_opt, devirt, egraph, escape, gemm, ifconv,
     jump_thread, loopnest, mach_egraph, memopt, modulo_sched, optimize_and_certify, prefetch,
-    rvsdg, sched, semproof, simd_idioms, slp, soa, speculate, superopt, taildup, thread_jumps,
-    unroll, unswitch, validate_pass_bv_lrat, vectorize, verify_optimizer_rewrite_suite,
+    rvsdg, sched, semproof, simd_idioms, slp, soa, speculate, stream_fusion, superopt, taildup,
+    thread_jumps, unroll, unswitch, validate_pass_bv_lrat, vectorize,
+    verify_optimizer_rewrite_suite,
 };
 #[cfg(any(test, feature = "eval"))]
 pub use simplify::validate;
@@ -161,8 +163,9 @@ pub use verify::{Verified, VerifiedFunc, VerifyError, verify, verify_in};
 /// (`DataRec::positions_first`/`positions_len`, the `data_positions` column), filled when the
 /// program is placed (rule 71); 2 had none. 4: GPU zero-growth core (`AddrSpace`, opaque GPU
 /// resource scalars, `Conv::Gpu*`, `FnAttrs::GPU_CONVERGENT`, `SlotKind::WorkgroupShared`, and
-/// GPU ops `148..=155`).
-pub const VERSION: u64 = 4;
+/// GPU ops `148..=155`). 5: verified `#[blaze::pure]` function attribute (`FnAttrs::PURE`) and
+/// call-site purity promise flag (`Flags::PURE`).
+pub const VERSION: u64 = 5;
 
 #[cfg(test)]
 mod coroutine_tests;

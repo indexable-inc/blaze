@@ -24,22 +24,25 @@ use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec};
 use crate::{
     Flags, Op, Ty, View,
     body::{Bodies, BodyId, Datum, DatumId, Target},
-    func::{Func, RefId, RefKind, RefRec, SigId},
+    defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, defunctionalize_auto},
+    func::{FnAttrs, Func, RefId, RefKind, RefRec, SigId},
     inline::{
         ImportedRef, InlineError, InlinePolicy, SiteWeights, SummaryLookup,
         inline_guided_with_base_cache, inline_guided_with_cache,
     },
     pgo::{IndirectSiteEntry, PgoSiteTable},
     simplify::{
-        RegBudget, SimplifyError, SuperoptOpts, auto_vectorize_loops, dead,
+        RegBudget, SimplifyError, SuperoptOpts, apply_semantic_proofs_auto, auto_vectorize_loops,
+        dead,
         devirt::{
             DirectTarget, direct_devirt, find_direct_func_addr_site, find_vtable_load_base,
             sig_fingerprint,
         },
-        eliminate_redundant_checks, if_convert, memopt::scalarize_small_memops, optimize_memory, propagate,
-        scalar_replace, schedule_dag, slp_vectorize, opt_optimize_fixpoint, speculative_devirt, superopt_a64,
-        tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops, vectorize_memchr_loops,
-        IndirectTarget,
+        eliminate_redundant_checks, fuse_streams, if_convert, memopt::scalarize_small_memops,
+        optimize_memory, propagate, rewrite_local_aos_to_soa, scalar_replace, schedule_dag,
+        slp_vectorize, opt_optimize_fixpoint, speculative_devirt, superopt_a64,
+        tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
+        vectorize_memchr_loops, IndirectTarget,
     },
     summary::FnSummary,
 };
@@ -1584,8 +1587,46 @@ impl Default for OptLtoOpts {
     }
 }
 
+/// Stamps `Flags::PURE` onto every direct `Op::Call` in `func` whose resolved callee carries
+/// verified `FnAttrs::PURE` (Rule 74: propagates the verified proof bit across call edges without
+/// re-verifying purity).
+fn stamp_pure_call_flags<A: Allocator>(
+    func: &mut Func<A>,
+    body_id: BodyId,
+    bodies: &dyn Bodies,
+) -> u32 {
+    let mut stamped = 0u32;
+    let len = func.ops.len();
+    for inst in 0..len {
+        if func.ops.get(inst).copied().and_then(Op::from_byte) != Some(Op::Call) {
+            continue;
+        }
+        let cur_flags = Flags(func.flags.get(inst).copied().unwrap_or(0));
+        if cur_flags.contains(Flags::PURE) {
+            continue;
+        }
+        let Some(extra_at) = func.data.get(inst).copied().and_then(|d| usize::try_from(d).ok())
+        else {
+            continue;
+        };
+        let Some(&ref_word) = func.extra.get(extra_at) else {
+            continue;
+        };
+        let Some((_, callee_view)) = bodies.callee(body_id, RefId(ref_word)) else {
+            continue;
+        };
+        if FnAttrs(callee_view.head.attrs).is_pure()
+            && let Some(fl) = func.flags.get_mut(inst)
+        {
+            *fl = cur_flags.union(Flags::PURE).0;
+            stamped = stamped.saturating_add(1);
+        }
+    }
+    stamped
+}
+
 /// Runs the full cross-function post-inline optimizer pipeline on one body:
-/// `SROA -> prop -> if_convert(4) -> thread_jumps -> prop -> DCE -> aegraph fixpoint -> BCE -> Loop Unswitching -> if_convert(32) -> Memory LICM/DSE -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Bounded E-Graph Superopt`.
+/// `SROA -> prop -> if_convert(4) -> thread_jumps -> prop -> DCE -> stream_fusion -> semproof -> aegraph fixpoint -> BCE -> Loop Unswitching -> if_convert(32) -> Memory LICM/DSE -> local AoS->SoA -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Bounded E-Graph Superopt`.
 fn opt_optimize_body<A: Allocator + Copy>(
     view: View<'_>,
     opts: OptLtoOpts,
@@ -1597,6 +1638,22 @@ fn opt_optimize_body<A: Allocator + Copy>(
     cur = thread_jumps(cur.view(), alloc)?;
     cur = propagate(cur.view(), alloc)?;
     cur = dead(cur.view(), alloc)?;
+    let sf = fuse_streams(cur.view(), alloc)?;
+    if sf.stats.tag_checks_folded > 0
+        || sf.stats.branches_canonicalized > 0
+        || sf.stats.filter_diamonds_folded > 0
+    {
+        cur = sf.func;
+    }
+    let sp = apply_semantic_proofs_auto(cur.view(), alloc)?;
+    if sp.stats.nonzero_guards_elided > 0
+        || sp.stats.range_checks_elided > 0
+        || sp.stats.switch_defaults_elided > 0
+        || sp.stats.pure_calls_deduped > 0
+        || sp.stats.pure_calls_hoisted > 0
+    {
+        cur = sp.func;
+    }
     cur = opt_optimize_fixpoint(cur.view(), opts.reg_budget, opts.max_aegraph_rounds, |_| 1, alloc)?.func;
     let bce = eliminate_redundant_checks(cur.view(), alloc)?;
     cur = bce.func;
@@ -1608,6 +1665,10 @@ fn opt_optimize_body<A: Allocator + Copy>(
         cur = opt_optimize_fixpoint(cur.view(), opts.reg_budget, 2, |_| 1, alloc)?.func;
     }
     cur = optimize_memory(cur.view(), alloc)?.func;
+    let soa = rewrite_local_aos_to_soa(cur.view(), alloc)?;
+    if soa.stats.columns_created > 0 {
+        cur = soa.func;
+    }
     let mut vectorized = false;
     if opts.auto_vectorize {
         // Vectorize every eligible loop in the function (bounded at 16 rounds; vectorized
@@ -3812,7 +3873,26 @@ pub fn lto_optimize_module_opt<A: Allocator + Copy>(
     opts: OptLtoOpts,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
-    // Phase 0: Whole-program CHA + PGO devirtualization BEFORE call-graph construction so newly
+    // Phase 0a: Whole-program automatic defunctionalization (`defunctionalize_auto`) BEFORE
+    // CHA / call-graph construction so closed `CallIndirect` closures / `dyn Fn` combinators
+    // collapse into direct `Op::Call`s, enter Tarjan SCC order, and get inlined bottom-up!
+    // Open `CallIndirect` sites (unknown callee set) are left completely untouched.
+    for mb in module.iter_mut() {
+        let has_indirect = (0..mb.func.view().len()).any(|i| mb.func.view().op(i) == Op::CallIndirect);
+        if has_indirect {
+            let (def_func, def_stats) = defunctionalize_auto(
+                mb.func.view(),
+                DEFAULT_MAX_AUTO_TARGETS,
+                ClosedDefault::LastCandidate,
+                alloc,
+            )?;
+            if def_stats.indirect_calls_eliminated > 0 {
+                mb.func = def_func;
+            }
+        }
+    }
+
+    // Phase 0b: Whole-program CHA + PGO devirtualization BEFORE call-graph construction so newly
     // direct calls enter Tarjan SCC order and get inlined bottom-up!
     let mut pre_id_to_index: Map<BodyId, usize, FixedState, A> = Map::new(MapOpts {
         hasher: FixedState,
@@ -3861,6 +3941,105 @@ pub fn lto_optimize_module_opt<A: Allocator + Copy>(
     });
     for (idx, ob) in lto.bodies.iter().enumerate() {
         id_to_index.insert(ob.id, idx);
+    }
+
+    // Phase 1.5: Post-inline defunctionalization & follow-up inlining for higher-order combinators
+    // (when inlining `apply(f, x)` exposed a closed `CallIndirect` inside its caller), followed by
+    // propagating `FnAttrs::PURE` -> `Flags::PURE` onto direct call sites!
+    let mut post_summaries: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
+        hasher: FixedState,
+        alloc,
+        capacity: Some(lto.bodies.len()),
+    });
+    for ob in lto.bodies.iter() {
+        post_summaries.insert(ob.id, ob.summary);
+    }
+    for idx in 0..lto.bodies.len() {
+        let Some(body_id) = lto.bodies.get(idx).map(|b| b.id) else {
+            continue;
+        };
+        let has_indirect = lto
+            .bodies
+            .get(idx)
+            .is_some_and(|b| (0..b.func.view().len()).any(|i| b.func.view().op(i) == Op::CallIndirect));
+        if has_indirect {
+            let def = if let Some(ob) = lto.bodies.get(idx) {
+                defunctionalize_auto(
+                    ob.func.view(),
+                    DEFAULT_MAX_AUTO_TARGETS,
+                    ClosedDefault::LastCandidate,
+                    alloc,
+                )?
+            } else {
+                continue;
+            };
+            if def.1.indirect_calls_eliminated > 0 {
+                if let Some(ob) = lto.bodies.get_mut(idx) {
+                    ob.func = def.0;
+                }
+                let inlined = {
+                    let overlay = OptimizedBodies {
+                        bodies: &lto.bodies,
+                        id_to_index: &id_to_index,
+                        external,
+                    };
+                    inline_guided_with_cache(
+                        lto.bodies[idx].func.view(),
+                        body_id,
+                        &overlay,
+                        weights,
+                        policy,
+                        &mut post_summaries,
+                        alloc,
+                    )
+                    .map_err(from_inline)?
+                };
+                let extra_spliced = inlined.read.len();
+                lto.total_inlined_bodies = lto.total_inlined_bodies.saturating_add(extra_spliced);
+                if let Some(ob) = lto.bodies.get_mut(idx) {
+                    ob.func = if extra_spliced > 0 {
+                        simplify_body(inlined.func.view(), alloc)?
+                    } else {
+                        inlined.func
+                    };
+                    for r in inlined.read {
+                        if !ob.read.contains(&r) {
+                            ob.read.push(r);
+                        }
+                    }
+                    ob.read.sort_unstable();
+                    for imp in inlined.imported_refs {
+                        if !ob.imported_refs.iter().any(|r| r.caller_ref == imp.caller_ref) {
+                            ob.imported_refs.push(imp);
+                        }
+                    }
+                    ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+                    ob.summary = FnSummary::compute(ob.func.view(), &alloc);
+                    post_summaries.insert(body_id, ob.summary);
+                }
+            }
+        }
+    }
+
+    // Propagate verified `FnAttrs::PURE` from callees -> `Flags::PURE` on direct `Op::Call` sites!
+    for idx in 0..lto.bodies.len() {
+        let Some(body_id) = lto.bodies.get(idx).map(|b| b.id) else {
+            continue;
+        };
+        let mut cloned = lto.bodies[idx].func.view().to_func_in(alloc);
+        let stamped = {
+            let overlay = OptimizedBodies {
+                bodies: &lto.bodies,
+                id_to_index: &id_to_index,
+                external,
+            };
+            stamp_pure_call_flags(&mut cloned, body_id, &overlay)
+        };
+        if stamped > 0
+            && let Some(ob) = lto.bodies.get_mut(idx)
+        {
+            ob.func = cloned;
+        }
     }
 
     // Phase 2: Self-tail-call elimination (TCE) + full cross-function optimizer over every

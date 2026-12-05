@@ -373,7 +373,14 @@ fn build_with_abi<A: Allocator + Copy>(
         stmt: None,
     };
     if !is_closure {
-        cx.b.set_attrs(adts.fn_attrs(item));
+        let mut attrs = adts.fn_attrs(item);
+        if let Some(proof) = adts.pure_proof(item)
+            && proof.item() == item
+            && proof.authorizes_lir_pure()
+        {
+            attrs = attrs.with_pure();
+        }
+        cx.b.set_attrs(attrs);
     }
     cx.frame_inner(is_closure)?;
     cx.blocks()?;

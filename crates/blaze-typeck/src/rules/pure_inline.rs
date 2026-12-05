@@ -153,6 +153,14 @@ impl PureProof {
     pub const fn skips_runtime_purity_scan(self) -> bool {
         true
     }
+
+    /// LIR lowering witness query (Rule 74: `verify-once`): authorizes stamping `FnAttrs::PURE`
+    /// onto this item's LIR function and `Flags::PURE` onto direct call sites invoking it without
+    /// re-verifying purity downstream.
+    #[inline]
+    pub const fn authorizes_lir_pure(self) -> bool {
+        true
+    }
 }
 
 /// A callee invoked from inside a `#[blaze::pure]` body.

@@ -87,6 +87,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
         self.nounwind = nounwind;
         let mut attrs = if body { self.adts.fn_attrs(owner) } else { FnAttrs::default() };
+        if body
+            && let Some(proof) = self.adts.pure_proof(owner)
+            && proof.item() == owner
+            && proof.authorizes_lir_pure()
+        {
+            attrs = attrs.with_pure();
+        }
         if nounwind {
             attrs.0 |= FnAttrs::NOUNWIND;
         }

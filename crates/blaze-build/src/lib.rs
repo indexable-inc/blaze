@@ -368,6 +368,16 @@ pub trait Adts {
         blaze_lir::func::FnAttrs::default()
     }
 
+    /// Verified `#[blaze::pure]` / `pure fn` witness for `owner` (Rule 74: `verify-once`), minted
+    /// by `blaze_typeck::rules::pure_inline::check_blaze_pure`. When `Some(proof)` matches `owner`,
+    /// lowering stamps `FnAttrs::PURE` onto the LIR function and `Flags::PURE` onto direct calls
+    /// to it so `semproof`, `pre`, `egraph`, LICM, and `dead` consume the proof without
+    /// re-verifying purity.
+    fn pure_proof(&self, owner: ItemKey) -> Option<blaze_typeck::pure_inline::PureProof> {
+        let _ = owner;
+        None
+    }
+
     /// Whether `+ - *`, shifts and unary `-` on integers panic on overflow (the Reference,
     /// [expr.operator.int-overflow]: "Integer operators will panic when they overflow when
     /// compiled in debug mode. The -C debug-assertions and -C overflow-checks compiler flags

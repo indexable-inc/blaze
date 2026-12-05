@@ -81,15 +81,19 @@ pub struct PreStats {
     pub rounds_run: u32,
 }
 
-/// Canonical value-numbered key of a pure, non-trapping LIR expression (`Flags::NONE`).
+/// Canonical value-numbered key of a pure, non-trapping LIR expression (`Flags::NONE`) or a
+/// verified `#[blaze::pure]` value-only `Op::Call` (`Flags::PURE`, up to 4 non-ptr args).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ExprKey {
     op_byte: u8,
     ty_raw: u16,
+    argc: u8,
     aux: u32,
+    aux2: u32,
     a: u32,
     b: u32,
     c: u32,
+    d: u32,
 }
 
 /// An SSA value source for a transformed expression in `G'`.
@@ -270,26 +274,73 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
         return None;
     }
     let op = view.op(inst);
+    let ty_raw = at(view.tys, inst, 0);
+    if Ty(ty_raw) == Ty::NONE {
+        return None;
+    }
+    let flags = Flags(at(view.flags, inst, 0));
+    let op_byte = op.to_byte();
+
+    // Verified `#[blaze::pure]` value-only direct `Op::Call` (`Flags::PURE`): total, non-trapping,
+    // zero memory reads/writes -> safe for full GVN-PRE / LCM motion across arbitrary stores!
+    if op == Op::Call {
+        if !flags.contains(Flags::PURE) {
+            return None;
+        }
+        let start = to_idx(at(view.data, inst, 0));
+        let ref_id = *view.extra.get(start)?;
+        let sig_id = *view.extra.get(start.checked_add(1)?)?;
+        let argc_u32 = *view.extra.get(start.checked_add(2)?)?;
+        let argc = to_idx(argc_u32);
+        if argc > 4 {
+            return None;
+        }
+        let sig = view.sig(crate::func::SigId(sig_id));
+        if sig
+            .params
+            .iter()
+            .any(|p| crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Sret))
+        {
+            return None;
+        }
+        let mut args = [NONE; 4];
+        for k in 0..argc {
+            let v = *view.extra.get(start.checked_add(3)?.checked_add(k)?)?;
+            let arg_ty = Ty(at(view.tys, to_idx(v), 0));
+            // Exclude pointer & compound arguments so memory stores never invalidate pure call PRE.
+            if arg_ty.is_ptr() || (!arg_ty.is_scalar() && !arg_ty.is_vector()) {
+                return None;
+            }
+            args[k] = v;
+        }
+        return Some(ExprKey {
+            op_byte,
+            ty_raw,
+            argc: u8::try_from(argc).ok()?,
+            aux: ref_id,
+            aux2: sig_id,
+            a: args[0],
+            b: args[1],
+            c: args[2],
+            d: args[3],
+        });
+    }
+
     if !is_lcm_pure_op(op) {
         return None;
     }
     // Require `Flags::NONE` so hoisting never widens opt-in UB promises (`nsw`, `exact`, etc.)
     // onto paths where the promise did not hold.
-    if Flags(at(view.flags, inst, 0)) != Flags::NONE {
+    if flags != Flags::NONE {
         return None;
     }
-    let ty_raw = at(view.tys, inst, 0);
-    if Ty(ty_raw) == Ty::NONE {
-        return None;
-    }
-    let op_byte = op.to_byte();
     match op.info().layout {
         Layout::Data(Field::Value) => {
             let a = at(view.data, inst, NONE);
             if a == NONE {
                 return None;
             }
-            Some(ExprKey { op_byte, ty_raw, aux: 0, a, b: NONE, c: NONE })
+            Some(ExprKey { op_byte, ty_raw, argc: 1, aux: 0, aux2: 0, a, b: NONE, c: NONE, d: NONE })
         }
         Layout::Extra(fields) => {
             let start = to_idx(at(view.data, inst, 0));
@@ -300,7 +351,7 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
                     if is_commutative_binary(op) && a > b {
                         core::mem::swap(&mut a, &mut b);
                     }
-                    Some(ExprKey { op_byte, ty_raw, aux: 0, a, b, c: NONE })
+                    Some(ExprKey { op_byte, ty_raw, argc: 2, aux: 0, aux2: 0, a, b, c: NONE, d: NONE })
                 }
                 [Field::IntCond, Field::Value, Field::Value] => {
                     let cond_word = *view.extra.get(start)?;
@@ -311,19 +362,19 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
                     {
                         core::mem::swap(&mut a, &mut b);
                     }
-                    Some(ExprKey { op_byte, ty_raw, aux: cond_word, a, b, c: NONE })
+                    Some(ExprKey { op_byte, ty_raw, argc: 2, aux: cond_word, aux2: 0, a, b, c: NONE, d: NONE })
                 }
                 [Field::FloatCond, Field::Value, Field::Value] => {
                     let cond_word = *view.extra.get(start)?;
                     let a = *view.extra.get(start.checked_add(1)?)?;
                     let b = *view.extra.get(start.checked_add(2)?)?;
-                    Some(ExprKey { op_byte, ty_raw, aux: cond_word, a, b, c: NONE })
+                    Some(ExprKey { op_byte, ty_raw, argc: 2, aux: cond_word, aux2: 0, a, b, c: NONE, d: NONE })
                 }
                 [Field::Value, Field::Value, Field::Value] => {
                     let a = *view.extra.get(start)?;
                     let b = *view.extra.get(start.checked_add(1)?)?;
                     let c = *view.extra.get(start.checked_add(2)?)?;
-                    Some(ExprKey { op_byte, ty_raw, aux: 0, a, b, c })
+                    Some(ExprKey { op_byte, ty_raw, argc: 3, aux: 0, aux2: 0, a, b, c, d: NONE })
                 }
                 _ => None,
             }
@@ -343,6 +394,9 @@ fn for_each_key_operand(key: ExprKey, mut f: impl FnMut(u32)) {
     }
     if key.c != NONE {
         f(key.c);
+    }
+    if key.d != NONE {
+        f(key.d);
     }
 }
 
@@ -1582,6 +1636,15 @@ fn pre_round<A: Allocator + Copy>(
                         push_emit_val(f, EmitVal::resolve(vmap, key.b), vfix);
                         push_emit_val(f, EmitVal::resolve(vmap, key.c), vfix);
                     }
+                    [Field::Ref, Field::Sig, Field::Values] => {
+                        f.extra.push(key.aux);
+                        f.extra.push(key.aux2);
+                        f.extra.push(u32::from(key.argc));
+                        let args = [key.a, key.b, key.c, key.d];
+                        for &arg in args.iter().take(usize::from(key.argc)) {
+                            push_emit_val(f, EmitVal::resolve(vmap, arg), vfix);
+                        }
+                    }
                     _ => {}
                 }
                 extra_at
@@ -1590,7 +1653,8 @@ fn pre_round<A: Allocator + Copy>(
         };
         let idx = u32_of(f.ops.len());
         f.ops.push(key.op_byte);
-        f.flags.push(Flags::NONE.0);
+        let emit_flags = if op == Op::Call { Flags::PURE.0 } else { Flags::NONE.0 };
+        f.flags.push(emit_flags);
         f.tys.push(ty.0);
         f.data.push(data);
         f.attrs.push(0);

@@ -155,10 +155,13 @@ impl FnAttrs {
     pub const NAKED: u32 = 1 << 7;
     /// GPU function requiring convergent (uniform) control flow at every call site (`gpu_convergent`).
     pub const GPU_CONVERGENT: u32 = 1 << 8;
-    pub const ALL: u32 = (1 << 9) - 1;
+    /// Verified `#[blaze::pure]` / `pure fn` (`PureProof`, Rule 74): `EffectSet::PURE`, zero
+    /// mutable statics, zero capabilities, zero `asm!`, total and referentially transparent.
+    pub const PURE: u32 = 1 << 9;
+    pub const ALL: u32 = (1 << 10) - 1;
 
     /// The single-bit attributes, by their text names.
-    pub const NAMED: [(u32, &'static str); 7] = [
+    pub const NAMED: [(u32, &'static str); 8] = [
         (FnAttrs::NORETURN, "noreturn"),
         (FnAttrs::NOUNWIND, "nounwind"),
         (FnAttrs::COLD, "cold"),
@@ -166,7 +169,18 @@ impl FnAttrs {
         (FnAttrs::OPT_NONE, "optnone"),
         (FnAttrs::NAKED, "naked"),
         (FnAttrs::GPU_CONVERGENT, "gpu_convergent"),
+        (FnAttrs::PURE, "pure"),
     ];
+
+    #[inline]
+    pub const fn is_pure(self) -> bool {
+        (self.0 & FnAttrs::PURE) != 0
+    }
+
+    #[inline]
+    pub const fn with_pure(self) -> FnAttrs {
+        FnAttrs(self.0 | FnAttrs::PURE)
+    }
 
     pub const fn inline(self) -> Inline {
         match (self.0 >> FnAttrs::INLINE_SHIFT) & 0x3 {

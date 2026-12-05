@@ -2842,6 +2842,9 @@ impl SelInstFlags {
     const CMP_ALL_FUSED: u8 = 1 << 1;
     /// Whether a `Ty::I128` instruction is represented as `Vec128` (`Q128`) rather than `i128_pair`.
     const I128_IS_Q128: u8 = 1 << 2;
+    /// Whether `Op::Call` / `Op::CallIndirect` was promoted to an implicit tail call (`b` / `br`)
+    /// by `release_opts::detect_tail_calls` (its immediately following `Op::Return` is `SKIP`ped).
+    const IMPLICIT_TAIL_CALL: u8 = 1 << 3;
 
     #[inline]
     const fn has(self, bit: u8) -> bool {
@@ -7927,30 +7930,38 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let callee_ref = o.reference();
                 let sig_id = o.sig();
                 let args = o.values();
-                self.lower_call(
-                    inst,
-                    CallCallee::Direct(callee_ref),
-                    sig_id,
-                    args,
-                    res_ty,
-                    None,
-                    scratch_pairs,
-                )?;
+                if flag_at(self.inst_sel.flags(), inst, SelInstFlags::IMPLICIT_TAIL_CALL, false) {
+                    self.lower_tail_call(inst, CallCallee::Direct(callee_ref), sig_id, args, scratch_pairs)?;
+                } else {
+                    self.lower_call(
+                        inst,
+                        CallCallee::Direct(callee_ref),
+                        sig_id,
+                        args,
+                        res_ty,
+                        None,
+                        scratch_pairs,
+                    )?;
+                }
             }
 
             Op::CallIndirect => {
                 let callee = o.value();
                 let sig_id = o.sig();
                 let args = o.values();
-                self.lower_call(
-                    inst,
-                    CallCallee::Indirect(callee),
-                    sig_id,
-                    args,
-                    res_ty,
-                    None,
-                    scratch_pairs,
-                )?;
+                if flag_at(self.inst_sel.flags(), inst, SelInstFlags::IMPLICIT_TAIL_CALL, false) {
+                    self.lower_tail_call(inst, CallCallee::Indirect(callee), sig_id, args, scratch_pairs)?;
+                } else {
+                    self.lower_call(
+                        inst,
+                        CallCallee::Indirect(callee),
+                        sig_id,
+                        args,
+                        res_ty,
+                        None,
+                        scratch_pairs,
+                    )?;
+                }
             }
 
             Op::Invoke => {
@@ -13765,6 +13776,44 @@ fn select_mfunc_ssa<'a>(
             }
             if !changed {
                 break;
+            }
+        }
+    }
+
+    // Implicit Tail-Call Optimization (`r = call f(args); return r` -> `b f` / `br x9`):
+    // enabled under standard C ABI when local stack slots provably do not escape.
+    if !opts.fast_mode
+        && !opts.internal_fast
+        && !opts.preserve_all_cold
+        && opts.sfi.is_none()
+        && !has_landing_blocks
+    {
+        let emit_os = match opts.machine.os {
+            blaze_tier::Os::MacOs => crate::Os::MacOs,
+            _ => crate::Os::Linux,
+        };
+        let tail_calls = super::release_opts::detect_tail_calls(
+            view,
+            opts.call_mode == CallMode::DirectBl,
+            emit_os,
+            alloc,
+        );
+        let flags = inst_sel.flags_mut();
+        for inst in 0..n_insts {
+            if !tail_calls.get(inst).copied().unwrap_or(false) {
+                continue;
+            }
+            if !matches!(view.op(inst), Op::Call | Op::CallIndirect) {
+                continue;
+            }
+            if let Some(inst_u32) = u32_of(inst)
+                && opts.internal_fast_calls.binary_search(&inst_u32).is_ok()
+            {
+                continue;
+            }
+            if inst + 1 < n_insts && view.op(inst + 1) == Op::Return {
+                set_flag(flags, inst, SelInstFlags::IMPLICIT_TAIL_CALL);
+                set_flag(flags, inst + 1, SelInstFlags::SKIP);
             }
         }
     }

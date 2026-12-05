@@ -457,14 +457,21 @@ pub fn compile_module_a64_with_profiles<'a, 'f>(
     //    each verified once here (an inlined body that is not LIR is the inliner's miscompile)
     //    and once per pass output taken; emission reads that proof.
     let mut opt_funcs: Vec<Staged<'_, 'a>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
-    for body in lto.bodies.iter() {
+    for (body_idx, body) in lto.bodies.iter().enumerate() {
         let inlined = verify_in(body.func.view(), alloc).map_err(|why| TierError::PassBrokeVerify {
             tier: TierName::Optimizer,
             pass: MidendPass::LtoOptimizeModule.as_str(),
             why,
         })?;
+        let names = ImportedNames {
+            body_idx,
+            fns,
+            lto_bodies: &lto.bodies,
+            by_sym: &input_bodies.by_sym,
+        };
         let staged = optimize_opt_midend(
             inlined,
+            Some(&names),
             opts.machine,
             opts.max_rounds,
             opts.auto_vectorize,

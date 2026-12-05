@@ -39,6 +39,8 @@ pub struct FnSummary {
     pub is_nounwind: bool,
     /// Whether the function carries `FnAttrs::COLD`.
     pub is_cold: bool,
+    /// Whether the function carries a verified `FnAttrs::PURE` (`#[blaze::pure]` `PureProof`).
+    pub is_pure: bool,
     /// The function's `#[inline(...)]` attribute.
     pub inline_attr: Inline,
     /// Bit `i` is set if entry parameter `i` (`i < 64`) feeds a `br`, `switch`, `select`,
@@ -98,7 +100,8 @@ impl FnSummary {
             | ((self.has_return as u8) << 2)
             | ((self.is_closed as u8) << 3)
             | ((self.is_nounwind as u8) << 4)
-            | ((self.is_cold as u8) << 5);
+            | ((self.is_cold as u8) << 5)
+            | ((self.is_pure as u8) << 6);
         h.update(&[flags, self.inline_attr as u8]);
         h.update(&self.const_param_mask.to_le_bytes());
         h.update(&self.sroa_ptr_param_mask.to_le_bytes());
@@ -480,6 +483,7 @@ fn compute_impl<A: Allocator>(
         is_closed,
         is_nounwind: (view.head.attrs & FnAttrs::NOUNWIND) != 0,
         is_cold: (view.head.attrs & FnAttrs::COLD) != 0,
+        is_pure: (view.head.attrs & FnAttrs::PURE) != 0,
         inline_attr: attrs.inline(),
         const_param_mask,
         sroa_ptr_param_mask,

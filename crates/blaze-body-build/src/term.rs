@@ -755,6 +755,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let mut declared: Option<usize> = None;
         let mut tracked_loc: Option<Value> = None;
         let mut append_cx: Option<Value> = None;
+        let mut call_flags = Flags::NONE;
         let (to, call_abi, may_unwind) = match self.v.callee(callee) {
             Callee::FnItem { key, args: fn_args } => {
                 match self.adts.intrinsic(key) {
@@ -780,6 +781,14 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 if tracked_loc.is_some() && variadic == Variadic::Yes {
                     return Err(self.malformed("a C-variadic fn that is `#[track_caller]` (E0737)"));
                 }
+                let is_pure = self
+                    .adts
+                    .pure_proof(key)
+                    .is_some_and(|p| p.item() == key && p.authorizes_lir_pure())
+                    || self.adts.fn_attrs(key).is_pure();
+                if is_pure {
+                    call_flags = call_flags.union(Flags::PURE);
+                }
                 (Target::Direct(self.func_ref(instance)), abi, self.adts.nounwind(key) != Some(true))
             }
             Callee::Method { key, args: fn_args } => {
@@ -801,6 +810,14 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     (Target::Direct(RefId(0)), abi, may_unwind)
                 } else {
                     tracked_loc = self.caller_arg(instance, "the callee")?;
+                    let is_pure = self
+                        .adts
+                        .pure_proof(key)
+                        .is_some_and(|p| p.item() == key && p.authorizes_lir_pure())
+                        || self.adts.fn_attrs(key).is_pure();
+                    if is_pure {
+                        call_flags = call_flags.union(Flags::PURE);
+                    }
                     (Target::Direct(self.func_ref(instance)), abi, may_unwind)
                 }
             }
@@ -930,7 +947,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let (params, rets) = abi::sig_of_in(named, rpass, self.alloc);
         let sig = self.b.sig(Conv::C, variadic, &params, &rets);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(final_target, sig, &values, landing, result, target)
+        self.emit(final_target, call_flags, sig, &values, landing, result, target)
     }
 
     /// Explicit tail call (`StmtKind::TailCall`, RFC 3407 `become <call_expr>`): emits
@@ -1356,10 +1373,10 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
 
     /// The call itself, then its result and its edge on: a plain call, or an `invoke` whose
     /// normal block writes the result and whose landing goes to the cleanup.
-    fn emit(&mut self, to: Target, sig: SigId, values: &[Value], landing: Option<Landing>, result: ResultTo, target: Option<BodyBlock>) -> Result<(), BuildError> {
+    fn emit(&mut self, to: Target, call_flags: Flags, sig: SigId, values: &[Value], landing: Option<Landing>, result: ResultTo, target: Option<BodyBlock>) -> Result<(), BuildError> {
         let r = match landing {
             None => match to {
-                Target::Direct(r) => self.b.call(Flags::NONE, r, sig, values),
+                Target::Direct(r) => self.b.call(call_flags, r, sig, values),
                 Target::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, values),
             },
             Some(landing) => {
@@ -1374,7 +1391,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     Landing::Terminate => BlockKind::Terminate,
                 });
                 let r = match to {
-                    Target::Direct(r) => self.b.invoke(Flags::NONE, r, sig, values, normal, pad),
+                    Target::Direct(r) => self.b.invoke(call_flags, r, sig, values, normal, pad),
                     Target::Pointer(p) => self.b.invoke_indirect(Flags::NONE, p, sig, values, normal, pad),
                 };
                 self.b.begin(pad);
@@ -1453,7 +1470,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let (params, rets) = abi::sig_of_in(&passes, Pass::Ignore, self.alloc);
         let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(Target::Direct(r), sig, &values, landing, ResultTo::Nothing, Some(target))
+        self.emit(Target::Direct(r), Flags::NONE, sig, &values, landing, ResultTo::Nothing, Some(target))
     }
 
     /// `assert cond == expected`: a compare, a branch to `target`, and a cold block that calls
@@ -1508,7 +1525,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         }
         let sig = self.b.sig(Conv::C, Variadic::No, &ps, &[]);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(Target::Direct(r), sig, &vs, landing, ResultTo::Nothing, None)
+        self.emit(Target::Direct(r), Flags::NONE, sig, &vs, landing, ResultTo::Nothing, None)
     }
 
     /// The cold path of a bounds assert: `panic_bounds_check(index, len)`; the row's operands
@@ -1541,6 +1558,6 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         }
         let sig = self.b.sig(Conv::C, Variadic::No, &ps, &[]);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(Target::Direct(r), sig, &values, landing, ResultTo::Nothing, None)
+        self.emit(Target::Direct(r), Flags::NONE, sig, &values, landing, ResultTo::Nothing, None)
     }
 }
