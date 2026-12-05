@@ -217,6 +217,8 @@ pub enum OwnError {
     EnvName(bstd::env::VarNameError),
     /// The command's env may not read a variable the run reads: refused, never taken as unset.
     EnvNotAllowed(bstd::env::NotAllowed),
+    /// Compiler-enforced capability sandbox setup or manifest emission failed (`cap_sandbox.rs`).
+    CapSandbox(blaze_own::fixed::FixedString<256>),
 }
 
 /// The command's variable `name` (`None`: unset); one the env may not read is an error.
@@ -251,6 +253,7 @@ impl fmt::Display for OwnError {
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
             OwnError::EnvName(error) => write!(f, "{rule}: {error}"),
             OwnError::EnvNotAllowed(error) => write!(f, "{rule}: {error}"),
+            OwnError::CapSandbox(msg) => f.write_str(msg.as_str()),
         }
     }
 }
@@ -356,6 +359,435 @@ pub(crate) struct OwnOverrides<'a> {
     pub(crate) arg0: Option<&'a str>,
     pub(crate) store_home: Option<&'a str>,
     pub(crate) pgo_key: Option<blaze_cas::Key>,
+    /// Checkout-path-free program shape keying portable `.blzpgo` export and `SotaScanEpoch`.
+    pub(crate) pgo_shape: Option<blaze_ids::ContentId>,
+    /// Verified external `--pgo-profile <path.blzpgo>` bytes merged via join-semilattice.
+    pub(crate) external_blzpgo: Option<&'a [u8]>,
+    /// BLAKE3 digest of `external_blzpgo` (Rule 74 verified).
+    pub(crate) external_blzpgo_digest: Option<[u8; 32]>,
+    /// True when executing an untrusted remote GitHub checkout (`remote_checkout.rs`).
+    pub(crate) is_remote: bool,
+    /// Canonical absolute workspace root for local capability sandbox preset.
+    pub(crate) workspace_root: Option<&'a str>,
+    /// Verified `BZST01` streaming bundle `.blzcap` capability manifest digest when launched via stream exec.
+    pub(crate) stream_cap_manifest_digest: Option<[u8; 32]>,
+}
+
+/// Monotonic per-program SOTA CAS scan epoch (Rule 73 newtype).
+///
+/// Bumped ONLY when a run promotes new SOTA/opt code records into CAS so an unchanged `Held::Today`
+/// warm boot image (even with `sota_slot_count == 0`) never rescans SOTA CAS on every rerun.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SotaScanEpoch(pub(crate) u32);
+
+impl SotaScanEpoch {
+    pub(crate) const INITIAL: SotaScanEpoch = SotaScanEpoch(1);
+
+    #[inline]
+    pub(crate) const fn next(self) -> SotaScanEpoch {
+        SotaScanEpoch(self.0.saturating_add(1))
+    }
+}
+
+const WARM_META_PTR_DOMAIN: &str = "blaze-cli warm launch meta ptr 1";
+const WARM_META_REC_DOMAIN: &str = "blaze-cli warm launch meta rec 1";
+const SOTA_EPOCH_PTR_DOMAIN: &str = "blaze-cli sota scan epoch ptr 1";
+const SOTA_EPOCH_REC_DOMAIN: &str = "blaze-cli sota scan epoch rec 1";
+const WARM_ABI_DOMAIN: &str = "blaze-cli warm image target abi 1";
+const WARM_PGO_DOMAIN: &str = "blaze-cli warm image pgo digest 1";
+const WARM_META_LEN: usize = 100;
+
+/// Compact persisted identity accompanying a `BZBI01` `WarmBootImage` (zero stored allocators).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WarmLaunchMeta {
+    pub(crate) identity: blaze_run::warm_reuse::WarmImageIdentity,
+    pub(crate) closed_crates_digest: [u8; 32],
+}
+
+impl WarmLaunchMeta {
+    pub(crate) fn encode(&self) -> [u8; WARM_META_LEN] {
+        let mut out = [0u8; WARM_META_LEN];
+        out[0..32].copy_from_slice(&self.identity.target_abi_digest);
+        out[32..64].copy_from_slice(&self.identity.pgo_digest);
+        out[64..68].copy_from_slice(&self.identity.sota_tier_epoch.to_le_bytes());
+        out[68..100].copy_from_slice(&self.closed_crates_digest);
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<WarmLaunchMeta> {
+        if bytes.len() != WARM_META_LEN {
+            return None;
+        }
+        let mut target_abi_digest = [0u8; 32];
+        let mut pgo_digest = [0u8; 32];
+        let mut epoch_bytes = [0u8; 4];
+        let mut closed_crates_digest = [0u8; 32];
+        target_abi_digest.copy_from_slice(bytes.get(0..32)?);
+        pgo_digest.copy_from_slice(bytes.get(32..64)?);
+        epoch_bytes.copy_from_slice(bytes.get(64..68)?);
+        closed_crates_digest.copy_from_slice(bytes.get(68..100)?);
+        Some(WarmLaunchMeta {
+            identity: blaze_run::warm_reuse::WarmImageIdentity {
+                target_abi_digest,
+                pgo_digest,
+                sota_tier_epoch: u32::from_le_bytes(epoch_bytes),
+            },
+            closed_crates_digest,
+        })
+    }
+}
+
+pub(crate) fn warm_meta_ptr_key(img_key: crate::boot_image::ImageKey) -> CasKey {
+    let mut h = Hasher::new(WARM_META_PTR_DOMAIN);
+    h.id(&img_key.0);
+    CasKey(h.finish())
+}
+
+pub(crate) fn sota_epoch_ptr_key(program_shape: blaze_ids::ContentId) -> CasKey {
+    let mut h = Hasher::new(SOTA_EPOCH_PTR_DOMAIN);
+    h.id(&program_shape);
+    CasKey(h.finish())
+}
+
+pub(crate) fn load_sota_scan_epoch<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    program_shape: Option<blaze_ids::ContentId>,
+) -> SotaScanEpoch {
+    let Some(shape) = program_shape else {
+        return SotaScanEpoch::INITIAL;
+    };
+    let ptr = sota_epoch_ptr_key(shape);
+    let tag = ReservedTag::Drive.tag();
+    let rec_key = match lent.pointed(tag, &ptr) {
+        Ok(Some(k)) => k,
+        Ok(None) => return SotaScanEpoch::INITIAL,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return SotaScanEpoch::INITIAL;
+        }
+    };
+    let held = match lent.get(&rec_key) {
+        Ok(Some(h)) => h,
+        Ok(None) => return SotaScanEpoch::INITIAL,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return SotaScanEpoch::INITIAL;
+        }
+    };
+    let Some(raw) = held.bytes.get(..4) else {
+        return SotaScanEpoch::INITIAL;
+    };
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(raw);
+    let val = u32::from_le_bytes(buf);
+    if val == 0 { SotaScanEpoch::INITIAL } else { SotaScanEpoch(val) }
+}
+
+pub(crate) fn save_sota_scan_epoch<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    program_shape: blaze_ids::ContentId,
+    epoch: SotaScanEpoch,
+) -> Option<(CasKey, CasKey)> {
+    let ptr = sota_epoch_ptr_key(program_shape);
+    let bytes = epoch.0.to_le_bytes();
+    let rec = CasKey(blaze_ids::ContentId::of(SOTA_EPOCH_REC_DOMAIN, &bytes));
+    let tag = ReservedTag::Drive.tag();
+    if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, &bytes) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+        return None;
+    }
+    if let Err(why) = lent.point(tag, &ptr, &rec) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+        return None;
+    }
+    Some((ptr, rec))
+}
+
+pub(crate) fn load_warm_launch_meta<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    img_key: crate::boot_image::ImageKey,
+) -> Option<WarmLaunchMeta> {
+    let ptr = warm_meta_ptr_key(img_key);
+    let tag = ReservedTag::Drive.tag();
+    let rec_key = match lent.pointed(tag, &ptr) {
+        Ok(Some(k)) => k,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    let held = match lent.get(&rec_key) {
+        Ok(Some(h)) => h,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    WarmLaunchMeta::decode(held.bytes)
+}
+
+pub(crate) fn save_warm_launch_meta<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    img_key: crate::boot_image::ImageKey,
+    meta: WarmLaunchMeta,
+) -> Option<(CasKey, CasKey)> {
+    let ptr = warm_meta_ptr_key(img_key);
+    let bytes = meta.encode();
+    let rec = CasKey(blaze_ids::ContentId::of(WARM_META_REC_DOMAIN, &bytes));
+    let tag = ReservedTag::Drive.tag();
+    if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, &bytes) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+        return None;
+    }
+    if let Err(why) = lent.point(tag, &ptr, &rec) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+        return None;
+    }
+    Some((ptr, rec))
+}
+
+/// Computes deterministic target ABI digest for [`blaze_run::warm_reuse::WarmImageIdentity`].
+pub(crate) fn warm_target_abi_digest(
+    isa: Isa,
+    features: u64,
+    geom: crate::boot_image::Geometry,
+    native_library: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let os_byte: u8 = match isa.os {
+        Os::MacOs => 1,
+        Os::Linux => 2,
+    };
+    let mut h = Hasher::new(WARM_ABI_DOMAIN);
+    h.update(&[os_byte, u8::from(isa.lse)]);
+    h.update(&features.to_le_bytes());
+    h.update(&geom.page_size.to_le_bytes());
+    h.update(&geom.area_start.to_le_bytes());
+    match native_library {
+        Some(lib) => {
+            h.update(&[1]);
+            h.update(&lib);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    h.finish().0
+}
+
+/// Computes deterministic PGO identity digest covering CAS `BPG1` record key, persisted home
+/// `.blzpgo` digest, and optional external `--pgo-profile` digest.
+pub(crate) fn warm_pgo_digest(
+    bpg1_rec: Option<CasKey>,
+    home_blzpgo_digest: Option<[u8; 32]>,
+    external_blzpgo_digest: Option<[u8; 32]>,
+) -> [u8; 32] {
+    if bpg1_rec.is_none() && home_blzpgo_digest.is_none() && external_blzpgo_digest.is_none() {
+        return [0u8; 32];
+    }
+    let mut h = Hasher::new(WARM_PGO_DOMAIN);
+    match bpg1_rec {
+        Some(k) => {
+            h.update(&[1]);
+            h.id(&k.0);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    match home_blzpgo_digest {
+        Some(d) => {
+            h.update(&[1]);
+            h.update(&d);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    match external_blzpgo_digest {
+        Some(d) => {
+            h.update(&[1]);
+            h.update(&d);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    h.finish().0
+}
+
+/// Outcome of consulting [`blaze_run::warm_reuse::plan_warm_launch`] on a `Held::Today` warm image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TodayWarmDecision {
+    pub(crate) direct_mmap: bool,
+    pub(crate) skip_body_ids: bool,
+    pub(crate) skip_sota_cas_rescan: bool,
+    pub(crate) skip_image_rewrite: bool,
+}
+
+/// Consults [`blaze_run::warm_reuse::plan_warm_launch`] for a `Held::Today` start list against an
+/// optional persisted `BZBI01` `WarmBootImage` and its [`WarmLaunchMeta`].
+///
+/// When `prev_meta` matches `current_identity` (ABI, PGO digest, and `SotaScanEpoch`), selects
+/// `DirectMmap` with `skip_sota_cas_rescan = true`, `skip_body_ids = true`, and
+/// `skip_image_rewrite = true` — **even when `sota_slot_count == 0`**!
+pub(crate) fn decide_today_warm_launch<'id, D: Driver, A: Allocator>(
+    lent: &Lent<D, StoreAlloc>,
+    img_key: crate::boot_image::ImageKey,
+    has_valid_existing_image: bool,
+    current_identity: blaze_run::warm_reuse::WarmImageIdentity,
+    brand_alloc: &BrandedAlloc<'id, A>,
+) -> TodayWarmDecision {
+    let prev_meta = if has_valid_existing_image {
+        load_warm_launch_meta(lent, img_key)
+    } else {
+        None
+    };
+    let prev_image = prev_meta.map(|meta| blaze_run::warm_reuse::PrevWarmImage {
+        identity: meta.identity,
+        slots: &[],
+    });
+    match blaze_run::warm_reuse::plan_warm_launch(
+        prev_image,
+        blaze_run::warm_reuse::CertMatch::Today,
+        &[],
+        current_identity,
+        brand_alloc,
+    ) {
+        Ok(plan) => {
+            let decision = match &plan.action {
+                blaze_run::warm_reuse::WarmLaunchAction::DirectMmap {
+                    skip_body_ids,
+                    skip_sota_cas_rescan,
+                    skip_image_rewrite,
+                } => TodayWarmDecision {
+                    direct_mmap: true,
+                    skip_body_ids: *skip_body_ids,
+                    skip_sota_cas_rescan: *skip_sota_cas_rescan,
+                    skip_image_rewrite: *skip_image_rewrite,
+                },
+                blaze_run::warm_reuse::WarmLaunchAction::PatchImage { .. }
+                | blaze_run::warm_reuse::WarmLaunchAction::ColdBuild => TodayWarmDecision {
+                    direct_mmap: false,
+                    skip_body_ids: false,
+                    skip_sota_cas_rescan: false,
+                    skip_image_rewrite: false,
+                },
+            };
+            plan.free(brand_alloc);
+            decision
+        }
+        Err(_) => TodayWarmDecision {
+            direct_mmap: false,
+            skip_body_ids: false,
+            skip_sota_cas_rescan: false,
+            skip_image_rewrite: false,
+        },
+    }
+}
+
+/// Fast pre-`body_ids` probe used by `engine_start.rs` to check whether `Held::Today` + a valid
+/// cached `BZBI01` + matching [`WarmImageIdentity`] qualifies for
+/// [`blaze_run::warm_reuse::WarmLaunchAction::DirectMmap`] with `skip_body_ids: true`.
+///
+/// Returns `Some(closed_crates_digest)` when `body_ids(...)` can be skipped eagerly.
+#[expect(clippy::too_many_arguments, reason = "explicit capabilities and identity inputs for pre-body-ids warm probe")]
+pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    today: &start_list::Today,
+    builder: &Builder,
+    native_library: Option<[u8; 32]>,
+    pgo_key: Option<&CasKey>,
+    pgo_shape: Option<blaze_ids::ContentId>,
+    home_blzpgo_digest: Option<[u8; 32]>,
+    external_blzpgo_digest: Option<[u8; 32]>,
+    alloc: Alloc<'_>,
+) -> Option<[u8; 32]> {
+    let geom = match crate::boot_image::Geometry::for_host() {
+        Ok(g) => g,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    let held_bytes = match start_list::held(lent, &today.name) {
+        Ok(Some(b)) => b,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    let view = match start_list::read(held_bytes, alloc) {
+        Ok(v) => v,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    let start_list::Held::Today(rows) = view.under(&today.certificate) else {
+        return None;
+    };
+    let today_head = rows.head();
+    if today_head.line.form == EntryForm::Comptime {
+        return None;
+    }
+    let img_key = crate::boot_image::ImageKey::full(
+        &today.certificate,
+        today_head,
+        held_bytes,
+        geom,
+        builder.isa,
+        native_library,
+    );
+    let meta = load_warm_launch_meta(lent, img_key)?;
+    // Ensure the actual `BZBI01` image record is still live in CAS.
+    let img_ptr = img_key.ptr_key();
+    let img_rec = match lent.pointed(ReservedTag::Image.tag(), &img_ptr) {
+        Ok(Some(r)) => r,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    match lent.tag_of(&img_rec) {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    }
+    let machine = if crate::store::TRUSTED_BUILDER {
+        portable_opt_machine(builder.isa)
+    } else {
+        export_machine(builder.isa)
+    };
+    let bpg1_rec = pgo_key.and_then(|k| match crate::pgo_store::load_pgo(lent, k) {
+        Ok(Some((r, _))) => Some(r),
+        Ok(None) => None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            None
+        }
+    });
+    let sota_epoch = load_sota_scan_epoch(lent, pgo_shape);
+    let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
+        target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
+        pgo_digest: warm_pgo_digest(bpg1_rec, home_blzpgo_digest, external_blzpgo_digest),
+        sota_tier_epoch: sota_epoch.0,
+    };
+    with_brand(|brand| {
+        let ba = BrandedAlloc::new(alloc, brand);
+        let decision = decide_today_warm_launch(lent, img_key, true, current_identity, &ba);
+        if decision.direct_mmap && decision.skip_body_ids {
+            Some(meta.closed_crates_digest)
+        } else {
+            None
+        }
+    })
 }
 
 /// Runs the root package `package` in a process of its own under the lazy parent: the
@@ -484,9 +916,62 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             &brand_alloc,
             alloc,
         )?;
+        // Load persisted home `.blzpgo` and optional `--pgo-profile <path.blzpgo>` via
+        // `blaze_lir::portable_pgo::{decode_blzpgo, project_weights}` and merge into `tier_table`.
+        let existing_home_blzpgo = match overrides.pgo_shape {
+            Some(shape) => match crate::pgo_store::load_home_blzpgo(cx, fs, home, shape, frame) {
+                Ok(found) => found,
+                Err(why) => {
+                    bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut home_blzpgo_digest: Option<[u8; 32]> = None;
+        if let Some(ref raw_home) = existing_home_blzpgo {
+            if let Ok(verified) = blaze_lir::portable_pgo::decode_blzpgo(raw_home.as_slice()) {
+                home_blzpgo_digest = Some(verified.digest());
+                if let Ok(entries) = crate::pgo_store::project_blzpgo_body_weights(
+                    raw_home.as_slice(),
+                    blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT,
+                    alloc,
+                ) {
+                    for (sym, weight) in entries {
+                        if weight > tier_table.pgo_weight(&sym) {
+                            tier_table.set_pgo_weight(&brand_alloc, sym, weight);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ext_bytes) = overrides.external_blzpgo {
+            let entries = crate::pgo_store::project_blzpgo_body_weights(
+                ext_bytes,
+                blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT,
+                alloc,
+            )
+            .map_err(|e| {
+                OwnError::Pgo(crate::pgo_store::PgoStoreError::Portable(
+                    crate::pgo_store::portable_pgo_error_label(e),
+                ))
+            })?;
+            for (sym, weight) in entries {
+                if weight > tier_table.pgo_weight(&sym) {
+                    tier_table.set_pgo_weight(&brand_alloc, sym, weight);
+                }
+            }
+        }
+        let sota_epoch = load_sota_scan_epoch(lent, overrides.pgo_shape);
+        let active_pgo_digest = warm_pgo_digest(
+            existing_pgo_rec,
+            home_blzpgo_digest,
+            overrides.external_blzpgo_digest,
+        );
         let mut startup_spec_jobs: AVec<'_, (run_parent::PooledJob, u64)> = Vec::new_in(alloc);
         let mut startup_ready_cached: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
         let native_library = native.map(|send| send.library.0);
+        let mut today_warm_key: Option<crate::boot_image::ImageKey> = None;
         let head = match list {
             Some(start_list::Held::Today(rows)) => {
                 listed = run_parent::ListHeld::Today;
@@ -503,6 +988,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         builder.isa,
                         native_library,
                     );
+                    let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
+                        target_abi_digest: warm_target_abi_digest(
+                            builder.isa,
+                            machine.features,
+                            geom,
+                            native_library,
+                        ),
+                        pgo_digest: active_pgo_digest,
+                        sota_tier_epoch: sota_epoch.0,
+                    };
                     let name_buf = img_key.file_name();
                     if let Ok(name) = core::str::from_utf8(&name_buf) {
                         placed.extend(rows.groups());
@@ -519,15 +1014,20 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
                                 .then_some(view)
                         });
-                        // Fast pre-spawn check: if `existing` already embeds opt records, inspect ONLY
-                        // the tiny hot PGO set (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) to see if CAS
-                        // gained a newly promoted opt record not yet marked `SLOT_FLAG_OPT` in `existing`
-                        // (0 CAS lookups on 100%-warm runs!). If `existing` is absent or has 0 opt slots,
-                        // scan CAS across `placed` so Run #1/#2 already mmap-boots opt code.
-                        let mut should_scan_opt = existing_view.is_none()
-                            || existing_view.is_some_and(|v| v.header.opt_slot_count == 0);
+                        // Consult `blaze_run::warm_reuse::plan_warm_launch` using `SotaScanEpoch`
+                        // and `WarmImageIdentity`: on `DirectMmap`, skip SOTA CAS rescan and
+                        // `.bzbi` rewrite EVEN WHEN `opt_slot_count == 0`!
+                        let warm_decision = decide_today_warm_launch(
+                            lent,
+                            img_key,
+                            existing_view.is_some(),
+                            current_identity,
+                            &brand_alloc,
+                        );
+                        let mut should_scan_opt = !warm_decision.skip_sota_cas_rescan;
                         if !should_scan_opt
                             && let Some(view) = existing_view
+                            && view.header.opt_slot_count > 0
                         {
                             should_scan_opt = boot_image_needs_opt_rescan(
                                 view,
@@ -624,6 +1124,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                 needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
                                                 lazy.note_boot_image_loaded(placed.as_slice());
                                                 boot_image_keys.push((img_key.root_id(), ptr, rec));
+                                                if let Some((mp, mr)) = save_warm_launch_meta(
+                                                    lent,
+                                                    img_key,
+                                                    WarmLaunchMeta {
+                                                        identity: current_identity,
+                                                        closed_crates_digest,
+                                                    },
+                                                ) {
+                                                    boot_image_keys.push((img_key.root_id(), mp, mr));
+                                                }
+                                                today_warm_key = Some(img_key);
                                                 boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
                                                 hit = true;
                                             }
@@ -636,6 +1147,20 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 Ok(false) => {}
                                 Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
                             }
+                        } else if existing_view.is_some() {
+                            // Scanned SOTA CAS and confirmed existing image matches this epoch:
+                            // persist `WarmLaunchMeta` so future unchanged reruns take `DirectMmap`
+                            // with zero SOTA CAS rescan even when `opt_slot_count == 0`.
+                            if let Some((mp, mr)) = save_warm_launch_meta(
+                                lent,
+                                img_key,
+                                WarmLaunchMeta {
+                                    identity: current_identity,
+                                    closed_crates_digest,
+                                },
+                            ) {
+                                boot_image_keys.push((img_key.root_id(), mp, mr));
+                            }
                         }
                     }
                     if !hit
@@ -647,6 +1172,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
                         lazy.note_boot_image_loaded(placed.as_slice());
                         boot_image_keys.push((img_key.root_id(), ptr, rec));
+                        today_warm_key = Some(img_key);
                         boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
                         boot_image_reused = true;
                         hit = true;
@@ -1097,6 +1623,34 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
     start_env(env.each(), store.as_str(), entry.as_str(), line.form, launch.grants, &mut granted, frame, &mut vars)?;
     apply_blaze_grants(&mut vars, grants_wire);
+    // Compiler-enforced capability sandbox (`blaze-cap`): encode canonical `BLZCAP01` `.blzcap`
+    // manifest (monotonically attenuated against any inherited `BLAZE_CAP_MANIFEST`), plus Tier-2
+    // OS Seatbelt/Landlock confinement when native C FFI is linked (`native.is_some()`).
+    let inherited_cap_manifest = own_var(env, crate::cap_sandbox::BLAZE_CAP_MANIFEST_VAR)?;
+    let cap_run_kind = if overrides.is_remote {
+        crate::cap_sandbox::CapRunKind::RemoteRun
+    } else if let Some(ws_root) = overrides.workspace_root {
+        crate::cap_sandbox::CapRunKind::LocalWorkspace { workspace_root: ws_root }
+    } else {
+        crate::cap_sandbox::CapRunKind::RemoteRun
+    };
+    let cap_paths = crate::cap_sandbox::materialize_cap_launch_paths(
+        cx,
+        fs,
+        &folder,
+        store.as_str(),
+        inherited_cap_manifest,
+        cap_run_kind,
+        launch.cap_flags,
+        native.is_some(),
+        frame,
+    )
+    .map_err(|err| {
+        let mut msg = blaze_own::fixed::FixedString::<256>::new();
+        let _ = blaze_text::Writes::show(&mut msg, &err);
+        OwnError::CapSandbox(msg)
+    })?;
+    crate::cap_sandbox::apply_cap_env(&mut vars, cap_paths);
     // `launch_env` left out any `BLAZE_LAUNCH_NATIVE` / `BLAZE_LAUNCH_IMAGE` of the command's own.
     if let Some(send) = native {
         vars.push(("BLAZE_LAUNCH_NATIVE", send.hex));
@@ -1466,6 +2020,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             builder.isa,
             native_library,
         );
+        today_warm_key = Some(full_key);
         match crate::boot_image::load_cas(lent, full_key) {
             Ok(Some((ptr, rec, existing))) => {
                 let existing_matches_opt = match crate::boot_image::ImageView::read(existing) {
@@ -1833,11 +2388,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // pointer and the record under the program's CAS root.
     // On a 100% warm hit with an existing `BPG1` record and no newly hot symbols, skip rewriting
     // `BPG1` while keeping both keys rooted under `walked`.
+    let mut final_pgo_rec = existing_pgo_rec;
+    let mut final_home_blzpgo_digest = home_blzpgo_digest;
     if let Some(pgo_key) = overrides.pgo_key {
         let observed_new_hot =
             tier_table.any_new_hot(TIER_UP_CALL_THRESHOLD, crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD);
+        let has_external_blzpgo = overrides.external_blzpgo.is_some();
         if warm_boot_unchanged
             && !observed_new_hot
+            && !has_external_blzpgo
             && let Some(rec_key) = existing_pgo_rec
         {
             walked.push(pgo_key);
@@ -1857,6 +2416,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 Ok(Some((ptr_key, rec_key))) => {
                     walked.push(ptr_key);
                     walked.push(rec_key);
+                    final_pgo_rec = Some(rec_key);
                 }
                 Ok(None) => {
                     if let Some(rec_key) = existing_pgo_rec {
@@ -1870,6 +2430,88 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     told.map_err(OwnError::Out)?;
                 }
             }
+            // Lattice-merge local JIT PGO observations with any existing home `.blzpgo` and
+            // `--pgo-profile <path.blzpgo>`, exporting deterministic `BLZPGO01` to `~/.blaze/pgo/`.
+            if let Some(shape) = overrides.pgo_shape {
+                if let Ok(local_pgo_raw) = crate::pgo_store::build_local_portable_pgo(
+                    call_counts.as_slice(),
+                    hot_opt_symbols.as_slice(),
+                    shape.0,
+                    0,
+                    &brand_alloc,
+                ) {
+                    let local_pgo = LinearGuard::new(
+                        local_pgo_raw,
+                        |p: blaze_lir::portable_pgo::PortablePgo<'_>| p.free(&brand_alloc),
+                    );
+                    if let Ok(merged_raw) = crate::pgo_store::merge_portable_pgo_bytes(
+                        existing_home_blzpgo.as_ref().map(|b| b.as_slice()),
+                        overrides.external_blzpgo,
+                        &local_pgo,
+                        &brand_alloc,
+                    ) {
+                        let merged = LinearGuard::new(
+                            merged_raw,
+                            |v: blaze_own::UnmanagedVec<'_, u8>| v.free(&brand_alloc),
+                        );
+                        if !merged.is_empty() {
+                            if let Ok(verified) = blaze_lir::portable_pgo::decode_blzpgo(merged.as_slice()) {
+                                final_home_blzpgo_digest = Some(verified.digest());
+                            }
+                            if let Err(why) = crate::pgo_store::export_home_blzpgo(
+                                cx,
+                                fs,
+                                home,
+                                shape,
+                                merged.as_slice(),
+                            ) {
+                                bstd::error::ignored(why, Ignore::KeptAfterRun);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Bump `SotaScanEpoch` ONLY when this run promoted new SOTA/opt code records into CAS so the
+    // next run knows to refresh the `.bzbi` slab; unchanged runs keep the same epoch and take
+    // `DirectMmap` with zero SOTA CAS rescan even when `opt_slot_count == 0`.
+    let mut final_sota_epoch = sota_epoch;
+    if !opt_cas_keys.is_empty()
+        && let Some(shape) = overrides.pgo_shape
+    {
+        let next_epoch = sota_epoch.next();
+        if let Some((ep_ptr, ep_rec)) = save_sota_scan_epoch(lent, shape, next_epoch) {
+            walked.push(ep_ptr);
+            walked.push(ep_rec);
+            final_sota_epoch = next_epoch;
+        }
+    }
+    // Record `WarmLaunchMeta` for the persisted full `BZBI01` slab whenever this run built or
+    // updated it (so the very next unchanged rerun hits `DirectMmap` with zero `body_ids` /
+    // zero SOTA CAS rescan / zero `.bzbi` rewrite).
+    if let (Some(full_key), Some(geom)) = (today_warm_key, boot_geom)
+        && !warm_boot_unchanged
+    {
+        let meta = WarmLaunchMeta {
+            identity: blaze_run::warm_reuse::WarmImageIdentity {
+                target_abi_digest: warm_target_abi_digest(
+                    builder.isa,
+                    machine.features,
+                    geom,
+                    native_library,
+                ),
+                pgo_digest: warm_pgo_digest(
+                    final_pgo_rec,
+                    final_home_blzpgo_digest,
+                    overrides.external_blzpgo_digest,
+                ),
+                sota_tier_epoch: final_sota_epoch.0,
+            },
+            closed_crates_digest,
+        };
+        if let Some((mp, mr)) = save_warm_launch_meta(lent, full_key, meta) {
+            boot_image_keys.push((full_key.root_id(), mp, mr));
         }
     }
     // This run's first answers, the next start's list, under today's certificate.
@@ -9045,5 +9687,91 @@ mod tests {
             assert!(got_compiled, "leaf BLZLIR02 must compile cleanly to opt without any front end");
         });
         assert_eq!(exit.0.0, 0);
+    }
+
+    #[test]
+    fn warm_launch_plan_skips_sota_rescan_when_sota_slot_count_is_zero_and_rescans_on_epoch_bump() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(2040, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 9 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let Ok(lent) = open(sim, cfg, alloc) else {
+            panic!("open store");
+        };
+
+        let shape = blaze_ids::ContentId::of("warm zero sota test shape", b"hello-world");
+        let img_key = crate::boot_image::ImageKey(blaze_ids::ContentId::of("warm zero sota img", b"img"));
+        let abi = [0x11u8; 32];
+        let pgo = [0x22u8; 32];
+        let closed_digest = [0x33u8; 32];
+
+        // Initial epoch is 1. Before `WarmLaunchMeta` is stored, rescan is required once.
+        let epoch1 = super::load_sota_scan_epoch(&lent, Some(shape));
+        assert_eq!(epoch1.0, 1);
+        let id1 = blaze_run::warm_reuse::WarmImageIdentity {
+            target_abi_digest: abi,
+            pgo_digest: pgo,
+            sota_tier_epoch: epoch1.0,
+        };
+
+        blaze_own::with_brand(|brand| {
+            let ba = blaze_own::BrandedAlloc::new(alloc, brand);
+            let before_meta = super::decide_today_warm_launch(&lent, img_key, true, id1, &ba);
+            assert!(!before_meta.direct_mmap);
+            assert!(!before_meta.skip_sota_cas_rescan);
+
+            // Persist `WarmLaunchMeta` for a `BZBI01` slab with 0 SOTA slots (`sota_slot_count == 0`).
+            let saved = super::save_warm_launch_meta(
+                &lent,
+                img_key,
+                super::WarmLaunchMeta { identity: id1, closed_crates_digest: closed_digest },
+            );
+            assert!(saved.is_some());
+
+            // Unchanged rerun with `sota_slot_count == 0` MUST hit `DirectMmap` with zero rescan!
+            let warm_hit = super::decide_today_warm_launch(&lent, img_key, true, id1, &ba);
+            assert!(warm_hit.direct_mmap);
+            assert!(warm_hit.skip_body_ids);
+            assert!(warm_hit.skip_sota_cas_rescan);
+            assert!(warm_hit.skip_image_rewrite);
+
+            // Bumping `SotaScanEpoch` (after a run promotes new SOTA records) invalidates DirectMmap
+            // once so the next run picks up newly promoted SOTA slots.
+            let epoch2 = epoch1.next();
+            assert!(super::save_sota_scan_epoch(&lent, shape, epoch2).is_some());
+            assert_eq!(super::load_sota_scan_epoch(&lent, Some(shape)).0, 2);
+            let id2 = blaze_run::warm_reuse::WarmImageIdentity {
+                target_abi_digest: abi,
+                pgo_digest: pgo,
+                sota_tier_epoch: epoch2.0,
+            };
+            let after_bump = super::decide_today_warm_launch(&lent, img_key, true, id2, &ba);
+            assert!(!after_bump.direct_mmap);
+            assert!(!after_bump.skip_sota_cas_rescan);
+
+            // Once `WarmLaunchMeta` is refreshed at epoch 2, unchanged reruns hit `DirectMmap` again.
+            assert!(
+                super::save_warm_launch_meta(
+                    &lent,
+                    img_key,
+                    super::WarmLaunchMeta { identity: id2, closed_crates_digest: closed_digest },
+                )
+                .is_some()
+            );
+            let refreshed = super::decide_today_warm_launch(&lent, img_key, true, id2, &ba);
+            assert!(refreshed.direct_mmap);
+            assert!(refreshed.skip_sota_cas_rescan);
+            assert!(refreshed.skip_image_rewrite);
+        });
     }
 }

@@ -365,6 +365,9 @@ pub(crate) struct NamesStage<'f> {
     /// flushed in [`NamesStage::put_semantic_deps`] rather than `made.extras.records` so
     /// `CrateScope`'s `index_beside` matches `engine_answer_rows::scope_owned_keys_into` (rule 21).
     semantic_deps_pending: Vec<(Key, Vec<u8, std::alloc::Global>), &'f Frame>,
+    /// Keys of `BSD1` records already flushed by [`NamesStage::put_semantic_deps`] this request,
+    /// pinned under the answer root so CAS GC retains them across incremental runs.
+    semantic_deps_keys: Vec<Key, &'f Frame>,
 }
 
 /// The phase-independent handles a names phase reads.
@@ -588,7 +591,7 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame), semantic_deps_pending: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame), semantic_deps_pending: Vec::new_in(frame), semantic_deps_keys: Vec::new_in(frame) }
     }
 
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
@@ -1136,10 +1139,17 @@ impl<'f> NamesStage<'f> {
         let mut count = 0u32;
         for (key, bytes) in self.semantic_deps_pending.iter() {
             store.put(cx, *key, bytes.as_slice())?;
+            self.semantic_deps_keys.push(*key);
             count = count.saturating_add(1);
         }
         self.semantic_deps_pending.clear();
         Ok(count)
+    }
+
+    /// Keys of content-addressed `BSD1` records flushed by [`NamesStage::put_semantic_deps`]
+    /// this request, pinned beside the answer root.
+    pub(crate) fn semantic_deps_keys(&self) -> &[Key] {
+        self.semantic_deps_keys.as_slice()
     }
 
     pub(crate) fn put_finished(&mut self) {
@@ -3209,18 +3219,26 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
         d189_extras.push((sidecar.effect_items_key, sidecar.effect_items_bytes));
     }
     let semantic_deps = resolved.used_dep_prefixes().map(|prefixes| {
-        let bsd1_key = crate::unused_deps::semantic_deps_key(name, record.out);
         let bsd1_bytes = crate::unused_deps::encode_semantic_deps(prefixes, std::alloc::Global);
+        let bsd1_key = crate::unused_deps::semantic_deps_key(&bsd1_bytes);
         (bsd1_key, bsd1_bytes)
     });
+    if let Some((bsd1_key, _)) = semantic_deps.as_ref() {
+        record.parts.push(Part {
+            name: crate::unused_deps::semantic_deps_part_name(name),
+            locate: Locate::Source(bsd1_key.0),
+            place: 0,
+        });
+    }
+    let has_listed = has_d189 || semantic_deps.is_some();
     let done = Done { name, key: task.key, out: record.out, defines, reads, findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX), failed: false };
-    let header = if has_d189 {
+    let header = if has_listed {
         let listed = blaze_drive::record::Listed { parts: &record.parts, paths: &[], findings: &[] };
         blaze_drive::record::write_listed_head(name, task.planned.source, record.out, &record.reads, &listed, payload.len(), scratch)
     } else {
         blaze_drive::record::write_plain_head(name, task.planned.source, record.out, &record.reads, payload.len(), scratch)
     };
-    let key = if has_d189 {
+    let key = if has_listed {
         let mut h = blaze_ids::Hasher::new("blaze-cli engine listed crate scope key 1");
         h.update(&task.key.0.0)
             .update(&u64::try_from(header.len()).unwrap_or(u64::MAX).to_le_bytes())

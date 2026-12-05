@@ -35,8 +35,8 @@
 pub mod abi;
 pub mod bolt;
 mod enc_x64;
-mod isel;
 mod layout;
+mod lir_helpers;
 pub mod memitter;
 pub mod mfmt;
 pub mod mfunc;
@@ -45,10 +45,11 @@ pub mod mopt;
 pub mod mra;
 pub mod msched;
 pub mod module;
-mod regalloc;
 mod release_opts;
 pub mod sme2;
 mod x86_64;
+
+pub use lir_helpers::ScratchOrder;
 
 pub use module::{
     CompiledModuleFn, ModuleDatum, ModuleFn, OptModuleOpts, OptModuleOut, compile_module_a64,
@@ -352,7 +353,39 @@ impl Optimizer {
         call_clobbers: impl Fn(usize) -> CallClobbers,
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, CallClobbers), TierError> {
-        isel::emit_opt_a64_with_ipra(func.view(), names, self.call_mode, features, cfg!(target_os = "macos"), call_clobbers, alloc)
+        let view = func.view();
+        let mut misel_call_clobs: blaze_own::Vec<(u32, CallClobbers), Alloc<'a>> =
+            blaze_own::Vec::new_in(alloc);
+        for inst in 0..view.len() {
+            if matches!(
+                view.op(inst),
+                Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+            ) && let Ok(inst_u32) = u32::try_from(inst)
+            {
+                misel_call_clobs.push((inst_u32, call_clobbers(inst)));
+            }
+        }
+        let machine = Machine {
+            arch: Arch::Arm64,
+            os: if cfg!(target_os = "macos") {
+                blaze_tier::Os::MacOs
+            } else {
+                blaze_tier::Os::Linux
+            },
+            features,
+        };
+        let opts = misel::MIseOpts {
+            machine,
+            call_mode: self.call_mode,
+            scratch_gpr_order: None,
+            preserve_all_cold: false,
+            call_clobbers: misel_call_clobs.as_slice(),
+            internal_fast: false,
+            internal_fast_calls: &[],
+            fast_mode: false,
+            sfi: None,
+        };
+        misel::emit_mfunc_ssa_a64(func, names, opts, alloc).map(|(em, clob, _)| (em, clob))
     }
 }
 
@@ -1142,24 +1175,18 @@ impl Tier for Optimizer {
         // The selector is the target's one; its refusal is the tier's answer, no other tier runs.
         match machine.arch {
             Arch::Arm64 => {
-                let is_macos = machine.os == blaze_tier::Os::MacOs;
-                if fast_mode {
-                    isel::emit_opt_a64_with_abi_profile(
-                        opt_verified.view(),
-                        names,
-                        self.call_mode,
-                        machine.features,
-                        is_macos,
-                        &|_| CallClobbers::C_ABI_ARM64,
-                        None,
-                        false,
-                        true,
-                        alloc,
-                    )
-                    .map(|(emitted, _)| emitted)
-                } else {
-                    isel::emit_opt_a64(opt_verified.view(), names, self.call_mode, machine.features, is_macos, alloc)
-                }
+                let opts = misel::MIseOpts {
+                    machine,
+                    call_mode: self.call_mode,
+                    scratch_gpr_order: None,
+                    preserve_all_cold: false,
+                    call_clobbers: &[],
+                    internal_fast: false,
+                    internal_fast_calls: &[],
+                    fast_mode,
+                    sfi: None,
+                };
+                misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc).map(|(emitted, _, _)| emitted)
             }
             Arch::X86_64 => {
                 x86_64::emit_opt_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
@@ -1306,28 +1333,6 @@ impl core::fmt::Display for RecordFault {
             RecordFault::WordTarget { at, target } => write!(f, "the word at {at} names target {target}, past the targets"),
             RecordFault::Reloc { at } => write!(f, "the relocation at {at:#x} is not a pair a record site takes"),
         }
-    }
-}
-
-/// Preferred caller-saved scratch allocation order for interprocedural register-avoidance
-/// coloring (from [`abi::CustomCallPlan::scratch_gpr_order`] and
-/// [`abi::CustomCallPlan::scratch_fp_order`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ScratchOrder {
-    pub gpr: [u8; 16],
-    pub fp: [u8; 24],
-}
-
-impl ScratchOrder {
-    /// Default caller-saved allocation order matching AArch64 caller-saved pools.
-    pub const DEFAULT: Self = Self {
-        gpr: regalloc::ScratchOrder::DEFAULT.gpr,
-        fp: regalloc::ScratchOrder::DEFAULT.fp,
-    };
-
-    #[inline]
-    pub(crate) const fn to_regalloc(self) -> regalloc::ScratchOrder {
-        regalloc::ScratchOrder { gpr: self.gpr, fp: self.fp }
     }
 }
 
@@ -1640,69 +1645,49 @@ pub fn choose_a64_route(view: View<'_>, must_use_misel: bool) -> Option<Referenc
         .map(|inst| ReferenceRoute::Asm { inst })
 }
 
-/// Which opt selector makes a function's AArch64 code, and the stated fact that chose it:
-/// decided once, after the mid-end and before any selector runs, by [`a64_covers`]; never
-/// switched after (rule 78). The chosen selector's refusal is [`EmitError::Selector`] naming
-/// it: no second selector and no Reference tier runs.
+/// Which opt selector makes a function's AArch64 code: decided once, after the mid-end and before
+/// selection runs, by [`a64_covers`]; never switched after (rule 78). The selector's refusal is
+/// [`EmitError::Selector`] naming `misel`: never the Reference tier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SelectorChoice {
-    /// `misel`'s subset check (`misel::check_misel_subset`, the check its entry runs first)
+    /// `misel`'s subset check (`misel::check_misel_subset`, the one AArch64 opt selector)
     /// accepted the function.
     Misel,
-    /// `misel`'s subset check refused it, `misel_refused` naming what, the function's ABI does
-    /// not need `misel`, and `isel`'s subset check (`isel::check_subset`) accepted it: `isel`
-    /// selects it.
-    Isel { misel_refused: TierError },
 }
 
 impl SelectorChoice {
     pub const fn selector(self) -> Selector {
         match self {
             SelectorChoice::Misel => Selector::Misel,
-            SelectorChoice::Isel { .. } => Selector::Isel,
         }
     }
 }
 
-/// The opt tier's coverage of `view` (the function the mid-end made, exactly what a selector
-/// would be given), from the selectors' subset checks under the exact options each will run
-/// with: `misel` when its check (`misel::check_misel_subset`) covers the function, else `isel`
-/// when its check (`isel::check_subset`, on `opts.machine`'s features and system) does, else
-/// [`Covers::No`] with `isel`'s refusal and the op it names (both checks index `view`). Asked
-/// once per function, before either selector runs; the record path hands a `No` to the
-/// Reference record form as a stated route ([`ReferenceRoute::NotCovered`]), never after a
-/// selector failed.
+/// The opt tier's coverage of `view` (the function the mid-end made, exactly what `misel`
+/// would be given), from `misel::check_misel_subset` under the exact options it will run with:
+/// `Covers::Yes(SelectorChoice::Misel)` when covered, else [`Covers::No`] with `misel`'s refusal
+/// and the op it names. Asked once per function, before selection runs; the record path hands a
+/// `No` to the Reference record form as a stated route ([`ReferenceRoute::NotCovered`]), never
+/// after a selector failed.
 ///
 /// `Err`, not `No`, when no tier can make the function: `must_use_misel` (`InternalFast` is the
 /// function's ABI or a callee's; only `misel` speaks it) and `misel` refuses; a name the caller
-/// lacks; and an `isel` check failure other than a subset refusal.
+/// lacks; or a check failure other than a subset refusal.
 pub(crate) fn a64_covers(
     view: View<'_>,
     names: &dyn Names,
     opts: misel::MIseOpts<'_>,
     must_use_misel: bool,
 ) -> Result<Covers, RecordEmitError> {
-    let misel_refused = match misel::check_misel_subset(&view, names, opts) {
-        Ok(()) => return Ok(Covers::Yes(SelectorChoice::Misel)),
-        // A name the caller lacks is the caller's, whichever selector would run.
-        Err(TierError::NoName { of, .. }) => return Err(RecordEmitError::NoSymbol { of }),
-        Err(refused) if must_use_misel => return Err(selector_refused(Selector::Misel, Some(view), refused)),
-        Err(misel_refused) => misel_refused,
-    };
-    let machine = opts.machine;
-    let os = match machine.os {
-        blaze_tier::Os::MacOs => crate::Os::MacOs,
-        blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
-    };
-    let has_lse = machine.features & Machine::LSE != 0;
-    let has_crc32 = machine.features & Machine::CRC32 != 0;
-    match isel::check_subset(&view, has_lse, has_crc32, os) {
-        Ok(()) => Ok(Covers::Yes(SelectorChoice::Isel { misel_refused })),
-        Err(TierError::Refused { inst, what, .. }) => {
+    match misel::check_misel_subset(&view, names, opts) {
+        Ok(()) => Ok(Covers::Yes(SelectorChoice::Misel)),
+        Err(TierError::NoName { of, .. }) => Err(RecordEmitError::NoSymbol { of }),
+        Err(refused) if must_use_misel => Err(selector_refused(Selector::Misel, Some(view), refused)),
+        Err(misel_refused @ TierError::Refused { inst, what, .. }) => {
             let op = inst.and_then(|inst| usize::try_from(inst).ok().filter(|&i| i < view.len()).map(|i| view.op(i)));
             Ok(Covers::No(NotCovered { inst, op, what, misel_refused }))
         }
-        Err(isel_failed) => Err(selector_refused(Selector::Isel, Some(view), isel_failed)),
+        Err(misel_failed) => Err(selector_refused(Selector::Misel, Some(view), misel_failed)),
     }
 }
 
@@ -1816,16 +1801,14 @@ fn try_emit_opt_a64_core<'a>(
         st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
     }
 
-    let is_macos = machine.os == blaze_tier::Os::MacOs;
     let emit_v = st.verified();
     let full_view = emit_v.view();
     let effective_preserve_all_cold =
         opts.preserve_all_cold && !opts.internal_fast && is_safe_for_cold_preserve_all(full_view);
-    let ra_order = opts.scratch_order.map(ScratchOrder::to_regalloc);
     let lookup_clobbers = |inst: usize| -> Option<CallClobbers> {
         lookup_direct_callee_clobbers(full_view, inst, opts.callee_clobbers)
     };
-    // Primary V3 AArch64 pure-SSA `MFunc` pipeline (`fast_mode` skips Ext-TSP, `mopt`,
+    // Canonical V3 AArch64 pure-SSA `MFunc` pipeline (`fast_mode` skips Ext-TSP, `mopt`,
     // `msched`, and multi-pass coalescing; opt runs the full backend optimization stack).
     let mut misel_call_clobs: blaze_own::Vec<(u32, CallClobbers), Alloc<'a>> =
         blaze_own::Vec::new_in(alloc);
@@ -1866,22 +1849,6 @@ fn try_emit_opt_a64_core<'a>(
         SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
             .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
             .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
-        // `isel`'s subset refusals were met by `a64_covers`, op named. A refusal past
-        // its subset check comes after it reorders blocks into RPO, so its instruction number
-        // does not index `full_view`: no op is named for it.
-        SelectorChoice::Isel { misel_refused: _ } => isel::emit_opt_a64_with_abi_profile(
-            full_view,
-            names,
-            CallMode::GotSlot,
-            machine.features,
-            is_macos,
-            &|inst| lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS),
-            ra_order.as_ref(),
-            effective_preserve_all_cold,
-            backend_fast_mode,
-            alloc,
-        )
-        .map_err(|error| selector_refused(Selector::Isel, None, error))?,
     };
     let (rec, insts) = emitted_to_code_record(emitted, traps, alloc)
         .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector, why }))?;

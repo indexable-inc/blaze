@@ -10,11 +10,27 @@ fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Gl
     let heap = blaze_own::testing::heap().alloc();
     let view = b.view(MAIN, root);
     let mut cx = InferCtx::new_in(heap);
-    let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(heap), heap) {
+    let mut checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(heap), heap) {
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check did not finish: {:?}", other.err()),
     };
-    assert!(checked.diags.is_empty(), "the fixture checks clean: {:?}", checked.diags);
+    let unexpected: std::vec::Vec<_> = checked
+        .diags
+        .iter()
+        .filter(|d| {
+            !matches!(
+                d.code,
+                blaze_typeck::DiagCode::BecomeNotACall
+                    | blaze_typeck::DiagCode::BecomeSignature
+                    | blaze_typeck::DiagCode::BecomeAbi
+            )
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "the fixture checks clean (outside become-front-end checks): {unexpected:?}");
+    // `become_refusals` tests the backend lowerer (`walk/tail_call.rs`) and code emitter
+    // (`blaze-emit/src/pass.rs`) directly across differing input arities and `become <non-call>`
+    // shapes; clear RFC 3407 front-end become findings so `crate::build` reaches `walk/tail_call`.
+    checked.diags.clear();
     let sig = w.sig(MAIN).expect("a signature for main");
     let mut ground = PortableTys::new_in(heap);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
@@ -138,7 +154,10 @@ fn a_become_takes_each_targets_own_register_limit() {
         panic!("aarch64 passes seven integer arguments in registers, but refused: {e}");
     }
     match emit_x86_64(&seven) {
-        Err(blaze_tier::TierError::Refused { what, .. }) => assert!(what.contains("stacked x86-64 params"), "x86-64 refused seven arguments, but not as stacked: {what}"),
+        Err(blaze_tier::TierError::Refused { what, .. }) => assert!(
+            what.contains("stacked x86-64 params") || what.contains("x64 tail call ABI/stack mismatch"),
+            "x86-64 refused seven arguments, but not as stacked/ABI mismatch: {what}"
+        ),
         other => panic!("x86-64 passes six integer arguments in registers, but answered {other:?} for seven"),
     }
     let six = become_with_int_args::<6>();
@@ -150,5 +169,124 @@ fn a_become_takes_each_targets_own_register_limit() {
     match emit_aarch64(&nine) {
         Err(blaze_emit::EmitError::Unsupported { why, .. }) => assert_eq!(why, "a stacked tail-call argument"),
         other => panic!("aarch64 passes eight integer arguments in registers, but answered {other:?} for nine"),
+    }
+}
+
+const U64: PNode = PNode::Uint(UintTy::U64);
+
+/// `extern "C" fn main(x: Big24) -> Big24 { become f(x) }`: compatible C `Pass::Memory` (`byval`)
+/// argument forwarding + `Sret` pass-through emits a real `tail_call` AND lowers cleanly through
+/// `blaze-emit` on AArch64.
+#[test]
+fn compatible_memory_arg_and_sret_passthrough_become_emits_tail_call() {
+    let mut w = TestWorld::new();
+    let big = w.tuple(&[PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64)]); // 24-byte C Pass::Memory (byval + sret)
+    w.func(1, "main", &[big], big);
+    w.func(7, "f", &[big], big);
+    w.c_abi.extend([ItemKey(1), ItemKey(7)]);
+    let mut b = BodyBuf::new();
+    let px = b.bind("x");
+    b.params.push(px);
+    let x = b.local(px);
+    let call = b.call("f", &[x]);
+    let root = b.e(Expr::Become { value: call });
+    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("compatible MemoryArg + Sret become must build: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(text.contains("tail_call "), "expected real tail_call:\n{text}");
+    if let Err(e) = emit_aarch64(&built) {
+        panic!("aarch64 emitter must emit compatible MemoryArg + Sret tail_call: {e}");
+    }
+}
+
+/// Reordered / swapped `Pass::Ref` arguments (`fn main(big: Big24, small: Small8) -> i32 { become
+/// f(small, big) }`): best-fit buffer matching succeeds where naive first-fit greedy would grab
+/// `big`'s buffer for `small` and fail with `RefArgUnmatched`.
+#[test]
+fn reordered_ref_arg_forwarding_succeeds_with_best_fit() {
+    let mut w = TestWorld::new();
+    let big = w.tuple(&[PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64)]); // 24 bytes, align 8
+    let small = w.tuple(&[U32, U32]); // 8 bytes, align 4
+    w.func(1, "main", &[big, small], I32);
+    w.func(7, "f", &[small, big], I32);
+    let mut b = BodyBuf::new();
+    let p_big = b.bind("big");
+    let p_small = b.bind("small");
+    b.params.push(p_big);
+    b.params.push(p_small);
+    let e_small = b.local(p_small);
+    let e_big = b.local(p_big);
+    let call = b.call("f", &[e_small, e_big]);
+    let root = b.e(Expr::Become { value: call });
+    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("reordered RefArg become must build: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(text.contains("tail_call "), "expected real tail_call:\n{text}");
+    if let Err(e) = emit_aarch64(&built) {
+        panic!("aarch64 emitter must emit reordered RefArg tail_call: {e}");
+    }
+}
+
+/// Stacked tail-call arguments succeed on AArch64 whenever the caller's incoming stacked parameter
+/// area accommodates the callee's stacked arguments (`caller(i32 x 9) -> become f(i32 x 9)`), and
+/// still fail loudly when callee stacked arguments overflow caller's incoming stacked area
+/// (`caller(i32 x 9) -> become f(i32 x 10)`).
+#[test]
+fn stacked_tail_call_args_reuse_caller_incoming_stack_area_and_refuse_overflow() {
+    let build_n_to_m = |n_in: usize, m_out: usize| -> Built<Global> {
+        let mut w = TestWorld::new();
+        let in_tys: std::vec::Vec<PNode> = (0..n_in).map(|_| I32).collect();
+        let out_tys: std::vec::Vec<PNode> = (0..m_out).map(|_| I32).collect();
+        w.func(1, "main", &in_tys, I32);
+        w.func(7, "f", &out_tys, I32);
+        let mut b = BodyBuf::new();
+        let mut params = std::vec::Vec::new();
+        for _ in 0..n_in {
+            let p = b.bind("a");
+            b.params.push(p);
+            params.push(p);
+        }
+        let mut call_args = std::vec::Vec::new();
+        for i in 0..m_out {
+            if let Some(&p) = params.get(i % n_in) {
+                call_args.push(b.local(p));
+            }
+        }
+        let call = b.call("f", &call_args);
+        let root = b.e(Expr::Become { value: call });
+        let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("become {n_in}->{m_out} must build: {e}"));
+        let text = blaze_lir::print(built.func.view());
+        assert!(text.contains("tail_call "), "expected real tail_call:\n{text}");
+        built
+    };
+
+    // 9 -> 9: 1 stacked incoming i32 (8B Linux / 4B macOS) accommodates 1 stacked outgoing i32.
+    let fits = build_n_to_m(9, 9);
+    if let Err(e) = emit_aarch64(&fits) {
+        panic!("9->9 stacked tail_call must emit on AArch64, got: {e}");
+    }
+
+    // 9 -> 10: 2 stacked outgoing i32s overflow 1 stacked incoming i32 -> refused loudly.
+    let overflows = build_n_to_m(9, 10);
+    match emit_aarch64(&overflows) {
+        Err(blaze_emit::EmitError::Unsupported { why, .. }) => assert_eq!(why, "a stacked tail-call argument"),
+        other => panic!("9->10 stacked tail_call must refuse overflow, got: {other:?}"),
+    }
+}
+
+/// Genuinely incompatible return ABIs (Rust indirect `Pass::Ref` vs C register `Pass::Words` for
+/// a 16-byte struct) are still refused loudly with `BecomeRefusal::ReturnDiffers`.
+#[test]
+fn incompatible_return_abi_is_still_refused_loudly() {
+    let mut w = TestWorld::new();
+    let pair16 = w.tuple(&[U64, U64]); // Rust: Pass::Ref (sret), C: Pass::Words { size: 16 } (x0:x1)
+    w.func(1, "main", &[], pair16);
+    w.func(7, "c_fn", &[], pair16);
+    w.c_abi.push(ItemKey(7));
+    let mut b = BodyBuf::new();
+    let call = b.call("c_fn", &[]);
+    let root = b.e(Expr::Become { value: call });
+    match built_or_refused(&w, &b, root) {
+        Err(BuildError::Become { why: BecomeRefusal::ReturnDiffers | BecomeRefusal::SretDiffers, .. }) => {}
+        Err(e) => panic!("incompatible Rust sret vs C register-words return must be refused as ReturnDiffers/SretDiffers, got: {e}"),
+        Ok(built) => panic!("incompatible Rust sret vs C register-words return must be refused, built:\n{}", blaze_lir::print(built.func.view())),
     }
 }

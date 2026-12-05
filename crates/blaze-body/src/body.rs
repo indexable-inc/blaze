@@ -13,7 +13,7 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 
-pub use blaze_typeck::{ExprId, ItemKey, List, Mutbl, PNode, PTy, PTys, PatId};
+pub use blaze_typeck::{ExprId, ItemKey, List, Mutbl, PNode, PTy, PTys, PatId, UintTy};
 
 use crate::code::{
     AsmOpWords, AsmPieceWords, AsmWords, BlockWords, CalleeWords, CaseWords, ConstWords, LoanWords,

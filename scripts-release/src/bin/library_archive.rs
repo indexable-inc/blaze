@@ -2,19 +2,19 @@
 //! and generate release `SHA256SUMS` + `B3SUMS` (pure Rust replacement for `harness/library.py`
 //! archive/digest/check and the inline `release.yaml` blake3 Python snippet).
 //!
-//!     blaze run -q -p scripts --bin library_archive -- '{"command": "archive", "out": "/tmp/out"}'
-//!     blaze run -q -p scripts --bin library_archive -- '{"command": "sums", "dir": "out"}'
-//!     blaze run -q -p scripts --bin library_archive -- '{"command": "check"}'
-//!     blaze run -q -p scripts --bin library_archive -- '{"command": "digest"}'
-//!     blaze run -q -p scripts --bin library_archive -- selftest
+//!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "archive", "out": "/tmp/out"}'
+//!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "sums", "dir": "out"}'
+//!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "check"}'
+//!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "digest"}'
+//!     blaze run -q -p scripts-release --bin library_archive -- selftest
 
 const DOC: &str = r#"library_archive: deterministic library/ archive, library/DIGEST, and release checksums.
 
-    blaze run -q -p scripts --bin library_archive -- '{"command": "archive", "out": "<dir>"}'
-    blaze run -q -p scripts --bin library_archive -- '{"command": "sums", "dir": "<dir>"}'
-    blaze run -q -p scripts --bin library_archive -- '{"command": "check"}'
-    blaze run -q -p scripts --bin library_archive -- '{"command": "digest"}'
-    blaze run -q -p scripts --bin library_archive -- selftest
+    blaze run -q -p scripts-release --bin library_archive -- '{"command": "archive", "out": "<dir>"}'
+    blaze run -q -p scripts-release --bin library_archive -- '{"command": "sums", "dir": "<dir>"}'
+    blaze run -q -p scripts-release --bin library_archive -- '{"command": "check"}'
+    blaze run -q -p scripts-release --bin library_archive -- '{"command": "digest"}'
+    blaze run -q -p scripts-release --bin library_archive -- selftest
 
 The input is one JSON object:
 
@@ -408,7 +408,7 @@ fn run_archive(root: &Path, out: &str) -> Result<(), String> {
     let actual = digest_of(&library_root)?;
     if kept != actual {
         return Err(format!(
-            "library/DIGEST is stale: file says {kept}, computed {actual}: run `blaze run -q -p scripts --bin library_archive -- '{{\"command\": \"digest\"}}'`"
+            "library/DIGEST is stale: file says {kept}, computed {actual}: run `blaze run -q -p scripts-release --bin library_archive -- '{{\"command\": \"digest\"}}'`"
         ));
     }
     let (digest, out_path) = archive_tree(&library_root, "library", Path::new(out))?;
@@ -424,7 +424,7 @@ fn run_check(root: &Path) -> Result<(), String> {
     let actual = digest_of(&library_root)?;
     if kept.as_deref() != Some(actual.as_str()) {
         return Err(format!(
-            "library/DIGEST is stale: file says {:?}, computed {actual}: run `blaze run -q -p scripts --bin library_archive -- '{{\"command\": \"digest\"}}'`",
+            "library/DIGEST is stale: file says {:?}, computed {actual}: run `blaze run -q -p scripts-release --bin library_archive -- '{{\"command\": \"digest\"}}'`",
             kept
         ));
     }

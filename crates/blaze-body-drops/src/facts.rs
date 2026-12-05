@@ -173,6 +173,17 @@ pub enum StructuralDropNode {
     /// [`StructuralDropTree::types`] when `Some`) and run the matching variant arm in
     /// `arms[start..end]`.
     Enum { discr_ty: PTy, start: u32, end: u32 },
+    /// Counted LIFO teardown loop for a fixed-size array `[T; len]` of arbitrary length:
+    /// decrements an index local from `len` down to `0` and runs `nodes[elem_node]` on
+    /// `place[idx]` (with unwind cleanup continuing over remaining elements `idx - 1..0`).
+    ArrayLoop {
+        len: u64,
+        /// Index into [`StructuralDropTree::nodes`] for one element `place[idx]`.
+        elem_node: u32,
+        /// `usize` type handle in [`StructuralDropTree::types`] (when `Some`) or body types;
+        /// `PTy(NONE)` interns `PNode::Uint(UintTy::Usize)` automatically.
+        usize_ty: PTy,
+    },
 }
 
 /// Flat arena of structural teardown nodes for a body's [`DropWithPlan::Structural`] plans.

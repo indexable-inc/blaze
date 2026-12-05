@@ -746,6 +746,56 @@ pub fn check_blaze_record_layout<'a>(
     })
 }
 
+/// Canonical 8-byte magic tag for `#[repr(wire(vN))]` wire-format schemas.
+pub const WIRE_MAGIC: [u8; 8] = *b"BLZWIRE\0";
+
+/// Checks a concrete `blaze-typeck` ADT annotated with `#[repr(wire(vN))]` through [`World`],
+/// validating zero interior/trailing padding holes, fixed-width LE fields (no `usize`/`isize`,
+/// pointers, references, fn pointers, or `#[blaze::capability]` fields), and computing a
+/// deterministic 256-bit BLAKE3 [`SchemaHash`] starting at byte offset `0`.
+pub fn check_adt_wire_layout<'a, W: World>(
+    world: &W,
+    adt: ItemKey,
+    wire_version: u16,
+    alloc: Alloc<'a>,
+) -> Result<Result<VerifiedRecordLayout<'a>, RecordLayoutError>, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    match check_adt_wire_layout_in(&mut reads, adt, wire_version, alloc) {
+        Ok(verdict) => Ok(verdict),
+        Err(Stop::Error(e)) => Err(e),
+        Err(Stop::Need(_)) => Ok(Err(RecordLayoutError::NotConcreteStruct {
+            adt,
+            reason: "ADT definition not yet available in world",
+        })),
+    }
+}
+
+/// Shared sans-IO core validating `#[repr(wire(vN))]` ADTs through [`Reads`].
+pub fn check_adt_wire_layout_in<'a, 'w, W: World>(
+    reads: &mut Reads<'w, 'a, W>,
+    adt: ItemKey,
+    wire_version: u16,
+    alloc: Alloc<'a>,
+) -> Result<Result<VerifiedRecordLayout<'a>, RecordLayoutError>, Stop> {
+    if wire_version == 0 {
+        return Ok(Err(RecordLayoutError::NotConcreteStruct {
+            adt,
+            reason: "#[repr(wire(vN))] version must be >= 1",
+        }));
+    }
+    check_adt_layout_core(
+        reads,
+        adt,
+        WIRE_MAGIC,
+        u32::from(wire_version),
+        0,
+        1,
+        b"blaze_wire_adt",
+        true,
+        alloc,
+    )
+}
+
 /// Checks a concrete `blaze-typeck` ADT annotated with `#[repr(blaze_record)]` through [`World`],
 /// recording every `Question::Adt` and `Question::Attrs` dependency cleanly via [`Reads`].
 pub fn check_adt_blaze_record_layout<'a, W: World>(
@@ -783,6 +833,31 @@ pub fn check_adt_blaze_record_layout_in<'a, 'w, W: World>(
     require_natural_alignment: bool,
     alloc: Alloc<'a>,
 ) -> Result<Result<VerifiedRecordLayout<'a>, RecordLayoutError>, Stop> {
+    check_adt_layout_core(
+        reads,
+        adt,
+        magic,
+        version,
+        RECORD_PREAMBLE_LEN,
+        RECORD_PREAMBLE_ALIGN,
+        b"blaze_record_adt",
+        require_natural_alignment,
+        alloc,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal shared core for blaze_record and wire(vN)")]
+fn check_adt_layout_core<'a, 'w, W: World>(
+    reads: &mut Reads<'w, 'a, W>,
+    adt: ItemKey,
+    magic: [u8; 8],
+    version: u32,
+    fields_start: u64,
+    initial_align: u32,
+    domain_tag: &[u8],
+    require_natural_alignment: bool,
+    alloc: Alloc<'a>,
+) -> Result<Result<VerifiedRecordLayout<'a>, RecordLayoutError>, Stop> {
     let Some(def) = reads.adt(adt)? else {
         return Ok(Err(RecordLayoutError::NotConcreteStruct {
             adt,
@@ -792,13 +867,13 @@ pub fn check_adt_blaze_record_layout_in<'a, 'w, W: World>(
     if def.kind != AdtKind::Struct {
         return Ok(Err(RecordLayoutError::NotConcreteStruct {
             adt,
-            reason: "enums and unions cannot carry #[repr(blaze_record)]",
+            reason: "enums and unions cannot carry #[repr(blaze_record)] or #[repr(wire(vN))]",
         }));
     }
     if def.generics != 0 {
         return Ok(Err(RecordLayoutError::NotConcreteStruct {
             adt,
-            reason: "generic structs must be monomorphized before #[repr(blaze_record)] layout verification",
+            reason: "generic structs must be monomorphized before #[repr(blaze_record)] / #[repr(wire(vN))] layout verification",
         }));
     }
     let Some(variant) = def.variants.first() else {
@@ -821,13 +896,13 @@ pub fn check_adt_blaze_record_layout_in<'a, 'w, W: World>(
         };
 
     let mut schema_hasher = Hasher::new(SCHEMA_DOMAIN);
-    schema_hasher.part(b"blaze_record_adt");
+    schema_hasher.part(domain_tag);
     schema_hasher.part(&adt.0.to_le_bytes());
     schema_hasher.part(&u64::from_le_bytes(magic).to_le_bytes());
     schema_hasher.part(&u64::from(version).to_le_bytes());
 
-    let mut cursor: u64 = RECORD_PREAMBLE_LEN;
-    let mut header_align: u32 = RECORD_PREAMBLE_ALIGN;
+    let mut cursor: u64 = fields_start;
+    let mut header_align: u32 = initial_align;
 
     for (idx, &field) in fields.iter().enumerate() {
         let field_index = match u32::try_from(idx) {
@@ -903,7 +978,7 @@ pub fn check_adt_blaze_record_layout_in<'a, 'w, W: World>(
     Ok(Ok(VerifiedRecordLayout {
         magic,
         version,
-        fields_start: RECORD_PREAMBLE_LEN,
+        fields_start,
         header_stride: cursor,
         header_align,
         schema_hash: SchemaHash(schema_hasher.finish()),
@@ -1575,6 +1650,104 @@ mod tests {
         assert!(matches!(
             check_adt_blaze_record_layout(&fx, bad_enum, *b"BZBAD005", 1, true, alloc),
             Ok(Err(RecordLayoutError::NotConcreteStruct { adt, .. })) if adt == bad_enum
+        ));
+    }
+
+    #[test]
+    fn repr_wire_v1_validates_zero_padding_fixed_le_fields_no_ptrs_caps_and_schema_hash() {
+        let mut fx = Fx::new();
+        let u8_ = fx.u8();
+        let u32_ = fx.u32();
+        let u64_ = fx.ty(PNode::Uint(UintTy::U64));
+        let u128_ = fx.ty(PNode::Uint(UintTy::U128));
+        let usize_ = fx.usize();
+        let ptr_u8 = fx.ty(PNode::Ptr(Mutbl::Not, u8_));
+
+        let cap = fx.strukt("NetCap", 0, &[("sock", u32_)]);
+        fx.set_attrs(cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let cap_ty = fx.adt(cap, &[]);
+
+        // Clean `#[repr(wire(v1))]` structs starting at offset 0 (including 16-byte aligned u128!).
+        let wire_ok = fx.strukt("WirePacket", 0, &[("id", u64_), ("flags", u32_), ("count", u32_)]);
+        let wire_u128 = fx.strukt("Wire128", 0, &[("trace_id", u128_), ("ts", u64_), ("seq", u64_)]);
+        let wire_hole = fx.strukt("WireHole", 0, &[("tag", u8_), ("id", u64_)]);
+        let wire_tail = fx.strukt("WireTail", 0, &[("id", u64_), ("tag", u8_)]);
+        let wire_usize = fx.strukt("WireUsize", 0, &[("n", usize_)]);
+        let wire_ptr = fx.strukt("WirePtr", 0, &[("p", ptr_u8)]);
+        let wire_cap = fx.strukt("WireCap", 0, &[("id", u64_), ("net", cap_ty)]);
+        fx.finish();
+
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. Valid `#[repr(wire(v1))]` starts at offset 0 with deterministic BLAKE3 SchemaHash.
+        let v1_a = match super::check_adt_wire_layout(&fx, wire_ok, 1, alloc) {
+            Ok(Ok(l)) => l,
+            other => panic!("expected valid wire(v1) layout, got: {other:?}"),
+        };
+        let v1_b = match super::check_adt_wire_layout(&fx, wire_ok, 1, alloc) {
+            Ok(Ok(l)) => l,
+            other => panic!("expected repeat valid wire(v1) layout, got: {other:?}"),
+        };
+        assert_eq!(v1_a.fields_start, 0);
+        assert_eq!(v1_a.field_offset(0), Some(0));
+        assert_eq!(v1_a.field_offset(1), Some(8));
+        assert_eq!(v1_a.field_offset(2), Some(12));
+        assert_eq!(v1_a.header_stride, 16);
+        assert_eq!(v1_a.header_align, 8);
+        assert_eq!(v1_a.schema_hash, v1_b.schema_hash);
+        assert_ne!(v1_a.schema_hash.0, ContentId([0u8; 32]));
+
+        // Version bump changes SchemaHash deterministically.
+        let v2 = match super::check_adt_wire_layout(&fx, wire_ok, 2, alloc) {
+            Ok(Ok(l)) => l,
+            other => panic!("expected valid wire(v2) layout, got: {other:?}"),
+        };
+        assert_ne!(v1_a.schema_hash, v2.schema_hash);
+
+        // 16-byte aligned u128 at offset 0 succeeds without preamble misalignment.
+        let w128 = match super::check_adt_wire_layout(&fx, wire_u128, 1, alloc) {
+            Ok(Ok(l)) => l,
+            other => panic!("expected valid 128-bit wire(v1) layout, got: {other:?}"),
+        };
+        assert_eq!(w128.field_offset(0), Some(0));
+        assert_eq!(w128.field_offset(1), Some(16));
+        assert_eq!(w128.field_offset(2), Some(24));
+        assert_eq!(w128.header_stride, 32);
+        assert_eq!(w128.header_align, 16);
+
+        // 2. Rejects interior hole, trailing padding, usize, pointer, capability, and v0.
+        assert_eq!(
+            super::check_adt_wire_layout(&fx, wire_hole, 1, alloc),
+            Ok(Err(RecordLayoutError::PaddingHole {
+                field_index: 1,
+                prev_end: 1,
+                next_offset: 8,
+                hole_bytes: 7,
+            }))
+        );
+        assert_eq!(
+            super::check_adt_wire_layout(&fx, wire_tail, 1, alloc),
+            Ok(Err(RecordLayoutError::TrailingPadding {
+                fields_end: 9,
+                aligned_stride: 16,
+                hole_bytes: 7,
+            }))
+        );
+        assert_eq!(
+            super::check_adt_wire_layout(&fx, wire_usize, 1, alloc),
+            Ok(Err(RecordLayoutError::PlatformDependentInt { field_index: 0, signed: false }))
+        );
+        assert_eq!(
+            super::check_adt_wire_layout(&fx, wire_ptr, 1, alloc),
+            Ok(Err(RecordLayoutError::PointerField { field_index: 0, kind: PointerKind::ConstPtr }))
+        );
+        assert_eq!(
+            super::check_adt_wire_layout(&fx, wire_cap, 1, alloc),
+            Ok(Err(RecordLayoutError::CapabilityField { field_index: 1, item: cap }))
+        );
+        assert!(matches!(
+            super::check_adt_wire_layout(&fx, wire_ok, 0, alloc),
+            Ok(Err(RecordLayoutError::NotConcreteStruct { adt, .. })) if adt == wire_ok
         ));
     }
 }

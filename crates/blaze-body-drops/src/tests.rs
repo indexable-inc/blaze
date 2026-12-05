@@ -1997,3 +1997,144 @@ fn drop_with_structural_3_field_struct_reverse_order_with_unwind_ladder() {
     }
     assert_eq!(dropped_fields, vec![2, 1, 0], "expected reverse field drop order [2, 1, 0]");
 }
+
+#[test]
+fn drop_with_structural_array_loop_512_lifo_with_unwind_cleanup() {
+    use blaze_body::body::{PNode, PTys};
+    use blaze_body::{BinOp, Value};
+    use crate::{
+        DropWithCtxTy, MoveInitState, StructuralDropNode, StructuralDropTree,
+        elaborate_with_inits_drop_with,
+    };
+
+    let a = Global;
+    let nodes = [
+        PNode::Tuple(List::EMPTY),                      // 0: ()
+        PNode::Bool,                                    // 1: bool
+        PNode::Uint(blaze_body::body::UintTy::Usize),   // 2: usize
+        PNode::Adt(ItemKey(0xc1), List::EMPTY),         // 3: Ctx
+        PNode::Ref(Mutbl::Not, PTy(3)),                 // 4: &Ctx
+        PNode::Adt(ItemKey(0xb1), List::EMPTY),         // 5: Buf
+        PNode::ConstValue { ty: PTy(2), bits: 512 },    // 6: 512usize
+        PNode::Array(PTy(5), PTy(6)),                   // 7: [Buf; 512]
+    ];
+    let ptys = PTys::flat(&nodes, &[]);
+    let unit_ty = PTy(0);
+    let bool_ty = PTy(1);
+    let usize_ty = PTy(2);
+    let ctx_ref_ty = PTy(4);
+    let buf_ty = PTy(5);
+    let arr_ty = PTy(7);
+
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: ctx_ref_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+    let arr = b.new_local(LocalDecl { ty: arr_ty, kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let arr_p = b.local_place(arr);
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x3), args: List::EMPTY });
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(arr), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(arr_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+    b.start(bb1);
+    let drop_s = b.terminate(StmtKind::Drop { place: arr_p, target: bb2, unwind: Unwind::Continue }, Span::default());
+    b.start(bb2);
+    b.push(StmtKind::StorageDead(arr), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build body");
+    let v = verify(&input).expect("verify");
+    let dw_key = ItemKey(0xd009);
+    let leaf = StructuralDropNode::DropWith {
+        callee: DropWithCallee::Method {
+            key: dw_key,
+            self_ty: buf_ty,
+            ctx_ty: DropWithCtxTy::Direct(ctx_ref_ty),
+        },
+        context_local: ctx,
+        pass: DropWithContextPass::CopyLocal,
+        unit_ty: Some(unit_ty),
+    };
+    let s_nodes = [
+        leaf,
+        StructuralDropNode::ArrayLoop { len: 512, elem_node: 0, usize_ty },
+    ];
+    let tree = StructuralDropTree {
+        nodes: &s_nodes,
+        fields: &[],
+        arms: &[],
+        types: Some(ptys),
+    };
+
+    let out = elaborate_with_inits_drop_with(
+        v,
+        &[(drop_s, MoveInitState::Init)],
+        bool_ty,
+        ptys,
+        |_| NeedsDrop::No,
+        |_, _| None,
+        |s| if s == drop_s { DropWithPlan::Structural { root: 1 } } else { DropWithPlan::Normal },
+        tree,
+        a,
+    )
+    .expect("ArrayLoop elaboration succeeds");
+    let ov = verify(&out).expect("ArrayLoop elaborated body verifies");
+
+    // Must be O(1) blocks (not 512 unrolled blocks!).
+    assert!(
+        ov.blocks() <= 12,
+        "ArrayLoop for [Buf; 512] must emit O(1) loop blocks, got {} blocks",
+        ov.blocks()
+    );
+
+    let mut saw_len_512 = false;
+    let mut saw_sub = false;
+    let mut saw_indexed_drop_with_normal = false;
+    let mut saw_indexed_drop_with_cleanup = false;
+    let mut saw_resume = false;
+    for bi in 0..ov.blocks() {
+        let blk = Block(bi);
+        let row = ov.block(blk);
+        for si in row.stmts.start..row.stmts.end {
+            match ov.stmt(Stmt(si)).kind {
+                StmtKind::Assign { value: Value::Use(Operand::Const(c)), .. }
+                    if matches!(ov.konst(c).kind, ConstKind::Scalar { bits: 512 }) =>
+                {
+                    saw_len_512 = true;
+                }
+                StmtKind::Assign { value: Value::Binary { op: BinOp::Sub, .. }, .. } => {
+                    saw_sub = true;
+                }
+                StmtKind::Call { callee, args, unwind, .. }
+                    if matches!(ov.callee(callee), Callee::Method { key, .. } if key == dw_key) =>
+                {
+                    let ops: Vec<Operand> = ov.ops(args).collect();
+                    if let Operand::Move(p) = ops[0]
+                        && matches!(ov.place(p).proj, Some(Proj::Index(_)))
+                    {
+                        if row.kind == BlockKind::Cleanup {
+                            assert_eq!(unwind, Unwind::Terminate);
+                            saw_indexed_drop_with_cleanup = true;
+                        } else {
+                            assert!(matches!(unwind, Unwind::Cleanup(_)));
+                            saw_indexed_drop_with_normal = true;
+                        }
+                    }
+                }
+                StmtKind::Resume => saw_resume = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_len_512, "expected loop counter initialized to 512");
+    assert!(saw_sub, "expected LIFO countdown decrement `idx = idx - 1`");
+    assert!(saw_indexed_drop_with_normal, "expected normal-path indexed DropWith call");
+    assert!(saw_indexed_drop_with_cleanup, "expected unwind-path indexed DropWith cleanup loop");
+    assert!(saw_resume, "expected cleanup loop to terminate at Resume");
+}

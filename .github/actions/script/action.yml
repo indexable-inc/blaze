@@ -1,8 +1,8 @@
-# The repository's scripts (scripts/src/bin/<name>.rs), job-scoped and built standalone with
-# pinned v2 `blaze` (.github/blaze-cli-version) and cached as BLAZE_SCRIPTS: a step runs one as
-# `"$BLAZE_SCRIPTS/<name>" '<json>'`. Cache hits cost only key hashing and restore; misses build
-# only the binaries `bins.sh <job>` needs with `blaze build --aot-experimental` (zero cargo,
-# zero rustc, zero rustup) and cache the outputs.
+# The repository's scripts (`scripts/src/bin/<name>.rs` for gate/lean, `scripts-release/src/bin/<name>.rs`
+# for release), job-scoped and built standalone with pinned v2 `blaze` (.github/blaze-cli-version)
+# and cached as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. Cache hits
+# cost only key hashing and restore; misses build only the binaries `bins.sh <job>` needs with
+# `blaze build --aot-experimental` (zero cargo, zero rustc, zero rustup) and cache the outputs.
 name: script
 description: the repository's job-scoped built scripts, from the Actions cache or built with pinned v2 blaze
 inputs:
@@ -22,6 +22,7 @@ runs:
         BLAZE_CLI_VERSION_OVERRIDE: ${{ inputs.version }}
       run: |
         echo "key=$("$GITHUB_ACTION_PATH/key.sh" "${{ inputs.job }}")" >> "$GITHUB_OUTPUT"
+        echo "pkg=$("$GITHUB_ACTION_PATH/bins.sh" --package "${{ inputs.job }}")" >> "$GITHUB_OUTPUT"
         echo "dir=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_OUTPUT"
     - id: restore
       uses: actions/cache/restore@v6
@@ -45,7 +46,7 @@ runs:
         version: ${{ inputs.version }}
         need-clang: "true"
         save-store: "true"
-        cache-scope: "scripts"
+        cache-scope: ${{ steps.key.outputs.pkg }}
     - if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/build.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}" "${{ inputs.job }}"'

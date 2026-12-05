@@ -158,11 +158,172 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// Marks `p`'s local when `p` indexes or subslices the local's own bytes (even on reads,
     /// because `Proj::Index`, `ConstIndex`, and `Subslice` compute addresses in memory).
     fn mark_read_place(&self, p: Place, taken: &mut [bool]) -> Result<(), BuildError> {
-        if matches!(self.first_proj(p)?, Some(Proj::Index(_) | Proj::ConstIndex { .. } | Proj::Subslice { .. })) {
+        let mut q = p;
+        let mut has_mem_proj = false;
+        for _ in 0..=self.v.place(p).depth {
+            let row = self.v.place(q);
+            match row.proj {
+                None => break,
+                Some(Proj::Deref) => {
+                    has_mem_proj = false;
+                    break;
+                }
+                Some(Proj::Index(_) | Proj::ConstIndex { .. } | Proj::Subslice { .. }) => {
+                    has_mem_proj = true;
+                }
+                Some(_) => {}
+            }
+            let Some(parent) = row.parent else {
+                break;
+            };
+            q = parent;
+        }
+        if has_mem_proj {
             let local = self.v.place(p).local.index();
             *taken.get_mut(local).ok_or(self.malformed("a place of a local past the frame"))? = true;
         }
         Ok(())
+    }
+
+    /// Returns whether statement `s` mentions `local` anywhere (ignoring `StorageLive`,
+    /// `StorageDead`, and `FakeRead`, which do not read or write memory).
+    fn stmt_mentions_local(&self, s: blaze_body::Stmt, local: Local) -> bool {
+        let place_hit = |p: Place| self.v.place(p).local == local;
+        let op_hit = |o: Operand| match o {
+            Operand::Copy(p) | Operand::Move(p) => place_hit(p),
+            Operand::Const(_) => false,
+        };
+        match self.v.stmt(s).kind {
+            StmtKind::Assign { dest, value } => {
+                if place_hit(dest) {
+                    return true;
+                }
+                match value {
+                    BodyValue::Borrow { place, .. }
+                    | BodyValue::RawAddr { place, .. }
+                    | BodyValue::Len(place)
+                    | BodyValue::Discriminant(place) => place_hit(place),
+                    BodyValue::Use(o)
+                    | BodyValue::Unary { operand: o, .. }
+                    | BodyValue::Cast { operand: o, .. }
+                    | BodyValue::Repeat { operand: o, .. } => op_hit(o),
+                    BodyValue::Binary { lhs, rhs, .. }
+                    | BodyValue::CheckedBinary { lhs, rhs, .. } => op_hit(lhs) || op_hit(rhs),
+                    BodyValue::Aggregate { operands, .. }
+                    | BodyValue::FormatArgs { args: operands, .. } => {
+                        self.v.ops(operands).any(op_hit)
+                    }
+                    BodyValue::SizeOf(_)
+                    | BodyValue::AlignOf(_)
+                    | BodyValue::ThreadLocalAddr(_)
+                    | BodyValue::OffsetOf { .. } => false,
+                }
+            }
+            StmtKind::Call { callee, args, dest, .. } => {
+                dest.is_some_and(place_hit)
+                    || matches!(self.v.callee(callee), blaze_body::Callee::Value(o) if op_hit(o))
+                    || self.v.ops(args).any(op_hit)
+            }
+            StmtKind::TailCall { callee, args } => {
+                matches!(self.v.callee(callee), blaze_body::Callee::Value(o) if op_hit(o))
+                    || self.v.ops(args).any(op_hit)
+            }
+            StmtKind::Do { operand, dest, .. } => op_hit(operand) || place_hit(dest),
+            StmtKind::Drop { place, .. }
+            | StmtKind::SetDiscriminant { place, .. }
+            | StmtKind::Deinit(place) => place_hit(place),
+            StmtKind::Switch { on, .. } | StmtKind::Assume(on) => op_hit(on),
+            StmtKind::Assert { cond, msg, .. } => op_hit(cond) || self.v.ops(msg).any(op_hit),
+            StmtKind::InlineAsm { asm, operands, .. } => {
+                if self.v.ops(operands).any(op_hit) {
+                    return true;
+                }
+                if asm < self.v.asms() {
+                    let row = self.v.asm(asm);
+                    for oi in row.ops.start..row.ops.end {
+                        if self.v.asm_op(oi).out_place.is_some_and(place_hit) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::FakeRead(_)
+            | StmtKind::Activate(_)
+            | StmtKind::Defer(_)
+            | StmtKind::Goto(_)
+            | StmtKind::Return
+            | StmtKind::Resume
+            | StmtKind::Terminate
+            | StmtKind::Cancelled
+            | StmtKind::Unreachable
+            | StmtKind::Suspend { .. } => false,
+        }
+    }
+
+    /// Zero-copy `&out` placement in the LIR frame: for each thin `&out T` argument `out_local`
+    /// passed as register `out_ptr`, if `out_local` is referenced solely by one finalizing write
+    /// `*out_local = move tmp` where `tmp` is a memory-held non-argument local of the exact
+    /// pointee type `T`, bind `tmp` directly to `Held::At(out_ptr)` and elide the copy.
+    fn place_out_locals(
+        &mut self,
+        out_ptr_args: &[(Local, PTy, Value)],
+        memory: &[bool],
+        decided: &mut [Option<Held>],
+    ) {
+        for &(out_local, inner_ty, out_ptr) in out_ptr_args {
+            let mut single_move: Option<(blaze_body::Stmt, Local)> = None;
+            let mut valid = true;
+            for s_idx in 0..self.v.stmts() {
+                let s = blaze_body::Stmt(s_idx);
+                if !self.stmt_mentions_local(s, out_local) {
+                    continue;
+                }
+                if single_move.is_some() {
+                    valid = false;
+                    break;
+                }
+                let StmtKind::Assign { dest, value: BodyValue::Use(Operand::Move(src)) } =
+                    self.v.stmt(s).kind
+                else {
+                    valid = false;
+                    break;
+                };
+                let drow = self.v.place(dest);
+                let srow = self.v.place(src);
+                if drow.local == out_local
+                    && drow.depth == 1
+                    && drow.proj == Some(Proj::Deref)
+                    && srow.parent.is_none()
+                    && srow.local != out_local
+                {
+                    single_move = Some((s, srow.local));
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            let Some((move_stmt, tmp)) = single_move.filter(|_| valid) else {
+                continue;
+            };
+            let decl = self.v.local(tmp);
+            if matches!(decl.kind, LocalKind::Return | LocalKind::Arg(_)) {
+                continue;
+            }
+            let ti = tmp.index();
+            let is_mem = memory.get(ti).copied().unwrap_or(false);
+            let already = decided.get(ti).copied().flatten().is_some();
+            let same_ty = self.tys.get(ti).copied() == Some(inner_ty);
+            let non_zst = self.lays.get(ti).is_some_and(|&lay| !self.layouts.get(lay).is_zst());
+            if is_mem && !already && same_ty && non_zst {
+                if let Some(slot) = decided.get_mut(ti) {
+                    *slot = Some(Held::At(out_ptr));
+                    self.elided_out_moves.push(move_stmt);
+                }
+            }
+        }
     }
 
     fn mark_operand(&self, o: Operand, taken: &mut [bool]) -> Result<(), BuildError> {
@@ -565,6 +726,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         let mut given: Vec<(Local, V), A> = Vec::with_capacity_in(args.len(), self.alloc);
         let mut given_words: Vec<(Local, u32, [Option<Value>; 2]), A> = Vec::new_in(self.alloc);
         let mut given_hfa: Vec<(Local, Ty, u8, [Option<Value>; 4]), A> = Vec::new_in(self.alloc);
+        let mut out_ptr_args: Vec<(Local, PTy, Value), A> = Vec::new_in(self.alloc);
         for (a, &pass) in args.iter().take(regular_count).zip(passes.iter()) {
             let a = a.ok_or(self.malformed("an argument without its local"))?;
             match pass {
@@ -584,6 +746,12 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         let value = self.load_at(x, 0, lay)?;
                         given.push((a, value));
                     } else {
+                        if let Some(&a_ty) = self.tys.get(a.index())
+                            && let Ok(PNode::OutRef(inner_ty)) = self.node(a_ty)
+                            && matches!(pass, Pass::Scalar { ty: Ty::PTR, .. })
+                        {
+                            out_ptr_args.push((a, inner_ty, x));
+                        }
                         given.push((a, V::One(x)));
                     }
                 }
@@ -638,6 +806,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         if own_tracked {
             let loc = next.next().ok_or(self.malformed("a `#[track_caller]` fn without its hidden location parameter"))?;
             self.track = Track::Passed(loc);
+        }
+        if !out_ptr_args.is_empty() {
+            self.place_out_locals(out_ptr_args.as_slice(), memory.as_slice(), decided.as_mut_slice());
         }
         self.cur.resize(locals, [None, None]);
         for i in 0..locals {
@@ -936,7 +1107,12 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// One row: a statement here, a terminator in term.rs.
     fn row_of(&mut self, kind: StmtKind) -> Result<(), BuildError> {
         match kind {
-            StmtKind::Assign { dest, value } => self.assign(dest, value),
+            StmtKind::Assign { dest, value } => {
+                if self.stmt.is_some_and(|s| self.elided_out_moves.contains(&s)) {
+                    return Ok(());
+                }
+                self.assign(dest, value)
+            }
             StmtKind::StorageLive(l) => {
                 let i = self.ix(l)?;
                 if let Some(&Held::Slot(slot)) = self.held.get(i) {
@@ -1198,5 +1374,51 @@ bb0:
             }
             other => panic!("expected return, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn out_ref_direct_placement_eliminates_intermediate_stack_slot() {
+        let w = HfaWorld::new();
+        let mut from = PortableTys::new_in(heap());
+        let _t0_f64 = from.intern(PNode::Float(FloatTy::F64)).unwrap(); // t0
+        let empty = from.intern_list(&[]).unwrap();
+        let _t1_point = from.intern(PNode::Adt(ADT_CGPOINT, empty)).unwrap(); // t1
+        let _t2_size = from.intern(PNode::Adt(ADT_CGSIZE, empty)).unwrap(); // t2
+        let t3_rect = from.intern(PNode::Adt(ADT_CGRECT, empty)).unwrap(); // t3
+        let _t4_out_rect = from.intern(PNode::OutRef(t3_rect)).unwrap(); // t4
+        let _t5_unit = from.intern(PNode::Tuple(empty)).unwrap(); // t5
+
+        // fn init_rect(dst: &out CGRect, x: f64, y: f64, w: f64, h: f64) {
+        //     let tmp = CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } };
+        //     *dst = move tmp;
+        // }
+        let text = "\
+local _0: t5 return
+local _1: t4 arg 0
+local _2: t0 arg 1
+local _3: t0 arg 2
+local _4: t0 arg 3
+local _5: t0 arg 4
+local _6: t3 temp e0 value
+bb0:
+  _6.0:t1.0:t0 = copy _2
+  _6.0:t1.1:t0 = copy _3
+  _6.1:t2.0:t0 = copy _4
+  _6.1:t2.1:t0 = copy _5
+  _1.* = move _6
+  return
+";
+        let body = blaze_body::text::parse(text, heap()).unwrap();
+        let verified = blaze_body::verify(&body).unwrap();
+        let mut ground = PortableTys::new_in(heap());
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
+        let built = build(verified, from.view(), ITEM_SUM_HFA, &mut subst, &w, heap())
+            .expect("out-ref direct placement builds cleanly");
+        let view = built.func.view();
+        assert!(
+            view.slots.is_empty(),
+            "zero-copy &out placement must allocate 0 stack slots for `tmp`, got {} slot(s)",
+            view.slots.len()
+        );
     }
 }

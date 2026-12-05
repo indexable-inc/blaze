@@ -4052,7 +4052,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             // callee's to keep: a binding lives in it.
             let &pass = passes.get(i).ok_or(malformed("parameter pass missing"))?;
             let passed = self.take_passed(repr, pass, &mut next)?;
-            if pass == Pass::Ref
+            if matches!(pass, Pass::Ref | Pass::Memory { .. })
                 && let V::Place(at, 0) = passed
             {
                 let (size, align) = self.size_align(repr);

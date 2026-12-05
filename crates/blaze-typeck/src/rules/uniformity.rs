@@ -857,7 +857,7 @@ mod tests {
                 }
                 // Call a callee with random effect bits inside a DEVICE body.
                 _ => {
-                    let bits = tape.range(0..256, "callee_eff") as u8;
+                    let bits = u16::try_from(tape.range(0..1024, "callee_eff")).unwrap_or(0);
                     let callee_eff = EffectSet::from_bits(bits);
                     let res = tr.check_device_callee_effects(true, expr, callee_eff);
                     let expect_ok = callee_eff.intersection(EffectSet::DEVICE_FORBIDDEN).is_pure();

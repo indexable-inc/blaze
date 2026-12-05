@@ -237,6 +237,10 @@ pub trait FrontEnd {
     fn adt_is_linear(&self, _adt: ItemKey) -> bool {
         false
     }
+    /// Whether ADT `adt` carries `#[blaze::holds]` (parametric linear container).
+    fn adt_is_holds(&self, _adt: ItemKey) -> bool {
+        false
+    }
     /// Whether ADT `adt` is a bulk-reclaimed bump allocator (`#[blaze::bump_alloc]` on the ADT,
     /// or implements `#[lang = "blaze_bump_alloc"]` `BumpAlloc`), allowing 0-instruction elision
     /// of `DropWith` calls on `!needs_drop` payloads.

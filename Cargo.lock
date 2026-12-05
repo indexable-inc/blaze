@@ -276,6 +276,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-boot"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-hex",
+ "blaze-own",
+ "blaze-sha256",
+ "blaze-sys",
+ "blaze-text",
+]
+
+[[package]]
 name = "blaze-borrow"
 version = "0.0.0"
 dependencies = [
@@ -576,6 +588,7 @@ dependencies = [
  "blaze-blake3",
  "blaze-body",
  "blaze-build-script",
+ "blaze-cap",
  "blaze-cas",
  "blaze-causal",
  "blaze-cert",
@@ -861,6 +874,7 @@ name = "blaze-effects"
 version = "0.0.0"
 dependencies = [
  "blaze-body",
+ "blaze-cap",
  "blaze-int",
  "blaze-own",
  "blaze-ty",
@@ -3052,16 +3066,29 @@ name = "scripts"
 version = "0.0.0"
 dependencies = [
  "blaze-cli-spec",
- "blaze-data",
- "blaze-fetch",
  "blaze-hash",
  "blaze-hex",
  "blaze-lex",
  "blaze-lint",
- "blaze-manifest",
  "blaze-mem",
  "blaze-own",
  "blaze-paths",
+ "blaze-pins",
+ "blaze-script",
+ "blaze-sha256",
+ "blaze-text",
+ "edition",
+]
+
+[[package]]
+name = "scripts-release"
+version = "0.0.0"
+dependencies = [
+ "blaze-fetch",
+ "blaze-hex",
+ "blaze-manifest",
+ "blaze-mem",
+ "blaze-own",
  "blaze-pins",
  "blaze-script",
  "blaze-sha256",

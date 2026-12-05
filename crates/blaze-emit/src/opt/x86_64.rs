@@ -31,7 +31,7 @@ use super::enc_x64::{
     self as x64, Cc, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg,
 };
 use super::layout::compute_block_layout;
-use super::regalloc::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
+use super::lir_helpers::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls_x64};
 
 const TIER: TierName = TierName::Optimizer;
@@ -1980,7 +1980,7 @@ pub(crate) fn emit_opt_x64<'a>(
             let b_u32 = u32_of(b);
             for inst in view.block(Block(b_u32)) {
                 set_at(inst_block, inst, b_u32);
-                regalloc::for_each_use(&view, inst, |v| {
+                lir_helpers::for_each_use(&view, inst, |v| {
                     let vi = to_idx(v);
                     if vi < len {
                         inc_sat_u32(use_count, vi);
@@ -1988,7 +1988,7 @@ pub(crate) fn emit_opt_x64<'a>(
                 });
             }
             let term = view.terminator(Block(b_u32));
-            regalloc::for_each_edge(&view, term, |tb, _, _| {
+            lir_helpers::for_each_edge(&view, term, |tb, _, _| {
                 let tbi = to_idx(tb);
                 if tbi <= b {
                     set_at(is_loop_header, tbi, true);
@@ -2372,7 +2372,7 @@ pub(crate) fn emit_opt_x64<'a>(
                 if let Some(slot) = use_weight.get_mut(inst) {
                     *slot = slot.saturating_add(bw);
                 }
-                regalloc::for_each_use(&view, inst, |v| {
+                lir_helpers::for_each_use(&view, inst, |v| {
                     let vi = to_idx(v);
                     if vi < len {
                         set_flag(inst_flags, vi, X64_HAS_ANY_USE, true);
@@ -2398,7 +2398,7 @@ pub(crate) fn emit_opt_x64<'a>(
         for inst in (0..len).rev() {
             if has_flag(inst_flags, inst, X64_SKIP_EMIT) {
                 let end = at_usize(last_use, inst);
-                regalloc::for_each_use(&view, inst, |v| {
+                lir_helpers::for_each_use(&view, inst, |v| {
                     let vi = to_idx(v);
                     if vi < len && end > at_usize(last_use, vi) {
                         set_at(last_use, vi, end);
@@ -2410,7 +2410,7 @@ pub(crate) fn emit_opt_x64<'a>(
             let mut changed = false;
             for b in 0..blocks {
                 let term = view.terminator(Block(u32_of(b)));
-                regalloc::for_each_edge(&view, term, |tb, _, _| {
+                lir_helpers::for_each_edge(&view, term, |tb, _, _| {
                     let tstart = view.block(Block(tb)).start;
                     if tstart <= term {
                         for v in 0..tstart {
@@ -2429,7 +2429,7 @@ pub(crate) fn emit_opt_x64<'a>(
             for inst in (0..len).rev() {
                 if has_flag(inst_flags, inst, X64_SKIP_EMIT) {
                     let end = at_usize(last_use, inst);
-                    regalloc::for_each_use(&view, inst, |v| {
+                    lir_helpers::for_each_use(&view, inst, |v| {
                         let vi = to_idx(v);
                         if vi < len && end > at_usize(last_use, vi) {
                             set_at(last_use, vi, end);
@@ -2474,7 +2474,7 @@ pub(crate) fn emit_opt_x64<'a>(
                     }
                 }
             } else {
-                regalloc::for_each_edge(&view, term, |tb, astart, alen| {
+                lir_helpers::for_each_edge(&view, term, |tb, astart, alen| {
                     let tp = view.params(Block(tb));
                     for k in 0..alen.min(tp.len()) {
                         let p = tp.start + k;

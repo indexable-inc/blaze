@@ -36,10 +36,10 @@ use core::cmp::Ordering;
 
 use blaze_body::body::{ExprId, ItemKey, Mutbl, NONE, PNode, PTy, PTys, Role};
 use blaze_body::{
-    AsmOpInput, AsmPiece, AsmPieceInput, BadRow, Block, BlockKind, Body, BodyBuilder, BorrowKind,
-    BuildError, Callee, CalleeId, Const, ConstDecl, ConstKind, Loan, Local, LocalDecl, LocalKind,
-    Operand, Ops, Origin, Place, Proj, Span, Stmt, StmtKind, Subset, Table, Unwind, Value,
-    Verified,
+    AsmOpInput, AsmPiece, AsmPieceInput, BadRow, BinOp, Block, BlockKind, Body, BodyBuilder,
+    BorrowKind, BuildError, Callee, CalleeId, Const, ConstDecl, ConstKind, Loan, Local, LocalDecl,
+    LocalKind, Operand, Ops, Origin, Place, Proj, Span, Stmt, StmtKind, Subset, Table, Unwind,
+    Value, Verified,
 };
 
 use crate::facts::{
@@ -200,6 +200,12 @@ enum CompiledNode {
     DropWith { place: Place, spec: u32, flag: Option<u32> },
     Seq { start: u32, end: u32 },
     Enum { place: Place, discr: Place, start: u32, end: u32 },
+    ArrayLoop {
+        idx_place: Place,
+        len_const: Const,
+        one_const: Const,
+        elem_root: u32,
+    },
 }
 
 /// What a statement row becomes.
@@ -257,6 +263,25 @@ enum Pending {
         flag: u32,
         root: u32,
         target: Block,
+        unwind: Unwind,
+        kind: BlockKind,
+        span: Span,
+    },
+    /// Counted LIFO array-loop header: `switch copy idx [0 -> target] otherwise body_block`.
+    ArrayLoopHeader {
+        block: Block,
+        idx_place: Place,
+        body_block: Block,
+        target: Block,
+        span: Span,
+    },
+    /// Counted LIFO array-loop body: `idx = idx - 1`, then run `elem_root` targeting `header_block`.
+    ArrayLoopBody {
+        block: Block,
+        idx_place: Place,
+        one_const: Const,
+        elem_root: u32,
+        header_block: Block,
         unwind: Unwind,
         kind: BlockKind,
         span: Span,
@@ -910,6 +935,49 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     self.struct_arms.extend_from_slice(compiled_arms.as_slice());
                     let arm_end = u32::try_from(self.struct_arms.len()).map_err(|_| ElabError::BadPart { stmt })?;
                     CompiledNode::Enum { place, discr, start: arm_start, end: arm_end }
+                }
+            }
+            StructuralDropNode::ArrayLoop { len, elem_node, usize_ty } => {
+                if len == 0 {
+                    CompiledNode::Elide
+                } else {
+                    let resolved_usize = if usize_ty.0 == NONE {
+                        self.b
+                            .intern_ty(PNode::Uint(blaze_body::body::UintTy::Usize))
+                            .map_err(ElabError::Build)?
+                    } else {
+                        self.import_opt_ty(tree.types, usize_ty)?
+                    };
+                    let decl = LocalDecl {
+                        ty: resolved_usize,
+                        kind: LocalKind::Temp(ExprId(NONE), Role::Value),
+                        mutbl: Mutbl::Mut,
+                    };
+                    let idx_local = self.b.new_local(decl);
+                    let idx_place = self.b.local_place(idx_local);
+                    let len_const = self.b.new_const(ConstDecl {
+                        kind: ConstKind::Scalar { bits: u128::from(len) },
+                        ty: resolved_usize,
+                    });
+                    let one_const = self.b.new_const(ConstDecl {
+                        kind: ConstKind::Scalar { bits: 1 },
+                        ty: resolved_usize,
+                    });
+                    let elem_place = self.b.project(place, Proj::Index(idx_local));
+                    let elem_root = self.compile_structural_node(
+                        stmt,
+                        elem_place,
+                        tree,
+                        elem_node,
+                        None,
+                        depth + 1,
+                    )?;
+                    let elem_ix = usize::try_from(elem_root).unwrap_or(usize::MAX);
+                    if matches!(self.struct_nodes.get(elem_ix), Some(CompiledNode::Elide)) {
+                        CompiledNode::Elide
+                    } else {
+                        CompiledNode::ArrayLoop { idx_place, len_const, one_const, elem_root }
+                    }
                 }
             }
         };
@@ -1630,6 +1698,65 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 let cases = self.b.cases(&self.cases);
                 self.b.terminate(StmtKind::Switch { on: Operand::Copy(discr), cases, otherwise: target }, span);
             }
+            CompiledNode::ArrayLoop { idx_place, len_const, one_const, elem_root } => {
+                self.b.assign(idx_place, Value::Use(Operand::Const(len_const)), span);
+                let header_block = self.b.new_block(kind);
+                let body_block = self.b.new_block(kind);
+                let elem_unwind = if kind == BlockKind::Normal
+                    && matches!(unwind, Unwind::Continue | Unwind::Cleanup(_))
+                {
+                    let uw_header = self.b.new_block(BlockKind::Cleanup);
+                    let uw_body = self.b.new_block(BlockKind::Cleanup);
+                    let uw_bottom = match unwind {
+                        Unwind::Cleanup(c) => c,
+                        _ => {
+                            let res = self.b.new_block(BlockKind::Cleanup);
+                            self.deferred_drop_with.push(Pending::Resume { block: res, span });
+                            res
+                        }
+                    };
+                    self.deferred_drop_with.push(Pending::ArrayLoopHeader {
+                        block: uw_header,
+                        idx_place,
+                        body_block: uw_body,
+                        target: uw_bottom,
+                        span,
+                    });
+                    self.deferred_drop_with.push(Pending::ArrayLoopBody {
+                        block: uw_body,
+                        idx_place,
+                        one_const,
+                        elem_root,
+                        header_block: uw_header,
+                        unwind: Unwind::Terminate,
+                        kind: BlockKind::Cleanup,
+                        span,
+                    });
+                    Unwind::Cleanup(uw_header)
+                } else if kind == BlockKind::Cleanup {
+                    Unwind::Terminate
+                } else {
+                    unwind
+                };
+                self.deferred_drop_with.push(Pending::ArrayLoopHeader {
+                    block: header_block,
+                    idx_place,
+                    body_block,
+                    target,
+                    span,
+                });
+                self.deferred_drop_with.push(Pending::ArrayLoopBody {
+                    block: body_block,
+                    idx_place,
+                    one_const,
+                    elem_root,
+                    header_block,
+                    unwind: elem_unwind,
+                    kind,
+                    span,
+                });
+                self.b.terminate(StmtKind::Goto(header_block), span);
+            }
         }
     }
 
@@ -1789,6 +1916,36 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     self.set(fi, false, span);
                 }
                 self.emit_structural(root, target, unwind, kind, span);
+            }
+            Pending::ArrayLoopHeader { block, idx_place, body_block, target, span } => {
+                self.b.start(block);
+                let cases = self.b.cases(&[(0, target)]);
+                self.b.terminate(
+                    StmtKind::Switch { on: Operand::Copy(idx_place), cases, otherwise: body_block },
+                    span,
+                );
+            }
+            Pending::ArrayLoopBody {
+                block,
+                idx_place,
+                one_const,
+                elem_root,
+                header_block,
+                unwind,
+                kind,
+                span,
+            } => {
+                self.b.start(block);
+                self.b.assign(
+                    idx_place,
+                    Value::Binary {
+                        op: BinOp::Sub,
+                        lhs: Operand::Copy(idx_place),
+                        rhs: Operand::Const(one_const),
+                    },
+                    span,
+                );
+                self.emit_structural(elem_root, header_block, unwind, kind, span);
             }
             Pending::CallReturn { block, dest, in_args, target, span } => {
                 self.b.start(block);

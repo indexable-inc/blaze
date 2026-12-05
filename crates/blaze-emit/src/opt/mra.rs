@@ -764,7 +764,7 @@ const fn preg_mask(preg: PReg) -> u64 {
 
 #[inline]
 const fn is_call_op(op: &MOp, flags: MInstFlags) -> bool {
-    matches!(*op, MOp::Bl | MOp::Blr { .. }) || flags.contains(MInstFlags::CALL)
+    matches!(*op, MOp::Bl | MOp::BExt | MOp::Blr { .. }) || flags.contains(MInstFlags::CALL)
 }
 
 #[inline]
@@ -778,6 +778,10 @@ const fn is_vec_rmw(op: VecAluOp) -> bool {
             | VecAluOp::Mls
             | VecAluOp::Fmla
             | VecAluOp::Fmls
+            | VecAluOp::InsGpr { .. }
+            | VecAluOp::InsElem0 { .. }
+            | VecAluOp::Sdot
+            | VecAluOp::Udot
     )
 }
 
@@ -826,7 +830,21 @@ fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
         | MOp::Cbnz { rt: a, .. }
         | MOp::Tbz { rt: a, .. }
         | MOp::Tbnz { rt: a, .. }
-        | MOp::Prfm { base: a, .. } => f(a),
+        | MOp::Prfm { base: a, .. }
+        | MOp::Ldar { base: a, .. }
+        | MOp::Ldxr { base: a, .. } => f(a),
+        MOp::Stlr { src: a, base: b, .. }
+        | MOp::Crc32 { rn: a, rm: b, .. }
+        | MOp::LseRmw { val: a, base: b, .. }
+        | MOp::Stxr { src: a, base: b, .. } => {
+            f(a);
+            f(b);
+        }
+        MOp::LseCas { dst_expected, new_val, base, .. } => {
+            f(dst_expected);
+            f(new_val);
+            f(base);
+        }
         MOp::Bfxil { dst, rn, .. } => {
             f(dst);
             f(rn);
@@ -869,7 +887,7 @@ fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
             AddrMode::BaseOff { base, .. }
             | AddrMode::PostIdx { base, .. }
             | AddrMode::PreIdx { base, .. } => f(base),
-            AddrMode::ScaledIdx { base, idx, .. } => {
+            AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
                 f(base);
                 f(idx);
             }
@@ -880,7 +898,7 @@ fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
                 AddrMode::BaseOff { base, .. }
                 | AddrMode::PostIdx { base, .. }
                 | AddrMode::PreIdx { base, .. } => f(base),
-                AddrMode::ScaledIdx { base, idx, .. } => {
+                AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
                     f(base);
                     f(idx);
                 }
@@ -902,7 +920,7 @@ fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
             }
         }
         MOp::VecAlu { op: vec_op, dst, rn, rm, .. } => {
-            if !matches!(vec_op, VecAluOp::Zero) {
+            if !matches!(vec_op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
                 if is_vec_rmw(vec_op) {
                     f(dst);
                 }
@@ -923,6 +941,7 @@ fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
         | MOp::Adrp { .. }
         | MOp::AdrTable { .. }
         | MOp::Bl
+        | MOp::BExt
         | MOp::B { .. }
         | MOp::BCond { .. }
         | MOp::Ret
@@ -977,7 +996,13 @@ fn visit_op_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
         | MOp::VecAlu { dst, .. }
         | MOp::Adrp { dst }
         | MOp::AddLo12 { dst, .. }
-        | MOp::AdrTable { dst, .. } => f(dst),
+        | MOp::AdrTable { dst, .. }
+        | MOp::Crc32 { dst, .. }
+        | MOp::Ldar { dst, .. }
+        | MOp::LseRmw { dst, .. }
+        | MOp::LseCas { dst_expected: dst, .. }
+        | MOp::Ldxr { dst, .. }
+        | MOp::Stxr { status: dst, .. } => f(dst),
         MOp::Ldr { dst, addr, .. } => {
             f(dst);
             if let AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } = addr {
@@ -1016,6 +1041,7 @@ fn visit_op_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
         | MOp::CcmpReg { .. }
         | MOp::FpCmp { .. }
         | MOp::Bl
+        | MOp::BExt
         | MOp::Blr { .. }
         | MOp::Br { .. }
         | MOp::B { .. }
@@ -1027,6 +1053,7 @@ fn visit_op_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
         | MOp::Ret
         | MOp::Brk { .. }
         | MOp::Prfm { .. }
+        | MOp::Stlr { .. }
         | MOp::Udf
         | MOp::Nop
         | MOp::RawWord { .. } => {}
@@ -1125,7 +1152,7 @@ fn is_rematerializable_def(
         MOp::MovImm { dst, imm, wide } if dst == target => {
             !used_in_hot || mov_imm_inst_cost(imm, wide) <= 1
         }
-        MOp::VecAlu { op: VecAluOp::Zero, dst, .. }
+        MOp::VecAlu { op: VecAluOp::Zero | VecAluOp::MoviImm { .. }, dst, .. }
         | MOp::FpAlu { op: FpAluOp::MovFromGpr, dst, rn: MReg::P(PReg::Xzr), rm: None, ra: None, .. }
             if dst == target =>
         {
@@ -1274,6 +1301,9 @@ fn remap_op_regs(
                 AddrMode::ScaledIdx { base, idx, shift } => {
                     AddrMode::ScaledIdx { base: map_use(base), idx: map_use(idx), shift }
                 }
+                AddrMode::UxtwIdx { base, idx, shift } => {
+                    AddrMode::UxtwIdx { base: map_use(base), idx: map_use(idx), shift }
+                }
                 AddrMode::PostIdx { base, off } => AddrMode::PostIdx { base: map_write(base, true), off },
                 AddrMode::PreIdx { base, off } => AddrMode::PreIdx { base: map_write(base, true), off },
             };
@@ -1285,6 +1315,9 @@ fn remap_op_regs(
                 AddrMode::BaseOff { base, off } => AddrMode::BaseOff { base: map_use(base), off },
                 AddrMode::ScaledIdx { base, idx, shift } => {
                     AddrMode::ScaledIdx { base: map_use(base), idx: map_use(idx), shift }
+                }
+                AddrMode::UxtwIdx { base, idx, shift } => {
+                    AddrMode::UxtwIdx { base: map_use(base), idx: map_use(idx), shift }
                 }
                 AddrMode::PostIdx { base, off } => AddrMode::PostIdx { base: map_write(base, true), off },
                 AddrMode::PreIdx { base, off } => AddrMode::PreIdx { base: map_write(base, true), off },
@@ -1322,7 +1355,7 @@ fn remap_op_regs(
             MOp::Fcsel { dst: map_write(dst, false), rn: map_use(rn), rm: map_use(rm), cond, double }
         }
         MOp::VecAlu { op: vec_op, dst, rn, rm, elem_size } => {
-            if matches!(vec_op, VecAluOp::Zero) {
+            if matches!(vec_op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
                 MOp::VecAlu { op: vec_op, dst: map_write(dst, false), rn: MReg::vec(0), rm: None, elem_size }
             } else {
                 let new_dst = map_write(dst, is_vec_rmw(vec_op));
@@ -1345,7 +1378,47 @@ fn remap_op_regs(
         MOp::Tbz { rt, bit, target } => MOp::Tbz { rt: map_use(rt), bit, target },
         MOp::Tbnz { rt, bit, target } => MOp::Tbnz { rt: map_use(rt), bit, target },
         MOp::Prfm { base, imm12 } => MOp::Prfm { base: map_use(base), imm12 },
+        MOp::Crc32 { dst, rn, rm, castagnoli, wide } => MOp::Crc32 {
+            dst: map_write(dst, false),
+            rn: map_use(rn),
+            rm: map_use(rm),
+            castagnoli,
+            wide,
+        },
+        MOp::Ldar { dst, base, size } => MOp::Ldar { dst: map_write(dst, false), base: map_use(base), size },
+        MOp::Stlr { src, base, size } => MOp::Stlr { src: map_use(src), base: map_use(base), size },
+        MOp::LseRmw { op, dst, val, base, size, acq, rel } => MOp::LseRmw {
+            op,
+            dst: map_write(dst, false),
+            val: map_use(val),
+            base: map_use(base),
+            size,
+            acq,
+            rel,
+        },
+        MOp::LseCas { dst_expected, new_val, base, size, acq, rel } => MOp::LseCas {
+            dst_expected: map_write(dst_expected, true),
+            new_val: map_use(new_val),
+            base: map_use(base),
+            size,
+            acq,
+            rel,
+        },
+        MOp::Ldxr { dst, base, size, acq } => MOp::Ldxr {
+            dst: map_write(dst, false),
+            base: map_use(base),
+            size,
+            acq,
+        },
+        MOp::Stxr { status, src, base, size, rel } => MOp::Stxr {
+            status: map_write(status, false),
+            src: map_use(src),
+            base: map_use(base),
+            size,
+            rel,
+        },
         other @ (MOp::Bl
+        | MOp::BExt
         | MOp::B { .. }
         | MOp::BCond { .. }
         | MOp::Ret
@@ -2144,8 +2217,8 @@ impl<'a> RewriteOut<'a> {
                 ra: None,
                 double,
             },
-            MOp::VecAlu { op: VecAluOp::Zero, elem_size, .. } => MOp::VecAlu {
-                op: VecAluOp::Zero,
+            MOp::VecAlu { op: vec_op @ (VecAluOp::Zero | VecAluOp::MoviImm { .. }), elem_size, .. } => MOp::VecAlu {
+                op: vec_op,
                 dst: MReg::P(dst),
                 rn: MReg::vec(0),
                 rm: None,
@@ -2926,6 +2999,82 @@ fn rewrite_three_spilled_gpr_op(
             }
             Ok(())
         }
+        MOp::Str { src, addr: AddrMode::UxtwIdx { base, idx, shift }, size } => {
+            let base_p = mat_gpr(base, PReg::X16, out)?;
+            let idx_p = mat_gpr(idx, PReg::X17, out)?;
+            let ext = match shift {
+                0 => super::mfunc::MExt::Uxtw,
+                _ => {
+                    out.push(
+                        MOp::Ubfm {
+                            dst: MReg::p(PReg::X17),
+                            rn: MReg::P(idx_p),
+                            immr: 0,
+                            imms: 31,
+                            wide: false,
+                        },
+                        MInstFlags::NONE,
+                        NO_VFLAG,
+                        NO_VFLAG,
+                        NO_NOTE,
+                    );
+                    out.push(
+                        MOp::AddReg {
+                            dst: MReg::p(PReg::X16),
+                            rn: MReg::P(base_p),
+                            rm: MReg::p(PReg::X17),
+                            shift: Some(MShift::Lsl(shift)),
+                            wide: true,
+                            sets_flags: false,
+                        },
+                        MInstFlags::NONE,
+                        NO_VFLAG,
+                        NO_VFLAG,
+                        NO_NOTE,
+                    );
+                    let src_p = mat_gpr(src, PReg::X17, out)?;
+                    out.push(
+                        MOp::Str {
+                            src: MReg::P(src_p),
+                            addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
+                            size,
+                        },
+                        flags,
+                        vdef,
+                        vuse,
+                        note_head,
+                    );
+                    return Ok(());
+                }
+            };
+            out.push(
+                MOp::AddExt {
+                    dst: MReg::p(PReg::X16),
+                    rn: MReg::P(base_p),
+                    rm: MReg::P(idx_p),
+                    ext,
+                    wide: true,
+                    sets_flags: false,
+                },
+                MInstFlags::NONE,
+                NO_VFLAG,
+                NO_VFLAG,
+                NO_NOTE,
+            );
+            let src_p = mat_gpr(src, PReg::X17, out)?;
+            out.push(
+                MOp::Str {
+                    src: MReg::P(src_p),
+                    addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
+                    size,
+                },
+                flags,
+                vdef,
+                vuse,
+                note_head,
+            );
+            Ok(())
+        }
         MOp::Str { src, addr: AddrMode::ScaledIdx { base, idx, shift }, size } => {
             let base_p = mat_gpr(base, PReg::X16, out)?;
             let idx_p = mat_gpr(idx, PReg::X17, out)?;
@@ -3594,11 +3743,13 @@ pub fn allocate_mfunc<'a>(
             }
 
             // 2. Virtual defs FIRST (backward order: shorten active range to `def_pt`).
+            //    `Stxr` status register is architecturally early-clobber (must not alias `src`/`base`).
+            let eff_def_pt = if matches!(*op, MOp::Stxr { .. }) { use_pt } else { def_pt };
             visit_op_defs(op, &func.copy_pairs, |r| {
                 if let MReg::V(v) = r {
                     let vi = to_idx(v.0);
                     if let Some(head) = vreg_range_heads.get_mut(vi) {
-                        range_list_shorten_def(head, &mut vreg_range_nodes, blk_start_pt, def_pt);
+                        range_list_shorten_def(head, &mut vreg_range_nodes, blk_start_pt, eff_def_pt);
                     }
                     if let Some(meta) = vreg_meta.get_mut(vi) {
                         meta.def_count = meta.def_count.saturating_add(1);

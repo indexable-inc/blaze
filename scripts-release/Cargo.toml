@@ -1,0 +1,35 @@
+[package]
+name = "scripts-release"
+description = "Release-only repository scripts (`toolchain_cut`, `library_archive`), split out of `scripts/` so gate checks do not build the fetch/manifest/unit-graph/toolchain closure"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+blaze-toml.workspace = true
+blaze-script.workspace = true
+blaze-sha256.workspace = true
+blaze-hex.workspace = true
+# `toolchain_cut` & `library_archive`: archive digests and fetch-store packs.
+blaze-fetch.workspace = true
+# A refused pack's reason as words (`Shown`).
+blaze-text.workspace = true
+# Allocator handles and collections (`blaze-own`).
+blaze-own = { workspace = true, features = ["std"] }
+# A plain `fn main`'s one frame (memory from the OS), handed down in place of a heap from nowhere.
+blaze-mem.workspace = true
+# `toolchain_cut`: the toolchain record it writes and the reader it checks against; the sysroot's
+# units (`blaze-unit-graph`), the layouts and lockfiles it resolves (`blaze-manifest`), pins, and editions.
+blaze-toolchain.workspace = true
+blaze-unit-graph.workspace = true
+blaze-pins.workspace = true
+blaze-manifest = { workspace = true, default-features = false }
+edition.workspace = true
+
+[lints]
+workspace = true

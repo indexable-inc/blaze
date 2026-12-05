@@ -1037,7 +1037,7 @@ fn path_literal_problems_in_source(rel_path: &str, text: &str) -> Vec<PathLitera
 /// and reports every [`PathLiteralProblem`].
 fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadError> {
     let mut stack: Vec<(String, usize)> = Vec::new();
-    for top in ["scripts", "crates"] {
+    for top in ["scripts", "scripts-release", "crates"] {
         if root.join(top).is_dir() {
             stack.push((top.to_owned(), 0));
         }

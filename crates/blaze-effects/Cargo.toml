@@ -19,6 +19,8 @@ doctest = false
 # re-exports the checked record's handles (`PTy`, `ItemKey`, `Mutbl`), so blaze-typeck is not
 # named here.
 blaze-body.workspace = true
+# `CapabilityPolicy` / `ResourceLimits`: bridged directly from unified `EffectSet` rows.
+blaze-cap.workspace = true
 # `Cast`: integer conversions that say what they do.
 blaze-int.workspace = true
 # `Vec` and `Alloc<'a>`: the walk's side tables and the summaries, in the allocator the caller

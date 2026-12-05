@@ -224,6 +224,13 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
+        ..
+    },
+    OptSpec {
         long: "driver",
         value_name: "DRIVER",
         help: "Force the check driver; an error if it cannot serve the edit",
@@ -345,6 +352,27 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::FilePath,
         ..
     },
+    OptSpec {
+        long: "pgo-profile",
+        value_name: "PATH",
+        help: "Portable join-semilattice `.blzpgo` profile to merge into build PGO weights",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "emit-stream-bundle",
+        value_name: "DIR",
+        help: "Emit startup-priority BZST01 chunked streaming bundle and monorepo-index.bzmi into DIR",
+        value_hint: ValueHint::DirPath,
+        ..
+    },
+    OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
+        ..
+    },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec { long: "status-every", value_name: "SECS", help: "Emit periodic non-TTY build progress lines", .. },
     OptSpec {
@@ -416,6 +444,21 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the run program", .. },
     FlagSpec {
+        long: "from-source",
+        help: "Skip prebuilt artifact probes and compile cleanly from source via Blaze JIT",
+        ..
+    },
+    FlagSpec {
+        long: "require-attested",
+        help: "Require a GitHub Actions OIDC SLSA v1 attested prebuilt artifact (refuse local fallback)",
+        ..
+    },
+    FlagSpec {
+        long: "allow-all",
+        help: "Disable capability sandbox restrictions (allow FS, net, env, and subprocesses)",
+        ..
+    },
+    FlagSpec {
         long: "live",
         help: "Watch workspace sources and atomically hot-patch edited functions in the running process",
         ..
@@ -481,6 +524,65 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Grant a capability (`all`, `net`, `fs=ro:.`, or `<param>=whole`)",
         completers: GRANT_SHORTHAND_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "pgo-profile",
+        value_name: "PATH",
+        help: "Portable join-semilattice `.blzpgo` profile to merge into JIT PGO weights",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "allow-read",
+        value_name: "PATHS",
+        multiple: true,
+        help: "Allow read access to comma-separated filesystem paths in the capability sandbox",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "allow-write",
+        value_name: "PATHS",
+        multiple: true,
+        help: "Allow write access to comma-separated filesystem paths in the capability sandbox",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "allow-net",
+        value_name: "HOSTS",
+        multiple: true,
+        help: "Allow network access to comma-separated hosts, `*.domain`, `loopback`, or CIDRs",
+        ..
+    },
+    OptSpec {
+        long: "allow-env",
+        value_name: "VARS",
+        multiple: true,
+        help: "Allow reading comma-separated environment variable names",
+        ..
+    },
+    OptSpec {
+        long: "allow-run",
+        value_name: "EXES",
+        multiple: true,
+        help: "Allow spawning comma-separated executable names",
+        ..
+    },
+    OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
+        ..
+    },
+    OptSpec {
+        long: "peer",
+        value_name: "URL",
+        multiple: true,
+        help: "P2P chunk swarm peer URL for streaming `blaze run` (or set BLAZE_PEERS)",
+        value_hint: ValueHint::Url,
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
@@ -619,6 +721,13 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Grant a capability (`all`, `net`, `fs=ro:.`, or `<param>=whole`)",
         completers: GRANT_SHORTHAND_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "remote-cache",
+        value_name: "URL",
+        help: "Zero-tarball streaming Remote CAS URL (or set BLAZE_REMOTE_CACHE)",
+        value_hint: ValueHint::Url,
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
@@ -2456,5 +2565,141 @@ mod tests {
         assert!(help.as_str().contains("--theme <NAME>"));
         assert!(help.as_str().contains("--interval-ms <MS>"));
         assert!(help.as_str().contains("--sort <COL>"));
+    }
+
+    #[test]
+    fn run_and_build_parse_attested_prebuilt_pgo_profile_and_capability_flags() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Attested prebuilt flags on `blaze run`.
+        let Ok(ParseOutcome::Matched(from_src)) =
+            parse_in(&BLAZE_APP, &["run", "--from-source", "github:owner/repo"], alloc)
+        else {
+            panic!("expected Matched for `run --from-source`");
+        };
+        assert!(from_src.flag("from-source"));
+        assert!(!from_src.flag("require-attested"));
+        assert_eq!(from_src.positional(0), Some("github:owner/repo"));
+
+        let Ok(ParseOutcome::Matched(req_att)) =
+            parse_in(&BLAZE_APP, &["run", "--require-attested", "github:owner/repo"], alloc)
+        else {
+            panic!("expected Matched for `run --require-attested`");
+        };
+        assert!(req_att.flag("require-attested"));
+        assert!(!req_att.flag("from-source"));
+
+        // Capability sandbox flags on `blaze run` (`--opt=val` and repeatable `--opt val`).
+        let Ok(ParseOutcome::Matched(caps)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "run",
+                "--allow-read=/tmp/in,/var/data",
+                "--allow-read",
+                "/opt/assets",
+                "--allow-write=/tmp/out",
+                "--allow-net=api.github.com:443,loopback",
+                "--allow-env=RUST_LOG,APP_MODE",
+                "--allow-run=git,rg",
+                "--pgo-profile",
+                "/tmp/ci.blzpgo",
+                "--",
+                "--app-arg",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for `run` with capability + pgo flags");
+        };
+        assert!(!caps.flag("allow-all"));
+        assert_eq!(caps.opt("pgo-profile"), Some("/tmp/ci.blzpgo"));
+        assert_eq!(caps.opt("allow-write"), Some("/tmp/out"));
+        assert_eq!(caps.opt("allow-net"), Some("api.github.com:443,loopback"));
+        assert_eq!(caps.opt("allow-env"), Some("RUST_LOG,APP_MODE"));
+        assert_eq!(caps.opt("allow-run"), Some("git,rg"));
+        let reads = caps.opt_all("allow-read", alloc).expect("opt_all allow-read");
+        assert_eq!(reads.as_slice(), &["/tmp/in,/var/data", "/opt/assets"]);
+        assert_eq!(caps.passthrough(), ["--app-arg"]);
+
+        let Ok(ParseOutcome::Matched(all)) = parse_in(&BLAZE_APP, &["run", "--allow-all"], alloc)
+        else {
+            panic!("expected Matched for `run --allow-all`");
+        };
+        assert!(all.flag("allow-all"));
+
+        // `--pgo-profile` on `blaze build`.
+        let Ok(ParseOutcome::Matched(bld)) =
+            parse_in(&BLAZE_APP, &["build", "--pgo-profile", "./ci.blzpgo", "-o", "./out"], alloc)
+        else {
+            panic!("expected Matched for `build --pgo-profile`");
+        };
+        assert_eq!(bld.opt("pgo-profile"), Some("./ci.blzpgo"));
+        assert_eq!(bld.opt("output"), Some("./out"));
+
+        // Non-`run` subcommands refuse `run`-only attested/capability flags.
+        assert!(parse_in(&BLAZE_APP, &["check", "--from-source"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["check", "--require-attested"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["build", "--allow-all"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["build", "--allow-read=/tmp"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["test", "--allow-net=example.com"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["test", "--pgo-profile", "ci.blzpgo"], alloc).is_err());
+    }
+
+    #[test]
+    fn build_parses_emit_stream_bundle_and_core_commands_parse_remote_cache() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // `--emit-stream-bundle <DIR>` on `blaze build`.
+        let Ok(ParseOutcome::Matched(bld)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "build",
+                "--emit-stream-bundle",
+                "/tmp/stream-out",
+                "--remote-cache",
+                "https://pkg.ix.dev/orgs/acme",
+                "-o",
+                "./out",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for `build --emit-stream-bundle --remote-cache`");
+        };
+        assert_eq!(bld.opt("emit-stream-bundle"), Some("/tmp/stream-out"));
+        assert_eq!(bld.opt("remote-cache"), Some("https://pkg.ix.dev/orgs/acme"));
+        assert_eq!(bld.opt("output"), Some("./out"));
+
+        // `--remote-cache <URL>` accepted on `check`, `run`, and `test`.
+        for sub in ["check", "run", "test"] {
+            let Ok(ParseOutcome::Matched(m)) = parse_in(
+                &BLAZE_APP,
+                &[sub, "--remote-cache=https://cdn.pkg.ix.dev/pub/v1"],
+                alloc,
+            ) else {
+                panic!("expected Matched for `{sub} --remote-cache`");
+            };
+            assert_eq!(m.opt("remote-cache"), Some("https://cdn.pkg.ix.dev/pub/v1"));
+        }
+
+        // `--emit-stream-bundle` is `build`-only; `check`, `run`, `test` must refuse it.
+        assert!(parse_in(&BLAZE_APP, &["check", "--emit-stream-bundle", "/tmp/x"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["run", "--emit-stream-bundle", "/tmp/x"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["test", "--emit-stream-bundle", "/tmp/x"], alloc).is_err());
+
+        // `--peer <URL>` repeatable on `blaze run`.
+        let Ok(ParseOutcome::Matched(run_peers)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "run",
+                "--peer",
+                "http://10.0.0.5:41729",
+                "--peer=https://peer.example.com",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for `run --peer`");
+        };
+        let peers = run_peers.opt_all("peer", alloc).expect("opt_all peer");
+        assert_eq!(peers.as_slice(), &["http://10.0.0.5:41729", "https://peer.example.com"]);
+        assert!(parse_in(&BLAZE_APP, &["check", "--peer", "http://10.0.0.5:41729"], alloc).is_err());
     }
 }

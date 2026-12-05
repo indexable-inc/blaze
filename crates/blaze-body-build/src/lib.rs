@@ -247,6 +247,9 @@ pub(crate) struct Cx<'a, 'g, 't, A: Allocator + Copy> {
     /// Caller-owned `Pass::Ref` parameter buffers `(ptr, size, align)` eligible for reuse as
     /// outgoing `Pass::Ref` argument buffers in `TailCall`.
     pub(crate) ref_params: Vec<(Value, u64, u8), A>,
+    /// `StmtKind::Assign { dest: *out, value: Use(Move(tmp)) }` rows elided because `tmp` was
+    /// placed directly into the caller's `&out` destination pointer (`Held::At(out_ptr)`).
+    pub(crate) elided_out_moves: Vec<Stmt, A>,
     /// By function reference place: the instance, and the reference made for it.
     pub(crate) refs: AllocVec<Instance, A>,
     pub(crate) ref_ids: Vec<RefId, A>,
@@ -358,6 +361,7 @@ fn build_with_abi<A: Allocator + Copy>(
         ret: Pass::Ignore,
         sret: None,
         ref_params: Vec::new_in(alloc),
+        elided_out_moves: Vec::new_in(alloc),
         refs: AllocVec::new_in(alloc),
         ref_ids: Vec::new_in(alloc),
         statics: AllocVec::new_in(alloc),

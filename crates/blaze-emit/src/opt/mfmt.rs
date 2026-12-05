@@ -86,7 +86,7 @@ pub fn summarize_mfunc(func: &MFunc<'_>) -> MFuncSummary {
                 | MOp::Br { .. } => {
                     summary.branches = summary.branches.saturating_add(1);
                 }
-                MOp::Bl | MOp::Blr { .. } => {
+                MOp::Bl | MOp::BExt | MOp::Blr { .. } => {
                     summary.calls = summary.calls.saturating_add(1);
                 }
                 MOp::Ldr { addr, .. } => {
@@ -171,6 +171,13 @@ pub fn summarize_mfunc(func: &MFunc<'_>) -> MFuncSummary {
                 | MOp::Ret
                 | MOp::Brk { .. }
                 | MOp::Prfm { .. }
+                | MOp::Crc32 { .. }
+                | MOp::Ldar { .. }
+                | MOp::Stlr { .. }
+                | MOp::LseRmw { .. }
+                | MOp::LseCas { .. }
+                | MOp::Ldxr { .. }
+                | MOp::Stxr { .. }
                 | MOp::Udf
                 | MOp::Nop
                 | MOp::ParallelCopy { .. }
@@ -274,6 +281,7 @@ const fn addr_base(addr: AddrMode) -> MReg {
     match addr {
         AddrMode::BaseOff { base, .. }
         | AddrMode::ScaledIdx { base, .. }
+        | AddrMode::UxtwIdx { base, .. }
         | AddrMode::PostIdx { base, .. }
         | AddrMode::PreIdx { base, .. } => base,
     }
@@ -467,6 +475,18 @@ fn write_addr<W: fmt::Write>(func: &MFunc<'_>, addr: AddrMode, out: &mut W) -> f
             }
             out.write_char(']')
         }
+        AddrMode::UxtwIdx { base, idx, shift } => {
+            out.write_char('[')?;
+            write_reg(func, base, RegView::X, out)?;
+            out.write_str(", ")?;
+            write_reg(func, idx, RegView::W, out)?;
+            if shift != 0 {
+                write!(out, ", uxtw #{shift}")?;
+            } else {
+                out.write_str(", uxtw")?;
+            }
+            out.write_char(']')
+        }
         AddrMode::PostIdx { base, off } => {
             out.write_char('[')?;
             write_reg(func, base, RegView::X, out)?;
@@ -637,6 +657,10 @@ fn format_annotations<W: fmt::Write>(
             MNoteKind::CallClobbers { mask } => {
                 write_sep(&mut has_any, out)?;
                 write!(out, "clobbers({mask:#x})")?;
+            }
+            MNoteKind::LocalStub { kind } => {
+                write_sep(&mut has_any, out)?;
+                write!(out, "stub({kind:?})")?;
             }
         }
         cur = note.next;
@@ -1002,6 +1026,7 @@ fn format_op<W: fmt::Write>(func: &MFunc<'_>, op: &MOp, out: &mut W) -> fmt::Res
             write!(out, ", table#{table_id}")
         }
         MOp::Bl => out.write_str("bl #0"),
+        MOp::BExt => out.write_str("b #0"),
         MOp::Blr { target } => {
             out.write_str("blr ")?;
             write_reg(func, target, RegView::X, out)
@@ -1041,6 +1066,107 @@ fn format_op<W: fmt::Write>(func: &MFunc<'_>, op: &MOp, out: &mut W) -> fmt::Res
                 let bytes = u32::from(imm12).saturating_mul(8);
                 write!(out, ", #0x{bytes:x}")?;
             }
+            out.write_str("]")
+        }
+        MOp::Crc32 { dst, rn, rm, castagnoli, wide } => {
+            out.write_str(match (castagnoli, wide) {
+                (false, false) => "crc32b ",
+                (false, true) => "crc32x ",
+                (true, false) => "crc32cb ",
+                (true, true) => "crc32cx ",
+            })?;
+            write_reg(func, dst, RegView::W, out)?;
+            out.write_str(", ")?;
+            write_reg(func, rn, RegView::W, out)?;
+            out.write_str(", ")?;
+            write_reg(func, rm, gpr_view(wide), out)
+        }
+        MOp::Ldar { dst, base, size } => {
+            out.write_str(match size {
+                MemSize::B8 => "ldarb ",
+                MemSize::H16 => "ldarh ",
+                _ => "ldar ",
+            })?;
+            write_reg(func, dst, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", [")?;
+            write_reg(func, base, RegView::X, out)?;
+            out.write_str("]")
+        }
+        MOp::Stlr { src, base, size } => {
+            out.write_str(match size {
+                MemSize::B8 => "stlrb ",
+                MemSize::H16 => "stlrh ",
+                _ => "stlr ",
+            })?;
+            write_reg(func, src, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", [")?;
+            write_reg(func, base, RegView::X, out)?;
+            out.write_str("]")
+        }
+        MOp::LseRmw { op, dst, val, base, size, acq, rel } => {
+            let ord = match (acq, rel) {
+                (true, true) => "al",
+                (true, false) => "a",
+                (false, true) => "l",
+                (false, false) => "",
+            };
+            let sfx = match size {
+                MemSize::B8 => "b",
+                MemSize::H16 => "h",
+                _ => "",
+            };
+            write!(out, "lse_{op:?}{ord}{sfx} ")?;
+            write_reg(func, val, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", ")?;
+            write_reg(func, dst, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", [")?;
+            write_reg(func, base, RegView::X, out)?;
+            out.write_str("]")
+        }
+        MOp::LseCas { dst_expected, new_val, base, size, acq, rel } => {
+            let ord = match (acq, rel) {
+                (true, true) => "al",
+                (true, false) => "a",
+                (false, true) => "l",
+                (false, false) => "",
+            };
+            let sfx = match size {
+                MemSize::B8 => "b",
+                MemSize::H16 => "h",
+                _ => "",
+            };
+            write!(out, "cas{ord}{sfx} ")?;
+            write_reg(func, dst_expected, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", ")?;
+            write_reg(func, new_val, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", [")?;
+            write_reg(func, base, RegView::X, out)?;
+            out.write_str("]")
+        }
+        MOp::Ldxr { dst, base, size, acq } => {
+            let sfx = match size {
+                MemSize::B8 => "b",
+                MemSize::H16 => "h",
+                _ => "",
+            };
+            write!(out, "{}{sfx} ", if acq { "ldaxr" } else { "ldxr" })?;
+            write_reg(func, dst, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", [")?;
+            write_reg(func, base, RegView::X, out)?;
+            out.write_str("]")
+        }
+        MOp::Stxr { status, src, base, size, rel } => {
+            let sfx = match size {
+                MemSize::B8 => "b",
+                MemSize::H16 => "h",
+                _ => "",
+            };
+            write!(out, "{}{sfx} ", if rel { "stlxr" } else { "stxr" })?;
+            write_reg(func, status, RegView::W, out)?;
+            out.write_str(", ")?;
+            write_reg(func, src, gpr_view(size == MemSize::X64), out)?;
+            out.write_str(", [")?;
+            write_reg(func, base, RegView::X, out)?;
             out.write_str("]")
         }
         MOp::Udf => out.write_str("udf #0"),
@@ -1189,6 +1315,10 @@ fn format_fp_alu<W: fmt::Write>(
         FpAluOp::Sub => format_fp_bin(func, "fsub", dst, rn, rm, fv, out),
         FpAluOp::Mul => format_fp_bin(func, "fmul", dst, rn, rm, fv, out),
         FpAluOp::Div => format_fp_bin(func, "fdiv", dst, rn, rm, fv, out),
+        FpAluOp::FminNm => format_fp_bin(func, "fminnm", dst, rn, rm, fv, out),
+        FpAluOp::FmaxNm => format_fp_bin(func, "fmaxnm", dst, rn, rm, fv, out),
+        FpAluOp::Fmin => format_fp_bin(func, "fmin", dst, rn, rm, fv, out),
+        FpAluOp::Fmax => format_fp_bin(func, "fmax", dst, rn, rm, fv, out),
         FpAluOp::Madd | FpAluOp::Msub => {
             let mnem = if fp_op == FpAluOp::Madd { "fmadd" } else { "fmsub" };
             write!(out, "{mnem} ")?;
@@ -1429,6 +1559,85 @@ fn format_vec_alu<W: fmt::Write>(
             out.write_str(", ")?;
             write_vec_reg(func, rn, arr, out)
         }
+        VecAluOp::InsGpr { lane } => {
+            out.write_str("ins ")?;
+            write_reg(func, dst, RegView::V, out)?;
+            write!(out, ".{}[{lane}], ", vec_elem_str(elem_size))?;
+            write_reg(func, rn, gpr_view(elem_size == 3), out)
+        }
+        VecAluOp::InsElem0 { lane } => {
+            out.write_str("ins ")?;
+            write_reg(func, dst, RegView::V, out)?;
+            write!(out, ".{}[{lane}], ", vec_elem_str(elem_size))?;
+            write_reg(func, rn, RegView::V, out)?;
+            write!(out, ".{}[0]", vec_elem_str(elem_size))
+        }
+        VecAluOp::Sdot => format_vec_bin(func, "sdot", dst, rn, rm, "16b", out),
+        VecAluOp::Udot => format_vec_bin(func, "udot", dst, rn, rm, "16b", out),
+        VecAluOp::Fcvtl4h => {
+            out.write_str("fcvtl ")?;
+            write_vec_reg(func, dst, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "4h", out)
+        }
+        VecAluOp::Fcvtl2_8h => {
+            out.write_str("fcvtl2 ")?;
+            write_vec_reg(func, dst, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "8h", out)
+        }
+        VecAluOp::Fcvtn4s => {
+            out.write_str("fcvtn ")?;
+            write_vec_reg(func, dst, "4h", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "4s", out)
+        }
+        VecAluOp::Bfcvtn4s => {
+            out.write_str("bfcvtn ")?;
+            write_vec_reg(func, dst, "4h", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "4s", out)
+        }
+        VecAluOp::Shll4h16 => {
+            out.write_str("shll ")?;
+            write_vec_reg(func, dst, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "4h", out)?;
+            out.write_str(", #16")
+        }
+        VecAluOp::Shll2_8h16 => {
+            out.write_str("shll2 ")?;
+            write_vec_reg(func, dst, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "8h", out)?;
+            out.write_str(", #16")
+        }
+        VecAluOp::MoviImm { imm8 } => {
+            out.write_str("movi ")?;
+            write_vec_reg(func, dst, "16b", out)?;
+            write!(out, ", #0x{imm8:x}")
+        }
+        VecAluOp::Cnt16b => {
+            out.write_str("cnt ")?;
+            write_vec_reg(func, dst, "16b", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "16b", out)
+        }
+        VecAluOp::Uaddlp => {
+            out.write_str("uaddlp ")?;
+            write_vec_reg(func, dst, arr, out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, arr, out)
+        }
+        VecAluOp::Xtn2s => {
+            out.write_str("xtn ")?;
+            write_vec_reg(func, dst, "2s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "2d", out)
+        }
+        VecAluOp::Umull2d => format_vec_bin(func, "umull", dst, rn, rm, "2s", out),
+        VecAluOp::Umull2_2d => format_vec_bin(func, "umull2", dst, rn, rm, "4s", out),
+        VecAluOp::Uzp2_4s => format_vec_bin(func, "uzp2", dst, rn, rm, "4s", out),
     }
 }
 

@@ -1048,6 +1048,8 @@ pub(crate) fn run(
                     grants: &[],
                     grants_specs: &[],
                     raw_grants: &[],
+                    cap_flags: crate::cap_sandbox::CapCliFlags::EMPTY,
+                    pgo_profile: None,
                     args: &[],
                 };
                 let silent = blaze_screen::Unwatched;
