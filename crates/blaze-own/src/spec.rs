@@ -6,7 +6,7 @@
 //! |---|---|---|---|
 //! | clone a slice's values into room (`extend_from_slice`, `from_slice_in`, `insert_many`, `Clone` of `Vec` and `VecDeque`) | one `clone` and one write each | one `copy_nonoverlapping`, for `T: TrivialClone` | [`CloneSlice`], specialized |
 //! | `Soa` clone and `clone_in` | one row at a time, a clone per field | one `copy_nonoverlapping` per column, when every field is `TrivialClone` | [`CloneSlice::trivial`], read by `CloneColumns::clone_rows` |
-//! | copy into another allocator (`clone_in` of `Vec`, `[T]`, `VecDeque`, so of `SortedMap`, `SortedSet`, `Packed`, `Box<[T]>`) | one `try_clone_in` and one write each | one `copy_nonoverlapping`, for `T: Copy` | `CloneIn::try_clone_slice_in`, overridden by the `Copy` blanket impl: no specialization |
+//! | copy into another allocator (`clone_in` of `Vec`, `[T]`, `VecDeque`, so of `Packed`, `Box<[T]>`) | one `try_clone_in` and one write each | one `copy_nonoverlapping`, for `T: Copy` | `CloneIn::try_clone_slice_in`, overridden by the `Copy` blanket impl: no specialization |
 //! | `Vec::extend`, so `from_iter_in` and `collect_in` | a capacity check per value, growing by the lower bound | reserved once, written with no check, for a `TrustedLen` iterator | `vec::SpecExtend`, specialized |
 //! | `Vec::extend` from another vector's `into_iter` | as above | one `copy_nonoverlapping` | `vec::SpecExtend`, specialized |
 //! | `Vec::extend` from `&[T]`'s `iter()` (`Extend<&T>`) | a copy per value | one `copy_nonoverlapping` | `vec::SpecExtendRef`, specialized |

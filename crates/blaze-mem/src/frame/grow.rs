@@ -26,7 +26,7 @@
 //! | The collection | Use | Growth costs |
 //! |---|---|---|
 //! | grows while nothing else is allocated on its frame | `blaze_own::Vec<T, &Frame>` | in place: nothing (one move, at most half a chunk, where it leaves its first chunk for a span) |
-//! | grows while other allocations interleave; read by index, never as one slice | `blaze_own::Segs<T, &Frame>` | a new segment: never a copy, never a hole |
+//! | grows while other allocations interleave; read by index, never as one slice | `blaze_own::SharedSegs<T, &Frame>` | a new segment: never a copy, never a hole |
 //! | grows far while others interleave and is read as ONE slice | [`super::table::FrameTable`] ([`Frame::table`]) | its own reservation, pages committed as it grows; `try_push` refuses with a typed [`super::table::TableRefused`] |
 //! | lives past any one frame | [`crate::RegionVec`] | as the table, owned by its holder |
 //! | a `blaze_own::Vec<T, &Frame>` under interleaved allocations | avoid | every doubling abandons the old block: this file counts it |

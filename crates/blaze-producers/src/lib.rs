@@ -50,7 +50,7 @@ use blaze_ids::{
     ContentId, Hasher,
     producer::Row,
 };
-use blaze_own::{Alloc, SortedMap, String, Vec, VecDeque};
+use blaze_own::{Alloc, BTreeMap, String, Vec, VecDeque};
 
 use crate::{
     lock::LockRow,
@@ -304,7 +304,7 @@ pub struct Walk<'a> {
     asked: Option<(Job, Text<'a>)>,
     root: Option<Root<'a>>,
     crates: Vec<Crate<'a>, Alloc<'a>>,
-    by_dir: SortedMap<Text<'a>, usize, Alloc<'a>>,
+    by_dir: BTreeMap<Text<'a>, usize, Alloc<'a>>,
     plans: Vec<Plan<'a>, Alloc<'a>>,
     lock: Option<Vec<LockRow<'a>, Alloc<'a>>>,
     /// Each file under the pins folder, with its digest (path and bytes).
@@ -375,7 +375,7 @@ impl<'a> Walk<'a> {
             asked: None,
             root: None,
             crates: Vec::new_in(alloc),
-            by_dir: SortedMap::new_in(alloc),
+            by_dir: BTreeMap::new_in(alloc),
             plans: Vec::new_in(alloc),
             lock: None,
             pins: Vec::new_in(alloc),

@@ -44,7 +44,7 @@ use blaze_ladder::front2::program::{Front2Program, LeftOut};
 use blaze_ladder::front2::reach;
 use blaze_ladder::run::{OverflowChecks, build_survey};
 use blaze_ladder::seam::FrontEnd;
-use blaze_own::{AString, AVec, Alloc, ASortedMap};
+use blaze_own::{ABTreeMap, AString, AVec, Alloc};
 use blaze_scope::names::{self as scope_names, Written};
 use blaze_scope::resolve::Names;
 use blaze_surface::{ItemDetail, Namespace, PathKind};
@@ -130,7 +130,7 @@ fn crate_of(path: &str) -> &str {
 }
 
 /// Files `(function, said)`, the `at`th of its list, under its class in `table`.
-fn file<'a>(table: &mut ASortedMap<'a, AString<'a>, Row<'a>>, key: &str, function: &str, line: &str, at: usize, alloc: Alloc<'a>) {
+fn file<'a>(table: &mut ABTreeMap<'a, AString<'a>, Row<'a>>, key: &str, function: &str, line: &str, at: usize, alloc: Alloc<'a>) {
     let k = AString::from_str_in(key, alloc);
     match table.get_mut(&k) {
         Some(row) => row.count += 1,
@@ -194,7 +194,7 @@ fn only_crates<'a>(names: &Names<'_>, only: &[&str], alloc: Alloc<'a>) -> AVec<'
 const MOST_REACHED_CRATES: usize = 15;
 
 /// `table`'s rows largest first, then by class.
-fn sorted<'t, 'a>(table: &'t ASortedMap<'a, AString<'a>, Row<'a>>, alloc: Alloc<'a>) -> AVec<'a, (&'t str, &'t Row<'a>)> {
+fn sorted<'t, 'a>(table: &'t ABTreeMap<'a, AString<'a>, Row<'a>>, alloc: Alloc<'a>) -> AVec<'a, (&'t str, &'t Row<'a>)> {
     let mut rows: AVec<'a, (&'t str, &'t Row<'a>)> = AVec::with_capacity_in(table.len(), alloc);
     for (k, r) in table.iter() {
         rows.push((k.as_str(), r));
@@ -237,9 +237,9 @@ fn roots<'a>(names: &Names<'_>, member: &[bool], wanted: &str, alloc: Alloc<'a>)
 /// [`MOST_WHY`] largest split rows each get a `WHY` block (census_why.rs) for their first fn.
 /// With `only` non-empty, only the fns of those crates are counted.
 fn print_left<'n>(names: &'n Names<'n>, left: &[(Box<str>, LeftOut)], only: &[&str], alloc: Alloc<'_>) {
-    let mut lefts: ASortedMap<'_, AString<'_>, Row<'_>> = ASortedMap::with_capacity_in(64, alloc);
+    let mut lefts: ABTreeMap<'_, AString<'_>, Row<'_>> = ABTreeMap::new_in(alloc);
     // Keyed `<class>\t<split>`: a class never holds a tab (its words are the refusal's).
-    let mut splits: ASortedMap<'_, AString<'_>, Row<'_>> = ASortedMap::with_capacity_in(256, alloc);
+    let mut splits: ABTreeMap<'_, AString<'_>, Row<'_>> = ABTreeMap::new_in(alloc);
     let mut outside = 0usize;
     for (at, (function, row)) in left.iter().enumerate() {
         let function: &str = function;
@@ -427,8 +427,8 @@ fn main() {
     let refused: &[(_, _)] = &refused;
     let _ = bodied;
     // By stage and class.
-    let mut classes: ASortedMap<'_, AString<'_>, Row<'_>> = ASortedMap::with_capacity_in(64, alloc);
-    let mut crates: ASortedMap<'_, AString<'_>, Row<'_>> = ASortedMap::with_capacity_in(64, alloc);
+    let mut classes: ABTreeMap<'_, AString<'_>, Row<'_>> = ABTreeMap::new_in(alloc);
+    let mut crates: ABTreeMap<'_, AString<'_>, Row<'_>> = ABTreeMap::new_in(alloc);
     let (mut builder, mut callee, mut tier) = (0usize, 0usize, 0usize);
     let mut refused_outside = 0usize;
     let mut calls_outside = 0usize;

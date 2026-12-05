@@ -1,16 +1,11 @@
 //! [`FrameTexts`] and [`FrameLists`]: many short strings, and many short rows, as one buffer and
-//! one array of `u32` ends in an arena, holding no allocator. The arena twins of
-//! [`Texts`](crate::Texts) and [`Lists`](crate::Lists) (`UNMANAGED-RULES` section 2: "`Vec<String>`,
-//! `Vec<Vec<T>>`"): the same layout, limit (at most `u32::MAX` bytes or items, refused with
-//! `CapacityOverflow`) and walk (`texts::Iter`, `lists::Iter`, one home each); a method that may
-//! grow takes the arena first (`texts.push(&arena, "a")`). Nothing frees, grows or shrinks
+//! one array of `u32` ends in an arena, holding no allocator (`UNMANAGED-RULES` section 2:
+//! "`Vec<String>`, `Vec<Vec<T>>`"): at most `u32::MAX` bytes or items (refused with
+//! `CapacityOverflow`), sharing `texts::Iter` and `lists::Iter` (one home each); a method that
+//! may grow takes the arena first (`texts.push(&arena, "a")`). Nothing frees, grows or shrinks
 //! through the arena (`Arena`'s point 1); dropping one drops the items.
 //!
 //! **Size.** 32 bytes: two [`FrameVec`]s.
-//!
-//! **Not a twin by storage.** `Texts<A>` stores two `Vec<_, A>`, each freeing what it replaces;
-//! a storage parameter over both would put the arena on every call of the one and none of the
-//! other. What is the same, the walk and the limit, is shared; the rest delegates to the vectors.
 
 use core::{mem, str};
 

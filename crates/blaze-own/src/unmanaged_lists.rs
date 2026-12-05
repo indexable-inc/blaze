@@ -2,7 +2,7 @@
 //!
 //! Replaces `Vec<Vec<T>>` with two flat arrays (`items: UnmanagedVec<'id, T>` +
 //! `ends: UnmanagedVec<'id, u32>`, **32 bytes total**, zero stored allocator, `NonNull` niche
-//! preserved). Shares [`crate::lists::Iter`] with [`crate::Lists`] and [`crate::FrameLists`].
+//! preserved). Shares [`crate::lists::Iter`] with [`crate::FrameLists`].
 //!
 //! Zero `unsafe` code; all allocation lives inside [`UnmanagedVec`].
 

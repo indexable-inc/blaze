@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Arc, BTreeMap, BTreeSet, Box, Rc, SortedMap, SortedSet, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, BTreeSet, Box, Rc, String, Vec, VecDeque};
 
 use crate::float::Float;
 use crate::int::Integer;
@@ -207,12 +207,6 @@ fn map<'a, K: Show + 'a, V: Show + 'a, P: Put + ?Sized>(entries: impl Iterator<I
     out.byte(b'}');
 }
 
-impl<K: Show + Ord, V: Show, A: Allocator> Show for SortedMap<K, V, A> {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        map(self.as_slice().iter().map(|(k, v)| (k, v)), out);
-    }
-}
-
 impl<K: Show, V: Show, A: Allocator> Show for BTreeMap<K, V, A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         map(self.iter(), out);
@@ -220,12 +214,6 @@ impl<K: Show, V: Show, A: Allocator> Show for BTreeMap<K, V, A> {
 }
 
 /// `{a, b}`, in the set's order.
-impl<T: Show + Ord, A: Allocator> Show for SortedSet<T, A> {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.byte(b'{').join(self.as_slice(), ", ").byte(b'}');
-    }
-}
-
 impl<T: Show, A: Allocator> Show for BTreeSet<T, A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.byte(b'{').join(self.iter(), ", ").byte(b'}');

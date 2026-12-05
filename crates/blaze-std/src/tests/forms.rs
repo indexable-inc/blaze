@@ -47,7 +47,7 @@ fn squares(n: u32, alloc: Alloc<'_>) -> crate::vec::Vec<u32, Alloc<'_>> {
 
 #[test]
 fn the_vectors_are_made_in_a_frame() {
-    use crate::vec::{FixedVec, InlineVec, Packed, Segs, SharedSegs, Vec, vec_in};
+    use crate::vec::{FixedVec, InlineVec, Packed, SharedSegs, Vec, vec_in};
     let (_io, cx) = task();
 
     let mut grown = Vec::new_in(cx.frame());
@@ -62,10 +62,6 @@ fn the_vectors_are_made_in_a_frame() {
     let mut inline: InlineVec<u32, 4, &Frame> = InlineVec::new_in(cx.frame());
     inline.push(5);
     assert_eq!(inline.len(), 1);
-
-    let mut segs = Segs::new_in(cx.frame());
-    let at = segs.push(9u64);
-    assert_eq!(segs.get(at), Some(&9));
 
     let shared: SharedSegs<u64, &Frame> = SharedSegs::new_in(cx.frame());
     {
@@ -95,24 +91,26 @@ fn a_box_rc_and_arc_are_made_in_a_named_allocator() {
 
 #[test]
 fn rows_are_two_arrays() {
-    use crate::rows::Lists;
+    use crate::rows::FrameLists;
     let (_io, cx) = task();
-    let mut rows = Lists::new_in(cx.frame());
-    rows.push_row([1u32, 2]);
-    rows.push_row([3u32]);
+    let arena = cx.frame().arena();
+    let mut rows = FrameLists::new();
+    rows.push_row(&arena, [1u32, 2]);
+    rows.push_row(&arena, [3u32]);
     assert_eq!((rows.len(), rows.row(0), rows.row(1)), (2, &[1, 2][..], &[3][..]));
 }
 
 #[test]
 fn many_strings_are_one_buffer() {
-    use crate::text::{FixedString, SortedTexts, Texts};
+    use crate::arena::FrameTexts;
+    use crate::text::FixedString;
     let (_io, cx) = task();
-    let mut texts = Texts::new_in(cx.frame());
+    let arena = cx.frame().arena();
+    let mut texts = FrameTexts::new();
     for name in ["serde", "clap", "serde"] {
-        texts.push(name);
+        texts.push(&arena, name);
     }
-    let sorted = SortedTexts::from_texts_in(&texts, cx.frame());
-    assert_eq!((texts.len(), sorted.len(), sorted.contains("clap")), (3, 2, true));
+    assert_eq!((texts.len(), texts.text(1)), (3, "clap"));
 
     let mut short: FixedString<8> = FixedString::new();
     assert!(short.try_push_str("blaze").is_ok());
@@ -133,17 +131,23 @@ fn a_soa_keeps_a_column_a_field() {
 
 #[test]
 fn the_ordered_maps_say_which_they_are() {
-    use crate::map::{BTreeMap, FlatMap};
-    use crate::set::{BTreeSet, FlatSet};
-    use crate::vec::vec_in;
+    use crate::arena::{FrameSortedMap, FrameSortedSet, FrameVec};
+    use crate::map::BTreeMap;
+    use crate::set::BTreeSet;
     let (_io, cx) = task();
+    let arena = cx.frame().arena();
 
-    let flat = FlatMap::from_sorted(vec_in![cx.frame(); (1u32, "one"), (2, "two")]).expect("increasing keys");
+    let mut pairs = FrameVec::new();
+    pairs.push(&arena, (1u32, "one"));
+    pairs.push(&arena, (2u32, "two"));
+    let flat = FrameSortedMap::from_sorted(pairs).expect("increasing keys");
     let mut tree = BTreeMap::new_in(cx.frame());
     tree.insert(3u32, "three");
     assert_eq!((flat.get(&2), tree.get(&3)), (Some(&"two"), Some(&"three")));
 
-    let flat_set = FlatSet::from_sorted(vec_in![cx.frame(); 1u32, 3, 5]).expect("increasing values");
+    let mut vals = FrameVec::new();
+    vals.extend_from_slice(&arena, &[1u32, 3, 5]);
+    let flat_set = FrameSortedSet::from_sorted(vals).expect("increasing values");
     let mut tree_set = BTreeSet::new_in(cx.frame());
     tree_set.insert(8u32);
     assert!(flat_set.contains(&3) && tree_set.contains(&8));
@@ -172,16 +176,6 @@ fn the_bit_set_and_the_sparse_set() {
     let mut sparse: SparseSet<u32, &Frame> = SparseSet::new_in(64, cx.frame());
     sparse.insert(5);
     assert!(chunked.contains(3000) && !chunked.contains(2999) && sparse.contains(5));
-}
-
-#[test]
-fn paths_are_rows_of_names() {
-    use crate::paths::{DirId, Paths};
-    let (_io, cx) = task();
-    let mut paths = Paths::new_in(cx.frame());
-    let src = paths.intern_dir(DirId::ROOT, "src");
-    let lib = paths.intern(src, "lib.rs");
-    assert_eq!((paths.name(lib), paths.find(src, "lib.rs")), ("lib.rs", Some(lib)));
 }
 
 /// An error whose words are 30 pieces of seven three-byte characters: 630 bytes.

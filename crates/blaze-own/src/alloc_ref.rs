@@ -48,8 +48,8 @@ use core::{
 };
 
 use crate::{
-    Arc, BTreeMap, BTreeSet, Box, Lists, Paths, Rc, SortedMap, SortedSet, String, Texts, ThinArc, ThinArcSlice,
-    ThinStr, ThinVec, Vec, VecDeque, brand::Arena,
+    Arc, BTreeMap, BTreeSet, Box, Rc, String, ThinArc, ThinArcSlice, ThinStr, Vec, VecDeque,
+    brand::Arena,
 };
 #[cfg(test)]
 use crate::plant::{self, Plant};
@@ -1123,25 +1123,13 @@ pub type ABox<'a, T> = Box<T, Alloc<'a>>;
 pub type AArc<'a, T> = Arc<T, Alloc<'a>>;
 /// An [`Rc`] over the handle.
 pub type ARc<'a, T> = Rc<T, Alloc<'a>>;
-/// A [`SortedMap`] over the handle.
-pub type ASortedMap<'a, K, V> = SortedMap<K, V, Alloc<'a>>;
-/// A [`SortedSet`] over the handle.
-pub type ASortedSet<'a, T> = SortedSet<T, Alloc<'a>>;
 /// A [`BTreeMap`] over the handle.
 pub type ABTreeMap<'a, K, V> = BTreeMap<K, V, Alloc<'a>>;
 /// A [`BTreeSet`] over the handle.
 pub type ABTreeSet<'a, T> = BTreeSet<T, Alloc<'a>>;
-/// A [`Lists`] over the handle: rows of `T` in one item array and one array of row ends.
-pub type ALists<'a, T> = Lists<T, Alloc<'a>>;
-/// A [`Texts`] over the handle: short strings in one byte buffer.
-pub type ATexts<'a> = Texts<Alloc<'a>>;
-/// A [`Paths`] over the handle: directories and files as rows, each name once a directory.
-pub type APaths<'a> = Paths<Alloc<'a>>;
 /// A [`ThinArc`] over the handle (still one pointer, 8 bytes: the handle lives in the heap header).
 pub type AThinArc<'a, H, T> = ThinArc<H, T, Alloc<'a>>;
 /// A [`ThinArcSlice`] over the handle (one pointer, 8 bytes).
 pub type AThinArcSlice<'a, T> = ThinArcSlice<T, Alloc<'a>>;
 /// A [`ThinStr`] over the handle (one pointer, 8 bytes).
 pub type AThinStr<'a> = ThinStr<Alloc<'a>>;
-/// A [`ThinVec`] over the handle.
-pub type AThinVec<'a, T> = ThinVec<T, Alloc<'a>>;

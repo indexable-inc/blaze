@@ -12,7 +12,7 @@
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, FixedString, Full, SortedMap, String as OwnString, UnmanagedVec, Vec as OwnVec,
+    Alloc, BTreeMap, BrandedAlloc, DropWith, FixedString, Full, String as OwnString, UnmanagedVec, Vec as OwnVec,
     VecDeque, with_brand,
 };
 use blaze_sim::{Broke, Config, Tape};
@@ -701,7 +701,7 @@ struct PrivateCrateIo<'d> {
     expected_url: OwnString<Alloc<'static>>,
     expected_token: OwnString<Alloc<'static>>,
     archive: &'d [u8],
-    store: SortedMap<ContentId, OwnVec<u8, Alloc<'static>>, Alloc<'static>>,
+    store: BTreeMap<ContentId, OwnVec<u8, Alloc<'static>>, Alloc<'static>>,
     wire: VecDeque<(Ask, Option<OwnString<Alloc<'static>>>), Alloc<'static>>,
     last: Option<(u32, OwnVec<u8, Alloc<'static>>)>,
     peer_probes: u32,
@@ -825,7 +825,7 @@ fn crate_auth_case_inner(tape: &Tape) -> Result<(), Broke> {
         expected_url,
         expected_token: OwnString::from_str_in(token_val.as_str(), a),
         archive: archive.as_slice(),
-        store: SortedMap::new_in(a),
+        store: BTreeMap::new_in(a),
         wire: VecDeque::new_in(a),
         last: None,
         peer_probes: 0,

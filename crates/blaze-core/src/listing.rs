@@ -3,9 +3,9 @@
 //!
 //! In place of `Vec<(FileName, Stamp)>` (an `Arc<str>` allocated per entry, the directory's name
 //! copied into each, 56 bytes of pair), a [`Listing`] holds the entries' own names (one part
-//! each, never the directory's) end to end in one buffer with their ends (blaze-own's
-//! [`SortedTexts`]), and beside them two columns in the same order: the [`Stamp`]s and the
-//! [`Kind`]s. A listing of `n` entries is a constant number of allocations, whatever `n` is.
+//! each, never the directory's) end to end in one sorted byte buffer with their `u32` ends, and
+//! beside them two columns in the same order: the [`Stamp`]s and the [`Kind`]s. A listing of `n`
+//! entries is a constant number of allocations, whatever `n` is.
 //!
 //! The rules every driver and the simulation keep, through [`ListingBuilder`], the one way to
 //! make a listing:
@@ -23,9 +23,23 @@
 
 use std::{alloc::Global, fmt};
 
-use blaze_own::{Share, SortedTexts, Texts};
+use blaze_own::Share;
 
 use crate::{DirName, FileName, Stamp};
+
+fn slice_text<'a>(bytes: &'a [u8], ends: &[u32], i: usize) -> &'a str {
+    let start = if i == 0 {
+        0
+    } else {
+        usize::try_from(ends[i - 1]).expect("listing name offset fits in usize")
+    };
+    let end = usize::try_from(ends[i]).expect("listing name end fits in usize");
+    core::str::from_utf8(&bytes[start..end]).expect("listing names are UTF-8")
+}
+
+fn names_strictly_sorted(bytes: &[u8], ends: &[u32]) -> bool {
+    (1..ends.len()).all(|i| slice_text(bytes, ends, i - 1) < slice_text(bytes, ends, i))
+}
 
 /// Entries one listing holds at most: 2^20. A directory past it is a tree to split, not one to
 /// list in one answer; the cap keeps a listing's columns under 64 MiB of stamps.
@@ -151,14 +165,20 @@ impl From<ListingError> for std::io::Error {
 /// [module](self)'s rules.
 pub struct ListingBuilder {
     dir: DirName,
-    names: Texts<Global>,
+    name_bytes: Vec<u8, Global>,
+    name_ends: Vec<u32, Global>,
     stamps: Vec<Stamp, Global>,
 }
 
 impl ListingBuilder {
     /// For the directory `dir`, the driver's root or a directory named under it.
     pub fn new(dir: impl Into<DirName>) -> ListingBuilder {
-        ListingBuilder { dir: dir.into(), names: Texts::new_in(Global), stamps: Vec::new_in(Global) }
+        ListingBuilder {
+            dir: dir.into(),
+            name_bytes: Vec::new_in(Global),
+            name_ends: Vec::new_in(Global),
+            stamps: Vec::new_in(Global),
+        }
     }
 
     /// The entry `name`, as the system gave its bytes, with its stamp. `.` and `..` are left
@@ -178,15 +198,19 @@ impl ListingBuilder {
             let name = name.escape_ascii().to_string();
             return Err(ListingError::NotUtf8 { dir: dir.share(), name });
         };
-        if self.names.len() >= MOST_ENTRIES {
+        if self.name_ends.len() >= MOST_ENTRIES {
             return Err(ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES });
         }
-        if self.names.bytes_len() + text.len() > MOST_NAME_BYTES {
+        if self.name_bytes.len() + text.len() > MOST_NAME_BYTES {
             return Err(ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES });
         }
         let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
         self.stamps.try_reserve(1).map_err(|_| refused(size_of::<Stamp>()))?;
-        self.names.try_push(text).map_err(|_| refused(text.len()))?;
+        self.name_ends.try_reserve(1).map_err(|_| refused(size_of::<u32>()))?;
+        self.name_bytes.try_reserve(text.len()).map_err(|_| refused(text.len()))?;
+        self.name_bytes.extend_from_slice(text.as_bytes());
+        let end = u32::try_from(self.name_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
+        self.name_ends.push(end);
         self.stamps.push(stamp);
         Ok(())
     }
@@ -195,45 +219,51 @@ impl ListingBuilder {
     /// names in order, or none when they came sorted (the simulation's, and many file
     /// systems'). Fails on a name listed twice.
     pub fn finish(self) -> Result<Listing, ListingError> {
-        let ListingBuilder { dir, names, stamps } = self;
-        let (names, stamps) = match SortedTexts::try_from_sorted(names) {
-            Ok(sorted) => (sorted, stamps),
-            Err(names) => {
-                let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
-                let n = names.len();
-                let mut order: Vec<u32, Global> = Vec::new_in(Global);
-                order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<u32>()))?;
-                // `n` is at most MOST_ENTRIES, so each index fits.
-                order.extend((0..n).map(|i| i as u32));
-                order.sort_unstable_by(|&a, &b| names.text(a as usize).cmp(names.text(b as usize)));
-                let mut sorted = Texts::try_with_capacity_in(n, names.bytes_len(), Global)
-                    .map_err(|_| refused(names.bytes_len()))?;
-                let mut in_order: Vec<Stamp, Global> = Vec::new_in(Global);
-                in_order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<Stamp>()))?;
-                for &at in &order {
-                    // Room for all was made above, so neither push allocates.
-                    sorted.try_push(names.text(at as usize)).map_err(|_| refused(0))?;
-                    in_order.push(stamps[at as usize]);
-                }
-                match SortedTexts::try_from_sorted(sorted) {
-                    Ok(sorted) => (sorted, in_order),
-                    Err(sorted) => {
-                        let twice = (1..sorted.len())
-                            .find(|&i| sorted.text(i - 1) == sorted.text(i))
-                            .map(|i| sorted.text(i))
-                            .expect("sorted strings not strictly increasing hold one twice");
-                        // alloc: an error path.
-                        return Err(ListingError::Twice { dir, name: twice.to_owned() });
-                    }
-                }
+        let ListingBuilder { dir, name_bytes, name_ends, stamps } = self;
+        let (name_bytes, name_ends, stamps) = if names_strictly_sorted(&name_bytes, &name_ends) {
+            (name_bytes, name_ends, stamps)
+        } else {
+            let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
+            let n = name_ends.len();
+            let mut order: Vec<u32, Global> = Vec::new_in(Global);
+            order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<u32>()))?;
+            // `n` is at most MOST_ENTRIES, so each index fits.
+            order.extend((0..n).map(|i| u32::try_from(i).expect("MOST_ENTRIES fits in u32")));
+            order.sort_unstable_by(|&a, &b| {
+                let ai = usize::try_from(a).expect("u32 fits in usize");
+                let bi = usize::try_from(b).expect("u32 fits in usize");
+                slice_text(&name_bytes, &name_ends, ai).cmp(slice_text(&name_bytes, &name_ends, bi))
+            });
+            let mut sorted_bytes: Vec<u8, Global> = Vec::new_in(Global);
+            sorted_bytes.try_reserve_exact(name_bytes.len()).map_err(|_| refused(name_bytes.len()))?;
+            let mut sorted_ends: Vec<u32, Global> = Vec::new_in(Global);
+            sorted_ends.try_reserve_exact(n).map_err(|_| refused(n * size_of::<u32>()))?;
+            let mut in_order: Vec<Stamp, Global> = Vec::new_in(Global);
+            in_order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<Stamp>()))?;
+            for &at in &order {
+                let idx = usize::try_from(at).expect("u32 fits in usize");
+                let text = slice_text(&name_bytes, &name_ends, idx);
+                sorted_bytes.extend_from_slice(text.as_bytes());
+                let end = u32::try_from(sorted_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
+                sorted_ends.push(end);
+                in_order.push(stamps[idx]);
             }
+            if !names_strictly_sorted(&sorted_bytes, &sorted_ends) {
+                let twice = (1..sorted_ends.len())
+                    .find(|&i| slice_text(&sorted_bytes, &sorted_ends, i - 1) == slice_text(&sorted_bytes, &sorted_ends, i))
+                    .map(|i| slice_text(&sorted_bytes, &sorted_ends, i))
+                    .expect("sorted strings not strictly increasing hold one twice");
+                // alloc: an error path.
+                return Err(ListingError::Twice { dir, name: twice.to_owned() });
+            }
+            (sorted_bytes, sorted_ends, in_order)
         };
         let mut kinds: Vec<Kind, Global> = Vec::new_in(Global);
         kinds
             .try_reserve_exact(stamps.len())
             .map_err(|_| ListingError::OutOfMemory { dir: dir.share(), bytes: stamps.len() })?;
         kinds.extend(stamps.iter().map(Kind::of));
-        Ok(Listing { dir, names, stamps, kinds })
+        Ok(Listing { dir, name_bytes, name_ends, stamps, kinds })
     }
 }
 
@@ -242,8 +272,10 @@ impl ListingBuilder {
 pub struct Listing {
     /// The directory listed: the driver's root, or one named under it.
     dir: DirName,
-    /// Each entry's own name, one part, sorted by bytes and each once.
-    names: SortedTexts<Global>,
+    /// Every entry's own name bytes end to end, sorted strictly increasing by bytes.
+    name_bytes: Vec<u8, Global>,
+    /// Where each entry's name ends in `name_bytes`.
+    name_ends: Vec<u32, Global>,
     /// Entry `i`'s stamp: a symbolic link's own, not followed.
     stamps: Vec<Stamp, Global>,
     /// Entry `i`'s kind, of its stamp.
@@ -264,6 +296,11 @@ impl Listing {
         self.stamps.is_empty()
     }
 
+    #[inline]
+    fn name_at(&self, i: usize) -> &str {
+        slice_text(&self.name_bytes, &self.name_ends, i)
+    }
+
     /// Entry `i`'s own name.
     ///
     /// # Panics
@@ -271,7 +308,7 @@ impl Listing {
     /// When `i >= len()`.
     #[track_caller]
     pub fn leaf(&self, i: usize) -> Leaf<'_> {
-        Leaf(self.names.text(i))
+        Leaf(self.name_at(i))
     }
 
     #[track_caller]
@@ -296,7 +333,17 @@ impl Listing {
 
     /// The index of the entry named `leaf` (one part), by binary search.
     pub fn find(&self, leaf: &str) -> Option<usize> {
-        self.names.index_of(leaf)
+        let mut lo = 0usize;
+        let mut hi = self.name_ends.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.name_at(mid).cmp(leaf) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
     }
 
     /// The index of the entry whose name under the root is `file` (`dir/leaf`, or `leaf` in
@@ -313,7 +360,7 @@ impl Listing {
     /// effect, which takes it owned.
     #[track_caller]
     pub fn file(&self, i: usize) -> FileName {
-        let leaf = self.names.text(i);
+        let leaf = self.name_at(i);
         let dir = self.dir.name().map_or("", |dir| dir.as_str());
         // alloc: one name made, the effect's.
         let mut joined = String::with_capacity(dir.len() + 1 + leaf.len());
@@ -330,13 +377,13 @@ impl Listing {
             into.push_str(dir.as_str());
             into.push('/');
         }
-        into.push_str(self.names.text(i));
+        into.push_str(self.name_at(i));
         into
     }
 
     /// Each entry's own name and stamp, in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Leaf<'_>, Stamp)> + '_ {
-        self.names.iter().map(Leaf).zip(self.stamps.iter().copied())
+        (0..self.name_ends.len()).map(|i| Leaf(self.name_at(i))).zip(self.stamps.iter().copied())
     }
 
     /// Keeps the entries `keep` says to, in order: one copy of the kept names, and none when
@@ -350,18 +397,27 @@ impl Listing {
         if kept.iter().all(|it| *it) {
             return;
         }
-        let bytes = self.names.iter().zip(&kept).filter(|it| *it.1).map(|it| it.0.len()).sum();
+        let bytes: usize = (0..self.name_ends.len())
+            .zip(&kept)
+            .filter(|it| *it.1)
+            .map(|(i, _)| self.name_at(i).len())
+            .sum();
         let count = kept.iter().filter(|it| **it).count();
-        let mut names = Texts::with_capacity_in(count, bytes, Global);
-        for (name, _) in self.names.iter().zip(&kept).filter(|it| *it.1) {
-            names.push(name);
+        let mut next_bytes = Vec::with_capacity_in(bytes, Global);
+        let mut next_ends = Vec::with_capacity_in(count, Global);
+        for (i, &keep_row) in kept.iter().enumerate() {
+            if keep_row {
+                next_bytes.extend_from_slice(self.name_at(i).as_bytes());
+                let end = u32::try_from(next_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
+                next_ends.push(end);
+            }
         }
         let mut at = 0;
         self.stamps.retain(|_| (kept[at], at += 1).0);
         let mut at = 0;
         self.kinds.retain(|_| (kept[at], at += 1).0);
-        self.names = SortedTexts::try_from_sorted(names)
-            .unwrap_or_else(|_| unreachable!("a subsequence of sorted names is sorted"));
+        self.name_bytes = next_bytes;
+        self.name_ends = next_ends;
     }
 
     /// Each stamp passed through `change` (a test that floors times): the kinds follow.
@@ -374,7 +430,8 @@ impl Listing {
 
     /// The bytes this holds from its allocator.
     pub fn heap_bytes(&self) -> usize {
-        self.names.heap_bytes()
+        self.name_bytes.capacity()
+            + self.name_ends.capacity() * size_of::<u32>()
             + self.stamps.capacity() * size_of::<Stamp>()
             + self.kinds.capacity() * size_of::<Kind>()
     }
@@ -383,15 +440,10 @@ impl Listing {
 impl Clone for Listing {
     // clone: a test keeping what it saw; a completion moves to its owner.
     fn clone(&self) -> Listing {
-        let mut names =
-            Texts::with_capacity_in(self.names.len(), self.names.as_texts().bytes_len(), Global);
-        for name in self.names.iter() {
-            names.push(name);
-        }
         Listing {
             dir: self.dir.share(),
-            names: SortedTexts::try_from_sorted(names)
-                .unwrap_or_else(|_| unreachable!("a copy of sorted names is sorted")),
+            name_bytes: self.name_bytes.clone(),
+            name_ends: self.name_ends.clone(),
             stamps: self.stamps.clone(),
             kinds: self.kinds.clone(),
         }
@@ -400,7 +452,10 @@ impl Clone for Listing {
 
 impl PartialEq for Listing {
     fn eq(&self, other: &Listing) -> bool {
-        self.dir == other.dir && self.names.as_texts() == other.names.as_texts() && self.stamps == other.stamps
+        self.dir == other.dir
+            && self.name_ends == other.name_ends
+            && self.name_bytes == other.name_bytes
+            && self.stamps == other.stamps
     }
 }
 

@@ -17,7 +17,7 @@ use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{
-    ASortedSet, AVec, Alloc, BrandedAlloc, DropWith, SortedSet, UnmanagedSoa, UnmanagedVec,
+    AVec, Alloc, BrandedAlloc, DropWith, UnmanagedSoa, UnmanagedVec, Vec,
     replace_linear,
 };
 
@@ -76,9 +76,9 @@ pub struct Tests<'id, 'a> {
     /// before it ran) and the identities it entered then. Columns, since `affected` scans the
     /// verdicts alone and a lookup halves the ids alone.
     tests: UnmanagedSoa<'id, (TestId, Option<Verdict>, UnmanagedVec<'id, CodeId>)>,
-    /// From each identity to the tests that entered it. Hashed: every record adds a posting for
-    /// each body it entered, thousands in no order, which a sorted vector would shift for.
-    postings: Map<CodeId, ASortedSet<'a, TestId>, FixedState, Alloc<'a>>,
+    /// From each identity to the sorted unique tests that entered it. Hashed: every record adds a
+    /// posting for each body it entered, thousands in no order, which a sorted vector would shift for.
+    postings: Map<CodeId, AVec<'a, TestId>, FixedState, Alloc<'a>>,
     pub(crate) plant: Plant,
 }
 
@@ -127,7 +127,9 @@ impl<'id, 'a> Tests<'id, 'a> {
         if was_recorded && self.plant != Plant::StalePostings {
             for id in old.as_slice() {
                 if let Some(tests) = self.postings.get_mut(id) {
-                    tests.remove(&test);
+                    if let Ok(pos) = tests.as_slice().binary_search(&test) {
+                        tests.remove_shift(pos);
+                    }
                     if tests.is_empty() {
                         self.postings.remove(id);
                     }
@@ -136,10 +138,10 @@ impl<'id, 'a> Tests<'id, 'a> {
         }
         old.free(alloc);
         for id in entered {
-            self.postings
-                .entry(*id)
-                .or_insert_with(|| SortedSet::new_in(self.alloc))
-                .insert(test);
+            let tests = self.postings.entry(*id).or_insert_with(|| Vec::new_in(self.alloc));
+            if let Err(pos) = tests.as_slice().binary_search(&test) {
+                tests.insert_shift(pos, test);
+            }
         }
     }
 

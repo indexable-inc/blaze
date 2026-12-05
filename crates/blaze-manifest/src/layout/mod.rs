@@ -59,7 +59,7 @@ mod tests;
 
 use core::fmt;
 
-use blaze_own::{Alloc, SortedMap, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String, Vec};
 use edition::{NoEdition, PackageEdition};
 
 use raw::{Raw, RawBuild, RawDep, RawEdition, RawMeta, RawPackage, RawTarget, RawVersion, RawWorkspace};
@@ -421,9 +421,9 @@ pub struct Layout<'a> {
     /// Manifests answered, in the order answered (their ids).
     manifests: Vec<(Text<'a>, Answer<'a>), Alloc<'a>>,
     /// Path to its index in `manifests`.
-    by_path: SortedMap<Text<'a>, u32, Alloc<'a>>,
+    by_path: BTreeMap<Text<'a>, u32, Alloc<'a>>,
     /// Directory to its entries, sorted by name (`None`: no such directory).
-    listings: SortedMap<Text<'a>, Option<Vec<(Text<'a>, bool), Alloc<'a>>>, Alloc<'a>>,
+    listings: BTreeMap<Text<'a>, Option<Vec<(Text<'a>, bool), Alloc<'a>>>, Alloc<'a>>,
     /// Whether the members' integration tests, examples and benches are read
     /// ([`Layout::with_test_targets`]); off by default.
     test_targets: bool,
@@ -464,8 +464,8 @@ impl<'a> Layout<'a> {
             alloc,
             start,
             manifests: Vec::new_in(alloc),
-            by_path: SortedMap::with_capacity_in(0, alloc),
-            listings: SortedMap::with_capacity_in(0, alloc),
+            by_path: BTreeMap::new_in(alloc),
+            listings: BTreeMap::new_in(alloc),
             test_targets: false,
             path_packages: false,
         })
@@ -647,7 +647,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 for dir in dirs.iter().rev() {
                     visit.push((dir.clone_in(alloc), false));
                 }
-                let mut seen: SortedMap<Text<'a>, (), Alloc<'a>> = SortedMap::with_capacity_in(0, alloc);
+                let mut seen: BTreeMap<Text<'a>, (), Alloc<'a>> = BTreeMap::new_in(alloc);
                 // The members, then the root's own package, each depth first through its path
                 // dependencies.
                 for round in 0..2 {
@@ -710,13 +710,13 @@ impl<'l, 'a> Passing<'l, 'a> {
         // Non-member path packages: `[patch.*]` entries in the root manifest, excluded path
         // dependencies of workspace members, and their transitive normal/build path dependencies.
         let mut path_found: Vec<(Found<'l, 'a>, Option<&'l RawWorkspace<'a>>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let mut patch_sources: SortedMap<Text<'a>, Vec<Text<'a>, Alloc<'a>>, Alloc<'a>> = SortedMap::new_in(alloc);
+        let mut patch_sources: BTreeMap<Text<'a>, Vec<Text<'a>, Alloc<'a>>, Alloc<'a>> = BTreeMap::new_in(alloc);
         let mut outside_patches: Vec<OutsidePatch<'a>, Alloc<'a>> = Vec::new_in(alloc);
         if self.layout.path_packages {
             // `seen_paths` maps dir -> `required` (`true` once visited as a required path or
             // successfully read, `false` if skipped while missing as an optional transitive patch
             // dependency so a later required edge still reports `NoManifest`).
-            let mut seen_paths: SortedMap<Text<'a>, bool, Alloc<'a>> = SortedMap::with_capacity_in(members.len(), alloc);
+            let mut seen_paths: BTreeMap<Text<'a>, bool, Alloc<'a>> = BTreeMap::new_in(alloc);
             for member in members.iter() {
                 seen_paths.insert(member.dir.clone_in(alloc), true);
             }

@@ -18,7 +18,7 @@
 
 use core::num::NonZeroU32;
 
-use blaze_own::{Alloc, SortedMap, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String, Vec};
 use blaze_toml::{Document, Item, Kind, Limits};
 
 use super::{LayoutError, ManifestId, Span, Text};
@@ -170,7 +170,7 @@ pub struct ProfileTable<'a> {
     /// `[profile.<name>.package."*"]`, if written.
     pub wildcard_package: Option<PackageProfile>,
     /// `[profile.<name>.package.<pkg>]` overrides, sorted by package spec.
-    pub packages: SortedMap<Text<'a>, PackageProfile, Alloc<'a>>,
+    pub packages: BTreeMap<Text<'a>, PackageProfile, Alloc<'a>>,
     pub span: Span,
 }
 
@@ -328,7 +328,7 @@ impl UnknownProfileError<'_> {
 /// All `[profile.*]` tables parsed and validated from a workspace root manifest.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Profiles<'a> {
-    tables: SortedMap<Text<'a>, ProfileTable<'a>, Alloc<'a>>,
+    tables: BTreeMap<Text<'a>, ProfileTable<'a>, Alloc<'a>>,
 }
 
 impl<'a> Profiles<'a> {
@@ -336,8 +336,8 @@ impl<'a> Profiles<'a> {
     pub fn parse(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Profiles<'a>, ProfileError<'a>> {
         Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
             let parser = ProfileParser { id, path, alloc };
-            let mut tables: SortedMap<Text<'a>, ProfileTable<'a>, Alloc<'a>> = SortedMap::new_in(alloc);
-            let mut inherits_spans: SortedMap<Text<'a>, Span, Alloc<'a>> = SortedMap::new_in(alloc);
+            let mut tables: BTreeMap<Text<'a>, ProfileTable<'a>, Alloc<'a>> = BTreeMap::new_in(alloc);
+            let mut inherits_spans: BTreeMap<Text<'a>, Span, Alloc<'a>> = BTreeMap::new_in(alloc);
 
             let Some(profiles) = doc.root().get("profile") else {
                 return Ok(Profiles { tables });
@@ -673,7 +673,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
         };
 
         let mut wildcard_package = None;
-        let mut packages: SortedMap<Text<'a>, PackageProfile, Alloc<'a>> = SortedMap::new_in(self.alloc);
+        let mut packages: BTreeMap<Text<'a>, PackageProfile, Alloc<'a>> = BTreeMap::new_in(self.alloc);
         if let Some(pkg_table) = entry.get("package") {
             if pkg_table.kind() != Kind::Table {
                 return Err(ProfileError::Layout(LayoutError::Expected {

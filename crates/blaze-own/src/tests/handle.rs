@@ -9,11 +9,11 @@ use std::{format, string::String, vec::Vec as StdVec};
 use blaze_sim::{Broke, Tape};
 
 use super::{
-    Counting, Why, boxed_values, btree_case_in, cases, deque_case_in, soa_case_in, sorted_case_in, step, under_every_failure,
+    Counting, Why, boxed_values, btree_case_in, cases, deque_case_in, soa_case_in, step, under_every_failure,
     vec_case_in, words,
 };
 use crate::{
-    AVec, Alloc, Arc, Box, Cow, Erased, Inline, Packed, Rc, SharedAlloc, Vec,
+    AVec, Alloc, Arc, Box, Erased, Inline, Packed, Rc, SharedAlloc, Vec,
     plant::{self, Plant},
     testing::every_failure,
 };
@@ -36,11 +36,6 @@ fn vec_matches_std_through_a_handle() {
 #[test]
 fn deque_matches_std_through_a_handle() {
     blaze_sim::check(cases(300), |tape: &Tape| through(|_, alloc| deque_case_in(tape, alloc)));
-}
-
-#[test]
-fn sorted_map_and_set_match_std_through_a_handle() {
-    blaze_sim::check(cases(300), |tape: &Tape| through(|_, alloc| sorted_case_in(tape, alloc)));
 }
 
 #[test]
@@ -100,18 +95,14 @@ fn every_owner_works_through_a_handle() -> Result<(), Broke> {
         for n in [1u64, 300, 70_000, u64::MAX] {
             packed.push(&n);
         }
-        let borrowed = [7u8, 8, 9];
-        let mut cow: Cow<'_, [u8], Alloc<'_>> = Cow::Borrowed(&borrowed);
-        cow.to_mut(alloc).push(10);
         let read = (
             *boxed == [1, 2, 3],
             text.as_str() == "through a handle",
             **shared == 4,
             *rc_copy == 5,
             packed.iter().eq([1u64, 300, 70_000, u64::MAX]),
-            *cow == [7, 8, 9, 10],
         );
-        if read != (true, true, true, true, true, true) {
+        if read != (true, true, true, true, true) {
             return Err(Broke::Oracle(format!("an owner through a handle reads wrong: {read:?}")));
         }
         Ok(())
