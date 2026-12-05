@@ -28,7 +28,7 @@ jobs:
   # Fast shell path filter: decides whether `blaze`, `lean`, and `workflows` jobs need to run.
   changes:
     name: changes
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       tier: ${{ steps.files.outputs.tier }}
@@ -155,7 +155,7 @@ jobs:
     name: actionlint
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -274,7 +274,7 @@ jobs:
     name: ci
     needs: [changes, scripts, workflows, lean, blaze]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - env:
