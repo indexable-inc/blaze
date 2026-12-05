@@ -697,6 +697,23 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
             info.pipe = ExecPipe::Alu;
             info.lat = 2;
         }
+        MOp::Sha256H { dst, rn, rm }
+        | MOp::Sha256H2 { dst, rn, rm }
+        | MOp::Sha256Su1 { dst, rn, rm } => {
+            info.add_use(dst);
+            info.add_use(rn);
+            info.add_use(rm);
+            info.add_def(dst);
+            info.pipe = ExecPipe::Fp;
+            info.lat = fp_lat.saturating_add(1);
+        }
+        MOp::Sha256Su0 { dst, rn } => {
+            info.add_use(dst);
+            info.add_use(rn);
+            info.add_def(dst);
+            info.pipe = ExecPipe::Fp;
+            info.lat = fp_lat;
+        }
         MOp::Ldar { dst, base, .. } | MOp::Ldxr { dst, base, .. } => {
             info.add_def(dst);
             info.add_use(base);

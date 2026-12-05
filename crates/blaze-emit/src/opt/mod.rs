@@ -2103,7 +2103,7 @@ pub fn emit_opt_record_measured_routed<'a>(
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let features = match isa.arch {
         Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 })
-            | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 }),
+            | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 | Machine::SHA2 } else { 0 }),
         Arch::X86_64 => Machine::X64_LEVEL,
         _ => 0,
     };

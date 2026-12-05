@@ -170,6 +170,7 @@ impl Out<'_, '_, '_> {
                 return Err(self.refuse(inst, "a masked or gathered vector access (its lanes are conditional; legalize makes no blocks)"));
             }
             Op::Asm => self.asm(inst, ty)?,
+            Op::TargetIntrinsic => self.sha256_target_intrinsic(inst, ty)?,
             _ if lane_by_lane(op) => self.lane_by_lane(inst, op, flags, ty)?,
             _ => return Err(self.refuse(inst, "a vector operation legalize does not scalarize")),
         }
@@ -509,6 +510,138 @@ impl Out<'_, '_, '_> {
         match ty.is_vector() {
             true => self.unpack(inst, made, ty, result)?,
             false => self.set(inst, made),
+        }
+        self.stats.scalarized += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn sha_bin(&mut self, op: Op, a: u32, b: u32) -> u32 {
+        self.emit(op, 0, Ty::I32, 0, &[a, b])
+    }
+
+    #[inline]
+    fn sha_ror(&mut self, x: u32, n: u32) -> u32 {
+        let by = self.iconst(Ty::I32, u128::from(n));
+        self.sha_bin(Op::Rotr, x, by)
+    }
+
+    fn sha_big_sigma(&mut self, x: u32, [r0, r1, r2]: [u32; 3]) -> u32 {
+        let a = self.sha_ror(x, r0);
+        let b = self.sha_ror(x, r1);
+        let c = self.sha_ror(x, r2);
+        let ab = self.sha_bin(Op::Xor, a, b);
+        self.sha_bin(Op::Xor, ab, c)
+    }
+
+    fn sha_small_sigma(&mut self, x: u32, r0: u32, r1: u32, shift: u32) -> u32 {
+        let a = self.sha_ror(x, r0);
+        let b = self.sha_ror(x, r1);
+        let by = self.iconst(Ty::I32, u128::from(shift));
+        let c = self.sha_bin(Op::Lshr, x, by);
+        let ab = self.sha_bin(Op::Xor, a, b);
+        self.sha_bin(Op::Xor, ab, c)
+    }
+
+    fn sha_lanes(&mut self, v: u32) -> [u32; 4] {
+        [self.get(v, 0), self.get(v, 1), self.get(v, 2), self.get(v, 3)]
+    }
+
+    /// Scalarizes ARMv8 SHA-256 `target_intrinsic` ops (`llvm.aarch64.crypto.sha256{h,h2,su0,su1}`
+    /// and `blaze.a64.sha256{h,h2,su0,su1}`) into exact ARM ARM scalar lane ops when legalizing
+    /// vectors for the Reference tier or the LIR evaluator.
+    fn sha256_target_intrinsic(&mut self, inst: usize, ty: Ty) -> Result<(), LegalizeError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Kind {
+            H,
+            H2,
+            Su0,
+            Su1,
+        }
+        let (kind, arg_ids) = {
+            let mut o = self.view.operands(inst);
+            let name = self.view.intrinsic_name(o.intrinsic());
+            let kind = match name {
+                b"llvm.aarch64.crypto.sha256h" | b"blaze.a64.sha256h" => Kind::H,
+                b"llvm.aarch64.crypto.sha256h2" | b"blaze.a64.sha256h2" => Kind::H2,
+                b"llvm.aarch64.crypto.sha256su0" | b"blaze.a64.sha256su0" => Kind::Su0,
+                b"llvm.aarch64.crypto.sha256su1" | b"blaze.a64.sha256su1" => Kind::Su1,
+                _ => {
+                    return Err(self.refuse(inst, "a vector `target_intrinsic` legalize does not scalarize"));
+                }
+            };
+            let vals = o.values();
+            let want = if kind == Kind::Su0 { 2 } else { 3 };
+            if vals.len() != want || ty.lanes() != 4 || ty.lane() != Ty::I32 {
+                return Err(self.refuse(inst, "a SHA-256 `target_intrinsic` with unexpected shape or arity"));
+            }
+            let mut ids = [0u32; 3];
+            for (slot, v) in ids.iter_mut().zip(vals.iter()) {
+                if self.ty_of(v.0) != ty {
+                    return Err(self.refuse(inst, "a SHA-256 `target_intrinsic` operand not `<4 x i32>`"));
+                }
+                *slot = v.0;
+            }
+            (kind, ids)
+        };
+
+        let out = match kind {
+            Kind::H | Kind::H2 => {
+                let (x, y) = if kind == Kind::H { (arg_ids[0], arg_ids[1]) } else { (arg_ids[1], arg_ids[0]) };
+                let [mut a, mut bb, mut c, mut dd] = self.sha_lanes(x);
+                let [mut e, mut ff, mut g, mut h] = self.sha_lanes(y);
+                let w = self.sha_lanes(arg_ids[2]);
+                for wk in w {
+                    let fg = self.sha_bin(Op::Xor, ff, g);
+                    let fge = self.sha_bin(Op::And, fg, e);
+                    let ch = self.sha_bin(Op::Xor, fge, g);
+                    let ab = self.sha_bin(Op::And, a, bb);
+                    let a_or_b = self.sha_bin(Op::Or, a, bb);
+                    let abc = self.sha_bin(Op::And, a_or_b, c);
+                    let maj = self.sha_bin(Op::Or, ab, abc);
+                    let s1 = self.sha_big_sigma(e, [6, 11, 25]);
+                    let hs1 = self.sha_bin(Op::Add, h, s1);
+                    let hs1_ch = self.sha_bin(Op::Add, hs1, ch);
+                    let t = self.sha_bin(Op::Add, hs1_ch, wk);
+                    let s0 = self.sha_big_sigma(a, [2, 13, 22]);
+                    let s0maj = self.sha_bin(Op::Add, s0, maj);
+                    let new_a = self.sha_bin(Op::Add, t, s0maj);
+                    let new_e = self.sha_bin(Op::Add, t, dd);
+                    (h, g, ff, e) = (g, ff, e, new_e);
+                    (dd, c, bb, a) = (c, bb, a, new_a);
+                }
+                if kind == Kind::H { [a, bb, c, dd] } else { [e, ff, g, h] }
+            }
+            Kind::Su0 => {
+                let dv = self.sha_lanes(arg_ids[0]);
+                let n0 = self.get(arg_ids[1], 0);
+                let t = [dv[1], dv[2], dv[3], n0];
+                let mut res = [0u32; 4];
+                for i in 0..4 {
+                    let s = self.sha_small_sigma(t[i], 7, 18, 3);
+                    res[i] = self.sha_bin(Op::Add, s, dv[i]);
+                }
+                res
+            }
+            Kind::Su1 => {
+                let dv = self.sha_lanes(arg_ids[0]);
+                let nv = self.sha_lanes(arg_ids[1]);
+                let mv = self.sha_lanes(arg_ids[2]);
+                let t0 = [nv[1], nv[2], nv[3], mv[0]];
+                let mut res = [0u32; 4];
+                for i in 0..4 {
+                    let from = if i < 2 { mv[i + 2] } else { res[i - 2] };
+                    let s = self.sha_small_sigma(from, 17, 19, 10);
+                    let sd = self.sha_bin(Op::Add, s, dv[i]);
+                    res[i] = self.sha_bin(Op::Add, sd, t0[i]);
+                }
+                res
+            }
+        };
+
+        self.begin_lanes(inst);
+        for lane in out {
+            self.push_lane(lane);
         }
         self.stats.scalarized += 1;
         Ok(())

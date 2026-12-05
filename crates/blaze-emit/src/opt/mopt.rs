@@ -437,6 +437,10 @@ fn inst_defines_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
         | MOp::AddLo12 { dst, .. }
         | MOp::AdrTable { dst, .. }
         | MOp::Crc32 { dst, .. }
+        | MOp::Sha256H { dst, .. }
+        | MOp::Sha256H2 { dst, .. }
+        | MOp::Sha256Su0 { dst, .. }
+        | MOp::Sha256Su1 { dst, .. }
         | MOp::Ldar { dst, .. }
         | MOp::LseRmw { dst, .. }
         | MOp::LseCas { dst_expected: dst, .. }
@@ -582,6 +586,10 @@ fn inst_uses_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
         | MOp::Ldxr { base, .. } => base == reg,
         MOp::Stlr { src, base, .. } | MOp::Stxr { src, base, .. } => src == reg || base == reg,
         MOp::Crc32 { rn, rm, .. } => rn == reg || rm == reg,
+        MOp::Sha256H { dst, rn, rm }
+        | MOp::Sha256H2 { dst, rn, rm }
+        | MOp::Sha256Su1 { dst, rn, rm } => dst == reg || rn == reg || rm == reg,
+        MOp::Sha256Su0 { dst, rn } => dst == reg || rn == reg,
         MOp::LseRmw { val, base, .. } => val == reg || base == reg,
         MOp::LseCas { dst_expected, new_val, base, .. } => {
             dst_expected == reg || new_val == reg || base == reg
@@ -772,6 +780,17 @@ fn visit_op_vreg_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(u
             reg(rn);
             reg(rm);
         }
+        MOp::Sha256H { dst, rn, rm }
+        | MOp::Sha256H2 { dst, rn, rm }
+        | MOp::Sha256Su1 { dst, rn, rm } => {
+            reg(dst);
+            reg(rn);
+            reg(rm);
+        }
+        MOp::Sha256Su0 { dst, rn } => {
+            reg(dst);
+            reg(rn);
+        }
         MOp::LseRmw { val, base, .. } => {
             reg(val);
             reg(base);
@@ -871,6 +890,10 @@ fn visit_op_vreg_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(u
         | MOp::AddLo12 { dst, .. }
         | MOp::AdrTable { dst, .. }
         | MOp::Crc32 { dst, .. }
+        | MOp::Sha256H { dst, .. }
+        | MOp::Sha256H2 { dst, .. }
+        | MOp::Sha256Su0 { dst, .. }
+        | MOp::Sha256Su1 { dst, .. }
         | MOp::Ldar { dst, .. }
         | MOp::LseRmw { dst, .. }
         | MOp::LseCas { dst_expected: dst, .. }
@@ -1090,6 +1113,13 @@ fn remap_op_vreg_uses(op: &mut MOp, copy_pairs: &mut [(MReg, MReg)], remap: &[u3
             map_slot(rn);
             map_slot(rm);
         }
+        MOp::Sha256H { rn, rm, .. }
+        | MOp::Sha256H2 { rn, rm, .. }
+        | MOp::Sha256Su1 { rn, rm, .. } => {
+            map_slot(rn);
+            map_slot(rm);
+        }
+        MOp::Sha256Su0 { rn, .. } => map_slot(rn),
         MOp::LseRmw { val, base, .. } => {
             map_slot(val);
             map_slot(base);
@@ -1190,8 +1220,12 @@ fn op_uses_reg_only_low32(op: &MOp, copy_pairs: &[(MReg, MReg)], reg: MReg) -> b
         MOp::VecAlu { op: VecAluOp::DupGen | VecAluOp::InsGpr { .. }, rn, elem_size, .. } => {
             elem_size <= 2 || rn != reg
         }
-        MOp::VecAlu { .. } => true,
-        MOp::Crc32 { rn, rm, wide, .. } => rn != reg && (rm != reg || !wide),
+        MOp::VecAlu { .. }
+        | MOp::Sha256H { .. }
+        | MOp::Sha256H2 { .. }
+        | MOp::Sha256Su0 { .. }
+        | MOp::Sha256Su1 { .. } => true,
+        MOp::Crc32 { rn, rm, size, .. } => rn != reg && (rm != reg || size != 3),
         MOp::Ldar { base, .. } | MOp::Ldxr { base, .. } => base != reg,
         MOp::Stlr { src, base, size } => {
             base != reg && (src != reg || matches!(size, MemSize::B8 | MemSize::H16 | MemSize::W32))
@@ -1512,6 +1546,10 @@ fn rewrite_gpr_uses_in_op(op: &mut MOp, old_reg: MReg, new_reg: MReg) -> Rewrite
         | MOp::FpCmp { .. }
         | MOp::Fcsel { .. }
         | MOp::VecAlu { .. }
+        | MOp::Sha256H { .. }
+        | MOp::Sha256H2 { .. }
+        | MOp::Sha256Su0 { .. }
+        | MOp::Sha256Su1 { .. }
         | MOp::B { .. }
         | MOp::BCond { .. }
         | MOp::Brk { .. }
@@ -1673,9 +1711,9 @@ fn rewrite_narrow32_uses_in_op(op: &mut MOp, old_reg: MReg, new_reg: MReg) -> Re
                 out.had_unrewritable_use = true;
             }
         }
-        MOp::Crc32 { rn, rm, wide, .. } => {
+        MOp::Crc32 { rn, rm, size, .. } => {
             try_slot(&mut out, rn, allow_zr);
-            if !*wide {
+            if *size != 3 {
                 try_slot(&mut out, rm, allow_zr);
             } else if *rm == old_reg {
                 out.had_unrewritable_use = true;
@@ -1789,6 +1827,10 @@ fn rewrite_narrow32_uses_in_op(op: &mut MOp, old_reg: MReg, new_reg: MReg) -> Re
         | MOp::FpCmp { .. }
         | MOp::Fcsel { .. }
         | MOp::VecAlu { .. }
+        | MOp::Sha256H { .. }
+        | MOp::Sha256H2 { .. }
+        | MOp::Sha256Su0 { .. }
+        | MOp::Sha256Su1 { .. }
         | MOp::B { .. }
         | MOp::BCond { .. }
         | MOp::Brk { .. }
@@ -2887,7 +2929,11 @@ fn peephole_known_zero_upper32(
                     state.clear_zero_hi(dst);
                 }
             }
-            MOp::VecAlu { .. } => {}
+            MOp::VecAlu { .. }
+            | MOp::Sha256H { .. }
+            | MOp::Sha256H2 { .. }
+            | MOp::Sha256Su0 { .. }
+            | MOp::Sha256Su1 { .. } => {}
             MOp::Umulh { dst, .. }
             | MOp::Smulh { dst, .. }
             | MOp::CarryAddSub { dst, .. }
@@ -4146,6 +4192,10 @@ fn op_gpr_def_use_masks(op: &MOp) -> Option<(u32, u32)> {
         }
         MOp::FpCmp { .. }
         | MOp::Fcsel { .. }
+        | MOp::Sha256H { .. }
+        | MOp::Sha256H2 { .. }
+        | MOp::Sha256Su0 { .. }
+        | MOp::Sha256Su1 { .. }
         | MOp::B { .. }
         | MOp::BCond { .. }
         | MOp::Udf
