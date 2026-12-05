@@ -45,12 +45,64 @@ jobs:
           : > "$details"
           findings=0
 
-          run_check() {
-            local name="$1"
-            local log="$out_dir/${name//[^a-zA-Z0-9_-]/_}.log"
-            shift
-            local rc=0
-            timeout -k 15 180 "$@" >"$log" 2>&1 || rc=$?
+          # Launch all 8 independent read-only BLAZE_SCRIPTS checks concurrently on 32-core
+          # ix-cpu-32 (Max, never Sum), capturing each check's log & exit status to temp files
+          # and assembling the report in deterministic order after wait.
+          declare -a check_ids=()
+          declare -a check_names=()
+          declare -a check_pids=()
+
+          start_check() {
+            local id="$1"
+            local name="$2"
+            shift 2
+            local log="$out_dir/${id}.log"
+            local rc_file="$out_dir/${id}.rc"
+            check_ids+=("$id")
+            check_names+=("$name")
+            (
+              rc=0
+              timeout -k 15 180 "$@" >"$log" 2>&1 || rc=$?
+              printf '%d\n' "$rc" >"$rc_file"
+            ) &
+            check_pids+=("$!")
+          }
+
+          # 1. Code duplication & vocabulary drift (`dups`)
+          start_check "dups_check" "dups check" "$BLAZE_SCRIPTS/dups" '{"command": "check"}'
+          start_check "dups_vocab_check" "dups vocab-check" "$BLAZE_SCRIPTS/dups" '{"command": "vocab-check"}'
+
+          # Capture live duplication burndown summary (`dups summary`) concurrently
+          dups_summary_log="$out_dir/dups_summary.log"
+          dups_summary_rc_file="$out_dir/dups_summary.rc"
+          (
+            rc=0
+            timeout -k 15 180 "$BLAZE_SCRIPTS/dups" '{"command": "summary"}' >"$dups_summary_log" 2>&1 || rc=$?
+            printf '%d\n' "$rc" >"$dups_summary_rc_file"
+          ) &
+          dups_summary_pid=$!
+
+          # 2. One-concept-one-home checks (`homes`)
+          start_check "homes_orphans_check" "homes orphans-check" "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
+          start_check "homes_switches_check" "homes switches-check" "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
+          start_check "homes_homes_check" "homes homes-check" "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
+          start_check "homes_maker_sites_check" "homes maker-sites-check" "$BLAZE_SCRIPTS/homes" '{"command": "maker-sites-check"}'
+
+          # 3. Docs & frozen Python allowlist (`docs check` enforces zero new `.py` files)
+          start_check "docs_check" "docs & python allowlist" "$BLAZE_SCRIPTS/docs" check
+
+          for pid in "${check_pids[@]}"; do
+            wait "$pid" || true
+          done
+          wait "$dups_summary_pid" || true
+
+          emit_check() {
+            local idx="$1"
+            local id="${check_ids[$idx]}"
+            local name="${check_names[$idx]}"
+            local log="$out_dir/${id}.log"
+            local rc
+            rc=$(cat "$out_dir/${id}.rc" 2>/dev/null || echo 1)
             if [ "$rc" -ne 0 ]; then
               findings=$((findings + 1))
               local first_line
@@ -66,28 +118,18 @@ jobs:
             fi
           }
 
-          # 1. Code duplication & vocabulary drift (`dups`)
-          run_check "dups check" "$BLAZE_SCRIPTS/dups" '{"command": "check"}'
-          run_check "dups vocab-check" "$BLAZE_SCRIPTS/dups" '{"command": "vocab-check"}'
-
-          # Capture live duplication burndown summary (`dups summary`)
-          dups_summary_log="$out_dir/dups_summary.log"
-          if timeout -k 15 180 "$BLAZE_SCRIPTS/dups" '{"command": "summary"}' >"$dups_summary_log" 2>&1; then
+          emit_check 0
+          emit_check 1
+          if [ "$(cat "$dups_summary_rc_file" 2>/dev/null || echo 1)" -eq 0 ]; then
             {
               printf '<details>\n<summary><code>dups summary</code> (current burndown dashboard)</summary>\n\n```text\n'
               head -n 80 "$dups_summary_log"
               printf '\n```\n</details>\n\n'
             } >> "$details"
           fi
-
-          # 2. One-concept-one-home checks (`homes`)
-          run_check "homes orphans-check" "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
-          run_check "homes switches-check" "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
-          run_check "homes homes-check" "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
-          run_check "homes maker-sites-check" "$BLAZE_SCRIPTS/homes" '{"command": "maker-sites-check"}'
-
-          # 3. Docs & frozen Python allowlist (`docs check` enforces zero new `.py` files)
-          run_check "docs & python allowlist" "$BLAZE_SCRIPTS/docs" check
+          for idx in 2 3 4 5 6; do
+            emit_check "$idx"
+          done
 
           # 4. Version pin uniqueness & deleted legacy surface guard
           legacy_log="$out_dir/legacy_guard.log"

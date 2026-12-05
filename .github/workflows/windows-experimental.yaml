@@ -80,7 +80,8 @@ jobs:
           Set-Content -Path (Join-Path $stageDir 'blaze-launcher.exe') -Value 'mock-launcher-v1' -Encoding ascii
           Set-Content -Path (Join-Path $stageTc $pinned) -Value 'mock-toolchain-manifest' -Encoding ascii
           $zipPath = Join-Path $smokeRoot 'blaze-v0.2-x86_64-pc-windows-msvc.zip'
-          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+          tar.exe -a -cf $zipPath -C $smokeRoot 'blaze-v0.2-x86_64-pc-windows-msvc'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $env:BLAZE_ARCHIVE = $zipPath
           $env:BLAZE_HOME = $blazeHome
@@ -126,6 +127,11 @@ jobs:
           Write-Host "Installing pinned nightly toolchain: $tc"
           rustup toolchain install $tc --profile minimal
           "PINNED_TC=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTUP_TOOLCHAIN=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-check
       - name: Compile-check Windows OS, paths, world, core, export, and launcher crates
         shell: pwsh
         timeout-minutes: 15
@@ -177,6 +183,11 @@ jobs:
           $tc = (Get-Content -Raw pins/toolchain).Trim()
           rustup toolchain install $tc --profile minimal
           "PINNED_TC=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTUP_TOOLCHAIN=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
       - name: Build experimental blaze.exe and blaze-launcher.exe
         shell: pwsh
         timeout-minutes: 60
@@ -224,7 +235,8 @@ jobs:
           & (Join-Path $dir 'blaze.exe') --version
 
           $zipPath = Join-Path $env:RUNNER_TEMP "$name.zip"
-          Compress-Archive -Path $dir -DestinationPath $zipPath -Force
+          tar.exe -a -cf $zipPath -C $env:RUNNER_TEMP $name
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name.zip" | Set-Content -Path "$zipPath.sha256" -Encoding ascii -NoNewline
           Write-Host "Built $zipPath ($hash)"

@@ -84,6 +84,10 @@ jobs:
         uses: ./.github/actions/script
         with:
           job: scripts
+          # When workspace crates are affected, blaze.yaml already restores and saves ~/.blaze/* once;
+          # avoid duplicating hosted/fork ~/.blaze/* store restore/save inside script/action.yml.
+          cache-store: ${{ steps.scope.outputs.mode == 'none' && 'true' || 'false' }}
+          save-store: ${{ steps.scope.outputs.mode == 'none' && 'true' || 'false' }}
       - name: gate (tools/gate.txt) and blaze test
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -107,16 +111,11 @@ jobs:
             exit 0
           fi
 
-          remote_args=()
-          if blaze check --help 2>&1 | grep -q -- '--remote-cache'; then
-            remote_args=(--remote-cache https://pkg.ix.dev)
-          fi
-
           if [ "$SCOPE_MODE" = "scoped" ]; then
             read -r -a pkg_args <<< "$SCOPE_ARGS"
-            test_cmd=(timeout -k 30 1800 blaze test "${pkg_args[@]}" ${remote_args[@]+"${remote_args[@]}"} --stats)
+            test_cmd=(timeout -k 30 1800 blaze test "${pkg_args[@]}" --remote-cache https://pkg.ix.dev --stats)
           else
-            test_cmd=(timeout -k 30 1800 blaze test . ${remote_args[@]+"${remote_args[@]}"} --stats)
+            test_cmd=(timeout -k 30 1800 blaze test . --remote-cache https://pkg.ix.dev --stats)
           fi
 
           # Overlap gate (<=8 workers) and blaze test concurrently on the 32-core runner (Max, never Sum).
