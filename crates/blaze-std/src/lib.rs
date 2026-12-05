@@ -1016,7 +1016,7 @@ pub mod test {
     pub use crate::simtest::{BUDGET, Outcome, seeded};
     /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
     /// on the other (test_asserts.rs).
-    pub use crate::test_asserts::{expect_err, expect_ok};
+    pub use crate::test_asserts::{assert_err, expect_err, expect_ok};
     pub use crate::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
     /// `#[bstd::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.

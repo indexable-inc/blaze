@@ -1237,8 +1237,8 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 {
                     match blaze_sys::linux::task::fork() {
-                        Ok(blaze_sys::linux::task::Cloned::Child) => 0,
-                        Ok(blaze_sys::linux::task::Cloned::Parent(pid)) => pid,
+                        Ok(blaze_sys::linux::process::Cloned::Child) => 0,
+                        Ok(blaze_sys::linux::process::Cloned::Parent(pid)) => pid,
                         Err(_) => -1,
                     }
                 }

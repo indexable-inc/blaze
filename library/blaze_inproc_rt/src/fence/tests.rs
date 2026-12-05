@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use blaze_ids::rng::SplitMix64;
+use blaze_spin::busy;
 
 use super::*;
 
@@ -198,7 +199,7 @@ fn a_waiter_for_an_announcement_wakes_at_it_or_at_its_timeout() {
     );
     let announcer = Arc::clone(&fences);
     let announcing = std::thread::spawn(move || {
-        blaze_spin::busy(Duration::from_millis(50));
+        busy(Duration::from_millis(50));
         announcer.announce(4);
     });
     let mut now = 3;

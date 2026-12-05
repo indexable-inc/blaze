@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use blaze_ids::rng::SplitMix64;
+use blaze_spin::SpinWait;
 use blaze_sys::linux;
 use blaze_sys::posix::signal::{SIGKILL, SIGUSR1, __errno_location};
 
@@ -203,7 +204,7 @@ fn a_signal_handler_that_asks_inside_its_threads_ask_is_answered_first() {
         frame.seq
     };
     sender.send(Kind(0x301), second, b"reldnah").unwrap();
-    blaze_spin::SpinWait::within("the handler's answer", Duration::from_secs(60), || {
+    SpinWait::within("the handler's answer", Duration::from_secs(60), || {
         HANDLED.load(Ordering::SeqCst) != 0
     });
     assert_eq!(HANDLED.load(Ordering::SeqCst), 1, "the handler's answer");

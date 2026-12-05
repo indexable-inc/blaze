@@ -44,6 +44,6 @@ impl fmt::Debug for Brand<'_> {
 /// The higher-ranked `for<'id>` bound guarantees that two calls to `with_brand` yield distinct
 /// lifetimes `'id1` and `'id2` that can never be unified at compile time.
 #[inline]
-pub fn with_brand<R>(f: impl for<'id> FnOnce(Brand<'id>) -> R) -> R {
+pub fn with_brand<#[blaze::linear] R>(f: impl for<'id> FnOnce(Brand<'id>) -> R) -> R {
     f(Brand(PhantomData))
 }

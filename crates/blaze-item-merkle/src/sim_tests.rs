@@ -1600,10 +1600,13 @@ fn lexer_canonicalize_preserves_doc_comments_raw_strings_char_lits_and_token_spa
         assert_ne!(split_amp.as_slice(), joint_amp.as_slice());
 
         // 6. Invalid UTF-8 is refused loudly.
-        assert_eq!(
-            canonicalize_surface_text(&[0xFF, 0xFE], &alloc).err(),
-            Some(MerkleError::InvalidUtf8)
-        );
+        match canonicalize_surface_text(&[0xFF, 0xFE], &alloc) {
+            Err(err) => assert_eq!(err, MerkleError::InvalidUtf8),
+            Ok(v) => {
+                v.drop_with(&alloc);
+                panic!("expected InvalidUtf8 for non-UTF-8 input");
+            }
+        }
     });
     counting.assert_empty();
 }

@@ -826,12 +826,12 @@ impl Cx {
     /// Executes one typed [`blaze_machine::Request`] through `handler` under a child
     /// [`Cx::span`], checking this context's cancellation and deadline before dispatching and
     /// delivering the request's (possibly borrowed) answer to `deliver`.
-    pub fn run_with<R, H, Out>(
+    pub fn run_with<#[blaze::linear] R, H, #[blaze::linear] Out>(
         &self,
         span_name: &'static str,
-        handler: &mut H,
-        request: R,
-        deliver: impl FnOnce(R::Answer<'_>) -> Out,
+        #[blaze::consumes] handler: &mut H,
+        #[blaze::consumes] request: R,
+        #[blaze::consumes] deliver: impl FnOnce(R::Answer<'_>) -> Out,
     ) -> Result<Out, RunError<H::Error>>
     where
         R: blaze_machine::Request,
@@ -857,17 +857,17 @@ impl Cx {
     /// under a child [`Cx::span`], checking this context's cancellation and deadline before
     /// dispatching. For requests whose answer borrows handler scratch bytes (such as
     /// `blaze_core::request::Read`), use [`Cx::run_with`].
-    pub fn run<R, H, A>(
+    pub fn run<#[blaze::linear] R, H, #[blaze::linear] A>(
         &self,
         span_name: &'static str,
-        handler: &mut H,
-        request: R,
+        #[blaze::consumes] handler: &mut H,
+        #[blaze::consumes] request: R,
     ) -> Result<A, RunError<H::Error>>
     where
         R: for<'s> blaze_machine::Request<Answer<'s> = A>,
         H: blaze_machine::Handler<R>,
     {
-        self.run_with(span_name, handler, request, core::convert::identity)
+        self.run_with(span_name, handler, request, |ans| ans)
     }
 
     /// The one wait: the next completion of `tag` from `io`, until this context's deadline.

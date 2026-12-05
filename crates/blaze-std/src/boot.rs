@@ -878,6 +878,7 @@ impl Boot {
 
     /// Plans and executes `POSIX_SPAWN_SETSID` daemonization in a single linear step.
     #[blaze::consumes]
+    #[blaze::consumes]
     pub fn daemonize<'a>(
         self,
         driver: &mut impl BootDriver,

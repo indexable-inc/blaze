@@ -1264,10 +1264,10 @@ mod tests {
         assert_ne!(k1, k2);
         let opened = super::open_body_ir(a_body(), k1, raw1.as_slice()).expect("open_body_ir");
         assert_eq!(opened.owner(), blaze_typeck::ItemKey(0x42));
-        assert!(matches!(
-            super::open_body_ir(a_body(), k1, raw2.as_slice()),
-            Err(super::BodyIrError::WrongBytes { found, .. }) if found == k2
-        ));
+        match bstd::test::expect_err(super::open_body_ir(a_body(), k1, raw2.as_slice())) {
+            super::BodyIrError::WrongBytes { found, .. } => assert_eq!(found, k2),
+            other => panic!("expected WrongBytes, got {other:?}"),
+        }
     }
 
     #[test]

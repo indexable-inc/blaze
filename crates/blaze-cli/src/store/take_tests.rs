@@ -222,13 +222,13 @@ fn a_set_signed_by_a_key_blaze_does_not_carry_is_refused_with_no_key_named() {
     assert!(world.records.public.iter().all(|(key, _)| lent.get(&CasKey(*key)).expect("a get").is_none()), "a refused set's record was put");
 }
 
-fn harness(what: &str, error: impl core::fmt::Display) -> Broke {
+fn harness<#[blaze::linear] E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> Broke {
     Broke::Harness(said(what, error))
 }
 
 /// `what: error` as text, the error taken by value and ended with it: the words a harness
 /// failure is told in, where it is kept before it can be returned (an `Origin`'s `fault_err`).
-fn said(what: &str, error: impl core::fmt::Display) -> std::string::String {
+fn said<#[blaze::linear] E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> std::string::String {
     format!("{what}: {error}")
 }
 
@@ -602,10 +602,12 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
         fast_cfg,
         TakePlant::NONE,
     );
-    assert!(
-        matches!(timed, Err(TakeError::SingleflightTimedOut { scope, .. }) if scope == set),
-        "contended peer lock must return typed SingleflightTimedOut, got {timed:?}"
-    );
+    match bstd::test::expect_err(timed) {
+        TakeError::SingleflightTimedOut { scope, .. } => {
+            assert_eq!(scope, set, "contended peer lock must name set scope");
+        }
+        other => panic!("contended peer lock must return typed SingleflightTimedOut, got {other:?}"),
+    }
 
     // 2. Peer lock releases; worktree 1 takes the set whole and commits.
     drop(held_peer_lock);
@@ -790,10 +792,10 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
         None,
         SingleflightConfig::USUAL,
     );
-    assert!(
-        matches!(res1, Err(TakeError::Read(Unfetched::Refused(Refused::Digest { .. })))),
-        "tampered pack index must be refused with Refused::Digest, got {res1:?}"
-    );
+    match bstd::test::expect_err(res1) {
+        TakeError::Read(Unfetched::Refused(Refused::Digest { .. })) => {}
+        other => panic!("tampered pack index must be refused with Refused::Digest, got {other:?}"),
+    }
 
     // 2. Restore pack index, corrupt 1 byte of a wire segment `segz-<hex64>` -> refused!
     dir.publish_synced(&cx, &path(pack_name.as_str()), Content::bytes(&pack_sealed.bytes)).expect("restore pack");
@@ -816,5 +818,8 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
         None,
         SingleflightConfig::USUAL,
     );
-    assert!(matches!(res2, Err(TakeError::Pack(_))), "tampered wire segment must be refused, got {res2:?}");
+    match bstd::test::expect_err(res2) {
+        TakeError::Pack(_) => {}
+        other => panic!("tampered wire segment must be refused, got {other:?}"),
+    }
 }

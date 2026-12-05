@@ -47,7 +47,7 @@ impl bstd::error::Why for TestIgnore {
 }
 
 /// The DST oracle's words `what: e`, `e` ended once said ([`TestIgnore::OracleWords`]).
-fn told<E: core::fmt::Display>(alloc: blaze_own::Alloc<'static>, what: &str, e: E) -> blaze_own::AString<'static> {
+fn told<#[blaze::linear] E: core::fmt::Display>(alloc: blaze_own::Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> blaze_own::AString<'static> {
     let words = bstd::mem::format_in!(alloc, "{what}: {e}");
     bstd::error::ignored(e, TestIgnore::OracleWords);
     words

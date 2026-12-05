@@ -62,7 +62,7 @@ use blaze_sys::{
         },
         net::{MsgFlags, accept_unix, connect_unix, listen_unix, recv, send},
         proc::{Unlink, WaitFlags, change_mode, rename_at, stat_at, unlink_at, wait_pid},
-        signal::exit,
+        signal::exit_now,
         types::pid_t,
     },
 };
@@ -93,7 +93,7 @@ fn main() {
 #[cfg(unix)]
 fn main() {
     let code = unix_main();
-    exit(code);
+    exit_now(code);
 }
 
 #[cfg(unix)]

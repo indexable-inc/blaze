@@ -174,6 +174,9 @@ mod tests {
 
         let mut bad = crate::Flags::empty();
         bad.raw_grants.push("not-a-grant");
-        assert!(matches!(build_grant_spec(&bad, alloc), Err(crate::CliError::GrantSpec(_))));
+        match bstd::test::expect_err(build_grant_spec(&bad, alloc)) {
+            crate::CliError::GrantSpec(_) => {}
+            other => panic!("expected GrantSpec error, got {other:?}"),
+        }
     }
 }

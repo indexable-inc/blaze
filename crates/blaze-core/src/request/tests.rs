@@ -773,7 +773,16 @@ fn lock_contention_and_unlock_and_fs_ops_over_sim() {
             )
             .unwrap()
             .unwrap();
-        assert!(matches!(lock_res, LockOutcome::Contended));
+        match lock_res {
+            LockOutcome::Contended => {}
+            LockOutcome::Acquired(lock) => {
+                _ = handler.perform(IoRequest::Unlock(lock.unlock()), |p| match p {
+                    Perform::Answered(r) => r,
+                    _ => unreachable!(),
+                });
+                panic!("lock must be contended while sim.hold_lock holds it");
+            }
+        }
 
         // Release outside lock -> now Lock succeeds!
         handler.sim_mut().release_lock(&lock_file);

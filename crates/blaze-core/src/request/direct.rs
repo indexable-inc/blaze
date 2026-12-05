@@ -1341,10 +1341,10 @@ macro_rules! impl_direct_fs_handler {
         impl<'io, $($lt,)* 'b, B: DirectFsBackend> Handler<$req> for DirectFsHandler<'io, 'b, B> {
             type Error = DirectFsHandlerError;
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut self,
-                request: $req,
-                deliver: impl FnOnce(Perform<$ans>) -> Out,
+                #[blaze::consumes] request: $req,
+                #[blaze::consumes] deliver: impl FnOnce(Perform<$ans>) -> Out,
             ) -> Result<Out, Self::Error> {
                 let ans = self.$method(request)?;
                 Ok(deliver(Perform::Answered(ans)))
@@ -1407,10 +1407,10 @@ impl<'io, 'b, B: DirectFsBackend, const CAP: usize> Handler<Batch<Stat<'io>, CAP
 {
     type Error = DirectFsHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: Batch<Stat<'io>, CAP>,
-        deliver: impl FnOnce(
+        #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
+        #[blaze::consumes] deliver: impl FnOnce(
             Perform<blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>>,
         ) -> Out,
     ) -> Result<Out, Self::Error> {

@@ -2334,6 +2334,7 @@ mod tests {
                 clang_path: OwnString::from_str_in("/nonexistent/clang-23", blaze_own::testing::heap().shared()),
                 shelf_dir: OwnString::from_str_in("/nonexistent", blaze_own::testing::heap().shared()),
                 shelf_digest: [0u8; 32],
+                shelf_mode: crate::clang_shelf::ShelfMode::Offline,
                 sdk_dir: None,
                 sdk_digest: None,
                 io: tmp_io.clone(),

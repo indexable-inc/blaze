@@ -35,35 +35,35 @@ fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_confli
     assert_eq!(select_build_mode(BuildTarget::Native, true, false, false).expect("--jit"), BuildMode::JitOnCall);
     assert_eq!(select_build_mode(BuildTarget::Native, false, true, false).expect("--aot-experimental"), BuildMode::StandaloneAot);
     assert_eq!(select_build_mode(BuildTarget::Native, false, true, true).expect("--aot-experimental --release"), BuildMode::StandaloneAot);
-    assert!(matches!(
-        select_build_mode(BuildTarget::Native, true, true, false),
-        Err(CliError::Usage(msg)) if msg.contains("not both")
-    ));
-    assert!(matches!(
-        select_build_mode(BuildTarget::Native, false, false, true),
-        Err(CliError::Usage(msg)) if msg.contains("--release") && msg.contains("--aot-experimental")
-    ));
+    match bstd::test::expect_err(select_build_mode(BuildTarget::Native, true, true, false)) {
+        CliError::Usage(msg) => assert!(msg.contains("not both"), "got {msg:?}"),
+        other => panic!("expected Usage error, got {other:?}"),
+    }
+    match bstd::test::expect_err(select_build_mode(BuildTarget::Native, false, false, true)) {
+        CliError::Usage(msg) => assert!(msg.contains("--release") && msg.contains("--aot-experimental"), "got {msg:?}"),
+        other => panic!("expected Usage error, got {other:?}"),
+    }
 }
 
 #[test]
 fn check_export_flags_rejects_opt_all_without_aot_experimental_and_accepts_with_it() {
     let default_opt_all = crate::Flags { opt_all: true, ..crate::Flags::empty() };
-    assert!(matches!(
-        check_export_flags(&default_opt_all),
-        Err(CliError::Usage("--opt-all requires --aot-experimental"))
-    ));
+    match bstd::test::expect_err(check_export_flags(&default_opt_all)) {
+        CliError::Usage(msg) => assert_eq!(msg, "--opt-all requires --aot-experimental"),
+        other => panic!("expected Usage error, got {other:?}"),
+    }
     let jit_opt_all = crate::Flags { jit: true, opt_all: true, ..crate::Flags::empty() };
-    assert!(matches!(
-        check_export_flags(&jit_opt_all),
-        Err(CliError::Usage("--opt-all requires --aot-experimental"))
-    ));
+    match bstd::test::expect_err(check_export_flags(&jit_opt_all)) {
+        CliError::Usage(msg) => assert_eq!(msg, "--opt-all requires --aot-experimental"),
+        other => panic!("expected Usage error, got {other:?}"),
+    }
     let compile_all_opt_all = crate::Flags { compile_all: true, opt_all: true, ..crate::Flags::empty() };
-    assert!(matches!(
-        check_export_flags(&compile_all_opt_all),
-        Err(CliError::Usage("--opt-all requires --aot-experimental"))
-    ));
+    match bstd::test::expect_err(check_export_flags(&compile_all_opt_all)) {
+        CliError::Usage(msg) => assert_eq!(msg, "--opt-all requires --aot-experimental"),
+        other => panic!("expected Usage error, got {other:?}"),
+    }
     let aot_opt_all = crate::Flags { aot_experimental: true, opt_all: true, ..crate::Flags::empty() };
-    assert!(check_export_flags(&aot_opt_all).is_ok());
+    bstd::test::expect_ok(check_export_flags(&aot_opt_all));
 }
 
 #[test]
@@ -90,14 +90,14 @@ fn select_export_tier_policy_optimizes_all_when_no_pgo_and_gates_when_pgo_presen
 #[test]
 fn check_export_flags_accepts_compile_all_for_jit_and_rejects_with_aot_experimental() {
     let default_compile_all = crate::Flags { compile_all: true, ..crate::Flags::empty() };
-    assert!(check_export_flags(&default_compile_all).is_ok());
+    bstd::test::expect_ok(check_export_flags(&default_compile_all));
     let jit_compile_all = crate::Flags { jit: true, compile_all: true, ..crate::Flags::empty() };
-    assert!(check_export_flags(&jit_compile_all).is_ok());
+    bstd::test::expect_ok(check_export_flags(&jit_compile_all));
     let aot_compile_all = crate::Flags { aot_experimental: true, compile_all: true, ..crate::Flags::empty() };
-    assert!(matches!(
-        check_export_flags(&aot_compile_all),
-        Err(CliError::Usage(msg)) if msg.contains("--compile-all") && msg.contains("--aot-experimental")
-    ));
+    match bstd::test::expect_err(check_export_flags(&aot_compile_all)) {
+        CliError::Usage(msg) => assert!(msg.contains("--compile-all") && msg.contains("--aot-experimental"), "got {msg:?}"),
+        other => panic!("expected Usage error, got {other:?}"),
+    }
 
     let err = ExportCliError::UnbuiltStubs { count: 3 };
     let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
@@ -129,10 +129,10 @@ fn plan_jit_build_pgo_warmup_selects_hot_symbols_and_refuses_corrupt_bpg1() {
 
     // Corrupt BPG1 bytes must be refused cleanly (Rule 3).
     let truncated = &hot_bpg1.as_slice()[..hot_bpg1.len().saturating_sub(1)];
-    assert!(matches!(
-        plan_jit_build_pgo_warmup(truncated, alloc),
-        Err(crate::pgo_store::PgoStoreError::Decode(_))
-    ));
+    match bstd::test::expect_err(plan_jit_build_pgo_warmup(truncated, alloc)) {
+        crate::pgo_store::PgoStoreError::Decode(_) => {}
+        other => panic!("expected Decode error, got {other:?}"),
+    }
 }
 
 #[test]
@@ -2283,22 +2283,18 @@ fn walk_edge_cache_persists_separates_exact_cert_vs_closed_and_refuses_corrupt()
     let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
     lent.put(&corrupt_rec, Namespace::LOCAL, tag, corrupt_bytes).expect("put corrupt");
     lent.point(tag, &corrupt_ptr, &corrupt_rec).expect("point corrupt");
-    assert!(
-        WalkEdgeRecorder::load_in(
-            &lent,
-            shape,
-            [0x99u8; 32],
-            closed_b,
-            producer,
-            &verified,
-            &mut roots,
-            &frame,
-            alloc,
-            heap,
-        )
-        .is_err(),
-        "corrupt BLZCEG01 record must be refused"
-    );
+    bstd::test::assert_err(WalkEdgeRecorder::load_in(
+        &lent,
+        shape,
+        [0x99u8; 32],
+        closed_b,
+        producer,
+        &verified,
+        &mut roots,
+        &frame,
+        alloc,
+        heap,
+    ));
 }
 
 #[test]
@@ -2375,10 +2371,8 @@ fn read_existing_output_file_treats_only_not_found_as_absent_and_surfaces_io_err
         assert_eq!(present.as_slice(), b"macho-bytes");
 
         // Rule 3: reading a directory path (IsADirectory) or invalid path MUST return Err, not Ok(None).
-        let dir_err = read_existing_output_file(cx, &fs, "out", &frame, "dir", heap);
-        assert!(dir_err.is_err(), "IsADirectory must be refused as Err, never silently swallowed");
-        let bad_path = read_existing_output_file(cx, &fs, "", &frame, "bad", heap);
-        assert!(bad_path.is_err(), "invalid output path must be refused as Err");
+        bstd::test::assert_err(read_existing_output_file(cx, &fs, "out", &frame, "dir", heap));
+        bstd::test::assert_err(read_existing_output_file(cx, &fs, "", &frame, "bad", heap));
     });
 }
 

@@ -20,6 +20,9 @@
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
+use blaze_own::testing;
+use blaze_radix::Csr;
+
 const NONE: u8 = u8::MAX;
 const MOST_THREADS: usize = 3;
 const MOST_SLOTS: usize = 3;
@@ -1029,8 +1032,8 @@ fn explore_within(config: Config, most: usize) -> Result<Explored, String> {
     });
     // The tests' root allocator (D170 C1): this model is test code and is handed none. It holds
     // the table and is the sort's scratch.
-    let heap = blaze_own::testing::heap().alloc();
-    let sources = blaze_radix::Csr::build_in(count, edges, heap, heap);
+    let heap = testing::heap().alloc();
+    let sources = Csr::build_in(count, edges, heap, heap);
     drop((stepped, targets));
     let mut reaches = vec![false; count];
     let mut work: Vec<u32> = Vec::new();

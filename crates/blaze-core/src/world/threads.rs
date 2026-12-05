@@ -854,8 +854,8 @@ fn ended<T>(exit: Exit<T>, stood: Stood, who: Who) -> Ended<T> {
 /// atomics are std's.
 pub fn two<A: Send, B: Send>(
     schedule: &[Step],
-    first: impl FnOnce() -> A + Send,
-    second: impl FnOnce() -> B + Send,
+    #[blaze::consumes] first: impl FnOnce() -> A + Send,
+    #[blaze::consumes] second: impl FnOnce() -> B + Send,
 ) -> (Ended<A>, Ended<B>) {
     if cfg!(not(test)) {
         panic!("blaze_core::world::threads::two: {NOT_SCHEDULED}");
@@ -895,8 +895,8 @@ pub fn two<A: Send, B: Send>(
 /// [`two`] does otherwise.
 pub fn two_weak<A: Send, B: Send>(
     schedule: &[Step],
-    first: impl FnOnce() -> A + Send,
-    second: impl FnOnce() -> B + Send,
+    #[blaze::consumes] first: impl FnOnce() -> A + Send,
+    #[blaze::consumes] second: impl FnOnce() -> B + Send,
 ) -> (Ended<A>, Ended<B>) {
     if cfg!(not(test)) {
         panic!(

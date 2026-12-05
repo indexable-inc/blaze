@@ -292,16 +292,18 @@ fn run(plan: &Plan, plant: Plant) -> Outcome {
         _ => Err("harness: a bind failed".to_owned()),
     };
     let mut closed = Ok(());
-    for socket in [mine, peer, other, marker] {
-        match socket {
-            Ok(socket) => {
-                if let Err(error) = socket.close(&cx) {
-                    closed = Err(format!("harness: close: {error}"));
-                }
+    let mut close_one = |socket: Result<_, String>| match socket {
+        Ok(socket) => {
+            if let Err(error) = socket.close(&cx) {
+                closed = Err(format!("harness: close: {error}"));
             }
-            Err(why) => closed = Err(why),
         }
-    }
+        Err(why) => closed = Err(why),
+    };
+    close_one(mine);
+    close_one(peer);
+    close_one(other);
+    close_one(marker);
     found.and(closed)
 }
 

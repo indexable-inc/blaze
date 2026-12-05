@@ -82,8 +82,9 @@ rust-src https://static.rust-lang.org/dist/2026-10-27/rust-src-nightly.tar.xz a9
 #   so that the methods that hand the payload on or panic sit in marked ones (each under a
 #   `// blaze:` line): `Option`'s `is_some`, `is_none`, `as_ref`, `as_mut`, `expect`, `unwrap`,
 #   `map`, `ok_or`, `ok_or_else`, `and_then` (`T`); `Result`'s `is_ok`, `is_err`, `as_ref`,
-#   `as_mut`, `map`, `map_err`, `and_then`, `or_else`, `unwrap_or_else` (`T` and `E`) and `ok`,
-#   `expect`, `unwrap` (`T`). The impls of `Try` and `FromResidual` for both mark `T`, which
+#   `as_mut`, `map`, `map_err`, `and_then`, `or_else`, `unwrap_or_else`, `expect`, `unwrap`,
+#   `expect_err`, `unwrap_err` (`T` and `E`, with `unwrap_failed` marking `T`) and `ok` (`T`).
+#   The impls of `Try` and `FromResidual` for both mark `T`, which
 #   is what `?` goes through. Every other method stays in an impl with no mark, and a method
 #   moves into a marked one only if its body, checked with the parameter linear, drops no
 #   value of it. The attribute is inert: nothing that names no linear type changes.

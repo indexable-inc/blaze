@@ -6662,12 +6662,12 @@ mod zero_spawn_tests {
                 let mut refuse = NoRefusal;
                 let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
                 let res = drive_pending(&mut dirty.machine, dirty.pending_runs, dirty.steps_left, dirty.most, &mut runner, &mut refuse, &mut dirty.cache, &entered_sink, &read_sink, &mut on_run, &mut print, None, dirty.alloc);
-                assert!(res.is_ok(), "cold drive failed: {res:?}");
+                bstd::test::expect_ok(res);
                 assert_eq!(runs.spawns.get(), 2);
             }
-            assert!(dirty.cache.commit(&ids).is_ok());
+            bstd::test::expect_ok(dirty.cache.commit(&ids));
         }
-        assert!(after_answer(&cx, &lent1, 0).is_ok());
+        bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
 
         // 2. Warm reopen with unchanged fixture: Suite 0 is CACHED (!is_suite_dirty(0)),
         //    Suite 1 (NotKept::Clock) ALWAYS reruns (is_suite_dirty(1) == true)!
