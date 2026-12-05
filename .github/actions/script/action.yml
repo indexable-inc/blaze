@@ -80,7 +80,9 @@ runs:
         version: ${{ inputs.version }}
         need-clang: "true"
         cache-store: ${{ inputs.cache-store == 'true' && runner.environment != 'self-hosted' && 'true' || 'false' }}
-        save-store: ${{ inputs.save-store == 'true' && runner.environment != 'self-hosted' && 'true' || 'false' }}
+        # Keep BLAZE_STORE_MAX_GB=12 on hosted runners even when caller saves the store at job end
+        # (inputs.save-store only gates script/action.yml's own actions/cache/save step below).
+        save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
         cache-scope: ${{ steps.key.outputs.pkg }}
     - if: steps.nvme-restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
       shell: bash
@@ -92,18 +94,29 @@ runs:
         BUILD_DIR: ${{ steps.key.outputs.dir }}
         NVME_DIR: ${{ steps.key.outputs.nvme-dir }}
         SCRIPT_KEY: ${{ steps.key.outputs.key }}
+        SCRIPT_JOB: ${{ inputs.job }}
       run: |
         set -euo pipefail
         cache_root=$(dirname "$NVME_DIR")
         mkdir -p "$cache_root"
         stage="$cache_root/.stage-${SCRIPT_KEY}-$$"
-        rm -rf "$stage"
+        old="$cache_root/.old-${SCRIPT_KEY}-$$"
+        rm -rf "$stage" "$old"
         cp -a "$BUILD_DIR" "$stage"
-        if [ ! -e "$NVME_DIR" ] && mv "$stage" "$NVME_DIR" 2>/dev/null; then
-          echo "Cached blaze-scripts on local NVMe: $NVME_DIR"
-        else
+        if [ -d "$NVME_DIR" ] && "$GITHUB_ACTION_PATH/check.sh" "$NVME_DIR" "$SCRIPT_KEY" "$SCRIPT_JOB" >/dev/null 2>&1; then
           rm -rf "$stage"
           echo "Local NVMe cache already populated by concurrent job: $NVME_DIR"
+        else
+          if [ -e "$NVME_DIR" ]; then
+            mv "$NVME_DIR" "$old" 2>/dev/null || true
+          fi
+          if mv "$stage" "$NVME_DIR" 2>/dev/null; then
+            rm -rf "$old"
+            echo "Cached blaze-scripts on local NVMe: $NVME_DIR"
+          else
+            rm -rf "$stage" "$old"
+            echo "Local NVMe cache already populated by concurrent job: $NVME_DIR"
+          fi
         fi
         # Prune stale script cache entries untouched for >14 days to keep NVMe tidy.
         find "$cache_root" -maxdepth 1 -mindepth 1 -name 'scripts-*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
