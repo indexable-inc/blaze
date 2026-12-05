@@ -31,18 +31,71 @@ use super::walk_cache::*;
 
 #[test]
 fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_conflicts() {
-    assert_eq!(select_build_mode(BuildTarget::Native, false, false, false).expect("default"), BuildMode::JitOnCall);
-    assert_eq!(select_build_mode(BuildTarget::Native, true, false, false).expect("--jit"), BuildMode::JitOnCall);
-    assert_eq!(select_build_mode(BuildTarget::Native, false, true, false).expect("--aot-experimental"), BuildMode::StandaloneAot);
-    assert_eq!(select_build_mode(BuildTarget::Native, false, true, true).expect("--aot-experimental --release"), BuildMode::StandaloneAot);
+    let host = TargetTriple::host().expect("supported host target");
+    assert_eq!(select_build_mode(host, false, false, false).expect("default"), BuildMode::JitOnCall);
+    assert_eq!(select_build_mode(host, true, false, false).expect("--jit"), BuildMode::JitOnCall);
+    assert_eq!(select_build_mode(host, false, true, false).expect("--aot-experimental"), BuildMode::StandaloneAot);
+    assert_eq!(select_build_mode(host, false, true, true).expect("--aot-experimental --release"), BuildMode::StandaloneAot);
     assert!(matches!(
-        select_build_mode(BuildTarget::Native, true, true, false),
+        select_build_mode(host, true, true, false),
         Err(CliError::Usage(msg)) if msg.contains("not both")
     ));
     assert!(matches!(
-        select_build_mode(BuildTarget::Native, false, false, true),
+        select_build_mode(host, false, false, true),
         Err(CliError::Usage(msg)) if msg.contains("--release") && msg.contains("--aot-experimental")
     ));
+
+    // Cross-target builds default to StandaloneAot and loudly refuse `--jit`.
+    let cross = if host == TargetTriple::Aarch64AppleDarwin {
+        TargetTriple::Aarch64UnknownLinuxGnu
+    } else {
+        TargetTriple::Aarch64AppleDarwin
+    };
+    assert!(!cross.is_host());
+    assert_eq!(select_build_mode(cross, false, false, false).expect("cross default"), BuildMode::StandaloneAot);
+    assert_eq!(select_build_mode(cross, false, true, false).expect("cross --aot-experimental"), BuildMode::StandaloneAot);
+    assert!(matches!(
+        select_build_mode(cross, true, false, false),
+        Err(CliError::Usage(msg)) if msg.contains("--jit") && msg.contains("cross-compile")
+    ));
+}
+
+#[test]
+fn parse_build_target_and_shape_separate_all_five_targets() {
+    for target in TargetTriple::ALL {
+        let parsed = TargetTriple::resolve(Some(target.as_str())).expect("parse target");
+        assert!(parsed == target);
+    }
+    assert!(TargetTriple::resolve(Some("unknown-target-triple")).is_err());
+
+    let picked = run_package::Program {
+        package: "demo",
+        bin: "app",
+        manifest: "Cargo.toml",
+        root: "src/main.rs",
+        edition: "2024",
+    };
+    let ws = Some(blaze_ids::ContentId::of("test ws", b"ws"));
+    let crate_key = blaze_id::CrateItemKey(blaze_ids::ContentId::of("test crate", b"app"));
+    let shapes = TargetTriple::ALL.map(|target| build_program_shape_for_target(&picked, ws, crate_key, target));
+    for i in 0..shapes.len() {
+        for j in (i + 1)..shapes.len() {
+            assert_ne!(
+                shapes[i],
+                shapes[j],
+                "build shapes for {} and {} must not collide",
+                TargetTriple::ALL[i].as_str(),
+                TargetTriple::ALL[j].as_str(),
+            );
+        }
+    }
+    if let Some(host) = TargetTriple::host() {
+        assert_eq!(
+            build_program_shape_for_target(&picked, ws, crate_key, host),
+            build_program_shape(&picked, ws, crate_key),
+            "host target shape must match build_program_shape for PGO reuse",
+        );
+    }
 }
 
 #[test]

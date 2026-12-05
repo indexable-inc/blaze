@@ -85,6 +85,15 @@ const TOP_SORT_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "uptime", help: "Sort by command uptime", .. },
 ];
 
+const TARGET_TRIPLE_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "aarch64-apple-darwin", help: "Apple Silicon macOS (Mach-O)", .. },
+    PossibleValue { name: "aarch64-unknown-linux-gnu", help: "ARM64 Linux glibc (ELF64)", .. },
+    PossibleValue { name: "x86_64-unknown-linux-gnu", help: "x86-64 Linux glibc (ELF64)", .. },
+    PossibleValue { name: "aarch64-pc-windows-msvc", help: "ARM64 Windows MSVC (COFF-PE32+)", .. },
+    PossibleValue { name: "x86_64-pc-windows-msvc", help: "x86-64 Windows MSVC (COFF-PE32+)", .. },
+    PossibleValue { name: "native", help: "Host target triple alias", hidden: true },
+];
+
 const GITHUB_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Prefixed { prefix: "github:", kind: "github-repo" },
 ];
@@ -180,6 +189,13 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         multiple: true,
         help: "Package or query selector to check (e.g. `blaze-*`, `deps(foo)`, `changed()`)",
         completers: WORKSPACE_PACKAGE_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "target",
+        value_name: "TRIPLE",
+        help: "Target triple to check for (defaults to host)",
+        possible_values: TARGET_TRIPLE_VALUES,
         ..
     },
     OptSpec {
@@ -343,7 +359,13 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         completers: GRANT_SHORTHAND_COMPLETERS,
         ..
     },
-    OptSpec { long: "target", value_name: "TRIPLE", help: "Build target triple (native)", .. },
+    OptSpec {
+        long: "target",
+        value_name: "TRIPLE",
+        help: "Target triple to build for (defaults to host)",
+        possible_values: TARGET_TRIPLE_VALUES,
+        ..
+    },
     OptSpec {
         long: "output",
         short: Some('o'),

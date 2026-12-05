@@ -633,7 +633,7 @@ pub(crate) struct Flags<'a> {
     quiet: bool,
     /// `-o <path>` / `--output <path>`: where `blaze build` writes the executable.
     output: Option<&'a str>,
-    /// `--target <triple>`: target backend for `blaze build` (`native`).
+    /// `--target <triple>`: target triple for `blaze build` / `blaze check` (defaults to host).
     target: Option<&'a str>,
     /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot-experimental`).
     release: bool,
@@ -740,6 +740,11 @@ impl<'a> Flags<'a> {
             driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
         }
+    }
+
+    /// Resolves `--target <TRIPLE>` (defaulting to the host triple when omitted).
+    pub(crate) fn target_triple(&self) -> Result<graph::TargetTriple, CliError> {
+        graph::TargetTriple::resolve(self.target)
     }
 
     /// Formats the invoked subcommand plus relevant target, safety, and passthrough arguments

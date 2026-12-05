@@ -3,9 +3,13 @@ use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
 use super::{
-    CInputs, ClangPin, DETERMINISTIC_SCRIPT_ENV, Mode, NATIVE_EVERY_MODE, PinError, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads,
-    for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate, headers_digest, nix_dynamic_linker_in_flags,
-    placement, shelf_missing_for, sysroot,
+    CInputs, ClangPin, DETERMINISTIC_SCRIPT_ENV, Mode, NATIVE_EVERY_MODE, PinError,
+    PinnedSysrootError, PinnedSysrootSource, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env,
+    clang_major, clang_pin, cross_sysroot_pin, default_pinned_sysroot_dir, depfile_reads,
+    for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate,
+    format_pinned_cross_clang_cfg, headers_digest, nix_dynamic_linker_in_flags,
+    pinned_sysroot_env_var, placement, resolve_pinned_sysroot_path, shelf_missing_for, sysroot,
+    verify_pinned_sysroot,
 };
 use crate::native::Runner;
 
@@ -362,4 +366,152 @@ fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
         ["/nix/store/a/lib", "/nix/store/b/lib", "/nix/store/c/lib", "/nix/store/d/lib", "/nix/store/e/lib"]
     );
     assert!(rpaths("-rpath relative/lib -Wl,-rpath,/ -L/nix/store/a/lib").is_empty());
+}
+
+/// `pins/clang.json` defines `cross_sysroots` schema rows for all 5 targets, and `Sysroot::Pinned`
+/// resolves `BLAZE_SYSROOT_<TRIPLE>` before `~/.blaze/sysroots/<triple>`, verifies SHA-256 once
+/// (Rule 74), and refuses missing/mismatched sysroots loudly with actionable messages (Rule 3).
+#[test]
+fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let targets = [
+        ("aarch64-apple-darwin", "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", ".blaze/sysroots/aarch64-apple-darwin", "mach-o"),
+        ("aarch64-unknown-linux-gnu", "BLAZE_SYSROOT_AARCH64_UNKNOWN_LINUX_GNU", ".blaze/sysroots/aarch64-unknown-linux-gnu", "elf64"),
+        ("x86_64-unknown-linux-gnu", "BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU", ".blaze/sysroots/x86_64-unknown-linux-gnu", "elf64"),
+        ("aarch64-pc-windows-msvc", "BLAZE_SYSROOT_AARCH64_PC_WINDOWS_MSVC", ".blaze/sysroots/aarch64-pc-windows-msvc", "coff-pe32+"),
+        ("x86_64-pc-windows-msvc", "BLAZE_SYSROOT_X86_64_PC_WINDOWS_MSVC", ".blaze/sysroots/x86_64-pc-windows-msvc", "coff-pe32+"),
+    ];
+    for (triple, expected_env, expected_rel, expected_fmt) in targets {
+        let row = cross_sysroot_pin(PIN, triple).expect("cross_sysroots row in pins/clang.json");
+        assert_eq!(row.target, triple);
+        assert_eq!(row.env_var, expected_env);
+        assert_eq!(row.rel_dir, expected_rel);
+        assert_eq!(row.format, expected_fmt);
+        assert_eq!(pinned_sysroot_env_var(triple, alloc).as_str(), expected_env);
+        assert_eq!(
+            default_pinned_sysroot_dir("/Users/dev/", triple, alloc).as_str(),
+            std::format!("/Users/dev/{expected_rel}")
+        );
+    }
+    assert_eq!(
+        cross_sysroot_pin(PIN, "riscv64-unknown-linux-gnu").err(),
+        Some(PinError::NoSysroot { target: "riscv64-unknown-linux-gnu" })
+    );
+
+    // Pinned table with a 64-hex SHA-256 parses as `Sysroot::Pinned { sha256 }`.
+    let digest = [0xABu8; 32];
+    let digest_hex = hex(&digest);
+    let pinned_table = std::format!(
+        r#"{{"sysroots": {{"x86_64-unknown-linux-gnu": "{digest_hex}"}}, "cross_sysroots": {{"x86_64-unknown-linux-gnu": {{"env_var": "BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU", "rel_dir": ".blaze/sysroots/x86_64-unknown-linux-gnu", "format": "elf64", "marker": "include/features.h", "sha256": "{digest_hex}"}}}}}}"#
+    );
+    assert_eq!(
+        sysroot(&pinned_table, "x86_64-unknown-linux-gnu"),
+        Ok(Sysroot::Pinned { sha256: digest })
+    );
+    let pin = cross_sysroot_pin(&pinned_table, "x86_64-unknown-linux-gnu").expect("pinned cross row");
+    assert_eq!(pin.sha256, Some(digest));
+
+    // Precedence: explicit `BLAZE_SYSROOT_<TRIPLE>` wins over `~/.blaze/sysroots/<triple>`.
+    let Ok((env_path, env_src)) = resolve_pinned_sysroot_path(
+        "x86_64-unknown-linux-gnu",
+        Some("/opt/sysroots/x64-linux/"),
+        Some("/Users/dev"),
+        alloc,
+    ) else {
+        panic!("env override path must resolve");
+    };
+    assert_eq!(env_path.as_str(), "/opt/sysroots/x64-linux");
+    assert!(env_src == PinnedSysrootSource::EnvVar);
+
+    // Fallback to `~/.blaze/sysroots/<triple>` when env var is unset or empty.
+    let Ok((home_path, home_src)) = resolve_pinned_sysroot_path(
+        "x86_64-unknown-linux-gnu",
+        None,
+        Some("/Users/dev"),
+        alloc,
+    ) else {
+        panic!("home default path must resolve");
+    };
+    assert_eq!(home_path.as_str(), "/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu");
+    assert!(home_src == PinnedSysrootSource::HomeDefault);
+
+    // Verification succeeds once when SHA-256 matches and produces the Rule 74 proof token.
+    let Ok(verified) = verify_pinned_sysroot(
+        "x86_64-unknown-linux-gnu",
+        home_path.as_str(),
+        home_src,
+        digest,
+        |p| (p == "/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu").then_some(digest),
+    ) else {
+        panic!("matching digest must yield VerifiedPinnedSysroot");
+    };
+    assert_eq!(verified.target(), "x86_64-unknown-linux-gnu");
+    assert_eq!(verified.path(), "/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu");
+    assert_eq!(verified.as_sysroot(), Sysroot::Pinned { sha256: digest });
+
+    let cfg = format_pinned_cross_clang_cfg(
+        &verified,
+        &[("/pkg", "/work/pkg")],
+        Shelf { dir: "/h/shelf", clang_major: "23" },
+        alloc,
+    );
+    assert!(cfg.as_str().contains("\"--target=x86_64-unknown-linux-gnu\"\n"));
+    assert!(cfg.as_str().contains("\"--sysroot=/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu\"\n"));
+    assert!(cfg.as_str().contains("\"-ffile-prefix-map=/work/pkg=/pkg\"\n"));
+
+    // Loud refusal on missing sysroot (Rule 3: names target, exact path, ~/.blaze/sysroots/<triple>, and env var).
+    let Err(missing_err) = verify_pinned_sysroot(
+        "x86_64-unknown-linux-gnu",
+        home_path.as_str(),
+        home_src,
+        digest,
+        |_| None,
+    ) else {
+        panic!("absent sysroot must be refused loudly");
+    };
+    assert!(
+        missing_err
+            == PinnedSysrootError::Missing {
+                target: "x86_64-unknown-linux-gnu",
+                path: home_path.as_str(),
+                source: PinnedSysrootSource::HomeDefault,
+            }
+    );
+    let missing_msg = missing_err.format_message(alloc);
+    assert!(missing_msg.as_str().contains("x86_64-unknown-linux-gnu"), "{}", missing_msg.as_str());
+    assert!(missing_msg.as_str().contains("/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu"), "{}", missing_msg.as_str());
+    assert!(missing_msg.as_str().contains("BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU"), "{}", missing_msg.as_str());
+
+    // Loud refusal on SHA-256 mismatch (Rule 74).
+    let tampered = [0xCDu8; 32];
+    let Err(mismatch_err) = verify_pinned_sysroot(
+        "x86_64-unknown-linux-gnu",
+        env_path.as_str(),
+        env_src,
+        digest,
+        |_| Some(tampered),
+    ) else {
+        panic!("tampered sysroot must be refused");
+    };
+    assert!(
+        mismatch_err
+            == PinnedSysrootError::DigestMismatch {
+                target: "x86_64-unknown-linux-gnu",
+                path: env_path.as_str(),
+                want: digest,
+                got: tampered,
+            }
+    );
+    let mismatch_msg = mismatch_err.format_message(alloc);
+    assert!(mismatch_msg.as_str().contains(&digest_hex), "{}", mismatch_msg.as_str());
+    assert!(mismatch_msg.as_str().contains(&hex(&tampered)), "{}", mismatch_msg.as_str());
+
+    // Loud refusal when neither env var nor HOME is set.
+    let Err(no_loc) = resolve_pinned_sysroot_path("aarch64-pc-windows-msvc", None, None, alloc) else {
+        panic!("missing env and HOME must fail loudly");
+    };
+    assert!(no_loc == PinnedSysrootError::NoLocation { target: "aarch64-pc-windows-msvc" });
+    let no_loc_msg = no_loc.format_message(alloc);
+    assert!(no_loc_msg.as_str().contains("BLAZE_SYSROOT_AARCH64_PC_WINDOWS_MSVC"), "{}", no_loc_msg.as_str());
 }

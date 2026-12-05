@@ -39,7 +39,7 @@ pub(crate) use walk_cache::build_program_shape;
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_export::{ExportLinkTimes, Exported, Panic, Platform, Profile, ProgramIn};
+use blaze_export::{ExportLinkTimes, Exported, Panic, Profile, ProgramIn};
 use blaze_ladder::body_ids::Scratch;
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle, SharedLazyFrontStats};
 use blaze_ladder::run::closure::SharedTyping;
@@ -60,6 +60,7 @@ use crate::compile_stats::{CompileTopStats, format_top_fn_tables};
 use crate::engine_check::{Standing, StoreMapped, check_for_start};
 use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts, write_start_profile};
+use crate::graph::TargetTriple;
 use crate::phases::Phases;
 use crate::{CliError, program, run_names, run_package};
 
@@ -74,7 +75,7 @@ use walk::{
 };
 use walk_cache::{
     EXPORT_VERIFIED_DOMAIN, ExportUnifiedState, RowOutcome, WALK_ROW_SCRATCH_FRAME,
-    WalkEdgeRecorder, checkpoint_export_roots, export_lto_machine,
+    WalkEdgeRecorder, build_program_shape_for_target, checkpoint_export_roots, export_lto_machine,
 };
 
 /// Virtual reservation for the export bump frame (native C image layout and long-lived
@@ -84,19 +85,6 @@ use walk_cache::{
 /// 100k+ function binaries (`blaze-cli`, `reth`, `tempo`) while transient walk, LTO, assemble,
 /// and delta-link buffers live on resettable scratch frames or `Heap`/`SharedAlloc`.
 const EXPORT_FRAME_RESERVE: usize = 16 << 30;
-
-/// Host target platform for `blaze export`.
-fn host_platform() -> Option<Platform> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some(Platform::MacosArm64)
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some(Platform::LinuxArm64)
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some(Platform::LinuxX86_64)
-    } else {
-        None
-    }
-}
 
 /// Validates CLI flags specific to `blaze export`.
 fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
@@ -123,32 +111,20 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Target format selected by `blaze build [--target ...]`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BuildTarget {
-    Native,
-}
-
-fn parse_build_target(flag: Option<&str>) -> Result<BuildTarget, CliError> {
-    match flag {
-        None | Some("native") => Ok(BuildTarget::Native),
-        Some(_) => Err(CliError::Usage("--target is `native`")),
-    }
-}
-
 /// Build output mode selected for `blaze build`:
-/// - default / `--jit` native build (primary): fast slot-based JIT + persisted PGO launcher binary (no whole-program walk/LTO/link).
-/// - `--aot-experimental` native build (opt-in/experimental): standalone AOT Mach-O/ELF export with LTO + persisted PGO.
+/// - default / `--jit` host build (primary): fast slot-based JIT + persisted PGO launcher binary (no whole-program walk/LTO/link).
+/// - `--aot-experimental` or cross-target `--target <TRIPLE>`: standalone AOT Mach-O/ELF export with LTO + persisted PGO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildMode {
     JitOnCall,
     StandaloneAot,
 }
 
-/// Sans-IO build mode selector (Rule 14): defaults to slot-based JIT + persisted PGO (`--jit`),
-/// accepts opt-in `--aot-experimental`, refuses both together, and guides users who pass legacy
-/// `--release` alone.
-fn select_build_mode(target: BuildTarget, jit: bool, aot_experimental: bool, release: bool) -> Result<BuildMode, CliError> {
+/// Sans-IO build mode selector (Rule 14): defaults to slot-based JIT + persisted PGO (`--jit`)
+/// for host builds, selects standalone AOT for `--aot-experimental` or cross-target `--target`,
+/// refuses `--jit` on non-host targets loudly (Rule 3), refuses both flags together, and guides
+/// users who pass legacy `--release` alone.
+fn select_build_mode(target: TargetTriple, jit: bool, aot_experimental: bool, release: bool) -> Result<BuildMode, CliError> {
     if jit && aot_experimental {
         return Err(CliError::Usage("pass either --jit or --aot-experimental, not both"));
     }
@@ -157,9 +133,15 @@ fn select_build_mode(target: BuildTarget, jit: bool, aot_experimental: bool, rel
             "`--release` alone is deprecated on `blaze build`: default `blaze build` (or `--jit`) uses slot-based JIT + persisted PGO; pass `--aot-experimental` for experimental standalone AOT export",
         ));
     }
-    match target {
-        BuildTarget::Native if aot_experimental => Ok(BuildMode::StandaloneAot),
-        BuildTarget::Native => Ok(BuildMode::JitOnCall),
+    if jit && !target.is_host() {
+        return Err(CliError::Usage(
+            "`--jit` runs on the host launcher and cannot cross-compile; omit `--jit` or pass `--aot-experimental` with `--target <TRIPLE>`",
+        ));
+    }
+    if aot_experimental || !target.is_host() {
+        Ok(BuildMode::StandaloneAot)
+    } else {
+        Ok(BuildMode::JitOnCall)
     }
 }
 
@@ -214,7 +196,7 @@ pub(crate) fn command(
     let mut packages = Vec::new_in(cx.frame());
     let flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
-    let target = parse_build_target(flags.target)?;
+    let target = flags.target_triple()?;
     let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
@@ -239,9 +221,9 @@ pub(crate) fn command(
     let status_every = flags.status_every.map(|s| core::time::Duration::from_secs(u64::from(s.get())));
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, status_every.is_some())?;
     let line = crate::run_line::LineOpts { live: line.live && !flags.quiet, ..line };
-    let profile_tag = match target {
-        BuildTarget::Native if flags.aot_experimental => "aot",
-        BuildTarget::Native => "jit",
+    let profile_tag = match mode {
+        BuildMode::StandaloneAot => "aot",
+        BuildMode::JitOnCall => "jit",
     };
     let init_target_name = select.bin.or(select.package);
     let lined = crate::run_line::watched_build(cx, err, clock, line, status_every, flags.quiet, |watch, bg| {
@@ -439,7 +421,7 @@ fn export_program<'f>(
     picked: &run_package::Program<'f>,
     fs: &Fs,
     output_flag: Option<&str>,
-    _target: BuildTarget,
+    target: TargetTriple,
     opt_all: bool,
     pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
@@ -447,8 +429,15 @@ fn export_program<'f>(
     watch: &(dyn blaze_screen::Watch + Sync),
 ) -> Result<ExportSummary<'f>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
-    let Some(platform) = host_platform() else {
-        return Err(box_err(ExportCliError::UnsupportedHost, heap));
+    let link_platform = crate::native_image::link_platform(target);
+    let Some(platform) = link_platform.export_platform() else {
+        return Err(box_err(
+            ExportCliError::UnsupportedTarget {
+                triple: target.as_str(),
+                format: link_platform.object_format().as_str(),
+            },
+            heap,
+        ));
     };
     let output_path: &'f str = match output_flag {
         Some(path) => frame.alloc_str(path),
@@ -499,7 +488,7 @@ fn export_program<'f>(
     phases.mark_cx(cx, "export_body_ids", frame);
     let cert = crate::engine_start::body_ids_cert(standing.root, standing.scope);
     let workspace_id = crate::engine_start::workspace_anchor_id(list, heap.alloc());
-    let build_shape = build_program_shape(picked, workspace_id, list.key(at));
+    let build_shape = build_program_shape_for_target(picked, workspace_id, list.key(at), target);
     let ids_table = blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0);
     let today = crate::start_list::Today {
         certificate: crate::start_list::Certificate::of_answer(&standing),
@@ -517,7 +506,15 @@ fn export_program<'f>(
         blaze_manifest::layout::panic::ProfilePanic::Unwind => Panic::Unwind,
         blaze_manifest::layout::panic::ProfilePanic::Abort => Panic::Abort,
     };
-    let isa = crate::run_parent::isa().map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
+    let Some(isa) = target.emit_isa() else {
+        return Err(box_err(
+            ExportCliError::UnsupportedTargetCodegen {
+                triple: target.as_str(),
+                abi: target.abi().as_str(),
+            },
+            heap,
+        ));
+    };
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
     let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, isa)
         .map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
