@@ -48,6 +48,7 @@ mod lints;
 mod live_slot;
 mod macro_files;
 mod macros;
+mod mcp_command;
 mod probe_checker;
 mod proc_callers;
 mod proc_env;
@@ -1576,7 +1577,7 @@ fn command(
         return Err(parse_error_to_cli(cli_err));
     };
     #[cfg(windows)]
-    if !matches!(spec.name, "__complete" | "rpc" | "toolchain") {
+    if !matches!(spec.name, "__complete" | "rpc" | "mcp" | "toolchain") {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
     if !matches!(spec.name, "warm-toolchain" | "__complete")
@@ -1639,6 +1640,7 @@ fn command(
         "query" => query_command::command(cx, args, fs, out, heap),
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "mcp" => mcp_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
         "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
         "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
@@ -1673,8 +1675,46 @@ const MAX_RPC_INPUT_BYTES: usize = 1024 * 1024;
 /// Maximum captured stdout/stderr bytes per `blaze rpc` invocation (16 MiB, rule 18).
 const MAX_RPC_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
-struct RpcCaptureSink {
-    buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+pub(crate) struct RpcCaptureSink {
+    pub(crate) buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+}
+
+pub(crate) struct CapturePair {
+    out_buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+    err_buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+    pub(crate) out: Out,
+    pub(crate) err: Out,
+}
+
+impl CapturePair {
+    pub(crate) fn new(heap: &'static blaze_own::Heap) -> Self {
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+        let err_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+        let out = Out::with_sink_in(
+            bstd::out::Stream::Out,
+            bstd::term::Tty::NotTerminal,
+            RpcCaptureSink { buf: std::sync::Arc::clone(&out_buf) },
+            heap.shared(),
+        );
+        let err = Out::with_sink_in(
+            bstd::out::Stream::Err,
+            bstd::term::Tty::NotTerminal,
+            RpcCaptureSink { buf: std::sync::Arc::clone(&err_buf) },
+            heap.shared(),
+        );
+        Self { out_buf, err_buf, out, err }
+    }
+
+    pub(crate) fn take_strings<'a>(
+        &self,
+        alloc: blaze_own::Alloc<'a>,
+    ) -> (blaze_own::String<blaze_own::Alloc<'a>>, blaze_own::String<blaze_own::Alloc<'a>>) {
+        let out_g = self.out_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&out_g), alloc);
+        let err_g = self.err_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let err_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&err_g), alloc);
+        (out_s, err_s)
+    }
 }
 
 impl bstd::out::OutSink for RpcCaptureSink {
@@ -2187,60 +2227,77 @@ fn rpc_execute_json(
             return emit_rpc_error(cx, out, "decode_schema", msg.as_str(), path, Vec::new_in(alloc), alloc);
         }
     };
-    let plan = match rpc_plan(&request, alloc) {
+    let (status, response) = rpc_execute_request(cx, &request, fs, env, net, host, clock, rng, phases, heap, alloc);
+    let encoded = blaze_api::encode_response_json(&response, alloc);
+    out.line(cx, encoded.as_str())?;
+    Ok(status)
+}
+
+/// Executes a decoded canonical [`blaze_api::Request`] directly in-process and returns the
+/// command exit status alongside the structured [`blaze_api::Response`].
+///
+/// Shared by both `blaze rpc` and `blaze mcp` (`blaze_rpc` tool) — zero subprocess spawning.
+#[expect(clippy::too_many_arguments, reason = "in-process rpc executor: each argument one specific capability")]
+pub(crate) fn rpc_execute_request<'a>(
+    cx: &Cx,
+    request: &blaze_api::ARequest<'a>,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    alloc: blaze_own::Alloc<'a>,
+) -> (Status, blaze_api::AResponse<'a>) {
+    let frame = cx.frame();
+    let plan = match rpc_plan(request, alloc) {
         Ok(plan) => plan,
         Err(error) => {
-            return emit_rpc_error(cx, out, error.code, error.message, error.path, Vec::new_in(alloc), alloc);
+            return (
+                Status::FAILED,
+                blaze_api::Response::Err {
+                    error: blaze_api::ResponseError {
+                        code: blaze_own::String::from_str_in(error.code, alloc),
+                        message: blaze_own::String::from_str_in(error.message, alloc),
+                        path: error.path.map(|p| blaze_own::String::from_str_in(p, alloc)),
+                    },
+                    diagnostics: Vec::new_in(alloc),
+                },
+            );
         }
     };
-    let out_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
-    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
-    let cap_out = Out::with_sink_in(
-        bstd::out::Stream::Out,
-        bstd::term::Tty::NotTerminal,
-        RpcCaptureSink { buf: std::sync::Arc::clone(&out_buf) },
-        heap.shared(),
-    );
-    let cap_err = Out::with_sink_in(
-        bstd::out::Stream::Err,
-        bstd::term::Tty::NotTerminal,
-        RpcCaptureSink { buf: std::sync::Arc::clone(&err_buf) },
-        heap.shared(),
-    );
+    let capture = CapturePair::new(heap);
+    let cap_out = &capture.out;
+    let cap_err = &capture.err;
     let arg_list = bstd::args::ArgList::from_slices_in(plan.argv.as_slice(), heap.shared());
     let synthetic_args = Args::from_list(arg_list);
     let started = phases.now();
     let outcome: Result<Status, CliError> = match plan.kind {
         RpcDispatchKind::Check => {
-            check_command::run(cx, &synthetic_args, fs, env, net, host, clock, rng, &cap_out, &cap_err, phases, heap)
+            check_command::run(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap)
         }
         RpcDispatchKind::Build => {
-            build::command(cx, &synthetic_args, fs, env, net, host, clock, rng, &cap_out, &cap_err, phases, heap)
+            build::command(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap)
         }
         RpcDispatchKind::Run => {
-            engine_start::command(cx, &synthetic_args, fs, env, net, host, clock, rng, &cap_out, &cap_err, phases, heap, Command::Run)
+            engine_start::command(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap, Command::Run)
         }
         RpcDispatchKind::Test => {
-            engine_start::command(cx, &synthetic_args, fs, env, net, host, clock, rng, &cap_out, &cap_err, phases, heap, Command::Test)
+            engine_start::command(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap, Command::Test)
         }
         RpcDispatchKind::WhyDirect(query) => {
             run_package::locate(cx, fs, &checkout::Checkout::Here, frame).and_then(|located| {
-                Ok(engine_why::query_causal(cx, &located.root, query, &cap_out)?.unwrap_or(Status::FAILED))
+                Ok(engine_why::query_causal(cx, &located.root, query, cap_out)?.unwrap_or(Status::FAILED))
             })
         }
         RpcDispatchKind::WhyTarget => {
-            engine_check::why(cx, &synthetic_args, fs, env, net, host, clock, rng, &cap_out, &cap_err, phases, heap)
+            engine_check::why(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap)
         }
     };
     let wall_ms = phases.since(started) / 1_000_000;
-    let captured_out = out_buf
-        .lock()
-        .map(|g| std::string::String::from_utf8_lossy(&g).into_owned())
-        .unwrap_or_default();
-    let captured_err = err_buf
-        .lock()
-        .map(|g| std::string::String::from_utf8_lossy(&g).into_owned())
-        .unwrap_or_default();
+    let (captured_out, captured_err) = capture.take_strings(alloc);
     let diag_source = match plan.kind {
         RpcDispatchKind::Build | RpcDispatchKind::Run => captured_err.as_str(),
         RpcDispatchKind::Check
@@ -2282,15 +2339,23 @@ fn rpc_execute_json(
                 tab,
                 stats,
             };
-            let encoded = blaze_api::encode_response_json(&response, alloc);
-            out.line(cx, encoded.as_str())?;
-            Ok(status)
+            (status, response)
         }
         Err(error) => {
             let msg = bstd::mem::format_in!(frame, "{error}");
             let code = rpc_error_code(&error);
             bstd::error::ignored(error, Ignore::SaidInRpc);
-            emit_rpc_error(cx, out, code, msg.as_str(), None, diagnostics, alloc)
+            (
+                Status::FAILED,
+                blaze_api::Response::Err {
+                    error: blaze_api::ResponseError {
+                        code: blaze_own::String::from_str_in(code, alloc),
+                        message: blaze_own::String::from_str_in(msg.as_str(), alloc),
+                        path: None,
+                    },
+                    diagnostics,
+                },
+            )
         }
     }
 }

@@ -42,7 +42,6 @@ blaze-mcp	1
 blaze-parquet	1
 blaze-proc-macro	2
 blaze-project-ruby	2
-blaze-real	2
 blaze-report	1
 blaze-script	7
 blaze-sh	19

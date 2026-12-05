@@ -122,7 +122,6 @@ blaze-mem	12	23	39	55	141
 blaze-memchr	0	0	3	4	0
 blaze-meter	11	0	23	49	43
 blaze-native	7	2	46	22	31
-blaze-native-macro	5	0	34	26	28
 blaze-new	2	0	5	43	7
 blaze-own	25	82	42	114	466
 blaze-parquet	1	0	18	9	5
@@ -135,10 +134,8 @@ blaze-proc-macro	48	6	161	1178	197
 blaze-producers	1	0	4	13	4
 blaze-project	1	0	9	3	4
 blaze-project-ruby	0	0	5	0	0
-blaze-project-rust	0	0	2	0	0
 blaze-queue	0	4	1	1	14
 blaze-radix	0	1	1	0	5
-blaze-real	2	0	5	394	6
 blaze-reclaim	0	0	2	1	0
 blaze-record	4	0	15	6	15
 blaze-remote	44	7	152	221	182

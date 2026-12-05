@@ -4,9 +4,9 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
 //! (`BrandedAlloc` / `UnmanagedVec` / `UnmanagedString` / `DropWith`).
 //!
-//! - [`Projection`]: Trait implemented by any projection crate (`blaze-project-rust`,
-//!   `blaze-project-ruby`, future Python/TS/docs projections) to render immutable snapshots and
-//!   semantic diffs into deterministic virtual trees.
+//! - [`Projection`]: Trait implemented by any projection crate (`blaze-project-ruby`,
+//!   future language/docs projections) to render immutable snapshots and semantic diffs into
+//!   deterministic virtual trees.
 //! - [`ProjectedFile<'id>`] & [`ProjectedTree<'id>`]: Single-arena packed output tree (all file
 //!   paths in one `path_arena`, all file bytes in one `content_arena` — zero per-file heap
 //!   allocations!).
@@ -568,8 +568,8 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ProjectedTree
 // 3. Language-Agnostic `Projection` Trait
 // ---------------------------------------------------------------------------
 
-/// Language-agnostic projection trait implemented by projection crates (`blaze-project-rust`,
-/// `blaze-project-ruby`, or any third-party projection crate).
+/// Language-agnostic projection trait implemented by projection crates (`blaze-project-ruby`,
+/// or any third-party projection crate).
 pub trait Projection {
     /// Short stable identifier for this projection (e.g. `"rust"`, `"ruby"`).
     fn name(&self) -> &'static str;

@@ -54,7 +54,7 @@ Nothing else drops one.
   `#![deny(blaze::discarded_error)]`.
 - **The ratchet:** `tools/ratchets/discarded-errors.txt` holds a per-crate count of the lint's
   findings outside test code. A crate with no row is held to 0. The count only falls, through
-  `scripts/src/bin/discarded.rs` (check / write / findings / selftest).
+  `scripts/src/bin/lint_ratchet.rs` (`suite: "discarded"`, check / write / findings / selftest).
 - **The proof crate:** blaze-cas is ported. Its error enums carry `#[blaze::must_handle]` (inert
   until the checker), and its root denies the lint. Integer conversions that hid an error behind
   `unwrap_or(MAX)` became blaze-int's named ones: `saturate`, `widen_to`, `truncate_to`,

@@ -25,8 +25,7 @@ counting a site the prover shows dead or shows cannot fail: `v[i]` under `if i <
 
 **Where it stands.** The macro is in `library/core/src/blaze.rs`. The check, the prover and
 their tests were in blaze-lints and hir-ty-pure, both deleted with the old front end; on the new
-layer none is built, and the macro is not expanded (probe
-`crates/blaze-real/extensions/a_unreachable.rs`, [extensions](extensions.md)). The paths below
+layer none is built, and the macro is not expanded ([extensions](extensions.md)). The paths below
 name where each piece lived.
 
 ## What it is

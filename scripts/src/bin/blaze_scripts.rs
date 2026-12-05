@@ -1,12 +1,12 @@
-//! blaze-scripts: single multicall binary dispatching all 28 gate scripts (`tools/gate.txt`).
+//! blaze-scripts: single multicall binary dispatching all 27 gate scripts (`tools/gate.txt`).
 //!
-//! Why: building 28 standalone AOT binaries in CI recompiled the shared `scripts` dependency graph
-//! 28 times (~65 min cold). Compiling one multicall binary and symlinking each script name to
+//! Why: building 27 standalone AOT binaries in CI recompiled the shared `scripts` dependency graph
+//! 27 times (~65 min cold). Compiling one multicall binary and symlinking each script name to
 //! `blaze-scripts` cuts cold CI builds by ~20x while preserving `blaze run -p scripts --bin <name>`
 //! and `$BLAZE_SCRIPTS/<name>` transparently with zero code duplication.
 //!
 //! Invocation:
-//! - Via symlink whose basename matches one of the 28 scripts (e.g. `$BLAZE_SCRIPTS/docs check`):
+//! - Via symlink whose basename matches one of the 27 scripts (e.g. `$BLAZE_SCRIPTS/docs check`):
 //!   dispatches directly to that script with `argv[1..]`.
 //! - Directly as `blaze-scripts <name> [args...]`: dispatches to `<name>` with `argv[2..]`.
 //! - Any unknown name exits 1 listing all supported scripts (no silent fallback).
@@ -21,8 +21,6 @@ mod casts;
 mod changed;
 #[path = "clones.rs"]
 mod clones;
-#[path = "discarded.rs"]
-mod discarded;
 #[path = "docs.rs"]
 mod docs;
 #[path = "domains.rs"]
@@ -43,6 +41,8 @@ mod kb;
 mod layouts;
 #[path = "lean_gate.rs"]
 mod lean_gate;
+#[path = "lint_ratchet.rs"]
+mod lint_ratchet;
 #[path = "lint_table.rs"]
 mod lint_table;
 #[path = "magic.rs"]
@@ -57,8 +57,6 @@ mod rules;
 mod rustcsites;
 #[path = "shaders.rs"]
 mod shaders;
-#[path = "spelling.rs"]
-mod spelling;
 #[path = "stops.rs"]
 mod stops;
 #[path = "sys_imports.rs"]
@@ -70,14 +68,13 @@ mod untyped;
 
 type Entry = fn(&[String]);
 
-/// All 28 gate scripts in sorted order (mirrors `.github/actions/script/bins.sh scripts`).
+/// All 27 gate scripts in sorted order (mirrors `.github/actions/script/bins.sh scripts`).
 const SCRIPTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),
     ("casts", casts::run_cli),
     ("changed", changed::run_cli),
     ("clones", clones::run_cli),
-    ("discarded", discarded::run_cli),
     ("docs", docs::run_cli),
     ("domains", domains::run_cli),
     ("dups", dups::run_cli),
@@ -88,6 +85,7 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("kb", kb::run_cli),
     ("layouts", layouts::run_cli),
     ("lean_gate", lean_gate::run_cli),
+    ("lint_ratchet", lint_ratchet::run_cli),
     ("lint_table", lint_table::run_cli),
     ("magic", magic::run_cli),
     ("reality", reality::run_cli),
@@ -95,7 +93,6 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("rules", rules::run_cli),
     ("rustcsites", rustcsites::run_cli),
     ("shaders", shaders::run_cli),
-    ("spelling", spelling::run_cli),
     ("stops", stops::run_cli),
     ("sys_imports", sys_imports::run_cli),
     ("thirdparty", thirdparty::run_cli),
@@ -174,7 +171,7 @@ mod tests {
 
     #[test]
     fn scripts_table_is_sorted_unique_and_complete() {
-        assert_eq!(SCRIPTS.len(), 28);
+        assert_eq!(SCRIPTS.len(), 27);
         for pair in SCRIPTS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "SCRIPTS must be strictly sorted: {} >= {}", pair[0].0, pair[1].0);
         }

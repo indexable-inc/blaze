@@ -370,8 +370,6 @@ crates/blaze-item-merkle/src/node.rs	NODE_MAGIC	none
 crates/blaze-item-merkle/src/node.rs	NODE_VERSION	none
 crates/blaze-item-merkle/src/tree.rs	TREE_MAGIC	none
 crates/blaze-item-merkle/src/tree.rs	TREE_VERSION	none
-crates/blaze-native-macro/src/abi.rs	HOST_ABI_VERSION	not persisted: in-process native proc-macro host ABI version
-crates/blaze-native-macro/src/abi.rs	MODULE_MAGIC	not persisted: in-process native proc-macro module descriptor magic
 crates/blaze-body-eval/src/bzcv.rs	BZCV_MAGIC	none
 crates/blaze-body-eval/src/bzcv.rs	BZCV_VERSION	none
 crates/blaze-body/src/code.rs	FORMAT_ARGS	none
@@ -457,8 +455,6 @@ crates/blaze-std/src/storage.rs	PAGE_MAGIC	none
 crates/blaze-std/src/storage.rs	PAGE_TRAILER_MAGIC	none
 crates/blaze-audit/src/batteries.rs	BATTERY_REPORT_VERSION	none
 crates/blaze-cli-spec/src/blaze_app.rs	TOP_FORMAT_VALUES	not persisted: CLI flag value choices
-crates/blaze-layout-table/src/ane.rs	MIXED_SCHEMA	not persisted: in-memory test TableSchema fixture
-crates/blaze-layout-table/src/ane.rs	PARTICLE_SCHEMA	not persisted: in-memory test TableSchema fixture
 crates/blaze-lint/src/sequences.rs	W_FORMAT	not persisted: interned identifier word for lint matching
 crates/blaze-pqc/src/channel.rs	CHANNEL_MAGIC	not persisted: ephemeral wire handshake magic
 crates/blaze-pqc/src/channel.rs	CHANNEL_VERSION	not persisted: ephemeral wire handshake version

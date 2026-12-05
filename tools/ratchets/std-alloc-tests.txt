@@ -169,4 +169,3 @@ blaze-build: its native tests run the machine code it built, on this machine (D7
 blaze-emit: its native tests run the machine code it emitted, on this machine (D72: built machine code run natively)
 blaze-ladder: its censuses build the real projects from their checkouts and the toolchain on disk (D72)
 blaze-proc-macro: native_sandbox's hostile tests probe the operating system's sandbox itself (D72); the exception is the crate's, so its other tests are held by review until it is split by file
-blaze-real: its censuses read the real projects from their checkouts and the toolchain on disk (D72)

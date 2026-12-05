@@ -29,7 +29,6 @@ blaze-mcp	1
 blaze-new	3
 blaze-paths	3
 blaze-proc-macro	23
-blaze-real	24
 blaze-report	1
 blaze-run	1
 blaze-scope	25
@@ -39,7 +38,7 @@ blaze-shell	34
 blaze-sim	4
 blaze-std	5
 blaze-unit-graph	2
-blaze-world	13
+blaze-world	12
 harness	21
 harness-native	3
 harness-native-flecs	1

@@ -586,6 +586,7 @@ dependencies = [
  "blaze-comptime",
  "blaze-comptime-sys",
  "blaze-core",
+ "blaze-data",
  "blaze-deflate",
  "blaze-drive",
  "blaze-emit",
@@ -609,6 +610,7 @@ dependencies = [
  "blaze-lint",
  "blaze-lir",
  "blaze-manifest",
+ "blaze-mcp",
  "blaze-mem",
  "blaze-meter",
  "blaze-native",
@@ -617,6 +619,7 @@ dependencies = [
  "blaze-proc-macro",
  "blaze-producers",
  "blaze-remote",
+ "blaze-repl",
  "blaze-report",
  "blaze-run",
  "blaze-scope",
@@ -1392,13 +1395,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-layout-table"
-version = "0.0.0"
-dependencies = [
- "blaze-own",
-]
-
-[[package]]
 name = "blaze-leb128"
 version = "0.0.0"
 dependencies = [
@@ -1567,16 +1563,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-native-macro"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-id",
- "blaze-own",
- "blaze-sim",
-]
-
-[[package]]
 name = "blaze-new"
 version = "0.0.0"
 dependencies = [
@@ -1718,19 +1704,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-project-rust"
-version = "0.0.0"
-dependencies = [
- "blaze-code-db",
- "blaze-id",
- "blaze-item-merkle",
- "blaze-own",
- "blaze-project",
- "blaze-std",
- "blaze-surface",
-]
-
-[[package]]
 name = "blaze-query"
 version = "0.0.0"
 
@@ -1750,34 +1723,6 @@ dependencies = [
  "blaze-alloc-count",
  "blaze-rng",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-real"
-version = "0.0.0"
-dependencies = [
- "blaze-build-script",
- "blaze-expand",
- "blaze-fetch",
- "blaze-file-items",
- "blaze-hex",
- "blaze-id",
- "blaze-ladder",
- "blaze-lex",
- "blaze-lint",
- "blaze-lower",
- "blaze-manifest",
- "blaze-mem",
- "blaze-own",
- "blaze-paths",
- "blaze-proc-macro",
- "blaze-scope",
- "blaze-surface",
- "blaze-toolchain",
- "blaze-typeck",
- "blaze-unit-graph",
- "blaze-world",
- "edition",
 ]
 
 [[package]]
