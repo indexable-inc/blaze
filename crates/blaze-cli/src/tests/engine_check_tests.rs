@@ -1862,7 +1862,12 @@ fn names_reads_of_bodies(io: &Io) -> (std::vec::Vec<std::string::String>, [u32; 
 fn adding_a_private_fn_rechecks_one_body() {
     let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
     eight_fns(&io);
-    let (_, first) = engine_from(&io, 2, false);
+    let cells_run = |io: &Io| {
+        let mut options = opts(io, 2, false);
+        options.scope_reads = crate::engine_scope_reads::ScopeReadsAs::Cells;
+        engine_opts(io, options)
+    };
+    let (_, first) = cells_run(&io);
     println!("the first request: {}, status {}, bodies {:?}", entries(&first), first.status.0, first.bodies);
     // (Its status is 3 with no note: "NOT checked: borrows" while borrows stay notes.)
     assert_eq!(first.bodies.1, 8, "eight bodies checked clean: {:?}", first.bodies);
@@ -1883,7 +1888,7 @@ fn adding_a_private_fn_rechecks_one_body() {
     // `new` of them new; `exact`, when given, is the whole Bodies list by cause.
     let edit = |what: &str, path: &str, text: &str, by_names: Option<u32>, new: u32, exact: Option<&[(&'static str, Option<blaze_drive::Kind>, u32)]>, certify: bool| -> engine_check::Checked {
         write(&io, path, text);
-        let (_, checked) = engine_from(&io, 2, false);
+        let (_, checked) = cells_run(&io);
         println!("{what}: {}", entries(&checked));
         assert_eq!(stage(&checked, blaze_engine::Stage::Outlines), 1, "{what}: its file's outline: {}", entries(&checked));
         assert!(stage(&checked, blaze_engine::Stage::Names) >= 1, "{what}: the crate's names: {}", entries(&checked));
@@ -1902,7 +1907,7 @@ fn adding_a_private_fn_rechecks_one_body() {
             assert_eq!(got, exact, "{what}: the bodies entered, by cause: {}", entries(&checked));
         }
         if certify {
-            let (_, again) = engine_from(&io, 2, false);
+            let (_, again) = cells_run(&io);
             assert!(again.certified && again.entered == 0, "nothing changed after {what}: the certificate; {}", entries(&again));
         }
         checked
@@ -1931,6 +1936,55 @@ fn adding_a_private_fn_rechecks_one_body() {
     let checked = edit("a pub fn renamed", "src/stats.rs", &format!("{renamed}\npub fn unused() -> u32 {{\n    9\n}}\n"), None, 2, None, false);
     let entered: u32 = bodies(&checked).iter().filter(|(cause, _, _)| *cause != "new").map(|(_, _, n)| *n).sum();
     assert!(entered >= 3, "a pub fn renamed: its three callers entered: {}", entries(&checked));
+}
+
+/// Companion regression test for default `ScopeReadsAs::Interface` (`ModNames` + 128-bit
+/// `ModBloom`): proves `EvalReadError::place` projects `InterfaceCell`s matching
+/// `BodyReadKeyer::key` (shadowing a glob import MUST wake `side`, zero false negatives) and
+/// structural-only `NameCell::Module` reads emit `ModBloom(0)` (so unrelated additions filter
+/// cleanly instead of waking every reader).
+#[test]
+fn engine_check_interface_scope_reads_wakes_shadowed_glob_and_filters_unrelated_adds() {
+    let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
+    eight_fns(&io);
+    let (_, first) = engine_from(&io, 2, false);
+    assert_eq!(first.bodies.1, 8, "eight bodies checked clean: {:?}", first.bodies);
+    let (bad, counts) = names_reads_of_bodies(&io);
+    assert!(bad.is_empty(), "interface names reads must all be defined or absent:\n{}", bad.join("\n"));
+    assert!(counts[0] > 0, "no body read a defined interface cell: {counts:?}");
+
+    let moved_bodies = |checked: &engine_check::Checked| -> u32 {
+        checked
+            .because
+            .iter()
+            .filter(|(group, _)| group.stage == blaze_engine::Stage::Bodies && group.cause == "read moved")
+            .map(|(_, count)| *count)
+            .sum()
+    };
+    let geom = "use crate::stats::*;\n\npub fn area(w: u32, h: u32) -> u32 {\n    scale(w) * h\n}\n\nfn scale(x: u32) -> u32 {\n    x + crate::stats::total(0, 0)\n}\n\npub fn side() -> u32 {\n    total(1, 1)\n}\n";
+    let stats = "pub fn total(a: u32, b: u32) -> u32 {\n    a + b\n}\n\npub fn mean(a: u32, b: u32) -> u32 {\n    total(a, b) / 2\n}\n\npub fn spread() -> u32 {\n    crate::geom::side() + 1\n}\n";
+
+    // Unrelated private fn in `geom`: 0 existing bodies entered (Bloom filters all 3 existing `geom` bodies).
+    write(&io, "src/geom.rs", &format!("{geom}\nfn extra() -> u32 {{\n    7\n}}\n"));
+    let (_, priv_add) = engine_from(&io, 2, false);
+    assert_eq!(moved_bodies(&priv_add), 0, "private fn added must wake 0 existing bodies: {}", entries(&priv_add));
+
+    // Unrelated pub fn in `stats`: structural-only readers (`extra`, `spread`) get `ModBloom(0)`
+    // and are skipped, waking strictly fewer than all 9 existing `stats` readers (< 18 rows).
+    write(&io, "src/stats.rs", &format!("{stats}\npub fn unused() -> u32 {{\n    9\n}}\n"));
+    let (_, pub_add) = engine_from(&io, 2, false);
+    assert!(moved_bodies(&pub_add) <= 4, "unrelated pub fn must filter non-matching & structural-only readers: {}", entries(&pub_add));
+
+    // Soundness control (Bug 3A): shadowing `total` in `geom` MUST wake `side` (`read moved` > 0).
+    write(&io, "src/geom.rs", &format!("use crate::stats::mean as total;\n{geom}\nfn extra() -> u32 {{\n    7\n}}\n"));
+    let (_, shadow) = engine_from(&io, 2, false);
+    assert!(moved_bodies(&shadow) >= 2, "shadowing glob's `total` must wake `side` (lib + test): {}", entries(&shadow));
+
+    // Soundness control: renaming `total` -> `sum` MUST wake all callers.
+    let renamed = stats.replace("pub fn total(", "pub fn sum(");
+    write(&io, "src/stats.rs", &format!("{renamed}\npub fn unused() -> u32 {{\n    9\n}}\n"));
+    let (_, rename_checked) = engine_from(&io, 2, false);
+    assert!(moved_bodies(&rename_checked) >= 6, "renaming `total` must wake its callers: {}", entries(&rename_checked));
 }
 
 /// Three members in a chain: `c` reads `b`, `b` reads `a`.

@@ -107,6 +107,10 @@ pub(crate) struct Record<A: Allocator + Copy> {
     /// expansion_records.rs). In `Global` with the handed payload they were made beside, moved
     /// with it ([`Record::into_held`]) and freed with it ([`Record::release_handed`]).
     pub(crate) extras: Extras,
+    /// Content-addressed sidecar records owned by the task and pinned beside it via `index_beside`
+    /// (D189 `HeldBodiesRecord`, `TreeRecord`, `MacroEffect`-enriched `ItemsRecord`), kept apart
+    /// from [`Record::extras`] so macro-expansion accounting (`ExtraLine`) counts only expansions.
+    pub(crate) sidecars: Vec<(ContentId, Vec<u8, Global>), Global>,
 }
 
 /// A task's records beside its own ([`Record::extras`]): each distinct one once, sorted by key,
@@ -212,6 +216,7 @@ impl<A: Allocator + Copy> Record<A> {
             body_facts: Vec::new_in(alloc),
             covered: Vec::new_in(alloc),
             extras: Extras::none(),
+            sidecars: Vec::new_in(Global),
         }
     }
 
@@ -248,6 +253,15 @@ impl<A: Allocator + Copy> Record<A> {
             body_facts: copied_in(&self.body_facts, frame)?,
             covered: copied_in(&self.covered, frame)?,
             extras: self.extras.copied(),
+            sidecars: {
+                let mut copied = Vec::with_capacity_in(self.sidecars.len(), Global);
+                for (key, bytes) in self.sidecars.iter() {
+                    let mut copy = Vec::with_capacity_in(bytes.len(), Global);
+                    copy.extend_from_slice(bytes);
+                    copied.push((*key, copy));
+                }
+                copied
+            },
         })
     }
 
@@ -279,7 +293,9 @@ impl<A: Allocator + Copy> Record<A> {
     /// later [`Record::payload_bytes`] is refused ([`InputWhy::Released`]).
     pub(crate) fn release_handed(&mut self) -> usize {
         let extras = self.release_extras();
+        let sidecars = self.release_sidecars();
         extras
+            + sidecars
             + match core::mem::replace(&mut self.handed, Handed::None) {
                 Handed::Kept(bytes) => {
                     let len = bytes.len();
@@ -312,6 +328,16 @@ impl<A: Allocator + Copy> Record<A> {
         let bytes = self.extras.bytes();
         self.extras.records = Vec::new_in(Global);
         self.extras.released = Some(bytes);
+        bytes
+    }
+
+    /// The sidecar records freed once put (rule 51): how many bytes went.
+    fn release_sidecars(&mut self) -> usize {
+        if self.sidecars.is_empty() {
+            return 0;
+        }
+        let bytes: usize = self.sidecars.iter().map(|(_, b)| b.len()).sum();
+        self.sidecars = Vec::new_in(Global);
         bytes
     }
 
@@ -352,6 +378,7 @@ impl Record<Global> {
             body_facts: Vec::new_in(frame), // Sealed in the worker's payload.
             covered: copied_in(&self.covered, frame)?,
             extras: self.extras,
+            sidecars: self.sidecars,
         })
     }
 }
@@ -1020,7 +1047,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             Ok(Ok(Record {
                 name: job.name, out, parts, findings, messages, payload, handed: Handed::None, paths, path_bytes,
                 reads: Vec::new_in(held), cells: Vec::new_in(held), body_facts: Vec::new_in(held),
-                covered: Vec::new_in(held), extras: Extras::none(),
+                covered: Vec::new_in(held), extras: Extras::none(), sidecars: Vec::new_in(Global),
             }))
         }
     }

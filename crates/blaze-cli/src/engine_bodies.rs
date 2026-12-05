@@ -9728,6 +9728,23 @@ impl<'g, 'ga, 'fs, 't, 'n, 'a, 'w> BodyReadKeyer<'g, 'ga, 'fs, 't, 'n, 'a, 'w> {
     }
 }
 
+/// Single source of truth for projecting a `TableRead::Names` cell onto its `InterfaceCell`
+/// under `ScopeReadsAs::Interface` (Rule 30): used both at recording time (`BodyReadKeyer::key`,
+/// where `Recorder` deduplicates by `PlacedCell`) and at placement time (`EvalReadError::place`)
+/// so the placed `CellId` matches the deduplication key and `collect_mod_blooms`.
+fn project_interface_read(id: &mut CellId, read: TableRead, interface_own: Option<[u8; 8]>) {
+    if let (Some(own_prefix), TableRead::Names(cell)) = (interface_own, read)
+        && !matches!(
+            cell,
+            blaze_scope::names_cells::NameCell::Root { .. }
+                | blaze_scope::names_cells::NameCell::Files { .. }
+        )
+        && let Some(projected) = crate::engine_scope_reads::project_interface_cell(own_prefix, cell)
+    {
+        id.cell = projected;
+    }
+}
+
 impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
     fn keeps_item_keys(&self) -> bool {
         // When frozen crates exist in this stretch, intercept `Head`/`Signature`/`Text`/`File`
@@ -9760,16 +9777,7 @@ impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
             return Ok(None);
         }
         let Some(mut id) = self.ids.borrow_mut().id(read)? else { return Ok(None) };
-        if let (Some(own_prefix), TableRead::Names(cell)) = (self.interface_own, read)
-            && !matches!(
-                cell,
-                blaze_scope::names_cells::NameCell::Root { .. }
-                    | blaze_scope::names_cells::NameCell::Files { .. }
-            )
-            && let Some(projected) = crate::engine_scope_reads::project_interface_cell(own_prefix, cell)
-        {
-            id.cell = projected;
-        }
+        project_interface_read(&mut id, read, self.interface_own);
         let mut id = self.grains.place(id, self.fine_buckets);
         if !self.fine_buckets
             && id.of.kind == Kind::ImplBucket
@@ -11292,6 +11300,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), w);
         let impl_widener = core::cell::RefCell::new(ImplBucketWidener::new(own_tables, w));
         if let Some(active) = recording.as_ref() {
+            active.clear_mod_blooms();
             if !one.items.is_empty()
                 && let Some(preplaced) = preplaced_front.as_deref()
             {
@@ -11299,7 +11308,6 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 active.mark_front_seeded();
                 frozen_seen.copy_from(&preplaced_frozen);
             }
-            active.clear_mod_blooms();
         }
         // Keep the include log until publication: a frame can fill after the last include
         // and before the row's reads have been copied out.
@@ -11338,6 +11346,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             // the task's one result: its reads the union, its verdict the digest of theirs.
             let mut whole = Hasher::new(ENTRY_DOMAIN);
             let mut reads = blaze_own::AVec::new_in(w);
+            let mut structural_modules: blaze_own::AVec<'_, ItemKey> = blaze_own::AVec::new_in(w);
             let mut entry_consts = (one.items.len() > 1).then(|| DistinctIds::new_in(w));
             let mut encoding = blaze_own::AString::new_in(w);
             let offered_before = evaluated.tally().offered;
@@ -11467,7 +11476,15 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                         mem.allocating = "the recorded cell ID list";
                         reads.reserve(body.reads.len());
                         for &key in &body.reads {
-                            match EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets) {
+                            if interface_own.is_some()
+                                && let TableRead::Names(
+                                    blaze_scope::names_cells::NameCell::Module { module }
+                                    | blaze_scope::names_cells::NameCell::Textual { module },
+                                ) = key
+                            {
+                                structural_modules.push(module);
+                            }
+                            match EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets, interface_own) {
                                 Ok(Some(mut id)) => {
                                     if !shared.plants.fine_buckets && id.of.kind == Kind::ImplBucket && id.of.subject != ABSENT {
                                         let mut widener = impl_widener.borrow_mut();
@@ -11636,7 +11653,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                                 match active.keys() {
                                     Ok(keys) => {
                                         for &key in keys.iter() {
-                                            match EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets) {
+                                            match EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets, interface_own) {
                                                 Ok(Some(mut id)) => {
                                                     if !shared.plants.fine_buckets && id.of.kind == Kind::ImplBucket && id.of.subject != ABSENT && impl_widener.borrow().is_widened(id.of) {
                                                         id.cell = WHOLE;
@@ -11773,7 +11790,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             mem.allocating = "the constant evaluator's cell ID list";
             let index_reads = seed.map_or(0, |s| s.index_reads());
             let placed = if !scope_required {
-                eval.update(evaluated, index_reads, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets)
+                eval.update(evaluated, index_reads, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets, interface_own)
                     .map_err(|error| error.words(&group.crates.opened(shared.by_need, g), g))
             } else {
                 Ok(())
@@ -11976,7 +11993,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                     active.collect_semantic_deps(own_prefix, &mut semantic_deps);
                     let collected = {
                         let raw = active.mod_blooms();
-                        collect_mod_blooms(opened.records, own_prefix, &raw, Some(&frozen_scope), sc)
+                        collect_mod_blooms(opened.records, own_prefix, &raw, &structural_modules, Some(&frozen_scope), sc)
                     };
                     active.clear_mod_blooms();
                     collected
@@ -12456,6 +12473,7 @@ impl EvalReadError {
         subjects: &crate::engine_heads::Subjects,
         frozen: &FrozenScope<'_>,
         fine_buckets: bool,
+        interface_own: Option<[u8; 8]>,
     ) -> Result<Option<CellId>, Self> {
         if let Some(cell) = frozen.place_cell(key, fine_buckets) {
             return Ok(Some(cell));
@@ -12463,7 +12481,11 @@ impl EvalReadError {
         if key.is_source() {
             crate::engine_head_consts::source_read(records, subjects, key).map_err(Self::Text)
         } else {
-            memo.id(key).map_err(Self::Id)
+            let mut placed = memo.id(key).map_err(Self::Id)?;
+            if let Some(id) = placed.as_mut() {
+                project_interface_read(id, key, interface_own);
+            }
+            Ok(placed)
         }
     }
 
@@ -12480,6 +12502,7 @@ impl EvalReadError {
 }
 
 impl EvalReads<'_> {
+    #[expect(clippy::too_many_arguments, reason = "evaluator read placement shares EvalReadError::place context")]
     fn update<'n>(
         &mut self,
         evaluated: &Recorder<'_>,
@@ -12489,13 +12512,14 @@ impl EvalReads<'_> {
         subjects: &crate::engine_heads::Subjects,
         frozen: &FrozenScope<'_>,
         fine_buckets: bool,
+        interface_own: Option<[u8; 8]>,
     ) -> Result<(), EvalReadError> {
         let keys = evaluated.keys().map_err(EvalReadError::Full)?;
         if evaluated.tally().offered == index_reads {
             return Ok(());
         }
         for &key in &keys[self.placed..] {
-            self.ids.extend(EvalReadError::place(key, memo, records, subjects, frozen, fine_buckets)?);
+            self.ids.extend(EvalReadError::place(key, memo, records, subjects, frozen, fine_buckets, interface_own)?);
             self.placed += 1;
         }
         Ok(())
@@ -12734,22 +12758,32 @@ fn collect_mod_blooms<'n, 's, S: NamesSource<'n>>(
     records: S,
     own_prefix: [u8; 8],
     blooms: &[(ItemKey, u128)],
+    structural_modules: &[ItemKey],
     frozen: Option<&FrozenScope<'_>>,
     sc: &'s Frame,
 ) -> Vec<(CellId, blaze_engine::ModBloom), &'s Frame> {
-    let mut out = Vec::with_capacity_in(blooms.len(), sc);
-    for &(module, mask) in blooms {
-        if mask == 0 {
-            continue;
-        }
+    let mut out = Vec::with_capacity_in(blooms.len() + structural_modules.len(), sc);
+    let mut push_one = |module: ItemKey, mask: u128| {
         if frozen.is_some_and(|scope| scope.contains_prefix(module.crate_prefix())) {
-            continue;
+            return;
         }
-        let Some(krate) = records.crate_of(module) else { continue };
-        let Some(crate_key) = records.crate_key(krate) else { continue };
+        let Some(krate) = records.crate_of(module) else { return };
+        let Some(crate_key) = records.crate_key(krate) else { return };
         let of = blaze_drive::key::crate_scope_name(&crate_key);
         let cell = crate::engine_scope_reads::module_interface_cell(own_prefix, module);
         out.push((CellId { of, cell }, blaze_engine::ModBloom(mask)));
+    };
+    for &(module, mask) in blooms {
+        if mask != 0 {
+            push_one(module, mask);
+        }
+    }
+    // Structural-only module reads (`NameCell::Module` / `NameCell::Textual`, projected onto
+    // `ModNames`/`ModExports`) do not depend on unrelated non-trait bindings: emit `ModBloom(0)`
+    // so non-structural binding masks skip them (structural diffs omit `cell_masks` and still
+    // wake them unconditionally). Any binding lookup in the same module unions over `0`.
+    for &module in structural_modules {
+        push_one(module, 0);
     }
     out.sort_unstable_by_key(|&(cell, _)| cell);
     let mut write = 0usize;
@@ -14040,7 +14074,7 @@ mod worker_frame_caps_tests {
         recorder.binding(root_mod, Namespace::Types, "A");
         let body1_blooms = {
             let raw = recorder.mod_blooms();
-            collect_mod_blooms(&names, krate_key.prefix(), &raw, None, &sc)
+            collect_mod_blooms(&names, krate_key.prefix(), &raw, &[], None, &sc)
         };
         let bit_a = blaze_engine::ModBloom(name_bloom_bits(Namespace::Types, "A"));
         assert_eq!(body1_blooms.len(), 1);
@@ -14055,7 +14089,7 @@ mod worker_frame_caps_tests {
         recorder.binding(root_mod, Namespace::Values, "f");
         let body2_blooms = {
             let raw = recorder.mod_blooms();
-            collect_mod_blooms(&names, foreign_prefix, &raw, None, &sc)
+            collect_mod_blooms(&names, foreign_prefix, &raw, &[], None, &sc)
         };
         let bit_f = blaze_engine::ModBloom(name_bloom_bits(Namespace::Values, "f"));
         assert_eq!(body2_blooms.len(), 1);
@@ -14434,7 +14468,7 @@ mod worker_frame_caps_tests {
         assert_eq!(kept.len(), 1, "10,000 fine-grained frozen reads must collapse to exactly 1 kept read");
 
         // Even placing the single surviving read resolves directly to `Graph(crate_cell)` with 0 ReadIds work.
-        let placed = EvalReadError::place(kept[0], &mut ids, records, &[], &frozen_scope, false);
+        let placed = EvalReadError::place(kept[0], &mut ids, records, &[], &frozen_scope, false, None);
         assert_eq!(placed.ok(), Some(Some(frozen_cell)));
         assert_eq!(ids.counts(), (0, 0));
     }
@@ -14616,7 +14650,7 @@ mod worker_frame_caps_tests {
             assert!(finished.is_ok(), "recorder within bound");
             let Ok(kept) = finished else { return None };
             assert_eq!(kept.len(), 1);
-            EvalReadError::place(kept[0], ids, records, &[], &frozen_scope, false).ok().flatten()
+            EvalReadError::place(kept[0], ids, records, &[], &frozen_scope, false, None).ok().flatten()
         };
 
         let body1_opt = record_body_against(dep_a, cell_a, &mut ids);
@@ -14673,7 +14707,7 @@ mod worker_frame_caps_tests {
         let mask_f = name_bloom_bits(Namespace::Types, "Option");
         let raw = [(frozen_mod, mask_f), (member_mod, mask_m)];
 
-        let collected = collect_mod_blooms(records, member_key.prefix(), &raw, Some(&frozen_scope), &sc);
+        let collected = collect_mod_blooms(records, member_key.prefix(), &raw, &[], Some(&frozen_scope), &sc);
         let member_scope = blaze_drive::key::crate_scope_name(&member_key);
         let want_names = CellId { of: member_scope, cell: Cell(InterfaceCell::ModNames { module: member_mod }.key()) };
         assert_eq!(collected.len(), 1, "only own workspace member ModNames bloom should be emitted");
@@ -14756,7 +14790,7 @@ mod worker_frame_caps_tests {
         // Place and widen kept reads (mirroring `run_stretch_with` + `widen`).
         let mut final_widener = ImplBucketWidener::new(Some(own_tables), w);
         for &key in kept.iter() {
-            let placed = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false);
+            let placed = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false, None);
             assert!(matches!(placed, Ok(Some(_))));
             if let Ok(Some(mut id)) = placed {
                 if widener.borrow().is_widened(id.of) {
@@ -14870,7 +14904,7 @@ mod worker_frame_caps_tests {
         let mut final_widener = ImplBucketWidener::new(Some(table_names[0]), alloc);
         let mut planted_row_ids: blaze_own::AVec<'_, CellId> = blaze_own::AVec::new_in(alloc);
         for &key in kept.iter() {
-            let placed = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false);
+            let placed = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false, None);
             assert!(matches!(placed, Ok(Some(_))));
             if let Ok(Some(mut id)) = placed {
                 planted_row_ids.push(id);
@@ -14996,7 +15030,7 @@ mod worker_frame_caps_tests {
             let Ok(kept) = finished else { return blaze_own::AVec::new_in(alloc) };
             let mut final_widener = ImplBucketWidener::new(Some(own_tables), alloc);
             for &key in kept.iter() {
-                if let Ok(Some(mut id)) = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false) {
+                if let Ok(Some(mut id)) = EvalReadError::place(key, &mut ids, records, &[], &frozen_scope, false, None) {
                     if widener.borrow().is_widened(id.of) {
                         id.cell = WHOLE;
                     }
