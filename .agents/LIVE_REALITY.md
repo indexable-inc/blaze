@@ -4,9 +4,9 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (273):** W1 `Cargo.toml` (Stage-0 compiler) 183 · W2 `apps/Cargo.toml` 90
-- **Roles:** `crates/*` 220 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 2
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 165 · `std-allow-rust` 107 · `std-vendored-upstream` 1
+- **Members (272):** W1 `Cargo.toml` (Stage-0 compiler) 182 · W2 `apps/Cargo.toml` 90
+- **Roles:** `crates/*` 219 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 2
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 165 · `std-allow-rust` 106 · `std-vendored-upstream` 1
 - **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 25 active switches · `tools/ratchets/orphans.txt` 30 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
