@@ -106,7 +106,7 @@ impl<T, const N: usize> FixedVec<T, N> {
 
     /// Appends `value` at the back, or hands it back in [`Full`] when all `N` slots are used.
     #[inline]
-    pub fn push(&mut self, value: T) -> Result<(), Full<T>> {
+    pub fn push(#[blaze::consumes] &mut self, #[blaze::consumes] value: T) -> Result<(), Full<T>> {
         let Some(slot) = self.slots.get_mut(self.len) else {
             return Err(Full { value, cap: N });
         };
@@ -117,7 +117,7 @@ impl<T, const N: usize> FixedVec<T, N> {
 
     /// Appends `value`, returning `Err(value)` when all `N` slots are occupied.
     #[inline]
-    pub fn try_push(&mut self, value: T) -> Result<(), T> {
+    pub fn try_push(#[blaze::consumes] &mut self, #[blaze::consumes] value: T) -> Result<(), T> {
         self.push(value).map_err(|full| full.value)
     }
 

@@ -1001,7 +1001,9 @@ pub(crate) mod folder {
         let file = dir.open_read(cx, path).map_err(failed)?;
         let mut text = [0u8; 66];
         let n = file.read_into(&mut text, 0).wait(cx).map_err(failed)?;
-        let seed = core::str::from_utf8(&text[..n]).ok().and_then(PublicKey::from_hex).ok_or(PublishedError::SignerKey)?;
+        let Some(seed) = core::str::from_utf8(&text[..n]).ok().and_then(PublicKey::from_hex) else {
+            return Err(PublishedError::SignerKey);
+        };
         Ok(Signer::from_seed(&seed.0))
     }
 
@@ -1237,14 +1239,14 @@ mod tests {
         assert_ne!(ws_id, ws_id_linux);
 
         for bad_triple in ["", "../escape", "a/b", "AARCH64", ".dot", "-dash"] {
-            assert!(
-                matches!(workspace_base_name(ws, bad_triple, tools, alloc), Err(PublishedError::Set(_))),
-                "bad triple {bad_triple:?} must be refused"
-            );
-            assert!(
-                matches!(workspace_base_set_key(ws, bad_triple, tools), Err(PublishedError::Set(_))),
-                "bad triple {bad_triple:?} key must be refused"
-            );
+            match bstd::test::expect_err(workspace_base_name(ws, bad_triple, tools, alloc)) {
+                PublishedError::Set(_) => {}
+                other => panic!("bad triple {bad_triple:?} must be refused, got {other:?}"),
+            }
+            match bstd::test::expect_err(workspace_base_set_key(ws, bad_triple, tools)) {
+                PublishedError::Set(_) => {}
+                other => panic!("bad triple {bad_triple:?} key must be refused, got {other:?}"),
+            }
         }
 
         let tr_name = test_receipt_name(ws, suite, cert, alloc);
@@ -1460,8 +1462,10 @@ mod tests {
 
         // CONTROL (rule 23): mismatched suite_cert is refused by name.
         let mut bad_out: OwnVec<Walked<'_>, super::StoreAlloc> = OwnVec::new_in(alloc);
-        let err = walk_test_receipts(&lent, checkout_hash, suite_id, [0x99; 32], &mut bad_out);
-        assert!(matches!(err, Err(PublishedError::TestReceipt { .. })));
+        match bstd::test::expect_err(walk_test_receipts(&lent, checkout_hash, suite_id, [0x99; 32], &mut bad_out)) {
+            PublishedError::TestReceipt { .. } => {}
+            other => panic!("expected TestReceipt error, got {other:?}"),
+        }
         assert!(bad_out.is_empty());
     }
 

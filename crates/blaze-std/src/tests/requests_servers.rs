@@ -211,10 +211,9 @@ fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Resul
     };
     let served = serve(cx, &conn, plan);
     // A stalling server holds its connection open while the client waits; the others close.
-    let mut open = Some(conn);
-    let closed = match plan.server {
-        Server::Stalls => Ok(()),
-        _ => open.take().map_or(Ok(()), |conn| conn.finish(cx)),
+    let (closed, open) = match plan.server {
+        Server::Stalls => (Ok(()), Some(conn)),
+        _ => (conn.finish(cx), None),
     };
     // The answer taken out of `finished` before any early exit: a `Redirected` hop is a linear
     // `Exchange` that `served?` or the finish's `?` would drop live. `None`: a redirect was
@@ -227,7 +226,10 @@ fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Resul
         }
         Err(error) => Some(Err(error)),
     };
-    let held = open.map_or(Ok(()), |conn| conn.finish(cx));
+    let held = match open {
+        Some(conn) => conn.finish(cx),
+        None => Ok(()),
+    };
     served?;
     closed.and(held).map_err(|e| format!("harness: the server's finish: {e}"))?;
     let Some(answered) = answered else {

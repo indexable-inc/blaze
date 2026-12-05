@@ -197,7 +197,7 @@ pub struct Ask<R, W> {
     pub waiting: W,
 }
 
-impl<R, W> Ask<R, W> {
+impl<#[blaze::linear] R, #[blaze::linear] W> Ask<R, W> {
     #[inline]
     pub const fn new(request: R, waiting: W) -> Self {
         Self { request, waiting }
@@ -219,7 +219,7 @@ pub struct Call<Child, K> {
     pub then: K,
 }
 
-impl<Child, K> Call<Child, K> {
+impl<#[blaze::linear] Child, #[blaze::linear] K> Call<Child, K> {
     #[inline]
     pub const fn new(child: Child, then: K) -> Self {
         Self { child, then }
@@ -339,7 +339,7 @@ pub struct Join<A, B> {
     pub second: B,
 }
 
-impl<A, B> Join<A, B> {
+impl<#[blaze::linear] A, #[blaze::linear] B> Join<A, B> {
     #[inline]
     pub const fn new(first: A, second: B) -> Self {
         Self { first, second }
@@ -368,7 +368,7 @@ pub struct Chain<A, B> {
     pub second: B,
 }
 
-impl<A, B> Chain<A, B> {
+impl<#[blaze::linear] A, #[blaze::linear] B> Chain<A, B> {
     #[inline]
     pub const fn new(first: A, second: B) -> Self {
         Self { first, second }
@@ -413,7 +413,7 @@ impl<R, const CAP: usize> Batch<R, CAP> {
 
     /// Appends one request to the batch; refuses cleanly with the request returned if full.
     #[inline]
-    pub fn try_push(&mut self, req: R) -> Result<usize, R> {
+    pub fn try_push(#[blaze::consumes] &mut self, #[blaze::consumes] req: R) -> Result<usize, R> {
         let idx = self.items.len();
         self.items.push(req).map(|()| idx).map_err(|full| full.value)
     }
@@ -536,10 +536,10 @@ pub trait Handler<R: Request> {
 
     /// Performs `request` and invokes `deliver` with the typed [`Perform`] outcome (letting lent
     /// `&'s [u8]` answers live cleanly on the handler's stack/scratch frame without global alloc).
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: R,
-        deliver: impl FnOnce(Perform<R::Answer<'_>>) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<R::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error>;
 }
 

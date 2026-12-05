@@ -27,6 +27,52 @@ pub const DESC_BYTES: usize = 40;
 /// thread-local and the getter stores the table's address there itself.
 pub const ROOT_OWN: u64 = 1 << 63;
 
+/// Static 8-byte slots reserved by `blaze-export` at the end of a Linux ELF executable's `PT_TLS`:
+/// slot 0 (`+0..+8`) holds the executable's own indexed-TLS table pointer; slot 1 (`+8..+16`)
+/// holds the hosted JIT run's indexed-TLS table pointer (`blaze-launcher` / `blaze-ladder`).
+pub const ELF_TLS_ROOT_SLOTS: u64 = 2;
+
+/// Total bytes reserved in `PT_TLS` for Rust's static TLS root slots (`16` bytes: own + hosted).
+pub const ELF_TLS_ROOT_MEMSZ: u64 = ELF_TLS_ROOT_SLOTS * 8;
+
+/// AArch64 ELF TLS Variant I TCB size in bytes (placed at `tpidr_el0`).
+pub const ELF_TLS_TCB_AARCH64: u64 = 16;
+
+/// Computes the `tpidr_el0`-relative offset of slot 1 (the hosted JIT run's TLS table root) from
+/// the executable's `PT_TLS` `(p_memsz, p_align)` on Linux AArch64 (ELF TLS Variant I).
+///
+/// `blaze-export` lays out `PT_TLS` with optional native C TLS `[0, c_memsz)`, followed by
+/// [`ELF_TLS_ROOT_SLOTS`] 8-byte Rust slots (`[+0..+8)` = the executable's own TLS root,
+/// `[+8..+16)` = the hosted JIT run's TLS root), with `p_align >= 16`. Both glibc and musl place
+/// byte 0 of `PT_TLS` at `tpidr_el0 + max(16, p_align)` when `p_vaddr % p_align == 0`.
+///
+/// Returns `None` if `p_memsz < ELF_TLS_ROOT_MEMSZ` (no hosted slot), `p_memsz` is not 8-byte
+/// aligned, `p_align` is nonzero and not a power of two, or the offset overflows / sets bit 63.
+pub const fn aarch64_hosted_root_offset_from_pt_tls(p_memsz: u64, p_align: u64) -> Option<u64> {
+    if p_memsz < ELF_TLS_ROOT_MEMSZ || p_memsz % 8 != 0 {
+        return None;
+    }
+    let align = if p_align == 0 {
+        ELF_TLS_TCB_AARCH64
+    } else if !p_align.is_power_of_two() {
+        return None;
+    } else if p_align < ELF_TLS_TCB_AARCH64 {
+        ELF_TLS_TCB_AARCH64
+    } else {
+        p_align
+    };
+    let Some(slot1_in_block) = p_memsz.checked_sub(8) else {
+        return None;
+    };
+    let Some(offset) = align.checked_add(slot1_in_block) else {
+        return None;
+    };
+    if offset & ROOT_OWN != 0 {
+        return None;
+    }
+    Some(offset)
+}
+
 /// A `VarRow`'s fields: byte offsets, and its size.
 pub const ROW_SIZE: i32 = 0;
 pub const ROW_ALIGN: i32 = 8;
@@ -64,4 +110,28 @@ pub fn descriptor(key: u64, root: u64, count: u64, cap: u64, vars: u64) -> [u8; 
         desc[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
     desc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aarch64_hosted_root_offset_matches_pt_tls_layout() {
+        // Pure Rust executable: 0B C TLS + 16B Rust slots (align 16) -> slot 0 at 16, slot 1 at 24.
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(16, 16), Some(24));
+        // 16B C TLS + 16B Rust slots (align 16) -> slot 0 at 32, slot 1 at 40.
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(32, 16), Some(40));
+        // 16B C TLS + 16B Rust slots (align 32) -> slot 0 at 48, slot 1 at 56.
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(32, 32), Some(56));
+        // Small alignment clamps to the 16-byte AArch64 TCB.
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(16, 0), Some(24));
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(16, 8), Some(24));
+        // Refusals: 1-slot legacy binary (memsz 8), empty, unaligned, non-power-of-two, bit-63.
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(8, 16), None);
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(0, 16), None);
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(17, 16), None);
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(16, 24), None);
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(ROOT_OWN, 16), None);
+    }
 }

@@ -920,10 +920,10 @@ macro_rules! impl_direct_net_handler {
         impl<'io, $($lt,)* 'b, B: DirectNetBackend> Handler<$req> for DirectNetHandler<'io, 'b, B> {
             type Error = DirectNetHandlerError;
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut self,
-                request: $req,
-                deliver: impl FnOnce(Perform<$ans>) -> Out,
+                #[blaze::consumes] request: $req,
+                #[blaze::consumes] deliver: impl FnOnce(Perform<$ans>) -> Out,
             ) -> Result<Out, Self::Error> {
                 let ans = self.$method(request)?;
                 Ok(deliver(Perform::Answered(ans)))
@@ -1284,7 +1284,14 @@ mod tests {
                     _ => unreachable!(),
                 })
                 .unwrap();
-            assert!(matches!(stale_accept, Err(NetError::StaleHandle(HandleError::Stale { .. }))));
+            match stale_accept {
+                Err(NetError::StaleHandle(HandleError::Stale { .. })) => {}
+                Ok(conn) => {
+                    _ = conn.into_id();
+                    panic!("stale accept must fail with StaleHandle");
+                }
+                Err(other) => panic!("expected StaleHandle on stale accept, got {other:?}"),
+            }
 
             // Deliberately leak `server` without calling `server.close()`:
             // `finish_checked` must fail loudly with `LeakedHandles` AND reclaim the backend conn.

@@ -3,7 +3,7 @@
 //! the test line that made it; finishing it says nothing; a panic already unwinding drops one
 //! without a second panic, which would abort this test process.
 
-#![cfg(all(not(blaze), debug_assertions))]
+#![cfg(all(blaze_stage0_rustc, debug_assertions))]
 
 use std::{
     num::NonZero,

@@ -719,7 +719,10 @@ fn clean_refuses_legacy_v2_checkout_subdir_with_unknown_file_or_link() {
         (OLD_HOME_TC.as_str(), "toolchain"),
     ]);
     let (result, said) = clean(&legacy_home, &["oldhome"]);
-    assert!(matches!(result, Err(CliError::Clean(CleanError::Unknown { .. }))), "legacy home as checkout must be refused: {result:?}");
+    match result {
+        Err(CliError::Clean(CleanError::Unknown { .. })) => {}
+        other => panic!("legacy home as checkout must be refused: {other:?}"),
+    }
     assert_eq!(said, "");
     assert!(there(&legacy_home, OLD_HOME_TAG.as_str()));
     assert!(there(&legacy_home, OLD_HOME_TC.as_str()));
@@ -732,7 +735,10 @@ fn clean_refuses_legacy_v2_checkout_subdir_with_unknown_file_or_link() {
     let link = blaze_core::FileName::new(WS_V2.as_str()).expect("a name");
     linked.with_sim(|sim| sim.symlink(&link, "/elsewhere")).expect("a simulated world");
     let (result, said) = clean(&linked, &["ws"]);
-    assert!(matches!(result, Err(CliError::Clean(CleanError::Link { .. }))), "symlink legacy v2 must be refused: {result:?}");
+    match result {
+        Err(CliError::Clean(CleanError::Link { .. })) => {}
+        other => panic!("symlink legacy v2 must be refused: {other:?}"),
+    }
     assert_eq!(said, "");
     assert!(there(&linked, WS_PROFILE.as_str()));
     assert!(there(&linked, "elsewhere/precious"));

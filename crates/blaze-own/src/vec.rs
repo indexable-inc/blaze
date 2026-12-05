@@ -203,6 +203,15 @@ impl<T, A: Allocator> Vec<T, A> {
         self.as_mut_slice().reverse();
     }
 
+    /// Sorts elements in place by key without dropping any element.
+    #[inline]
+    pub fn sort_unstable_by_key<K: Ord>(
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] f: impl FnMut(&T) -> K,
+    ) {
+        self.as_mut_slice().sort_unstable_by_key(f);
+    }
+
     /// Sets the length.
     ///
     /// # Safety

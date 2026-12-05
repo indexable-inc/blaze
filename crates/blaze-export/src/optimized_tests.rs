@@ -358,7 +358,7 @@ fn optimized_equals_export_with_rust_tls() {
             }
             Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                 let facts = check::elf(&b).unwrap();
-                assert_eq!(facts.tls, Some((0, 8, 16)));
+                assert_eq!(facts.tls, Some((0, 16, 16)));
             }
         }
     }
@@ -631,7 +631,7 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
         let p = records_prog("tls_x64", &tls_fs, &tls_data, entry, Panic::Abort, tls_rt, None);
         export_records(&p, Platform::LinuxX86_64, &mut out, alloc).unwrap();
         let f = check::elf_x86_64(&out).expect("valid x86-64 ELF with TLS");
-        assert_eq!(f.tls, Some((0, 8, 16)), "x86-64 PT_TLS must reserve 8-byte ROOT aligned to 16");
+        assert_eq!(f.tls, Some((0, 16, 16)), "x86-64 PT_TLS must reserve 16-byte own+hosted ROOT slots aligned to 16");
     }
 }
 

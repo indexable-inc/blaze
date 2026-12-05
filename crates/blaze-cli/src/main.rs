@@ -3339,7 +3339,7 @@ mod tests {
         assert_eq!(parsed_hot.program, ["--hot"]);
 
         let check_live = args_of(&["blaze", "check", "--live"]);
-        assert!(flags(&check_live).is_err(), "`blaze check --live` must be refused");
+        bstd::test::assert_err(flags(&check_live));
 
         let open_check = args_of(&["blaze", "check", "--open"]);
         match flags(&open_check) {
@@ -3414,7 +3414,10 @@ mod tests {
         assert!(!parsed.jit);
 
         let legacy_aot = args_of(&["blaze", "build", "--aot"]);
-        assert!(matches!(flags(&legacy_aot), Err(CliError::UsageText(_))));
+        match bstd::test::expect_err(flags(&legacy_aot)) {
+            CliError::UsageText(_) => {}
+            other => panic!("expected UsageText, got {other:?}"),
+        }
 
         let bare_grants = args_of(&["blaze", "run", "--grant", "all", "--grant", "net", "--grant", "time", "--grant", "env-write", "--grant", "fs=ro:.", "--grant", "files=whole"]);
         let parsed = flags(&bare_grants).expect("run bare grants");
@@ -3422,21 +3425,27 @@ mod tests {
         assert_eq!(parsed.grants, [("fs", "ro:."), ("files", "whole")]);
 
         let standalone = args_of(&["blaze", "build", "--standalone"]);
-        assert!(matches!(flags(&standalone), Err(CliError::UsageText(_))));
+        match bstd::test::expect_err(flags(&standalone)) {
+            CliError::UsageText(_) => {}
+            other => panic!("expected UsageText, got {other:?}"),
+        }
 
         let compile_all = args_of(&["blaze", "build", "--compile-all"]);
         let parsed = flags(&compile_all).expect("build --compile-all flags");
         assert!(parsed.compile_all);
 
         let legacy_deny_stubs = args_of(&["blaze", "build", "--deny-stubs"]);
-        assert!(matches!(flags(&legacy_deny_stubs), Err(CliError::UsageText(_))));
+        match bstd::test::expect_err(flags(&legacy_deny_stubs)) {
+            CliError::UsageText(_) => {}
+            other => panic!("expected UsageText, got {other:?}"),
+        }
 
         for sub in ["build", "check", "run", "test"] {
             let removed = args_of(&["blaze", sub, "--allow-unsafe-script=cc"]);
-            assert!(
-                matches!(flags(&removed), Err(CliError::UsageText(_))),
-                "{sub} must reject removed --allow-unsafe-script flag"
-            );
+            match bstd::test::expect_err(flags(&removed)) {
+                CliError::UsageText(_) => {}
+                other => panic!("{sub} must reject removed --allow-unsafe-script flag, got {other:?}"),
+            }
         }
 
         let version_io = Io::simulated(SimWorld::new(3, Limits::USUAL));
@@ -3466,7 +3475,10 @@ mod tests {
             assert_eq!(extract_manifest_path(&eq).expect("extract eq"), Some("apps/Cargo.toml"));
 
             let bad_alias = args_of(&["blaze", sub, "--manifest", "apps/Cargo.toml"]);
-            assert!(matches!(flags(&bad_alias), Err(CliError::UsageText(_))));
+            match bstd::test::expect_err(flags(&bad_alias)) {
+                CliError::UsageText(_) => {}
+                other => panic!("expected UsageText, got {other:?}"),
+            }
         }
 
         let after_passthrough = args_of(&["blaze", "run", "--", "--manifest-path", "child/Cargo.toml"]);

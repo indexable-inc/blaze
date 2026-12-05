@@ -276,7 +276,7 @@ impl bstd::error::Why for TestIgnore {
 /// long-term fix that deletes this.
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn oracle_text<E: ::core::fmt::Display>(doing: &str, error: E) -> String {
+pub(crate) fn oracle_text<#[blaze::linear] E: ::core::fmt::Display>(doing: &str, #[blaze::consumes] error: E) -> String {
     let text = format!("{doing}: {error}");
     bstd::error::ignored(error, TestIgnore::OracleText);
     text

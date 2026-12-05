@@ -150,6 +150,7 @@ mod test_grants;
 mod sip_key;
 mod swap;
 mod syncs;
+#[cfg(all(blaze_stage0_rustc, debug_assertions))]
 mod unfinished;
 mod union_tests;
 mod upgrades;

@@ -1856,12 +1856,10 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
         s.push_str(msg);
         CodeRefusal { at: None, cause: None, walk: s, instance: None, site: None, whole: true }
     };
-    assert!(
-        lazy.fail_pooled_demand(a_job.symbol, make_refusal("speculative failure"))
-            .expect("fail speculative A")
-            .is_none(),
-        "speculative refusal must be held, not surfaced immediately"
-    );
+    match bstd::test::expect_ok(lazy.fail_pooled_demand(a_job.symbol, make_refusal("speculative failure"))) {
+        None => {}
+        Some(err) => panic!("speculative refusal must be held, not surfaced immediately: {err:?}"),
+    }
     assert!(!lazy.has_in_flight(a_job.symbol));
     match lazy.begin_pooled_demand(&symbol_of(A), shared) {
         Err(ParentError::CodeRefused { symbol, .. }) => assert_eq!(symbol, a_job.symbol),
@@ -1878,13 +1876,11 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
     let PooledLookup::Begun(a_demand_job) = lazy.begin_pooled_demand(&symbol_of(A), shared).expect("re-begin A") else {
         panic!("expected Begun(A)");
     };
-    let surfaced = lazy
-        .fail_pooled_demand(a_demand_job.symbol, make_refusal("demand failure"))
-        .expect("fail demand A");
-    assert!(
-        matches!(surfaced, Some(ParentError::CodeRefused { symbol, .. }) if symbol == a_demand_job.symbol),
-        "demand refusal must surface immediately"
-    );
+    let surfaced = bstd::test::expect_ok(lazy.fail_pooled_demand(a_demand_job.symbol, make_refusal("demand failure")));
+    match surfaced {
+        Some(ParentError::CodeRefused { symbol, .. }) => assert_eq!(symbol, a_demand_job.symbol, "demand refusal must surface immediately"),
+        other => panic!("demand refusal must surface immediately, got {other:?}"),
+    }
     assert_eq!(lazy.in_flight_len(), 0);
 }
 
@@ -2052,7 +2048,10 @@ fn needs_o1_symbol_slot_key_try_answer_settled_and_fail_overran() {
     let sym1 = Symbol([1; 32]);
     let sym9 = Symbol([9; 32]);
     assert_eq!(needs.decode_symbol(Needed::Symbol(sym1)).expect("decode"), sym1);
-    assert!(matches!(needs.decode_symbol(Needed::Slot(Slot(0))), Err(ParentError::UndeclaredSlot { slot: 0 })));
+    match bstd::test::expect_err(needs.decode_symbol(Needed::Slot(Slot(0)))) {
+        ParentError::UndeclaredSlot { slot: 0 } => {}
+        other => panic!("expected UndeclaredSlot {{ slot: 0 }}, got {other:?}"),
+    }
     assert!(!needs.try_answer_settled(Needed::Symbol(sym1), &mut out).expect("unsettled"));
     assert!(needs.symbol_slot_key(&sym1.0).is_none());
 

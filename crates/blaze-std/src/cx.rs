@@ -829,9 +829,9 @@ impl Cx {
     pub fn run_with<R, H, Out>(
         &self,
         span_name: &'static str,
-        handler: &mut H,
-        request: R,
-        deliver: impl FnOnce(R::Answer<'_>) -> Out,
+        #[blaze::consumes] handler: &mut H,
+        #[blaze::consumes] request: R,
+        #[blaze::consumes] deliver: impl FnOnce(R::Answer<'_>) -> Out,
     ) -> Result<Out, RunError<H::Error>>
     where
         R: blaze_machine::Request,
@@ -860,14 +860,14 @@ impl Cx {
     pub fn run<R, H, A>(
         &self,
         span_name: &'static str,
-        handler: &mut H,
-        request: R,
+        #[blaze::consumes] handler: &mut H,
+        #[blaze::consumes] request: R,
     ) -> Result<A, RunError<H::Error>>
     where
         R: for<'s> blaze_machine::Request<Answer<'s> = A>,
         H: blaze_machine::Handler<R>,
     {
-        self.run_with(span_name, handler, request, core::convert::identity)
+        self.run_with(span_name, handler, request, |ans| ans)
     }
 
     /// The one wait: the next completion of `tag` from `io`, until this context's deadline.

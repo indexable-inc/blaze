@@ -2622,7 +2622,10 @@ mod tests {
         let mut corrupt = Vec::from_slice_in(&img_a, alloc);
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xff;
-        assert!(matches!(ImageView::verify(&corrupt), Err(BootImageError::DigestMismatch)));
+        match bstd::test::expect_err(ImageView::verify(&corrupt)) {
+            BootImageError::DigestMismatch => {}
+            other => panic!("expected DigestMismatch, got {other:?}"),
+        }
     }
 
     #[test]

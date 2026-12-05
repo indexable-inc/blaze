@@ -7,11 +7,10 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::mem::DropGuard;
 
 use blaze_id::ContentId;
 use blaze_own::testing::{Counting, TestHeap, heap};
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, UnmanagedVec, with_brand};
+use blaze_own::{AllocFailure, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::protocol::{
@@ -27,8 +26,8 @@ use crate::scheduler::{
     QuarantineReason, TaskSubmission,
 };
 use crate::unmanaged::{
-    drop_vec_with, remove_shift, sorted_map_get, sorted_map_get_mut, sorted_map_try_insert,
-    sorted_set_contains, sorted_set_try_insert, try_push_linear,
+    drop_vec_with, remove_shift, sorted_map_get, sorted_map_try_insert, sorted_set_contains,
+    sorted_set_try_insert, try_push_linear,
 };
 
 fn vec_from_slice<'id, T: Copy, A: Allocator>(
@@ -97,11 +96,6 @@ impl<'id> ByteCas<'id> {
         bytes: UnmanagedVec<'id, u8>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), AllocFailure> {
-        if let Some(existing) = sorted_map_get_mut(self.entries.as_mut_slice(), &digest) {
-            let old = core::mem::replace(existing, bytes);
-            old.free(alloc);
-            return Ok(());
-        }
         match sorted_map_try_insert(&mut self.entries, digest, bytes, alloc) {
             Ok(Some(old)) => {
                 old.free(alloc);
@@ -120,7 +114,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ByteCas<'id> 
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        let mut guard = DropGuard::new(self.entries, |mut entries| {
+        let mut guard = LinearGuard::new(self.entries, |mut entries| {
             while let Some((_, bytes)) = entries.pop() {
                 bytes.free(cx);
             }
@@ -695,7 +689,7 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
         let mut dispatched_ids = UnmanagedVec::with_capacity_in(&alloc, 4);
         let mut now = 10u64;
         let mut guard = 0usize;
-        while guard < 16 {
+        loop {
             guard += 1;
             let mut next_slice: Option<(u64, TaskSpec)> = None;
             for action in current_actions.as_slice() {
@@ -714,6 +708,9 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
             let Some((slice_id, spec)) = next_slice else {
                 break;
             };
+            if guard >= 16 {
+                break;
+            }
             now += 5;
             let out_bytes = vec_from_slice(&spec.task_id, &alloc);
             let out_digest = blaze_blake3::hash(out_bytes.as_slice());
@@ -1231,7 +1228,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SimWorker<'id
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         let SimWorker { cas, cancelled_slices, .. } = self;
-        let _g = DropGuard::new(cancelled_slices, |v| v.free(cx));
+        let _g = LinearGuard::new(cancelled_slices, |v| v.free(cx));
         cas.drop_with(cx);
     }
 }
@@ -1283,7 +1280,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for TaskRecordRef
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         let TaskRecordRef { required_blobs, expected_bytes, .. } = self;
-        let _g = DropGuard::new(expected_bytes, |v| v.free(cx));
+        let _g = LinearGuard::new(expected_bytes, |v| v.free(cx));
         required_blobs.free(cx);
     }
 }
@@ -1427,11 +1424,23 @@ fn process_cluster_actions<'id, A: Allocator>(
     allow_faults: bool,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), OracleBroken> {
-    actions.as_mut_slice().reverse();
-    let mut act_guard = DropGuard::new(actions, |v| drop_vec_with(v, alloc));
+    let mut actions = actions;
+    let mut rev_actions = UnmanagedVec::with_capacity_in(alloc, actions.len());
+    while let Some(action) = actions.pop() {
+        rev_actions.push(alloc, action);
+    }
+    actions.free(alloc);
+    let mut act_guard = LinearGuard::new(rev_actions, |v| drop_vec_with(v, alloc));
+
+    enum CopyAction {
+        ShipBlob { peer_id: PeerId, digest: Digest },
+        CancelSlice { peer_id: PeerId, slice_id: u64 },
+        QuarantinePeer { peer_id: PeerId, reason: QuarantineReason },
+        Ignore,
+    }
 
     while let Some(action) = act_guard.pop() {
-        match action {
+        let copy_action = match action {
             ClusterAction::SendFrame { peer_id, frame } => {
                 let wire = match encode_frame(&frame, alloc) {
                     Ok(w) => {
@@ -1468,8 +1477,30 @@ fn process_cluster_actions<'id, A: Allocator>(
                         alloc,
                     )?;
                 }
+                continue;
             }
-            ClusterAction::ShipBlob { peer_id, slice_id: _, digest } => {
+            other => {
+                let copy = match &other {
+                    ClusterAction::ShipBlob { peer_id, digest, .. } => {
+                        CopyAction::ShipBlob { peer_id: *peer_id, digest: *digest }
+                    }
+                    ClusterAction::CancelSlice { peer_id, slice_id } => {
+                        CopyAction::CancelSlice { peer_id: *peer_id, slice_id: *slice_id }
+                    }
+                    ClusterAction::QuarantinePeer { peer_id, reason } => {
+                        CopyAction::QuarantinePeer { peer_id: *peer_id, reason: *reason }
+                    }
+                    ClusterAction::SendFrame { .. }
+                    | ClusterAction::TaskCompleted { .. }
+                    | ClusterAction::ClusterCompleted
+                    | ClusterAction::ClusterFailed(_) => CopyAction::Ignore,
+                };
+                other.drop_with(alloc);
+                copy
+            }
+        };
+        match copy_action {
+            CopyAction::ShipBlob { peer_id, digest } => {
                 let inserted = sorted_set_try_insert(shipped_log, (peer_id, digest), alloc)
                     .map_err(OracleBroken::Alloc)?;
                 if !inserted {
@@ -1501,22 +1532,23 @@ fn process_cluster_actions<'id, A: Allocator>(
                     )?;
                 }
             }
-            ClusterAction::CancelSlice { peer_id, slice_id } => {
-                if let Some(worker) = workers.iter_mut().find(|w| w.desc.peer_id == peer_id) {
-                    sorted_set_try_insert(&mut worker.cancelled_slices, slice_id, alloc)
-                        .map_err(OracleBroken::Alloc)?;
+            CopyAction::CancelSlice { peer_id, slice_id } => {
+                for wi in 0..workers.len() {
+                    if workers[wi].desc.peer_id == peer_id {
+                        sorted_set_try_insert(&mut workers[wi].cancelled_slices, slice_id, alloc)
+                            .map_err(OracleBroken::Alloc)?;
+                        break;
+                    }
                 }
             }
-            ClusterAction::QuarantinePeer { peer_id, reason } => {
+            CopyAction::QuarantinePeer { peer_id, reason } => {
                 if let Some(worker) = workers.iter().find(|w| w.desc.peer_id == peer_id) {
                     if worker.behavior == PeerBehavior::Honest {
                         return Err(OracleBroken::UnexpectedQuarantine { peer_id, reason });
                     }
                 }
             }
-            ClusterAction::TaskCompleted { .. }
-            | ClusterAction::ClusterCompleted
-            | ClusterAction::ClusterFailed(_) => {}
+            CopyAction::Ignore => {}
         }
     }
     Ok(())
@@ -1533,20 +1565,20 @@ fn run_cluster_dst(
 
         // Wrap every top-level linear container in a DropGuard so every early `?` return tears
         // down all allocations deterministically via `DropWith::drop_with(&alloc)`.
-        let mut coordinator_cas = DropGuard::new(ByteCas::new(), |c: ByteCas<'_>| c.drop_with(&alloc));
+        let mut coordinator_cas = LinearGuard::new(ByteCas::new(), |c: ByteCas<'_>| c.drop_with(&alloc));
         let mut blob_digests =
-            DropGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'_, Digest>| {
+            LinearGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'_, Digest>| {
                 v.free(&alloc);
             });
         let mut verifier =
-            DropGuard::new(KeyedBlake3Verifier::new(), |v: KeyedBlake3Verifier<'_>| {
+            LinearGuard::new(KeyedBlake3Verifier::new(), |v: KeyedBlake3Verifier<'_>| {
                 v.drop_with(&alloc);
             });
-        let mut workers = DropGuard::new(
+        let mut workers = LinearGuard::new(
             UnmanagedVec::<SimWorker<'_>>::new(),
             |v: UnmanagedVec<'_, SimWorker<'_>>| drop_vec_with(v, &alloc),
         );
-        let mut cluster = DropGuard::new(
+        let mut cluster = LinearGuard::new(
             ComputeCluster::new(ClusterConfig {
                 hedge_after_ms: 120,
                 deadline_ms: 4_000,
@@ -1556,22 +1588,22 @@ fn run_cluster_dst(
             }),
             |c: ComputeCluster<'_>| c.drop_with(&alloc),
         );
-        let mut queue = DropGuard::new(
+        let mut queue = LinearGuard::new(
             UnmanagedVec::<ScheduledEvent<'_>>::new(),
             |v: UnmanagedVec<'_, ScheduledEvent<'_>>| drop_vec_with(v, &alloc),
         );
-        let mut shipped_log = DropGuard::new(
+        let mut shipped_log = LinearGuard::new(
             UnmanagedVec::<(PeerId, Digest)>::new(),
             |v: UnmanagedVec<'_, (PeerId, Digest)>| v.free(&alloc),
         );
-        let mut all_refs = DropGuard::new(
+        let mut all_refs = LinearGuard::new(
             UnmanagedVec::<TaskRecordRef<'_>>::new(),
             |v: UnmanagedVec<'_, TaskRecordRef<'_>>| drop_vec_with(v, &alloc),
         );
-        let mut wave2_subs = DropGuard::new(
+        let mut wave2_subs = Some(LinearGuard::new(
             UnmanagedVec::<TaskSubmission<'_>>::new(),
             |v: UnmanagedVec<'_, TaskSubmission<'_>>| drop_vec_with(v, &alloc),
-        );
+        ));
 
         // 1. Build shared deterministic CAS of Merkle blobs.
         let blob_count = tape.int_in(3usize..=6usize, "blob_count");
@@ -1722,7 +1754,7 @@ fn run_cluster_dst(
         let wave2_count = tape.int_in(1usize..=3usize, "wave2_tasks");
         let total_tasks = wave1_count + wave2_count;
 
-        let mut wave1_subs = DropGuard::new(
+        let mut wave1_subs = LinearGuard::new(
             UnmanagedVec::<TaskSubmission<'_>>::new(),
             |v: UnmanagedVec<'_, TaskSubmission<'_>>| drop_vec_with(v, &alloc),
         );
@@ -1759,6 +1791,8 @@ fn run_cluster_dst(
             let spec = make_task_spec(kind, cost, input_root, policy);
             let (expected_bytes, expected_digest) =
                 reference_compute(&spec, req_blobs.as_slice(), &coordinator_cas, &alloc);
+            let req_blobs = LinearGuard::new(req_blobs, |v| v.free(&alloc));
+            let expected_bytes = LinearGuard::new(expected_bytes, |v| v.free(&alloc));
 
             let sub = TaskSubmission {
                 spec,
@@ -1767,16 +1801,18 @@ fn run_cluster_dst(
             if t_idx < wave1_count {
                 try_push_linear(&mut wave1_subs, sub, &alloc)
                     .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
-            } else {
-                try_push_linear(&mut wave2_subs, sub, &alloc)
+            } else if let Some(w2) = wave2_subs.as_mut() {
+                try_push_linear(w2, sub, &alloc)
                     .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
+            } else {
+                sub.drop_with(&alloc);
             }
             try_push_linear(
                 &mut all_refs,
                 TaskRecordRef {
                     spec,
-                    required_blobs: req_blobs,
-                    expected_bytes,
+                    required_blobs: LinearGuard::dismiss(req_blobs),
+                    expected_bytes: LinearGuard::dismiss(expected_bytes),
                     expected_digest,
                 },
                 &alloc,
@@ -1786,9 +1822,7 @@ fn run_cluster_dst(
         }
 
         // Submit Wave 1 at t = 0.
-        let mut wave1_take = UnmanagedVec::new();
-        core::mem::swap(&mut wave1_take, &mut *wave1_subs);
-        drop(wave1_subs);
+        let wave1_take = LinearGuard::dismiss(wave1_subs);
         let w1_actions = cluster
             .step_planted(0, ClusterEvent::SubmitTasks(wave1_take), &*verifier, plant, &alloc)
             .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
@@ -1815,16 +1849,23 @@ fn run_cluster_dst(
             now_ms = now_ms.saturating_add(15);
 
             while let Some(ev) = pop_next_due(&mut queue, now_ms) {
-                match ev.msg {
-                    NetMessage::DisconnectPeer { peer_id } => {
-                        if let Some(worker) =
-                            workers.iter_mut().find(|w| w.desc.peer_id == peer_id)
-                        {
-                            worker.disconnected = true;
+                let ScheduledEvent { deliver_at_ms, seq: _, msg } = ev;
+                match msg {
+                    other @ NetMessage::DisconnectPeer { .. } => {
+                        let peer_id = match &other {
+                            NetMessage::DisconnectPeer { peer_id } => *peer_id,
+                            _ => unreachable!(),
+                        };
+                        other.drop_with(&alloc);
+                        for wi in 0..workers.len() {
+                            if workers[wi].desc.peer_id == peer_id {
+                                workers[wi].disconnected = true;
+                                break;
+                            }
                         }
                         let actions = cluster
                             .step_planted(
-                                ev.deliver_at_ms,
+                                deliver_at_ms,
                                 ClusterEvent::PeerDisconnected { peer_id },
                                 &*verifier,
                                 plant,
@@ -1833,7 +1874,7 @@ fn run_cluster_dst(
                             .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
                         process_cluster_actions(
                             tape,
-                            ev.deliver_at_ms,
+                            deliver_at_ms,
                             actions,
                             &coordinator_cas,
                             &mut shipped_log,
@@ -1850,9 +1891,14 @@ fn run_cluster_dst(
                         wire_bytes.free(&alloc);
                         let frame = frame_res
                             .map_err(|err| Broken::Oracle(OracleBroken::WireDecode(err)))?;
-                        let Some(worker) =
-                            workers.iter_mut().find(|w| w.desc.peer_id == peer_id)
-                        else {
+                        let mut worker_opt = None;
+                        for w in workers.as_mut_slice() {
+                            if w.desc.peer_id == peer_id {
+                                worker_opt = Some(w);
+                                break;
+                            }
+                        }
+                        let Some(worker) = worker_opt else {
                             frame.drop_with(&alloc);
                             continue;
                         };
@@ -1894,7 +1940,7 @@ fn run_cluster_dst(
                                 let lat = tape.range(2..21, "reply_lat");
                                 enqueue_net(
                                     &mut queue,
-                                    ev.deliver_at_ms.saturating_add(lat),
+                                    deliver_at_ms.saturating_add(lat),
                                     &mut seq_counter,
                                     NetMessage::ToCoordinator { peer_id, wire_bytes: reply_wire },
                                     &alloc,
@@ -1934,7 +1980,7 @@ fn run_cluster_dst(
                                 let exec_lat = tape.range(5..31, "exec_lat");
                                 enqueue_net(
                                     &mut queue,
-                                    ev.deliver_at_ms.saturating_add(exec_lat),
+                                    deliver_at_ms.saturating_add(exec_lat),
                                     &mut seq_counter,
                                     NetMessage::ToCoordinator { peer_id, wire_bytes: resp_wire },
                                     &alloc,
@@ -1953,7 +1999,7 @@ fn run_cluster_dst(
                             .map_err(|err| Broken::Oracle(OracleBroken::WireDecode(err)))?;
                         let actions = cluster
                             .step_planted(
-                                ev.deliver_at_ms,
+                                deliver_at_ms,
                                 ClusterEvent::FrameReceived { peer_id, frame },
                                 &*verifier,
                                 plant,
@@ -1962,7 +2008,7 @@ fn run_cluster_dst(
                             .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
                         process_cluster_actions(
                             tape,
-                            ev.deliver_at_ms,
+                            deliver_at_ms,
                             actions,
                             &coordinator_cas,
                             &mut shipped_log,
@@ -1998,8 +2044,10 @@ fn run_cluster_dst(
             if cluster.outcome() == ClusterOutcome::Completed {
                 if !wave2_submitted {
                     wave2_submitted = true;
-                    let mut submit_now = UnmanagedVec::new();
-                    core::mem::swap(&mut submit_now, &mut *wave2_subs);
+                    let submit_now = match wave2_subs.take() {
+                        Some(guard) => LinearGuard::dismiss(guard),
+                        None => UnmanagedVec::new(),
+                    };
                     let w2_actions = cluster
                         .step_planted(
                             now_ms,

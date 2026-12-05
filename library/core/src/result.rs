@@ -1161,7 +1161,7 @@ impl<T, E> Result<T, E> {
 }
 
 // blaze: an impl whose methods admit a `#[blaze::linear]` payload (library/UPSTREAM).
-impl<#[blaze::linear] T, E> Result<T, E> {
+impl<#[blaze::linear] T, #[blaze::linear] E> Result<T, E> {
     /// Returns the contained [`Ok`] value, consuming the `self` value.
     ///
     /// Because this function may panic, its use is generally discouraged.
@@ -1306,7 +1306,10 @@ impl<T, E> Result<T, E> {
             Err(_) => Default::default(),
         }
     }
+}
 
+// blaze: an impl whose methods admit a `#[blaze::linear]` payload (library/UPSTREAM).
+impl<#[blaze::linear] T, #[blaze::linear] E> Result<T, E> {
     /// Returns the contained [`Err`] value, consuming the `self` value.
     ///
     /// # Panics
@@ -1364,7 +1367,9 @@ impl<T, E> Result<T, E> {
             Err(e) => e,
         }
     }
+}
 
+impl<T, E> Result<T, E> {
     /// Returns the contained [`Ok`] value, but never panics.
     ///
     /// Unlike [`unwrap`], this method is known to never panic on the
@@ -1915,7 +1920,7 @@ impl<T, E> Result<Result<T, E>, E> {
 #[rustc_no_mir_inline]
 #[cold]
 #[track_caller]
-fn unwrap_failed<T: fmt::Debug>(msg: &str, error: T) -> ! {
+fn unwrap_failed<#[blaze::linear] T: fmt::Debug>(msg: &str, error: T) -> ! {
     // Do the actual formatting with a `&dyn Debug` to reduce code size.
     #[inline(never)]
     #[cold]
@@ -1934,7 +1939,7 @@ fn unwrap_failed<T: fmt::Debug>(msg: &str, error: T) -> ! {
 #[inline]
 #[cold]
 #[track_caller]
-const fn unwrap_failed<T>(_msg: &str, _error: T) -> ! {
+const fn unwrap_failed<#[blaze::linear] T>(_msg: &str, _error: T) -> ! {
     panic!()
 }
 

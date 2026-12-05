@@ -764,8 +764,8 @@ blaze-core-pkg = { path = "../core" }
         assert!(empty.is_empty());
 
         // Source-only query must be rejected in `-p`.
-        assert!(expand_package_specs(&cx, &root, &["sigs(Dir)"], frame, alloc).is_err());
-        assert!(expand_package_specs(&cx, &root, &["tests(pure)"], frame, alloc).is_err());
+        bstd::test::assert_err(expand_package_specs(&cx, &root, &["sigs(Dir)"], frame, alloc));
+        bstd::test::assert_err(expand_package_specs(&cx, &root, &["tests(pure)"], frame, alloc));
     }
 
     #[test]
@@ -780,8 +780,8 @@ blaze-core-pkg = { path = "../core" }
         setup_sample_workspace(&cx, &root);
 
         // No `.git`: `detect_changed_files` and `changed()` MUST return a typed error (Rule 3).
-        assert!(detect_changed_files(&cx, &root, frame, alloc).is_err());
-        assert!(expand_package_specs(&cx, &root, &["changed()"], frame, alloc).is_err());
+        bstd::test::assert_err(detect_changed_files(&cx, &root, frame, alloc));
+        bstd::test::assert_err(expand_package_specs(&cx, &root, &["changed()"], frame, alloc));
 
         // Initialize minimal `.git` repo and add an untracked file under `crates/cli/src/main.rs`.
         init_minimal_git_repo(&cx, &root);

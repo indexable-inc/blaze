@@ -818,7 +818,6 @@ name = "blaze-drive"
 version = "0.0.0"
 dependencies = [
  "blaze-fetch",
- "blaze-format",
  "blaze-git-fetch",
  "blaze-hash",
  "blaze-hex",
