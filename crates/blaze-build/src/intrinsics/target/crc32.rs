@@ -1,7 +1,8 @@
 //! The AArch64 CRC32 and CRC32C intrinsics (`FEAT_CRC32`): `llvm.aarch64.crc32{b,h,w,x}` (IEEE
 //! 802.3 polynomial `0xEDB8_8320`) and `llvm.aarch64.crc32c{b,h,w,x}` (Castagnoli polynomial
-//! `0x82F6_3B78`), built as branchless scalar LIR operations from the Arm Architecture Reference
-//! Manual pseudocode so every backend and the LIR reference evaluator compute the exact bits.
+//! `0x82F6_3B78`), built as LIR `target_intrinsic` operations so AArch64 backends emit single-cycle
+//! hardware `crc32{,c}{b,h,w,x}` instructions and the LIR reference evaluator executes exact ARM
+//! Architecture Reference Manual semantics.
 //!
 //! The pinned stdarch declares them in `extern "llvm-intrinsic"` blocks:
 //! - `arm_shared/neon/generated.rs`: `crc32{b,h,w}` / `crc32c{b,h,w}` as `fn(u32, u32) -> u32`;
@@ -9,12 +10,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
-
-/// IEEE 802.3 CRC-32 reversed polynomial (`crc32{b,h,w,x}`).
-const POLY_IEEE: u32 = 0xEDB8_8320;
-/// Castagnoli CRC-32C reversed polynomial (`crc32c{b,h,w,x}`).
-const POLY_CASTAGNOLI: u32 = 0x82F6_3B78;
+use blaze_lir::builder::{Param, Variadic};
+use blaze_lir::func::Conv;
+use blaze_lir::{Builder, Full, Ty, Value};
 
 /// An AArch64 CRC32 or CRC32C intrinsic.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,22 +49,6 @@ impl Crc32Fn {
             Self::Crc32b | Self::Crc32h | Self::Crc32w | Self::Crc32cb | Self::Crc32ch | Self::Crc32cw => Ty::I32,
         }
     }
-
-    const fn bits(self) -> u32 {
-        match self {
-            Self::Crc32b | Self::Crc32cb => 8,
-            Self::Crc32h | Self::Crc32ch => 16,
-            Self::Crc32w | Self::Crc32cw => 32,
-            Self::Crc32x | Self::Crc32cx => 64,
-        }
-    }
-
-    const fn poly(self) -> u32 {
-        match self {
-            Self::Crc32b | Self::Crc32h | Self::Crc32w | Self::Crc32x => POLY_IEEE,
-            Self::Crc32cb | Self::Crc32ch | Self::Crc32cw | Self::Crc32cx => POLY_CASTAGNOLI,
-        }
-    }
 }
 
 /// Parses an AArch64 CRC32 / CRC32C LLVM intrinsic link name.
@@ -84,50 +66,12 @@ pub fn named(link_name: &str) -> Option<Crc32Fn> {
     })
 }
 
-fn step_bits<A: Allocator + Clone>(b: &mut Builder<A, Full>, mut acc: Value, count: u32, one: Value, zero: Value, poly: Value) -> Value {
-    for _ in 0..count {
-        let lsb = b.binary(Op::And, Flags::NONE, acc, one);
-        let mask = b.binary(Op::Sub, Flags::NONE, zero, lsb);
-        let shifted = b.binary(Op::Lshr, Flags::NONE, acc, one);
-        let feedback = b.binary(Op::And, Flags::NONE, mask, poly);
-        acc = b.binary(Op::Xor, Flags::NONE, shifted, feedback);
-    }
-    acc
-}
-
-/// Builds the CRC32/CRC32C update over `crc: i32` and `data: f.data_ty()`, returning `i32`.
+/// Builds the CRC32/CRC32C update over `crc: i32` and `data: f.data_ty()`, returning `i32` as a
+/// native `Op::TargetIntrinsic` lowered directly to AArch64 `crc32{,c}{b,h,w,x}`.
 pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: Crc32Fn, crc: Value, data: Value) -> Value {
-    let one = b.iconst(Ty::I32, 1);
-    let zero = b.iconst(Ty::I32, 0);
-    let poly = b.iconst(Ty::I32, u128::from(f.poly()));
-    match f.bits() {
-        8 => {
-            let m8 = b.iconst(Ty::I32, 0xff);
-            let d = b.binary(Op::And, Flags::NONE, data, m8);
-            let acc = b.binary(Op::Xor, Flags::NONE, crc, d);
-            step_bits(b, acc, 8, one, zero, poly)
-        }
-        16 => {
-            let m16 = b.iconst(Ty::I32, 0xffff);
-            let d = b.binary(Op::And, Flags::NONE, data, m16);
-            let acc = b.binary(Op::Xor, Flags::NONE, crc, d);
-            step_bits(b, acc, 16, one, zero, poly)
-        }
-        32 => {
-            let acc = b.binary(Op::Xor, Flags::NONE, crc, data);
-            step_bits(b, acc, 32, one, zero, poly)
-        }
-        _ => {
-            let lo = b.convert(Op::Trunc, Flags::NONE, Ty::I32, data);
-            let acc = b.binary(Op::Xor, Flags::NONE, crc, lo);
-            let acc = step_bits(b, acc, 32, one, zero, poly);
-            let shift32 = b.iconst(Ty::I64, 32);
-            let hi64 = b.binary(Op::Lshr, Flags::NONE, data, shift32);
-            let hi = b.convert(Op::Trunc, Flags::NONE, Ty::I32, hi64);
-            let acc = b.binary(Op::Xor, Flags::NONE, acc, hi);
-            step_bits(b, acc, 32, one, zero, poly)
-        }
-    }
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(f.data_ty())], &[Param::of(Ty::I32)]);
+    let id = b.intrinsic(f.link_name(), sig);
+    b.target_intrinsic(id, &[crc, data])
 }
 
 #[cfg(test)]
@@ -138,8 +82,11 @@ mod tests {
     use blaze_lir::func::{BlockKind, Conv, Func};
     use blaze_lir::{Builder, Full, Ty};
 
-    use super::{Crc32Fn, POLY_CASTAGNOLI, POLY_IEEE, build, named};
+    use super::{Crc32Fn, build, named};
     use crate::intrinsics::target::{Target, named as target_named};
+
+    const POLY_IEEE: u32 = 0xEDB8_8320;
+    const POLY_CASTAGNOLI: u32 = 0x82F6_3B78;
 
     fn ref_crc(mut crc: u32, data: u64, bits: u32, poly: u32) -> u32 {
         let mut d = data;

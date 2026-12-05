@@ -28,7 +28,7 @@ use blaze_code::record::{Space, Symbol, Target};
 use blaze_inproc::exec::Executable;
 use blaze_lir::eval::{self, Outcome, Val};
 use blaze_lir::{Block, Op, Value, View};
-use blaze_own::{ASortedMap, AString, AVec, Alloc, SortedMap, Vec, format_in};
+use blaze_own::{ABTreeMap, AString, AVec, Alloc, BTreeMap, Vec, format_in};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::record::{encode, place, read, seal};
 use blaze_tier::{
@@ -323,9 +323,9 @@ fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
 struct Tally {
     /// Programs generated and verified.
     cases: u32,
-    compared: ASortedMap<'static, TierName, u32>,
+    compared: ABTreeMap<'static, TierName, u32>,
     /// `(who, reason)`: "the evaluator" for a program no tier was compared on, else the tier.
-    not: ASortedMap<'static, (&'static str, AString<'static>), u32>,
+    not: ABTreeMap<'static, (&'static str, AString<'static>), u32>,
 }
 
 /// Who a program no tier was compared on is counted under.
@@ -333,7 +333,7 @@ const EVALUATOR: &str = "the evaluator";
 
 impl Tally {
     fn new() -> Tally {
-        Tally { cases: 0, compared: SortedMap::new_in(Alloc::global()), not: SortedMap::new_in(Alloc::global()) }
+        Tally { cases: 0, compared: BTreeMap::new_in(Alloc::global()), not: BTreeMap::new_in(Alloc::global()) }
     }
 
     fn not_compared(&mut self, who: &'static str, why: AString<'static>) {
@@ -349,7 +349,7 @@ impl Tally {
     }
 
     fn not_of(&self, who: &str) -> u32 {
-        self.not.as_slice().iter().filter(|((by, _), _)| *by == who).map(|(_, n)| *n).sum()
+        self.not.iter().filter(|((by, _), _)| *by == who).map(|(_, n)| *n).sum()
     }
 
     /// The counts, one line each: what was compared per tier, then every reason a program was
@@ -359,7 +359,7 @@ impl Tally {
         for row in TIERS.iter() {
             println!("  {}: compared {} of {}", row.name.as_str(), self.compared_of(row.name), self.cases);
         }
-        for ((who, why), n) in self.not.as_slice() {
+        for ((who, why), n) in self.not.iter() {
             println!("  not compared, {who}: {n} x {why}");
         }
     }

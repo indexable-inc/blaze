@@ -180,7 +180,7 @@ fn joined(lines: &[usize]) -> String {
     lines.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
 }
 
-fn main() {
+pub(crate) fn run_cli(args: &[String]) {
     let root = root();
     let sites = root.join("harness/norustc/sites.json");
     let (found, asks) = places(&root);
@@ -188,7 +188,7 @@ fn main() {
         println!("{path}: {} place(s) ask blaze as `rustc`, not rustc (lines {})", lines.len(), joined(lines));
     }
     let total: usize = found.iter().map(|(_, lines)| lines.len()).sum();
-    if std::env::args().skip(1).any(|it| it == "--record") {
+    if args.iter().any(|it| it == "--record") {
         let mut sorted: Vec<&(String, Vec<usize>)> = found.iter().collect();
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
         if let Err(e) = std::fs::write(&sites, sites_text(&sorted)) {
@@ -229,6 +229,12 @@ fn main() {
         std::process::exit(1);
     }
     println!("{total} places start rustc, rustdoc, cargo or rustup, none new");
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 /// `sites.json`: each file's count of places, in `sorted`'s order, as Python's

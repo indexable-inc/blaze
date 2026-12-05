@@ -421,6 +421,7 @@ blaze-ed25519 = { path = "crates/blaze-ed25519" }
 blaze-effects = { path = "crates/blaze-effects" }
 blaze-emit = { path = "crates/blaze-emit" }
 blaze-engine = { path = "crates/blaze-engine" }
+blaze-env = { path = "crates/blaze-env" }
 blaze-expand = { path = "crates/blaze-expand" }
 blaze-export = { path = "crates/blaze-export" }
 blaze-fetch = { path = "crates/blaze-fetch" }

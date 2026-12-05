@@ -1443,7 +1443,7 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
     use blaze_fetch::{FetchIo, Limits as FetchLimits, Machine, Method, Reply, Reserved, StoreFailure, Woke};
     use blaze_ids::ContentId;
     use blaze_manifest::lock::LockId;
-    use blaze_own::SortedMap;
+    use blaze_own::BTreeMap;
 
     const INDEX_URL: &str = "sparse+https://private.corp.example/index/";
     const DL_TEMPLATE: &str = "https://private.corp.example/crates/{crate}/{version}/download";
@@ -1454,7 +1454,7 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
         alloc: Alloc<'a>,
         archive: OwnVec<u8, Alloc<'a>>,
         expected_tok: OwnString<Alloc<'a>>,
-        store: SortedMap<ContentId, OwnVec<u8, Alloc<'a>>, Alloc<'a>>,
+        store: BTreeMap<ContentId, OwnVec<u8, Alloc<'a>>, Alloc<'a>>,
         in_flight: blaze_own::VecDeque<(Ask, Option<OwnString<Alloc<'a>>>), Alloc<'a>>,
         seen_urls: OwnVec<OwnString<Alloc<'a>>, Alloc<'a>>,
         seen_auths: OwnVec<Option<OwnString<Alloc<'a>>>, Alloc<'a>>,
@@ -1567,7 +1567,7 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
         alloc,
         archive: archive_copy,
         expected_tok: OwnString::from_str_in(GOOD_TOK, alloc),
-        store: SortedMap::new_in(alloc),
+        store: BTreeMap::new_in(alloc),
         in_flight: blaze_own::VecDeque::new_in(alloc),
         seen_urls: OwnVec::new_in(alloc),
         seen_auths: OwnVec::new_in(alloc),
@@ -1612,7 +1612,7 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
         alloc,
         archive: archive_copy2,
         expected_tok: OwnString::from_str_in(GOOD_TOK, alloc),
-        store: SortedMap::new_in(alloc),
+        store: BTreeMap::new_in(alloc),
         in_flight: blaze_own::VecDeque::new_in(alloc),
         seen_urls: OwnVec::new_in(alloc),
         seen_auths: OwnVec::new_in(alloc),

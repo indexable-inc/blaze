@@ -280,6 +280,9 @@ pub enum BuchiError {
     InvalidEdgeSource(StateId),
     InvalidEdgeTarget { from: StateId, to: StateId },
     InvalidSpecState(StateId),
+    InvalidTerminalState(StateId),
+    TransitionFromTerminalState(StateId),
+    DeadNonTerminalState(StateId),
     LivenessViolation(LassoCounterexample),
 }
 
@@ -351,13 +354,36 @@ pub fn verify_buchi_liveness(
     graph: &MachineGraph<'_>,
     spec: &LivenessSpec<'_>,
 ) -> Result<LivenessProof, BuchiError> {
-    verify_buchi_liveness_with(graph, spec, NoPlant)
+    verify_buchi_liveness_with_terminals_planted(graph, spec, &[], NoPlant)
 }
 
 /// Verifies Büchi fair liveness of `graph` against `spec` through the [`Planted`] seam.
+#[inline]
 pub fn verify_buchi_liveness_with<P: Planted<BuchiPlant>>(
     graph: &MachineGraph<'_>,
     spec: &LivenessSpec<'_>,
+    plant: P,
+) -> Result<LivenessProof, BuchiError> {
+    verify_buchi_liveness_with_terminals_planted(graph, spec, &[], plant)
+}
+
+/// Verifies Büchi fair liveness of `graph` with explicit absorbing `terminal_states`:
+/// refuses any transition leaving a `terminal state`, treats every `terminal state` as accepting,
+/// refuses reachable dead non-terminal states, and proves no fair starving cycle exists.
+#[inline]
+pub fn verify_buchi_liveness_with_terminals(
+    graph: &MachineGraph<'_>,
+    spec: &LivenessSpec<'_>,
+    terminal_states: &[StateId],
+) -> Result<LivenessProof, BuchiError> {
+    verify_buchi_liveness_with_terminals_planted(graph, spec, terminal_states, NoPlant)
+}
+
+/// Verifies Büchi fair liveness with absorbing `terminal_states` through the [`Planted`] seam.
+pub fn verify_buchi_liveness_with_terminals_planted<P: Planted<BuchiPlant>>(
+    graph: &MachineGraph<'_>,
+    spec: &LivenessSpec<'_>,
+    terminal_states: &[StateId],
     plant: P,
 ) -> Result<LivenessProof, BuchiError> {
     let n = graph.states.len();
@@ -374,9 +400,21 @@ pub fn verify_buchi_liveness_with<P: Planted<BuchiPlant>>(
     let Some(entry_idx) = find_state_idx(graph.states, graph.entry) else {
         return Err(BuchiError::InvalidEntry(graph.entry));
     };
+
+    let mut is_terminal = [false; MAX_GRAPH_STATES];
+    for &tid in terminal_states {
+        let Some(idx) = find_state_idx(graph.states, tid) else {
+            return Err(BuchiError::InvalidTerminalState(tid));
+        };
+        is_terminal[idx] = true;
+    }
+
     for edge in graph.edges {
-        if find_state_idx(graph.states, edge.from).is_none() {
+        let Some(src_idx) = find_state_idx(graph.states, edge.from) else {
             return Err(BuchiError::InvalidEdgeSource(edge.from));
+        };
+        if is_terminal[src_idx] {
+            return Err(BuchiError::TransitionFromTerminalState(edge.from));
         }
         if let EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } = edge.kind
             && find_state_idx(graph.states, to).is_none()
@@ -386,7 +424,7 @@ pub fn verify_buchi_liveness_with<P: Planted<BuchiPlant>>(
     }
 
     // Build dense state flags for request/accepting/fairness sets.
-    let mut is_accepting = [false; MAX_GRAPH_STATES];
+    let mut is_accepting = is_terminal;
     for &id in spec.accepting_states {
         let Some(idx) = find_state_idx(graph.states, id) else {
             return Err(BuchiError::InvalidSpecState(id));
@@ -504,6 +542,13 @@ pub fn verify_buchi_liveness_with<P: Planted<BuchiPlant>>(
             states_explored = states_explored.saturating_add(1);
             if is_request[u] {
                 request_monitored = request_monitored.saturating_add(1);
+            }
+            if !terminal_states.is_empty()
+                && !is_accepting[u]
+                && !graph.states[u].loop_state
+                && !graph.edges.iter().any(|e| e.from == graph.states[u].id)
+            {
+                return Err(BuchiError::DeadNonTerminalState(graph.states[u].id));
             }
         }
         if prod_visited[n + u] {

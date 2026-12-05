@@ -157,7 +157,7 @@ use blaze_answer::CellDigest;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, ABSENT, Key, Name, Tool};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, Lists, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
@@ -531,19 +531,38 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
 /// Flat Compressed Sparse Row reverse index of cell readers (`CellId -> sorted unique &[Name]`).
 ///
 /// Replaces `BTreeMap<CellId, BTreeSet<Name>>`: every cell key lives in one sorted `SVec<CellId>`
-/// and all reader names live contiguously in one [`Lists<Name, SharedAlloc<'a>>`],
+/// and all reader names live contiguously in one flat CSR (`items` + `ends`),
 /// eliminating hundreds of thousands of per-cell `BTreeSet` heap allocations on cold builds while
 /// keeping `O(log C)` lookup (`get`, `range`) and two-buffer linear construction (`apply_edits`,
 /// `from_pairs`, `from_rows`).
 pub struct Readers<'a> {
     keys: SVec<'a, CellId>,
-    names: Lists<Name, SharedAlloc<'a>>,
+    items: SVec<'a, Name>,
+    ends: SVec<'a, u32>,
     alloc: SharedAlloc<'a>,
 }
 
 impl<'a> Readers<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Readers<'a> {
-        Readers { keys: Vec::new_in(alloc), names: Lists::new_in(alloc), alloc }
+        Readers { keys: Vec::new_in(alloc), items: Vec::new_in(alloc), ends: Vec::new_in(alloc), alloc }
+    }
+
+    #[inline]
+    fn row(&self, idx: usize) -> Option<&[Name]> {
+        let end = usize::try_from(*self.ends.get(idx)?).ok()?;
+        let start = if idx == 0 {
+            0
+        } else {
+            usize::try_from(*self.ends.get(idx - 1)?).ok()?
+        };
+        self.items.get(start..end)
+    }
+
+    #[inline]
+    fn push_csr_slice(items: &mut SVec<'a, Name>, ends: &mut SVec<'a, u32>, slice: &[Name]) {
+        items.extend_from_slice(slice);
+        let end = u32::try_from(items.len()).expect("Readers edges fit in u32");
+        ends.push(end);
     }
 
     #[inline]
@@ -558,23 +577,23 @@ impl<'a> Readers<'a> {
 
     #[inline]
     pub fn edges(&self) -> usize {
-        self.names.items_len()
+        self.items.len()
     }
 
     #[inline]
     pub fn get(&self, id: &CellId) -> Option<&[Name]> {
         let idx = self.keys.binary_search(id).ok()?;
-        self.names.get(idx)
+        self.row(idx)
     }
 
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&CellId, &[Name])> + '_ {
-        self.keys.iter().zip(self.names.iter())
+        self.keys.iter().zip(self.values())
     }
 
     #[inline]
     pub fn values(&self) -> impl ExactSizeIterator<Item = &[Name]> + '_ {
-        self.names.iter()
+        (0..self.ends.len()).map(|idx| self.row(idx).unwrap_or(&[]))
     }
 
     pub fn range(&self, bounds: core::ops::RangeInclusive<CellId>) -> impl Iterator<Item = (&CellId, &[Name])> + '_ {
@@ -582,11 +601,11 @@ impl<'a> Readers<'a> {
         let end = self.keys.partition_point(|k| k <= bounds.end());
         let keys = self.keys.get(start..end).unwrap_or(&[]);
         keys.iter().enumerate().filter_map(move |(offset, k)| {
-            self.names.get(start.saturating_add(offset)).map(|row| (k, row))
+            self.row(start.saturating_add(offset)).map(|row| (k, row))
         })
     }
 
-    /// Builds a canonical CSR reverse index from unsorted `(cell, reader)` pairs in two flat
+    /// Builds a canonical CSR reverse index from unsorted `(cell, reader)` pairs in flat
     /// buffers (zero B-tree nodes).
     pub fn from_pairs(mut pairs: SVec<'a, (CellId, Name)>, alloc: SharedAlloc<'a>) -> Readers<'a> {
         if pairs.is_empty() {
@@ -596,14 +615,17 @@ impl<'a> Readers<'a> {
         pairs.dedup();
         let distinct_cells = pairs.chunk_by(|a, b| a.0 == b.0).count();
         let mut keys = Vec::with_capacity_in(distinct_cells, alloc);
-        let mut names = Lists::with_capacity_in(distinct_cells, pairs.len(), alloc);
+        let mut items = Vec::with_capacity_in(pairs.len(), alloc);
+        let mut ends = Vec::with_capacity_in(distinct_cells, alloc);
         for run in pairs.chunk_by(|a, b| a.0 == b.0) {
             if let Some(&(cell, _)) = run.first() {
                 keys.push(cell);
-                names.push_row(run.iter().map(|&(_, reader)| reader));
+                items.extend(run.iter().map(|&(_, reader)| reader));
+                let end = u32::try_from(items.len()).expect("Readers edges fit in u32");
+                ends.push(end);
             }
         }
-        Readers { keys, names, alloc }
+        Readers { keys, items, ends, alloc }
     }
 
     /// Rebuilds a canonical CSR reverse index from every row's reads in `rows`.
@@ -632,7 +654,7 @@ impl<'a> Readers<'a> {
     }
 
     /// Applies sorted membership `edits` (`true` = add, `false` = remove) to `self` in one linear
-    /// pass, allocating only two flat buffers (`keys` + `Lists`) and zero per-cell heap nodes.
+    /// pass, allocating only flat CSR buffers (`keys` + `items` + `ends`) and zero per-cell heap nodes.
     pub fn apply_edits(&mut self, edits: &ReaderEdits<'_>) {
         if edits.is_empty() {
             return;
@@ -641,12 +663,13 @@ impl<'a> Readers<'a> {
         if self.is_empty() {
             // Single-pass cold construction: decode each compact edit edge once instead of three
             // times (count, `any`, `push_row`). On a cold build every edit is an addition, so
-            // pre-sizing `names`'s items to `edits.len()` avoids reallocating the 33-byte `Name`
+            // pre-sizing `items` to `edits.len()` avoids reallocating the 33-byte `Name`
             // column.
             let total = edits.len();
             let est_cells = total.div_ceil(4);
             let mut keys = Vec::with_capacity_in(est_cells, alloc);
-            let mut names = Lists::with_capacity_in(est_cells, total, alloc);
+            let mut items = Vec::with_capacity_in(total, alloc);
+            let mut ends = Vec::with_capacity_in(est_cells, alloc);
             let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
             for (id, delta) in edits.iter() {
                 scratch.clear();
@@ -657,11 +680,12 @@ impl<'a> Readers<'a> {
                 }
                 if !scratch.is_empty() {
                     keys.push(id);
-                    names.push_slice(&scratch);
+                    Self::push_csr_slice(&mut items, &mut ends, &scratch);
                 }
             }
             self.keys = keys;
-            self.names = names;
+            self.items = items;
+            self.ends = ends;
             return;
         }
 
@@ -676,9 +700,10 @@ impl<'a> Readers<'a> {
             }
         }
         let est_cells = self.keys.len().saturating_add(edit_cells);
-        let est_edges = self.names.items_len().saturating_add(added_edges);
+        let est_edges = self.items.len().saturating_add(added_edges);
         let mut new_keys = Vec::with_capacity_in(est_cells, alloc);
-        let mut new_names = Lists::with_capacity_in(est_cells, est_edges, alloc);
+        let mut new_items = Vec::with_capacity_in(est_edges, alloc);
+        let mut new_ends = Vec::with_capacity_in(est_cells, alloc);
         let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
 
         let mut old_iter = self.iter().peekable();
@@ -689,7 +714,7 @@ impl<'a> Readers<'a> {
                 (Some(_), None) => {
                     if let Some((&id, old_slice)) = old_iter.next() {
                         new_keys.push(id);
-                        new_names.push_slice(old_slice);
+                        Self::push_csr_slice(&mut new_items, &mut new_ends, old_slice);
                     }
                 }
                 (None, Some(_)) => {
@@ -702,7 +727,7 @@ impl<'a> Readers<'a> {
                         }
                         if !scratch.is_empty() {
                             new_keys.push(id);
-                            new_names.push_slice(&scratch);
+                            Self::push_csr_slice(&mut new_items, &mut new_ends, &scratch);
                         }
                     }
                 }
@@ -710,7 +735,7 @@ impl<'a> Readers<'a> {
                     core::cmp::Ordering::Less => {
                         if let Some((&id, old_slice)) = old_iter.next() {
                             new_keys.push(id);
-                            new_names.push_slice(old_slice);
+                            Self::push_csr_slice(&mut new_items, &mut new_ends, old_slice);
                         }
                     }
                     core::cmp::Ordering::Greater => {
@@ -723,7 +748,7 @@ impl<'a> Readers<'a> {
                             }
                             if !scratch.is_empty() {
                                 new_keys.push(id);
-                                new_names.push_slice(&scratch);
+                                Self::push_csr_slice(&mut new_items, &mut new_ends, &scratch);
                             }
                         }
                     }
@@ -769,7 +794,7 @@ impl<'a> Readers<'a> {
                         }
                         if !scratch.is_empty() {
                             new_keys.push(id);
-                            new_names.push_slice(&scratch);
+                            Self::push_csr_slice(&mut new_items, &mut new_ends, &scratch);
                         }
                     }
                 },
@@ -777,13 +802,14 @@ impl<'a> Readers<'a> {
         }
         drop(old_iter);
         self.keys = new_keys;
-        self.names = new_names;
+        self.items = new_items;
+        self.ends = new_ends;
     }
 }
 
 impl PartialEq for Readers<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.keys == other.keys && self.names == other.names
+        self.keys == other.keys && self.ends == other.ends && self.items == other.items
     }
 }
 
@@ -808,7 +834,7 @@ pub struct Answer<'a> {
     pub rows: SMap<'a, Name, Row<'a>>,
     /// Each cell's digest and the request it last moved in.
     pub cells: CellTable<'a, (ContentId, Gen)>,
-    /// Each cell's readers, stored flat as sorted keys + [`Lists`] (zero per-cell B-tree nodes).
+    /// Each cell's readers, stored flat as sorted keys + CSR columns (zero per-cell B-tree nodes).
     pub readers: Readers<'a>,
     /// Optional 128-bit `ModBloom` filters attached to `(ModNames/ModExports cell, reader)` edges.
     pub reader_blooms: SMap<'a, (CellId, Name), crate::overlay::ModBloom>,

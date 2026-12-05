@@ -44,7 +44,11 @@ pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
 pub(crate) mod host_target_fact;
 pub(crate) mod indexed_slice_loop;
+pub(crate) mod manual_cap_threading;
+pub(crate) mod manual_state_machine;
+pub(crate) mod manual_wire_codec;
 pub(crate) mod no_expect_many_args;
+pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
 pub(crate) mod parallel_maps;
 pub(crate) mod path_by_spelling;
@@ -58,6 +62,7 @@ pub(crate) mod sequential_float_accum;
 pub(crate) mod shared_lock;
 pub(crate) mod string_dispatch;
 pub(crate) mod thread_bound_cache;
+pub(crate) mod verified_by_construction;
 pub(crate) mod zip_truncating;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
@@ -95,6 +100,11 @@ pub(crate) const MODULES: &[&Module] = &[
     &branch_divergent_inner_loop::RULE,
     &dyn_dispatch_in_hot_loop::RULE,
     &aos_hot_traversal::RULE,
+    &verified_by_construction::RULE,
+    &manual_wire_codec::RULE,
+    &manual_state_machine::RULE,
+    &manual_cap_threading::RULE,
+    &non_linear_transfer::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -182,7 +192,7 @@ pub(crate) struct FileMark {
 }
 
 /// The file marks, a bit each in [`FileMarks`] by index.
-pub(crate) const FILE_MARKS: [FileMark; 3] = [
+pub(crate) const FILE_MARKS: [FileMark; 4] = [
     // A file whose string tables are spellings the language itself defines (keywords, the
     // built-in attributes' names, `cfg` keys): `path-by-spelling` does not report in it.
     FileMark { name: "spelling_table", reason: true },
@@ -192,6 +202,9 @@ pub(crate) const FILE_MARKS: [FileMark; 3] = [
     // A file that makes root allocators by design (the scheduler's task frames):
     // `freestanding-bound` does not report its root constructors.
     FileMark { name: "bound_root", reason: true },
+    // A canonical wire-codec implementation file (`blaze-format-core`): `manual-wire-codec` does
+    // not report its primitive endianness decoders.
+    FileMark { name: "wire_codec_impl", reason: false },
 ];
 
 /// The bit of `#![blaze::spelling_table = ".."]`.
@@ -200,6 +213,8 @@ pub(crate) const SPELLING_TABLE: FileMarks = FileMarks(1 << 0);
 pub(crate) const HOST_GLUE: FileMarks = FileMarks(1 << 1);
 /// The bit of `#![blaze::bound_root = ".."]`.
 pub(crate) const BOUND_ROOT: FileMarks = FileMarks(1 << 2);
+/// The bit of `#![blaze::wire_codec_impl]`.
+pub(crate) const WIRE_CODEC_IMPL: FileMarks = FileMarks(1 << 3);
 
 const _: () = assert!(FILE_MARKS.len() <= 16, "the file marks fit FileMarks");
 
@@ -433,6 +448,26 @@ pub(crate) fn run_residual(
     if rules.runs(Rule::AosHotTraversal) {
         let mut sink = Sink { cands, template: Template::AosHotTraversal };
         aos_hot_traversal::check(view, &mut sink);
+    }
+    if rules.runs(Rule::VerifiedByConstruction) {
+        let mut sink = Sink { cands, template: Template::VerifiedByConstruction };
+        verified_by_construction::check(view, &mut sink);
+    }
+    if rules.runs(Rule::ManualWireCodec) {
+        let mut sink = Sink { cands, template: Template::ManualWireCodec };
+        manual_wire_codec::check(view, &mut sink);
+    }
+    if rules.runs(Rule::ManualStateMachine) {
+        let mut sink = Sink { cands, template: Template::ManualStateMachine };
+        manual_state_machine::check(view, &mut sink);
+    }
+    if rules.runs(Rule::ManualCapThreading) {
+        let mut sink = Sink { cands, template: Template::ManualCapThreading };
+        manual_cap_threading::check(view, &mut sink);
+    }
+    if rules.runs(Rule::NonLinearTransfer) {
+        let mut sink = Sink { cands, template: Template::NonLinearTransfer };
+        non_linear_transfer::check(view, &mut sink);
     }
 }
 

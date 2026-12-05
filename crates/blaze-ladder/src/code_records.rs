@@ -195,11 +195,15 @@ impl Builder {
     }
 }
 
-/// The target triple of the code `isa` describes (the emitter makes AArch64 code only).
+/// The target triple of the code `isa` describes.
 pub fn triple(isa: Isa) -> &'static str {
-    match isa.os {
-        Os::MacOs => "aarch64-apple-darwin",
-        Os::Linux => "aarch64-unknown-linux-gnu",
+    match (isa.arch, isa.os) {
+        (blaze_emit::Arch::X86_64, Os::Linux) => "x86_64-unknown-linux-gnu",
+        (blaze_emit::Arch::X86_64, Os::MacOs) => "x86_64-apple-darwin",
+        (blaze_emit::Arch::Nvptx64, _) => "nvptx64-nvidia-cuda",
+        (blaze_emit::Arch::Amdgpu, _) => "amdgcn-amd-amdhsa",
+        (blaze_emit::Arch::Arm64, Os::MacOs) => "aarch64-apple-darwin",
+        (blaze_emit::Arch::Arm64, Os::Linux) => "aarch64-unknown-linux-gnu",
     }
 }
 
@@ -634,7 +638,10 @@ pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
             }
         }
     }
-    Machine { arch: Arch::Arm64, os, features }
+    match isa.arch {
+        Arch::X86_64 => Machine { arch: Arch::X86_64, os, features: Machine::X64_LEVEL },
+        _ => Machine { arch: Arch::Arm64, os, features },
+    }
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` targeting explicit host `machine` features
@@ -906,8 +913,11 @@ impl<'b> EntryView<'b> {
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
         let record = CodeView::read(c.take(len, "record")?).map_err(EntryError::Record)?;
-        if insts as usize > record.code().len() || insts % 4 != 0 {
-            return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() as u32 }));
+        if usize::try_from(insts).unwrap_or(usize::MAX) > record.code().len() {
+            return Err(EntryError::Instructions(AddressWord::Instructions {
+                insts,
+                code: u32::try_from(record.code().len()).unwrap_or(u32::MAX),
+            }));
         }
         let (declared, count) = c.declared_block()?;
         let statics = c.statics_block()?;

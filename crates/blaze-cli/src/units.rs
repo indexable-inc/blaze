@@ -13,7 +13,7 @@
 use blaze_drive::{Locate, Name, Part, Task};
 use blaze_ids::ContentId;
 use blaze_manifest::layout::{self, Entry, Layout, LayoutError, Need, Pass, Source, Span};
-use blaze_own::{Alloc, Texts, Vec};
+use blaze_own::{Alloc, FrameTexts, Vec};
 use blaze_surface::Edition;
 use blaze_unit_graph::{StdIs, UnitKind, implicit};
 use bstd::cx::Cx;
@@ -242,8 +242,9 @@ pub fn lay_with_manifest<'f, 'l>(
     };
     // Each manifest answered, in the order answered (a `ManifestId` is its index): its path,
     // its text ("" when none is there) and whether one is.
-    let mut paths: Texts<&Frame> = Texts::new_in(frame);
-    let mut texts: Texts<&Frame> = Texts::new_in(frame);
+    let arena = frame.arena();
+    let mut paths: FrameTexts<'_> = FrameTexts::new();
+    let mut texts: FrameTexts<'_> = FrameTexts::new();
     let mut present: Vec<bool, &Frame> = Vec::new_in(frame);
     let laid = (|| -> Result<Result<layout::Units<'l>, LayoutError<'l>>, CliError> {
         // The workspace's own members read their test, example and bench targets, and the
@@ -271,8 +272,8 @@ pub fn lay_with_manifest<'f, 'l>(
                         };
                         // A path asked again is answered once (the layout keeps the first).
                         if !(0..paths.len()).any(|i| paths.text(i) == path) {
-                            paths.push(path);
-                            texts.push(text.unwrap_or(""));
+                            paths.push(&arena, path);
+                            texts.push(&arena, text.unwrap_or(""));
                             present.push(found);
                         }
                         if let Err(error) = layout.manifest(path, text) {

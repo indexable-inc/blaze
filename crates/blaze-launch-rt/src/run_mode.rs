@@ -3093,7 +3093,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         } else if let Some(&(_, _, addr)) = self.observe_stubs.iter().find(|&&(s, k, _)| s == slot && k == kind) {
             return Ok(addr);
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             match kind {
                 ObserveKind::Count => {
@@ -3117,6 +3117,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     self.count_stub_at[slot.index()] = at;
                     Ok(at)
                 }
+                #[cfg(target_arch = "x86_64")]
+                ObserveKind::Hook | ObserveKind::Span | ObserveKind::Alloc(_) | ObserveKind::Mark => {
+                    Err(RunModeError::NotBuilt { what: "hook, span, alloc and mark observe stubs on x86-64" })
+                }
+                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Hook => {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
                     let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
@@ -3125,6 +3130,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     self.observe_stubs.push((slot, kind, at));
                     Ok(at)
                 }
+                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Span => {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
                     let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
@@ -3133,6 +3139,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     self.observe_stubs.push((slot, kind, at));
                     Ok(at)
                 }
+                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Alloc(ak) => {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
                     let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
@@ -3141,12 +3148,13 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     self.observe_stubs.push((slot, kind, at));
                     Ok(at)
                 }
+                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Mark => Err(RunModeError::NotBuilt {
                     what: "mark observe stubs in run_mode (use Count, Hook, Span, or Alloc)",
                 }),
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let _ = (slot, kind);
             Err(RunModeError::NotBuilt { what: "observe stubs on non-AArch64" })
@@ -3158,7 +3166,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         slots: &[(SlotId, u64)],
         out_addrs: &mut AVec<'_, u64>,
     ) -> Result<(), RunModeError> {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             if slots.is_empty() {
                 return Ok(());
@@ -3214,7 +3222,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 .map_err(RunModeError::Sys)?;
             Ok(())
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let _ = (slots, out_addrs);
             Err(RunModeError::NotBuilt { what: "observe stubs on non-AArch64" })
@@ -3222,7 +3230,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             if let Some(&at) = self.count_stub_at.get(slot.index())
                 && at != 0
@@ -3245,7 +3253,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 }
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = (slot, body);
         Ok(())
     }
@@ -3539,8 +3547,8 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
 ) -> Result<i32, RunModeError> {
     use std::os::fd::AsRawFd;
 
-    if cfg!(not(target_arch = "aarch64")) {
-        return Err(RunModeError::NotBuilt { what: "run mode on x86-64: code records are AArch64 (blaze-code a64)" });
+    if cfg!(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux")))) {
+        return Err(RunModeError::NotBuilt { what: "run mode off arm64 and x86-64 Linux" });
     }
     let raw = fd.as_raw_fd();
     // Capture process `argc`/`argv` once before guest execution starts so eager initializers,

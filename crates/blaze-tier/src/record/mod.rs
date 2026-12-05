@@ -42,7 +42,7 @@ mod place;
 mod v1;
 
 pub use declared::{Declare, Declared, DeclaredKind, DeclaredRow, Declares, declare};
-pub use form::{FormError, MAGIC, RecordView, Sealed, encode, read, seal};
+pub use form::{FormError, MAGIC, RecordView, Sealed, encode, read, seal, seal_x86_64};
 pub use place::{calls, page_offset, place, place_resolved};
 pub use v1::from_v1;
 

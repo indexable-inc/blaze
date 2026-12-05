@@ -609,7 +609,7 @@ mod tests {
 
         // 3. Emit sealed AArch64 CodeRecord directly from `BZIR01` with zero LazyProgram.
         let code_bytes = worker
-            .build_mono_code_record(K_ADD_ONE, &[], Isa { os: Os::MacOs, lse: true }, alloc)
+            .build_mono_code_record(K_ADD_ONE, &[], Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }, alloc)
             .unwrap_or_else(|e| panic!("emit code record: {e}"));
         assert!(blaze_code::record::CodeView::read(code_bytes.as_slice()).is_ok(), "sealed CodeRecord must open");
 

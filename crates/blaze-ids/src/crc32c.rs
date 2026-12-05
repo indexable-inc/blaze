@@ -220,7 +220,7 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use core::arch::aarch64::{__crc32cb, __crc32cd};
+    use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
 
     use super::{ROUNDS, combine, word};
 
@@ -246,7 +246,16 @@ mod arm {
         for bytes in &mut words {
             state = __crc32cd(state, word(bytes));
         }
-        for &byte in words.remainder() {
+        let mut rem = words.remainder();
+        if let Some((w, rest)) = rem.split_first_chunk::<4>() {
+            state = __crc32cw(state, u32::from_le_bytes(*w));
+            rem = rest;
+        }
+        if let Some((h, rest)) = rem.split_first_chunk::<2>() {
+            state = __crc32ch(state, u16::from_le_bytes(*h));
+            rem = rest;
+        }
+        if let Some((&byte, _)) = rem.split_first() {
             state = __crc32cb(state, byte);
         }
         state
@@ -315,12 +324,30 @@ mod tests {
     fn known_vectors() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0);
+        assert_eq!(crc32c(b"a"), 0xC1D0_4330);
         assert_eq!(crc32c(&[0; 32]), 0x8A91_36AA);
         assert_eq!(crc32c(&[0xff; 32]), 0x62A8_AB43);
         for (name, path) in paths() {
             assert_eq!(path(0, b"123456789"), 0xE306_9283, "{name}");
             assert_eq!(path(0, b""), 0, "{name}");
+            assert_eq!(path(0, b"a"), 0xC1D0_4330, "{name}");
             assert_eq!(path(0, &[0; 32]), 0x8A91_36AA, "{name}");
+            assert_eq!(path(0, &[0xff; 32]), 0x62A8_AB43, "{name}");
+        }
+    }
+
+    #[test]
+    fn castagnoli_key_lengths_and_unaligned_slices() {
+        let buf = noise(1024 + 16, 42);
+        for &len in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 55, 64, 1024] {
+            for &offset in &[0usize, 1, 3, 5, 7] {
+                let slice = &buf[offset..offset + len];
+                let want = bitwise(slice);
+                assert_eq!(crc32c(slice), want, "crc32c offset={offset} len={len}");
+                for (name, path) in paths() {
+                    assert_eq!(path(0, slice), want, "{name}: offset={offset} len={len}");
+                }
+            }
         }
     }
 

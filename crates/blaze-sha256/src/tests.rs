@@ -139,9 +139,36 @@ fn known_digests() {
 #[test]
 fn every_length_around_the_padding() {
     let bytes = noise(70_000, 1);
-    for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 4096, 16384, 69_952, 70_000]
+    for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1024, 4096, 16384, 69_952, 70_000]
     {
         assert_eq!(digest(&bytes[..len]), reference(&bytes[..len]), "{len} bytes");
+    }
+}
+
+/// NIST FIPS 180-4 vectors and unaligned slices (0 B, 1 B, 55 B, 64 B, 1024 B) across all paths.
+#[test]
+fn nist_key_lengths_and_unaligned_slices() {
+    // 1-byte NIST SHA-256("a") vector.
+    assert_eq!(
+        blaze_hex::Hex(&digest(b"a")).to_string(),
+        "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+    );
+    // 55-byte single-block boundary and 64-byte two-block boundary on unaligned offsets.
+    let buf = noise(1024 + 16, 42);
+    for &len in &[0usize, 1, 55, 64, 1024] {
+        for &offset in &[0usize, 1, 3, 5, 7] {
+            let slice = &buf[offset..offset + len];
+            assert_eq!(digest(slice), reference(slice), "digest offset={offset} len={len}");
+            if len % 64 == 0 {
+                let mut want = INITIAL;
+                portable(&mut want, slice);
+                for (name, path) in paths() {
+                    let mut got = INITIAL;
+                    path(&mut got, slice);
+                    assert_eq!(got, want, "{name}: offset={offset} len={len}");
+                }
+            }
+        }
     }
 }
 

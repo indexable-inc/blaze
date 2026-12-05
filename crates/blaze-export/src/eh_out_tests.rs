@@ -23,15 +23,18 @@
 //!   FDE's offset in `__eh_frame` in the low 24 bits; regular second-level pages
 //!   (`UNWIND_SECOND_LEVEL_REGULAR`, 2) of (function offset, encoding).
 
-use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
-use blaze_code::unwind::{self, Action, Frame, Row};
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::unwind::{Action, Frame, Row};
+use blaze_own::{AVec, Vec};
+use blaze_tier::record::{
+    Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode, read as read_v2,
+    seal,
+};
 
 use super::{COMPACT_DWARF, COMPACT_FRAME, EhSections, ROOM_SLACK, TABLES_ALIGN, eh_room, eh_sections};
 use crate::error::ExportError;
-use crate::export::{Panics, export, v1_to_v2};
-use crate::input::{Entry, Function, Panic, Platform, ProgramIn, Tier};
+use crate::export::{Panics, export_records};
+use crate::input::{Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier};
 use crate::layout::{Laid, Member, lay_out};
 use crate::{check, elf, macho};
 
@@ -49,12 +52,7 @@ impl Declares for EhTestDeclares {
 }
 
 fn records_v2() -> [AVec<'static, u8>; 3] {
-    let alloc = blaze_own::testing::heap().alloc();
-    records().map(|v1| {
-        let mut out = Vec::new_in(alloc);
-        v1_to_v2(CodeView::read(&v1).unwrap(), &EhTestDeclares, &mut out, alloc).unwrap();
-        out
-    })
+    records()
 }
 
 fn members_of<'r>(records: &'r [AVec<'static, u8>; 3]) -> [Member<'r>; 3] {
@@ -85,27 +83,38 @@ fn sym(name: &str) -> Symbol {
     Symbol::of_name(name)
 }
 
-/// A sealed, encoded record of `code` with sites `(at, kind, target)`, calls of C names, and
-/// (when `frame` is given) its unwind rows.
-fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
+/// A sealed, encoded `bzcode10` record of `code` with GOT call/load sites `(at, target)`, calls
+/// of C names, and (when `frame` is given) its unwind rows.
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
-    for &(at, kind, target) in sites {
-        let index = r.target(target);
-        r.sites.push(Site { at, kind, target: index, addend: 0 });
+    for &(at, target) in sites {
+        let index = u32::try_from(r.targets.len()).unwrap();
+        r.targets.push(target);
+        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
     for &(at, name) in outside {
-        let index = r.outside(name);
-        r.sites.push(Site { at, kind: SiteKind::Call, target: index, addend: 0 });
+        let s = sym(name);
+        let index = u32::try_from(r.targets.len()).unwrap();
+        r.targets.push(Target { space: Space::Outside, symbol: s });
+        let text_at = u32::try_from(r.text.len()).unwrap();
+        let len = u32::try_from(name.len()).unwrap();
+        r.text.extend_from_slice(name.as_bytes());
+        r.names.push((s, text_at, len));
+        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
     if let Some(frame) = frame {
-        unwind::fill(&mut r, frame, rows).unwrap();
+        r.unwind_frame = Some(frame);
+        r.unwind.extend_from_slice(rows);
     }
+    declare(&mut r, &EhTestDeclares).unwrap();
     let mut out = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut out);
+    encode(&seal(r).unwrap(), &mut out);
     out
 }
 
@@ -114,7 +123,7 @@ fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)],
 fn records() -> [AVec<'static, u8>; 3] {
     let main = rec(
         &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, MOV_W0_1, B_PLUS_8, MOV_W0_42, ADRP_X16, LDR_X16, BLR_X16],
-        &[(8, SiteKind::Call, Target { space: Space::Func, symbol: sym("thrower") })],
+        &[(8, Target { space: Space::Func, symbol: sym("thrower") })],
         &[(32, "exit")],
         Some(Frame::PLAIN),
         &[MAIN_ROW],
@@ -130,13 +139,13 @@ fn records() -> [AVec<'static, u8>; 3] {
     [main, thrower, personality]
 }
 
-fn functions_of<'r>(records: &'r [AVec<'static, u8>; 3]) -> [Function<'r>; 3] {
+fn functions_of<'r>(records: &'r [AVec<'static, u8>; 3]) -> [RecordFunction<'r>; 3] {
     let names = ["main", "thrower", "personality"];
-    [0, 1, 2].map(|k| Function { symbol: sym(names[k]), record: CodeView::read(&records[k]).unwrap(), tier: Tier::Fast })
+    [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read_v2(&records[k]).unwrap(), tier: Tier::Fast })
 }
 
-fn program<'r>(functions: &'r [Function<'r>], personality: Option<Symbol>) -> ProgramIn<'r> {
-    ProgramIn { name: "unwinds", functions, data: &[], entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality, tls: None, profile: None, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None }
+fn program<'r>(functions: &'r [RecordFunction<'r>], personality: Option<Symbol>) -> RecordsProgramIn<'r> {
+    RecordsProgramIn { name: "unwinds", functions, data: &[], entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality, tls: None, profile: None, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None }
 }
 
 fn get32(b: &[u8], at: usize) -> u32 {
@@ -421,7 +430,7 @@ fn eh_out_a_landing_row_without_personality_is_refused() {
     let records = records();
     let functions = functions_of(&records);
     let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    let Err(error) = export(&program(&functions, None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()) else {
+    let Err(error) = export_records(&program(&functions, None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()) else {
         panic!("a landing row was exported with no personality routine");
     };
     assert_eq!(error, ExportError::NoPersonality { symbol: sym("main") });
@@ -435,7 +444,7 @@ fn eh_out_export_reports_and_checks() {
     let functions = functions_of(&records);
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
         let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-        let exported = export(&program(&functions, Some(sym("personality"))), platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+        let exported = export_records(&program(&functions, Some(sym("personality"))), platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
         assert_eq!(exported.panics, Panics::Unwind { functions: 2 });
         let checked = match platform {
             Platform::MacosArm64 => check::macho(&out).map(|_| ()),

@@ -30,7 +30,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{ADeque, ASortedMap, AVec, Alloc, BrandedAlloc, DropWith, SortedMap, Vec, VecDeque, soa};
+use blaze_own::{ABTreeMap, ADeque, AVec, Alloc, BTreeMap, BrandedAlloc, DropWith, Vec, VecDeque, soa};
 
 use crate::{CodeId, CodeRef, CompileError, InstanceKey, Made, Plant, RecordKey, SlotId, Snapshot, Why};
 
@@ -214,12 +214,12 @@ pub struct Tier<'id, 'a> {
     running: u32,
     snapshot: Snapshot,
     /// Sorted by slot: one insert a hot function, the few the tier ever optimizes.
-    records: ASortedMap<'a, SlotId, Optimized<'a>>,
+    records: ABTreeMap<'a, SlotId, Optimized<'a>>,
     /// Hashed, not sorted: every record adds a key for each body it absorbed, in no order, so a
     /// sorted vector would shift its tail on almost every insert.
     inlined_into: Map<CodeId, AVec<'a, SlotId>, FixedState, Alloc<'a>>,
     /// Each record being made, and the jobs that lack it: the few in flight.
-    making: ASortedMap<'a, RecordKey, AVec<'a, SlotId>>,
+    making: ABTreeMap<'a, RecordKey, AVec<'a, SlotId>>,
 }
 
 impl<'id, 'a> Tier<'id, 'a> {
@@ -245,9 +245,9 @@ impl<'id, 'a> Tier<'id, 'a> {
             workers,
             running: 0,
             snapshot,
-            records: SortedMap::new_in(raw),
+            records: BTreeMap::new_in(raw),
             inlined_into: Map::new(MapOpts { hasher: FixedState, alloc: raw, capacity: None }),
-            making: SortedMap::new_in(raw),
+            making: BTreeMap::new_in(raw),
             alloc: raw,
         })
     }

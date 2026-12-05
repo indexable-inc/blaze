@@ -48,8 +48,8 @@ use crate::pass::{FloatWidth, Loc, Regs};
 use crate::tests::emitted_for;
 use crate::{Isa, Named, Names, Os, Outside, Via, emit_record};
 
-const APPLE: Isa = Isa { lse: true, os: Os::MacOs };
-const LINUX: Isa = Isa { lse: true, os: Os::Linux };
+const APPLE: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs };
+const LINUX: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::Linux };
 
 /// `snprintf`'s declared parameters: `char *`, `size_t`, `const char *`.
 const DECLARED: [Param; 3] = [Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)];

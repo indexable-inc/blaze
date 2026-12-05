@@ -559,7 +559,7 @@ mod runs {
         });
         let alloc = Alloc::global();
         let Ok(verified) = blaze_lir::verify(func.view()) else { panic!("func verifies") };
-        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { lse: true, os: crate::Os::Linux }, alloc) else {
+        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { arch: crate::Arch::Arm64, lse: true, os: crate::Os::Linux }, alloc) else {
             panic!("emit_record must accept Named::WeakC and Named::C");
         };
         let Ok(sealed) = rec.seal() else { panic!("record must seal") };

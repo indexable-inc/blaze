@@ -1734,16 +1734,24 @@ pub(crate) const fn aesmc_v(rd: Reg, rn: Reg) -> u32 {
     0x4e28_6800 | (rn << 5) | rd
 }
 
-/// `sha256h qd, qn, vm.4s` (ARMv8-SHA2 hash update part 1).
-#[allow(dead_code)]
+/// `sha256h qd, qn, vm.4s` (ARMv8-SHA2 hash update part 1, C7.2.266).
 pub(crate) const fn sha256h_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x5e00_4000 | (rm << 16) | (rn << 5) | rd
 }
 
-/// `sha256su0 vd.4s, vn.4s` (ARMv8-SHA2 schedule update 0).
-#[allow(dead_code)]
+/// `sha256h2 qd, qn, vm.4s` (ARMv8-SHA2 hash update part 2, C7.2.267).
+pub(crate) const fn sha256h2_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x5e00_5000 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `sha256su0 vd.4s, vn.4s` (ARMv8-SHA2 schedule update 0, C7.2.268).
 pub(crate) const fn sha256su0_v(rd: Reg, rn: Reg) -> u32 {
     0x5e28_2800 | (rn << 5) | rd
+}
+
+/// `sha256su1 vd.4s, vn.4s, vm.4s` (ARMv8-SHA2 schedule update 1, C7.2.269).
+pub(crate) const fn sha256su1_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x5e00_6000 | (rm << 16) | (rn << 5) | rd
 }
 
 /// `prfm pldl1keep, [rn, #(imm12 * 8)]` (C6.2.253: hardware L1 read prefetch hint, non-faulting).

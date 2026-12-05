@@ -1084,7 +1084,7 @@ fn emits(built: &Built<Global>, refused: &[blaze_lir::Op]) {
     let mut vias = Vec::new_in(Global);
     vias.resize(built.refs.len(), blaze_emit::Via::Address);
     let mut code = blaze_emit::Code::new_in(Global);
-    let isa = blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs };
+    let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
     match blaze_emit::emit(built.func.verified(), &vias, isa, &mut code) {
         Ok(()) => {}
         Err(blaze_emit::EmitError::Unsupported { op, .. }) if refused.contains(&op) => {}
@@ -2887,7 +2887,7 @@ fn place_native_vt<A: core::alloc::Allocator + Copy>(
         vias.resize(built.refs.len(), blaze_emit::Via::Address);
         let mut code = blaze_emit::Code::new_in(alloc);
         let os = if cfg!(target_os = "macos") { blaze_emit::Os::MacOs } else { blaze_emit::Os::Linux };
-        let isa = blaze_emit::Isa { lse: true, os };
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os };
         blaze_emit::emit(built.func.verified(), &vias, isa, &mut code).unwrap_or_else(|e| panic!("{e}"));
         let mut table_at: Vec<(u32, u64), A> = Vec::new_in(alloc);
         for r in code.relocs.iter() {

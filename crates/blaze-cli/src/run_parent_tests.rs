@@ -608,7 +608,7 @@ impl Folder for &mut ToyFolder {
 
 pub(super) fn builder() -> Builder {
     Builder {
-        isa: Isa { os: Os::MacOs, lse: true },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true },
         tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::On, blaze_ladder::run::Panic::Unwind),
         toolchain: blaze_toolchain::PINNED,

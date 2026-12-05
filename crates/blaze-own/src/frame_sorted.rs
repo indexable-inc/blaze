@@ -1,19 +1,12 @@
 //! [`FrameSortedMap`] and [`FrameSortedSet`]: ordered by key over one sorted [`FrameVec`] in an
-//! arena, holding no allocator (`UNMANAGED-RULES` section 2: "`SortedMap` / `BTreeMap` that
-//! is small or read-mostly"). The arena twins of [`SortedMap`](crate::SortedMap) and
-//! [`SortedSet`](crate::SortedSet): the same search, range and order check (`sorted.rs`'s
-//! `search`, `range_of`, `first_unsorted`, one home), the same costs (a lookup `O(log n)`
-//! compares on one array, an insert or remove `O(n)` moves; build from sorted entries with
-//! `from_sorted` where you can), and a method that may grow takes the arena first
+//! arena, holding no allocator (`UNMANAGED-RULES` section 2: "small or read-mostly sorted maps").
+//! Uses `sorted.rs`'s `search`, `range_of`, and `first_unsorted` (one home), with the same costs
+//! (a lookup `O(log n)` compares on one array, an insert or remove `O(n)` moves; build from sorted
+//! entries with `from_sorted` where you can), and a method that may grow takes the arena first
 //! (`map.insert(&arena, k, v)`). It never frees, grows or shrinks through the arena
 //! (`Arena`'s point 1); dropping it drops its entries.
 //!
 //! **Size.** 16 bytes, the vector's (pointer, `u32` length, `u32` capacity).
-//!
-//! **Not a twin by storage.** `SortedMap` stores a `Vec<(K, V), A>`, which frees what it
-//! replaces; a storage parameter over both would put the arena on every call of the one and
-//! none of the other. The logic that is the same is shared as functions over the slice; the
-//! rest is the delegation to the vector.
 
 use core::{borrow::Borrow, cmp::Ordering, fmt, mem, ops::RangeBounds};
 

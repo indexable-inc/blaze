@@ -1,62 +1,11 @@
 use core::mem::align_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mem::{Frame, GenMap, KindSet, SmallVec, TASK_FRAME, Tag, interp_search_by_prefix};
+use crate::mem::{Frame, KindSet, TASK_FRAME, Tag, interp_search_by_prefix};
 use crate::sync::CachePadded;
 
 fn test_frame() -> Frame {
     Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("test frame")
-}
-
-#[test]
-fn small_vec_inline_and_spill_on_frame() {
-    let frame = test_frame();
-    let mut v: SmallVec<u32, 4, &Frame> = SmallVec::new_in(&frame);
-    for i in 0..4u32 {
-        v.push(i * 10);
-    }
-    assert!(!v.is_spilled());
-    assert_eq!(&*v, &[0, 10, 20, 30]);
-    v.push(40);
-    assert!(v.is_spilled());
-    assert_eq!(&*v, &[0, 10, 20, 30, 40]);
-    assert_eq!(v.pop(), Some(40));
-    v.extend_from_slice(&[50, 60]);
-    assert_eq!(&*v, &[0, 10, 20, 30, 50, 60]);
-    v.clear();
-    assert!(v.is_empty());
-}
-
-#[test]
-fn gen_map_o1_clear_and_single_probe_on_frame() {
-    let frame = test_frame();
-    let mut map: GenMap<u32, u64, &Frame> = GenMap::with_capacity_in(32, &frame);
-    for i in 0..50u32 {
-        assert_eq!(map.insert(i, u64::from(i) * 7), None);
-    }
-    assert_eq!(map.len(), 50);
-    assert_eq!(map.get(&42), Some(294));
-    let cap_before = map.capacity();
-    let gen_before = map.generation();
-
-    // O(1) clear bumps generation without dropping capacity.
-    map.clear();
-    assert!(map.is_empty());
-    assert_eq!(map.capacity(), cap_before);
-    assert_eq!(map.generation(), gen_before + 1);
-    assert_eq!(map.get(&42), None);
-
-    // Single-probe get_or_insert_with computes only once.
-    let mut calls = 0u32;
-    let a = map.get_or_insert_with(7, || {
-        calls += 1;
-        999
-    });
-    let b = map.get_or_insert_with(7, || {
-        calls += 1;
-        111
-    });
-    assert_eq!((a, b, calls), (999, 999, 1));
 }
 
 #[test]

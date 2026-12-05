@@ -25,8 +25,6 @@
 //! `<A: Allocator>` / `Vec<T, A>` / `String<A>` / `AVec` / `AString` in ADTs. It is the count
 //! the gate can hold before blaze checks blaze's own crates.
 
-#![feature(allocator_api)]
-
 /// What the usage error prints.
 const DOC: &str = r#"allocs: what is left of the global heap in each crate only goes down (AGENTS.md bump-allocate).
 
@@ -104,7 +102,6 @@ by its path under crates/ (`blaze-cargo`, `harness/harness-native`).
 "#;
 
 use std::{
-    alloc::{Allocator, Global},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -279,7 +276,7 @@ fn keeps(line: &str) -> bool {
 fn scan_sites(p: &Patterns, text: &str, emit: &mut dyn FnMut(usize, Kind)) {
     let global = global_lines(text);
     let mut global = global.iter().peekable();
-    let mut signatures = Vec::new_in(Global);
+    let mut signatures = Vec::new();
     signature_lines(text, &mut signatures);
     let mut signatures = signatures.iter().peekable();
     for (at, line) in text.split('\n').enumerate() {
@@ -369,10 +366,10 @@ fn global_lines(text: &str) -> Vec<usize> {
 /// characters skipped as [`item_end`] skips them. Not a method directly in an `impl <Trait> for
 /// <Type>` block (its signature is the trait's), not a function pointer type (`fn` with no name
 /// after it), not `fn main`.
-fn signature_lines<A: Allocator>(text: &str, out: &mut Vec<usize, A>) {
+fn signature_lines(text: &str, out: &mut Vec<usize>) {
     let bytes = text.as_bytes();
     // For each `{` open, outermost first: whether it opens an `impl <Trait> for <Type>` block.
-    let mut blocks = Vec::new_in(Global);
+    let mut blocks = Vec::new();
     // From the word `impl` to the `{` or `;` after it: whether a `for` is in it (not `for<..>`,
     // a bound's).
     let mut header: Option<bool> = None;
@@ -1124,9 +1121,9 @@ mod tests {
 }
 ";
 
-/// The lines [`signature_lines`] gives for `text`, in `alloc`.
-fn signatures_of<A: Allocator>(text: &str, alloc: A) -> Vec<usize, A> {
-    let mut out = Vec::new_in(alloc);
+/// The lines [`signature_lines`] gives for `text`.
+fn signatures_of(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
     signature_lines(text, &mut out);
     out
 }
@@ -1134,7 +1131,7 @@ fn signatures_of<A: Allocator>(text: &str, alloc: A) -> Vec<usize, A> {
 /// The `signatures` column: what a signature is, what counts, its planted controls, and the
 /// ratchet's refusal of a rise naming the site.
 fn signatures_selftest(p: &Patterns) {
-    let lines = signatures_of(SIGNATURES, Global);
+    let lines = signatures_of(SIGNATURES);
     expect(lines == [2, 8, 9, 14, 17, 28], &format!("the signatures that fix the allocator: {lines:?}"));
     let (_, found_sites) = scan_file(p, SIGNATURES);
     let sites: Vec<usize> = found_sites.iter().filter(|(_, kind)| *kind == Kind::Signature).map(|(line, _)| *line).collect();
@@ -1142,15 +1139,15 @@ fn signatures_selftest(p: &Patterns) {
 
     // Planted: `Global` where `handed` takes `A` is counted, at line 7.
     let planted = SIGNATURES.replace("Vec<u8, A>", "Vec<u8, Global>");
-    let lines = signatures_of(&planted, Global);
+    let lines = signatures_of(&planted);
     expect(lines == [2, 7, 8, 9, 14, 17, 28], &format!("`Global` in `handed` is counted: {lines:?}"));
     // Planted: the trait impl made inherent, its `pages` is counted, at line 11.
     let planted = SIGNATURES.replace("impl ImageStore for Store {", "impl Store {");
-    let lines = signatures_of(&planted, Global);
+    let lines = signatures_of(&planted);
     expect(lines == [2, 8, 9, 11, 14, 17, 28], &format!("an inherent impl's method is counted: {lines:?}"));
     // Planted: `From`'s impl made inherent, its `from` is counted, at line 24.
     let planted = SIGNATURES.replace("impl<T> From<T> for Kept where T: for<'a> Fn(&'a u8) {", "impl<T> Kept<T> {");
-    let lines = signatures_of(&planted, Global);
+    let lines = signatures_of(&planted);
     expect(lines == [2, 8, 9, 14, 17, 24, 28], &format!("an inherent impl's `from` is counted: {lines:?}"));
     // Planted: the test module's attribute removed, `helper` is a site.
     let planted = SIGNATURES.replace("#[cfg(test)]\n", "\n");
@@ -1194,10 +1191,9 @@ fn signatures_selftest(p: &Patterns) {
     );
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn run_cli(args: &[String]) {
     let p = Patterns::new();
-    match args.as_slice() {
+    match args {
         [one] if one == "selftest" => selftest(&p),
         [one] => main_with(&p, &input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -1205,6 +1201,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]
@@ -1230,21 +1232,21 @@ mod tests {
     /// and test code (the fixture [`SIGNATURES`] says what each line is).
     #[test]
     fn signatures_fixing_the_allocator_are_counted() {
-        assert_eq!(signatures_of(SIGNATURES, Global), [2, 8, 9, 14, 17, 28]);
+        assert_eq!(signatures_of(SIGNATURES), [2, 8, 9, 14, 17, 28]);
         // Multi-line: the site is the `fn`'s line, 1, not the `{`'s, 3.
-        assert_eq!(signatures_of("pub fn spans(\n    a: u8,\n) -> Vec<u8> {\n}\n", Global), [1]);
-        assert!(signatures_of("pub fn spans(\n    a: u8,\n) -> Vec<u8, A> {\n}\n", Global).is_empty());
+        assert_eq!(signatures_of("pub fn spans(\n    a: u8,\n) -> Vec<u8> {\n}\n"), [1]);
+        assert!(signatures_of("pub fn spans(\n    a: u8,\n) -> Vec<u8, A> {\n}\n").is_empty());
         // `Vec<T, A>` is not counted; `Global` given is.
-        assert!(signatures_of("fn f<A: Allocator>(v: Vec<u8, A>) {}\n", Global).is_empty());
-        assert_eq!(signatures_of("fn f(v: Vec<u8, Global>) {}\n", Global), [1]);
+        assert!(signatures_of("fn f<A: Allocator>(v: Vec<u8, A>) {}\n").is_empty());
+        assert_eq!(signatures_of("fn f(v: Vec<u8, Global>) {}\n"), [1]);
         // The owner's signature: two such types, counted once.
         let owner = "fn pages(&self) -> Result<Option<std::sync::Arc<dyn PageSource>>, String> {}\n";
-        assert_eq!(signatures_of(owner, Global), [1]);
+        assert_eq!(signatures_of(owner), [1]);
         // A trait impl's method is not counted; the same method in an inherent impl is.
-        assert!(signatures_of(&format!("impl ImageStore for Store {{\n    {owner}}}\n"), Global).is_empty());
-        assert_eq!(signatures_of(&format!("impl Store {{\n    {owner}}}\n"), Global), [2]);
+        assert!(signatures_of(&format!("impl ImageStore for Store {{\n    {owner}}}\n")).is_empty());
+        assert_eq!(signatures_of(&format!("impl Store {{\n    {owner}}}\n")), [2]);
         // A declaration in a trait block is counted.
-        assert_eq!(signatures_of("pub trait Local {\n    fn made(&self) -> Box<u8>;\n}\n", Global), [2]);
+        assert_eq!(signatures_of("pub trait Local {\n    fn made(&self) -> Box<u8>;\n}\n"), [2]);
         // Test code is not a site; the same file without its attribute is.
         let p = Patterns::new();
         let in_test = "#[cfg(test)]\nmod tests {\n    fn helper() -> Vec<u8> { loop {} }\n}\n";

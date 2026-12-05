@@ -62,7 +62,7 @@ fn main_of(names: &Names<'_>) -> blaze_id::ItemKey {
 /// A builder as tests/code_records.rs makes one.
 fn builder() -> Builder {
     Builder {
-        isa: Isa { lse: true, os: Os::MacOs },
+        isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
         tier: TierName::Reference,
         settings: Settings::baseline(blaze_build::OverflowChecks::On, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),

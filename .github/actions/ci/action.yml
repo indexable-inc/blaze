@@ -177,16 +177,44 @@ runs:
             exit 1
             ;;
         esac
-        # Extract origin (https://host[:port]) so seed path resolves to `<origin>/v1/cas/seed/{owner}/{repo}/{branch}`.
+        # Extract origin (https://host[:port]) and route OrgPrivate (`*/orgs/<org>`) to
+        # `<origin>/orgs/<org>/v1/cas/seed/<repo>/<branch>` vs public `<origin>/v1/cas/seed/<owner>/<repo>/<branch>`.
         origin="$(printf '%s\n' "$base_url" | awk -F/ '{print $1 "//" $3}')"
         seed_branch="${SEED_BRANCH_INPUT:-${PR_BASE_REF:-${DEFAULT_BRANCH:-main}}}"
-        seed_url="${origin}/v1/cas/seed/${GITHUB_REPOSITORY}/${seed_branch}"
+        repo_name="${GITHUB_REPOSITORY#*/}"
+        org_slug=""
+        case "$base_url" in
+          */orgs/*)
+            after_orgs="${base_url#*/orgs/}"
+            org_slug="${after_orgs%%/*}"
+            if [ -z "$org_slug" ]; then
+              echo "::error::remote-cache-url has empty /orgs/<org> segment: '${REMOTE_CACHE_URL}'"
+              exit 1
+            fi
+            seed_url="${origin}/orgs/${org_slug}/v1/cas/seed/${repo_name}/${seed_branch}"
+            ;;
+          *)
+            seed_url="${origin}/v1/cas/seed/${GITHUB_REPOSITORY}/${seed_branch}"
+            ;;
+        esac
         seed_file="${RUNNER_TEMP}/blaze-branch-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.blzbat01"
         pid_file="${RUNNER_TEMP}/blaze-branch-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.pid"
 
         auth_hdr=()
         if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${origin}"
+          oidc_audience="https://pkg.ix.dev"
+          case "$origin" in
+            https://pkg.ix.dev|https://cdn.pkg.ix.dev) oidc_audience="https://pkg.ix.dev" ;;
+            *) oidc_audience="$origin" ;;
+          esac
+          enc_aud="${oidc_audience//%/%25}"
+          enc_aud="${enc_aud//:/%3A}"
+          enc_aud="${enc_aud//\//%2F}"
+          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in
+            *\?*) oidc_sep="&" ;;
+            *) oidc_sep="?" ;;
+          esac
+          oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}${oidc_sep}audience=${enc_aud}"
           oidc_json="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 10 \
             -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "$oidc_url" 2>/dev/null || true)"
@@ -199,7 +227,7 @@ runs:
         # Launch non-blocking background seed stream overlapping 100% with toolchain/store setup!
         (
           curl --proto '=https' --tlsv1.2 -fsS --max-time 45 \
-            "${auth_hdr[@]}" \
+            ${auth_hdr[@]+"${auth_hdr[@]}"} \
             -o "$seed_file" \
             "$seed_url" 2>/dev/null || rm -f "$seed_file"
         ) >/dev/null 2>&1 &
@@ -210,6 +238,7 @@ runs:
           printf 'seed-pid-file=%s\n' "$pid_file"
           printf 'seed-branch=%s\n' "$seed_branch"
           printf 'origin=%s\n' "$origin"
+          printf 'org-slug=%s\n' "$org_slug"
         } >> "$GITHUB_OUTPUT"
         echo "Started background branch seed prefetch (${seed_url}, pid=${seed_pid})"
 
@@ -237,6 +266,7 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_NEED_CLANG: ${{ inputs.need-clang }}
         INPUT_MANIFEST_PATH: ${{ inputs.manifest-path }}
+        INPUT_AFFECTED_PACKAGES: ${{ steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.packages || '' }}
       run: |
         set -euo pipefail
         out=$("$GITHUB_ACTION_PATH/../blaze/resolve.sh")
@@ -318,6 +348,31 @@ runs:
           !~/.blaze/toolchain/clang
         key: ${{ steps.resolve.outputs.tools-key }}
 
+    # Step 4b (BACK-COMPAT GUARD): probe `blaze check --help` for `--remote-cache` support before
+    # skipping `actions/cache` store restore/save so repos pinned to older releases (e.g.
+    # `v0.20261203.0`) NEVER silently lose cache and run 100% cold. Also enable canonical
+    # `BLZBAT01` branch seed emission (`BLAZE_EMIT_BRANCH_SEED=1`) on green default-branch pushes.
+    - name: detect --remote-cache support in installed blaze
+      id: remote-cap
+      if: steps.scope.outputs.mode != 'none'
+      shell: bash
+      env:
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
+        IS_DEFAULT_BRANCH_PUSH: ${{ github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == github.event.repository.default_branch) && 'true' || 'false' }}
+      run: |
+        set -euo pipefail
+        use_remote="false"
+        if [ -n "$REMOTE_CACHE_URL" ]; then
+          if blaze check --help 2>&1 | grep -q -- '--remote-cache'; then
+            use_remote="true"
+            if [ "$IS_DEFAULT_BRANCH_PUSH" = "true" ]; then
+              echo "BLAZE_EMIT_BRANCH_SEED=1" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "::notice::installed $(blaze --version 2>/dev/null || echo blaze) does not support --remote-cache yet; keeping actions/cache store restore/save"
+          fi
+        fi
+        echo "use-remote-cache=$use_remote" >> "$GITHUB_OUTPUT"
     - name: save pinned clang-23 shelf
       if: steps.scope.outputs.mode != 'none' && steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
@@ -326,10 +381,10 @@ runs:
         key: ${{ steps.resolve.outputs.clang-key }}
 
     # Step 6: Restore incremental ~/.blaze/* store + PGO (and immutable warmed-stdlib seed on cold store miss).
-    # Skipped completely when `remote-cache-url` is configured (zero-tarball streaming CAS).
+    # Skipped ONLY when installed blaze confirms `--remote-cache` support (zero-tarball remote CAS).
     - name: restore incremental blaze store
       id: store-cache
-      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == ''
+      if: steps.scope.outputs.mode != 'none' && steps.remote-cap.outputs.use-remote-cache != 'true'
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -351,7 +406,7 @@ runs:
 
     - name: restore immutable warmed stdlib seed
       id: warm-stdlib-cache
-      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == '' && steps.store-cache.outputs.cache-matched-key == ''
+      if: steps.scope.outputs.mode != 'none' && steps.remote-cap.outputs.use-remote-cache != 'true' && steps.store-cache.outputs.cache-matched-key == ''
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -370,9 +425,16 @@ runs:
         BLAZE_RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
         BLAZE_PINNED_SHORT: ${{ steps.resolve.outputs.pinned-short }}
         BLAZE_NEED_CLANG: ${{ steps.resolve.outputs.need-clang }}
+        USE_REMOTE_CACHE: ${{ steps.remote-cap.outputs.use-remote-cache }}
       run: |
         set -euo pipefail
-        "$GITHUB_ACTION_PATH/../blaze/warm-toolchain.sh"
+        if [ "$USE_REMOTE_CACHE" != "true" ]; then
+          "$GITHUB_ACTION_PATH/../blaze/warm-toolchain.sh"
+        else
+          echo "warm-toolchain: skipped (streaming --remote-cache active)"
+          echo "ran-warm=false" >> "$GITHUB_OUTPUT"
+          echo "warm-hit=false" >> "$GITHUB_OUTPUT"
+        fi
         ms=$(date +%s%3N 2>/dev/null || true)
         case "$ms" in
           *[!0-9]*|"") ms="$(date +%s)000" ;;
@@ -380,7 +442,7 @@ runs:
         echo "setup-end-ms=$ms" >> "$GITHUB_OUTPUT"
 
     - name: save immutable warmed stdlib seed
-      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == '' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
+      if: steps.scope.outputs.mode != 'none' && steps.remote-cap.outputs.use-remote-cache != 'true' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
       uses: actions/cache/save@v6
       with:
         path: |
@@ -394,7 +456,7 @@ runs:
     # Step 6b: Join background branch seed prefetch before `blaze check`/`test` (typically already finished in 0 ms!).
     - name: join checkout-overlapped remote CAS branch seed prefetch
       id: remote-seed-join
-      if: steps.scope.outputs.mode != 'none' && inputs.remote-cache-url != ''
+      if: steps.scope.outputs.mode != 'none' && steps.remote-cap.outputs.use-remote-cache == 'true'
       shell: bash
       env:
         SEED_FILE: ${{ steps.remote-seed-start.outputs.seed-file }}
@@ -432,6 +494,7 @@ runs:
         MANIFEST_PATH: ${{ inputs.manifest-path }}
         EXTRA_ARGS: ${{ inputs.extra-check-args }}
         REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
+        USE_REMOTE_CACHE: ${{ steps.remote-cap.outputs.use-remote-cache }}
       run: |
         set -euo pipefail
         now_ms() {
@@ -465,12 +528,10 @@ runs:
           cmd+=(.)
         fi
         cmd+=(--stats)
-        if [ -n "$REMOTE_CACHE_URL" ]; then
+        if [ "$USE_REMOTE_CACHE" = "true" ] && [ -n "$REMOTE_CACHE_URL" ]; then
           remote_url="${REMOTE_CACHE_URL%/}"
           export BLAZE_REMOTE_CACHE="$remote_url"
-          if blaze check --help 2>/dev/null | grep -q -- '--remote-cache'; then
-            cmd+=(--remote-cache "$remote_url")
-          fi
+          cmd+=(--remote-cache "$remote_url")
         fi
         if [ -n "$EXTRA_ARGS" ]; then
           read -r -a extra <<< "$EXTRA_ARGS"
@@ -500,6 +561,7 @@ runs:
         RUN_CHECK: ${{ inputs.check }}
         EXTRA_CHECK_ARGS: ${{ inputs.extra-check-args }}
         REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
+        USE_REMOTE_CACHE: ${{ steps.remote-cap.outputs.use-remote-cache }}
       run: |
         set -euo pipefail
         now_ms() {
@@ -533,12 +595,10 @@ runs:
           cmd+=(.)
         fi
         cmd+=(--stats)
-        if [ -n "$REMOTE_CACHE_URL" ]; then
+        if [ "$USE_REMOTE_CACHE" = "true" ] && [ -n "$REMOTE_CACHE_URL" ]; then
           remote_url="${REMOTE_CACHE_URL%/}"
           export BLAZE_REMOTE_CACHE="$remote_url"
-          if blaze test --help 2>/dev/null | grep -q -- '--remote-cache'; then
-            cmd+=(--remote-cache "$remote_url")
-          fi
+          cmd+=(--remote-cache "$remote_url")
         fi
         if [ -n "$EXTRA_ARGS" ]; then
           read -r -a extra <<< "$EXTRA_ARGS"
@@ -559,12 +619,15 @@ runs:
         exit "$status"
 
     # Step 8b: On green push to default/main branch, publish updated branch working-set seed pack
-    # via keyless GitHub Actions OIDC (`PUT /v1/cas/seed/{owner}/{repo}/{branch}`).
+    # via keyless GitHub Actions OIDC (`PUT /orgs/<org>/v1/cas/seed/<repo>/<branch>` for OrgPrivate
+    # or `PUT /v1/cas/seed/<owner>/<repo>/<branch>` for PublicOss).
     - name: push updated remote CAS branch seed pack via keyless OIDC
-      if: success() && steps.scope.outputs.mode != 'none' && inputs.remote-cache-url != '' && github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == github.event.repository.default_branch)
+      if: success() && steps.scope.outputs.mode != 'none' && steps.remote-cap.outputs.use-remote-cache == 'true' && github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == github.event.repository.default_branch)
       shell: bash
       env:
+        REMOTE_CACHE_URL: ${{ inputs.remote-cache-url }}
         REMOTE_CACHE_ORIGIN: ${{ steps.remote-seed-start.outputs.origin }}
+        REMOTE_CACHE_ORG_SLUG: ${{ steps.remote-seed-start.outputs.org-slug }}
         SEED_BRANCH: ${{ github.ref_name }}
       run: |
         set -euo pipefail
@@ -577,7 +640,19 @@ runs:
           echo "Keyless GitHub OIDC endpoint unavailable (grant 'permissions: id-token: write' to publish branch seed pack)"
           exit 0
         fi
-        oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${REMOTE_CACHE_ORIGIN}"
+        oidc_audience="https://pkg.ix.dev"
+        case "$REMOTE_CACHE_ORIGIN" in
+          https://pkg.ix.dev|https://cdn.pkg.ix.dev) oidc_audience="https://pkg.ix.dev" ;;
+          *) oidc_audience="$REMOTE_CACHE_ORIGIN" ;;
+        esac
+        enc_aud="${oidc_audience//%/%25}"
+        enc_aud="${enc_aud//:/%3A}"
+        enc_aud="${enc_aud//\//%2F}"
+        case "$ACTIONS_ID_TOKEN_REQUEST_URL" in
+          *\?*) oidc_sep="&" ;;
+          *) oidc_sep="?" ;;
+        esac
+        oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}${oidc_sep}audience=${enc_aud}"
         oidc_json="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 20 \
           -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
           "$oidc_url")"
@@ -586,7 +661,12 @@ runs:
           echo "::error::GitHub Actions OIDC response missing JWT value"
           exit 1
         fi
-        upload_url="${REMOTE_CACHE_ORIGIN}/v1/cas/seed/${GITHUB_REPOSITORY}/${SEED_BRANCH}"
+        repo_name="${GITHUB_REPOSITORY#*/}"
+        if [ -n "$REMOTE_CACHE_ORG_SLUG" ]; then
+          upload_url="${REMOTE_CACHE_ORIGIN}/orgs/${REMOTE_CACHE_ORG_SLUG}/v1/cas/seed/${repo_name}/${SEED_BRANCH}"
+        else
+          upload_url="${REMOTE_CACHE_ORIGIN}/v1/cas/seed/${GITHUB_REPOSITORY}/${SEED_BRANCH}"
+        fi
         curl --proto '=https' --tlsv1.2 -fsS --max-time 60 \
           -X PUT \
           -H "Authorization: Bearer ${oidc_jwt}" \
@@ -596,10 +676,10 @@ runs:
           "$upload_url"
         echo "Uploaded updated branch working-set seed pack to ${upload_url}"
 
-    # Step 9: Always save updated ~/.blaze/* store + PGO caches so red runs never lose warm caches
-    # (skipped when `remote-cache-url` is configured).
+    # Step 9: Always save updated ~/.blaze/* store + PGO caches when actions/cache mode is active
+    # (skipped when streaming `--remote-cache` is supported by the installed blaze binary).
     - name: save incremental blaze store
-      if: always() && steps.scope.outputs.mode != 'none' && inputs.remote-cache-url == '' && inputs.save-store == 'true' && steps.store-cache.outputs.cache-hit != 'true' && steps.resolve.outputs.store-key != ''
+      if: always() && steps.scope.outputs.mode != 'none' && steps.remote-cap.outputs.use-remote-cache != 'true' && inputs.save-store == 'true' && steps.store-cache.outputs.cache-hit != 'true' && steps.resolve.outputs.store-key != ''
       uses: actions/cache/save@v6
       with:
         path: |

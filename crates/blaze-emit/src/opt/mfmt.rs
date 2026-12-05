@@ -172,6 +172,10 @@ pub fn summarize_mfunc(func: &MFunc<'_>) -> MFuncSummary {
                 | MOp::Brk { .. }
                 | MOp::Prfm { .. }
                 | MOp::Crc32 { .. }
+                | MOp::Sha256H { .. }
+                | MOp::Sha256H2 { .. }
+                | MOp::Sha256Su0 { .. }
+                | MOp::Sha256Su1 { .. }
                 | MOp::Ldar { .. }
                 | MOp::Stlr { .. }
                 | MOp::LseRmw { .. }
@@ -1068,18 +1072,52 @@ fn format_op<W: fmt::Write>(func: &MFunc<'_>, op: &MOp, out: &mut W) -> fmt::Res
             }
             out.write_str("]")
         }
-        MOp::Crc32 { dst, rn, rm, castagnoli, wide } => {
-            out.write_str(match (castagnoli, wide) {
-                (false, false) => "crc32b ",
-                (false, true) => "crc32x ",
-                (true, false) => "crc32cb ",
-                (true, true) => "crc32cx ",
+        MOp::Crc32 { dst, rn, rm, castagnoli, size } => {
+            out.write_str(match (castagnoli, size) {
+                (false, 0) => "crc32b ",
+                (false, 1) => "crc32h ",
+                (false, 2) => "crc32w ",
+                (false, _) => "crc32x ",
+                (true, 0) => "crc32cb ",
+                (true, 1) => "crc32ch ",
+                (true, 2) => "crc32cw ",
+                (true, _) => "crc32cx ",
             })?;
             write_reg(func, dst, RegView::W, out)?;
             out.write_str(", ")?;
             write_reg(func, rn, RegView::W, out)?;
             out.write_str(", ")?;
-            write_reg(func, rm, gpr_view(wide), out)
+            write_reg(func, rm, gpr_view(size == 3), out)
+        }
+        MOp::Sha256H { dst, rn, rm } => {
+            out.write_str("sha256h ")?;
+            write_reg(func, dst, RegView::Q, out)?;
+            out.write_str(", ")?;
+            write_reg(func, rn, RegView::Q, out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rm, "4s", out)
+        }
+        MOp::Sha256H2 { dst, rn, rm } => {
+            out.write_str("sha256h2 ")?;
+            write_reg(func, dst, RegView::Q, out)?;
+            out.write_str(", ")?;
+            write_reg(func, rn, RegView::Q, out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rm, "4s", out)
+        }
+        MOp::Sha256Su0 { dst, rn } => {
+            out.write_str("sha256su0 ")?;
+            write_vec_reg(func, dst, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "4s", out)
+        }
+        MOp::Sha256Su1 { dst, rn, rm } => {
+            out.write_str("sha256su1 ")?;
+            write_vec_reg(func, dst, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, "4s", out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rm, "4s", out)
         }
         MOp::Ldar { dst, base, size } => {
             out.write_str(match size {

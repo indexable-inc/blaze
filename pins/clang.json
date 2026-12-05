@@ -27,6 +27,44 @@
     "aarch64-unknown-linux-gnu": "linux-host",
     "x86_64-unknown-linux-gnu": "linux-host"
   },
+  "cross_sysroots_comment": "Pinned cross-compilation sysroots per target triple (Rule 74): read by blaze_build_script::toolchain::cross_sysroot_pin. Resolved via BLAZE_SYSROOT_<TRIPLE> or ~/.blaze/sysroots/<triple> and verified once against its SHA-256 (`sha256`: 64-hex digest, or null until a redistributable sysroot archive digest is pinned).",
+  "cross_sysroots": {
+    "aarch64-apple-darwin": {
+      "env_var": "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN",
+      "rel_dir": ".blaze/sysroots/aarch64-apple-darwin",
+      "format": "mach-o",
+      "marker": "SDKSettings.json",
+      "sha256": null
+    },
+    "aarch64-unknown-linux-gnu": {
+      "env_var": "BLAZE_SYSROOT_AARCH64_UNKNOWN_LINUX_GNU",
+      "rel_dir": ".blaze/sysroots/aarch64-unknown-linux-gnu",
+      "format": "elf64",
+      "marker": "include/features.h",
+      "sha256": null
+    },
+    "x86_64-unknown-linux-gnu": {
+      "env_var": "BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU",
+      "rel_dir": ".blaze/sysroots/x86_64-unknown-linux-gnu",
+      "format": "elf64",
+      "marker": "include/features.h",
+      "sha256": null
+    },
+    "aarch64-pc-windows-msvc": {
+      "env_var": "BLAZE_SYSROOT_AARCH64_PC_WINDOWS_MSVC",
+      "rel_dir": ".blaze/sysroots/aarch64-pc-windows-msvc",
+      "format": "coff-pe32+",
+      "marker": "ucrt/stdio.h",
+      "sha256": null
+    },
+    "x86_64-pc-windows-msvc": {
+      "env_var": "BLAZE_SYSROOT_X86_64_PC_WINDOWS_MSVC",
+      "rel_dir": ".blaze/sysroots/x86_64-pc-windows-msvc",
+      "format": "coff-pe32+",
+      "marker": "ucrt/stdio.h",
+      "sha256": null
+    }
+  },
   "shelf_programs_comment": "shelf-pins: each program placed on a host's shelf, pinned one by one beside the archive's digest: per program row, `member` is its path in the archive and `sha256` the member's own SHA-256; its place on the shelf is the member without the archive's top folder (one of blaze_build_script::toolchain::SHELF_MEMBERS). The step that places a program checks the extracted member against its row and refuses it by name when no row pins it or the digest differs (blaze_build_script::shelf_pins::place_member). A host tool's `shelf` names one of these rows. `names` is sorted and each row's last field.",
   "shelf_programs": {
     "aarch64-apple-darwin": {

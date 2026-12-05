@@ -11,6 +11,10 @@ rust-version.workspace = true
 repository.workspace = true
 
 # Every file of src/bin is a script, a binary cargo finds by its name; `selftest` is its test.
+# `blaze-scripts` is the single multicall binary bundling all 28 gate scripts for fast CI builds.
+[[bin]]
+name = "blaze-scripts"
+path = "src/bin/blaze_scripts.rs"
 
 [dependencies]
 blaze-cli-spec.workspace = true

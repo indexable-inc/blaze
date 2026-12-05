@@ -53,6 +53,10 @@ pub(super) const BUILD_SHAPE: &str = "blaze build: the code of a program 1";
 /// either `RUN_SHAPE`'s JIT code/start-list root or `BUILD_SHAPE`'s AOT release code root.
 pub(super) const JIT_BUILD_SHAPE: &str = "blaze build: jit boot tables 1";
 
+/// Program root shape domain for cross-target `blaze build --target <TRIPLE>` builds so
+/// non-host target roots stay disjoint from host roots and from each other (Rule 21).
+pub(super) const BUILD_TARGET_SHAPE: &str = "blaze build: the code of a program for target 1";
+
 /// Computes the checkout-independent program root shape for `blaze build` (`RootName::program`).
 /// Distinct from `engine_start.rs`'s `RUN_SHAPE`, and includes `(workspace, program_crate,
 /// package, bin, root)` without any checkout path so two unrelated workspaces with the same
@@ -64,6 +68,36 @@ pub(crate) fn build_program_shape(
     program_crate: blaze_id::CrateItemKey,
 ) -> blaze_ids::ContentId {
     let mut h = blaze_ids::Hasher::new(BUILD_SHAPE);
+    match workspace {
+        Some(id) => {
+            h.update(&[1]);
+            h.id(&id);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    h.id(&program_crate.0);
+    h.part(picked.package.as_bytes());
+    h.part(picked.bin.as_bytes());
+    h.part(picked.root.as_bytes());
+    h.finish()
+}
+
+/// Computes the target-scoped program root shape for `blaze build`: preserves [`build_program_shape`]
+/// identically for host builds (sharing persisted host `BPG1` PGO profiles with `blaze run`), and
+/// keys cross-target builds by `target.as_str()` so distinct targets never collide (Rule 21).
+pub(super) fn build_program_shape_for_target(
+    picked: &run_package::Program<'_>,
+    workspace: Option<blaze_ids::ContentId>,
+    program_crate: blaze_id::CrateItemKey,
+    target: crate::graph::TargetTriple,
+) -> blaze_ids::ContentId {
+    if target.is_host() {
+        return build_program_shape(picked, workspace, program_crate);
+    }
+    let mut h = blaze_ids::Hasher::new(BUILD_TARGET_SHAPE);
+    h.part(target.as_str().as_bytes());
     match workspace {
         Some(id) => {
             h.update(&[1]);

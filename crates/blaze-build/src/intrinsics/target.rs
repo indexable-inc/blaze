@@ -83,11 +83,14 @@ pub enum Target {
     Aarch64Dsb,
     /// `llvm.aarch64.hint`: a hint instruction, `hint #imm` (`yield` is `hint #1`).
     Aarch64Hint,
+    /// `llvm.x86.sse2.pause`: the spin-loop hint `pause`, `fn()` (core's `hint::spin_loop` on
+    /// x86-64 is `_mm_pause`). Built by [`build_pause`].
+    X86Pause,
 }
 
 /// Every barrier and hint, in declaration order (the float functions are target/float.rs's
 /// `FNS` at its `SHAPES`).
-pub const ALL: [Target; 4] = [Target::Aarch64Isb, Target::Aarch64Dmb, Target::Aarch64Dsb, Target::Aarch64Hint];
+pub const ALL: [Target; 5] = [Target::Aarch64Isb, Target::Aarch64Dmb, Target::Aarch64Dsb, Target::Aarch64Hint, Target::X86Pause];
 
 /// The most bytes of an unknown name [`UnknownTarget`] keeps.
 const KEPT: usize = 64;
@@ -161,6 +164,7 @@ impl Target {
             Target::Aarch64Dmb => "llvm.aarch64.dmb",
             Target::Aarch64Dsb => "llvm.aarch64.dsb",
             Target::Aarch64Hint => "llvm.aarch64.hint",
+            Target::X86Pause => "llvm.x86.sse2.pause",
             Target::Float(call) => call.link_name(),
             Target::Neon(call) => call.link_name(),
             Target::Sha3(call) => call.link_name(),
@@ -192,6 +196,9 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         Target::Sha2(_) | Target::Crc32(_) | Target::Pmull(_) => {
             return Err(BuildError::Target { target: t, expr: None, why: "a crypto/CRC/PMULL function built as a barrier (a build bug)" });
         }
+        Target::X86Pause => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`pause` built as a barrier with an immediate (a build bug)" });
+        }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
     // `ty` answers `Ty::NONE` for a value past the function's, so the index below is in range
@@ -206,4 +213,12 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
     let id = b.intrinsic(t.link_name(), sig);
     b.target_intrinsic(id, &[imm]);
     Ok(())
+}
+
+/// Builds `llvm.x86.sse2.pause`: declared once per function as `fn()` in `Conv::C`, then a
+/// `target_intrinsic` with no operands and no result.
+pub fn build_pause<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    let id = b.intrinsic(Target::X86Pause.link_name(), sig);
+    b.target_intrinsic(id, &[]);
 }

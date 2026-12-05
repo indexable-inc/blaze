@@ -504,7 +504,7 @@ impl<T, A: Allocator> Vec<T, A> {
 
     /// The index of the first value equal to `needle`, by a linear scan: blaze-memchr's vector
     /// search for `u8`, `i8` and `bool`, `==` per value otherwise ([`Find`]). For repeated
-    /// lookups keep the values sorted (`SortedSet`) or in a map.
+    /// lookups keep the values sorted (`FrameSortedSet`) or in a map.
     #[blaze::cost(O(n), space = O(1))]
     #[inline]
     pub fn scan_for(&self, needle: &T) -> Option<usize>

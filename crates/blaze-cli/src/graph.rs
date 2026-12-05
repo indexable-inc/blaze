@@ -38,21 +38,357 @@ const GRAPH_OUT_DOMAIN: &str = "blaze-cli unit graph out 1";
 /// Its one argument is the whole sentence, naming the target and the features that are off.
 pub(crate) const TARGET_SKIPPED: u16 = 46;
 
-/// This build's own target: the one its checks are for.
-pub(crate) const TRIPLE: &str = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-    "aarch64-apple-darwin"
-} else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-    "aarch64-unknown-linux-gnu"
-} else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-    "x86_64-unknown-linux-gnu"
-} else if cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc")) {
-    "x86_64-pc-windows-msvc"
-} else if cfg!(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")) {
-    "aarch64-pc-windows-msvc"
-} else if cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "gnu")) {
-    "x86_64-pc-windows-gnu"
-} else {
-    ""
+/// Native calling convention / ABI for a [`TargetTriple`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TargetAbi {
+    DarwinArm64,
+    SysVArm64,
+    SysVX86_64,
+    Win64Arm64,
+    Win64X86_64,
+}
+
+impl TargetAbi {
+    /// Human-readable ABI identifier.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            TargetAbi::DarwinArm64 => "darwin-arm64",
+            TargetAbi::SysVArm64 => "sysv-arm64",
+            TargetAbi::SysVX86_64 => "sysv-x86_64",
+            TargetAbi::Win64Arm64 => "win64-arm64",
+            TargetAbi::Win64X86_64 => "win64-x86_64",
+        }
+    }
+}
+
+/// Object / executable file format for a [`TargetTriple`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ObjectFormat {
+    MachO,
+    Elf64,
+    CoffPe32Plus,
+}
+
+impl ObjectFormat {
+    /// Human-readable object format identifier.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            ObjectFormat::MachO => "mach-o",
+            ObjectFormat::Elf64 => "elf64",
+            ObjectFormat::CoffPe32Plus => "coff-pe32+",
+        }
+    }
+}
+
+/// Runtime compilation target (`--target <TRIPLE>`), defaulting to [`TargetTriple::host`] when
+/// omitted. Replaces compile-time `cfg!` hardcoding so every target triple, ABI, object format
+/// (Mach-O / ELF64 / COFF-PE32+), and `cfg(target_arch / target_os)` set is selected purely from
+/// this runtime value (Rule 30).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TargetTriple {
+    Aarch64AppleDarwin,
+    Aarch64UnknownLinuxGnu,
+    X86_64UnknownLinuxGnu,
+    Aarch64PcWindowsMsvc,
+    X86_64PcWindowsMsvc,
+}
+
+const CFG_AARCH64_APPLE_DARWIN: &[(&str, Option<&str>)] = &[
+    ("target_abi", Some("")),
+    ("target_arch", Some("aarch64")),
+    ("target_endian", Some("little")),
+    ("target_env", Some("")),
+    ("target_family", Some("unix")),
+    ("target_os", Some("macos")),
+    ("target_pointer_width", Some("64")),
+    ("target_vendor", Some("apple")),
+    ("unix", None),
+];
+
+const CFG_AARCH64_UNKNOWN_LINUX_GNU: &[(&str, Option<&str>)] = &[
+    ("target_abi", Some("")),
+    ("target_arch", Some("aarch64")),
+    ("target_endian", Some("little")),
+    ("target_env", Some("gnu")),
+    ("target_family", Some("unix")),
+    ("target_os", Some("linux")),
+    ("target_pointer_width", Some("64")),
+    ("target_vendor", Some("unknown")),
+    ("unix", None),
+];
+
+const CFG_X86_64_UNKNOWN_LINUX_GNU: &[(&str, Option<&str>)] = &[
+    ("target_abi", Some("")),
+    ("target_arch", Some("x86_64")),
+    ("target_endian", Some("little")),
+    ("target_env", Some("gnu")),
+    ("target_family", Some("unix")),
+    ("target_os", Some("linux")),
+    ("target_pointer_width", Some("64")),
+    ("target_vendor", Some("unknown")),
+    ("unix", None),
+];
+
+const CFG_AARCH64_PC_WINDOWS_MSVC: &[(&str, Option<&str>)] = &[
+    ("target_abi", Some("")),
+    ("target_arch", Some("aarch64")),
+    ("target_endian", Some("little")),
+    ("target_env", Some("msvc")),
+    ("target_family", Some("windows")),
+    ("target_os", Some("windows")),
+    ("target_pointer_width", Some("64")),
+    ("target_vendor", Some("pc")),
+    ("windows", None),
+];
+
+const CFG_X86_64_PC_WINDOWS_MSVC: &[(&str, Option<&str>)] = &[
+    ("target_abi", Some("")),
+    ("target_arch", Some("x86_64")),
+    ("target_endian", Some("little")),
+    ("target_env", Some("msvc")),
+    ("target_family", Some("windows")),
+    ("target_os", Some("windows")),
+    ("target_pointer_width", Some("64")),
+    ("target_vendor", Some("pc")),
+    ("windows", None),
+];
+
+impl TargetTriple {
+    /// Every supported target triple in canonical order.
+    #[allow(dead_code, reason = "canonical target table asserted in tests and wired for cross-target queries")]
+    pub(crate) const ALL: [TargetTriple; 5] = [
+        TargetTriple::Aarch64AppleDarwin,
+        TargetTriple::Aarch64UnknownLinuxGnu,
+        TargetTriple::X86_64UnknownLinuxGnu,
+        TargetTriple::Aarch64PcWindowsMsvc,
+        TargetTriple::X86_64PcWindowsMsvc,
+    ];
+
+    /// The running host's target triple, or `None` on an unsupported host architecture/OS.
+    pub(crate) const fn host() -> Option<TargetTriple> {
+        if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            Some(TargetTriple::Aarch64AppleDarwin)
+        } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            Some(TargetTriple::Aarch64UnknownLinuxGnu)
+        } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            Some(TargetTriple::X86_64UnknownLinuxGnu)
+        } else if cfg!(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")) {
+            Some(TargetTriple::Aarch64PcWindowsMsvc)
+        } else if cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc")) {
+            Some(TargetTriple::X86_64PcWindowsMsvc)
+        } else {
+            None
+        }
+    }
+
+    /// Parses an exact canonical target triple string.
+    pub(crate) fn parse(raw: &str) -> Option<TargetTriple> {
+        match raw {
+            "aarch64-apple-darwin" => Some(TargetTriple::Aarch64AppleDarwin),
+            "aarch64-unknown-linux-gnu" => Some(TargetTriple::Aarch64UnknownLinuxGnu),
+            "x86_64-unknown-linux-gnu" => Some(TargetTriple::X86_64UnknownLinuxGnu),
+            "aarch64-pc-windows-msvc" => Some(TargetTriple::Aarch64PcWindowsMsvc),
+            "x86_64-pc-windows-msvc" => Some(TargetTriple::X86_64PcWindowsMsvc),
+            _ => None,
+        }
+    }
+
+    /// Resolves an optional `--target <TRIPLE>` flag (`None` or `Some("native")` selects
+    /// [`TargetTriple::host`]; any unknown triple is refused loudly, Rule 3).
+    pub(crate) fn resolve(flag: Option<&str>) -> Result<TargetTriple, CliError> {
+        match flag {
+            None | Some("native") => match TargetTriple::host() {
+                Some(t) => Ok(t),
+                None => Err(CliError::Text {
+                    what: "this build's machine has no default target triple; pass `--target <TRIPLE>`",
+                }),
+            },
+            Some(raw) => match TargetTriple::parse(raw) {
+                Some(t) => Ok(t),
+                None => Err(CliError::Usage(
+                    "unsupported `--target` triple (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-pc-windows-msvc)",
+                )),
+            },
+        }
+    }
+
+    /// Canonical LLVM/Rust target triple string.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "aarch64-apple-darwin",
+            TargetTriple::Aarch64UnknownLinuxGnu => "aarch64-unknown-linux-gnu",
+            TargetTriple::X86_64UnknownLinuxGnu => "x86_64-unknown-linux-gnu",
+            TargetTriple::Aarch64PcWindowsMsvc => "aarch64-pc-windows-msvc",
+            TargetTriple::X86_64PcWindowsMsvc => "x86_64-pc-windows-msvc",
+        }
+    }
+
+    /// `cfg(target_arch = "...")` value for this target.
+    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
+    pub(crate) const fn target_arch(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin
+            | TargetTriple::Aarch64UnknownLinuxGnu
+            | TargetTriple::Aarch64PcWindowsMsvc => "aarch64",
+            TargetTriple::X86_64UnknownLinuxGnu | TargetTriple::X86_64PcWindowsMsvc => "x86_64",
+        }
+    }
+
+    /// `cfg(target_os = "...")` value for this target.
+    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
+    pub(crate) const fn target_os(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "macos",
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => "linux",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "windows",
+        }
+    }
+
+    /// `cfg(target_env = "...")` value for this target.
+    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
+    pub(crate) const fn target_env(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "",
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => "gnu",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "msvc",
+        }
+    }
+
+    /// `cfg(target_vendor = "...")` value for this target.
+    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
+    pub(crate) const fn target_vendor(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "apple",
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => "unknown",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "pc",
+        }
+    }
+
+    /// `cfg(target_family = "...")` value for this target.
+    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
+    pub(crate) const fn target_family(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin
+            | TargetTriple::Aarch64UnknownLinuxGnu
+            | TargetTriple::X86_64UnknownLinuxGnu => "unix",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "windows",
+        }
+    }
+
+    /// Native ABI for this target.
+    pub(crate) const fn abi(self) -> TargetAbi {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => TargetAbi::DarwinArm64,
+            TargetTriple::Aarch64UnknownLinuxGnu => TargetAbi::SysVArm64,
+            TargetTriple::X86_64UnknownLinuxGnu => TargetAbi::SysVX86_64,
+            TargetTriple::Aarch64PcWindowsMsvc => TargetAbi::Win64Arm64,
+            TargetTriple::X86_64PcWindowsMsvc => TargetAbi::Win64X86_64,
+        }
+    }
+
+    /// Native object / executable format for this target.
+    #[allow(dead_code, reason = "cross-target format query wired incrementally across CLI stages")]
+    pub(crate) const fn object_format(self) -> ObjectFormat {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => ObjectFormat::MachO,
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => {
+                ObjectFormat::Elf64
+            }
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => {
+                ObjectFormat::CoffPe32Plus
+            }
+        }
+    }
+
+    /// Code-emitter [`blaze_emit::Isa`] for this target when supported by the native emitter
+    /// (`None` for Windows MSVC targets until their COFF/Win64 emitter path is wired in `build/`).
+    pub(crate) const fn emit_isa(self) -> Option<blaze_emit::Isa> {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::MacOs,
+            }),
+            TargetTriple::Aarch64UnknownLinuxGnu => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::Linux,
+            }),
+            TargetTriple::X86_64UnknownLinuxGnu => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::X86_64,
+                lse: false,
+                os: blaze_emit::Os::Linux,
+            }),
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => None,
+        }
+    }
+
+    /// Const equality comparison without `as` casts.
+    pub(crate) const fn eq_const(self, other: TargetTriple) -> bool {
+        matches!(
+            (self, other),
+            (TargetTriple::Aarch64AppleDarwin, TargetTriple::Aarch64AppleDarwin)
+                | (TargetTriple::Aarch64UnknownLinuxGnu, TargetTriple::Aarch64UnknownLinuxGnu)
+                | (TargetTriple::X86_64UnknownLinuxGnu, TargetTriple::X86_64UnknownLinuxGnu)
+                | (TargetTriple::Aarch64PcWindowsMsvc, TargetTriple::Aarch64PcWindowsMsvc)
+                | (TargetTriple::X86_64PcWindowsMsvc, TargetTriple::X86_64PcWindowsMsvc)
+        )
+    }
+
+    /// Whether this target matches the running host machine.
+    pub(crate) const fn is_host(self) -> bool {
+        match TargetTriple::host() {
+            Some(host) => self.eq_const(host),
+            None => false,
+        }
+    }
+
+    /// Canonical `cfg(...)` atoms for this target (`target_arch`, `target_os`, `target_env`,
+    /// `target_vendor`, `target_family`, `unix`/`windows`, `target_pointer_width`, `target_endian`),
+    /// independent of the running host's `cfg!`.
+    #[allow(dead_code, reason = "cross-target cfg atoms wired incrementally across CLI stages")]
+    pub(crate) const fn cfg_atoms(self) -> &'static [(&'static str, Option<&'static str>)] {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => CFG_AARCH64_APPLE_DARWIN,
+            TargetTriple::Aarch64UnknownLinuxGnu => CFG_AARCH64_UNKNOWN_LINUX_GNU,
+            TargetTriple::X86_64UnknownLinuxGnu => CFG_X86_64_UNKNOWN_LINUX_GNU,
+            TargetTriple::Aarch64PcWindowsMsvc => CFG_AARCH64_PC_WINDOWS_MSVC,
+            TargetTriple::X86_64PcWindowsMsvc => CFG_X86_64_PC_WINDOWS_MSVC,
+        }
+    }
+}
+
+/// Builds a [`TargetDesc`] purely from a runtime [`TargetTriple`], panic strategy cfg value,
+/// and any extra `--cfg` atoms — independent of the running host's `cfg!`.
+#[allow(dead_code, reason = "cross-target TargetDesc builder wired incrementally across CLI stages")]
+pub(crate) fn target_desc_for<'a>(
+    target: TargetTriple,
+    panic_cfg: &str,
+    extra_cfg: &[(&str, Option<&str>)],
+    alloc: Alloc<'a>,
+) -> TargetDesc<'a> {
+    let base = target.cfg_atoms();
+    let mut cfg = Vec::with_capacity_in(base.len().saturating_add(extra_cfg.len()).saturating_add(1), alloc);
+    for &(name, value) in base {
+        cfg.push(match value {
+            Some(v) => CfgAtom::pair(name, v, alloc),
+            None => CfgAtom::flag(name, alloc),
+        });
+    }
+    cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, panic_cfg, alloc));
+    for &(name, value) in extra_cfg {
+        cfg.push(match value {
+            Some(v) => CfgAtom::pair(name, v, alloc),
+            None => CfgAtom::flag(name, alloc),
+        });
+    }
+    TargetDesc::new(target.as_str(), cfg, alloc)
+}
+
+/// This build's own host target triple string, derived from [`TargetTriple::host`].
+pub(crate) const TRIPLE: &str = match TargetTriple::host() {
+    Some(triple) => triple.as_str(),
+    None => "",
 };
 
 /// Whether a member's dependency line names the toolchain's crate, which blaze gives with no
@@ -451,20 +787,34 @@ pub fn rustflags_config(
     Ok(config)
 }
 
-/// This build's target as the pinned toolchain states it, for a unit of `kind`, with the
-/// rustflags cargo gives that unit. The toolchain's cfg atoms are read from its manifest on the
-/// shelf under `env.home`; the unit's `cfg(panic)` is derived from the program's profile fact
-/// `program` by blaze-world `panic::unit_panic` in place of the toolchain list's atom; and each
-/// `--cfg` of the rustflags (blaze-manifest rustflags.rs `choose`, over the checkout's `config`
-/// and the command's variables, `env.rustflags`) is an atom of the unit's cfg. blaze takes no
-/// `--target`, so a build script's unit takes the flags as a library's does (cargo's rule
-/// without `--target`; the rule's twin is tested in blaze-manifest rustflags_tests.rs).
+/// This build's host target as the pinned toolchain states it, for a unit of `kind`, with the
+/// rustflags cargo gives that unit (no `--target`). Delegates to [`target_of_for`].
 pub fn target_of(
     cx: &Cx, env: &crate::fetch::FetchEnv<'_>, config: &blaze_manifest::rustflags::RustflagsConfig<'_>, program: blaze_manifest::layout::panic::ProfilePanic, kind: &blaze_unit_graph::UnitKind<'_>, frame: &Frame,
 ) -> Result<Targeted, CliError> {
-    if TRIPLE.is_empty() {
+    let Some(host) = TargetTriple::host() else {
         return Err(CliError::Text { what: "this build's machine has no target triple the toolchain is cut for" });
-    }
+    };
+    target_of_for(cx, env, config, program, kind, host, false, frame)
+}
+
+/// Target `target` as the pinned toolchain states it, for a unit of `kind`, with the rustflags
+/// cargo gives that unit (`target_given` reflects whether `--target <TRIPLE>` was passed).
+/// The toolchain's cfg atoms are read from its manifest on the shelf under `env.home`; the unit's
+/// `cfg(panic)` is derived from `program` by `blaze_world::panic::unit_panic` in place of the
+/// toolchain list's atom; and each `--cfg` of the rustflags is added to the unit's cfg.
+#[expect(clippy::too_many_arguments, reason = "target resolution taking capabilities, config, panic profile, unit kind, runtime target triple, and frame")]
+pub(crate) fn target_of_for(
+    cx: &Cx,
+    env: &crate::fetch::FetchEnv<'_>,
+    config: &blaze_manifest::rustflags::RustflagsConfig<'_>,
+    program: blaze_manifest::layout::panic::ProfilePanic,
+    kind: &blaze_unit_graph::UnitKind<'_>,
+    target: TargetTriple,
+    target_given: bool,
+    frame: &Frame,
+) -> Result<Targeted, CliError> {
+    let triple = target.as_str();
     let Some(home) = env.home else {
         return Err(CliError::Text { what: "`HOME` is not set: the toolchain's shelf, which states the target's cfg, cannot be found" });
     };
@@ -474,17 +824,19 @@ pub fn target_of(
     let view = blaze_toolchain::ToolchainView::open(manifest.as_ref(), id)
         .map_err(|_| CliError::Text { what: "the pinned toolchain's manifest is refused by its reader" })?;
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
-    // The build script's run target is this machine's (the unit graph's host today).
-    let cuts = blaze_world::panic::Cuts::read(view, TRIPLE).map_err(|e| refused(&e))?;
+    let cuts = blaze_world::panic::Cuts::read(view, triple).map_err(|e| refused(&e))?;
     let panic = blaze_world::panic::unit_panic(program, blaze_world::Side::Target, kind, &cuts).map_err(|e| refused(&e))?;
-    let atoms = view.cfg(TRIPLE).ok_or_else(|| CliError::Text { what: "the pinned toolchain was not cut for this machine's target" })?;
+    let atoms = view.cfg(triple).ok_or_else(|| CliError::Text { what: "the pinned toolchain was not cut for the requested target triple" })?;
     let mut listed = Vec::new_in(frame);
     listed.extend(atoms);
     // What `rustc --print cfg` says for the target, which cargo matches `target.'cfg(..)'` against.
-    let unit = blaze_manifest::rustflags::Unit { target_given: false, host_unit: matches!(kind, blaze_unit_graph::UnitKind::BuildScript | blaze_unit_graph::UnitKind::ProcMacro) };
+    let unit = blaze_manifest::rustflags::Unit {
+        target_given,
+        host_unit: matches!(kind, blaze_unit_graph::UnitKind::BuildScript | blaze_unit_graph::UnitKind::ProcMacro),
+    };
     // Kept for the command (the graph's inputs): on the process's heap.
     let heap = env.heap.alloc();
-    let flags = blaze_manifest::rustflags::choose(config, env.rustflags, TRIPLE, &listed, unit, heap).map_err(|error| refused(&error))?;
+    let flags = blaze_manifest::rustflags::choose(config, env.rustflags, triple, &listed, unit, heap).map_err(|error| refused(&error))?;
     let mut cfg = Vec::new_in(heap);
     for &(name, value) in listed.iter() {
         if name == blaze_world::panic::CFG_KEY {
@@ -502,7 +854,7 @@ pub fn target_of(
             None => CfgAtom::flag(name.as_str(), heap),
         });
     }
-    Ok(Targeted { desc: TargetDesc::new(TRIPLE, cfg, heap), flags })
+    Ok(Targeted { desc: TargetDesc::new(triple, cfg, heap), flags })
 }
 
 /// The note of the rustflags a unit takes that blaze does not apply ([`RUSTFLAGS_NOT_APPLIED`]),
@@ -758,5 +1110,151 @@ mod tests {
         assert_eq!(made.release_handed(), freed, "the release frees the handed bytes");
         assert!(made.payload_bytes().is_err(), "a released payload is refused");
         assert_eq!(made.release_handed(), 0, "a second release frees nothing");
+    }
+
+    /// All 5 supported target triples round-trip through `TargetTriple::parse` / `resolve`,
+    /// derive exact ABI + object format (Mach-O / ELF64 / COFF-PE32+), and evaluate
+    /// `cfg(target_arch / target_os / target_env / unix / windows)` purely from the runtime
+    /// `TargetTriple` — completely independent of host `cfg!`.
+    #[test]
+    fn target_triple_parses_all_five_and_derives_cfg_and_formats_independent_of_host() {
+        use super::{ObjectFormat, TargetAbi, TargetTriple, target_desc_for};
+        use blaze_unit_graph::Platform;
+
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let cases = [
+            (
+                "aarch64-apple-darwin",
+                TargetTriple::Aarch64AppleDarwin,
+                "aarch64",
+                "macos",
+                "",
+                "unix",
+                TargetAbi::DarwinArm64,
+                ObjectFormat::MachO,
+                true,
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                TargetTriple::Aarch64UnknownLinuxGnu,
+                "aarch64",
+                "linux",
+                "gnu",
+                "unix",
+                TargetAbi::SysVArm64,
+                ObjectFormat::Elf64,
+                true,
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                TargetTriple::X86_64UnknownLinuxGnu,
+                "x86_64",
+                "linux",
+                "gnu",
+                "unix",
+                TargetAbi::SysVX86_64,
+                ObjectFormat::Elf64,
+                true,
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                TargetTriple::Aarch64PcWindowsMsvc,
+                "aarch64",
+                "windows",
+                "msvc",
+                "windows",
+                TargetAbi::Win64Arm64,
+                ObjectFormat::CoffPe32Plus,
+                false,
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                TargetTriple::X86_64PcWindowsMsvc,
+                "x86_64",
+                "windows",
+                "msvc",
+                "windows",
+                TargetAbi::Win64X86_64,
+                ObjectFormat::CoffPe32Plus,
+                false,
+            ),
+        ];
+
+        assert_eq!(TargetTriple::ALL.len(), cases.len());
+        for (raw, expected, arch, os, env, family, abi, format, is_unix) in cases {
+            let parsed = TargetTriple::parse(raw).expect("supported triple must parse");
+            assert!(parsed == expected, "parsed triple mismatch for {raw}");
+            assert_eq!(parsed.as_str(), raw);
+            assert_eq!(parsed.target_arch(), arch);
+            assert_eq!(parsed.target_os(), os);
+            assert_eq!(parsed.target_env(), env);
+            assert_eq!(parsed.target_family(), family);
+            assert!(parsed.abi() == abi, "ABI mismatch for {raw}");
+            assert!(parsed.object_format() == format, "object format mismatch for {raw}");
+
+            let resolved = match TargetTriple::resolve(Some(raw)) {
+                Ok(t) => t,
+                Err(e) => panic!("resolve explicit triple {raw}: {e}"),
+            };
+            assert!(resolved == expected, "resolved triple mismatch for {raw}");
+
+            let desc = target_desc_for(parsed, "unwind", &[("feature", Some("cross"))], alloc);
+            assert_eq!(desc.triple.as_str(), raw);
+
+            let exact_triple = Platform::parse(raw, alloc);
+            assert!(desc.holds(&exact_triple).expect("triple holds"), "{raw} must match itself");
+
+            let arch_os_pred = std::format!("cfg(all(target_arch = \"{arch}\", target_os = \"{os}\"))");
+            assert!(
+                desc.holds(&Platform::parse(&arch_os_pred, alloc)).expect("arch+os cfg"),
+                "{raw} must satisfy {arch_os_pred}"
+            );
+
+            let other_os = if os == "macos" { "linux" } else { "macos" };
+            let wrong_os_pred = std::format!("cfg(target_os = \"{other_os}\")");
+            assert!(
+                !desc.holds(&Platform::parse(&wrong_os_pred, alloc)).expect("wrong os cfg"),
+                "{raw} must not satisfy {wrong_os_pred}"
+            );
+
+            assert_eq!(desc.holds(&Platform::parse("cfg(unix)", alloc)).expect("unix"), is_unix);
+            assert_eq!(desc.holds(&Platform::parse("cfg(windows)", alloc)).expect("windows"), !is_unix);
+            assert!(desc.holds(&Platform::parse("cfg(feature = \"cross\")", alloc)).expect("extra cfg"));
+        }
+
+        // Default (`None`) and `"native"` resolve to host triple; unknown triple fails loudly.
+        if let Some(host) = TargetTriple::host() {
+            let def = match TargetTriple::resolve(None) {
+                Ok(t) => t,
+                Err(e) => panic!("default host: {e}"),
+            };
+            let nat = match TargetTriple::resolve(Some("native")) {
+                Ok(t) => t,
+                Err(e) => panic!("native alias: {e}"),
+            };
+            assert!(def == host);
+            assert!(nat == host);
+            assert!(host.is_host());
+            assert_eq!(super::TRIPLE, host.as_str());
+        }
+        #[derive(Clone, Copy)]
+        enum TestIgnore {
+            ExpectedUnknownTripleRefusal,
+        }
+        impl bstd::error::Why for TestIgnore {
+            fn id(self) -> &'static str {
+                match self {
+                    TestIgnore::ExpectedUnknownTripleRefusal => {
+                        "expected-unknown-triple-refusal: test asserts unsupported --target triple is refused"
+                    }
+                }
+            }
+        }
+        assert!(TargetTriple::parse("riscv64-unknown-linux-gnu").is_none());
+        match TargetTriple::resolve(Some("riscv64-unknown-linux-gnu")) {
+            Ok(unexpected) => panic!("expected unknown triple refusal, got {}", unexpected.as_str()),
+            Err(e) => bstd::error::ignored(e, TestIgnore::ExpectedUnknownTripleRefusal),
+        }
     }
 }

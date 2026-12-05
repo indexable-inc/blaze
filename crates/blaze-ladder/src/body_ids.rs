@@ -2963,7 +2963,7 @@ mod tests {
 
     fn builder() -> Builder {
         Builder {
-            isa: Isa { os: Os::MacOs, lse: true },
+            isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true },
             tier: crate::code_records::TierName::Reference,
             settings: Settings::baseline(blaze_build::OverflowChecks::On, blaze_build::Panic::Unwind),
             toolchain: ToolchainId([7; 32]),

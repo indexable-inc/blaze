@@ -54,7 +54,7 @@ use core::ops::{Range, RangeInclusive};
 use core::ptr::{self, DynMetadata, NonNull};
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Arc, BTreeMap, BTreeSet, Box, FixedString, Rc, SortedMap, SortedSet, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, BTreeSet, Box, FixedString, Rc, String, Vec, VecDeque};
 
 use crate::plant::TextPlant;
 use crate::put::Put;
@@ -1056,21 +1056,9 @@ impl<T: ?Sized, A: Allocator> DebugForm for Rc<T, A> {
     }
 }
 
-impl<K: Ord, V, A: Allocator> DebugForm for SortedMap<K, V, A> {
-    fn debug_form(&self, out: &mut dyn Put) {
-        map(self.as_slice().iter().map(|(k, v)| (k, v)), out);
-    }
-}
-
 impl<K, V, A: Allocator> DebugForm for BTreeMap<K, V, A> {
     fn debug_form(&self, out: &mut dyn Put) {
         map(self.iter(), out);
-    }
-}
-
-impl<T: Ord, A: Allocator> DebugForm for SortedSet<T, A> {
-    fn debug_form(&self, out: &mut dyn Put) {
-        set(self.as_slice().iter(), out);
     }
 }
 

@@ -4443,6 +4443,7 @@ mod tests {
         let producer = blaze_ids::producer::Producers::for_tests(b"test_cache v2")
             .get::<blaze_ids::producer::CodeBuilder>();
         let isa = blaze_emit::Isa {
+            arch: blaze_emit::Arch::Arm64,
             os: blaze_emit::Os::MacOs,
             lse: true,
         };

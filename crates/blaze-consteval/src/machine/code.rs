@@ -1901,8 +1901,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 match (self.node(from)?, self.node(to)?) {
                     // A fn item cast to a fn pointer (`id::<T> as fn(T) -> T`) where the checker
                     // left the operand a fn item: reified as the adjustment is. Its value is
-                    // zero-sized, so `src` holds nothing to read.
-                    (PNode::FnDef(..), PNode::FnPtr(..)) => {
+                    // zero-sized, so `src` holds nothing to read. To a raw pointer
+                    // (`detect as *mut ()`) it is the same word: a fn pointer cast to a raw
+                    // pointer keeps its value (`Machine::cast`).
+                    (PNode::FnDef(..), PNode::FnPtr(..) | PNode::Ptr(..)) => {
                         let dst = self.reify(code, cc, from)?;
                         cc.rs.push(dst);
                         return Ok(());

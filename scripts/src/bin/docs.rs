@@ -1767,8 +1767,7 @@ fn selftest(p: &Patterns) {
     println!("docs.py selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn run_cli(args: &[String]) {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // The checkout root: current working directory (hermetic builds set virtual CARGO_MANIFEST_DIR=/workspace/scripts).
     let root = Path::new(".");
@@ -1811,6 +1810,12 @@ fn main() {
         }
         _ => fail(SAYS, "one subcommand: check, write, selftest, or python with its input"),
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

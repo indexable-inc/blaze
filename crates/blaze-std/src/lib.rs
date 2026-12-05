@@ -488,16 +488,15 @@ pub mod bytes {
 }
 
 /// Text. Held without a copy: [`text::Text`], [`bytes::Bytes`] checked once (blaze-bytes). One
-/// owned string in an allocator is [`mem::String`]. Many strings are one of these (blaze-own):
+/// owned string in an allocator is [`mem::String`]. Many strings in an arena are
+/// [`arena::FrameTexts`]; short inline text is [`text::FixedString`].
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`text::Texts`] | `Vec<String>` | one byte buffer and one array of `u32` ends: two blocks in all, 4 bytes a string past its text (`Vec<String>` is 24 bytes and a block a string) |
-/// | [`text::SortedTexts`] | a sorted `Vec<String>` searched by hand, a `HashSet<String>` built once | the same two blocks, sorted and each once; `contains` and `find` are O(log n) compares |
 /// | [`text::FixedString`] | a `String` for a short text with a known bound | `N` bytes inline, no allocation; a write past `N` is refused and the refusal stays ([`text::Overflow`]) |
 pub mod text {
     pub use blaze_bytes::{Text, text_of};
-    pub use blaze_own::{FixedString, Overflow, SortedTexts, Texts};
+    pub use blaze_own::{FixedString, Overflow};
 }
 
 /// The vectors, one per need (blaze-own, blaze-kit); every one is made in an allocator the
@@ -508,13 +507,11 @@ pub mod text {
 /// | [`vec::Vec`], [`vec_in!`](vec::vec_in!) | `alloc`'s `Vec<T>` on the global heap | one block; index and push O(1), a push past capacity copies every value once; `remove_shift`, `insert_shift` and `scan_for` say they are linear |
 /// | [`vec::FixedVec`] | a `Vec` that never holds more than `N` | `N` values inline, no allocation; a push past `N` is refused with the value handed back ([`vec::Full`]) |
 /// | [`vec::InlineVec`] | `smallvec`, a `Vec` that is short nearly always | `N` values inline, then one block of the allocator |
-/// | [`vec::Segs`] | one `Vec` grown to gigabytes, a `Vec` whose values must not move | segments that double and never move: a push copies nothing, an index is two shifts and one load |
-/// | [`vec::SharedSegs`], [`vec::Appender`] | a `Vec` behind a lock that readers read while one thread pushes | as [`vec::Segs`], read without a lock; one appender at a time |
+/// | [`vec::SharedSegs`], [`vec::Appender`] | a `Vec` behind a lock that readers read while one thread pushes | doubling segments that never move, read without a lock; one appender at a time |
 /// | [`vec::Packed`] | a `Vec` of an enum whose widest variant sets every element's size | each value its own bytes end to end; iterated, not indexed; a seek starts from a checkpoint every `K` values |
-/// | [`rows::Lists`] | `Vec<Vec<T>>` | see [`rows`] |
 pub mod vec {
     pub use blaze_kit::InlineVec;
-    pub use blaze_own::{Appender, CollectIn, FixedVec, Full, Pack, Packed, Refused, Segs, SharedSegs, Vec, vec_in};
+    pub use blaze_own::{Appender, CollectIn, FixedVec, Full, Pack, Packed, Refused, SharedSegs, Vec, vec_in};
 }
 
 /// One value in a block (blaze-own): [`boxed::Box`] owns it, [`boxed::Rc`] and [`boxed::Arc`]
@@ -531,17 +528,12 @@ pub mod boxed {
     pub use blaze_own::{Arc, Box, CallOnce, Rc};
 }
 
-/// Rows of items in two arrays (blaze-own's [`rows::Lists`]): every item end to end in one, and
-/// where each row ends in the other.
-///
-/// | form | reach for it instead of | cost |
-/// |---|---|---|
-/// | [`rows::Lists`] | `Vec<Vec<T>>`; a `HashMap<K, Vec<V>>` keyed by a dense index (`Lists::from_pairs_in`) | two blocks in all, 4 bytes a row past its items (`Vec<Vec<T>>` is a block and 24 bytes a row); a row is pushed whole or opened and filled, and cannot grow once a later one is pushed |
+/// Rows of items in two arrays ([`rows::FrameLists`], [`rows::UnmanagedLists`]) and bucketed
+/// partition buffers ([`rows::FrameBuckets`], [`rows::UnmanagedBuckets`]).
 pub mod rows {
-    pub use blaze_own::lists::OpenRow;
     pub use blaze_own::{
         BucketBuilder, BucketCounts, BucketsIter, FrameBucketWriter, FrameBuckets, FrameLists,
-        Lists, UnmanagedBucketWriter, UnmanagedBuckets, UnmanagedLists, UnmanagedOpenRow,
+        UnmanagedBucketWriter, UnmanagedBuckets, UnmanagedLists, UnmanagedOpenRow,
     };
 }
 
@@ -579,16 +571,11 @@ pub mod bits {
     pub use blaze_kit::{ChunkedBitSet, SparseSet};
 }
 
-/// Paths as a table (blaze-own's [`paths::Paths`]): directories as (parent, name) rows and files
-/// as (directory, name) rows.
-///
-/// | form | reach for it instead of | cost |
-/// |---|---|---|
-/// | [`paths::Paths`] | `Vec<PathBuf>`, `Vec<String>` of paths, a `HashMap<String, V>` keyed by a path | each name stored once for its directory; a [`paths::PathId`] is 4 bytes; a lookup in a directory is one probe, a whole path's one probe a component |
-/// | [`paths::SealedPaths`], [`paths::PathsView`] | a path table rebuilt from text on every read | sealed once, its columns stored as they are and read in place, checked once |
+/// Sealed paths read in place ([`paths::PathsView`]): directories as `(parent, name)` rows and
+/// files as `(directory, name)` rows.
 pub mod paths {
-    pub use blaze_own::paths::{BadColumns, PathColumns, Remap};
-    pub use blaze_own::{DirId, PathId, Paths, PathsView, SealedPaths};
+    pub use blaze_own::paths::{BadColumns, PathColumns};
+    pub use blaze_own::{DirId, PathId, PathsView};
 }
 
 /// The maps, one per need (docs/plan/design/std.md, "Collections"); none has a `new()` that
@@ -612,7 +599,7 @@ pub mod paths {
 /// | keys that are hashes already | [`map::Map`] on [`hash::BuildKeyHasher`] (was [`map::ByHash`]) |
 /// | values stored once, found by their content | [`map::ContentMap`] (one owner), [`id::Sharded`] (shared, dense indices) |
 /// | iteration in insertion order, lookup by position | [`map::OrderMap`] on [`hash::FixedState`] (was [`map::IndexMap`]) |
-/// | sorted keys, built once, then read | [`map::FlatMap`] |
+/// | sorted keys, built once in an arena, then read | [`arena::FrameSortedMap`] |
 /// | sorted keys, changed after the build, ranges | [`map::BTreeMap`] |
 /// | dense ids as keys | [`id::TableMap`] |
 /// | dense ids with a generation | [`mem::Slab`] and [`mem::Handle`] |
@@ -623,13 +610,9 @@ pub mod paths {
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`map::FlatMap`] | a sorted `Vec<(K, V)>` searched with `binary_search_by_key` | one sorted array: lookup O(log n) compares, iteration a slice walk, one block; insert and remove O(n) moves, so build it once from sorted entries (`FlatMap::from_sorted`) |
 /// | [`map::BTreeMap`] | `alloc`'s `BTreeMap`, a sorted `Vec` with inserts after the build | a B-tree of up to 15 entries a node, keys and values in separate columns, a node on a cache line: lookup, insert and remove O(log n), ranges |
-/// | a [`map::HashMap`] keyed by an [`id::Sharded`] id, or [`paths::Paths`] | a `HashMap<String, V>` | the key text stored once, the key a 4-byte id: a hit allocates nothing and compares an integer |
+/// | a [`map::HashMap`] keyed by an [`id::Sharded`] id | a `HashMap<String, V>` | the key text stored once, the key a 4-byte id: a hit allocates nothing and compares an integer |
 pub mod map {
-    /// Sorted by key, built once: blaze-own's `SortedMap`, one sorted array (lookup O(log n),
-    /// insert O(n)).
-    pub use blaze_own::SortedMap as FlatMap;
     /// Sorted by key, changed after it is built, with ranges: blaze-own's B-tree.
     pub use blaze_own::BTreeMap;
     pub use blaze_own::sorted::NotSorted;
@@ -659,11 +642,9 @@ pub mod map {
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`set::FlatSet`] | a sorted, deduplicated `Vec<T>` searched by hand | one sorted array: `contains` O(log n) compares, one block; insert O(n) moves, so build it once (`FlatSet::from_sorted`) |
+/// | [`arena::FrameSortedSet`] | a sorted, deduplicated `Vec<T>` in an arena | one sorted array: `contains` O(log n) compares, 16 B, zero stored allocator |
 /// | [`set::BTreeSet`] | `alloc`'s `BTreeSet` | a [`map::BTreeMap`] of the values to `()`: insert, remove and `contains` O(log n), ranges |
 pub mod set {
-    /// Sorted, built once: blaze-own's `SortedSet`, one sorted array.
-    pub use blaze_own::SortedSet as FlatSet;
     /// Sorted, changed after it is built, with ranges: blaze-own's B-tree set.
     pub use blaze_own::BTreeSet;
     pub use blaze_core::SharedSet;
@@ -713,7 +694,7 @@ pub mod cap {
 /// | [`arena::FrameDeque`] | `VecDeque<T>` | 24 B |
 /// | [`arena::FrameBox`] | `Box<T>`, `Box<[T]>`, `Box<dyn Trait>` of a `T` that needs drop (`Arena::put` for one that does not) | 8 B, 16 B |
 /// | [`arena::FrameMap`], [`arena::FrameSet`] | `HashMap`, `HashSet` | 24 B |
-/// | [`arena::FrameSortedMap`], [`arena::FrameSortedSet`] | a small or read-mostly `BTreeMap`, `BTreeSet`, `SortedMap` | 16 B |
+/// | [`arena::FrameSortedMap`], [`arena::FrameSortedSet`] | a small or read-mostly `BTreeMap`, `BTreeSet` | 16 B |
 /// | [`arena::FrameTexts`], [`arena::FrameLists`] | `Vec<String>`, `Vec<Vec<T>>`, `Texts`, `Lists` | 32 B |
 pub mod arena {
     pub use blaze_hash::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};

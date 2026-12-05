@@ -75,7 +75,7 @@ use core::{convert::Infallible, fmt};
 use crate::{
     Block, Func, Op, Ty, Value, View,
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotId},
-    op::{Field, Layout, RewriteSink, Word, rewrite_fields, walk},
+    op::{Field, Layout, RewriteSink, rewrite_fields},
     ty::Form,
     verify::{VerifyError, verify},
 };
@@ -595,29 +595,6 @@ fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
     }
 }
 
-/// Calls `f` with each value instruction `at` uses.
-fn each_value(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) {
-    match view.op(at).info().layout {
-        Layout::None => {}
-        Layout::Data(field) => {
-            if field == Field::Value {
-                f(view.data[at]);
-            }
-        }
-        Layout::Extra(fields) => {
-            let words = &view.extra[view.data[at] as usize..];
-            let mut visit = |word: Word| -> Result<(), ()> {
-                if let Word::Value(value) = word {
-                    f(value);
-                }
-                Ok(())
-            };
-            let walked = walk(words, fields, Ty(view.tys[at]), view.tys, &mut visit);
-            debug_assert!(walked.is_ok(), "the operands of a verified function walk");
-        }
-    }
-}
-
 /// The blocks reached from `roots`, with or without suspends' cancel edges.
 fn reach<A: Allocator + Copy>(view: &View<'_>, roots: &[u32], cancel_edges: bool, alloc: &A) -> Vec<bool, A> {
     let mut seen = filled(view.blocks(), false, alloc);
@@ -783,7 +760,7 @@ fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bo
     let mut uses: Vec<(u32, u32), A> = Vec::new_in(*alloc);
     for b in (0..blocks).filter(|&b| held(b)) {
         for at in view.block(Block(b as u32)) {
-            each_value(view, at, |value| {
+            view.each_value(at, |value| {
                 if value as usize >= body.entry_params && body.block_of[value as usize] != b as u32 {
                     uses.push((value, b as u32));
                 }
@@ -951,7 +928,7 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
             | Op::Fcmp
             | Op::Select => {
                 let mut ok = true;
-                each_value(view, cur, |op_v| {
+                view.each_value(cur, |op_v| {
                     let Ok(op_ix) = usize::try_from(op_v) else {
                         ok = false;
                         return;
@@ -1245,7 +1222,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
                     *dst = (value, true);
                     len += 1;
                 }
-                each_value(&view, at, |op_v| {
+                view.each_value(at, |op_v| {
                     if op_v == self.body.shape.state_param {
                         return;
                     }
@@ -1311,7 +1288,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
     }
 
     /// Appends the operands `fields` at `words` to `extra`, each value, block and slot as
-    /// this output names it. The mirror of [`walk`], on a verified function.
+    /// this output names it. The mirror of [`crate::op::walk`], on a verified function.
     fn rewrite(&mut self, words: &[u32], fields: &[Field], ty: Ty) {
         let tys = self.body.view.tys;
         let Ok(()) = rewrite_fields(words, fields, ty, tys, self);
@@ -1391,7 +1368,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
             }
             _ => {}
         }
-        each_value(&view, at, |value| self.fetch(value, loc));
+        view.each_value(at, |value| self.fetch(value, loc));
         if op == Op::Return {
             self.store_tag(RETURNED, loc);
         }

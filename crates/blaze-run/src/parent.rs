@@ -50,7 +50,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_own::{
-    ADeque, ASortedMap, AVec, Alloc, BrandedAlloc, DropWith, SortedMap, Vec, VecDeque, soa,
+    ABTreeMap, ADeque, AVec, Alloc, BTreeMap, BrandedAlloc, DropWith, Vec, VecDeque, soa,
 };
 
 pub use self::declare::{CompiledNamed, Named, NamedOptimized, Resolve};
@@ -309,12 +309,12 @@ pub struct Parent<'id, 'a> {
     /// A row a slot, by columns ([`Row`]).
     table: Rows<'id>,
     /// Each instance's code identity, sorted once at the start and never inserted into.
-    ids: ASortedMap<'a, InstanceKey, CodeId>,
+    ids: ABTreeMap<'a, InstanceKey, CodeId>,
     /// Who waits for which slot, in the order they asked.
     waiters: AVec<'a, (SlotId, Asker)>,
     queues: [ADeque<'a, SlotId>; 3],
     /// Each record being made, and the slots whose compiles lack it: the few in flight.
-    making: ASortedMap<'a, RecordKey, AVec<'a, SlotId>>,
+    making: ABTreeMap<'a, RecordKey, AVec<'a, SlotId>>,
     running: u32,
     running_background: u32,
     /// What this run placed before `main`, in order: the next startup image.
@@ -357,8 +357,16 @@ impl<'id, 'a> Parent<'id, 'a> {
         let mut pairs = Vec::with_capacity_in(n, raw);
         pairs.extend(functions.iter().map(|function| (function.instance, function.code)));
         pairs.sort_unstable_by_key(|(instance, _)| *instance);
-        let ids = SortedMap::from_sorted(pairs)
-            .map_err(|twice| Error::Config { what: "two slots run one instance", value: twice.at as u64 })?;
+        if let Some(at) = pairs.windows(2).position(|pair| pair[0].0 >= pair[1].0) {
+            return Err(Error::Config {
+                what: "two slots run one instance",
+                value: u64::try_from(at + 1).unwrap_or(u64::MAX),
+            });
+        }
+        let mut ids = BTreeMap::new_in(raw);
+        for (instance, code) in pairs {
+            ids.insert(instance, code);
+        }
         let mut table = Rows::with_capacity_in(alloc, n);
         for function in functions {
             table.push(alloc, Row { function: *function, state: State::Unasked, hooks: Hooks::NONE });
@@ -371,7 +379,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             ids,
             waiters: Vec::new_in(raw),
             queues: [VecDeque::new_in(raw), VecDeque::new_in(raw), VecDeque::new_in(raw)],
-            making: SortedMap::new_in(raw),
+            making: BTreeMap::new_in(raw),
             placed: Vec::new_in(raw),
             image: Vec::new_in(raw),
             warmed: false,

@@ -2,8 +2,6 @@
 //!
 //! - [`low_u32`] and [`top_bits`]: infallible bit-slice helpers with zero `as` casts and zero
 //!   `try_from` panic paths.
-//! - [`Pow2Table`]: a heap-allocated power-of-two lookup table whose length is invariantly
-//!   `1 << LOG`, eliminating bounds checks on top-bit and masked accesses.
 //! - [`Pow2Array`]: an inline power-of-two array `[T; N]` with zero-bounds-check masked and
 //!   [`Idx<N>`] accesses.
 //! - [`FixedTable`]: an inline fixed-length array `[T; N]` with zero-bounds-check [`Idx<N>`]
@@ -11,10 +9,9 @@
 //! - [`SlackSlice`]: a borrowed byte slice paired with an explicit `SLACK` margin so unaligned
 //!   little-endian reads at `pos <= self.limit()` are proven in-bounds.
 
-use core::alloc::Allocator;
 use core::ptr;
 
-use crate::{AllocFailure, Idx, Vec};
+use crate::Idx;
 
 /// Extract the low 32 bits of `v` without `as` casts or fallible conversions.
 ///
@@ -49,142 +46,6 @@ pub const fn top_bits<const LOG: u32>(hash: u64) -> usize {
         assert!(LOG >= 1 && LOG <= 30, "top_bits requires 1 <= LOG <= 30");
     }
     u32_to_usize(low_u32(hash >> (64 - LOG)))
-}
-
-/// A fixed-size power-of-two lookup table whose length is invariantly `1 << LOG`.
-///
-/// Because `self.data.len() == 1 << LOG` is established at construction and never resized,
-/// indexing by [`top_bits::<LOG>`] or `idx & ((1 << LOG) - 1)` is unconditionally in bounds
-/// with zero runtime bounds checks.
-pub struct Pow2Table<T, const LOG: u32, A: Allocator> {
-    data: Vec<T, A>,
-}
-
-impl<T, const LOG: u32, A: Allocator> Pow2Table<T, LOG, A> {
-    /// Number of entries in the table (`1 << LOG`).
-    pub const LEN: usize = {
-        assert!(LOG >= 1 && LOG <= 24, "Pow2Table requires 1 <= LOG <= 24");
-        1usize << LOG
-    };
-
-    /// Bitmask for wrapping an arbitrary `usize` index into `0..LEN`.
-    pub const MASK: usize = Self::LEN - 1;
-
-    /// Allocate a table of `1 << LOG` entries initialized to `val` in `alloc`.
-    pub fn try_new_filled(val: T, alloc: A) -> Result<Self, AllocFailure>
-    where
-        T: Copy,
-    {
-        const {
-            assert!(LOG >= 1 && LOG <= 24, "Pow2Table requires 1 <= LOG <= 24");
-        }
-        let len = Self::LEN;
-        let mut data = Vec::try_with_capacity_in(len, alloc)?;
-        for slot in data.spare_capacity_mut().iter_mut().take(len) {
-            slot.write(val);
-        }
-        // SAFETY: `try_with_capacity_in(len, alloc)` guaranteed `capacity() >= len`,
-        // `data.len()` was 0 so `spare_capacity_mut().len() >= len`, and the loop above
-        // initialized every slot in `0..len`.
-        unsafe {
-            data.set_len(len);
-        }
-        Ok(Self { data })
-    }
-
-    /// Number of entries in the table (`1 << LOG`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        Self::LEN
-    }
-
-    /// Always `false` because `LOG >= 1` implies `LEN >= 2`.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        false
-    }
-
-    /// View the underlying table as a slice of length `1 << LOG`.
-    #[inline(always)]
-    #[must_use]
-    pub fn as_slice(&self) -> &[T] {
-        self.data.as_slice()
-    }
-
-    /// View the underlying table as a mutable slice of length `1 << LOG`.
-    #[inline(always)]
-    #[must_use]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.data.as_mut_slice()
-    }
-
-    /// Overwrite every entry in the table with `val`.
-    #[inline]
-    pub fn fill(&mut self, val: T)
-    where
-        T: Copy,
-    {
-        self.data.as_mut_slice().fill(val);
-    }
-
-    /// Read the entry indexed by the top `LOG` bits of `hash` with zero bounds check.
-    #[inline(always)]
-    #[must_use]
-    pub fn get_top(&self, hash: u64) -> T
-    where
-        T: Copy,
-    {
-        let idx = top_bits::<LOG>(hash);
-        // SAFETY: `Pow2Table` maintains `self.data.len() == 1 << LOG`, and
-        // `top_bits::<LOG>(hash)` shifts right by `64 - LOG`, guaranteeing `idx < 1 << LOG`.
-        unsafe { *self.data.as_ptr().add(idx) }
-    }
-
-    /// Replace the entry indexed by the top `LOG` bits of `hash` with `new_val`,
-    /// returning the previous value, with zero bounds check.
-    #[inline(always)]
-    pub fn swap_top(&mut self, hash: u64, new_val: T) -> T
-    where
-        T: Copy,
-    {
-        let idx = top_bits::<LOG>(hash);
-        // SAFETY: `Pow2Table` maintains `self.data.len() == 1 << LOG`, and
-        // `top_bits::<LOG>(hash)` guarantees `idx < 1 << LOG`. `&mut self` grants
-        // exclusive access to the initialized slot.
-        unsafe {
-            let slot = self.data.as_mut_ptr().add(idx);
-            let prev = *slot;
-            *slot = new_val;
-            prev
-        }
-    }
-
-    /// Read the entry at `idx & ((1 << LOG) - 1)` with zero bounds check.
-    #[inline(always)]
-    #[must_use]
-    pub fn get_masked(&self, idx: usize) -> T
-    where
-        T: Copy,
-    {
-        let masked = idx & Self::MASK;
-        // SAFETY: `Pow2Table` maintains `self.data.len() == 1 << LOG`, and
-        // `Self::MASK == (1 << LOG) - 1`, guaranteeing `masked < 1 << LOG`.
-        unsafe { *self.data.as_ptr().add(masked) }
-    }
-
-    /// Write `val` to the entry at `idx & ((1 << LOG) - 1)` with zero bounds check.
-    #[inline(always)]
-    pub fn set_masked(&mut self, idx: usize, val: T) {
-        let masked = idx & Self::MASK;
-        // SAFETY: `Pow2Table` maintains `self.data.len() == 1 << LOG`, and
-        // `Self::MASK == (1 << LOG) - 1`, guaranteeing `masked < 1 << LOG`.
-        // `&mut self` grants exclusive access to the initialized slot.
-        unsafe {
-            *self.data.as_mut_ptr().add(masked) = val;
-        }
-    }
 }
 
 /// An inline power-of-two lookup table of length `N` (`N > 0 && N.is_power_of_two()`).
@@ -472,8 +333,7 @@ impl<'a, const SLACK: usize> SlackSlice<'a, SLACK> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pow2Table, SlackSlice, low_u32, top_bits};
-    use crate::testing::heap;
+    use super::{SlackSlice, low_u32, top_bits};
 
     #[test]
     fn low_u32_extracts_lower_half() {
@@ -494,43 +354,6 @@ mod tests {
         assert_eq!(top_bits::<30>(u64::MAX), (1usize << 30) - 1);
         assert_eq!(top_bits::<30>(1u64 << 34), 1);
         assert_eq!(top_bits::<30>((1u64 << 34) - 1), 0);
-    }
-
-    #[test]
-    fn pow2_table_ops_and_fill() {
-        let h = heap();
-        let alloc = h.alloc();
-        let mut tbl: Pow2Table<u32, 6, _> = Pow2Table::try_new_filled(0xCAFE, alloc).expect("alloc");
-        assert_eq!(tbl.len(), 64);
-        assert!(!tbl.is_empty());
-
-        // Every slot starts at the initial fill value.
-        for i in 0..64 {
-            assert_eq!(tbl.get_masked(i), 0xCAFE);
-        }
-
-        // `swap_top` / `get_top` index by the top 6 bits.
-        let h_slot_42: u64 = 42u64 << (64 - 6);
-        let h_slot_42_noise: u64 = h_slot_42 | 0x03FF_FFFF_FFFF_FFFF;
-        assert_eq!(tbl.swap_top(h_slot_42, 777), 0xCAFE);
-        assert_eq!(tbl.get_top(h_slot_42_noise), 777);
-        assert_eq!(tbl.get_masked(42), 777);
-        assert_eq!(tbl.swap_top(h_slot_42_noise, 888), 777);
-        assert_eq!(tbl.get_masked(42 + 64), 888);
-
-        // `set_masked` / `get_masked` wrap indices modulo 64.
-        tbl.set_masked(64 + 7, 1234);
-        assert_eq!(tbl.get_masked(7), 1234);
-        assert_eq!(tbl.get_masked(128 + 7), 1234);
-        tbl.set_masked(usize::MAX, 9999);
-        assert_eq!(tbl.get_masked(63), 9999);
-
-        // `fill` resets all entries.
-        tbl.fill(0);
-        for i in 0..64 {
-            assert_eq!(tbl.get_masked(i), 0);
-        }
-        assert_eq!(tbl.get_top(h_slot_42), 0);
     }
 
     #[test]

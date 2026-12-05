@@ -16,6 +16,7 @@ use bstd::cx::Cx;
 use bstd::mem::Frame;
 
 use crate::CliError;
+use crate::graph::{ObjectFormat, TargetTriple};
 use crate::store::Store;
 use crate::work::InputWhy;
 
@@ -26,23 +27,95 @@ const PROGRAM_DOMAIN: &str = "blaze-cli the program a run names 1";
 /// The profile every `blaze run` builds today (the unit graph's): the third part of the name.
 const PROFILE: &[u8] = b"dev";
 
-/// The `Native` name of the program whose crate root is `root`, a path in the checkout (the
-/// crate list's `/0/` taken off: `src/main.rs`), for this build's target and [`PROFILE`]. Made
-/// from text before the work (rule 65): the program is named with it before the layout is read,
-/// and the image's row is found by the same function (engine_native.rs).
-pub(crate) fn program_name(root: &str) -> Name {
-    Name::native(&ContentId::of(PROGRAM_DOMAIN, root.as_bytes()), crate::graph::TRIPLE.as_bytes(), PROFILE)
+/// Linker platform derived from a runtime [`TargetTriple`], covering Mach-O, ELF64, and COFF-PE32+.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LinkPlatform {
+    MachOArm64,
+    Elf64Arm64,
+    Elf64X86_64,
+    Pe32PlusArm64,
+    Pe32PlusX86_64,
 }
 
-/// The image's platform for this build's own target ([`crate::graph::TRIPLE`]); `None` for a
+impl LinkPlatform {
+    /// Object / executable container format for this link platform.
+    pub(crate) const fn object_format(self) -> ObjectFormat {
+        match self {
+            LinkPlatform::MachOArm64 => ObjectFormat::MachO,
+            LinkPlatform::Elf64Arm64 | LinkPlatform::Elf64X86_64 => ObjectFormat::Elf64,
+            LinkPlatform::Pe32PlusArm64 | LinkPlatform::Pe32PlusX86_64 => ObjectFormat::CoffPe32Plus,
+        }
+    }
+
+    /// `blaze-native` / `blaze-ladder` platform for native library images, or `None` for targets
+    /// without a `blaze-native` shared-library image writer yet.
+    pub(crate) const fn native_platform(self) -> Option<Platform> {
+        match self {
+            LinkPlatform::MachOArm64 => Some(Platform::MacosArm64),
+            LinkPlatform::Elf64Arm64 => Some(Platform::LinuxArm64),
+            LinkPlatform::Elf64X86_64 => Some(Platform::LinuxX86_64),
+            LinkPlatform::Pe32PlusArm64 | LinkPlatform::Pe32PlusX86_64 => None,
+        }
+    }
+
+    /// `blaze-export` standalone executable platform, or `None` for targets using PE32+ until
+    /// standalone PE export wiring lands in `blaze-export::export_par`.
+    pub(crate) const fn export_platform(self) -> Option<blaze_export::Platform> {
+        match self {
+            LinkPlatform::MachOArm64 => Some(blaze_export::Platform::MacosArm64),
+            LinkPlatform::Elf64Arm64 => Some(blaze_export::Platform::LinuxArm64),
+            LinkPlatform::Elf64X86_64 => Some(blaze_export::Platform::LinuxX86_64),
+            LinkPlatform::Pe32PlusArm64 | LinkPlatform::Pe32PlusX86_64 => None,
+        }
+    }
+
+    /// `blaze-export::pe::PeArch` for Windows PE32+ targets, or `None` for Unix targets.
+    #[allow(dead_code, reason = "wired when standalone PE32+ export lands in build/")]
+    pub(crate) const fn pe_arch(self) -> Option<blaze_export::pe::PeArch> {
+        match self {
+            LinkPlatform::Pe32PlusArm64 => Some(blaze_export::pe::PeArch::Aarch64),
+            LinkPlatform::Pe32PlusX86_64 => Some(blaze_export::pe::PeArch::X86_64),
+            LinkPlatform::MachOArm64 | LinkPlatform::Elf64Arm64 | LinkPlatform::Elf64X86_64 => None,
+        }
+    }
+}
+
+/// Derives the [`LinkPlatform`] purely from a runtime [`TargetTriple`] (independent of host `cfg!`).
+pub(crate) const fn link_platform(target: TargetTriple) -> LinkPlatform {
+    match target {
+        TargetTriple::Aarch64AppleDarwin => LinkPlatform::MachOArm64,
+        TargetTriple::Aarch64UnknownLinuxGnu => LinkPlatform::Elf64Arm64,
+        TargetTriple::X86_64UnknownLinuxGnu => LinkPlatform::Elf64X86_64,
+        TargetTriple::Aarch64PcWindowsMsvc => LinkPlatform::Pe32PlusArm64,
+        TargetTriple::X86_64PcWindowsMsvc => LinkPlatform::Pe32PlusX86_64,
+    }
+}
+
+/// The `Native` name of the program whose crate root is `root`, for runtime `target` and [`PROFILE`].
+/// Made from text before the work (rule 65): the program is named with it before the layout is read,
+/// and the image's row is found by the same function (engine_native.rs).
+pub(crate) fn program_name_for(root: &str, target: TargetTriple) -> Name {
+    Name::native(&ContentId::of(PROGRAM_DOMAIN, root.as_bytes()), target.as_str().as_bytes(), PROFILE)
+}
+
+/// The `Native` name of the program whose crate root is `root`, for this host's default target.
+pub(crate) fn program_name(root: &str) -> Name {
+    match TargetTriple::host() {
+        Some(target) => program_name_for(root, target),
+        None => Name::native(&ContentId::of(PROGRAM_DOMAIN, root.as_bytes()), b"", PROFILE),
+    }
+}
+
+/// The `blaze-native` image platform for runtime `target`; `None` for targets without a
+/// `blaze-native` image writer yet.
+pub(crate) const fn platform_for(target: TargetTriple) -> Option<Platform> {
+    link_platform(target).native_platform()
+}
+
+/// The image's platform for this build's host target ([`TargetTriple::host`]); `None` for a
 /// target blaze-native writes no image for.
 pub(crate) fn platform() -> Option<Platform> {
-    match crate::graph::TRIPLE {
-        "aarch64-apple-darwin" => Some(Platform::MacosArm64),
-        "aarch64-unknown-linux-gnu" => Some(Platform::LinuxArm64),
-        "x86_64-unknown-linux-gnu" => Some(Platform::LinuxX86_64),
-        _ => None,
-    }
+    TargetTriple::host().and_then(platform_for)
 }
 
 /// The payload of the record `input` names, read in place from `store` (the lent's bytes for the
@@ -131,4 +204,85 @@ pub(crate) fn script_outputs<'b>(payload: &'b [u8], home: Option<&str>) -> Resul
     let opened = blaze_build_script::outputs::OutputsRef::open(record).map_err(ScriptOpen::Outputs)?;
     let area = crate::scripts::file_area(home, &opened);
     Ok((opened, area))
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_export::pe::PeArch;
+    use blaze_ladder::native_links::Platform as NativePlatform;
+
+    use super::{LinkPlatform, link_platform, platform_for, program_name_for};
+    use crate::graph::{ObjectFormat, TargetTriple};
+
+    #[test]
+    fn link_platform_maps_all_five_triples_independent_of_host_cfg() {
+        let cases = [
+            (
+                TargetTriple::Aarch64AppleDarwin,
+                LinkPlatform::MachOArm64,
+                ObjectFormat::MachO,
+                Some(NativePlatform::MacosArm64),
+                Some(blaze_export::Platform::MacosArm64),
+                None,
+            ),
+            (
+                TargetTriple::Aarch64UnknownLinuxGnu,
+                LinkPlatform::Elf64Arm64,
+                ObjectFormat::Elf64,
+                Some(NativePlatform::LinuxArm64),
+                Some(blaze_export::Platform::LinuxArm64),
+                None,
+            ),
+            (
+                TargetTriple::X86_64UnknownLinuxGnu,
+                LinkPlatform::Elf64X86_64,
+                ObjectFormat::Elf64,
+                Some(NativePlatform::LinuxX86_64),
+                Some(blaze_export::Platform::LinuxX86_64),
+                None,
+            ),
+            (
+                TargetTriple::Aarch64PcWindowsMsvc,
+                LinkPlatform::Pe32PlusArm64,
+                ObjectFormat::CoffPe32Plus,
+                None,
+                None,
+                Some(PeArch::Aarch64),
+            ),
+            (
+                TargetTriple::X86_64PcWindowsMsvc,
+                LinkPlatform::Pe32PlusX86_64,
+                ObjectFormat::CoffPe32Plus,
+                None,
+                None,
+                Some(PeArch::X86_64),
+            ),
+        ];
+
+        for (target, expected_lp, expected_fmt, expected_native, expected_export, expected_pe) in cases {
+            let lp = link_platform(target);
+            assert!(lp == expected_lp, "link_platform mismatch for {}", target.as_str());
+            assert!(lp.object_format() == expected_fmt, "object_format mismatch for {}", target.as_str());
+            assert!(lp.object_format() == target.object_format(), "object_format agrees with TargetTriple");
+            assert_eq!(platform_for(target), expected_native, "native_platform mismatch for {}", target.as_str());
+            assert_eq!(lp.export_platform(), expected_export, "export_platform mismatch for {}", target.as_str());
+            assert!(lp.pe_arch() == expected_pe, "pe_arch mismatch for {}", target.as_str());
+        }
+    }
+
+    #[test]
+    fn program_name_for_separates_all_five_targets() {
+        let names = TargetTriple::ALL.map(|target| program_name_for("src/main.rs", target));
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                assert_ne!(
+                    names[i],
+                    names[j],
+                    "targets {} and {} must not collide in Native program name",
+                    TargetTriple::ALL[i].as_str(),
+                    TargetTriple::ALL[j].as_str(),
+                );
+            }
+        }
+    }
 }

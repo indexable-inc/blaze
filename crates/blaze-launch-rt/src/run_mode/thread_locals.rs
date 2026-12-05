@@ -188,12 +188,13 @@ pub(super) fn native_thread_key(ender: u64) -> Result<ThreadKey, RunModeError> {
     }
 }
 
-/// Stage-0 rustc bootstrap only: under rustc, `#[thread_local] static ROOT` lives directly in the
-/// executable's static `PT_TLS` block at a constant offset from `tpidr_el0` on every thread.
-/// Under self-hosted blaze, `#[thread_local]` lives on the heap inside the executable's own
-/// indexed-TLS table (NOT in `PT_TLS`), so `linux_aarch64_hosted_tls_root` instead uses slot 1 of
-/// `blaze-export`'s static `PT_TLS` segment (`ELF_TLS_ROOT_SLOTS = 2`), read from `AT_PHDR`.
-#[cfg(all(target_os = "linux", target_arch = "aarch64", blaze_stage0_rustc))]
+/// Linux x86-64 and AArch64 stage-0 rustc bootstrap only: under rustc, `#[thread_local] static ROOT`
+/// lives directly in the executable's static `PT_TLS` block at a constant offset from the thread
+/// pointer on every thread. Under self-hosted AArch64 blaze, `#[thread_local]` lives on the heap
+/// inside the executable's own indexed-TLS table (NOT in `PT_TLS`), so
+/// `linux_aarch64_hosted_tls_root` instead uses slot 1 of `blaze-export`'s static `PT_TLS` segment
+/// (`ELF_TLS_ROOT_SLOTS = 2`), read from `AT_PHDR`.
+#[cfg(all(target_os = "linux", any(all(target_arch = "aarch64", blaze_stage0_rustc), target_arch = "x86_64")))]
 #[thread_local]
 static ROOT: core::cell::Cell<*mut u8> = core::cell::Cell::new(core::ptr::null_mut());
 
@@ -251,8 +252,26 @@ fn root_word(_key: u64) -> Result<u64, RunModeError> {
     linux_aarch64_hosted_tls_root().map_err(|offset| RunModeError::TlsRoot { offset })
 }
 
-/// Any other system: the access sequence is AArch64's on macOS or Linux only.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
+/// The descriptor's `root` word on x86-64 Linux: `&ROOT - fs:[0]` (the thread pointer; the
+/// static TLS block is below it, so the offset is negative), with `ROOT_OWN` set. The access
+/// sequence reads the offset back sign-extended from bit 62 (`shl 1; sar 1`), so the offset
+/// must be what bits 0..=62 say.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn root_word(_key: u64) -> Result<u64, RunModeError> {
-    Err(RunModeError::NotBuilt { what: "thread-locals off AArch64 macOS and Linux" })
+    let tp: u64;
+    // SAFETY: `fs:[0]` holds the thread control block's own address on x86-64 Linux (the TCB's
+    // first word, as the psABI's TLS layout requires): a read with no effect.
+    unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
+    let root_addr = u64::try_from(ROOT.as_ptr().addr()).unwrap_or(u64::MAX);
+    let offset = root_addr.wrapping_sub(tp);
+    if ((offset << 1).cast_signed() >> 1).cast_unsigned() != offset {
+        return Err(RunModeError::TlsRoot { offset });
+    }
+    Ok(offset | blaze_code::tls::ROOT_OWN)
+}
+
+/// Any other system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
+fn root_word(_key: u64) -> Result<u64, RunModeError> {
+    Err(RunModeError::NotBuilt { what: "thread-locals off AArch64 macOS/Linux and x86-64 Linux" })
 }

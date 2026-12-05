@@ -85,7 +85,7 @@ use blaze_core::{
     dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
 };
-use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, SortedMap, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque};
 
 use crate::{
     Client, Completion, ConnId, Error, Event, Io, Kind, Request, RequestId,
@@ -1074,7 +1074,7 @@ enum UdpState {
 struct PeerState {
     peer_loop: Loop<'static>,
     events: Sender<FetchEvent>,
-    key_to_req: SortedMap<u64, (bool, RequestId), SharedAlloc<'static>>,
+    key_to_req: BTreeMap<u64, (bool, RequestId), SharedAlloc<'static>>,
     udp: UdpState,
     next_send_tag: u64,
 }
@@ -1091,7 +1091,7 @@ impl PeerState {
         Ok(PeerState {
             peer_loop: Loop::new(cfg.client, TAGS, most),
             events: cfg.events,
-            key_to_req: SortedMap::new_in(alloc),
+            key_to_req: BTreeMap::new_in(alloc),
             udp,
             next_send_tag: TAG_UDP_SEND_BASE,
         })
@@ -1334,7 +1334,7 @@ fn tell(
     askers: &mut BTreeMap<RequestId, Asker, SharedAlloc<'static>>,
     sleeps: &mut BTreeMap<u64, Sender<()>, SharedAlloc<'static>>,
     unified: Option<&Sender<FetchEvent>>,
-    key_to_req: Option<&mut SortedMap<u64, (bool, RequestId), SharedAlloc<'static>>>,
+    key_to_req: Option<&mut BTreeMap<u64, (bool, RequestId), SharedAlloc<'static>>>,
     told: Told<'static>,
 ) {
     let alloc = core.alloc;

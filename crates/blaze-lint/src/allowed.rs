@@ -62,6 +62,13 @@ pub fn is_fmt_impl_path(path: &str) -> bool {
     rest.starts_with("blaze-text/") || rest.starts_with("blaze-hex/")
 }
 
+/// Whether `path` (relative to the workspace's root) belongs to `crates/blaze-format-core/**`,
+/// the canonical wire-codec implementation crate exempt from `Rule::ManualWireCodec`.
+pub fn is_format_core_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("crates/") else { return false };
+    rest.starts_with("blaze-format-core/")
+}
+
 /// The rows of the crate the file at `path` (relative to the workspace's root,
 /// `crates/<crate>/..`) is in, as [`crate::Scope::statics`]'s mask; none for a file outside
 /// `crates/`.
