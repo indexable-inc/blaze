@@ -240,20 +240,21 @@ impl core::fmt::Display for ProbeRunError {
     }
 }
 
-/// Shared front-end probe driver for both `ScriptSandbox` (`script_sandbox.rs`) and `TracedDriver`
-/// (`comptime_script.rs`) (Rule 30: one concept, one home).
+/// Shared front-end probe driver for `ScriptSandbox` (`script_sandbox.rs`), `TracedDriver`
+/// (`comptime_script.rs`), and `ProbeRpcServer` (`native_facts.rs`) (Rule 30: one concept, one home).
 ///
 /// Parses `args_text` through `probe_check::read_line`, binds `source` + `host` + `env` through
 /// `probe_check::probe`, and answers via `probe_check::answer` backed by `probes.records` (CAS)
-/// and `probes.checker` (Blaze front end).
-pub fn answer_probe(
+/// and `probes.checker` (Blaze front end), returning the child exit/streams alongside the
+/// deterministic `ContentId` key of the probe question.
+pub fn answer_probe_keyed(
     probes: &ScriptProbes,
     args_text: &[&str],
     source: &[u8],
     host: &str,
     env: &[(&str, &str)],
     stdout_read: bool,
-) -> Result<ProbeReply, ProbeRunError> {
+) -> Result<(ProbeReply, blaze_ids::ContentId), ProbeRunError> {
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|error| ProbeRunError::NoFrame(error.to_string()))?;
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
@@ -261,9 +262,25 @@ pub fn answer_probe(
     let child = Child { host, env, stdout_read };
     let probe = probe_check::probe(line, args_text, source, &child, alloc)
         .map_err(|refused| ProbeRunError::Line { at: refused.at, why: refused.why })?;
+    let key = match &probe {
+        probe_check::Probe::Asks(question) => question.key(&probes.checker.id()).0,
+        probe_check::Probe::Version { verbose, host } => {
+            let mut h = blaze_ids::Hasher::new("blaze build-script probe version key 1");
+            h.update(&[u8::from(*verbose)]).part(host.as_bytes());
+            h.finish()
+        }
+        probe_check::Probe::Rejected { stderr } => {
+            let mut h = blaze_ids::Hasher::new("blaze build-script probe rejected key 1");
+            h.part(stderr.as_bytes());
+            h.finish()
+        }
+    };
     let mut records = Records(&*probes.records);
     match probe_check::answer(&probe, &*probes.checker, &mut records, alloc) {
-        Ok(exit) => Ok(ProbeReply { code: exit.code, stdout: exit.stdout.to_vec(), stderr: exit.stderr.to_vec() }),
+        Ok(exit) => Ok((
+            ProbeReply { code: exit.code, stdout: exit.stdout.to_vec(), stderr: exit.stderr.to_vec() },
+            key,
+        )),
         Err(stop) => {
             let why = stop.to_string();
             match stop {
@@ -274,6 +291,18 @@ pub fn answer_probe(
             }
         }
     }
+}
+
+/// Like [`answer_probe_keyed`], returning only the child exit status and output streams.
+pub fn answer_probe(
+    probes: &ScriptProbes,
+    args_text: &[&str],
+    source: &[u8],
+    host: &str,
+    env: &[(&str, &str)],
+    stdout_read: bool,
+) -> Result<ProbeReply, ProbeRunError> {
+    answer_probe_keyed(probes, args_text, source, host, env, stdout_read).map(|(reply, _)| reply)
 }
 
 impl ScriptSandbox {
