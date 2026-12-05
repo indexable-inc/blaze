@@ -25,8 +25,8 @@ head's; the quote must name that tree, clean, with verdict ok (smoke.rs decides,
 it: `smoke '{"verify": ...}'`). It pushes the branch, opens its pull request (titled "Merge
 <branch>: <what it does>", which with " (#N)" is the merge commit's subject) or takes the one
 already open, and puts the quote in its body. The pull request's run is the merge gate
-(blaze.yaml's `ci`, with no cargo: the gate's script checks, actionlint, the Lean proofs, and
-`blaze check` and `blaze test` on Linux AArch64, on ix runners). The smoke verify below still
+(blaze.yaml's single `ci` job, with no cargo: the gate's script checks and
+`blaze test` on Linux AArch64, on ix runners). The smoke verify below still
 builds `scripts` with cargo (a gap). Once it passes, the waiting asks smoke.rs
 again about the body's quote and the head GitHub has, checks that main has not moved past the
 head, and merges with a merge commit, as `git merge --no-ff` would, pinned to that head.

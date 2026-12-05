@@ -490,6 +490,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     # Set by blaze for every crate it compiles: what needs blaze's extensions (crates/blaze-std;
     # docs/plan/design/std.md, "Two builders").
     "cfg(blaze)",
+    # Set when compiling workspace crates with stock stage-0 rustc (e.g. site/renderer/build.py)
+    # so Blaze-only syntax (`using alloc: Alloc<'_>`) is gated out cleanly.
+    "cfg(blaze_stage0_rustc)",
 ] }
 unused_extern_crates = "warn"
 unused_lifetimes = "warn"

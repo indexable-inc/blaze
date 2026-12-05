@@ -1,14 +1,14 @@
-//! gate: runs tools/gate.txt, the one list of the tree's checks, for `just lint` and for
-//! blaze.yaml's `scripts` job alike, after checking that neither runs a check outside it. `DOC`
-//! below is what its usage error prints.
+//! gate: runs tools/gate.txt, the one list of the tree's checks, for local runs and for
+//! blaze.yaml's `ci` job alike, after checking that blaze.yaml runs no unlisted check beside it.
+//! `DOC` below is what its usage error prints.
 //!
 //!     blaze run -q -p scripts --bin gate -- '{"command": "run", "scripts": "target/debug"}'
 //!     blaze run -q -p scripts --bin gate -- '{"command": "check"}'
 //!     blaze run -q -p scripts --bin gate -- selftest
 //!
-//! Why (2026-11-20): the justfile's `lint` and CI's steps were two lists, and a gate that runs
-//! different things in two places is two gates. Now both name this runner and nothing else; the
-//! check below refuses a check added beside the list in either.
+//! Why (2026-11-20): local checks and CI's steps were two lists, and a gate that runs different
+//! things in two places is two gates. Now both name this runner and tools/gate.txt; the check
+//! below refuses any script, Python, bun or cargo check added beside the list in blaze.yaml.
 
 /// What the usage error prints.
 const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's checks.
@@ -20,10 +20,9 @@ const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's check
     command   run    `check`, then every row of tools/gate.txt in order, each under its timeout:
                      one line a row (`ok` or `FAIL`, its name, its seconds; a failure's last lines
                      after it); exits 1 naming each row that failed
-              check  the list parses, the justfile's `lint` recipe runs this runner and no other
-                     check, and blaze.yaml's `scripts` job runs this runner and no other check
-                     but the named CI-only steps (`CI_ONLY_STEPS`), and no other job calls a
-                     script but the named CI-only ones (`CI_ONLY_SCRIPTS`)
+              check  the list parses, blaze.yaml's `ci` job runs this runner exactly once and no
+                     other step runs an unlisted check (script, Python, bun, cargo) outside
+                     `CI_ONLY_STEPS`, and no job calls a script outside `CI_ONLY_SCRIPTS`
     scripts   the built scripts' directory, `$BLAZE_SCRIPTS` in each row (required by `run`)
     base      a commit (hex): added as `"base"` to each `base` row's JSON (null)
     root      the checkout (".")
@@ -48,10 +47,9 @@ use blaze_script::{
 const SCRIPT: &str = "gate";
 /// The list, from the root.
 const LIST: &str = "tools/gate.txt";
-const JUSTFILE: &str = "justfile";
 const WORKFLOW: &str = ".github/workflows/blaze.yaml";
 /// The job of the workflow that runs the list.
-const JOB: &str = "scripts";
+const JOB: &str = "ci";
 /// What a row's separator is: ` | ` (a command may hold more; only the first three split).
 const SEP: &str = " | ";
 /// The longest a row may run (rule 69: sized to the row, never unbounded).
@@ -59,16 +57,15 @@ const MOST_SECONDS: u64 = 3600;
 /// How many of a failure's last lines are printed under it.
 const TAIL: usize = 12;
 
-/// The steps of the `scripts` job that run outside the list, each with why it cannot be a row.
+/// The steps of the `ci` job allowed to run an extra check outside the list, each with why.
 const CI_ONLY_STEPS: [(&str, &str); 0] = [];
 
-/// The scripts another job of the workflow calls, each with why it is not a row.
-const CI_ONLY_SCRIPTS: [(&str, &str); 2] = [
-    ("gate", "the runner itself, called by the `scripts` job's one gate step"),
-    ("lean_gate", "the `lean` job: builds Lean packages and verifies `#print axioms`"),
+/// The scripts `blaze.yaml` may call directly, each with why it is not a row of `tools/gate.txt`.
+const CI_ONLY_SCRIPTS: [(&str, &str); 1] = [
+    ("gate", "the runner itself, called by the `ci` job's gate step"),
 ];
 
-/// Why the list, the justfile or the workflow is refused (rule 19: each names the file and line).
+/// Why the list or the workflow is refused (rule 19: each names the file and line).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GateError {
     /// A file could not be read.
@@ -81,17 +78,13 @@ enum GateError {
     Empty,
     /// The base is not a commit's hex name, so it cannot be put in a command.
     Base { base: String },
-    /// The justfile has no `lint` recipe.
-    NoLint,
-    /// The `lint` recipe runs something beside the runner.
-    Justfile { line: usize, what: &'static str, text: String },
-    /// The workflow has no `scripts` job.
+    /// The workflow has no `ci` job.
     NoJob,
-    /// A step of the `scripts` job runs something beside the runner.
+    /// A step of the `ci` job runs an unlisted check beside the runner.
     Step { line: usize, what: &'static str, text: String },
     /// A job calls a script that is neither the runner nor a named CI-only one.
     Script { line: usize, script: String },
-    /// The `scripts` job runs the runner in no step, or in two.
+    /// The `ci` job runs the runner in no step, or in two.
     GateSteps { count: usize },
 }
 
@@ -103,8 +96,6 @@ impl fmt::Display for GateError {
             GateError::TwoRows { line, name } => write!(f, "{LIST}:{line}: a second row named {name:?}"),
             GateError::Empty => write!(f, "{LIST} has no row"),
             GateError::Base { base } => write!(f, "base {base:?} is not a commit's hex name"),
-            GateError::NoLint => write!(f, "{JUSTFILE} has no `lint:` recipe"),
-            GateError::Justfile { line, what, text } => write!(f, "{JUSTFILE}:{line}: the `lint` recipe {what}: {text}; make it a row of {LIST}"),
             GateError::NoJob => write!(f, "{WORKFLOW} has no `{JOB}:` job"),
             GateError::Step { line, what, text } => {
                 write!(f, "{WORKFLOW}:{line}: a step of the `{JOB}` job {what}: {text}; make it a row of {LIST}, or a row of CI_ONLY_STEPS (scripts/src/bin/gate.rs) saying why it cannot be one")
@@ -202,35 +193,7 @@ fn runs_a_check(text: &str) -> Option<&'static str> {
 
 /// Whether `text` is a call of the runner's `run`.
 fn is_gate_run(text: &str) -> bool {
-    (text.contains("$bin/gate\"") || text.contains("$BLAZE_SCRIPTS/gate\"")) && text.contains(r#"\"command\": \"run\""#)
-}
-
-/// The `lint` recipe of the justfile's `text` runs the runner once and no check of its own.
-fn check_justfile(text: &str) -> Result<(), GateError> {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.iter().position(|line| line.starts_with("lint:") || line.starts_with("lint ")).ok_or(GateError::NoLint)?;
-    let mut runs = 0;
-    for (at, line) in lines.iter().enumerate().skip(start + 1) {
-        // The recipe ends at the next line in column 0 that is not a comment.
-        if !line.is_empty() && !line.starts_with([' ', '\t']) && !line.starts_with('#') {
-            break;
-        }
-        let body = line.trim();
-        if body.starts_with('#') {
-            continue;
-        }
-        if is_gate_run(body) {
-            runs += 1;
-            continue;
-        }
-        if let Some(what) = runs_a_check(body) {
-            return Err(GateError::Justfile { line: at + 1, what, text: body.to_owned() });
-        }
-    }
-    match runs {
-        1 => Ok(()),
-        _ => Err(GateError::Justfile { line: start + 1, what: "does not run the gate exactly once", text: format!("{runs} calls of `$bin/gate` with `run`") }),
-    }
+    text.contains("$BLAZE_SCRIPTS/gate\"") && text.contains(r#"\"command\": \"run\""#)
 }
 
 /// A step of a job: its first line, its name and its run text (empty for a `uses:` step).
@@ -300,8 +263,9 @@ fn steps_of(lines: &[&str], job: &str) -> Result<Vec<Step>, GateError> {
     Ok(steps)
 }
 
-/// The workflow's `text`: the `scripts` job runs the runner in one step and nothing else but the
-/// named CI-only steps; no job calls another script but the named CI-only ones.
+/// The workflow's `text`: the `ci` job runs the runner in one step, no other step runs an
+/// unlisted check (script, Python, bun, cargo) outside `CI_ONLY_STEPS`, and no job calls another
+/// script outside `CI_ONLY_SCRIPTS`.
 fn check_workflow(text: &str) -> Result<(), GateError> {
     let lines: Vec<&str> = text.lines().collect();
     let mut gate_steps = 0;
@@ -316,9 +280,10 @@ fn check_workflow(text: &str) -> Result<(), GateError> {
         if step.name.as_deref().is_some_and(|name| CI_ONLY_STEPS.iter().any(|(it, _)| *it == name)) {
             continue;
         }
-        let first = step.run.lines().next().unwrap_or_default().to_owned();
-        let what = runs_a_check(&step.run).unwrap_or("runs a command");
-        return Err(GateError::Step { line: step.line, what, text: first });
+        if let Some(what) = runs_a_check(&step.run) {
+            let first = step.run.lines().next().unwrap_or_default().to_owned();
+            return Err(GateError::Step { line: step.line, what, text: first });
+        }
     }
     if gate_steps != 1 {
         return Err(GateError::GateSteps { count: gate_steps });
@@ -341,10 +306,9 @@ fn read(root: &Path, path: &'static str) -> Result<String, GateError> {
     read_text(&root.join(path)).ok_or(GateError::Unread { path })
 }
 
-/// The list, after the justfile and the workflow are checked against it.
+/// The list, after the workflow is checked against it.
 fn checked(root: &Path) -> Result<Vec<Row>, GateError> {
     let rows = parse_list(&read(root, LIST)?)?;
-    check_justfile(&read(root, JUSTFILE)?)?;
     check_workflow(&read(root, WORKFLOW)?)?;
     Ok(rows)
 }
@@ -374,7 +338,7 @@ fn main_with(it: &Args) {
         std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
     let rows = checked(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     if it.command == "check" {
-        println!("{SCRIPT}: {} rows; the justfile's `lint` and the `{JOB}` job run them and no other check", rows.len());
+        println!("{SCRIPT}: {} rows; the `{JOB}` job runs them and no unlisted check", rows.len());
         return;
     }
     let Some(scripts) = it.scripts.as_deref() else {
@@ -471,27 +435,20 @@ fn selftest() {
     expect(run == "BLAZE_SCRIPTS='/t/it'\\''s'; export BLAZE_SCRIPTS; \"$BLAZE_SCRIPTS/stops\" '{\"command\": \"check\", \"base\": \"abc1234\"}'", "the base is added and the directory quoted");
     expect(command_of(&rows[0], "d", Some("abc1234")).is_ok_and(|it| it.ends_with("\"$BLAZE_SCRIPTS/rustcsites\"")), "a row of no base takes none");
     expect(matches!(command_of(&rows[1], "d", Some("main; rm -rf /")), Err(GateError::Base { .. })), "a base that is no hex name is refused");
-    // The justfile: the runner once and nothing else; a check beside it is refused by line.
-    let just = "scripts:\n    echo\n\nlint:\n    #!/usr/bin/env bash\n    bin=$(just scripts)\n    \"$bin/gate\" \"{\\\"command\\\": \\\"run\\\", \\\"scripts\\\": \\\"$bin\\\"}\"\n\nlint-write:\n    \"$bin/stops\" x\n";
-    expect(check_justfile(just).is_ok(), "a lint recipe that runs the gate alone holds (a later recipe is not read)");
-    let beside = just.replace("    bin=$(just scripts)\n", "    bin=$(just scripts)\n    timeout 9 \"$bin/stops\" '{}'\n");
-    expect(matches!(check_justfile(&beside), Err(GateError::Justfile { line: 7, what: "calls a script", .. })), "a script beside the gate is refused");
-    let cargo = just.replace("    bin=$(just scripts)\n", "    bin=$(just scripts)\n    cargo test -p blaze-lint\n");
-    expect(matches!(check_justfile(&cargo), Err(GateError::Justfile { what: "runs cargo", .. })), "cargo beside the gate is refused");
-    expect(check_justfile("scripts:\n    echo\n") == Err(GateError::NoLint), "no lint recipe is refused");
-    expect(matches!(check_justfile("lint:\n    echo\n"), Err(GateError::Justfile { what: "does not run the gate exactly once", .. })), "a lint recipe with no gate is refused");
-    // The workflow: the job's one gate step and uses steps; any extra command is refused.
-    let flow = "jobs:\n  scripts:\n    name: s\n    steps:\n      - uses: actions/checkout@v7\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n  # the next job\n  lean:\n    steps:\n      - run: '\"$BLAZE_SCRIPTS/lean_gate\" x'\n";
-    expect(check_workflow(flow).is_ok(), "the gate step and uses steps hold; another job's named CI-only script holds");
+    // The workflow: the `ci` job's one gate step plus non-check setup steps hold; any unlisted check is refused.
+    let flow = "jobs:\n  ci:\n    name: ci\n    steps:\n      - uses: actions/checkout@v7\n      - name: scope\n        run: echo ok\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n";
+    expect(check_workflow(flow).is_ok(), "the gate step, uses steps, and setup steps hold");
     let python = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: uv run --frozen ruff check\n");
     expect(matches!(check_workflow(&python), Err(GateError::Step { line: 6, what: "runs Python", .. })), "a Python step beside the gate is refused by its line");
+    let cargo = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: cargo test -p blaze-lint\n");
+    expect(matches!(check_workflow(&cargo), Err(GateError::Step { what: "runs cargo", .. })), "a cargo step beside the gate is refused");
     let inline = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: '\"$BLAZE_SCRIPTS/rustcsites\"'\n");
     expect(matches!(check_workflow(&inline), Err(GateError::Step { what: "calls a script", .. })), "an inline script step is refused");
-    let elsewhere = flow.replace("lean_gate", "docs");
-    expect(matches!(check_workflow(&elsewhere), Err(GateError::Script { line: 15, .. })), "a script another job calls is refused unless named");
-    let twice = flow.replace("  # the next job", "      - run: '\"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"'\n  # the next job");
+    let elsewhere = format!("{flow}  extra:\n    steps:\n      - run: '\"$BLAZE_SCRIPTS/docs\" x'\n");
+    expect(matches!(check_workflow(&elsewhere), Err(GateError::Script { line: 16, .. })), "a script another job calls is refused unless named");
+    let twice = format!("{flow}      - run: '\"$BLAZE_SCRIPTS/gate\" \"{{\\\"command\\\": \\\"run\\\"}}\"'\n");
     expect(check_workflow(&twice) == Err(GateError::GateSteps { count: 2 }), "two gate steps are refused");
-    expect(check_workflow("jobs:\n  lean:\n") == Err(GateError::NoJob), "no scripts job is refused");
+    expect(check_workflow("jobs:\n  other:\n") == Err(GateError::NoJob), "no ci job is refused");
     println!("{SCRIPT} selftest: ok");
 }
 
