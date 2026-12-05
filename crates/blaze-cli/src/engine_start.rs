@@ -2060,17 +2060,118 @@ pub(crate) fn run_jit_built(
     run_program_with(cx, standing, picked, launch, overrides, phases, &blaze_screen::Unwatched, None)
 }
 
+#[expect(clippy::too_many_arguments, reason = "isolated warm direct-mmap probe helper keeping run_program_with borrows disjoint")]
+fn probe_warm_direct_mmap<'r>(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    lent: &'r crate::store::CommandLent,
+    home_dir: Option<&str>,
+    scope_is_whole: bool,
+    root: ContentId,
+    cert: Key,
+    toolchain: blaze_toolchain::ToolchainId,
+    tools: &[Tool; KINDS],
+    today: &crate::start_list::Today,
+    builder: &blaze_ladder::code_records::Builder,
+    native_library: Option<[u8; 32]>,
+    pgo_shape: ContentId,
+    pgo_key: Option<&blaze_cas::Key>,
+    overrides_pgo_shape: Option<ContentId>,
+    external_blzpgo_digest: Option<[u8; 32]>,
+    alloc: Alloc<'_>,
+    frame: &bstd::mem::Frame,
+) -> Option<([u8; 32], &'r [u8])> {
+    let home_blzpgo_digest = home_dir.and_then(|home| {
+        let raw_opt = match crate::pgo_store::load_home_blzpgo(cx, fs, home, pgo_shape, frame) {
+            Ok(opt) => opt,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
+                None
+            }
+        };
+        let raw = raw_opt?;
+        match blaze_lir::portable_pgo::decode_blzpgo(raw.as_slice()) {
+            Ok(v) => Some(v.digest()),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
+                None
+            }
+        }
+    });
+    let cached_closed = crate::own_process::probe_direct_mmap_for_start(
+        lent,
+        today,
+        builder,
+        native_library,
+        pgo_key,
+        overrides_pgo_shape,
+        home_blzpgo_digest,
+        external_blzpgo_digest,
+        alloc,
+    )?;
+    if !scope_is_whole {
+        let whole_table_cas_key = crate::run_ids::table_key(Key(root), toolchain, tools);
+        match lent.get(&blaze_cas::Key(whole_table_cas_key.0)) {
+            Ok(Some(held)) => return Some((cached_closed, held.bytes)),
+            Ok(None) => {}
+            Err(why) => bstd::error::ignored(why, Ignore::OptionalWarmReuse),
+        }
+    }
+    let table_cas_key = crate::run_ids::table_key(cert, toolchain, tools);
+    match lent.get(&blaze_cas::Key(table_cas_key.0)) {
+        Ok(Some(held)) => Some((cached_closed, held.bytes)),
+        Ok(None) => None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::OptionalWarmReuse);
+            None
+        }
+    }
+}
+
+fn mount_lazy_run_ids<'a, 'r: 'a>(
+    table_bytes: &'a [u8],
+    lazy_snapshot: &'a crate::store::StoreSnapshot,
+    lazy_rows: &'a blaze_engine::Answer<'r>,
+    asked: &'a crate::run_ids::Asked,
+    bump: blaze_own::Bump<'a>,
+    frame: &bstd::mem::Frame,
+) -> Result<ReadableRunIds<'a>, crate::run_parent::ParentError> {
+    let parsed = RunIds::read_with_snapshot(table_bytes, lazy_snapshot, bump).map_err(|why| {
+        let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str());
+        bstd::error::ignored(why, Ignore::KeptAsWords);
+        crate::run_parent::ParentError::BodyIds { shown }
+    })?;
+    let from = crate::run_ids::ReadsFrom::new(lazy_rows, asked, crate::run_ids::Most::USUAL);
+    parsed.reading::<crate::run_ids::Production>(from).map_err(|why| {
+        let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str());
+        bstd::error::ignored(why, Ignore::KeptAsWords);
+        crate::run_parent::ParentError::BodyIds { shown }
+    })
+}
+
 #[expect(clippy::too_many_arguments, reason = "shared JIT program runner for `blaze run` and `blaze jit-exec`")]
 fn run_program_with(
     cx: &Cx,
     mut standing: Standing<'_, '_>,
     picked: &run_package::Program<'_>,
     launch: &program::Launch<'_>,
-    mut overrides: crate::own_process::OwnOverrides<'_>,
+    overrides_in: crate::own_process::OwnOverrides<'_>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     status_out: Option<&crate::run_line::RunStatusOut<'_, '_>>,
 ) -> Result<Status, CliError> {
+    let mut overrides = crate::own_process::OwnOverrides {
+        launcher: overrides_in.launcher,
+        arg0: overrides_in.arg0,
+        store_home: overrides_in.store_home,
+        pgo_key: overrides_in.pgo_key,
+        pgo_shape: overrides_in.pgo_shape,
+        external_blzpgo: overrides_in.external_blzpgo,
+        external_blzpgo_digest: overrides_in.external_blzpgo_digest,
+        is_remote: overrides_in.is_remote,
+        workspace_root: overrides_in.workspace_root,
+        stream_cap_manifest_digest: overrides_in.stream_cap_manifest_digest,
+    };
     let (frame, heap) = (standing.frame, standing.heap);
     let erased = blaze_own::Erased::new(frame);
     let bump = erased.bump();
@@ -2122,66 +2223,43 @@ fn run_program_with(
     if overrides.workspace_root.is_none() {
         overrides.workspace_root = standing.place.served.root_text();
     }
-    let loaded_ext_pgo = match launch.pgo_profile {
-        Some(path) => Some(crate::pgo_store::load_external_blzpgo(cx, launch.fs, path, frame)?),
-        None => None,
-    };
-    if let Some((ref ext_bytes, ext_digest)) = loaded_ext_pgo {
-        overrides.external_blzpgo = Some(ext_bytes.as_slice());
+    if let Some(path) = launch.pgo_profile {
+        let (ext_bytes, ext_digest) = crate::pgo_store::load_external_blzpgo(cx, launch.fs, path, frame)?;
+        let ext_slice: &[u8] = frame.alloc_slice_copy(ext_bytes.as_slice());
+        drop(ext_bytes);
+        overrides.external_blzpgo = Some(ext_slice);
         overrides.external_blzpgo_digest = Some(ext_digest);
     }
-    let home_blzpgo_digest = standing.place.home.and_then(|home| {
-        let raw_opt = match crate::pgo_store::load_home_blzpgo(cx, launch.fs, home, pgo_shape, frame) {
-            Ok(opt) => opt,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
-                None
-            }
-        };
-        let raw = raw_opt?;
-        match blaze_lir::portable_pgo::decode_blzpgo(raw.as_slice()) {
-            Ok(v) => Some(v.digest()),
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
-                None
-            }
-        }
-    });
     let native_library = native.send.map(|s| s.library.0);
-    let direct_mmap_closed = crate::own_process::probe_direct_mmap_for_start(
+    let scope_is_whole = matches!(standing.scope, crate::engine_check::CheckScope::Whole);
+    let direct_mmap_hit = probe_warm_direct_mmap(
+        cx,
+        launch.fs,
         standing.lent,
+        standing.place.home,
+        scope_is_whole,
+        standing.root,
+        cert,
+        standing.toolchain,
+        &standing.tools,
         &today,
         &builder,
         native_library,
+        pgo_shape,
         overrides.pgo_key.as_ref(),
         overrides.pgo_shape,
-        home_blzpgo_digest,
         overrides.external_blzpgo_digest,
         alloc,
+        frame,
     );
     let asked = crate::run_ids::Asked::default();
-    let table_cas_key = crate::run_ids::table_key(cert, standing.toolchain, &standing.tools);
-    let whole_table_cas_key = crate::run_ids::table_key(Key(standing.root), standing.toolchain, &standing.tools);
-    let lazy_table_bytes = direct_mmap_closed.and_then(|_| {
-        let lent_ref = standing.lent;
-        if !matches!(standing.scope, crate::engine_check::CheckScope::Whole) {
-            match lent_ref.get(&blaze_cas::Key(whole_table_cas_key.0)) {
-                Ok(Some(held)) => return Some(held.bytes),
-                Ok(None) => {}
-                Err(why) => bstd::error::ignored(why, Ignore::OptionalWarmReuse),
-            }
-        }
-        match lent_ref.get(&blaze_cas::Key(table_cas_key.0)) {
-            Ok(Some(held)) => Some(held.bytes),
-            Ok(None) => None,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
-                None
-            }
-        }
-    });
-    let (mut made, ids_line, closed_crates_digest, lazy_ids_bytes) =
-        if let (Some(cached_closed), Some(table_bytes)) = (direct_mmap_closed, lazy_table_bytes) {
+    let ids_snap = if direct_mmap_hit.is_some() {
+        None
+    } else {
+        standing.store.snapshot()?
+    };
+    let (mut made, ids_line, closed_crates_digest, mut lazy_bytes_opt) =
+        if let Some((cached_closed, table_bytes)) = direct_mmap_hit {
             // `WarmLaunchAction::DirectMmap { skip_body_ids: true }`: skip eager `body_ids(...)`
             // and mount `RunIds` lazily from `table_bytes` only if a cold miss ever asks for it.
             let line = crate::run_ids::IdsLine {
@@ -2194,7 +2272,6 @@ fn run_program_with(
             (None, line, cached_closed, Some(table_bytes))
         } else {
             watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
-            let ids_snap = standing.store.snapshot()?;
             let began = phases.now();
             let ids = body_ids(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
             let ids_ns = phases.since(began);
@@ -2223,7 +2300,6 @@ fn run_program_with(
     let impl_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource> = Some(standing.impl_shelf);
     let lazy_rows = standing.rows();
     let lazy_snapshot = found.snapshot();
-    let mut lazy_bytes_opt = lazy_ids_bytes;
     let store = &mut *standing.store;
     let (bodies, reads, seen_ref, dirs_ref) = (&mut facts.bodies, &mut read, &seen, &pack_dirs);
     let mut names = || {
@@ -2247,17 +2323,7 @@ fn run_program_with(
             return Ok(ready);
         }
         if let Some(table_bytes) = lazy_bytes_opt.take() {
-            let parsed = RunIds::read_with_snapshot(table_bytes, lazy_snapshot, bump).map_err(|why| {
-                let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str());
-                bstd::error::ignored(why, Ignore::KeptAsWords);
-                crate::run_parent::ParentError::BodyIds { shown }
-            })?;
-            let from = crate::run_ids::ReadsFrom::new(lazy_rows, &asked, crate::run_ids::Most::USUAL);
-            return parsed.reading::<crate::run_ids::Production>(from).map_err(|why| {
-                let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str());
-                bstd::error::ignored(why, Ignore::KeptAsWords);
-                crate::run_parent::ParentError::BodyIds { shown }
-            });
+            return mount_lazy_run_ids(table_bytes, lazy_snapshot, lazy_rows, &asked, bump, frame);
         }
         Err(crate::run_parent::ParentError::BodyIds { shown: std::boxed::Box::from("the body ids were asked a second time (run_parent.rs `CommandFront` asks once)") })
     };
@@ -2266,6 +2332,7 @@ fn run_program_with(
     }
     let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame);
     drop(names);
+    drop(ids);
     read.add_by_need(scope_records.counts());
     if let Err(why) = end_procs(cx, &maker, standing.err, "run") {
         return Err(first_of(cx, standing.err, "run", why, ran));
