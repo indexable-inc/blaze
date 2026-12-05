@@ -34,9 +34,19 @@ mod drawn;
 
 // libc's door to the operating system's randomness (POSIX 2024; macOS 10.12, glibc 2.25, musl,
 // wasi-libc): fills `len` bytes, at most 256, and returns 0, or -1 with `errno` set.
+#[cfg(not(windows))]
 #[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
 unsafe extern "C" {
     fn getentropy(buf: *mut u8, len: usize) -> i32;
+}
+
+// Windows CNG `ProcessPrng` (bcryptprimitives.dll): fills `cbdata` bytes from the OS CSPRNG
+// and returns non-zero on success.
+#[cfg(windows)]
+#[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
+#[link(name = "bcryptprimitives", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn ProcessPrng(pbdata: *mut u8, cbdata: usize) -> i32;
 }
 
 /// A SipHash key: what [`SipKey::hash`] is keyed by.
@@ -68,10 +78,20 @@ impl SipKey {
     #[allow(blaze::sans_io_core, reason = "the ambient draw kept until intern takes a handed key")]
     pub fn random() -> SipKey {
         let mut bytes = [0_u8; 16];
-        // SAFETY: `bytes` is 16 writable bytes, within `getentropy`'s limit of 256, and it
-        // writes no more than `len`.
-        let refused = unsafe { getentropy(bytes.as_mut_ptr(), bytes.len()) };
-        assert!(refused == 0, "getentropy refused 16 bytes for a SipHash key ({refused})");
+        #[cfg(not(windows))]
+        {
+            // SAFETY: `bytes` is 16 writable bytes, within `getentropy`'s limit of 256, and it
+            // writes no more than `len`.
+            let refused = unsafe { getentropy(bytes.as_mut_ptr(), bytes.len()) };
+            assert!(refused == 0, "getentropy refused 16 bytes for a SipHash key ({refused})");
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: `bytes` is 16 writable bytes; `ProcessPrng` writes at most `cbdata` bytes
+            // and retains no pointer past the call.
+            let ok = unsafe { ProcessPrng(bytes.as_mut_ptr(), bytes.len()) };
+            assert!(ok != 0, "ProcessPrng refused 16 bytes for a SipHash key ({ok})");
+        }
         let [low, high] = [&bytes[..8], &bytes[8..]]
             .map(|half| u64::from_le_bytes(half.try_into().expect("eight bytes")));
         SipKey::new(low, high)

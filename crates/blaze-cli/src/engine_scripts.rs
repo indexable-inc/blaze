@@ -119,6 +119,7 @@ enum ModuleJob<'a> {
     Build {
         wanted: crate::script_modules::Wanted<'a>,
         home: Option<&'a str>,
+        scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
         compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
     Proc {
@@ -202,8 +203,8 @@ impl ModuleJob<'_> {
         let name = task.planned.name;
         let drive = |inputs| drive_task(name, task.key, task.planned.source, inputs, Vec::new_in(alloc), alloc);
         let did = match self {
-            Self::Build { wanted, home, compile } => {
-                crate::script_modules::run(cx, home, wanted, compile, slot, &drive(Vec::new_in(alloc)), frame)?
+            Self::Build { wanted, home, scripts_producer, compile } => {
+                crate::script_modules::run(cx, home, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame)?
             }
             #[cfg(test)]
             Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found(name.subject))),
@@ -1522,10 +1523,11 @@ impl<'f> ScriptsStage<'f> {
         // The `Script` kind's tool keys the library-features records the shared setup reads
         // (scripts.rs `CommandFeatures`); the plan handed the tools with the unit graph.
         let tool = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?.of(name);
+        let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
         let made = work::unwinding(|| {
             crate::scripts::job(
                 cx, handles.root, store, &mut self.scripts, &mut names.names, handles.env, handles.probes,
-                self.planned_script_probes.as_slice(), tool,
+                self.planned_script_probes.as_slice(), tool, scripts_producer,
                 handles.workers.get(), handles.lock, handles.members, &drive, frame, jobs,
             )
         });
@@ -2051,7 +2053,8 @@ impl<'f> ScriptsStage<'f> {
                 graph_key,
                 handles,
             )?;
-            return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, compile }), drive));
+            let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
+            return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, scripts_producer, compile }), drive));
         }
         #[cfg(test)]
         if self.runner.is_some() && runner_clock().is_some_and(|clock| clock.simulate_macro_modules()) {

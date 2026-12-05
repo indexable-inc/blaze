@@ -954,9 +954,8 @@ mod tests {
 
         // Ensure SIGINT and SIGTERM start as SIG_DFL (e.g. if an older test runner spawned us
         // with SIG_IGN inherited across execve).
-        // SAFETY: SIG_DFL is always valid for SIGINT and SIGTERM.
-        let _ = unsafe { sig::set_action(sig::SIGINT, &sig::sigaction::DEFAULT) };
-        let _ = unsafe { sig::set_action(sig::SIGTERM, &sig::sigaction::DEFAULT) };
+        let _ = sig::reset_default(sig::SIGINT);
+        let _ = sig::reset_default(sig::SIGTERM);
 
         let Ok(cmd) = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }) else {
             panic!("install CommandInterrupt");

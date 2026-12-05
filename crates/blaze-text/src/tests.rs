@@ -907,6 +907,24 @@ fn debug_form_takes_a_types_own_and_owned_collections() {
     assert_eq!(text(|o| _ = o.debug_pretty(&Some(Celsius(-1.0)))), "Some(\n    -1 °C,\n)");
 }
 
+#[test]
+fn debug_form_handles_option_nonzero_integers() {
+    #[derive(Debug)]
+    struct Opts {
+        workers: Option<core::num::NonZero<u32>>,
+        limit: Option<core::num::NonZero<usize>>,
+    }
+    let some = Opts {
+        workers: core::num::NonZero::new(4),
+        limit: core::num::NonZero::new(64),
+    };
+    let none = Opts { workers: None, limit: None };
+    debug_oracle(&some).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&none).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&core::num::NonZero::new(7u32)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&Option::<core::num::NonZero<u32>>::None).unwrap_or_else(|broke| panic!("{broke:?}"));
+}
+
 /// One case per layout, written by `core`'s builders (`fmt::Debug`) and by blaze-text's
 /// ([`crate::DebugForm`]), so the oracle compares the two, plain and pretty.
 struct Built(u8);

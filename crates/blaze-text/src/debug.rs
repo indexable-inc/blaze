@@ -13,9 +13,10 @@
 //!
 //! What is refused at compile time, naming the type: a union, a closure, a `dyn` other than
 //! through [`DebugForm`], `f16` and `f128`, and a field whose type is not sized. Each such
-//! type, or one holding it, implements [`DebugForm`]. `core::num::NonZero` is refused too:
-//! the pinned nightly's reflection gives it no size (seen on `Option<NonZero<u32>>`), so no
-//! vtable is found for it, and its own form could not be found either.
+//! type, or one holding it, implements [`DebugForm`]. Because the pinned nightly's reflection
+//! gives `core::num::NonZero<T>` no size (blocking reflected walks of `Option<NonZero<T>>`),
+//! `blaze-text` supplies explicit [`DebugForm`] impls for `NonZero<T>` and `Option<NonZero<T>>`
+//! across all primitive integer types.
 //!
 //! Enums. A value gives its discriminant (`discriminant_value`), not its variant's index, and
 //! reflection on the pinned nightly (and upstream, 5fb8a16f5f) names no variant's
@@ -1114,6 +1115,32 @@ impl<T: ?Sized> DebugForm for NonNull<T> {
         address(self.as_ptr().addr(), out);
     }
 }
+
+macro_rules! impl_nonzero_debug_form {
+    ($($int:ty),+ $(,)?) => {
+        $(
+            impl DebugForm for core::num::NonZero<$int> {
+                fn debug_form(&self, out: &mut dyn Put) {
+                    let _ = out.int(self.get());
+                }
+            }
+
+            impl DebugForm for Option<core::num::NonZero<$int>> {
+                fn debug_form(&self, out: &mut dyn Put) {
+                    match self {
+                        Some(v) => {
+                            let val = v.get();
+                            let _ = out.debug_tuple("Some", |t| t.field(&val));
+                        }
+                        None => out.put_str("None"),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_nonzero_debug_form!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 /// Stops the build: `name` has no debug form blaze-text can read.
 #[rustc_comptime]

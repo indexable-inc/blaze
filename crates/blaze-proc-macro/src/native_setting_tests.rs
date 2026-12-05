@@ -160,6 +160,7 @@ fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s
         spawn_setting: SpawnSetting::off().into(),
         files_digest: None,
         deps_digest: None,
+        producer: None,
     }
 }
 

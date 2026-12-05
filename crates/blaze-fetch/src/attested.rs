@@ -1073,6 +1073,12 @@ impl Show for PrebuiltPolicy {
     }
 }
 
+blaze_text::debug_variants!(PrebuiltPolicy {
+    PreferPrebuilt,
+    RequireAttestedPrebuilt,
+    FromSource,
+});
+
 /// Ordered lookup sources for [`PrebuiltRunResolver`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PrebuiltSource {
