@@ -1,6 +1,6 @@
 # x86-64 Linux hardware verification for blaze's x86-64 backend, `.eh_frame` unwind tables,
 # inline `asm!`, and lazy JIT runtime (`blaze-launch-rt`).
-# Runs on `ubuntu-24.04` (x86-64) with zero Python.
+# Runs on `ubuntu-26.04` (x86-64) with zero Python.
 name: x86_64-linux
 
 on:
@@ -46,7 +46,7 @@ permissions:
 jobs:
   x86_64-linux:
     name: x86-64 Linux hardware oracle & runtime checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
