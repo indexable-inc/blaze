@@ -976,10 +976,48 @@ fn compute_vreg_def_counts<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<u32, A
     counts
 }
 
+/// Resolves `v` to the root of its acyclic `remap` forest, path-compressing every visited edge
+/// so repeated queries and final flattening stay `O(1)` amortized without an arbitrary hop cap.
+fn find_root_vreg(remap: &mut [u32], v: VReg) -> VReg {
+    let limit = remap.len();
+    let mut cur = v.0;
+    for _ in 0..limit {
+        let next = remap.get(to_idx(cur)).copied().unwrap_or(u32::MAX);
+        if next == u32::MAX || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    let root = cur;
+    let mut walk = v.0;
+    for _ in 0..limit {
+        let wi = to_idx(walk);
+        let next = remap.get(wi).copied().unwrap_or(u32::MAX);
+        if next == u32::MAX || next == walk || next == root {
+            break;
+        }
+        set(remap, wi, root);
+        walk = next;
+    }
+    VReg(root)
+}
+
+/// Flattens every entry of an acyclic `remap` forest in place so every deleted `VReg` maps
+/// directly to its live root (`remap[root] == u32::MAX`) in a single hop.
+fn flatten_vreg_remap(remap: &mut [u32]) {
+    for i in 0..remap.len() {
+        if remap.get(i).copied().unwrap_or(u32::MAX) != u32::MAX
+            && let Some(v_u32) = u32_of(i)
+        {
+            let _ = find_root_vreg(remap, VReg(v_u32));
+        }
+    }
+}
+
 #[inline]
 fn resolve_vreg_remap(remap: &[u32], v: VReg) -> VReg {
     let mut cur = v.0;
-    for _ in 0..MAX_THREAD_HOPS {
+    for _ in 0..remap.len() {
         let next = remap.get(to_idx(cur)).copied().unwrap_or(u32::MAX);
         if next == u32::MAX || next == cur {
             break;
@@ -1128,7 +1166,10 @@ fn remap_op_vreg_uses(op: &mut MOp, copy_pairs: &mut [(MReg, MReg)], remap: &[u3
             map_slot(new_val);
             map_slot(base);
         }
-        MOp::Stxr { .. } => {}
+        MOp::Stxr { src, base, .. } => {
+            map_slot(src);
+            map_slot(base);
+        }
         MOp::Stp { src0, src1, base, post_idx, pre_idx, .. } => {
             map_slot(src0);
             map_slot(src1);
@@ -2317,25 +2358,11 @@ fn mopt_dead_narrow32_mov_ssa<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats:
         {
             continue;
         }
-        let mut cur = s.0;
-        let mut hops: usize = 0;
-        let mut safe_chain = true;
-        while hops < MAX_THREAD_HOPS {
-            if cur == d.0 {
-                safe_chain = false;
-                break;
-            }
-            let next = remap.get(to_idx(cur)).copied().unwrap_or(u32::MAX);
-            if next == u32::MAX {
-                break;
-            }
-            cur = next;
-            hops += 1;
-        }
-        if !safe_chain || hops >= MAX_THREAD_HOPS {
+        let root = find_root_vreg(&mut remap, s);
+        if root == d {
             continue;
         }
-        set(&mut remap, di, s.0);
+        set(&mut remap, di, root.0);
         mark_deleted(func, i);
         stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
         elided_any = true;
@@ -2343,6 +2370,7 @@ fn mopt_dead_narrow32_mov_ssa<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats:
 
     // 3. Rewrite all uses across the function in one O(N) sweep.
     if elided_any {
+        flatten_vreg_remap(&mut remap);
         for op in func.ops.iter_mut() {
             remap_op_vreg_uses(op, &mut func.copy_pairs, &remap);
         }
@@ -2403,31 +2431,18 @@ fn mopt_global_wide_mov_ssa<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &
         {
             continue;
         }
-        let mut cur = s.0;
-        let mut hops: usize = 0;
-        let mut safe_chain = true;
-        while hops < MAX_THREAD_HOPS {
-            if cur == d.0 {
-                safe_chain = false;
-                break;
-            }
-            let next = remap.get(to_idx(cur)).copied().unwrap_or(u32::MAX);
-            if next == u32::MAX {
-                break;
-            }
-            cur = next;
-            hops += 1;
-        }
-        if !safe_chain || hops >= MAX_THREAD_HOPS {
+        let root = find_root_vreg(&mut remap, s);
+        if root == d {
             continue;
         }
-        set(&mut remap, di, s.0);
+        set(&mut remap, di, root.0);
         mark_deleted(func, i);
         stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
         elided_any = true;
     }
 
     if elided_any {
+        flatten_vreg_remap(&mut remap);
         for op in func.ops.iter_mut() {
             remap_op_vreg_uses(op, &mut func.copy_pairs, &remap);
         }
@@ -14008,5 +14023,146 @@ mod tests {
             "expected b1 to read v_sum directly; ops={:?}",
             s.ops.as_slice()
         );
+    }
+
+    #[test]
+    fn mopt_remap_op_vreg_uses_covers_every_pure_read_vreg() {
+        use super::super::mfunc::{MBlock, MLseOp, MShift, ShiftKind, VReg, VecAluOp};
+        use super::{remap_op_vreg_uses, visit_op_vreg_defs, visit_op_vreg_uses};
+
+        let old = VReg(0);
+        let new = VReg(1);
+        let other = VReg(2);
+        let rmw = VReg(3);
+        let remap = [new.0, u32::MAX, u32::MAX, u32::MAX];
+
+        let samples: &[MOp] = &[
+            MOp::Mov { dst: MReg::V(other), src: MReg::V(old), wide: true },
+            MOp::MovSp { dst: MReg::V(other), src: MReg::V(old) },
+            MOp::AddImm { dst: MReg::V(other), rn: MReg::V(old), imm12: 1, shift12: false, wide: true, sets_flags: false },
+            MOp::AddReg { dst: MReg::V(other), rn: MReg::V(old), rm: MReg::V(old), shift: None, wide: true, sets_flags: false },
+            MOp::Bfxil { dst: MReg::V(rmw), rn: MReg::V(old), lsb: 0, width: 8, wide: true },
+            MOp::Madd { dst: MReg::V(other), rn: MReg::V(old), rm: MReg::V(old), ra: MReg::V(old), wide: true },
+            MOp::ShiftVar { dst: MReg::V(other), rn: MReg::V(old), rm: MReg::V(old), kind: ShiftKind::Lsl, wide: true },
+            MOp::Mvn { dst: MReg::V(other), rm: MReg::V(old), shift: Some(MShift::Lsl(1)), wide: true },
+            MOp::Ldr { dst: MReg::V(other), addr: AddrMode::BaseOff { base: MReg::V(old), off: 0 }, size: MemSize::X64, signed: false },
+            MOp::Ldr { dst: MReg::V(other), addr: AddrMode::ScaledIdx { base: MReg::V(old), idx: MReg::V(old), shift: 3 }, size: MemSize::X64, signed: false },
+            MOp::Str { src: MReg::V(old), addr: AddrMode::BaseOff { base: MReg::V(old), off: 0 }, size: MemSize::X64 },
+            MOp::Str { src: MReg::V(old), addr: AddrMode::PostIdx { base: MReg::V(rmw), off: 8 }, size: MemSize::X64 },
+            MOp::Ldp { dst0: MReg::V(other), dst1: MReg::V(other), base: MReg::V(old), off: 0, size: MemSize::X64, post_idx: false, pre_idx: false },
+            MOp::Stp { src0: MReg::V(old), src1: MReg::V(old), base: MReg::V(old), off: 0, size: MemSize::X64, post_idx: false, pre_idx: false },
+            MOp::Stp { src0: MReg::V(old), src1: MReg::V(old), base: MReg::V(rmw), off: 16, size: MemSize::X64, post_idx: true, pre_idx: false },
+            MOp::Prfm { base: MReg::V(old), imm12: 0 },
+            MOp::Ldar { dst: MReg::V(other), base: MReg::V(old), size: MemSize::X64 },
+            MOp::Stlr { src: MReg::V(old), base: MReg::V(old), size: MemSize::X64 },
+            MOp::Ldxr { dst: MReg::V(other), base: MReg::V(old), size: MemSize::X64, acq: true },
+            MOp::Stxr { status: MReg::V(other), src: MReg::V(old), base: MReg::V(old), size: MemSize::X64, rel: true },
+            MOp::LseRmw { op: MLseOp::Add, dst: MReg::V(other), val: MReg::V(old), base: MReg::V(old), size: MemSize::X64, acq: true, rel: true },
+            MOp::LseCas { dst_expected: MReg::V(rmw), new_val: MReg::V(old), base: MReg::V(old), size: MemSize::X64, acq: true, rel: true },
+            MOp::Crc32 { dst: MReg::V(other), rn: MReg::V(old), rm: MReg::V(old), castagnoli: false, size: 3 },
+            MOp::Sha256H { dst: MReg::V(rmw), rn: MReg::V(old), rm: MReg::V(old) },
+            MOp::Sha256H2 { dst: MReg::V(rmw), rn: MReg::V(old), rm: MReg::V(old) },
+            MOp::Sha256Su0 { dst: MReg::V(rmw), rn: MReg::V(old) },
+            MOp::Sha256Su1 { dst: MReg::V(rmw), rn: MReg::V(old), rm: MReg::V(old) },
+            MOp::VecAlu { op: VecAluOp::Bsl, dst: MReg::V(rmw), rn: MReg::V(old), rm: Some(MReg::V(old)), elem_size: 0 },
+            MOp::VecAlu { op: VecAluOp::Add, dst: MReg::V(other), rn: MReg::V(old), rm: Some(MReg::V(old)), elem_size: 2 },
+            MOp::Blr { target: MReg::V(old) },
+            MOp::Br { target: MReg::V(old) },
+            MOp::Cbz { rt: MReg::V(old), target: MBlock(0), wide: true },
+            MOp::Tbnz { rt: MReg::V(old), bit: 0, target: MBlock(0) },
+            MOp::ParallelCopy { start: 0, len: 1 },
+        ];
+
+        for &sample in samples {
+            let mut op = sample;
+            let mut copy_pairs = [(MReg::V(other), MReg::V(old))];
+            let mut defs_old = false;
+            visit_op_vreg_defs(&op, &copy_pairs, |vi| {
+                if vi == old.0 as usize {
+                    defs_old = true;
+                }
+            });
+            assert!(!defs_old, "sample op must not define `old`: {op:?}");
+
+            remap_op_vreg_uses(&mut op, &mut copy_pairs, &remap);
+
+            let mut still_reads_old = false;
+            visit_op_vreg_uses(&op, &copy_pairs, |vi| {
+                if vi == old.0 as usize {
+                    still_reads_old = true;
+                }
+            });
+            assert!(
+                !still_reads_old,
+                "remap_op_vreg_uses failed to rewrite pure-read VReg(0) in {sample:?} -> {op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mopt_global_mov_chain_over_16_hops_reverse_order_preserves_ssa_defs() {
+        use super::super::mra::{MRaOpts, allocate_mfunc};
+
+        let alloc = test_alloc();
+        for wide in [true, false] {
+            let chain_len = 20usize;
+            let mut s = new_ssa();
+            let mut vs = std::vec::Vec::with_capacity(chain_len + 1);
+            for _ in 0..=chain_len {
+                vs.push(s.alloc_vreg(if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 }));
+            }
+            let b_entry = s.new_block(false);
+            let mut links = std::vec::Vec::with_capacity(chain_len);
+            for _ in 0..chain_len {
+                links.push(s.new_block(false));
+            }
+            let b_use = s.new_block(false);
+
+            s.begin_block(b_entry);
+            s.push_inst(
+                MOp::Mov { dst: MReg::V(vs[0]), src: MReg::p(PReg::X0), wide: true },
+                MInstFlags::NONE,
+            );
+            s.push_inst(MOp::B { target: links[0] }, MInstFlags::TERMINATOR);
+            s.end_block(b_entry);
+
+            // Emit blocks `links[chain_len - 1]` down to `links[0]` so `func.ops` sees
+            // `vs[20] = Mov(vs[19])`, ..., `vs[1] = Mov(vs[0])` in strictly reverse order!
+            for k in (0..chain_len).rev() {
+                s.begin_block(links[k]);
+                s.push_inst(
+                    MOp::Mov { dst: MReg::V(vs[k + 1]), src: MReg::V(vs[k]), wide },
+                    MInstFlags::NONE,
+                );
+                let next_blk = if k + 1 < chain_len { links[k + 1] } else { b_use };
+                s.push_inst(MOp::B { target: next_blk }, MInstFlags::TERMINATOR);
+                s.end_block(links[k]);
+            }
+
+            s.begin_block(b_use);
+            let v_out = s.alloc_vreg(if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 });
+            s.push_inst(
+                MOp::AddImm {
+                    dst: MReg::V(v_out),
+                    rn: MReg::V(vs[chain_len]),
+                    imm12: 1,
+                    shift12: false,
+                    wide,
+                    sets_flags: false,
+                },
+                MInstFlags::NONE,
+            );
+            s.push_inst(MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(v_out), wide }, MInstFlags::NONE);
+            s.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            s.end_block(b_use);
+
+            s.rebuild_cfg(alloc);
+            assert_eq!(mverify(&s), Ok(()));
+            let _ = optimize_mfunc(&mut s, alloc);
+            assert_eq!(mverify(&s), Ok(()));
+            allocate_mfunc(&mut s, MRaOpts::default(), alloc).unwrap_or_else(|e| {
+                panic!("wide={wide}: >16-hop reverse Mov chain must not fail mra with UndefinedVReg: {e:?}")
+            });
+        }
     }
 }

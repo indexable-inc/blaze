@@ -2762,14 +2762,20 @@ fn rewrite_single_inst(
             }
         }
     });
-    if spilled_gpr_defs >= 3 || spilled_fp_defs >= 3 {
+    // `Stxr`'s `status` is architecturally early-clobber (must not alias `src` or `base`), so a
+    // spilled `status` must take a scratch register disjoint from any reloaded GPR use scratch.
+    let stxr_early_clobber = matches!(op, MOp::Stxr { .. });
+    if spilled_gpr_defs >= 3
+        || spilled_fp_defs >= 3
+        || (stxr_early_clobber && spilled_gpr_defs + gpr_use_len >= 3)
+    {
         return Err(MRaError::SpillScratchExhausted { inst });
     }
 
     // Prepare post-instruction spill stores for any spilled DEF / RMW operands.
     let mut post_stores: [(PReg, u32, MemSize); 3] = [(PReg::X16, 0, MemSize::X64); 3];
     let mut post_store_len = 0usize;
-    let mut next_gpr_def_sc = 0usize;
+    let mut next_gpr_def_sc = if stxr_early_clobber { gpr_use_len } else { 0usize };
     let mut next_fp_def_sc = 0usize;
     let mut rmw_gpr_sc: Option<PReg> = None;
     let mut rmw_fp_sc: Option<PReg> = None;
