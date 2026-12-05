@@ -65,6 +65,12 @@ pub struct Setting<'s> {
     /// (checksum, git commit, or path files digest) so edits to build-dependencies invalidate
     /// cached modules (rule 21). `None` when the build script has no build-dependencies.
     pub deps_digest: Option<&'s str>,
+    /// Canonical 64-hex `ProducerId<Scripts>` digest of the `blaze` compiler for matching
+    /// self-compiled native build-script binaries (`builder blaze-native`, Issue #3075, Rule 21).
+    /// `Some(hex)` requires `builder blaze-native` records to carry `producer <hex>` (refusing
+    /// stale untagged or older-producer self-compiled modules) while still accepting untagged
+    /// bootstrap/test fixtures; `None` matches only untagged records.
+    pub producer: Option<&'s str>,
 }
 
 /// A script ready to run: its loaded module, its sandboxed inputs, its environment.
@@ -156,13 +162,13 @@ impl core::error::Error for UnitScriptError {}
 /// never it: that one holds `script.bin`, not a module. `Ok(None)`: the store holds no such
 /// record (no `modules` folder at all included).
 pub fn module_of(store: &Path, name: &str, version: &str, features: &[&str]) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, None, None, None)
+    module_where(store, name, version, features, None, None, None, None)
 }
 
 /// [`module_of`] for a package with optional `files <sha256>` identity line (workspace members
 /// and external path packages pass `Some(hex)`; lock-pinned packages pass `None`).
 pub fn module_of_files(store: &Path, name: &str, version: &str, features: &[&str], files: Option<&str>) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, None, files, None)
+    module_where(store, name, version, features, None, files, None, None)
 }
 
 /// [`module_of_files`] with optional `deps <sha256>` identity line covering the build script's
@@ -175,26 +181,43 @@ pub fn module_of_files_and_deps(
     files: Option<&str>,
     deps: Option<&str>,
 ) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, None, files, deps)
+    module_where(store, name, version, features, None, files, deps, None)
 }
 
 /// The native binary record (`<store>/build-script/modules/<key>`, holding `script.bin`) of
 /// `name version` built for `host` with exactly `features` (D69: the interim builder's
-/// `native` mode, whose identity adds `target <host>`).
-pub fn module_of_native(store: &Path, name: &str, version: &str, features: &[&str], host: &str) -> Result<Option<PathBuf>, ModuleLookupError> {
-    module_where(store, name, version, features, Some(host), None, None)
+/// `native` mode, whose identity adds `target <host>`), scoped by optional canonical
+/// `ProducerId<Scripts>` hex (`producer`, Issue #3075, Rule 21).
+pub fn module_of_native(
+    store: &Path,
+    name: &str,
+    version: &str,
+    features: &[&str],
+    host: &str,
+    producer: Option<&str>,
+) -> Result<Option<PathBuf>, ModuleLookupError> {
+    module_where(store, name, version, features, Some(host), None, None, producer)
 }
 
-/// [`module_of_native`] with optional `files <sha256>` identity line for path packages.
+/// [`module_of_native`] with optional `files <sha256>` identity line for path packages and
+/// optional canonical `ProducerId<Scripts>` hex (`producer`, Issue #3075, Rule 21).
 /// Prefers an exact `files <sha256>` match when present; falls back to an untagged native
 /// bootstrap record (`blaze build-script module native 1`, which `placed_in_store` selects via
 /// `module_of_native`) when no `files`-tagged native record exists.
-pub fn module_of_native_files(store: &Path, name: &str, version: &str, features: &[&str], host: &str, files: Option<&str>) -> Result<Option<PathBuf>, ModuleLookupError> {
-    if let Some(found) = module_where(store, name, version, features, Some(host), files, None)? {
+pub fn module_of_native_files(
+    store: &Path,
+    name: &str,
+    version: &str,
+    features: &[&str],
+    host: &str,
+    files: Option<&str>,
+    producer: Option<&str>,
+) -> Result<Option<PathBuf>, ModuleLookupError> {
+    if let Some(found) = module_where(store, name, version, features, Some(host), files, None, producer)? {
         return Ok(Some(found));
     }
     if files.is_some() {
-        return module_where(store, name, version, features, Some(host), None, None);
+        return module_where(store, name, version, features, Some(host), None, None, producer);
     }
     Ok(None)
 }
@@ -707,10 +730,31 @@ pub const NATIVE_MODULE_HEADER: &str = "blaze build-script module 3";
 /// `sha3-asm`, `libproc`, `librocksdb-sys`, etc.) resolve cleanly without re-bootstrapping.
 pub const NATIVE_BOOTSTRAP_HEADER: &str = "blaze build-script module native 1";
 
+/// Identity line written by Blaze's native self-compiler (`native_module_compile.rs`) to mark
+/// self-compiled host build-script binaries (`script.bin`).
+pub const NATIVE_SELF_BUILDER_LINE: &str = "builder blaze-native";
+
+/// Identity line prefix committing a self-compiled native build-script module to the canonical
+/// `ProducerId<Scripts>` hex digest (Issue #3075, Rule 21).
+pub const PRODUCER_LINE_PREFIX: &str = "producer ";
+
 /// The record whose header matches [`NATIVE_MODULE_HEADER`] or [`NATIVE_BOOTSTRAP_HEADER`]
 /// (for `host: Some`) or [`NATIVE_BOOTSTRAP_HEADER`] (for `host: None`), and whose identity names
 /// `name`, `version`, `features` and, for `host`, `target <host>`; for `None`, one with no
-/// `target` line. Two such records are a typed refusal, never the first in the listing's order.
+/// `target` line.
+///
+/// Producer scoping (`producer`, Issue #3075, Rule 21):
+/// - When `producer: Some(want)` is given:
+///   - A record carrying `producer <got>` matches iff `got == want` (so upgraded `blaze` binaries
+///     never reuse older self-compiled modules and never collide with `Ambiguous`).
+///   - A stale pre-fix `builder blaze-native` record lacking a `producer ` line is rejected.
+///   - Untagged bootstrap/test fixtures (no `producer ` line and not `builder blaze-native`) stay
+///     accepted when no exact `producer <want>` record exists.
+/// - When `producer: None` is given: only untagged records (no `producer ` line) match.
+///
+/// Two matching records in the selected tier are a typed refusal (`Ambiguous`), never the first in
+/// the listing's order.
+#[allow(clippy::too_many_arguments)]
 fn module_where(
     store: &Path,
     name: &str,
@@ -719,6 +763,7 @@ fn module_where(
     host: Option<&str>,
     files: Option<&str>,
     deps: Option<&str>,
+    producer: Option<&str>,
 ) -> Result<Option<PathBuf>, ModuleLookupError> {
     let mut sorted = features.to_vec();
     sorted.sort_unstable();
@@ -726,7 +771,11 @@ fn module_where(
     let target = host.map(|host| format!("target {host}"));
     let files_line = files.map(|hex| format!("files {hex}"));
     let deps_line = deps.map(|hex| format!("deps {hex}"));
-    let mut fits = records(store)?.into_iter().filter(|(_, identity)| {
+
+    let mut exact_matches: Vec<PathBuf> = Vec::new();
+    let mut fallback_matches: Vec<PathBuf> = Vec::new();
+
+    for (dir, identity) in records(store)? {
         let first_line = identity.lines().next();
         let header_fits = if target.is_some() {
             first_line == Some(NATIVE_MODULE_HEADER) || first_line == Some(NATIVE_BOOTSTRAP_HEADER)
@@ -745,11 +794,29 @@ fn module_where(
             Some(want) => identity.lines().any(|l| l == want),
             None => !identity.lines().any(|l| l.starts_with("deps ")),
         };
-        header_fits && runner_fits && files_fits && deps_fits && lines.iter().all(|want| identity.lines().any(|l| l == want))
-    });
-    let Some((first, _)) = fits.next() else { return Ok(None) };
-    match fits.next() {
-        Some((second, _)) => Err(ModuleLookupError::Ambiguous { first, second }),
+        if !(header_fits && runner_fits && files_fits && deps_fits && lines.iter().all(|want| identity.lines().any(|l| l == want))) {
+            continue;
+        }
+        let record_producer = identity.lines().find_map(|l| l.strip_prefix(PRODUCER_LINE_PREFIX));
+        let is_self_compiled = identity.lines().any(|l| l == NATIVE_SELF_BUILDER_LINE);
+        match (producer, record_producer) {
+            (Some(want), Some(got)) if got == want => exact_matches.push(dir),
+            (Some(_), Some(_)) => {}
+            (Some(_), None) if is_self_compiled => {
+                // Reject legacy pre-fix self-compiled `builder blaze-native` records lacking a
+                // `producer <hex>` line so upgraded `blaze` binaries always recompile cleanly.
+            }
+            (Some(_), None) => fallback_matches.push(dir),
+            (None, None) => exact_matches.push(dir),
+            (None, Some(_)) => {}
+        }
+    }
+
+    let chosen = if !exact_matches.is_empty() { exact_matches } else { fallback_matches };
+    let mut iter = chosen.into_iter();
+    let Some(first) = iter.next() else { return Ok(None) };
+    match iter.next() {
+        Some(second) => Err(ModuleLookupError::Ambiguous { first, second }),
         None => Ok(Some(first)),
     }
 }
@@ -845,6 +912,7 @@ pub fn prepare_viewing_on<'a>(
         &features,
         setting.host,
         setting.files_digest,
+        setting.producer,
     )
     .map_err(UnitScriptError::Lookup)?
     .ok_or_else(|| UnitScriptError::NoModule {
@@ -1288,7 +1356,7 @@ mod tests {
         .expect("write non-v3 native identity");
 
         // Non-v3 native record is ignored.
-        let miss = super::module_of_native(&store, "libproc", "0.14.11", &[], host).expect("lookup non-v3 native");
+        let miss = super::module_of_native(&store, "libproc", "0.14.11", &[], host, None).expect("lookup non-v3 native");
         assert_eq!(miss, None, "non-v3 native module must not match NATIVE_MODULE_HEADER ({})", super::NATIVE_MODULE_HEADER);
 
         // Existing v3 native record coexisting beside non-v3 matches uniquely (no re-bootstrap, never Ambiguous).
@@ -1299,7 +1367,7 @@ mod tests {
             format!("{}\nname libproc\nversion 0.14.11\nfeatures \ntarget {host}\nbuilder bootstrap\n", super::NATIVE_MODULE_HEADER),
         )
         .expect("write native v3 identity");
-        let hit = super::module_of_native(&store, "libproc", "0.14.11", &[], host).expect("lookup native v3");
+        let hit = super::module_of_native(&store, "libproc", "0.14.11", &[], host, None).expect("lookup native v3");
         assert_eq!(hit, Some(v3_dir));
 
         let _ = fs::remove_dir_all(&store);
@@ -1317,8 +1385,165 @@ mod tests {
             format!("{}\nname reth-mdbx-sys\nversion 2.11.0\nfeatures \ntarget {host}\n", super::NATIVE_BOOTSTRAP_HEADER),
         )
         .expect("write native 1 identity");
-        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None).expect("lookup native 1");
+        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None).expect("lookup native 1");
         assert_eq!(hit, Some(native1_dir));
+
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    /// Causal regression for Issue #3075 (Rule 21, Rule 23):
+    /// - Upgraded `blaze` binaries (`producer_b`) MUST NOT reuse stale untagged or older-producer
+    ///   (`producer_a`) self-compiled `builder blaze-native` build-script modules.
+    /// - Distinct `ProducerId<Scripts>` records coexisting in `~/.blaze/build-script/modules/`
+    ///   NEVER collide with `ModuleLookupError::Ambiguous`.
+    /// - Untagged bootstrap/test fixtures (non-`blaze-native`) stay accepted when no exact
+    ///   producer-tagged record exists, and yield to an exact producer match without `Ambiguous`.
+    /// - Duplicate records sharing the SAME `producer` still fail loudly as `Ambiguous`.
+    #[test]
+    fn native_self_compiled_build_script_modules_are_isolated_by_producer_id() {
+        let store = env::temp_dir().join(format!("blaze-script-unit-producer-id-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
+        let host = "x86_64-unknown-linux-gnu";
+        let prod_a = "1111111111111111111111111111111111111111111111111111111111111111";
+        let prod_b = "2222222222222222222222222222222222222222222222222222222222222222";
+        let prod_c = "3333333333333333333333333333333333333333333333333333333333333333";
+
+        // 1. Legacy pre-fix self-compiled `builder blaze-native` record lacking a `producer` line
+        //    must NEVER be reused by a producer-keyed lookup.
+        let stale_dir = store.join("build-script/modules/stale-unkeyed-blaze-native");
+        fs::create_dir_all(&stale_dir).expect("create stale dir");
+        fs::write(
+            stale_dir.join("identity"),
+            format!(
+                "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\ntoolchain nightly-2026-10-27\n{}\n",
+                super::NATIVE_BOOTSTRAP_HEADER,
+                super::NATIVE_SELF_BUILDER_LINE,
+            ),
+        )
+        .expect("write stale identity");
+        assert_eq!(
+            super::module_of_native_files(&store, "serde", "1.0.219", &["std", "default"], host, None, Some(prod_a))
+                .expect("lookup stale with prod_a"),
+            None,
+            "producer-keyed lookup must miss legacy untagged `builder blaze-native` record"
+        );
+
+        // 2. Publish `prod_a` and `prod_b` side-by-side beside the stale record: each producer hits
+        //    ONLY its own record, `prod_c` misses cleanly, and zero `Ambiguous` collisions occur.
+        let dir_a = store.join("build-script/modules/self-prod-a");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::write(
+            dir_a.join("identity"),
+            format!(
+                "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\ntoolchain nightly-2026-10-27\n{}{prod_a}\n{}\n",
+                super::NATIVE_BOOTSTRAP_HEADER,
+                super::PRODUCER_LINE_PREFIX,
+                super::NATIVE_SELF_BUILDER_LINE,
+            ),
+        )
+        .expect("write dir_a identity");
+
+        let dir_b = store.join("build-script/modules/self-prod-b");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+        fs::write(
+            dir_b.join("identity"),
+            format!(
+                "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\ntoolchain nightly-2026-10-27\n{}{prod_b}\n{}\n",
+                super::NATIVE_BOOTSTRAP_HEADER,
+                super::PRODUCER_LINE_PREFIX,
+                super::NATIVE_SELF_BUILDER_LINE,
+            ),
+        )
+        .expect("write dir_b identity");
+
+        assert_eq!(
+            super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_a))
+                .expect("lookup prod_a"),
+            Some(dir_a.clone()),
+            "prod_a must hit its own cached build-script module"
+        );
+        assert_eq!(
+            super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_b))
+                .expect("lookup prod_b"),
+            Some(dir_b.clone()),
+            "prod_b must hit its own cached build-script module"
+        );
+        assert_eq!(
+            super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_c))
+                .expect("lookup prod_c"),
+            None,
+            "upgraded prod_c must miss prod_a and prod_b records"
+        );
+
+        // 3. Path-package `files <hex>` lookup is also isolated by `producer`.
+        let files_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let path_a = store.join("build-script/modules/path-prod-a");
+        fs::create_dir_all(&path_a).expect("create path_a");
+        fs::write(
+            path_a.join("identity"),
+            format!(
+                "{}\nname local-pkg\nversion 0.1.0\nfeatures \ntarget {host}\nfiles {files_hex}\n{}{prod_a}\n{}\n",
+                super::NATIVE_BOOTSTRAP_HEADER,
+                super::PRODUCER_LINE_PREFIX,
+                super::NATIVE_SELF_BUILDER_LINE,
+            ),
+        )
+        .expect("write path_a");
+        assert_eq!(
+            super::module_of_native_files(&store, "local-pkg", "0.1.0", &[], host, Some(files_hex), Some(prod_a))
+                .expect("lookup path prod_a"),
+            Some(path_a)
+        );
+        assert_eq!(
+            super::module_of_native_files(&store, "local-pkg", "0.1.0", &[], host, Some(files_hex), Some(prod_b))
+                .expect("lookup path prod_b"),
+            None,
+            "path-package build script under prod_a must not be reused by prod_b"
+        );
+
+        // 4. Untagged bootstrap fixture (`builder bootstrap`) is accepted by `prod_c` when no
+        //    exact `prod_c` record exists, yet yields to exact `prod_a` without `Ambiguous`.
+        let boot_dir = store.join("build-script/modules/bootstrap-fixture");
+        fs::create_dir_all(&boot_dir).expect("create boot_dir");
+        fs::write(
+            boot_dir.join("identity"),
+            format!(
+                "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\nbuilder bootstrap\n",
+                super::NATIVE_MODULE_HEADER,
+            ),
+        )
+        .expect("write boot_dir");
+        assert_eq!(
+            super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_c))
+                .expect("prod_c falls back to bootstrap fixture"),
+            Some(boot_dir)
+        );
+        assert_eq!(
+            super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_a))
+                .expect("prod_a prefers exact producer match over bootstrap fixture"),
+            Some(dir_a)
+        );
+
+        // 5. Two duplicate records with the SAME `producer` still fail loudly with `Ambiguous`.
+        let dup_a = store.join("build-script/modules/self-prod-a-dup");
+        fs::create_dir_all(&dup_a).expect("create dup_a");
+        fs::write(
+            dup_a.join("identity"),
+            format!(
+                "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\n{}{prod_a}\n{}\n",
+                super::NATIVE_BOOTSTRAP_HEADER,
+                super::PRODUCER_LINE_PREFIX,
+                super::NATIVE_SELF_BUILDER_LINE,
+            ),
+        )
+        .expect("write dup_a");
+        assert!(
+            matches!(
+                super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_a)),
+                Err(super::ModuleLookupError::Ambiguous { .. })
+            ),
+            "two records with identical producer must refuse as Ambiguous"
+        );
 
         let _ = fs::remove_dir_all(&store);
     }

@@ -612,3 +612,340 @@ fn linux_shelf_completeness_checks_linux_members_only() {
     assert_eq!(shelf_complete(&dir, Sysroot::LinuxHost), Err("bin/llvm-ar"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn build_synthetic_linux_pin_table(
+    host: &str,
+    archive_top: &str,
+    archive_bytes: &[u8],
+    clang23_bytes: &[u8],
+    lld_bytes: &[u8],
+    ar_bytes: &[u8],
+    nm_bytes: &[u8],
+) -> std::string::String {
+    let archive_sha = std::format!("{}", blaze_hex::Hex(&blaze_sha256::digest(archive_bytes)));
+    let clang_sha = std::format!("{}", blaze_hex::Hex(&blaze_sha256::digest(clang23_bytes)));
+    let lld_sha = std::format!("{}", blaze_hex::Hex(&blaze_sha256::digest(lld_bytes)));
+    let ar_sha = std::format!("{}", blaze_hex::Hex(&blaze_sha256::digest(ar_bytes)));
+    let nm_sha = std::format!("{}", blaze_hex::Hex(&blaze_sha256::digest(nm_bytes)));
+    let size = archive_bytes.len();
+    std::format!(
+        r#"{{
+  "version": "23.1.4",
+  "release": "https://example.invalid/llvmorg-23.1.4",
+  "targets": {{
+    "{host}": {{
+      "name": "{archive_top}.tar.xz",
+      "size": {size},
+      "sha256": "{archive_sha}"
+    }}
+  }},
+  "sysroots": {{
+    "{host}": "linux-host"
+  }},
+  "shelf_programs": {{
+    "{host}": {{
+      "clang-23": {{
+        "member": "{archive_top}/bin/clang-23",
+        "sha256": "{clang_sha}"
+      }},
+      "lld": {{
+        "member": "{archive_top}/bin/lld",
+        "sha256": "{lld_sha}"
+      }},
+      "llvm-ar": {{
+        "member": "{archive_top}/bin/llvm-ar",
+        "sha256": "{ar_sha}"
+      }},
+      "llvm-nm": {{
+        "member": "{archive_top}/bin/llvm-nm",
+        "sha256": "{nm_sha}"
+      }},
+      "names": "clang-23 lld llvm-ar llvm-nm"
+    }}
+  }}
+}}"#
+    )
+}
+
+#[cfg(unix)]
+fn build_synthetic_linux_llvm_tar_xz(
+    work: &Path,
+    archive_top: &str,
+    clang_bytes: &[u8],
+    libclang_bytes: &[u8],
+    lld_bytes: &[u8],
+    ar_bytes: &[u8],
+    nm_bytes: &[u8],
+) -> std::vec::Vec<u8> {
+    let src_root = work.join("src");
+    let top = src_root.join(archive_top);
+    fs::create_dir_all(top.join("bin")).expect("bin");
+    fs::create_dir_all(top.join("lib/clang/23/include")).expect("lib/clang/23/include");
+    fs::write(top.join("bin/clang-23"), clang_bytes).expect("clang-23");
+    fs::write(top.join("bin/lld"), lld_bytes).expect("lld");
+    fs::write(top.join("bin/llvm-ar"), ar_bytes).expect("llvm-ar");
+    fs::write(top.join("bin/llvm-nm"), nm_bytes).expect("llvm-nm");
+    fs::write(top.join("lib/clang/23/include/stdarg.h"), b"/* stdarg */\n").expect("stdarg");
+    std::os::unix::fs::symlink("clang-23", top.join("bin/clang")).expect("symlink clang");
+    std::os::unix::fs::symlink("clang", top.join("bin/clang++")).expect("symlink clang++");
+
+    // Real LLVM Linux release archive layout:
+    // `lib/libclang.so -> libclang.so.23.1 -> libclang.so.23.1.4`
+    fs::write(top.join("lib/libclang.so.23.1.4"), libclang_bytes).expect("libclang.so.23.1.4");
+    std::os::unix::fs::symlink("libclang.so.23.1.4", top.join("lib/libclang.so.23.1"))
+        .expect("symlink libclang.so.23.1");
+    std::os::unix::fs::symlink("libclang.so.23.1", top.join("lib/libclang.so"))
+        .expect("symlink libclang.so");
+
+    let archive_path = work.join(std::format!("{archive_top}.tar.xz"));
+    #[cfg(target_os = "macos")]
+    let tar_bin = "/usr/bin/tar";
+    #[cfg(not(target_os = "macos"))]
+    let tar_bin = "tar";
+    #[expect(clippy::disallowed_methods, reason = "test creates a tiny synthetic Linux .tar.xz with explicit current_dir")]
+    let status = std::process::Command::new(tar_bin)
+        .current_dir(&src_root)
+        .args(["-cJf"])
+        .arg(&archive_path)
+        .arg(archive_top)
+        .status()
+        .expect("run tar -cJf");
+    assert!(status.success(), "tar -cJf failed: {status}");
+    fs::read(&archive_path).expect("read synthetic Linux .tar.xz")
+}
+
+/// Regression test for fresh Linux home `warm-toolchain` dangling symlink bug:
+/// LLVM Linux tarballs ship `lib/libclang.so -> libclang.so.23.1 -> libclang.so.23.1.4`.
+/// Extracting only `lib/libclang.so` left a dangling symlink and failed `shelf_complete`.
+#[cfg(unix)]
+#[test]
+fn linux_tar_xz_extracts_versioned_libclang_symlink_chain_cleanly() {
+    for (host, archive_top) in [
+        ("x86_64-unknown-linux-gnu", "LLVM-23.1.4-Linux-X64"),
+        ("aarch64-unknown-linux-gnu", "LLVM-23.1.4-Linux-ARM64"),
+    ] {
+        let work = fresh_temp_dir(&std::format!("linux-symlink-{host}"));
+        let clang_bytes = b"#!/bin/sh\necho fake-linux-clang-23\n";
+        let libclang_bytes = b"\x7fELF-fake-libclang-23.1.4";
+        let lld_bytes = b"fake-linux-lld";
+        let ar_bytes = b"fake-linux-llvm-ar";
+        let nm_bytes = b"fake-linux-llvm-nm";
+
+        let archive_bytes = build_synthetic_linux_llvm_tar_xz(
+            &work,
+            archive_top,
+            clang_bytes,
+            libclang_bytes,
+            lld_bytes,
+            ar_bytes,
+            nm_bytes,
+        );
+        let table = build_synthetic_linux_pin_table(
+            host,
+            archive_top,
+            &archive_bytes,
+            clang_bytes,
+            lld_bytes,
+            ar_bytes,
+            nm_bytes,
+        );
+
+        let home = work.join("home");
+        fs::create_dir_all(&home).expect("home");
+        let home_s = home.to_str().expect("utf8");
+        let paths = resolve_shelf_paths_in_table(&table, home_s, host).expect("paths");
+
+        let mut fetcher = BytesFetcher::new(archive_bytes.clone(), 128);
+        let mut unpacker = TarXzUnpacker;
+        let outcome = ensure_shelf_with(
+            &table,
+            &paths,
+            ShelfMode::Online,
+            &mut fetcher,
+            &mut unpacker,
+            blaze_own::testing::heap(),
+        )
+        .unwrap_or_else(|e| panic!("Linux fresh-home unpack for {host} must succeed: {e}"));
+
+        assert_eq!(
+            outcome,
+            EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: archive_bytes.len() as u64 }
+        );
+        let shelf_dir = Path::new(&paths.dir);
+        assert_eq!(shelf_complete(shelf_dir, Sysroot::LinuxHost), Ok(()));
+        // Reading through the `lib/libclang.so` symlink chain MUST yield the real `.so.23.1.4` bytes.
+        assert_eq!(
+            fs::read(shelf_dir.join("lib/libclang.so")).expect("read through libclang.so symlink chain"),
+            libclang_bytes
+        );
+        assert!(shelf_dir.join("lib/libclang.so.23.1").symlink_metadata().is_ok());
+        assert!(shelf_dir.join("lib/libclang.so.23.1.4").is_file());
+        // Linux shelf must also create the `bin/ld.lld -> lld` alias.
+        assert!(shelf_dir.join("bin/ld.lld").is_file());
+        assert_no_leftover_temps(Path::new(&paths.root));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+}
+
+/// Proves the general dangling-symlink closure resolver in `ensure_shelf_with` works even when
+/// `ArchiveUnpacker` extracts exact literal members (no wildcards), resolving a 2-hop chain
+/// `lib/libclang.so -> libclang.so.23.1 -> libclang.so.23.1.4` cleanly from the archive.
+#[cfg(unix)]
+#[test]
+fn literal_unpacker_resolves_multihop_libclang_symlink_chain() {
+    let work = fresh_temp_dir("literal-symlink-chain");
+    let host = "x86_64-unknown-linux-gnu";
+    let archive_top = "LLVM-23.1.4-Linux-X64";
+    let clang_bytes = b"clang-23-bin";
+    let libclang_bytes = b"real-libclang-23.1.4-elf";
+    let lld_bytes = b"lld-bin";
+    let ar_bytes = b"ar-bin";
+    let nm_bytes = b"nm-bin";
+
+    let archive_bytes = build_synthetic_linux_llvm_tar_xz(
+        &work,
+        archive_top,
+        clang_bytes,
+        libclang_bytes,
+        lld_bytes,
+        ar_bytes,
+        nm_bytes,
+    );
+    let table = build_synthetic_linux_pin_table(
+        host,
+        archive_top,
+        &archive_bytes,
+        clang_bytes,
+        lld_bytes,
+        ar_bytes,
+        nm_bytes,
+    );
+
+    let home = work.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let paths = resolve_shelf_paths_in_table(&table, home.to_str().expect("utf8"), host).expect("paths");
+
+    // Literal unpacker that invokes `tar -xJf` WITHOUT `--wildcards` (modeling BusyBox tar or
+    // symlink targets whose name does not share the `.so*` prefix).
+    let mut unpacker = CountingUnpacker::new(|archive_path, stage_dir, members| {
+        #[cfg(target_os = "macos")]
+        let tar_bin = "/usr/bin/tar";
+        #[cfg(not(target_os = "macos"))]
+        let tar_bin = "tar";
+        #[expect(clippy::disallowed_methods, reason = "test exercises literal tar extraction without wildcards")]
+        let status = std::process::Command::new(tar_bin)
+            .current_dir(stage_dir)
+            .args(["-xJf"])
+            .arg(archive_path)
+            .args(["-C"])
+            .arg(stage_dir)
+            .arg("--strip-components=1")
+            .args(members)
+            .status()
+            .map_err(|e| std::format!("spawn tar: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::format!("literal tar exited with {status}"))
+        }
+    });
+    let mut fetcher = BytesFetcher::new(archive_bytes.clone(), 256);
+
+    let outcome = ensure_shelf_with(
+        &table,
+        &paths,
+        ShelfMode::Online,
+        &mut fetcher,
+        &mut unpacker,
+        blaze_own::testing::heap(),
+    )
+    .expect("literal unpacker + symlink closure resolver must succeed");
+
+    assert_eq!(
+        outcome,
+        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: archive_bytes.len() as u64 }
+    );
+    // Initial extract + 2 symlink hops (`libclang.so.23.1`, then `libclang.so.23.1.4`).
+    assert_eq!(unpacker.calls, 3, "expected 1 initial unpack + 2 symlink resolution hops");
+    let shelf_dir = Path::new(&paths.dir);
+    assert_eq!(shelf_complete(shelf_dir, Sysroot::LinuxHost), Ok(()));
+    assert_eq!(fs::read(shelf_dir.join("lib/libclang.so")).expect("read libclang.so"), libclang_bytes);
+    assert_no_leftover_temps(Path::new(&paths.root));
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+/// Security & boundedness proof: symlinks escaping the staging root or forming a cycle are
+/// refused loudly with `ClangShelfError::Unpack` and leave zero partial/staging directories.
+#[cfg(unix)]
+#[test]
+fn escaping_symlink_and_symlink_cycle_are_refused_and_cleaned_up() {
+    let host = "x86_64-unknown-linux-gnu";
+    let archive_top = "LLVM-23.1.4-Linux-X64";
+    let archive_bytes = b"synthetic-archive-for-symlink-guards";
+    let clang_bytes = b"clang-23";
+    let lld_bytes = b"lld";
+    let ar_bytes = b"ar";
+    let nm_bytes = b"nm";
+    let table = build_synthetic_linux_pin_table(
+        host,
+        archive_top,
+        archive_bytes,
+        clang_bytes,
+        lld_bytes,
+        ar_bytes,
+        nm_bytes,
+    );
+
+    // 1. Escaping relative symlink (`lib/libclang.so -> ../../etc/passwd`).
+    let home_escape = fresh_temp_dir("symlink-escape");
+    let paths_escape =
+        resolve_shelf_paths_in_table(&table, home_escape.to_str().expect("utf8"), host).expect("paths");
+    let mut fetcher = BytesFetcher::new(archive_bytes.to_vec(), 32);
+    let mut unpacker = CountingUnpacker::new(|_, stage, _| {
+        fs::create_dir_all(stage.join("lib")).expect("lib");
+        std::os::unix::fs::symlink("../../nonexistent-outside-root", stage.join("lib/libclang.so"))
+            .expect("escape symlink");
+        Ok(())
+    });
+    let err = ensure_shelf_with(
+        &table,
+        &paths_escape,
+        ShelfMode::Online,
+        &mut fetcher,
+        &mut unpacker,
+        blaze_own::testing::heap(),
+    )
+    .expect_err("escaping symlink must be refused");
+    assert!(matches!(err, ClangShelfError::Unpack { ref detail, .. } if detail.contains("escapes")), "{err}");
+    assert!(!Path::new(&paths_escape.dir).exists());
+    assert_no_leftover_temps(Path::new(&paths_escape.root));
+    let _ = fs::remove_dir_all(&home_escape);
+
+    // 2. Symlink cycle (`lib/libclang.so -> libclang.so.23.1` and `lib/libclang.so.23.1 -> libclang.so`).
+    let home_cycle = fresh_temp_dir("symlink-cycle");
+    let paths_cycle =
+        resolve_shelf_paths_in_table(&table, home_cycle.to_str().expect("utf8"), host).expect("paths");
+    let mut fetcher2 = BytesFetcher::new(archive_bytes.to_vec(), 32);
+    let mut unpacker2 = CountingUnpacker::new(|_, stage, _| {
+        fs::create_dir_all(stage.join("lib")).expect("lib");
+        std::os::unix::fs::symlink("libclang.so.23.1", stage.join("lib/libclang.so")).expect("link a");
+        std::os::unix::fs::symlink("libclang.so", stage.join("lib/libclang.so.23.1")).expect("link b");
+        Ok(())
+    });
+    let err2 = ensure_shelf_with(
+        &table,
+        &paths_cycle,
+        ShelfMode::Online,
+        &mut fetcher2,
+        &mut unpacker2,
+        blaze_own::testing::heap(),
+    )
+    .expect_err("symlink cycle must be refused");
+    assert!(matches!(err2, ClangShelfError::Unpack { ref detail, .. } if detail.contains("cycle")), "{err2}");
+    assert!(!Path::new(&paths_cycle.dir).exists());
+    assert_no_leftover_temps(Path::new(&paths_cycle.root));
+    let _ = fs::remove_dir_all(&home_cycle);
+}
