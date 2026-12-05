@@ -1354,12 +1354,11 @@ pub(crate) fn draw_nonce(rng: &mut bstd::rng::Rng, plant: NoncePlant) -> u64 {
 impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
     /// Attaches a live streaming Remote CAS handle (`--remote-cache` / `BLAZE_REMOTE_CACHE`) to
     /// hydrate local misses (respecting the `BLZBLM01` Bloom Have-Index) and track delta puts.
-    pub(crate) fn with_remote_cas(
-        mut self,
+    pub(crate) fn set_remote_cas(
+        &mut self,
         remote_cas: Option<&'r dyn remote_cas_client::RemoteCasHandle>,
-    ) -> Self {
+    ) {
         self.remote_cas = remote_cas;
-        self
     }
 
     /// Returns `true` when a live streaming Remote CAS session is attached to this store.

@@ -5548,8 +5548,8 @@ fn checking<'f, 's: 'f>(
         remote_cas.before_plan(cx, fs, &opened.lent, frame)?;
         phases.mark_cx(cx, "remote CAS boot seed & bloom", frame);
     }
-    let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, origin, phases.clock().clone(), err, erased.handle())?
-        .with_remote_cas(remote_cas);
+    let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, origin, phases.clock().clone(), err, erased.handle())?;
+    store.set_remote_cas(remote_cas);
     if !store_reused {
         phases.mark_cx(cx, "store open", frame);
     }
@@ -7862,6 +7862,7 @@ fn checking<'f, 's: 'f>(
         Ok(blaze_own::Box::new_in((finished.causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, macro_modules, (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, leaf_set_changed, remote_cas_green), heap.alloc()))
     })?;
     // Nothing read in place outlives the store's borrow of its `Lent` (engine_records.rs).
+    drop(view_slot);
     drop(read);
     #[cfg(test)]
     let store_mapped_all = store.did_map_all();
