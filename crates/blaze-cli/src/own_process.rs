@@ -53,7 +53,9 @@ use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::body_ids::{BodyIds, Form};
-use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryError, TierName, export_machine};
+#[cfg(test)]
+use blaze_ladder::code_records::CodeStore;
+use blaze_ladder::code_records::{Builder, CodeKey, EntryError, TierName, export_machine};
 use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
 use blaze_ladder::run::special::EntryForm;
 use blaze_launch::Slot;

@@ -43,6 +43,7 @@ use crate::{CapturePair, CliError, engine_start, rpc_execute_request};
 const TURN_MARKER: &str = "__BLAZE_REPL_TURN_START_7F3A9C__";
 const VALUE_MARKER: &str = "__BLAZE_REPL_VALUE_7F3A9C__:";
 
+#[derive(Clone, Copy)]
 enum Ignore {
     CleanupCell,
     CleanupSessionDir,
