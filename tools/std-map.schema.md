@@ -1,8 +1,8 @@
 # tools/std-map.json
 
 What each item of Rust's `std` and `alloc` that blaze's crates use becomes on bstd and
-blaze-own: one table, read by the `ambient` ratchet's rules, the `.clippy.toml` bans and the
-`tobstd` translator (`scripts/src/bin/tobstd.rs`). JSON with no comments; this file is its
+blaze-own: one table, read by the `ambient` ratchet's rules, the `.clippy.toml` bans and
+`blaze codemod` / `crates/blaze-bstd-convert`. JSON with no comments; this file is its
 schema. Rows are sorted by `sites`, most first (a row with `sites: null` last), then by `written`.
 
 The top level is an object:

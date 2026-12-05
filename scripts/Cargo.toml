@@ -27,7 +27,7 @@ blaze-sha256.workspace = true
 blaze-hash.workspace = true
 # Hex, its one home: digests named in hex, a git source's commit, `%XX` and `\xNN` escapes.
 blaze-hex.workspace = true
-# `Shown` and text writers (`ambient`, `fmts`, `tobstd`, `toshow`).
+# `Shown` and text writers (`ambient`, `fmts`).
 blaze-text.workspace = true
 # Allocator handles and collections (`blaze-own`).
 blaze-own = { workspace = true, features = ["std"] }

@@ -3,7 +3,7 @@ status: plan
 summary: "One core, dual front door (the Bun arc for Rust): one #![no_std] zero-third-party-dep battery core shared by ordinary Rust editions (std) and edition blaze-2026.11 (bstd), thin bstd::bridge adapters (StdHeap), a single declarative battery registry driving blaze::prefer_bstd_battery and LLM-first diagnostics, and a 4-stage progressive migration ladder."
 date: 2026-12-03
 phase: partial
-built: [crates/blaze-std, crates/blaze-unit-graph/src/implicit.rs, crates/edition/src/lib.rs, crates/blaze-lint, crates/blaze-lint-defs/src/ready.rs, crates/blaze-lint-defs/src/batteries.rs, crates/blaze-lint/src/rules/prefer_bstd_battery.rs, tools/std-map.json, scripts/src/bin/tobstd.rs]
+built: [crates/blaze-std, crates/blaze-unit-graph/src/implicit.rs, crates/edition/src/lib.rs, crates/blaze-lint, crates/blaze-lint-defs/src/ready.rs, crates/blaze-lint-defs/src/batteries.rs, crates/blaze-lint/src/rules/prefer_bstd_battery.rs, tools/std-map.json, crates/blaze-bstd-convert, crates/blaze-codemod]
 unbuilt: [crates/blaze-std/src/bridge]
 ---
 # std and bstd: one core, dual front door
@@ -54,7 +54,7 @@ Both front doors execute the exact same audited `#![no_std]` code.
     (`indexed_slice_loop`, `zip_truncating`, `shared_lock`, `pointer_chasing_collection`,
     `alloc_in_loop`, `compile_in_loop`, `collect_then_iter`, `fmt_idiom`, `string_dispatch`).
   - The `std` → `bstd` mapping table (`tools/std-map.json`, schema in `tools/std-map.schema.md`)
-    and automated translator (`scripts/src/bin/tobstd.rs`).
+    and automated converter/codemod crates (`crates/blaze-bstd-convert`, `crates/blaze-codemod`).
 - **Not built:**
   - Compiler-bundled `bstd` injection into ordinary Rust editions' extern prelude (extending
     `crates/blaze-unit-graph/src/implicit.rs` and toolchain shipping S5d).
@@ -266,8 +266,8 @@ Every workspace moves at its own pace with zero flag-day rewrites:
 ### Automated rewriter (`blaze codemod std-to-bstd`)
 
 Transitioning a crate from Stage 2 to Stage 3 uses the single mapping table in `tools/std-map.json`
-(documented in `tools/std-map.schema.md`), extending the existing translator in
-`scripts/src/bin/tobstd.rs` with `astlog` syntax rewrites grouped by the table's exact classes:
+(documented in `tools/std-map.schema.md`), driven by `crates/blaze-bstd-convert` and
+`crates/blaze-codemod` with `astlog` syntax rewrites grouped by the table's exact classes:
 
 - **`rename` & `add-arg`**: mechanical syntax rewrite (`std::mem::swap` → `core::mem::swap`,
   `Vec::new()` → `Vec::new_in(alloc)`, `format!` → `format_in!(alloc, ..)`).
@@ -284,8 +284,8 @@ Transitioning a crate from Stage 2 to Stage 3 uses the single mapping table in `
 | 1 | `#![no_std]` battery core (`bstd::*` across formats, compression, crypto, search, protocols, data, CLI, Git, sim) | **Built** (continuously grown via dogfooding) | `crates/blaze-std` and `blaze-*` leaf crates |
 | 2 | Edition dispatch (`std_crate() == "bstd"`) & toolchain `Sysroot.bstd` model | **Built** | `crates/edition/src/lib.rs`, `crates/blaze-unit-graph/src/implicit.rs` |
 | 3 | Modernization lints & `blaze::std_use` readiness switches | **Built** | `crates/blaze-lint`, `crates/blaze-lint-defs/src/ready.rs` |
-| 4 | `std` → `bstd` item map & prototype translator | **Built** | `tools/std-map.json`, `scripts/src/bin/tobstd.rs` |
+| 4 | `std` → `bstd` item map & native converter | **Built** | `tools/std-map.json`, `crates/blaze-bstd-convert`, `crates/blaze-codemod` |
 | 5 | Declarative battery registry + `blaze::prefer_bstd_battery` lex-time lint + structured `tab`/JSON output | **Next** | `crates/blaze-lint-defs/src/batteries.rs`, `crates/blaze-lint/src/rules/prefer_bstd_battery.rs` |
 | 6 | Thin `bstd::bridge` (`StdHeap` behind opt-in `std-bridge` feature + subsystem boundary helpers) | **Next** | `crates/blaze-std/src/bridge` |
 | 7 | Compiler-bundled `bstd` exposed in ordinary Rust editions' extern prelude + toolchain shipping (S5d) | **Next** | `crates/blaze-unit-graph/src/implicit.rs`, `crates/blaze-toolchain` |
-| 8 | `blaze codemod std-to-bstd` CLI subcommand over `tools/std-map.json` + `astlog` | **Planned** | unifies `scripts/src/bin/tobstd.rs` into `blaze` CLI |
+| 8 | `blaze codemod std-to-bstd` CLI subcommand over `tools/std-map.json` + `astlog` | **Planned** | unifies `crates/blaze-bstd-convert` into `blaze codemod` |
