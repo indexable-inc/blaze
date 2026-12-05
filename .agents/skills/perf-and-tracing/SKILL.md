@@ -207,6 +207,32 @@ dependency (an item's exact inputs, an atomic commit/generation flip, or a user-
 summary), and confirm in `.blaze/profile.txt` spans that IO/network waits overlap CPU busy time
 instead of stacking sequentially.
 
+## author-lints-vs-optimizer (rule 103)
+
+**3-Layer "Author/Lints vs Optimizer" Contract:** Keep strict ownership boundaries between source
+authoring/checking, deterministic abstraction erasure, and silicon lowering: (1) **Author +
+types/lints own layout, effects, and algorithms:** express data layout (`#[repr(soa)]`, `Soa<C>`,
+`Buckets`, `Lists`, `BitCol`), purity and effects (`#[blaze::pure]`, explicit `using` capabilities,
+`#![blaze::sans_io]`), explicit allocation (`using alloc: Alloc<'_>`, `region`), and algorithmic
+complexity directly in source and types. Never ask the optimizer to guess data layout or rescue bad
+imperative code — enforce layout, effect, allocation, and algorithmic discipline at check time via
+types and deny-by-default lints (`type-then-lint-then-rule`), and surface hot optimization blockers
+via PGO-guided diagnostics (`blaze-lint::pgo`, `pgo-by-default`) instead of adding slow, brittle
+heuristic heroics to the optimizer. (2) **Write high-level functional composition; the optimizer
+guarantees zero cost:** prefer pure, high-level expressions (`.iter().map`/`.filter`/`.fold`,
+`zip_exact`, associative `reduce`, `machine`, `#[repr(wire)]`, `Soa`+`Idx` transforms;
+`sans-io-cores`) whose abstraction the optimizer deterministically erases — `defunc`, inlining,
+SROA, `PURE` hoisting, `stream_fusion`, `bce_hoist`, and TCO — down to the same tight IR as
+hand-lowered scalar code. When high-level functional code fails to erase cleanly, fix the
+deterministic erasure pass in the optimizer rather than regressing first-party code to brittle
+hand-unrolled imperative loops (`own-the-language`). (3) **Optimizer alone owns silicon lowering:**
+register allocation, SIMD/GPU vector width (`NEON`/`SVE`/`SME2`/`AVX`), loop unrolling, and
+instruction scheduling belong in the compiler (`blaze-lir` / `blaze-emit`), not hand-tuned in user
+code (outside isolated hardware-floor `bstd`/driver escape hatches where no portable abstraction
+exists, `hardware-floor-bstd`). Keep automatic layout/allocation rescue passes (auto-SoA,
+heap-to-stack) cheap and bounded strictly as a safety net for third-party `crates.io` code — never
+as a crutch for first-party code.
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 ## Hot-leaf SOTA checklist (hit >100% of C on attempt #1)
