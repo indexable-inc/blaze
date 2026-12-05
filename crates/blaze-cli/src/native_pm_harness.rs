@@ -2216,6 +2216,7 @@ pub fn make_item() {}
             body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
             status: crate::engine_status::Asking::NONE,
             origin: None,
+            remote_cas: None,
             names_oracle: crate::engine_names::NamesOracle::Off,
             driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,

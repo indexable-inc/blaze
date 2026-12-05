@@ -55,21 +55,106 @@ case "$(blaze --version 2>/dev/null || true)" in
 esac
 
 pkg=$("$here/bins.sh" --package "$job")
-bins=$("$here/bins.sh" "$job")
-fresh="$dir.new"
-rm -rf "$fresh"
-mkdir -p "$fresh"
-total_start=$(date +%s)
+bins_arr=()
 while IFS= read -r name; do
   [ -n "$name" ] || continue
-  t0=$(date +%s)
-  if ! run_bounded 1800 blaze build "$aot_flag" ${extra_flags[@]+"${extra_flags[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
-    die "blaze build $aot_flag -p $pkg --bin $name failed"
+  bins_arr+=("$name")
+done <<< "$("$here/bins.sh" "$job")"
+
+[ "${#bins_arr[@]}" -gt 0 ] || die "bins.sh $job returned no binaries"
+
+# Determine bounded parallel build jobs for Stage 2 (after Stage 1 warms shared `scripts` deps once).
+cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+default_jobs=$(( cores / 2 ))
+if [ "$default_jobs" -lt 2 ]; then default_jobs=2; fi
+if [ "$default_jobs" -gt 4 ]; then default_jobs=4; fi
+max_jobs="${BLAZE_SCRIPT_BUILD_JOBS:-$default_jobs}"
+if [ "$max_jobs" -lt 1 ]; then max_jobs=1; fi
+
+workers_flag=()
+if [ "$max_jobs" -gt 1 ] && blaze build --help 2>&1 | grep -q -- '--workers'; then
+  per_job_workers=$(( cores / max_jobs ))
+  if [ "$per_job_workers" -lt 1 ]; then per_job_workers=1; fi
+  workers_flag=(--workers "$per_job_workers")
+fi
+
+fresh="$dir.new"
+log_dir="$dir.logs"
+rm -rf "$fresh" "$log_dir"
+mkdir -p "$fresh" "$log_dir"
+trap 'rm -rf "$log_dir"' EXIT
+
+build_one() {
+  local name=$1
+  local use_worker_cap=$2
+  local t0 t1
+  local wargs=()
+  if [ "$use_worker_cap" = "true" ] && [ "${#workers_flag[@]}" -gt 0 ]; then
+    wargs=("${workers_flag[@]}")
   fi
-  [ -x "$fresh/$name" ] || die "blaze build $aot_flag produced no executable at $fresh/$name"
+  t0=$(date +%s)
+  if ! run_bounded 1800 blaze build "$aot_flag" ${wargs[@]+"${wargs[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p "$pkg" --bin "$name" -o "$fresh/$name"; then
+    echo "build.sh: blaze build $aot_flag -p $pkg --bin $name failed" >&2
+    return 1
+  fi
+  if [ ! -x "$fresh/$name" ]; then
+    echo "build.sh: blaze build $aot_flag produced no executable at $fresh/$name" >&2
+    return 1
+  fi
   t1=$(date +%s)
   echo "build.sh: built $pkg::$name in $((t1 - t0))s"
-done <<< "$bins"
+}
+
+total_start=$(date +%s)
+
+# Stage 1: build the first script serially so shared `$pkg` dependencies warm ~/.blaze/store once.
+first_bin="${bins_arr[0]}"
+build_one "$first_bin" "false" || die "blaze build $aot_flag -p $pkg --bin $first_bin failed"
+
+# Stage 2: fan out remaining scripts with bounded parallel jobs against the warmed store.
+if [ "${#bins_arr[@]}" -gt 1 ]; then
+  if [ "$max_jobs" -le 1 ]; then
+    for ((i = 1; i < ${#bins_arr[@]}; i++)); do
+      name="${bins_arr[$i]}"
+      build_one "$name" "false" || die "blaze build $aot_flag -p $pkg --bin $name failed"
+    done
+  else
+    echo "build.sh: building remaining $(( ${#bins_arr[@]} - 1 )) script(s) with max_jobs=${max_jobs} (cores=${cores})"
+    pids=()
+    names=()
+    failed_bin=""
+    reap_batch() {
+      local idx pid bname
+      for ((idx = 0; idx < ${#pids[@]}; idx++)); do
+        pid="${pids[$idx]}"
+        bname="${names[$idx]}"
+        if ! wait "$pid"; then
+          failed_bin="$bname"
+        fi
+        cat "$log_dir/$bname.log" 2>/dev/null || true
+      done
+      pids=()
+      names=()
+      if [ -n "$failed_bin" ]; then
+        die "blaze build $aot_flag -p $pkg --bin $failed_bin failed"
+      fi
+    }
+    for ((i = 1; i < ${#bins_arr[@]}; i++)); do
+      name="${bins_arr[$i]}"
+      (
+        build_one "$name" "true"
+      ) > "$log_dir/$name.log" 2>&1 &
+      pids+=("$!")
+      names+=("$name")
+      if [ "${#pids[@]}" -ge "$max_jobs" ]; then
+        reap_batch
+      fi
+    done
+    if [ "${#pids[@]}" -gt 0 ]; then
+      reap_batch
+    fi
+  fi
+fi
 total_end=$(date +%s)
 echo "$key" > "$fresh/KEY"
 rm -rf "$dir"

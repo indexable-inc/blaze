@@ -38,6 +38,9 @@ inputs:
   cache-scope:
     description: optional suffix appended to primary store-cache-key to avoid parallel job save collisions
     default: ""
+  affected-packages:
+    description: optional space-separated affected workspace package names to scope need-clang auto-detection
+    default: ""
 outputs:
   store-cache-key:
     description: exact cache key for saving ~/.blaze incremental store directories at job end
@@ -79,6 +82,7 @@ runs:
         INPUT_NEED_CLANG: ${{ inputs.need-clang }}
         INPUT_MANIFEST_PATH: ${{ inputs.manifest-path }}
         INPUT_CACHE_SCOPE: ${{ inputs.cache-scope }}
+        INPUT_AFFECTED_PACKAGES: ${{ inputs.affected-packages }}
       run: |
         set -euo pipefail
         out=$("$GITHUB_ACTION_PATH/resolve.sh")
@@ -179,10 +183,10 @@ runs:
           ${{ steps.resolve.outputs.store-any-prefix }}
 
     # Cache 4: immutable warmed stdlib seed (~2s restore on cold store miss instead of 78s warm-toolchain).
-    # Only restored when store-cache completely missed so we never overlay an existing store generation.
+    # Only restored when store-cache is enabled and completely missed so we never overlay an existing store generation or self-hosted NVMe store.
     - name: restore immutable warmed stdlib seed
       id: warm-stdlib-cache
-      if: inputs.warm-toolchain == 'true' && steps.store-cache.outputs.cache-matched-key == ''
+      if: inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && runner.environment != 'self-hosted' && steps.store-cache.outputs.cache-matched-key == ''
       uses: actions/cache/restore@v6
       with:
         path: |
@@ -206,7 +210,7 @@ runs:
 
     # Immediately save clean stdlib-only seed before any repo build runs so future cold branches hit in ~2s.
     - name: save immutable warmed stdlib seed
-      if: inputs.warm-toolchain == 'true' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
+      if: inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && runner.environment != 'self-hosted' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
       uses: actions/cache/save@v6
       with:
         path: |

@@ -1063,6 +1063,7 @@ pub struct CommandStore<'m, 'r, D: Driver, S: Sharing = ToolchainCrates> {
     /// in the store's allocator: named by the toolchain's root at the answer's save.
     toolchain_records: std::vec::Vec<Key, StoreAlloc>,
     remote: Option<Remote<'r>>,
+    remote_cas: Option<&'r dyn remote_cas_client::RemoteCasHandle>,
     mapped_all: bool,
     /// The open's time, for the profile and `--stats`.
     open_ns: u64,
@@ -1096,7 +1097,7 @@ impl<'m, 'r, D: Driver> CommandStore<'m, 'r, D, ToolchainCrates> {
             err.line(cx, format_args!("blaze: the store under the home's .blaze/{} names {named} segments, past {most}: its compaction is behind", plain_place::STORE_DIR))?;
         }
         // A trusted builder's blaze writes the public class `PUBLIC` whoever calls ([`TRUSTED_BUILDER`]).
-        Ok(CommandStore { place: PlainPlace::new(lent, public_writer || TRUSTED_BUILDER), sharing: ToolchainCrates::new(), toolchain: std::vec::Vec::new_in(Global), toolchain_records: std::vec::Vec::new_in(*lent.alloc()), remote, mapped_all: false, open_ns })
+        Ok(CommandStore { place: PlainPlace::new(lent, public_writer || TRUSTED_BUILDER), sharing: ToolchainCrates::new(), toolchain: std::vec::Vec::new_in(Global), toolchain_records: std::vec::Vec::new_in(*lent.alloc()), remote, remote_cas: None, mapped_all: false, open_ns })
     }
 }
 
@@ -1350,7 +1351,39 @@ pub(crate) fn draw_nonce(rng: &mut bstd::rng::Rng, plant: NoncePlant) -> u64 {
     }
 }
 
-impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
+impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
+    /// Attaches a live streaming Remote CAS handle (`--remote-cache` / `BLAZE_REMOTE_CACHE`) to
+    /// hydrate local misses (respecting the `BLZBLM01` Bloom Have-Index) and track delta puts.
+    pub(crate) fn with_remote_cas(
+        mut self,
+        remote_cas: Option<&'r dyn remote_cas_client::RemoteCasHandle>,
+    ) -> Self {
+        self.remote_cas = remote_cas;
+        self
+    }
+
+    /// Returns `true` when a live streaming Remote CAS session is attached to this store.
+    #[inline]
+    pub(crate) fn has_remote_cas(&self) -> bool {
+        self.remote_cas.is_some()
+    }
+
+    fn note_remote_cas_produced(&self, key: Key, parts: &[&[u8]]) {
+        let Some(remote_cas) = self.remote_cas else {
+            return;
+        };
+        let mut hasher = blaze_ids::b3::Hasher::new();
+        let mut byte_len = 0u64;
+        for part in parts {
+            hasher.update(part);
+            byte_len = byte_len.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
+        }
+        let digest = hasher.finalize();
+        if digest == key.0.0 {
+            remote_cas.note_produced(key.0.0, byte_len);
+        }
+    }
+
     /// The keys the root `name` names, in place (32 bytes each, in order): `None` when there
     /// is no root of that name (engine_answer.rs reads the engine's stored answer by it).
     pub fn named(&self, name: &str) -> Result<Option<&'m [u8]>, CliError> {
@@ -1388,60 +1421,75 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
         self.mapped_all
     }
 
-    /// Fetches `key` from `self.remote` (if configured), writes it into `self.place`, and
-    /// optionally copies the fetched bytes into `into` without lending from the arena.
-    fn fetch_remote(&mut self, cx: &Cx, key: Key, into: Option<&mut Bytes>) -> Result<bool, CliError> {
-        let Some(remote) = &mut self.remote else { return Ok(false) };
-        let began = remote.now_ns();
-        let clock = remote.clock.clone();
-        let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
-        // A batch of one key: the request asks one record at a time (blaze-drive's `Get`).
-        // `BatchError` is only a batch past `keys_most` or one begun mid-batch: neither can be.
-        let fetched = match &remote.named.at {
-            OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, core::slice::from_ref(&key.0), remote.alloc),
-            OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, core::slice::from_ref(&key.0), remote.alloc),
-        };
-        fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
-        let found = match remote.reader.answer(0) {
-            Answer::Found { tag, .. } => {
-                let bytes = remote.reader.found(0).unwrap_or(&[]);
-                if let Some(into) = into {
-                    into.try_extend(bytes).map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
-                }
-                // Verified once, by the read machine, up from the signed head; then kept as this
-                // home's own record (`LOCAL`, its own tag), so the next lookup is a local hit
-                // that checks nothing again.
-                self.place.put_record(key, false, tag, bytes)?;
-                remote.kept += 1;
-                remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                // The set's floor rises to the head just taken, once a command (the rollback
-                // rule: blaze-remote published/set.rs).
-                if let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
-                    && head.generation > set.seen
-                {
-                    published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
-                    remote.floored = true;
-                }
-                true
-            }
-            Answer::Absent | Answer::Pending => false,
-            Answer::Unfetched(why) => {
-                remote.say(cx, key, &why)?;
-                false
-            }
-        };
+    /// Fetches `key` from `self.remote` or `self.remote_cas` (if configured), writes it into
+    /// `self.place`, and optionally copies the fetched bytes into `into` without lending from the arena.
+    fn fetch_remote(&mut self, cx: &Cx, key: Key, mut into: Option<&mut Bytes>) -> Result<bool, CliError> {
         if let Some(remote) = &mut self.remote {
+            let began = remote.now_ns();
+            let clock = remote.clock.clone();
+            let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
+            // A batch of one key: the request asks one record at a time (blaze-drive's `Get`).
+            // `BatchError` is only a batch past `keys_most` or one begun mid-batch: neither can be.
+            let fetched = match &remote.named.at {
+                OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, core::slice::from_ref(&key.0), remote.alloc),
+                OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, core::slice::from_ref(&key.0), remote.alloc),
+            };
+            fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
+            let found = match remote.reader.answer(0) {
+                Answer::Found { tag, .. } => {
+                    let bytes = remote.reader.found(0).unwrap_or(&[]);
+                    if let Some(ref mut buf) = into {
+                        buf.try_extend(bytes).map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
+                    }
+                    // Verified once, by the read machine, up from the signed head; then kept as this
+                    // home's own record (`LOCAL`, its own tag), so the next lookup is a local hit
+                    // that checks nothing again.
+                    self.place.put_record(key, false, tag, bytes)?;
+                    remote.kept += 1;
+                    remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    // The set's floor rises to the head just taken, once a command (the rollback
+                    // rule: blaze-remote published/set.rs).
+                    if let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
+                        && head.generation > set.seen
+                    {
+                        published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
+                        remote.floored = true;
+                    }
+                    true
+                }
+                Answer::Absent | Answer::Pending => false,
+                Answer::Unfetched(why) => {
+                    remote.say(cx, key, &why)?;
+                    false
+                }
+            };
             remote.spent_ns += remote.now_ns().saturating_sub(began);
+            if found {
+                return Ok(true);
+            }
         }
-        Ok(found)
+        if let Some(remote_cas) = self.remote_cas {
+            let now_ms = self.place.lent().wall_ns() / 1_000_000;
+            let mut sink = remote_cas_client::LentCasRecordSink::new(self.place.lent());
+            if remote_cas.pull_miss(key.0.0, &mut sink, now_ms)? {
+                if let Some(buf) = into
+                    && let Some(copied) = self.place.with_bytes(key, |bytes| buf.try_extend(bytes))?
+                {
+                    copied.map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Batched remote prefetch: filters out already-local keys, deduplicates, chunks into
     /// batches of up to `Limits::PUBLISHED.keys_most` (4096), fetches each chunk in a single
-    /// `blaze_remote::read::fetch` call, verifies and stores each found record locally, and
-    /// updates remote counters and rollback floor. Returns the number of newly fetched records.
+    /// `blaze_remote::read::fetch` call (and/or 1-RTT `BLZBAT01` Remote CAS batch respecting
+    /// `BLZBLM01`), verifies and stores each found record locally, and updates remote counters
+    /// and rollback floor. Returns the number of newly fetched records.
     pub fn prefetch_remote(&mut self, cx: &Cx, keys: &[Key]) -> Result<u32, CliError> {
-        if self.remote.is_none() || keys.is_empty() {
+        if (self.remote.is_none() && self.remote_cas.is_none()) || keys.is_empty() {
             return Ok(0);
         }
         let _cx = cx.span("store: batched remote prefetch");
@@ -1461,42 +1509,58 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
         let chunk_cap = usize::try_from(Limits::PUBLISHED.keys_most).unwrap_or(4096).max(1);
         let mut fetched_total: u32 = 0;
 
-        for chunk in missing.chunks(chunk_cap) {
-            let Some(remote) = &mut self.remote else { break };
-            let began = remote.now_ns();
-            let clock = remote.clock.clone();
-            let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
-            let fetched = match &remote.named.at {
-                OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, chunk, remote.alloc),
-                OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, chunk, remote.alloc),
-            };
-            fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
+        if self.remote.is_some() {
+            for chunk in missing.chunks(chunk_cap) {
+                let Some(remote) = &mut self.remote else { break };
+                let began = remote.now_ns();
+                let clock = remote.clock.clone();
+                let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
+                let fetched = match &remote.named.at {
+                    OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, chunk, remote.alloc),
+                    OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, chunk, remote.alloc),
+                };
+                fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
 
-            let mut any_found = false;
-            for (idx, &id) in chunk.iter().enumerate() {
-                match remote.reader.answer(idx) {
-                    Answer::Found { tag, .. } => {
-                        let bytes = remote.reader.found(idx).unwrap_or(&[]);
-                        self.place.put_record(Key(id), false, tag, bytes)?;
-                        remote.kept += 1;
-                        remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                        fetched_total = fetched_total.saturating_add(1);
-                        any_found = true;
-                    }
-                    Answer::Absent | Answer::Pending => {}
-                    Answer::Unfetched(why) => {
-                        remote.say(cx, Key(id), &why)?;
+                let mut any_found = false;
+                for (idx, &id) in chunk.iter().enumerate() {
+                    match remote.reader.answer(idx) {
+                        Answer::Found { tag, .. } => {
+                            let bytes = remote.reader.found(idx).unwrap_or(&[]);
+                            self.place.put_record(Key(id), false, tag, bytes)?;
+                            remote.kept += 1;
+                            remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                            fetched_total = fetched_total.saturating_add(1);
+                            any_found = true;
+                        }
+                        Answer::Absent | Answer::Pending => {}
+                        Answer::Unfetched(why) => {
+                            remote.say(cx, Key(id), &why)?;
+                        }
                     }
                 }
+                if any_found
+                    && let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
+                    && head.generation > set.seen
+                {
+                    published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
+                    remote.floored = true;
+                }
+                remote.spent_ns += remote.now_ns().saturating_sub(began);
             }
-            if any_found
-                && let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
-                && head.generation > set.seen
-            {
-                published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
-                remote.floored = true;
+        }
+        if let Some(remote_cas) = self.remote_cas {
+            let mut cas_keys: std::vec::Vec<[u8; 32], StoreAlloc> = std::vec::Vec::with_capacity_in(missing.len(), alloc);
+            for &id in missing.iter() {
+                if !self.place.contains(Key(id))? {
+                    cas_keys.push(id.0);
+                }
             }
-            remote.spent_ns += remote.now_ns().saturating_sub(began);
+            if !cas_keys.is_empty() {
+                let now_ms = self.place.lent().wall_ns() / 1_000_000;
+                let mut sink = remote_cas_client::LentCasRecordSink::new(self.place.lent());
+                let pulled = remote_cas.pull_misses(cas_keys.as_slice(), &mut sink, now_ms)?;
+                fetched_total = fetched_total.saturating_add(pulled);
+            }
         }
         Ok(fetched_total)
     }
@@ -1568,7 +1632,10 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
     pub fn put_local(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
         let par = CxPar::new(cx);
         match self.place.put_parts_par(key, false, &[bytes], &par) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.note_remote_cas_produced(key, &[bytes]);
+                Ok(())
+            }
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
                 let clash = Clash::of(held.map(|held| held.bytes), bytes);
@@ -1683,7 +1750,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         let public = self.place.is_public_writer() && self.sharing.all_names_public(parts);
         let par = CxPar::new(cx);
         match self.place.put_parts_par(key, public, parts, &par) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.note_remote_cas_produced(key, parts);
+                Ok(())
+            }
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
                 // A refusal alone joins the parts, to name the first differing byte.
@@ -1702,7 +1772,12 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         let public = self.place.is_public_writer() && self.sharing.all_names_public(owner);
         let par = CxPar::new(cx);
         match self.place.put_record_par(key, public, tag, bytes, &par) {
-            Ok(put) => Ok(put),
+            Ok(put) => {
+                if put == blaze_keyed::store::Put::Written {
+                    self.note_remote_cas_produced(key, &[bytes]);
+                }
+                Ok(put)
+            }
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
                 let clash = Clash::of(held.map(|held| held.bytes), bytes);

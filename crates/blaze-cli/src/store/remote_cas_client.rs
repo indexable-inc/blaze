@@ -17,6 +17,7 @@
 //!   `ACTIONS_ID_TOKEN_REQUEST_URL` / `ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
 
 use core::alloc::Allocator;
+use core::cell::RefCell;
 #[cfg(feature = "fetch")]
 use core::time::Duration;
 
@@ -24,30 +25,55 @@ use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, Namespace as CasNamespace};
 use blaze_core::Driver;
 use blaze_fetch::remote_cas::{
-    BatchItemStatus, BatchPushItem, DEFAULT_MAX_RECORD_BYTES, FixedOrgId, HAVE_INDEX_PATH_SUFFIX,
-    KeyResolution, MAX_AUTH_HEADER_BYTES, MAX_BATCH_PAYLOAD_BYTES, MAX_OIDC_JWT_BYTES,
+    BatchItemStatus, BatchPushItem, BatchRespItem, DEFAULT_FLUSH_WINDOW_MS,
+    DEFAULT_MAX_RECORD_BYTES, FixedOrgId, HAVE_INDEX_PATH_SUFFIX, KeyResolution,
+    MAX_AUTH_HEADER_BYTES, MAX_BATCH_KEYS, MAX_BATCH_PAYLOAD_BYTES, MAX_OIDC_JWT_BYTES,
     MAX_URL_BYTES, PUBLIC_CDN_HAVE_INDEX_URL, ProducedRecord, PushAuth, PushBatchAck,
     PushEnqueueOutcome, RecordNamespace, RemoteCasAction, RemoteCasError, RemoteCasStats,
     RemoteCasSync, RemoteCasSyncConfig, VerifiedRemoteRecord, decode_pull_batch_resp,
-    decode_push_batch_resp, encode_pull_batch_req, encode_push_batch_req,
+    decode_push_batch_resp, encode_pull_batch_req, encode_pull_batch_resp, encode_push_batch_req,
     format_oidc_authorization_header, verify_fetched_record,
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{Brand, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
 use blaze_text::{Put, Show, Writes};
 
 use crate::CliError;
 use crate::store::plain_place::StoreAlloc;
 
+/// Default GitHub Actions OIDC JWT audience expected by `pkg.ix.dev`.
+pub const DEFAULT_OIDC_AUDIENCE: &str = "https://pkg.ix.dev";
+
 /// Environment variable configuring the streaming Remote CAS URL when `--remote-cache` is omitted.
 pub(crate) const BLAZE_REMOTE_CACHE_VAR: &str = "BLAZE_REMOTE_CACHE";
+
+/// Environment variable naming a checkout-overlapped `BLZBAT01` branch seed pack to ingest at boot.
+pub(crate) const BLAZE_BRANCH_SEED_PACK_VAR: &str = "BLAZE_BRANCH_SEED_PACK";
+
+/// Environment variable enabling canonical `BLZBAT01` branch seed emission on green checks (`1`/`true`).
+pub(crate) const BLAZE_EMIT_BRANCH_SEED_VAR: &str = "BLAZE_EMIT_BRANCH_SEED";
+
+/// Relative path under `~/.blaze` where canonical `BATCH_KIND_PULL_RESP` branch seeds are written.
+pub(crate) const BRANCH_SEED_REL_PATH: &str = "store/branch-seed.blzbat01";
 
 /// GitHub Actions keyless OIDC token request URL environment variable.
 pub(crate) const ACTIONS_ID_TOKEN_REQUEST_URL_VAR: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
 
 /// GitHub Actions keyless OIDC bearer token environment variable.
 pub(crate) const ACTIONS_ID_TOKEN_REQUEST_TOKEN_VAR: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
+
+/// Optional GitHub Actions repo slug (`owner/repo`) for direct `BootSeedPrefetch`.
+const GITHUB_REPOSITORY_VAR: &str = "GITHUB_REPOSITORY";
+
+/// Optional explicit branch override for `BootSeedPrefetch`.
+const BLAZE_REMOTE_CACHE_SEED_BRANCH_VAR: &str = "BLAZE_REMOTE_CACHE_SEED_BRANCH";
+
+/// GitHub Actions pull-request base ref fallback for `BootSeedPrefetch`.
+const GITHUB_BASE_REF_VAR: &str = "GITHUB_BASE_REF";
+
+/// GitHub Actions current branch ref fallback for `BootSeedPrefetch`.
+const GITHUB_REF_NAME_VAR: &str = "GITHUB_REF_NAME";
 
 /// Path prefix for checkout-overlapped branch working-set seed packs (`BLZBAT01`).
 pub(crate) const BRANCH_SEED_PATH_PREFIX: &str = "/v1/cas/seed/";
@@ -56,8 +82,10 @@ pub(crate) const BRANCH_SEED_PATH_PREFIX: &str = "/v1/cas/seed/";
 const MAX_BLOOM_WIRE_BYTES: u64 = 2 * 1024 * 1024 + 64;
 
 /// Upper bound on a branch working-set `BLZBAT01` seed pack response (matches `MAX_BATCH_PAYLOAD_BYTES`).
-#[cfg(feature = "fetch")]
 const MAX_SEED_PACK_WIRE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bounded per-session key tracking capacity for delta push and branch seed emission (Rule 18).
+const MAX_TRACKED_SESSION_KEYS: usize = 4096;
 
 /// Upper bound on GitHub Actions OIDC JSON response body size (16 KiB, Rule 18).
 const MAX_OIDC_RESPONSE_BYTES: u64 = 16 * 1024;
@@ -150,10 +178,38 @@ impl RemoteCasEndpoint {
         Ok(RemoteCasEndpoint { base_url, mode })
     }
 
-    /// Formats the `BLZBLM01` Bloom Have-Index URL for this endpoint.
+    /// Extracts the scheme+authority origin (`https://host[:port]`) of `self.base_url`.
+    fn origin_str(&self) -> &str {
+        let base = self.base_url.as_str();
+        let origin_end = base
+            .find("://")
+            .and_then(|scheme_end| {
+                let rest = base.get(scheme_end + 3..)?;
+                match rest.find('/') {
+                    Some(slash) => Some(scheme_end + 3 + slash),
+                    None => Some(base.len()),
+                }
+            })
+            .unwrap_or(base.len());
+        base.get(..origin_end).unwrap_or(base)
+    }
+
+    /// Formats the `BLZBLM01` Bloom Have-Index URL for this endpoint, normalizing trailing `/v1`
+    /// and `/v1/orgs/<org>` so double-`/v1` paths (`.../v1/v1/...`) are never produced.
     pub(crate) fn have_index_url(&self) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
         let base = self.base_url.as_str();
         let mut out = FixedString::<MAX_URL_BYTES>::new();
+        if let CasMode::OrgPrivate { org_id } = self.mode {
+            let _ = out
+                .str(self.origin_str())
+                .str("/orgs/")
+                .str(org_id.as_str())
+                .str(HAVE_INDEX_PATH_SUFFIX);
+            if out.is_refused() {
+                return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
+            }
+            return Ok(out);
+        }
         if base.ends_with(HAVE_INDEX_PATH_SUFFIX) {
             if out.try_push_str(base).is_err() {
                 return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
@@ -166,7 +222,8 @@ impl RemoteCasEndpoint {
             }
             return Ok(out);
         }
-        let _ = out.str(base).str(HAVE_INDEX_PATH_SUFFIX);
+        let normalized = base.strip_suffix("/v1").unwrap_or(base);
+        let _ = out.str(normalized).str(HAVE_INDEX_PATH_SUFFIX);
         if out.is_refused() {
             return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
         }
@@ -197,17 +254,7 @@ impl RemoteCasEndpoint {
             })
             .unwrap_or(action_url.len());
         let path = action_url.get(path_start..).unwrap_or("");
-        let origin_end = base
-            .find("://")
-            .and_then(|scheme_end| {
-                let rest = base.get(scheme_end + 3..)?;
-                match rest.find('/') {
-                    Some(slash) => Some(scheme_end + 3 + slash),
-                    None => Some(base.len()),
-                }
-            })
-            .unwrap_or(base.len());
-        let origin = base.get(..origin_end).unwrap_or(base);
+        let origin = self.origin_str();
         let mut out = FixedString::<MAX_URL_BYTES>::new();
         let _ = out.str(origin).str(path);
         if out.is_refused() {
@@ -216,8 +263,9 @@ impl RemoteCasEndpoint {
         Ok(out)
     }
 
-    /// Formats the checkout-overlapped branch working-set seed URL:
-    /// `<origin>/v1/cas/seed/<owner>/<repo>/<branch>` (validating every path segment strictly).
+    /// Formats the checkout-overlapped branch working-set seed URL (validating every path segment):
+    /// - [`CasMode::OrgPrivate`]: `<origin>/orgs/<org_id>/v1/cas/seed/<repo>/<branch>` (`Route::OrgSeedGet`/`OrgSeedPut`).
+    /// - [`CasMode::PublicOss`]: `<origin>/v1/cas/seed/<owner>/<repo>/<branch>`.
     pub(crate) fn branch_seed_url(
         &self,
         owner: &str,
@@ -238,27 +286,30 @@ impl RemoteCasEndpoint {
         if !valid_seg(owner, false) || !valid_seg(repo, false) || !valid_seg(branch, true) {
             return Err(RemoteCasClientError::InvalidCacheUrl);
         }
-        let base = self.base_url.as_str();
-        let origin_end = base
-            .find("://")
-            .and_then(|scheme_end| {
-                let rest = base.get(scheme_end + 3..)?;
-                match rest.find('/') {
-                    Some(slash) => Some(scheme_end + 3 + slash),
-                    None => Some(base.len()),
-                }
-            })
-            .unwrap_or(base.len());
-        let origin = base.get(..origin_end).unwrap_or(base);
+        let origin = self.origin_str();
         let mut out = FixedString::<MAX_URL_BYTES>::new();
-        let _ = out
-            .str(origin)
-            .str(BRANCH_SEED_PATH_PREFIX)
-            .str(owner)
-            .str("/")
-            .str(repo)
-            .str("/")
-            .str(branch);
+        match self.mode {
+            CasMode::OrgPrivate { org_id } => {
+                let _ = out
+                    .str(origin)
+                    .str("/orgs/")
+                    .str(org_id.as_str())
+                    .str(BRANCH_SEED_PATH_PREFIX)
+                    .str(repo)
+                    .str("/")
+                    .str(branch);
+            }
+            CasMode::PublicOss => {
+                let _ = out
+                    .str(origin)
+                    .str(BRANCH_SEED_PATH_PREFIX)
+                    .str(owner)
+                    .str("/")
+                    .str(repo)
+                    .str("/")
+                    .str(branch);
+            }
+        }
         if out.is_refused() {
             return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
         }
@@ -410,11 +461,13 @@ pub(crate) fn extract_oidc_jwt_from_json(
     Ok(out)
 }
 
-/// Formats the GitHub Actions OIDC request URL with percent-encoded `audience` query parameter.
+/// Formats the GitHub Actions OIDC request URL with canonical RFC 3986 percent-encoded `audience`
+/// query parameter (selecting `?` vs `&` based on `base_request_url`).
 pub(crate) fn format_oidc_request_url(
     base_request_url: &str,
     audience: &str,
 ) -> Result<FixedString<512>, RemoteCasClientError> {
+    const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
     let sep = if base_request_url.contains('?') { "&" } else { "?" };
     let mut out = FixedString::<512>::new();
     let _ = out.str(base_request_url).str(sep).str("audience=");
@@ -427,15 +480,56 @@ pub(crate) fn format_oidc_request_url(
                 return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
             }
         } else {
-            let mut hex_buf = [0u8; 2];
-            let hex = blaze_hex::encode_array_str::<1, 2>(&[b], &mut hex_buf);
-            let _ = out.str("%").str(hex);
+            let hi = usize::from(b >> 4);
+            let lo = usize::from(b & 0x0f);
+            if out.try_push('%').is_err()
+                || out.try_push(char::from(HEX_UPPER[hi])).is_err()
+                || out.try_push(char::from(HEX_UPPER[lo])).is_err()
+            {
+                return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
+            }
         }
     }
     if out.is_refused() {
         return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
     }
     Ok(out)
+}
+
+/// Exchanges GitHub Actions keyless OIDC credentials over `transport` for a short-lived audience
+/// JWT, defaulting to [`DEFAULT_OIDC_AUDIENCE`] (`https://pkg.ix.dev`) when `audience` is omitted
+/// or blank.
+pub(crate) fn acquire_github_oidc_jwt_over<'id, T: RemoteCasTransport, A: Allocator>(
+    transport: &mut T,
+    creds: OidcEnvCredentials<'_>,
+    audience: Option<&str>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<FixedString<MAX_OIDC_JWT_BYTES>, RemoteCasClientError> {
+    let effective_audience = match audience {
+        Some(aud) if !aud.trim().is_empty() => aud.trim(),
+        _ => DEFAULT_OIDC_AUDIENCE,
+    };
+    let req_url = format_oidc_request_url(creds.request_url, effective_audience)?;
+    let mut bearer = FixedString::<MAX_AUTH_HEADER_BYTES>::new();
+    let _ = bearer.str("bearer ").str(creds.request_token);
+    if bearer.is_refused() {
+        return Err(RemoteCasClientError::OidcTokenMalformed);
+    }
+    let mut body = LinearGuard::new(
+        UnmanagedVec::new(),
+        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+    );
+    let found = transport.get_bytes(
+        req_url.as_str(),
+        Some(bearer.as_str()),
+        MAX_OIDC_RESPONSE_BYTES,
+        &mut body,
+        alloc,
+    )?;
+    if !found {
+        return Err(RemoteCasClientError::HttpStatus { status: 404 });
+    }
+    extract_oidc_jwt_from_json(body.as_slice())
 }
 
 /// Splits an `"Authorization: Bearer <token>"` header line into its `"Bearer <token>"` value.
@@ -518,34 +612,15 @@ impl HttpRemoteCasTransport {
         self.handle.as_ref().ok_or(RemoteCasClientError::TransportFailed)
     }
 
-    /// Exchanges GitHub Actions keyless OIDC environment credentials for a short-lived audience JWT.
+    /// Exchanges GitHub Actions keyless OIDC environment credentials for a short-lived audience
+    /// JWT, defaulting to [`DEFAULT_OIDC_AUDIENCE`] (`https://pkg.ix.dev`).
     pub(crate) fn acquire_github_oidc_jwt<'id, A: Allocator>(
         &mut self,
         creds: OidcEnvCredentials<'_>,
-        audience: &str,
+        audience: Option<&str>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<FixedString<MAX_OIDC_JWT_BYTES>, RemoteCasClientError> {
-        let req_url = format_oidc_request_url(creds.request_url, audience)?;
-        let mut bearer = FixedString::<MAX_AUTH_HEADER_BYTES>::new();
-        let _ = bearer.str("bearer ").str(creds.request_token);
-        if bearer.is_refused() {
-            return Err(RemoteCasClientError::OidcTokenMalformed);
-        }
-        let mut body = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-        );
-        let found = self.get_bytes(
-            req_url.as_str(),
-            Some(bearer.as_str()),
-            MAX_OIDC_RESPONSE_BYTES,
-            &mut body,
-            alloc,
-        )?;
-        if !found {
-            return Err(RemoteCasClientError::HttpStatus { status: 404 });
-        }
-        extract_oidc_jwt_from_json(body.as_slice())
+        acquire_github_oidc_jwt_over(self, creds, audience, alloc)
     }
 }
 
@@ -810,6 +885,20 @@ pub(crate) struct PushRoundSummary {
     pub(crate) pushed_bytes: u64,
 }
 
+/// Selects the `Authorization` header sent on a `BLZBLM01` Bloom Have-Index GET:
+/// - [`CasMode::OrgPrivate`]: forwards the verified OIDC `Authorization: Bearer <jwt>` header.
+/// - [`CasMode::PublicOss`]: always `None` (keeps read-only R2 CDN responses edge-cacheable).
+#[inline]
+pub(crate) const fn bloom_request_auth<'a>(
+    endpoint: &RemoteCasEndpoint,
+    auth_header: Option<&'a str>,
+) -> Option<&'a str> {
+    match endpoint.mode {
+        CasMode::OrgPrivate { .. } => auth_header,
+        CasMode::PublicOss => None,
+    }
+}
+
 /// Non-blocking parallel boot handle that overlaps fetching the 64 KiB `BLZBLM01` Bloom Have-Index
 /// with local workspace scanning (`locate` / `Units`) (Rule 100: zero phase barrier!).
 pub(crate) struct BootBloomPrefetch {
@@ -823,12 +912,17 @@ pub(crate) struct BootBloomPrefetch {
 impl BootBloomPrefetch {
     /// Launches the 64 KiB `BLZBLM01` Bloom Have-Index GET immediately without waiting for local
     /// workspace discovery to finish.
+    ///
+    /// When `endpoint.mode` is [`CasMode::OrgPrivate`], forwards `auth_header` (`Authorization:
+    /// Bearer <oidc-jwt>`) so authenticated org endpoints do not return `401 Unauthorized`.
     pub(crate) fn start(
         endpoint: RemoteCasEndpoint,
+        auth_header: Option<&str>,
         offline: bool,
         heap: &'static blaze_own::Heap,
     ) -> Result<BootBloomPrefetch, RemoteCasClientError> {
         let bloom_url = endpoint.have_index_url()?;
+        let effective_auth = bloom_request_auth(&endpoint, auth_header);
         if offline {
             return Ok(BootBloomPrefetch {
                 endpoint,
@@ -858,12 +952,20 @@ impl BootBloomPrefetch {
             else {
                 return Ok(BootBloomPrefetch { endpoint, rx: None, _handle: None });
             };
+            let mut req_headers = blaze_own::Vec::new_in(shared);
+            if let Some(auth) = effective_auth {
+                let val = bearer_value_of(auth);
+                req_headers.push((
+                    blaze_own::String::from_str_in("Authorization", shared),
+                    blaze_own::String::from_str_in(val, shared),
+                ));
+            }
             let https_only = bloom_url.as_str().starts_with("https://");
             let request = Request {
                 method: Method::Get,
                 url: blaze_own::String::from_str_in(bloom_url.as_str(), shared),
                 range: None,
-                headers: blaze_own::Vec::new_in(shared),
+                headers: req_headers,
                 body: blaze_own::Vec::new_in(shared),
                 gzip: false,
                 most: MAX_BLOOM_WIRE_BYTES,
@@ -876,7 +978,7 @@ impl BootBloomPrefetch {
         }
         #[cfg(not(feature = "fetch"))]
         {
-            let _ = (bloom_url, heap);
+            let _ = (bloom_url, effective_auth, heap);
             Ok(BootBloomPrefetch { endpoint })
         }
     }
@@ -1510,15 +1612,736 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for RemoteCasClie
     }
 }
 
+/// Encodes up to [`MAX_BATCH_KEYS`] Rule-74 BLAKE3-verified working-set records from `sink` into a
+/// canonical `BATCH_KIND_PULL_RESP` `BLZBAT01` branch working-set seed pack.
+///
+/// Any key absent from `sink`, exceeding [`MAX_BATCH_PAYLOAD_BYTES`], or whose stored bytes do not
+/// match `blake3(payload) == key` is skipped so the emitted seed pack is guaranteed to pass
+/// [`ingest_seed_pack`] without `RecordDigestMismatch`.
+pub(crate) fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
+    sink: &S,
+    keys: &[[u8; 32]],
+    signature_verified: bool,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedVec<'id, u8>, RemoteCasClientError> {
+    let cap = keys.len().min(MAX_BATCH_KEYS);
+    let mut flat_payloads = LinearGuard::new(
+        UnmanagedVec::new(),
+        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+    );
+    let mut spans = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, cap)
+            .map_err(|_| RemoteCasClientError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, ([u8; 32], usize, usize)>| v.free(alloc),
+    );
+
+    for &key in keys {
+        if spans.len() >= MAX_BATCH_KEYS {
+            break;
+        }
+        if spans.as_slice().iter().any(|&(seen, _, _)| seen == key) {
+            continue;
+        }
+        let start = flat_payloads.len();
+        let found = sink.read_record(&key, &mut flat_payloads, alloc)?;
+        if !found {
+            continue;
+        }
+        let end = flat_payloads.len();
+        if end > MAX_BATCH_PAYLOAD_BYTES {
+            flat_payloads.truncate(start);
+            break;
+        }
+        let payload = flat_payloads.as_slice().get(start..end).unwrap_or(&[]);
+        if blaze_ids::b3::hash(payload) != key {
+            flat_payloads.truncate(start);
+            continue;
+        }
+        spans
+            .try_push(alloc, (key, start, end))
+            .map_err(|_| RemoteCasClientError::AllocFailure)?;
+    }
+
+    let flat_slice = flat_payloads.as_slice();
+    let mut items = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, spans.len())
+            .map_err(|_| RemoteCasClientError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, BatchRespItem<'_>>| v.free(alloc),
+    );
+    for &(key, start, end) in spans.as_slice() {
+        let payload = flat_slice
+            .get(start..end)
+            .ok_or(RemoteCasClientError::MissingBatchRecord)?;
+        items
+            .try_push(
+                alloc,
+                BatchRespItem {
+                    key,
+                    status: BatchItemStatus::Found,
+                    signature_verified,
+                    payload,
+                },
+            )
+            .map_err(|_| RemoteCasClientError::AllocFailure)?;
+    }
+    encode_pull_batch_resp(items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
+        .map_err(RemoteCasClientError::Cas)
+}
+
+/// Optional repository coordinates (`owner`, `repo`, `branch`) for direct `BootSeedPrefetch`.
+#[derive(Clone, Copy)]
+struct SeedRepoCoords<'a> {
+    owner: &'a str,
+    repo: &'a str,
+    branch: &'a str,
+}
+
+impl<'a> SeedRepoCoords<'a> {
+    fn from_env(env: Option<&'a bstd::env::Env>) -> Result<Option<SeedRepoCoords<'a>>, CliError> {
+        let Some(full_repo) = crate::env_var(env, GITHUB_REPOSITORY_VAR)? else {
+            return Ok(None);
+        };
+        let Some((owner, repo)) = full_repo.trim().split_once('/') else {
+            return Ok(None);
+        };
+        if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+            return Ok(None);
+        }
+        let branch = match crate::env_var(env, BLAZE_REMOTE_CACHE_SEED_BRANCH_VAR)? {
+            Some(b) if !b.trim().is_empty() => Some(b.trim()),
+            _ => match crate::env_var(env, GITHUB_BASE_REF_VAR)? {
+                Some(b) if !b.trim().is_empty() => Some(b.trim()),
+                _ => match crate::env_var(env, GITHUB_REF_NAME_VAR)? {
+                    Some(b) if !b.trim().is_empty() => Some(b.trim()),
+                    _ => None,
+                },
+            },
+        };
+        let Some(branch) = branch else {
+            return Ok(None);
+        };
+        Ok(Some(SeedRepoCoords { owner, repo, branch }))
+    }
+}
+
+/// Reads an optional `BLAZE_BRANCH_SEED_PACK` file through `bstd::fs::Fs` (bounded by
+/// [`MAX_SEED_PACK_WIRE_BYTES`], zero ambient `std::fs`). Returns `Ok(false)` when absent or empty.
+fn read_seed_pack_file(
+    cx: &bstd::cx::Cx,
+    fs: &bstd::fs::Fs,
+    path_str: &str,
+    out: &mut bstd::mem::Bytes<'_>,
+) -> Result<bool, CliError> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let (dir, file_name) = if let Some((dir_abs, leaf)) = trimmed.rsplit_once('/') {
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(to_cli_error(&RemoteCasClientError::InvalidCacheUrl));
+        }
+        let dir_clean = dir_abs.trim_end_matches('/');
+        if dir_clean.starts_with('/') {
+            let (grandparent, dir_leaf) = match dir_clean.rsplit_once('/') {
+                Some(("", sub)) => ("/", sub),
+                Some((gp, sub)) => (gp, sub),
+                None => return Err(to_cli_error(&RemoteCasClientError::InvalidCacheUrl)),
+            };
+            if dir_leaf.is_empty() || dir_leaf == "." || dir_leaf == ".." {
+                return Err(to_cli_error(&RemoteCasClientError::InvalidCacheUrl));
+            }
+            let dir_path = bstd::path::Path::new(dir_leaf)?;
+            let dir = match fs.home(cx, grandparent, &dir_path) {
+                Ok(d) => d,
+                Err(bstd::fs::HomeError { why: bstd::fs::HomeWhy::Fs(ref e), .. })
+                    if e.kind == bstd::fs::FsKind::NotFound =>
+                {
+                    return Ok(false);
+                }
+                Err(why) => return Err(CliError::Store(crate::store::StoreFailure::Home(why))),
+            };
+            (dir, leaf)
+        } else {
+            let dir_path = bstd::path::Path::new(dir_clean)?;
+            let dir = match fs.open_dir(cx, &dir_path) {
+                Ok(d) => d,
+                Err(ref e) if e.kind == bstd::fs::FsKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            (dir, leaf)
+        }
+    } else {
+        return Err(to_cli_error(&RemoteCasClientError::InvalidCacheUrl));
+    };
+    let file_path = bstd::path::Path::new(file_name)?;
+    let file = match dir.open_read(cx, &file_path) {
+        Ok(f) => f,
+        Err(ref e) if e.kind == bstd::fs::FsKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let len = file.len(cx)?;
+    if len == 0 {
+        return Ok(false);
+    }
+    if len > MAX_SEED_PACK_WIRE_BYTES {
+        return Err(to_cli_error(&RemoteCasClientError::Cas(
+            RemoteCasError::PayloadTooLarge { actual: len, max: MAX_SEED_PACK_WIRE_BYTES },
+        )));
+    }
+    let _ = file.read_all(cx, out)?;
+    Ok(!out.as_slice().is_empty())
+}
+
+/// Live linear Remote CAS session owning the parallel `BootBloomPrefetch` / `BootSeedPrefetch`
+/// handles, verified GitHub OIDC credentials, `RemoteCasClient<'id>`, and tracked delta/seed keys
+/// (zero `stored_alloc_adts`, zero `core::fmt`, zero `as` casts, zero `unsafe`).
+#[blaze::linear]
+pub(crate) struct RemoteCasSession<'id> {
+    endpoint: RemoteCasEndpoint,
+    offline: bool,
+    emit_branch_seed: bool,
+    seed_pack_path: Option<FixedString<512>>,
+    oidc_jwt: Option<FixedString<MAX_OIDC_JWT_BYTES>>,
+    auth_header: Option<FixedString<MAX_AUTH_HEADER_BYTES>>,
+    boot_bloom: Option<BootBloomPrefetch>,
+    boot_seed: Option<BootSeedPrefetch>,
+    bloom_joined: bool,
+    seed_ingested: bool,
+    transport: HttpRemoteCasTransport,
+    client: RemoteCasClient<'id>,
+    produced: UnmanagedVec<'id, ProducedRecord>,
+    branch_seed_keys: UnmanagedVec<'id, [u8; 32]>,
+}
+
+impl<'id> RemoteCasSession<'id> {
+    /// Starts a live Remote CAS session at command boot:
+    /// 1. Exchanges GitHub Actions keyless OIDC credentials (default audience
+    ///    [`DEFAULT_OIDC_AUDIENCE`]) when `endpoint.mode == CasMode::OrgPrivate`.
+    /// 2. Launches non-blocking `BootBloomPrefetch` (with OIDC `Authorization` on `OrgPrivate`).
+    /// 3. Launches non-blocking `BootSeedPrefetch` when no local `BLAZE_BRANCH_SEED_PACK` file is
+    ///    staged and repository coordinates are present in `env`.
+    #[expect(clippy::too_many_arguments, reason = "explicit boot capabilities for RemoteCasSession")]
+    fn start<A: Allocator>(
+        endpoint: RemoteCasEndpoint,
+        seed_pack_path: Option<FixedString<512>>,
+        emit_branch_seed: bool,
+        oidc_creds: Option<OidcEnvCredentials<'_>>,
+        seed_coords: Option<SeedRepoCoords<'_>>,
+        offline: bool,
+        heap: &'static blaze_own::Heap,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<RemoteCasSession<'id>, RemoteCasClientError> {
+        let mut transport = HttpRemoteCasTransport::new(heap);
+        let mut oidc_jwt: Option<FixedString<MAX_OIDC_JWT_BYTES>> = None;
+        let mut auth_header: Option<FixedString<MAX_AUTH_HEADER_BYTES>> = None;
+        if !offline
+            && matches!(endpoint.mode, CasMode::OrgPrivate { .. })
+            && let Some(creds) = oidc_creds
+        {
+            let jwt = transport.acquire_github_oidc_jwt(creds, None, alloc)?;
+            let hdr = format_oidc_authorization_header(jwt.as_str())
+                .map_err(RemoteCasClientError::Cas)?;
+            oidc_jwt = Some(jwt);
+            auth_header = Some(hdr);
+        }
+        let auth_str = auth_header.as_ref().map(FixedString::as_str);
+        let boot_bloom = BootBloomPrefetch::start(endpoint, auth_str, offline, heap)?;
+        let boot_seed = if seed_pack_path.is_none()
+            && !offline
+            && let Some(coords) = seed_coords
+        {
+            let seed_auth = bloom_request_auth(&endpoint, auth_str);
+            Some(BootSeedPrefetch::start(
+                endpoint,
+                coords.owner,
+                coords.repo,
+                coords.branch,
+                seed_auth,
+                offline,
+                heap,
+            )?)
+        } else {
+            None
+        };
+        let client = RemoteCasClient::start(endpoint, false, alloc)?;
+        Ok(RemoteCasSession {
+            endpoint,
+            offline,
+            emit_branch_seed,
+            seed_pack_path,
+            oidc_jwt,
+            auth_header,
+            boot_bloom: Some(boot_bloom),
+            boot_seed,
+            bloom_joined: false,
+            seed_ingested: false,
+            transport,
+            client,
+            produced: UnmanagedVec::new(),
+            branch_seed_keys: UnmanagedVec::new(),
+        })
+    }
+
+    fn ensure_bloom_joined<A: Allocator>(
+        &mut self,
+        now_ms: u64,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), RemoteCasClientError> {
+        if self.bloom_joined {
+            return Ok(());
+        }
+        self.bloom_joined = true;
+        if let Some(boot_bloom) = self.boot_bloom.take() {
+            let mut raw = LinearGuard::new(
+                UnmanagedVec::new(),
+                move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            );
+            let found = boot_bloom.collect_into(&mut raw, alloc)?;
+            self.client.on_boot_bloom_bytes(
+                found.then_some(raw.as_slice()),
+                now_ms,
+                alloc,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn track_seed_key<A: Allocator>(&mut self, key: [u8; 32], alloc: &BrandedAlloc<'id, A>) {
+        if !self.emit_branch_seed || self.branch_seed_keys.len() >= MAX_BATCH_KEYS {
+            return;
+        }
+        if self.branch_seed_keys.as_slice().iter().any(|&k| k == key) {
+            return;
+        }
+        let _ = self.branch_seed_keys.try_push(alloc, key);
+    }
+
+    /// Runs before planning: ingests `BLAZE_BRANCH_SEED_PACK` (or joins `BootSeedPrefetch`) into
+    /// `lent` with Rule-74 BLAKE3 verification, then joins `BootBloomPrefetch` into `client`.
+    fn before_plan<A: Allocator>(
+        &mut self,
+        cx: &bstd::cx::Cx,
+        fs: &bstd::fs::Fs,
+        lent: &crate::store::CommandLent,
+        frame: &bstd::mem::Frame,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CliError> {
+        let now_ms = lent.wall_ns() / 1_000_000;
+        if !self.seed_ingested {
+            self.seed_ingested = true;
+            let mut sink = LentCasRecordSink::new(lent);
+            if let Some(ref path) = self.seed_pack_path {
+                let mut wire = bstd::mem::Bytes::new_in(frame, "remote CAS branch seed pack");
+                if read_seed_pack_file(cx, fs, path.as_str(), &mut wire)? {
+                    let _ = ingest_seed_pack(
+                        wire.as_slice(),
+                        self.endpoint.mode.namespace(),
+                        &mut sink,
+                        alloc,
+                    )
+                    .map_err(|err| to_cli_error(&err))?;
+                }
+            } else if let Some(boot_seed) = self.boot_seed.take() {
+                let _ = boot_seed
+                    .collect_and_ingest(&mut sink, alloc)
+                    .map_err(|err| to_cli_error(&err))?;
+            }
+        }
+        self.ensure_bloom_joined(now_ms, alloc)
+            .map_err(|err| to_cli_error(&err))?;
+        Ok(())
+    }
+
+    /// Hydrates a single local miss from Remote CAS, respecting the `BLZBLM01` Bloom Have-Index
+    /// (zero network RTTs on guaranteed Bloom misses).
+    fn pull_miss<S: LocalCasRecordSink, A: Allocator>(
+        &mut self,
+        key: [u8; 32],
+        sink: &mut S,
+        now_ms: u64,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, RemoteCasClientError> {
+        if self.offline {
+            return Ok(false);
+        }
+        self.ensure_bloom_joined(now_ms, alloc)?;
+        let ns = self.endpoint.mode.namespace();
+        match self.client.request_key(key, ns, sink, now_ms, alloc)? {
+            KeyResolution::LocalHit => {
+                self.track_seed_key(key, alloc);
+                Ok(true)
+            }
+            KeyResolution::CompileLocallyNow => Ok(false),
+            KeyResolution::QueuedRemoteFetch => {
+                let auth = self.auth_header.as_ref().map(FixedString::as_str);
+                let flush_ms = now_ms.saturating_add(DEFAULT_FLUSH_WINDOW_MS);
+                let _ = self.client.flush_and_pull(
+                    &mut self.transport,
+                    sink,
+                    auth,
+                    flush_ms,
+                    alloc,
+                )?;
+                let hydrated = sink.contains(&key)?;
+                if hydrated {
+                    self.track_seed_key(key, alloc);
+                }
+                Ok(hydrated)
+            }
+        }
+    }
+
+    /// Hydrates a batch of local misses in 1 RTT (`BLZBAT01` / R2 CDN), skipping all local hits
+    /// and guaranteed `BLZBLM01` Bloom misses with zero network RTTs.
+    fn pull_misses<S: LocalCasRecordSink, A: Allocator>(
+        &mut self,
+        keys: &[[u8; 32]],
+        sink: &mut S,
+        now_ms: u64,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<u32, RemoteCasClientError> {
+        if self.offline || keys.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_bloom_joined(now_ms, alloc)?;
+        let ns = self.endpoint.mode.namespace();
+        let mut queued_any = false;
+        for &key in keys {
+            if self.client.request_key(key, ns, sink, now_ms, alloc)?
+                == KeyResolution::QueuedRemoteFetch
+            {
+                queued_any = true;
+            }
+        }
+        if !queued_any {
+            return Ok(0);
+        }
+        let auth = self.auth_header.as_ref().map(FixedString::as_str);
+        let flush_ms = now_ms.saturating_add(DEFAULT_FLUSH_WINDOW_MS);
+        let summary = self.client.flush_and_pull(
+            &mut self.transport,
+            sink,
+            auth,
+            flush_ms,
+            alloc,
+        )?;
+        if self.emit_branch_seed {
+            for &key in keys {
+                if sink.contains(&key)? {
+                    self.track_seed_key(key, alloc);
+                }
+            }
+        }
+        Ok(summary.public_cdn_hits.saturating_add(summary.private_batch_hits))
+    }
+
+    /// Records a newly produced content-addressed record (`blake3(payload) == key`) for end-of-run
+    /// delta push and branch seed emission.
+    fn note_produced<A: Allocator>(
+        &mut self,
+        key: [u8; 32],
+        byte_len: u64,
+        alloc: &BrandedAlloc<'id, A>,
+    ) {
+        self.track_seed_key(key, alloc);
+        if self.produced.len() >= MAX_TRACKED_SESSION_KEYS {
+            return;
+        }
+        if self.produced.as_slice().iter().any(|r| r.key == key) {
+            return;
+        }
+        let rec = ProducedRecord { key, namespace: self.endpoint.mode.namespace(), byte_len };
+        let _ = self.produced.try_push(alloc, rec);
+    }
+
+    /// At the end of a green check/test/build:
+    /// 1. Executes keyless OIDC delta-only push (`!bloom.might_have(key)`) via
+    ///    `flush_and_push_deltas`.
+    /// 2. Writes `~/.blaze/store/branch-seed.blzbat01` (canonical `BATCH_KIND_PULL_RESP`
+    ///    `BLZBAT01` frame) when `BLAZE_EMIT_BRANCH_SEED=1`.
+    fn finish_green<A: Allocator>(
+        &mut self,
+        cx: &bstd::cx::Cx,
+        home_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+        lent: &crate::store::CommandLent,
+        now_ms: u64,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CliError> {
+        let sink = LentCasRecordSink::new(lent);
+        if !self.offline {
+            self.ensure_bloom_joined(now_ms, alloc)
+                .map_err(|err| to_cli_error(&err))?;
+            if let (CasMode::OrgPrivate { org_id }, Some(jwt)) =
+                (self.endpoint.mode, self.oidc_jwt.as_ref())
+            {
+                let auth = PushAuth::GitHubOidcOrg { org_id, oidc_jwt: jwt.as_str() };
+                for &rec in self.produced.as_slice() {
+                    let _ = self
+                        .client
+                        .on_record_produced(rec, auth, now_ms, alloc)
+                        .map_err(|err| to_cli_error(&err))?;
+                }
+                let _ = self
+                    .client
+                    .flush_and_push_deltas(&mut self.transport, &sink, auth, alloc)
+                    .map_err(|err| to_cli_error(&err))?;
+            }
+        }
+        if self.emit_branch_seed {
+            let sig_ok =
+                matches!(self.endpoint.mode, CasMode::OrgPrivate { .. }) || crate::store::TRUSTED_BUILDER;
+            let seed_wire = LinearGuard::new(
+                encode_branch_seed_pack(
+                    &sink,
+                    self.branch_seed_keys.as_slice(),
+                    sig_ok,
+                    alloc,
+                )
+                .map_err(|err| to_cli_error(&err))?,
+                move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            );
+            let rel = bstd::path::Path::new(BRANCH_SEED_REL_PATH)?;
+            home_dir.publish(
+                cx,
+                &rel,
+                bstd::fs::Content::bytes(seed_wire.as_slice()),
+                bstd::fs::Durable::No,
+            )?;
+        }
+        self.produced.clear();
+        self.branch_seed_keys.clear();
+        Ok(())
+    }
+
+    #[blaze::consumes]
+    pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.produced.free(alloc);
+        self.branch_seed_keys.free(alloc);
+        self.client.free(alloc);
+    }
+}
+
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for RemoteCasSession<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
+/// Object-safe Rule-74 pull sink bridging generic `CommandStore<'m, 'r, D, S>` into
+/// [`RemoteCasHandle::pull_miss`] and [`RemoteCasHandle::pull_misses`].
+pub(crate) trait DynCasSink {
+    fn contains_key(&self, key: &[u8; 32]) -> Result<bool, RemoteCasClientError>;
+    fn put_verified(&mut self, verified: &VerifiedRemoteRecord<'_>) -> Result<(), RemoteCasClientError>;
+}
+
+impl<D: Driver> DynCasSink for LentCasRecordSink<'_, D> {
+    fn contains_key(&self, key: &[u8; 32]) -> Result<bool, RemoteCasClientError> {
+        self.contains(key)
+    }
+
+    fn put_verified(
+        &mut self,
+        verified: &VerifiedRemoteRecord<'_>,
+    ) -> Result<(), RemoteCasClientError> {
+        self.put_verified_record(verified)
+    }
+}
+
+struct DynSinkAdapter<'a>(&'a mut dyn DynCasSink);
+
+impl LocalCasRecordSink for DynSinkAdapter<'_> {
+    fn contains(&self, key: &[u8; 32]) -> Result<bool, RemoteCasClientError> {
+        self.0.contains_key(key)
+    }
+
+    fn put_verified_record(
+        &mut self,
+        verified: &VerifiedRemoteRecord<'_>,
+    ) -> Result<(), RemoteCasClientError> {
+        self.0.put_verified(verified)
+    }
+
+    fn read_record<'id, A: Allocator>(
+        &self,
+        _key: &[u8; 32],
+        _out: &mut UnmanagedVec<'id, u8>,
+        _alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<bool, RemoteCasClientError> {
+        Ok(false)
+    }
+}
+
+/// Command-thread seam bridging a live [`RemoteCasSession`] into `engine_check::Opts` and
+/// `store::CommandStore` without lifetime contagion or stored allocators.
+pub(crate) trait RemoteCasHandle {
+    /// Ingests `BLAZE_BRANCH_SEED_PACK` / `BootSeedPrefetch` and joins `BootBloomPrefetch`
+    /// into `lent` before planning.
+    fn before_plan(
+        &self,
+        cx: &bstd::cx::Cx,
+        fs: &bstd::fs::Fs,
+        lent: &crate::store::CommandLent,
+        frame: &bstd::mem::Frame,
+    ) -> Result<(), CliError>;
+
+    /// Hydrates a single local miss from Remote CAS (0 RTTs on Bloom miss).
+    fn pull_miss(
+        &self,
+        key: [u8; 32],
+        sink: &mut dyn DynCasSink,
+        now_ms: u64,
+    ) -> Result<bool, CliError>;
+
+    /// Hydrates a batch of local misses in 1 RTT (`BLZBAT01` / R2 CDN, 0 RTTs on Bloom misses).
+    fn pull_misses(
+        &self,
+        keys: &[[u8; 32]],
+        sink: &mut dyn DynCasSink,
+        now_ms: u64,
+    ) -> Result<u32, CliError>;
+
+    /// Records a newly produced content-addressed record (`blake3(payload) == key`).
+    fn note_produced(&self, key: [u8; 32], byte_len: u64);
+
+    /// Runs keyless OIDC delta-only push (`flush_and_push_deltas`) and writes
+    /// `~/.blaze/store/branch-seed.blzbat01` when `BLAZE_EMIT_BRANCH_SEED=1`.
+    fn finish_green(
+        &self,
+        cx: &bstd::cx::Cx,
+        home_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+        lent: &crate::store::CommandLent,
+        now_ms: u64,
+    ) -> Result<(), CliError>;
+}
+
+struct LiveRemoteCas<'id, F: FnOnce(RemoteCasSession<'id>)> {
+    heap: &'static blaze_own::Heap,
+    brand: Brand<'id>,
+    inner: RefCell<LinearGuard<RemoteCasSession<'id>, F>>,
+}
+
+impl<'id, F: FnOnce(RemoteCasSession<'id>)> RemoteCasHandle for LiveRemoteCas<'id, F> {
+    fn before_plan(
+        &self,
+        cx: &bstd::cx::Cx,
+        fs: &bstd::fs::Fs,
+        lent: &crate::store::CommandLent,
+        frame: &bstd::mem::Frame,
+    ) -> Result<(), CliError> {
+        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
+        self.inner.borrow_mut().before_plan(cx, fs, lent, frame, &alloc)
+    }
+
+    fn pull_miss(
+        &self,
+        key: [u8; 32],
+        sink: &mut dyn DynCasSink,
+        now_ms: u64,
+    ) -> Result<bool, CliError> {
+        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
+        let mut adapter = DynSinkAdapter(sink);
+        self.inner
+            .borrow_mut()
+            .pull_miss(key, &mut adapter, now_ms, &alloc)
+            .map_err(|err| to_cli_error(&err))
+    }
+
+    fn pull_misses(
+        &self,
+        keys: &[[u8; 32]],
+        sink: &mut dyn DynCasSink,
+        now_ms: u64,
+    ) -> Result<u32, CliError> {
+        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
+        let mut adapter = DynSinkAdapter(sink);
+        self.inner
+            .borrow_mut()
+            .pull_misses(keys, &mut adapter, now_ms, &alloc)
+            .map_err(|err| to_cli_error(&err))
+    }
+
+    fn note_produced(&self, key: [u8; 32], byte_len: u64) {
+        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
+        self.inner.borrow_mut().note_produced(key, byte_len, &alloc);
+    }
+
+    fn finish_green(
+        &self,
+        cx: &bstd::cx::Cx,
+        home_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+        lent: &crate::store::CommandLent,
+        now_ms: u64,
+    ) -> Result<(), CliError> {
+        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
+        self.inner
+            .borrow_mut()
+            .finish_green(cx, home_dir, lent, now_ms, &alloc)
+    }
+}
+
+/// Resolves `--remote-cache` / `BLAZE_REMOTE_CACHE`, launches a live [`RemoteCasSession`] with
+/// parallel boot Bloom + branch seed prefetch and keyless OIDC auth, runs `f`, and frees every
+/// branded allocation deterministically on exit. Zero overhead when no remote cache is configured.
+pub(crate) fn with_remote_cas_session<R>(
+    env: Option<&bstd::env::Env>,
+    flag: Option<&str>,
+    offline: bool,
+    heap: &'static blaze_own::Heap,
+    f: impl for<'s> FnOnce(Option<&'s dyn RemoteCasHandle>) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    let Some(url) = resolve_remote_cache_url(flag, env)? else {
+        return f(None);
+    };
+    let endpoint = RemoteCasEndpoint::parse(url).map_err(|err| to_cli_error(&err))?;
+    let seed_pack_path = match crate::env_var(env, BLAZE_BRANCH_SEED_PACK_VAR)? {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut p = FixedString::<512>::new();
+            if p.try_push_str(raw.trim()).is_err() {
+                return Err(to_cli_error(&RemoteCasClientError::Cas(
+                    RemoteCasError::FormattedTextOverflow,
+                )));
+            }
+            Some(p)
+        }
+        _ => None,
+    };
+    let emit_branch_seed = match crate::env_var(env, BLAZE_EMIT_BRANCH_SEED_VAR)? {
+        Some(raw) => matches!(raw.trim(), "1" | "true" | "TRUE" | "yes"),
+        None => false,
+    };
+    let oidc_creds = OidcEnvCredentials::from_env(env)?;
+    let seed_coords = SeedRepoCoords::from_env(env)?;
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(heap.alloc(), brand);
+        let session = RemoteCasSession::start(
+            endpoint,
+            seed_pack_path,
+            emit_branch_seed,
+            oidc_creds,
+            seed_coords,
+            offline,
+            heap,
+            &alloc,
+        )
+        .map_err(|err| to_cli_error(&err))?;
+        let guard = LinearGuard::new(session, move |s| s.free(&alloc));
+        let live = LiveRemoteCas { heap, brand, inner: RefCell::new(guard) };
+        f(Some(&live))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use blaze_fetch::remote_cas::{
-        BatchRespItem, BloomHaveIndex, decode_pull_batch_req, decode_push_batch_req, encode_bloom,
-        encode_pull_batch_resp, encode_push_batch_resp,
+        BloomHaveIndex, decode_pull_batch_req, decode_push_batch_req, encode_bloom,
+        encode_push_batch_resp,
     };
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{FixedVec, with_brand};
+    use blaze_own::FixedVec;
 
     const SAMPLE_JWT: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvOmFjbWUvYXBwIn0.sigbytes1234";
 
@@ -1604,6 +2427,7 @@ mod tests {
 
     struct MockCasServer<'b> {
         bloom_wire: &'b [u8],
+        oidc_json: &'b [u8],
         remote_records: FixedVec<StoredBytes, 64>,
         tamper_key: Option<[u8; 32]>,
         get_calls: usize,
@@ -1611,12 +2435,14 @@ mod tests {
         post_push_calls: usize,
         pushed_keys: FixedVec<[u8; 32], 64>,
         last_auth_seen: FixedString<MAX_AUTH_HEADER_BYTES>,
+        last_get_url: FixedString<512>,
     }
 
     impl<'b> MockCasServer<'b> {
         fn new(bloom_wire: &'b [u8]) -> MockCasServer<'b> {
             MockCasServer {
                 bloom_wire,
+                oidc_json: b"",
                 remote_records: FixedVec::new(),
                 tamper_key: None,
                 get_calls: 0,
@@ -1624,6 +2450,7 @@ mod tests {
                 post_push_calls: 0,
                 pushed_keys: FixedVec::new(),
                 last_auth_seen: FixedString::new(),
+                last_get_url: FixedString::new(),
             }
         }
 
@@ -1646,9 +2473,17 @@ mod tests {
             alloc: &BrandedAlloc<'id, A>,
         ) -> Result<bool, RemoteCasClientError> {
             self.get_calls += 1;
+            self.last_get_url.clear();
+            let _ = self.last_get_url.try_push_str(url);
+            self.last_auth_seen.clear();
             if let Some(auth) = auth_header {
-                self.last_auth_seen.clear();
                 let _ = self.last_auth_seen.try_push_str(auth);
+            }
+            if !self.oidc_json.is_empty() && url.contains("audience=") {
+                out_buf
+                    .try_extend_from_slice(alloc, self.oidc_json)
+                    .map_err(|_| RemoteCasClientError::AllocFailure)?;
+                return Ok(true);
             }
             if url.ends_with(HAVE_INDEX_PATH_SUFFIX) {
                 out_buf
@@ -2117,7 +2952,10 @@ mod tests {
                 "org endpoint",
             );
             let seed_url = must_ok(endpoint.branch_seed_url("acme", "mono", "main"), "seed url");
-            assert_eq!(seed_url.as_str(), "https://pkg.ix.dev/v1/cas/seed/acme/mono/main");
+            assert_eq!(
+                seed_url.as_str(),
+                "https://pkg.ix.dev/orgs/acme/v1/cas/seed/mono/main"
+            );
             // Path traversal segments MUST be refused.
             assert!(endpoint.branch_seed_url("../evil", "mono", "main").is_err());
             assert!(endpoint.branch_seed_url("acme", "mono", "../etc").is_err());
@@ -2187,6 +3025,211 @@ mod tests {
                 RemoteCasClientError::Cas(RemoteCasError::RecordDigestMismatch { .. })
             ));
             assert_eq!(clean_sink.len(), 0);
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn remote_cas_have_index_normalizes_v1_and_v1_orgs_without_double_v1() {
+        let cases = [
+            (
+                "https://pkg.ix.dev/orgs/acme",
+                "https://pkg.ix.dev/orgs/acme/v1/cas/have-index",
+            ),
+            (
+                "https://pkg.ix.dev/orgs/acme/v1",
+                "https://pkg.ix.dev/orgs/acme/v1/cas/have-index",
+            ),
+            (
+                "https://pkg.ix.dev/v1/orgs/acme",
+                "https://pkg.ix.dev/orgs/acme/v1/cas/have-index",
+            ),
+            (
+                "https://pkg.ix.dev/v1/orgs/acme/v1",
+                "https://pkg.ix.dev/orgs/acme/v1/cas/have-index",
+            ),
+            (
+                "https://pkg.ix.dev/v1",
+                "https://pkg.ix.dev/v1/cas/have-index",
+            ),
+            (
+                "https://pkg.ix.dev",
+                "https://pkg.ix.dev/v1/cas/have-index",
+            ),
+            (
+                "https://cdn.pkg.ix.dev/pub/v1",
+                PUBLIC_CDN_HAVE_INDEX_URL,
+            ),
+            (
+                "https://custom.cdn.example/pub/v1",
+                "https://custom.cdn.example/pub/v1/cas/have-index",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let ep = must_ok(RemoteCasEndpoint::parse(raw), "parse endpoint");
+            let url = must_ok(ep.have_index_url(), "have_index_url");
+            assert_eq!(url.as_str(), expected);
+            assert!(!url.as_str().contains("/v1/v1"));
+        }
+    }
+
+    #[test]
+    fn remote_cas_org_private_bloom_sends_authorization_and_public_omits_it() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let bloom = LinearGuard::new(
+                must_ok(BloomHaveIndex::try_default_64k(&alloc), "bloom"),
+                |b| b.free(&alloc),
+            );
+            let bloom_wire = LinearGuard::new(
+                must_ok(encode_bloom(&bloom, &alloc), "encode bloom"),
+                |v| v.free(&alloc),
+            );
+            let auth_hdr = must_ok(format_oidc_authorization_header(SAMPLE_JWT), "auth hdr");
+
+            // 1. OrgPrivate MUST forward Authorization: Bearer <jwt> on BootBloomPrefetch & client prefetch.
+            let org_ep = must_ok(
+                RemoteCasEndpoint::parse("https://pkg.ix.dev/v1/orgs/acme"),
+                "org ep",
+            );
+            assert_eq!(
+                bloom_request_auth(&org_ep, Some(auth_hdr.as_str())),
+                Some(auth_hdr.as_str())
+            );
+            let mut server = MockCasServer::new(bloom_wire.as_slice());
+            let mut org_client = LinearGuard::new(
+                must_ok(RemoteCasClient::start(org_ep, false, &alloc), "org client"),
+                |c| c.free(&alloc),
+            );
+            assert!(must_ok(
+                org_client.prefetch_boot_bloom(&mut server, Some(auth_hdr.as_str()), 0, &alloc),
+                "org bloom",
+            ));
+            assert_eq!(server.last_auth_seen.as_str(), auth_hdr.as_str());
+            assert_eq!(
+                server.last_get_url.as_str(),
+                "https://pkg.ix.dev/orgs/acme/v1/cas/have-index"
+            );
+
+            // 2. PublicOss MUST omit Authorization to keep CDN responses edge-cacheable.
+            let pub_ep = must_ok(RemoteCasEndpoint::parse("https://cdn.pkg.ix.dev/pub/v1"), "pub ep");
+            assert_eq!(bloom_request_auth(&pub_ep, Some(auth_hdr.as_str())), None);
+            let mut pub_client = LinearGuard::new(
+                must_ok(RemoteCasClient::start(pub_ep, false, &alloc), "pub client"),
+                |c| c.free(&alloc),
+            );
+            assert!(must_ok(
+                pub_client.prefetch_boot_bloom(&mut server, Some(auth_hdr.as_str()), 0, &alloc),
+                "pub bloom",
+            ));
+            assert_eq!(server.last_auth_seen.as_str(), "");
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn remote_cas_org_private_and_public_branch_seed_urls_route_distinctly() {
+        let org_ep = must_ok(
+            RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"),
+            "org ep",
+        );
+        assert_eq!(
+            must_ok(org_ep.branch_seed_url("acme", "mono", "main"), "org seed").as_str(),
+            "https://pkg.ix.dev/orgs/acme/v1/cas/seed/mono/main"
+        );
+        let org_v1_ep = must_ok(
+            RemoteCasEndpoint::parse("https://pkg.ix.dev/v1/orgs/acme"),
+            "org v1 ep",
+        );
+        assert_eq!(
+            must_ok(org_v1_ep.branch_seed_url("acme", "mono", "feat/x"), "org v1 seed").as_str(),
+            "https://pkg.ix.dev/orgs/acme/v1/cas/seed/mono/feat/x"
+        );
+        let pub_ep = must_ok(RemoteCasEndpoint::parse("https://pkg.ix.dev"), "pub ep");
+        assert_eq!(
+            must_ok(pub_ep.branch_seed_url("indexable-inc", "blaze", "main"), "pub seed").as_str(),
+            "https://pkg.ix.dev/v1/cas/seed/indexable-inc/blaze/main"
+        );
+    }
+
+    #[test]
+    fn remote_cas_oidc_default_audience_encodes_url_and_seed_pack_round_trips() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            assert_eq!(DEFAULT_OIDC_AUDIENCE, "https://pkg.ix.dev");
+
+            // 1. OIDC URL formatting checks `?` vs `&` and percent-encodes DEFAULT_OIDC_AUDIENCE.
+            let url_no_query = must_ok(
+                format_oidc_request_url("https://token.actions.example/id", DEFAULT_OIDC_AUDIENCE),
+                "oidc url ?",
+            );
+            assert_eq!(
+                url_no_query.as_str(),
+                "https://token.actions.example/id?audience=https%3A%2F%2Fpkg.ix.dev"
+            );
+            let url_with_query = must_ok(
+                format_oidc_request_url(
+                    "https://token.actions.example/id?api-version=2.0",
+                    DEFAULT_OIDC_AUDIENCE,
+                ),
+                "oidc url &",
+            );
+            assert_eq!(
+                url_with_query.as_str(),
+                "https://token.actions.example/id?api-version=2.0&audience=https%3A%2F%2Fpkg.ix.dev"
+            );
+
+            // 2. acquire_github_oidc_jwt_over defaults to DEFAULT_OIDC_AUDIENCE.
+            let mut server = MockCasServer::new(&[]);
+            server.oidc_json =
+                br#"{"count":1,"value":"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvOmFjbWUvYXBwIn0.sigbytes1234"}"#;
+            let creds = OidcEnvCredentials {
+                request_url: "https://token.actions.example/id?api-version=2.0",
+                request_token: "gh-req-tok",
+            };
+            let jwt = must_ok(
+                acquire_github_oidc_jwt_over(&mut server, creds, None, &alloc),
+                "acquire oidc",
+            );
+            assert_eq!(jwt.as_str(), SAMPLE_JWT);
+            assert_eq!(
+                server.last_get_url.as_str(),
+                "https://token.actions.example/id?api-version=2.0&audience=https%3A%2F%2Fpkg.ix.dev"
+            );
+            assert_eq!(server.last_auth_seen.as_str(), "bearer gh-req-tok");
+
+            // 3. encode_branch_seed_pack emits canonical BLZBAT01 BATCH_KIND_PULL_RESP that
+            //    round-trips through ingest_seed_pack (and skips non-content-addressed keys).
+            let r0 = StoredBytes::new(51, 32);
+            let r1 = StoredBytes::new(52, 48);
+            let non_b3_key = [0xAA; 32];
+            let mut bad_rec = StoredBytes::new(53, 16);
+            bad_rec.key = non_b3_key;
+
+            let mut src_sink = InMemoryCasSink::new();
+            src_sink.seed(r0);
+            src_sink.seed(r1);
+            src_sink.seed(bad_rec);
+
+            let seed_wire = LinearGuard::new(
+                must_ok(
+                    encode_branch_seed_pack(&src_sink, &[r0.key, non_b3_key, r1.key, r0.key], true, &alloc),
+                    "encode branch seed",
+                ),
+                |v| v.free(&alloc),
+            );
+            let mut dst_sink = InMemoryCasSink::new();
+            let ingested = must_ok(
+                ingest_seed_pack(seed_wire.as_slice(), RecordNamespace::PublicOss, &mut dst_sink, &alloc),
+                "ingest emitted seed",
+            );
+            assert_eq!(ingested.ingested_records, 2);
+            assert_eq!(ingested.ingested_bytes, 80);
+            assert!(must_ok(dst_sink.contains(&r0.key), "dst r0"));
+            assert!(must_ok(dst_sink.contains(&r1.key), "dst r1"));
+            assert!(!must_ok(dst_sink.contains(&non_b3_key), "dst skips non-b3"));
         });
         counting.assert_empty();
     }
