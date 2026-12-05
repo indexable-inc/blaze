@@ -63,7 +63,7 @@ log_dir="$dir.logs"
 work_homes="$dir.homes"
 rm -rf "$fresh" "$log_dir" "$work_homes"
 mkdir -p "$fresh" "$log_dir" "$work_homes"
-trap 'rm -rf "$log_dir" "$work_homes"' EXIT
+trap 'rm -rf "$log_dir" "$work_homes" 2>/dev/null || true' EXIT
 
 prepare_worker_home() {
   local slot=$1
