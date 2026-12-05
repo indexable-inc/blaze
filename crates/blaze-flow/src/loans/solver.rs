@@ -620,31 +620,8 @@ fn run<A: Allocator + Copy>(
             } else {
                 // `Mid(s)` with already-closed input (no seeded edges or loans at `Mid(s)`).
                 let succs_len = cfg.successors(p).len();
-                let mut moved = false;
-                if succs_len == 1 && !revisit {
-                    let q = cfg.successors(p)[0];
-                    if inputs.slot[q].is_none() {
-                        let qp = Point(q as u32);
-                        meter.charge(source.edges.len().saturating_add(source.loans.len()))?;
-                        let all_edges_live = source.edges.iter().all(|&(a, b)| {
-                            facts.is_live(flow, qp, a) && facts.is_live(flow, qp, b)
-                        });
-                        let all_loans_live = all_edges_live
-                            && source.loans.iter().all(|row| facts.is_live(flow, qp, row.origin));
-                        if all_loans_live {
-                            mem::swap(&mut inputs.rows[slot], &mut source);
-                            inputs.slot[p] = None;
-                            inputs.slot[q] = Some(id);
-                            closed_input[q] = in_degree[q] == 1 && !has_seed[q] && p < q;
-                            cfg.schedule(q);
-                            moved = true;
-                        }
-                    }
-                }
-                if moved {
-                    continue;
-                }
                 let mut built_graph = false;
+                let mut moved = false;
                 for edge in 0..succs_len {
                     meter.charge(1)?;
                     let q = cfg.successors(p)[edge];
@@ -656,6 +633,15 @@ fn run<A: Allocator + Copy>(
                     let all_loans_live =
                         source.loans.iter().all(|row| facts.is_live(flow, qp, row.origin));
                     if all_edges_live && all_loans_live {
+                        if succs_len == 1 && !revisit && inputs.slot[q].is_none() {
+                            mem::swap(&mut inputs.rows[slot], &mut source);
+                            inputs.slot[p] = None;
+                            inputs.slot[q] = Some(id);
+                            closed_input[q] = in_degree[q] == 1 && !has_seed[q] && p < q;
+                            cfg.schedule(q);
+                            moved = true;
+                            break;
+                        }
                         deliver(
                             p, q, &source.edges, &source.loans,
                             &mut inputs, &mut merge, &in_degree, &has_seed,
@@ -689,6 +675,9 @@ fn run<A: Allocator + Copy>(
                         &mut inputs, &mut merge, &in_degree, &has_seed,
                         &mut closed_input, &mut cfg, meter,
                     )?;
+                }
+                if moved {
+                    continue;
                 }
             }
         } else {

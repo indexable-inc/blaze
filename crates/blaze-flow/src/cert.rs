@@ -18,10 +18,10 @@ use blaze_own::{AVec, Alloc};
 use core::alloc::Allocator;
 use core::fmt;
 
+use crate::bits::BitWorklist;
 use crate::flow::{
     BorrowKind, Flow, Loan, Local, Operand, Origin, Place, Proj, Stmt, StmtKind, Value,
 };
-use crate::view_borrows::FieldMask;
 
 /// Flat, canonical, self-contained safety certificate for a [`Flow`].
 ///
@@ -468,14 +468,60 @@ fn move_out_forbidden<F: Allocator>(flow: &Flow<F>, mut p: Place) -> bool {
     }
 }
 
-fn origin_is_live<F: Allocator>(flow: &Flow<F>, w: &FlowSafetyWitness<'_>, s: Stmt, o: Origin) -> bool {
+fn origin_is_live_fast<F: Allocator>(
+    flow: &Flow<F>,
+    w: &FlowSafetyWitness<'_>,
+    q: Stmt,
+    ll_q: &[u64],
+    live_local_count: usize,
+    local_origins_sorted: bool,
+    o: Origin,
+) -> bool {
     if flow.placeholder.get(o.index()).copied().unwrap_or(false) {
         return true;
     }
-    flow.local_origins.iter().any(|&(l, orig)| orig == o && w.is_local_live(s, l))
+    if live_local_count == 0 {
+        return false;
+    }
+    if local_origins_sorted && live_local_count.saturating_mul(16) < flow.local_origins.len() {
+        for (wi, &word) in ll_q.iter().enumerate() {
+            let mut bits = word & word_mask(wi, w.num_locals);
+            let base = wi * 64;
+            while bits != 0 {
+                let off = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+                bits &= bits - 1;
+                if let Ok(lu) = u32::try_from(base + off)
+                    && flow.local_origins.binary_search(&(Local(lu), o)).is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    flow.local_origins.iter().any(|&(l, orig)| orig == o && w.is_local_live(q, l))
 }
 
-fn for_each_stmt_use<F: Allocator>(flow: &Flow<F>, s: Stmt, mut f: impl FnMut(Local)) {
+fn stmt_subsets_slice<F: Allocator>(
+    flow: &Flow<F>,
+    s: Stmt,
+    subsets_sorted: bool,
+) -> &[(Stmt, Origin, Origin)] {
+    if subsets_sorted {
+        let lo = flow.subsets.partition_point(|&(at, _, _)| at < s);
+        let hi = lo + flow.subsets[lo..].partition_point(|&(at, _, _)| at == s);
+        &flow.subsets[lo..hi]
+    } else {
+        &flow.subsets
+    }
+}
+
+fn for_each_stmt_use<F: Allocator>(
+    flow: &Flow<F>,
+    s: Stmt,
+    local_origins_sorted: bool,
+    mut f: impl FnMut(Local),
+) {
     let mut use_op = |op: Operand| {
         if let Operand::Copy(p) | Operand::Move(p) = op {
             f(flow.place(p).local);
@@ -520,7 +566,14 @@ fn for_each_stmt_use<F: Allocator>(flow: &Flow<F>, s: Stmt, mut f: impl FnMut(Lo
         StmtKind::Return if flow.locals > 0 => f(Local(0)),
         StmtKind::Drop(p) => {
             let l = flow.place(p).local;
-            let has_drop = flow.local_origins.iter().any(|&(loc, orig)| {
+            let slice = if local_origins_sorted {
+                let lo = flow.local_origins.partition_point(|&(loc, _)| loc < l);
+                let hi = lo + flow.local_origins[lo..].partition_point(|&(loc, _)| loc == l);
+                &flow.local_origins[lo..hi]
+            } else {
+                &flow.local_origins
+            };
+            let has_drop = slice.iter().any(|&(loc, orig)| {
                 loc == l && flow.local_no_drop_origins.binary_search(&(loc, orig)).is_err()
             });
             if has_drop {
@@ -536,10 +589,23 @@ fn for_each_stmt_use<F: Allocator>(flow: &Flow<F>, s: Stmt, mut f: impl FnMut(Lo
     }
 }
 
-fn is_subset_mid<F: Allocator>(flow: &Flow<F>, s: Stmt, o: Origin) -> bool {
-    let as_into = flow.subsets.iter().any(|&(at, _, into)| at == s && into == o);
-    let as_from = flow.subsets.iter().any(|&(at, from, _)| at == s && from == o);
-    as_into && as_from
+fn is_subset_mid_in(subsets: &[(Stmt, Origin, Origin)], s: Stmt, o: Origin) -> bool {
+    let mut as_into = false;
+    let mut as_from = false;
+    for &(at, from, into) in subsets {
+        if at == s {
+            if into == o {
+                as_into = true;
+            }
+            if from == o {
+                as_from = true;
+            }
+            if as_into && as_from {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn any_uninit_overlap<F: Allocator>(flow: &Flow<F>, uninit_row: &[u64], q: Place) -> bool {
@@ -682,6 +748,8 @@ pub fn verify_safety_witness<F: Allocator>(
     }
 
     // 2. Single linear pass over every reachable statement and its outgoing CFG edges.
+    let local_origins_sorted = flow.local_origins.windows(2).all(|w| w[0] <= w[1]);
+    let subsets_sorted = flow.subsets.windows(2).all(|w| w[0].0 <= w[1].0);
     let (mut points_checked, mut edges_checked, mut loans_checked) = (0usize, 0usize, 0usize);
     for si in 0..num_points {
         let Ok(su) = u32::try_from(si) else { return Err(FlowCertError::DimensionMismatch) };
@@ -694,7 +762,7 @@ pub fn verify_safety_witness<F: Allocator>(
             return Err(FlowCertError::DimensionMismatch);
         };
         let mut use_missing = None;
-        for_each_stmt_use(flow, s, |l| {
+        for_each_stmt_use(flow, s, local_origins_sorted, |l| {
             if use_missing.is_none() && !witness.is_local_live(s, l) {
                 use_missing = Some(l);
             }
@@ -812,7 +880,9 @@ pub fn verify_safety_witness<F: Allocator>(
                 return;
             }
             edges_checked += 1;
-            if let Err(e) = check_edge(flow, witness, s, q, ops_slice, &mut loans_checked) {
+            if let Err(e) = check_edge(
+                flow, witness, s, q, ops_slice, local_origins_sorted, subsets_sorted, &mut loans_checked,
+            ) {
                 edge_err = Some(e);
             }
         });
@@ -857,7 +927,7 @@ fn check_dest<F: Allocator>(
 
 fn check_edge<F: Allocator>(
     flow: &Flow<F>, w: &FlowSafetyWitness<'_>, s: Stmt, q: Stmt, ops: &[Operand],
-    loans_checked: &mut usize,
+    local_origins_sorted: bool, subsets_sorted: bool, loans_checked: &mut usize,
 ) -> Result<(), FlowCertError> {
     if q.index() >= w.num_points {
         return Err(FlowCertError::DimensionMismatch);
@@ -964,54 +1034,93 @@ fn check_edge<F: Allocator>(
         row_slice(&w.active_loans_at_point, si, lw_loan),
         row_slice(&w.active_loans_at_point, qi, lw_loan),
     ) else { return Err(FlowCertError::DimensionMismatch) };
-    for oi in 0..w.num_origins {
-        let Ok(ou) = u32::try_from(oi) else { return Err(FlowCertError::DimensionMismatch) };
-        let o = Origin(ou);
-        let live_q = origin_is_live(flow, w, q, o);
-        let mid_s = is_subset_mid(flow, s, o);
-        if !live_q && !mid_s {
-            continue;
+    let live_local_count: usize = ll_q
+        .iter()
+        .enumerate()
+        .map(|(wi, &word)| usize::try_from((word & word_mask(wi, w.num_locals)).count_ones()).unwrap_or(0))
+        .sum();
+    let stmt_subsets = stmt_subsets_slice(flow, s, subsets_sorted);
+    let borrow_origin = match flow.stmt(s).kind {
+        StmtKind::Assign { value: Value::Borrow { loan, .. }, .. } => Some(flow.loan(loan).origin),
+        _ => None,
+    };
+    if lw_loan > 0 {
+        for oi in 0..w.num_origins {
+            let Ok(ou) = u32::try_from(oi) else { return Err(FlowCertError::DimensionMismatch) };
+            let o = Origin(ou);
+            let Some(ol_s) = row_slice(&w.origin_loans_at_point, si * w.num_origins + oi, lw_loan) else {
+                return Err(FlowCertError::DimensionMismatch);
+            };
+            if borrow_origin != Some(o) && ol_s.iter().all(|&word| word == 0) {
+                continue;
+            }
+            let Some(ol_q) = row_slice(&w.origin_loans_at_point, qi * w.num_origins + oi, lw_loan) else {
+                return Err(FlowCertError::DimensionMismatch);
+            };
+            let mut missing_live = false;
+            let mut missing_ol = false;
+            let mut bits_total = 0usize;
+            for wi in 0..lw_loan {
+                let post_w = post_origin_word(flow, w, s, o, wi);
+                if post_w != 0 {
+                    bits_total = bits_total.saturating_add(usize::try_from(post_w.count_ones()).unwrap_or(0));
+                    missing_live |= (post_w & !loans_q[wi]) != 0;
+                    missing_ol |= (post_w & !ol_q[wi]) != 0;
+                }
+            }
+            if bits_total == 0 {
+                continue;
+            }
+            if missing_live || missing_ol {
+                let live_q = origin_is_live_fast(flow, w, q, ll_q, live_local_count, local_origins_sorted, o);
+                if missing_live && live_q {
+                    return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "live_loans" });
+                }
+                if missing_ol && (live_q || is_subset_mid_in(stmt_subsets, s, o)) {
+                    return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "origin_loans" });
+                }
+                if live_q || is_subset_mid_in(stmt_subsets, s, o) {
+                    *loans_checked = loans_checked.saturating_add(bits_total);
+                }
+            } else {
+                *loans_checked = loans_checked.saturating_add(bits_total);
+            }
         }
-        let Some(ol_q) = row_slice(&w.origin_loans_at_point, qi * w.num_origins + oi, lw_loan) else {
-            return Err(FlowCertError::DimensionMismatch);
-        };
-        for wi in 0..lw_loan {
-            let post_w = post_origin_word(flow, w, s, o, wi);
-            if post_w != 0 {
-                *loans_checked = loans_checked.saturating_add(usize::try_from(post_w.count_ones()).unwrap_or(0));
+        for &(at, from, into) in stmt_subsets {
+            if at != s {
+                continue;
             }
-            if live_q && (post_w & !loans_q[wi]) != 0 {
-                return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "live_loans" });
+            let Some(ol_q_into) = row_slice(&w.origin_loans_at_point, qi * w.num_origins + into.index(), lw_loan) else {
+                return Err(FlowCertError::DimensionMismatch);
+            };
+            let ol_q_from = row_slice(&w.origin_loans_at_point, qi * w.num_origins + from.index(), lw_loan);
+            let mut from_mid_cached: Option<bool> = None;
+            let mut missing_live = false;
+            let mut missing_ol = false;
+            for wi in 0..lw_loan {
+                let mut flow_w = post_origin_word(flow, w, s, from, wi);
+                if let Some(qf) = ol_q_from {
+                    let qfw = qf[wi] & word_mask(wi, w.num_loans);
+                    if (qfw & !flow_w) != 0 {
+                        let from_mid = *from_mid_cached.get_or_insert_with(|| is_subset_mid_in(stmt_subsets, s, from));
+                        if from_mid {
+                            flow_w |= qfw;
+                        }
+                    }
+                }
+                if flow_w != 0 {
+                    missing_live |= (flow_w & !loans_q[wi]) != 0;
+                    missing_ol |= (flow_w & !ol_q_into[wi]) != 0;
+                }
             }
-            if (post_w & !ol_q[wi]) != 0 {
-                return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "origin_loans" });
-            }
-        }
-    }
-    for &(at, from, into) in &flow.subsets {
-        if at != s {
-            continue;
-        }
-        let live_into = origin_is_live(flow, w, q, into);
-        let mid_into = is_subset_mid(flow, s, into);
-        if !live_into && !mid_into {
-            continue;
-        }
-        let Some(ol_q_into) = row_slice(&w.origin_loans_at_point, qi * w.num_origins + into.index(), lw_loan) else {
-            return Err(FlowCertError::DimensionMismatch);
-        };
-        let from_mid = is_subset_mid(flow, s, from);
-        let ol_q_from = row_slice(&w.origin_loans_at_point, qi * w.num_origins + from.index(), lw_loan);
-        for wi in 0..lw_loan {
-            let mut flow_w = post_origin_word(flow, w, s, from, wi);
-            if from_mid && let Some(qf) = ol_q_from {
-                flow_w |= qf[wi] & word_mask(wi, w.num_loans);
-            }
-            if live_into && (flow_w & !loans_q[wi]) != 0 {
-                return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "live_loans" });
-            }
-            if (flow_w & !ol_q_into[wi]) != 0 {
-                return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "origin_loans" });
+            if missing_live || missing_ol {
+                let live_into = origin_is_live_fast(flow, w, q, ll_q, live_local_count, local_origins_sorted, into);
+                if missing_live && live_into {
+                    return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "live_loans" });
+                }
+                if missing_ol && (live_into || is_subset_mid_in(stmt_subsets, s, into)) {
+                    return Err(FlowCertError::EdgeNotPreserved { from: s.0, to: q.0, kind: "origin_loans" });
+                }
             }
         }
     }
@@ -1125,23 +1234,80 @@ fn build_candidate_witness<'a, F: Allocator>(
     let mut reachable_at_point = AVec::with_capacity_in(lw_pt, alloc);
     reachable_at_point.resize(lw_pt, 0u64);
 
-    // Pass 1: Reachability from entry.
+    // Pass 1: Reachability + DFS postorder from entry (reverse = RPO for 1-pass acyclic forward flow).
     let entry = flow.entry();
-    let mut queue = AVec::with_capacity_in(num_points, alloc);
-    let mut in_queue = AVec::with_capacity_in(num_points, alloc);
-    in_queue.resize(num_points, false);
-    bit_put(&mut reachable_at_point, entry.index(), true);
-    queue.push(entry);
-    while let Some(s) = queue.pop() {
-        flow.for_each_succ(s, |q| {
-            if q.index() < num_points && !bit_get(&reachable_at_point, q.index()) {
-                bit_put(&mut reachable_at_point, q.index(), true);
-                queue.push(q);
+    let mut postorder: AVec<'a, Stmt> = AVec::with_capacity_in(num_points, alloc);
+    let mut post_rank: AVec<'a, u32> = AVec::with_capacity_in(num_points, alloc);
+    post_rank.resize(num_points, u32::MAX);
+    {
+        let mut dfs_stmt: AVec<'a, Stmt> = AVec::with_capacity_in(num_points, alloc);
+        let mut dfs_next: AVec<'a, u32> = AVec::with_capacity_in(num_points, alloc);
+        let mut succs_buf: AVec<'a, Stmt> = AVec::with_capacity_in(8, alloc);
+        bit_put(&mut reachable_at_point, entry.index(), true);
+        dfs_stmt.push(entry);
+        dfs_next.push(0);
+        while let Some(&s) = dfs_stmt.last() {
+            let idx = *dfs_next.last().unwrap_or(&0);
+            succs_buf.clear();
+            flow.for_each_succ(s, |q| {
+                if q.index() < num_points {
+                    succs_buf.push(q);
+                }
+            });
+            if (idx as usize) < succs_buf.len() {
+                if let Some(slot) = dfs_next.last_mut() {
+                    *slot = idx + 1;
+                }
+                let q = succs_buf[idx as usize];
+                if !bit_get(&reachable_at_point, q.index()) {
+                    bit_put(&mut reachable_at_point, q.index(), true);
+                    dfs_stmt.push(q);
+                    dfs_next.push(0);
+                }
+            } else {
+                dfs_stmt.pop();
+                dfs_next.pop();
+                let rank = u32::try_from(postorder.len()).unwrap_or(u32::MAX);
+                post_rank[s.index()] = rank;
+                postorder.push(s);
             }
-        });
+        }
+    }
+    let num_reach = postorder.len();
+    let mut worklist = BitWorklist::new_in(num_reach.max(1), alloc);
+
+    // Precompute `places_by_local` CSR so Pass 2 prefix walks touch only places on one local.
+    let mut pl_off: AVec<'a, usize> = AVec::with_capacity_in(num_locals + 1, alloc);
+    pl_off.resize(num_locals + 1, 0);
+    for row in &flow.places {
+        let li = row.local.index();
+        if li < num_locals {
+            pl_off[li] += 1;
+        }
+    }
+    let mut pl_total = 0usize;
+    for c in pl_off[..num_locals].iter_mut() {
+        let v = *c;
+        *c = pl_total;
+        pl_total += v;
+    }
+    pl_off[num_locals] = pl_total;
+    let mut pl_cur = AVec::with_capacity_in(num_locals, alloc);
+    pl_cur.extend_from_slice(&pl_off[..num_locals]);
+    let mut pl_entries: AVec<'a, Place> = AVec::with_capacity_in(pl_total, alloc);
+    pl_entries.resize(pl_total, Place(0));
+    for (qi, row) in flow.places.iter().enumerate() {
+        let li = row.local.index();
+        if li < num_locals
+            && let Ok(qu) = u32::try_from(qi)
+        {
+            let pos = pl_cur[li];
+            pl_entries[pos] = Place(qu);
+            pl_cur[li] = pos + 1;
+        }
     }
 
-    // Pass 2: Forward uninit (place-grained) + linear_live fixed-point.
+    // Pass 2: Forward uninit (place-grained) + linear_live fixed-point in RPO.
     for (qi, row) in flow.places.iter().enumerate() {
         let is_param = row.local.0 >= 1 && row.local.0 <= flow.args;
         if !is_param && let Some(r) = row_slice_mut(&mut uninit_bits, entry.index(), lw_plc) {
@@ -1164,19 +1330,18 @@ fn build_candidate_witness<'a, F: Allocator>(
     let mut post_lin = AVec::with_capacity_in(lw_loc, alloc);
     post_lin.resize(lw_loc, 0u64);
 
-    queue.clear();
-    in_queue.fill(false);
-    queue.push(entry);
-    in_queue[entry.index()] = true;
+    if post_rank[entry.index()] != u32::MAX {
+        worklist.push(num_reach - 1 - post_rank[entry.index()] as usize);
+    }
     let fwd_limit = u64::try_from(num_points)
         .unwrap_or(u64::MAX)
         .saturating_mul(u64::try_from(num_places + num_locals + 2).unwrap_or(u64::MAX))
         .saturating_mul(4)
         .saturating_add(64);
     let mut steps = 0u64;
-    while let Some(s) = queue.pop() {
+    while let Some(rpo_r) = worklist.pop_min() {
+        let s = postorder[num_reach - 1 - rpo_r];
         let si = s.index();
-        in_queue[si] = false;
         steps += 1;
         if steps > fwd_limit {
             return Err(EmitWitnessError::BoundExceeded {
@@ -1208,45 +1373,51 @@ fn build_candidate_witness<'a, F: Allocator>(
         };
         for &op in ops_slice {
             if let Operand::Move(mp) = op {
-                for r in 0..num_places {
-                    if let Ok(ru) = u32::try_from(r) && flow.is_prefix(mp, Place(ru)) {
-                        bit_put(&mut post_u, r, true);
+                let li = flow.place(mp).local.index();
+                if li < num_locals {
+                    for &rp in &pl_entries[pl_off[li]..pl_off[li + 1]] {
+                        if flow.is_prefix(mp, rp) {
+                            bit_put(&mut post_u, rp.index(), true);
+                        }
                     }
                 }
-                if flow.place(mp).depth == 0 {
-                    let l = flow.place(mp).local;
-                    if bit_get(&linear_mask, l.index()) {
-                        bit_put(&mut post_lin, l.index(), false);
-                    }
+                if flow.place(mp).depth == 0 && bit_get(&linear_mask, li) {
+                    bit_put(&mut post_lin, li, false);
                 }
             }
         }
         match flow.stmt(s).kind {
             StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } => {
-                for r in 0..num_places {
-                    if let Ok(ru) = u32::try_from(r) && flow.is_prefix(dest, Place(ru)) {
-                        bit_put(&mut post_u, r, false);
+                let li = flow.place(dest).local.index();
+                if li < num_locals {
+                    for &rp in &pl_entries[pl_off[li]..pl_off[li + 1]] {
+                        if flow.is_prefix(dest, rp) {
+                            bit_put(&mut post_u, rp.index(), false);
+                        }
                     }
                 }
-                if flow.place(dest).depth == 0 {
-                    let l = flow.place(dest).local;
-                    if bit_get(&linear_mask, l.index()) {
-                        bit_put(&mut post_lin, l.index(), true);
-                    }
+                if flow.place(dest).depth == 0 && bit_get(&linear_mask, li) {
+                    bit_put(&mut post_lin, li, true);
                 }
             }
             StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
-                let lp = flow.local_place(l);
-                for r in 0..num_places {
-                    if let Ok(ru) = u32::try_from(r) && flow.is_prefix(lp, Place(ru)) {
-                        bit_put(&mut post_u, r, true);
+                let li = l.index();
+                if li < num_locals {
+                    let lp = flow.local_place(l);
+                    for &rp in &pl_entries[pl_off[li]..pl_off[li + 1]] {
+                        if flow.is_prefix(lp, rp) {
+                            bit_put(&mut post_u, rp.index(), true);
+                        }
                     }
                 }
             }
             StmtKind::Drop(dp) => {
-                for r in 0..num_places {
-                    if let Ok(ru) = u32::try_from(r) && flow.is_prefix(dp, Place(ru)) {
-                        bit_put(&mut post_u, r, true);
+                let li = flow.place(dp).local.index();
+                if li < num_locals {
+                    for &rp in &pl_entries[pl_off[li]..pl_off[li + 1]] {
+                        if flow.is_prefix(dp, rp) {
+                            bit_put(&mut post_u, rp.index(), true);
+                        }
                     }
                 }
             }
@@ -1267,24 +1438,21 @@ fn build_candidate_witness<'a, F: Allocator>(
             if let Some(r) = row_slice_mut(&mut linear_live_at_point, qi, lw_loc) {
                 grew |= union_slice(r, &post_lin);
             }
-            if grew && !in_queue[qi] {
-                in_queue[qi] = true;
-                queue.push(q);
+            if grew && post_rank[qi] != u32::MAX {
+                worklist.push(num_reach - 1 - post_rank[qi] as usize);
             }
         });
     }
 
-    // Pass 3: Backward local liveness fixed-point over reachable statements.
+    // Pass 3: Backward local liveness fixed-point over reachable statements in postorder.
     let mut pred_counts = AVec::with_capacity_in(num_points + 1, alloc);
     pred_counts.resize(num_points + 1, 0usize);
-    for si in 0..num_points {
-        if let Ok(su) = u32::try_from(si) && bit_get(&reachable_at_point, si) {
-            flow.for_each_succ(Stmt(su), |q| {
-                if q.index() < num_points {
-                    pred_counts[q.index()] += 1;
-                }
-            });
-        }
+    for &s in &postorder {
+        flow.for_each_succ(s, |q| {
+            if q.index() < num_points {
+                pred_counts[q.index()] += 1;
+            }
+        });
     }
     let mut total_edges = 0usize;
     for c in pred_counts[..num_points].iter_mut() {
@@ -1299,35 +1467,30 @@ fn build_candidate_witness<'a, F: Allocator>(
     }
     let mut pred_list = AVec::with_capacity_in(total_edges, alloc);
     pred_list.resize(total_edges, Stmt(0));
-    for si in 0..num_points {
-        if let Ok(su) = u32::try_from(si) && bit_get(&reachable_at_point, si) {
-            flow.for_each_succ(Stmt(su), |q| {
-                if q.index() < num_points {
-                    let pos = pred_cursor[q.index()];
-                    pred_list[pos] = Stmt(su);
-                    pred_cursor[q.index()] = pos + 1;
+    for &s in &postorder {
+        flow.for_each_succ(s, |q| {
+            if q.index() < num_points {
+                let pos = pred_cursor[q.index()];
+                pred_list[pos] = s;
+                pred_cursor[q.index()] = pos + 1;
+            }
+        });
+    }
+
+    let local_origins_sorted = flow.local_origins.windows(2).all(|w| w[0] <= w[1]);
+    for &s in &postorder {
+        let si = s.index();
+        let mut any = false;
+        if let Some(row) = row_slice_mut(&mut live_locals_at_point, si, lw_loc) {
+            for_each_stmt_use(flow, s, local_origins_sorted, |l| {
+                if l.index() < num_locals {
+                    bit_put(row, l.index(), true);
+                    any = true;
                 }
             });
         }
-    }
-
-    queue.clear();
-    in_queue.fill(false);
-    for si in 0..num_points {
-        if let Ok(su) = u32::try_from(si) && bit_get(&reachable_at_point, si) {
-            let mut any = false;
-            if let Some(row) = row_slice_mut(&mut live_locals_at_point, si, lw_loc) {
-                for_each_stmt_use(flow, Stmt(su), |l| {
-                    if l.index() < num_locals {
-                        bit_put(row, l.index(), true);
-                        any = true;
-                    }
-                });
-            }
-            if any {
-                in_queue[si] = true;
-                queue.push(Stmt(su));
-            }
+        if any {
+            worklist.push(post_rank[si] as usize);
         }
     }
     let mut needed = AVec::with_capacity_in(lw_loc, alloc);
@@ -1338,9 +1501,9 @@ fn build_candidate_witness<'a, F: Allocator>(
         .saturating_mul(4)
         .saturating_add(64);
     steps = 0;
-    while let Some(q) = queue.pop() {
+    while let Some(pr) = worklist.pop_min() {
+        let q = postorder[pr];
         let qi = q.index();
-        in_queue[qi] = false;
         steps += 1;
         if steps > bwd_limit {
             return Err(EmitWitnessError::BoundExceeded {
@@ -1359,36 +1522,135 @@ fn build_candidate_witness<'a, F: Allocator>(
             }
             let grew = row_slice_mut(&mut live_locals_at_point, pi, lw_loc)
                 .is_some_and(|rp| union_slice(rp, &needed));
-            if grew && !in_queue[pi] {
-                in_queue[pi] = true;
-                queue.push(p);
+            if grew && post_rank[pi] != u32::MAX {
+                worklist.push(post_rank[pi] as usize);
             }
         }
     }
 
-    // Pass 4: Forward origin-loans, live-loans, and two-phase activation fixed-point.
+    // Pass 4: Forward origin-loans, live-loans, and two-phase activation fixed-point in RPO.
     if num_loans > 0 && num_origins > 0 {
+        // Precompute CSRs: `subsets_by_stmt`, `origins_by_local`, `loans_by_local`, and `placeholders`.
+        let mut sub_off: AVec<'a, usize> = AVec::with_capacity_in(num_points + 1, alloc);
+        sub_off.resize(num_points + 1, 0);
+        for &(at, _, _) in &flow.subsets {
+            if at.index() < num_points {
+                sub_off[at.index()] += 1;
+            }
+        }
+        let mut sub_total = 0usize;
+        for c in sub_off[..num_points].iter_mut() {
+            let v = *c;
+            *c = sub_total;
+            sub_total += v;
+        }
+        sub_off[num_points] = sub_total;
+        let mut sub_cur = AVec::with_capacity_in(num_points, alloc);
+        sub_cur.extend_from_slice(&sub_off[..num_points]);
+        let mut sub_entries: AVec<'a, (Origin, Origin)> = AVec::with_capacity_in(sub_total, alloc);
+        sub_entries.resize(sub_total, (Origin(0), Origin(0)));
+        for &(at, from, into) in &flow.subsets {
+            if at.index() < num_points {
+                let pos = sub_cur[at.index()];
+                sub_entries[pos] = (from, into);
+                sub_cur[at.index()] = pos + 1;
+            }
+        }
+
+        let mut lo_off: AVec<'a, usize> = AVec::with_capacity_in(num_locals + 1, alloc);
+        lo_off.resize(num_locals + 1, 0);
+        for &(l, _) in &flow.local_origins {
+            if l.index() < num_locals {
+                lo_off[l.index()] += 1;
+            }
+        }
+        let mut lo_total = 0usize;
+        for c in lo_off[..num_locals].iter_mut() {
+            let v = *c;
+            *c = lo_total;
+            lo_total += v;
+        }
+        lo_off[num_locals] = lo_total;
+        let mut lo_cur = AVec::with_capacity_in(num_locals, alloc);
+        lo_cur.extend_from_slice(&lo_off[..num_locals]);
+        let mut lo_entries: AVec<'a, Origin> = AVec::with_capacity_in(lo_total, alloc);
+        lo_entries.resize(lo_total, Origin(0));
+        for &(l, o) in &flow.local_origins {
+            if l.index() < num_locals {
+                let pos = lo_cur[l.index()];
+                lo_entries[pos] = o;
+                lo_cur[l.index()] = pos + 1;
+            }
+        }
+
+        let mut lbl_off: AVec<'a, usize> = AVec::with_capacity_in(num_locals + 1, alloc);
+        lbl_off.resize(num_locals + 1, 0);
+        for row in &flow.loans {
+            let li = flow.place(row.place).local.index();
+            if li < num_locals {
+                lbl_off[li] += 1;
+            }
+        }
+        let mut lbl_total = 0usize;
+        for c in lbl_off[..num_locals].iter_mut() {
+            let v = *c;
+            *c = lbl_total;
+            lbl_total += v;
+        }
+        lbl_off[num_locals] = lbl_total;
+        let mut lbl_cur = AVec::with_capacity_in(num_locals, alloc);
+        lbl_cur.extend_from_slice(&lbl_off[..num_locals]);
+        let mut lbl_entries: AVec<'a, Loan> = AVec::with_capacity_in(lbl_total, alloc);
+        lbl_entries.resize(lbl_total, Loan(0));
+        for (i, row) in flow.loans.iter().enumerate() {
+            let li = flow.place(row.place).local.index();
+            if li < num_locals
+                && let Ok(lu) = u32::try_from(i)
+            {
+                let pos = lbl_cur[li];
+                lbl_entries[pos] = Loan(lu);
+                lbl_cur[li] = pos + 1;
+            }
+        }
+
+        let mut placeholders: AVec<'a, Origin> = AVec::new_in(alloc);
+        for (oi, &is_ph) in flow.placeholder.iter().enumerate() {
+            if is_ph
+                && let Ok(ou) = u32::try_from(oi)
+            {
+                placeholders.push(Origin(ou));
+            }
+        }
+
         let mut post_ol = AVec::with_capacity_in(num_origins * lw_loan, alloc);
         post_ol.resize(num_origins * lw_loan, 0u64);
         let mut post_act = AVec::with_capacity_in(lw_loan, alloc);
         post_act.resize(lw_loan, 0u64);
+        let mut kill_mask = AVec::with_capacity_in(lw_loan, alloc);
+        kill_mask.resize(lw_loan, 0u64);
         let mut live_for_q = AVec::with_capacity_in(lw_loan, alloc);
         live_for_q.resize(lw_loan, 0u64);
         let mut act_for_q = AVec::with_capacity_in(lw_loan, alloc);
         act_for_q.resize(lw_loan, 0u64);
+        let mut live_q_gen: AVec<'a, u32> = AVec::with_capacity_in(num_origins, alloc);
+        live_q_gen.resize(num_origins, 0u32);
+        let mut cur_gen = 0u32;
+        let mut mid_flags: AVec<'a, u8> = AVec::with_capacity_in(num_origins, alloc);
+        mid_flags.resize(num_origins, 0u8);
+        let mut sub_head: AVec<'a, u32> = AVec::with_capacity_in(num_origins, alloc);
+        sub_head.resize(num_origins, u32::MAX);
+        let mut sub_next: AVec<'a, u32> = AVec::new_in(alloc);
+        let mut sub_in_q: AVec<'a, u8> = AVec::with_capacity_in(num_origins, alloc);
+        sub_in_q.resize(num_origins, 0u8);
+        let mut sub_q: AVec<'a, Origin> = AVec::new_in(alloc);
 
-        queue.clear();
-        in_queue.fill(false);
-        for si in 0..num_points {
-            if let Ok(su) = u32::try_from(si)
-                && bit_get(&reachable_at_point, si)
-                && matches!(
-                    flow.stmt(Stmt(su)).kind,
-                    StmtKind::Assign { value: Value::Borrow { .. }, .. } | StmtKind::Activate(_)
-                )
-            {
-                in_queue[si] = true;
-                queue.push(Stmt(su));
+        for &s in &postorder {
+            let si = s.index();
+            if matches!(
+                flow.stmt(s).kind,
+                StmtKind::Assign { value: Value::Borrow { .. }, .. } | StmtKind::Activate(_)
+            ) {
+                worklist.push(num_reach - 1 - post_rank[si] as usize);
             }
         }
         let loan_limit = u64::try_from(num_points)
@@ -1397,9 +1659,9 @@ fn build_candidate_witness<'a, F: Allocator>(
             .saturating_mul(4)
             .saturating_add(64);
         steps = 0;
-        while let Some(s) = queue.pop() {
+        while let Some(rpo_r) = worklist.pop_min() {
+            let s = postorder[num_reach - 1 - rpo_r];
             let si = s.index();
-            in_queue[si] = false;
             steps += 1;
             if steps > loan_limit {
                 return Err(EmitWitnessError::BoundExceeded {
@@ -1414,13 +1676,30 @@ fn build_candidate_witness<'a, F: Allocator>(
             if let Some(src) = row_slice(&active_loans_at_point, si, lw_loan) {
                 post_act.copy_from_slice(src);
             }
-            if matches!(flow.stmt(s).kind, StmtKind::Assign { .. } | StmtKind::Call { .. }) {
-                for li in 0..num_loans {
-                    if let Ok(lu) = u32::try_from(li) && stmt_kills_loan(flow, s, Loan(lu)) {
-                        bit_put(&mut post_act, li, false);
-                        for oi in 0..num_origins {
-                            if let Some(row) = row_slice_mut(&mut post_ol, oi, lw_loan) {
-                                bit_put(row, li, false);
+            if let StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } = flow.stmt(s).kind {
+                let dli = flow.place(dest).local.index();
+                if dli < num_locals {
+                    let same_local = &lbl_entries[lbl_off[dli]..lbl_off[dli + 1]];
+                    if !same_local.is_empty() {
+                        let mut any_killed = false;
+                        for &loan in same_local {
+                            if stmt_kills_loan(flow, s, loan) {
+                                if !any_killed {
+                                    kill_mask.fill(0);
+                                    any_killed = true;
+                                }
+                                bit_put(&mut kill_mask, loan.index(), true);
+                            }
+                        }
+                        if any_killed {
+                            for wi in 0..lw_loan {
+                                post_act[wi] &= !kill_mask[wi];
+                            }
+                            for oi in 0..num_origins {
+                                let base = oi * lw_loan;
+                                for wi in 0..lw_loan {
+                                    post_ol[base + wi] &= !kill_mask[wi];
+                                }
                             }
                         }
                     }
@@ -1435,50 +1714,107 @@ fn build_candidate_witness<'a, F: Allocator>(
             } else if let StmtKind::Activate(loan) = flow.stmt(s).kind {
                 bit_put(&mut post_act, loan.index(), true);
             }
-            // Close `post_ol` under subsets at `s`.
-            let sub_count = flow.subsets.iter().filter(|&&(at, _, _)| at == s).count();
-            for _ in 0..sub_count {
-                let mut sub_changed = false;
-                for &(at, from, into) in &flow.subsets {
-                    if at != s || from == into {
-                        continue;
+            // Close `post_ol` under subsets at `s` via local adjacency + worklist (`O(|s_subs| * lw_loan)`).
+            let s_subs = &sub_entries[sub_off[si]..sub_off[si + 1]];
+            if !s_subs.is_empty() {
+                sub_next.clear();
+                sub_next.resize(s_subs.len(), u32::MAX);
+                sub_q.clear();
+                for (ei, &(from, into)) in s_subs.iter().enumerate() {
+                    let fi = from.index();
+                    let ii = into.index();
+                    if fi < num_origins {
+                        mid_flags[fi] |= 1;
                     }
-                    let f_off = from.index() * lw_loan;
-                    let i_off = into.index() * lw_loan;
-                    for wi in 0..lw_loan {
-                        let fw = post_ol[f_off + wi];
-                        let prev = post_ol[i_off + wi];
-                        let next = prev | fw;
-                        if next != prev {
-                            post_ol[i_off + wi] = next;
-                            sub_changed = true;
+                    if ii < num_origins {
+                        mid_flags[ii] |= 2;
+                    }
+                    if from != into && fi < num_origins && ii < num_origins {
+                        sub_next[ei] = sub_head[fi];
+                        sub_head[fi] = u32::try_from(ei).unwrap_or(u32::MAX);
+                        if sub_in_q[fi] == 0 {
+                            let f_off = fi * lw_loan;
+                            if post_ol[f_off..f_off + lw_loan].iter().any(|&w| w != 0) {
+                                sub_in_q[fi] = 1;
+                                sub_q.push(from);
+                            }
                         }
                     }
                 }
-                if !sub_changed {
-                    break;
+                let mut qh = 0usize;
+                while qh < sub_q.len() {
+                    let u = sub_q[qh];
+                    qh += 1;
+                    let ui = u.index();
+                    sub_in_q[ui] = 0;
+                    let f_off = ui * lw_loan;
+                    let mut ei = sub_head[ui];
+                    while ei != u32::MAX {
+                        let (_, into) = s_subs[ei as usize];
+                        let ii = into.index();
+                        let i_off = ii * lw_loan;
+                        let mut grew = false;
+                        for wi in 0..lw_loan {
+                            let next = post_ol[i_off + wi] | post_ol[f_off + wi];
+                            if next != post_ol[i_off + wi] {
+                                post_ol[i_off + wi] = next;
+                                grew = true;
+                            }
+                        }
+                        if grew && sub_head[ii] != u32::MAX && sub_in_q[ii] == 0 {
+                            sub_in_q[ii] = 1;
+                            sub_q.push(into);
+                        }
+                        ei = sub_next[ei as usize];
+                    }
+                }
+                for &(from, _) in s_subs {
+                    let fi = from.index();
+                    if fi < num_origins {
+                        sub_head[fi] = u32::MAX;
+                        sub_in_q[fi] = 0;
+                    }
                 }
             }
 
             flow.for_each_succ(s, |q| {
                 let qi = q.index();
+                cur_gen = cur_gen.wrapping_add(1);
+                if cur_gen == 0 {
+                    live_q_gen.fill(0);
+                    cur_gen = 1;
+                }
+                for &ph in &placeholders {
+                    live_q_gen[ph.index()] = cur_gen;
+                }
+                if let Some(ll_q) = row_slice(&live_locals_at_point, qi, lw_loc) {
+                    for (wi, &word) in ll_q.iter().enumerate() {
+                        let mut bits = word & word_mask(wi, num_locals);
+                        let base = wi * 64;
+                        while bits != 0 {
+                            let off = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+                            bits &= bits - 1;
+                            let li = base + off;
+                            for &o in &lo_entries[lo_off[li]..lo_off[li + 1]] {
+                                live_q_gen[o.index()] = cur_gen;
+                            }
+                        }
+                    }
+                }
+
                 let mut grew = false;
                 live_for_q.fill(0);
                 for oi in 0..num_origins {
-                    let Ok(ou) = u32::try_from(oi) else { continue };
-                    let o = Origin(ou);
-                    let live_q = flow.placeholder.get(oi).copied().unwrap_or(false)
-                        || flow.local_origins.iter().any(|&(l, orig)| {
-                            orig == o
-                                && row_slice(&live_locals_at_point, qi, lw_loc)
-                                    .is_some_and(|r| bit_get(r, l.index()))
-                        });
-                    let mid_s = is_subset_mid(flow, s, o);
+                    let src_start = oi * lw_loan;
+                    let src_slice = &post_ol[src_start..src_start + lw_loan];
+                    if src_slice.iter().all(|&w| w == 0) {
+                        continue;
+                    }
+                    let live_q = live_q_gen[oi] == cur_gen;
+                    let mid_s = mid_flags[oi] == 3;
                     if !live_q && !mid_s {
                         continue;
                     }
-                    let src_start = oi * lw_loan;
-                    let src_slice = &post_ol[src_start..src_start + lw_loan];
                     let dst_row = qi * num_origins + oi;
                     if let Some(dst) = row_slice_mut(&mut origin_loans_at_point, dst_row, lw_loan) {
                         grew |= union_slice(dst, src_slice);
@@ -1498,11 +1834,21 @@ fn build_candidate_witness<'a, F: Allocator>(
                 if let Some(dst) = row_slice_mut(&mut active_loans_at_point, qi, lw_loan) {
                     grew |= union_slice(dst, &act_for_q);
                 }
-                if grew && !in_queue[qi] {
-                    in_queue[qi] = true;
-                    queue.push(q);
+                if grew && post_rank[qi] != u32::MAX {
+                    worklist.push(num_reach - 1 - post_rank[qi] as usize);
                 }
             });
+
+            if !s_subs.is_empty() {
+                for &(from, into) in s_subs {
+                    if from.index() < num_origins {
+                        mid_flags[from.index()] = 0;
+                    }
+                    if into.index() < num_origins {
+                        mid_flags[into.index()] = 0;
+                    }
+                }
+            }
         }
     }
 
@@ -1907,5 +2253,49 @@ mod tests {
         assert!(proof.points_checked() > 0);
         assert!(proof.edges_checked() > 0);
         assert!(proof.loans_checked() > 0);
+    }
+
+    #[test]
+    fn tcb_rejects_dropped_origin_loan_through_subset_bridge() {
+        // Soundness control for fast `verify_safety_witness` subset/liveness paths:
+        // `_2 = &x [L0 in o0]`, `o0: o_mid`, `o_mid: o1` (subset bridge), then `_0 = *_3`
+        // where `_3` mentions `o1`. Corrupting `origin_loans_at_point` for `o1` MUST fail with
+        // `EdgeNotPreserved { kind: "origin_loans" }`.
+        let erased = Erased::new(Global);
+        let alloc = erased.handle();
+        let mut b = FlowBuilder::new_in(4, 1, Global);
+        let o0 = b.origin(false);
+        let o_mid = b.origin(false);
+        let o1 = b.origin(false);
+        b.mentions(2, o0);
+        b.mentions(3, o1);
+        let r3_deref = b.project(Place(3), Proj::Deref);
+        let bb0 = b.block();
+
+        b.start(bb0);
+        let loan = b.borrow(Place(2), BorrowKind::Shared, Place(1), o0, S);
+        let bridge_stmt = b.assign(Place(3), Operand::Copy(Place(2)), S);
+        b.subset(o0, o_mid);
+        b.subset(o_mid, o1);
+        let use_stmt = b.assign(Place(0), Operand::Copy(r3_deref), S);
+        b.ret(S);
+
+        let flow = b.finish().expect("well-formed flow");
+        let (mut witness, _proof) = certify_flow(&flow, alloc).expect("valid bridge certifies");
+        assert!(witness.is_origin_loan(use_stmt, o1, loan));
+
+        // Corrupt `origin_loans_at_point[use_stmt, o1]` to clear `loan`: TCB must catch it!
+        let lw = witness.loan_words();
+        let row = use_stmt.index() * witness.num_origins + o1.index();
+        witness.origin_loans_at_point[row * lw] &= !(1u64 << (loan.index() % 64));
+        let err = verify_safety_witness(&flow, &witness).expect_err("corrupted origin_loans must fail");
+        assert_eq!(
+            err,
+            FlowCertError::EdgeNotPreserved {
+                from: bridge_stmt.0,
+                to: use_stmt.0,
+                kind: "origin_loans",
+            }
+        );
     }
 }

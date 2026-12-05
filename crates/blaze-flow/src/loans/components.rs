@@ -41,6 +41,8 @@ struct Group {
     marked_by: usize,
     // First member that survives the liveness filter of the current CFG edge.
     representative: Option<Origin>,
+    // Whether this component is live or can reach at least one live component in `project`.
+    reaches_live: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +205,7 @@ impl<A: Allocator + Copy> Components<A> {
                         target_bit: NONE,
                         marked_by: NONE,
                         representative: None,
+                        reaches_live: false,
                     });
                 }
                 if let Some(parent) = self.dfs.last() {
@@ -380,6 +383,7 @@ impl<A: Allocator + Copy> Components<A> {
     ) -> Result<(), Exhausted> {
         self.pending.clear();
         meter.charge(self.groups.len())?;
+        let mut any_dead = false;
         for group in &mut self.groups {
             group.marked_by = NONE;
             group.representative = None;
@@ -401,6 +405,23 @@ impl<A: Allocator + Copy> Components<A> {
                     out.push((last, first));
                 }
             }
+            group.reaches_live = group.representative.is_some();
+            any_dead |= !group.reaches_live;
+        }
+        if any_dead {
+            // `self.groups` is topologically ordered (`source < target`): mark dead components
+            // that can reach at least one live component in one reverse pass so live sources
+            // never re-traverse dead-end subgraphs.
+            for g in (0..self.groups.len()).rev() {
+                if self.groups[g].reaches_live {
+                    continue;
+                }
+                let outgoing = self.groups[g].outgoing.clone();
+                meter.charge(outgoing.len())?;
+                if self.outgoing[outgoing].iter().any(|&t| self.groups[t].reaches_live) {
+                    self.groups[g].reaches_live = true;
+                }
+            }
         }
         for source in 0..self.groups.len() {
             let Some(from) = self.groups[source].representative else {
@@ -412,7 +433,7 @@ impl<A: Allocator + Copy> Components<A> {
                 meter.charge(1 + outgoing.len())?;
                 for &target in outgoing {
                     let group = &mut self.groups[target];
-                    if group.marked_by == source {
+                    if !group.reaches_live || group.marked_by == source {
                         continue;
                     }
                     group.marked_by = source;
