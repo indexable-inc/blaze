@@ -515,7 +515,7 @@ fn record_status(front: &impl FrontEnd, walk: &Walk<'_>, store: &MemoryStore<'_>
         let bytes = store.get(walk.key(row).expect("fixture record key")).unwrap().expect("fixture record");
         let symbol = walk.symbol(row);
         match walk.kind(row) {
-            RowKind::Instance => members.push(Member { symbol, record: EntryView::read(bytes).unwrap().record }),
+            RowKind::Instance => members.push(Member { symbol, record: EntryView::read(bytes).unwrap().record.as_code_view().expect("v1 code record") }),
             RowKind::Static => statics.push((symbol, StaticEntryView::read(bytes).unwrap().datum)),
             RowKind::ThreadLocal => panic!("unexpected thread-local in the fixture"),
         }

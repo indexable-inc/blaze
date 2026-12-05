@@ -856,6 +856,7 @@ pub(super) struct HomeLtoCache<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_cor
     began: bstd::clock::Instant,
     frame: &'f Frame,
     heap: &'static blaze_own::Heap,
+    row_lir_machine: ExportLtoMachine,
     row_lir_keys: &'r [Option<[u8; 32]>],
     progress: Option<&'g CliLtoProgress<'g>>,
     touched_program: core::cell::RefCell<blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>>,
@@ -877,6 +878,7 @@ impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         began: bstd::clock::Instant,
         frame: &'f Frame,
         heap: &'static blaze_own::Heap,
+        row_lir_machine: ExportLtoMachine,
         row_lir_keys: &'r [Option<[u8; 32]>],
         progress: Option<&'g CliLtoProgress<'g>>,
     ) -> Self {
@@ -890,6 +892,7 @@ impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             began,
             frame,
             heap,
+            row_lir_machine,
             row_lir_keys,
             progress,
             touched_program: core::cell::RefCell::new(blaze_own::Vec::new_in(*lent.alloc())),
@@ -938,7 +941,9 @@ impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
 
 impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
     fn lir_key(&self, row: usize, machine: ExportLtoMachine) -> Option<[u8; 32]> {
-        if let Some(Some(precomputed)) = self.row_lir_keys.get(row).copied() {
+        if machine == self.row_lir_machine
+            && let Some(Some(precomputed)) = self.row_lir_keys.get(row).copied()
+        {
             return Some(precomputed);
         }
         let content_key = match *self.outcomes.get(row)? {
@@ -1271,6 +1276,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         lto_began,
         frame,
         heap,
+        lto_opts.machine,
         row_lir_keys.as_slice(),
         Some(&lto_progress),
     );

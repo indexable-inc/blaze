@@ -2531,7 +2531,7 @@ fn make_unbuilt_stub_record_resets_row_scratch_and_returns_decodable_shared_reco
     let mut first_used = 0usize;
     for i in 0..32usize {
         // A `match`, not `.expect`: the error is must-handle, and `expect` would drop it.
-        let bytes = match make_unbuilt_stub_record(sym, format_args!("blaze build: called unbuilt function #{i}"), &mut row_scratch, heap) {
+        let bytes = match make_unbuilt_stub_record(blaze_emit::Arch::Arm64, sym, format_args!("blaze build: called unbuilt function #{i}"), &mut row_scratch, heap) {
             Ok(bytes) => bytes,
             Err(e) => panic!("stub record: {e}"),
         };
@@ -2550,7 +2550,8 @@ fn make_unbuilt_stub_record_resets_row_scratch_and_returns_decodable_shared_reco
     }
 }
 
-/// The export walk's stub keeps a why longer than the old 512-byte cap whole (issue #3043).
+/// The export walk's stub keeps a why longer than the old 512-byte cap whole (issue #3043) on
+/// both AArch64 (`bzcode09`) and x86-64 (`bzcode10`).
 #[test]
 fn make_unbuilt_stub_record_keeps_a_long_why_whole() {
     let heap = blaze_own::testing::heap();
@@ -2558,12 +2559,14 @@ fn make_unbuilt_stub_record_keeps_a_long_why_whole() {
     let sym = CodeSymbol::of_name("unbuilt_cold_callee");
     let why = "the head of `variadics_please::AllTuplesParsed` it reads could not be frozen; ".repeat(12);
     assert!(why.len() > 512);
-    let bytes = match make_unbuilt_stub_record(sym, format_args!("blaze build: called unbuilt function: {why}END"), &mut row_scratch, heap) {
-        Ok(bytes) => bytes,
-        Err(e) => panic!("stub record: {e}"),
-    };
-    let reason = crate::unbuilt_stub::reason(bytes.as_slice());
-    assert_eq!(reason, std::format!("blaze build: called unbuilt function: {why}END"));
+    for arch in [blaze_emit::Arch::Arm64, blaze_emit::Arch::X86_64] {
+        let bytes = match make_unbuilt_stub_record(arch, sym, format_args!("blaze build: called unbuilt function: {why}END"), &mut row_scratch, heap) {
+            Ok(bytes) => bytes,
+            Err(e) => panic!("stub record ({arch:?}): {e}"),
+        };
+        let reason = crate::unbuilt_stub::reason(bytes.as_slice());
+        assert_eq!(reason, std::format!("blaze build: called unbuilt function: {why}END"));
+    }
 }
 
 #[test]

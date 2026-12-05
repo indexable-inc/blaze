@@ -2157,7 +2157,7 @@ pub extern \"C\" fn main() -> i32 {
             for row in 0..walk.len() {
                 assert_eq!(walk.kind(row), RowKind::Instance);
                 let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
-                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record });
+                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record.as_code_view().expect("v1 code record") });
             }
             let pg = page().expect("page size");
             let segment = lay_out_positions(&members, Kind::Bundle, pg as u64, alloc, |_, row| {
@@ -2642,7 +2642,7 @@ pub extern \"C\" fn main() -> i32 {
                     assert!(false, "{label}: bad entry");
                     return;
                 };
-                members.push(Member { symbol: walk.symbol(row), record: view.record });
+                members.push(Member { symbol: walk.symbol(row), record: view.record.as_code_view().expect("v1 code record") });
             }
             let Ok(pg) = page() else {
                 assert!(false, "{label}: page size");
@@ -3129,7 +3129,7 @@ pub extern \"C\" fn main() -> i32 {
             for row in 0..walk.len() {
                 assert_eq!(walk.kind(row), RowKind::Instance);
                 let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
-                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record });
+                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record.as_code_view().expect("v1 code record") });
             }
             let pg = page().expect("page size");
             let segment = lay_out_positions(&members, Kind::Bundle, pg as u64, alloc, |_, row| {
@@ -3752,7 +3752,7 @@ pub extern "C" fn main() -> i32 {
             for row in 0..walk.len() {
                 assert_eq!(walk.kind(row), RowKind::Instance);
                 let bytes = store.get(walk.key(row).expect("record key")).expect("store get").expect("record");
-                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record });
+                members.push(Member { symbol: walk.symbol(row), record: EntryView::read(bytes).expect("entry").record.as_code_view().expect("v1 code record") });
             }
             let pg = page().expect("page size");
             let segment = lay_out_positions(&members, Kind::Bundle, pg as u64, alloc, |_, row| {

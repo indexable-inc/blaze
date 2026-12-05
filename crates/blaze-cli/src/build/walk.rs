@@ -113,6 +113,7 @@ where
 /// (reset before use) and the exact encoded stub bytes are returned in `SharedAlloc`, touching
 /// neither `standing.frame` nor `export_frame`.
 pub(super) fn make_unbuilt_stub_record(
+    arch: blaze_emit::Arch,
     symbol: CodeSymbol,
     message: fmt::Arguments<'_>,
     row_scratch: &mut Frame,
@@ -124,7 +125,7 @@ pub(super) fn make_unbuilt_stub_record(
     let scratch_erased = Erased::new(scratch_ref);
     let scratch_alloc = scratch_erased.handle();
     let mut tmp = Vec::new_in(scratch_alloc);
-    crate::unbuilt_stub::encode(formatted.as_str(), scratch_alloc, &mut tmp).map_err(|why| ExportCliError::Materialize {
+    crate::unbuilt_stub::encode(arch, formatted.as_str(), scratch_alloc, &mut tmp).map_err(|why| ExportCliError::Materialize {
         symbol: symbol.0,
         shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), scratch_ref, heap.alloc()),
     })?;
@@ -483,6 +484,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                 }
                 Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                     let stub_bytes = make_unbuilt_stub_record(
+                        self.builder.isa.arch,
                         symbol,
                         format_args!("blaze build: called unbuilt function: {why}"),
                         self.row_scratch,
@@ -702,6 +704,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                 }
                 Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                     let stub_bytes = make_unbuilt_stub_record(
+                        self.builder.isa.arch,
                         symbol,
                         format_args!("blaze build: called unbuilt function: {why}"),
                         self.row_scratch,
@@ -985,6 +988,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
                 {
                     let _ = self.walk.abandon::<RunError>(pend);
                     let stub_bytes = make_unbuilt_stub_record(
+                        self.builder.isa.arch,
                         symbol,
                         format_args!("blaze build: called unbuilt function: {}", refusal.walk.as_str()),
                         self.row_scratch,
@@ -1494,6 +1498,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                 }
                 Err(why) if row >= inputs.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
                     let stub_bytes = make_unbuilt_stub_record(
+                        inputs.builder.isa.arch,
                         symbol,
                         format_args!("blaze build: called unbuilt function: {why}"),
                         &mut state.row_scratch,
