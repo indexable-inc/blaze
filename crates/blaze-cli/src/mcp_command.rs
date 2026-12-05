@@ -638,12 +638,22 @@ fn push_u64<A: core::alloc::Allocator>(out: &mut OwnString<A>, mut n: u64) {
     }
     while n > 0 {
         i -= 1;
-        let digit = u8::try_from(n % 10).unwrap_or(0);
-        buf[i] = b'0' + digit;
+        buf[i] = match n % 10 {
+            0 => b'0',
+            1 => b'1',
+            2 => b'2',
+            3 => b'3',
+            4 => b'4',
+            5 => b'5',
+            6 => b'6',
+            7 => b'7',
+            8 => b'8',
+            _ => b'9',
+        };
         n /= 10;
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(s);
+    for &b in &buf[i..] {
+        out.push(char::from(b));
     }
 }
 
@@ -711,10 +721,13 @@ fn write_if_changed<'a>(
 }
 
 fn remove_rel_file(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str) {
-    if let Ok(path) = Path::new(rel)
-        && let Err(e) = dir.remove_unsynced(cx, &path, Unsynced::No)
-    {
-        bstd::error::ignored(e, Ignore::CleanupCell);
+    match Path::new(rel) {
+        Ok(path) => {
+            if let Err(e) = dir.remove_unsynced(cx, &path, Unsynced::No) {
+                bstd::error::ignored(e, Ignore::CleanupCell);
+            }
+        }
+        Err(e) => bstd::error::ignored(e, Ignore::CleanupCell),
     }
 }
 
@@ -960,18 +973,21 @@ fn run_over_reader<R: std::io::BufRead>(
         }
     });
 
-    if let Ok(path) = Path::new(session_rel.as_str())
-        && let Err(e) = fs.root().remove_dir_all_unsynced(
-            cx,
-            &path,
-            RemoveAllOpts {
-                limits: WalkLimits { folders: 2048, entries: 16384, depth: 32 },
-                frame: cx.frame(),
-            },
-            Unsynced::No,
-        )
-    {
-        bstd::error::ignored(e, Ignore::CleanupSessionDir);
+    match Path::new(session_rel.as_str()) {
+        Ok(path) => {
+            if let Err(e) = fs.root().remove_dir_all_unsynced(
+                cx,
+                &path,
+                RemoveAllOpts {
+                    limits: WalkLimits { folders: 2048, entries: 16384, depth: 32 },
+                    frame: cx.frame(),
+                },
+                Unsynced::No,
+            ) {
+                bstd::error::ignored(e, Ignore::CleanupSessionDir);
+            }
+        }
+        Err(e) => bstd::error::ignored(e, Ignore::CleanupSessionDir),
     }
 
     outcome

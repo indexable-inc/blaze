@@ -1709,20 +1709,10 @@ impl CapturePair {
         &self,
         alloc: blaze_own::Alloc<'a>,
     ) -> (blaze_own::String<blaze_own::Alloc<'a>>, blaze_own::String<blaze_own::Alloc<'a>>) {
-        let out_s = match self.out_buf.lock() {
-            Ok(g) => {
-                let text = std::string::String::from_utf8_lossy(&g);
-                blaze_own::String::from_str_in(&text, alloc)
-            }
-            Err(_) => blaze_own::String::new_in(alloc),
-        };
-        let err_s = match self.err_buf.lock() {
-            Ok(g) => {
-                let text = std::string::String::from_utf8_lossy(&g);
-                blaze_own::String::from_str_in(&text, alloc)
-            }
-            Err(_) => blaze_own::String::new_in(alloc),
-        };
+        let out_g = self.out_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&out_g), alloc);
+        let err_g = self.err_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let err_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&err_g), alloc);
         (out_s, err_s)
     }
 }
