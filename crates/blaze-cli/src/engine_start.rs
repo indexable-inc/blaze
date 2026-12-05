@@ -306,7 +306,7 @@ pub(crate) fn command(
 ) -> Result<Status, CliError> {
     let mut packages = blaze_own::Vec::new_in(cx.frame());
     // `-p` picks from the engine's unit graph for `run` and `test` alike (R3).
-    let flags = crate::parse_flags_in(args, cx.frame(), |name| packages.push(name))?;
+    let mut flags = crate::parse_flags_in(args, cx.frame(), |name| packages.push(name))?;
     if flags.fix.is_some() {
         return Err(CliError::Usage("--fix is `blaze check`'s"));
     }
@@ -330,6 +330,13 @@ pub(crate) fn command(
     }
     if command != Command::Test && (flags.test_lib || flags.test_doc || !flags.test_targets.is_empty()) {
         return Err(CliError::Usage("--lib, --doc and --test are `blaze test`'s"));
+    }
+    if command == Command::Run
+        && let Some(dir) = flags.dir
+        && let Some(resolved) =
+            crate::pkg_picker::resolve_tilde_query(cx, fs, env, out, err, dir, cx.frame(), heap)?
+    {
+        flags.dir = Some(resolved);
     }
     if !flags.quiet {
         match command {

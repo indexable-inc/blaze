@@ -75,6 +75,7 @@ mod print;
 mod producers;
 mod prof;
 mod program;
+mod pkg_picker;
 mod pkg_selector;
 mod query_command;
 mod codemod_command;

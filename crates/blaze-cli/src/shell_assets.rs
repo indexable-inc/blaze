@@ -11,6 +11,7 @@ use blaze_cli_spec::blaze_app::{BLAZE_APP, find_subcommand};
 use blaze_cli_spec::remote::{RemoteProvider, build_endpoint};
 #[cfg(feature = "fetch")]
 use blaze_cli_spec::remote::parse_response;
+use blaze_fetch::pkg_index::{PkgMatch, search_with_overlay, write_completion_description};
 use blaze_own::{Alloc, Erased, Heap, String as OwnString, Vec as OwnVec};
 use bstd::Cx;
 use bstd::args::Args;
@@ -54,6 +55,12 @@ const GITHUB_RESPONSE_MAX_BYTES: u64 = 256 * 1024;
 
 /// Maximum workspace members scanned during `-p` / `--bin` dynamic completion.
 const MAX_WORKSPACE_MEMBERS: usize = 512;
+
+/// Maximum ranked `pkg_index` entries emitted during `blaze run <prefix>` target completion.
+const MAX_PKG_INDEX_CANDIDATES: usize = 12;
+
+/// Maximum local directory / `.rs` entries emitted during `blaze run <prefix>` target completion.
+const MAX_LOCAL_TARGET_ENTRIES: usize = 64;
 
 /// Maximum cached `github-repo-*.comp` files scanned when the user's query is `< 2` bytes.
 const MAX_WARM_CACHE_FILES: usize = 8;
@@ -222,6 +229,28 @@ fn publish_in_abs_dir(
     Ok(())
 }
 
+fn render_blaze_completions_in<'a>(
+    shell: Shell,
+    alloc: Alloc<'a>,
+) -> Result<OwnString<Alloc<'a>>, CliError> {
+    let script = render_completions_in(&BLAZE_APP, shell, alloc)
+        .map_err(|_| CliError::Text { what: "cannot allocate completion script" })?;
+    if shell == Shell::Zsh {
+        // Pass `-U` to Zsh `_describe` so in-place alias expansion (e.g. `blaze run rg<Tab>`
+        // or `blaze run ~ripg<Tab>` -> `github:BurntSushi/ripgrep`) is not filtered out by Zsh.
+        const OLD: &str = "_describe -t dynamic 'completions' entries\n";
+        const NEW: &str = "_describe -t dynamic 'completions' entries -U\n";
+        if let Some(pos) = script.as_str().find(OLD) {
+            let mut patched = OwnString::new_in(alloc);
+            patched.push_str(&script.as_str()[..pos]);
+            patched.push_str(NEW);
+            patched.push_str(&script.as_str()[pos + OLD.len()..]);
+            return Ok(patched);
+        }
+    }
+    Ok(script)
+}
+
 /// `blaze completions [fish|nushell|bash|zsh] [--install]`
 pub(crate) fn completions(
     cx: &Cx,
@@ -253,8 +282,7 @@ pub(crate) fn completions(
         let shell = raw_shell
             .parse::<Shell>()
             .map_err(|_| CliError::Usage("unknown shell (expected fish, nushell, bash, or zsh)"))?;
-        let script = render_completions_in(&BLAZE_APP, shell, erased.handle())
-            .map_err(|_| CliError::Text { what: "cannot allocate completion script" })?;
+        let script = render_blaze_completions_in(shell, erased.handle())?;
         out.write_all(cx, script.as_bytes())?;
         return Ok(Status::OK);
     }
@@ -277,8 +305,7 @@ pub(crate) fn completions(
     };
 
     for &shell in shells {
-        let script = render_completions_in(&BLAZE_APP, shell, erased.handle())
-            .map_err(|_| CliError::Text { what: "cannot allocate completion script" })?;
+        let script = render_blaze_completions_in(shell, erased.handle())?;
         let (dir_abs, filename): (OwnString<Alloc<'_>>, &str) = match shell {
             Shell::Fish => {
                 let mut d = OwnString::from_str_in(xdg_config.as_str(), erased.handle());
@@ -582,6 +609,9 @@ fn resolve_dynamic_need<'a>(
         "github-repo" => {
             resolve_github_repos(cx, fs, env, clock, need.query, out, frame, alloc, heap);
         }
+        "run-target" => {
+            resolve_run_targets(cx, fs, env, need.query, out, frame, alloc);
+        }
         "workspace-package" => {
             resolve_workspace_packages(cx, fs, need.query, out, frame, alloc);
         }
@@ -598,6 +628,156 @@ fn resolve_dynamic_need<'a>(
             resolve_blaze_commands(need.query, out, alloc);
         }
         _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic provider: smart `blaze run` / `check` / `test` target completion
+// (local workspace packages, dirs, `.rs` files first; then `BZIX01` pkg_index)
+// ---------------------------------------------------------------------------
+
+fn is_local_only_path_query(query: &str) -> bool {
+    query.starts_with("~/")
+        || query.starts_with("~\\")
+        || query.starts_with('/')
+        || query.starts_with("./")
+        || query.starts_with("../")
+        || query.ends_with(".rs")
+}
+
+fn is_hidden_or_build_dir(name: &str) -> bool {
+    name.starts_with('.') || name == "target"
+}
+
+fn resolve_local_dirs_and_rs<'a>(
+    cx: &Cx,
+    fs: &Fs,
+    query: &str,
+    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    alloc: Alloc<'a>,
+) {
+    if query.starts_with('/') || query.starts_with("~/") || query.starts_with("~\\") {
+        return;
+    }
+
+    let root = fs.root();
+    let (dir_prefix, scan_rel, leaf_prefix) = match query.rsplit_once('/') {
+        Some((parent, leaf)) => {
+            let clean = parent.trim_start_matches("./").trim_end_matches('/');
+            (Some(parent), clean, leaf)
+        }
+        None => (None, "", query),
+    };
+
+    let entries = if scan_rel.is_empty() {
+        match root.own_entries(cx) {
+            Ok(e) => e,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+                return;
+            }
+        }
+    } else {
+        let Ok(path) = Path::new(scan_rel) else {
+            return;
+        };
+        match root.entries(cx, &path) {
+            Ok(Some(e)) => e,
+            Ok(None) => return,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+                return;
+            }
+        }
+    };
+
+    let show_hidden = leaf_prefix.starts_with('.');
+    let mut emitted = 0usize;
+    for i in 0..entries.len() {
+        if emitted >= MAX_LOCAL_TARGET_ENTRIES {
+            break;
+        }
+        let name = entries.name(i);
+        if !show_hidden && is_hidden_or_build_dir(name) {
+            continue;
+        }
+        if !name.starts_with(leaf_prefix) {
+            continue;
+        }
+        match entries.kind(i) {
+            EntryKind::Dir => {
+                let mut val = OwnString::new_in(alloc);
+                if let Some(prefix) = dir_prefix {
+                    val.push_str(prefix);
+                    val.push('/');
+                }
+                val.push_str(name);
+                val.push('/');
+                if let Ok(cand) = Candidate::with_group_in(val.as_str(), "directory", "local", alloc) {
+                    push_unique_candidate(out, cand);
+                    emitted += 1;
+                }
+            }
+            EntryKind::File if name.ends_with(".rs") => {
+                let mut val = OwnString::new_in(alloc);
+                if let Some(prefix) = dir_prefix {
+                    val.push_str(prefix);
+                    val.push('/');
+                }
+                val.push_str(name);
+                if let Ok(cand) =
+                    Candidate::with_group_in(val.as_str(), "Rust source file", "local", alloc)
+                {
+                    push_unique_candidate(out, cand);
+                    emitted += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_run_targets<'a>(
+    cx: &Cx,
+    fs: &Fs,
+    env: Option<&Env>,
+    query: &str,
+    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    frame: &Frame,
+    alloc: Alloc<'a>,
+) {
+    let is_remote_prefix = query.len() >= 7
+        && query.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("github:"));
+    let is_tilde_pkg = crate::pkg_picker::parse_tilde_query(query).is_some();
+
+    // 1. Local workspace packages, directories, and `.rs` files ALWAYS appear first.
+    if !is_remote_prefix && !is_tilde_pkg {
+        if !query.contains('/') {
+            resolve_workspace_packages(cx, fs, query, out, frame, alloc);
+        }
+        resolve_local_dirs_and_rs(cx, fs, query, out, alloc);
+    }
+
+    // 2. Curated + optional `~/.blaze/pkg-index.bzix` explicit `github:owner/repo` targets.
+    if is_local_only_path_query(query) {
+        return;
+    }
+
+    let overlay_bytes = crate::pkg_picker::load_home_pkg_index_bytes(cx, fs, env, frame);
+    let overlay = overlay_bytes
+        .as_ref()
+        .and_then(|bytes| crate::pkg_picker::open_home_pkg_index(bytes.as_slice()));
+
+    let mut matches = [PkgMatch::EMPTY; MAX_PKG_INDEX_CANDIDATES];
+    let count = search_with_overlay(overlay, query, &mut matches);
+
+    let mut desc = OwnString::new_in(alloc);
+    for m in matches.get(..count).unwrap_or(&[]) {
+        desc.clear();
+        let _ = write_completion_description(m.entry, &mut desc);
+        if let Ok(cand) = Candidate::with_group_in(m.entry.target, desc.as_str(), "packages", alloc) {
+            push_unique_candidate(out, cand);
+        }
     }
 }
 
@@ -1441,15 +1621,17 @@ mod tests {
         // Direct stdout rendering for fish.
         let io = sim_with(&["blaze", "completions", "fish"], &[]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let status = completions(
+        let status = match completions(
             &cx,
             &io.need_args().expect("args"),
             &io.need_fs().expect("fs"),
             io.env().as_ref(),
             &io.need_out().expect("out"),
             heap,
-        )
-        .expect("fish completions");
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("fish completions: {e}"),
+        };
         assert_eq!(status.0, 0);
         let fish_out = stdout_of(&io);
         assert!(fish_out.contains("complete -c blaze"));
@@ -1459,15 +1641,17 @@ mod tests {
         let io = sim_with(&["blaze", "completions", "--install"], &[("HOME", "/h")]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
-        let status = completions(
+        let status = match completions(
             &cx,
             &io.need_args().expect("args"),
             &fs,
             io.env().as_ref(),
             &io.need_out().expect("out"),
             heap,
-        )
-        .expect("install completions");
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("install completions: {e}"),
+        };
         assert_eq!(status.0, 0);
 
         for rel in [
@@ -1491,15 +1675,17 @@ mod tests {
         // Single subcommand man page on stdout.
         let io = sim_with(&["blaze", "man", "build"], &[]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let status = man(
+        let status = match man(
             &cx,
             &io.need_args().expect("args"),
             &io.need_fs().expect("fs"),
             io.env().as_ref(),
             &io.need_out().expect("out"),
             heap,
-        )
-        .expect("man build");
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("man build: {e}"),
+        };
         assert_eq!(status.0, 0);
         let page = stdout_of(&io);
         assert!(page.contains(".TH BLAZE-BUILD 1 "));
@@ -1509,15 +1695,17 @@ mod tests {
         let io = sim_with(&["blaze", "man", "--install"], &[("HOME", "/h")]);
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
-        let status = man(
+        let status = match man(
             &cx,
             &io.need_args().expect("args"),
             &fs,
             io.env().as_ref(),
             &io.need_out().expect("out"),
             heap,
-        )
-        .expect("man --install");
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("man --install: {e}"),
+        };
         assert_eq!(status.0, 0);
 
         for rel in [
@@ -1565,7 +1753,7 @@ mod tests {
             )
             .expect("write member Cargo.toml");
 
-        let status = complete(
+        let status = match complete(
             &cx,
             &io.need_args().expect("args"),
             &fs,
@@ -1573,8 +1761,10 @@ mod tests {
             &io.need_clock().expect("clock"),
             &io.need_out().expect("out"),
             heap,
-        )
-        .expect("__complete -p");
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("__complete -p: {e}"),
+        };
         assert_eq!(status.0, 0);
         assert!(stdout_of(&io).contains("app-cli\tMain app\n"));
 
@@ -1627,7 +1817,7 @@ mod tests {
             )
             .expect("seed cache");
 
-        let status = complete(
+        let status = match complete(
             &cx_gh,
             &io_gh.need_args().expect("args"),
             &fs_gh,
@@ -1635,8 +1825,10 @@ mod tests {
             &clock_gh,
             &io_gh.need_out().expect("out"),
             heap,
-        )
-        .expect("__complete github:");
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("__complete github:: {e}"),
+        };
         assert_eq!(status.0, 0);
         assert!(stdout_of(&io_gh).contains("github:BurntSushi/ripgrep\t★ 52k · Rust\n"));
 
@@ -1658,7 +1850,7 @@ mod tests {
             &[],
         );
         let cx_g = io_grant.cx(BUDGET, TASK_FRAME).expect("cx");
-        let status = complete(
+        let status = match complete(
             &cx_g,
             &io_grant.need_args().expect("args"),
             &io_grant.need_fs().expect("fs"),
@@ -1666,12 +1858,206 @@ mod tests {
             &io_grant.need_clock().expect("clock"),
             &io_grant.need_out().expect("out"),
             heap,
-        )
-        .expect("__complete --grant");
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("__complete --grant: {e}"),
+        };
         assert_eq!(status.0, 0);
         let grant_out = stdout_of(&io_grant);
         assert!(grant_out.contains("fs=ro:.\n"));
         assert!(grant_out.contains("fs=rw:.\n"));
         assert!(!grant_out.contains('\t'));
+    }
+
+    #[test]
+    fn completions_all_four_shells_wire_dynamic_complete() {
+        let heap = blaze_own::testing::heap();
+
+        for shell_name in ["zsh", "bash", "fish", "nushell"] {
+            let io = sim_with(&["blaze", "completions", shell_name], &[]);
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let status = completions(
+                &cx,
+                &io.need_args().expect("args"),
+                &io.need_fs().expect("fs"),
+                io.env().as_ref(),
+                &io.need_out().expect("out"),
+                heap,
+            )
+            .unwrap_or_else(|e| panic!("completions {shell_name} failed: {e}"));
+            assert_eq!(status.0, 0);
+            let script = stdout_of(&io);
+            assert!(
+                script.contains("__complete"),
+                "{shell_name} completion script must invoke `blaze __complete`"
+            );
+            if shell_name == "nushell" {
+                assert!(script.contains("export extern \"blaze run\""));
+                assert!(script.contains("value:"));
+                assert!(script.contains("description:"));
+            }
+            if shell_name == "zsh" {
+                assert!(script.contains("_describe -t dynamic 'completions' entries -U"));
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_complete_run_target_expands_pkg_index_and_prefers_local_first() {
+        let heap = blaze_own::testing::heap();
+
+        // 1. `blaze run rg`, `blaze run ripg`, `blaze run github:ripg`, `blaze run ~ripg`,
+        //    and `blaze check ripg` / `blaze test fd` expand in-place to explicit targets.
+        for (cmd, token, expected) in [
+            ("run", "rg", "github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n"),
+            ("run", "ripg", "github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n"),
+            ("run", "github:ripg", "github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n"),
+            ("run", "~ripg", "github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n"),
+            ("check", "ripg", "github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n"),
+            ("test", "fd", "github:sharkdp/fd\t36k★ fast find alternative\n"),
+        ] {
+            let io = sim_with(
+                &[
+                    "blaze",
+                    "__complete",
+                    "--shell",
+                    "zsh",
+                    "--index",
+                    "2",
+                    "--",
+                    "blaze",
+                    cmd,
+                    token,
+                ],
+                &[("HOME", "/h")],
+            );
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let status = complete(
+                &cx,
+                &io.need_args().expect("args"),
+                &io.need_fs().expect("fs"),
+                io.env().as_ref(),
+                &io.need_clock().expect("clock"),
+                &io.need_out().expect("out"),
+                heap,
+            )
+            .unwrap_or_else(|e| panic!("__complete {cmd} {token}: {e}"));
+            assert_eq!(status.0, 0);
+            let out_str = stdout_of(&io);
+            assert!(
+                out_str.contains(expected),
+                "expected `{expected}` for `blaze {cmd} {token}`, got:\n{out_str}"
+            );
+        }
+
+        // 2. Local workspace packages, dirs, and `.rs` files appear BEFORE pkg_index entries.
+        let io_local = sim_with(
+            &[
+                "blaze",
+                "__complete",
+                "--shell",
+                "fish",
+                "--index",
+                "2",
+                "--",
+                "blaze",
+                "run",
+                "rg",
+            ],
+            &[("HOME", "/h")],
+        );
+        let cx_l = io_local.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs_l = io_local.need_fs().expect("fs");
+        fs_l.root()
+            .publish(
+                &cx_l,
+                &Path::new("rg-demo.rs").expect("p"),
+                Content::bytes(b"fn main() {}\n"),
+                Durable::No,
+            )
+            .expect("write local .rs");
+        fs_l.root()
+            .publish(
+                &cx_l,
+                &Path::new("rg-local/Cargo.toml").expect("p"),
+                Content::bytes(b"[package]\nname = \"rg-local\"\n"),
+                Durable::No,
+            )
+            .expect("write local dir");
+
+        let status = match complete(
+            &cx_l,
+            &io_local.need_args().expect("args"),
+            &fs_l,
+            io_local.env().as_ref(),
+            &io_local.need_clock().expect("clock"),
+            &io_local.need_out().expect("out"),
+            heap,
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("__complete local + pkg_index: {e}"),
+        };
+        assert_eq!(status.0, 0);
+        let local_out = stdout_of(&io_local);
+        let rs_pos = local_out.find("rg-demo.rs\tRust source file\n").expect("local .rs");
+        let dir_pos = local_out.find("rg-local/\tdirectory\n").expect("local dir");
+        let pkg_pos = local_out
+            .find("github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n")
+            .expect("pkg_index ripgrep");
+        assert!(rs_pos < pkg_pos && dir_pos < pkg_pos, "local targets must precede remote targets:\n{local_out}");
+
+        // 3. Optional `~/.blaze/pkg-index.bzix` live overlay is served by `blaze __complete`.
+        let io_ov = sim_with(
+            &[
+                "blaze",
+                "__complete",
+                "--shell",
+                "nushell",
+                "--line",
+                "blaze run livepkg",
+            ],
+            &[("HOME", "/h")],
+        );
+        let cx_ov = io_ov.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs_ov = io_ov.need_fs().expect("fs");
+        let bzix = blaze_fetch::pkg_index::encode_pkg_index_in(
+            &[blaze_fetch::pkg_index::PkgEntry::new(
+                "livepkg",
+                "github:ix-dev/livepkg",
+                12_000,
+                "from cdn pkg-index.bzix",
+            )],
+            heap.alloc(),
+        )
+        .expect("encode BZIX01");
+        let idx_rel = format!("h/{}/{}", blaze_paths::home::ROOT, crate::pkg_picker::PKG_INDEX_NAME);
+        fs_ov
+            .root()
+            .publish(
+                &cx_ov,
+                &Path::new(&idx_rel).expect("p"),
+                Content::bytes(bzix.as_slice()),
+                Durable::No,
+            )
+            .expect("write pkg-index.bzix");
+
+        let status = match complete(
+            &cx_ov,
+            &io_ov.need_args().expect("args"),
+            &fs_ov,
+            io_ov.env().as_ref(),
+            &io_ov.need_clock().expect("clock"),
+            &io_ov.need_out().expect("out"),
+            heap,
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("__complete overlay: {e}"),
+        };
+        assert_eq!(status.0, 0);
+        assert!(
+            stdout_of(&io_ov).contains("github:ix-dev/livepkg\t12k★ from cdn pkg-index.bzix\n"),
+            "overlay entry missing:\n{}",
+            stdout_of(&io_ov)
+        );
     }
 }

@@ -52,6 +52,7 @@ pub mod machine;
 pub mod pack;
 pub mod p2p_swarm;
 pub mod peer;
+pub mod pkg_index;
 pub mod plan;
 pub mod remote_cas;
 pub mod remote_spec;

@@ -94,8 +94,9 @@ const TARGET_TRIPLE_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "native", help: "Host target triple alias", hidden: true },
 ];
 
-const GITHUB_COMPLETERS: &[ValueCompleter<'static>] = &[
+const TARGET_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Prefixed { prefix: "github:", kind: "github-repo" },
+    ValueCompleter::Dynamic { kind: "run-target" },
 ];
 
 const WORKSPACE_PACKAGE_COMPLETERS: &[ValueCompleter<'static>] = &[
@@ -124,9 +125,9 @@ const BLAZE_COMMAND_COMPLETERS: &[ValueCompleter<'static>] = &[
 
 const TARGET_DIR_POSITIONAL: &[PositionalSpec<'static>] = &[PositionalSpec {
     name: "TARGET",
-    help: "Checkout directory or `github:owner/repo[@rev]` target",
+    help: "Checkout directory, local `.rs` file, `github:owner/repo[@rev]`, or `~<query>` package",
     value_hint: ValueHint::DirPath,
-    completers: GITHUB_COMPLETERS,
+    completers: TARGET_COMPLETERS,
     ..
 }];
 
@@ -2349,7 +2350,24 @@ mod tests {
             .expect("gh plan");
         assert_eq!(
             gh_plan.dynamic.as_slice(),
-            &[DynamicNeed { kind: "github-repo", query: "rip", trigger_prefix: Some("github:") }]
+            &[
+                DynamicNeed { kind: "github-repo", query: "rip", trigger_prefix: Some("github:") },
+                DynamicNeed { kind: "run-target", query: "github:rip", trigger_prefix: None },
+            ]
+        );
+
+        let run_target_plan = plan_completions_in(&BLAZE_APP, &["blaze", "run", "ripg"], 2, alloc)
+            .expect("run target plan");
+        assert_eq!(
+            run_target_plan.dynamic.as_slice(),
+            &[DynamicNeed { kind: "run-target", query: "ripg", trigger_prefix: None }]
+        );
+
+        let tilde_plan = plan_completions_in(&BLAZE_APP, &["blaze", "run", "~fd"], 2, alloc)
+            .expect("tilde target plan");
+        assert_eq!(
+            tilde_plan.dynamic.as_slice(),
+            &[DynamicNeed { kind: "run-target", query: "~fd", trigger_prefix: None }]
         );
 
         let pkg_plan =
