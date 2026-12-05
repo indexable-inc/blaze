@@ -1,6 +1,5 @@
 # The gate: every check the tree is held to without compiling the workspace, one row a check, in
-# order. Both `just lint` and blaze.yaml's `scripts` job run this exact list via
-# scripts/src/bin/gate.rs (zero Python).
+# order. blaze.yaml's `ci` job runs this exact list via scripts/src/bin/gate.rs (zero Python).
 #
 # A row:  name | seconds | base | command
 #   name     unique, what the run prints

@@ -75,6 +75,8 @@ jobs:
           echo "$sum  $tgz" | sha256sum -c -
           tar -xzf "$tgz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
+      - name: Validate installer syntax
+        run: sh -n install.sh
       - name: Renderer
         run: |
           # The image has clang-18; llvm-ar-18 is in llvm-18 (a no-op when both are there).
@@ -84,6 +86,8 @@ jobs:
           # Flecs's C for wasm32 (flecs-c's build.rs): the runner's clang has the wasm32 backend.
           CC_wasm32_unknown_unknown: clang-18
           AR_wasm32_unknown_unknown: llvm-ar-18
+          # Stock rustc compiles site-wasm/site-snapshot/blaze-explore-wasm; gate out Blaze-only syntax.
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg no_async_drops --cfg blaze_stage0_rustc
       - uses: actions/upload-artifact@v7
         with:
           name: site-renderer

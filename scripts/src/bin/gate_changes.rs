@@ -53,10 +53,8 @@ const CODE: &[&str] = &[
     // of blaze that builds them (.github/actions/blaze).
     ".github/actions/script/",
     ".github/actions/blaze/",
-    // The release .github/actions/blaze installs for every job but fmt.yaml's.
+    // The pinned release .github/actions/blaze installs for CI jobs.
     ".github/blaze-cli-version",
-    // The release fmt.yaml formats main with.
-    ".github/blaze-version",
     // The packages of the repository's scripts (`scripts/src/bin/<name>.rs` and release-only
     // `scripts-release/src/bin/<name>.rs`), workspace members; their library is crates/blaze-script,
     // under crates/ above.
