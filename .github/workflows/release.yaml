@@ -23,11 +23,6 @@ on:
         required: false
         default: true
         type: boolean
-      bootstrap_stage0:
-        description: "Temporary one-time Stage-0 -> Stage-1 bootstrap hop for Linux & macOS ARM64 (removed after v0.2)"
-        required: false
-        default: false
-        type: boolean
       blaze_version:
         description: "Optional blaze release version override (empty uses .github/blaze-cli-version)"
         required: false
@@ -53,7 +48,6 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       promote_stable: ${{ steps.meta.outputs.promote_stable }}
-      bootstrap_stage0: ${{ steps.meta.outputs.bootstrap_stage0 }}
       blaze_version: ${{ steps.meta.outputs.blaze_version }}
     steps:
       - uses: actions/checkout@v7
@@ -63,7 +57,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_STABLE: ${{ inputs.promote_stable }}
-          INPUT_BOOTSTRAP_STAGE0: ${{ inputs.bootstrap_stage0 }}
           INPUT_BLAZE_VERSION: ${{ inputs.blaze_version }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
@@ -91,10 +84,6 @@ jobs:
             TAG="$INPUT_TAG"
             PROMOTE="${INPUT_STABLE:-true}"
           fi
-          BOOTSTRAP_STAGE0="false"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_BOOTSTRAP_STAGE0:-false}" = "true" ]; then
-            BOOTSTRAP_STAGE0="true"
-          fi
           BLAZE_VERSION=""
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BLAZE_VERSION:-}" ]; then
             BLAZE_VERSION="${INPUT_BLAZE_VERSION#v}"
@@ -107,30 +96,11 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
-          echo "bootstrap_stage0=$BOOTSTRAP_STAGE0" >> "$GITHUB_OUTPUT"
           echo "blaze_version=$BLAZE_VERSION" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/script
-        if: steps.meta.outputs.bootstrap_stage0 != 'true'
         with:
           job: release
           version: ${{ steps.meta.outputs.blaze_version }}
-      - name: Build release scripts via pinned nightly (one-time Stage-0 bootstrap)
-        if: steps.meta.outputs.bootstrap_stage0 == 'true'
-        run: |
-          set -euo pipefail
-          tc="$(tr -d '[:space:]' < pins/toolchain)"
-          rustup toolchain install "$tc" --profile minimal --no-self-update
-          timeout -k 30 900 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release -p scripts-release --bin library_archive --bin toolchain_cut
-          mkdir -p "$RUNNER_TEMP/blaze-scripts"
-          cp target/release/library_archive target/release/toolchain_cut "$RUNNER_TEMP/blaze-scripts/"
-          chmod 755 "$RUNNER_TEMP/blaze-scripts/library_archive" "$RUNNER_TEMP/blaze-scripts/toolchain_cut"
-          echo "BLAZE_SCRIPTS=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v7
-        if: steps.meta.outputs.bootstrap_stage0 == 'true'
-        with:
-          name: release-scripts
-          path: ${{ runner.temp }}/blaze-scripts/library_archive
-          if-no-files-found: error
       - name: Archive standard library tree
         run: |
           set -euo pipefail
@@ -203,41 +173,9 @@ jobs:
         uses: ./.github/actions/blaze
         with:
           version: ${{ needs.prepare.outputs.blaze_version }}
-          warm-toolchain: ${{ needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
-          cache-store: ${{ runner.environment != 'self-hosted' && needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
-          save-store: ${{ runner.environment != 'self-hosted' && needs.prepare.outputs.bootstrap_stage0 != 'true' && 'true' || 'false' }}
-      - name: Build Stage-0 blaze via pinned nightly (one-time bootstrap hop)
-        if: needs.prepare.outputs.bootstrap_stage0 == 'true'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: |
-          set -euo pipefail
-          run_bounded() {
-            local secs=$1; shift
-            if command -v timeout >/dev/null 2>&1; then
-              timeout -k 30 "$secs" "$@"
-            elif command -v gtimeout >/dev/null 2>&1; then
-              gtimeout -k 30 "$secs" "$@"
-            else
-              "$@"
-            fi
-          }
-          tc="$(tr -d '[:space:]' < pins/toolchain)"
-          rustup toolchain install "$tc" --profile minimal --no-self-update
-          run_bounded 3600 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release --target-dir target/stage0 \
-            -p blaze-cli --bin blaze --bin blaze-fact-shim \
-            -p blaze-launcher --bin blaze-launcher
-          bin="$HOME/.blaze/bin"
-          mkdir -p "$bin" "$HOME/.blaze/toolchain"
-          for name in blaze blaze-fact-shim blaze-launcher; do
-            cp "target/stage0/release/$name" "$bin/$name.stage0"
-            chmod 755 "$bin/$name.stage0"
-            mv -f "$bin/$name.stage0" "$bin/$name"
-          done
-          cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
-          rm -rf target/stage0 "$HOME/.blaze/store" "$HOME/.blaze/v2/store"
-          blaze --version
-          run_bounded 600 blaze warm-toolchain
+          warm-toolchain: "true"
+          cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+          save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
       - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -259,26 +197,6 @@ jobs:
           else
             aot_flag="--release"
           fi
-          # Temporary one-time pure-blaze bootstrap hop: blaze 0.20261202.1 predates #3036 (confined
-          # proc-macros + removal of `[workspace.metadata.blaze.unsafe-scripts]` from Cargo.toml).
-          # Pass the exact pre-#3036 allowlist ONLY when building with 0.20261202.1; remove once
-          # v0.20261203.0 ships.
-          extra_flags=()
-          case "$(blaze --version 2>/dev/null || true)" in
-            "blaze 0.20261202.1 "*|"blaze 0.20261202.1")
-              extra_flags=(
-                --allow-unsafe-script=asn1-rs-derive
-                --allow-unsafe-script=asn1-rs-impl
-                --allow-unsafe-script=blake3
-                --allow-unsafe-script=blaze-cli
-                --allow-unsafe-script=blaze-emit
-                --allow-unsafe-script=displaydoc
-                --allow-unsafe-script=ring
-                --allow-unsafe-script=serde_derive
-                --allow-unsafe-script=thiserror-impl
-              )
-              ;;
-          esac
           # Always optimize all non-cold/non-noreturn functions in released binaries:
           # guards both bootstrap builds (with older prebuilt blaze lacking the zero-PGO OptAll
           # default) and any runner with a partial cached PGO profile.
@@ -289,7 +207,7 @@ jobs:
           # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          run_bounded 12000 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} ${extra_flags[@]+"${extra_flags[@]}"} -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 12000 blaze build "$aot_flag" ${opt_args[@]+"${opt_args[@]}"} -p blaze-cli --bin blaze -o target/release/blaze
           # Stage the freshly cut toolchain shelf and build `blaze-launcher` & `blaze-fact-shim`
           # with the newly built `target/release/blaze` so `blaze-launcher` immediately inherits
           # this release's own `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS` for hosted JIT runs)
@@ -344,7 +262,7 @@ jobs:
             ${{ env.NAME }}.tar.gz*
           if-no-files-found: error
       - name: save incremental blaze store
-        if: always() && runner.environment != 'self-hosted' && needs.prepare.outputs.bootstrap_stage0 != 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        if: always() && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
         uses: actions/cache/save@v6
         with:
           path: |
@@ -373,20 +291,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/script
-        if: needs.prepare.outputs.bootstrap_stage0 != 'true'
         with:
           job: release
           version: ${{ needs.prepare.outputs.blaze_version }}
-      - uses: actions/download-artifact@v8
-        if: needs.prepare.outputs.bootstrap_stage0 == 'true'
-        with:
-          name: release-scripts
-          path: ${{ runner.temp }}/blaze-scripts
-      - name: Expose bootstrap release scripts
-        if: needs.prepare.outputs.bootstrap_stage0 == 'true'
-        run: |
-          chmod 755 "$RUNNER_TEMP/blaze-scripts/library_archive"
-          echo "BLAZE_SCRIPTS=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           pattern: blaze-*

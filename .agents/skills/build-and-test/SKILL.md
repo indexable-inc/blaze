@@ -128,10 +128,11 @@ running for it (a build's helper, by pid), and its merged branch.
 
 Decisions are rows in `docs/plan/decisions.json`. A task is a named piece of one decision, or of one
 design doc's unbuilt part, with its outcome and the check that decides it written as a command.
-Before starting a piece, run its check on main's exact tree. A piece with no check gets one written
-first, as part of the work. Done means the check passes on a named commit and has joined the gate or
-the release train, so it cannot regress silently; nobody types "done" for code nobody ran. A piece
-that fails twice records what blocks it and stops.
+Before reading, planning, or branching, always fetch and sync to the latest `origin/main` (never
+inspect or work off a stale checkout or old branch), and run the piece's check on main's exact tree.
+A piece with no check gets one written first, as part of the work. Done means the check passes on a
+named commit and has joined the gate or the release train, so it cannot regress silently; nobody
+types "done" for code nobody ran. A piece that fails twice records what blocks it and stops.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 

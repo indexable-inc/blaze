@@ -34,6 +34,7 @@ manifest_path="${manifest_path#./}"
 cache_scope="${INPUT_CACHE_SCOPE:-}"
 raw_version="${INPUT_VERSION:-}"
 raw_need_clang="${INPUT_NEED_CLANG:-auto}"
+affected_packages="${INPUT_AFFECTED_PACKAGES:-}"
 releases_url="${BLAZE_RELEASES:-https://blaze-releases.ix.dev}"
 releases_url="${releases_url%/}"
 
@@ -96,7 +97,172 @@ detect_clang_auto() {
     lockfiles+=("Cargo.lock")
   fi
 
-  local native_regex='^(cc|cmake|bindgen|bindgen-cli|pkg-config|vcpkg|autotools|meson|nasm-rs|cxx-build|autocxx-bindgen|ring|aws-lc-sys|aws-lc-fips-sys|boring-sys|openssl-sys|mbedtls-sys-auto|libsodium-sys|libsqlite3-sys|rusqlite|zstd-sys|bzip2-sys|curl-sys|lz4-sys|libz-sys|libz-ng-sys|librocksdb-sys|rocksdb|libssh2-sys|libgit2-sys|pq-sys|mysqlclient-sys|tikv-jemalloc-sys|jemalloc-sys|libmimalloc-sys|mimalloc|snappy-sys|onig_sys|sass-sys|skia-safe|freetype-sys|expat-sys|fontconfig-sys|clang-sys|llvm-sys|tree-sitter|luajit-src|mlua-sys|libduckdb-sys|duckdb|rdkafka-sys|secp256k1-sys|blst|esaxx-rs|sentencepiece-sys|ort-sys|llama-cpp-sys-2|whisper-rs-sys|shaderc-sys|glslang-sys|spirv-cross|sdl2-sys|glfw-sys|alsa-sys|wayland-sys|x11-dl|v8|deno_core|gmp-mpfr-sys|openblas-src|blas-src|lapack-src|hdf5-sys|geos-sys|proj-sys|gdal-sys|ffmpeg-sys-next|gstreamer-sys|opencv|tesseract-sys|leptonica-sys)$'
+  local native_regex='^(cc|clang|cmake|bindgen|bindgen-cli|pkg-config|vcpkg|autotools|meson|nasm-rs|cxx-build|autocxx-bindgen|ring|aws-lc-sys|aws-lc-fips-sys|boring-sys|openssl-sys|mbedtls-sys-auto|libsodium-sys|libsqlite3-sys|rusqlite|zstd-sys|bzip2-sys|curl-sys|lz4-sys|libz-sys|libz-ng-sys|librocksdb-sys|rocksdb|libssh2-sys|libgit2-sys|pq-sys|mysqlclient-sys|tikv-jemalloc-sys|jemalloc-sys|libmimalloc-sys|mimalloc|snappy-sys|onig_sys|sass-sys|skia-safe|freetype-sys|expat-sys|fontconfig-sys|clang-sys|llvm-sys|tree-sitter|luajit-src|mlua-sys|libduckdb-sys|duckdb|rdkafka-sys|secp256k1-sys|blst|esaxx-rs|sentencepiece-sys|ort-sys|llama-cpp-sys-2|whisper-rs-sys|shaderc-sys|glslang-sys|spirv-cross|sdl2-sys|glfw-sys|alsa-sys|wayland-sys|x11-dl|v8|deno_core|gmp-mpfr-sys|openblas-src|blas-src|lapack-src|hdf5-sys|geos-sys|proj-sys|gdal-sys|ffmpeg-sys-next|gstreamer-sys|opencv|tesseract-sys|leptonica-sys)$'
+
+  # Pass A0 (scoped PR optimization): when affected workspace packages are known and Cargo.lock
+  # exists, compute the exact forward transitive dependency closure of ONLY those affected crates
+  # in one ~5 ms awk BFS pass, plus inspect build.rs files of reached workspace crates only.
+  # Pure-Rust affected crates skip the 1.8 GB clang shelf completely (0 ms)!
+  if [ -n "$affected_packages" ] && [ "${#lockfiles[@]}" -gt 0 ]; then
+    local primary_lock="${lockfiles[0]}"
+    local scoped_out
+    scoped_out=$(awk -v re="$native_regex" -v seeds="$affected_packages" '
+      /^\[\[package\]\]/ {
+        cur = ""
+        in_deps = 0
+        next
+      }
+      /^name[ \t]*=[ \t]*"/ {
+        v = $0
+        sub(/^[^"]*"/, "", v)
+        sub(/".*$/, "", v)
+        cur = v
+        known[cur] = 1
+        next
+      }
+      /^dependencies[ \t]*=[ \t]*\[/ {
+        in_deps = 1
+        if ($0 ~ /\]/) in_deps = 0
+        next
+      }
+      in_deps && /^\]/ {
+        in_deps = 0
+        next
+      }
+      in_deps && cur != "" {
+        d = $0
+        if (match(d, /"[^"]+"/)) {
+          dep = substr(d, RSTART + 1, RLENGTH - 2)
+          sub(/[ \t].*$/, "", dep)
+          if (dep != "") {
+            edge_key = cur SUBSEP dep
+            if (!(edge_key in seen_edge)) {
+              seen_edge[edge_key] = 1
+              deg[cur]++
+              adj[cur, deg[cur]] = dep
+            }
+          }
+        }
+      }
+      END {
+        n_seeds = split(seeds, sarr, /[ \t\r\n]+/)
+        q_head = 1
+        q_tail = 0
+        for (i = 1; i <= n_seeds; i++) {
+          s = sarr[i]
+          if (s == "") continue
+          if (!(s in known)) {
+            print "UNKNOWN\t" s
+            exit 0
+          }
+          if (!(s in visited)) {
+            visited[s] = 1
+            queue[++q_tail] = s
+          }
+        }
+        if (q_tail == 0) {
+          print "UNKNOWN\tempty"
+          exit 0
+        }
+        while (q_head <= q_tail) {
+          u = queue[q_head++]
+          if (u ~ re) {
+            print "HIT\t" u
+            exit 0
+          }
+          d_cnt = deg[u] + 0
+          for (k = 1; k <= d_cnt; k++) {
+            v = adj[u, k]
+            if (!(v in visited)) {
+              visited[v] = 1
+              queue[++q_tail] = v
+            }
+          }
+        }
+        printf "PURE"
+        for (p in visited) {
+          printf "\t%s", p
+        }
+        printf "\n"
+      }
+    ' "$primary_lock")
+
+    case "$scoped_out" in
+      HIT$'\t'*)
+        local hit_crate="${scoped_out#HIT$'\t'}"
+        need_clang="true"
+        clang_reason="auto(scoped): affected closure depends on native/C dep '${hit_crate}' in ${primary_lock}"
+        return 0
+        ;;
+      PURE*)
+        # Also inspect build.rs files belonging ONLY to workspace crates inside the reached closure.
+        local reached_set=" ${scoped_out#PURE} "
+        reached_set="${reached_set//$'\t'/ }"
+        local scan_root="."
+        [ "$ws_dir" != "." ] && [ -d "$ws_dir" ] && scan_root="$ws_dir"
+        local scoped_build_scripts=()
+        local bs bs_dir pkg_name
+        local all_bs=()
+        if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          while IFS= read -r bs; do
+            [ -n "$bs" ] && [ -f "$bs" ] || continue
+            case "$bs" in
+              vendor/*|*/vendor/*|tests/fixtures/*|*/tests/fixtures/*) continue ;;
+            esac
+            all_bs+=("$bs")
+          done < <(git ls-files -- "$scan_root/build.rs" "$scan_root/*/build.rs" "$scan_root/*/*/build.rs" "$scan_root/*/*/*/build.rs" 2>/dev/null || true)
+        else
+          while IFS= read -r bs; do
+            [ -n "$bs" ] && [ -f "$bs" ] && all_bs+=("$bs")
+          done < <(find "$scan_root" -maxdepth 4 -name build.rs ! -path '*/target/*' ! -path '*/.git/*' ! -path '*/vendor/*' 2>/dev/null || true)
+        fi
+        for bs in ${all_bs[@]+"${all_bs[@]}"}; do
+          bs_dir=$(dirname "$bs")
+          if [ -f "$bs_dir/Cargo.toml" ]; then
+            pkg_name=$(awk '
+              /^\[/ { in_pkg = ($0 == "[package]"); next }
+              in_pkg && /^name[ \t]*=/ {
+                v = $0
+                sub(/^[^"]*"/, "", v)
+                sub(/".*$/, "", v)
+                print v
+                exit
+              }
+            ' "$bs_dir/Cargo.toml")
+            case "$reached_set" in
+              *" $pkg_name "*) scoped_build_scripts+=("$bs") ;;
+            esac
+          fi
+        done
+        if [ "${#scoped_build_scripts[@]}" -gt 0 ]; then
+          local bs_hit
+          bs_hit=$(awk '
+            {
+              line = $0
+              sub(/\/\/.*/, "", line)
+              if (line ~ /(cc::Build|cmake::Config|cmake::build|bindgen::Builder|cxx_build::|pkg_config::|nasm_rs::|autotools::|Command::new\("(cc|clang|clang\+\+|gcc|g\+\+|make|cmake)"\))/) {
+                print FILENAME
+                exit 0
+              }
+            }
+          ' "${scoped_build_scripts[@]}")
+          if [ -n "$bs_hit" ]; then
+            need_clang="true"
+            clang_reason="auto(scoped): affected crate has native C/C++ build script in $bs_hit"
+            return 0
+          fi
+        fi
+        local pkg_count
+        pkg_count=$(printf '%s\n' $affected_packages | wc -l | tr -d ' ')
+        need_clang="false"
+        clang_reason="auto(scoped): ${pkg_count} affected crate(s) are pure Rust (skipping 1.8 GB clang shelf)"
+        return 0
+        ;;
+      *)
+        # Unknown package in Cargo.lock: fall through safely to full-workspace scan below.
+        ;;
+    esac
+  fi
 
   # Pass A: inspect Cargo.lock (instant single awk pass, ~2 ms).
   if [ "${#lockfiles[@]}" -gt 0 ]; then
@@ -244,7 +410,7 @@ fi
 ver_tag="${version}-${pinned_short}"
 tools_key="blaze-tools-v2-${os}-${arch}-${ver_tag}"
 warm_key="blaze-warm-stdlib-v1-${os}-${arch}-${ver_tag}"
-clang_key="blaze-clang-${os}-${arch}-${clang_hash}"
+clang_key="blaze-clang-v2-${os}-${arch}-${clang_hash}"
 store_prefix="blaze-store-v2-${os}-${arch}-${ver_tag}"
 store_key="${store_prefix}-${safe_ref}-${sha}${scope_suffix}"
 
