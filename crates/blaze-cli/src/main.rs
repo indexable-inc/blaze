@@ -2048,6 +2048,10 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Env(_)
         | CliError::Inspect(_)
         | CliError::ShellAssets(_)
+        | CliError::Prebuilt(_)
+        | CliError::CapSandbox(_)
+        | CliError::PgoProfile(_)
+        | CliError::RemoteCas(_)
         | CliError::ClangShelf(_)
         | CliError::Signals(_) => "command_error",
     }

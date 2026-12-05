@@ -87,7 +87,7 @@ impl Show for ArtifactKind {
 }
 
 impl DebugForm for ArtifactKind {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -442,7 +442,7 @@ impl Show for MinimalBundleError {
 }
 
 impl DebugForm for MinimalBundleError {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -750,7 +750,7 @@ impl Show for AttestationError {
 }
 
 impl DebugForm for AttestationError {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -1106,7 +1106,7 @@ impl Show for PrebuiltSource {
 }
 
 impl DebugForm for PrebuiltSource {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -1259,7 +1259,7 @@ impl Show for UnattestedReason {
 }
 
 impl DebugForm for UnattestedReason {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -1338,7 +1338,7 @@ impl Show for UnattestedWarning {
 }
 
 impl DebugForm for UnattestedWarning {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         write_unattested_warning(self, out);
     }
 }
@@ -1430,7 +1430,7 @@ impl Show for PrebuiltResolveError {
 }
 
 impl DebugForm for PrebuiltResolveError {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }

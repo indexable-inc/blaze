@@ -98,7 +98,7 @@ impl Show for PeerId {
 }
 
 impl DebugForm for PeerId {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -139,7 +139,7 @@ impl Show for ChunkSource {
 }
 
 impl DebugForm for ChunkSource {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -182,7 +182,7 @@ impl Show for PeerState {
 }
 
 impl DebugForm for PeerState {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }
@@ -206,7 +206,7 @@ impl Show for BanReason {
 }
 
 impl DebugForm for BanReason {
-    fn debug<P: Put + ?Sized>(&self, out: &mut P) {
+    fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
     }
 }

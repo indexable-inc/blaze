@@ -61,6 +61,7 @@ mod lossy;
 mod map;
 mod path;
 mod plant;
+#[cfg(not(blaze_stage0_rustc))]
 pub mod pointer;
 pub mod reflect;
 mod traits;

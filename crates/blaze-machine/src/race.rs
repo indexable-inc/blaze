@@ -460,7 +460,7 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> Race<A, B> 
     /// verification.
     #[blaze::consumes]
     #[inline]
-    pub const fn into_verified(self, grace: GraceBudget) -> VerifiedRace<A, B> {
+    pub fn into_verified(self, grace: GraceBudget) -> VerifiedRace<A, B> {
         VerifiedRace::new(self.first, self.second, grace)
     }
 
