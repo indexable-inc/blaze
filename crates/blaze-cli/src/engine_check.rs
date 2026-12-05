@@ -639,6 +639,40 @@ pub(crate) fn format_warm_clang_line<'f>(
     }
 }
 
+/// Formats the user-facing `blaze warm-toolchain` summary line.
+///
+/// Never claims the toolchain was warmed when the probe check returned a non-zero status;
+/// failure lines print to stderr alongside the probe diagnostics emitted by `check_live`.
+pub(crate) fn format_warm_toolchain_line<'f>(
+    tc_prefix: &str,
+    host: &str,
+    status: Status,
+    entered: u32,
+    tasks: u32,
+    puts: u32,
+    frame: &'f Frame,
+) -> blaze_own::String<&'f Frame> {
+    if status == Status::OK {
+        bstd::mem::format_in!(
+            frame,
+            "warmed toolchain {tc_prefix} ({host}): {entered} of {tasks} task(s) entered, {puts} record(s) put"
+        )
+    } else {
+        bstd::mem::format_in!(
+            frame,
+            "warm-toolchain {tc_prefix} ({host}) failed (exit {}): {entered} of {tasks} task(s) entered, {puts} record(s) put",
+            status.0
+        )
+    }
+}
+
+/// Configures diagnostic display for `blaze warm-toolchain`: stay quiet when every probe
+/// succeeds cleanly, but always surface probe errors/failures instead of swallowing them.
+pub(crate) fn configure_warm_toolchain_shown(shown: &mut print::Shown<'_>) {
+    shown.quiet = false;
+    shown.quiet_when_clean = true;
+}
+
 /// `blaze warm-toolchain`: pre-warms `core`/`alloc`/`std` (edition 2024), `bstd`
 /// (edition `blaze-2026.11`), and the pinned clang shelf (`pins/clang.json`) into the shared
 /// `~/.blaze` home and refreshes `tool-base.<PINNED>.<TRIPLE>.<tools>` so every fresh project
@@ -742,23 +776,26 @@ pub(crate) fn warm_toolchain(
     let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "", manifest: None };
     edge_at(cx, fs, env, net, host, out, err, phases, heap, &flags, None, Some(located), &request, |edge, phases| {
         let Edge { root, opts, mut shown, err, frame, lazy_sdk, unsafe_policy, .. } = edge;
-        shown.quiet_when_clean = true;
+        configure_warm_toolchain_shown(&mut shown);
         let mut check_opts = opts();
         check_opts.fresh = fresh;
         let checked = check_live(cx, fs, host, rng, Some(args), net, root, check_opts, unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop)?;
         crate::check_cancelled()?;
         let tc_hex = blaze_toolchain::PINNED.hex();
-        out.line(
-            cx,
-            format_args!(
-                "warmed toolchain {} ({}): {} of {} task(s) entered, {} record(s) put",
-                &tc_hex.as_str()[..16],
-                crate::graph::TRIPLE,
-                checked.entered,
-                checked.tasks,
-                checked.puts,
-            ),
-        )?;
+        let line = format_warm_toolchain_line(
+            &tc_hex.as_str()[..16],
+            crate::graph::TRIPLE,
+            checked.status,
+            checked.entered,
+            checked.tasks,
+            checked.puts,
+            frame,
+        );
+        if checked.status == Status::OK {
+            out.line(cx, format_args!("{}", line.as_str()))?;
+        } else {
+            err.line(cx, format_args!("{}", line.as_str()))?;
+        }
         if flags.stats {
             err.line(cx, format_args!("{}", stats_line(&checked, phases.in_main(), frame)))?;
         }
@@ -17095,5 +17132,53 @@ mod pipelined_dag_tests {
         assert!(hit_line.as_str().contains("already present"), "{}", hit_line.as_str());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn warm_toolchain_surfaces_diagnostics_and_reports_failure_status() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let mut shown = crate::print::Shown::new(
+            blaze_report::frame::Caps::LINES,
+            blaze_report::frame::plain::View::Person,
+            "",
+            &frame,
+        );
+        super::configure_warm_toolchain_shown(&mut shown);
+        assert!(
+            !shown.quiet,
+            "warm-toolchain must never set shown.quiet=true (it swallows probe failure diagnostics)"
+        );
+        assert!(
+            shown.quiet_when_clean,
+            "warm-toolchain should stay quiet when all probes pass cleanly"
+        );
+
+        let ok = super::format_warm_toolchain_line(
+            "67eac2c26e4a751e",
+            "x86_64-unknown-linux-gnu",
+            crate::Status::OK,
+            252,
+            252,
+            282,
+            &frame,
+        );
+        assert_eq!(
+            ok.as_str(),
+            "warmed toolchain 67eac2c26e4a751e (x86_64-unknown-linux-gnu): 252 of 252 task(s) entered, 282 record(s) put"
+        );
+
+        let failed = super::format_warm_toolchain_line(
+            "67eac2c26e4a751e",
+            "x86_64-unknown-linux-gnu",
+            crate::Status(1),
+            252,
+            252,
+            281,
+            &frame,
+        );
+        assert_eq!(
+            failed.as_str(),
+            "warm-toolchain 67eac2c26e4a751e (x86_64-unknown-linux-gnu) failed (exit 1): 252 of 252 task(s) entered, 281 record(s) put"
+        );
     }
 }
