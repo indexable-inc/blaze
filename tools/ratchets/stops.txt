@@ -118,10 +118,8 @@ blaze-proc-macro	408
 blaze-producers	25
 blaze-project	1
 blaze-project-ruby	84
-blaze-project-rust	1
 blaze-queue	9
 blaze-radix	49
-blaze-real	122
 blaze-reclaim	2
 blaze-remote	247
 blaze-repl	117

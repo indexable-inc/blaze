@@ -119,7 +119,6 @@ std-allow-rust = [
     "blaze-machine",
     "blaze-manifest",
     "blaze-mem",
-    "blaze-native-macro",
     "blaze-new",
     "blaze-own",
     "blaze-pqc",
@@ -458,7 +457,6 @@ blaze-mem = { path = "crates/blaze-mem" }
 blaze-memchr = { path = "crates/blaze-memchr" }
 blaze-meter = { path = "crates/blaze-meter" }
 blaze-native = { path = "crates/blaze-native" }
-blaze-native-macro = { path = "crates/blaze-native-macro" }
 blaze-new = { path = "crates/blaze-new" }
 blaze-own = { path = "crates/blaze-own" }
 blaze-parquet = { path = "crates/blaze-parquet" }
@@ -471,11 +469,9 @@ blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false 
 blaze-producers = { path = "crates/blaze-producers" }
 blaze-project = { path = "crates/blaze-project" }
 blaze-project-ruby = { path = "crates/blaze-project-ruby" }
-blaze-project-rust = { path = "crates/blaze-project-rust" }
 blaze-query = { path = "crates/blaze-query" }
 blaze-queue = { path = "crates/blaze-queue" }
 blaze-radix = { path = "crates/blaze-radix" }
-blaze-real = { path = "crates/blaze-real" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-remote = { path = "crates/blaze-remote" }

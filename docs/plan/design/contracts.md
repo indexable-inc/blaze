@@ -19,8 +19,7 @@ syntax. Parts 1 to 3 read the native clauses' clause groups.
 `crates/blaze-manifest/src/layout/profile.rs` (where `contract_checks` is planned beside
 `overflow-checks`); the syntax has nodes. A
 contract test is a mode of `blaze test`, not an attribute (part 2); the `contract_test` tool
-attribute still registered in `crates/blaze-surface/src/tool_attrs.rs` and its probe
-`crates/blaze-real/extensions/c_contract_test.rs` go.
+attribute still registered in `crates/blaze-surface/src/tool_attrs.rs` goes.
 
 Nightly's `#[core::contracts::requires(expr)]` / `#[core::contracts::ensures(|ret| expr)]`
 (`#![feature(contracts)]`) stay only for compatibility:

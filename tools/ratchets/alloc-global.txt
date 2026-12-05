@@ -20,7 +20,6 @@ blaze-launch-rt	0	2	0	0	0
 blaze-launcher	0	1	0	0	0
 blaze-mem	0	0	0	0	1
 blaze-proc-macro	4	2	0	3	0
-blaze-real	33	0	0	0	0
 blaze-scope	3	0	0	0	0
 blaze-shell	90	0	0	2	0
 blaze-std	0	8	0	1	0

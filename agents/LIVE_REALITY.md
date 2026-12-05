@@ -4,25 +4,25 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (271):** W1 `Cargo.toml` (Stage-0 compiler) 181 · W2 `apps/Cargo.toml` 90
-- **Roles:** `crates/*` 218 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 2
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 164 · `std-allow-rust` 106 · `std-vendored-upstream` 1
-- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 27 active switches · `tools/ratchets/orphans.txt` 30 orphans
+- **Members (262):** W1 `Cargo.toml` (Stage-0 compiler) 172 · W2 `apps/Cargo.toml` 90
+- **Roles:** `crates/*` 209 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 2
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 158 · `std-allow-rust` 103 · `std-vendored-upstream` 1
+- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 22 active switches · `tools/ratchets/orphans.txt` 21 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
 | Tier | Defined | `impl Tier` | CLI-Wired |
 |---|---|---|---|
 | `Reference` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | yes (`native_module_compile.rs`, `run_parent.rs`) |
-| `Fast` | `crates/blaze-tier/src/seam.rs` | - | no |
+| `Fast` | `crates/blaze-tier/src/seam.rs` | no | no |
 | `Optimized` | `crates/blaze-tier/src/seam.rs` | no | no |
 | `Optimizer` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/opt/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
-- **Subcommands:** 24 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `prove`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `top`, `query`, `codemod`, `rpc`, `deploy`, `version`) · 5 hidden internal
-- **`check`:** `--verify`, `--no-verify`, `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
-- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--workers`, `--status-every`
-- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--live`, `--open`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--workers`
-- **`test`:** `--lib`, `--doc`, `--fail-fast`, `--no-fail-fast`, `--allow-unsafe`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--workers`
+- **Subcommands:** 29 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `prove`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `top`, `query`, `codemod`, `rpc`, `mcp`, `deploy`, `update`, `env`, `home`, `os`, `version`) · 5 hidden internal
+- **`check`:** `--verify`, `--no-verify`, `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--target`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`, `--remote-cache`
+- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--pgo-profile`, `--emit-stream-bundle`, `--remote-cache`, `--workers`, `--status-every`
+- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--from-source`, `--require-attested`, `--allow-all`, `--live`, `--open`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--pgo-profile`, `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`, `--allow-run`, `--remote-cache`, `--peer`, `--workers`
+- **`test`:** `--lib`, `--doc`, `--fail-fast`, `--no-fail-fast`, `--allow-unsafe`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--remote-cache`, `--workers`
 
 ## Active Pins (`blaze_pins` & `pins/*.json`)
 - **Core (`blaze_pins`, LIVE):** Rust `nightly-2026-10-27` (`1.101.0-nightly`) · LLVM `23.1.4` (`e152d9fa2bc2`) · Clang `23.1.4`
@@ -35,5 +35,5 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 ## Built vs. Unbuilt Rollup
 - **Unwired tiers:** 2/4 (`Fast`, `Optimized`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
-- **Active replacement switches (`tools/switches.txt`):** 27
-- **Docs front matter (`docs/`):** `current` 40 · `plan` 117 (7 with `unbuilt:`) · `record` 10 · `superseded` 0
+- **Active replacement switches (`tools/switches.txt`):** 22
+- **Docs front matter (`docs/`):** `current` 39 · `plan` 118 (7 with `unbuilt:`) · `record` 4 · `superseded` 0

@@ -92,6 +92,12 @@ blaze-env.workspace = true
 blaze-sha256.workspace = true
 # Typed LLM/REPL request/response ADT & strict JSON/TAB codec (`blaze --api`).
 blaze-api.workspace = true
+# Thin zero-dep `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector (`blaze mcp`).
+blaze-mcp.workspace = true
+# Persistent Rust JIT REPL session core driven in-process by `blaze mcp` (`blaze_eval`).
+blaze-repl.workspace = true
+# Canonical dynamic data `Value` / `ToValue` for MCP structuredContent encoding.
+blaze-data.workspace = true
 # Causal rebuild provenance, O(E) causal-forest attribution, Parquet & `blaze-tab` queries (`blaze why`).
 blaze-causal.workspace = true
 # Instrumented `std` / capability-checked comptime runtime for safe native `build.rs` & proc macros.

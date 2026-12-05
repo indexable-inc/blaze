@@ -72,7 +72,7 @@ const TESTS_RULE: &str = "D72 (docs/plan/decisions.json): a test's world is pass
                           `blaze_core::sim::Sim` for files, the clock and crashes, `blaze_sim::check`'s tape for \
                           every choice, blaze-own's and blaze-hash's collections with a fixed seed";
 /// The exceptions the first snapshot writes, from D72's three kinds.
-const FIRST_EXCEPTIONS: [(&str, &str); 5] = [
+const FIRST_EXCEPTIONS: [(&str, &str); 4] = [
     ("blaze-build", "its native tests run the machine code it built, on this machine (D72: built machine code run natively)"),
     ("blaze-emit", "its native tests run the machine code it emitted, on this machine (D72: built machine code run natively)"),
     (
@@ -81,7 +81,6 @@ const FIRST_EXCEPTIONS: [(&str, &str); 5] = [
          its other tests are held by review until it is split by file",
     ),
     ("blaze-ladder", "its censuses build the real projects from their checkouts and the toolchain on disk (D72)"),
-    ("blaze-real", "its censuses read the real projects from their checkouts and the toolchain on disk (D72)"),
 ];
 /// The list's first lines.
 const TESTS_HEADER: &str = "# What each crate's TEST code takes from Rust's `std` and `alloc` and from the machine, by\n\

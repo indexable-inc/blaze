@@ -21,7 +21,6 @@ blaze-lint	0	0	69
 blaze-proc-macro	0	0	69
 blaze-project	0	0	69
 blaze-project-ruby	0	0	69
-blaze-project-rust	0	0	69
 blaze-remote	1	0	56
 blaze-std	4	0	69
 blaze-sys	0	1	0

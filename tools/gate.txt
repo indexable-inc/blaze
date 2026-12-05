@@ -64,13 +64,10 @@ fmt selftest | 120 | - | "$BLAZE_SCRIPTS/fmts" selftest
 fmt | 300 | base | "$BLAZE_SCRIPTS/fmts" '{"command": "check"}'
 recursion selftest | 120 | - | "$BLAZE_SCRIPTS/recursion" selftest
 recursion | 300 | base | "$BLAZE_SCRIPTS/recursion" '{"command": "check"}'
-# Errors dropped where nothing says so, per crate (errors-must-be-handled.md): blaze-lint's discarded-error.
-discarded selftest | 120 | - | "$BLAZE_SCRIPTS/discarded" selftest
-discarded | 300 | base | "$BLAZE_SCRIPTS/discarded" '{"command": "check"}'
-# Identity decided by spelling, per crate and lint (identity-not-spelling.md): path-by-spelling,
-# host-target-fact, capability-shadowed, core-assert-eq.
-spelling selftest | 120 | - | "$BLAZE_SCRIPTS/spelling" selftest
-spelling | 300 | base | "$BLAZE_SCRIPTS/spelling" '{"command": "check"}'
+# blaze-lint ratchets (discarded-error + identity/spelling lints): one runner over crates/blaze-lint.
+lint ratchet selftest | 120 | - | "$BLAZE_SCRIPTS/lint_ratchet" selftest
+discarded | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "discarded"}'
+spelling | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "spelling"}'
 # One concept, one home (rules 24, 30): crates nothing uses, unfinished replacements, each concept's home.
 homes selftest | 120 | - | "$BLAZE_SCRIPTS/homes" selftest
 orphans | 300 | - | "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'

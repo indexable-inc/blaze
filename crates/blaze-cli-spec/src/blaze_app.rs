@@ -1458,6 +1458,15 @@ const RPC_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const MCP_CMD: CommandSpec<'static> = CommandSpec {
+    name: "mcp",
+    about: "Run the stdio MCP JSON-RPC 2.0 server (`blaze_eval` persistent REPL + in-process `blaze_rpc`)",
+    usage_args: "",
+    examples: &["blaze mcp"],
+    accepts_passthrough: false,
+    ..
+};
+
 const DEPLOY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
     long: "dry-run",
     help: "Compute the deterministic manifest digest and target URL without making network calls",
@@ -1956,6 +1965,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "query", about: QUERY_CMD.about, spec: &QUERY_CMD, .. },
     SubcommandSpec { name: "codemod", about: CODEMOD_CMD.about, spec: &CODEMOD_CMD, .. },
     SubcommandSpec { name: "rpc", about: RPC_CMD.about, spec: &RPC_CMD, .. },
+    SubcommandSpec { name: "mcp", about: MCP_CMD.about, spec: &MCP_CMD, .. },
     SubcommandSpec { name: "deploy", about: DEPLOY_CMD.about, spec: &DEPLOY_CMD, .. },
     SubcommandSpec { name: "update", about: UPDATE_CMD.about, spec: &UPDATE_CMD, .. },
     SubcommandSpec { name: "env", about: ENV_CMD.about, spec: &ENV_CMD, .. },
@@ -2668,7 +2678,7 @@ mod tests {
             "\n",
             "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc,\n",
             "            peer, toolchain, warm-toolchain, store, completions, man, prof, top,\n",
-            "            query, codemod, rpc, deploy, update, env, home, os, version\n",
+            "            query, codemod, rpc, mcp, deploy, update, env, home, os, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -2689,7 +2699,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, deploy, update, env, home, os, version\n",
+            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, update, env, home, os, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);

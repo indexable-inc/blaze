@@ -12,8 +12,7 @@ property of the call graph and is decidable before the code runs.
 **What exists.** The lints are declared in `crates/blaze-lint-defs/src/lints.rs`
 (`loop_turn_effects` and `sync_on_answer_path` Deny, `lock_order` and `lock_across_wait` Allow);
 `bounded_turn`, `answers_request` and `lock_checked` are known attributes
-(`crates/blaze-surface/src/tool_attrs.rs`); `crates/blaze-real/extensions/a_bounded_turn.rs` is a
-case a working layer refuses. No summary is computed and no checker reports any of the four, so a
+(`crates/blaze-surface/src/tool_attrs.rs`). No summary is computed and no checker reports any of the four, so a
 Deny here refuses nothing today.
 
 ## The summary

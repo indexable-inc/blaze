@@ -162,7 +162,7 @@ Comptime and reflection are the one primitive that other features are libraries 
     3. `where const`: until (1) it runs on what is already there, with `value_of`;
     4. `type_of!` and built structs.
 
-    The probe is `crates/blaze-real/extensions` (`b_comptime_*`, `b_reflect`, `b_type_of`, `b_where_const*`). The real-code check is `library/core/src/reflect.rs`, evaluated.
+    The real-code check is `library/core/src/reflect.rs`, evaluated.
 
 ## Not built
 

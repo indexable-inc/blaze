@@ -245,6 +245,7 @@ pub(crate) fn maybe_warn_outdated_blaze(
         sub,
         "__complete"
             | "rpc"
+            | "mcp"
             | "env"
             | "completions"
             | "man"

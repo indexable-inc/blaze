@@ -103,9 +103,7 @@ blaze-proc-macro	190
 blaze-producers	3
 blaze-project	6
 blaze-project-ruby	5
-blaze-project-rust	3
 blaze-radix	30
-blaze-real	79
 blaze-record	7
 blaze-remote	313
 blaze-report	147

@@ -816,7 +816,7 @@ pub fn classify_domain(hint: &str) -> &'static str {
         | "target-features" => return "backend",
         "blaze-core" | "blaze-run" | "blaze-drive" | "blaze-cli" | "blaze-engine" | "blaze-graph" | "blaze-launch"
         | "blaze-launch-rt" | "blaze-launcher" | "blaze-inproc" | "blaze-inproc-rt" | "blaze-spawn"
-        | "blaze-proc-macro" | "blaze-native-macro" | "blaze-macro-run" | "blaze-comptime" | "blaze-comptime-sys"
+        | "blaze-proc-macro" | "blaze-macro-run" | "blaze-comptime" | "blaze-comptime-sys"
         | "blaze-hvbox" => return "runtime-and-exec",
         "blaze-ctx" | "blaze-data" | "blaze-cbor" | "blaze-json" | "blaze-tab" | "blaze-toml" | "blaze-base64"
         | "blaze-parquet" | "blaze-arrow-ipc" | "blaze-squeeze" | "blaze-deflate" | "blaze-zstd" | "blaze-tar"
@@ -841,7 +841,7 @@ pub fn classify_domain(hint: &str) -> &'static str {
         }
         "blaze-lint" | "blaze-lint-defs" | "blaze-fmt" | "blaze-sim" | "blaze-check" | "blaze-fuzz"
         | "blaze-trace" | "blaze-meter" | "blaze-watch" | "blaze-alloc-count" | "blaze-report"
-        | "blaze-ask" | "blaze-answer" | "blaze-script" | "blaze-real" | "blaze-v2-proof"
+        | "blaze-ask" | "blaze-answer" | "blaze-script" | "blaze-v2-proof"
         | "blaze-base-tools" | "test-utils" => return "lint-test-and-obs",
         _ => {}
     }

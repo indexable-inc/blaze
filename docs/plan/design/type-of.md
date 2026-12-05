@@ -37,7 +37,7 @@ numeric `FieldOf(&FieldOf(&Arg(0), t), c)` is brittle when struct fields move. I
 `TypeDescArena` replaces positional indirection with:
 
 - **`TypeDesc::of::<T>()` (`TypeDescNode::Of(Ty)`)**: direct opaque compiler-interned type
-  handle (matching `crates/blaze-real/extensions/b_type_of.rs`), removing out-of-band `; Args`.
+  handle, removing out-of-band `; Args`.
 - **`FieldByName { base, name }`**: projects a struct or record field by identifier (`"age"`)
   rather than declaration index, with structured `TypeDescError::FieldNotFound { field }`.
 - **First-class `Record`, `Union`, and `IntPat` synthesis**: `type_of!` evaluates iteratively

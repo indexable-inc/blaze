@@ -16,7 +16,7 @@ blaze can't resolve is an error naming it, never a plain `break` in its place.
 
 Not built on the new layer: blaze-surface accepts both attributes (`builtin_attrs.rs`,
 `lang_features.rs`), and the loop is lowered as a plain loop, the arm tests run on each
-transition. The fixture `crates/blaze-real/extensions/b_loop_match.rs` expects acceptance. To
+transition. To
 build: rustc's checks in its order and with its messages (the loop body's shape, the scrutinee,
 the state update, the state type, arm guards, the break's label and value, the value's kind,
 the target arm), a body they refuse never lowered, then the lowering below. Back ends need

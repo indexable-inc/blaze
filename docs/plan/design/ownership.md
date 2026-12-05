@@ -9,7 +9,7 @@ A property of a type's shape is const Rust over reflection, stated as a trait wi
 impl (rule `reflection-first`). The library parts are in `crates/blaze-std/src/own/`
 (`reach.rs`, `extended.rs`, `shared.rs`, `shares.rs`). What the compiler must do for them is
 tracked per extension in [extensions](extensions.md): `where const` is checked on the new layer,
-generic const expressions are a probe only (`crates/blaze-real/extensions/b_const_exprs.rs`), and
+generic const expressions are not yet checked, and
 `#[blaze::linear]` and `holds` reach the catch-all refusal.
 
 ## 1. The walk (`bstd::own::reach`)

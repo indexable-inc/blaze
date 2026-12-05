@@ -19,7 +19,6 @@ blaze-lint	589
 blaze-proc-macro	877
 blaze-producers	17
 blaze-project-ruby	8
-blaze-project-rust	12
 blaze-ssh	19
 blaze-tokens	42
 harness-chat	21
