@@ -134,11 +134,24 @@ fn stored_facts(io: &Io) -> std::vec::Vec<(Name, std::vec::Vec<u8>)> {
     with_store(io, |cx, store, opts, _| {
         let frame = cx.frame();
         let name = crate::engine_answer::root_name(opts.place.checkout, frame);
-        let pointer = crate::engine_answer::load_pointer(cx, store, &name).expect("the store reads").expect("a stored answer").expect("its pointer reads");
-        let (kept, _) = crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()).expect("the store reads").expect("its pages read");
+        let pointer = match crate::engine_answer::load_pointer(cx, store, &name) {
+            Ok(Some(Ok(p))) => p,
+            Ok(Some(Err(e))) => panic!("its pointer reads: {e:?}"),
+            Ok(None) => panic!("a stored answer"),
+            Err(e) => panic!("the store reads: {e:?}"),
+        };
+        let (kept, _) = match crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared()) {
+            Ok(Ok(ans)) => ans,
+            Ok(Err(e)) => panic!("its pages read: {e:?}"),
+            Err(e) => panic!("the store reads: {e:?}"),
+        };
         let mut found = std::vec::Vec::new();
         for (name, key) in kept.records.iter().filter(|(name, _)| name.kind == Kind::BodyCheck) {
-            let held = store.get(cx, *key).expect("the store reads").unwrap_or_else(|| panic!("{name:?}: the answer names a facts record the store lacks"));
+            let held = match store.get(cx, *key) {
+                Ok(Some(h)) => h,
+                Ok(None) => panic!("{name:?}: the answer names a facts record the store lacks"),
+                Err(e) => panic!("the store reads: {e:?}"),
+            };
             let payload = match blaze_drive::record::open(held.bytes) {
                 Ok(blaze_drive::record::Stored::Whole(view)) => view.payload.to_vec(),
                 _ => panic!("{name:?}: its facts record is no whole drive record"),

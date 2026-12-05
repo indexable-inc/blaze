@@ -2662,7 +2662,9 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                         plant,
                         alloc,
                     ) {
-                        pipeline_res = Err(err);
+                        if let Err(prev) = blaze_own::replace_linear(&mut pipeline_res, Err(err)) {
+                            bstd::error::ignored(prev, Ignore::PipelineTeardown);
+                        }
                     }
                 }
                 None
@@ -2682,7 +2684,12 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
             if let Err(err) = scope.join(cx) {
                 if pipeline_res.is_ok() {
                     let object = rows.first().map_or(Object::Prefix, |r| Object::SegmentWire(r.segment));
-                    pipeline_res = Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow });
+                    if let Err(prev) = blaze_own::replace_linear(
+                        &mut pipeline_res,
+                        Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow }),
+                    ) {
+                        bstd::error::ignored(prev, Ignore::PipelineTeardown);
+                    }
                 }
                 bstd::error::ignored(err, Ignore::PipelineTeardown);
             }
@@ -3692,28 +3699,39 @@ mod pipeline_tests {
         let fs = io.need_fs().expect("fs");
         let heap = blaze_own::testing::heap();
 
+        macro_rules! ok_must {
+            ($expr:expr, $msg:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(e) => panic!("{}: {:?}", $msg, e),
+                }
+            };
+        }
+
         let records = planted(0..N, 4);
         let (_a, lent_a) = plant(&io, &cx, "/a", &records, false);
         let root = fs.root().make_dir_synced(&cx, &path("o-packs")).expect("origin root");
         let mut walked = std::vec::Vec::new_in(*lent_a.alloc());
-        published::walk_toolchain(&lent_a, TOOLCHAIN, &mut walked).expect("walk_toolchain");
+        ok_must!(published::walk_toolchain(&lent_a, TOOLCHAIN, &mut walked), "walk_toolchain");
         let hex = TOOLCHAIN.hex();
         let set = set_name(&hex);
-        let dir = folder::set_dir(&cx, &root, &set).expect("set dir");
+        let dir = ok_must!(folder::set_dir(&cx, &root, &set), "set dir");
 
         let closure0 = ContentId::of("parallel pack test", &[0u8]);
-        let (plan, pack0) = folder::plan_with_pack(
-            &cx,
-            &dir,
-            &set,
-            &walked,
-            &Signer::from_seed(&SEED),
-            SMALL_SEGMENTS,
-            closure0,
-            heap.alloc(),
-        )
-        .expect("plan_with_pack");
-        folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX).expect("write plan");
+        let (plan, pack0) = ok_must!(
+            folder::plan_with_pack(
+                &cx,
+                &dir,
+                &set,
+                &walked,
+                &Signer::from_seed(&SEED),
+                SMALL_SEGMENTS,
+                closure0,
+                heap.alloc(),
+            ),
+            "plan_with_pack"
+        );
+        ok_must!(folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX), "write plan");
 
         // Emit 20 distinct BZPK v1 pack indices over the sealed segments (16 in batch 0 + 4 in batch 1).
         let total_packs = PACK_INDEX_IN_FLIGHT + 4;
@@ -3729,7 +3747,7 @@ mod pipeline_tests {
         for idx in 1..total_packs {
             let tag_bytes = u64::try_from(idx).unwrap_or(0).to_le_bytes();
             let closure = ContentId::of("parallel pack test", &tag_bytes);
-            let sealed = folder::seal_pack_index(closure, &plan, heap.alloc()).expect("seal pack");
+            let sealed = ok_must!(folder::seal_pack_index(closure, &plan, heap.alloc()), "seal pack");
             let Object::PackIndex(id) = sealed.object else {
                 panic!("expected PackIndex object");
             };
@@ -3742,19 +3760,21 @@ mod pipeline_tests {
 
         // 1. Sequential baseline (1 pack at a time, cx = None).
         let (_h_seq, lent_seq) = developer_home(&io, &cx, "/dev-seq", 401);
-        let seq = take_packs_from(
-            None,
-            &mut FolderOrigin { cx: &cx, folder: &dir },
-            &[pack0],
-            None,
-            PackFetchLimits::DEFAULT,
-            &lent_seq,
-            &clock,
-            None,
-            None,
-            SingleflightConfig::USUAL,
-        )
-        .expect("sequential baseline pack fetch");
+        let seq = ok_must!(
+            take_packs_from(
+                None,
+                &mut FolderOrigin { cx: &cx, folder: &dir },
+                &[pack0],
+                None,
+                PackFetchLimits::DEFAULT,
+                &lent_seq,
+                &clock,
+                None,
+                None,
+                SingleflightConfig::USUAL,
+            ),
+            "sequential baseline pack fetch"
+        );
 
         // 2. Parallel batched fetch across all 20 packs with batch-size recording.
         let (_h_par, lent_par) = developer_home(&io, &cx, "/dev-par", 402);
@@ -3762,19 +3782,21 @@ mod pipeline_tests {
             inner: FolderOrigin { cx: &cx, folder: &dir },
             pack_batch_sizes: std::vec::Vec::new(),
         };
-        let par_taken = take_packs_from(
-            Some(&cx),
-            &mut recorder,
-            &pack_digests,
-            None,
-            PackFetchLimits::DEFAULT,
-            &lent_par,
-            &clock,
-            None,
-            None,
-            SingleflightConfig::USUAL,
-        )
-        .expect("parallel batched pack fetch");
+        let par_taken = ok_must!(
+            take_packs_from(
+                Some(&cx),
+                &mut recorder,
+                &pack_digests,
+                None,
+                PackFetchLimits::DEFAULT,
+                &lent_par,
+                &clock,
+                None,
+                None,
+                SingleflightConfig::USUAL,
+            ),
+            "parallel batched pack fetch"
+        );
 
         assert_eq!(
             recorder.pack_batch_sizes.as_slice(),
@@ -3786,8 +3808,8 @@ mod pipeline_tests {
         assert_eq!(par_taken.plan.unique_segments, seq.plan.unique_segments);
         assert_eq!(par_taken.plan.unique_records, seq.plan.unique_records);
         for (key, expected) in &records.public {
-            let got_seq = lent_seq.get(&CasKey(*key)).expect("seq get").expect("seq present");
-            let got_par = lent_par.get(&CasKey(*key)).expect("par get").expect("par present");
+            let got_seq = ok_must!(lent_seq.get(&CasKey(*key)), "seq get").expect("seq present");
+            let got_par = ok_must!(lent_par.get(&CasKey(*key)), "par get").expect("par present");
             assert_eq!(got_par.bytes, got_seq.bytes);
             assert_eq!(got_par.bytes, expected.as_slice());
             assert_eq!(got_par.tag, got_seq.tag);
@@ -3814,12 +3836,14 @@ mod pipeline_tests {
             None,
             SingleflightConfig::USUAL,
         );
-        assert!(
-            matches!(tampered, Err(TakeError::Read(Unfetched::Refused(Refused::Digest { object }))) if object == *tamper_obj),
-            "tampered pack in batch 2 must fail loudly with Refused::Digest naming that pack, got {tampered:?}"
-        );
+        match tampered {
+            Err(TakeError::Read(Unfetched::Refused(Refused::Digest { object }))) if object == *tamper_obj => {}
+            other => panic!(
+                "tampered pack in batch 2 must fail loudly with Refused::Digest naming that pack, got {other:?}"
+            ),
+        }
         for (key, _) in &records.public {
-            assert!(lent_bad.get(&CasKey(*key)).expect("get").is_none(), "tampered pack batch must put 0 records");
+            assert!(ok_must!(lent_bad.get(&CasKey(*key)), "get").is_none(), "tampered pack batch must put 0 records");
         }
         // Restore pack #17.
         dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(tamper_orig))
@@ -3842,16 +3866,15 @@ mod pipeline_tests {
             None,
             SingleflightConfig::USUAL,
         );
-        assert!(
-            matches!(
-                missing,
-                Err(TakeError::Read(Unfetched::Origin { object, error: OriginError::Missing }))
-                    if object == Object::PackIndex(missing_id)
+        match missing {
+            Err(TakeError::Read(Unfetched::Origin { object, error: OriginError::Missing }))
+                if object == Object::PackIndex(missing_id) => {}
+            other => panic!(
+                "missing pack index must fail loudly with OriginError::Missing, got {other:?}"
             ),
-            "missing pack index must fail loudly with OriginError::Missing, got {missing:?}"
-        );
+        }
         for (key, _) in &records.public {
-            assert!(lent_miss.get(&CasKey(*key)).expect("get").is_none(), "missing pack batch must put 0 records");
+            assert!(ok_must!(lent_miss.get(&CasKey(*key)), "get").is_none(), "missing pack batch must put 0 records");
         }
     }
 
@@ -3956,6 +3979,15 @@ mod pipeline_tests {
         let pub_key = Signer::from_seed(&SEED).public();
         let sim_clock = sim_io.need_clock().expect("sim clock");
 
+        macro_rules! ok_must {
+            ($expr:expr, $msg:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(e) => panic!("{}: {:?}", $msg, e),
+                }
+            };
+        }
+
         // 2. Sequential baseline (`cx = None`).
         let (_h_seq, lent_seq) = developer_home(&sim_io, &sim_cx, "/dev-seq", 501);
         let mut seq_origin = MemOverlapOrigin {
@@ -3965,18 +3997,20 @@ mod pipeline_tests {
             wave_batch_sizes: std::vec::Vec::new(),
             wave_calls: 0,
         };
-        let seq_taken = take_from_observed(
-            None,
-            &mut seq_origin,
-            &[pub_key],
-            set_id(),
-            &lent_seq,
-            TOOLCHAIN,
-            &sim_clock,
-            TakePlant::NONE,
-            None,
-        )
-        .expect("sequential 3-wave take");
+        let seq_taken = ok_must!(
+            take_from_observed(
+                None,
+                &mut seq_origin,
+                &[pub_key],
+                set_id(),
+                &lent_seq,
+                TOOLCHAIN,
+                &sim_clock,
+                TakePlant::NONE,
+                None,
+            ),
+            "sequential 3-wave take"
+        );
         assert_eq!(seq_taken.how, How::Took);
         assert_eq!(seq_taken.records, total_records);
 
@@ -3997,18 +4031,20 @@ mod pipeline_tests {
                 wave_batch_sizes: std::vec::Vec::new(),
                 wave_calls: 0,
             };
-            let pipe_taken = take_from_observed(
-                Some(native_cx),
-                &mut pipe_origin,
-                &[pub_key],
-                set_id(),
-                &lent_pipe,
-                TOOLCHAIN,
-                &native_clock,
-                TakePlant::NONE,
-                Some(&probe),
-            )
-            .expect("overlapped 3-wave take");
+            let pipe_taken = ok_must!(
+                take_from_observed(
+                    Some(native_cx),
+                    &mut pipe_origin,
+                    &[pub_key],
+                    set_id(),
+                    &lent_pipe,
+                    TOOLCHAIN,
+                    &native_clock,
+                    TakePlant::NONE,
+                    Some(&probe),
+                ),
+                "overlapped 3-wave take"
+            );
 
             assert!(
                 probe.overlap_observed.load(Ordering::Acquire),
@@ -4032,8 +4068,8 @@ mod pipeline_tests {
                 Ok(Some(usize::try_from(total_records).unwrap_or(40)))
             );
             for (key, expected) in &records.public {
-                let a = lent_seq.get(&CasKey(*key)).expect("seq get").expect("seq held");
-                let b = lent_pipe.get(&CasKey(*key)).expect("pipe get").expect("pipe held");
+                let a = ok_must!(lent_seq.get(&CasKey(*key)), "seq get").expect("seq held");
+                let b = ok_must!(lent_pipe.get(&CasKey(*key)), "pipe get").expect("pipe held");
                 assert_eq!((b.bytes, b.tag, b.namespace), (a.bytes, a.tag, a.namespace));
                 assert_eq!(b.bytes, expected.as_slice());
             }
@@ -4112,13 +4148,15 @@ mod pipeline_tests {
                 TakePlant::NONE,
                 None,
             );
-            assert!(
-                matches!(tamp_res, Err(TakeError::Segment { why: SegmentWhy::Check(_) | SegmentWhy::Wire(_), .. })),
-                "overlapped pipeline MUST refuse tampered wave-1 segment by BLAKE3 check, got {tamp_res:?}"
-            );
+            match tamp_res {
+                Err(TakeError::Segment { why: SegmentWhy::Check(_) | SegmentWhy::Wire(_), .. }) => {}
+                other => panic!(
+                    "overlapped pipeline MUST refuse tampered wave-1 segment by BLAKE3 check, got {other:?}"
+                ),
+            }
             assert!(!rooted(&lent_tamp), "refused overlapped take must leave no root");
             assert!(
-                lent_tamp.get(&CasKey(*target_key)).expect("get").is_none(),
+                ok_must!(lent_tamp.get(&CasKey(*target_key)), "get").is_none(),
                 "ZERO unverified bytes from tampered segment may ever reach place.put_record"
             );
 
@@ -4133,19 +4171,21 @@ mod pipeline_tests {
                     wave_batch_sizes: std::vec::Vec::new(),
                     wave_calls: 0,
                 };
-                let ctrl_res = take_from_observed(
-                    Some(native_cx),
-                    &mut ctrl_origin,
-                    &[pub_key],
-                    set_id(),
-                    &lent_ctrl,
-                    TOOLCHAIN,
-                    &native_clock,
-                    TakePlant { unverified: true, ..TakePlant::NONE },
-                    None,
+                let _ctrl_taken = ok_must!(
+                    take_from_observed(
+                        Some(native_cx),
+                        &mut ctrl_origin,
+                        &[pub_key],
+                        set_id(),
+                        &lent_ctrl,
+                        TOOLCHAIN,
+                        &native_clock,
+                        TakePlant { unverified: true, ..TakePlant::NONE },
+                        None,
+                    ),
+                    "planted unverified control should accept forged payload"
                 );
-                assert!(ctrl_res.is_ok(), "planted unverified control should accept forged payload");
-                let corrupted = lent_ctrl.get(&CasKey(*target_key)).expect("get").expect("present");
+                let corrupted = ok_must!(lent_ctrl.get(&CasKey(*target_key)), "get").expect("present");
                 assert_ne!(corrupted.bytes, target_val.as_slice(), "planted unverified control must contain flipped bytes");
             }
         });

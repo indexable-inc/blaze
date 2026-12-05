@@ -302,11 +302,13 @@ impl PeerStats {
         }
     }
 
-    /// Jacobson/Karels stall timeout `ewma_rtt_us + 4 * rtt_var_us` (clamped `>= 1`).
+    /// Jacobson/Karels stall timeout `max(ewma_rtt_us + 4 * rtt_var_us, 5_000)` (5 ms minimum RTO
+    /// floor per RFC 6298 so sub-millisecond LAN jitter or pipelined chunks never trigger false timeouts).
     #[inline]
     pub const fn stall_timeout_us(&self) -> u64 {
+        const MIN_STALL_TIMEOUT_US: u64 = 5_000;
         let raw = self.ewma_rtt_us.saturating_add(self.rtt_var_us.saturating_mul(4));
-        if raw == 0 { 1 } else { raw }
+        if raw < MIN_STALL_TIMEOUT_US { MIN_STALL_TIMEOUT_US } else { raw }
     }
 
     /// Latency-critical startup silent-death timeout: `min(ewma_rtt + 4 * rtt_var, 50_000)`.
@@ -2155,8 +2157,8 @@ mod tests {
             assert!(started.scheduler.machine().is_launched());
 
             // Advance virtual clock past Peer 1's Jacobson/Karels timeout -> Peer 1 goes Active -> Suspect -> DeadTransient,
-            // CancelTransfer fires, and OriginCdn steals chunks 1..=3!
-            actions.clear();
+            // CancelTransfer fires (either immediately when OriginCdn completes at t=25ms or on the t=30ms tick),
+            // and OriginCdn steals chunks 1..=3!
             let _ = must_ok(started.scheduler.on_tick(30_000, &mut actions, &alloc), "tick 30ms");
             assert!(matches!(
                 must_some(started.scheduler.peer_stats(PeerId(1)), "p1").state,

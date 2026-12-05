@@ -567,7 +567,16 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
     let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
-    assert!(emitted.frame != 0, "spilling function must allocate a stack frame");
+    assert!(
+        blaze_code::unwind::Frame::of_word(emitted.frame).is_ok(),
+        "spilling function must emit a valid unwind frame word"
+    );
+    let allocates_stack = emitted.code.chunks_exact(4).any(|c| {
+        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        // `sub sp, sp, #imm` (`0xd100_03ff` mask `0xff80_03ff`) or pre-indexed `stp ..., [sp, #-imm]!` (`0xa980_03e0` mask `0xffe0_03e0`).
+        (w & 0xff80_03ff) == 0xd100_03ff || (w & 0xffe0_03e0) == 0xa980_03e0
+    });
+    assert!(allocates_stack, "spilling function must allocate a stack frame");
     let (exec, _) = load_exec(emitted);
     let f_ptr: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
 

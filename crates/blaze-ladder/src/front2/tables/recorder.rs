@@ -2060,22 +2060,26 @@ mod tests {
         r.read(TableRead::Names(NameCell::Lang { krate: ghost_probe.crate_prefix() }));
         r.read(TableRead::Names(NameCell::Links { krate: ghost_probe.crate_prefix() }));
         r.read(TableRead::Names(NameCell::Incoherent { krate: ghost_probe.crate_prefix() }));
-        r.read(TableRead::Names(NameCell::Whole { krate: ghost_probe.crate_prefix() }));
-        r.read(TableRead::Names(NameCell::ImplRows { module: ghost_probe }));
+        let mk_head = |key: ItemKey| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&key.0.0[..16]);
+            out
+        };
+        r.read(TableRead::Names(NameCell::Whole {
+            krate: ghost_probe.crate_prefix(),
+            section: blaze_scope::names_cells::Section::Names,
+        }));
+        r.read(TableRead::Names(NameCell::ImplRows { krate: ghost_probe.crate_prefix() }));
 
         // Own-crate reads MUST be excluded when collecting with `own`.
-        r.read(TableRead::Head(mk_key(1, 2)));
-        r.read(TableRead::Signature(mk_key(1, 3)));
+        r.read(TableRead::Head { item: mk_head(mk_key(1, 2)), part: 0 });
+        r.read(TableRead::Signature { key: mk_key(1, 3) });
 
         // Real semantic lookups on foreign deps MUST be recorded (deduplicated & sorted).
-        r.read(TableRead::Head(dep_head));
-        r.read(TableRead::Head(dep_head));
+        r.read(TableRead::Head { item: mk_head(dep_head), part: 0 });
+        r.read(TableRead::Head { item: mk_head(dep_head), part: 0 });
         r.read(TableRead::Names(NameCell::Item { key: dep_item }));
-        r.binding(
-            dep_bind,
-            blaze_scope::cell_key::cell_key(Namespace::Types, "Thing"),
-            blaze_scope::names_cells::name_bloom_bit("Thing"),
-        );
+        r.binding(dep_bind, blaze_surface::Namespace::Types, "Thing");
 
         let mut got: blaze_own::Vec<[u8; 8], _> = blaze_own::Vec::new_in(alloc);
         r.collect_semantic_deps(own, &mut got);

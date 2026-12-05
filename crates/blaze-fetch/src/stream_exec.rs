@@ -513,6 +513,7 @@ impl DebugForm for SecurityFailure {
 pub enum StreamExecError {
     SecurityRefusal(SecurityFailure),
     InvalidMagic,
+    InvalidHeader,
     UnsupportedVersion { found: u16, expected: u16 },
     NonZeroReservedHeaderBytes,
     InvalidHeaderLength { actual: usize, expected_min: usize },
@@ -550,6 +551,9 @@ impl Show for StreamExecError {
             }
             StreamExecError::InvalidMagic => {
                 out.str("invalid BZST01 stream header magic");
+            }
+            StreamExecError::InvalidHeader => {
+                out.str("invalid BZST01/BZBT01 stream header or frame");
             }
             StreamExecError::UnsupportedVersion { found, expected } => {
                 out.str("unsupported BZST01 version ").int(found).str(" (expected ").int(expected).str(")");
@@ -1666,42 +1670,42 @@ impl<'id> MonorepoIndex<'id> {
 
     /// Plans the network fetch for running `(package, bin, target)`: strictly isolated to that
     /// single binary (0 sibling packages).
-    pub fn plan_fetch<A: Allocator>(
+    pub fn plan_fetch<'out, A: Allocator>(
         &self,
         package: &str,
         bin: &str,
         target: &str,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<MonorepoFetchPlan<'id>, StreamExecError> {
+        alloc: &BrandedAlloc<'out, A>,
+    ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> {
         self.plan_fetch_inner(package, bin, target, StreamExecPlant::None, alloc)
     }
 
     #[cfg(test)]
-    pub(crate) fn plan_fetch_planted<A: Allocator>(
+    pub(crate) fn plan_fetch_planted<'out, A: Allocator>(
         &self,
         package: &str,
         bin: &str,
         target: &str,
         plant: StreamExecPlant,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<MonorepoFetchPlan<'id>, StreamExecError> {
+        alloc: &BrandedAlloc<'out, A>,
+    ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> {
         self.plan_fetch_inner(package, bin, target, plant, alloc)
     }
 
-    fn plan_fetch_inner<A: Allocator>(
+    fn plan_fetch_inner<'out, A: Allocator>(
         &self,
         package: &str,
         bin: &str,
         target: &str,
         plant: StreamExecPlant,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<MonorepoFetchPlan<'id>, StreamExecError> {
+        alloc: &BrandedAlloc<'out, A>,
+    ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> {
         let key = StreamBinaryKey::try_new(package, bin, target)?;
         let target_ref = self.resolve(package, bin, target)?;
         let mut targets = LinearGuard::new(
             UnmanagedVec::try_with_capacity_in(alloc, 1)
                 .map_err(|_| StreamExecError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, PlannedBinaryFetch>| v.free(alloc),
+            move |v: UnmanagedVec<'out, PlannedBinaryFetch>| v.free(alloc),
         );
         targets
             .try_push(alloc, PlannedBinaryFetch { key, binary: target_ref })

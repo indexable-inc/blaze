@@ -48,6 +48,9 @@ enum Ignore {
     /// The error's words are the start's refusal returned: the error borrows the start's frame
     /// or crate list, or its holder is words by design.
     KeptAsWords,
+    /// Optional warm-reuse probe (home `.blzpgo` or cached lazy table) failed; execution proceeds
+    /// cleanly via the standard start path.
+    OptionalWarmReuse,
 }
 
 impl bstd::error::Why for Ignore {
@@ -57,6 +60,7 @@ impl bstd::error::Why for Ignore {
             Ignore::SaidBeforeAnother => "said-before-another: the command already fails with another error, which is returned; this one is said on stderr by name first",
             Ignore::AfterFirstRead => "after-first-read: a decode's store reads already failed once and that first error is returned when the decode ends; a later read's failure comes after the decode is already refused",
             Ignore::KeptAsWords => "kept-as-words: the start's refusal holds the error's words, which are returned: the error borrows the start's frame or crate list (`RunIdsError<'_>`, `NativeError<'r>`) and the command's error outlives both, or its holder is words by design (run_parent.rs `ParentError::Names`)",
+            Ignore::OptionalWarmReuse => "optional-warm-reuse: probing an optional warm-reuse cache record or home .blzpgo profile failed; execution proceeds cleanly via the standard start path",
         }
     }
 }
@@ -2127,11 +2131,21 @@ fn run_program_with(
         overrides.external_blzpgo_digest = Some(ext_digest);
     }
     let home_blzpgo_digest = standing.place.home.and_then(|home| {
-        crate::pgo_store::load_home_blzpgo(cx, launch.fs, home, pgo_shape, frame)
-            .ok()
-            .flatten()
-            .and_then(|raw| blaze_lir::portable_pgo::decode_blzpgo(raw.as_slice()).ok())
-            .map(|v| v.digest())
+        let raw_opt = match crate::pgo_store::load_home_blzpgo(cx, launch.fs, home, pgo_shape, frame) {
+            Ok(opt) => opt,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
+                None
+            }
+        };
+        let raw = raw_opt?;
+        match blaze_lir::portable_pgo::decode_blzpgo(raw.as_slice()) {
+            Ok(v) => Some(v.digest()),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
+                None
+            }
+        }
     });
     let native_library = native.send.map(|s| s.library.0);
     let direct_mmap_closed = crate::own_process::probe_direct_mmap_for_start(
@@ -2150,16 +2164,21 @@ fn run_program_with(
     let whole_table_cas_key = crate::run_ids::table_key(Key(standing.root), standing.toolchain, &standing.tools);
     let lazy_table_bytes = direct_mmap_closed.and_then(|_| {
         let lent_ref = standing.lent;
-        if !matches!(standing.scope, crate::engine_check::CheckScope::Whole)
-            && let Ok(Some(held)) = lent_ref.get(&blaze_cas::Key(whole_table_cas_key.0))
-        {
-            return Some(held.bytes);
+        if !matches!(standing.scope, crate::engine_check::CheckScope::Whole) {
+            match lent_ref.get(&blaze_cas::Key(whole_table_cas_key.0)) {
+                Ok(Some(held)) => return Some(held.bytes),
+                Ok(None) => {}
+                Err(why) => bstd::error::ignored(why, Ignore::OptionalWarmReuse),
+            }
         }
-        lent_ref
-            .get(&blaze_cas::Key(table_cas_key.0))
-            .ok()
-            .flatten()
-            .map(|held| held.bytes)
+        match lent_ref.get(&blaze_cas::Key(table_cas_key.0)) {
+            Ok(Some(held)) => Some(held.bytes),
+            Ok(None) => None,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
+                None
+            }
+        }
     });
     let (mut made, ids_line, closed_crates_digest, lazy_ids_bytes) =
         if let (Some(cached_closed), Some(table_bytes)) = (direct_mmap_closed, lazy_table_bytes) {

@@ -458,11 +458,21 @@ pub(crate) fn load_sota_scan_epoch<D: Driver>(
     };
     let ptr = sota_epoch_ptr_key(shape);
     let tag = ReservedTag::Drive.tag();
-    let Ok(Some(rec_key)) = lent.pointed(tag, &ptr) else {
-        return SotaScanEpoch::INITIAL;
+    let rec_key = match lent.pointed(tag, &ptr) {
+        Ok(Some(k)) => k,
+        Ok(None) => return SotaScanEpoch::INITIAL,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return SotaScanEpoch::INITIAL;
+        }
     };
-    let Ok(Some(held)) = lent.get(&rec_key) else {
-        return SotaScanEpoch::INITIAL;
+    let held = match lent.get(&rec_key) {
+        Ok(Some(h)) => h,
+        Ok(None) => return SotaScanEpoch::INITIAL,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return SotaScanEpoch::INITIAL;
+        }
     };
     let Some(raw) = held.bytes.get(..4) else {
         return SotaScanEpoch::INITIAL;
@@ -482,10 +492,12 @@ pub(crate) fn save_sota_scan_epoch<D: Driver>(
     let bytes = epoch.0.to_le_bytes();
     let rec = CasKey(blaze_ids::ContentId::of(SOTA_EPOCH_REC_DOMAIN, &bytes));
     let tag = ReservedTag::Drive.tag();
-    if lent.put(&rec, Namespace::LOCAL, tag, &bytes).is_err() {
+    if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, &bytes) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
         return None;
     }
-    if lent.point(tag, &ptr, &rec).is_err() {
+    if let Err(why) = lent.point(tag, &ptr, &rec) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
         return None;
     }
     Some((ptr, rec))
@@ -497,11 +509,21 @@ pub(crate) fn load_warm_launch_meta<D: Driver>(
 ) -> Option<WarmLaunchMeta> {
     let ptr = warm_meta_ptr_key(img_key);
     let tag = ReservedTag::Drive.tag();
-    let Ok(Some(rec_key)) = lent.pointed(tag, &ptr) else {
-        return None;
+    let rec_key = match lent.pointed(tag, &ptr) {
+        Ok(Some(k)) => k,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
     };
-    let Ok(Some(held)) = lent.get(&rec_key) else {
-        return None;
+    let held = match lent.get(&rec_key) {
+        Ok(Some(h)) => h,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
     };
     WarmLaunchMeta::decode(held.bytes)
 }
@@ -515,10 +537,12 @@ pub(crate) fn save_warm_launch_meta<D: Driver>(
     let bytes = meta.encode();
     let rec = CasKey(blaze_ids::ContentId::of(WARM_META_REC_DOMAIN, &bytes));
     let tag = ReservedTag::Drive.tag();
-    if lent.put(&rec, Namespace::LOCAL, tag, &bytes).is_err() {
+    if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, &bytes) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
         return None;
     }
-    if lent.point(tag, &ptr, &rec).is_err() {
+    if let Err(why) = lent.point(tag, &ptr, &rec) {
+        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
         return None;
     }
     Some((ptr, rec))
@@ -680,9 +704,28 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     external_blzpgo_digest: Option<[u8; 32]>,
     alloc: Alloc<'_>,
 ) -> Option<[u8; 32]> {
-    let geom = crate::boot_image::Geometry::for_host().ok()?;
-    let held_bytes = start_list::held(lent, &today.name).ok()??;
-    let view = start_list::read(held_bytes, alloc).ok()?;
+    let geom = match crate::boot_image::Geometry::for_host() {
+        Ok(g) => g,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    let held_bytes = match start_list::held(lent, &today.name) {
+        Ok(Some(b)) => b,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    let view = match start_list::read(held_bytes, alloc) {
+        Ok(v) => v,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
     let start_list::Held::Today(rows) = view.under(&today.certificate) else {
         return None;
     };
@@ -701,16 +744,35 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     let meta = load_warm_launch_meta(lent, img_key)?;
     // Ensure the actual `BZBI01` image record is still live in CAS.
     let img_ptr = img_key.ptr_key();
-    let img_rec = lent.pointed(ReservedTag::Image.tag(), &img_ptr).ok()??;
-    if lent.tag_of(&img_rec).ok()?.is_none() {
-        return None;
+    let img_rec = match lent.pointed(ReservedTag::Image.tag(), &img_ptr) {
+        Ok(Some(r)) => r,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
+    match lent.tag_of(&img_rec) {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
     }
     let machine = if crate::store::TRUSTED_BUILDER {
         portable_opt_machine(builder.isa)
     } else {
         export_machine(builder.isa)
     };
-    let bpg1_rec = pgo_key.and_then(|k| crate::pgo_store::load_pgo(lent, k).ok().flatten().map(|(r, _)| r));
+    let bpg1_rec = pgo_key.and_then(|k| match crate::pgo_store::load_pgo(lent, k) {
+        Ok(Some((r, _))) => Some(r),
+        Ok(None) => None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            None
+        }
+    });
     let sota_epoch = load_sota_scan_epoch(lent, pgo_shape);
     let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
         target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
@@ -9643,7 +9705,9 @@ mod tests {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        let lent = open(sim, cfg, alloc).expect("open store");
+        let Ok(lent) = open(sim, cfg, alloc) else {
+            panic!("open store");
+        };
 
         let shape = blaze_ids::ContentId::of("warm zero sota test shape", b"hello-world");
         let img_key = crate::boot_image::ImageKey(blaze_ids::ContentId::of("warm zero sota img", b"img"));

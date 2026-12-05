@@ -2617,7 +2617,7 @@ fn check_touches_conflict_exclusion_between_popped_and_in_progress() {
     .unwrap_or_else(|e| blaze_script::fail(SCRIPT, e.message.as_str()));
     let parsed1 = json::parse(popped1.stdout.as_str())
         .unwrap_or_else(|_| blaze_script::fail(SCRIPT, "pop1 stdout is valid JSON"));
-    let Value::Map(m1) = parsed1 else {
+    let Value::Map(ref m1) = parsed1 else {
         blaze_script::fail(SCRIPT, "pop1 stdout is a JSON object");
     };
     check_ok(
@@ -2629,7 +2629,7 @@ fn check_touches_conflict_exclusion_between_popped_and_in_progress() {
         .unwrap_or_else(|e| blaze_script::fail(SCRIPT, e.message.as_str()));
     let parsed2 = json::parse(popped2.stdout.as_str())
         .unwrap_or_else(|_| blaze_script::fail(SCRIPT, "pop2 stdout is valid JSON"));
-    let Value::Map(m2) = parsed2 else {
+    let Value::Map(ref m2) = parsed2 else {
         blaze_script::fail(SCRIPT, "pop2 stdout is a JSON object");
     };
     check_ok(
@@ -2712,7 +2712,7 @@ fn check_kahn_forward_wake_and_round_trip() {
     .unwrap_or_else(|e| blaze_script::fail(SCRIPT, e.message.as_str()));
     let parsed_done = json::parse(done.stdout.as_str())
         .unwrap_or_else(|_| blaze_script::fail(SCRIPT, "done stdout valid JSON"));
-    let Value::Map(dm) = parsed_done else {
+    let Value::Map(ref dm) = parsed_done else {
         blaze_script::fail(SCRIPT, "done stdout is JSON object");
     };
     let Some(Value::List(unlocked)) = dm.get("newly_unlocked") else {

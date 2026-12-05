@@ -1122,7 +1122,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         caller_bufs.extend_from_slice(&self.ref_params);
         for local_ix in 1..self.v.locals() {
             let local = blaze_body::Local(local_ix);
-            if !matches!(self.v.local(local).kind, blaze_body::LocalKind::Arg) {
+            if !matches!(self.v.local(local).kind, blaze_body::LocalKind::Arg(_)) {
                 continue;
             }
             if let Some(crate::Held::At(ptr)) = self.held.get(local.index()).copied()

@@ -794,6 +794,11 @@ pub extern "C" fn main() -> i32 {
 fn auto_drop_with_array_loop_512_lifo_and_gate_g4_parametric_vec_composite() {
     let got = run_main(
         r#"
+#[lang = "panic_bounds_check"]
+fn panic_bounds_check(_index: usize, _len: usize) -> ! {
+    loop {}
+}
+
 #[lang = "manually_drop"]
 #[repr(transparent)]
 pub struct ManuallyDrop<T: ?Sized> {
@@ -909,7 +914,7 @@ pub extern "C" fn main() -> i32 {
     // 3. `nested` (`MiniVec<MiniVec<Elem>>`): +20 vec_drops
     // 4. `flat` (`MiniVec<Elem>`): +10 vec_drops => total 30 vec_drops
     if cx.drops.get() != 513 {
-        return 100 + (cx.drops.get() % 100) as i32;
+        return 100 + (cx.drops.get() & 0x3f) as i32;
     }
     if cx.first_id.get() != 9 {
         return 200 + cx.first_id.get() as i32;

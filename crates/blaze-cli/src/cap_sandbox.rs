@@ -399,15 +399,15 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
     }
 }
 
-/// Branded `Put` sink appending UTF-8 bytes into an [`UnmanagedVec`] (zero `core::fmt`, zero
-/// stored allocators).
-struct UnmanagedBytePut<'id, 'a, A: Allocator> {
-    buf: UnmanagedVec<'id, u8>,
+/// Branded `Put` sink appending UTF-8 bytes into a borrowed [`UnmanagedVec`] (zero `core::fmt`,
+/// zero stored allocators, non-linear borrow so generic `<P: Put>` callers satisfy linear rule 4).
+struct UnmanagedBytePut<'b, 'id, 'a, A: Allocator> {
+    buf: &'b mut UnmanagedVec<'id, u8>,
     alloc: &'a BrandedAlloc<'id, A>,
     failed: bool,
 }
 
-impl<'id, 'a, A: Allocator> Put for UnmanagedBytePut<'id, 'a, A> {
+impl<'b, 'id, 'a, A: Allocator> Put for UnmanagedBytePut<'b, 'id, 'a, A> {
     fn put_str(&mut self, text: &str) {
         if self.failed {
             return;
@@ -483,27 +483,21 @@ pub(crate) fn prepare_cap_bundle<'id, A: Allocator>(
     );
 
     if has_native_ffi {
-        let mut sbpl_sink = UnmanagedBytePut { buf: UnmanagedVec::new(), alloc, failed: false };
+        let mut sbpl_sink = UnmanagedBytePut { buf: &mut *seatbelt_sbpl, alloc, failed: false };
         synthesize_macos_seatbelt(&policy_guard, &mut sbpl_sink);
         if sbpl_sink.failed {
-            sbpl_sink.buf.free(alloc);
             return Err(CapSandboxError::AllocFailure);
         }
-        let prev_sbpl = core::mem::replace(&mut *seatbelt_sbpl, sbpl_sink.buf);
-        prev_sbpl.free(alloc);
 
         let plan = LinearGuard::new(
             synthesize_linux_landlock(&policy_guard, alloc).map_err(CapSandboxError::Cap)?,
             move |p: LandlockPlan<'id>| p.free(alloc),
         );
-        let mut ll_sink = UnmanagedBytePut { buf: UnmanagedVec::new(), alloc, failed: false };
+        let mut ll_sink = UnmanagedBytePut { buf: &mut *landlock_plan_text, alloc, failed: false };
         write_landlock_plan(&plan, &mut ll_sink);
         if ll_sink.failed {
-            ll_sink.buf.free(alloc);
             return Err(CapSandboxError::AllocFailure);
         }
-        let prev_ll = core::mem::replace(&mut *landlock_plan_text, ll_sink.buf);
-        prev_ll.free(alloc);
     }
 
     Ok(PreparedCapBundle {
@@ -841,7 +835,7 @@ mod tests {
             let Ok(ll_str) = core::str::from_utf8(child_bundle.landlock_plan_text.as_slice()) else {
                 panic!("landlock utf8");
             };
-            assert!(ll_str.contains("landlock-abi="));
+            assert!(ll_str.contains("landlock abi=v"));
             assert!(ll_str.contains("/work/app"));
         });
     }

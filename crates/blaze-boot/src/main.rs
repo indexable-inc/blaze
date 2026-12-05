@@ -1319,8 +1319,8 @@ fn hydrate_p1_seed(
     let mut fname: FixedString<96> = FixedString::new();
     let _ = fname.str("std-").str(cfg.target.as_str()).str(".pack");
     let dst_path = join_path(seed_dir, fname.as_str());
-    let mut part_name: FixedString<112> = fname;
-    let _ = part_name.str(".part");
+    let mut part_name: FixedString<112> = FixedString::new();
+    let _ = part_name.str(fname.as_str()).str(".part");
     let part_path = join_path(seed_dir, part_name.as_str());
     let digest_path = join_path(seed_dir, "std-seed.blake3");
 

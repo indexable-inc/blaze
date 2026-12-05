@@ -902,7 +902,7 @@ fn adt_answer(adt: Option<Adt<'_>>, scratch: Alloc<'_>) -> Result<ContentId, Sto
 fn repr_answer(r: ReprAttrs) -> ContentId {
     answer(
         ReadKind::Repr,
-        &(r.c, r.int.map(IntReprPart), r.transparent, r.packed, r.align, r.simd, r.hide_niche, r.soa, r.wire_version),
+        &((r.c, r.int.map(IntReprPart), r.transparent, r.packed, r.align), (r.simd, r.hide_niche, r.soa, r.wire_version)),
     )
 }
 

@@ -195,19 +195,20 @@ pub(crate) fn classify_run_target(
 ///
 /// Probes `LocalCas -> IxEdgeR2 -> GitHubRelease` using `probe` and stops as soon as the resolver
 /// reaches a terminal decision (`ReadyPrebuilt`, `UseLocalJitCompile`, or `Failed`).
-pub(crate) fn resolve_prebuilt_with_probes<F>(
+pub(crate) fn resolve_prebuilt_with_probes<'a, F>(
     spec: PrebuiltTargetSpec,
     policy: PrebuiltPolicy,
     mut probe: F,
 ) -> Result<PrebuiltRunDecision, PrebuiltResolveError>
 where
-    F: FnMut(PrebuiltSource, &PrebuiltTargetSpec) -> FetchOutcome<'_>,
+    F: FnMut(PrebuiltSource, &PrebuiltTargetSpec) -> FetchOutcome<'a>,
 {
     let mut resolver = PrebuiltRunResolver::new(spec, policy);
     for _ in 0..MAX_RESOLVE_STEPS {
         match resolver.step() {
             PrebuiltStep::NeedProbe(source) => {
-                let outcome = probe(source, resolver.spec());
+                let spec_copy = *resolver.spec();
+                let outcome = probe(source, &spec_copy);
                 let _ = resolver.on_fetch_outcome(source, outcome);
             }
             PrebuiltStep::ReadyPrebuilt { source, artifact } => {
@@ -965,18 +966,40 @@ impl<'l, D: Driver> LocalCasChunkStore<'l, D> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Ignore {
+    ChunkStoreErrorTranslated,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::ChunkStoreErrorTranslated => "chunk-store-error-translated: local CAS store error is translated to StreamDriverError::ChunkStoreFailed or a cache miss so the streaming machine fetches from origin",
+        }
+    }
+}
+
 impl<D: Driver> StreamChunkStore for LocalCasChunkStore<'_, D> {
     fn has_chunk(&self, digest: &[u8; 32]) -> bool {
         let key = Self::chunk_cas_key(digest);
-        self.lent.tag_of(&key).ok().flatten().is_some()
+        match self.lent.tag_of(&key) {
+            Ok(opt) => opt.is_some(),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::ChunkStoreErrorTranslated);
+                false
+            }
+        }
     }
 
     fn put_chunk(&mut self, digest: &[u8; 32], bytes: &[u8]) -> Result<(), StreamDriverError> {
         let key = Self::chunk_cas_key(digest);
-        self.lent
-            .put(&key, CasNamespace::LOCAL, ReservedTag::Drive.tag(), bytes)
-            .map(|_| ())
-            .map_err(|_| StreamDriverError::ChunkStoreFailed)
+        match self.lent.put(&key, CasNamespace::LOCAL, ReservedTag::Drive.tag(), bytes) {
+            Ok(_) => Ok(()),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::ChunkStoreErrorTranslated);
+                Err(StreamDriverError::ChunkStoreFailed)
+            }
+        }
     }
 
     fn advertise_local_chunk(&mut self, _digest: &[u8; 32], _chunk_id: u32) {
@@ -2123,17 +2146,15 @@ pub(crate) fn emit_stream_bundle_to_dir(
         let idx_path = Path::new("monorepo-index.bzmi")
             .map_err(|_: BstdPathError| StreamDriverError::BundleIoFailed)?;
         let mut existing_bytes = bstd::mem::Bytes::new_in(frame, "existing monorepo-index.bzmi");
-        let mut index = match out_dir.read_all(cx, &idx_path, &mut existing_bytes) {
-            Ok(_) if !existing_bytes.as_slice().is_empty() => LinearGuard::new(
-                decode_monorepo_index(existing_bytes.as_slice(), &ba)?,
-                |m| m.free(&ba),
-            ),
-            Ok(_) => LinearGuard::new(MonorepoIndex::new(), |m| m.free(&ba)),
-            Err(err) if err.kind == FsKind::NotFound => {
-                LinearGuard::new(MonorepoIndex::new(), |m| m.free(&ba))
+        let raw_index = match out_dir.read_all(cx, &idx_path, &mut existing_bytes) {
+            Ok(_) if !existing_bytes.as_slice().is_empty() => {
+                decode_monorepo_index(existing_bytes.as_slice(), &ba)?
             }
+            Ok(_) => MonorepoIndex::new(),
+            Err(err) if err.kind == FsKind::NotFound => MonorepoIndex::new(),
             Err(_) => return Err(StreamDriverError::BundleIoFailed),
         };
+        let mut index = LinearGuard::new(raw_index, |m| m.free(&ba));
 
         let mut header_url = FixedString::<MAX_URL_BYTES>::new();
         let _ = header_url.str("cas://").str(hdr_name.as_str());

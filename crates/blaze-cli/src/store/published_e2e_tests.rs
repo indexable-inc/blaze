@@ -81,11 +81,22 @@ pub(super) fn set_path(origin: &str) -> std::string::String {
 /// The home `home` (its store opened with the only test heap there is: UNSURE in the report)
 /// holding `records` under the toolchain's root, put in that order or reversed.
 pub(super) fn plant(io: &Io, cx: &Cx, home: &str, records: &Planted, reversed: bool) -> (Home, CommandLent) {
+    macro_rules! ok_must {
+        ($expr:expr, $msg:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(e) => panic!("{}: {:?}", $msg, e),
+            }
+        };
+    }
     let fs = io.need_fs().expect("files");
-    let home = Home::of(cx, &fs, Some(home)).expect("the home");
+    let home = ok_must!(Home::of(cx, &fs, Some(home)), "the home");
     // CI's settings: a trusted writer, whose puts may name the public namespace.
     let settings = Settings { trusted_writer: true, ..Settings::default() };
-    let lent = home.open_store(&settings, Facts { boot: Some(1), nonce: 5 }, blaze_own::testing::heap().alloc()).expect("the store opens");
+    let lent = ok_must!(
+        home.open_store(&settings, Facts { boot: Some(1), nonce: 5 }, blaze_own::testing::heap().alloc()),
+        "the store opens"
+    );
     {
         // A trusted writer's store: a publishable record is `PUBLIC`, a private one `LOCAL`.
         let mut place = PlainPlace::new(&lent, true);
@@ -95,12 +106,12 @@ pub(super) fn plant(io: &Io, cx: &Cx, home: &str, records: &Planted, reversed: b
         }
         let mut made: std::vec::Vec<CasKey> = std::vec::Vec::new();
         for (public, (key, bytes)) in all {
-            place.put_record(Key(*key), public, ReservedTag::Drive.tag(), bytes).expect("a put");
+            ok_must!(place.put_record(Key(*key), public, ReservedTag::Drive.tag(), bytes), "a put");
             made.push(CasKey(*key));
         }
         made.sort_unstable();
-        super::roots::keep_toolchain(&lent, TOOLCHAIN, &made, &[]).expect("the toolchain's root");
-        place.commit().expect("a commit");
+        ok_must!(super::roots::keep_toolchain(&lent, TOOLCHAIN, &made, &[]), "the toolchain's root");
+        ok_must!(place.commit(), "a commit");
     }
     (home, lent)
 }
@@ -149,10 +160,21 @@ pub(super) fn contains(bytes: &[u8], what: &[u8]) -> bool {
 /// lost by name, not trusted as this boot's (a constant boot here reported a torn segment as
 /// "changed outside blaze" on 2026-11-18, seed 4, tape `0 8`).
 pub(super) fn developer_home(io: &Io, cx: &Cx, home: &str, nonce: u64) -> (Home, CommandLent) {
+    macro_rules! ok_must {
+        ($expr:expr, $msg:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(e) => panic!("{}: {:?}", $msg, e),
+            }
+        };
+    }
     let fs = io.need_fs().expect("files");
-    let home = Home::of(cx, &fs, Some(home)).expect("the home");
+    let home = ok_must!(Home::of(cx, &fs, Some(home)), "the home");
     let boot = super::boot_fact(&io.boot().expect("the simulation's boot"));
-    let lent = home.open_store(&Settings::default(), Facts { boot: Some(boot), nonce }, blaze_own::testing::heap().alloc()).expect("the store opens");
+    let lent = ok_must!(
+        home.open_store(&Settings::default(), Facts { boot: Some(boot), nonce }, blaze_own::testing::heap().alloc()),
+        "the store opens"
+    );
     (home, lent)
 }
 

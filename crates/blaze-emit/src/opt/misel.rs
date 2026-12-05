@@ -16139,7 +16139,8 @@ fn build_emitted<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
     let mut out = Emitted::new_in(alloc);
-    out.frame = unwind_frame.and_then(|f| f.word().ok()).unwrap_or(frame_bytes);
+    let _ = frame_bytes;
+    out.frame = unwind_frame.and_then(|f| f.word().ok()).unwrap_or(0);
     out.unwind_frame = unwind_frame;
     out.targets = targets.targets;
     out.names = targets.names;

@@ -1491,7 +1491,7 @@ pub(crate) fn check_pure_fn_with_solver<'a, 'b, 'c, P, B>(
     provider: &'b P,
     bodies: &mut B,
     alloc: Alloc<'a>,
-) -> (EffectCheckOutcome<'a>, Option<blaze_typeck::rules::pure_inline::PureProof>)
+) -> (EffectCheckOutcome<'a>, Option<blaze_typeck::pure_inline::PureProof>)
 where
     P: EffectProvider,
     B: EffectBodies<'a>,
@@ -1517,7 +1517,7 @@ where
     }
     let root = EffectInst::item(body_view.owner);
     let settled = solver.summary(root).map_or(EffectSet::PURE, |s| judge(s).row);
-    let input = blaze_typeck::rules::pure_inline::PureCheckInput {
+    let input = blaze_typeck::pure_inline::PureCheckInput {
         item: body_view.owner,
         body_hash,
         effects: settled,
@@ -1526,7 +1526,7 @@ where
         inline_asm_exprs: &[],
         callees: &[],
     };
-    let proof = blaze_typeck::rules::pure_inline::check_blaze_pure(&input, alloc).ok();
+    let proof = blaze_typeck::pure_inline::check_blaze_pure(&input, alloc).ok();
     (outcome, proof)
 }
 

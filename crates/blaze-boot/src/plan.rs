@@ -1417,13 +1417,13 @@ mod tests {
 
     fn install_dummy(plan: &mut HydratePlan, artifact: ArtifactKind, payload: &[u8]) {
         let digest = DigestKind::Sha256(blaze_sha256::digest(payload));
-        let action = plan
-            .verify_and_authorize(UnverifiedPayload {
-                artifact,
-                expected: digest,
-                bytes: payload,
-            })
-            .expect("valid digest must verify");
+        let Ok(action) = plan.verify_and_authorize(UnverifiedPayload {
+            artifact,
+            expected: digest,
+            bytes: payload,
+        }) else {
+            panic!("valid digest must verify");
+        };
         assert!(plan.phase_state(artifact.priority()) == HydratePhaseState::Verified);
         plan.mark_installed(action);
         assert!(plan.phase_state(artifact.priority()) == HydratePhaseState::Installed);

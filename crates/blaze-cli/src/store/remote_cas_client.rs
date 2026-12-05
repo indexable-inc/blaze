@@ -722,13 +722,29 @@ impl<'l, D: Driver> LentCasRecordSink<'l, D> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Ignore {
+    LocalStoreErrorTranslated,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::LocalStoreErrorTranslated => "local-store-error-translated: local CAS store error is translated to RemoteCasClientError::LocalStoreFailed",
+        }
+    }
+}
+
 impl<D: Driver> LocalCasRecordSink for LentCasRecordSink<'_, D> {
     fn contains(&self, key: &[u8; 32]) -> Result<bool, RemoteCasClientError> {
         let cas_key = CasKey(blaze_ids::ContentId(*key));
-        self.lent
-            .tag_of(&cas_key)
-            .map(|opt| opt.is_some())
-            .map_err(|_| RemoteCasClientError::LocalStoreFailed)
+        match self.lent.tag_of(&cas_key) {
+            Ok(opt) => Ok(opt.is_some()),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::LocalStoreErrorTranslated);
+                Err(RemoteCasClientError::LocalStoreFailed)
+            }
+        }
     }
 
     fn put_verified_record(
@@ -740,10 +756,13 @@ impl<D: Driver> LocalCasRecordSink for LentCasRecordSink<'_, D> {
             RecordNamespace::PublicOss if crate::store::TRUSTED_BUILDER => CasNamespace::PUBLIC,
             RecordNamespace::PublicOss | RecordNamespace::OrgPrivate { .. } => CasNamespace::LOCAL,
         };
-        self.lent
-            .put(&cas_key, ns, ReservedTag::Drive.tag(), verified.payload())
-            .map(|_| ())
-            .map_err(|_| RemoteCasClientError::LocalStoreFailed)
+        match self.lent.put(&cas_key, ns, ReservedTag::Drive.tag(), verified.payload()) {
+            Ok(_) => Ok(()),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::LocalStoreErrorTranslated);
+                Err(RemoteCasClientError::LocalStoreFailed)
+            }
+        }
     }
 
     fn read_record<'id, A: Allocator>(
@@ -753,11 +772,14 @@ impl<D: Driver> LocalCasRecordSink for LentCasRecordSink<'_, D> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<bool, RemoteCasClientError> {
         let cas_key = CasKey(blaze_ids::ContentId(*key));
-        match self
-            .lent
-            .get(&cas_key)
-            .map_err(|_| RemoteCasClientError::LocalStoreFailed)?
-        {
+        let opt = match self.lent.get(&cas_key) {
+            Ok(opt) => opt,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::LocalStoreErrorTranslated);
+                return Err(RemoteCasClientError::LocalStoreFailed);
+            }
+        };
+        match opt {
             Some(held) => {
                 out.try_extend_from_slice(alloc, held.bytes)
                     .map_err(|_| RemoteCasClientError::AllocFailure)?;

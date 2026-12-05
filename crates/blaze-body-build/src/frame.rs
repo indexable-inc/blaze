@@ -1405,7 +1405,7 @@ bb0:
   _6.0:t1.1:t0 = copy _3
   _6.1:t2.0:t0 = copy _4
   _6.1:t2.1:t0 = copy _5
-  *_1 = move _6
+  _1.* = move _6
   return
 ";
         let body = blaze_body::text::parse(text, heap()).unwrap();
