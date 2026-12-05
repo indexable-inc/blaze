@@ -507,9 +507,9 @@ fn problems(p: &Patterns, root: &Path) -> Vec<String> {
     out
 }
 
-fn main() {
-    let first = std::env::args().nth(1).unwrap_or_default();
-    let args = input::parse::<Args>(&first, SCRIPT);
+pub(crate) fn run_cli(args: &[String]) {
+    let first = args.first().map(String::as_str).unwrap_or_default();
+    let args = input::parse::<Args>(first, SCRIPT);
     let p = Patterns::new();
     // `Path(root).resolve()`.
     let root: PathBuf =
@@ -527,6 +527,12 @@ fn main() {
     let count = sites(&p, &root).len();
     println!("{SCRIPT}: {count} hash domains, each written once outside tests");
     println!("{SCRIPT}: each is under a cache of {LEDGER} with its grain, and each hasher that is not BLAKE3 has its class there");
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]
