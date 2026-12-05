@@ -20,7 +20,7 @@ use blaze_build_script::key::CMode;
 use blaze_build_script::outputs::OutputsRef;
 use blaze_build_script::toolchain::Mode;
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
-use blaze_code::record::{CodeRecord, CodeView, NO_TARGET, PositionPart, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{CodeRecord, CodeView, PositionPart, Space, Symbol as CodeSymbol, Target};
 use blaze_core::lock::Lock as BlazeLock;
 use blaze_emit::{Isa, Os};
 use blaze_export::{Data, DataPlace, DataWord, Entry, ExportRunner, Function, Panic as ExportPanic, Platform, ProgramIn, SequentialExportRunner, Tier, TlsRuntime};
@@ -82,9 +82,6 @@ const COMPILE_CALL_SCRATCH_KEEP: usize = 2 << 20;
 
 /// Maximum rows walked in one self-compiled proc-macro or build-script closure (Rule 18).
 const WALK_MOST: usize = 1 << 20;
-
-/// Maximum diagnostic bytes embedded in an unbuilt cold-path stub record.
-const MAX_STUB_MSG: usize = 256;
 
 /// Deterministic compiler provenance stamp embedded into exported native proc-macro dylibs and
 /// build-script binaries (`__TEXT,__blaze_ver` / `.comment`).
@@ -4883,48 +4880,9 @@ fn make_unbuilt_stub_record<'a>(
     message: &str,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, SelfCompileError> {
-    let mut msg_len = message.len().min(MAX_STUB_MSG);
-    while msg_len > 0 && !message.is_char_boundary(msg_len) {
-        msg_len -= 1;
-    }
-    let slice = message.get(..msg_len).unwrap_or("");
-    let mut rec = CodeRecord::new_in(alloc);
-    rec.relro.extend_from_slice(slice.as_bytes());
-    if !slice.ends_with('\n') {
-        rec.relro.push(b'\n');
-    }
-    let len_u32 = u32::try_from(rec.relro.len()).unwrap_or(0);
-    let mov_w2_len = 0x5280_0002u32 | ((len_u32 & 0xffff) << 5);
-    let mov_w0_exit = 0x5280_0000u32 | (125u32 << 5);
-    let insts: [u32; 14] = [
-        0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
-        0x9100_03FD, // mov x29, sp
-        0x5280_0040, // mov w0, #2 (stderr)
-        0x9000_0001, // adrp x1, relro
-        0x9100_0021, // add x1, x1, #0
-        mov_w2_len,  // movz w2, #len
-        0x9000_0010, // adrp x16, write
-        0xF940_0210, // ldr x16, [x16, #0]
-        0xD63F_0200, // blr x16
-        mov_w0_exit, // mov w0, #125
-        0x9000_0010, // adrp x16, _exit
-        0xF940_0210, // ldr x16, [x16, #0]
-        0xD63F_0200, // blr x16
-        0xD420_0000, // brk #0
-    ];
-    for inst in insts {
-        rec.code.extend_from_slice(&inst.to_le_bytes());
-    }
-    let write_idx = rec.outside("write");
-    let exit_idx = rec.outside("_exit");
-    rec.sites.push(Site { at: 12, kind: SiteKind::Relro, target: NO_TARGET, addend: 0 });
-    rec.sites.push(Site { at: 24, kind: SiteKind::Call, target: write_idx, addend: 0 });
-    rec.sites.push(Site { at: 40, kind: SiteKind::Call, target: exit_idx, addend: 0 });
-    let sealed = rec
-        .seal()
-        .map_err(|why| SelfCompileError::Failed(std::format!("unbuilt stub seal: {why}")))?;
     let mut out = OwnVec::new_in(alloc);
-    sealed.encode(&mut out);
+    crate::unbuilt_stub::encode(message, alloc, &mut out)
+        .map_err(|why| SelfCompileError::Failed(std::format!("unbuilt stub seal: {why}")))?;
     Ok(out)
 }
 

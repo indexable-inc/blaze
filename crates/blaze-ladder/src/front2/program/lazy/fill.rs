@@ -865,6 +865,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         crate::front2::program::head_abi::placed_fn(self.front.names, &self.store, key, lib).map_err(|_| LazyRefusal::Unanswered { question: "extern_abi", item: Box::from(item) })
     }
 
+    /// [`LazyRefusal::Check`] of `function`'s `error`, its words by path (check.rs
+    /// `check_fail_shown`) made here, where the names are at hand.
+    fn check_failed(&self, function: &str, error: CheckFail) -> LazyRefusal {
+        let shown = crate::front2::check::check_fail_shown(self.front.names, &self.front.keys, &self.store, &error);
+        LazyRefusal::Check { function: Box::from(function), error, shown }
+    }
+
     /// A fn's name for messages (front2 row_path.rs `shown_name`, the one printer): its row
     /// path, else its `ItemShown`. A row's path is `row`'s `RowPath`, never this text.
     /// A check of `function`'s body that did not finish clean, as refused: a gap naming an item
@@ -902,10 +909,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                             None => LazyRefusal::Diagnostic { function, code: "", about: Box::from(""), at: at.into_boxed_str(), others: 0 },
                         }
                     }
-                    error => LazyRefusal::Check { function, error },
+                    error => self.check_failed(&function, error),
                 };
             }
-            return LazyRefusal::Check { function: Box::from(function), error };
+            return self.check_failed(function, error);
         };
         let head = self.store.locals.head(crate::front2::keys::checker_of(gap.item)).copied();
         let (enclosing_key, head_words, row) = match (head, self.store.locals.row_of_gap(&gap)) {
@@ -915,7 +922,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 (h.enclosing, Some(first.split('{').next().unwrap_or("").trim()), None)
             }
             (None, Some((body, row))) => (body, None, Some(row)),
-            (None, None) => return LazyRefusal::Check { function: Box::from(function), error },
+            (None, None) => return self.check_failed(function, error),
         };
         let found = self.file_line(enclosing_key, gap.range.start, gap.range.end - gap.range.start);
         let (at, written) = match found {
@@ -1486,7 +1493,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let mut r = self.records(true);
             crate::front2::coroutine_recipes::recipes_of(&mut r, made, checked, &mut recipes, alloc)
         }
-        .map_err(|error| LazyRefusal::Check { function: Box::from(function), error: CheckFail::Check { owner: made.typeck.owner, error } })?;
+        .map_err(|error| self.check_failed(function, CheckFail::Check { owner: made.typeck.owner, error }))?;
         for row in recipes {
             if let Err(at) = self.recipes.binary_search_by_key(&(row.0, row.1), |r| (r.0, r.1)) {
                 self.recipes.insert(at, row);
