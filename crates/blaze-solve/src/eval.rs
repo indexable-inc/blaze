@@ -2250,9 +2250,12 @@ impl<'a, E: Emit> Solver<'a, E> {
             // `Impl` candidates. Short-circuiting here skips probing unrelated `ParamEnv`
             // alias-bound clauses whose normalization cannot affect the result (#2964, #1636).
             let alias_bound_blocks_env = fr.tstate.prefer_alias_bounds
-                && self.dones[fr.dones_lo as usize..]
-                    .iter()
-                    .any(|d| d.cand.source == Source::AliasBound { self_bounds: true });
+                && usize::try_from(fr.dones_lo)
+                    .ok()
+                    .and_then(|lo| self.dones.get(lo..))
+                    .is_some_and(|slice| {
+                        slice.iter().any(|d| d.cand.source == Source::AliasBound { self_bounds: true })
+                    });
             if fr.kind == Kind::Trait
                 && fr.mode != TypingMode::Coherence
                 && !self.why_on

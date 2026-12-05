@@ -164,21 +164,40 @@ fn is_global_ground_goal<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, g: TraitGoal) 
 
 /// Whether `clause_self` directly matches `self_ty` (exact term equality, or the same alias
 /// ignoring rigidity: Stage 0 normalizes rigid aliases while `ParamEnv` stores non-rigid ones).
-fn direct_self_match<T: Tys>(tys: &T, self_ty: Ty, clause_self: Ty, depth: u32) -> bool {
+fn direct_self_match<T: Tys>(tys: &T, self_ty: Ty, clause_self: Ty) -> bool {
     if clause_self == self_ty {
         return true;
     }
-    if depth >= 32 {
-        return false;
+    let mut stack = [(self_ty, clause_self); 32];
+    let mut top = 1usize;
+    while top > 0 {
+        top -= 1;
+        let Some(&(a, b)) = stack.get(top) else {
+            return false;
+        };
+        if a == b {
+            continue;
+        }
+        let (TyKind::Alias(_, k1, d1, l1), TyKind::Alias(_, k2, d2, l2)) = (tys.kind(a), tys.kind(b)) else {
+            return false;
+        };
+        if k1 != k2 || d1 != d2 || l1.len != l2.len {
+            return false;
+        }
+        for i in 0..l1.len {
+            let next_a = tys.shallow_resolve(tys.list_get(l1, i));
+            let next_b = tys.list_get(l2, i);
+            if next_a == next_b {
+                continue;
+            }
+            let Some(slot) = stack.get_mut(top) else {
+                return false;
+            };
+            *slot = (next_a, next_b);
+            top += 1;
+        }
     }
-    if let (TyKind::Alias(_, k1, d1, l1), TyKind::Alias(_, k2, d2, l2)) = (tys.kind(self_ty), tys.kind(clause_self)) {
-        return k1 == k2
-            && d1 == d2
-            && l1.len == l2.len
-            && (0..l1.len)
-                .all(|i| direct_self_match(tys, tys.shallow_resolve(tys.list_get(l1, i)), tys.list_get(l2, i), depth + 1));
-    }
-    false
+    true
 }
 
 /// `assemble_param_env_candidates`: every clause of the env the goal may match
@@ -200,9 +219,10 @@ fn assemble_env<T: Tys, F: Facts>(
 ) -> Result<(), Stop> {
     let meta = cx.lang(Lang::MetaSized)? == Some(g.trait_);
     let sized = if meta { cx.lang(Lang::Sized)? } else { None };
-    let mut need_tier = [true, false, false];
+    let mut need_tier1 = false;
+    let mut need_tier2 = false;
     for tier in 0..3u8 {
-        if !need_tier[tier as usize] {
+        if (tier == 1 && !need_tier1) || (tier == 2 && !need_tier2) {
             continue;
         }
         for (i, c) in cx.env.iter().enumerate() {
@@ -215,7 +235,7 @@ fn assemble_env<T: Tys, F: Facts>(
             if !same && !sizedness {
                 continue;
             }
-            let c_tier = if args.len > 0 && direct_self_match(&*cx.tys, g.self_ty, cx.arg(args, 0), 0) {
+            let c_tier = if args.len > 0 && direct_self_match(&*cx.tys, g.self_ty, cx.arg(args, 0)) {
                 0u8
             } else if args.len > 0 && cx.tys.flags(cx.arg(args, 0)).has(Flags::HAS_NON_RIGID_ALIAS) {
                 2u8
@@ -224,12 +244,17 @@ fn assemble_env<T: Tys, F: Facts>(
             };
             if c_tier != tier {
                 if tier == 0 {
-                    need_tier[c_tier as usize] = true;
+                    if c_tier == 1 {
+                        need_tier1 = true;
+                    } else if c_tier == 2 {
+                        need_tier2 = true;
+                    }
                 }
                 continue;
             }
+            let Ok(idx) = u32::try_from(i) else { continue };
             // The probe classifies the matched assumption in its parameter environment.
-            out.push(Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(i as u32))));
+            out.push(Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(idx))));
         }
     }
     Ok(())

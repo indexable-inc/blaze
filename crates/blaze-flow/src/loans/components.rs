@@ -416,7 +416,7 @@ impl<A: Allocator + Copy> Components<A> {
                 if self.groups[g].reaches_live {
                     continue;
                 }
-                let outgoing = self.groups[g].outgoing.clone();
+                let outgoing = self.groups[g].outgoing.start..self.groups[g].outgoing.end;
                 meter.charge(outgoing.len())?;
                 if self.outgoing[outgoing].iter().any(|&t| self.groups[t].reaches_live) {
                     self.groups[g].reaches_live = true;
