@@ -3980,6 +3980,40 @@ fn tiered_jit_error(symbol: [u8; 32], err: TieredJitError, shared: SharedAlloc<'
     })
 }
 
+fn jit_sched_error(
+    symbol: [u8; 32],
+    err: blaze_run::jit_sched::JitSchedError,
+    shared: SharedAlloc<'static>,
+) -> LoopError {
+    let walk = run_err_string(format_args!("tiered JIT scheduler invariant violated: {err}"), shared);
+    LoopError::Parent(ParentError::CodeRefused {
+        symbol,
+        why: run_parent::CodeRefusal {
+            at: None,
+            cause: None,
+            walk,
+            instance: None,
+            site: None,
+            whole: true,
+        },
+    })
+}
+
+/// Computes the immutable `(tier0_compile_workers, tier1_tier_up_workers)` split ONCE upfront from
+/// `scope_workers` (reserving 1 slot for this coordinator thread in `Scope::must_overlap`), so
+/// BOTH `JitScheduler` and `LiveTieredPool` share the exact same worker-ID domains
+/// (`0..tier0_compile_workers` and `0..tier1_tier_up_workers`).
+fn partition_tiered_workers(scope_workers: u32, base: JitConfig) -> (u32, u32) {
+    let overlap_cap = scope_workers.saturating_sub(1);
+    if overlap_cap >= 2 && base.tier_up_workers > 0 {
+        let tier1 = base.tier_up_workers.min(overlap_cap.saturating_sub(1));
+        let tier0 = base.compile_workers.min(overlap_cap.saturating_sub(tier1)).max(1);
+        (tier0, tier1)
+    } else {
+        (base.compile_workers.min(overlap_cap.max(1)).max(1), 0)
+    }
+}
+
 struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     cx: &'s Cx,
     scope: &'s bstd::task::Scope<'p>,
@@ -4030,11 +4064,12 @@ where
             return Ok(false);
         }
         let wake = self.ensure_wake()?;
+        let want = self.pool_config.tier_up_workers as usize;
         let started = CodePool::start_cached_lir_tier(
             self.cx,
             self.scope,
             self.pool_clock,
-            self.pool_config.tier_up_workers as usize,
+            want,
             self.tier_arena,
             Some(self.blzlir_cache),
             self.machine,
@@ -4042,7 +4077,8 @@ where
             self.heap,
         )
         .map_err(|err| tiered_jit_error([0; 32], err, self.heap.shared()))?;
-        if started.workers() == 0 {
+        if started.workers() < want {
+            let _ = started.join_and_drain(WALK_END_WAIT, |_| {});
             return Ok(false);
         }
         self.cached_lir_pool = Some(started);
@@ -4064,9 +4100,11 @@ where
         });
         let wake = self.ensure_wake()?;
         let mut cfg = self.pool_config;
-        if let Some(cached) = self.cached_lir_pool.as_ref() {
-            let used = u32::try_from(cached.workers()).unwrap_or(0);
-            cfg.compile_workers = cfg.compile_workers.saturating_sub(used).max(1);
+        if self.cached_lir_pool.is_some() {
+            // `cached_lir_pool` already owns the upfront `tier_up_workers` budget on `scope`:
+            // NEVER shrink `cfg.compile_workers` behind `JitScheduler`'s back, and do not spawn
+            // duplicate Tier-1 workers alongside `cached_lir_pool`.
+            cfg.tier_up_workers = 0;
         }
         let started = CodePool::start_tiered_jit(
             self.cx,
@@ -4084,6 +4122,20 @@ where
             self.heap,
         )
         .map_err(|err| tiered_jit_error([0; 32], err, self.heap.shared()))?;
+        let wanted = cfg.compile_workers as usize;
+        if started.compile_workers() < wanted {
+            let spawned = started.compile_workers();
+            let _ = started.join_and_drain(WALK_END_WAIT, |_| {}, |_| {});
+            return Err(tiered_jit_error(
+                [0; 32],
+                TieredJitError::InsufficientCompileWorkers {
+                    wanted,
+                    spawned,
+                    scope_workers: self.scope.workers(),
+                },
+                self.heap.shared(),
+            ));
+        }
         self.pool = Some(started);
         Ok(true)
     }
@@ -4185,9 +4237,10 @@ where
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
     ) -> Result<bool, LoopError> {
         // Zero-frontend fast path: when the full Tier-0 + Tier-1 pool has NOT been started yet
-        // (warm `Held::Today` run with `lazy.is_cold()`), serve `FromCachedLir` on lightweight
-        // Tier-1-only workers without calling `lazy.ensure_pooled_context()` or spawning Tier-0s.
-        if self.pool.is_none()
+        // (warm `Held::Today` run with `lazy.is_cold()`), OR when `cached_lir_pool` already owns
+        // the upfront Tier-1 worker budget (so `self.pool` was started with 0 duplicate Tier-1
+        // workers), serve `FromCachedLir` on `cached_lir_pool`.
+        if (self.pool.is_none() || self.cached_lir_pool.is_some())
             && let TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } = dispatch
         {
             if !self.ensure_cached_lir_pool()? {
@@ -4455,16 +4508,9 @@ where
         let tier_up_inflight = base_jit_config.max_tier_up_inflight.max(MAX_INFLIGHT_TIERUP);
         // `Scope::must_overlap` reserves 1 worker for this coordinator thread, so at most
         // `scope.workers().saturating_sub(1)` Tier-0 + Tier-1 workers can overlap concurrently.
-        // Partition that budget upfront so Tier-1 opt workers are never starved by Tier-0 workers
-        // and `effective_compile_workers` stays exact even when `initial_pctx.is_none()`.
-        let overlap_cap = scope.workers().saturating_sub(1);
-        let (compile_want, tier_up_want) = if overlap_cap >= 2 && base_jit_config.tier_up_workers > 0 {
-            let tu = base_jit_config.tier_up_workers.min(overlap_cap.saturating_sub(1));
-            let cw = base_jit_config.compile_workers.min(overlap_cap.saturating_sub(tu)).max(1);
-            (cw, tu)
-        } else {
-            (base_jit_config.compile_workers.min(overlap_cap.max(1)).max(1), 0)
-        };
+        // Partition that budget ONCE upfront so Tier-1 cached/opt workers and Tier-0 compile
+        // workers never collide, and `JitScheduler` + `LiveTieredPool` share exact worker-ID bounds.
+        let (compile_want, tier_up_want) = partition_tiered_workers(scope.workers(), base_jit_config);
         scope.narrow_workers(
             NonZeroU32::MIN.saturating_add(compile_want.saturating_add(tier_up_want)),
             bstd::task::Class::Foreground,
@@ -4863,7 +4909,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     tier_up_seq: &mut u64,
     out_effects: &mut AVec<'a, JitEffect>,
     alloc: Alloc<'a>,
-) where
+) -> Result<(), LoopError>
+where
     'm: 't,
 {
     if weight < crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD
@@ -4871,10 +4918,10 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
         || lazy.image_sources().0.is_opt_served_on_first_need(&sym)
         || sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym))
     {
-        return;
+        return Ok(());
     }
     let Some((slot, base_key)) = needs.symbol_slot_key(&sym) else {
-        return;
+        return Ok(());
     };
     let cached = match load_opt_cas_for_machine_with_deps(
         lent,
@@ -4901,7 +4948,7 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
             tier_table.mark_opt_verified_identical(brand_alloc, sym);
             tier_table.mark_newly_no_tierup(brand_alloc, sym);
-            return;
+            return Ok(());
         }
         tier_table.record_promoted(brand_alloc, sym, OptPromoted { record_id, code_bytes: cached_bytes });
         out_flush.compact(out);
@@ -4931,20 +4978,23 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
         alloc,
     ) {
         pending_tier_up_jobs.insert(sym, dispatch);
-        let _ = sched.step(
-            JitEvent::RequestTierUp {
-                run: TIERED_RUN_ID,
-                slot: SlotId(slot.0),
-                symbol: RunSymbol(sym),
-                priority: weight,
-                proactive: true,
-                now,
-            },
-            out_effects,
-        );
+        sched
+            .step(
+                JitEvent::RequestTierUp {
+                    run: TIERED_RUN_ID,
+                    slot: SlotId(slot.0),
+                    symbol: RunSymbol(sym),
+                    priority: weight,
+                    proactive: true,
+                    now,
+                },
+                out_effects,
+            )
+            .map_err(|err| jit_sched_error(sym, err, shared))?;
     } else if policy == TierUpLoweringPolicy::AllowFrontendLower {
         tier_table.mark_newly_no_tierup(brand_alloc, sym);
     }
+    Ok(())
 }
 
 /// Processes all queued `JitScheduler` effects (including cascading follow-on effects from
@@ -5053,56 +5103,64 @@ where
                                     let dep = dep_job.symbol;
                                     pending_compile_jobs.insert(dep, dep_job);
                                     settle_blocked.insert(symbol.0, dep);
-                                    let _ = sched.step(
-                                        JitEvent::CompileFinished {
-                                            worker,
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            ok: true,
-                                            now: now_ns,
-                                        },
-                                        follow_effects,
-                                    );
+                                    sched
+                                        .step(
+                                            JitEvent::CompileFinished {
+                                                worker,
+                                                run: TIERED_RUN_ID,
+                                                symbol,
+                                                ok: true,
+                                                now: now_ns,
+                                            },
+                                            follow_effects,
+                                        )
+                                        .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                 }
                                 run_parent::PooledLookup::Ready
                                 | run_parent::PooledLookup::Unknown => {
-                                    let _ = sched.step(
-                                        JitEvent::CompileFinished {
-                                            worker,
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            ok: true,
-                                            now: now_ns,
-                                        },
-                                        follow_effects,
-                                    );
+                                    sched
+                                        .step(
+                                            JitEvent::CompileFinished {
+                                                worker,
+                                                run: TIERED_RUN_ID,
+                                                symbol,
+                                                ok: true,
+                                                now: now_ns,
+                                            },
+                                            follow_effects,
+                                        )
+                                        .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                 }
                                 run_parent::PooledLookup::AlreadyInFlight { waiting_on }
                                     if waiting_on != symbol.0 =>
                                 {
                                     settle_blocked.insert(symbol.0, waiting_on);
-                                    let _ = sched.step(
-                                        JitEvent::CompileFinished {
-                                            worker,
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            ok: true,
-                                            now: now_ns,
-                                        },
-                                        follow_effects,
-                                    );
+                                    sched
+                                        .step(
+                                            JitEvent::CompileFinished {
+                                                worker,
+                                                run: TIERED_RUN_ID,
+                                                symbol,
+                                                ok: true,
+                                                now: now_ns,
+                                            },
+                                            follow_effects,
+                                        )
+                                        .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                 }
                                 run_parent::PooledLookup::AlreadyInFlight { .. } => {
-                                    let _ = sched.step(
-                                        JitEvent::CompileFinished {
-                                            worker,
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            ok: false,
-                                            now: now_ns,
-                                        },
-                                        follow_effects,
-                                    );
+                                    sched
+                                        .step(
+                                            JitEvent::CompileFinished {
+                                                worker,
+                                                run: TIERED_RUN_ID,
+                                                symbol,
+                                                ok: false,
+                                                now: now_ns,
+                                            },
+                                            follow_effects,
+                                        )
+                                        .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                 }
                             }
                         }
@@ -5125,17 +5183,19 @@ where
                     JitEffect::WakeWaiter { symbol, waiter, .. } => {
                         if let Some(&dep) = settle_blocked.get(&symbol.0) {
                             let aff = pending_compile_jobs.get(&dep).map(|j| j.order.tabled.0 as u64);
-                            let _ = sched.step_with_affinity(
-                                JitEvent::BlockDemandOn {
-                                    run: TIERED_RUN_ID,
-                                    symbol,
-                                    dep: RunSymbol(dep),
-                                    waiter: Some(waiter),
-                                    now: now_ns,
-                                },
-                                aff,
-                                follow_effects,
-                            );
+                            sched
+                                .step_with_affinity(
+                                    JitEvent::BlockDemandOn {
+                                        run: TIERED_RUN_ID,
+                                        symbol,
+                                        dep: RunSymbol(dep),
+                                        waiter: Some(waiter),
+                                        now: now_ns,
+                                    },
+                                    aff,
+                                    follow_effects,
+                                )
+                                .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                         } else if *open {
                             out_flush.compact(out);
                             let need = waiter_need(symbol, waiter);
@@ -5172,28 +5232,32 @@ where
                                         let aff = Some(dep_job.order.tabled.0 as u64);
                                         pending_compile_jobs.insert(dep, dep_job);
                                         if dep == symbol.0 {
-                                            let _ = sched.step_with_affinity(
-                                                JitEvent::DemandTrap {
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    waiter,
-                                                },
-                                                aff,
-                                                follow_effects,
-                                            );
+                                            sched
+                                                .step_with_affinity(
+                                                    JitEvent::DemandTrap {
+                                                        run: TIERED_RUN_ID,
+                                                        symbol,
+                                                        waiter,
+                                                    },
+                                                    aff,
+                                                    follow_effects,
+                                                )
+                                                .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                         } else {
                                             settle_blocked.insert(symbol.0, dep);
-                                            let _ = sched.step_with_affinity(
-                                                JitEvent::BlockDemandOn {
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    dep: RunSymbol(dep),
-                                                    waiter: Some(waiter),
-                                                    now: now_ns,
-                                                },
-                                                aff,
-                                                follow_effects,
-                                            );
+                                            sched
+                                                .step_with_affinity(
+                                                    JitEvent::BlockDemandOn {
+                                                        run: TIERED_RUN_ID,
+                                                        symbol,
+                                                        dep: RunSymbol(dep),
+                                                        waiter: Some(waiter),
+                                                        now: now_ns,
+                                                    },
+                                                    aff,
+                                                    follow_effects,
+                                                )
+                                                .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                         }
                                     }
                                     run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
@@ -5201,28 +5265,32 @@ where
                                             .get(&waiting_on)
                                             .map(|j| j.order.tabled.0 as u64);
                                         if waiting_on == symbol.0 {
-                                            let _ = sched.step_with_affinity(
-                                                JitEvent::DemandTrap {
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    waiter,
-                                                },
-                                                aff,
-                                                follow_effects,
-                                            );
+                                            sched
+                                                .step_with_affinity(
+                                                    JitEvent::DemandTrap {
+                                                        run: TIERED_RUN_ID,
+                                                        symbol,
+                                                        waiter,
+                                                    },
+                                                    aff,
+                                                    follow_effects,
+                                                )
+                                                .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                         } else {
                                             settle_blocked.insert(symbol.0, waiting_on);
-                                            let _ = sched.step_with_affinity(
-                                                JitEvent::BlockDemandOn {
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    dep: RunSymbol(waiting_on),
-                                                    waiter: Some(waiter),
-                                                    now: now_ns,
-                                                },
-                                                aff,
-                                                follow_effects,
-                                            );
+                                            sched
+                                                .step_with_affinity(
+                                                    JitEvent::BlockDemandOn {
+                                                        run: TIERED_RUN_ID,
+                                                        symbol,
+                                                        dep: RunSymbol(waiting_on),
+                                                        waiter: Some(waiter),
+                                                        now: now_ns,
+                                                    },
+                                                    aff,
+                                                    follow_effects,
+                                                )
+                                                .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                         }
                                     }
                                     run_parent::PooledLookup::Ready
@@ -5286,7 +5354,7 @@ where
                                         tier_up_seq,
                                         follow_effects,
                                         alloc,
-                                    );
+                                    )?;
                                 }
                             }
                         }
@@ -5315,17 +5383,19 @@ where
                                         follow_effects,
                                     );
                                 } else {
-                                    let _ = sched.step_with_affinity(
-                                        JitEvent::BlockDemandOn {
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            dep: RunSymbol(dep),
-                                            waiter: None,
-                                            now: now_ns,
-                                        },
-                                        aff,
-                                        follow_effects,
-                                    );
+                                    sched
+                                        .step_with_affinity(
+                                            JitEvent::BlockDemandOn {
+                                                run: TIERED_RUN_ID,
+                                                symbol,
+                                                dep: RunSymbol(dep),
+                                                waiter: None,
+                                                now: now_ns,
+                                            },
+                                            aff,
+                                            follow_effects,
+                                        )
+                                        .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                 }
                             }
                             run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
@@ -5340,17 +5410,19 @@ where
                                         follow_effects,
                                     );
                                 } else {
-                                    let _ = sched.step_with_affinity(
-                                        JitEvent::BlockDemandOn {
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            dep: RunSymbol(waiting_on),
-                                            waiter: None,
-                                            now: now_ns,
-                                        },
-                                        aff,
-                                        follow_effects,
-                                    );
+                                    sched
+                                        .step_with_affinity(
+                                            JitEvent::BlockDemandOn {
+                                                run: TIERED_RUN_ID,
+                                                symbol,
+                                                dep: RunSymbol(waiting_on),
+                                                waiter: None,
+                                                now: now_ns,
+                                            },
+                                            aff,
+                                            follow_effects,
+                                        )
+                                        .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                                 }
                             }
                         }
@@ -5358,16 +5430,18 @@ where
                     JitEffect::DispatchTierUp { worker, symbol, .. } => {
                         if let Some(dispatch) = pending_tier_up_jobs.remove(&symbol.0) {
                             if !pool.dispatch_tier_up(worker, dispatch, lazy)? {
-                                let _ = sched.step(
-                                    JitEvent::TierUpFinished {
-                                        worker,
-                                        run: TIERED_RUN_ID,
-                                        symbol,
-                                        ok: false,
-                                        now: now_ns,
-                                    },
-                                    follow_effects,
-                                );
+                                sched
+                                    .step(
+                                        JitEvent::TierUpFinished {
+                                            worker,
+                                            run: TIERED_RUN_ID,
+                                            symbol,
+                                            ok: false,
+                                            now: now_ns,
+                                        },
+                                        follow_effects,
+                                    )
+                                    .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                             } else {
                                 let at_ms = elapsed_ms_of(child.now());
                                 if dock.wants_labels() {
@@ -5384,16 +5458,18 @@ where
                                 }
                             }
                         } else {
-                            let _ = sched.step(
-                                JitEvent::TierUpFinished {
-                                    worker,
-                                    run: TIERED_RUN_ID,
-                                    symbol,
-                                    ok: false,
-                                    now: now_ns,
-                                },
-                                follow_effects,
-                            );
+                            sched
+                                .step(
+                                    JitEvent::TierUpFinished {
+                                        worker,
+                                        run: TIERED_RUN_ID,
+                                        symbol,
+                                        ok: false,
+                                        now: now_ns,
+                                    },
+                                    follow_effects,
+                                )
+                                .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                         }
                     }
                     JitEffect::EmitTierUpReady { slot, symbol, .. } => {
@@ -5470,7 +5546,7 @@ where
                             tier_up_seq,
                             effects,
                             alloc,
-                        );
+                        )?;
                     }
                 }
             }
@@ -5481,21 +5557,24 @@ where
         for (job, weight) in new_spec_jobs.drain(..) {
             let sym = job.symbol;
             if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym)) {
-                let _ = lazy.abandon_pooled_symbol(sym).map_err(LoopError::Parent)?;
+                // Already promoted to Demand while draining `effects` above; keep `lazy.in_flight`
+                // intact (never abandon an active compile!).
                 continue;
             }
             let aff = Some(job.order.tabled.0 as u64);
             pending_compile_jobs.insert(sym, job);
-            let _ = sched.step_with_affinity(
-                JitEvent::EnqueueSpeculative {
-                    run: TIERED_RUN_ID,
-                    symbol: RunSymbol(sym),
-                    weight,
-                    now: now_ns,
-                },
-                aff,
-                effects,
-            );
+            sched
+                .step_with_affinity(
+                    JitEvent::EnqueueSpeculative {
+                        run: TIERED_RUN_ID,
+                        symbol: RunSymbol(sym),
+                        weight,
+                        now: now_ns,
+                    },
+                    aff,
+                    effects,
+                )
+                .map_err(|err| jit_sched_error(sym, err, shared))?;
         }
     }
     Ok(())
@@ -5662,21 +5741,22 @@ where
     for (job, weight) in startup_spec_jobs.drain(..) {
         let sym = job.symbol;
         if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym)) {
-            let _ = lazy.abandon_pooled_symbol(sym).map_err(LoopError::Parent)?;
             continue;
         }
         let aff = Some(job.order.tabled.0 as u64);
         pending_compile_jobs.insert(sym, job);
-        let _ = sched.step_with_affinity(
-            JitEvent::EnqueueSpeculative {
-                run: TIERED_RUN_ID,
-                symbol: RunSymbol(sym),
-                weight,
-                now: boot_now,
-            },
-            aff,
-            &mut effects,
-        );
+        sched
+            .step_with_affinity(
+                JitEvent::EnqueueSpeculative {
+                    run: TIERED_RUN_ID,
+                    symbol: RunSymbol(sym),
+                    weight,
+                    now: boot_now,
+                },
+                aff,
+                &mut effects,
+            )
+            .map_err(|err| jit_sched_error(sym, err, shared))?;
     }
 
     // 2. Proactive PGO Tier-1 opt promotion for already-placed hot symbols (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
@@ -5721,7 +5801,7 @@ where
                 &mut tier_up_seq,
                 &mut effects,
                 alloc,
-            );
+            )?;
         }
     }
     drain_effects!(boot_now);
@@ -5762,18 +5842,23 @@ where
                 }
             };
             dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Jit, ok, elapsed_ms_of(now));
-            let _ = sched.step(
-                JitEvent::CompileFinished {
-                    worker: done.worker,
-                    run: TIERED_RUN_ID,
-                    symbol: RunSymbol(done.symbol),
-                    ok,
-                    now: now_ns,
-                },
-                &mut effects,
-            );
+            let sched_err = sched
+                .step(
+                    JitEvent::CompileFinished {
+                        worker: done.worker,
+                        run: TIERED_RUN_ID,
+                        symbol: RunSymbol(done.symbol),
+                        ok,
+                        now: now_ns,
+                    },
+                    &mut effects,
+                )
+                .err();
             if let Some(err) = fatal_demand {
                 return Err(LoopError::Parent(err));
+            }
+            if let Some(err) = sched_err {
+                return Err(jit_sched_error(done.symbol, err, shared));
             }
             drain_effects!(now_ns);
         }
@@ -5820,22 +5905,26 @@ where
                 false
             };
             dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Opt, ok, elapsed_ms_of(now));
-            let _ = sched.step(
-                JitEvent::TierUpFinished {
-                    worker: done.worker,
-                    run: TIERED_RUN_ID,
-                    symbol: RunSymbol(done.symbol),
-                    ok,
-                    now: now_ns,
-                },
-                &mut effects,
-            );
+            sched
+                .step(
+                    JitEvent::TierUpFinished {
+                        worker: done.worker,
+                        run: TIERED_RUN_ID,
+                        symbol: RunSymbol(done.symbol),
+                        ok,
+                        now: now_ns,
+                    },
+                    &mut effects,
+                )
+                .map_err(|err| jit_sched_error(done.symbol, err, shared))?;
             drain_effects!(now_ns);
         }
 
         // 4. Advance `JitScheduler` deadline clock (Rule 18 bounded demand wait) and poll live
         //    hot-reload file watcher (`blaze run --live` / `--hot`).
-        let _ = sched.step(JitEvent::Tick { now: now_ns }, &mut effects);
+        sched
+            .step(JitEvent::Tick { now: now_ns }, &mut effects)
+            .map_err(|err| jit_sched_error([0; 32], err, shared))?;
         drain_effects!(now_ns);
         if let Some((live, live_cx, live_err)) = live_reload.as_mut() {
             if open {
@@ -5889,7 +5978,9 @@ where
         if live_reload.is_some()
             && let Some(by) = bstd::procs::CancelToken::active().reason()
         {
-            let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
+            sched
+                .step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects)
+                .map_err(|err| jit_sched_error([0; 32], err, shared))?;
             let killed = child.kill().map_err(LoopError::Child)?;
             dock.finish();
             return Ok(Ran {
@@ -5908,7 +5999,9 @@ where
         match relay.turn(now, terminate) {
             RelayAct::Nothing => {}
             RelayAct::Kill => {
-                let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
+                sched
+                    .step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects)
+                    .map_err(|err| jit_sched_error([0; 32], err, shared))?;
                 let killed = child.kill().map_err(LoopError::Child)?;
                 dock.finish();
                 return Ok(Ran { status: status_of(killed.exit), served, torn, terminated: true });
@@ -6040,17 +6133,19 @@ where
                                             if w > 0 { w } else { u64::from(TIER_UP_CALL_THRESHOLD) }
                                         };
                                         if sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym)) {
-                                            let _ = sched.step(
-                                                JitEvent::RequestTierUp {
-                                                    run: TIERED_RUN_ID,
-                                                    slot: SlotId(req.slot.0),
-                                                    symbol: RunSymbol(sym),
-                                                    priority,
-                                                    proactive: false,
-                                                    now: msg_now_ns,
-                                                },
-                                                &mut effects,
-                                            );
+                                            sched
+                                                .step(
+                                                    JitEvent::RequestTierUp {
+                                                        run: TIERED_RUN_ID,
+                                                        slot: SlotId(req.slot.0),
+                                                        symbol: RunSymbol(sym),
+                                                        priority,
+                                                        proactive: false,
+                                                        now: msg_now_ns,
+                                                    },
+                                                    &mut effects,
+                                                )
+                                                .map_err(|err| jit_sched_error(sym, err, shared))?;
                                         } else if let Some(prom) = tier_table.promoted_of(&sym) {
                                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                             if resolve_opt_values_in(lazy, sym, prom.code_bytes, &mut val_scratch) {
@@ -6131,17 +6226,19 @@ where
                                                 alloc,
                                             ) {
                                                 pending_tier_up_jobs.insert(sym, dispatch);
-                                                let _ = sched.step(
-                                                    JitEvent::RequestTierUp {
-                                                        run: TIERED_RUN_ID,
-                                                        slot: SlotId(req.slot.0),
-                                                        symbol: RunSymbol(sym),
-                                                        priority,
-                                                        proactive: false,
-                                                        now: msg_now_ns,
-                                                    },
-                                                    &mut effects,
-                                                );
+                                                sched
+                                                    .step(
+                                                        JitEvent::RequestTierUp {
+                                                            run: TIERED_RUN_ID,
+                                                            slot: SlotId(req.slot.0),
+                                                            symbol: RunSymbol(sym),
+                                                            priority,
+                                                            proactive: false,
+                                                            now: msg_now_ns,
+                                                        },
+                                                        &mut effects,
+                                                    )
+                                                    .map_err(|err| jit_sched_error(sym, err, shared))?;
                                             } else {
                                                 tier_table.mark_newly_no_tierup(brand_alloc, sym);
                                                 append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
@@ -6201,14 +6298,16 @@ where
                                             };
                                             if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym.0)) {
                                                 lazy.upgrade_in_flight_to_demand(sym.0);
-                                                let _ = sched.step(
-                                                    JitEvent::DemandTrap {
-                                                        run: TIERED_RUN_ID,
-                                                        symbol: RunSymbol(sym.0),
-                                                        waiter,
-                                                    },
-                                                    &mut effects,
-                                                );
+                                                sched
+                                                    .step(
+                                                        JitEvent::DemandTrap {
+                                                            run: TIERED_RUN_ID,
+                                                            symbol: RunSymbol(sym.0),
+                                                            waiter,
+                                                        },
+                                                        &mut effects,
+                                                    )
+                                                    .map_err(|err| jit_sched_error(sym.0, err, shared))?;
                                             } else {
                                                 match lazy
                                                     .begin_pooled_demand(&sym, shared)
@@ -6256,27 +6355,31 @@ where
                                                         let aff = Some(job.order.tabled.0 as u64);
                                                         pending_compile_jobs.insert(dep, job);
                                                         if dep == sym.0 {
-                                                            let _ = sched.step_with_affinity(
-                                                                JitEvent::DemandTrap {
-                                                                    run: TIERED_RUN_ID,
-                                                                    symbol: RunSymbol(sym.0),
-                                                                    waiter,
-                                                                },
-                                                                aff,
-                                                                &mut effects,
-                                                            );
+                                                            sched
+                                                                .step_with_affinity(
+                                                                    JitEvent::DemandTrap {
+                                                                        run: TIERED_RUN_ID,
+                                                                        symbol: RunSymbol(sym.0),
+                                                                        waiter,
+                                                                    },
+                                                                    aff,
+                                                                    &mut effects,
+                                                                )
+                                                                .map_err(|err| jit_sched_error(sym.0, err, shared))?;
                                                         } else {
-                                                            let _ = sched.step_with_affinity(
-                                                                JitEvent::BlockDemandOn {
-                                                                    run: TIERED_RUN_ID,
-                                                                    symbol: RunSymbol(sym.0),
-                                                                    dep: RunSymbol(dep),
-                                                                    waiter: Some(waiter),
-                                                                    now: msg_now_ns,
-                                                                },
-                                                                aff,
-                                                                &mut effects,
-                                                            );
+                                                            sched
+                                                                .step_with_affinity(
+                                                                    JitEvent::BlockDemandOn {
+                                                                        run: TIERED_RUN_ID,
+                                                                        symbol: RunSymbol(sym.0),
+                                                                        dep: RunSymbol(dep),
+                                                                        waiter: Some(waiter),
+                                                                        now: msg_now_ns,
+                                                                    },
+                                                                    aff,
+                                                                    &mut effects,
+                                                                )
+                                                                .map_err(|err| jit_sched_error(sym.0, err, shared))?;
                                                         }
                                                     }
                                                     run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
@@ -6284,27 +6387,31 @@ where
                                                             .get(&waiting_on)
                                                             .map(|j| j.order.tabled.0 as u64);
                                                         if waiting_on == sym.0 {
-                                                            let _ = sched.step_with_affinity(
-                                                                JitEvent::DemandTrap {
-                                                                    run: TIERED_RUN_ID,
-                                                                    symbol: RunSymbol(sym.0),
-                                                                    waiter,
-                                                                },
-                                                                aff,
-                                                                &mut effects,
-                                                            );
+                                                            sched
+                                                                .step_with_affinity(
+                                                                    JitEvent::DemandTrap {
+                                                                        run: TIERED_RUN_ID,
+                                                                        symbol: RunSymbol(sym.0),
+                                                                        waiter,
+                                                                    },
+                                                                    aff,
+                                                                    &mut effects,
+                                                                )
+                                                                .map_err(|err| jit_sched_error(sym.0, err, shared))?;
                                                         } else {
-                                                            let _ = sched.step_with_affinity(
-                                                                JitEvent::BlockDemandOn {
-                                                                    run: TIERED_RUN_ID,
-                                                                    symbol: RunSymbol(sym.0),
-                                                                    dep: RunSymbol(waiting_on),
-                                                                    waiter: Some(waiter),
-                                                                    now: msg_now_ns,
-                                                                },
-                                                                aff,
-                                                                &mut effects,
-                                                            );
+                                                            sched
+                                                                .step_with_affinity(
+                                                                    JitEvent::BlockDemandOn {
+                                                                        run: TIERED_RUN_ID,
+                                                                        symbol: RunSymbol(sym.0),
+                                                                        dep: RunSymbol(waiting_on),
+                                                                        waiter: Some(waiter),
+                                                                        now: msg_now_ns,
+                                                                    },
+                                                                    aff,
+                                                                    &mut effects,
+                                                                )
+                                                                .map_err(|err| jit_sched_error(sym.0, err, shared))?;
                                                         }
                                                     }
                                                 }
@@ -6358,7 +6465,9 @@ where
         };
         child = match child.wait(look).map_err(LoopError::Child)? {
             Waited::Ended(ended) => {
-                let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
+                sched
+                    .step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects)
+                    .map_err(|err| jit_sched_error([0; 32], err, shared))?;
                 dock.finish();
                 return Ok(Ran { status: status_of(ended.exit), served, torn, terminated: relay.forwarded() });
             }
@@ -9784,5 +9893,24 @@ mod tests {
             assert!(refreshed.skip_sota_cas_rescan);
             assert!(refreshed.skip_image_rewrite);
         });
+    }
+
+    #[test]
+    fn partition_tiered_workers_reserves_upfront_budget_without_shrinking_compile_workers() {
+        for cores in [1usize, 2, 3, 4, 8, 12, 16, 18, 32] {
+            let base = JitConfig::for_cores(cores, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
+            let scope_workers = u32::try_from(cores).expect("small");
+            let (tier0, tier1) = super::partition_tiered_workers(scope_workers, base);
+            assert!(tier0 >= 1, "cores={cores}: must keep >= 1 Tier-0 worker");
+            if scope_workers >= 2 {
+                assert!(
+                    1 + tier0 + tier1 <= scope_workers,
+                    "cores={cores}: 1 + {tier0} + {tier1} must fit inside scope_workers={scope_workers}"
+                );
+            }
+        }
+        // Regression for 18-core host: upfront split reserves 3 Tier-1 + 14 Tier-0 (+ 1 coordinator = 18).
+        let base18 = JitConfig::for_cores(18, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
+        assert_eq!(super::partition_tiered_workers(18, base18), (14, 3));
     }
 }

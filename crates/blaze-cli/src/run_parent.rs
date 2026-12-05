@@ -2474,6 +2474,15 @@ pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     /// Under `Pooled`: all rows currently in `How::Making` (both demanded and speculative)
     /// across concurrent Tier-0 worker threads, enabling true multi-demand parallelism.
     in_flight: AVec<'a, InFlight>,
+    /// Monotonic sequence number assigned to each [`InFlight`] entry so `row == None` lookups
+    /// only wait on in-flight work that could actually declare the demanded symbol.
+    next_flight_seq: u64,
+    /// Bounded per-symbol wait state for `row == None` lookups while `in_flight` is non-empty.
+    unknown_probes: AVec<'a, UnknownProbe>,
+    /// Symbols already settled as `PooledLookup::Unknown` after draining their in-flight window,
+    /// so the follow-on `Needs::answer` -> `Lazy::resolve` settles `Resolved::Unknown` promptly
+    /// even if unrelated speculative jobs remain in `in_flight`.
+    settled_unknown: AVec<'a, [u8; 32]>,
     /// Legacy single-ask cursor for `Lazy::publication` / `asked()` / `made()` (`test_drive.rs`).
     last_asked: Option<[u8; 32]>,
     /// Speculative pre-warm / prefetch errors held per symbol until/unless the child actually
@@ -2514,6 +2523,19 @@ enum FlightKind {
     Speculative,
 }
 
+/// Maximum `row == None` speculative waits for one unresolved symbol before settling `Unknown`
+/// promptly (Rule 18: prevents re-chaining indefinitely onto unrelated speculative prefetch waves).
+const MAX_UNKNOWN_IN_FLIGHT_WAITS: usize = 64;
+
+/// Bounded per-symbol probe state when a demanded symbol is not yet in `started.walk` while
+/// `in_flight` is non-empty.
+struct UnknownProbe {
+    symbol: [u8; 32],
+    max_seq: u64,
+    walk_len: usize,
+    waits: usize,
+}
+
 /// One row currently in `How::Making` under [`Codes::Pooled`].
 struct InFlight {
     pending: body_ids::Pending,
@@ -2523,6 +2545,8 @@ struct InFlight {
     /// Cold speculative lookahead depth (`0` for `Demand` or upgraded-to-`Demand`,
     /// `parent_depth + 1` for `Speculative`).
     spec_depth: u8,
+    /// Monotonic birth sequence within this [`Lazy`] instance.
+    seq: u64,
 }
 
 /// Owned, `Send` work descriptor for compiling one walk row on a parallel Tier-0 worker thread.
@@ -2562,6 +2586,73 @@ pub(crate) enum PooledLookup {
 
 fn speculative_in_flight(in_flight: &[InFlight]) -> usize {
     in_flight.iter().filter(|f| f.kind == FlightKind::Speculative).count()
+}
+
+fn clear_unknown_state(
+    symbol: [u8; 32],
+    unknown_probes: &mut AVec<'_, UnknownProbe>,
+    settled_unknown: &mut AVec<'_, [u8; 32]>,
+) {
+    if let Some(pos) = unknown_probes.iter().position(|p| p.symbol == symbol) {
+        unknown_probes.remove_swap(pos);
+    }
+    if let Some(pos) = settled_unknown.iter().position(|s| *s == symbol) {
+        settled_unknown.remove_swap(pos);
+    }
+}
+
+/// Chooses the next in-flight row that could still declare an unreached `symbol` (`row == None`),
+/// or returns `None` once the in-flight window has drained (or hit `MAX_UNKNOWN_IN_FLIGHT_WAITS`)
+/// without revealing `symbol`, so truly unknown symbols settle `Unknown` promptly instead of
+/// re-chaining onto unrelated speculative waves until the 270 s hard timeout.
+fn pick_unknown_in_flight(
+    symbol: [u8; 32],
+    walk_len: usize,
+    in_flight: &[InFlight],
+    unknown_probes: &mut AVec<'_, UnknownProbe>,
+) -> Option<[u8; 32]> {
+    if in_flight.is_empty() {
+        if let Some(pos) = unknown_probes.iter().position(|p| p.symbol == symbol) {
+            unknown_probes.remove_swap(pos);
+        }
+        return None;
+    }
+    let current_max_seq = in_flight.iter().map(|f| f.seq).max().unwrap_or(0);
+    let pos = if let Some(pos) = unknown_probes.iter().position(|p| p.symbol == symbol) {
+        let probe = &mut unknown_probes[pos];
+        if walk_len > probe.walk_len {
+            probe.walk_len = walk_len;
+            probe.max_seq = current_max_seq;
+        }
+        pos
+    } else {
+        unknown_probes.push(UnknownProbe {
+            symbol,
+            max_seq: current_max_seq,
+            walk_len,
+            waits: 0,
+        });
+        unknown_probes.len() - 1
+    };
+    let probe = &mut unknown_probes[pos];
+    let demand_cand = in_flight
+        .iter()
+        .filter(|f| f.kind == FlightKind::Demand && f.seq <= probe.max_seq)
+        .min_by_key(|f| f.seq);
+    let cand = if demand_cand.is_some() {
+        demand_cand
+    } else if probe.waits < MAX_UNKNOWN_IN_FLIGHT_WAITS {
+        in_flight.iter().filter(|f| f.seq <= probe.max_seq).min_by_key(|f| f.seq)
+    } else {
+        None
+    };
+    if let Some(flight) = cand {
+        probe.waits = probe.waits.saturating_add(1);
+        Some(flight.symbol)
+    } else {
+        unknown_probes.remove_swap(pos);
+        None
+    }
 }
 
 fn make_pooled_job(
@@ -2709,6 +2800,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             built: Built::No,
             codes: Codes::Serial,
             in_flight: Vec::new_in(alloc),
+            next_flight_seq: 0,
+            unknown_probes: Vec::new_in(alloc),
+            settled_unknown: Vec::new_in(alloc),
             last_asked: None,
             held_errors: Vec::new_in(alloc),
             walked: 0,
@@ -2849,6 +2943,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             ahead,
             told,
             in_flight,
+            next_flight_seq,
+            unknown_probes,
+            settled_unknown,
             held_errors,
             readying,
             top_compile,
@@ -2882,6 +2979,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
         // 2. Special record (C entry shim, TLS getter/ender): idempotent & fast; handled by `Needs::answer`.
         if row.is_none() && started.start.special(&code, &builder, &mut **store, *alloc)?.is_some() {
+            clear_unknown_state(symbol.0, unknown_probes, settled_unknown);
             return Ok(PooledLookup::Ready);
         }
 
@@ -2904,6 +3002,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     &builder,
                     ahead,
                     in_flight,
+                    next_flight_seq,
                     top_compile,
                     r,
                     proof,
@@ -2920,14 +3019,20 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         }
 
         let Some(row) = row else {
-            // An in-flight compile may declare `symbol` once finished: wait on it before settling `Unknown`.
-            if let Some(first) = in_flight.first_mut() {
-                first.kind = FlightKind::Demand;
-                first.spec_depth = 0;
-                return Ok(PooledLookup::AlreadyInFlight { waiting_on: first.symbol });
+            // Wait only on in-flight compiles that were already active when `symbol` missed (or
+            // after `walk.len()` actually grew), without mutating unrelated speculative jobs to
+            // `Demand` / `spec_depth = 0`, so truly unknown symbols settle `Unknown` promptly.
+            if let Some(waiting_on) =
+                pick_unknown_in_flight(symbol.0, started.walk.len(), in_flight.as_slice(), unknown_probes)
+            {
+                return Ok(PooledLookup::AlreadyInFlight { waiting_on });
+            }
+            if !settled_unknown.contains(&symbol.0) {
+                settled_unknown.push(symbol.0);
             }
             return Ok(PooledLookup::Unknown);
         };
+        clear_unknown_state(symbol.0, unknown_probes, settled_unknown);
         if matches!(started.walk.kind(row), RowKind::Static | RowKind::ThreadLocal) {
             return Ok(PooledLookup::Unknown);
         }
@@ -2956,6 +3061,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         &builder,
                         ahead,
                         in_flight,
+                        next_flight_seq,
                         top_compile,
                         r,
                         proof,
@@ -3113,7 +3219,16 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
             Ok(body_ids::Begun::Make(pending)) => {
                 let job = make_pooled_job(&started.walk, &pending, proof, symbol, shared);
-                self.in_flight.push(InFlight { pending, proof, symbol, kind: FlightKind::Speculative, spec_depth });
+                self.next_flight_seq = self.next_flight_seq.saturating_add(1);
+                let seq = self.next_flight_seq;
+                self.in_flight.push(InFlight {
+                    pending,
+                    proof,
+                    symbol,
+                    kind: FlightKind::Speculative,
+                    spec_depth,
+                    seq,
+                });
                 self.speculative_begun = self.speculative_begun.saturating_add(1);
                 SpeculativeBegin::Begun(job)
             }
@@ -4602,6 +4717,7 @@ fn begin_row_pooled<'a, F: Front>(
     builder: &Builder,
     ahead: &mut AVec<'a, Ahead<'a>>,
     in_flight: &mut AVec<'a, InFlight>,
+    next_flight_seq: &mut u64,
     top_compile: &mut Option<crate::compile_stats::CompileTopStats>,
     row: usize,
     proof: Runnable,
@@ -4648,7 +4764,15 @@ fn begin_row_pooled<'a, F: Front>(
         }
         body_ids::Begun::Make(pending) => {
             let job = make_pooled_job(&started.walk, &pending, proof, symbol, shared);
-            in_flight.push(InFlight { pending, proof, symbol, kind, spec_depth: 0 });
+            *next_flight_seq = next_flight_seq.saturating_add(1);
+            in_flight.push(InFlight {
+                pending,
+                proof,
+                symbol,
+                kind,
+                spec_depth: 0,
+                seq: *next_flight_seq,
+            });
             Ok(Some(job))
         }
     }
@@ -4667,7 +4791,7 @@ fn step<'a, F: Front>(
     store: &mut dyn CodeStore,
     builder: &Builder,
     codes: Codes,
-    pooled: Option<(&mut AVec<'a, InFlight>, &mut Option<[u8; 32]>)>,
+    pooled: Option<(&mut AVec<'a, InFlight>, &mut Option<[u8; 32]>, &mut u64)>,
     top_compile: &mut Option<crate::compile_stats::CompileTopStats>,
     cleared: Cleared,
 ) -> Result<Took, ParentError> {
@@ -4702,14 +4826,22 @@ fn step<'a, F: Front>(
             .stepped
         }
         Codes::Pooled => {
-            let (in_flight, last_asked) = pooled.ok_or_else(|| ParentError::NotReady { symbol })?;
+            let (in_flight, last_asked, next_flight_seq) = pooled.ok_or_else(|| ParentError::NotReady { symbol })?;
             if let Some(waiting) = *last_asked {
                 return Err(ParentError::TwoAsked { symbol, asked: waiting });
             }
             match started.walk.begin(row, &heavy.ids, store, builder, &builder.producer, &mut heavy.maker, front.form(), MOST_WALKED, &mut started.scratch).map_err(|why| ParentError::Walk { symbol, why })? {
                 body_ids::Begun::Stepped(one) => one.stepped,
                 body_ids::Begun::Make(pending) => {
-                    in_flight.push(InFlight { pending, proof, symbol, kind: FlightKind::Demand, spec_depth: 0 });
+                    *next_flight_seq = next_flight_seq.saturating_add(1);
+                    in_flight.push(InFlight {
+                        pending,
+                        proof,
+                        symbol,
+                        kind: FlightKind::Demand,
+                        spec_depth: 0,
+                        seq: *next_flight_seq,
+                    });
                     *last_asked = Some(symbol);
                     return Ok(Took::Begun);
                 }
@@ -4817,6 +4949,7 @@ fn ready<'a, F: Front>(
     builder: &Builder,
     in_flight: &mut AVec<'a, InFlight>,
     last_asked: &mut Option<[u8; 32]>,
+    next_flight_seq: &mut u64,
     ahead: &mut AVec<'a, Ahead<'a>>,
     top_compile: &mut Option<crate::compile_stats::CompileTopStats>,
     told: &Set<[u8; 32], BuildKeyHasher, Alloc<'a>>,
@@ -4834,7 +4967,7 @@ fn ready<'a, F: Front>(
             How::Making => return Ok(false),
             How::Waiting => {
                 let cleared = clear(front, started, at)?;
-                match step(cx, front, started, store, builder, Codes::Pooled, Some((in_flight, last_asked)), top_compile, cleared)? {
+                match step(cx, front, started, store, builder, Codes::Pooled, Some((in_flight, last_asked, next_flight_seq)), top_compile, cleared)? {
                     Took::Stepped(stepped) => ahead.push(ahead_of_step(at, stepped, &started.scratch, alloc)),
                     Took::Begun => return Ok(false),
                 }
@@ -4922,7 +5055,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
     }
 
     fn publication(&mut self, symbol: &Symbol, values: &mut AVec<'_, u8>) -> Result<Resolved<'_>, ParentError> {
-        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, last_asked, held_errors, walked, readying, opt_buf, last_start_record, last_start_values, top_compile, last_served_row, speculative_begun: _, executed_speculative: _ } = self;
+        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, in_flight, next_flight_seq, unknown_probes, settled_unknown, last_asked, held_errors, walked, readying, opt_buf, last_start_record, last_start_values, top_compile, last_served_row, speculative_begun: _, executed_speculative: _ } = self;
         *last_start_record = None;
         last_start_values.clear();
         *last_served_row = None;
@@ -5027,7 +5160,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
                 }
                 *walked += 1;
                 let cleared = clear(front, started, at)?;
-                let pooled = (codes == Codes::Pooled).then_some((&mut *in_flight, &mut *last_asked));
+                let pooled = (codes == Codes::Pooled).then_some((&mut *in_flight, &mut *last_asked, &mut *next_flight_seq));
                 match step(cx, front, started, &mut **store, &builder, codes, pooled, top_compile, cleared)? {
                     Took::Stepped(stepped) => ahead.push(ahead_of_step(at, stepped, &started.scratch, *alloc)),
                     // Its code comes later ([`Lazy::made`] keeps it ahead); the walk goes on then.
@@ -5039,16 +5172,23 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         }
         *walked = 0;
         let Some(row) = row else {
-            // If pooled rows are still in flight, one of them may declare `symbol` once finished.
+            // If `begin_pooled_demand` already settled `symbol` as `Unknown`, settle immediately
+            // even while unrelated speculative jobs remain in `in_flight`.
+            if let Some(pos) = settled_unknown.iter().position(|s| *s == symbol.0) {
+                settled_unknown.remove_swap(pos);
+                return Ok(Resolved::Unknown);
+            }
+            // Otherwise wait only within the bounded in-flight window (`pick_unknown_in_flight`).
             if codes == Codes::Pooled
-                && let Some(first) = in_flight.first_mut()
+                && let Some(waiting_on) =
+                    pick_unknown_in_flight(symbol.0, started.walk.len(), in_flight.as_slice(), unknown_probes)
             {
-                first.kind = FlightKind::Demand;
-                *last_asked = Some(first.symbol);
+                *last_asked = Some(waiting_on);
                 return Ok(Resolved::Waiting);
             }
             return Ok(Resolved::Unknown);
         };
+        clear_unknown_state(symbol.0, unknown_probes, settled_unknown);
         // A static or a thread-local is no call target: its symbol is never a need (the child
         // binds its word).
         if matches!(started.walk.kind(row), RowKind::Static | RowKind::ThreadLocal) {
@@ -5056,7 +5196,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         }
         // Under `Pooled`, nothing is made below: the row and the statics its answer tells are
         // stepped first, each kept ahead, and a row begun waits for its code.
-        if codes == Codes::Pooled && !ready(cx, front, started, &mut **store, &builder, in_flight, last_asked, ahead, top_compile, told, readying, row, *alloc)? {
+        if codes == Codes::Pooled && !ready(cx, front, started, &mut **store, &builder, in_flight, last_asked, next_flight_seq, ahead, top_compile, told, readying, row, *alloc)? {
             return Ok(Resolved::Waiting);
         }
         // A row stepped ahead is served once, from what its step answered; any other row that is

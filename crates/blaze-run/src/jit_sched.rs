@@ -165,8 +165,10 @@ pub enum JitSchedError {
     ZeroCompileWorkers,
     InvalidCompileWorker { worker: JitWorkerId, count: u32 },
     CompileWorkerIdle { worker: JitWorkerId },
+    CompileWorkerMismatch { worker: JitWorkerId, assigned: JobKey, reported: JobKey },
     InvalidTierUpWorker { worker: TierUpWorkerId, count: u32 },
     TierUpWorkerIdle { worker: TierUpWorkerId },
+    TierUpWorkerMismatch { worker: TierUpWorkerId, assigned: JobKey, reported: JobKey },
 }
 
 impl fmt::Display for JitSchedError {
@@ -181,12 +183,34 @@ impl fmt::Display for JitSchedError {
             JitSchedError::CompileWorkerIdle { worker } => {
                 write!(f, "compile worker {} reported completion while idle", worker.0)
             }
+            JitSchedError::CompileWorkerMismatch { worker, assigned, reported } => write!(
+                f,
+                "compile worker {} reported completion for run {} ({:02x}{:02x}..) while assigned run {} ({:02x}{:02x}..)",
+                worker.0,
+                reported.run.0,
+                reported.symbol.0[0],
+                reported.symbol.0[1],
+                assigned.run.0,
+                assigned.symbol.0[0],
+                assigned.symbol.0[1],
+            ),
             JitSchedError::InvalidTierUpWorker { worker, count } => {
                 write!(f, "tier-up worker {} is out of range (count {count})", worker.0)
             }
             JitSchedError::TierUpWorkerIdle { worker } => {
                 write!(f, "tier-up worker {} reported completion while idle", worker.0)
             }
+            JitSchedError::TierUpWorkerMismatch { worker, assigned, reported } => write!(
+                f,
+                "tier-up worker {} reported completion for run {} ({:02x}{:02x}..) while assigned run {} ({:02x}{:02x}..)",
+                worker.0,
+                reported.run.0,
+                reported.symbol.0[0],
+                reported.symbol.0[1],
+                assigned.run.0,
+                assigned.symbol.0[0],
+                assigned.symbol.0[1],
+            ),
         }
     }
 }
@@ -1116,13 +1140,16 @@ impl<'a> JitScheduler<'a> {
                 count: self.config.compile_workers,
             });
         };
-        let Some(assigned) = slot.take() else {
+        let Some(assigned) = *slot else {
             return Err(JitSchedError::CompileWorkerIdle { worker });
         };
+        if assigned != key {
+            return Err(JitSchedError::CompileWorkerMismatch { worker, assigned, reported: key });
+        }
+        *slot = None;
         self.compile_idle.push(worker);
 
         let completed_key = assigned;
-        let _ = key;
         if let Some(job) = self.jobs.remove(&completed_key) {
             match job.class {
                 JobClass::Demand => self.busy_demand_count = self.busy_demand_count.saturating_sub(1),
@@ -1327,11 +1354,14 @@ impl<'a> JitScheduler<'a> {
                 count: self.config.tier_up_workers,
             });
         };
-        let Some(assigned) = slot_ref.take() else {
+        let Some(assigned) = *slot_ref else {
             return Err(JitSchedError::TierUpWorkerIdle { worker });
         };
+        if assigned != key {
+            return Err(JitSchedError::TierUpWorkerMismatch { worker, assigned, reported: key });
+        }
+        *slot_ref = None;
         self.tier_up_idle.push(worker);
-        let _ = key;
 
         #[cfg(test)]
         let leak_tier_up_plant = self.is_plant(JitPlant::LeakTierUpInflight);
@@ -2868,5 +2898,157 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn compile_and_tier_up_finished_reject_mismatched_job_key_without_corrupting_worker_slot() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = JitConfig::new(14, 3, Nanos(180_000_000_000));
+        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut out: AVec<'_, JitEffect> = Vec::new_in(alloc);
+        let run = RunId(0);
+        let w = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(7)), asked_at: Nanos(1) };
+
+        // Dispatch a Demand job with affinity landing on the highest worker id (13).
+        sched
+            .step_with_affinity(
+                JitEvent::DemandTrap { run, symbol: sym(10), waiter: w },
+                Some(13),
+                &mut out,
+            )
+            .expect("demand trap");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchCompile {
+                worker: JitWorkerId(13),
+                run,
+                symbol: sym(10),
+                class: JobClass::Demand,
+            }]
+        );
+        out.clear();
+
+        // Regression for wrapped worker IDs (13 % 11 == 2): completing on idle worker 2 MUST fail
+        // with `CompileWorkerIdle` and leave worker 13 intact.
+        let idle_err = sched.step(
+            JitEvent::CompileFinished {
+                worker: JitWorkerId(2),
+                run,
+                symbol: sym(10),
+                ok: true,
+                now: Nanos(5),
+            },
+            &mut out,
+        );
+        assert_eq!(idle_err, Err(JitSchedError::CompileWorkerIdle { worker: JitWorkerId(2) }));
+        assert!(out.is_empty());
+
+        // Completing worker 13 with a DIFFERENT symbol MUST fail with `CompileWorkerMismatch`
+        // without releasing worker 13 or dropping sym(10)'s waiter.
+        let mismatch_err = sched.step(
+            JitEvent::CompileFinished {
+                worker: JitWorkerId(13),
+                run,
+                symbol: sym(99),
+                ok: true,
+                now: Nanos(6),
+            },
+            &mut out,
+        );
+        assert_eq!(
+            mismatch_err,
+            Err(JitSchedError::CompileWorkerMismatch {
+                worker: JitWorkerId(13),
+                assigned: JobKey { run, symbol: sym(10) },
+                reported: JobKey { run, symbol: sym(99) },
+            })
+        );
+        assert!(out.is_empty());
+        assert_eq!(sched.demand_busy(), 1);
+        assert_eq!(sched.compile_idle_count(), 13);
+
+        // Now completing worker 13 with the exact assigned key settles and wakes cleanly.
+        sched
+            .step(
+                JitEvent::CompileFinished {
+                    worker: JitWorkerId(13),
+                    run,
+                    symbol: sym(10),
+                    ok: true,
+                    now: Nanos(7),
+                },
+                &mut out,
+            )
+            .expect("exact compile finish");
+        assert_eq!(
+            out.as_slice(),
+            &[
+                JitEffect::SettleDemand { run, symbol: sym(10) },
+                JitEffect::WakeWaiter { run, symbol: sym(10), waiter: w },
+            ]
+        );
+        assert_eq!(sched.demand_busy(), 0);
+        assert_eq!(sched.compile_idle_count(), 14);
+        out.clear();
+
+        // Same invariant for Tier-1 opt workers: mismatched key returns `TierUpWorkerMismatch`
+        // without freeing the worker slot; exact key succeeds.
+        sched
+            .step(
+                JitEvent::RequestTierUp {
+                    run,
+                    slot: SlotId(7),
+                    symbol: sym(10),
+                    priority: 500,
+                    proactive: false,
+                    now: Nanos(8),
+                },
+                &mut out,
+            )
+            .expect("request tier-up");
+        let tier_worker = match out.as_slice() {
+            [JitEffect::DispatchTierUp { worker, .. }] => *worker,
+            other => panic!("expected DispatchTierUp, got {other:?}"),
+        };
+        out.clear();
+
+        let tier_mismatch = sched.step(
+            JitEvent::TierUpFinished {
+                worker: tier_worker,
+                run,
+                symbol: sym(88),
+                ok: true,
+                now: Nanos(9),
+            },
+            &mut out,
+        );
+        assert_eq!(
+            tier_mismatch,
+            Err(JitSchedError::TierUpWorkerMismatch {
+                worker: tier_worker,
+                assigned: JobKey { run, symbol: sym(10) },
+                reported: JobKey { run, symbol: sym(88) },
+            })
+        );
+        assert!(out.is_empty());
+        assert_eq!(sched.tier_up_inflight(), 1);
+
+        sched
+            .step(
+                JitEvent::TierUpFinished {
+                    worker: tier_worker,
+                    run,
+                    symbol: sym(10),
+                    ok: true,
+                    now: Nanos(10),
+                },
+                &mut out,
+            )
+            .expect("exact tier-up finish");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::EmitTierUpReady { run, slot: SlotId(7), symbol: sym(10) }]
+        );
+        assert_eq!(sched.tier_up_inflight(), 0);
     }
 }
