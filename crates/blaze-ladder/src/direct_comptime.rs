@@ -3,7 +3,7 @@
 //! Compiles a pure Blaze LIR function (`blaze_lir::View`) straight through Blaze's own native
 //! optimizing tier (`blaze_emit::Optimizer`: SROA + Aegraph + Strength Reduction + LICM + DCE
 //! + frameless AArch64 codegen), seals and places it with `blaze_tier::record::{seal, place}`
-//! into Blaze's own dual-mapped W^X [`blaze_inproc::exec::Executable`] (never RWX, never raw
+//! into Blaze's own W^X [`blaze_launch_rt::exec::Executable`] (never RWX, never raw
 //! `libc::mmap`, never `MAP_JIT`), and executes it directly in-process at native CPU speed.
 //!
 //! Together with `bstd::procs::hermetic` (Tier 1: macOS Seatbelt / Linux Landlock + seccomp for
@@ -17,7 +17,7 @@ use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Symbol, Target};
 use blaze_core::wait::Clock;
 use blaze_emit::Optimizer;
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::{VerifyError, func::View, verify};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::{
@@ -55,7 +55,7 @@ pub enum DirectExecError {
     /// The record was not placed into the code page.
     Place(PlaceError),
     /// Blaze's W^X `Executable` allocator failed to make the code page.
-    Exec(blaze_inproc::Error),
+    Exec(blaze_launch_rt::sys::SysError),
 }
 
 impl core::fmt::Display for DirectExecError {
@@ -66,8 +66,8 @@ impl core::fmt::Display for DirectExecError {
             Self::Emit(e) => write!(f, "LIR function requires Tier 1 hermetic execution: {e:?}"),
             Self::Seal(e) => write!(f, "LIR function requires Tier 1 hermetic execution: seal failed: {e:?}"),
             Self::Place(e) => write!(f, "LIR function requires Tier 1 hermetic execution: place failed: {e:?}"),
-            Self::Read(e) => write!(f, "blaze-inproc Executable failed: record read failed: {e:?}"),
-            Self::Exec(e) => write!(f, "blaze-inproc Executable failed: {e:?}"),
+            Self::Read(e) => write!(f, "blaze-launch-rt Executable failed: record read failed: {e:?}"),
+            Self::Exec(e) => write!(f, "blaze-launch-rt Executable failed: {e}"),
         }
     }
 }
@@ -97,7 +97,7 @@ impl Words for PureLeafWords {
     }
 }
 
-/// A compiled, executable native LIR comptime kernel backed by [`blaze_inproc::exec::Executable`]
+/// A compiled, executable native LIR comptime kernel backed by [`blaze_launch_rt::exec::Executable`]
 /// (strict W^X sealed RX memory, zero `libc`).
 #[cfg(all(target_arch = "aarch64", unix))]
 pub struct CompiledComptime {
@@ -212,7 +212,7 @@ mod tests {
     fn direct_lir_comptime_executes_loop_natively_without_wasm() {
         // Pure comptime kernel: sum(i * 8 + (n * 3)) for i in 0..n
         // Exercises SROA + Aegraph strength reduction (`* 8 -> shl 3`) + LICM (`n * 3` hoisted!)
-        // + frameless AArch64 execution through `blaze_inproc::exec::Executable` (zero Wasm, zero libc!).
+        // + frameless AArch64 execution through `blaze_launch_rt::exec::Executable` (zero Wasm, zero libc!).
         let alloc = blaze_own::testing::heap().alloc();
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);

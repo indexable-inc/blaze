@@ -1509,10 +1509,10 @@ macro_rules! impl_direct_handler {
         impl<'io, $($lt,)* 'd, D: Driver> Handler<$req> for DriverHandler<'io, 'd, D> {
             type Error = DriverHandlerError;
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut self,
-                request: $req,
-                deliver: impl FnOnce(Perform<$ans>) -> Out,
+                #[blaze::consumes] request: $req,
+                #[blaze::consumes] deliver: impl FnOnce(Perform<$ans>) -> Out,
             ) -> Result<Out, Self::Error> {
                 let ans = self.$method(request)?;
                 Ok(deliver(Perform::Answered(ans)))
@@ -1528,10 +1528,10 @@ impl_direct_handler!([], Close<'io>, Result<(), FsError>, exec_close);
 impl<'io, 'd, D: Driver> Handler<Read<'io>> for DriverHandler<'io, 'd, D> {
     type Error = DriverHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: Read<'io>,
-        deliver: impl FnOnce(Perform<Result<&'_ [u8], FsError>>) -> Out,
+        #[blaze::consumes] request: Read<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<&'_ [u8], FsError>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.exec_read(request)?;
         Ok(deliver(Perform::Answered(ans)))
@@ -1601,10 +1601,10 @@ impl<'io, 'd, D: Driver, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
 {
     type Error = DriverHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: Batch<Stat<'io>, CAP>,
-        deliver: impl FnOnce(
+        #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
+        #[blaze::consumes] deliver: impl FnOnce(
             Perform<blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>>,
         ) -> Out,
     ) -> Result<Out, Self::Error> {
@@ -1617,10 +1617,10 @@ impl<'io, 'd, D: Driver, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
 impl<'io, 'a, 'd, D: Driver> Handler<FsRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
     type Error = DriverHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: FsRequest<'io, 'a>,
-        deliver: impl FnOnce(Perform<FsAnswer<'io, 'a, '_>>) -> Out,
+        #[blaze::consumes] request: FsRequest<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<FsAnswer<'io, 'a, '_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.exec_fs(request)?;
         Ok(deliver(Perform::Answered(ans)))
@@ -1630,10 +1630,10 @@ impl<'io, 'a, 'd, D: Driver> Handler<FsRequest<'io, 'a>> for DriverHandler<'io, 
 impl<'io, 'a, 'd, D: Driver> Handler<IoRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
     type Error = DriverHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: IoRequest<'io, 'a>,
-        deliver: impl FnOnce(Perform<IoAnswer<'io, 'a, '_>>) -> Out,
+        #[blaze::consumes] request: IoRequest<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<IoAnswer<'io, 'a, '_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.exec_io(request)?;
         Ok(deliver(Perform::Answered(ans)))

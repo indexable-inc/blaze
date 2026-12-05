@@ -190,8 +190,6 @@ blaze-meter = { workspace = true, features = ["testing"] }
 blaze-std = { workspace = true, features = ["testing"] }
 # `check` and `control`: the sweep's simulation and its planted-bug control.
 blaze-sim.workspace = true
-# native_pm_harness.rs: bounded-DPOR model checking of the production one-shot mutex & wire.
-blaze-check.workspace = true
 # `blaze_own::testing::heap()`: the tests' root allocator capability (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # fetch_tests.rs: a `.crate` made in the test (a gzip of a tar) and its SHA-256, the lock's pin,

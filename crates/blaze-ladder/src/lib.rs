@@ -11,8 +11,7 @@
 //! | [`place`] | every body behind its launcher slot in this process, outside symbols by `dlsym`, the entry called | blaze-run's `Parent` launching a child with lazy stubs |
 //! | `run` | the straight line: check, build, emit, place, call | the request machine's tasks |
 
-#![feature(allocator_api)]
-#![feature(thread_local)]
+#![feature(allocator_api, thread_local)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 

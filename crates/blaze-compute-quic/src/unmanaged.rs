@@ -146,9 +146,9 @@ pub(crate) fn sorted_map_get_mut<'a, K: Ord, V>(
 
 /// Inserts or replaces `(key, value)` in a strictly sorted `(K, V)` [`UnmanagedVec`].
 pub(crate) fn sorted_map_try_insert<'id, K: Ord, V, A: Allocator>(
-    map: &mut UnmanagedVec<'id, (K, V)>,
+    #[blaze::consumes] map: &mut UnmanagedVec<'id, (K, V)>,
     key: K,
-    value: V,
+    #[blaze::consumes] value: V,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<Option<V>, Refused<(K, V)>> {
     match map.as_slice().binary_search_by(|(k, _)| k.cmp(&key)) {

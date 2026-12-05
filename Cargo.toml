@@ -79,7 +79,7 @@ lock = "required"
 # `#![no_std]` and `#![deny(blaze::std_use)]` before any item and opens no non-test
 # `allow(blaze::std_use)` hatch (a `std` feature's bridge keeps a crate here). Its tests may still
 # name Rust's std (`#[cfg(test)] extern crate std;`) until tests of the edition exist (std.md
-# row S5b); tools/ratchets/tests-on-std.txt counts them. Below: the shrinking ratchet of members
+# row S5b). Below: the shrinking ratchet of members
 # that meet neither; a new crate not on it is refused by `std-not-bstd`.
 std = "bstd"
 std-allow-rust = [
@@ -107,8 +107,6 @@ std-allow-rust = [
     "blaze-format-core",
     "blaze-http",
     "blaze-ids",
-    "blaze-inproc",
-    "blaze-inproc-rt",
     "blaze-item-merkle",
     "blaze-keyed",
     "blaze-ladder",
@@ -175,10 +173,6 @@ foldhash.opt-level = 3
 blaze-hash.opt-level = 3
 blaze-text-size.opt-level = 3
 miniz_oxide.opt-level = 3
-# fence::model's three_threads_two_slots explores ~2^24 states, too many for an unoptimized build
-# (the model is blaze-inproc-rt's now; blaze-inproc's own tests run the same fences).
-blaze-inproc.opt-level = 3
-blaze-inproc-rt.opt-level = 3
 # Every key's digest is hashed in tests and build dependencies: optimized, as a build dependency is not by default.
 blake3.opt-level = 3
 blaze-blake3.opt-level = 3 # every key's digest: its tests hash every length to 4 KiB at 16 alignments
@@ -331,8 +325,7 @@ incremental = true
 blake3.opt-level = 3
 blaze-blake3.opt-level = 3
 
-# The binaries a release ships, built with PGO by .github/scripts/build_release.py
-# (fed1eb428d:docs/reports/RELEASE-BUILD.md). Thin LTO takes 4-5% off an edit's work in the daemon but
+# The binaries a release ships (built by the release workflow). Thin LTO takes 4-5% off an edit's work in the daemon but
 # makes a rebuild of blaze after a one-line change 2.5 times longer, so `release`, which the
 # harnesses and CI build after every change, goes without.
 [profile.dist]
@@ -441,8 +434,6 @@ blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-id = { path = "crates/blaze-id" }
 blaze-ids = { path = "crates/blaze-ids" }
 blaze-impls = { path = "crates/blaze-impls" }
-blaze-inproc = { path = "crates/blaze-inproc" }
-blaze-inproc-rt = { path = "crates/blaze-inproc-rt" }
 blaze-int = { path = "crates/blaze-int" }
 blaze-item-merkle = { path = "crates/blaze-item-merkle" }
 blaze-json = { path = "crates/blaze-json" }
@@ -459,7 +450,6 @@ blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lir = { path = "crates/blaze-lir" }
 blaze-lower = { path = "crates/blaze-lower" }
 blaze-machine = { path = "crates/blaze-machine" }
-blaze-macro-run = { path = "crates/blaze-macro-run" }
 blaze-manifest = { path = "crates/blaze-manifest" }
 blaze-math = { path = "crates/blaze-math" }
 blaze-mcp = { path = "crates/blaze-mcp" }
@@ -493,8 +483,6 @@ blaze-report = { path = "crates/blaze-report" }
 blaze-rng = { path = "crates/blaze-rng" }
 blaze-roots = { path = "crates/blaze-roots" }
 blaze-run = { path = "crates/blaze-run" }
-blaze-rung-tiers = { path = "crates/blaze-rung-tiers" }
-blaze-rungs = { path = "crates/blaze-rungs" }
 blaze-scope = { path = "crates/blaze-scope" }
 blaze-screen = { path = "crates/blaze-screen" }
 blaze-script = { path = "crates/blaze-script" }
@@ -510,7 +498,6 @@ blaze-spawn = { path = "crates/blaze-spawn" }
 blaze-spin = { path = "crates/blaze-spin" }
 blaze-state = { path = "crates/blaze-state" }
 blaze-std = { path = "crates/blaze-std" }
-blaze-store-check = { path = "crates/blaze-store-check" }
 blaze-surface = { path = "crates/blaze-surface" }
 blaze-swiss = { path = "crates/blaze-swiss" }
 blaze-sys = { path = "crates/blaze-sys" }

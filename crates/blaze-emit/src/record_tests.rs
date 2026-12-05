@@ -375,7 +375,7 @@ mod runs {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use blaze_code::record::{CodeView, OWN_CODE, OWN_RELRO, SiteKind, Space, Target};
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
     use blaze_lir::{Op, Ty, View, func::RefKind};
 
     use super::{ByPlace, encode, inst, sealed_of, symbol};

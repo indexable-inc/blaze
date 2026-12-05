@@ -1369,6 +1369,18 @@ pub(crate) enum Plant {
     /// on `temp` before `RenameUnsynced` onto canonical `seg-<id>`, letting a power cut corrupt a
     /// segment still named by a prior durable manifest (`segment_resurrect_tests` DST control).
     UnsyncedRenameSkipsBarrier,
+    /// Planted bug: `renew_root` (`Renewed::Fresh` / `renew_only: true`) and `set_root` (`fresh`)
+    /// silently drop relied roots when concurrent GC evicted them from the on-disk manifest while
+    /// still committing sibling roots in the same flip (`enospc_gc_tests` DST control).
+    RenewDropsEvictedRoot,
+    /// Planted bug: compaction ignores live manifest roots whose record carries an unknown/foreign
+    /// tag (treating them as `TagReach::Opaque` reaching nothing and pruning their segments)
+    /// (`enospc_gc_tests` DST control).
+    GcIgnoresForeignRoot,
+    /// Planted bug: `holed_roots()` drops only the directly holed root instead of its entire fate
+    /// group, leaving sibling heads pointing to missing reach shards after power-cut recovery
+    /// (`enospc_gc_tests` DST control).
+    HoledRootsSplitFate,
 }
 
 /// What one slice of the background pass did ([`Plain::scrub_next`]).
@@ -1584,10 +1596,17 @@ enum SliceMode {
 enum RootEdit {
     /// `name` names `key`, for `life_ns` from the flip ([`NEVER`]: until unset). When
     /// `renew_only` is true, extends an already-live root still naming `key` at the flip without
-    /// rewriting its record or scanning its held keys. When `union` is `Some`, a concurrent flip
-    /// that updated `name` triggers a bounded refresh + union-merge before flipping so no index is
-    /// silently dropped.
+    /// rewriting its record or scanning its held keys (and restores+carries it atomically if
+    /// concurrent GC evicted it while this commit publishes dependent roots). When `union` is
+    /// `Some`, a concurrent flip that updated `name` triggers a bounded refresh + union-merge
+    /// before flipping so no index is silently dropped.
     Set { name: String, key: Key, life_ns: u64, renew_only: bool, union: Option<PendingUnion> },
+    /// A root that `renew_root` (`Renewed::Fresh`) or `set_root`/`root_through_union` (`fresh`)
+    /// observed as already live and fresh in this process's open-time manifest: does NOT trigger a
+    /// commit on its own, but rides along on any commit flip so if concurrent GC evicted it (or it
+    /// expired) before the flip lock, the commit restores+carries it instead of publishing a
+    /// half-rooted fate group.
+    EnsureFresh { name: String, key: Key, life_ns: u64 },
     Unset(String),
     /// This process's lease set or renewed: segments of generation `since` on are kept whole
     /// until [`LEASE_NS`] from the flip.
@@ -1868,6 +1887,10 @@ struct ReachCache {
     /// Maps every reachable key to its first claiming index in `order` (OR'd with [`SIZED_BIT`]
     /// once sized). Shared zero-copy via `Arc` with [`Keep`] during streamed compaction copies.
     owner: ReachOwner,
+    /// Whether any unexpired manifest root names a record with a tag outside `{RootKeys, Indexes}`
+    /// (e.g. a future/foreign blaze version's root format): disables pruning/sweeping so GC never
+    /// deletes records reachable from a root whose format this binary cannot decode.
+    has_foreign_roots: bool,
 }
 
 /// What a slice's copy keeps. Owned (it borrows nothing of the store), so a streamed copy
@@ -2497,6 +2520,13 @@ pub struct Plain<A: Allocator + Clone> {
     /// The segments the commit in flight wrote, for its [`Committed`].
     committing: Vec<u64, A>,
     roots_pending: Vec<RootEdit, A>,
+    /// Fresh-shortcut roots (`RootEdit::EnsureFresh`) relied on by this process: do not trigger a
+    /// commit on their own (`needs_commit`), but ride along on any commit flip so concurrent GC
+    /// eviction cannot leave a half-rooted fate group.
+    roots_relied: Vec<RootEdit, A>,
+    /// Wall clock captured when `map_for_commit_roots_par` ran on a lazy store, so any root
+    /// expiring between root mapping and `commit_records_par` triggers `roots_changed_under`.
+    root_map_now_ns: Option<u64>,
     /// Found at the open, written at the next flip: segments of another boot checked whole,
     /// segments lost, files named by no generation.
     checked: BTreeSet<u64>,
@@ -2975,6 +3005,8 @@ impl<A: Allocator + Clone> Plain<A> {
             opened_ns: 0,
             probes: Probes::default(),
             roots_pending: Vec::new_in(a()),
+            roots_relied: Vec::new_in(a()),
+            root_map_now_ns: None,
             checked: BTreeSet::new(),
             dropped: BTreeSet::new(),
             orphans: Vec::new_in(a()),
@@ -3464,6 +3496,16 @@ impl<A: Allocator + Clone> Plain<A> {
     /// compaction slice).
     pub fn needs_commit(&self) -> bool {
         self.holds_uncommitted() || !self.roots_pending.is_empty() || self.pending_stamps() || self.folding.is_some() || !self.clearable.is_empty()
+    }
+
+    /// Whether any root edits (`Set` / `Unset`) or fresh-shortcut relied roots are currently
+    /// staged for the next commit transaction (used by callers to suppress mid-transaction
+    /// auto-flushes that would split an answer's fate-group root updates across two flips).
+    pub fn has_pending_roots(&self) -> bool {
+        self.roots_pending
+            .iter()
+            .any(|it| matches!(it, RootEdit::Set { .. } | RootEdit::Unset(_)))
+            || !self.roots_relied.is_empty()
     }
 
     /// Whether [`Plain::seal`] has any unsealed local segments of this boot or pending stamps.
@@ -4387,6 +4429,7 @@ impl<A: Allocator + Clone> Plain<A> {
             && !self.roots_pending.iter().any(|it| matches!(it, RootEdit::Set { name: n, .. } | RootEdit::Unset(n) if n == name))
             && self.manifest.roots.iter().any(|it| it.name == name && it.key == key.0 && it.expires_ns != NEVER && it.expires_ns >= self.now_ns.saturating_add(life_ns.saturating_sub(TOUCH_NS)));
         if !fresh {
+            self.clear_relied_root(name);
             self.put(key, Namespace::LOCAL, ReservedTag::IndexedRoot.tag(), &bytes).map_err(|it| it.into_store(ReservedTag::IndexedRoot.tag()))?;
             let pending_union = PendingUnion {
                 added: merged_added,
@@ -4406,6 +4449,8 @@ impl<A: Allocator + Clone> Plain<A> {
                     union: Some(pending_union),
                 });
             }
+        } else if self.plant() != Plant::RenewDropsEvictedRoot {
+            self.record_relied_root(name, key, life_ns);
         }
         self.named.roots += 1;
         for index in bytes.chunks_exact(32) {
@@ -4419,7 +4464,39 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Queues a root set or lease-only renewal for the next commit.
     fn push_root_set(&mut self, name: &str, key: Key, life_ns: u64, renew_only: bool) {
+        self.clear_relied_root(name);
         self.roots_pending.push(RootEdit::Set { name: name.to_owned(), key, life_ns, renew_only, union: None });
+    }
+
+    /// Test-only helper simulating another blaze version writing a manifest root pointing directly
+    /// at a record with an unknown/foreign reserved tag (`enospc_gc_tests`).
+    #[cfg(test)]
+    pub(crate) fn set_foreign_root_for_test(&mut self, name: &str, key: Key, life_ns: u64) {
+        self.mark_touched_root(name);
+        self.push_root_set(name, key, life_ns, false);
+    }
+
+    /// Records a fresh-shortcut root (`EnsureFresh`) relied on by this process without triggering
+    /// a commit on its own (`needs_commit`). Rides along on any real commit flip so concurrent GC
+    /// eviction of this root is detected and restored atomically under the flip lock.
+    fn record_relied_root(&mut self, name: &str, key: Key, life_ns: u64) {
+        for edit in self.roots_relied.iter_mut() {
+            if let RootEdit::EnsureFresh { name: n, key: k, life_ns: l } = edit
+                && n == name
+            {
+                *k = key;
+                if life_ns == NEVER || (*l != NEVER && life_ns > *l) {
+                    *l = life_ns;
+                }
+                return;
+            }
+        }
+        self.roots_relied.push(RootEdit::EnsureFresh { name: name.to_owned(), key, life_ns });
+    }
+
+    /// Removes any prior fresh-shortcut record for `name` once an explicit `Set`/`Unset` is queued.
+    fn clear_relied_root(&mut self, name: &str) {
+        self.roots_relied.retain(|edit| !matches!(edit, RootEdit::EnsureFresh { name: n, .. } if n == name));
     }
 
     /// Provides optional probe-order hints to [`Plain::reused`]: old index keys superseded by
@@ -4440,7 +4517,11 @@ impl<A: Allocator + Clone> Plain<A> {
             && !pending
             && self.manifest.roots.iter().any(|it| it.name == name && it.key == key.0 && it.expires_ns != NEVER && it.expires_ns >= self.now_ns.saturating_add(life_ns.saturating_sub(TOUCH_NS)));
         if fresh {
-            // Named so already, long enough: nothing to write (its record is committed).
+            // Named so already, long enough: nothing to write (its record is committed),
+            // but track as a relied root so a real commit flip restores it if concurrent GC evicted it.
+            if self.plant() != Plant::RenewDropsEvictedRoot {
+                self.record_relied_root(name, key, life_ns);
+            }
             return Ok(key);
         }
         self.put(key, Namespace::LOCAL, tag, bytes).map_err(|it| it.into_store(tag))?;
@@ -4483,6 +4564,9 @@ impl<A: Allocator + Clone> Plain<A> {
         let fresh = (life_ns == NEVER && root_expires == NEVER)
             || (life_ns != NEVER && root_expires != NEVER && root_expires >= now_ns.saturating_add(life_ns.saturating_sub(TOUCH_NS)));
         if fresh {
+            if self.plant() != Plant::RenewDropsEvictedRoot {
+                self.record_relied_root(name, key, life_ns);
+            }
             return Renewed::Fresh(key);
         }
         self.push_root_set(name, key, life_ns, true);
@@ -4653,6 +4737,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Lets go of the root `name` at the next commit.
     pub fn unroot(&mut self, name: &str) {
+        self.clear_relied_root(name);
         self.roots_pending.push(RootEdit::Unset(name.to_owned()));
     }
 
@@ -4917,6 +5002,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.eager || self.cfg.liveness != Liveness::Reached {
             return Ok(CommitRootMap::Ready);
         }
+        self.root_map_now_ns = Some(self.root_map_now_ns.map_or(now_ns, |prev| prev.min(now_ns)));
         let has_non_renew_set = self
             .roots_pending
             .iter()
@@ -5344,10 +5430,19 @@ impl<A: Allocator + Clone> Plain<A> {
         self.carry_rounds = 0;
         self.union_rounds = 0;
         self.materialize_rounds = 0;
-        self.reused_now_ns = now_ns;
+        self.reused_now_ns = self.root_map_now_ns.take().map_or(now_ns, |t| t.min(now_ns));
         // The roots this commit's records were put with: one set after it started is the next's.
         let empty_roots = self.alloc_vec();
         let mut roots = core::mem::replace(&mut self.roots_pending, empty_roots);
+        let empty_relied = self.alloc_vec();
+        let relied = core::mem::replace(&mut self.roots_relied, empty_relied);
+        for edit in relied {
+            if let RootEdit::EnsureFresh { ref name, .. } = edit
+                && !roots.iter().any(|it| matches!(it, RootEdit::Set { name: n, .. } | RootEdit::Unset(n) if n == name))
+            {
+                roots.push(edit);
+            }
+        }
         // The segments of records this commit's roots name but did not write, dead in this
         // view: computed here, before the lock; the flip marks them touched.
         let new_root_blooms = match self.cfg.liveness {
@@ -5361,7 +5456,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     blooms
                 }
                 Err(why) => {
-                    self.roots_pending = roots;
+                    self.restore_root_edits(roots);
                     self.sealed_back();
                     return Err(why);
                 }
@@ -6677,13 +6772,22 @@ impl<A: Allocator + Clone> Plain<A> {
             superseded_tool_bases.sort_unstable();
         }
         let mut order: blaze_own::Vec<(usize, u8, u64), Kept> = blaze_own::Vec::new_in(BLOOM_ALLOC);
+        let mut has_foreign_roots = false;
+        let check_foreign = self.plant() != Plant::GcIgnoresForeignRoot;
         for (idx, root) in self.manifest.roots.iter().enumerate() {
             if root.expires_ns <= now_ns || (idx == 0 && skip_first) {
                 continue;
             }
+            let foreign = check_foreign
+                && self
+                    .find_in(&[Namespace::LOCAL], &Key(root.key))
+                    .is_some_and(|(_, entry)| !matches!(reach_of(entry.tag), TagReach::RootKeys | TagReach::Indexes));
+            if foreign {
+                has_foreign_roots = true;
+            }
             let touched = self.plant() != Plant::LruEvictsTouched && self.is_touched_root(&root.name);
             let leased = min_other_lease_since.is_some_and(|since| root.generation >= since);
-            let tier = if root.expires_ns == NEVER || touched || leased {
+            let tier = if foreign || root.expires_ns == NEVER || touched || leased {
                 KEEP_TIER_PROTECTED
             } else if superseded_tool_bases.binary_search(&idx).is_ok() {
                 KEEP_TIER_SUPERSEDED_TOOL_BASE
@@ -6850,6 +6954,22 @@ impl<A: Allocator + Clone> Plain<A> {
             fates,
             total_live,
             owner,
+            has_foreign_roots,
+        })
+    }
+
+    /// Whether any unexpired manifest root names a record with a tag outside `{RootKeys, Indexes}`
+    /// (e.g. written by a newer/foreign blaze version sharing the same store): disables pruning
+    /// and sparse sweeping so this binary never deletes records reachable through a foreign root.
+    fn has_foreign_live_root(&self, now_ns: u64) -> bool {
+        if self.plant() == Plant::GcIgnoresForeignRoot {
+            return false;
+        }
+        self.manifest.roots.iter().any(|root| {
+            root.expires_ns > now_ns
+                && self
+                    .find_in(&[Namespace::LOCAL], &Key(root.key))
+                    .is_some_and(|(_, entry)| !matches!(reach_of(entry.tag), TagReach::RootKeys | TagReach::Indexes))
         })
     }
 
@@ -7119,10 +7239,13 @@ impl<A: Allocator + Clone> Plain<A> {
             return Ok((merge, true));
         }
         self.ensure_reach(now_ns, false)?;
-        let (owner, kept) = match self.reach_cache.as_ref() {
-            Some(cache) => (cache.owner.share(), kept_count.unwrap_or_else(|| cache.order.len().saturate::<u32>())),
+        let (owner, kept, has_foreign_roots) = match self.reach_cache.as_ref() {
+            Some(cache) => (cache.owner.share(), kept_count.unwrap_or_else(|| cache.order.len().saturate::<u32>()), cache.has_foreign_roots),
             None => return Ok((merge, true)),
         };
+        if has_foreign_roots {
+            return Ok((merge, true));
+        }
         let segs = &self.manifest.segments;
         let mut sparse: Option<(usize, bool)> = None;
         if !segs.is_empty() {
@@ -7533,8 +7656,8 @@ impl<A: Allocator + Clone> Plain<A> {
     pub(crate) fn holed_roots(&self) -> Vec<String, A> {
         let reads: &[Namespace] = &self.cfg.reads;
         let held = |key: &[u8]| self.find_in(reads, &Key(ContentId(key.try_into().expect("32 bytes")))).is_some();
-        let mut out = Vec::new_in(self.alloc.clone());
-        for root in self.manifest.roots.iter() {
+        let mut direct_holed: blaze_own::Vec<usize, &A> = blaze_own::Vec::new_in(&self.alloc);
+        for (idx, root) in self.manifest.roots.iter().enumerate() {
             let whole = match self.find_in(&[Namespace::LOCAL], &Key(root.key)) {
                 None => false,
                 Some((at, entry)) => {
@@ -7552,6 +7675,41 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             };
             if !whole {
+                direct_holed.push(idx);
+            }
+        }
+        let mut out = Vec::new_in(self.alloc.clone());
+        if direct_holed.is_empty() {
+            return out;
+        }
+        if self.plant() == Plant::HoledRootsSplitFate {
+            for idx in direct_holed {
+                if let Some(root) = self.manifest.roots.get(idx) {
+                    out.push(root.name.clone());
+                }
+            }
+            return out;
+        }
+        // Expand every holed root to its whole fate group (`fate_head`) so losing a segment
+        // reached by a child shard (e.g. `engine.<x>.reach.03`) drops the entire answer group
+        // atomically rather than leaving its head (`engine.<x>`) pointing to missing records.
+        let mut names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(self.manifest.roots.len(), &self.alloc);
+        for root in &self.manifest.roots {
+            names.push(root.name.as_str());
+        }
+        names.sort_unstable();
+        let has_name = |prefix: &str| names.binary_search(&prefix).is_ok();
+        let mut bad_heads: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(direct_holed.len(), &self.alloc);
+        for idx in direct_holed {
+            if let Some(root) = self.manifest.roots.get(idx) {
+                bad_heads.push(fate_head(root.name.as_str(), has_name));
+            }
+        }
+        bad_heads.sort_unstable();
+        bad_heads.dedup();
+        for root in &self.manifest.roots {
+            let head = fate_head(root.name.as_str(), has_name);
+            if bad_heads.binary_search(&head).is_ok() {
                 out.push(root.name.clone());
             }
         }
@@ -7886,42 +8044,80 @@ impl<A: Allocator + Clone> Plain<A> {
         (live, all)
     }
 
-    /// Re-checks every key transitively named by `edits` (new/updated roots, their listed
-    /// indexes, and every key each index lists) against the current on-disk manifest `m`:
+    /// Re-checks every key transitively named by `edits` (new/updated roots, any evicted/missing
+    /// relied/renewed roots when `restore_relied` is true, their listed indexes, and every key
+    /// each index lists) against the current on-disk manifest `m` and this commit's `segs`:
     /// - `extra_touches`: committed segments STILL present in `m.segments` whose `touched`
     ///   generation MUST be bumped so any concurrent compaction slice planned after a concurrent
     ///   root update/eviction aborts instead of retiring them.
     /// - `extra_carry`: `(seg_id, key)` pairs whose committed segment in `self.maps` is ALREADY
-    ///   absent from `m.segments` and must be carried forward into a fresh segment of this commit.
-    fn recheck_roots_against_manifest(&self, edits: &[RootEdit], m: &Manifest) -> Result<(blaze_own::Vec<u64, A>, blaze_own::Vec<(u64, ContentId), A>), StoreError> {
-        let mut present = blaze_own::Vec::with_capacity_in(m.segments.len(), &self.alloc);
+    ///   absent from `m.segments` (and not already in `segs`) and must be carried forward into a
+    ///   fresh segment of this commit.
+    fn recheck_roots_against_manifest(
+        &self,
+        edits: &[RootEdit],
+        segs: &[ReadySegment],
+        m: &Manifest,
+        now_ns: u64,
+        restore_relied: bool,
+    ) -> Result<(blaze_own::Vec<u64, A>, blaze_own::Vec<(u64, ContentId), A>), StoreError> {
+        let mut present = blaze_own::Vec::with_capacity_in(m.segments.len().saturating_add(segs.len()), &self.alloc);
         present.extend(m.segments.iter().map(|it| it.id));
+        present.extend(segs.iter().map(|it| it.seg.id));
         present.sort_unstable();
+        present.dedup();
         let mut seen_indexes: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
         let mut touches = self.own_vec();
         let mut carry = self.own_vec();
+        let reads: &[Namespace] = &self.cfg.reads;
         for edit in edits {
-            let RootEdit::Set { key: root, renew_only: false, .. } = edit else { continue };
-            let mut check = |k: ContentId| {
-                if self.carried_in_commit.as_ref().is_some_and(|done| done.binary_search(&k).is_ok()) {
-                    return;
+            let (root, is_relied) = match edit {
+                RootEdit::Set { key, renew_only: false, .. } => (*key, false),
+                RootEdit::Set { name, key, renew_only: true, .. } | RootEdit::EnsureFresh { name, key, .. } => {
+                    if !restore_relied
+                        || m.roots.iter().any(|cur| cur.name == *name && cur.key == key.0 && cur.expires_ns > now_ns)
+                    {
+                        continue;
+                    }
+                    (*key, true)
                 }
-                if let Some((at, _)) = self.find_in(&[Namespace::LOCAL], &Key(k))
+                RootEdit::Unset(_) | RootEdit::Lease { .. } | RootEdit::Release => continue,
+            };
+            let mut check = |k: ContentId| -> Result<(), StoreError> {
+                if self.carried_in_commit.as_ref().is_some_and(|done| done.binary_search(&k).is_ok()) {
+                    return Ok(());
+                }
+                if reads.iter().any(|space| self.held_get(*space, &Key(k)).is_some()) {
+                    return Ok(());
+                }
+                if let Some((at, _)) = self.find_in(reads, &Key(k))
                     && let Some(map) = self.maps.get(at)
                 {
                     let seg_id = map.seg().id;
                     if present.binary_search(&seg_id).is_err() {
-                        carry.push((seg_id, k));
+                        if map.seg().namespace == Namespace::LOCAL {
+                            carry.push((seg_id, k));
+                        } else {
+                            return Err(StoreError::SweptUnder { key: k, segment: seg_id });
+                        }
                     } else {
                         touches.push(seg_id);
                     }
+                } else if !self.dropped.is_empty() || is_relied {
+                    return Err(StoreError::SweptUnder {
+                        key: k,
+                        segment: self.dropped.iter().next().copied().unwrap_or(0),
+                    });
                 }
+                Ok(())
             };
-            check(root.0);
-            let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
+            check(root.0)?;
+            let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], &root) else {
+                return Err(StoreError::RootGone { generation: m.generation, key: root.0 });
+            };
             for chunk in got.bytes.chunks_exact(32) {
                 let Ok(bytes) = <[u8; 32]>::try_from(chunk) else { continue };
-                check(ContentId(bytes));
+                check(ContentId(bytes))?;
             }
             if reach_of(got.tag) != TagReach::Indexes || self.plant() == Plant::IndexNotFollowed {
                 continue;
@@ -7932,13 +8128,15 @@ impl<A: Allocator + Clone> Plain<A> {
                     continue;
                 }
                 let index = ContentId(bytes);
-                let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else { continue };
+                let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else {
+                    return Err(StoreError::IndexGone { generation: m.generation, root: root.0, index });
+                };
                 if reach_of(held.tag) != TagReach::IndexKeys {
-                    continue;
+                    return Err(StoreError::NotAnIndex { root: root.0, key: index, tag: held.tag });
                 }
                 for key_chunk in held.bytes.chunks_exact(32) {
                     let Ok(key_bytes) = <[u8; 32]>::try_from(key_chunk) else { continue };
-                    check(ContentId(key_bytes));
+                    check(ContentId(key_bytes))?;
                 }
             }
         }
@@ -7991,15 +8189,27 @@ impl<A: Allocator + Clone> Plain<A> {
         } else {
             (None, None)
         };
+        let foreign_roots = self.has_foreign_live_root(now_ns);
         let over_or_evict = over || evict.is_some();
         // The candidates, whether the copy prunes, and whether it is the tiered merge.
         // Under `Liveness::Reached`, tiered merges (`merged == true`) protect `young` segments
         // (`WINDOW = 16`) when under budget: if every candidate is young or leased, the merge is
         // completely lossless (`Keep::All`), and mixed merges keep young candidates intact while
-        // still pruning old (`>= WINDOW`) candidates.
+        // still pruning old (`>= WINDOW`) candidates. When any live root has a foreign/unknown
+        // tag (`foreign_roots`), pruning is disabled altogether so records reachable from another
+        // blaze version's root format are never deleted.
         let planned = match self.cfg.liveness {
-            Liveness::Everything => Ok(self.plan()).map(|(it, prune)| (it, prune, !prune)),
+            Liveness::Everything => {
+                if foreign_roots {
+                    Ok((self.plan_tiered(|it| it.local && !it.published), false, true))
+                } else {
+                    Ok(self.plan()).map(|(it, prune)| (it, prune, !prune))
+                }
+            }
             Liveness::Reached => self.plan_reached(now_ns, over_or_evict, kept_count).map(|(it, merged)| {
+                if foreign_roots {
+                    return (it, false, merged);
+                }
                 let protect_young_merge = merged && !over_or_evict && self.plant() != Plant::ReachedIgnoresYoung;
                 let current = self.manifest.generation;
                 let prune = if protect_young_merge {
@@ -8376,21 +8586,38 @@ impl<A: Allocator + Clone> Plain<A> {
         match &mut flip.change {
             Change::Commit { segs, started_ns, roots } => {
                 let has_root_sets = roots.iter().any(|edit| matches!(edit, RootEdit::Set { renew_only: false, .. }));
+                let renew_drops_plant = self.plant() == Plant::RenewDropsEvictedRoot;
+                let missing_relied = !renew_drops_plant
+                    && roots.iter().any(|edit| match edit {
+                        RootEdit::Set { name, key, renew_only: true, .. } | RootEdit::EnsureFresh { name, key, .. } => {
+                            !m.roots.iter().any(|cur| cur.name == *name && cur.key == key.0 && cur.expires_ns > now_ns)
+                        }
+                        _ => false,
+                    });
+                let any_relied_present = missing_relied
+                    && roots.iter().any(|edit| match edit {
+                        RootEdit::Set { name, key, renew_only: true, .. } | RootEdit::EnsureFresh { name, key, .. } => {
+                            m.roots.iter().any(|cur| cur.name == *name && cur.key == key.0 && cur.expires_ns > now_ns)
+                        }
+                        _ => false,
+                    });
+                let should_restore_relied = missing_relied && (has_root_sets || !segs.is_empty() || any_relied_present);
                 let stale_reused_plant = self.plant() == Plant::StalePriorRootsInReused;
-                let roots_changed_under = if stale_reused_plant {
-                    self.cfg.liveness == Liveness::Reached
-                        && self.plant() != Plant::CarrySkipped
-                        && !roots.is_empty()
-                        && self.manifest.roots.iter().any(|r| r.expires_ns > now_ns && !m.roots.iter().any(|cur| cur.name == r.name))
-                        && self.manifest.segments.iter().any(|s| s.local && !m.segments.iter().any(|cur| cur.id == s.id))
-                } else {
-                    self.cfg.liveness == Liveness::Reached
-                        && has_root_sets
-                        && self.manifest.roots.iter().any(|r| {
-                            r.expires_ns > self.reused_now_ns
-                                && !m.roots.iter().any(|cur| cur.name == r.name && cur.key == r.key && cur.expires_ns > now_ns)
-                        })
-                };
+                let roots_changed_under = should_restore_relied
+                    || if stale_reused_plant {
+                        self.cfg.liveness == Liveness::Reached
+                            && self.plant() != Plant::CarrySkipped
+                            && !roots.is_empty()
+                            && self.manifest.roots.iter().any(|r| r.expires_ns > now_ns && !m.roots.iter().any(|cur| cur.name == r.name))
+                            && self.manifest.segments.iter().any(|s| s.local && !m.segments.iter().any(|cur| cur.id == s.id))
+                    } else {
+                        self.cfg.liveness == Liveness::Reached
+                            && has_root_sets
+                            && self.manifest.roots.iter().any(|r| {
+                                r.expires_ns > self.reused_now_ns
+                                    && !m.roots.iter().any(|cur| cur.name == r.name && cur.key == r.key && cur.expires_ns > now_ns)
+                            })
+                    };
                 let unmapped_under = roots_changed_under
                     && !self.eager
                     && self.manifest.segments.iter().any(|s| {
@@ -8403,7 +8630,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     map_all_retry = true;
                     (self.own_vec(), self.own_vec())
                 } else if roots_changed_under {
-                    match self.recheck_roots_against_manifest(roots, &m) {
+                    match self.recheck_roots_against_manifest(roots, segs, &m, now_ns, should_restore_relied) {
                         Ok((t, c)) => {
                             let touches = if stale_reused_plant { self.own_vec() } else { t };
                             let carries = if self.plant() == Plant::CarrySkipped { self.own_vec() } else { c };
@@ -8625,6 +8852,19 @@ impl<A: Allocator + Clone> Plain<A> {
                                     let expires_ns = if *life_ns == NEVER { NEVER } else { now_ns.saturating_add(*life_ns).min(NEVER - 1) };
                                     root.expires_ns = root.expires_ns.max(expires_ns);
                                     root.generation = generation;
+                                } else if should_restore_relied {
+                                    m.roots.retain(|it| it.name != *name);
+                                    let expires_ns = if *life_ns == NEVER { NEVER } else { now_ns.saturating_add(*life_ns).min(NEVER - 1) };
+                                    m.roots.push(Root { name: name.clone(), key: key.0, generation, expires_ns });
+                                }
+                            }
+                            RootEdit::EnsureFresh { name, key, life_ns } => {
+                                if !m.roots.iter().any(|it| it.name == *name && it.key == key.0 && it.expires_ns > now_ns)
+                                    && should_restore_relied
+                                {
+                                    m.roots.retain(|it| it.name != *name);
+                                    let expires_ns = if *life_ns == NEVER { NEVER } else { now_ns.saturating_add(*life_ns).min(NEVER - 1) };
+                                    m.roots.push(Root { name: name.clone(), key: key.0, generation, expires_ns });
                                 }
                             }
                             RootEdit::Unset(name) => m.roots.retain(|it| it.name != *name),
@@ -9126,11 +9366,28 @@ impl<A: Allocator + Clone> Plain<A> {
         }
     }
 
+    /// Splits a refused or aborted commit's root edits back into `roots_pending` and
+    /// `roots_relied` so `needs_commit()` keeps exact semantics.
+    fn restore_root_edits(&mut self, roots: Vec<RootEdit, A>) {
+        let mut pending = self.alloc_vec();
+        let mut relied = self.alloc_vec();
+        for edit in roots {
+            if matches!(edit, RootEdit::EnsureFresh { .. }) {
+                relied.push(edit);
+            } else {
+                pending.push(edit);
+            }
+        }
+        let later_pending = core::mem::replace(&mut self.roots_pending, pending);
+        self.roots_pending.extend(later_pending);
+        let later_relied = core::mem::replace(&mut self.roots_relied, relied);
+        self.roots_relied.extend(later_relied);
+    }
+
     /// A refused commit's outcome: `why`, its roots and held records kept for the next.
     fn commit_refused(&mut self, why: StoreError, roots: Vec<RootEdit, A>) {
         self.committed = Some(Err(why));
-        let later = core::mem::replace(&mut self.roots_pending, roots);
-        self.roots_pending.extend(later);
+        self.restore_root_edits(roots);
         self.sealed_back();
         self.phase = Phase::Ready;
     }
@@ -10602,6 +10859,13 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn fail_completion(&mut self, why: StoreError, effects: &mut EffectList) {
+        if let Phase::Writing(writing, _) | Phase::SyncingSegment(writing, _) = &self.phase
+            && writing.rename_to.is_some()
+        {
+            // Private staged temporary segment (`seg-<temp>`): remove immediately on I/O failure
+            // (e.g. ENOSPC) to reclaim disk space right away without touching any canonical segment.
+            effects.push(Effect::Remove { file: writing.file.share(), tag: self.tag(BLOOM_CLEANUP, 1) });
+        }
         if let Phase::Flipping(flip) = &mut self.phase
             && let Some(staged) = flip.bloom_staged.take()
         {

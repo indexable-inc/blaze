@@ -15,6 +15,9 @@ pub const AT_NULL: u64 = 0;
 /// `AT_PHDR`: the address of the program's own program headers.
 /// replaces libc::AT_PHDR
 pub const AT_PHDR: u64 = 3;
+/// `AT_PHENT`: the size in bytes of one program header entry (`56` for ELF64).
+/// replaces libc::AT_PHENT
+pub const AT_PHENT: u64 = 4;
 /// `AT_PHNUM`: how many program headers [`AT_PHDR`] points at.
 /// replaces libc::AT_PHNUM
 pub const AT_PHNUM: u64 = 5;

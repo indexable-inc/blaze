@@ -192,7 +192,6 @@ crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_TABLE_VERSION	none
 crates/blaze-lir/src/slice_frame.rs	SLICE_MAGIC	none
 crates/blaze-lir/src/slice_frame.rs	SLICE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none
-crates/blaze-macro-run/src/call.rs	FORMAT	test previous_format_1_is_refused
 crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
 crates/blaze-native/src/descriptor.rs	MH_MAGIC_64	none
@@ -415,8 +414,6 @@ crates/blaze-cli-spec/src/blaze_app.rs	CI_FORMAT_VALUES	not persisted: CLI flag 
 crates/blaze-cli-spec/src/blaze_app.rs	TODO_FORMAT_VALUES	not persisted: CLI flag value choices
 crates/blaze-cli-spec/src/blaze_app.rs	VERSION_CMD	not persisted: CLI subcommand spec
 crates/blaze-cli/src/launcher_stub.rs	GEOM_MAGIC	not persisted: in-binary patched launcher geometry header magic
-crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_MAGIC	not persisted: in-process native proc-macro harness wire magic
-crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_PROTO_VERSION	not persisted: in-process native proc-macro harness wire version
 crates/blaze-cli/src/native_sysroot.rs	EXPANSIONS_V2_MAGIC	none
 crates/blaze-cli/src/native_sysroot.rs	STAGE_NAMES_EXP_MAGIC	none
 crates/blaze-cli/src/native_sysroot.rs	SYSROOT_META_MAGIC	none

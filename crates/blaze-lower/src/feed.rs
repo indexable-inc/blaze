@@ -291,7 +291,7 @@ fn skip_outer_attrs(words: &[u32]) -> Option<usize> {
 
 /// Strips a single trailing `;` from a non-local expression-position macro expansion
 /// (`Fragment::Expr` where the defining crate differs from the body's crate), matching rustc's
-/// `ensure_complete_parse` and `docs/support.md`: another crate's macro triggers the warn-by-default
+/// `ensure_complete_parse`: another crate's macro triggers the warn-by-default
 /// `semicolon_in_expressions_from_non_local_macros` lint (allowed in deps), while the crate's own
 /// macro triggers the deny-by-default `semicolon_in_expressions_from_macros` lint and is NOT
 /// stripped.

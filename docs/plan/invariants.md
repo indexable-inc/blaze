@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-282 invariants, 51 refinements, 13 reference models.
-By level: 230 tested, 87 simulated, 1 model-checked, 15 proved.
+285 invariants, 51 refinements, 13 reference models.
+By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -34,6 +34,12 @@ By level: 230 tested, 87 simulated, 1 model-checked, 15 proved.
   Controls: `a_skipped_root_a_lease_that_never_expires_and_cleanup_under_the_lock`.
 - **`concurrent_writers_compaction_and_crashes_keep_every_rooted_record`** *simulated* (`crates/blaze-cas/src/plain/concurrent_compact_tests.rs`): under concurrent multi-writer indexed-root updates, stale openers, concurrent compaction slices, clock-boundary fate rescues, brand-new tier-0 merges, monotonic root unions, and crashes, EVERY key transitively reachable from EVERY unexpired root in the active manifest reads back byte-for-byte intact from an active non-retired segment (0 dangling pointers ever), brand-new `< WINDOW` segments are never pruned by under-budget tier merges, and concurrent `root_through_union` writers never silently drop each other's indexes.
   Controls: `every_concurrent_compact_plant`.
+- **`enospc_mid_commit_and_crashes_never_leave_dangling_answer_roots`** *simulated* (`crates/blaze-cas/src/plain/enospc_gc_tests.rs`): ENOSPC (`Sim::fill`) and power cuts at any commit step never leave a dangling answer root, dangling index, missing record, or split fate group after recovery.
+  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`.
+- **`concurrent_and_cross_version_gc_never_leaves_dangling_answer_roots`** *simulated* (`crates/blaze-cas/src/plain/enospc_gc_tests.rs`): concurrent over-budget GC evicting a fate group while a lazy/eager writer renews unchanged shards via `renew_root` / `set_root`, and cross-version GC encountering foreign-tagged roots, NEVER leaves a dangling answer root, split fate group, or deleted foreign record.
+  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`.
+- **`power_cut_holed_roots_drops_entire_fate_group`** *simulated* (`crates/blaze-cas/src/plain/enospc_gc_tests.rs`): when a power cut tears a segment reached by a child shard of a fate group (`engine.power.reach.01`), reboot recovery drops the ENTIRE fate group atomically so no sibling head (`engine.power`) survives with missing reach shards.
+  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
 - **`already_named_never_resurrects_unlinked_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): an `already_named` commit (`start_write_par`, including `carry()` and `Pointer` re-commits) or compaction copy (`named_copy`) NEVER resurrects a segment whose file was retired and unlinked on disk — even when `now_ns - started_ns == 0`. Every fresh reader opens cleanly and reads every committed record byte-for-byte.
@@ -192,7 +198,6 @@ By level: 230 tested, 87 simulated, 1 model-checked, 15 proved.
 
 ### blaze-emit
 
-- **`homes_never_share_a_register_where_both_are_live`** *tested* (`crates/blaze-emit/src/compose/analysis_tests.rs`): no two values live at one point share a register across loops, back edges, and irreducibility. No two values live at one point share a register; the loop maps, back edges, irreducibility and classes hold (the module's list), on 512 drawn functions. Expected: passes.
   Controls: `a_missing_loop_extension`.
 
 ### blaze-engine
@@ -967,7 +972,6 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-graph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | blaze-hash | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ids | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| blaze-inproc | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
 | blaze-kit | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ladder | 1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
@@ -988,7 +992,6 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
 | blaze-std | 0 | 70 | 19 | 1616 | 0 | 0 | 0 | 0 |
-| blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sys | 0 | 359 | 90 | 1849 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |

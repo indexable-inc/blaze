@@ -19,7 +19,7 @@ tree; `vendor/source.rev` says which development commit a published tree was mad
 Reports are named by file. Those under reports/ are published with this
 tree. BREAKERS.md and the other `harness/*.md` files are in `harness/`. WINDOWS.md,
 MACOS.md, MACOS-ABI2.md, AARCH64.md and BLAZE.md are earlier reports that
-[platforms.md](platforms.md) and these documents replace; they are on the development
+historical v1 platform notes and these documents replace; they are on the development
 branch only.
 
 Where two reports give different numbers for the same thing, the later report is used and
@@ -56,7 +56,7 @@ The gate, from `harness/` with `BLAZE_BIN` set and `TMPDIR` on tmpfs:
 | `backends.py corpus runner cases --bin runner --levels 2f` | does not apply | 11,801 of 11,801 functions compiled by LLVM, none left to Cranelift; the program prints the same as cargo's |
 
 The seven "open" breakers are the five known differences and the two known refusals
-listed in [support.md](support.md). Not run here: `buildmodel.py`, `farsplices.py`, the
+listed in v1's historical support matrix. Not run here: `buildmodel.py`, `farsplices.py`, the
 four store harnesses, `remote.py` and `blaze_cli.py`.
 
 By hand, with `blaze` from that build:
@@ -102,7 +102,7 @@ the two functions left to rustc there, `undecided_alias_drop`'s `release_state` 
 a type error) is left on the aarch64 host as well, and `fma_nans::vectors` calls `simd_fma`,
 which blaze refuses on wasm. Builds with nothing of rustc's (wasm-host guests, Cloudflare
 Workers, blaze-manifest and blaze-resolve; the last no longer exists, deleted with
-blaze-manifest's cargo layer in 2544cddab3) are in [platforms.md](platforms.md), wasm32.
+blaze-manifest's cargo layer in 2544cddab3) were recorded in v1's platform notes, wasm32.
 
 ## 3. The gate on Linux x86-64
 
@@ -154,7 +154,7 @@ std's. The unit tests inside `core`, `alloc` and `std` are not run at all. Only 
 x86-64 was run.
 
 The four differing tests are three causes, all listed as open in
-[support.md](support.md): the size of a future (two tests), a value rustc leaks and blaze
+v1's support notes: the size of a future (two tests), a value rustc leaks and blaze
 drops, and a macro fragment read by a different edition.
 
 ## 5. The crate sweep (partial)

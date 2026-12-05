@@ -1112,6 +1112,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow().store.core().root_target(name).is_some()
     }
 
+    /// Whether any root edits or fresh-shortcut relied roots are currently staged for the next
+    /// commit transaction ([`Plain::has_pending_roots`]).
+    pub fn has_pending_roots(&self) -> bool {
+        self.inner.borrow().store.has_pending_roots()
+    }
+
     /// What is not yet committed, one segment per namespace, one flip (a whole store: the
     /// commit maps what is left first). From then on every put so far is read from its segment,
     /// in place; every arena chunk no get lent from is freed, and what a get lent stays lent

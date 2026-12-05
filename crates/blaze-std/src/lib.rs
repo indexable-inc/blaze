@@ -371,6 +371,7 @@ pub mod prefab;
 mod native;
 pub mod pending;
 /// RFC 6901 JSON Pointer, RFC 7396 JSON Merge Patch, and bounded JSONPath queries over `blaze_data::Value`.
+#[cfg(not(blaze_stage0_rustc))]
 pub use blaze_data::pointer;
 /// Power: the battery, and keeping the machine awake.
 pub mod power;
@@ -997,7 +998,7 @@ pub mod test {
     pub use crate::simtest::{BUDGET, Outcome, seeded};
     /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
     /// on the other (test_asserts.rs).
-    pub use crate::test_asserts::{expect_err, expect_ok};
+    pub use crate::test_asserts::{assert_err, expect_err, expect_ok};
     pub use crate::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
     /// `#[bstd::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
@@ -1338,25 +1339,4 @@ mod pod_reexport_tests {
 }
 
 #[cfg(all(test, not(blaze_stage0_rustc)))]
-mod cap_reexport_tests {
-    use crate::cap::{Erased, FixedState, Map, Set};
-
-    #[test]
-    fn bstd_cap_map_and_set_reexports() {
-        let scratch = blaze_own::Inline::<4096>::new();
-        let erased = Erased::new(&scratch);
-        with alloc = erased.handle() {
-            let mut map: Map<u32, u32, FixedState> = Map::new();
-            assert!(map.try_insert(1, 10).is_ok());
-            assert!(map.try_insert(2, 20).is_ok());
-            assert_eq!(map.get(&1), Some(&10));
-            assert_eq!(map.get(&2), Some(&20));
-            map.free();
-
-            let mut set: Set<u32, FixedState> = Set::new();
-            assert!(set.try_insert(42).is_ok());
-            assert!(set.contains(&42));
-            set.free();
-        }
-    }
-}
+mod cap_reexport_tests;

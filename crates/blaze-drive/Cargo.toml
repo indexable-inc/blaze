@@ -25,9 +25,6 @@ blaze-own.workspace = true
 blaze-id.workspace = true
 # `Hasher`: the BLAKE3 every key is. By path: the workspace entry turns on serde adapters.
 blaze-ids.workspace = true
-# `FormatError`: why a handed record is refused, named in `HeldError`. blaze-surface does not
-# re-export it. By path: the workspace entry turns on its `serde`.
-blaze-format.workspace = true
 # The UnitGraph task (unit_graph_task.rs): the resolution, the sources reader and the record.
 blaze-unit-graph.workspace = true
 # `Lock`: the one lock reader, which the UnitGraph task reads the lock's bytes with.

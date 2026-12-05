@@ -22,19 +22,19 @@
 
 use blaze_code::place::{At, PlaceError};
 use blaze_code::record::{LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, PositionField, PositionPart, Symbol};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::builder::{DataPosition, DataReloc, MemAttrs};
 use blaze_lir::{Flags, Ty};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{encode, place_resolved, read, seal};
-use blaze_tier::{Emitted, Table, TierError, TierName};
+use blaze_tier::{Emitted, TierError, TierName};
 
-use super::{Nameless, POLL_PAGE_ROOM, PollOnly, TierFn, carve_poll_page, fast, reference, table};
+use super::{Nameless, POLL_PAGE_ROOM, PollOnly, TierFn, carve_poll_page, host_arm64, reference};
 use crate::pass::DATA_ALIGN_PAST;
 use crate::tests::one;
 
-/// Both tiers, by name.
-const TIERS: [(TierName, TierFn); 2] = [(TierName::Reference, reference), (TierName::Fast, fast)];
+/// Tiers, by name.
+const TIERS: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
 
 /// The 64 bytes of the aligned row: `0..64`.
 const ROW: [u8; 64] = {
@@ -131,7 +131,7 @@ fn call(exec: &Executable, entry: u64, arg: u64) -> u64 {
 /// ALIGNMENT, RUN, the bound and THE CONTROLS (the module's documentation).
 #[test]
 fn both_tiers_place_an_aligned_row_where_its_record_asks() {
-    let machine = table().head().machine;
+    let machine = host_arm64();
     for (tier, emit) in TIERS {
         let name = tier.as_str();
         for align in [6u32, 12] {
@@ -182,7 +182,7 @@ fn both_tiers_place_an_aligned_row_where_its_record_asks() {
 /// SOURCE POSITIONS, RUN, and THE CONTROL (the module's documentation).
 #[test]
 fn both_tiers_leave_a_source_position_to_the_placer() {
-    let machine = table().head().machine;
+    let machine = host_arm64();
     for (tier, emit) in TIERS {
         let name = tier.as_str();
         for (lir_field, field, in_relro) in [

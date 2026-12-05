@@ -13,7 +13,7 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 | Tier | Defined | `impl Tier` | CLI-Wired |
 |---|---|---|---|
 | `Reference` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | yes (`native_module_compile.rs`, `run_parent.rs`) |
-| `Fast` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/compose/fast.rs` | no |
+| `Fast` | `crates/blaze-tier/src/seam.rs` | - | no |
 | `Optimized` | `crates/blaze-tier/src/seam.rs` | no | no |
 | `Optimizer` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/opt/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
 

@@ -32,7 +32,7 @@ use blaze_lir::{Flags, FloatCond, Op, Ty};
 use crate::routines::RoutinePlaces;
 use crate::tests::{ISA, emitted, one, run, sum_func};
 use crate::{Code, EmitError, Via, emit_with_routines};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 
 unsafe extern "C" {
     fn __addtf3(a: f128, b: f128) -> f128;

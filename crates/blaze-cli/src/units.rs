@@ -2814,10 +2814,10 @@ dev-dep = { path = \"../dev-dep\" }
         assert_eq!(lock_path_for("apps/sub", frame), "apps/sub/Cargo.lock");
 
         for bad in ["", "/abs/Cargo.toml", "../Cargo.toml", "apps/../Cargo.toml", "apps", "apps/Other.toml"] {
-            assert!(
-                matches!(manifest_start_dir(bad, frame), Err(CliError::Usage(_))),
-                "expected Usage error for invalid --manifest-path `{bad}`"
-            );
+            match bstd::test::expect_err(manifest_start_dir(bad, frame)) {
+                CliError::Usage(_) => {}
+                other => panic!("expected Usage error for invalid --manifest-path `{bad}`, got {other:?}"),
+            }
         }
     }
 

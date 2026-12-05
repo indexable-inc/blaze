@@ -69,7 +69,7 @@ Over a blaze from before 2026-10-28 it removes the programs with their old names
 ## The old names
 
 blaze had another name and another command before 2026-10-28, and no longer answers to either:
-[rename.md](rename.md) maps them to the new ones and says what the installer does over a blaze
+The historical rename record (`#270`) mapped them to the new ones; the installer replaces any older blaze
 from before.
 
 Building blaze itself from a checkout: [contributing.md](contributing.md).

@@ -1440,7 +1440,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 frameless leaf touching only caller-saved `X0..=X6`.
             let f: extern "C" fn(*const u64, u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -1519,7 +1519,7 @@ mod tests {
         {
             let bytes = words_to_bytes(&enc_out.words, alloc);
             let exec =
-                blaze_inproc::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 frameless leaf reading `*ptr` twice with `dmb ish`.
             let f: extern "C" fn(*const u64) -> u64 = unsafe { exec.as_fn() };
             let val: u64 = 0x1234_5678_9abc;

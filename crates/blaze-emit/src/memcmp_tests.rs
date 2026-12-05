@@ -43,7 +43,7 @@ fn compare(known: Option<u64>) -> Func<Global> {
 }
 
 /// Whether the emitted code calls `memcmp`, and the placed code.
-fn placed(func: &Func<Global>) -> (bool, blaze_inproc::exec::Executable) {
+fn placed(func: &Func<Global>) -> (bool, blaze_launch_rt::exec::Executable) {
     let code = emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     let calls = code.relocs.iter().any(|it| it.to == RelocTo::Routine(Routine::Memcmp));
     let exec = run::place_all(
@@ -92,7 +92,7 @@ fn cases(n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// Runs `exec` (of length `known`, or the length passed) on every case of `n` bytes, from
 /// starts 0..3 bytes past an 8-aligned address in each buffer.
-fn check(exec: &blaze_inproc::exec::Executable, n: usize) {
+fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
     for (a, b) in cases(n) {
         for (oa, ob) in [(0, 0), (1, 0), (0, 3), (3, 1), (7, 5)] {
             // 8-aligned buffers with room for the offset; bytes outside `n` differ, so a read

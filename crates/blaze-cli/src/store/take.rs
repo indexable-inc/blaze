@@ -2497,10 +2497,12 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                 decode_wire_segment(wire_buf.as_slice(), row.len, &mut segment, alloc).map_err(|why| TakeError::Segment { object, why: SegmentWhy::Wire(why) })?;
                 let len = segment.len();
                 let verifying = now_ns(clock);
-                let described = (len >= HEADER + blaze_cas::plain::FOOTER)
+                let Some(described) = (len >= HEADER + blaze_cas::plain::FOOTER)
                     .then(|| blaze_cas::plain::describe(&segment[..HEADER], &segment[len - blaze_cas::plain::FOOTER..], u64::try_from(len).unwrap_or(u64::MAX)))
                     .flatten()
-                    .ok_or(TakeError::Segment { object, why: SegmentWhy::NotItsRow })?;
+                else {
+                    return Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow });
+                };
                 taken.verify_ns = taken.verify_ns.saturating_add(now_ns(clock).saturating_sub(verifying));
                 if described.digest != row.segment || described.count != row.count || described.index_at != row.index_at || described.namespace != Namespace::PUBLIC {
                     return Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow });
@@ -3462,7 +3464,10 @@ mod pipeline_tests {
             None,
             TakePlant::NONE,
         );
-        assert!(matches!(wrong_root, Err(TakeError::WorkspaceBaseInvalid { .. })));
+        match bstd::test::expect_err(wrong_root) {
+            TakeError::WorkspaceBaseInvalid { .. } => {}
+            other => panic!("expected WorkspaceBaseInvalid, got {other:?}"),
+        }
         assert!(bad_lent.root_named(WorkspaceBaseRoot::of(&set_id).as_str()).is_none(), "refused ws base left no root");
     }
 
@@ -3597,7 +3602,10 @@ mod pipeline_tests {
             None,
             TakePlant::NONE,
         );
-        assert!(matches!(err_cert, Err(TakeError::ReceiptInvalid { .. })));
+        match bstd::test::expect_err(err_cert) {
+            TakeError::ReceiptInvalid { .. } => {}
+            other => panic!("expected ReceiptInvalid, got {other:?}"),
+        }
         assert_eq!(wrong_cert_lent.pointed(TestIndex::TAG, &dev_ptr).expect("no ptr"), None);
 
         // 4. CONTROL B: forged remote set carrying a `Slot::Fail` BZTR record is refused BEFORE
@@ -3646,7 +3654,10 @@ mod pipeline_tests {
             None,
             TakePlant::NONE,
         );
-        assert!(matches!(err_fail, Err(TakeError::ReceiptInvalid { .. })));
+        match bstd::test::expect_err(err_fail) {
+            TakeError::ReceiptInvalid { .. } => {}
+            other => panic!("expected ReceiptInvalid, got {other:?}"),
+        }
         assert_eq!(forged_lent.pointed(TestIndex::TAG, &dev_ptr).expect("no ptr on fail"), None);
         assert!(forged_lent.get(&fail_key).expect("no fail put").is_none());
     }

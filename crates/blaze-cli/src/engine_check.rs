@@ -954,8 +954,8 @@ mod linux_sysroot_defer_tests {
         assert!(!should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", false));
         assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", false));
         assert!(should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", true));
-        // `pins/clang.json` pins `null` for x86_64-unknown-linux-gnu (no Linux x86_64 sysroot yet).
-        assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
+        // `pins/clang.json` pins `linux-host` for x86_64-unknown-linux-gnu.
+        assert!(should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
         assert!(!should_resolve_linux_sysroot("aarch64-apple-darwin", true));
     }
 }
@@ -16442,26 +16442,30 @@ mod r4_tests {
         assert!(matches!(bin_scope, CheckScope::Test { packages: &["pkg"], bin: Some("tool"), bin_roots: &["pkg/src/bin/tool.rs"] }));
 
         // Refused by name when target does not exist (Rule 3).
-        let err_test = resolve_test_target_selection(
+        match bstd::test::expect_err(resolve_test_target_selection(
             &cx,
             &root,
             pkg_select,
             TestTargetFilter { lib: false, doc: false, tests: &["nonexistent"], bins: &[] },
             &frame,
-        )
-        .expect_err("missing --test must fail");
-        assert!(std::format!("{err_test}").contains("nonexistent"), "{err_test}");
+        )) {
+            crate::CliError::Usage(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
+            crate::CliError::UsageText(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
+            other => panic!("expected Usage/UsageText containing nonexistent, got {other}"),
+        }
 
         let binonly_select = crate::run_package::Select { test_packages: &["binonly"], ..crate::run_package::Select::NONE };
-        let err_lib = resolve_test_target_selection(
+        match bstd::test::expect_err(resolve_test_target_selection(
             &cx,
             &root,
             binonly_select,
             TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] },
             &frame,
-        )
-        .expect_err("--lib on bin-only package must fail");
-        assert!(std::format!("{err_lib}").contains("--lib"), "{err_lib}");
+        )) {
+            crate::CliError::Usage(msg) => assert!(msg.contains("--lib"), "{msg}"),
+            crate::CliError::UsageText(msg) => assert!(msg.contains("--lib"), "{msg}"),
+            other => panic!("expected Usage/UsageText containing --lib, got {other}"),
+        }
 
         // Checking `--lib` or `--test it_ok` skips `tests/it_broken.rs` (0 errors).
         let (lib_errors, _) = run_check(

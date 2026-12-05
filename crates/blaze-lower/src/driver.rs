@@ -354,7 +354,7 @@ pub struct BodyOut<'a> {
     /// Whether the macro that produced this expansion is defined in a crate other than the
     /// body's own crate: rustc warns (`semicolon_in_expressions_from_non_local_macros`) on a
     /// single trailing `;` in expression position from another crate's macro, while denying
-    /// (`semicolon_in_expressions_from_macros`) one from the crate's own (docs/support.md).
+    /// (`semicolon_in_expressions_from_macros`) one from the crate's own.
     pub non_local: bool,
 }
 

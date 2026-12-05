@@ -190,7 +190,6 @@ pub enum DaemonOutcome {
 /// call [`Boot::into_runtime_token`]. When the launcher parent spawns the detached child, `Boot`
 /// is linearly consumed inside [`DaemonTransition::SpawnedParent`], preventing the parent from
 /// mutating environment state or starting worker threads after detachment.
-#[blaze::linear]
 #[blaze::capability]
 #[must_use = "handle ContinueAsChild(boot) by consuming the returned Boot, or exit on SpawnedParent"]
 #[derive(Debug)]

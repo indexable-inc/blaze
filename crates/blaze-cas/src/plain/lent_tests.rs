@@ -593,20 +593,20 @@ mod batch_crc_and_presorted_tests {
 
         // Reject non-multiple-of-32 bytes and unsorted/duplicate bytes cleanly.
         let bad_beside = beside_key(make_key("bad owner", 1));
-        assert!(fast_lent.index_beside_presorted(bad_beside, &[1u8; 31], record_crc(&bad_beside.0, index_tag, &[1u8; 31])).is_err());
+        bstd::test::assert_err(fast_lent.index_beside_presorted(bad_beside, &[1u8; 31], record_crc(&bad_beside.0, index_tag, &[1u8; 31])));
         let dup_key = make_key("dup", 1);
         let mut dup_bytes: OwnVec<u8, _> = OwnVec::with_capacity_in(64, &frame);
         dup_bytes.extend_from_slice(&dup_key.0.0);
         dup_bytes.extend_from_slice(&dup_key.0.0);
-        assert!(fast_lent.index_beside_presorted(bad_beside, &dup_bytes, record_crc(&bad_beside.0, index_tag, &dup_bytes)).is_err());
+        bstd::test::assert_err(fast_lent.index_beside_presorted(bad_beside, &dup_bytes, record_crc(&bad_beside.0, index_tag, &dup_bytes)));
 
         // `TwoValues` conflict against already-committed beside index is refused cleanly.
         let clash_beside = expected_beside[2];
         let alt_key = make_key("alt child", 999);
         let alt_bytes = &alt_key.0.0[..];
         let alt_crc = record_crc(&clash_beside.0, index_tag, alt_bytes);
-        assert!(fast_lent.index_beside_presorted(clash_beside, alt_bytes, alt_crc).is_err());
-        assert!(fast_lent.index_beside_presorted_batch_par(&[(clash_beside, alt_bytes, alt_crc)], &shuffled).is_err());
+        bstd::test::assert_err(fast_lent.index_beside_presorted(clash_beside, alt_bytes, alt_crc));
+        bstd::test::assert_err(fast_lent.index_beside_presorted_batch_par(&[(clash_beside, alt_bytes, alt_crc)], &shuffled));
     }
 
     #[test]

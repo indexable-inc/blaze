@@ -2378,7 +2378,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_f32(alloc);
-        let exec = blaze_inproc::exec::Executable::new(&code, 0)
+        let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 f32 kernel must succeed");
         type GemmF32Fn = extern "C" fn(*mut f32, *const f32, *const f32, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmF32Fn`'s C ABI,
@@ -2456,7 +2456,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_f64(alloc);
-        let exec = blaze_inproc::exec::Executable::new(&code, 0)
+        let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 f64 kernel must succeed");
         type GemmF64Fn = extern "C" fn(*mut f64, *const f64, *const f64, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2+F64F64 machine code matching `GemmF64Fn`'s C ABI,
@@ -2528,7 +2528,7 @@ mod tests {
         }
 
         let code = emit_sme2_gemm_i8_i32(blaze_own::testing::heap().alloc());
-        let exec = blaze_inproc::exec::Executable::new(&code, 0)
+        let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 i8->i32 SMOPA kernel must succeed");
         type GemmI8Fn = extern "C" fn(*mut i32, *const i8, *const i8, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmI8Fn`'s C ABI,
@@ -2593,7 +2593,7 @@ mod tests {
         }
 
         let code = emit_sme2_gemm_u8_u32(blaze_own::testing::heap().alloc());
-        let exec = blaze_inproc::exec::Executable::new(&code, 0)
+        let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 u8->u32 UMOPA kernel must succeed");
         type GemmU8Fn = extern "C" fn(*mut u32, *const u8, *const u8, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmU8Fn`'s C ABI,

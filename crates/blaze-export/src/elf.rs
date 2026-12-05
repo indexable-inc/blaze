@@ -148,12 +148,15 @@ const PT_INTERP: u32 = 3;
 const PT_NOTE: u32 = 4;
 const PT_PHDR: u32 = 6;
 pub(crate) const PT_TLS: u32 = 7;
-/// AArch64 ELF TLS Variant I layout for the main executable's per-thread `ROOT` pointer:
+/// AArch64 ELF TLS Variant I layout for the main executable's per-thread `ROOT` slots:
 /// TCB is 16 bytes at `tpidr_el0`, so with `p_align = 16` and `p_vaddr % p_align == 0`, both
 /// glibc and musl place byte 0 of `PT_TLS` at `tpidr_el0 + align_up(16, 16) = tpidr_el0 + 16`.
+/// Reserves [`blaze_code::tls::ELF_TLS_ROOT_MEMSZ`] (16 bytes = 2 slots): slot 0 (`+0..+8`) is
+/// this executable's own indexed-TLS table pointer; slot 1 (`+8..+16`) is the hosted JIT run's
+/// table pointer (`blaze-launcher` / `blaze-ladder`).
 pub(crate) const TLS_ROOT_ALIGN: u64 = 16;
 pub(crate) const TLS_ROOT_OFFSET: u64 = 16;
-pub(crate) const TLS_ROOT_MEMSZ: u64 = 8;
+pub(crate) const TLS_ROOT_MEMSZ: u64 = blaze_code::tls::ELF_TLS_ROOT_MEMSZ;
 /// `.eh_frame_hdr`, which glibc's and libgcc's unwinders find through `dl_iterate_phdr`.
 pub(crate) const PT_GNU_EH_FRAME: u32 = 0x6474_E550;
 pub(crate) const PT_GNU_STACK: u32 = 0x6474_E551;

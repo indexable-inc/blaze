@@ -75,7 +75,6 @@ blaze-hash	113
 blaze-hex	12
 blaze-http	35
 blaze-ids	89
-blaze-inproc	69
 blaze-int	6
 blaze-item-merkle	1
 blaze-keyed	678
@@ -129,7 +128,6 @@ blaze-sql	4
 blaze-ssh	8
 blaze-state	3
 blaze-std	700
-blaze-store-check	15
 blaze-surface	73
 blaze-swiss	13
 blaze-sys	595

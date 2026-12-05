@@ -14,7 +14,7 @@ Click anywhere (or press `Space`, `→`, `←`, or `1`–`7`) to step through. C
 ## Re-emit WGSL & Metal Shaders from Rust via Blaze
 
 ```bash
-./site/v0.2/emit-shaders.sh
+blaze test --manifest-path apps/Cargo.toml -p blaze-v02-shaders
 ```
 
 This runs `blaze test --manifest-path apps/Cargo.toml -p blaze-v02-shaders` (`#![no_std]` library using `gpu::emit::emit_wgsl_pipeline` + `gpu::emit::emit_msl`) to verify the generated shaders:

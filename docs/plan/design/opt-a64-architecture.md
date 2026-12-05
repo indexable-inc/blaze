@@ -35,7 +35,7 @@ All four V3 architectural pillars are built, wired end-to-end, and verified on A
 
 - **Mid-end (`crates/blaze-lir/src/simplify/egraph.rs`)**: `opt_optimize_fixpoint` repeats loop analysis, a PGO × loop-depth × register-headroom inliner, the dominator-scoped acyclic e-graph (`aegraph_optimize`: GVN, commutative canonicalization, algebraic identities, constant folding, `materialize_strength_reduction`, `hoist_loop_invariants`) and a chordal-SSA pressure estimate until a fixed point; `crates/blaze-emit/src/opt/mod.rs` runs it before `misel`. `plan_ssa_regalloc` and `plan_opportunistic_inlining` are built, not wired (tests alone call them; the allocator is `mra.rs`).
 - **Cross-function (`crates/blaze-lir/src/lto.rs`, `pgo.rs`, `summary.rs`)**: bottom-up Tarjan SCC inlining, decayed `BPG1` profiles, and PGO-guided speculative devirtualization of `CallIndirect` (`simplify/devirt.rs`, called from `lto.rs`).
-- **Tier (`TierName::Optimizer`, `crates/blaze-tier/src/seam.rs`)**: `blaze_tier::optimizing_tier` (`route.rs`) picks `Optimizer` on AArch64 and x86-64 unless a function has `asm!`, target intrinsics or non-base features. Run-time tier-up from `Fast` stencils to `Optimizer` is not built: `optimizing_tier` is called by tests alone, and the `JitPool` tier-up trampolines (`crates/blaze-inproc/src/exec.rs`) have no caller outside blaze-inproc.
+- **Tier (`TierName::Optimizer`, `crates/blaze-tier/src/seam.rs`)**: `blaze_tier::optimizing_tier` (`route.rs`) picks `Optimizer` on AArch64 and x86-64 unless a function has `asm!`, target intrinsics or non-base features. In-process one-shot W^X execution lives in `crates/blaze-launch-rt/src/exec.rs`.
 
 ## Verified Results (Apple M5 Max, 1 P-Core, `MB/s/core`)
 

@@ -13,7 +13,7 @@ refuses a `sorry` anywhere, and requires each theorem here to exist and to rest 
 [formal-verification.md](design/formal-verification.md) ("The trusted base"). A change to this file
 in a pull request is a theorem added, restated or dropped.
 
-229 theorems: 216 in `lean`, 13 in `lean/analysis`.
+230 theorems: 217 in `lean`, 13 in `lean/analysis`.
 
 ## E3
 
@@ -2056,7 +2056,7 @@ theorem verifyAarch64Blob_rejects_mrs (words : List (BitVec 32)) (policy : Verif
 ```lean
 theorem verifyAarch64Blob_rejects_unguarded_indirect (words : List (BitVec 32)) (policy : VerifyPolicy)
     (i : Nat) (hi : i < words.length) (inst : ArmInst)
-    (hdec : decode words[i] = some inst) (hforb : isForbiddenInst inst = true) :
+    (hdec : decode words[i] = some inst) (hforb : isForbiddenInstAt words i inst = true) :
     verifyAarch64Blob words policy = false
 ```
 
@@ -2074,43 +2074,52 @@ theorem verifyAarch64Blob_entry_hardening (words : List (BitVec 32)) (policy : V
 
 ```lean
 theorem verifyAarch64Blob_speculative_slice_isolation
-    (words : List (BitVec 32)) (policy : VerifyPolicy)
-    (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+    (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
+    (basePc hostRetPc hostcallBase base mask len : BitVec 64) (k : Nat)
     (hk : k < 64)
     (hmask : mask = ((1#64 : BitVec 64) <<< k) - 1#64)
     (hbound : base.toNat + 2 ^ k ≤ 2 ^ 64)
     (hlen_pos : 0 < len.toNat) (hlen_le : len.toNat ≤ 2 ^ k)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (st0 : VeriSpecState)
     (hcode0 : st0.arch.code = loadCode basePc words)
     (hpc0 : st0.arch.pc = basePc)
+    (hhcBase0 : readGpr st0.arch HOSTCALL_TABLE_REG = hostcallBase)
     (hbase0 : readGpr st0.arch SLICE_BASE_REG = base)
     (hmask0 : readGpr st0.arch SLICE_MASK_REG = mask)
     (hlen0 : readGpr st0.arch SLICE_LEN_REG = len)
     (hlr0 : readGpr st0.arch LR_REG = hostRetPc)
     (htrace0 : st0.memTrace = [])
     (hexec0 : st0.execWords = [])
+    (hhcTrace0 : st0.hostcallTrace = [])
     (mispredicts : List Bool) (stEnd : VeriSpecState)
-    (hrun : stepsVeriSpec mispredicts st0 = some stEnd) :
+    (hrun : stepsVeriSpec hostcalls mispredicts st0 = some stEnd) :
     (∀ w, w ∈ stEnd.execWords →
       isSvcWord w = false ∧ isMrsWord w = false ∧
-      ∃ inst, decode w = some inst ∧ isForbiddenInst inst = false) ∧
+      ∃ inst, decode w = some inst ∧
+        (isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG)) ∧
     (∀ addr, addr ∈ stEnd.memTrace →
       base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
+    (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, tgt = hostcalls slot) ∧
+    readGpr stEnd.arch HOSTCALL_TABLE_REG = hostcallBase ∧
     readGpr stEnd.arch SLICE_BASE_REG = base ∧
     readGpr stEnd.arch SLICE_MASK_REG = mask ∧
     readGpr stEnd.arch SLICE_LEN_REG = len ∧
-    readGpr stEnd.arch LR_REG = hostRetPc
+    (readGpr stEnd.arch LR_REG = hostRetPc ∨ stEnd.arch.code stEnd.arch.pc = none)
 ```
 
 **`BlazeAarch64.verifyAarch64Blob_terminates`** (`BlazeAarch64.BinaryVerifier`, `lean`): Zero-TCB termination: any raw AArch64 blob accepted by verifyAarch64Blob halts in at most F0 * (words.length + 2) + words.length + 2 steps with zero infinite loops.
 
 ```lean
 theorem verifyAarch64Blob_terminates
-    (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
     (basePc hostRetPc : BitVec 64)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (s0 : ArmState)
     (hcode0 : s0.code = loadCode basePc words)
@@ -2119,25 +2128,28 @@ theorem verifyAarch64Blob_terminates
     (hfuel0 : 0 ≤ (readGpr s0 FUEL_REG).toInt) :
     ∃ steps sEnd,
       steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
-      stepsArch steps s0 = some sEnd ∧
-      stepArch sEnd = none
+      stepsVeriArch hostcalls steps s0 = some sEnd ∧
+      stepVeriArch hostcalls sEnd = none
 ```
 
 **`BlazeAarch64.verifyAarch64Blob_sound`** (`BlazeAarch64.BinaryVerifier`, `lean`): Master zero-TCB soundness theorem: any raw 32-bit AArch64 blob accepted by verifyAarch64Blob guarantees policy entry hardening, zero forbidden instructions, architectural and speculative [x26, x26 + 2^k) memory isolation, and bounded termination regardless of how the binary was produced.
 
 ```lean
 theorem verifyAarch64Blob_sound
-    (words : List (BitVec 32)) (policy : VerifyPolicy)
-    (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+    (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
+    (basePc hostRetPc hostcallBase base mask len : BitVec 64) (k : Nat)
     (hk : k < 64)
     (hmask : mask = ((1#64 : BitVec 64) <<< k) - 1#64)
     (hbound : base.toNat + 2 ^ k ≤ 2 ^ 64)
     (hlen_pos : 0 < len.toNat) (hlen_le : len.toNat ≤ 2 ^ k)
     (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
+      hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (s0 : ArmState)
     (hcode0 : s0.code = loadCode basePc words)
     (hpc0 : s0.pc = basePc)
+    (hhcBase0 : readGpr s0 HOSTCALL_TABLE_REG = hostcallBase)
     (hbase0 : readGpr s0 SLICE_BASE_REG = base)
     (hmask0 : readGpr s0 SLICE_MASK_REG = mask)
     (hlen0 : readGpr s0 SLICE_LEN_REG = len)
@@ -2147,23 +2159,26 @@ theorem verifyAarch64Blob_sound
     ((policy = .slh → ∃ w0, words[0]? = some w0 ∧ decode w0 = some .btiC) ∧
      (policy = .strict → ∃ w0 w1, words[0]? = some w0 ∧ words[1]? = some w1 ∧
        decode w0 = some .btiC ∧ decode w1 = some (.msrSsbs false))) ∧
-    -- (b) Architectural & speculative slice isolation + zero forbidden instructions
+    -- (b) Architectural & speculative slice isolation + zero forbidden instructions + verified x23 hostcalls
     (∀ (mispredicts : List Bool) (stEnd : VeriSpecState),
-      stepsVeriSpec mispredicts ⟨s0, false, false, [], []⟩ = some stEnd →
+      stepsVeriSpec hostcalls mispredicts ⟨s0, false, false, [], [], []⟩ = some stEnd →
         (∀ w, w ∈ stEnd.execWords →
           isSvcWord w = false ∧ isMrsWord w = false ∧
-          ∃ inst, decode w = some inst ∧ isForbiddenInst inst = false) ∧
+          ∃ inst, decode w = some inst ∧
+            (isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG)) ∧
         (∀ addr, addr ∈ stEnd.memTrace →
           base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
+        (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, tgt = hostcalls slot) ∧
+        readGpr stEnd.arch HOSTCALL_TABLE_REG = hostcallBase ∧
         readGpr stEnd.arch SLICE_BASE_REG = base ∧
         readGpr stEnd.arch SLICE_MASK_REG = mask ∧
         readGpr stEnd.arch SLICE_LEN_REG = len ∧
-        readGpr stEnd.arch LR_REG = hostRetPc) ∧
+        (readGpr stEnd.arch LR_REG = hostRetPc ∨ stEnd.arch.code stEnd.arch.pc = none)) ∧
     -- (c) Guaranteed termination in bounded steps (zero infinite loops)
     (∃ steps sEnd,
       steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
-      stepsArch steps s0 = some sEnd ∧
-      stepArch sEnd = none)
+      stepsVeriArch hostcalls steps s0 = some sEnd ∧
+      stepVeriArch hostcalls sEnd = none)
 ```
 
 **`BlazeAarch64.verifyAarch64Blob_witness_accepts`** (`BlazeAarch64.BinaryVerifier`, `lean`): Positive non-vacuity witness: a complete 14-word strict-hardened loop with BTI c, MSR SSBS #0, SLH load, power-of-two masked store, fuel-metered backedge, RET, and BRK passes verifyAarch64Blob under Strict.
@@ -2173,7 +2188,14 @@ theorem verifyAarch64Blob_witness_accepts :
     verifyAarch64Blob tenantVerifiedLoop .strict = true
 ```
 
-**`BlazeAarch64.verifyAarch64Blob_witness_rejects_planted_bugs`** (`BlazeAarch64.BinaryVerifier`, `lean`): Planted-bug negative controls: verifyAarch64Blob rejects SVC #0, MRS CNTVCT_EL0, raw BR, unguarded tenant LDR, and unmetered infinite loop B .
+**`BlazeAarch64.verifyAarch64Blob_hostcall_trampoline_accepts`** (`BlazeAarch64.BinaryVerifier`, `lean`): Positive witness: a strict-hardened blob dispatching a verified x23 hostcall trampoline (ldr x16, [x23, #8]; blr x16) passes verifyAarch64Blob under Strict.
+
+```lean
+theorem verifyAarch64Blob_hostcall_trampoline_accepts :
+    verifyAarch64Blob tenantVerifiedHostcall .strict = true
+```
+
+**`BlazeAarch64.verifyAarch64Blob_witness_rejects_planted_bugs`** (`BlazeAarch64.BinaryVerifier`, `lean`): Planted-bug negative controls: verifyAarch64Blob rejects SVC #0, MRS CNTVCT_EL0, raw BR, unguarded tenant LDR, unmetered loop B ., unguarded BLR, wrong-base hostcall load, guard-bypass branch into BLR, and clobbering x23.
 
 ```lean
 theorem verifyAarch64Blob_witness_rejects_planted_bugs :
@@ -2181,7 +2203,12 @@ theorem verifyAarch64Blob_witness_rejects_planted_bugs :
     verifyAarch64Blob [0xD53BE040#32] .basic = false ∧
     verifyAarch64Blob [encBr 0#5] .basic = false ∧
     verifyAarch64Blob [encLdrReg64 0#5 SLICE_BASE_REG 1#5] .basic = false ∧
-    verifyAarch64Blob [encB 0#26] .basic = false
+    verifyAarch64Blob [encB 0#26] .basic = false ∧
+    verifyAarch64Blob [encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
+    verifyAarch64Blob [encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 0#12, encBlr 0#5] .basic = false ∧
+    verifyAarch64Blob [encLdrImm64 HOSTCALL_SCRATCH_REG 0#5 0#12, encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
+    verifyAarch64Blob [encB 2#26, encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 0#12, encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
+    verifyAarch64Blob [encAddImm HOSTCALL_TABLE_REG HOSTCALL_TABLE_REG 8#12 false] .basic = false
 ```
 
 **`BlazeAarch64.export_constants_match_verified_isa`** (`BlazeAarch64.ExportConstants`, `lean`): Single-source consistency: every exported Rust 32-bit security word, pinned ABI register index, and verifier opcode mask matches the verified Armv8-A encoder and decoder universally.
@@ -2196,9 +2223,11 @@ theorem export_constants_match_verified_isa :
     (encMsrSsbs false = 0xD503403F#32 ∧ decode (encMsrSsbs false) = some (.msrSsbs false)) ∧
     (encMsrSsbs true  = 0xD503413F#32 ∧ decode (encMsrSsbs true)  = some (.msrSsbs true)) ∧
     (encRet           = 0xD65F03C0#32 ∧ decode encRet           = some (.ret LR_REG)) ∧
+    (HOSTCALL_BLR_WORD = 0xD63F0200#32 ∧ decode HOSTCALL_BLR_WORD = some (.blr HOSTCALL_SCRATCH_REG)) ∧
     -- Pinned serverless ABI register indices
     (FUEL_REG.toNat = 27 ∧ SLICE_BASE_REG.toNat = 26 ∧
      SLICE_MASK_REG.toNat = 25 ∧ SLICE_LEN_REG.toNat = 24 ∧
+     HOSTCALL_TABLE_REG.toNat = 23 ∧ HOSTCALL_SCRATCH_REG.toNat = 16 ∧
      FP_REG.toNat = 29 ∧ LR_REG.toNat = 30 ∧ SP_REG.toNat = 31 ∧ XZR.toNat = 31) ∧
     -- Universal mask consistency for every verifier-checked instruction family
     (∀ imm16, (encBrk imm16 &&& BRK_MASK) = BRK_BITS) ∧
@@ -2207,5 +2236,12 @@ theorem export_constants_match_verified_isa :
     (∀ rd rn imm12, (encSubsImm rd rn imm12 false &&& SUBS_IMM_MASK) = SUBS_IMM_BITS) ∧
     (∀ rd rn rm, (encAndReg rd rn rm &&& AND_REG_MASK) = AND_REG_BITS) ∧
     (∀ rt rn rm, (encLdrReg64 rt rn rm &&& LDR_REG64_MASK) = LDR_REG64_BITS) ∧
-    (∀ rt rn rm, (encStrReg64 rt rn rm &&& STR_REG64_MASK) = STR_REG64_BITS)
+    (∀ rt rn rm, (encStrReg64 rt rn rm &&& STR_REG64_MASK) = STR_REG64_BITS) ∧
+    (∀ rt rn imm12, (encLdrImm64 rt rn imm12 &&& LDR_IMM64_MASK) = LDR_IMM64_BITS) ∧
+    (∀ rt rn imm12, (encStrImm64 rt rn imm12 &&& STR_IMM64_MASK) = STR_IMM64_BITS) ∧
+    (∀ imm12, (encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG imm12 &&& HOSTCALL_LDR_MASK) = HOSTCALL_LDR_BITS) ∧
+    (∀ rn, (encBr rn &&& BR_MASK) = BR_BITS) ∧
+    (∀ rn, (encBlr rn &&& BLR_MASK) = BLR_BITS) ∧
+    (∀ imm26, (encBl imm26 &&& BL_MASK) = BL_BITS) ∧
+    (∀ rn, (encRetReg rn &&& RET_MASK) = RET_BITS)
 ```

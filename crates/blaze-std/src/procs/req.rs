@@ -671,7 +671,14 @@ mod tests {
                     }),
                 )
                 .expect("handler perform missing");
-            assert_eq!(missing, Err(ProcsReqError::NotFound));
+            match missing {
+                Err(ProcsReqError::NotFound) => {}
+                Err(other) => panic!("expected NotFound, got {other:?}"),
+                Ok(child) => {
+                    _ = cx.run("bstd.procs.cleanup_unexpected", &mut handler, child.wait_exit());
+                    panic!("expected NotFound for missing program");
+                }
+            }
 
             // 4. Driving SpawnAndWaitMachine over ProcsReq through Cx::drive_machine.
             let machine = SpawnAndWaitMachine::Init {

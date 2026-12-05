@@ -23,7 +23,7 @@
 use core::alloc::Allocator;
 
 use blaze_emit::{Code, Isa, Os, emit};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv};
 use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};

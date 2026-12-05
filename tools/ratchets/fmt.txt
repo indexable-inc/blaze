@@ -99,7 +99,6 @@ blaze-http	32	5	80	191	147
 blaze-id	3	1	3	1	27
 blaze-ids	2	8	8	10	39
 blaze-impls	3	0	10	9	17
-blaze-inproc	0	0	9	42	0
 blaze-int	2	0	5	4	7
 blaze-item-merkle	1	0	21	7	4
 blaze-json	5	2	19	12	27
@@ -116,7 +115,6 @@ blaze-lint-defs	4	1	16	14	17
 blaze-lir	23	0	385	184	114
 blaze-lower	8	1	139	108	47
 blaze-machine	7	0	56	96	45
-blaze-macro-run	9	0	33	47	39
 blaze-manifest	16	4	30	50	76
 blaze-math	0	0	12	6	0
 blaze-mcp	0	2	0	0	7
@@ -149,7 +147,6 @@ blaze-report	8	0	80	62	44
 blaze-rng	0	0	1	0	0
 blaze-roots	0	1	25	0	3
 blaze-run	35	0	250	271	165
-blaze-rungs	2	0	5	3	7
 blaze-scope	47	1	381	626	183
 blaze-screen	1	0	63	133	166
 blaze-script	6	2	41	243	26
@@ -169,7 +166,6 @@ blaze-sqlite	11	1	11	46	47
 blaze-ssh	0	0	12	0	0
 blaze-state	6	24	44	48	103
 blaze-std	212	157	788	1098	1681
-blaze-store-check	4	1	7	10	21
 blaze-surface	15	6	163	45	82
 blaze-swiss	1	3	7	6	16
 blaze-sys	20	1	273	55	70

@@ -473,10 +473,10 @@ impl ComputeSessionDriver {
     /// over `transport`.
     pub fn join_peer_in<'id, T, B, V, A>(
         &mut self,
-        cluster: &mut ComputeCluster<'id>,
+        #[blaze::consumes] cluster: &mut ComputeCluster<'id>,
         now_ms: u64,
         desc: PeerDescriptor,
-        transport: &mut T,
+        #[blaze::consumes] transport: &mut T,
         blobs: &B,
         verifier: &V,
         alloc: &BrandedAlloc<'id, A>,
@@ -565,10 +565,10 @@ impl ComputeSessionDriver {
     /// or typed terminal failure within [`DriverConfig::max_ticks`] bounded ticks.
     pub fn run_wave_in<'id, T, B, V, A>(
         &mut self,
-        cluster: &mut ComputeCluster<'id>,
+        #[blaze::consumes] cluster: &mut ComputeCluster<'id>,
         start_ms: u64,
-        tasks: UnmanagedVec<'id, TaskSubmission<'id>>,
-        transport: &mut T,
+        #[blaze::consumes] tasks: UnmanagedVec<'id, TaskSubmission<'id>>,
+        #[blaze::consumes] transport: &mut T,
         blobs: &B,
         verifier: &V,
         alloc: &BrandedAlloc<'id, A>,
@@ -1887,6 +1887,17 @@ mod tests {
         TaskSubmission { spec, required_blobs: blobs }
     }
 
+    fn push_submission<'id, A: Allocator>(
+        tasks: &mut UnmanagedVec<'id, TaskSubmission<'id>>,
+        sub: TaskSubmission<'id>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) {
+        if let Err(refused) = tasks.try_push(alloc, sub) {
+            refused.value.drop_with(alloc);
+            panic!("push_submission failed: {:?}", refused.why);
+        }
+    }
+
     #[test]
     fn full_wave_heterogeneous_peers_deterministic_zero_dup_blobs_zero_leaks() {
         let counting = Counting::new(TestHeap);
@@ -1993,8 +2004,7 @@ mod tests {
                 &[b0, b1, b2],
             ];
             for (spec, req) in wave1_specs.iter().zip(wave1_req.iter()) {
-                let push_res = wave1.try_push(&alloc, build_submission(*spec, req, &alloc));
-                assert!(push_res.is_ok());
+                push_submission(&mut wave1, build_submission(*spec, req, &alloc), &alloc);
             }
 
             let wave1_stats = driver.run_wave_in(
@@ -2039,8 +2049,7 @@ mod tests {
             assert_eq!(wave2.try_reserve(&alloc, wave2_specs.len()), Ok(()));
             let wave2_req: [&[Digest]; 3] = [&[b0, b1], &[b1, b2], &[b0, b3]];
             for (spec, req) in wave2_specs.iter().zip(wave2_req.iter()) {
-                let push_res = wave2.try_push(&alloc, build_submission(*spec, req, &alloc));
-                assert!(push_res.is_ok());
+                push_submission(&mut wave2, build_submission(*spec, req, &alloc), &alloc);
             }
 
             let wave2_stats = driver.run_wave_in(
@@ -2189,7 +2198,7 @@ mod tests {
 
                 let spec = make_task_spec(TaskKind::OptScc, 1_000, b0, policy);
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
+                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2345,8 +2354,8 @@ mod tests {
                 let t1 = make_task_spec(TaskKind::Bzir01, 900, b0, policy);
                 let t2 = make_task_spec(TaskKind::Bodies, 700, b1, policy);
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(&alloc, build_submission(t1, &[b0], &alloc)).is_ok());
-                assert!(tasks.try_push(&alloc, build_submission(t2, &[b1], &alloc)).is_ok());
+                push_submission(&mut tasks, build_submission(t1, &[b0], &alloc), &alloc);
+                push_submission(&mut tasks, build_submission(t2, &[b1], &alloc), &alloc);
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2477,7 +2486,7 @@ mod tests {
                 );
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
+                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2566,7 +2575,7 @@ mod tests {
                 }
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
+                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2680,7 +2689,7 @@ mod tests {
                 );
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
+                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2758,7 +2767,7 @@ mod tests {
                 );
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
+                push_submission(&mut tasks, build_submission(spec, &[b0], &alloc), &alloc);
 
                 let res = driver.run_wave_in(
                     &mut cluster,
