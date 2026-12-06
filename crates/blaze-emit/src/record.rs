@@ -13,7 +13,7 @@ use core::fmt;
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Target, TrapRow, TrapSource, Word};
 use blaze_lir::Verified;
 use blaze_lir::legalize::LegalizeError;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, LinearGuard};
 use blaze_tier::{Emitted, Reloc, RelocKind};
 
 use crate::routines::{Called, RoutinePlaces};
@@ -131,7 +131,8 @@ pub(crate) fn emit_record_sourced<'a>(
         Some(owned) => owned.view(),
     };
     let mut out = Code::new_in(alloc);
-    let mut form = Form::new_in(alloc);
+    let mut guarded_form = LinearGuard::new(Form::new_in(alloc), Form::free);
+    let form = &mut *guarded_form;
     pass::run(
         func,
         &[],
@@ -141,7 +142,7 @@ pub(crate) fn emit_record_sourced<'a>(
         &mut out.fixups,
         &mut out.relocs,
         &mut out.positions,
-        Some(&mut form),
+        Some(form),
         pass::Reach::Islands,
         alloc,
     )
@@ -153,7 +154,7 @@ pub(crate) fn emit_record_sourced<'a>(
     let mut record = Emitted::new_in(alloc);
     record.code.extend_from_slice(&out.bytes);
     record.relro.extend_from_slice(&form.relro);
-    record.position_slots = form.positions;
+    core::mem::swap(&mut record.position_slots, &mut form.positions);
     // What each part asks of its placement: the most its data rows' alignments (pass/sites.rs).
     record.code_align = form.code_align;
     record.relro_align = form.relro_align;

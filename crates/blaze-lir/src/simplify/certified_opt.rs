@@ -82,10 +82,15 @@ pub fn optimize_and_certify<'a, A: Allocator + Copy>(
     lir_alloc: A,
     cert_alloc: Alloc<'a>,
 ) -> Result<CertifiedOptVerdict<'a, A>, SimplifyError> {
-    let mut raw_proofs: Vec<ParamProof, A> = Vec::with_capacity_in(proofs.len(), lir_alloc);
+    let scratch_allocator = blaze_own::Erased::new(lir_alloc);
+    let scratch_alloc = scratch_allocator.handle();
+    let mut raw_proofs = blaze_own::LinearGuard::new(
+        with alloc = scratch_alloc { blaze_own::cap::Vec::with_capacity(proofs.len()) },
+        move |v: blaze_own::cap::Vec<ParamProof>| with alloc = scratch_alloc { v.free() },
+    );
     for certified in proofs {
         let param_proof = certified.param_proof();
-        raw_proofs.push(param_proof);
+        with alloc = scratch_alloc { raw_proofs.push(param_proof) };
     }
 
     let sem_out = apply_semantic_proofs(original, &raw_proofs, |_| false, lir_alloc)?;
@@ -168,18 +173,24 @@ fn build_lir_fn<'a>(
     body: impl FnOnce(&mut Builder<Alloc<'a>, Full>, &[Value]),
 ) -> Result<Func<Alloc<'a>>, BuildError> {
     let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
-    let mut sig_params: AVec<'a, Param> = AVec::with_capacity_in(params.len(), alloc);
+    let mut sig_params = blaze_own::LinearGuard::new(
+        with alloc = alloc { blaze_own::cap::Vec::with_capacity(params.len()) },
+        move |v: blaze_own::cap::Vec<Param>| with alloc = alloc { v.free() },
+    );
     for &ty in params {
-        sig_params.push(Param::of(ty));
+        with alloc = alloc { sig_params.push(Param::of(ty)) };
     }
     let sig = b.sig(Conv::C, Variadic::No, sig_params.as_slice(), &[Param::of(ret)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut pvals: AVec<'a, Value> = AVec::with_capacity_in(params.len(), alloc);
+    let mut pvals = blaze_own::LinearGuard::new(
+        with alloc = alloc { blaze_own::cap::Vec::with_capacity(params.len()) },
+        move |v: blaze_own::cap::Vec<Value>| with alloc = alloc { v.free() },
+    );
     for &ty in params {
         let pv = b.param(ty);
-        pvals.push(pv);
+        with alloc = alloc { pvals.push(pv) };
     }
     body(&mut b, pvals.as_slice());
     b.finish_checked()

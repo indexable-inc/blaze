@@ -4,6 +4,7 @@
 
 use core::alloc::Allocator;
 use alloc::vec::Vec;
+use blaze_own::{Alloc, LinearGuard, cap};
 
 use blaze_lir::{
     Block, Flags, IntCond, Op, Scalar, Ty, Value, View,
@@ -68,6 +69,14 @@ pub(crate) const FRAME_LIMIT: u64 = 1 << 24;
 pub(crate) const FAR: Reg = X16;
 /// The most alignment a stack slot may ask: a page.
 const MOST_SLOT_ALIGN: u8 = 12;
+
+/// Keeps capability-owned scratch alive until its last use, including error paths.
+pub(super) fn scratch_vec<'a, T>(
+    #[blaze::consumes] vec: cap::Vec<T>,
+) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + use<'a, T>>
+using alloc: Alloc<'a> {
+    LinearGuard::new(vec, move |vec| { with alloc = alloc { vec.free(); } })
+}
 /// The most alignment a data row may ask, as log2: a 4 KiB page, the most a code record's part
 /// may ask of its placement (blaze-code record.rs `MOST_PART_ALIGN`). A row is placed at a
 /// multiple of its alignment from its part's first byte, and the part asks the most of its
@@ -126,33 +135,33 @@ struct Pass<'a, 'c, A: Allocator> {
     /// The source position fields of the placed data rows, filled as the data is placed.
     positions: &'c mut Vec<PositionFix, A>,
     /// The literal words placement fills, other than the fixups': each once, in order.
-    words: blaze_own::AVec<'c, RelocTo>,
+    words: cap::Vec<RelocTo>,
     /// The `add`s that make an address in the stretch of the frame where a call's `byval`
     /// copies go, placed after the staging words once their count is known: (the first of
     /// the two words, its register, the offset in the stretch).
-    byval_fixes: blaze_own::AVec<'c, (u32, Reg, u32)>,
+    byval_fixes: cap::Vec<(u32, Reg, u32)>,
     /// The most bytes one call's `byval` copies took.
     byval_most: u32,
     /// The function's own returns.
     rets: &'a [ParamRec],
-    patches: blaze_own::AVec<'c, Patch>,
+    patches: cap::Vec<Patch>,
     /// Per block, its first byte (`NONE` until placed).
-    block_at: blaze_own::AVec<'c, u32>,
+    block_at: cap::Vec<u32>,
     /// Per reference row, its literal's index (`NONE` until asked).
-    ref_literal: blaze_own::AVec<'c, u32>,
+    ref_literal: cap::Vec<u32>,
     /// Per data row, its index among `placed` (`NONE` until asked).
-    data_index: blaze_own::AVec<'c, u32>,
+    data_index: cap::Vec<u32>,
     /// The data rows `data_addr` reaches, in the order they are placed.
-    placed: blaze_own::AVec<'c, u32>,
+    placed: cap::Vec<u32>,
     /// Per value, the offset from `sp` of its cell (`NONE` for `Ty::NONE` instructions).
-    cell_at: blaze_own::AVec<'c, u32>,
+    cell_at: &'c [u32],
     /// Total bytes occupied by all cells (past the last cell's end).
     cells_end: u64,
     /// Per stack slot, its offset from `sp`.
-    slot_at: blaze_own::AVec<'c, u32>,
+    slot_at: &'c [u32],
     /// Per value, the offset from `sp` of the third word of a wide pair (lib.rs, "Pairs": an
     /// `i128` and a narrow integer, 24 bytes, past its 16-byte cell); `NONE` for any other.
-    wide_pair_at: blaze_own::AVec<'c, u32>,
+    wide_pair_at: &'c [u32],
     /// Where the staging words of a block's arguments start, from `sp`.
     staging_at: u32,
     /// The most staging words an edge took.
@@ -163,9 +172,9 @@ struct Pass<'a, 'c, A: Allocator> {
     /// The most alignment a slot asks (at least 16): the prologue rounds `sp` down to it.
     most_align: u64,
     /// Where each landing block's `sp` restore starts (pass/stack.rs), patched with the frame.
-    sp_fixes: blaze_own::AVec<'c, u32>,
+    sp_fixes: cap::Vec<u32>,
     /// Per block, its sole empty-arg `Op::Switch` default terminator (`NONE` otherwise).
-    sole_switch_default: blaze_own::AVec<'c, u32>,
+    sole_switch_default: &'c [u32],
     /// The block being lowered.
     block: Block,
     /// The short fields still to be placed in reach, and the islands' rows (pass/reach.rs).
@@ -177,6 +186,23 @@ struct Pass<'a, 'c, A: Allocator> {
     /// computed from the prologue's `Nsaa` walk. A `tail_call` with stacked arguments reuses
     /// this caller-allocated area in place whenever `callee_nsaa.end() <= incoming_stack_bytes`.
     incoming_stack_bytes: u32,
+}
+
+impl<A: Allocator> Pass<'_, '_, A> {
+    #[blaze::consumes]
+    fn free(self) {
+        with alloc = self.scratch {
+            self.words.free();
+            self.byval_fixes.free();
+            self.patches.free();
+            self.block_at.free();
+            self.ref_literal.free();
+            self.data_index.free();
+            self.placed.free();
+            self.sp_fixes.free();
+        }
+        self.far.free();
+    }
 }
 
 /// Runs the pass (see [`crate::emit`]).
@@ -229,13 +255,7 @@ pub(crate) fn run<A: Allocator>(
     let most_align = slots.most_align;
     let sole_switch_default = frame::sole_switch_defaults(view, scratch);
 
-    let mut block_at = blaze_own::AVec::with_capacity_in(view.blocks(), scratch);
-    block_at.resize(view.blocks(), NONE);
-    let mut ref_literal = blaze_own::AVec::with_capacity_in(view.refs.len(), scratch);
-    ref_literal.resize(view.refs.len(), NONE);
-    let mut data_index = blaze_own::AVec::with_capacity_in(view.datas.len(), scratch);
-    data_index.resize(view.datas.len(), NONE);
-    let mut pass = Pass {
+    let mut guarded_pass = LinearGuard::new(Pass {
         view,
         scratch,
         via,
@@ -245,30 +265,36 @@ pub(crate) fn run<A: Allocator>(
         fixups,
         relocs,
         positions,
-        words: blaze_own::AVec::new_in(scratch),
-        byval_fixes: blaze_own::AVec::new_in(scratch),
+        words: cap::Vec::new(),
+        byval_fixes: cap::Vec::new(),
         byval_most: 0,
         rets: sig.rets,
-        patches: blaze_own::AVec::new_in(scratch),
-        block_at,
-        ref_literal,
-        data_index,
-        cell_at: cells.cell_at,
+        patches: cap::Vec::new(),
+        block_at: cap::Vec::new(),
+        ref_literal: cap::Vec::new(),
+        data_index: cap::Vec::new(),
+        cell_at: &cells.cell_at,
         cells_end: cells.end,
-        placed: blaze_own::AVec::new_in(scratch),
-        slot_at: slots.slot_at,
-        wide_pair_at: cells.wide_pair_at,
+        placed: cap::Vec::new(),
+        slot_at: &slots.slot_at,
+        wide_pair_at: &cells.wide_pair_at,
         staging_at: staging_at as u32,
         staging: 0,
         record,
         most_align,
-        sp_fixes: blaze_own::AVec::new_in(scratch),
-        sole_switch_default,
+        sp_fixes: cap::Vec::new(),
+        sole_switch_default: &sole_switch_default,
         block: Block(0),
         far: reach::Far::new(reach, view, scratch),
         va_start: None,
         incoming_stack_bytes: 0,
-    };
+    }, Pass::free);
+    let pass = &mut *guarded_pass;
+    with alloc = scratch {
+        pass.block_at.resize(view.blocks(), NONE);
+        pass.ref_literal.resize(view.refs.len(), NONE);
+        pass.data_index.resize(view.datas.len(), NONE);
+    }
 
     if is_naked {
         // A `#[unsafe(naked)]` function emits ONLY its `naked_asm!` instructions from the entry
@@ -582,7 +608,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `word`, its `field` patched to reach `to` once that is placed.
     fn put_to(&mut self, word: u32, field: Field, to: Label) {
         let index = self.patches.len() as u32;
-        self.patches.push(Patch { at: self.here(), field, to });
+        with alloc = self.scratch { self.patches.push(Patch { at: self.here(), field, to }); }
         // A short field whose target is not placed yet waits for its block or an island.
         self.note_pending(index, field, to);
         self.put(word);
@@ -786,7 +812,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     fn place_data(&mut self, row: u32) -> u32 {
         match self.data_index[row as usize] {
             NONE => {
-                self.placed.push(row);
+                with alloc = self.scratch { self.placed.push(row); }
                 let index = self.placed.len() as u32 - 1;
                 self.data_index[row as usize] = index;
                 index
@@ -827,7 +853,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let index = match self.words.iter().position(|&it| it == to) {
             Some(it) => it as u32,
             None => {
-                self.words.push(to);
+                with alloc = self.scratch { self.words.push(to); }
                 self.words.len() as u32 - 1
             }
         };
@@ -1620,7 +1646,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             _ => None,
         };
         // The copies, each at its alignment in this call's stretch of the frame.
-        let mut copies: blaze_own::AVec<'_, u32> = blaze_own::AVec::new_in(self.scratch);
+        let scratch = self.scratch;
+        let mut copies = with alloc = scratch { scratch_vec(cap::Vec::<u32>::new()) };
         let mut area = 0u32;
         for (arg, param) in args.iter().zip(sig.params) {
             if param.kind != ParamKind::Byval as u8 {
@@ -1628,7 +1655,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             let (size, align) = byval_of(view, param).map_err(|why| unsupported(inst, op, why))?;
             area = area.next_multiple_of(1 << align);
-            copies.push(area);
+            with alloc = scratch { copies.push(area); }
             self.byval_addr(X9, area);
             self.ld(X10, arg);
             self.copy(X9, X10, u64::from(size));
@@ -1637,7 +1664,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.byval_most = self.byval_most.max(area);
         let mut regs = Regs::new(isa.os);
         let mut nsaa = stack::Nsaa::new(isa.os);
-        let mut stacked: blaze_own::AVec<'_, stack::StackedArg> = blaze_own::AVec::new_in(self.scratch);
+        let mut stacked = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
         let mut copy = copies.iter();
         for (arg, param) in args.iter().zip(sig.params) {
             if param.kind == ParamKind::Sret as u8 {
@@ -1660,7 +1687,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     true => self.width_of(inst, op, arg)?,
                     false => 0,
                 };
-                stacked.push(stack::StackedArg { value: arg, slot, sext, byval });
+                with alloc = scratch { stacked.push(stack::StackedArg { value: arg, slot, sext, byval }); }
                 continue;
             };
             match (ParamKind::from_byte(param.kind), at) {
@@ -1784,10 +1811,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut regs = Regs::new(isa.os);
         let mut nsaa = stack::Nsaa::new(isa.os);
         let mut sret_arg: Option<Value> = None;
-        let mut reg_args: blaze_own::AVec<'_, (Value, Loc, u32)> =
-            blaze_own::AVec::with_capacity_in(args.len(), self.scratch);
-        let mut stacked_args: blaze_own::AVec<'_, stack::StackedArg> =
-            blaze_own::AVec::new_in(self.scratch);
+        let scratch = self.scratch;
+        let mut reg_args = with alloc = scratch { scratch_vec(cap::Vec::<(Value, Loc, u32)>::with_capacity(args.len())) };
+        let mut stacked_args = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
         for (arg, param) in args.iter().zip(sig.params) {
             if ParamKind::from_byte(param.kind) == Some(ParamKind::Sret) {
                 sret_arg = Some(arg);
@@ -1802,12 +1828,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 0
             };
             match regs.next(Ty(param.ty)) {
-                Some(at) => reg_args.push((arg, at, sext)),
+                Some(at) => with alloc = scratch { reg_args.push((arg, at, sext)); },
                 None => {
                     let Some(slot) = nsaa.place(Ty(param.ty)) else {
                         return Err(unsupported(inst, op, "a stacked tail-call argument"));
                     };
-                    stacked_args.push(stack::StackedArg { value: arg, slot, sext, byval: None });
+                    with alloc = scratch { stacked_args.push(stack::StackedArg { value: arg, slot, sext, byval: None }); }
                 }
             }
         }
@@ -1885,7 +1911,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `rd = ` the address of byte `off` of the frame's stretch for `byval` copies, two `add`s
     /// patched once the stretch's place is known.
     fn byval_addr(&mut self, rd: Reg, off: u32) {
-        self.byval_fixes.push((self.here(), rd, off));
+        with alloc = self.scratch { self.byval_fixes.push((self.here(), rd, off)); }
         self.put(enc::add_imm(rd, SP, 0, true));
         self.put(enc::add_imm(rd, rd, 0, false));
     }
@@ -1893,7 +1919,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Writes the frame's size (and its stack-probe tail, right after the last instruction:
     /// pass/probe.rs), then places the literal words and the data after the code and patches
     /// every field.
-    fn finish(mut self, frame_at: Option<u32>, most_align: u64) -> Result<(), EmitError> {
+    fn finish(&mut self, frame_at: Option<u32>, most_align: u64) -> Result<(), EmitError> {
         if let Some(frame_at) = frame_at {
             // First: the tail is instructions, so it precedes every literal word and data row
             // (the record form counts `insts` from here on).
@@ -1925,9 +1951,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.code.resize(self.code.len() + 8 * self.words.len(), 0);
         // Data rows, then the rows their relocations reach (the list grows as it is walked).
-        let mut data_at = blaze_own::AVec::with_capacity_in(self.placed.len(), self.scratch);
+        let scratch = self.scratch;
+        let mut data_at = with alloc = scratch { scratch_vec(cap::Vec::with_capacity(self.placed.len())) };
         // (word, index of the data row it reaches, addend), resolved once every row is placed.
-        let mut inner: blaze_own::AVec<'_, (u32, u32, i64)> = blaze_own::AVec::new_in(self.scratch);
+        let mut inner = with alloc = scratch { scratch_vec(cap::Vec::<(u32, u32, i64)>::new()) };
         let mut at = 0;
         while at < self.placed.len() {
             let row = self.placed[at];
@@ -1937,7 +1964,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             self.pad_to(8usize.max(1 << rec.align));
             let start = self.here();
-            data_at.push(start);
+            with alloc = scratch { data_at.push(start); }
             self.code.extend_from_slice(self.view.data_bytes_of(DataId(row)));
             for p in self.view.data_positions_of(DataId(row)) {
                 if u64::from(p.offset) + 4 > u64::from(rec.bytes_len) {
@@ -1962,7 +1989,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(RefKind::Vtable) => RelocTo::Vtable(target.place),
                     Some(RefKind::Data) => {
                         let index = self.place_data(target.place);
-                        inner.push((word, index, r.addend));
+                        with alloc = scratch { inner.push((word, index, r.addend)); }
                         continue;
                     }
                     Some(RefKind::Func) => match self.via.get(target.place as usize) {
@@ -1994,7 +2021,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         if self.code.len() > u32::MAX as usize / 2 {
             return Err(EmitError::TooLarge { what: "the code (2 GiB)" });
         }
-        let patches = core::mem::replace(&mut self.patches, blaze_own::AVec::new_in(self.scratch));
+        let scratch = self.scratch;
+        let patches = with alloc = scratch {
+            scratch_vec(blaze_own::replace_linear(&mut self.patches, cap::Vec::new()))
+        };
         for patch in patches.iter() {
             let to = match patch.to {
                 Label::Block(block) => self.block_at[block as usize],
@@ -2020,7 +2050,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // The `byval` copies' stretch, after the staging words; under 16 MiB with the copies
         // (`frame_bytes` refused it otherwise, in `place_frame`, before this).
         let byval_at = self.byval_at();
-        let fixes = core::mem::replace(&mut self.byval_fixes, blaze_own::AVec::new_in(self.scratch));
+        let fixes = with alloc = scratch {
+            scratch_vec(blaze_own::replace_linear(&mut self.byval_fixes, cap::Vec::new()))
+        };
         for &(at, rd, off) in fixes.iter() {
             let to = byval_at as u32 + off;
             self.set(at, enc::add_imm(rd, SP, to >> 12, true));

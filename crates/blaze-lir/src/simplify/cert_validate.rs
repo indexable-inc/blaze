@@ -31,7 +31,8 @@ use blaze_cert::pcc::{
     EffectManifest, PccEnvelope, VerifiedArtifact, blake3_bytes, seal_bitvec_lrat,
     seal_coinductive_lrat, verify_pcc_envelope,
 };
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc, LinearGuard};
+use blaze_own::cap::Vec;
 
 use crate::{
     Block, IntCond, Op, Scalar, Ty, View,
@@ -219,16 +220,16 @@ fn lower_ty(ty: Ty) -> Result<CicTy, CertLowerError> {
     }
 }
 
-struct LowerCtx<'a> {
+struct LowerCtx<'a, 's> {
     cic: CicFn<'a>,
-    val_env: AVec<'a, Option<CicExprId>>,
-    visiting: AVec<'a, bool>,
-    undo: AVec<'a, (usize, Option<CicExprId>)>,
+    val_env: &'s mut [Option<CicExprId>],
+    visiting: &'s mut [bool],
+    undo: &'s mut Vec<(usize, Option<CicExprId>)>,
     visits: u32,
     alloc: Alloc<'a>,
 }
 
-impl<'a> LowerCtx<'a> {
+impl<'a> LowerCtx<'a, '_> {
     #[inline]
     fn push(&mut self, expr: CicExpr) -> Result<CicExprId, CertLowerError> {
         if self.cic.exprs.len() >= MAX_EXPR_NODES {
@@ -243,7 +244,7 @@ impl<'a> LowerCtx<'a> {
     fn bind(&mut self, inst: usize, expr: CicExprId) {
         if let Some(slot) = self.val_env.get_mut(inst) {
             let prev = *slot;
-            self.undo.push((inst, prev));
+            with alloc = self.alloc { self.undo.push((inst, prev)); }
             *slot = Some(expr);
         }
     }
@@ -323,9 +324,15 @@ pub fn lower_lir_to_cic<'a>(
     }
 
     let mut cic = CicFn::new_in(name, ret_ty, alloc);
-    let mut val_env: AVec<'a, Option<CicExprId>> = AVec::with_capacity_in(view.len(), alloc);
+    let mut val_env = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.len()) },
+            move |v: Vec<Option<CicExprId>>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.len() {
-        val_env.push(None);
+        with alloc = alloc { val_env.push(None) };
     }
     for (idx, inst) in entry_params.enumerate() {
         let ty = lower_ty(Ty(view.tys[inst]))?;
@@ -334,13 +341,25 @@ pub fn lower_lir_to_cic<'a>(
         val_env[inst] = Some(expr);
     }
 
-    let mut visiting: AVec<'a, bool> = AVec::with_capacity_in(view.blocks(), alloc);
+    let mut visiting = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
+            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.blocks() {
-        visiting.push(false);
+        with alloc = alloc { visiting.push(false) };
     }
-    let undo: AVec<'a, (usize, Option<CicExprId>)> = AVec::new_in(alloc);
+    let mut undo = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::new() },
+            move |v: Vec<(usize, Option<CicExprId>)>| with alloc = scratch_alloc { v.free() },
+        )
+    };
 
-    let mut ctx = LowerCtx { cic, val_env, visiting, undo, visits: 0, alloc };
+    let mut ctx = LowerCtx { cic, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, alloc };
     let body = lower_block(view, Block(0), ret_ty, &mut ctx)?;
     ctx.cic.set_body(body);
     Ok(ctx.cic)
@@ -351,7 +370,7 @@ fn lower_target<'a>(
     target: Target<'_>,
     ret_ty: CicTy,
     at_inst: usize,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     if target.block.index() >= view.blocks() {
         return Err(CertLowerError::MalformedIr {
@@ -367,9 +386,15 @@ fn lower_target<'a>(
         });
     }
     // Evaluate all incoming arguments in the predecessor environment before binding target params.
-    let mut arg_exprs: AVec<'a, CicExprId> = AVec::with_capacity_in(target.args.len(), ctx.alloc);
+    let mut arg_exprs = {
+        let scratch_alloc = ctx.alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(target.args.len()) },
+            move |v: Vec<CicExprId>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for arg in target.args.iter() {
-        arg_exprs.push(ctx.lookup(arg.index(), at_inst)?);
+        with alloc = ctx.alloc { arg_exprs.push(ctx.lookup(arg.index(), at_inst)?) };
     }
     let undo_mark = ctx.undo.len();
     for (p_inst, &arg_expr) in params.zip(arg_exprs.iter()) {
@@ -384,7 +409,7 @@ fn lower_block<'a>(
     view: View<'_>,
     block: Block,
     ret_ty: CicTy,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let bi = block.index();
     if bi >= view.blocks() {
@@ -411,7 +436,7 @@ fn lower_block<'a>(
 fn wrap_assumes<'a>(
     assumes: &[CicExprId],
     mut body: CicExprId,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     for &cond in assumes.iter().rev() {
         let ub = ctx.push(CicExpr::Ub)?;
@@ -424,9 +449,15 @@ fn lower_block_inner<'a>(
     view: View<'_>,
     block: Block,
     ret_ty: CicTy,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
-    let mut assumes: AVec<'a, CicExprId> = AVec::new_in(ctx.alloc);
+    let mut assumes = {
+        let scratch_alloc = ctx.alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::new() },
+            move |v: Vec<CicExprId>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for inst in view.block(block) {
         let op = view.op(inst);
         match op {
@@ -434,7 +465,7 @@ fn lower_block_inner<'a>(
             Op::Assume => {
                 let mut ops = view.operands(inst);
                 let cond = ctx.lookup(ops.value().index(), inst)?;
-                assumes.push(cond);
+                with alloc = ctx.alloc { assumes.push(cond) };
             }
             Op::Iconst => {
                 let ty = Ty(view.tys[inst]);
@@ -549,10 +580,16 @@ fn lower_block_inner<'a>(
                 let scrut_expr = ctx.lookup(scrut_val.index(), inst)?;
                 let default_target = ops.target();
                 let cases = ops.cases(scrut_val);
-                let mut case_list: AVec<'a, (u64, Target<'_>)> = AVec::new_in(ctx.alloc);
+                let mut case_list = {
+        let scratch_alloc = ctx.alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::new() },
+            move |v: Vec<(u64, Target<'_>)>| with alloc = scratch_alloc { v.free() },
+        )
+    };
                 for (words, tgt) in cases {
                     let k = u64::try_from(wide_value(words, scrut_width)).unwrap_or(0);
-                    case_list.push((k, tgt));
+                    with alloc = ctx.alloc { case_list.push((k, tgt)) };
                 }
                 let mut acc = lower_target(view, default_target, ret_ty, inst, ctx)?;
                 for &(k, tgt) in case_list.iter().rev() {
@@ -584,7 +621,7 @@ fn lower_unary<'a>(
     view: View<'_>,
     inst: usize,
     op: Op,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let ty = Ty(view.tys[inst]);
     let cic_ty = lower_ty(ty)?;
@@ -610,7 +647,7 @@ fn lower_binary<'a>(
     view: View<'_>,
     inst: usize,
     op: Op,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let ty = Ty(view.tys[inst]);
     let cic_ty = lower_ty(ty)?;
@@ -693,7 +730,7 @@ fn lower_signed_div_rem<'a>(
     lhs: CicExprId,
     rhs: CicExprId,
     bits: u32,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let sign_mask_u64 = 1u64 << (bits - 1);
     let all_ones_u64 = width_mask(bits);
@@ -752,7 +789,7 @@ fn lower_signed_div_rem<'a>(
 fn lower_icmp<'a>(
     view: View<'_>,
     inst: usize,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let mut ops = view.operands(inst);
     let cond = ops.int_cond();
@@ -814,7 +851,7 @@ fn lower_convert<'a>(
     view: View<'_>,
     inst: usize,
     op: Op,
-    ctx: &mut LowerCtx<'a>,
+    ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let dst_ty = Ty(view.tys[inst]);
     let dst_cic = lower_ty(dst_ty)?;
@@ -1177,17 +1214,17 @@ fn lower_bv_ret_ty(view: View<'_>) -> Result<BvScalarTy, CertLowerError> {
     }
 }
 
-struct BvLowerCtx<'a, 'b> {
+struct BvLowerCtx<'a, 'b, 's> {
     bv: &'b mut BvBuilder<'a>,
-    val_env: AVec<'a, Option<BvVal>>,
-    visiting: AVec<'a, bool>,
-    undo: AVec<'a, (usize, Option<BvVal>)>,
+    val_env: &'s mut [Option<BvVal>],
+    visiting: &'s mut [bool],
+    undo: &'s mut Vec<(usize, Option<BvVal>)>,
     visits: u32,
     nodes: usize,
     alloc: Alloc<'a>,
 }
 
-impl<'a, 'b> BvLowerCtx<'a, 'b> {
+impl<'a, 'b> BvLowerCtx<'a, 'b, '_> {
     #[inline]
     fn bump_node(&mut self) -> Result<(), CertLowerError> {
         if self.nodes >= MAX_EXPR_NODES {
@@ -1203,7 +1240,7 @@ impl<'a, 'b> BvLowerCtx<'a, 'b> {
     fn bind(&mut self, inst: usize, val: BvVal) {
         if let Some(slot) = self.val_env.get_mut(inst) {
             let prev = *slot;
-            self.undo.push((inst, prev));
+            with alloc = self.alloc { self.undo.push((inst, prev)); }
             *slot = Some(val);
         }
     }
@@ -1366,19 +1403,37 @@ fn lower_view_into_bv<'a>(
     bv: &mut BvBuilder<'a>,
     alloc: Alloc<'a>,
 ) -> Result<BvOutcome, CertLowerError> {
-    let mut val_env: AVec<'a, Option<BvVal>> = AVec::with_capacity_in(view.len(), alloc);
+    let mut val_env = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.len()) },
+            move |v: Vec<Option<BvVal>>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.len() {
-        val_env.push(None);
+        with alloc = alloc { val_env.push(None) };
     }
     for (p_inst, &param_val) in view.params(Block(0)).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting: AVec<'a, bool> = AVec::with_capacity_in(view.blocks(), alloc);
+    let mut visiting = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
+            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.blocks() {
-        visiting.push(false);
+        with alloc = alloc { visiting.push(false) };
     }
-    let undo: AVec<'a, (usize, Option<BvVal>)> = AVec::new_in(alloc);
-    let mut ctx = BvLowerCtx { bv, val_env, visiting, undo, visits: 0, nodes: 0, alloc };
+    let mut undo = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::new() },
+            move |v: Vec<(usize, Option<BvVal>)>| with alloc = scratch_alloc { v.free() },
+        )
+    };
+    let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
     lower_bv_block(view, Block(0), ret_ty, &mut ctx)
 }
 
@@ -1387,7 +1442,7 @@ fn lower_bv_target<'a, 'b>(
     target: Target<'_>,
     ret_ty: BvScalarTy,
     at_inst: usize,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvOutcome, CertLowerError> {
     if target.block.index() >= view.blocks() {
         return Err(CertLowerError::MalformedIr {
@@ -1402,9 +1457,15 @@ fn lower_bv_target<'a, 'b>(
             reason: "branch argument count does not match target block param count",
         });
     }
-    let mut arg_vals: AVec<'a, BvVal> = AVec::with_capacity_in(target.args.len(), ctx.alloc);
+    let mut arg_vals = {
+        let scratch_alloc = ctx.alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(target.args.len()) },
+            move |v: Vec<BvVal>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for arg in target.args.iter() {
-        arg_vals.push(ctx.lookup(arg.index(), at_inst)?);
+        with alloc = ctx.alloc { arg_vals.push(ctx.lookup(arg.index(), at_inst)?) };
     }
     let undo_mark = ctx.undo.len();
     for (p_inst, &arg_val) in params.zip(arg_vals.iter()) {
@@ -1419,7 +1480,7 @@ fn lower_bv_block<'a, 'b>(
     view: View<'_>,
     block: Block,
     ret_ty: BvScalarTy,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvOutcome, CertLowerError> {
     let bi = block.index();
     if bi >= view.blocks() {
@@ -1452,7 +1513,7 @@ struct BlockBodyState {
 fn lower_bv_block_prefix<'a, 'b>(
     view: View<'_>,
     block: Block,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BlockBodyState, CertLowerError> {
     let mut block_trap: Option<PredId> = None;
     let mut block_ub: Option<PredId> = None;
@@ -1615,7 +1676,7 @@ fn lower_bv_block_inner<'a, 'b>(
     view: View<'_>,
     block: Block,
     ret_ty: BvScalarTy,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvOutcome, CertLowerError> {
     let state = lower_bv_block_prefix(view, block, ctx)?;
     let inst = state.term_inst;
@@ -1678,10 +1739,16 @@ fn lower_bv_block_inner<'a, 'b>(
             let scrut = ctx.lookup(scrut_val.index(), inst)?;
             let default_target = ops.target();
             let cases = ops.cases(scrut_val);
-            let mut case_list: AVec<'a, (u64, Target<'_>)> = AVec::new_in(ctx.alloc);
+            let mut case_list = {
+        let scratch_alloc = ctx.alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::new() },
+            move |v: Vec<(u64, Target<'_>)>| with alloc = scratch_alloc { v.free() },
+        )
+    };
             for (words, tgt) in cases {
                 let k = u64::try_from(wide_value(words, scrut_width)).unwrap_or(0);
-                case_list.push((k, tgt));
+                with alloc = ctx.alloc { case_list.push((k, tgt)) };
             }
             let mut acc = lower_bv_target(view, default_target, ret_ty, inst, ctx)?;
             for &(k, tgt) in case_list.iter().rev() {
@@ -1718,7 +1785,7 @@ fn lower_bv_unary<'a, 'b>(
     view: View<'_>,
     inst: usize,
     op: Op,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvVal, CertLowerError> {
     ctx.bump_node()?;
     let ty = Ty(view.tys[inst]);
@@ -1759,7 +1826,7 @@ fn lower_bv_binary<'a, 'b>(
     view: View<'_>,
     inst: usize,
     op: Op,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<(BvVal, Option<PredId>), CertLowerError> {
     ctx.bump_node()?;
     let ty = Ty(view.tys[inst]);
@@ -1888,7 +1955,7 @@ fn lower_bv_signed_div_rem<'a, 'b>(
     b: BvId,
     b_const: Option<u64>,
     width: u8,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<(BvVal, Option<PredId>), CertLowerError> {
     ctx.bump_node()?;
     let zero = ctx.bv.bv_const(0, width);
@@ -1934,7 +2001,7 @@ fn lower_bv_signed_div_rem<'a, 'b>(
 fn lower_bv_icmp<'a, 'b>(
     view: View<'_>,
     inst: usize,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvVal, CertLowerError> {
     ctx.bump_node()?;
     let mut ops = view.operands(inst);
@@ -2003,7 +2070,7 @@ fn lower_bv_convert<'a, 'b>(
     view: View<'_>,
     inst: usize,
     op: Op,
-    ctx: &mut BvLowerCtx<'a, 'b>,
+    ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvVal, CertLowerError> {
     ctx.bump_node()?;
     let dst_ty = lower_bv_ty(Ty(view.tys[inst]))?;
@@ -2461,19 +2528,37 @@ fn lower_canonical_preheader<'a>(
     bv: &mut BvBuilder<'a>,
     alloc: Alloc<'a>,
 ) -> Result<PreheaderLowered<'a>, CertLowerError> {
-    let mut val_env: AVec<'a, Option<BvVal>> = AVec::with_capacity_in(view.len(), alloc);
+    let mut val_env = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.len()) },
+            move |v: Vec<Option<BvVal>>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.len() {
-        val_env.push(None);
+        with alloc = alloc { val_env.push(None) };
     }
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting: AVec<'a, bool> = AVec::with_capacity_in(view.blocks(), alloc);
+    let mut visiting = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
+            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.blocks() {
-        visiting.push(false);
+        with alloc = alloc { visiting.push(false) };
     }
-    let undo: AVec<'a, (usize, Option<BvVal>)> = AVec::new_in(alloc);
-    let mut ctx = BvLowerCtx { bv, val_env, visiting, undo, visits: 0, nodes: 0, alloc };
+    let mut undo = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::new() },
+            move |v: Vec<(usize, Option<BvVal>)>| with alloc = scratch_alloc { v.free() },
+        )
+    };
+    let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
     let pre_state = lower_bv_block_prefix(view, info.preheader, &mut ctx)?;
     if pre_state.term_inst != info.pre_jump_inst || view.op(pre_state.term_inst) != Op::Jump {
         return Err(CertLowerError::MalformedIr {
@@ -2500,19 +2585,37 @@ fn lower_canonical_step<'a>(
     bv: &mut BvBuilder<'a>,
     alloc: Alloc<'a>,
 ) -> Result<LoopStepLowered<'a>, CertLowerError> {
-    let mut val_env: AVec<'a, Option<BvVal>> = AVec::with_capacity_in(view.len(), alloc);
+    let mut val_env = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.len()) },
+            move |v: Vec<Option<BvVal>>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.len() {
-        val_env.push(None);
+        with alloc = alloc { val_env.push(None) };
     }
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting: AVec<'a, bool> = AVec::with_capacity_in(view.blocks(), alloc);
+    let mut visiting = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
+            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for _ in 0..view.blocks() {
-        visiting.push(false);
+        with alloc = alloc { visiting.push(false) };
     }
-    let undo: AVec<'a, (usize, Option<BvVal>)> = AVec::new_in(alloc);
-    let mut ctx = BvLowerCtx { bv, val_env, visiting, undo, visits: 0, nodes: 0, alloc };
+    let mut undo = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::new() },
+            move |v: Vec<(usize, Option<BvVal>)>| with alloc = scratch_alloc { v.free() },
+        )
+    };
+    let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
 
     // 1. Lower preheader so loop-invariant definitions live in `ctx.val_env`.
     let pre_state = lower_bv_block_prefix(view, info.preheader, &mut ctx)?;
@@ -2727,7 +2830,13 @@ fn validate_canonical_loop_bv_lrat<'a>(
         return BvTranslationVerdict::Refused { reason };
     };
 
-    let mut phi_tys: AVec<'a, BvScalarTy> = AVec::with_capacity_in(k, alloc);
+    let mut phi_tys = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(k) },
+            move |v: Vec<BvScalarTy>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for (idx, (b_pi, a_pi)) in b_hdr_params.zip(a_hdr_params.take(k)).enumerate() {
         let b_ty = match lower_bv_ty(Ty(before.tys[b_pi])) {
             Ok(t) => t,
@@ -2754,7 +2863,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
             );
             return BvTranslationVerdict::Refused { reason };
         }
-        phi_tys.push(b_ty);
+        with alloc = alloc { phi_tys.push(b_ty) };
     }
 
     // -------------------------------------------------------------------------
@@ -2783,7 +2892,13 @@ fn validate_canonical_loop_bv_lrat<'a>(
         }
     };
 
-    let mut init_eqs: AVec<'a, PredId> = AVec::with_capacity_in(k, alloc);
+    let mut init_eqs = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(k) },
+            move |v: Vec<PredId>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for j in 0..k {
         let Some(eq) = bv_val_eq(&mut base_bv, b_pre.init_vals[j], a_pre.init_vals[j]) else {
             let mut reason = AString::new_in(alloc);
@@ -2793,7 +2908,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
             );
             return BvTranslationVerdict::Refused { reason };
         };
-        init_eqs.push(eq);
+        with alloc = alloc { init_eqs.push(eq) };
     }
     let base_body = pred_and_all(&mut base_bv, init_eqs.as_slice());
     let base_goal = build_trap_ub_guarded_goal(
@@ -2825,7 +2940,13 @@ fn validate_canonical_loop_bv_lrat<'a>(
             Err(reason) => return BvTranslationVerdict::Refused { reason },
         };
 
-    let mut sym_phis: AVec<'a, BvVal> = AVec::with_capacity_in(k, alloc);
+    let mut sym_phis = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(k) },
+            move |v: Vec<BvVal>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for (j, &ty) in phi_tys.as_slice().iter().enumerate() {
         let pval = match ty {
             BvScalarTy::Bool => BvVal::Bool(step_bv.add_bool_var(PHI_NAMES[j])),
@@ -2839,17 +2960,23 @@ fn validate_canonical_loop_bv_lrat<'a>(
                 return BvTranslationVerdict::Refused { reason };
             }
         };
-        sym_phis.push(pval);
+        with alloc = alloc { sym_phis.push(pval) };
     }
 
-    let mut after_sym_phis: AVec<'a, BvVal> = AVec::with_capacity_in(k + 1, alloc);
+    let mut after_sym_phis = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(k + 1) },
+            move |v: Vec<BvVal>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for &p in sym_phis.as_slice() {
-        after_sym_phis.push(p);
+        with alloc = alloc { after_sym_phis.push(p) };
     }
     let aux_sym = if let Some(spec) = osr_spec {
         let id = step_bv.add_bv_var("aux_phi", spec.width);
         let val = BvVal::Bv { id, width: spec.width, known_const: None };
-        after_sym_phis.push(val);
+        with alloc = alloc { after_sym_phis.push(val) };
         Some(val)
     } else {
         None
@@ -2899,7 +3026,13 @@ fn validate_canonical_loop_bv_lrat<'a>(
         step_bv.add_assume(not_t);
     }
 
-    let mut next_eqs: AVec<'a, PredId> = AVec::with_capacity_in(k + 1, alloc);
+    let mut next_eqs = {
+        let scratch_alloc = alloc;
+        LinearGuard::new(
+            with alloc = scratch_alloc { Vec::with_capacity(k + 1) },
+            move |v: Vec<PredId>| with alloc = scratch_alloc { v.free() },
+        )
+    };
     for j in 0..k {
         let Some(eq) = bv_val_eq(&mut step_bv, b_step.next_vals[j], a_step.next_vals[j]) else {
             let mut reason = AString::new_in(alloc);
@@ -2909,7 +3042,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
             );
             return BvTranslationVerdict::Refused { reason };
         };
-        next_eqs.push(eq);
+        with alloc = alloc { next_eqs.push(eq) };
     }
 
     if let (Some(spec), Some(aux_cur), Some(delta_val)) = (osr_spec, aux_sym, a_step.extra_val) {
@@ -2947,7 +3080,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
             );
             return BvTranslationVerdict::Refused { reason };
         };
-        next_eqs.push(inv_next);
+        with alloc = alloc { next_eqs.push(inv_next) };
     }
 
     let cond_eq = step_bv.pred_iff(b_step.back_cond, a_step.back_cond);

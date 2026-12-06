@@ -17,17 +17,26 @@
 //! `program`, so the move to `#[bstd::main]` waits on those two. The library it drives is
 //! sans-IO.
 
+use core::fmt::{self, Write as _};
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_export::{Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_export::{Entry, Exported, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
+use blaze_own::{AVec, Alloc, FixedString, Vec};
 use blaze_tier::record::{BasicDeclares, Emitted, RecordView, Reloc, RelocKind, declare, encode, read as read_rec, seal};
 
 const DEADLINE: Duration = Duration::from_secs(10);
+
+struct Report<'a>(&'a Exported);
+
+impl fmt::Display for Report<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.report(out)
+    }
+}
 
 fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> AVec<'a, u8> {
     let mut r = Emitted::new_in(alloc);
@@ -123,12 +132,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut report = blaze_own::String::new_in(alloc);
-    if exported.report(&mut report).is_ok() {
-        print!("{}", &*report);
-    }
-
-    let dir = std::env::temp_dir().join(format!("blaze-export-smoke-{}", std::process::id()));
+    print!("{}", Report(&exported));
+    let mut folder = FixedString::<64>::new();
+    write!(&mut folder, "blaze-export-smoke-{}", std::process::id()).unwrap();
+    let dir = std::env::temp_dir().join(folder.as_str());
     let path = dir.join("export-smoke");
     let written = std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::File::create(&path))

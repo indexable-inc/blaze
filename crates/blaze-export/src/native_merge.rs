@@ -49,7 +49,8 @@ use core::fmt;
 use blaze_code::record::Symbol;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Addr56, FixTo as NativeFix, Image, Region, TlsReloc};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, LinearGuard};
 
 use crate::elf;
 use crate::input::CExport;
@@ -152,7 +153,8 @@ pub(crate) struct Sect {
 /// The image merged for Mach-O: where its blocks are, what the loader fixes in them, the import
 /// rows and libraries they add, their sections. The executable writer (macho.rs `write_native`)
 /// copies `bytes` and writes the rest.
-pub struct Merged<'a, 'i> {
+#[blaze::linear]
+pub struct Merged<'i> {
     /// Image address + `shift` = executable image offset.
     pub shift: u64,
     /// The image's file bytes (from `Image::file_start`).
@@ -165,21 +167,31 @@ pub struct Merged<'a, 'i> {
     pub end: u64,
     /// Sorted by address; binds count from the program's import rows that stay (`import` +
     /// `Laid::imports.len()` - `direct.len()`).
-    pub(crate) fixups: AVec<'a, (u64, Chain)>,
+    pub(crate) fixups: Vec<(u64, Chain)>,
     /// The program's import rows the image defines, each with the executable address it binds
     /// to, sorted by row. macho.rs `chained` makes their slots rebases, drops the rows and
     /// numbers the rest in order (dyld resolves every row of the table at launch).
-    pub(crate) direct: AVec<'a, (u32, u64)>,
+    pub(crate) direct: Vec<(u32, u64)>,
     /// The image's import rows (flat lookup), after the program's.
-    pub(crate) imports: AVec<'a, ChainImport<'i>>,
+    pub(crate) imports: Vec<ChainImport<'i>>,
     /// Install names, distinct, in the image's order, libSystem left out (always first).
-    pub libraries: AVec<'a, AString<'a>>,
-    pub(crate) code: AVec<'a, Sect>,
-    pub(crate) data: AVec<'a, Sect>,
+    pub libraries: Vec<String>,
+    pub(crate) code: Vec<Sect>,
+    pub(crate) data: Vec<Sect>,
     pub(crate) thread_vars: bool,
 }
 
-impl Merged<'_, '_> {
+impl Merged<'_> {
+    /// Releases the merge tables and every library name in the active allocator.
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.fixups.free();
+        self.direct.free();
+        self.imports.free();
+        self.libraries.free_with_each(alloc);
+        self.code.free();
+        self.data.free();
+    }
+
     /// The image's import rows the executable binds.
     pub fn imports(&self) -> usize {
         self.imports.len()
@@ -250,7 +262,8 @@ pub(crate) struct ElfImport<'i> {
 /// The image merged for ELF arm64: where its two loads sit, its relative and dynamic
 /// relocations, its imports, `DT_NEEDED` sonames, optional `DT_INIT_ARRAY`, and optional C TLS
 /// template. The executable writer (`elf::write_native`) copies `bytes` and writes the rest.
-pub struct MergedElf<'a, 'i> {
+#[blaze::linear]
+pub struct MergedElf<'i> {
     /// Image address + `shift` = executable image offset.
     pub shift: u64,
     /// The image's file bytes (from `Image::file_start`).
@@ -261,15 +274,15 @@ pub struct MergedElf<'a, 'i> {
     pub file_end: u64,
     pub end: u64,
     /// Program import rows defined by the native image: `(program_row, target_vaddr)`, sorted.
-    pub(crate) direct: AVec<'a, (u32, u64)>,
+    pub(crate) direct: Vec<(u32, u64)>,
     /// External imports of the native image, in `Image::imports` order.
-    pub(crate) imports: AVec<'a, ElfImport<'i>>,
+    pub(crate) imports: Vec<ElfImport<'i>>,
     /// `R_AARCH64_RELATIVE` entries `(r_offset, r_addend)`, sorted by `r_offset`.
-    pub(crate) relative: AVec<'a, (u64, u64)>,
+    pub(crate) relative: Vec<(u64, u64)>,
     /// Non-relative relocations (`GLOB_DAT`, `ABS64`, `TLSDESC`, `TLS_TPREL64`), sorted by `at`.
-    pub(crate) other: AVec<'a, ElfRela>,
+    pub(crate) other: Vec<ElfRela>,
     /// Distinct `DT_NEEDED` sonames in image order, `libc.so.6`, `libm.so.6`, and `libgcc_s.so.1` excluded.
-    pub libraries: AVec<'a, AString<'a>>,
+    pub libraries: Vec<String>,
     /// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when `Region::Inits` is non-empty.
     pub(crate) inits: Option<ElfInits>,
     /// Native C TLS template when `.tdata` / `.tbss` is non-empty.
@@ -278,7 +291,16 @@ pub struct MergedElf<'a, 'i> {
     pub(crate) static_tls: bool,
 }
 
-impl MergedElf<'_, '_> {
+impl MergedElf<'_> {
+    /// Releases the merge tables and every library name in the active allocator.
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.direct.free();
+        self.imports.free();
+        self.relative.free();
+        self.other.free();
+        self.libraries.free_with_each(alloc);
+    }
+
     /// The image's external import symbols.
     pub fn imports(&self) -> usize {
         self.imports.len()
@@ -311,12 +333,12 @@ fn u32_of_usize(n: usize, what: &'static str) -> Result<u32, MergeError> {
 /// order, with the platform's base libraries (`libSystem.B.dylib` on macOS; `libc.so.6`,
 /// `libm.so.6`, and `libgcc_s.so.1` on Linux, always first) left out. Computed once, before layout,
 /// since header / dynamic room depends on them.
-pub fn libraries<'a>(image: &Image<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, MergeError> {
+pub fn libraries(image: &Image<'_>) -> Result<Vec<String>, MergeError> using alloc: Alloc<'_> {
     let bases: &[&str] = match image.platform {
         NativePlatform::MacosArm64 => &[macho::LIB_SYSTEM],
         NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64 => &[elf::LIBC, elf::LIBM, elf::LIBGCC_S],
     };
-    let mut paths: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    let mut paths = LinearGuard::new(Vec::<String>::new(), |v| v.free_with_each(alloc));
     for (k, library) in image.libraries.iter().enumerate() {
         if library.platform() != image.platform {
             return Err(MergeError::Library { library: u32_of_usize(k, "a library index")? });
@@ -325,11 +347,10 @@ pub fn libraries<'a>(image: &Image<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, ASt
         if bases.contains(&install) || paths.iter().any(|p| p.as_str() == install) {
             continue;
         }
-        let mut path: AString<'a> = String::new_in(alloc);
-        path.push_str(install);
-        paths.push(path);
+        let path = LinearGuard::new(String::from_str(install), |s| s.free());
+        paths.push(LinearGuard::dismiss(path));
     }
-    Ok(paths)
+    Ok(LinearGuard::dismiss(paths))
 }
 
 fn check_exports(exports: &[CExport<'_>]) -> Result<(), MergeError> {
@@ -372,14 +393,13 @@ fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blo
     Ok(Blocks { shift, text_at, data_at, file_end, end, got_at: got.at, got_len: got.len, init_end })
 }
 
-fn resolve_words<'a>(
+fn resolve_words(
     laid: &Laid<'_, '_>,
     image: &Image<'_>,
     exports: &[CExport<'_>],
     strip_underscore: bool,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u64>, MergeError> {
-    let mut word_at: AVec<'a, u64> = Vec::with_capacity_in(image.words.len(), alloc);
+) -> Result<Vec<u64>, MergeError> using alloc: Alloc<'_> {
+    let mut word_at = LinearGuard::new(Vec::with_capacity(image.words.len()), |v| v.free());
     for (k, &word) in image.words.iter().enumerate() {
         let missing = MergeError::RustWordMissing { word: u32_of_usize(k, "a word index")? };
         let name = if strip_underscore { word.strip_prefix(b"_").ok_or(missing)? } else { word };
@@ -391,18 +411,17 @@ fn resolve_words<'a>(
         let at = laid.placed.iter().find(|p| p.symbol == symbol).map(|p| p.at).ok_or(missing)?;
         word_at.push(at);
     }
-    Ok(word_at)
+    Ok(LinearGuard::dismiss(word_at))
 }
 
-fn resolve_direct<'a>(
+fn resolve_direct(
     laid: &Laid<'_, '_>,
     image: &Image<'_>,
     shift: u64,
     add_underscore: bool,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, (u32, u64)>, MergeError> {
-    let mut direct: AVec<'a, (u32, u64)> = Vec::new_in(alloc);
-    let mut mangled: AVec<'_, u8> = Vec::new_in(alloc);
+) -> Result<Vec<(u32, u64)>, MergeError> using alloc: Alloc<'_> {
+    let mut direct = LinearGuard::new(Vec::new(), |v| v.free());
+    let mut mangled = LinearGuard::new(Vec::new(), |v| v.free());
     for (k, import) in laid.imports.iter().enumerate() {
         let needle: &[u8] = if add_underscore {
             if let Some(rest) = import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]) {
@@ -422,19 +441,19 @@ fn resolve_direct<'a>(
             direct.push((u32_of_usize(k, "a program import row")?, at + shift));
         }
     }
-    Ok(direct)
+    Ok(LinearGuard::dismiss(direct))
 }
 
 /// Places a macOS `image` after `laid` and turns its fixups, words, imports and regions into the
 /// Mach-O executable's terms (the module's doc says how). `exports` is `ProgramIn::exports`;
 /// `libraries` is [`libraries`]'s answer for `image`.
-pub fn merge<'a, 'i>(
+pub fn merge<'i>(
     laid: &Laid<'_, '_>,
     image: &'i Image<'_>,
     exports: &[CExport<'_>],
-    libraries: AVec<'a, AString<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<Merged<'a, 'i>, MergeError> {
+    libraries: Vec<String>,
+) -> Result<Merged<'i>, MergeError> using alloc: Alloc<'_> {
+    let libraries = LinearGuard::new(libraries, |v| v.free_with_each(alloc));
     if image.platform != NativePlatform::MacosArm64 {
         return Err(MergeError::Platform);
     }
@@ -444,22 +463,30 @@ pub fn merge<'a, 'i>(
     let shift = blocks.shift;
 
     // Each word's Rust function, by name (Mach-O names carry the platform's `_`).
-    let word_at = resolve_words(laid, image, exports, true, alloc)?;
+    let word_at = LinearGuard::new(resolve_words(laid, image, exports, true)?, |v| v.free());
 
     // Import rows: one per distinct (import, addend), in that order.
-    let mut rows: AVec<'_, (u32, i64)> = Vec::new_in(alloc);
+    let mut rows = LinearGuard::new(Vec::new(), |v| v.free());
     for f in image.fixups.iter() {
         if let NativeFix::Import { index, addend } = f.to {
             rows.push((index, addend));
         }
     }
     rows.sort_unstable();
-    rows.dedup();
+    let mut distinct = 0;
+    for k in 0..rows.len() {
+        let row = rows[k];
+        if distinct == 0 || rows[distinct - 1] != row {
+            rows[distinct] = row;
+            distinct += 1;
+        }
+    }
+    rows.truncate(distinct);
     // The program's imports the image defines: bound to the definition, moved (`exports` of
     // the image are sorted by their mangled name).
-    let direct = resolve_direct(laid, image, shift, true, alloc)?;
+    let direct = LinearGuard::new(resolve_direct(laid, image, shift, true)?, |v| v.free());
     let first_row = u32_of_usize(laid.imports.len() - direct.len(), "a chained import base")?;
-    let mut imports: AVec<'a, ChainImport<'i>> = Vec::with_capacity_in(rows.len(), alloc);
+    let mut imports = LinearGuard::new(Vec::with_capacity(rows.len()), |v| v.free());
     for &(index, addend) in rows.iter() {
         let idx = usize::try_from(index).map_err(|_| MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
         let row = image.imports.get(idx).ok_or(MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
@@ -468,7 +495,7 @@ pub fn merge<'a, 'i>(
 
     // The fixups: the image's, moved; then each word's cell, a rebase to its function.
     let (words_at, _, _) = region(Region::Words)?;
-    let mut fixups: AVec<'a, (u64, Chain)> = Vec::with_capacity_in(image.fixups.len() + image.words.len(), alloc);
+    let mut fixups = LinearGuard::new(Vec::with_capacity(image.fixups.len() + image.words.len()), |v| v.free());
     // An executable image offset as a chained rebase's 36-bit target, refused where it is made.
     let target36 = |offset: u64| macho::Target36::new(offset).ok_or(MergeError::TooLarge { what: macho::REBASE_TOO_FAR, len: offset });
     for f in image.fixups.iter() {
@@ -496,8 +523,8 @@ pub fn merge<'a, 'i>(
     fixups.sort_unstable_by_key(|&(at, _)| at);
 
     // The sections, at executable offsets; empty regions have none.
-    let mut code: AVec<'a, Sect> = Vec::new_in(alloc);
-    let mut data: AVec<'a, Sect> = Vec::new_in(alloc);
+    let mut code = LinearGuard::new(Vec::new(), |v| v.free());
+    let mut data = LinearGuard::new(Vec::new(), |v| v.free());
     for (r, name, flags, zero) in CODE_PARTS {
         let (at, len, align_log2) = region(r)?;
         if len > 0 {
@@ -520,12 +547,12 @@ pub fn merge<'a, 'i>(
         data_at: blocks.data_at,
         file_end: blocks.file_end,
         end: blocks.end,
-        fixups,
-        direct,
-        imports,
-        libraries,
-        code,
-        data,
+        fixups: LinearGuard::dismiss(fixups),
+        direct: LinearGuard::dismiss(direct),
+        imports: LinearGuard::dismiss(imports),
+        libraries: LinearGuard::dismiss(libraries),
+        code: LinearGuard::dismiss(code),
+        data: LinearGuard::dismiss(data),
         thread_vars,
     })
 }
@@ -533,13 +560,13 @@ pub fn merge<'a, 'i>(
 /// Places a Linux arm64 `image` after `laid` and turns its fixups, words, imports, initializers
 /// and TLS relocations into the ELF executable's terms (the module's doc says how). `exports` is
 /// `ProgramIn::exports`; `libraries` is [`libraries`]'s answer for `image`.
-pub fn merge_elf<'a, 'i>(
+pub fn merge_elf<'i>(
     laid: &Laid<'_, '_>,
     image: &'i Image<'_>,
     exports: &[CExport<'_>],
-    libraries: AVec<'a, AString<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<MergedElf<'a, 'i>, MergeError> {
+    libraries: Vec<String>,
+) -> Result<MergedElf<'i>, MergeError> using alloc: Alloc<'_> {
+    let libraries = LinearGuard::new(libraries, |v| v.free_with_each(alloc));
     if !image.platform.is_linux() {
         return Err(MergeError::Platform);
     }
@@ -616,16 +643,16 @@ pub fn merge_elf<'a, 'i>(
     };
 
     // ELF C names carry no leading underscore.
-    let word_at = resolve_words(laid, image, exports, false, alloc)?;
-    let direct = resolve_direct(laid, image, shift, false, alloc)?;
-    let mut imports: AVec<'a, ElfImport<'i>> = Vec::with_capacity_in(image.imports.len(), alloc);
+    let word_at = LinearGuard::new(resolve_words(laid, image, exports, false)?, |v| v.free());
+    let direct = LinearGuard::new(resolve_direct(laid, image, shift, false)?, |v| v.free());
+    let mut imports = LinearGuard::new(Vec::with_capacity(image.imports.len()), |v| v.free());
     for imp in image.imports.iter() {
         imports.push(ElfImport { name: imp.name, weak: imp.weak });
     }
 
     let words_reg = region(Region::Words)?;
-    let mut relative: AVec<'a, (u64, u64)> = Vec::with_capacity_in(image.fixups.len() + image.words.len(), alloc);
-    let mut other: AVec<'a, ElfRela> = Vec::new_in(alloc);
+    let mut relative = LinearGuard::new(Vec::with_capacity(image.fixups.len() + image.words.len()), |v| v.free());
+    let mut other = LinearGuard::new(Vec::new(), |v| v.free());
     for f in image.fixups.iter() {
         if !f.at.is_multiple_of(8) || f.at < got_at || f.at + 8 > init_end {
             return Err(MergeError::Shape { what: "a fixup outside writable file bytes, or not 8-aligned", at: f.at });
@@ -698,11 +725,11 @@ pub fn merge_elf<'a, 'i>(
         data_at: blocks.data_at,
         file_end: blocks.file_end,
         end: blocks.end,
-        direct,
-        imports,
-        relative,
-        other,
-        libraries,
+        direct: LinearGuard::dismiss(direct),
+        imports: LinearGuard::dismiss(imports),
+        relative: LinearGuard::dismiss(relative),
+        other: LinearGuard::dismiss(other),
+        libraries: LinearGuard::dismiss(libraries),
         inits,
         tls,
         static_tls,
@@ -722,7 +749,7 @@ mod tests {
     use blaze_native::image::{EhPointer, FixTo, Fixup, Frame, Image, Import, Placed, Region};
     use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
     use blaze_native::unwind::Row;
-    use blaze_own::{AVec, Alloc, Vec};
+    use blaze_own::{AVec, Alloc, LinearGuard, Vec as LegacyVec, cap::Vec};
 
     use super::{MergeError, merge};
     use crate::eh_out::{Outside, eh_sections_with};
@@ -742,12 +769,11 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
-    /// `-l<name>` linked as the SDK's stub states `install` (blaze-native libraries.rs: a macOS
+    /// `-l<name>` linked as the SDK's stub states (blaze-native libraries.rs: a macOS
     /// library's install name is its stub's, read).
-    fn mac_dylib(name: &'static str, install: &'static str) -> Linked<'static> {
+    fn mac_dylib(name: &'static str, stub: &'static [u8]) -> Linked<'static> {
         let Ok(Source::Stub(at)) = source(NativePlatform::MacosArm64, Library { kind: LibraryKind::Dylib, name }) else { panic!("`{name}` is named by its stub") };
-        let stub = std::format!("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '{install}'\n...\n");
-        at.linked(std::boxed::Box::leak(stub.into_bytes().into_boxed_slice())).unwrap_or_else(|e| panic!("the stub of `{name}`: {e}"))
+        at.linked(stub).unwrap_or_else(|e| panic!("the stub of `{name}`: {e}"))
     }
 
     fn put32(bytes: &mut [u8], at: u64, value: u32) {
@@ -771,7 +797,7 @@ mod tests {
     /// 0xC020), one init at 0xC038, imports `_puts` and `_weak_hook` (+8).
     fn image(word_pointer: bool) -> Image<'static> {
         let a = alloc();
-        let mut regions: AVec<'static, Placed> = Vec::new_in(a);
+        let mut regions: AVec<'static, Placed> = LegacyVec::new_in(a);
         let rows: [(Region, u64, u64, u8); 12] = [
             (Region::Text, 0x4000, 8, 2),
             (Region::Const, 0x4008, 0, 0),
@@ -789,35 +815,35 @@ mod tests {
         for (region, at, len, align_log2) in rows {
             regions.push(Placed { region, at, len, align_log2 });
         }
-        let mut bytes: AVec<'static, u8> = Vec::new_in(a);
+        let mut bytes: AVec<'static, u8> = LegacyVec::new_in(a);
         bytes.resize((0xC040 - START) as usize, 0);
         put32(&mut bytes, 0x4000, RET);
         put32(&mut bytes, 0x4004, RET);
         put32(&mut bytes, 0x4010, 20); // the FDE's length
         put32(&mut bytes, 0x4018, (0x4004i64 - 0x4018) as i32 as u32); // pc_begin, as lay wrote it
-        let mut fixups: AVec<'static, Fixup> = Vec::new_in(a);
+        let mut fixups: AVec<'static, Fixup> = LegacyVec::new_in(a);
         fixups.push(Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } });
         let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
         fixups.push(Fixup { at: 0xC020, to: first });
         fixups.push(Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } });
         fixups.push(Fixup { at: 0xC038, to: FixTo::rebase(0x4004) });
-        let mut imports: AVec<'static, Import<'static>> = Vec::new_in(a);
+        let mut imports: AVec<'static, Import<'static>> = LegacyVec::new_in(a);
         imports.push(Import { name: b"_puts", weak: false });
         imports.push(Import { name: b"_weak_hook", weak: true });
-        let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(a);
+        let mut exports: AVec<'static, (&'static [u8], u64)> = LegacyVec::new_in(a);
         exports.push((b"___blaze_native_v1", 0xC000));
         exports.push((b"_c_entry", 0x4000));
-        let mut words: AVec<'static, &'static [u8]> = Vec::new_in(a);
+        let mut words: AVec<'static, &'static [u8]> = LegacyVec::new_in(a);
         words.push(b"_rust_six");
-        let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
-        libraries.push(mac_dylib("c", "/usr/lib/libSystem.B.dylib"));
-        libraries.push(mac_dylib("c++", "/usr/lib/libc++.1.dylib"));
-        let mut unwind: AVec<'static, Row> = Vec::new_in(a);
+        let mut libraries: AVec<'static, Linked<'static>> = LegacyVec::new_in(a);
+        libraries.push(mac_dylib("c", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n"));
+        libraries.push(mac_dylib("c++", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libc++.1.dylib'\n...\n"));
+        let mut unwind: AVec<'static, Row> = LegacyVec::new_in(a);
         unwind.push(Row { start: 0x4000, length: 4, encoding: 0x0400_0000, personality: Some(0x8000), lsda: Some(0x4008) });
         unwind.push(Row { start: 0x4004, length: 4, encoding: 0x0300_0000 | 8, personality: None, lsda: None });
-        let mut frames: AVec<'static, Frame> = Vec::new_in(a);
+        let mut frames: AVec<'static, Frame> = LegacyVec::new_in(a);
         frames.push(Frame { at: 0x4010, len: 24, start: 0x4004, range: 4 });
-        let mut eh_pointers: AVec<'static, EhPointer> = Vec::new_in(a);
+        let mut eh_pointers: AVec<'static, EhPointer> = LegacyVec::new_in(a);
         eh_pointers.push(EhPointer { at: 0x4018, width: 4, to: 0x4004, minus: 0x4018 });
         Image {
             platform: NativePlatform::MacosArm64,
@@ -826,7 +852,7 @@ mod tests {
             file_start: START,
             end: 0xC050,
             fixups,
-            tls: Vec::new_in(a),
+            tls: LegacyVec::new_in(a),
             imports,
             exports,
             words,
@@ -841,36 +867,36 @@ mod tests {
 
     /// A program of one placed function per `placed` (symbol, offset), ending at
     /// [`PROGRAM_END`], with one C import of its own (`_exit`).
-    fn laid(placed: &[(Symbol, u64)]) -> Laid<'static, 'static> {
-        let a = alloc();
-        let mut homes: AVec<'static, Home> = Vec::new_in(a);
+    fn laid(placed: &[(Symbol, u64)]) -> Laid<'static, 'static> using alloc: Alloc<'_> {
+        let mut homes = Vec::with_capacity(placed.len());
         for &(symbol, at) in placed {
             homes.push(Home { symbol, at, len: 4, tier: None, folded: false });
         }
-        let mut imports = Vec::new_in(a);
+        let mut imports = Vec::new();
         imports.push(crate::layout::Import { symbol: Symbol::of_name("exit"), name: "exit", weak: false });
         Laid {
+            _alloc: core::marker::PhantomData,
             page: PAGE,
             text_at: START,
-            text: Vec::new_in(a),
+            text: Vec::new(),
             deferred_text_len: 0,
             const_at: 0x8000,
-            konst: Vec::new_in(a),
+            konst: Vec::new(),
             got_at: 0x8000,
             data_at: 0xC000,
-            data: Vec::new_in(a),
+            data: Vec::new(),
             zero_at: 0xC000,
             zero_len: 0,
             end: PROGRAM_END,
             imports,
-            fixups: Vec::new_in(a),
+            fixups: Vec::new(),
             entry: START,
             placed: homes,
-            placed_data: Vec::new_in(a),
-            placed_sections: Vec::new_in(a),
+            placed_data: Vec::new(),
+            placed_sections: Vec::new(),
             regular_const_end: 0x8000,
             regular_data_end: 0xC000,
-            placed_member: Vec::new_in(a),
+            placed_member: Vec::new(),
             tables_room: 0x8000 - START,
             inits: None,
             native_inits_at: None,
@@ -887,59 +913,68 @@ mod tests {
     /// Prints `word_becomes_direct_address: word cell 0x18030 and C pointer 0x18020 rebase to 0x5000`.
     #[test]
     fn word_becomes_direct_address() {
-        let img = image(true);
-        let program = laid(&[(Symbol::of_name("rust_six"), 0x5000)]);
-        let libs = super::libraries(&img, alloc()).unwrap();
-        let m = merge(&program, &img, &exports(), libs, alloc()).unwrap();
-        assert_eq!(m.shift, SHIFT);
-        let find = |at: u64| m.fixups.iter().find(|f| f.0 == at).map(|f| f.1);
-        assert_eq!(find(0xC030 + SHIFT), Chain::untagged(0x5000), "word 0's cell is the Rust function's address");
-        assert_eq!(find(0xC020 + SHIFT), Chain::untagged(0x5000), "a C pointer to a Rust function is its address");
-        assert!(m.fixups.windows(2).all(|w| w[0].0 < w[1].0), "fixups sorted by address");
-        // Control: no export of that name, the word is refused by its index.
-        let libs = super::libraries(&img, alloc()).unwrap();
-        assert_eq!(merge(&program, &img, &[], libs, alloc()).err(), Some(MergeError::RustWordMissing { word: 0 }));
-        println!("word_becomes_direct_address: word cell {:#x} and C pointer {:#x} rebase to 0x5000", 0xC030 + SHIFT, 0xC020 + SHIFT);
+        let alloc = alloc();
+        with alloc = alloc {
+            let img = image(true);
+            let program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
+            let libs = super::libraries(&img).unwrap();
+            let m = LinearGuard::new(merge(&program, &img, &exports(), libs).unwrap(), |v| v.free());
+            assert_eq!(m.shift, SHIFT);
+            let find = |at: u64| m.fixups.iter().find(|f| f.0 == at).map(|f| f.1);
+            assert_eq!(find(0xC030 + SHIFT), Chain::untagged(0x5000), "word 0's cell is the Rust function's address");
+            assert_eq!(find(0xC020 + SHIFT), Chain::untagged(0x5000), "a C pointer to a Rust function is its address");
+            assert!(m.fixups.windows(2).all(|w| w[0].0 < w[1].0), "fixups sorted by address");
+            // Control: no export of that name, the word is refused by its index.
+            let libs = super::libraries(&img).unwrap();
+            assert_eq!(merge(&program, &img, &[], libs).map(|m| m.free()).err(), Some(MergeError::RustWordMissing { word: 0 }));
+            println!("word_becomes_direct_address: word cell {:#x} and C pointer {:#x} rebase to 0x5000", 0xC030 + SHIFT, 0xC020 + SHIFT);
+        }
     }
 
     /// Prints `merged_program_has_init_and_import: __mod_init_func at 0x18038, 2 flat imports after 1 of the program, libraries ["/usr/lib/libc++.1.dylib"]`.
     #[test]
     fn merged_program_has_init_and_import() {
-        let img = image(false);
-        let program = laid(&[(Symbol::of_name("rust_six"), 0x5000)]);
-        let libs = super::libraries(&img, alloc()).unwrap();
-        let m = merge(&program, &img, &exports(), libs, alloc()).unwrap();
-        let init = m.data.iter().find(|s| s.name == "__mod_init_func").expect("the inits are __mod_init_func");
-        assert_eq!((init.at, init.len, init.flags), (0xC038 + SHIFT, 8, 0x9));
-        assert_eq!(m.imports.len(), 2);
-        assert!(m.imports.iter().all(|i| i.ordinal == FLAT_LOOKUP), "every native import binds by flat lookup");
-        assert_eq!((m.imports[1].name, m.imports[1].weak, m.imports[1].addend), (&b"_weak_hook"[..], true, 8));
-        assert_eq!(m.fixups.iter().find(|f| f.0 == 0x8000 + SHIFT).map(|f| f.1), Some(Chain::Bind { import: 1 }), "rows count after the program's own");
-        assert_eq!(m.fixups.iter().find(|f| f.0 == 0xC038 + SHIFT).map(|f| f.1), Chain::untagged(0x4004 + SHIFT));
-        // libSystem (for `c`) is the executable's own first library: not repeated.
-        assert_eq!(m.libraries.len(), 1);
-        assert_eq!(m.libraries[0].as_str(), "/usr/lib/libc++.1.dylib");
-        assert_eq!((m.text_at, m.data_at), (PROGRAM_END, 0x8000 + SHIFT));
-        println!(
-            "merged_program_has_init_and_import: __mod_init_func at {:#x}, 2 flat imports after 1 of the program, libraries [{:?}]",
-            init.at,
-            m.libraries[0].as_str()
-        );
+        let alloc = alloc();
+        with alloc = alloc {
+            let img = image(false);
+            let program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
+            let libs = super::libraries(&img).unwrap();
+            let m = LinearGuard::new(merge(&program, &img, &exports(), libs).unwrap(), |v| v.free());
+            let init = m.data.iter().find(|s| s.name == "__mod_init_func").expect("the inits are __mod_init_func");
+            assert_eq!((init.at, init.len, init.flags), (0xC038 + SHIFT, 8, 0x9));
+            assert_eq!(m.imports.len(), 2);
+            assert!(m.imports.iter().all(|i| i.ordinal == FLAT_LOOKUP), "every native import binds by flat lookup");
+            assert_eq!((m.imports[1].name, m.imports[1].weak, m.imports[1].addend), (&b"_weak_hook"[..], true, 8));
+            assert_eq!(m.fixups.iter().find(|f| f.0 == 0x8000 + SHIFT).map(|f| f.1), Some(Chain::Bind { import: 1 }), "rows count after the program's own");
+            assert_eq!(m.fixups.iter().find(|f| f.0 == 0xC038 + SHIFT).map(|f| f.1), Chain::untagged(0x4004 + SHIFT));
+            // libSystem (for `c`) is the executable's own first library: not repeated.
+            assert_eq!(m.libraries.len(), 1);
+            assert_eq!(m.libraries[0].as_str(), "/usr/lib/libc++.1.dylib");
+            assert_eq!((m.text_at, m.data_at), (PROGRAM_END, 0x8000 + SHIFT));
+            println!(
+                "merged_program_has_init_and_import: __mod_init_func at {:#x}, 2 flat imports after 1 of the program, libraries [{:?}]",
+                init.at,
+                m.libraries[0].as_str()
+            );
+        }
     }
 
     /// Prints `two_exports_of_one_name_refused: TwoExports { .. }`.
     #[test]
     fn two_exports_of_one_name_refused() {
-        let img = image(false);
-        let program = laid(&[]);
-        let two = [
-            CExport { name: b"rust_six", symbol: Symbol::of_name("a::rust_six") },
-            CExport { name: b"rust_six", symbol: Symbol::of_name("b::rust_six") },
-        ];
-        let libs = super::libraries(&img, alloc()).unwrap();
-        let e = merge(&program, &img, &two, libs, alloc()).err();
-        assert_eq!(e, Some(MergeError::TwoExports { first: Symbol::of_name("a::rust_six"), second: Symbol::of_name("b::rust_six") }));
-        println!("two_exports_of_one_name_refused: TwoExports {{ .. }}");
+        let alloc = alloc();
+        with alloc = alloc {
+            let img = image(false);
+            let program = LinearGuard::new(laid(&[]), |v| v.free());
+            let two = [
+                CExport { name: b"rust_six", symbol: Symbol::of_name("a::rust_six") },
+                CExport { name: b"rust_six", symbol: Symbol::of_name("b::rust_six") },
+            ];
+            let libs = super::libraries(&img).unwrap();
+            let e = merge(&program, &img, &two, libs).map(|m| m.free()).err();
+            assert_eq!(e, Some(MergeError::TwoExports { first: Symbol::of_name("a::rust_six"), second: Symbol::of_name("b::rust_six") }));
+            println!("two_exports_of_one_name_refused: TwoExports {{ .. }}");
+        }
     }
 
     /// A program import the image defines binds to it directly and leaves the import table; the
@@ -948,27 +983,30 @@ mod tests {
     /// `program_import_the_image_defines_is_direct: row 1 (c_entry) rebases to 0x10000; the image's binds start at row 1; control: at row 2`.
     #[test]
     fn program_import_the_image_defines_is_direct() {
-        let img = image(false);
-        let with = |name: &'static str| {
-            let mut program = laid(&[(Symbol::of_name("rust_six"), 0x5000)]);
-            program.imports.push(crate::layout::Import { symbol: Symbol::of_name(name), name, weak: false });
-            let libs = super::libraries(&img, alloc()).unwrap();
-            let m = merge(&program, &img, &exports(), libs, alloc()).unwrap();
-            let first = m.fixups.iter().find(|f| f.0 == 0x8000 + SHIFT).map(|f| f.1);
-            (m.direct.len(), m.direct.first().copied(), first, m.bound(program.imports.len()))
-        };
-        let (rows, direct, first, bound) = with("c_entry");
-        assert_eq!((rows, direct), (1, Some((1u32, 0x4000 + SHIFT))), "the program's `c_entry` row binds to the image's `_c_entry`, moved");
-        assert_eq!(first, Some(Chain::Bind { import: 1 }), "the image's rows follow the one program row left");
-        assert_eq!(bound, 3, "`exit`, then the image's two");
-        let (rows, _, first, bound) = with("c_elsewhere");
-        assert_eq!(rows, 0, "control: a name the image does not define stays an import");
-        assert_eq!(first, Some(Chain::Bind { import: 2 }));
-        assert_eq!(bound, 4);
-        println!(
-            "program_import_the_image_defines_is_direct: row 1 (c_entry) rebases to {:#x}; the image's binds start at row 1; control: at row 2",
-            0x4000 + SHIFT
-        );
+        let alloc = alloc();
+        with alloc = alloc {
+            let img = image(false);
+            let with = |name: &'static str| {
+                let mut program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
+                program.imports.push(crate::layout::Import { symbol: Symbol::of_name(name), name, weak: false });
+                let libs = super::libraries(&img).unwrap();
+                let m = LinearGuard::new(merge(&program, &img, &exports(), libs).unwrap(), |v| v.free());
+                let first = m.fixups.iter().find(|f| f.0 == 0x8000 + SHIFT).map(|f| f.1);
+                (m.direct.len(), m.direct.first().copied(), first, m.bound(program.imports.len()))
+            };
+            let (rows, direct, first, bound) = with("c_entry");
+            assert_eq!((rows, direct), (1, Some((1u32, 0x4000 + SHIFT))), "the program's `c_entry` row binds to the image's `_c_entry`, moved");
+            assert_eq!(first, Some(Chain::Bind { import: 1 }), "the image's rows follow the one program row left");
+            assert_eq!(bound, 3, "`exit`, then the image's two");
+            let (rows, _, first, bound) = with("c_elsewhere");
+            assert_eq!(rows, 0, "control: a name the image does not define stays an import");
+            assert_eq!(first, Some(Chain::Bind { import: 2 }));
+            assert_eq!(bound, 4);
+            println!(
+                "program_import_the_image_defines_is_direct: row 1 (c_entry) rebases to {:#x}; the image's binds start at row 1; control: at row 2",
+                0x4000 + SHIFT
+            );
+        }
     }
 
     /// The image's rows join the file's ONE `__unwind_info` and its eh_frame the ONE
@@ -978,55 +1016,58 @@ mod tests {
     /// eh_frame+.. for 0x10004; control: 0 entries for it`.
     #[test]
     fn native_rows_join_the_one_unwind_info() {
-        let img = image(false);
-        let program = laid(&[]);
-        let outside = Outside { image: &img, shift: SHIFT };
-        let eh = eh_sections_with(&program, &[], None, Platform::MacosArm64, Some(&outside), alloc()).unwrap();
-        let u = &eh.unwind_info;
-        assert_eq!(u32_at(u, 16), 1, "one personality, the image's");
-        let personality_at = u32_at(u, 12) as usize;
-        assert_eq!(u64::from(u32_at(u, personality_at)), 0x8000 + SHIFT, "named by its GOT cell, moved");
-        // First-level entry 0, its regular page, the entries (function offset, encoding).
-        let index_at = u32_at(u, 20) as usize;
-        let page_at = u32_at(u, index_at + 4) as usize;
-        assert_eq!(u32_at(u, page_at), 2, "a regular page");
-        let entries_at = page_at + usize::from(u16_at(u, page_at + 4));
-        let count = usize::from(u16_at(u, page_at + 6));
-        let mut dwarf = None;
-        for k in 0..count {
-            if u64::from(u32_at(u, entries_at + 8 * k)) == 0x4004 + SHIFT {
-                dwarf = Some(u32_at(u, entries_at + 8 * k + 4));
-            }
-        }
-        let dwarf = dwarf.expect("the C function has an entry");
-        assert_eq!(dwarf & 0x0F00_0000, 0x0300_0000, "DWARF mode");
-        let fde = (dwarf & 0x00FF_FFFF) as usize;
-        // The FDE is the image's, copied into the one eh_frame; its pc_begin re-encoded.
-        assert_eq!(u32_at(&eh.eh_frame, fde), 20, "the entry's offset reaches the image's FDE");
-        let field = eh.eh_frame_at + fde as u64 + 8;
-        let pc_begin = i64::from(u32_at(&eh.eh_frame, fde + 8) as i32);
-        assert_eq!(field.wrapping_add(pc_begin as u64), 0x4004 + SHIFT, "pc_begin reaches the moved function");
-
-        // Control: the image's rows dropped.
-        let bare = eh_sections_with(&program, &[], None, Platform::MacosArm64, None, alloc()).unwrap();
-        let b = &bare.unwind_info;
-        assert_eq!(u32_at(b, 16), 0, "control: no personality");
-        let mut covered = 0;
-        if b.len() > 28 {
-            let index_at = u32_at(b, 20) as usize;
-            let indexes = u32_at(b, 24) as usize;
-            if indexes > 1 {
-                let page_at = u32_at(b, index_at + 4) as usize;
-                let entries_at = page_at + usize::from(u16_at(b, page_at + 4));
-                for k in 0..usize::from(u16_at(b, page_at + 6)) {
-                    covered += usize::from(u64::from(u32_at(b, entries_at + 8 * k)) == 0x4004 + SHIFT);
+        let alloc = alloc();
+        with alloc = alloc {
+            let img = image(false);
+            let program = LinearGuard::new(laid(&[]), |v| v.free());
+            let outside = Outside { image: &img, shift: SHIFT };
+            let eh = LinearGuard::new(eh_sections_with(&program, &[], None, Platform::MacosArm64, Some(&outside)).unwrap(), |v| v.free());
+            let u = &eh.unwind_info;
+            assert_eq!(u32_at(u, 16), 1, "one personality, the image's");
+            let personality_at = u32_at(u, 12) as usize;
+            assert_eq!(u64::from(u32_at(u, personality_at)), 0x8000 + SHIFT, "named by its GOT cell, moved");
+            // First-level entry 0, its regular page, the entries (function offset, encoding).
+            let index_at = u32_at(u, 20) as usize;
+            let page_at = u32_at(u, index_at + 4) as usize;
+            assert_eq!(u32_at(u, page_at), 2, "a regular page");
+            let entries_at = page_at + usize::from(u16_at(u, page_at + 4));
+            let count = usize::from(u16_at(u, page_at + 6));
+            let mut dwarf = None;
+            for k in 0..count {
+                if u64::from(u32_at(u, entries_at + 8 * k)) == 0x4004 + SHIFT {
+                    dwarf = Some(u32_at(u, entries_at + 8 * k + 4));
                 }
             }
+            let dwarf = dwarf.expect("the C function has an entry");
+            assert_eq!(dwarf & 0x0F00_0000, 0x0300_0000, "DWARF mode");
+            let fde = (dwarf & 0x00FF_FFFF) as usize;
+            // The FDE is the image's, copied into the one eh_frame; its pc_begin re-encoded.
+            assert_eq!(u32_at(&eh.eh_frame, fde), 20, "the entry's offset reaches the image's FDE");
+            let field = eh.eh_frame_at + fde as u64 + 8;
+            let pc_begin = i64::from(u32_at(&eh.eh_frame, fde + 8) as i32);
+            assert_eq!(field.wrapping_add(pc_begin as u64), 0x4004 + SHIFT, "pc_begin reaches the moved function");
+
+            // Control: the image's rows dropped.
+            let bare = LinearGuard::new(eh_sections_with(&program, &[], None, Platform::MacosArm64, None).unwrap(), |v| v.free());
+            let b = &bare.unwind_info;
+            assert_eq!(u32_at(b, 16), 0, "control: no personality");
+            let mut covered = 0;
+            if b.len() > 28 {
+                let index_at = u32_at(b, 20) as usize;
+                let indexes = u32_at(b, 24) as usize;
+                if indexes > 1 {
+                    let page_at = u32_at(b, index_at + 4) as usize;
+                    let entries_at = page_at + usize::from(u16_at(b, page_at + 4));
+                    for k in 0..usize::from(u16_at(b, page_at + 6)) {
+                        covered += usize::from(u64::from(u32_at(b, entries_at + 8 * k)) == 0x4004 + SHIFT);
+                    }
+                }
+            }
+            assert_eq!(covered, 0, "control: the C function is not covered without the image's rows");
+            println!(
+                "native_rows_join_the_one_unwind_info: 1 personality, DWARF entry at eh_frame+{fde:#x} for {:#x}; control: 0 entries for it",
+                0x4004 + SHIFT
+            );
         }
-        assert_eq!(covered, 0, "control: the C function is not covered without the image's rows");
-        println!(
-            "native_rows_join_the_one_unwind_info: 1 personality, DWARF entry at eh_frame+{fde:#x} for {:#x}; control: 0 entries for it",
-            0x4004 + SHIFT
-        );
     }
 }

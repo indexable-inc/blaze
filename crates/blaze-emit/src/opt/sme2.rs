@@ -55,7 +55,7 @@
 //!   Callee-saved GPRs (`x19..=x28`, `x29`, `x30`) and `d8..=d15` are saved BEFORE
 //!   `smstart` and restored AFTER `smstop` (since `smstart`/`smstop` zero `v0..=v31`).
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard, Vec};
 
 use crate::enc::{self, Cond, FP, LR, SP, Size, X0, X1, X2, X8, X9, X10, X11, X12, X13};
 
@@ -1294,13 +1294,14 @@ pub const fn zip2_16b(vd: u32, vn: u32, vm: u32) -> u32 {
 // 5. Standalone SVL-Agnostic SME2 GEMM Micro-Kernel Emitters
 // ---------------------------------------------------------------------------
 
-struct SmeBuf<'a> {
-    words: AVec<'a, u32>,
+#[blaze::linear]
+struct SmeBuf {
+    words: blaze_own::cap::Vec<u32>,
 }
 
-impl<'a> SmeBuf<'a> {
-    fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
-        Self { words: Vec::with_capacity_in(cap, alloc) }
+impl SmeBuf {
+    fn new(cap: usize) -> Self using alloc: Alloc<'_> {
+        Self { words: blaze_own::cap::Vec::with_capacity(cap) }
     }
 
     #[inline]
@@ -1309,7 +1310,7 @@ impl<'a> SmeBuf<'a> {
     }
 
     #[inline]
-    fn emit(&mut self, word: u32) {
+    fn emit(&mut self, word: u32) using alloc: Alloc<'_> {
         self.words.push(word);
     }
 
@@ -1321,7 +1322,7 @@ impl<'a> SmeBuf<'a> {
     }
 
     #[inline]
-    fn emit_b_to(&mut self, target: usize) {
+    fn emit_b_to(&mut self, target: usize) using alloc: Alloc<'_> {
         let at = self.pos();
         if let Some(delta) = Self::rel_words(at, target) {
             self.emit(enc::b(delta));
@@ -1329,7 +1330,7 @@ impl<'a> SmeBuf<'a> {
     }
 
     #[inline]
-    fn emit_b_cond_to(&mut self, cond: Cond, target: usize) {
+    fn emit_b_cond_to(&mut self, cond: Cond, target: usize) using alloc: Alloc<'_> {
         let at = self.pos();
         if let Some(delta) = Self::rel_words(at, target) {
             self.emit(enc::b_cond(cond, delta));
@@ -1390,12 +1391,23 @@ impl<'a> SmeBuf<'a> {
         }
     }
 
-    fn into_words(self) -> AVec<'a, u32> {
-        self.words
+    #[blaze::consumes]
+    fn into_words<'a>(self, output_alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> using alloc: Alloc<'_> {
+        let Self { words } = self;
+        let words = crate::pass::scratch_vec(words);
+        let mut out = Vec::with_capacity_in(words.len(), output_alloc);
+        out.extend_from_slice(words.as_slice());
+        out
+    }
+
+    #[blaze::consumes]
+    fn free(self) using alloc: Alloc<'_> {
+        let Self { words } = self;
+        words.free();
     }
 }
 
-fn words_to_bytes<'a>(words: &[u32], alloc: Alloc<'a>) -> AVec<'a, u8> {
+fn words_to_bytes<'a>(words: &[u32], alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let mut out = Vec::with_capacity_in(words.len().saturating_mul(4), alloc);
     for &w in words {
         for byte in w.to_le_bytes() {
@@ -1407,7 +1419,7 @@ fn words_to_bytes<'a>(words: &[u32], alloc: Alloc<'a>) -> AVec<'a, u8> {
 
 /// Emits early-exit check + AAPCS64 streaming prologue saving FP/LR, X19..=X28, D8..=D15,
 /// copying arguments `(c, a, b, m, n, k, flags)` into `X19..=X25`, and executing `smstart`.
-fn emit_gemm_prologue(buf: &mut SmeBuf<'_>) {
+fn emit_gemm_prologue(buf: &mut SmeBuf) using alloc: Alloc<'_> {
     // Early exit before `smstart` for empty output or no-op `k <= 0`:
     //   if m <= 0 || n <= 0 || (k <= 0 && (flags & 1) != 0) { return; }
     buf.emit(enc::cmp_imm(X3, 0));
@@ -1464,7 +1476,7 @@ fn emit_gemm_prologue(buf: &mut SmeBuf<'_>) {
 }
 
 /// Emits `smstop`, optional dynamic stack release (`mov sp, fp`), callee-saved restore, and `ret`.
-fn emit_gemm_epilogue(buf: &mut SmeBuf<'_>, restore_sp: bool) {
+fn emit_gemm_epilogue(buf: &mut SmeBuf, restore_sp: bool) using alloc: Alloc<'_> {
     buf.emit(smstop());
 
     if restore_sp {
@@ -1486,7 +1498,7 @@ fn emit_gemm_epilogue(buf: &mut SmeBuf<'_>, restore_sp: bool) {
 
 /// Probes and allocates `X13` bytes (`>= 128`, 16B-aligned) on `SP` in 4 KiB chunks,
 /// returning a 128-byte-aligned base pointer in `X17` (cache-line aligned on Apple Silicon).
-fn emit_stack_probe_align_128(buf: &mut SmeBuf<'_>) {
+fn emit_stack_probe_align_128(buf: &mut SmeBuf) using alloc: Alloc<'_> {
     let probe_loop = buf.pos();
     buf.emit(enc::subs_imm(X14, X13, 1, true)); // X14 = X13 - 4096
     let br_probe_last = buf.pos();
@@ -1510,7 +1522,7 @@ fn emit_stack_probe_align_128(buf: &mut SmeBuf<'_>) {
 /// - `svl_s <= 16` (SVL <= 512b, e.g. Apple M4/M5): `16 * svl_s` (= 256 -> 32 KiB)
 /// - `svl_s == 32` (SVL = 1024b): `4 * svl_s` (= 128 -> 32 KiB)
 /// - `svl_s > 32` (SVL = 2048b): `svl_s` (= 64 -> 32 KiB)
-fn emit_compute_kb_max_groups(buf: &mut SmeBuf<'_>, rd: u32) {
+fn emit_compute_kb_max_groups(buf: &mut SmeBuf, rd: u32) using alloc: Alloc<'_> {
     buf.emit(enc::cmp_imm(X26, 16));
     buf.emit(enc::lsl_imm(X13, X26, 4));
     buf.emit(enc::lsl_imm(X14, X26, 2));
@@ -1523,7 +1535,7 @@ fn emit_compute_kb_max_groups(buf: &mut SmeBuf<'_>, rd: u32) {
 /// into the 128-byte-aligned `A_pack` cursor `X9`, using `p5 = ptrue.s` and `pn8 = ptrue pn8.s`.
 ///
 /// Advances `X9` by `X11 * 2 * SVL_bytes`.
-fn emit_drain_za01v_to_apack(buf: &mut SmeBuf<'_>) {
+fn emit_drain_za01v_to_apack(buf: &mut SmeBuf) using alloc: Alloc<'_> {
     buf.emit(enc::movz(X12, 0, 0)); // c = 0
     buf.emit(enc::sub_imm(X13, X11, 3, false)); // sub_k - 3
     buf.emit(enc::cmp(X12, X13));
@@ -1568,7 +1580,7 @@ fn emit_drain_za01v_to_apack(buf: &mut SmeBuf<'_>) {
 
 /// Loads `top_rows` (`X1`) rows of `C[i.., j..]` into `za0h.s, za1h.s` and `bot_rows` (`X2`)
 /// rows into `za2h.s, za3h.s` using 2-vector `ld1w` (`pn9`), `X9 = c_ij`, `X27 = c_row_bytes`, `p5 = ptrue.s`.
-fn emit_load_c_2x2_s(buf: &mut SmeBuf<'_>) {
+fn emit_load_c_2x2_s(buf: &mut SmeBuf) using alloc: Alloc<'_> {
     buf.emit(enc::mov(X11, X9)); // c_ptr = c_ij
     buf.emit(enc::movz(X12, 0, 0)); // r = 0
     buf.emit(enc::sub_imm(X13, X1, 1, false));
@@ -1640,7 +1652,7 @@ fn emit_load_c_2x2_s(buf: &mut SmeBuf<'_>) {
 
 /// Stores `top_rows` (`X1`) rows from `za0h.s, za1h.s` and `bot_rows` (`X2`) rows from `za2h.s, za3h.s`
 /// back to `C[i.., j..]` using 2-vector `st1w` (`pn9`), `X9 = c_ij`, `X27 = c_row_bytes`, `p5 = ptrue.s`.
-fn emit_store_c_2x2_s(buf: &mut SmeBuf<'_>) {
+fn emit_store_c_2x2_s(buf: &mut SmeBuf) using alloc: Alloc<'_> {
     buf.emit(enc::mov(X11, X9)); // c_ptr = c_ij
     buf.emit(enc::movz(X12, 0, 0)); // r = 0
     buf.emit(enc::sub_imm(X13, X1, 1, false));
@@ -1714,8 +1726,9 @@ fn emit_store_c_2x2_s(buf: &mut SmeBuf<'_>) {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const f32, b: *const f32, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
-    let mut buf = SmeBuf::new_in(320, alloc);
+pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+    with alloc = alloc {
+    let mut buf = LinearGuard::new(SmeBuf::new(320), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
 
@@ -1994,14 +2007,15 @@ pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
 
     emit_gemm_epilogue(&mut buf, true);
 
-    buf.into_words()
+    LinearGuard::dismiss(buf).into_words(alloc)
+    }
 }
 
 /// Emits the standalone SVL-agnostic AArch64 SME2 `f32` `FMOPA` GEMM micro-kernel as little-endian machine code bytes.
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const f32, b: *const f32, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
+pub fn emit_sme2_gemm_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let words = emit_sme2_gemm_f32_words(alloc);
     words_to_bytes(&words, alloc)
 }
@@ -2011,10 +2025,11 @@ pub fn emit_sme2_gemm_f32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f64, a: *const f64, b: *const f64, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
-    let mut buf = SmeBuf::new_in(192, alloc);
-    const TILES: u32 = 4;
-    const K_PRED: u32 = 5;
+pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+    let tiles: u32 = 4;
+    let k_pred: u32 = 5;
+    with alloc = alloc {
+    let mut buf = LinearGuard::new(SmeBuf::new(192), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
 
@@ -2058,11 +2073,11 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     buf.emit(enc::mov(X11, X5));
     buf.emit(enc::movz(X12, 0, 0));
     let load_c_loop = buf.pos();
-    for t in 1..=TILES {
-        let vl_off = t.saturating_sub(1).cast_signed();
+    for t in 1..=tiles {
+        let vl_off = (t - 1) as i32;
         buf.emit(ld1d_imm(t, t, X11, vl_off));
     }
-    for t in 1..=TILES {
+    for t in 1..=tiles {
         buf.emit(mova_z_to_tile_h_d(t, 0, 0, t, t));
     }
     buf.emit(enc::add(X11, X11, X27));
@@ -2087,7 +2102,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     buf.emit(enc::b_cond(Cond::Ge, 0));
 
     let k_loop = buf.pos();
-    buf.emit(whilelt_d(K_PRED, X7, X24));
+    buf.emit(whilelt_d(k_pred, X7, X24));
     buf.emit(enc::sub(X13, X24, X7));
     buf.emit(enc::cmp(X13, X26));
     buf.emit(enc::csel(X8, X13, X26, Cond::Lt));
@@ -2101,10 +2116,10 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     buf.emit(enc::b_cond(Cond::Ge, 0));
     let load_a_loop2 = buf.pos();
     buf.emit(enc::add(X14, X9, X28));
-    buf.emit(ld1d_imm(0, K_PRED, X9, 0));
-    buf.emit(ld1d_imm(1, K_PRED, X14, 0));
-    buf.emit(mova_z_to_tile_h_d(0, 0, 0, K_PRED, 0));
-    buf.emit(mova_z_to_tile_h_d(0, 0, 1, K_PRED, 1));
+    buf.emit(ld1d_imm(0, k_pred, X9, 0));
+    buf.emit(ld1d_imm(1, k_pred, X14, 0));
+    buf.emit(mova_z_to_tile_h_d(0, 0, 0, k_pred, 0));
+    buf.emit(mova_z_to_tile_h_d(0, 0, 1, k_pred, 1));
     buf.emit(enc::add(X9, X14, X28));
     buf.emit(enc::add_imm(X12, X12, 2, false));
     buf.emit(enc::cmp(X12, X13));
@@ -2114,8 +2129,8 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     buf.emit(enc::cmp(X12, X1));
     let br_a_done = buf.pos();
     buf.emit(enc::b_cond(Cond::Hs, 0));
-    buf.emit(ld1d_imm(0, K_PRED, X9, 0));
-    buf.emit(mova_z_to_tile_h_d(0, 0, 0, K_PRED, 0));
+    buf.emit(ld1d_imm(0, k_pred, X9, 0));
+    buf.emit(mova_z_to_tile_h_d(0, 0, 0, k_pred, 0));
     let a_done = buf.pos();
     buf.patch_b_cond(br_a_done, Cond::Hs, a_done);
 
@@ -2130,19 +2145,19 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     let kk_loop2 = buf.pos();
     buf.emit(enc::add(X13, X10, X27));
     buf.emit(mova_tile_to_z_v_d(0, 0, 0, 0, 0));
-    for t in 1..=TILES {
-        let vl_off = t.saturating_sub(1).cast_signed();
+    for t in 1..=tiles {
+        let vl_off = (t - 1) as i32;
         buf.emit(ld1d_imm(t, t, X10, vl_off));
     }
     buf.emit(mova_tile_to_z_v_d(8, 0, 0, 0, 1));
-    for t in 1..=TILES {
-        let vl_off = t.saturating_sub(1).cast_signed();
+    for t in 1..=tiles {
+        let vl_off = (t - 1) as i32;
         buf.emit(ld1d_imm(8 + t, t, X13, vl_off));
     }
-    for t in 1..=TILES {
+    for t in 1..=tiles {
         buf.emit(fmopa_d(t, 0, t, 0, t));
     }
-    for t in 1..=TILES {
+    for t in 1..=tiles {
         buf.emit(fmopa_d(t, 0, t, 8, 8 + t));
     }
     buf.emit(enc::add(X10, X13, X27));
@@ -2155,11 +2170,11 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     let br_kk_done = buf.pos();
     buf.emit(enc::b_cond(Cond::Hs, 0));
     buf.emit(mova_tile_to_z_v_d(0, 0, 0, 0, 0));
-    for t in 1..=TILES {
-        let vl_off = t.saturating_sub(1).cast_signed();
+    for t in 1..=tiles {
+        let vl_off = (t - 1) as i32;
         buf.emit(ld1d_imm(t, t, X10, vl_off));
     }
-    for t in 1..=TILES {
+    for t in 1..=tiles {
         buf.emit(fmopa_d(t, 0, t, 0, t));
     }
     let kk_done = buf.pos();
@@ -2176,11 +2191,11 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     buf.emit(enc::mov(X11, X5));
     buf.emit(enc::movz(X12, 0, 0));
     let store_c_loop = buf.pos();
-    for t in 1..=TILES {
+    for t in 1..=tiles {
         buf.emit(mova_tile_to_z_h_d(t, t, t, 0, 0));
     }
-    for t in 1..=TILES {
-        let vl_off = t.saturating_sub(1).cast_signed();
+    for t in 1..=tiles {
+        let vl_off = (t - 1) as i32;
         buf.emit(st1d_imm(t, t, X11, vl_off));
     }
     buf.emit(enc::add(X11, X11, X27));
@@ -2188,7 +2203,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
     buf.emit(enc::cmp(X12, X1));
     buf.emit_b_cond_to(Cond::Lo, store_c_loop);
 
-    buf.emit(incd_mul(X4, TILES));
+    buf.emit(incd_mul(X4, tiles));
     buf.emit(enc::cmp(X4, X23));
     buf.emit_b_cond_to(Cond::Lt, j_loop);
 
@@ -2198,7 +2213,8 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
 
     emit_gemm_epilogue(&mut buf, false);
 
-    buf.into_words()
+    LinearGuard::dismiss(buf).into_words(alloc)
+    }
 }
 
 /// Emits the standalone SVL-agnostic AArch64 SME2 `f64` `FMOPA` GEMM micro-kernel as little-endian machine code bytes
@@ -2206,7 +2222,7 @@ pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f64, a: *const f64, b: *const f64, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f64<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
+pub fn emit_sme2_gemm_f64<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let words = emit_sme2_gemm_f64_words(alloc);
     words_to_bytes(&words, alloc)
 }
@@ -2222,8 +2238,9 @@ const fn int8_mopa_s(signed: bool, zada: u32, pn: u32, pm: u32, zn: u32, zm: u32
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 INT8 (`SMOPA`/`UMOPA`) GEMM
 /// micro-kernel as instruction words (`za0.s..=za3.s` = `2*SVL_s × 2*SVL_s` `i32`/`u32` accumulators).
-fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> AVec<'a, u32> {
-    let mut buf = SmeBuf::new_in(384, alloc);
+fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+    with alloc = alloc {
+    let mut buf = LinearGuard::new(SmeBuf::new(384), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
 
@@ -2575,7 +2592,8 @@ fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> AVec<'a, u32
 
     emit_gemm_epilogue(&mut buf, true);
 
-    buf.into_words()
+    LinearGuard::dismiss(buf).into_words(alloc)
+    }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 signed INT8 (`SMOPA`) GEMM
@@ -2583,7 +2601,7 @@ fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> AVec<'a, u32
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut i32, a: *const i8, b: *const i8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_i8_i32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
+pub fn emit_sme2_gemm_i8_i32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     emit_sme2_gemm_int8_words(true, alloc)
 }
 
@@ -2592,7 +2610,7 @@ pub fn emit_sme2_gemm_i8_i32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut i32, a: *const i8, b: *const i8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_i8_i32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
+pub fn emit_sme2_gemm_i8_i32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let words = emit_sme2_gemm_i8_i32_words(alloc);
     words_to_bytes(&words, alloc)
 }
@@ -2602,7 +2620,7 @@ pub fn emit_sme2_gemm_i8_i32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut u32, a: *const u8, b: *const u8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_u8_u32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
+pub fn emit_sme2_gemm_u8_u32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     emit_sme2_gemm_int8_words(false, alloc)
 }
 
@@ -2611,7 +2629,7 @@ pub fn emit_sme2_gemm_u8_u32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut u32, a: *const u8, b: *const u8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_u8_u32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
+pub fn emit_sme2_gemm_u8_u32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let words = emit_sme2_gemm_u8_u32_words(alloc);
     words_to_bytes(&words, alloc)
 }
@@ -2632,8 +2650,9 @@ const fn fp16_widening_mopa_s(is_bf16: bool, zada: u32, pn: u32, pm: u32, zn: u3
 /// hardware transpose (`ld1h` + horizontal `mova.s` + vertical `mova.s`), while `B` rows are
 /// interleaved in 2 instructions (`zip1.h`/`zip2.h`). Doubles memory-bandwidth efficiency relative
 /// to `f32` `FMOPA` at 2,010 GFLOPS/P-core on Apple M4/M5.
-fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> AVec<'a, u32> {
-    let mut buf = SmeBuf::new_in(384, alloc);
+fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+    with alloc = alloc {
+    let mut buf = LinearGuard::new(SmeBuf::new(384), |buf| buf.free());
 
     emit_gemm_prologue(&mut buf);
 
@@ -2944,7 +2963,8 @@ fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> AV
 
     emit_gemm_epilogue(&mut buf, true);
 
-    buf.into_words()
+    LinearGuard::dismiss(buf).into_words(alloc)
+    }
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `BFMOPA` GEMM micro-kernel
@@ -2952,7 +2972,7 @@ fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> AV
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_bf16_f32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
+pub fn emit_sme2_gemm_bf16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     emit_sme2_gemm_fp16_widening_words(true, alloc)
 }
 
@@ -2961,7 +2981,7 @@ pub fn emit_sme2_gemm_bf16_f32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_bf16_f32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
+pub fn emit_sme2_gemm_bf16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let words = emit_sme2_gemm_bf16_f32_words(alloc);
     words_to_bytes(&words, alloc)
 }
@@ -2971,7 +2991,7 @@ pub fn emit_sme2_gemm_bf16_f32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f16_f32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
+pub fn emit_sme2_gemm_f16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     emit_sme2_gemm_fp16_widening_words(false, alloc)
 }
 
@@ -2980,7 +3000,7 @@ pub fn emit_sme2_gemm_f16_f32_words<'a>(alloc: Alloc<'a>) -> AVec<'a, u32> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f16_f32<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
+pub fn emit_sme2_gemm_f16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let words = emit_sme2_gemm_f16_f32_words(alloc);
     words_to_bytes(&words, alloc)
 }
@@ -3036,7 +3056,7 @@ pub fn emit_sme2_epilogue_za_bias_add_s_words<'a>(
     off3: u32,
     bias_z_base: u32,
     alloc: Alloc<'a>,
-) -> AVec<'a, u32> {
+) -> Vec<u32, Alloc<'a>> {
     let mut out = Vec::with_capacity_in(1, alloc);
     match width {
         Sme2EpilogueWidth::TwoVec => out.push(fadd_za_s_vgx2(rv_array, off3, bias_z_base)),
@@ -3053,7 +3073,7 @@ pub fn emit_sme2_epilogue_za_bias_add_s_words<'a>(
 pub fn emit_sme2_epilogue_za_scale_bias_relu_s_words<'a>(
     cfg: Sme2EpilogueConfig,
     alloc: Alloc<'a>,
-) -> AVec<'a, u32> {
+) -> Vec<u32, Alloc<'a>> {
     let mut out = Vec::with_capacity_in(5, alloc);
     match cfg.width {
         Sme2EpilogueWidth::TwoVec => {
@@ -3090,7 +3110,7 @@ pub fn emit_sme2_epilogue_tile_relu_store_s_words<'a>(
     pn_pred: u32,
     dst_ptr_reg: u32,
     alloc: Alloc<'a>,
-) -> AVec<'a, u32> {
+) -> Vec<u32, Alloc<'a>> {
     let mut out = Vec::with_capacity_in(3, alloc);
     match width {
         Sme2EpilogueWidth::TwoVec => {
@@ -3113,8 +3133,9 @@ pub fn emit_sme2_epilogue_tile_relu_store_s_words<'a>(
 ///
 /// Signature:
 /// `extern "C" fn(out: *mut f32, src: *const f32, bias: *const f32, len: i64, scale_bits: u32)`
-pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a>) -> AVec<'a, u32> {
-    let mut buf = SmeBuf::new_in(64, alloc);
+pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+    with alloc = alloc {
+    let mut buf = LinearGuard::new(SmeBuf::new(64), |buf| buf.free());
 
     // Early exit before `smstart` if `len <= 0`.
     buf.emit(enc::cmp_imm(X3, 0));
@@ -3166,7 +3187,8 @@ pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a
     buf.patch_b_cond(br_empty, Cond::Le, early_ret);
     buf.emit(enc::ret());
 
-    buf.into_words()
+    LinearGuard::dismiss(buf).into_words(alloc)
+    }
 }
 
 /// Emits a standalone SVL-agnostic 4-vector SME2 epilogue micro-kernel (`scale * src + bias`
@@ -3174,7 +3196,7 @@ pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a
 ///
 /// Signature:
 /// `extern "C" fn(out: *mut f32, src: *const f32, bias: *const f32, len: i64, scale_bits: u32)`
-pub fn emit_sme2_epilogue_f32_kernel<'a>(apply_relu: bool, alloc: Alloc<'a>) -> AVec<'a, u8> {
+pub fn emit_sme2_epilogue_f32_kernel<'a>(apply_relu: bool, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let words = emit_sme2_epilogue_f32_kernel_words(apply_relu, alloc);
     words_to_bytes(&words, alloc)
 }
@@ -3717,6 +3739,9 @@ mod tests {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    type GemmF32Fn = extern "C" fn(*mut f32, *const f32, *const f32, i64, i64, i64, i64);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn sme2_gemm_f32_executes_correctly_on_hardware() {
         if !has_macos_feature(c"hw.optional.arm.FEAT_SME2") {
@@ -3725,9 +3750,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_f32(alloc);
+        with alloc = alloc {
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 f32 kernel must succeed");
-        type GemmF32Fn = extern "C" fn(*mut f32, *const f32, *const f32, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmF32Fn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: GemmF32Fn = unsafe { exec.as_fn() };
@@ -3747,18 +3772,18 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let mut a: AVec<'static, f32> = Vec::with_capacity_in(m * k, alloc);
+            let mut a = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * k));
             for idx in 0..m * k {
                 a.push((((idx.wrapping_mul(37).wrapping_add(11)) % 97) as f32 - 48.0) * 0.03125);
             }
-            let mut b: AVec<'static, f32> = Vec::with_capacity_in(k * n, alloc);
+            let mut b = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(k * n));
             for idx in 0..k * n {
                 b.push((((idx.wrapping_mul(53).wrapping_add(7)) % 89) as f32 - 44.0) * 0.03125);
             }
 
             for &accum in &[false, true] {
-                let mut got: AVec<'static, f32> = Vec::with_capacity_in(m * n, alloc);
-                let mut expected: AVec<'static, f32> = Vec::with_capacity_in(m * n, alloc);
+                let mut got = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * n));
+                let mut expected = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * n));
                 for idx in 0..m * n {
                     let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f32 - 30.0) * 0.125;
                     got.push(v);
@@ -3790,7 +3815,11 @@ mod tests {
                 }
             }
         }
+        }
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    type GemmF64Fn = extern "C" fn(*mut f64, *const f64, *const f64, i64, i64, i64, i64);
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -3803,9 +3832,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_f64(alloc);
+        with alloc = alloc {
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 f64 kernel must succeed");
-        type GemmF64Fn = extern "C" fn(*mut f64, *const f64, *const f64, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2+F64F64 machine code matching `GemmF64Fn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: GemmF64Fn = unsafe { exec.as_fn() };
@@ -3822,18 +3851,18 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let mut a: AVec<'static, f64> = Vec::with_capacity_in(m * k, alloc);
+            let mut a = crate::pass::scratch_vec(blaze_own::cap::Vec::<f64>::with_capacity(m * k));
             for idx in 0..m * k {
                 a.push((((idx.wrapping_mul(37).wrapping_add(11)) % 97) as f64 - 48.0) * 0.03125);
             }
-            let mut b: AVec<'static, f64> = Vec::with_capacity_in(k * n, alloc);
+            let mut b = crate::pass::scratch_vec(blaze_own::cap::Vec::<f64>::with_capacity(k * n));
             for idx in 0..k * n {
                 b.push((((idx.wrapping_mul(53).wrapping_add(7)) % 89) as f64 - 44.0) * 0.03125);
             }
 
             for &accum in &[false, true] {
-                let mut got: AVec<'static, f64> = Vec::with_capacity_in(m * n, alloc);
-                let mut expected: AVec<'static, f64> = Vec::with_capacity_in(m * n, alloc);
+                let mut got = crate::pass::scratch_vec(blaze_own::cap::Vec::<f64>::with_capacity(m * n));
+                let mut expected = crate::pass::scratch_vec(blaze_own::cap::Vec::<f64>::with_capacity(m * n));
                 for idx in 0..m * n {
                     let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f64 - 30.0) * 0.125;
                     got.push(v);
@@ -3865,7 +3894,11 @@ mod tests {
                 }
             }
         }
+        }
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    type GemmI8Fn = extern "C" fn(*mut i32, *const i8, *const i8, i64, i64, i64, i64);
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -3876,9 +3909,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_i8_i32(alloc);
+        with alloc = alloc {
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 i8->i32 SMOPA kernel must succeed");
-        type GemmI8Fn = extern "C" fn(*mut i32, *const i8, *const i8, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmI8Fn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: GemmI8Fn = unsafe { exec.as_fn() };
@@ -3897,18 +3930,18 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let mut a: AVec<'static, i8> = Vec::with_capacity_in(m * k, alloc);
+            let mut a = crate::pass::scratch_vec(blaze_own::cap::Vec::<i8>::with_capacity(m * k));
             for idx in 0..m * k {
                 a.push((((idx.wrapping_mul(37).wrapping_add(11)) % 251) as i32 - 125) as i8);
             }
-            let mut b: AVec<'static, i8> = Vec::with_capacity_in(k * n, alloc);
+            let mut b = crate::pass::scratch_vec(blaze_own::cap::Vec::<i8>::with_capacity(k * n));
             for idx in 0..k * n {
                 b.push((((idx.wrapping_mul(53).wrapping_add(7)) % 241) as i32 - 120) as i8);
             }
 
             for &accum in &[false, true] {
-                let mut got: AVec<'static, i32> = Vec::with_capacity_in(m * n, alloc);
-                let mut expected: AVec<'static, i32> = Vec::with_capacity_in(m * n, alloc);
+                let mut got = crate::pass::scratch_vec(blaze_own::cap::Vec::<i32>::with_capacity(m * n));
+                let mut expected = crate::pass::scratch_vec(blaze_own::cap::Vec::<i32>::with_capacity(m * n));
                 for idx in 0..m * n {
                     let v = ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as i32 - 500;
                     got.push(v);
@@ -3935,7 +3968,11 @@ mod tests {
                 }
             }
         }
+        }
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    type GemmU8Fn = extern "C" fn(*mut u32, *const u8, *const u8, i64, i64, i64, i64);
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -3946,9 +3983,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_u8_u32(alloc);
+        with alloc = alloc {
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 u8->u32 UMOPA kernel must succeed");
-        type GemmU8Fn = extern "C" fn(*mut u32, *const u8, *const u8, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmU8Fn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: GemmU8Fn = unsafe { exec.as_fn() };
@@ -3967,18 +4004,18 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let mut a: AVec<'static, u8> = Vec::with_capacity_in(m * k, alloc);
+            let mut a = crate::pass::scratch_vec(blaze_own::cap::Vec::<u8>::with_capacity(m * k));
             for idx in 0..m * k {
                 a.push(((idx.wrapping_mul(37).wrapping_add(11)) % 251) as u8);
             }
-            let mut b: AVec<'static, u8> = Vec::with_capacity_in(k * n, alloc);
+            let mut b = crate::pass::scratch_vec(blaze_own::cap::Vec::<u8>::with_capacity(k * n));
             for idx in 0..k * n {
                 b.push(((idx.wrapping_mul(53).wrapping_add(7)) % 241) as u8);
             }
 
             for &accum in &[false, true] {
-                let mut got: AVec<'static, u32> = Vec::with_capacity_in(m * n, alloc);
-                let mut expected: AVec<'static, u32> = Vec::with_capacity_in(m * n, alloc);
+                let mut got = crate::pass::scratch_vec(blaze_own::cap::Vec::<u32>::with_capacity(m * n));
+                let mut expected = crate::pass::scratch_vec(blaze_own::cap::Vec::<u32>::with_capacity(m * n));
                 for idx in 0..m * n {
                     let v = ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as u32;
                     got.push(v);
@@ -4004,6 +4041,7 @@ mod tests {
                     );
                 }
             }
+        }
         }
     }
 
@@ -4047,6 +4085,9 @@ mod tests {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    type GemmBf16Fn = extern "C" fn(*mut f32, *const u16, *const u16, i64, i64, i64, i64);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
         if !has_macos_feature(c"hw.optional.arm.FEAT_SME2") {
@@ -4055,9 +4096,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_bf16_f32(alloc);
+        with alloc = alloc {
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 bf16->f32 BFMOPA kernel must succeed");
-        type GemmBf16Fn = extern "C" fn(*mut f32, *const u16, *const u16, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmBf16Fn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: GemmBf16Fn = unsafe { exec.as_fn() };
@@ -4075,15 +4116,15 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let mut a: AVec<'static, u16> = Vec::with_capacity_in(m * k, alloc);
-            let mut a_f32: AVec<'static, f32> = Vec::with_capacity_in(m * k, alloc);
+            let mut a = crate::pass::scratch_vec(blaze_own::cap::Vec::<u16>::with_capacity(m * k));
+            let mut a_f32 = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * k));
             for idx in 0..m * k {
                 let raw = f32_to_bf16_bits((((idx.wrapping_mul(37).wrapping_add(11)) % 31) as f32 - 15.0) * 0.125);
                 a.push(raw);
                 a_f32.push(bf16_bits_to_f32(raw));
             }
-            let mut b: AVec<'static, u16> = Vec::with_capacity_in(k * n, alloc);
-            let mut b_f32: AVec<'static, f32> = Vec::with_capacity_in(k * n, alloc);
+            let mut b = crate::pass::scratch_vec(blaze_own::cap::Vec::<u16>::with_capacity(k * n));
+            let mut b_f32 = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(k * n));
             for idx in 0..k * n {
                 let raw = f32_to_bf16_bits((((idx.wrapping_mul(53).wrapping_add(7)) % 29) as f32 - 14.0) * 0.125);
                 b.push(raw);
@@ -4091,8 +4132,8 @@ mod tests {
             }
 
             for &accum in &[false, true] {
-                let mut got: AVec<'static, f32> = Vec::with_capacity_in(m * n, alloc);
-                let mut expected: AVec<'static, f32> = Vec::with_capacity_in(m * n, alloc);
+                let mut got = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * n));
+                let mut expected = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * n));
                 for idx in 0..m * n {
                     let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f32 - 30.0) * 0.125;
                     got.push(v);
@@ -4123,7 +4164,11 @@ mod tests {
                 }
             }
         }
+        }
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    type GemmF16Fn = extern "C" fn(*mut f32, *const u16, *const u16, i64, i64, i64, i64);
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -4134,9 +4179,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let code = emit_sme2_gemm_f16_f32(alloc);
+        with alloc = alloc {
         let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
             .expect("W^X executable mapping for SME2 f16->f32 FMOPA kernel must succeed");
-        type GemmF16Fn = extern "C" fn(*mut f32, *const u16, *const u16, i64, i64, i64, i64);
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmF16Fn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: GemmF16Fn = unsafe { exec.as_fn() };
@@ -4154,15 +4199,15 @@ mod tests {
         ];
 
         for &(m, n, k) in shapes {
-            let mut a: AVec<'static, u16> = Vec::with_capacity_in(m * k, alloc);
-            let mut a_f32: AVec<'static, f32> = Vec::with_capacity_in(m * k, alloc);
+            let mut a = crate::pass::scratch_vec(blaze_own::cap::Vec::<u16>::with_capacity(m * k));
+            let mut a_f32 = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * k));
             for idx in 0..m * k {
                 let raw = f32_to_f16_bits((((idx.wrapping_mul(37).wrapping_add(11)) % 31) as f32 - 15.0) * 0.125);
                 a.push(raw);
                 a_f32.push(f16_bits_to_f32(raw));
             }
-            let mut b: AVec<'static, u16> = Vec::with_capacity_in(k * n, alloc);
-            let mut b_f32: AVec<'static, f32> = Vec::with_capacity_in(k * n, alloc);
+            let mut b = crate::pass::scratch_vec(blaze_own::cap::Vec::<u16>::with_capacity(k * n));
+            let mut b_f32 = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(k * n));
             for idx in 0..k * n {
                 let raw = f32_to_f16_bits((((idx.wrapping_mul(53).wrapping_add(7)) % 29) as f32 - 14.0) * 0.125);
                 b.push(raw);
@@ -4170,8 +4215,8 @@ mod tests {
             }
 
             for &accum in &[false, true] {
-                let mut got: AVec<'static, f32> = Vec::with_capacity_in(m * n, alloc);
-                let mut expected: AVec<'static, f32> = Vec::with_capacity_in(m * n, alloc);
+                let mut got = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * n));
+                let mut expected = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(m * n));
                 for idx in 0..m * n {
                     let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f32 - 30.0) * 0.125;
                     got.push(v);
@@ -4202,7 +4247,11 @@ mod tests {
                 }
             }
         }
+        }
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    type EpilogueFn = extern "C" fn(*mut f32, *const f32, *const f32, i64, u32);
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
@@ -4212,19 +4261,19 @@ mod tests {
         }
 
         let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
         for apply_relu in [false, true] {
             let code = emit_sme2_epilogue_f32_kernel(apply_relu, alloc);
             let exec = blaze_launch_rt::exec::Executable::new(&code, 0)
                 .expect("W^X executable mapping for SME2 4V epilogue kernel must succeed");
-            type EpilogueFn = extern "C" fn(*mut f32, *const f32, *const f32, i64, u32);
             // SAFETY: `code` is valid AArch64 SME2 machine code matching `EpilogueFn`'s C ABI,
             // and `exec` stays alive for all calls below.
             let kernel: EpilogueFn = unsafe { exec.as_fn() };
 
             for &len in &[0usize, 1, 7, 16, 63, 64, 65, 257] {
-                let mut src: AVec<'static, f32> = Vec::with_capacity_in(len, alloc);
-                let mut bias: AVec<'static, f32> = Vec::with_capacity_in(len, alloc);
-                let mut got: AVec<'static, f32> = Vec::with_capacity_in(len, alloc);
+                let mut src = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(len));
+                let mut bias = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(len));
+                let mut got = crate::pass::scratch_vec(blaze_own::cap::Vec::<f32>::with_capacity(len));
                 for i in 0..len {
                     src.push(((i % 19) as f32 - 9.0) * 0.25);
                     bias.push(((i % 11) as f32 - 5.0) * 0.125);
@@ -4245,6 +4294,7 @@ mod tests {
                     );
                 }
             }
+        }
         }
     }
 }

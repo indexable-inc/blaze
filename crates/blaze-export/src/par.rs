@@ -8,7 +8,7 @@
 //! deterministic output (Rule 25).
 
 use blaze_ids::{Hasher, b3};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 
@@ -25,7 +25,7 @@ pub(crate) fn usize_to_u64(v: usize) -> u64 {
 }
 
 /// Appends `count` zero bytes to `buf` using bulk 64 KiB `memcpy` chunks.
-pub(crate) fn extend_zeros(buf: &mut AVec<'_, u8>, mut count: usize) {
+pub(crate) fn extend_zeros(buf: &mut Vec<u8>, mut count: usize) using alloc: Alloc<'_> {
     if count == 0 {
         return;
     }
@@ -41,9 +41,9 @@ pub(crate) fn extend_zeros(buf: &mut AVec<'_, u8>, mut count: usize) {
     }
 }
 
-/// Fast `memcpy`-backed zero-resize for `AVec<u8>` (avoids `blaze_own::Vec::resize`'s generic
+/// Fast `memcpy`-backed zero-resize for `Vec<u8>` (avoids `Vec::resize`'s generic
 /// byte-by-byte loop over multi-megabyte output buffers while staying 100% `#![forbid(unsafe_code)]`).
-pub(crate) fn resize_zero(buf: &mut AVec<'_, u8>, new_len: usize) {
+pub(crate) fn resize_zero(buf: &mut Vec<u8>, new_len: usize) using alloc: Alloc<'_> {
     if new_len <= buf.len() {
         buf.truncate(new_len);
         return;
@@ -52,8 +52,8 @@ pub(crate) fn resize_zero(buf: &mut AVec<'_, u8>, new_len: usize) {
 }
 
 /// Allocates an exact-size zero-filled byte buffer using bulk `memcpy` chunks.
-pub(crate) fn alloc_zeroed<'a>(len: usize, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut out = Vec::with_capacity_in(len, alloc);
+pub(crate) fn alloc_zeroed(len: usize) -> Vec<u8> using alloc: Alloc<'_> {
+    let mut out = Vec::with_capacity(len);
     resize_zero(&mut out, len);
     out
 }
@@ -92,9 +92,8 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     domain: &'static str,
     seed: &[u8; 32],
     payload: &[u8],
-    alloc: Alloc<'_>,
     runner: &R,
-) -> [u8; 32] {
+) -> [u8; 32] using alloc: Alloc<'_> {
     const STRIPE_CHUNKS: u64 = 256;
     const STRIPE_CHUNKS_USIZE: usize = 256;
     const STRIPE_BYTES: usize = STRIPE_CHUNKS_USIZE * b3::CHUNK_LEN;
@@ -107,7 +106,7 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     }
     let ctx_key = b3::context_key(domain);
     let num_stripes = total.div_ceil(STRIPE_BYTES);
-    let mut cvs: AVec<'_, [u32; 8]> = Vec::from_elem_in([0u32; 8], num_stripes, alloc);
+    let mut cvs = Vec::from_elem([0u32; 8], num_stripes);
     runner.for_each_chunk_mut(cvs.as_mut_slice(), 1, |start_stripe, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let stripe = start_stripe + k;
@@ -138,7 +137,9 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     } else {
         (cvs.as_slice(), None)
     };
-    b3::finalize_subtrees_from_context_key(&ctx_key, STRIPE_CHUNKS, full_cvs, tail_cv)
+    let digest = b3::finalize_subtrees_from_context_key(&ctx_key, STRIPE_CHUNKS, full_cvs, tail_cv);
+    cvs.free();
+    digest
 }
 
 /// 2-pass parallel exclusive prefix sum in `O(N/P + P)` (zero `unsafe`, bit-for-bit identical
@@ -147,8 +148,7 @@ pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
     values: &[u64],
     offsets: &mut [u64],
     runner: &R,
-    alloc: Alloc<'_>,
-) -> u64 {
+) -> u64 using alloc: Alloc<'_> {
     const BLOCK: usize = 512;
     let n = values.len().min(offsets.len());
     if n == 0 {
@@ -163,7 +163,7 @@ pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
         return acc;
     }
     let num_blocks = n.div_ceil(BLOCK);
-    let mut block_totals: AVec<'_, u64> = Vec::from_elem_in(0u64, num_blocks, alloc);
+    let mut block_totals = Vec::from_elem(0u64, num_blocks);
     runner.for_each_chunk_mut(block_totals.as_mut_slice(), 1, |start_b, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
@@ -211,6 +211,7 @@ pub(crate) fn parallel_prefix_sum_u64<R: ExportRunner>(
             }
         });
     }
+    block_totals.free();
     total
 }
 
@@ -220,8 +221,7 @@ pub(crate) fn parallel_prefix_sum_usize<R: ExportRunner>(
     values: &[usize],
     offsets: &mut [usize],
     runner: &R,
-    alloc: Alloc<'_>,
-) -> usize {
+) -> usize using alloc: Alloc<'_> {
     const BLOCK: usize = 512;
     let n = values.len().min(offsets.len());
     if n == 0 {
@@ -236,7 +236,7 @@ pub(crate) fn parallel_prefix_sum_usize<R: ExportRunner>(
         return acc;
     }
     let num_blocks = n.div_ceil(BLOCK);
-    let mut block_totals: AVec<'_, usize> = Vec::from_elem_in(0usize, num_blocks, alloc);
+    let mut block_totals = Vec::from_elem(0usize, num_blocks);
     runner.for_each_chunk_mut(block_totals.as_mut_slice(), 1, |start_b, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
@@ -284,6 +284,7 @@ pub(crate) fn parallel_prefix_sum_usize<R: ExportRunner>(
             }
         });
     }
+    block_totals.free();
     total
 }
 

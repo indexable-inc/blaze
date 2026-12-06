@@ -453,9 +453,14 @@ pub fn apply_certified_semantic_proofs<'a, A: Allocator + Copy>(
     lir_alloc: A,
     cert_alloc: Alloc<'a>,
 ) -> Result<CertifiedSemProofOutput<'a, A>, SimplifyError> {
-    let mut raw_proofs: Vec<ParamProof, A> = Vec::with_capacity_in(proofs.len(), lir_alloc);
+    let scratch_allocator = blaze_own::Erased::new(lir_alloc);
+    let scratch_alloc = scratch_allocator.handle();
+    let mut raw_proofs = blaze_own::LinearGuard::new(
+        with alloc = scratch_alloc { blaze_own::cap::Vec::with_capacity(proofs.len()) },
+        move |v: blaze_own::cap::Vec<ParamProof>| with alloc = scratch_alloc { v.free() },
+    );
     for certified in proofs {
-        raw_proofs.push(certified.param_proof());
+        with alloc = scratch_alloc { raw_proofs.push(certified.param_proof()) };
     }
     let out = apply_semantic_proofs(view, &raw_proofs, |_| false, lir_alloc)?;
     let cert = cert_validate::certify_lir_equivalence_with_proofs(
@@ -918,6 +923,8 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     is_pure_callee: impl Fn(u32) -> bool,
     alloc: A,
 ) -> Result<SemProofOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 || len == 0 {
@@ -1082,18 +1089,27 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // Build dominator-tree preorder so every dominator is processed before its dominated blocks.
-    let mut dom_order: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut dstack: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    dstack.push(0);
+    let mut dom_order = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    let mut dstack = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { dstack.push(0) };
     while let Some(b) = dstack.pop() {
-        dom_order.push(b);
+        with alloc = wave_alloc { dom_order.push(b) };
         for &child in dom.dom_children(b).iter().rev() {
-            dstack.push(child);
+            with alloc = wave_alloc { dstack.push(child) };
         }
     }
 
-    let mut local_mem_pure_calls: Vec<u32, A> = Vec::new_in(alloc);
-    for &b in &dom_order {
+    let mut local_mem_pure_calls = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    for &b in dom_order.iter() {
         local_mem_pure_calls.clear();
         for inst in view.block(Block(b)) {
             if op_may_write_mem(&view, inst, &is_pure_callee) {
@@ -1106,7 +1122,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 // Memory-reading pure calls may only GVN against an identical earlier call in the
                 // same block with NO intervening memory write!
                 let mut found = NONE;
-                for &prev in &local_mem_pure_calls {
+                for &prev in local_mem_pure_calls.iter() {
                     if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
                         found = prev;
                         break;
@@ -1117,7 +1133,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                     set_at(&mut removed, inst, true);
                     stats.pure_calls_deduped += 1;
                 } else {
-                    local_mem_pure_calls.push(to_u32(inst));
+                    with alloc = wave_alloc { local_mem_pure_calls.push(to_u32(inst)) };
                 }
                 continue;
             }
@@ -1158,9 +1174,12 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         hoist_into.push(Vec::new_in(alloc));
     }
     // Original block or hoisted target block of each instruction (updated as instructions hoist).
-    let mut effective_block = Vec::with_capacity_in(len, alloc);
+    let mut effective_block = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
+        move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+    );
     for v in 0..len {
-        effective_block.push(def_block_of(&view, &block_of, v));
+        with alloc = wave_alloc { effective_block.push(def_block_of(&view, &block_of, v)) };
     }
     let mut hoisted = filled(len, false, &alloc);
 
@@ -1170,7 +1189,10 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
             continue;
         }
         // Identify back-edges (preds dominated by `h`) and outside entry edges.
-        let mut back_preds: Vec<u32, A> = Vec::new_in(alloc);
+        let mut back_preds = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         let mut outside_pre = NONE;
         let mut multiple_outside = false;
         for &p in dom.preds(h_u32) {
@@ -1178,7 +1200,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 continue;
             }
             if dom.dominates(h_u32, p) {
-                back_preds.push(p);
+                with alloc = wave_alloc { back_preds.push(p) };
             } else if outside_pre == NONE {
                 outside_pre = p;
             } else {
@@ -1202,13 +1224,16 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
 
         // Compute the natural loop body by backward walk from `back_preds` stopping at `h`.
         let mut in_loop = filled(blocks, false, &alloc);
-        let mut lwork: Vec<u32, A> = Vec::new_in(alloc);
+        let mut lwork = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         set_at(&mut in_loop, h, true);
-        for &bp in &back_preds {
+        for &bp in back_preds.iter() {
             let bpi = to_idx(bp);
             if !at_bool(&in_loop, bpi) {
                 set_at(&mut in_loop, bpi, true);
-                lwork.push(bp);
+                with alloc = wave_alloc { lwork.push(bp) };
             }
         }
         let mut reducible = true;
@@ -1224,7 +1249,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 let pi = to_idx(p);
                 if !at_bool(&in_loop, pi) {
                     set_at(&mut in_loop, pi, true);
-                    lwork.push(p);
+                    with alloc = wave_alloc { lwork.push(p) };
                 }
             }
         }

@@ -2,7 +2,8 @@
 //! Edits that overlap are refused, never merged or dropped: two fixes that touch one byte are a
 //! choice for a person.
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
 use crate::{Findings, Span};
 
@@ -19,9 +20,15 @@ pub enum FixError {
 
 /// `text` with every edit of `edits` (an item-relative range and its replacement) made at once.
 /// The order of `edits` does not matter; overlapping edits are refused.
-pub fn apply<'a>(text: &str, edits: &[(Span, &str)], alloc: Alloc<'a>) -> Result<AString<'a>, FixError> {
-    let mut order: AVec<'a, usize> = AVec::with_capacity_in(edits.len(), alloc);
-    for (at, (range, _)) in edits.iter().enumerate() {
+/// Free the returned string with the same allocator.
+pub fn apply(text: &str, edits: &[(Span, &str)], alloc: Alloc<'_>) -> Result<String, FixError> {
+    with alloc = alloc {
+        apply_edits(text, edits)
+    }
+}
+
+fn apply_edits(text: &str, edits: &[(Span, &str)]) -> Result<String, FixError> using alloc: Alloc<'_> {
+    for (range, _) in edits {
         if range.start > range.end || range.end as usize > text.len() {
             return Err(FixError::OutOfRange { range: *range });
         }
@@ -30,19 +37,21 @@ pub fn apply<'a>(text: &str, edits: &[(Span, &str)], alloc: Alloc<'a>) -> Result
                 return Err(FixError::NotCharBoundary { at: end });
             }
         }
-        order.push(at);
     }
+    let mut order = Vec::with_capacity(edits.len());
+    order.extend_from_iter(0..edits.len());
     order.sort_unstable_by_key(|at| (edits[*at].0.start, edits[*at].0.end));
     for pair in order.windows(2) {
         let (first, second) = (edits[pair[0]].0, edits[pair[1]].0);
         // Touching ends are apart, unless both are one point (two insertions there).
         let apart = first.end < second.start || (first.end == second.start && !(first.is_empty() && second.is_empty()));
         if !apart {
+            order.free();
             return Err(FixError::Overlap { first, second });
         }
     }
     let grows: usize = edits.iter().map(|(_, new)| new.len()).sum();
-    let mut out = AString::with_capacity_in(text.len() + grows, alloc);
+    let mut out = String::with_capacity(text.len() + grows);
     let mut at = 0usize;
     for index in order.iter() {
         let (range, new) = edits[*index];
@@ -50,20 +59,26 @@ pub fn apply<'a>(text: &str, edits: &[(Span, &str)], alloc: Alloc<'a>) -> Result
         out.push_str(new);
         at = range.end as usize;
     }
+    order.free();
     out.push_str(&text[at..]);
     Ok(out)
 }
 
 /// `text` with the first fix of every finding of `findings` made: the result `blaze check --fix`
 /// writes when every finding's first fix is chosen.
-pub fn apply_all<'a>(text: &str, findings: &Findings<'_>, alloc: Alloc<'a>) -> Result<AString<'a>, FixError> {
-    let mut edits: AVec<'a, (Span, &str)> = AVec::new_in(alloc);
-    for finding in findings.list.iter() {
-        if let Some(fix) = findings.fixes_of(finding).first() {
-            for edit in findings.edits_of(fix) {
-                edits.push((edit.range, findings.text_of(edit)));
+/// Free the returned string with the same allocator.
+pub fn apply_all(text: &str, findings: &Findings<'_>, alloc: Alloc<'_>) -> Result<String, FixError> {
+    with alloc = alloc {
+        let mut edits = Vec::new();
+        for finding in findings.list.iter() {
+            if let Some(fix) = findings.fixes_of(finding).first() {
+                for edit in findings.edits_of(fix) {
+                    edits.push((edit.range, findings.text_of(edit)));
+                }
             }
         }
+        let result = apply_edits(text, &edits);
+        edits.free();
+        result
     }
-    apply(text, &edits, alloc)
 }

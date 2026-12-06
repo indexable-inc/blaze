@@ -2,41 +2,55 @@
 //! their value is known. The file formats' fields are little-endian except the code signature's,
 //! which `<kern/cs_blobs.h>` defines big-endian.
 
-use blaze_own::AVec;
+use blaze_own::{Alloc, cap::Vec};
 
-pub fn u8(out: &mut AVec<'_, u8>, value: u8) {
+pub fn u8(out: &mut Vec<u8>, value: u8) using alloc: Alloc<'_> {
     out.push(value);
 }
 
-pub fn u16(out: &mut AVec<'_, u8>, value: u16) {
+pub fn u16(out: &mut Vec<u8>, value: u16) using alloc: Alloc<'_> {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-pub fn u32(out: &mut AVec<'_, u8>, value: u32) {
+pub fn u32(out: &mut Vec<u8>, value: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-pub fn u64(out: &mut AVec<'_, u8>, value: u64) {
+pub fn u64(out: &mut Vec<u8>, value: u64) using alloc: Alloc<'_> {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-pub fn be32(out: &mut AVec<'_, u8>, value: u32) {
-    out.extend_from_slice(&value.to_be_bytes());
+pub fn uleb(out: &mut Vec<u8>, value: u64) using alloc: Alloc<'_> {
+    if let Ok(byte) = u8::try_from(value)
+        && byte < 0x80
+    {
+        out.push(byte);
+        return;
+    }
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
-pub fn be64(out: &mut AVec<'_, u8>, value: u64) {
-    out.extend_from_slice(&value.to_be_bytes());
+pub fn sleb(out: &mut Vec<u8>, value: i64) using alloc: Alloc<'_> {
+    if let Ok(byte) = i8::try_from(value)
+        && (-64..64).contains(&byte)
+    {
+        out.push(byte.cast_unsigned() & 0x7f);
+        return;
+    }
+    let (bytes, len) = blaze_leb128::encode_i64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 /// A fixed-length name field (a segment's or section's 16 bytes), zero-padded.
-pub fn name16(out: &mut AVec<'_, u8>, name: &str) {
+pub fn name16(out: &mut Vec<u8>, name: &str) using alloc: Alloc<'_> {
     let mut field = [0u8; 16];
     field[..name.len()].copy_from_slice(name.as_bytes());
     out.extend_from_slice(&field);
 }
 
 /// Zeros until `out.len()` is a multiple of `align` (a power of two).
-pub fn pad(out: &mut AVec<'_, u8>, align: usize) {
+pub fn pad(out: &mut Vec<u8>, align: usize) using alloc: Alloc<'_> {
     let len = (out.len() + align - 1) & !(align - 1);
     out.resize(len, 0);
 }

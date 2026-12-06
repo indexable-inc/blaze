@@ -411,6 +411,8 @@ fn devirt_one<A: Allocator + Copy>(
     target: IndirectTarget,
     alloc: A,
 ) -> Result<(Func<A>, bool), SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let ci = to_idx(target.call_inst);
     if view.head.ptr_bits != 64
         || ci >= view.len()
@@ -471,9 +473,12 @@ fn devirt_one<A: Allocator + Copy>(
     let slow_blk = if secondary.is_some() { u32_of(split_b + 4) } else { u32_of(split_b + 2) };
     let merge_blk = u32_of(split_b + extra_blks);
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks {
-        blk_map.push(if b <= split_b { u32_of(b) } else { u32_of(b + extra_blks) });
+        with alloc = wave_alloc { blk_map.push(if b <= split_b { u32_of(b) } else { u32_of(b + extra_blks) }) };
     }
 
     let mut func = view.to_func_in(alloc);
@@ -529,9 +534,12 @@ fn devirt_one<A: Allocator + Copy>(
             };
             let vt1_guard = valid_vtable(target.vtable);
             let vt2_guard = valid_vtable(target.secondary_vtable);
-            let mut args_emit: Vec<EmitVal, A> = Vec::with_capacity_in(argc, alloc);
+            let mut args_emit = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(argc) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             for k in 0..argc {
-                args_emit.push(EmitVal::resolve(&val_map, at(view.extra, extra_at + 3 + k, 0)));
+                with alloc = wave_alloc { args_emit.push(EmitVal::resolve(&val_map, at(view.extra, extra_at + 3 + k, 0))) };
             }
 
             // Guard 1: prefer `vtable == data_addr(EXPECTED_VTABLE)` when this is a `&dyn Trait` /
@@ -564,7 +572,7 @@ fn devirt_one<A: Allocator + Copy>(
             func.extra.push(target.callee.0);
             func.extra.push(sig_id.0);
             func.extra.push(argc_u32);
-            for &a in &args_emit {
+            for &a in args_emit.iter() {
                 push_emit_val(&mut func, a, &mut fixups);
             }
             let fast_res = push(&mut func, Op::Call, Flags::NONE, ret_ty, fast_call_at, loc);
@@ -608,7 +616,7 @@ fn devirt_one<A: Allocator + Copy>(
                 func.extra.push(callee2.0);
                 func.extra.push(sig_id.0);
                 func.extra.push(argc_u32);
-                for &a in &args_emit {
+                for &a in args_emit.iter() {
                     push_emit_val(&mut func, a, &mut fixups);
                 }
                 let fast2_res = push(&mut func, Op::Call, Flags::NONE, ret_ty, fast2_call_at, loc);
@@ -630,7 +638,7 @@ fn devirt_one<A: Allocator + Copy>(
             push_emit_val(&mut func, fp_emit, &mut fixups);
             func.extra.push(sig_id.0);
             func.extra.push(argc_u32);
-            for &a in &args_emit {
+            for &a in args_emit.iter() {
                 push_emit_val(&mut func, a, &mut fixups);
             }
             let slow_res = push(&mut func, Op::CallIndirect, Flags::COLD, ret_ty, slow_call_at, loc);

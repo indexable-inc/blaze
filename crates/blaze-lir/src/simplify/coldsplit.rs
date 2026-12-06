@@ -352,10 +352,18 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
     is_cold: &[bool],
     alloc: A,
 ) -> Vec<usize, A> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = cfg.blocks;
     let mut visited = filled(blocks, false, &alloc);
-    let mut post: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut stack: Vec<(usize, bool), A> = Vec::with_capacity_in(blocks, alloc);
+    let mut post = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+    );
+    let mut stack = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<(usize, bool)>| with alloc = wave_alloc { v.free() },
+    );
     let mut rpo: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
 
     for root in 0..blocks {
@@ -364,13 +372,13 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
         }
         post.clear();
         set_at(&mut visited, root, true);
-        stack.push((root, false));
+        with alloc = wave_alloc { stack.push((root, false)) };
         while let Some((b, done)) = stack.pop() {
             if done {
-                post.push(b);
+                with alloc = wave_alloc { post.push(b) };
                 continue;
             }
-            stack.push((b, true));
+            with alloc = wave_alloc { stack.push((b, true)) };
             let sb = cfg.succs(u32_of(b));
             // LIFO stack: items pushed earlier are popped later, finish later in post-order,
             // and therefore appear EARLIER in RPO. Push hot successors first (in edge order),
@@ -379,14 +387,14 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
                 let si = to_idx(s);
                 if !at(is_cold, si, false) && !at(&visited, si, true) {
                     set_at(&mut visited, si, true);
-                    stack.push((si, false));
+                    with alloc = wave_alloc { stack.push((si, false)) };
                 }
             }
             for &s in sb.iter() {
                 let si = to_idx(s);
                 if at(is_cold, si, false) && !at(&visited, si, true) {
                     set_at(&mut visited, si, true);
-                    stack.push((si, false));
+                    with alloc = wave_alloc { stack.push((si, false)) };
                 }
             }
         }
@@ -406,6 +414,8 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<Option<RpoOrderOutput<A>>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks <= 1 {
@@ -414,9 +424,12 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
 
     let cfg = CfgAnalysis::build(&view, alloc);
     let mut is_cold = filled(blocks, false, &alloc);
-    let mut identity: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut identity = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks {
-        identity.push(b);
+        with alloc = wave_alloc { identity.push(b) };
         let blk = Block(u32_of(b));
         if b > 0 && view.block_kind(blk) != BlockKind::Normal {
             set_at(&mut is_cold, b, true);

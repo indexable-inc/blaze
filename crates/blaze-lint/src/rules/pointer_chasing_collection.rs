@@ -155,10 +155,8 @@ fn vec_box_dyn_span(view: &View<'_>, i: usize) -> Option<crate::Span> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String as OwnString;
-
-    use crate::rules::tests::{FILE, found, none};
-    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint, show_message};
+    use crate::rules::tests::{FILE, found, message, none};
+    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::PointerChasingCollection;
 
@@ -217,8 +215,7 @@ mod tests {
         let only = RuleSet::only(&[R]);
         let mut out = Findings::new_in(alloc);
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
-        let mut msg = OwnString::new_in(alloc);
-        show_message(&only, src, &out, &out.list[0], &mut msg);
+        let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("NEON"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("Soa<T>"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("#[allow(blaze::pointer_chasing_collection)]"), "msg: {}", msg.as_str());

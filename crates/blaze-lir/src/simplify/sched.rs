@@ -276,6 +276,8 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     view: &View<'_>,
     alloc: A,
 ) -> Option<CfgLiveness<A>> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     let words = len.div_ceil(64);
@@ -289,19 +291,24 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     }
 
     let total_words = blocks * words;
-    let live_out = with_brand(|brand| {
-        let balloc = BrandedAlloc::new(alloc, brand);
+    let live_out = with_brand(|_brand| {
         let mut sets = LinearGuard::new(
-            UnmanagedSoa::<(u64, u64)>::from_elem_in(&balloc, (0u64, 0u64), total_words),
-            |s| s.free(&balloc),
+            with alloc = wave_alloc { blaze_own::cap::Soa::<(u64, u64)>::from_elem((0u64, 0u64), total_words) },
+            move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
         );
         let (upward_use, live_in) = sets.columns_mut();
         let mut live_out = filled(total_words, 0u64, &alloc);
-        let mut succ_starts: Vec<usize, A> = Vec::with_capacity_in(blocks + 1, alloc);
-        let mut succ_blocks: Vec<usize, A> = Vec::with_capacity_in(blocks * 2, alloc);
+        let mut succ_starts = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks + 1) },
+            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+        );
+        let mut succ_blocks = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks * 2) },
+            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+        );
 
         for b in 0..blocks {
-            succ_starts.push(succ_blocks.len());
+            with alloc = wave_alloc { succ_starts.push(succ_blocks.len()) };
             let range = view.block(Block(to_u32(b)));
             let base = b * words;
             for inst in range.start..range.end {
@@ -318,7 +325,7 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                     Item::Edge(edge) => {
                         let succ = to_idx(edge.block);
                         if succ < blocks {
-                            succ_blocks.push(succ);
+                            with alloc = wave_alloc { succ_blocks.push(succ) };
                         }
                         if let Some((start, count)) = edge.args {
                             for k in 0..count {
@@ -335,7 +342,7 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                 });
             }
         }
-        succ_starts.push(succ_blocks.len());
+        with alloc = wave_alloc { succ_starts.push(succ_blocks.len()) };
 
         for (dst, &src) in live_in.iter_mut().zip(upward_use.iter()) {
             *dst = src;
@@ -788,15 +795,18 @@ fn record_rep_with_converts<A: Allocator>(
     cur_vi
 }
 
+const BLK_VISITED: u8 = 1 << 0;
+const BLK_ACTIVE_DST: u8 = 1 << 1;
+
 fn collect_global_loop_reps<'id, A: Allocator + Copy>(
     view: &View<'_>,
     func_inst: &mut FuncInstSoa<'id>,
     balloc: &BrandedAlloc<'id, A>,
 ) -> Vec<RepEdge, A> {
-    const BLK_VISITED: u8 = 1 << 0;
-    const BLK_ACTIVE_DST: u8 = 1 << 1;
-
     let alloc = *balloc.alloc();
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 {
@@ -807,23 +817,29 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
     // In any CFG, a reachable edge `bb -> target` is a DFS back-edge iff
     // `rpo_pos[target] <= rpo_pos[bb]`.
     let mut blk_meta = LinearGuard::new(
-        UnmanagedSoa::<(u32, u8)>::from_elem_in(balloc, (NONE, 0u8), blocks),
-        |s| s.free(balloc),
+        with alloc = wave_alloc { blaze_own::cap::Soa::<(u32, u8)>::from_elem((NONE, 0u8), blocks) },
+        move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
     );
     let (rpo_pos, blk_flags) = blk_meta.columns_mut();
-    let mut postorder: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut stack: Vec<(usize, bool), A> = Vec::with_capacity_in(blocks * 2, alloc);
-    stack.push((0, false));
+    let mut postorder = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+    );
+    let mut stack = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks * 2) },
+        move |v: blaze_own::cap::Vec<(usize, bool)>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { stack.push((0, false)) };
     while let Some((bb, done)) = stack.pop() {
         if done {
-            postorder.push(bb);
+            with alloc = wave_alloc { postorder.push(bb) };
             continue;
         }
         if has_flag8(blk_flags, bb, BLK_VISITED) {
             continue;
         }
         set_flag8(blk_flags, bb, BLK_VISITED, true);
-        stack.push((bb, true));
+        with alloc = wave_alloc { stack.push((bb, true)) };
         let range = view.block(Block(to_u32(bb)));
         if range.end > range.start {
             let term = range.end - 1;
@@ -832,7 +848,7 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                 if let Item::Edge(edge) = item {
                     let succ = to_idx(edge.block);
                     if succ < blocks && !has_flag8(blk_flags, succ, BLK_VISITED) {
-                        stack.push((succ, false));
+                        with alloc = wave_alloc { stack.push((succ, false)) };
                     }
                 }
             });
@@ -849,8 +865,14 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
     // Scan all reachable terminators once for CFG back-edges replacing loop-header parameters.
     let (_, _, _, _, _, _, head, _, _, _, _, func_flags) = func_inst.columns_mut();
     let mut edges: Vec<RepEdge, A> = Vec::new_in(alloc);
-    let mut pending: Vec<(usize, usize, u32), A> = Vec::new_in(alloc);
-    let mut seen_pairs: Vec<(usize, usize), A> = Vec::new_in(alloc);
+    let mut pending = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(usize, usize, u32)>| with alloc = wave_alloc { v.free() },
+    );
+    let mut seen_pairs = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(usize, usize)>| with alloc = wave_alloc { v.free() },
+    );
 
     for bb in 0..blocks {
         let bb_rpo = at_u32(rpo_pos, bb);
@@ -895,8 +917,8 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                     if root_rpo != NONE && root_rpo > target_rpo {
                         let pair = (root_vi, param_vi);
                         if !seen_pairs.iter().any(|&p| p == pair) {
-                            seen_pairs.push(pair);
-                            pending.push((root_vi, param_vi, target_rpo));
+                            with alloc = wave_alloc { seen_pairs.push(pair) };
+                            with alloc = wave_alloc { pending.push((root_vi, param_vi, target_rpo)) };
                         }
                     }
                 }
@@ -907,7 +929,10 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
     // Transitively propagate loop-parameter replacements backwards through intermediate in-loop
     // merge/latch `Op::Param`s (e.g., `arm -> latch(l_r2 = next_r2) -> hdr(r2 = l_r2)`).
     if !pending.is_empty() {
-        let mut next_pending: Vec<(usize, usize, u32), A> = Vec::new_in(alloc);
+        let mut next_pending = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<(usize, usize, u32)>| with alloc = wave_alloc { v.free() },
+        );
         for _ in 0..MAX_PARAM_HOPS {
             if pending.is_empty() {
                 break;
@@ -915,7 +940,7 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
             for f in blk_flags.iter_mut() {
                 *f &= !BLK_ACTIVE_DST;
             }
-            for &(merge_param_vi, _, _) in &pending {
+            for &(merge_param_vi, _, _) in pending.iter() {
                 set_flag8(blk_flags, block_of_inst(view, merge_param_vi), BLK_ACTIVE_DST, true);
             }
             next_pending.clear();
@@ -941,7 +966,7 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                         return;
                     };
                     let dst_params = view.params(Block(edge.block));
-                    for &(merge_param_vi, loop_param_vi, hdr_rpo) in &pending {
+                    for &(merge_param_vi, loop_param_vi, hdr_rpo) in pending.iter() {
                         if merge_param_vi < dst_params.start || merge_param_vi >= dst_params.end {
                             continue;
                         }
@@ -964,15 +989,15 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                             if root_rpo != NONE && root_rpo > hdr_rpo {
                                 let pair = (root_vi, loop_param_vi);
                                 if !seen_pairs.iter().any(|&p| p == pair) {
-                                    seen_pairs.push(pair);
-                                    next_pending.push((root_vi, loop_param_vi, hdr_rpo));
+                                    with alloc = wave_alloc { seen_pairs.push(pair) };
+                                    with alloc = wave_alloc { next_pending.push((root_vi, loop_param_vi, hdr_rpo)) };
                                 }
                             }
                         }
                     }
                 });
             }
-            core::mem::swap(&mut pending, &mut next_pending);
+            blaze_own::swap_linear(&mut *pending, &mut *next_pending);
         }
     }
 
@@ -982,6 +1007,8 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
 /// Schedules pure instruction segments inside every basic block using register-pressure-aware
 /// critical-path list scheduling.
 pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<SchedOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if len < 4 {
@@ -1068,7 +1095,10 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     // so each segment's pressure threshold accounts for unread live-through GPRs entering the
     // segment without double-counting operands already tracked in `region_live`.
     let liveness = compute_cfg_liveness(&view, alloc);
-    let mut blk_used: Vec<usize, A> = Vec::new_in(alloc);
+    let mut blk_used = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+    );
     let mut cur_blk_stamp = 0u32;
     let mut cur_stamp = 0u32;
 
@@ -1378,7 +1408,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                             if vi < len && is_gpr_live_pressure(&view, vi) {
                                 if at_u32(blk_stamp, vi) != cur_blk_stamp {
                                     set_at(blk_stamp, vi, cur_blk_stamp);
-                                    blk_used.push(vi);
+                                    with alloc = wave_alloc { blk_used.push(vi) };
                                 }
                                 set_at(blk_last_use, vi, inst32);
                             }
@@ -1400,7 +1430,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     }
                 }
                 let seg_end32 = to_u32(seg_end);
-                for &vi in &blk_used {
+                for &vi in blk_used.iter() {
                     if !(vi >= seg_start && vi < range.end)
                         && at_u32(blk_last_use, vi) >= seg_end32
                         && at_u32(seg_stamp, vi) != cur_stamp
@@ -1643,12 +1673,15 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 }
             }
 
-            let mut ready: Vec<usize, A> = Vec::with_capacity_in(seg_len, alloc);
+            let mut ready = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(seg_len) },
+                move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+            );
             {
                 let pred_rem = seg.pred_rems();
                 for i in 0..seg_len {
                     if at_u32(pred_rem, i) == 0 {
-                        ready.push(i);
+                        with alloc = wave_alloc { ready.push(i) };
                     }
                 }
             }
@@ -1879,7 +1912,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                             if let Some(pr) = pred_rem.get_mut(s) {
                                 *pr -= 1;
                                 if *pr == 0 {
-                                    ready.push(s);
+                                    with alloc = wave_alloc { ready.push(s) };
                                 }
                             }
                         }
@@ -1906,9 +1939,10 @@ mod tests {
     use blaze_own::testing::TestHeap;
     use super::*;
     use crate::{
-        builder::{Builder, Full, Param, Variadic},
+        IntCond,
+        builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
-        func::{BlockKind, Conv},
+        func::{BlockKind, Conv, SlotKind},
     };
 
     #[test]
@@ -3124,11 +3158,8 @@ mod tests {
 
     #[test]
     fn pressure_budget_accounts_for_live_through_loop_invariants() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
 
         // Mirrors `decode_exec_leaf_single`: a loop block with 16 live-through `Op::Param`s
         // (13 unread live-through + 3 read in segment) + 4 independent chains where each chain
@@ -3154,16 +3185,22 @@ mod tests {
         let out_p = b.slot_addr(out_slot);
         let c0 = b.iconst(Ty::I64, 0);
         let c1 = b.iconst(Ty::I64, 1);
-        let mut ks: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(12, TestHeap);
+        let mut ks = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(12) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for i in 0u128..12 {
-            ks.push(b.iconst(Ty::I64, 3 + i * 2));
+            with alloc = wave_alloc { ks.push(b.iconst(Ty::I64, 3 + i * 2)) };
         }
-        let mut init_args: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(16, TestHeap);
+        let mut init_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for i in 0u128..15 {
             let off = b.iconst(Ty::I64, i + 1);
-            init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+            with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
         }
-        init_args.push(n);
+        with alloc = wave_alloc { init_args.push(n) };
         let init_slice: &[crate::Value] = &init_args;
         b.jump((loop_blk, init_slice));
 
@@ -3173,7 +3210,10 @@ mod tests {
         let y = b.param(Ty::I64);
         let rem = b.param(Ty::I64);
 
-        let mut chain_outs: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(4, TestHeap);
+        let mut chain_outs = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(4) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for j in 0..4 {
             let ka = ks.get(j * 3).copied().unwrap();
             let kb = ks.get(j * 3 + 1).copied().unwrap();
@@ -3183,7 +3223,7 @@ mod tests {
             let c = b.binary(Op::Mul, Flags::NONE, x, kc);
             let ab = b.binary(Op::Add, Flags::NONE, a, bv);
             let w = b.binary(Op::Xor, Flags::NONE, ab, c);
-            chain_outs.push(w);
+            with alloc = wave_alloc { chain_outs.push(w) };
         }
         let w0 = chain_outs.get(0).copied().unwrap();
         let w1 = chain_outs.get(1).copied().unwrap();
@@ -3195,13 +3235,16 @@ mod tests {
         let next_rem = b.binary(Op::Sub, Flags::NONE, rem, c1);
         let cont = b.icmp(IntCond::Ne, next_rem, c0);
         b.store(Flags::NONE, sum, out_p, 0, MemAttrs::aligned(3));
-        let mut back_args: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(16, TestHeap);
+        let mut back_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for &p in &live_params {
-            back_args.push(p);
+            with alloc = wave_alloc { back_args.push(p) };
         }
-        back_args.push(x);
-        back_args.push(y);
-        back_args.push(next_rem);
+        with alloc = wave_alloc { back_args.push(x) };
+        with alloc = wave_alloc { back_args.push(y) };
+        with alloc = wave_alloc { back_args.push(next_rem) };
         let back_slice: &[crate::Value] = &back_args;
         b.br(Flags::NONE, cont, (loop_blk, back_slice), (exit_blk, &[]));
 
@@ -3522,11 +3565,8 @@ mod tests {
 
     #[test]
     fn schedule_dag_defers_exit_only_alu_under_high_live_through_after_early_trunc() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
 
         // Mirrors `decode_exec_leaf_single`: with `seg_live_through == 12` (total live pressure
         // >= `EXIT_ALU_DEFER_PRESSURE`), `e_of_lo = Trunc(e_of, I32)` schedules right after
@@ -3560,16 +3600,19 @@ mod tests {
         let c32 = b.iconst(Ty::I64, 32);
         let c56 = b.iconst(Ty::I64, 56);
         let mask16 = b.iconst(Ty::I64, 0xffff);
-        let mut init_args: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(17, TestHeap);
+        let mut init_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(17) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for i in 0u128..12 {
             let off = b.iconst(Ty::I64, i + 1);
-            init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+            with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
         }
-        init_args.push(bits_in);
-        init_args.push(c0);
-        init_args.push(c0);
-        init_args.push(c0);
-        init_args.push(n);
+        with alloc = wave_alloc { init_args.push(bits_in) };
+        with alloc = wave_alloc { init_args.push(c0) };
+        with alloc = wave_alloc { init_args.push(c0) };
+        with alloc = wave_alloc { init_args.push(c0) };
+        with alloc = wave_alloc { init_args.push(n) };
         let init_slice: &[crate::Value] = &init_args;
         b.jump((loop_blk, init_slice));
 
@@ -3602,15 +3645,18 @@ mod tests {
         let next_rem = b.binary(Op::Sub, Flags::NONE, rem, c1);
         let cont = b.icmp(IntCond::Ne, next_rem, c0);
         b.store(Flags::NONE, of_val_64, out_p, 0, MemAttrs::aligned(3));
-        let mut back_args: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(17, TestHeap);
+        let mut back_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(17) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for &p in &live_params {
-            back_args.push(p);
+            with alloc = wave_alloc { back_args.push(p) };
         }
-        back_args.push(bits);
-        back_args.push(next_of);
-        back_args.push(not56);
-        back_args.push(of_val_64);
-        back_args.push(next_rem);
+        with alloc = wave_alloc { back_args.push(bits) };
+        with alloc = wave_alloc { back_args.push(next_of) };
+        with alloc = wave_alloc { back_args.push(not56) };
+        with alloc = wave_alloc { back_args.push(of_val_64) };
+        with alloc = wave_alloc { back_args.push(next_rem) };
         let back_slice: &[crate::Value] = &back_args;
         b.br(
             Flags::NONE,
@@ -4370,6 +4416,8 @@ mod tests {
 
     #[test]
     fn schedule_dag_clusters_select_families_and_prioritizes_zero_eq() {
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
         // Model Zstd's repeat-offset balanced select tree inside a loop:
         //   rep_lo  = Select(rep_code == 0, r0, r1)         [non-exit]
         //   next_r1 = Select(rep_code == 0, r1, r0)         [exit-only, replaces r1!]
@@ -4442,10 +4490,13 @@ mod tests {
         let sv = out.func.view();
         verify(sv).unwrap();
 
-        let mut select_fams: Vec<bool, TestHeap> = Vec::new_in(TestHeap);
+        let mut select_fams = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<bool>| with alloc = wave_alloc { v.free() },
+        );
         for inst in sv.block(Block(1)) {
             if let Some((_, _, is_zero_eq)) = select_cmp_info(&sv, inst) {
-                select_fams.push(is_zero_eq);
+                with alloc = wave_alloc { select_fams.push(is_zero_eq) };
             }
         }
         assert_eq!(
@@ -4711,10 +4762,8 @@ mod tests {
 
     #[test]
     fn schedule_dag_does_not_defer_draining_exit_recurrence_under_high_pressure() {
-        use crate::{
-            builder::MemAttrs,
-            func::SlotKind,
-        };
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
 
         // Mirrors `decode_exec_leaf_single` (`bits_consumed` / `next_ml_state` loop-carried
         // recurrences): with `seg_live_through == 16` (`total_live >= EXIT_ALU_DEFER_PRESSURE`):
@@ -4745,22 +4794,25 @@ mod tests {
         let c3 = b.iconst(Ty::I64, 3);
         let c5 = b.iconst(Ty::I64, 5);
         let c8 = b.iconst(Ty::I64, 8);
-        let mut init_args: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(23, TestHeap);
+        let mut init_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(23) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for i in 0u128..16 {
             let off = b.iconst(Ty::I64, i + 1);
-            init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+            with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
         }
         let shared_init = b.binary(Op::Add, Flags::NONE, seed, c8);
         let delta_init = b.binary(Op::Add, Flags::NONE, seed, c5);
         let ml_init = b.binary(Op::Add, Flags::NONE, seed, c3);
         let work_init = b.binary(Op::Add, Flags::NONE, seed, c1);
-        init_args.push(shared_init);
-        init_args.push(seed);
-        init_args.push(delta_init);
-        init_args.push(ml_init);
-        init_args.push(work_init);
-        init_args.push(c0);
-        init_args.push(n);
+        with alloc = wave_alloc { init_args.push(shared_init) };
+        with alloc = wave_alloc { init_args.push(seed) };
+        with alloc = wave_alloc { init_args.push(delta_init) };
+        with alloc = wave_alloc { init_args.push(ml_init) };
+        with alloc = wave_alloc { init_args.push(work_init) };
+        with alloc = wave_alloc { init_args.push(c0) };
+        with alloc = wave_alloc { init_args.push(n) };
         let init_slice: &[crate::Value] = &init_args;
         b.jump((loop_blk, init_slice));
 
@@ -4790,17 +4842,20 @@ mod tests {
         let cont = b.icmp(IntCond::Ne, next_rem, c0);
         b.store(Flags::NONE, w2, out_p, 0, MemAttrs::aligned(3));
 
-        let mut back_args: Vec<crate::Value, TestHeap> = Vec::with_capacity_in(23, TestHeap);
+        let mut back_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(23) },
+            move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
+        );
         for &p in &live_params {
-            back_args.push(p);
+            with alloc = wave_alloc { back_args.push(p) };
         }
-        back_args.push(shared_in);
-        back_args.push(next_bits);
-        back_args.push(w2);
-        back_args.push(next_ml);
-        back_args.push(w2);
-        back_args.push(w2);
-        back_args.push(next_rem);
+        with alloc = wave_alloc { back_args.push(shared_in) };
+        with alloc = wave_alloc { back_args.push(next_bits) };
+        with alloc = wave_alloc { back_args.push(w2) };
+        with alloc = wave_alloc { back_args.push(next_ml) };
+        with alloc = wave_alloc { back_args.push(w2) };
+        with alloc = wave_alloc { back_args.push(w2) };
+        with alloc = wave_alloc { back_args.push(next_rem) };
         let back_slice: &[crate::Value] = &back_args;
         b.br(
             Flags::NONE,

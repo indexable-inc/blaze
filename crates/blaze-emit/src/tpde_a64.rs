@@ -40,7 +40,10 @@ use blaze_code::unwind::Frame;
 use blaze_lir::cfg::CfgAnalysis;
 use blaze_lir::func::NONE;
 use blaze_lir::{Block, Op, Ty, View};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, Vec};
+
+use crate::{ScratchVecGuard, guard_scratch};
+use blaze_own::cap;
 use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, Sealed, declare, seal};
 use blaze_tier::{Arch, Machine, Os, TierError, TierName};
 
@@ -292,21 +295,23 @@ struct PinCandidate {
 
 /// Pass-1 linear coarse liveness & innermost-loop φ pinning plan consumed by
 /// [`DirectEncodeSink`].
+#[blaze::linear]
 pub struct TpdeLivenessPlan<'a> {
+    alloc: Alloc<'a>,
     /// Reachable blocks in loop-contiguous Reverse Post-Order (entry block `0` first).
-    pub rpo_order: AVec<'a, u32>,
+    pub rpo_order: cap::Vec<u32>,
     /// Per-block reachable predecessor count (`> 1` indicates a CFG merge or loop header).
-    pub block_preds: AVec<'a, u32>,
+    pub block_preds: cap::Vec<u32>,
     /// Per-block natural loop nesting depth (`0` outside loops).
-    pub block_loop_depth: AVec<'a, u32>,
+    pub block_loop_depth: cap::Vec<u32>,
     /// Per-value / per-`VReg` first RPO block index (`NONE` if unreachable/unused).
-    pub first_rpo: AVec<'a, u32>,
+    pub first_rpo: cap::Vec<u32>,
     /// Per-value / per-`VReg` last RPO block index (extended across enclosing loop latches).
-    pub last_rpo: AVec<'a, u32>,
+    pub last_rpo: cap::Vec<u32>,
     /// Per-value / per-`VReg` reachable use count.
-    pub use_count: AVec<'a, u32>,
+    pub use_count: cap::Vec<u32>,
     /// Per-value / per-`VReg` pinned callee-saved GPR (`19..=26`), or `u8::MAX` if unpinned.
-    pub pinned_reg: AVec<'a, u8>,
+    pub pinned_reg: cap::Vec<u8>,
     /// Number of saved callee-saved pairs (`0..=4`) covering the pinned subset of `X19..=X26`.
     pub saved_pairs: u8,
     /// Number of loop-header block parameters (φs) pinned to `X19..=X26`.
@@ -317,13 +322,14 @@ impl<'a> TpdeLivenessPlan<'a> {
     /// Creates an empty zero-pin plan for simple/straight-line `MInst` streams.
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
-            rpo_order: Vec::new_in(alloc),
-            block_preds: Vec::new_in(alloc),
-            block_loop_depth: Vec::new_in(alloc),
-            first_rpo: Vec::new_in(alloc),
-            last_rpo: Vec::new_in(alloc),
-            use_count: Vec::new_in(alloc),
-            pinned_reg: Vec::new_in(alloc),
+            alloc,
+            rpo_order: cap::Vec::new(),
+            block_preds: cap::Vec::new(),
+            block_loop_depth: cap::Vec::new(),
+            first_rpo: cap::Vec::new(),
+            last_rpo: cap::Vec::new(),
+            use_count: cap::Vec::new(),
+            pinned_reg: cap::Vec::new(),
             saved_pairs: 0,
             pinned_loop_phis: 0,
         }
@@ -342,47 +348,53 @@ impl<'a> TpdeLivenessPlan<'a> {
         // Build loop-contiguous RPO by visiting lower loop-depth successors before higher-depth
         // successors in post-order DFS; reversing places natural loop bodies immediately after
         // their headers and sinks loop exits after the loop body.
-        let mut visited = Vec::from_elem_in(0u8, blocks, alloc);
-        let mut rpo_order: AVec<'a, u32> = Vec::with_capacity_in(cfg.rpo.len(), alloc);
-        let mut stack: AVec<'a, (u32, usize)> = Vec::with_capacity_in(blocks, alloc);
-        let mut sorted_succs: AVec<'a, u32> = Vec::with_capacity_in(8, alloc);
-        if blocks > 0 {
-            visited[0] = 1;
-            stack.push((0, 0));
-            while let Some((b, step)) = stack.pop() {
-                let succs = cfg.succs(b);
-                let next_succ = if succs.len() <= 1 {
-                    succs.get(step).copied()
-                } else if succs.len() == 2 {
-                    let (s0, s1) = (succs[0], succs[1]);
-                    match step {
-                        0 => Some(if loops.depth(s0) > loops.depth(s1) { s1 } else { s0 }),
-                        1 => Some(if loops.depth(s0) > loops.depth(s1) { s0 } else { s1 }),
-                        _ => None,
+        let mut rpo_order = with alloc = alloc {
+            let mut rpo_order = cap::Vec::with_capacity(cfg.rpo.len());
+            let mut visited = cap::Vec::from_elem(0u8, blocks);
+            let mut stack = cap::Vec::with_capacity(blocks);
+            let mut sorted_succs = cap::Vec::with_capacity(8);
+            if blocks > 0 {
+                visited[0] = 1;
+                stack.push((0, 0));
+                while let Some((b, step)) = stack.pop() {
+                    let succs = cfg.succs(b);
+                    let next_succ = if succs.len() <= 1 {
+                        succs.get(step).copied()
+                    } else if succs.len() == 2 {
+                        let (s0, s1) = (succs[0], succs[1]);
+                        match step {
+                            0 => Some(if loops.depth(s0) > loops.depth(s1) { s1 } else { s0 }),
+                            1 => Some(if loops.depth(s0) > loops.depth(s1) { s0 } else { s1 }),
+                            _ => None,
+                        }
+                    } else {
+                        sorted_succs.clear();
+                        sorted_succs.extend_from_slice(succs);
+                        sorted_succs.sort_unstable_by_key(|&s| loops.depth(s));
+                        sorted_succs.get(step).copied()
+                    };
+                    if let Some(s) = next_succ {
+                        stack.push((b, step + 1));
+                        let si = to_idx(s);
+                        if si < blocks && visited[si] == 0 {
+                            visited[si] = 1;
+                            stack.push((s, 0));
+                        }
+                    } else {
+                        rpo_order.push(b);
                     }
-                } else {
-                    sorted_succs.clear();
-                    sorted_succs.extend_from_slice(succs);
-                    sorted_succs.sort_unstable_by_key(|&s| loops.depth(s));
-                    sorted_succs.get(step).copied()
-                };
-                if let Some(s) = next_succ {
-                    stack.push((b, step + 1));
-                    let si = to_idx(s);
-                    if si < blocks && visited[si] == 0 {
-                        visited[si] = 1;
-                        stack.push((s, 0));
-                    }
-                } else {
-                    rpo_order.push(b);
                 }
             }
-        }
+            sorted_succs.free();
+            stack.free();
+            visited.free();
+            rpo_order
+        };
         rpo_order.reverse();
 
-        let mut rpo_rank = Vec::from_elem_in(NONE, blocks, alloc);
-        let mut block_preds = Vec::from_elem_in(0u32, blocks, alloc);
-        let mut block_loop_depth = Vec::from_elem_in(0u32, blocks, alloc);
+        let mut rpo_rank = with alloc = alloc { cap::Vec::from_elem(NONE, blocks) };
+        let mut block_preds = with alloc = alloc { cap::Vec::from_elem(0u32, blocks) };
+        let mut block_loop_depth = with alloc = alloc { cap::Vec::from_elem(0u32, blocks) };
         for (rank, &b) in rpo_order.iter().enumerate() {
             let bi = to_idx(b);
             rpo_rank[bi] = u32::try_from(rank).unwrap_or(0);
@@ -391,11 +403,11 @@ impl<'a> TpdeLivenessPlan<'a> {
         }
 
         // Kohn-style coarse `[first_rpo, last_rpo]` liveness + reachable use counts.
-        let mut first_rpo = Vec::from_elem_in(NONE, num_vals, alloc);
-        let mut last_rpo = Vec::from_elem_in(0u32, num_vals, alloc);
-        let mut use_count = Vec::from_elem_in(0u32, num_vals, alloc);
-        let mut max_loop_depth = Vec::from_elem_in(0u32, num_vals, alloc);
-        let mut is_loop_phi = Vec::from_elem_in(0u8, num_vals, alloc);
+        let mut first_rpo = with alloc = alloc { cap::Vec::from_elem(NONE, num_vals) };
+        let mut last_rpo = with alloc = alloc { cap::Vec::from_elem(0u32, num_vals) };
+        let mut use_count = with alloc = alloc { cap::Vec::from_elem(0u32, num_vals) };
+        let mut max_loop_depth = with alloc = alloc { cap::Vec::from_elem(0u32, num_vals) };
+        let mut is_loop_phi = with alloc = alloc { cap::Vec::from_elem(0u8, num_vals) };
 
         for (rank_usize, &b) in rpo_order.iter().enumerate() {
             let r = u32::try_from(rank_usize).unwrap_or(0);
@@ -426,7 +438,7 @@ impl<'a> TpdeLivenessPlan<'a> {
         }
 
         // Extend live intervals across loop back-edges in linear time.
-        let mut max_latch_rpo = Vec::from_elem_in(NONE, rpo_order.len(), alloc);
+        let mut max_latch_rpo = with alloc = alloc { cap::Vec::from_elem(NONE, rpo_order.len()) };
         for (rank_usize, &b) in rpo_order.iter().enumerate() {
             let r = u32::try_from(rank_usize).unwrap_or(0);
             for &s in cfg.succs(b) {
@@ -457,6 +469,9 @@ impl<'a> TpdeLivenessPlan<'a> {
             }
         }
 
+        max_latch_rpo.drop_with(alloc);
+        rpo_rank.drop_with(alloc);
+
         let eligible = |v: usize| -> bool {
             let ty = Ty(view.tys[v]);
             !ty.is_none()
@@ -476,8 +491,11 @@ impl<'a> TpdeLivenessPlan<'a> {
             eligible,
             alloc,
         );
+        is_loop_phi.drop_with(alloc);
+        max_loop_depth.drop_with(alloc);
 
         Self {
+            alloc,
             rpo_order,
             block_preds,
             block_loop_depth,
@@ -494,17 +512,19 @@ impl<'a> TpdeLivenessPlan<'a> {
     /// exact same deterministic `X19..=X26` loop-φ pinner as [`Self::analyze_lir`].
     pub fn from_vreg_specs(specs: &[VRegLivenessSpec], alloc: Alloc<'a>) -> Self {
         let n = specs.len();
-        let mut first_rpo = Vec::with_capacity_in(n, alloc);
-        let mut last_rpo = Vec::with_capacity_in(n, alloc);
-        let mut use_count = Vec::with_capacity_in(n, alloc);
-        let mut loop_depth = Vec::with_capacity_in(n, alloc);
-        let mut is_loop_phi = Vec::with_capacity_in(n, alloc);
+        let mut first_rpo = with alloc = alloc { cap::Vec::with_capacity(n) };
+        let mut last_rpo = with alloc = alloc { cap::Vec::with_capacity(n) };
+        let mut use_count = with alloc = alloc { cap::Vec::with_capacity(n) };
+        let mut loop_depth = with alloc = alloc { cap::Vec::with_capacity(n) };
+        let mut is_loop_phi = with alloc = alloc { cap::Vec::with_capacity(n) };
         for s in specs {
-            first_rpo.push(s.first_rpo);
-            last_rpo.push(s.last_rpo);
-            use_count.push(s.use_count);
-            loop_depth.push(s.loop_depth);
-            is_loop_phi.push(u8::from(s.is_loop_phi));
+            with alloc = alloc {
+                first_rpo.push(s.first_rpo);
+                last_rpo.push(s.last_rpo);
+                use_count.push(s.use_count);
+                loop_depth.push(s.loop_depth);
+                is_loop_phi.push(u8::from(s.is_loop_phi));
+            };
         }
 
         let (pinned_reg, saved_pairs, pinned_loop_phis) = select_pinned_regs(
@@ -517,11 +537,14 @@ impl<'a> TpdeLivenessPlan<'a> {
             |_| true,
             alloc,
         );
+        is_loop_phi.drop_with(alloc);
+        loop_depth.drop_with(alloc);
 
         Self {
-            rpo_order: Vec::new_in(alloc),
-            block_preds: Vec::new_in(alloc),
-            block_loop_depth: Vec::new_in(alloc),
+            alloc,
+            rpo_order: cap::Vec::new(),
+            block_preds: cap::Vec::new(),
+            block_loop_depth: cap::Vec::new(),
             first_rpo,
             last_rpo,
             use_count,
@@ -549,8 +572,23 @@ impl<'a> TpdeLivenessPlan<'a> {
     }
 }
 
+impl TpdeLivenessPlan<'_> {
+    /// Releases the liveness buffers using the allocator that created the plan.
+    #[blaze::consumes]
+    pub fn free(self) {
+        let alloc = self.alloc;
+        self.rpo_order.drop_with(alloc);
+        self.block_preds.drop_with(alloc);
+        self.block_loop_depth.drop_with(alloc);
+        self.first_rpo.drop_with(alloc);
+        self.last_rpo.drop_with(alloc);
+        self.use_count.drop_with(alloc);
+        self.pinned_reg.drop_with(alloc);
+    }
+}
+
 /// Shared deterministic `X19..=X26` loop-φ & loop-invariant pinning core (Rule 30).
-fn select_pinned_regs<'a>(
+fn select_pinned_regs(
     num_vals: usize,
     first_rpo: &[u32],
     last_rpo: &[u32],
@@ -558,9 +596,9 @@ fn select_pinned_regs<'a>(
     loop_depth: &[u32],
     is_loop_phi: &[u8],
     eligible: impl Fn(usize) -> bool,
-    alloc: Alloc<'a>,
-) -> (AVec<'a, u8>, u8, u32) {
-    let mut candidates: AVec<'a, PinCandidate> = Vec::new_in(alloc);
+    alloc: Alloc<'_>,
+) -> (cap::Vec<u8>, u8, u32) {
+    let mut candidates = cap::Vec::new();
     for v in 0..num_vals {
         if use_count[v] == 0 || first_rpo[v] == NONE || !eligible(v) {
             continue;
@@ -578,13 +616,15 @@ fn select_pinned_regs<'a>(
         let uses = u64::from(use_count[v].min(1 << 20));
         let priority = tier_bonus | depth_score | (uses.saturating_mul(16).saturating_add(span));
         if let Ok(val) = u32::try_from(v) {
-            candidates.push(PinCandidate { val, is_loop_phi: phi, priority });
+            with alloc = alloc {
+                candidates.push(PinCandidate { val, is_loop_phi: phi, priority });
+            };
         }
     }
 
     candidates.sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.val.cmp(&b.val)));
 
-    let mut pinned_reg = Vec::from_elem_in(NONE_REG, num_vals, alloc);
+    let mut pinned_reg = with alloc = alloc { cap::Vec::from_elem(NONE_REG, num_vals) };
     let mut pinned_count: usize = 0;
     let mut pinned_loop_phis: u32 = 0;
     for cand in candidates.iter().take(PIN_POOL.len()) {
@@ -594,6 +634,7 @@ fn select_pinned_regs<'a>(
             pinned_loop_phis = pinned_loop_phis.saturating_add(1);
         }
     }
+    candidates.drop_with(alloc);
     let saved_pairs = u8::try_from(pinned_count.div_ceil(2)).unwrap_or(4);
     (pinned_reg, saved_pairs, pinned_loop_phis)
 }
@@ -672,14 +713,16 @@ pub struct DirectEncodeSink<'a> {
     pinned_loop_phis: u32,
     /// Number of declared virtual registers (pre-seeded from `plan`, grown on `alloc_vreg`).
     vreg_count: usize,
+    /// Allocator that owns the two buffers moved in from the liveness plan.
+    plan_alloc: Alloc<'a>,
     /// Per-`VReg` remaining use count (`u32::MAX` = untracked / conservative live-to-block-end).
-    rem_uses: AVec<'a, u32>,
+    rem_uses: ScratchVecGuard<'a, u32>,
     /// Per-`VReg` pinned callee-saved GPR (`19..=26`), or [`NONE_REG`].
-    pinned_reg: AVec<'a, u8>,
+    pinned_reg: ScratchVecGuard<'a, u8>,
     /// Per-`VReg` current caller-saved GPR (`0..=14`), or [`NONE_REG`].
-    val_reg: AVec<'a, u8>,
+    val_reg: ScratchVecGuard<'a, u8>,
     /// Per-`VReg` canonical 8-byte stack spill offset from `SP`, or [`NONE`].
-    spill_off: AVec<'a, u32>,
+    spill_off: ScratchVecGuard<'a, u32>,
     /// Byte offset from `SP` where spill slots start (8-byte aligned above `stack_bytes`).
     spill_base: u32,
     /// Number of 8-byte spill slots allocated so far.
@@ -691,51 +734,62 @@ pub struct DirectEncodeSink<'a> {
     /// Monotonic LRU tick.
     tick: u32,
     /// Per-`MBlock` byte offset in `out.code` (`NONE` until `begin_block`).
-    block_at: AVec<'a, u32>,
+    block_at: ScratchVecGuard<'a, u32>,
     /// Currently open block, if any.
     cur_block: Option<MBlock>,
     /// Linear list of branch fixups patched once on `finish`.
-    fixups: AVec<'a, BranchFixup>,
+    fixups: ScratchVecGuard<'a, BranchFixup>,
     /// Reusable scratch list for parallel copies.
-    moves: AVec<'a, (MoveLoc, MoveLoc)>,
+    moves: ScratchVecGuard<'a, (MoveLoc, MoveLoc)>,
 }
 
 impl<'a> DirectEncodeSink<'a> {
     /// Creates a new zero-MIR [`DirectEncodeSink`], emitting the standard ARM64 prologue up
     /// front when `opts.emit_frame` is `true`.
-    pub fn new(opts: DirectEncodeOpts<'a>) -> Result<Self, TierError> {
+    pub fn new(#[blaze::consumes] opts: DirectEncodeOpts<'a>) -> Result<Self, TierError> {
+        let alloc = opts.alloc;
         if opts.machine.arch != Arch::Arm64 || opts.machine.os == Os::Device {
+            opts.plan.free();
             return Err(TierError::Machine { tier: TierName::Fast, machine: opts.machine });
         }
-        let alloc = opts.alloc;
         let spill_base = opts.stack_bytes.next_multiple_of(8);
         if spill_base >= FRAME_LIMIT {
+            opts.plan.free();
             return Err(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" });
         }
-        let plan = opts.plan;
-        let vreg_count = plan.pinned_reg.len();
-        let mut sink = Self {
+        let TpdeLivenessPlan {
+            rpo_order, block_preds, block_loop_depth, first_rpo, last_rpo,
+            use_count, pinned_reg, saved_pairs, pinned_loop_phis, alloc: plan_alloc,
+        } = opts.plan;
+        last_rpo.drop_with(plan_alloc);
+        first_rpo.drop_with(plan_alloc);
+        block_loop_depth.drop_with(plan_alloc);
+        block_preds.drop_with(plan_alloc);
+        rpo_order.drop_with(plan_alloc);
+        let vreg_count = pinned_reg.len();
+        let mut sink = with alloc = alloc { Self {
             machine: opts.machine,
             emit_frame: opts.emit_frame,
             out: Emitted::new_in(alloc),
             frame_patch_at: 0,
-            saved_pairs: plan.saved_pairs,
-            pinned_loop_phis: plan.pinned_loop_phis,
+            saved_pairs,
+            pinned_loop_phis,
             vreg_count,
-            rem_uses: plan.use_count,
-            pinned_reg: plan.pinned_reg,
-            val_reg: Vec::from_elem_in(NONE_REG, vreg_count, alloc),
-            spill_off: Vec::from_elem_in(NONE, vreg_count, alloc),
+            plan_alloc,
+            rem_uses: guard_scratch(use_count, plan_alloc),
+            pinned_reg: guard_scratch(pinned_reg, plan_alloc),
+            val_reg: guard_scratch(cap::Vec::from_elem(NONE_REG, vreg_count), alloc),
+            spill_off: guard_scratch(cap::Vec::from_elem(NONE, vreg_count), alloc),
             spill_base,
             spill_count: 0,
             stack_bytes: opts.stack_bytes,
             regs: [RegSlot::EMPTY; 16],
             tick: 0,
-            block_at: Vec::new_in(alloc),
+            block_at: guard_scratch(cap::Vec::new(), alloc),
             cur_block: None,
-            fixups: Vec::with_capacity_in(32, alloc),
-            moves: Vec::with_capacity_in(16, alloc),
-        };
+            fixups: guard_scratch(cap::Vec::with_capacity(32), alloc),
+            moves: guard_scratch(cap::Vec::with_capacity(16), alloc),
+        } };
         if sink.emit_frame {
             sink.emit_prologue();
         }
@@ -773,7 +827,7 @@ impl<'a> DirectEncodeSink<'a> {
         self.ensure_vreg_slot(v);
         let vi = to_idx(v.0);
         let src_enc = self.check_phys_gpr(in_reg)?;
-        let pinned = self.pinned_reg[vi];
+        let pinned = self.pinned_reg.0[vi];
         if pinned != NONE_REG {
             let dst = u32::from(pinned);
             if dst != src_enc {
@@ -799,19 +853,7 @@ impl<'a> DirectEncodeSink<'a> {
         if self.cur_block.is_some() {
             self.end_block()?;
         }
-        let Self {
-            emit_frame,
-            mut out,
-            frame_patch_at,
-            saved_pairs,
-            pinned_loop_phis,
-            spill_base,
-            spill_count,
-            stack_bytes,
-            block_at,
-            fixups,
-            ..
-        } = self;
+        let out = &mut self.out;
 
         let read_word = |code: &[u8], at: u32| -> u32 {
             let i = to_idx(at);
@@ -822,35 +864,35 @@ impl<'a> DirectEncodeSink<'a> {
             code[i..i + 4].copy_from_slice(&word.to_le_bytes());
         };
 
-        let raw_end = spill_base
-            .checked_add(spill_count.saturating_mul(8))
+        let raw_end = self.spill_base
+            .checked_add(self.spill_count.saturating_mul(8))
             .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" })?;
         let frame_size = raw_end.next_multiple_of(16);
         if frame_size >= FRAME_LIMIT {
             return Err(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" });
         }
 
-        if emit_frame {
+        if self.emit_frame {
             let hi = frame_size >> 12;
             let lo = frame_size & 0xfff;
             if hi != 0 {
-                write_word(out.code.as_mut_slice(), frame_patch_at, enc::sub_imm(SP, SP, hi, true));
+                write_word(out.code.as_mut_slice(), self.frame_patch_at, enc::sub_imm(SP, SP, hi, true));
             }
             if lo != 0 {
                 write_word(
                     out.code.as_mut_slice(),
-                    frame_patch_at + 4,
+                    self.frame_patch_at + 4,
                     enc::sub_imm(SP, SP, lo, false),
                 );
             }
-            let x_pairs = if saved_pairs == 0 { 0u8 } else { (1u8 << saved_pairs) - 1 };
-            out.frame = frame_size.saturating_add(16 * u32::from(saved_pairs));
+            let x_pairs = if self.saved_pairs == 0 { 0u8 } else { (1u8 << self.saved_pairs) - 1 };
+            out.frame = frame_size.saturating_add(16 * u32::from(self.saved_pairs));
             out.unwind_frame = Some(Frame { x_pairs, d_pairs: 0 });
         }
 
         // One linear branch-fixup pass over every recorded block branch.
-        for &fix in fixups.iter() {
-            let target_at = block_at
+        for &fix in self.fixups.0.iter() {
+            let target_at = self.block_at.0
                 .get(to_idx(fix.target_block))
                 .copied()
                 .filter(|&at| at != NONE)
@@ -869,8 +911,10 @@ impl<'a> DirectEncodeSink<'a> {
         }
 
         let code_words = u32_of(out.code.len() / 4)?;
-        let stack_slots = spill_count.saturating_add(stack_bytes.div_ceil(8));
-        let stats = TpdeStats { pinned_loop_phis, stack_slots, code_words };
+        let stack_slots = self.spill_count.saturating_add(self.stack_bytes.div_ceil(8));
+        let stats = TpdeStats { pinned_loop_phis: self.pinned_loop_phis, stack_slots, code_words };
+        let alloc = *out.code.allocator();
+        let out = core::mem::replace(out, Emitted::new_in(alloc));
         Ok((out, stats))
     }
 
@@ -919,12 +963,20 @@ impl<'a> DirectEncodeSink<'a> {
     fn ensure_vreg_slot(&mut self, v: VReg) {
         let need = to_idx(v.0).saturating_add(1);
         while self.vreg_count < need {
-            self.rem_uses.push(u32::MAX);
-            self.pinned_reg.push(NONE_REG);
-            self.val_reg.push(NONE_REG);
-            self.spill_off.push(NONE);
-            self.vreg_count += 1;
+            self.push_vreg_slot();
         }
+    }
+
+    fn push_vreg_slot(&mut self) {
+        with alloc = self.plan_alloc {
+            self.rem_uses.0.push(u32::MAX);
+            self.pinned_reg.0.push(NONE_REG);
+        };
+        with alloc = *self.out.code.allocator() {
+            self.val_reg.0.push(NONE_REG);
+            self.spill_off.0.push(NONE);
+        };
+        self.vreg_count += 1;
     }
 
     fn emit_mov_imm(&mut self, rd: Reg, imm: u64, wide: bool) {
@@ -987,7 +1039,7 @@ impl<'a> DirectEncodeSink<'a> {
     }
 
     fn ensure_spill_slot(&mut self, vi: usize) -> Result<u32, TierError> {
-        let existing = self.spill_off[vi];
+        let existing = self.spill_off.0[vi];
         if existing != NONE {
             return Ok(existing);
         }
@@ -999,7 +1051,7 @@ impl<'a> DirectEncodeSink<'a> {
             return Err(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" });
         }
         self.spill_count = self.spill_count.saturating_add(1);
-        self.spill_off[vi] = off;
+        self.spill_off.0[vi] = off;
         Ok(off)
     }
 
@@ -1008,7 +1060,7 @@ impl<'a> DirectEncodeSink<'a> {
             let ri = usize::from(r);
             let v = self.regs[ri].val;
             if v != NONE {
-                self.val_reg[to_idx(v)] = NONE_REG;
+                self.val_reg.0[to_idx(v)] = NONE_REG;
                 self.regs[ri] = RegSlot::EMPTY;
             }
         }
@@ -1020,7 +1072,7 @@ impl<'a> DirectEncodeSink<'a> {
             let slot = self.regs[ri];
             if slot.val != NONE && slot.dirty {
                 let vi = to_idx(slot.val);
-                if self.rem_uses[vi] > 0 {
+                if self.rem_uses.0[vi] > 0 {
                     let off = self.ensure_spill_slot(vi)?;
                     self.st_sp(u32::from(r), off);
                 }
@@ -1039,7 +1091,7 @@ impl<'a> DirectEncodeSink<'a> {
             let slot = self.regs[usize::from(r)];
             if slot.val != NONE && slot.dirty {
                 let vi = to_idx(slot.val);
-                if self.rem_uses[vi] > 0 {
+                if self.rem_uses.0[vi] > 0 {
                     let off = self.ensure_spill_slot(vi)?;
                     self.st_sp(u32::from(r), off);
                 }
@@ -1056,7 +1108,7 @@ impl<'a> DirectEncodeSink<'a> {
             let ri = usize::from(r);
             let v = self.regs[ri].val;
             if v != NONE {
-                self.val_reg[to_idx(v)] = NONE_REG;
+                self.val_reg.0[to_idx(v)] = NONE_REG;
                 self.regs[ri] = RegSlot::EMPTY;
             }
         }
@@ -1087,11 +1139,11 @@ impl<'a> DirectEncodeSink<'a> {
         let victim = self.regs[victim_ri];
         if victim.val != NONE {
             let vi = to_idx(victim.val);
-            if victim.dirty && self.rem_uses[vi] > 0 {
+            if victim.dirty && self.rem_uses.0[vi] > 0 {
                 let off = self.ensure_spill_slot(vi)?;
                 self.st_sp(u32::from(best_r), off);
             }
-            self.val_reg[vi] = NONE_REG;
+            self.val_reg.0[vi] = NONE_REG;
             self.regs[victim_ri] = RegSlot::EMPTY;
         }
         Ok(u32::from(best_r))
@@ -1105,11 +1157,11 @@ impl<'a> DirectEncodeSink<'a> {
             let ri = usize::from(r_u8);
             let old = self.regs[ri].val;
             if old != NONE && old != v {
-                self.val_reg[to_idx(old)] = NONE_REG;
+                self.val_reg.0[to_idx(old)] = NONE_REG;
             }
             self.tick = self.tick.wrapping_add(1);
             self.regs[ri] = RegSlot { val: v, dirty, last_touch: self.tick };
-            self.val_reg[to_idx(v)] = r_u8;
+            self.val_reg.0[to_idx(v)] = r_u8;
         }
     }
 
@@ -1146,11 +1198,11 @@ impl<'a> DirectEncodeSink<'a> {
     fn use_vreg(&mut self, v: VReg, lock_mask: u32) -> Result<Reg, TierError> {
         self.ensure_vreg_slot(v);
         let vi = to_idx(v.0);
-        let pinned = self.pinned_reg[vi];
+        let pinned = self.pinned_reg.0[vi];
         if pinned != NONE_REG {
             return Ok(u32::from(pinned));
         }
-        let cur = self.val_reg[vi];
+        let cur = self.val_reg.0[vi];
         if cur != NONE_REG {
             self.tick = self.tick.wrapping_add(1);
             self.regs[usize::from(cur)].last_touch = self.tick;
@@ -1194,7 +1246,7 @@ impl<'a> DirectEncodeSink<'a> {
             MReg::V(v) => {
                 self.ensure_vreg_slot(v);
                 let vi = to_idx(v.0);
-                let pinned = self.pinned_reg[vi];
+                let pinned = self.pinned_reg.0[vi];
                 if pinned != NONE_REG {
                     u32::from(pinned)
                 } else {
@@ -1217,7 +1269,7 @@ impl<'a> DirectEncodeSink<'a> {
             MReg::V(v) => {
                 self.ensure_vreg_slot(v);
                 let vi = to_idx(v.0);
-                let pinned = self.pinned_reg[vi];
+                let pinned = self.pinned_reg.0[vi];
                 if pinned != NONE_REG {
                     u32::from(pinned)
                 } else {
@@ -1234,13 +1286,13 @@ impl<'a> DirectEncodeSink<'a> {
     fn finish_use(&mut self, m: MReg) {
         if let MReg::V(v) = m {
             let vi = to_idx(v.0);
-            if vi < self.vreg_count && self.rem_uses[vi] != u32::MAX {
-                self.rem_uses[vi] = self.rem_uses[vi].saturating_sub(1);
-                if self.rem_uses[vi] == 0 && self.pinned_reg[vi] == NONE_REG {
-                    let r = self.val_reg[vi];
+            if vi < self.vreg_count && self.rem_uses.0[vi] != u32::MAX {
+                self.rem_uses.0[vi] = self.rem_uses.0[vi].saturating_sub(1);
+                if self.rem_uses.0[vi] == 0 && self.pinned_reg.0[vi] == NONE_REG {
+                    let r = self.val_reg.0[vi];
                     if r != NONE_REG {
                         self.regs[usize::from(r)] = RegSlot::EMPTY;
-                        self.val_reg[vi] = NONE_REG;
+                        self.val_reg.0[vi] = NONE_REG;
                     }
                 }
             }
@@ -1252,9 +1304,9 @@ impl<'a> DirectEncodeSink<'a> {
             MReg::P(p) => self.clear_phys_binding(p),
             MReg::V(v) => {
                 let vi = to_idx(v.0);
-                if self.pinned_reg[vi] == NONE_REG && self.rem_uses[vi] > 0 {
+                if self.pinned_reg.0[vi] == NONE_REG && self.rem_uses.0[vi] > 0 {
                     // Release any stale local slot previously holding `v`.
-                    let prev = self.val_reg[vi];
+                    let prev = self.val_reg.0[vi];
                     if prev != NONE_REG && u32::from(prev) != reg {
                         self.regs[usize::from(prev)] = RegSlot::EMPTY;
                     }
@@ -1270,11 +1322,11 @@ impl<'a> DirectEncodeSink<'a> {
             MReg::V(v) => {
                 self.ensure_vreg_slot(v);
                 let vi = to_idx(v.0);
-                let pinned = self.pinned_reg[vi];
+                let pinned = self.pinned_reg.0[vi];
                 if pinned != NONE_REG {
                     return Ok(MoveLoc::Reg(u32::from(pinned)));
                 }
-                let cur = self.val_reg[vi];
+                let cur = self.val_reg.0[vi];
                 if cur != NONE_REG {
                     return Ok(MoveLoc::Reg(u32::from(cur)));
                 }
@@ -1300,34 +1352,34 @@ impl<'a> DirectEncodeSink<'a> {
 
     fn emit_parallel_moves(&mut self) {
         let mut i = 0;
-        while i < self.moves.len() {
-            if self.moves[i].0 == self.moves[i].1 {
-                if let Some(last) = self.moves.pop()
-                    && i < self.moves.len()
+        while i < self.moves.0.len() {
+            if self.moves.0[i].0 == self.moves.0[i].1 {
+                if let Some(last) = self.moves.0.pop()
+                    && i < self.moves.0.len()
                 {
-                    self.moves[i] = last;
+                    self.moves.0[i] = last;
                 }
             } else {
                 i += 1;
             }
         }
-        while !self.moves.is_empty() {
-            let ready = (0..self.moves.len()).find(|&idx| {
-                let dst = self.moves[idx].0;
-                !self.moves.iter().any(|&(_, src)| src == dst)
+        while !self.moves.0.is_empty() {
+            let ready = (0..self.moves.0.len()).find(|&idx| {
+                let dst = self.moves.0[idx].0;
+                !self.moves.0.iter().any(|&(_, src)| src == dst)
             });
             if let Some(idx) = ready {
-                let (dst, src) = self.moves[idx];
-                if let Some(last) = self.moves.pop()
-                    && idx < self.moves.len()
+                let (dst, src) = self.moves.0[idx];
+                if let Some(last) = self.moves.0.pop()
+                    && idx < self.moves.0.len()
                 {
-                    self.moves[idx] = last;
+                    self.moves.0[idx] = last;
                 }
                 self.emit_single_move(dst, src);
             } else {
-                let saved = self.moves[0].0;
+                let saved = self.moves.0[0].0;
                 self.emit_single_move(MoveLoc::Reg(CYCLE_TMP), saved);
-                for pair in self.moves.iter_mut() {
+                for pair in self.moves.0.iter_mut() {
                     if pair.1 == saved {
                         pair.1 = MoveLoc::Reg(CYCLE_TMP);
                     }
@@ -1346,15 +1398,17 @@ impl<'a> DirectEncodeSink<'a> {
 
     fn emit_branch_to(&mut self, word: u32, field: Field, target: MBlock) {
         let at = self.here();
-        self.fixups.push(BranchFixup { at, field, target_block: target.0 });
+        with alloc = *self.out.code.allocator() {
+            self.fixups.0.push(BranchFixup { at, field, target_block: target.0 });
+        };
         self.put(word);
     }
 
     fn mark_vreg_dirty(&mut self, m: MReg) {
         if let MReg::V(v) = m {
             let vi = to_idx(v.0);
-            if vi < self.vreg_count && self.pinned_reg[vi] == NONE_REG {
-                let r = self.val_reg[vi];
+            if vi < self.vreg_count && self.pinned_reg.0[vi] == NONE_REG {
+                let r = self.val_reg.0[vi];
                 if r != NONE_REG {
                     self.regs[usize::from(r)].dirty = true;
                 }
@@ -1490,18 +1544,16 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
     #[inline]
     fn alloc_vreg(&mut self, _class: VRegClass) -> VReg {
         let id = u32::try_from(self.vreg_count).unwrap_or(u32::MAX);
-        self.rem_uses.push(u32::MAX);
-        self.pinned_reg.push(NONE_REG);
-        self.val_reg.push(NONE_REG);
-        self.spill_off.push(NONE);
-        self.vreg_count += 1;
+        self.push_vreg_slot();
         VReg(id)
     }
 
     #[inline]
     fn new_block(&mut self, _align16: bool) -> MBlock {
-        let id = u32::try_from(self.block_at.len()).unwrap_or(u32::MAX);
-        self.block_at.push(NONE);
+        let id = u32::try_from(self.block_at.0.len()).unwrap_or(u32::MAX);
+        with alloc = *self.out.code.allocator() {
+            self.block_at.0.push(NONE);
+        };
         MBlock(id)
     }
 
@@ -1510,15 +1562,17 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
             self.end_block()?;
         }
         let bi = to_idx(block.0);
-        while self.block_at.len() <= bi {
-            self.block_at.push(NONE);
-        }
+        with alloc = *self.out.code.allocator() {
+            while self.block_at.0.len() <= bi {
+                self.block_at.0.push(NONE);
+            }
+        };
         if align16 {
             while (self.out.code.len() & 15) != 0 {
                 self.put(enc::nop());
             }
         }
-        self.block_at[bi] = self.here();
+        self.block_at.0[bi] = self.here();
         self.cur_block = Some(block);
         Ok(())
     }
@@ -1543,14 +1597,14 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         for &(_, src) in pairs {
             if let MReg::V(v) = src {
                 let vi = to_idx(v.0);
-                if vi < self.vreg_count && self.rem_uses[vi] != u32::MAX {
-                    self.rem_uses[vi] = self.rem_uses[vi].saturating_sub(1);
+                if vi < self.vreg_count && self.rem_uses.0[vi] != u32::MAX {
+                    self.rem_uses.0[vi] = self.rem_uses.0[vi].saturating_sub(1);
                 }
             }
         }
         self.flush_dirty_live_locals()?;
 
-        self.moves.clear();
+        self.moves.0.clear();
         for &(dst, src) in pairs {
             let src_loc = self.current_loc(src)?;
             let dst_loc = match dst {
@@ -1558,7 +1612,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 MReg::V(v) => {
                     self.ensure_vreg_slot(v);
                     let vi = to_idx(v.0);
-                    let pinned = self.pinned_reg[vi];
+                    let pinned = self.pinned_reg.0[vi];
                     if pinned != NONE_REG {
                         MoveLoc::Reg(u32::from(pinned))
                     } else {
@@ -1566,7 +1620,9 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                     }
                 }
             };
-            self.moves.push((dst_loc, src_loc));
+            with alloc = *self.out.code.allocator() {
+                self.moves.0.push((dst_loc, src_loc));
+            };
         }
         self.emit_parallel_moves();
 
@@ -1575,11 +1631,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         for &(dst, src) in pairs {
             if let MReg::V(v) = src {
                 let vi = to_idx(v.0);
-                if vi < self.vreg_count && self.rem_uses[vi] == 0 && self.pinned_reg[vi] == NONE_REG {
-                    let r = self.val_reg[vi];
+                if vi < self.vreg_count && self.rem_uses.0[vi] == 0 && self.pinned_reg.0[vi] == NONE_REG {
+                    let r = self.val_reg.0[vi];
                     if r != NONE_REG {
                         self.regs[usize::from(r)] = RegSlot::EMPTY;
-                        self.val_reg[vi] = NONE_REG;
+                        self.val_reg.0[vi] = NONE_REG;
                     }
                 }
             }
@@ -1587,11 +1643,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 MReg::P(p) => self.clear_phys_binding(p),
                 MReg::V(v) => {
                     let vi = to_idx(v.0);
-                    if self.pinned_reg[vi] == NONE_REG {
-                        let r = self.val_reg[vi];
+                    if self.pinned_reg.0[vi] == NONE_REG {
+                        let r = self.val_reg.0[vi];
                         if r != NONE_REG {
                             self.regs[usize::from(r)] = RegSlot::EMPTY;
-                            self.val_reg[vi] = NONE_REG;
+                            self.val_reg.0[vi] = NONE_REG;
                         }
                     }
                 }
@@ -2485,6 +2541,7 @@ mod tests {
             plan.pinned_loop_phis
         );
         assert!(plan.saved_pairs >= 1 && plan.saved_pairs <= 4);
+        plan.free();
     }
 
     #[test]

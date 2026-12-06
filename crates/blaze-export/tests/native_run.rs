@@ -33,6 +33,7 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -49,7 +50,8 @@ use blaze_native::image::{Image, Region};
 use blaze_native::layout::{Layout, lay};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
 use blaze_native::resolve::{Input, InputKind, Origin, Wanted, plan};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, FixedString, Vec, cap};
+use core::fmt::{Display, Write as _};
 use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal};
 
 const STP: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
@@ -83,11 +85,11 @@ const THROW_CATCH_ROOTS: &[&[u8]] = &[b"_native_throw_catch"];
 /// libc++.1.dylib re-exports.
 /// `-lc++` linked as the macOS 27.2 SDK's `usr/lib/libc++.tbd` states it (blaze-native
 /// libraries.rs: a macOS library's install name is its stub's, read).
-fn throw_catch_libraries() -> &'static [Linked<'static>] {
+fn throw_catch_libraries() -> [Linked<'static>; 1] {
     let Ok(Source::Stub(at)) = source(NativePlatform::MacosArm64, Library { kind: LibraryKind::Dylib, name: "c++" }) else { panic!("`c++` is named by its stub") };
     let stub: &'static [u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libc++.1.dylib'\n...\n";
     let linked = at.linked(stub).unwrap_or_else(|e| panic!("the stub of `c++`: {e}"));
-    Box::leak(Box::new([linked]))
+    [linked]
 }
 
 /// Test 2's native code: the callback's caller keeps a frame (the `return 1` after the call is
@@ -140,14 +142,16 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Op
 
 /// A fresh folder of this process for one test's files.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("blaze-export-native-run-{}-{name}", std::process::id()));
+    let mut folder = FixedString::<128>::new();
+    write!(&mut folder, "blaze-export-native-run-{}-{name}", std::process::id()).unwrap();
+    let dir = std::env::temp_dir().join(folder.as_str());
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     dir
 }
 
 /// Waits for `child` until `deadline`; past it the child is killed and the test fails naming
 /// `what` (a hang is a bug, rule 69).
-fn wait(mut child: Child, what: &str, deadline: Duration) -> ExitStatus {
+fn wait(mut child: Child, what: impl Display, deadline: Duration) -> ExitStatus {
     let until = Instant::now() + deadline;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -164,7 +168,8 @@ fn wait(mut child: Child, what: &str, deadline: Duration) -> ExitStatus {
 /// The pinned clang++ on blaze's shelf: `$HOME/.blaze/toolchain/clang/<sha256 hex>/bin/clang++`.
 fn clangxx() -> PathBuf {
     let pin = clang_pin(PIN, HOST).unwrap_or_else(|e| panic!("{e}"));
-    let hex = blaze_hex::Hex(&pin.sha256).to_string();
+    let mut digest = [0; 64];
+    let hex = blaze_hex::encode_into(&pin.sha256, &mut digest).unwrap();
     let home = std::env::var_os("HOME").expect("HOME names the home the shelf is under");
     let path = Path::new(&home).join(blaze_paths::home::TOOLCHAIN).join("clang").join(hex).join("bin/clang++");
     assert!(
@@ -177,9 +182,9 @@ fn clangxx() -> PathBuf {
 }
 
 /// `source` compiled by the pinned clang++ to one arm64 Mach-O object: its bytes.
-fn compile(source: &str, name: &str, dir: &Path) -> std::vec::Vec<u8> {
-    let cpp = dir.join(format!("{name}.cpp"));
-    let object = dir.join(format!("{name}.o"));
+fn compile(source: &str, name: &str, dir: &Path) -> cap::Vec<u8> using alloc: Alloc<'_> {
+    let cpp = dir.join(name).with_extension("cpp");
+    let object = dir.join(name).with_extension("o");
     std::fs::write(&cpp, source).unwrap_or_else(|e| panic!("{}: {e}", cpp.display()));
     let child = Command::new(clangxx())
         .args(["-c", "-O1", "-std=c++17", "-fexceptions", "-target", "arm64-apple-macos11", "-o"])
@@ -189,7 +194,14 @@ fn compile(source: &str, name: &str, dir: &Path) -> std::vec::Vec<u8> {
         .unwrap_or_else(|e| panic!("the pinned clang++: {e}"));
     let status = wait(child, "the pinned clang++", CLANG_DEADLINE);
     assert!(status.success(), "the pinned clang++ refused {}: {status}", cpp.display());
-    std::fs::read(&object).unwrap_or_else(|e| panic!("{}: {e}", object.display()))
+    let mut file = std::fs::File::open(&object).unwrap_or_else(|e| panic!("{}: {e}", object.display()));
+    let len = usize::try_from(file.metadata().unwrap().len()).expect("object size fits the host");
+    let mut bytes = cap::Vec::from_elem(0, len);
+    if let Err(error) = file.read_exact(&mut bytes) {
+        bytes.free();
+        panic!("{}: {error}", object.display());
+    }
+    bytes
 }
 
 /// The native image of one object: resolved from `wanted` and laid for macOS arm64, as the run
@@ -210,7 +222,7 @@ fn export_and_run(program: &RecordsProgramIn<'_>, dir: &Path) -> ExitStatus {
     std::fs::write(&path, &file[..]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let child = Command::new(&path).spawn().unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    wait(child, &format!("the exported program at {}", path.display()), RUN_DEADLINE)
+    wait(child, format_args!("the exported program at {}", path.display()), RUN_DEADLINE)
 }
 
 /// Prints `native_run: the C++ throw was caught inside the native code and main exited 42`.
@@ -218,8 +230,10 @@ fn export_and_run(program: &RecordsProgramIn<'_>, dir: &Path) -> ExitStatus {
 #[ignore = "needs the pinned clang on the shelf and runs the exported file; the integrator runs it by name on an arm64 Mac"]
 fn cxx_throw_is_caught_inside_the_native_code() {
     let dir = scratch("throw-catch");
-    let object = compile(THROW_CATCH, "throw_catch", &dir);
-    let image = native(&object, "throw_catch.o", Wanted { roots: THROW_CATCH_ROOTS, rust: &[], libraries: throw_catch_libraries() });
+    let alloc = alloc();
+    let object = with alloc = alloc { compile(THROW_CATCH, "throw_catch", &dir) };
+    let libraries = throw_catch_libraries();
+    let image = native(&object, "throw_catch.o", Wanted { roots: THROW_CATCH_ROOTS, rust: &[], libraries: &libraries });
     // main: w0 = 42; w0 = native_throw_catch(w0); exit(w0).
     let main = rec(
         &[
@@ -251,6 +265,8 @@ fn cxx_throw_is_caught_inside_the_native_code() {
         producer: None,
     };
     let status = export_and_run(&program, &dir);
+    drop(image);
+    with alloc = alloc { object.free() };
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(status.code(), Some(42), "the exported program ended with {status}, not by the C++ catch's value");
     println!("native_run: the C++ throw was caught inside the native code and main exited 42");
@@ -338,7 +354,8 @@ fn drop_unwind(image: &mut Image<'_>) {
 /// Exports and runs the callback program; `without_rows` removes the image's unwind facts.
 fn run_callback_program(name: &str, without_rows: bool) -> ExitStatus {
     let dir = scratch(name);
-    let object = compile(CALLS_BACK, "calls_back", &dir);
+    let alloc = alloc();
+    let object = with alloc = alloc { compile(CALLS_BACK, "calls_back", &dir) };
     let mut image = native(&object, "calls_back.o", Wanted { roots: CALLS_BACK_ROOTS, rust: CALLS_BACK_RUST, libraries: &[] });
     if without_rows {
         drop_unwind(&mut image);
@@ -364,6 +381,8 @@ fn run_callback_program(name: &str, without_rows: bool) -> ExitStatus {
         producer: None,
     };
     let status = export_and_run(&program, &dir);
+    drop(image);
+    with alloc = alloc { object.free() };
     std::fs::remove_dir_all(&dir).unwrap();
     status
 }

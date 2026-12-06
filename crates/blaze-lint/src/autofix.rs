@@ -10,6 +10,8 @@
 //! - [`Rule::UnusedMut`] (`blaze::unused_mut`): detects `let mut x = ...;` and `fn f(mut x: T)`
 //!   bindings that are never mutated in their scope and emits a mechanical fix removing `mut `.
 
+use blaze_own::Alloc;
+
 use crate::engine::{Cand, K, NO_MATCH_POS, Pass, Plan, Tok};
 use crate::sequences::{W_AVEC, W_LET, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC};
 use crate::{Arg, Rule, Run, Span, Template};
@@ -470,7 +472,7 @@ fn var_may_be_mutated(
 
 impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Appends `s` to `self.fix_buf` and returns its [`Run`].
-    fn push_fix_str(&mut self, s: &str) -> Run {
+    fn push_fix_str(&mut self, s: &str) -> Run using alloc: Alloc<'_> {
         let from = u32::try_from(self.fix_buf.len()).unwrap_or(u32::MAX);
         self.fix_buf.extend_from_slice(s.as_bytes());
         let to = u32::try_from(self.fix_buf.len()).unwrap_or(u32::MAX);
@@ -478,7 +480,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// Rule [`Rule::IoRef`]: flags borrowed `&Io` / `&mut Io` / `&bstd::io::Io` outside tests.
-    pub(crate) fn io_ref_pass(&mut self) {
+    pub(crate) fn io_ref_pass(&mut self) using alloc: Alloc<'_> {
         let local_io = declares_local_io(self.text, self.toks);
         let len = self.toks.len();
         let mut i = 0usize;
@@ -580,7 +582,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// (`brace_depth > 0`) are checked so item-local linting stays independent of sibling items.
     /// When `top_level` is `true` (whole-file `lint_file_imports`), file-level `brace_depth == 0`
     /// `use` statements are checked against the entire file.
-    pub(crate) fn unused_import_pass(&mut self, top_level: bool) {
+    pub(crate) fn unused_import_pass(&mut self, top_level: bool) using alloc: Alloc<'_> {
         let len = self.toks.len();
         let mut i = 0usize;
         let mut cur_brace_depth = 0u32;
@@ -673,7 +675,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         semi_tok: Tok,
         scope_start: usize,
         scope_end: usize,
-    ) {
+    ) using alloc: Alloc<'_> {
         // Bail on glob imports `*`.
         let mut k = u_idx + 1;
         let mut first_lbrace = None;
@@ -930,7 +932,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Fused single-pass check for [`Rule::UnusedMut`] Case 1 (`let mut <ident> ...;`) at `i`,
     /// called directly from `Pass::on_word` when `!self.frames.is_empty()`.
-    pub(crate) fn check_unused_mut_let_at(&mut self, i: usize) {
+    pub(crate) fn check_unused_mut_let_at(&mut self, i: usize) using alloc: Alloc<'_> {
         let len = self.toks.len();
         if let (Some(mut_tok), Some(var_tok), Some(after_var)) =
             (self.toks.get(i + 1).copied(), self.toks.get(i + 2).copied(), self.toks.get(i + 3).copied())
@@ -1014,7 +1016,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Fused single-pass check for [`Rule::UnusedMut`] Case 2 (`fn f(mut x: T) { ... }`) at `i`,
     /// called directly from `Pass::on_word` on `W_FN` when `SAW_MUT` is set.
-    pub(crate) fn check_unused_mut_fn_at(&mut self, i: usize) {
+    pub(crate) fn check_unused_mut_fn_at(&mut self, i: usize) using alloc: Alloc<'_> {
         let len = self.toks.len();
         if has_leading_attr(self.text, self.toks, self.match_pos, i, &["allow", "expect"]) {
             return;
@@ -1109,7 +1111,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Fused single-pass check for [`Rule::HeapLeak`] at `i` (called on `W_LEAK` inside `Pass::on_word`).
     #[inline]
-    pub(crate) fn check_heap_leak_at(&mut self, i: usize, tok: Tok) {
+    pub(crate) fn check_heap_leak_at(&mut self, i: usize, tok: Tok) using alloc: Alloc<'_> {
         if self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'(')) && i > 0 {
             let hit_start = if self.toks.get(i - 1).is_some_and(|p| is_punct(*p, b'.')) {
                 self.toks.get(i - 1).map(|p| p.start)
@@ -1138,7 +1140,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Rule [`Rule::ParallelVecs`]: flags 3+ adjacent `Vec`/`AVec`/`StdVec` local bindings or
     /// struct fields where a single-allocation `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` /
     /// `blaze_own::soa!` should share one length, capacity and backing block.
-    pub(crate) fn parallel_vecs_pass(&mut self) {
+    pub(crate) fn parallel_vecs_pass(&mut self) using alloc: Alloc<'_> {
         const MIN_RUN: u32 = 3;
 
         let is_vec_name = |_text: &str, tok: Tok| -> bool {

@@ -30,7 +30,8 @@ use blaze_export::{
     Data, DataPlace, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
     export_records,
 };
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, FixedString, Vec};
+use core::fmt::Write as _;
 use blaze_tier::record::{
     BasicDeclares, Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
     read, seal,
@@ -147,7 +148,9 @@ fn records() -> [AVec<'static, u8>; 3] {
 }
 
 fn run_exported(file: &[u8], name: &str) -> Option<i32> {
-    let path = std::env::temp_dir().join(format!("blaze-export-{name}-{}", std::process::id()));
+    let mut filename = FixedString::<128>::new();
+    write!(&mut filename, "blaze-export-{name}-{}", std::process::id()).unwrap();
+    let path = std::env::temp_dir().join(filename.as_str());
     std::fs::write(&path, file).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut child = std::process::Command::new(&path).spawn().unwrap();

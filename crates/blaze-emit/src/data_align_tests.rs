@@ -21,6 +21,7 @@ use blaze_code::place::{At, Words};
 use blaze_code::record::{Symbol, Target};
 use blaze_lir::{Flags, Ty, builder::DataReloc};
 use blaze_own::{AVec, Alloc, Erased, Inline, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, place, read, seal};
 
 use crate::{
@@ -127,8 +128,8 @@ fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     assert_eq!(view.code_align(), 6, "the record asks 64 of its code's placement");
     let offset = row_in(view.code());
     assert_eq!(offset % 64, 0, "the row at code offset {offset}");
-    let mut code = Vec::from_elem_in(0u8, view.code().len(), alloc);
-    let mut relro = Vec::from_elem_in(0u8, view.relro().len(), alloc);
+    let mut code = with alloc = alloc { CapVec::from_elem(0u8, view.code().len()) };
+    let mut relro = with alloc = alloc { CapVec::from_elem(0u8, view.relro().len()) };
     // Placing at 0x10010 (16-aligned, not 64-aligned) must be refused when `code_align == 6`.
     assert!(place(&view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).is_err());
     place(&view, Symbol([2; 32]), At { code: 0x10040, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("64-aligned placement succeeds");
@@ -137,6 +138,7 @@ fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     let forced_view = read(&forced_bytes).expect("reads");
     place(&forced_view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("16-aligned accepted under control");
     assert_ne!((0x10010 + offset) % 64, 0, "control lands off 64");
+    with alloc = alloc { code.free(); relro.free(); }
 }
 
 /// A 64-aligned row holding an address goes to the relro part, which then asks 64.

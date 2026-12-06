@@ -224,9 +224,12 @@ fn mask(value: u64, ty: Ty) -> u64 {
 
 /// The target's parameters take its arguments, all read before any is written.
 fn enter(frame: &mut Frame, view: View<'_>, to: Target<'_>) -> Result<Block, Fault> {
-    let mut args = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    let mut args = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<Val>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
+    );
     for value in to.args.iter() {
-        args.push(get(frame, value)?);
+        with alloc = blaze_own::testing::heap().alloc() { args.push(get(frame, value)?) };
     }
     for (param, &arg) in view.params(to.block).zip(args.iter()) {
         frame.values[param] = Some(arg);
@@ -508,13 +511,16 @@ fn agree<A: Allocator>(view: View<'_>, shape: Shape, split: &Split<A>, upvars: [
     }
     let full = direct(view, shape, upvars, None).map_err(|f| Broke::Harness(format!("the direct run: {f}\n{}", texts())))?;
     let yields = full.iter().filter(|event| matches!(event, Event::Out(values) if values.first() == Some(&PENDING))).count() as u32;
-    let mut schedules = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
-    schedules.push(None);
+    let mut schedules = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<Option<u32>>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
+    );
+    with alloc = blaze_own::testing::heap().alloc() { schedules.push(None) };
     for k in 0..=yields.min(4) {
-        schedules.push(Some(k));
+        with alloc = blaze_own::testing::heap().alloc() { schedules.push(Some(k)) };
     }
     if yields > 4 {
-        schedules.push(Some(yields));
+        with alloc = blaze_own::testing::heap().alloc() { schedules.push(Some(yields)) };
     }
     for &cancel in schedules.iter() {
         let want = direct(view, shape, upvars, cancel)

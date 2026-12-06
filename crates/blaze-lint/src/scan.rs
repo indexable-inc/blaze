@@ -5,7 +5,7 @@
 //! `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator only.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use bstd::int::Int as _;
 
 /// Pure-syntax scanner for `core::fmt` usage outside `crates/blaze-text/src/adapt*`
@@ -72,8 +72,8 @@ pub mod core_fmt {
         end: usize,
     }
 
-    fn lex<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, Tok> {
-        let mut out = AVec::<Tok>::new_in(alloc);
+    fn lex(text: &str) -> Vec<Tok> using alloc: Alloc<'_> {
+        let mut out = Vec::<Tok>::new();
         let bytes = text.as_bytes();
         let mut offset = 0usize;
         for raw in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
@@ -259,10 +259,18 @@ pub mod core_fmt {
 
     /// Scans `text` for all `core::fmt` sites (test code included; callers filter test lines).
     pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, CoreFmtHit> {
-        let toks = lex(text, alloc);
+        with alloc = alloc {
+            let mut out = AVec::new_in(alloc);
+            scan_into(text, &mut out);
+            out.sort_unstable();
+            out
+        }
+    }
+
+    fn scan_into(text: &str, out: &mut AVec<'_, CoreFmtHit>) using alloc: Alloc<'_> {
+        let toks = lex(text);
         let slice = toks.as_slice();
-        let mut out = AVec::new_in(alloc);
-        let mut members = AVec::<usize>::new_in(alloc);
+        let mut members = Vec::<usize>::new();
         let mut imports = false;
 
         for (i, tok) in slice.iter().enumerate() {
@@ -347,8 +355,8 @@ pub mod core_fmt {
             }
         }
 
-        out.sort_unstable();
-        out
+        members.free();
+        toks.free();
     }
 }
 
@@ -565,10 +573,37 @@ pub mod magic {
         toks.len()
     }
 
+    fn push_unique(
+        byte: usize,
+        start: usize,
+        end: usize,
+        hits: &mut AVec<'_, MagicHit>,
+        data: &mut AVec<'_, u8>,
+    ) {
+        let dup = {
+            let d = data.as_slice();
+            let candidate = d.get(start..end).unwrap_or(&[]);
+            hits.iter().any(|h| d.get(h.data_start..h.data_end).unwrap_or(&[]) == candidate)
+        };
+        if dup {
+            data.truncate(start);
+            return;
+        }
+        hits.push(MagicHit { byte, data_start: start, data_end: end });
+    }
+
     /// Scans `text` for non-test `b"BZ..."` / `b"BLZ..."` literals and `const *MAGIC*` byte
     /// string literals (`len >= 4`), deduplicated per file by exact byte content.
     pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> MagicOut<'a> {
-        let mut toks = AVec::<Tok>::new_in(alloc);
+        with alloc = alloc {
+            let mut out = MagicOut { hits: AVec::new_in(alloc), data: AVec::new_in(alloc) };
+            scan_into(text, &mut out);
+            out
+        }
+    }
+
+    fn scan_into(text: &str, out: &mut MagicOut<'_>) using alloc: Alloc<'_> {
+        let mut toks = Vec::<Tok>::new();
         let mut offset = 0usize;
         for raw in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
             let start = offset;
@@ -610,21 +645,7 @@ pub mod magic {
         }
 
         let slice = toks.as_slice();
-        let mut hits = AVec::<MagicHit>::new_in(alloc);
-        let mut data = AVec::<u8>::new_in(alloc);
-        let push_unique = |byte: usize, start: usize, end: usize, hits: &mut AVec<'a, MagicHit>, data: &mut AVec<'a, u8>| {
-            let dup = {
-                let d = data.as_slice();
-                let candidate = d.get(start..end).unwrap_or(&[]);
-                hits.iter().any(|h| d.get(h.data_start..h.data_end).unwrap_or(&[]) == candidate)
-            };
-            if dup {
-                data.truncate(start);
-                return;
-            }
-            hits.push(MagicHit { byte, data_start: start, data_end: end });
-        };
-
+        let MagicOut { hits, data } = out;
         let mut i = 0usize;
         while let Some(&tok) = slice.get(i) {
             let s = tok_text(text, tok);
@@ -657,10 +678,10 @@ pub mod magic {
                         "=" if depth == 0 => saw_eq = true,
                         _ if saw_eq => {
                             if let Some(bs_kind) = kt.byte_str
-                                && let Some((ds, de)) = decode_byte_str_into(ks, bs_kind, &mut data)
+                                && let Some((ds, de)) = decode_byte_str_into(ks, bs_kind, data)
                             {
                                 if de.saturating_sub(ds) >= 4 {
-                                    push_unique(kt.start, ds, de, &mut hits, &mut data);
+                                    push_unique(kt.start, ds, de, hits, data);
                                 } else {
                                     data.truncate(ds);
                                 }
@@ -674,14 +695,14 @@ pub mod magic {
                 continue;
             }
             if let Some(bs_kind) = tok.byte_str
-                && let Some((ds, de)) = decode_byte_str_into(s, bs_kind, &mut data)
+                && let Some((ds, de)) = decode_byte_str_into(s, bs_kind, data)
             {
                 let is_blaze = data
                     .as_slice()
                     .get(ds..de)
                     .is_some_and(|b| b.len() >= 4 && (b.starts_with(b"BZ") || b.starts_with(b"BLZ")));
                 if is_blaze {
-                    push_unique(tok.start, ds, de, &mut hits, &mut data);
+                    push_unique(tok.start, ds, de, hits, data);
                 } else {
                     data.truncate(ds);
                 }
@@ -689,7 +710,7 @@ pub mod magic {
             i += 1;
         }
 
-        MagicOut { hits, data }
+        toks.free();
     }
 }
 
@@ -828,6 +849,14 @@ pub mod vocab {
 
     /// Scans `text` for closed-vocabulary string literals outside attributes and `extern "..."`.
     pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> VocabOut<'a> {
+        with alloc = alloc {
+            let mut out = VocabOut { hits: AVec::new_in(alloc), data: AVec::new_in(alloc) };
+            scan_into(text, &mut out);
+            out
+        }
+    }
+
+    fn scan_into(text: &str, out: &mut VocabOut<'_>) using alloc: Alloc<'_> {
         #[derive(Clone, Copy)]
         struct Tok {
             kind: TokenKind,
@@ -836,7 +865,7 @@ pub mod vocab {
             lit: Option<(StrLitKind, u32)>,
         }
 
-        let mut toks = AVec::<Tok>::new_in(alloc);
+        let mut toks = Vec::<Tok>::new();
         let mut pos = 0usize;
         for t in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
             let start = pos;
@@ -867,8 +896,7 @@ pub mod vocab {
         }
 
         let slice = toks.as_slice();
-        let mut hits = AVec::<VocabHit>::new_in(alloc);
-        let mut data = AVec::<u8>::new_in(alloc);
+        let VocabOut { hits, data } = out;
         let mut i = 0usize;
         while let Some(&tok) = slice.get(i) {
             if tok.kind == TokenKind::Pound {
@@ -919,7 +947,7 @@ pub mod vocab {
             i += 1;
         }
 
-        VocabOut { hits, data }
+        toks.free();
     }
 }
 
@@ -939,12 +967,12 @@ impl fmt::Display for A {
 fn p() { panic!("bare"); panic!("x = {x}"); }
 "#;
         let hits = core_fmt::scan(src, alloc);
-        let kinds: alloc::vec::Vec<_> = hits.iter().map(|h| h.kind).collect();
-        assert!(kinds.contains(&core_fmt::CoreFmtKind::Display));
-        assert!(kinds.contains(&core_fmt::CoreFmtKind::DebugDerive));
-        assert!(kinds.contains(&core_fmt::CoreFmtKind::Macro));
-        assert!(kinds.contains(&core_fmt::CoreFmtKind::FmtPath));
-        assert_eq!(kinds.iter().filter(|&&k| k == core_fmt::CoreFmtKind::Macro).count(), 2);
+        let has = |kind| hits.iter().any(|hit| hit.kind == kind);
+        assert!(has(core_fmt::CoreFmtKind::Display));
+        assert!(has(core_fmt::CoreFmtKind::DebugDerive));
+        assert!(has(core_fmt::CoreFmtKind::Macro));
+        assert!(has(core_fmt::CoreFmtKind::FmtPath));
+        assert_eq!(hits.iter().filter(|h| h.kind == core_fmt::CoreFmtKind::Macro).count(), 2);
     }
 
     #[test]
@@ -973,14 +1001,11 @@ fn f() {
 }
 "#;
         let out = vocab::scan(src, alloc);
-        let got: alloc::vec::Vec<_> = out.hits.iter().map(|&h| (h.kind, out.bytes_of(h))).collect();
-        assert_eq!(
-            got,
-            [
-                (vocab::VocabKind::Env, b"BLAZE_WORKERS".as_slice()),
-                (vocab::VocabKind::Flag, b"--compile-all".as_slice()),
-                (vocab::VocabKind::Triple, b"aarch64-apple-darwin".as_slice()),
-            ]
-        );
+        let got = out.hits.iter().map(|&h| (h.kind, out.bytes_of(h)));
+        assert!(got.eq([
+            (vocab::VocabKind::Env, b"BLAZE_WORKERS".as_slice()),
+            (vocab::VocabKind::Flag, b"--compile-all".as_slice()),
+            (vocab::VocabKind::Triple, b"aarch64-apple-darwin".as_slice()),
+        ]));
     }
 }

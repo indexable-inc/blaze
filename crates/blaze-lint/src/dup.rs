@@ -14,8 +14,7 @@
 //! Pure, deterministic, `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator only.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc};
-
+use blaze_own::{AVec, Alloc, cap::Vec};
 use crate::Span;
 
 /// One extracted function item with its alpha-normalized BLAKE3 fingerprint and 5-gram shingles.
@@ -193,13 +192,20 @@ fn mix64(mut x: u64) -> u64 {
 
 /// Extracts alpha-normalized function fingerprints from `text` (`file_id`) for functions with at
 /// least `min_tokens` non-trivia body tokens.
-pub fn fingerprint_file<'a>(
+pub fn fingerprint_file<'a>(file_id: u32, text: &str, min_tokens: u32, alloc: Alloc<'a>) -> AVec<'a, FnFingerprint> {
+    with alloc = alloc {
+        let mut out = AVec::new_in(alloc);
+        fingerprint_file_into(file_id, text, min_tokens, &mut out);
+        out
+    }
+}
+
+fn fingerprint_file_into(
     file_id: u32,
     text: &str,
     min_tokens: u32,
-    alloc: Alloc<'a>,
-) -> AVec<'a, FnFingerprint> {
-    let mut out = AVec::new_in(alloc);
+    out: &mut AVec<'_, FnFingerprint>,
+) using alloc: Alloc<'_> {
 
     // Collect compact non-trivia tokens in one pass.
     #[derive(Clone, Copy)]
@@ -208,7 +214,7 @@ pub fn fingerprint_file<'a>(
         start: u32,
         end: u32,
     }
-    let mut toks = AVec::<Tok>::new_in(alloc);
+    let mut toks = Vec::<Tok>::new();
     let mut pos = 0u32;
     for t in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
@@ -224,8 +230,8 @@ pub fn fingerprint_file<'a>(
     }
 
     // Reusable alpha-renaming dictionary (stores slice byte ranges of distinct local idents).
-    let mut locals = AVec::<&str>::new_in(alloc);
-    let mut norm_ids = AVec::<u64>::new_in(alloc);
+    let mut locals = Vec::<&str>::new();
+    let mut norm_ids = Vec::<u64>::new();
 
     let mut i = 0usize;
     while i + 3 < toks.len() {
@@ -362,22 +368,28 @@ pub fn fingerprint_file<'a>(
         i = close + 1;
     }
 
-    out
+    norm_ids.free();
+    locals.free();
+    toks.free();
 }
 
 /// Finds exact alpha-equivalent clones and near-duplicate functions (`>= 87.5%` MinHash overlap)
 /// across a slice of [`FnFingerprint`]s, returning findings sorted by wasted tokens descending.
-pub fn find_duplicates<'a>(
-    fingerprints: &[FnFingerprint],
-    alloc: Alloc<'a>,
-) -> AVec<'a, DuplicateFinding> {
-    let mut out = AVec::new_in(alloc);
+pub fn find_duplicates<'a>(fingerprints: &[FnFingerprint], alloc: Alloc<'a>) -> AVec<'a, DuplicateFinding> {
+    with alloc = alloc {
+        let mut out = AVec::new_in(alloc);
+        find_duplicates_into(fingerprints, &mut out);
+        out
+    }
+}
+
+fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, DuplicateFinding>) using alloc: Alloc<'_> {
     if fingerprints.len() < 2 {
-        return out;
+        return;
     }
 
     // 1. Exact alpha-normalized clones in O(N log N) via sorted index table.
-    let mut by_hash = AVec::<usize>::with_capacity_in(fingerprints.len(), alloc);
+    let mut by_hash = Vec::<usize>::with_capacity(fingerprints.len());
     for idx in 0..fingerprints.len() {
         by_hash.push(idx);
     }
@@ -389,8 +401,7 @@ pub fn find_duplicates<'a>(
             .then_with(|| fingerprints[a].range.start.cmp(&fingerprints[b].range.start))
     });
 
-    let mut exact_matched = AVec::<bool>::new_in(alloc);
-    exact_matched.resize(fingerprints.len(), false);
+    let mut exact_matched = Vec::from_elem(false, fingerprints.len());
 
     let mut i = 0;
     while i < by_hash.len() {
@@ -413,15 +424,17 @@ pub fn find_duplicates<'a>(
         }
         i = j;
     }
+    by_hash.free();
 
     // 2. Near-clones via MinHash bucket matching on the smallest shingle (`minhash[0]`), bounded
     // to functions of similar size (`0.8x..1.25x` token count) for O(N log N) scaling.
-    let mut by_sig = AVec::<usize>::with_capacity_in(fingerprints.len(), alloc);
+    let mut by_sig = Vec::<usize>::with_capacity(fingerprints.len());
     for (idx, fp) in fingerprints.iter().enumerate() {
         if !exact_matched[idx] && fp.shingle_count == 8 {
             by_sig.push(idx);
         }
     }
+    exact_matched.free();
     by_sig.sort_unstable_by(|&a, &b| {
         fingerprints[a]
             .minhash[0]
@@ -459,6 +472,7 @@ pub fn find_duplicates<'a>(
         }
         s += 1;
     }
+    by_sig.free();
 
     out.sort_unstable_by(|a, b| {
         b.wasted_tokens
@@ -467,17 +481,13 @@ pub fn find_duplicates<'a>(
             .then_with(|| a.first_file.cmp(&b.first_file))
             .then_with(|| a.first_range.start.cmp(&b.first_range.start))
     });
-    out
 }
 
 /// Scans `text` in a single pass for maintainability smells: deep brace nesting, high-complexity
 /// god functions, and redundant boolean `if cond { true } else { false }` branches.
-pub fn analyze_health<'a>(
-    text: &str,
-    limits: HealthLimits,
-    alloc: Alloc<'a>,
-) -> AVec<'a, HealthFinding> {
-    let mut out = AVec::new_in(alloc);
+/// Free the returned vector with the same allocator.
+pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> using alloc: Alloc<'_> {
+    let mut out = Vec::new();
 
     #[derive(Clone, Copy)]
     struct Tok {
@@ -485,7 +495,7 @@ pub fn analyze_health<'a>(
         start: u32,
         end: u32,
     }
-    let mut toks = AVec::<Tok>::new_in(alloc);
+    let mut toks = Vec::<Tok>::new();
     let mut pos = 0u32;
     for t in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
@@ -614,6 +624,7 @@ pub fn analyze_health<'a>(
         i += 1;
     }
 
+    toks.free();
     out.sort_unstable_by(|a, b| a.range.start.cmp(&b.range.start).then_with(|| a.kind.cmp(&b.kind)));
     out
 }

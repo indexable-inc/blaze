@@ -577,6 +577,8 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
     opts: ModuloSchedOpts,
     alloc: A,
 ) -> Option<PipelinePlan<A>> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 2 || len < 4 {
@@ -840,7 +842,10 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
 
         // Check every body instruction for allowed pure / load / alias-checked store ops.
         let mut body_ok = true;
-        let mut stores: Vec<usize, A> = Vec::new_in(alloc);
+        let mut stores = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+        );
         for inst in body_start..body_end {
             let op = view.op(inst);
             let ty = Ty(at(view.tys, inst));
@@ -861,7 +866,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                         body_ok = false;
                         break;
                     }
-                    stores.push(inst);
+                    with alloc = wave_alloc { stores.push(inst) };
                 }
                 Op::Udiv | Op::Urem => {
                     let idx = to_idx(at(view.data, inst));
@@ -950,7 +955,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 };
                 if ptr_ok {
                     let mut disjoint_all = true;
-                    for &st in &stores {
+                    for &st in stores.iter() {
                         if !load_store_cross_iter_disjoint(view, &inst_block, body_block, iv_inst, inst, st) {
                             disjoint_all = false;
                             break;
@@ -1075,7 +1080,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 set_at(&mut in_stage1, bi, true);
             }
         }
-        for &st in &stores {
+        for &st in stores.iter() {
             set_at(&mut in_stage1, st, true);
         }
         if matches!(shape, LoopShape::SingleBlock { .. }) {
@@ -1325,6 +1330,8 @@ fn pipeline_one_loop<A: Allocator + Copy>(
     opts: ModuloSchedOpts,
     alloc: A,
 ) -> Result<Option<(Func<A>, ModuloSchedStats)>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let Some(plan) = find_pipelinable_loop(&view, opts, alloc) else {
         return Ok(None);
     };
@@ -1413,9 +1420,12 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                     let e_at = pat + 3 + t_argc;
                     let e_blk = at(&blk_map, to_idx(at(view.extra, e_at)));
                     let e_argc = to_idx(at(view.extra, e_at + 1));
-                    let mut e_args = Vec::with_capacity_in(e_argc, alloc);
+                    let mut e_args = blaze_own::LinearGuard::new(
+                        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(e_argc) },
+                        move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+                    );
                     for k in 0..e_argc {
-                        e_args.push(EmitVal::resolve(&val_map, at(view.extra, e_at + 2 + k)));
+                        with alloc = wave_alloc { e_args.push(EmitVal::resolve(&val_map, at(view.extra, e_at + 2 + k))) };
                     }
                     push_br_emit(&mut func, cond_emit, entry_target_blk, &[], e_blk, &e_args, &mut fixups);
                 }
@@ -1424,9 +1434,12 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                     let cond_emit = EmitVal::resolve(&val_map, at(view.extra, pat));
                     let t_blk = at(&blk_map, to_idx(at(view.extra, pat + 1)));
                     let t_argc = to_idx(at(view.extra, pat + 2));
-                    let mut t_args = Vec::with_capacity_in(t_argc, alloc);
+                    let mut t_args = blaze_own::LinearGuard::new(
+                        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(t_argc) },
+                        move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+                    );
                     for k in 0..t_argc {
-                        t_args.push(EmitVal::resolve(&val_map, at(view.extra, pat + 3 + k)));
+                        with alloc = wave_alloc { t_args.push(EmitVal::resolve(&val_map, at(view.extra, pat + 3 + k))) };
                     }
                     push_br_emit(&mut func, cond_emit, t_blk, &t_args, entry_target_blk, &[], &mut fixups);
                 }
@@ -1465,14 +1478,17 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
             let mut pro_map = copy_u32_vec(&val_map, alloc);
-            let mut pro_aliases: Vec<(u32, u32), A> = Vec::new_in(alloc);
+            let mut pro_aliases = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
+            );
             let mut pro_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
             for pos in 0..plan.pre_args.len() {
                 let pa = at(&plan.pre_args, pos);
                 let mapped_pa = at(&val_map, to_idx(pa));
                 set_at(&mut pro_map, h_params.start + pos, mapped_pa);
                 if mapped_pa == NONE {
-                    pro_aliases.push((to_u32(h_params.start + pos), pa));
+                    with alloc = wave_alloc { pro_aliases.push((to_u32(h_params.start + pos), pa)) };
                 }
             }
             for &s0 in &plan.stage0_insts {
@@ -1491,12 +1507,15 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                     push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(iv_1), bound_emit, &mut fixups)
                 }
             };
-            let mut pro_out = Vec::with_capacity_in(plan.pre_args.len() + plan.stage0_loads.len(), alloc);
+            let mut pro_out = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len() + plan.stage0_loads.len()) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for &pa in &plan.pre_args {
-                pro_out.push(EmitVal::resolve(&val_map, pa));
+                with alloc = wave_alloc { pro_out.push(EmitVal::resolve(&val_map, pa)) };
             }
             for &ld in &plan.stage0_loads {
-                pro_out.push(EmitVal::New(at(&pro_map, to_idx(ld))));
+                with alloc = wave_alloc { pro_out.push(EmitVal::New(at(&pro_map, to_idx(ld)))) };
             }
             push_br_emit(&mut func, EmitVal::New(has_two), kernel_blk, &pro_out, epilogue_blk, &pro_out, &mut fixups);
 
@@ -1506,15 +1525,21 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             //    Stops while `i + 1` is still in bounds so `ptr[n]` is NEVER loaded!
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let mut k_params = Vec::with_capacity_in(plan.pre_args.len(), alloc);
+            let mut k_params = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len()) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for pos in 0..plan.pre_args.len() {
                 let p_ty = Ty(at(view.tys, h_params.start + pos));
-                k_params.push(push_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0));
+                with alloc = wave_alloc { k_params.push(push_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0)) };
             }
-            let mut k_loaded = Vec::with_capacity_in(plan.stage0_loads.len(), alloc);
+            let mut k_loaded = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.stage0_loads.len()) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for &ld in &plan.stage0_loads {
                 let l_ty = Ty(at(view.tys, to_idx(ld)));
-                k_loaded.push(push_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0));
+                with alloc = wave_alloc { k_loaded.push(push_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
             }
             let k1 = push_iconst(&mut func, plan.iv_ty, 1);
             let i_k = at(&k_params, plan.iv_pos);
@@ -1553,16 +1578,19 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                     push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(i_next2), bound_emit, &mut fixups)
                 }
             };
-            let mut k_out = Vec::with_capacity_in(plan.pre_args.len() + plan.stage0_loads.len(), alloc);
+            let mut k_out = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len() + plan.stage0_loads.len()) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for pos in 0..plan.pre_args.len() {
                 if pos == plan.iv_pos {
-                    k_out.push(EmitVal::New(i_next));
+                    with alloc = wave_alloc { k_out.push(EmitVal::New(i_next)) };
                 } else {
-                    k_out.push(EmitVal::resolve(&s1_map, at(&plan.back_args, pos)));
+                    with alloc = wave_alloc { k_out.push(EmitVal::resolve(&s1_map, at(&plan.back_args, pos))) };
                 }
             }
             for &ld in &plan.stage0_loads {
-                k_out.push(EmitVal::New(at(&s0_map, to_idx(ld))));
+                with alloc = wave_alloc { k_out.push(EmitVal::New(at(&s0_map, to_idx(ld)))) };
             }
             push_br_emit(&mut func, EmitVal::New(keep_kernel), kernel_blk, &k_out, epilogue_blk, &k_out, &mut fixups);
 
@@ -1570,15 +1598,21 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             //    already-loaded value(s) — zero extra loads!
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let mut e_params = Vec::with_capacity_in(plan.pre_args.len(), alloc);
+            let mut e_params = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len()) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for pos in 0..plan.pre_args.len() {
                 let p_ty = Ty(at(view.tys, h_params.start + pos));
-                e_params.push(push_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0));
+                with alloc = wave_alloc { e_params.push(push_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0)) };
             }
-            let mut e_loaded = Vec::with_capacity_in(plan.stage0_loads.len(), alloc);
+            let mut e_loaded = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.stage0_loads.len()) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for &ld in &plan.stage0_loads {
                 let l_ty = Ty(at(view.tys, to_idx(ld)));
-                e_loaded.push(push_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0));
+                with alloc = wave_alloc { e_loaded.push(push_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
             }
             let ek1 = push_iconst(&mut func, plan.iv_ty, 1);
             let i_after = push_bin(&mut func, Op::Add, plan.iv_ty, at(&e_params, plan.iv_pos), ek1);

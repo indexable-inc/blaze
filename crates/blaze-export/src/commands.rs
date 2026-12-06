@@ -10,7 +10,7 @@
 //! [`CommandsError::Room`], never a debug assertion. A value a field cannot hold (a 32-bit
 //! offset, a 16-byte name) is [`CommandsError::Field`], naming the field.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::bytes;
 use crate::macho;
@@ -113,9 +113,10 @@ enum Item<'n> {
 }
 
 /// The load commands in file order, and the sections of their segments.
-pub(crate) struct Commands<'n, 'a> {
-    items: AVec<'a, Item<'n>>,
-    sections: AVec<'a, Section<'n>>,
+#[blaze::linear]
+pub(crate) struct Commands<'n> {
+    items: Vec<Item<'n>>,
+    sections: Vec<Section<'n>>,
 }
 
 /// `mach_header_64`'s fields a writer chooses.
@@ -146,7 +147,7 @@ fn field(what: &'static str, value: u64) -> Result<u32, CommandsError> {
     u32::try_from(value).map_err(|_| CommandsError::Field { what, value })
 }
 
-fn name16(out: &mut AVec<'_, u8>, name: &str, what: &'static str) -> Result<(), CommandsError> {
+fn name16(out: &mut Vec<u8>, name: &str, what: &'static str) -> Result<(), CommandsError> using alloc: Alloc<'_> {
     if name.len() > 16 {
         return Err(CommandsError::Field { what, value: name.len() as u64 });
     }
@@ -155,25 +156,32 @@ fn name16(out: &mut AVec<'_, u8>, name: &str, what: &'static str) -> Result<(), 
 }
 
 /// `name` then zeros to `len` bytes (a command's size makes `len` at least one past the name).
-fn padded(out: &mut AVec<'_, u8>, name: &str, len: u64) {
+fn padded(out: &mut Vec<u8>, name: &str, len: u64) using alloc: Alloc<'_> {
     let at = out.len();
     out.extend_from_slice(name.as_bytes());
     out.resize(at + len as usize, 0);
 }
 
-impl<'n, 'a> Commands<'n, 'a> {
-    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
-        Commands { items: Vec::new_in(alloc), sections: Vec::new_in(alloc) }
+impl<'n> Commands<'n> {
+    pub(crate) fn new() -> Self {
+        Commands { items: Vec::new(), sections: Vec::new() }
+    }
+
+    #[blaze::consumes]
+    pub(crate) fn free(self) using alloc: Alloc<'_> {
+        let Self { items, sections } = self;
+        items.free();
+        sections.free();
     }
 
     /// `segment` with `sections`, its `nsects` their count.
-    pub(crate) fn segment(&mut self, segment: Segment<'n>, sections: impl IntoIterator<Item = Section<'n>>) {
+    pub(crate) fn segment(&mut self, segment: Segment<'n>, sections: impl IntoIterator<Item = Section<'n>>) using alloc: Alloc<'_> {
         let first = self.sections.len();
-        self.sections.extend(sections);
+        self.sections.extend_from_iter(sections);
         self.items.push(Item::Segment { segment, first, count: self.sections.len() - first });
     }
 
-    pub(crate) fn push(&mut self, command: Command<'n>) {
+    pub(crate) fn push(&mut self, command: Command<'n>) using alloc: Alloc<'_> {
         self.items.push(Item::Other(command));
     }
 
@@ -196,7 +204,7 @@ impl<'n, 'a> Commands<'n, 'a> {
     /// Appends the header and every command to `out`, which is empty (the header starts the
     /// file). Refuses first, in every build, a list whose header and commands pass `room`; and a
     /// list with no `LC_UUID`, whose bytes the writer fills.
-    pub(crate) fn write(&self, out: &mut AVec<'_, u8>, header: Header, room: u64) -> Result<Written, CommandsError> {
+    pub(crate) fn write(&self, out: &mut Vec<u8>, header: Header, room: u64) -> Result<Written, CommandsError> using alloc: Alloc<'_> {
         let size = self.size();
         let need = HEADER + size;
         if need > room {
@@ -313,14 +321,14 @@ impl<'n, 'a> Commands<'n, 'a> {
 /// one byte short of the need, in every build.
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AVec, Alloc, Vec};
+    use blaze_own::{Alloc, cap::Vec};
 
     use super::{Command, Commands, CommandsError, HEADER, Header, Section, Segment, segment_size};
     use crate::bytes;
     use crate::macho;
 
-    fn list<'n>(install: &'n str, alloc: Alloc<'static>) -> Commands<'n, 'static> {
-        let mut cmds = Commands::new(alloc);
+    fn list<'n>(install: &'n str) -> Commands<'n> using alloc: Alloc<'_> {
+        let mut cmds = Commands::new();
         let text = Segment { name: "__TEXT", vmaddr: 0, vm_size: 0x4000, file: 0, file_size: 0x4000, prot: 5, flags: 0 };
         let section = Section { name: "__text", seg: "__TEXT", addr: 0x4000, size: 4, offset: 0x4000, align: 2, flags: 0, reserved1: 0 };
         cmds.segment(text, [section, Section { name: "__const", ..section }]);
@@ -334,36 +342,44 @@ mod tests {
     #[test]
     fn the_commands_walk_back_by_cmdsize_and_a_short_room_is_refused_by_type() {
         let alloc = blaze_own::testing::heap().alloc();
-        let install = "x".repeat(300);
-        let cmds = list(&install, alloc);
-        let need = HEADER + cmds.size();
-        let mut out: AVec<'static, u8> = Vec::new_in(alloc);
-        let written = cmds.write(&mut out, Header { filetype: 6, flags: 0 }, need).unwrap();
-        assert_eq!(out.len() as u64, need, "the bytes are the list's size");
-        let (ncmds, sizeofcmds) = (bytes::get32(&out, 16), u64::from(bytes::get32(&out, 20)));
-        assert_eq!((ncmds, sizeofcmds), (5, cmds.size()));
-        let mut at = HEADER as usize;
-        let mut sizes = [0u64; 5];
-        for size in sizes.iter_mut() {
-            *size = u64::from(bytes::get32(&out, at + 4));
-            assert!(*size > 0 && size.is_multiple_of(8), "cmdsize {size} at {at:#x}");
-            at += *size as usize;
+        with alloc = alloc {
+            let repeated = [b'x'; 300];
+            let install = core::str::from_utf8(&repeated).unwrap();
+            let cmds = list(install);
+            let need = HEADER + cmds.size();
+            let mut out = Vec::new();
+            let written = cmds.write(&mut out, Header { filetype: 6, flags: 0 }, need).unwrap();
+            assert_eq!(out.len() as u64, need, "the bytes are the list's size");
+            let (ncmds, sizeofcmds) = (bytes::get32(&out, 16), u64::from(bytes::get32(&out, 20)));
+            assert_eq!((ncmds, sizeofcmds), (5, cmds.size()));
+            let mut at = HEADER as usize;
+            let mut sizes = [0u64; 5];
+            for size in sizes.iter_mut() {
+                *size = u64::from(bytes::get32(&out, at + 4));
+                assert!(*size > 0 && size.is_multiple_of(8), "cmdsize {size} at {at:#x}");
+                at += *size as usize;
+            }
+            assert_eq!(at as u64, HEADER + sizeofcmds, "ncmds commands end at sizeofcmds");
+            assert_eq!(sizes, [segment_size(2), 24 + 304, 24, 32, 16]);
+            assert_eq!(written.uuid_at, HEADER as usize + segment_size(2) as usize + 328 + 8);
+            let name_at = HEADER as usize + segment_size(2) as usize + 24;
+            assert_eq!(&out[name_at..name_at + 300], install.as_bytes());
+            assert_eq!(out[name_at + 300], 0, "the install name is NUL-terminated");
+            // Twin: one byte less room is refused, naming both sizes.
+            let mut short = Vec::new();
+            assert_eq!(cmds.write(&mut short, Header { filetype: 6, flags: 0 }, need - 1), Err(CommandsError::Room { need, room: need - 1 }));
+            // Control: a 17-byte segment name is no segname, refused by its field.
+            let mut long = Commands::new();
+            long.segment(Segment { name: "__SEVENTEEN_BYTES", vmaddr: 0, vm_size: 0, file: 0, file_size: 0, prot: 0, flags: 0 }, []);
+            long.push(Command::Uuid);
+            let mut bad = Vec::new();
+            assert_eq!(long.write(&mut bad, Header { filetype: 6, flags: 0 }, 0x4000), Err(CommandsError::Field { what: "segment_command_64.segname", value: 17 }));
+            bad.free();
+            long.free();
+            short.free();
+            out.free();
+            cmds.free();
         }
-        assert_eq!(at as u64, HEADER + sizeofcmds, "ncmds commands end at sizeofcmds");
-        assert_eq!(sizes, [segment_size(2), 24 + 304, 24, 32, 16]);
-        assert_eq!(written.uuid_at, HEADER as usize + segment_size(2) as usize + 328 + 8);
-        let name_at = HEADER as usize + segment_size(2) as usize + 24;
-        assert_eq!(&out[name_at..name_at + 300], install.as_bytes());
-        assert_eq!(out[name_at + 300], 0, "the install name is NUL-terminated");
-        // Twin: one byte less room is refused, naming both sizes.
-        let mut short: AVec<'static, u8> = Vec::new_in(alloc);
-        assert_eq!(cmds.write(&mut short, Header { filetype: 6, flags: 0 }, need - 1), Err(CommandsError::Room { need, room: need - 1 }));
-        // Control: a 17-byte segment name is no segname, refused by its field.
-        let mut long = Commands::new(alloc);
-        long.segment(Segment { name: "__SEVENTEEN_BYTES", vmaddr: 0, vm_size: 0, file: 0, file_size: 0, prot: 0, flags: 0 }, []);
-        long.push(Command::Uuid);
-        let mut bad: AVec<'static, u8> = Vec::new_in(alloc);
-        assert_eq!(long.write(&mut bad, Header { filetype: 6, flags: 0 }, 0x4000), Err(CommandsError::Field { what: "segment_command_64.segname", value: 17 }));
     }
 
     /// The executable's room is its writer's list at its largest (macho.rs `command_room`):
@@ -377,10 +393,13 @@ mod tests {
         let none = macho::command_room(None);
         assert_eq!(none, HEADER + 1160 + 312);
         assert_eq!(macho::plan().text_at, 0x5e0);
-        let mut install: blaze_own::AString<'static> = blaze_own::String::new_in(blaze_own::testing::heap().alloc());
-        install.push_str(&"/".repeat(300));
-        let libraries = [install];
-        let with = macho::command_room(Some(&libraries[..]));
-        assert_eq!(with - none, segment_size(2) + segment_size(8) + 24 + 304);
+        let repeated = [b'/'; 300];
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let install = blaze_own::cap::String::from_str(core::str::from_utf8(&repeated).unwrap());
+            let with = macho::command_room(Some(core::slice::from_ref(&install)));
+            assert_eq!(with - none, segment_size(2) + segment_size(8) + 24 + 304);
+            install.free();
+        }
     }
 }

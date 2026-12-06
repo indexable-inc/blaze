@@ -784,6 +784,8 @@ fn discover_counted_loops<A: Allocator + Copy>(
     cfg: &CfgInfo<A>,
     alloc: A,
 ) -> (Vec<CountedLoop<A>, A>, Vec<bool, A>) {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let mut counted: Vec<CountedLoop<A>, A> = Vec::new_in(alloc);
     let mut loop_header_or_exit_br = filled(blocks, false, &alloc);
@@ -793,13 +795,19 @@ fn discover_counted_loops<A: Allocator + Copy>(
         if !cfg.is_reachable(header) {
             continue;
         }
-        let mut back_latches: Vec<u32, A> = Vec::new_in(alloc);
-        let mut outside_preds: Vec<u32, A> = Vec::new_in(alloc);
+        let mut back_latches = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
+        let mut outside_preds = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         for &p in cfg.preds(header) {
             if cfg.dominates(header, p) {
-                back_latches.push(p);
+                with alloc = wave_alloc { back_latches.push(p) };
             } else {
-                outside_preds.push(p);
+                with alloc = wave_alloc { outside_preds.push(p) };
             }
         }
         if back_latches.is_empty() {
@@ -808,7 +816,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
         // Mark back-latch `Op::Br` blocks as loop exits immediately; mark `header` too unless
         // this turns out to be a multi-block post-tested/rotated loop (where `header` is the
         // start of the body and may itself end in a hoistable bounds-check branch!).
-        for &bl in &back_latches {
+        for &bl in back_latches.iter() {
             if view.op(view.terminator(Block(bl))) == Op::Br {
                 set_at(&mut loop_header_or_exit_br, to_idx(bl), true);
             }
@@ -835,14 +843,17 @@ fn discover_counted_loops<A: Allocator + Copy>(
         // Collect natural loop blocks via iterative backward BFS from all `back_latches` to `header`.
         let mut in_loop = filled(blocks, false, &alloc);
         let mut loop_blocks: Vec<u32, A> = Vec::new_in(alloc);
-        let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+        let mut work = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         set_at(&mut in_loop, h, true);
         loop_blocks.push(header);
-        for &bl in &back_latches {
+        for &bl in back_latches.iter() {
             if bl != header && !at(&in_loop, to_idx(bl)) {
                 set_at(&mut in_loop, to_idx(bl), true);
                 loop_blocks.push(bl);
-                work.push(bl);
+                with alloc = wave_alloc { work.push(bl) };
             }
         }
         let max_bfs = blocks.saturating_mul(4).saturating_add(8);
@@ -859,7 +870,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 if !at(&in_loop, to_idx(pred)) {
                     set_at(&mut in_loop, to_idx(pred), true);
                     loop_blocks.push(pred);
-                    work.push(pred);
+                    with alloc = wave_alloc { work.push(pred) };
                 }
             }
             if malformed {
@@ -913,7 +924,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
         // `Op::Jump(header, ...)` or in an `Op::Br` whose non-header arm stays inside `in_loop`.
         let mut pretested_edges: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(back_latches.len(), alloc);
         let mut all_pretested = true;
-        for &bl in &back_latches {
+        for &bl in back_latches.iter() {
             if let Some(args) =
                 read_pretested_back_edge_to_header(view, bl, header, h_params.len(), &in_loop, alloc)
             {
@@ -2022,6 +2033,8 @@ fn find_version_plan<A: Allocator + Copy>(
     opts: BceHoistOpts,
     alloc: A,
 ) -> Option<VersionPlan<A>> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     if blocks < 3 || opts.max_checks == 0 || opts.max_loop_blocks == 0 || opts.max_loop_insts == 0 {
         return None;
@@ -2037,9 +2050,12 @@ fn find_version_plan<A: Allocator + Copy>(
     let value_info = LinearGuard::new(ValueInfo::analyze(*view, &balloc), |v| v.free(&balloc));
 
     // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
-    let mut order: Vec<usize, A> = Vec::with_capacity_in(counted.len(), alloc);
+    let mut order = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(counted.len()) },
+        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+    );
     for idx in 0..counted.len() {
-        order.push(idx);
+        with alloc = wave_alloc { order.push(idx) };
     }
     order.sort_unstable_by(|&a, &b| {
         let la = counted.get(a);
@@ -2051,7 +2067,7 @@ fn find_version_plan<A: Allocator + Copy>(
         bb.cmp(&ba).then_with(|| ha.cmp(&hb))
     });
 
-    for &cand_idx in &order {
+    for &cand_idx in order.iter() {
         let Some(outer) = counted.get(cand_idx) else {
             continue;
         };
@@ -2078,8 +2094,11 @@ fn find_version_plan<A: Allocator + Copy>(
 
         // Pre-collect all counted loops nested inside `outer` whose `start` & `bound` are
         // invariant to `outer` (putting `outer` first so `active_at_blk.first()` is `outer`).
-        let mut nested_loops: Vec<(usize, ActiveLoop), A> = Vec::new_in(alloc);
-        let push_active = |li: usize, lp: &CountedLoop<A>, dst: &mut Vec<(usize, ActiveLoop), A>| {
+        let mut nested_loops = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<(usize, ActiveLoop)>| with alloc = wave_alloc { v.free() },
+        );
+        let push_active = |li: usize, lp: &CountedLoop<A>, dst: &mut blaze_own::cap::Vec<(usize, ActiveLoop)>| {
             let Some(start_tv) =
                 classify_invariant(view, lp.start, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
             else {
@@ -2100,7 +2119,7 @@ fn find_version_plan<A: Allocator + Copy>(
                     scaled_iv_len += 1;
                 }
             }
-            dst.push((
+            with alloc = wave_alloc { dst.push((
                 li,
                 ActiveLoop {
                     iv_inst: lp.iv_inst,
@@ -2111,7 +2130,7 @@ fn find_version_plan<A: Allocator + Copy>(
                     scaled_ivs,
                     scaled_iv_len,
                 },
-            ));
+            )) };
         };
         push_active(cand_idx, outer, &mut nested_loops);
         for (li, lp) in counted.iter().enumerate() {
@@ -2131,7 +2150,10 @@ fn find_version_plan<A: Allocator + Copy>(
         // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
         let mut checks: Vec<HoistedBranch, A> = Vec::new_in(alloc);
         let mut unique_guards: Vec<GuardCond, A> = Vec::new_in(alloc);
-        let mut active_at_blk: Vec<ActiveLoop, A> = Vec::with_capacity_in(nested_loops.len(), alloc);
+        let mut active_at_blk = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(nested_loops.len()) },
+            move |v: blaze_own::cap::Vec<ActiveLoop>| with alloc = wave_alloc { v.free() },
+        );
 
         for &bb in &outer.loop_blocks {
             // Never mistake a natural loop's own header/latch exit branch for a bounds check!
@@ -2161,9 +2183,9 @@ fn find_version_plan<A: Allocator + Copy>(
 
             // Active counted loops containing `bb`.
             active_at_blk.clear();
-            for &(li, al) in &nested_loops {
+            for &(li, al) in nested_loops.iter() {
                 if counted.get(li).is_some_and(|lp| at(&lp.in_loop, to_idx(bb))) {
-                    active_at_blk.push(al);
+                    with alloc = wave_alloc { active_at_blk.push(al) };
                 }
             }
             if active_at_blk.is_empty() {
@@ -2317,7 +2339,10 @@ fn find_version_plan<A: Allocator + Copy>(
             }
         }
 
-        let mut shared_exits: Vec<u32, A> = Vec::new_in(alloc);
+        let mut shared_exits = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         for b in 0..blocks {
             let b32 = to_u32(b);
             let is_trap_only = at(&trap_targets, b)
@@ -2328,7 +2353,7 @@ fn find_version_plan<A: Allocator + Copy>(
                 && !is_trap_only
                 && (at(&fast_reaches_outside, b) || at(&slow_reaches_outside, b))
             {
-                shared_exits.push(b32);
+                with alloc = wave_alloc { shared_exits.push(b32) };
             }
         }
 

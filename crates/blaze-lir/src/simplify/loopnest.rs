@@ -685,6 +685,8 @@ struct FusionPlan<A: Allocator> {
 }
 
 fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Option<FusionPlan<A>> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 5 {
@@ -837,8 +839,14 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
         }
 
         // Inspect all instructions in `body1` and `body2` for safety and memory dependences.
-        let mut stores1: Vec<IndexedAccess, A> = Vec::new_in(*alloc);
-        let mut loads2: Vec<IndexedAccess, A> = Vec::new_in(*alloc);
+        let mut stores1 = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<IndexedAccess>| with alloc = wave_alloc { v.free() },
+        );
+        let mut loads2 = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<IndexedAccess>| with alloc = wave_alloc { v.free() },
+        );
         let mut body_ok = true;
 
         let b1_range = view.block(Block(loop1.body));
@@ -850,7 +858,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                     body_ok = false;
                     break;
                 };
-                stores1.push(acc);
+                with alloc = wave_alloc { stores1.push(acc) };
             } else if op == Op::Load {
                 if view.flags(inst).contains(Flags::VOLATILE) {
                     body_ok = false;
@@ -874,7 +882,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                     body_ok = false;
                     break;
                 };
-                loads2.push(acc);
+                with alloc = wave_alloc { loads2.push(acc) };
             } else if op == Op::Store {
                 // Only fuse pure-consumer / reduction Loop 2 (no stores in body2 to perturb body1 reads).
                 body_ok = false;
@@ -949,9 +957,9 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
         // `S1` in `body1`, or prove `L2` is disjoint from every store in `body1`.
         let mut forward = filled(len, NONE, alloc);
         let mut mem_legal = true;
-        for l2 in &loads2 {
+        for l2 in loads2.iter() {
             let mut matched = None;
-            for s1 in &stores1 {
+            for s1 in stores1.iter() {
                 if s1.base == l2.base
                     && s1.elem_bytes == l2.elem_bytes
                     && s1.const_off == l2.const_off
@@ -964,7 +972,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             if let Some(sv) = matched {
                 set_at(&mut forward, to_idx(l2.inst), sv);
             } else {
-                for s1 in &stores1 {
+                for s1 in stores1.iter() {
                     if !accesses_disjoint(l2, s1) {
                         mem_legal = false;
                         break;
@@ -1017,6 +1025,8 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<LoopNestOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut cur = view.to_func_in(alloc);
     let mut fused_count = 0u32;
 
@@ -1128,7 +1138,10 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                 }
                 let r2 = v.block(Block(plan.loop2.body));
                 let term2 = r2.end - 1;
-                let mut fwd_aliases: Vec<(u32, u32), A> = Vec::new_in(alloc);
+                let mut fwd_aliases = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                    move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
+                );
                 let mut body2_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
                 for inst in r2.start..term2 {
                     if inst == to_idx(plan.loop2.iv_next) {
@@ -1140,7 +1153,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                         let fwd_mapped = at_u32(&val_map, to_idx(fwd));
                         set_at(&mut val_map, inst, fwd_mapped);
                         if fwd_mapped == NONE {
-                            fwd_aliases.push((to_u32(inst), fwd));
+                            with alloc = wave_alloc { fwd_aliases.push((to_u32(inst), fwd)) };
                         }
                     } else {
                         let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut body2_fixups);
@@ -1479,6 +1492,8 @@ fn find_interchange_candidate<A: Allocator + Copy>(
     view: &View<'_>,
     alloc: &A,
 ) -> Option<InterchangePlan<A>> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 5 {
@@ -1746,7 +1761,10 @@ fn find_interchange_candidate<A: Allocator + Copy>(
 
         // Verify `inner_body` has only pure ops + non-volatile loads (no stores, calls, atomics, traps).
         let ib_range = view.block(Block(inner_body));
-        let mut loads: Vec<usize, A> = Vec::new_in(*alloc);
+        let mut loads = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+        );
         let mut body_ok = true;
         for inst in ib_range.start..(ib_range.end - 1) {
             let op = view.op(inst);
@@ -1755,7 +1773,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                     body_ok = false;
                     break;
                 }
-                loads.push(inst);
+                with alloc = wave_alloc { loads.push(inst) };
             } else if !is_pure_op(op) {
                 body_ok = false;
                 break;
@@ -1798,7 +1816,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
         // `elem_bytes`), and no load degrades.
         let mut any_improved = false;
         let mut any_regressed = false;
-        for &ld in &loads {
+        for &ld in loads.iter() {
             let ptr = at_u32(view.extra, to_idx(at_u32(view.data, ld)));
             let s_outer = analyze_iv_stride(view, ptr, outer_iv, inner_loop.iv_inst, &inst_block, &in_nest, 0);
             let s_inner = analyze_iv_stride(view, ptr, inner_loop.iv_inst, outer_iv, &inst_block, &in_nest, 0);
@@ -1893,6 +1911,8 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     tile_size: u64,
     alloc: A,
 ) -> Result<LoopNestOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let Some(plan) = find_interchange_candidate(&view, &alloc) else {
         return Ok(LoopNestOutput {
             func: view.to_func_in(alloc),
@@ -1953,10 +1973,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
             let nv = copy_remapped_with_fixups(&view, hii, val_map, Some(&blk_map), func, fixups);
             set_at(val_map, hii, nv);
         }
-        let mut i_entry_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
-        i_entry_args.push(j_body_iv_start);
+        let mut i_entry_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+        );
+        with alloc = wave_alloc { i_entry_args.push(j_body_iv_start) };
         for &ja in j_hdr_accs {
-            i_entry_args.push(EmitVal::New(ja));
+            with alloc = wave_alloc { i_entry_args.push(EmitVal::New(ja)) };
         }
         push_jump_emit(func, i_hdr_blk, &i_entry_args, fixups);
 
@@ -1964,10 +1987,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(normal_kind);
         let i_param = push_inst(func, Op::Param, Flags::NONE, plan.iv_ty, 0, 0);
-        let mut i_accs: Vec<u32, A> = Vec::with_capacity_in(num_red, alloc);
+        let mut i_accs = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(num_red) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         for red in &plan.reductions {
             let ap = push_inst(func, Op::Param, Flags::NONE, red.ty, 0, 0);
-            i_accs.push(ap);
+            with alloc = wave_alloc { i_accs.push(ap) };
         }
         let c_i = push_icmp_emit(func, cmp_cond, EmitVal::New(i_param), j_body_iv_end, fixups);
         push_br_emit(func, EmitVal::New(c_i), i_body_blk, &[], j_latch_blk, &[], fixups);
@@ -1986,10 +2012,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         }
         let k1_i = push_iconst(func, plan.iv_ty, 1);
         let i_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, i_param, k1_i);
-        let mut i_back_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
-        i_back_args.push(EmitVal::New(i_next));
+        let mut i_back_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+        );
+        with alloc = wave_alloc { i_back_args.push(EmitVal::New(i_next)) };
         for red in &plan.reductions {
-            i_back_args.push(EmitVal::resolve(val_map, red.update_inst));
+            with alloc = wave_alloc { i_back_args.push(EmitVal::resolve(val_map, red.update_inst)) };
         }
         push_jump_emit(func, i_hdr_blk, &i_back_args, fixups);
 
@@ -1998,10 +2027,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         func.block_kinds.push(normal_kind);
         let k1_j = push_iconst(func, plan.iv_ty, 1);
         let j_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, j_hdr_iv, k1_j);
-        let mut j_back_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
-        j_back_args.push(EmitVal::New(j_next));
-        for &ia in &i_accs {
-            j_back_args.push(EmitVal::New(ia));
+        let mut j_back_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+        );
+        with alloc = wave_alloc { j_back_args.push(EmitVal::New(j_next)) };
+        for &ia in i_accs.iter() {
+            with alloc = wave_alloc { j_back_args.push(EmitVal::New(ia)) };
         }
         push_jump_emit(func, j_hdr_blk, &j_back_args, fixups);
     };
@@ -2109,10 +2141,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(normal_kind);
                 let ii_param = push_inst(&mut func, Op::Param, Flags::NONE, plan.iv_ty, 0, 0);
-                let mut tile_accs: Vec<u32, A> = Vec::with_capacity_in(num_red, alloc);
+                let mut tile_accs = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(num_red) },
+                    move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+                );
                 for red in &plan.reductions {
                     let ap = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0, 0);
-                    tile_accs.push(ap);
+                    with alloc = wave_alloc { tile_accs.push(ap) };
                     set_at(&mut val_map, to_idx(red.outer_param_inst), ap);
                 }
                 let mut exit_args_new: Vec<EmitVal, A> = Vec::with_capacity_in(plan.exit_args.len(), alloc);
@@ -2130,10 +2165,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let min_op = if plan.is_signed { Op::Smin } else { Op::Umin };
                 let ii_sat = push_bin(&mut func, sat_op, Flags::NONE, plan.iv_ty, ii_param, k_tile);
                 let i_end = push_bin_emit(&mut func, min_op, Flags::NONE, plan.iv_ty, EmitVal::New(ii_sat), outer_bound_emit, &mut fixups);
-                let mut j_entry_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                j_entry_args.push(inner_init_emit);
-                for &ta in &tile_accs {
-                    j_entry_args.push(EmitVal::New(ta));
+                let mut j_entry_args = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+                    move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+                );
+                with alloc = wave_alloc { j_entry_args.push(inner_init_emit) };
+                for &ta in tile_accs.iter() {
+                    with alloc = wave_alloc { j_entry_args.push(EmitVal::New(ta)) };
                 }
                 push_jump_emit(&mut func, j_hdr_blk, &j_entry_args, &mut fixups);
 
@@ -2166,10 +2204,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 // `tile_latch`: advance `ii -> i_end` (guaranteed strictly increasing & overflow-free).
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(normal_kind);
-                let mut tile_back_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                tile_back_args.push(EmitVal::New(i_end));
+                let mut tile_back_args = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+                    move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+                );
+                with alloc = wave_alloc { tile_back_args.push(EmitVal::New(i_end)) };
                 for &ja in &j_accs {
-                    tile_back_args.push(EmitVal::New(ja));
+                    with alloc = wave_alloc { tile_back_args.push(EmitVal::New(ja)) };
                 }
                 push_jump_emit(&mut func, tile_hdr_blk, &tile_back_args, &mut fixups);
             }

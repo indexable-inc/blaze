@@ -191,9 +191,17 @@ fn build_slp_tree<A: Allocator + Copy>(
     nodes: &mut Vec<SlpNode, A>,
     alloc: A,
 ) -> Option<usize> {
-    let mut frames: Vec<SlpFrame, A> = Vec::with_capacity_in(32, alloc);
-    let mut results: Vec<usize, A> = Vec::with_capacity_in(32, alloc);
-    frames.push(SlpFrame::Visit { vals: root_vals, depth: 0 });
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut frames = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
+        move |v: blaze_own::cap::Vec<SlpFrame>| with alloc = wave_alloc { v.free() },
+    );
+    let mut results = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
+        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { frames.push(SlpFrame::Visit { vals: root_vals, depth: 0 }) };
 
     while let Some(frame) = frames.pop() {
         match frame {
@@ -202,7 +210,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                 let lhs = results.pop()?;
                 let idx = nodes.len();
                 nodes.push(SlpNode::Bin { op, flags, lhs, rhs });
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
             SlpFrame::Visit { vals, depth } => {
                 if depth > 8 || nodes.len() > 32 {
@@ -214,7 +222,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                 if lanes_vals.iter().all(|&v| v == v0) {
                     let idx = nodes.len();
                     nodes.push(SlpNode::Splat(v0));
-                    results.push(idx);
+                    with alloc = wave_alloc { results.push(idx) };
                     continue;
                 }
                 let v0_idx = to_idx(v0);
@@ -254,7 +262,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                         off: off0_i32,
                         mem_attr: at(view.attrs, v0_idx),
                     });
-                    results.push(idx);
+                    with alloc = wave_alloc { results.push(idx) };
                     continue;
                 }
 
@@ -267,9 +275,9 @@ fn build_slp_tree<A: Allocator + Copy>(
                         set_at(&mut lhs_v, k, at(view.extra, idx));
                         set_at(&mut rhs_v, k, at(view.extra, idx + 1));
                     }
-                    frames.push(SlpFrame::EmitBin { op: op0, flags: fl0 });
-                    frames.push(SlpFrame::Visit { vals: rhs_v, depth: depth + 1 });
-                    frames.push(SlpFrame::Visit { vals: lhs_v, depth: depth + 1 });
+                    with alloc = wave_alloc { frames.push(SlpFrame::EmitBin { op: op0, flags: fl0 }) };
+                    with alloc = wave_alloc { frames.push(SlpFrame::Visit { vals: rhs_v, depth: depth + 1 }) };
+                    with alloc = wave_alloc { frames.push(SlpFrame::Visit { vals: lhs_v, depth: depth + 1 }) };
                     continue;
                 }
 
@@ -350,39 +358,46 @@ fn push_br<A: Allocator>(func: &mut Func<A>, cond: u32, t_blk: u32, t_args: &[u3
     push_inst(func, Op::Br, Flags::NONE, Ty::NONE, idx, 0);
 }
 
+struct SlpPlan<A: Allocator> {
+    store_insts: [usize; 4],
+    lanes: usize,
+    vec_ty: Ty,
+    dst_base: u32,
+    dst_off: i32,
+    dst_attr: u32,
+    nodes: Vec<SlpNode, A>,
+    root: usize,
+}
+
 /// Packs contiguous straight-line 128-bit scalar store trees (`4x i32/f32` or `2x i64/f64`)
 /// into native 128-bit SIMD loads, vector ALU ops, and vector stores.
 pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<SlpOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if len < 4 || view.head.ptr_bits != 64 {
         return Ok(SlpOutput { func: view.to_func_in(alloc), stats: SlpStats::default() });
     }
-
-    struct SlpPlan<A: Allocator> {
-        store_insts: [usize; 4],
-        lanes: usize,
-        vec_ty: Ty,
-        dst_base: u32,
-        dst_off: i32,
-        dst_attr: u32,
-        nodes: Vec<SlpNode, A>,
-        root: usize,
-    }
-
-    let mut plans: Vec<SlpPlan<A>, A> = Vec::new_in(alloc);
+    let mut plans = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<SlpPlan<A>>| with alloc = wave_alloc { v.free() },
+    );
     let mut skip_store = filled(len, false, &alloc);
 
     for b in 0..blocks {
         let range = view.block(Block(to_u32(b)));
         // Collect consecutive non-volatile scalar stores within pure segments (no intervening
         // Call/Atomic/Fence/other Store that could alias).
-        let mut st_list: Vec<usize, A> = Vec::new_in(alloc);
+        let mut st_list = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+        );
         let mut seg_start = range.start;
         for inst in range.start..(range.end - 1) {
             let op = view.op(inst);
             if op == Op::Store && !Flags(at(view.flags, inst)).contains(Flags::VOLATILE) {
-                st_list.push(inst);
+                with alloc = wave_alloc { st_list.push(inst) };
                 continue;
             }
             if matches!(
@@ -466,7 +481,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                     for &st in group.get(..lanes).unwrap_or(&[]) {
                         set_at(&mut skip_store, st, true);
                     }
-                    plans.push(SlpPlan {
+                    with alloc = wave_alloc { plans.push(SlpPlan {
                         store_insts: group,
                         lanes,
                         vec_ty,
@@ -475,7 +490,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                         dst_attr: at(view.attrs, s0),
                         nodes,
                         root,
-                    });
+                    }) };
                     i += lanes;
                     continue;
                 }
@@ -508,7 +523,10 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
         for inst in view.block(Block(to_u32(b))) {
             if let Some(plan) = plans.iter().find(|p| p.store_insts.get(p.lanes.saturating_sub(1)).copied() == Some(inst)) {
                 // Emit packed 128-bit SIMD tree + single 128-bit vector store!
-                let mut emitted_nodes: Vec<u32, A> = Vec::with_capacity_in(plan.nodes.len(), alloc);
+                let mut emitted_nodes = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.nodes.len()) },
+                    move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+                );
                 for &node in &plan.nodes {
                     let v = match node {
                         SlpNode::Load { base, off, mem_attr } => {
@@ -533,7 +551,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                             push_bin(&mut func, op, flags, plan.vec_ty, at(&emitted_nodes, lhs), at(&emitted_nodes, rhs))
                         }
                     };
-                    emitted_nodes.push(v);
+                    with alloc = wave_alloc { emitted_nodes.push(v) };
                 }
                 let idx = to_u32(func.extra.len());
                 func.extra.push(at(&emitted_nodes, plan.root));
@@ -581,6 +599,16 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
     })
 }
 
+struct MemchrPlan {
+    preheader: u32,
+    header: u32,
+    iv_init: u32,
+    bound: u32,
+    base_ptr: u32,
+    needle: u32,
+    mem_attr: u32,
+}
+
 /// Recognizes a scalar `memchr` byte-search loop (`while i < n { if ptr[i] == needle { found(i); } i += 1; }`)
 /// and prepends a 16-byte-per-iteration SIMD vector scan (`load v16xi8 -> cmeq -> select -> reduce_or != 0`),
 /// handing off directly to the exact scalar loop on the first matching 16-byte chunk or short tail!
@@ -588,6 +616,8 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<MemchrOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 4 || view.head.ptr_bits != 64 {
@@ -616,17 +646,6 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
             }
         });
     }
-
-    struct MemchrPlan {
-        preheader: u32,
-        header: u32,
-        iv_init: u32,
-        bound: u32,
-        base_ptr: u32,
-        needle: u32,
-        mem_attr: u32,
-    }
-
     let mut found_plan: Option<MemchrPlan> = None;
     for h in 1..blocks {
         let header = to_u32(h);
@@ -787,9 +806,12 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     let vpre_blk = to_u32(insert_at);
     let vloop_blk = to_u32(insert_at + 1);
     let vstep_blk = to_u32(insert_at + 2);
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks {
-        blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) });
+        with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) }) };
     }
     let orig_hdr_new = at(&blk_map, to_idx(plan.header));
 

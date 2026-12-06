@@ -199,7 +199,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
         // 1. Registers and `sym` operands: explicit registers and symbols first, then classes.
         let mut placed: [Option<Placed>; OPERANDS_MOST] = [None; OPERANDS_MOST];
-        let mut syms: blaze_own::AVec<'_, SymTarget> = blaze_own::AVec::new_in(self.scratch);
+        let scratch = self.scratch;
+        let mut syms = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<SymTarget>::new(), |v| {
+            with alloc = scratch { v.free(); }
+        });
         let (mut x_used, mut v_used) = (0u32, 0u32);
         let (mut next_input, mut next_member) = (0usize, 0u32);
         for (i, rec) in operands.iter().enumerate() {
@@ -216,7 +219,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     };
                     let sym = u32::try_from(syms.len())
                         .map_err(|_| unsupported(inst, op, "too many `sym` operands in an `asm!` block"))?;
-                    syms.push(target);
+                    with alloc = scratch { syms.push(target); }
                     if let Some(slot) = placed.get_mut(i) {
                         *slot = Some(Placed { bank: Bank::X, reg: 0, class: false, sym, input: None, member: None });
                     }
@@ -357,17 +360,23 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
         }
         let sym_sites = reader.finish().map_err(refused)?;
-        for s in sym_sites {
+        for s in sym_sites.iter() {
             let Some(&target) = usize::try_from(s.sym).ok().and_then(|i| syms.get(i)) else { continue };
             match target {
                 SymTarget::Record { place } => {
                     self.site(s.at, s.link, SiteTo::Import(RelocTo::Func(place)));
                 }
                 SymTarget::Literal { index, .. } => {
-                    self.patches.push(Patch { at: s.at, field: Field::Imm19, to: Label::Literal(index) });
+                    with alloc = self.scratch {
+                        self.patches.push(Patch { at: s.at, field: Field::Imm19, to: Label::Literal(index) });
+                    }
                 }
             }
         }
+
+        with alloc = self.scratch {
+            sym_sites.free();
+        };
 
         // 5. Outputs.
         for p in placed.iter().flatten() {

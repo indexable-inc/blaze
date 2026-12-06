@@ -152,14 +152,12 @@ pub(crate) fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec as StdVec;
-
-    use super::super::tests::{FILE, found, kinds, none};
+    use super::super::tests::{FILE, Rows, found, kinds, none};
     use crate::{Rule, Scope, Template, TestBits};
 
     const R: Rule = Rule::RawKeyBytes;
 
-    fn sorted(text: &str) -> StdVec<&'static str> {
+    fn sorted(text: &str) -> Rows<&'static str> {
         let mut all = kinds(R, text);
         all.sort_unstable();
         all

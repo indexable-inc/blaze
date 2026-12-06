@@ -14,7 +14,8 @@
 //!   parity, Export Directory sort order, `.pdata`/`.xdata` unwind tables, base relocation block
 //!   parity, and PE checksum.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
 
 use crate::bytes;
 
@@ -401,9 +402,8 @@ struct PlannedSection {
 /// Emits a byte-deterministic PE32+ executable or DLL into `out`.
 pub fn emit_pe32plus<'a>(
     spec: &PeSpec<'a>,
-    alloc: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Result<PeEmitSummary, PeEmitError> {
+    out: &mut Vec<u8>,
+) -> Result<PeEmitSummary, PeEmitError> using alloc: Alloc<'_> {
     // 1. Validate inputs up front.
     if spec.text.is_empty() {
         return Err(PeEmitError::EmptyText);
@@ -469,7 +469,7 @@ pub fn emit_pe32plus<'a>(
     }
 
     // Sort unwind entries deterministically by `begin_offset` and validate.
-    let mut sorted_unwind: AVec<'_, PeUnwindEntry> = Vec::new_in(alloc);
+    let mut sorted_unwind = LinearGuard::new(Vec::<PeUnwindEntry>::new(), move |v| v.drop_with(alloc));
     sorted_unwind
         .try_reserve(spec.unwind.len())
         .map_err(|_| PeEmitError::Alloc)?;
@@ -503,7 +503,7 @@ pub fn emit_pe32plus<'a>(
     }
 
     // Sort exports deterministically by ASCII name (required by PE Export Name Pointer Table).
-    let mut sorted_exports: AVec<'_, PeExportSymbol<'a>> = Vec::new_in(alloc);
+    let mut sorted_exports = LinearGuard::new(Vec::<PeExportSymbol<'a>>::new(), move |v| v.drop_with(alloc));
     if let Some(exports) = spec.exports {
         sorted_exports
             .try_reserve(exports.symbols.len())
@@ -614,7 +614,7 @@ pub fn emit_pe32plus<'a>(
     };
 
     // .idata (IAT + IDT + ILT + Hint/Name + DLL names)
-    let mut idata_bytes: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut idata_bytes = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut idata_rva: u32 = 0;
     let mut iat_rva: u32 = 0;
     let mut iat_size: u32 = 0;
@@ -622,7 +622,7 @@ pub fn emit_pe32plus<'a>(
     let mut idt_size: u32 = 0;
     if has_idata {
         idata_rva = next_rva;
-        let built = build_idata(idata_rva, spec.imports, alloc, &mut idata_bytes)?;
+        let built = build_idata(idata_rva, spec.imports, &mut idata_bytes)?;
         iat_rva = built.iat_rva;
         iat_size = built.iat_size;
         idt_rva = built.idt_rva;
@@ -680,7 +680,7 @@ pub fn emit_pe32plus<'a>(
     };
 
     // .edata (Export Directory Table for DLLs)
-    let mut edata_bytes: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut edata_bytes = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut edata_rva: u32 = 0;
     let mut edata_size: u32 = 0;
     if let Some(exports) = spec.exports {
@@ -715,8 +715,8 @@ pub fn emit_pe32plus<'a>(
     }
 
     // .pdata and .xdata (Unwind tables)
-    let mut pdata_bytes: AVec<'_, u8> = Vec::new_in(alloc);
-    let mut xdata_bytes: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut pdata_bytes = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    let mut xdata_bytes = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut pdata_rva: u32 = 0;
     let mut pdata_size: u32 = 0;
     let mut xdata_rva: u32 = 0;
@@ -782,7 +782,7 @@ pub fn emit_pe32plus<'a>(
     }
 
     // .reloc (Base Relocation Table — `IMAGE_REL_BASED_DIR64`)
-    let mut reloc_bytes: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut reloc_bytes = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut reloc_rva: u32 = 0;
     let mut reloc_size: u32 = 0;
     if has_reloc {
@@ -792,7 +792,6 @@ pub fn emit_pe32plus<'a>(
             text_rva,
             rdata_rva,
             data_rva,
-            alloc,
             &mut reloc_bytes,
         )?;
         reloc_size = u32::try_from(reloc_bytes.len()).map_err(|_| PeEmitError::ImageTooLarge)?;
@@ -981,9 +980,8 @@ struct BuiltIdata {
 fn build_idata(
     idata_rva: u32,
     imports: &[PeImportDll<'_>],
-    alloc: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Result<BuiltIdata, PeEmitError> {
+    out: &mut Vec<u8>,
+) -> Result<BuiltIdata, PeEmitError> using alloc: Alloc<'_> {
     // Count total IAT/ILT 64-bit slots (sum of (symbols.len() + 1) across all DLLs).
     let mut total_slots: usize = 0;
     for dll in imports {
@@ -1007,12 +1005,12 @@ fn build_idata(
     let strings_start: usize = ilt_off.checked_add(iat_bytes).ok_or(PeEmitError::ImageTooLarge)?;
 
     // Pre-build Hint/Name table and DLL name strings to know exact RVAs.
-    let mut tail: AVec<'_, u8> = Vec::new_in(alloc);
-    let mut slot_values: AVec<'_, u64> = Vec::new_in(alloc);
+    let mut tail = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    let mut slot_values = LinearGuard::new(Vec::<u64>::new(), move |v| v.drop_with(alloc));
     slot_values
         .try_reserve(total_slots)
         .map_err(|_| PeEmitError::Alloc)?;
-    let mut dll_name_rvas: AVec<'_, u32> = Vec::new_in(alloc);
+    let mut dll_name_rvas = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
     dll_name_rvas
         .try_reserve(imports.len())
         .map_err(|_| PeEmitError::Alloc)?;
@@ -1067,7 +1065,7 @@ fn build_idata(
     out.try_reserve(total_len).map_err(|_| PeEmitError::Alloc)?;
 
     // 1. IAT
-    for &val in &slot_values {
+    for &val in slot_values.iter() {
         bytes::u64(out, val);
     }
 
@@ -1115,7 +1113,7 @@ fn build_idata(
     }
 
     // 3. ILT (exact mirror of IAT)
-    for &val in &slot_values {
+    for &val in slot_values.iter() {
         bytes::u64(out, val);
     }
 
@@ -1145,8 +1143,8 @@ fn build_edata(
     text_rva: u32,
     rdata_rva: u32,
     data_rva: u32,
-    out: &mut AVec<'_, u8>,
-) -> Result<(), PeEmitError> {
+    out: &mut Vec<u8>,
+) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
     let count = sorted_exports.len();
     let count_u32 = u32::try_from(count).map_err(|_| PeEmitError::ImageTooLarge)?;
     let _ = u16::try_from(count).map_err(|_| PeEmitError::ImageTooLarge)?;
@@ -1240,9 +1238,9 @@ fn build_unwind_tables(
     text_rva: u32,
     xdata_rva: u32,
     sorted_unwind: &[PeUnwindEntry],
-    pdata_out: &mut AVec<'_, u8>,
-    xdata_out: &mut AVec<'_, u8>,
-) -> Result<(), PeEmitError> {
+    pdata_out: &mut Vec<u8>,
+    xdata_out: &mut Vec<u8>,
+) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
     for &u in sorted_unwind {
         let begin_rva = text_rva
             .checked_add(u.begin_offset)
@@ -1294,10 +1292,9 @@ fn build_base_relocs(
     text_rva: u32,
     rdata_rva: u32,
     data_rva: u32,
-    alloc: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Result<(), PeEmitError> {
-    let mut rvas: AVec<'_, u32> = Vec::new_in(alloc);
+    out: &mut Vec<u8>,
+) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
+    let mut rvas = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
     rvas.try_reserve(relocs.len()).map_err(|_| PeEmitError::Alloc)?;
     for &r in relocs {
         let base_rva = match r.section {
@@ -2023,7 +2020,7 @@ fn align_up_usize(val: usize, align: usize) -> Result<usize, PeEmitError> {
         .ok_or(PeEmitError::ImageTooLarge)
 }
 
-fn pad_to_u32(out: &mut AVec<'_, u8>, target_len: u32) -> Result<(), PeEmitError> {
+fn pad_to_u32(out: &mut Vec<u8>, target_len: u32) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
     let target = usize::try_from(target_len).map_err(|_| PeEmitError::ImageTooLarge)?;
     if out.len() > target {
         return Err(PeEmitError::ImageTooLarge);
@@ -2032,7 +2029,7 @@ fn pad_to_u32(out: &mut AVec<'_, u8>, target_len: u32) -> Result<(), PeEmitError
     Ok(())
 }
 
-fn write_padded_section(out: &mut AVec<'_, u8>, data: &[u8]) -> Result<(), PeEmitError> {
+fn write_padded_section(out: &mut Vec<u8>, data: &[u8]) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
     out.extend_from_slice(data);
     let align = usize::try_from(FILE_ALIGNMENT).map_err(|_| PeEmitError::ImageTooLarge)?;
     let target = align_up_usize(out.len(), align)?;
@@ -2175,8 +2172,8 @@ fn read_ascii_cstr_at_rva<'a>(file: &'a [u8], secs: &[VerifiedSection], rva: u32
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::Erased;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{AVec, Erased, Vec};
 
     use super::*;
 
@@ -2205,10 +2202,9 @@ mod tests {
     #[test]
     fn pe32plus_x86_64_exe_roundtrip_and_determinism() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
             // Minimal x86_64 code (sub rsp, 0x28; xor ecx, ecx; ret; padding)
             let text: [u8; 16] = [
                 0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0x48, 0x83,
@@ -2244,10 +2240,10 @@ mod tests {
                 relocs: &relocs,
             };
 
-            let mut pe1: AVec<'_, u8> = Vec::new_in(alloc);
-            let mut pe2: AVec<'_, u8> = Vec::new_in(alloc);
-            let sum1 = ok(emit_pe32plus(&spec, alloc, &mut pe1), "emit x86_64 exe #1");
-            let sum2 = ok(emit_pe32plus(&spec, alloc, &mut pe2), "emit x86_64 exe #2");
+            let mut pe1 = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            let mut pe2 = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            let sum1 = ok(emit_pe32plus(&spec, &mut pe1), "emit x86_64 exe #1");
+            let sum2 = ok(emit_pe32plus(&spec, &mut pe2), "emit x86_64 exe #2");
 
             // Byte-determinism across runs
             assert!(sum1 == sum2);
@@ -2281,10 +2277,9 @@ mod tests {
     #[test]
     fn pe32plus_aarch64_exe_and_dll_with_exports_and_relocs() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
             // Two 4-byte aligned ARM64 functions (mov w0, #0; ret | mov w0, #42; ret)
             let mut text = [0u8; 16];
             text[0..4].copy_from_slice(&0x5280_0000u32.to_le_bytes());
@@ -2333,10 +2328,10 @@ mod tests {
                 relocs: &relocs,
             };
 
-            let mut dll1: AVec<'_, u8> = Vec::new_in(alloc);
-            let mut dll2: AVec<'_, u8> = Vec::new_in(alloc);
-            let sum1 = ok(emit_pe32plus(&dll_spec, alloc, &mut dll1), "emit aarch64 dll #1");
-            let sum2 = ok(emit_pe32plus(&dll_spec, alloc, &mut dll2), "emit aarch64 dll #2");
+            let mut dll1 = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            let mut dll2 = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            let sum1 = ok(emit_pe32plus(&dll_spec, &mut dll1), "emit aarch64 dll #1");
+            let sum2 = ok(emit_pe32plus(&dll_spec, &mut dll2), "emit aarch64 dll #2");
             assert!(sum1 == sum2);
             assert!(dll1.as_slice() == dll2.as_slice());
 
@@ -2369,8 +2364,8 @@ mod tests {
                 unwind: &unwind,
                 relocs: &relocs,
             };
-            let mut exe: AVec<'_, u8> = Vec::new_in(alloc);
-            let _ = ok(emit_pe32plus(&exe_spec, alloc, &mut exe), "emit aarch64 exe");
+            let mut exe = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            let _ = ok(emit_pe32plus(&exe_spec, &mut exe), "emit aarch64 exe");
             let exe_facts = ok(verify_pe32plus(&exe), "verify aarch64 exe");
             assert!(exe_facts.arch == PeArch::Aarch64);
             assert!(!exe_facts.is_dll);
@@ -2384,10 +2379,9 @@ mod tests {
     #[test]
     fn pe32plus_planted_bug_controls() {
         let counting = Counting::new(TestHeap);
-        {
-            let erased = Erased::new(&counting);
-            let alloc = erased.handle();
-
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
             let text = [0xC3u8; 8];
             let rdata = [0u8; 16];
             let imports = sample_imports();
@@ -2408,12 +2402,12 @@ mod tests {
                 relocs: &relocs,
             };
 
-            let mut good: AVec<'_, u8> = Vec::new_in(alloc);
-            let summary = ok(emit_pe32plus(&spec, alloc, &mut good), "emit good PE");
+            let mut good = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            let summary = ok(emit_pe32plus(&spec, &mut good), "emit good PE");
             assert!(verify_pe32plus(&good).is_ok());
 
             // Control 1: Bad DOS magic
-            let mut bad_magic: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut bad_magic = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
             bad_magic.extend_from_slice(&good);
             bad_magic[0] = b'X';
             assert!(matches!(
@@ -2422,7 +2416,7 @@ mod tests {
             ));
 
             // Control 2: Unaligned section VirtualAddress
-            let mut bad_align: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut bad_align = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
             bad_align.extend_from_slice(&good);
             let sec0_va_off = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN + OPTIONAL_HEADER_LEN + 12;
             bytes::set32(&mut bad_align, sec0_va_off, 0x1004);
@@ -2432,7 +2426,7 @@ mod tests {
             ));
 
             // Control 3: Corrupted base relocation entry type (unsupported type 0xF) with recomputed checksum
-            let mut bad_reloc: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut bad_reloc = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
             bad_reloc.extend_from_slice(&good);
             // Locate .reloc raw offset from last section header
             let last_sec_off = DOS_HEADER_AND_STUB_LEN
@@ -2453,7 +2447,7 @@ mod tests {
             ));
 
             // Control 4: Corrupted checksum caught by verify_pe32plus
-            let mut bad_csum: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut bad_csum = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
             bad_csum.extend_from_slice(&good);
             bytes::set32(&mut bad_csum, csum_off, summary.checksum ^ 1);
             assert!(matches!(
@@ -2462,7 +2456,7 @@ mod tests {
             ));
 
             // Control 5: Mutated IAT without matching ILT caught by verify_pe32plus
-            let mut bad_iat: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut bad_iat = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
             bad_iat.extend_from_slice(&good);
             // .idata is section index 2 (.text=0, .rdata=1, .idata=2)
             let idata_sec_off = DOS_HEADER_AND_STUB_LEN

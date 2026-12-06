@@ -8,7 +8,8 @@
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_memchr::{memchr, memrchr};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::sequences::{
     ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, NE, NO_WORD, OPEN, OTHER,
@@ -323,48 +324,64 @@ enum LexBlock {
 /// [`crate::lint_in_with`] / [`crate::lint_own_with`] to eliminate per-unit heap allocations.
 pub struct Scratch<'a> {
     pub(crate) alloc: Alloc<'a>,
-    toks: AVec<'a, Tok>,
-    match_pos: AVec<'a, u32>,
-    delim_stack: AVec<'a, u32>,
-    lex_blocks: AVec<'a, LexBlock>,
-    cands: AVec<'a, Cand>,
-    fix_buf: AVec<'a, u8>,
-    regions: AVec<'a, TestRegion>,
-    reasons: AVec<'a, Span>,
-    ct_regions: AVec<'a, Span>,
-    ct_expects: AVec<'a, Span>,
-    proof_regions: AVec<'a, Span>,
-    frames: AVec<'a, Frame>,
-    bodies: AVec<'a, u32>,
-    fns: AVec<'a, FnRec>,
-    pub(crate) children: AVec<'a, Scope>,
+    buffers: LinearGuard<(ScratchBuffers, Alloc<'a>), fn((ScratchBuffers, Alloc<'a>))>,
+}
+
+struct ScratchBuffers {
+    toks: Vec<Tok>,
+    match_pos: Vec<u32>,
+    delim_stack: Vec<u32>,
+    lex_blocks: Vec<LexBlock>,
+    cands: Vec<Cand>,
+    fix_buf: Vec<u8>,
+    regions: Vec<TestRegion>,
+    reasons: Vec<Span>,
+    ct_regions: Vec<Span>,
+    ct_expects: Vec<Span>,
+    proof_regions: Vec<Span>,
+    frames: Vec<Frame>,
+    bodies: Vec<u32>,
+    fns: Vec<FnRec>,
+    children: Vec<Scope>,
 }
 
 impl<'a> Scratch<'a> {
     /// Allocates an empty scratch workspace backed by `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Scratch<'a> {
-        Scratch {
-            alloc,
-            toks: AVec::new_in(alloc),
-            match_pos: AVec::new_in(alloc),
-            delim_stack: AVec::new_in(alloc),
-            lex_blocks: AVec::new_in(alloc),
-            cands: AVec::new_in(alloc),
-            fix_buf: AVec::new_in(alloc),
-            regions: AVec::new_in(alloc),
-            reasons: AVec::new_in(alloc),
-            ct_regions: AVec::new_in(alloc),
-            ct_expects: AVec::new_in(alloc),
-            proof_regions: AVec::new_in(alloc),
-            frames: AVec::new_in(alloc),
-            bodies: AVec::new_in(alloc),
-            fns: AVec::new_in(alloc),
-            children: AVec::new_in(alloc),
-        }
+        let buffers = ScratchBuffers {
+            toks: Vec::new(),
+            match_pos: Vec::new(),
+            delim_stack: Vec::new(),
+            lex_blocks: Vec::new(),
+            cands: Vec::new(),
+            fix_buf: Vec::new(),
+            regions: Vec::new(),
+            reasons: Vec::new(),
+            ct_regions: Vec::new(),
+            ct_expects: Vec::new(),
+            proof_regions: Vec::new(),
+            frames: Vec::new(),
+            bodies: Vec::new(),
+            fns: Vec::new(),
+            children: Vec::new(),
+        };
+        Scratch { alloc, buffers: LinearGuard::new((buffers, alloc), ScratchBuffers::release as fn(_)) }
     }
 
     /// Empties every work buffer while retaining allocated capacities for the next unit.
     pub fn clear(&mut self) {
+        self.buffers.0.clear();
+    }
+
+    /// The child scopes produced by the most recent pass run with this scratch.
+    #[inline]
+    pub fn children(&self) -> &[Scope] {
+        &self.buffers.0.children
+    }
+}
+
+impl ScratchBuffers {
+    fn clear(&mut self) {
         self.toks.clear();
         self.match_pos.clear();
         self.delim_stack.clear();
@@ -382,10 +399,26 @@ impl<'a> Scratch<'a> {
         self.children.clear();
     }
 
-    /// The child scopes produced by the most recent pass run with this scratch.
-    #[inline]
-    pub fn children(&self) -> &[Scope] {
-        &self.children
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+        let Self {
+            toks, match_pos, delim_stack, lex_blocks, cands, fix_buf, regions, reasons,
+            ct_regions, ct_expects, proof_regions, frames, bodies, fns, children,
+        } = buffers;
+        toks.drop_with(alloc);
+        match_pos.drop_with(alloc);
+        delim_stack.drop_with(alloc);
+        lex_blocks.drop_with(alloc);
+        cands.drop_with(alloc);
+        fix_buf.drop_with(alloc);
+        regions.drop_with(alloc);
+        reasons.drop_with(alloc);
+        ct_regions.drop_with(alloc);
+        ct_expects.drop_with(alloc);
+        proof_regions.drop_with(alloc);
+        frames.drop_with(alloc);
+        bodies.drop_with(alloc);
+        fns.drop_with(alloc);
+        children.drop_with(alloc);
     }
 }
 
@@ -403,10 +436,12 @@ pub(crate) fn run_with<'a>(
     unit: &Unit<'_>,
     scratch: &mut Scratch<'a>,
     out: &mut Findings<'a>,
-) -> Result<PassDone, LintError> {
+) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
     if u32::try_from(unit.text.len()).is_err() {
         return Err(LintError::TooLong { len: unit.text.len() });
     }
+    let pass_alloc = scratch.alloc;
+    let scratch = &mut scratch.buffers.0;
     scratch.clear();
     // Sized by the unit's own bytes (about one token per five), not its children's; only grows
     // when a unit exceeds the high-water mark already held by `scratch`.
@@ -420,9 +455,9 @@ pub(crate) fn run_with<'a>(
     if scratch.children.capacity() < unit.holes.len() {
         scratch.children.reserve(unit.holes.len());
     }
-    let alloc = scratch.alloc;
     let mut pass = Pass {
         rules,
+        alloc: pass_alloc,
         text: unit.text,
         bytes: unit.text.as_bytes(),
         scope: unit.scope,
@@ -469,7 +504,7 @@ pub(crate) fn run_with<'a>(
     pass.lex(unit.holes)?;
     pass.walk();
     if pass.saw_let_mut && (pass.saw & SAW_AMP) != 0 && rules.runs(Rule::MutForUniqBorrow) {
-        pass.mut_for_uniq_borrow_pass(alloc);
+        pass.mut_for_uniq_borrow_pass();
     }
     if (pass.saw & SAW_IO) != 0 && rules.runs(Rule::IoRef) {
         pass.io_ref_pass();
@@ -509,14 +544,17 @@ pub(crate) fn run_file_imports<'a>(
     scope: Scope,
     scratch: &mut Scratch<'a>,
     out: &mut Findings<'a>,
-) -> Result<PassDone, LintError> {
+) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
     if u32::try_from(text.len()).is_err() {
         return Err(LintError::TooLong { len: text.len() });
     }
     let only = RuleSet::only(&[Rule::UnusedImport]);
+    let pass_alloc = scratch.alloc;
+    let scratch = &mut scratch.buffers.0;
     scratch.clear();
     let mut pass = Pass {
         rules: &only,
+        alloc: pass_alloc,
         text,
         bytes: text.as_bytes(),
         scope,
@@ -579,31 +617,32 @@ fn own_bytes(unit: &Unit<'_>) -> usize {
 
 pub(crate) struct Pass<'u, 's, 'a> {
     rules: &'u RuleSet,
+    pub(crate) alloc: Alloc<'a>,
     pub(crate) text: &'u str,
     pub(crate) bytes: &'u [u8],
     pub(crate) scope: Scope,
-    pub(crate) toks: &'s mut AVec<'a, Tok>,
-    pub(crate) match_pos: &'s mut AVec<'a, u32>,
-    delim_stack: &'s mut AVec<'a, u32>,
-    lex_blocks: &'s mut AVec<'a, LexBlock>,
-    pub(crate) cands: &'s mut AVec<'a, Cand>,
-    pub(crate) fix_buf: &'s mut AVec<'a, u8>,
+    pub(crate) toks: &'s mut Vec<Tok>,
+    pub(crate) match_pos: &'s mut Vec<u32>,
+    delim_stack: &'s mut Vec<u32>,
+    lex_blocks: &'s mut Vec<LexBlock>,
+    pub(crate) cands: &'s mut Vec<Cand>,
+    pub(crate) fix_buf: &'s mut Vec<u8>,
     /// Test code: each region's range, flavor, and prefix-max end.
-    regions: &'s mut AVec<'a, TestRegion>,
+    regions: &'s mut Vec<TestRegion>,
     /// What each `#[blaze::lock_exception(..)]` covers (D179): the statement, field, `static`,
     /// `const` or item after it ([`Pass::reason_end`]).
-    reasons: &'s mut AVec<'a, Span>,
+    reasons: &'s mut Vec<Span>,
     /// What each `#[blaze::constant_time]` / `#![blaze::constant_time]` covers.
-    ct_regions: &'s mut AVec<'a, Span>,
+    ct_regions: &'s mut Vec<Span>,
     /// What each `#[expect(blaze::constant_time, reason = "..")]` covers.
-    ct_expects: &'s mut AVec<'a, Span>,
+    ct_expects: &'s mut Vec<Span>,
     /// What each local `#[blaze::proof(..)]` or `#[blaze::trust(unsafe, reason = "..")]` covers.
-    proof_regions: &'s mut AVec<'a, Span>,
-    frames: &'s mut AVec<'a, Frame>,
+    proof_regions: &'s mut Vec<Span>,
+    frames: &'s mut Vec<Frame>,
     /// The functions whose bodies are open, innermost last (indices of `fns`).
-    bodies: &'s mut AVec<'a, u32>,
-    fns: &'s mut AVec<'a, FnRec>,
-    children: &'s mut AVec<'a, Scope>,
+    bodies: &'s mut Vec<u32>,
+    fns: &'s mut Vec<FnRec>,
+    children: &'s mut Vec<Scope>,
     /// From `impl`, `trait` or `mod` to the `{` or `;` after it: the block it opens.
     header: Option<Block>,
     /// The `header` is a trait's whose attributes say `#[blaze::query]` (read only while
@@ -688,7 +727,7 @@ impl LexState {
 impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     // ---- the lex ------------------------------------------------------------------------
 
-    fn lex(&mut self, holes: &[Span]) -> Result<(), LintError> {
+    fn lex(&mut self, holes: &[Span]) -> Result<(), LintError> using alloc: Alloc<'_> {
         let len = self.text.len();
         let mut at = 0usize;
         let mut st = LexState::new();
@@ -719,7 +758,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         Ok(())
     }
 
-    fn lex_run(&mut self, from: usize, to: usize, st: &mut LexState) {
+    fn lex_run(&mut self, from: usize, to: usize, st: &mut LexState) using alloc: Alloc<'_> {
         if from >= to {
             return;
         }
@@ -1263,7 +1302,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     #[inline]
-    fn push_region(&mut self, span: Span, flavor: TestBits) {
+    fn push_region(&mut self, span: Span, flavor: TestBits) using alloc: Alloc<'_> {
         let max_end = self.regions.last().map_or(0, |r| r.max_end).max(span.end);
         self.regions.push(TestRegion { span, flavor, max_end });
     }
@@ -1294,7 +1333,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- the walk -----------------------------------------------------------------------
 
-    fn walk(&mut self) {
+    fn walk(&mut self) using alloc: Alloc<'_> {
         let n = self.toks.len();
         let run_seqs = (self.saw & SAW_SEQ) != 0 && self.rules.runs_any(SEQUENCE_RULES_MASK);
         let run_attr = (self.saw & SAW_ATTR_SPECIAL) != 0;
@@ -1409,7 +1448,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::NoExpectTooManyArgs };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::NoExpectTooManyArgs, alloc };
                         if let Some(next) = crate::rules::no_expect_many_args::check_attr_at(&view, &mut sink, i) {
                             self.nema_skip_until = next;
                         }
@@ -1444,7 +1483,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 saw_allow_attr: self.saw_allow_attr,
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling, alloc };
                             crate::rules::path_by_spelling::check_eq(&view, &mut sink, i);
                         }
                     }
@@ -1469,10 +1508,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                     saw_allow_attr: self.saw_allow_attr,
                                     scope: self.scope,
                                 };
-                                let mut sink = crate::rules::Sink {
-                                    cands: self.cands,
-                                    template: Template::PreferBstdBattery,
-                                };
+                                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
                                 crate::rules::prefer_bstd_battery::check_qualified_at(
                                     &view,
                                     &mut sink,
@@ -1500,7 +1536,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
                         crate::rules::fmt_idiom::check_hex_lit(&view, &mut sink, i);
                     }
                 }
@@ -1517,7 +1553,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    fn open_brace(&mut self, open_tok: usize) {
+    fn open_brace(&mut self, open_tok: usize) using alloc: Alloc<'_> {
         let block = match self.sig {
             Some(sig) if sig.depth == 0 => {
                 // `where const { COND }` in a function signature opens a const block, not the body.
@@ -1559,7 +1595,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// A child item: its scope, from where it is in this item's text.
     /// Computes all four upward comment walks (`clone`, `safety`, `seqcst`, `recursion`) in a
     /// single backward pass of at most `LOOK_UP` lines (instead of four separate line scans).
-    fn hole(&mut self, t: Tok) {
+    fn hole(&mut self, t: Tok) using alloc: Alloc<'_> {
         let parent = self.scope.context;
         let line = self.line_start(t.start as usize);
         let after_end = self.line_end(t.end as usize);
@@ -1693,7 +1729,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.children.push(scope);
     }
 
-    fn on_word(&mut self, i: usize, t: Tok) {
+    fn on_word(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
         let word_id = t.word();
         if word_id == NO_WORD {
             // No sequence/dispatch rule reads this word; check custom lock identifiers (`*Mutex`,
@@ -1711,7 +1747,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     saw_allow_attr: self.saw_allow_attr,
                     scope: self.scope,
                 };
-                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock };
+                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock, alloc };
                 crate::rules::shared_lock::check_at(&view, &mut sink, i);
             }
             if self.rules.runs(Rule::Recursion) {
@@ -1742,10 +1778,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 saw_allow_attr: self.saw_allow_attr,
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink {
-                                cands: self.cands,
-                                template: Template::PreferBstdBattery,
-                            };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
                             crate::rules::prefer_bstd_battery::check_use_at(
                                 &view,
                                 &mut sink,
@@ -1795,7 +1828,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CloneInLoop };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CloneInLoop, alloc };
                         crate::rules::clone_in_loop::check_at(&view, &mut sink, i);
                     }
                 }
@@ -1825,7 +1858,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CapabilityShadowed };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CapabilityShadowed, alloc };
                         if let Some(next) = crate::rules::capability_shadowed::check_fn_at(&view, &mut sink, i) {
                             self.cap_skip_until = next;
                         }
@@ -1842,7 +1875,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
                         if let Some(next) = crate::rules::fmt_idiom::check_fn_at(&view, &mut sink, i) {
                             self.fmt_skip_until = next;
                         }
@@ -1859,7 +1892,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
                         if let Some(next) = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_FN) {
                             self.sd_skip_until = next;
                         }
@@ -1875,7 +1908,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
                         if let Some(next) = crate::rules::parallel_maps::check_fn_at(&view, &mut sink, i) {
                             self.pm_skip_until = next;
                         }
@@ -1904,7 +1937,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
                         if let Some(next) = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_IMPL) {
                             self.sd_skip_until = next;
                         }
@@ -1937,7 +1970,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::QueryOption };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::QueryOption, alloc };
                         if let Some(next) = crate::rules::query_option::check_trait_at(&view, &mut sink, i) {
                             self.query_skip_until = next;
                         }
@@ -1977,7 +2010,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ThreadBoundCache };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ThreadBoundCache, alloc };
                         if let Some(next) = crate::rules::thread_bound_cache::check_struct_at(&view, &mut sink, i) {
                             self.tbc_skip_until = next;
                         }
@@ -1993,7 +2026,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
                         if let Some(next) = crate::rules::parallel_maps::check_struct_at(&view, &mut sink, i) {
                             self.pm_skip_until = next;
                         }
@@ -2009,7 +2042,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelBuckets };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelBuckets, alloc };
                         if let Some(next) = crate::rules::parallel_buckets::check_struct_at(&view, &mut sink, i) {
                             self.pb_skip_until = next;
                         }
@@ -2031,7 +2064,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 saw_allow_attr: self.saw_allow_attr,
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
                             crate::rules::indexed_slice_loop::check_at(&view, &mut sink, i, W_FOR);
                         }
                     }
@@ -2045,7 +2078,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
                         crate::rules::indexed_slice_loop::check_at(&view, &mut sink, i, W_WHILE);
                     }
                 }
@@ -2138,10 +2171,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 saw_allow_attr: self.saw_allow_attr,
                                 scope: self.scope,
                             };
-                            let mut sink = crate::rules::Sink {
-                                cands: self.cands,
-                                template: Template::PreferBstdBattery,
-                            };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
                             crate::rules::prefer_bstd_battery::check_extern_crate_at(
                                 &view,
                                 &mut sink,
@@ -2187,7 +2217,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             saw_allow_attr: self.saw_allow_attr,
                             scope: self.scope,
                         };
-                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
                         let _ = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_MATCH);
                     }
                 }
@@ -2284,18 +2314,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     scope: self.scope,
                 };
                 if (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
                     crate::rules::discarded_error::check_word(&view, i, word_id, &mut sink);
                 }
                 if (class & WC_MOD_HOST_TARGET) != 0
                     && rules.runs(Rule::HostTargetFact)
                     && !self.scope.marks.has(crate::rules::HOST_GLUE)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::HostTargetFact };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::HostTargetFact, alloc };
                     crate::rules::host_target_fact::check_word(&view, &mut sink, i, word_id);
                 }
                 if (class & WC_MOD_CORE_ASSERT) != 0 && rules.runs(Rule::CoreAssertEq) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CoreAssertEq };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CoreAssertEq, alloc };
                     crate::rules::core_assert_eq::check_at(&view, &mut sink, i);
                 }
                 if (class & (WC_MOD_SPELLING_KW | WC_MOD_SPELLING_METHOD)) != 0
@@ -2303,16 +2333,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && rules.runs(Rule::PathBySpelling)
                     && !self.scope.marks.has(crate::rules::SPELLING_TABLE)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling, alloc };
                     crate::rules::path_by_spelling::check_word(&view, &mut sink, i, word_id, class);
                 }
                 if (class & WC_MOD_FREESTANDING) != 0 && rules.runs(Rule::FreestandingBound) {
                     let root_allowed = self.scope.bin_root || self.scope.marks.has(crate::rules::BOUND_ROOT);
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FreestandingBound };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FreestandingBound, alloc };
                     crate::rules::freestanding_bound::check_word(&view, &mut sink, i, word_id, root_allowed);
                 }
                 if (class & WC_MOD_SHARED_LOCK) != 0 && !t.in_attr() && rules.runs(Rule::SharedLock) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock, alloc };
                     crate::rules::shared_lock::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_ALLOC_LOOP) != 0
@@ -2320,14 +2350,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && !t.in_attr()
                     && rules.runs(Rule::AllocInLoop)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::AllocInLoop };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::AllocInLoop, alloc };
                     crate::rules::alloc_in_loop::check_at(&view, &mut sink, i, word_id);
                 }
                 if (class & WC_MOD_PTR_CHASE) != 0
                     && !t.in_attr()
                     && rules.runs(Rule::PointerChasingCollection)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PointerChasingCollection };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PointerChasingCollection, alloc };
                     crate::rules::pointer_chasing_collection::check_at(&view, &mut sink, i, word_id);
                 }
                 if (class & WC_MOD_COMPILE_PAT) != 0
@@ -2336,7 +2366,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && (self.saw_in_loop & SAW_COMPILE_PAT) != 0
                     && rules.runs(Rule::CompileInLoop)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CompileInLoop };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CompileInLoop, alloc };
                     crate::rules::compile_in_loop::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_ZIP) != 0
@@ -2345,7 +2375,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && (self.saw & SAW_ZIP) != 0
                     && rules.runs(Rule::ZipTruncating)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ZipTruncating };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ZipTruncating, alloc };
                     crate::rules::zip_truncating::check_at(&view, &mut sink, i);
                 }
                 if (class & WC_MOD_COLLECT) != 0
@@ -2354,7 +2384,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && (self.saw & SAW_COLLECT) != 0
                     && rules.runs(Rule::CollectThenIter)
                 {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CollectThenIter };
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CollectThenIter, alloc };
                     crate::rules::collect_then_iter::check_at(&view, &mut sink, i);
                 }
             }
@@ -2368,15 +2398,22 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     #[inline]
+    pub(crate) fn push_cand(&mut self, cand: Cand) {
+        with alloc = self.alloc {
+            self.cands.push(cand);
+        }
+    }
+
+    #[inline]
     fn push(&mut self, template: Template, start: u32, end: u32, arg: Option<Arg>) {
-        self.cands.push(Cand { template, range: Span::new(start, end), arg, plan: Plan::None });
+        self.push_cand(Cand { template, range: Span::new(start, end), arg, plan: Plan::None });
     }
 
     // ---- test code ----------------------------------------------------------------------
 
     /// A `#` that starts its line: a test attribute opens test code (the ratchet's patterns);
     /// an `allow` or `expect` of `blaze::implicit_allocator` is allocs.rs's `expect`.
-    fn attribute(&mut self, i: usize, t: Tok) {
+    fn attribute(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
         let pos = t.start as usize;
         if self.constant_time_attr(i, t) {
             return;
@@ -2519,7 +2556,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             Plan::None
         };
-        self.cands.push(Cand { template, range: Span::new(t.start, end), arg: None, plan });
+        self.push_cand(Cand { template, range: Span::new(t.start, end), arg: None, plan });
     }
 
     /// clones.rs's `receiver_of`: the last name of the run of names and dots before the `.`
@@ -2617,7 +2654,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- fn and type: allocs, untyped, recursion ----------------------------------------
 
-    fn fn_word(&mut self, i: usize, t: Tok) {
+    fn fn_word(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
         self.last_fn = Some(i);
         let name = self.tok(i + 1);
         let named = match name {
@@ -3929,7 +3966,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// [`Pass::reason_end`], has its reason. One whose arguments are not `tried` with one of
     /// D179's three shapes and a `why` that says something, each once and nothing else, is
     /// refused naming the attribute; it still covers what follows, so one mistake is one finding.
-    fn lock_exception(&mut self, i: usize, t: Tok) -> bool {
+    fn lock_exception(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
         let named = matches!(self.tok(i + 1), Some(b) if b.k == K::P(b'['))
             && self.is_word(self.tok(i + 2), "blaze")
             && self.colons_at(i + 3)
@@ -4075,7 +4112,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Recognizes `#[blaze::constant_time]`, `#![blaze::constant_time]`, and
     /// `#[expect(blaze::constant_time, reason = "..")]` / `#![expect(..)]`.
-    fn constant_time_attr(&mut self, i: usize, t: Tok) -> bool {
+    fn constant_time_attr(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
         let (inner, open_bracket) = match (self.tok(i + 1), self.tok(i + 2)) {
             (Some(b), _) if b.k == K::P(b'[') => (false, i + 1),
             (Some(bang), Some(b)) if bang.k == K::P(b'!') && b.k == K::P(b'[') => (true, i + 2),
@@ -4327,7 +4364,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// intentionally ignored here: it grants crate-level `WorkspaceUnsafe` permission only,
     /// while each `unsafe` block must still be machine-proved or locally marked as a trust
     /// boundary.
-    fn unsafe_proven_attr(&mut self, i: usize, t: Tok) -> bool {
+    fn unsafe_proven_attr(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
         if !matches!(self.tok(i + 1), Some(b) if b.k == K::P(b'['))
             || !self.is_word(self.tok(i + 2), "blaze")
             || !self.colons_at(i + 3)
@@ -4754,7 +4791,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Template::UndoneDbg => self.dbg_fix(first),
             _ => Plan::None,
         };
-        self.cands.push(Cand { template: seq.template, range: Span::new(a.start, b.end), arg, plan });
+        self.push_cand(Cand { template: seq.template, range: Span::new(a.start, b.end), arg, plan });
         true
     }
 
@@ -4883,7 +4920,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         None => return,
                     }
                 };
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::RenamedFixed,
                     range: Span::new(t.start, t.end),
                     arg: Some(Arg::Int(row as u32)),
@@ -5026,7 +5063,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             return;
         };
-        self.cands.push(Cand {
+        self.push_cand(Cand {
             template: Template::MutRef,
             range: Span::new(amp.start, mut_tok.end),
             arg: None,
@@ -5038,7 +5075,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn ref_mut_word(&mut self, i: usize, ref_tok: Tok) {
         let Some(next) = self.tok(i + 1) else { return };
         if next.k == K::Ident && next.word() == W_MUT {
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::RefMut,
                 range: Span::new(ref_tok.start, next.end),
                 arg: None,
@@ -5050,7 +5087,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Single-pass O(N) detector for `mut-for-uniq-borrow`: flags `let mut x = ..;` when `x` is
     /// never rebound (`x = ..`, `x += ..`, ...) in its enclosing block and is only borrowed
     /// uniquely (`&uniq x` / `&mut x`), attaching a mechanical fix that removes `mut `.
-    fn mut_for_uniq_borrow_pass(&mut self, alloc: Alloc<'_>) {
+    fn mut_for_uniq_borrow_pass(&mut self) using alloc: Alloc<'_> {
         struct Binding {
             let_tok: Tok,
             mut_tok: Tok,
@@ -5062,8 +5099,20 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             rebound: bool,
         }
 
-        let mut bindings: AVec<'_, Binding> = AVec::new_in(alloc);
-        let mut active: AVec<'_, usize> = AVec::new_in(alloc);
+        fn retain_active(active: &mut Vec<usize>, mut keep: impl FnMut(usize) -> bool) {
+            let mut kept = 0;
+            for read in 0..active.len() {
+                let index = active[read];
+                if keep(index) {
+                    active[kept] = index;
+                    kept += 1;
+                }
+            }
+            active.truncate(kept);
+        }
+
+        let mut bindings: Vec<Binding> = Vec::new();
+        let mut active: Vec<usize> = Vec::new();
         let mut brace_depth = 0u32;
         let n = self.toks.len();
 
@@ -5073,7 +5122,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match tok.k {
                 K::P(b'{') => brace_depth += 1,
                 K::P(b'}') => {
-                    active.retain(|&bi| bindings[bi].depth < brace_depth);
+                    retain_active(&mut active, |bi| bindings[bi].depth < brace_depth);
                     brace_depth = brace_depth.saturating_sub(1);
                 }
                 K::Ident => {
@@ -5091,7 +5140,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             {
                                 let sh_len = sh.end - sh.start;
                                 let sh_str = self.str_of(sh);
-                                active.retain(|&bi| {
+                                retain_active(&mut active, |bi| {
                                     let b = &bindings[bi];
                                     !(b.depth == brace_depth
                                         && j >= b.active_from
@@ -5212,9 +5261,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
         }
 
+        active.free();
         for b in bindings.iter() {
             if b.uniq_borrowed && !b.rebound {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::MutForUniqBorrow,
                     range: Span::new(b.let_tok.start, b.name_tok.end),
                     arg: None,
@@ -5225,6 +5275,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 });
             }
         }
+        bindings.free();
     }
 
     // ---- magic-slice-len (`bytes.get(0..3) == Some(..)`, `.get(at..at + 2)`, etc.) ------
@@ -5468,7 +5519,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if let Some(expected) = lit_len
                 && expected != range_len
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::MagicSlicePrefixMismatch,
                     range: full_span,
                     arg: Some(Arg::Span(rhs_span)),
@@ -5481,7 +5532,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             } else {
                 Plan::None
             };
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::MagicSlicePrefix,
                 range: full_span,
                 arg: Some(Arg::Span(rhs_span)),
@@ -5526,7 +5577,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 } else {
                     Plan::None
                 };
-                self.cands.push(Cand { template, range: full_span, arg: Some(Arg::Span(rhs_span)), plan });
+                self.push_cand(Cand { template, range: full_span, arg: Some(Arg::Span(rhs_span)), plan });
                 return;
             }
         }
@@ -5543,7 +5594,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             Template::MagicSliceRange
         };
-        self.cands.push(Cand { template, range: Span::new(start, close_tok.end), arg: None, plan: Plan::None });
+        self.push_cand(Cand { template, range: Span::new(start, close_tok.end), arg: None, plan: Plan::None });
     }
 
     /// Checks `&x[0..N] == RHS`, `&x[..N] == RHS`, `&x[pos..pos + N] == RHS` (and `!=`).
@@ -5601,7 +5652,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             Plan::None
         };
-        self.cands.push(Cand {
+        self.push_cand(Cand {
             template,
             range: Span::new(amp.start, rhs_span.end),
             arg: Some(Arg::Span(rhs_span)),
@@ -5659,7 +5710,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && d1.end == d2.start
                 && rb.k == K::P(b']')
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::MagicSliceAdvance,
                     range: Span::new(tok.start, rb.end),
                     arg: Some(Arg::Span(prefix_span)),
@@ -5676,7 +5727,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && n_tok.k == K::Int
                 && parse_small_uint(self.str_of(n_tok)) == Some(lit_len)
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::MagicSliceAdvance,
                     range: Span::new(tok.start, n_tok.end),
                     arg: Some(Arg::Span(prefix_span)),
@@ -5866,7 +5917,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && is_bool_method(self.str_of(method))
             {
                 let expr_start = self.simple_chain_start(open_idx - 2);
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::BoolAsInt,
                     range: Span::new(expr_start, ty_tok.end),
                     arg: Some(Arg::Span(Span::new(ty_tok.start, ty_tok.end))),
@@ -5884,7 +5935,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let preceded_by_ident = open_idx > 0
                 && self.tok(open_idx - 1).is_some_and(|t| t.k == K::Ident);
             if !preceded_by_ident && self.is_bool_expr_tokens(open_idx + 1, i - 1) {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::BoolAsInt,
                     range: Span::new(open_tok.start, ty_tok.end),
                     arg: Some(Arg::Span(Span::new(ty_tok.start, ty_tok.end))),
@@ -5901,7 +5952,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         // Case 2: `true as T` / `false as T`.
         if prev.k == K::Ident && (prev.word() == W_TRUE || prev.word() == W_FALSE) {
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::BoolAsInt,
                 range: Span::new(prev.start, ty_tok.end),
                 arg: Some(Arg::Span(Span::new(ty_tok.start, ty_tok.end))),
@@ -6012,7 +6063,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             Plan::None
         };
-        self.cands.push(Cand {
+        self.push_cand(Cand {
             template: Template::LenZeroCheck,
             range: Span::new(recv_start, rhs_tok.end),
             arg: None,
@@ -6078,7 +6129,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && self.str_of(a) == xs_name
                 && self.str_of(b) == idx_name
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::IndexLoop,
                     range: Span::new(for_tok.start, rp.end),
                     arg: Some(Arg::Span(Span::new(xs_tok.start, xs_tok.end))),
@@ -6154,7 +6205,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && rb.k == K::P(b']')
                 {
                     let start = self.receiver_start_before_dot(i - 1, find_tok.start);
-                    self.cands.push(Cand {
+                    self.push_cand(Cand {
                         template: Template::ManualFindSplit,
                         range: Span::new(start, close_tok.end),
                         arg: Some(Arg::Span(pat_span)),
@@ -6180,7 +6231,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && rb.k == K::P(b']')
                 {
                     let start = self.receiver_start_before_dot(i - 1, find_tok.start);
-                    self.cands.push(Cand {
+                    self.push_cand(Cand {
                         template: Template::ManualFindSplit,
                         range: Span::new(start, close_tok.end),
                         arg: Some(Arg::Span(pat_span)),
@@ -6210,7 +6261,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && lp.k == K::P(b'(')
             && rp.k == K::P(b')')
         {
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::TestGlobalAlloc,
                 range: Span::new(alloc_tok.start, rp.end),
                 arg: None,
@@ -6230,7 +6281,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && std_tok.k == K::Ident
             && std_tok.word() == W_STD
         {
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::TestExternStd,
                 range: Span::new(extern_tok.start, std_tok.end),
                 arg: None,
@@ -6859,17 +6910,18 @@ fn is_sandbox_exec_program(inner: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec as StdVec;
-
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
 
-    fn ambient_kinds(text: &str) -> StdVec<&'static str> {
+    fn assert_ambient_kinds(text: &str, expected: &[&str]) {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
         let rules = RuleSet::only(&[Rule::Ambient]);
         lint(&rules, &unit, alloc, &mut out).expect("lint");
-        out.list.iter().map(|f| f.template.kind()).collect()
+        assert_eq!(out.list.len(), expected.len(), "finding count for {text:?}");
+        for (finding, &kind) in out.list.iter().zip(expected) {
+            assert_eq!(finding.template.kind(), kind, "finding kind for {text:?}");
+        }
     }
 
     #[test]
@@ -6883,17 +6935,17 @@ mod tests {
             "use ::core::{alloc::Allocator, fmt};",
             "use crate::{std::foo, alloc::bar};",
         ] {
-            assert_eq!(ambient_kinds(clean), StdVec::<&str>::new(), "false positive on {clean:?}");
+            assert_ambient_kinds(clean, &[]);
         }
 
         // Unprefixed grouped use trees and direct root imports: MUST still be flagged.
-        assert_eq!(ambient_kinds("use {alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use {core::fmt, alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use ::{alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use alloc::vec::Vec;"), ["alloc"]);
-        assert_eq!(ambient_kinds("use ::alloc::vec::Vec;"), ["alloc"]);
-        assert_eq!(ambient_kinds("use {core::{alloc::Allocator}, alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use std::{alloc::Allocator, fmt};"), ["std"]);
-        assert_eq!(ambient_kinds("fn f() { std::mem::take(x); }"), ["std"]);
+        assert_ambient_kinds("use {alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use {core::fmt, alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use ::{alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use alloc::vec::Vec;", &["alloc"]);
+        assert_ambient_kinds("use ::alloc::vec::Vec;", &["alloc"]);
+        assert_ambient_kinds("use {core::{alloc::Allocator}, alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use std::{alloc::Allocator, fmt};", &["std"]);
+        assert_ambient_kinds("fn f() { std::mem::take(x); }", &["std"]);
     }
 }

@@ -395,14 +395,19 @@ fn can_reach<A: Allocator + Copy>(
     succs: &[Vec<u32, A>],
     alloc: &A,
 ) -> bool {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     if from == target {
         return true;
     }
     let blocks = succs.len();
     let mut seen = filled(blocks, false, alloc);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
+    let mut work = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     set_at(&mut seen, from, true);
-    work.push(to_u32(from));
+    with alloc = wave_alloc { work.push(to_u32(from)) };
     while let Some(b) = work.pop() {
         if let Some(row) = succs.get(to_idx(b)) {
             for &s in row.iter() {
@@ -412,7 +417,7 @@ fn can_reach<A: Allocator + Copy>(
                 }
                 if !at_bool(&seen, si) {
                     set_at(&mut seen, si, true);
-                    work.push(s);
+                    with alloc = wave_alloc { work.push(s) };
                 }
             }
         }
@@ -429,6 +434,8 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     classify_ref: impl Fn(u32) -> AllocRole,
     alloc: A,
 ) -> Result<EscapeOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 || len == 0 {
@@ -440,7 +447,10 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 
     let inst_block = owners(&view, &alloc);
     let mut stats = EscapeStats::default();
-    let mut cands: Vec<Candidate, A> = Vec::new_in(alloc);
+    let mut cands = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<Candidate>| with alloc = wave_alloc { v.free() },
+    );
 
     // Step 1: Discover candidate fixed-size `Op::Call` allocations.
     for inst in 0..len {
@@ -483,12 +493,12 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 u32_to_u8(al.trailing_zeros())
             }
         };
-        cands.push(Candidate {
+        with alloc = wave_alloc { cands.push(Candidate {
             inst,
             block: at_u32(&inst_block, inst),
             size: u128_to_u32(sz),
             align_log2,
-        });
+        }) };
     }
 
     if cands.is_empty() {

@@ -191,6 +191,20 @@ use core::fmt;
 
 use blaze_lir::{Op, Verified};
 
+type ScratchVecGuard<'a, T> =
+    blaze_own::LinearGuard<(blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>), fn((blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>))>;
+
+fn guard_scratch<'a, T>(
+    #[blaze::consumes] vec: blaze_own::cap::Vec<T>,
+    alloc: blaze_own::Alloc<'a>,
+) -> ScratchVecGuard<'a, T> {
+    use blaze_own::DropWith;
+    fn release<T>(#[blaze::consumes] (vec, alloc): (blaze_own::cap::Vec<T>, blaze_own::Alloc<'_>)) {
+        vec.drop_with(alloc);
+    }
+    blaze_own::LinearGuard::new((vec, alloc), release::<T> as fn(_))
+}
+
 /// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
 /// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
 pub mod aarch64_spectre;

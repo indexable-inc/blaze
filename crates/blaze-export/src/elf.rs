@@ -21,7 +21,8 @@
 
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Image, Region};
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{String, Vec};
 
 use crate::bytes;
 use crate::eh_out::EhSections;
@@ -259,7 +260,7 @@ fn elf_sysv_hash(name: &[u8]) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shdr(out: &mut AVec<'_, u8>, name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, align: u64, entsize: u64) {
+fn shdr(out: &mut Vec<u8>, name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, align: u64, entsize: u64) using alloc: Alloc<'_> {
     bytes::u32(out, name);
     bytes::u32(out, kind);
     bytes::u64(out, flags);
@@ -288,14 +289,14 @@ pub fn plan_x86_64() -> Plan {
 }
 
 /// The layout plan for an AArch64 ELF file with an optional merged native image.
-pub fn plan_for(native_libraries: Option<&[AString<'_>]>, has_inits: bool) -> Plan {
+pub fn plan_for(native_libraries: Option<&[String]>, has_inits: bool) -> Plan {
     plan_for_arch(ElfArch::Aarch64, native_libraries, has_inits)
 }
 
 /// The layout plan for an ELF file of `arch` with an optional merged native image: reserves room
 /// at the head of the const region for every `DT_NEEDED` soname and optional `DT_INIT_ARRAY` /
 /// `DT_INIT_ARRAYSZ`.
-pub fn plan_for_arch(arch: ElfArch, native_libraries: Option<&[AString<'_>]>, has_inits: bool) -> Plan {
+pub fn plan_for_arch(arch: ElfArch, native_libraries: Option<&[String]>, has_inits: bool) -> Plan {
     let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
     let init_entries = if has_inits { 2u64 } else { 0u64 };
     let dyn_count = DYN_COUNT + extra_libs + init_entries;
@@ -366,7 +367,7 @@ fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn phdr(out: &mut AVec<'_, u8>, kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64) {
+pub(crate) fn phdr(out: &mut Vec<u8>, kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64) using alloc: Alloc<'_> {
     bytes::u32(out, kind);
     bytes::u32(out, flags);
     bytes::u64(out, offset);
@@ -388,105 +389,99 @@ struct TlsPhdr {
 
 /// Writes `laid` as an AArch64 ELF executable into `out` (its contents replaced). `seed` joins the
 /// content in the build id (the profile's digest, or zeros). Returns the build id.
-pub fn write<'a>(laid: &Laid<'_, '_>, eh: &EhSections<'_>, seed: &[u8; 32], out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<[u8; 16], ExportError> {
-    write_for(ElfArch::Aarch64, laid, eh, seed, out, alloc)
+pub fn write(laid: &Laid<'_, '_>, eh: &EhSections, seed: &[u8; 32], out: &mut Vec<u8>) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_for(ElfArch::Aarch64, laid, eh, seed, out)
 }
 
 /// Writes `laid` as an ELF executable of architecture `arch` into `out`.
-pub fn write_for<'a>(
+pub fn write_for(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
+    eh: &EhSections,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<[u8; 16], ExportError> {
+    out: &mut Vec<u8>,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut times = ExportLinkTimes::default();
-    write_native_with_producer_for_par(arch, laid, eh, None, DEFAULT_PRODUCER, seed, out, alloc, &SequentialExportRunner, &mut times)
+    write_native_with_producer_for_par(arch, laid, eh, None, DEFAULT_PRODUCER, seed, out, &SequentialExportRunner, &mut times)
 }
 
 /// [`write`] with an optional merged native C image ([`MergedElf`]): its `r-x` and `rw-` loads
 /// follow the program's loads, its `DT_NEEDED` sonames follow `libc.so.6`, its `Inits` become
 /// `DT_INIT_ARRAY`/`DT_INIT_ARRAYSZ`, its relocations join `.rela.dyn`, and its C TLS template
 /// coexists with Rust `Space::Tls` in the executable's single `PT_TLS`.
-pub fn write_native<'a>(
+pub fn write_native(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<[u8; 16], ExportError> {
+    out: &mut Vec<u8>,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut times = ExportLinkTimes::default();
-    write_native_par(laid, eh, native, seed, out, alloc, &SequentialExportRunner, &mut times)
+    write_native_par(laid, eh, native, seed, out, &SequentialExportRunner, &mut times)
 }
 
 /// Parallel [`write_native`]: pre-allocates `out` to exact final length, copies `__text` in
 /// parallel via `runner`, and records sub-phase durations into `times` (bit-for-bit identical to
 /// [`write_native`], Rule 25).
 #[allow(clippy::too_many_arguments)]
-pub fn write_native_par<'a, R: ExportRunner>(
+pub fn write_native_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_native_with_producer_par(laid, eh, native, DEFAULT_PRODUCER, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_native_with_producer_par(laid, eh, native, DEFAULT_PRODUCER, seed, out, runner, times)
 }
 
 /// Parallel [`write_native_par`] with an explicit compiler provenance string (`.comment`) for AArch64.
 #[allow(clippy::too_many_arguments)]
-pub fn write_native_with_producer_par<'a, R: ExportRunner>(
+pub fn write_native_with_producer_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_native_with_producer_for_par(ElfArch::Aarch64, laid, eh, native, producer, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_native_with_producer_for_par(ElfArch::Aarch64, laid, eh, native, producer, seed, out, runner, times)
 }
 
 /// Parallel [`write_native_par`] for architecture `arch` with an explicit compiler provenance string.
 #[allow(clippy::too_many_arguments)]
-pub fn write_native_with_producer_for_par<'a, R: ExportRunner>(
+pub fn write_native_with_producer_for_par<R: ExportRunner>(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_image_par(arch, laid, None, eh, native, producer, ElfKind::Executable, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_image_par(arch, laid, None, eh, native, producer, ElfKind::Executable, seed, out, runner, times)
 }
 
 /// Direct-write variant of [`write_native_with_producer_for_par`] (`mold`-style).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_native_with_producer_for_direct_par<'a, R: ExportRunner>(
+pub(crate) fn write_native_with_producer_for_direct_par<R: ExportRunner>(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     write_image_par(
         arch,
         laid,
@@ -497,7 +492,6 @@ pub(crate) fn write_native_with_producer_for_direct_par<'a, R: ExportRunner>(
         ElfKind::Executable,
         seed,
         out,
-        alloc,
         runner,
         times,
     )
@@ -505,40 +499,38 @@ pub(crate) fn write_native_with_producer_for_direct_par<'a, R: ExportRunner>(
 
 /// Parallel AArch64 ELF `ET_DYN` shared library writer (`.so`).
 #[allow(clippy::too_many_arguments)]
-pub fn write_dylib_par<'a, R: ExportRunner>(
+pub fn write_dylib_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     soname: &str,
     exports: &[ElfExport<'_>],
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_dylib_for_par(ElfArch::Aarch64, laid, eh, native, soname, exports, producer, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_dylib_for_par(ElfArch::Aarch64, laid, eh, native, soname, exports, producer, seed, out, runner, times)
 }
 
 /// Parallel ELF `ET_DYN` shared library writer (`.so`) for architecture `arch`: `e_entry = 0`, no
 /// `PT_INTERP`, `DT_SONAME = soname`, `DT_FLAGS_1 = DF_1_NOW` (no `DF_1_PIE`), `.dynsym` +
 /// `DT_HASH` exporting every symbol in `exports`, and `.comment` carrying `producer`.
 #[allow(clippy::too_many_arguments)]
-pub fn write_dylib_for_par<'a, R: ExportRunner>(
+pub fn write_dylib_for_par<R: ExportRunner>(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     soname: &str,
     exports: &[ElfExport<'_>],
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     write_image_par(
         arch,
         laid,
@@ -549,7 +541,6 @@ pub fn write_dylib_for_par<'a, R: ExportRunner>(
         ElfKind::Dylib { soname, exports },
         seed,
         out,
-        alloc,
         runner,
         times,
     )
@@ -557,22 +548,21 @@ pub fn write_dylib_for_par<'a, R: ExportRunner>(
 
 /// Direct-write variant of [`write_dylib_for_par`] (`mold`-style).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_dylib_for_direct_par<'a, R: ExportRunner>(
+pub(crate) fn write_dylib_for_direct_par<R: ExportRunner>(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     soname: &str,
     exports: &[ElfExport<'_>],
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     write_image_par(
         arch,
         laid,
@@ -583,27 +573,25 @@ pub(crate) fn write_dylib_for_direct_par<'a, R: ExportRunner>(
         ElfKind::Dylib { soname, exports },
         seed,
         out,
-        alloc,
         runner,
         times,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_image_par<'a, R: ExportRunner>(
+fn write_image_par<R: ExportRunner>(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
     text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
-    eh: &EhSections<'_>,
-    native: Option<&MergedElf<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
     producer: &str,
     kind: ElfKind<'_>,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let page = arch.page();
     let interp = arch.interp();
     let reloc_arch = if arch == ElfArch::X86_64 && plant::on(Plant::WrongElfRelocArch) {
@@ -642,9 +630,9 @@ fn write_image_par<'a, R: ExportRunner>(
             .and_then(|imp_idx| laid.imports.get(imp_idx))
             .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::LinuxArm64, is_dylib, imp.name))
     };
-    let mut kept: AVec<'_, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
-    let mut row_of: AVec<'_, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
-    let mut direct_of: AVec<'_, Option<u64>> = Vec::with_capacity_in(laid.imports.len(), alloc);
+    let mut kept = LinearGuard::new(Vec::<u32>::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
+    let mut row_of = LinearGuard::new(Vec::<u32>::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
+    let mut direct_of = LinearGuard::new(Vec::<Option<u64>>::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
     for k in 0..laid.imports.len() {
         row_of.push(u32_of(kept.len(), "an ELF import index")?);
         let idx = u32_of(k, "a program import index")?;
@@ -678,10 +666,10 @@ fn write_image_par<'a, R: ExportRunner>(
     let meta_at = vm_end;
 
     // The meta load: symbols, names, hash, relocations, and (if needed for alignment) TLS `.tdata`.
-    let mut meta: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut meta = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let dynsym_at = 0u64;
     meta.extend_from_slice(&[0u8; 24]);
-    let mut dynstr: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut dynstr = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     dynstr.push(0);
     let needed_libc = u32_of(dynstr.len(), "DT_STRTAB offset")?;
     dynstr.extend_from_slice(LIBC.as_bytes());
@@ -701,7 +689,7 @@ fn write_image_par<'a, R: ExportRunner>(
             Some(off)
         }
     };
-    let mut extra_needed: AVec<'_, u32> = Vec::new_in(alloc);
+    let mut extra_needed = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
     if let Some(m) = native {
         for lib in m.libraries.iter() {
             extra_needed.push(u32_of(dynstr.len(), "DT_STRTAB offset")?);
@@ -758,9 +746,9 @@ fn write_image_par<'a, R: ExportRunner>(
     let total_syms = export_sym_base.saturating_add(exports.len());
     let nbucket = u32_of(exports.len().max(1), "DT_HASH nbucket")?;
     let nsyms = u32_of(total_syms, "DT_HASH nchain")?;
-    let mut buckets: AVec<'_, u32> = Vec::with_capacity_in(usize_of(u64::from(nbucket), "DT_HASH nbucket")?, alloc);
+    let mut buckets = LinearGuard::new(Vec::<u32>::with_capacity(usize_of(u64::from(nbucket), "DT_HASH nbucket")?), move |v| v.drop_with(alloc));
     buckets.resize(usize_of(u64::from(nbucket), "DT_HASH nbucket")?, 0);
-    let mut chains: AVec<'_, u32> = Vec::with_capacity_in(total_syms, alloc);
+    let mut chains = LinearGuard::new(Vec::<u32>::with_capacity(total_syms), move |v| v.drop_with(alloc));
     chains.resize(total_syms, 0);
     for (idx, exp) in exports.iter().enumerate() {
         let sym_idx = export_sym_base.saturating_add(idx);
@@ -796,8 +784,7 @@ fn write_image_par<'a, R: ExportRunner>(
     // once, then write 24-byte `Elf64_Rela` entries into disjoint slices in parallel via `runner`.
     const RELA_BLOCK: usize = 512;
     let num_fblocks = prog_fixups.len().div_ceil(RELA_BLOCK);
-    let mut block_counts: AVec<'_, Result<(usize, usize), ExportError>> =
-        Vec::from_elem_in(Ok((0, 0)), num_fblocks, alloc);
+    let mut block_counts = LinearGuard::new(Vec::<Result<(usize, usize), ExportError>>::from_elem(Ok((0, 0)), num_fblocks), move |v| v.drop_with(alloc));
     runner.for_each_chunk_mut(block_counts.as_mut_slice(), 1, |start_b, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
@@ -828,26 +815,27 @@ fn write_image_par<'a, R: ExportRunner>(
             })();
         }
     });
-    let mut rel_splits: AVec<'_, usize> = Vec::with_capacity_in(num_fblocks + 1, alloc);
-    let mut bind_splits: AVec<'_, usize> = Vec::with_capacity_in(num_fblocks + 1, alloc);
+    let mut rel_splits = LinearGuard::new(Vec::<usize>::with_capacity(num_fblocks + 1), move |v| v.drop_with(alloc));
+    let mut bind_splits = LinearGuard::new(Vec::<usize>::with_capacity(num_fblocks + 1), move |v| v.drop_with(alloc));
     rel_splits.push(0);
     bind_splits.push(0);
     let mut prog_rel_total = 0usize;
     let mut prog_bind_total = 0usize;
-    for res in block_counts {
+    for &res in block_counts.iter() {
         let (rc, bc) = res?;
         prog_rel_total += rc;
         prog_bind_total += bc;
         rel_splits.push(prog_rel_total * 24);
         bind_splits.push(prog_bind_total * 24);
     }
+    drop(block_counts);
     let relative = u64_of(prog_rel_total + native_rel_len, "DT_RELACOUNT")?;
     let total_rela_entries = prog_rel_total + native_rel_len + prog_bind_total + native_other_len;
     let rela_start_usize = meta.len();
     resize_zero(&mut meta, rela_start_usize + total_rela_entries * 24);
 
     if prog_rel_total > 0 {
-        let mut done: AVec<'_, Option<Result<(), ExportError>>> = Vec::from_elem_in(None, num_fblocks, alloc);
+        let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
         let rel_bytes = prog_rel_total * 24;
         if let Some(rel_region) = meta.get_mut(rela_start_usize..rela_start_usize + rel_bytes) {
             runner.map_splits_mut(rel_region, rel_splits.as_slice(), done.as_mut_slice(), |b, slice| {
@@ -879,7 +867,7 @@ fn write_image_par<'a, R: ExportRunner>(
                 Ok(())
             });
         }
-        for res in done.into_iter().flatten() {
+        for res in done.iter().copied().flatten() {
             res?;
         }
     }
@@ -895,7 +883,7 @@ fn write_image_par<'a, R: ExportRunner>(
         }
     }
     if prog_bind_total > 0 {
-        let mut done: AVec<'_, Option<Result<(), ExportError>>> = Vec::from_elem_in(None, num_fblocks, alloc);
+        let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
         let bind_bytes = prog_bind_total * 24;
         if let Some(bind_region) = meta.get_mut(cur_rela..cur_rela + bind_bytes) {
             runner.map_splits_mut(bind_region, bind_splits.as_slice(), done.as_mut_slice(), |b, slice| {
@@ -927,7 +915,7 @@ fn write_image_par<'a, R: ExportRunner>(
                 Ok(())
             });
         }
-        for res in done.into_iter().flatten() {
+        for res in done.iter().copied().flatten() {
             res?;
         }
         cur_rela += bind_bytes;
@@ -1001,9 +989,9 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     // Non-alloc `.comment` section (compiler provenance stamp) + `.shstrtab` + section headers
     // (null, `.comment`, `.shstrtab`, followed by any custom `#[link_section]` headers).
-    let mut shstrtab: AVec<'_, u8> = Vec::with_capacity_in(SHSTRTAB.len(), alloc);
+    let mut shstrtab = LinearGuard::new(Vec::<u8>::with_capacity(SHSTRTAB.len()), move |v| v.drop_with(alloc));
     shstrtab.extend_from_slice(SHSTRTAB);
-    let mut custom_shname: AVec<'_, u32> = Vec::with_capacity_in(laid.placed_sections.len(), alloc);
+    let mut custom_shname = LinearGuard::new(Vec::<u32>::with_capacity(laid.placed_sections.len()), move |v| v.drop_with(alloc));
     for sec in laid.placed_sections.iter() {
         custom_shname.push(u32_of(shstrtab.len(), ".shstrtab offset")?);
         shstrtab.extend_from_slice(sec.section.as_bytes());
@@ -1019,7 +1007,7 @@ fn write_image_par<'a, R: ExportRunner>(
     let total_file_len = shoff + shnum * SHDR;
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
-    let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(18 + extra_needed.len(), alloc);
+    let mut dyn_entries = LinearGuard::new(Vec::<(u64, u64)>::with_capacity(18 + extra_needed.len()), move |v| v.drop_with(alloc));
     dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
     dyn_entries.push((DT_NEEDED, u64::from(needed_libm)));
     dyn_entries.push((DT_NEEDED, u64::from(needed_libgcc_s)));
@@ -1154,7 +1142,7 @@ fn write_image_par<'a, R: ExportRunner>(
         let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + text_len_usize) else {
             return Err(ExportError::TooLarge { what: "ELF __text output slice", len: laid.text_at + laid.text_len_bytes() });
         };
-        text_plan.emit_into_par(members, laid.imports.as_slice(), text_dst, alloc, runner)?;
+        text_plan.emit_into_par(members, laid.imports.as_slice(), text_dst, runner)?;
         direct_reloc_ns = runner.now_ns().saturating_sub(t_reloc_emit);
         times.reloc_ns = times.reloc_ns.saturating_add(direct_reloc_ns);
     } else if !laid.text.is_empty() {
@@ -1248,7 +1236,7 @@ fn write_image_par<'a, R: ExportRunner>(
     times.write_ns = runner.now_ns().saturating_sub(t_write).saturating_sub(direct_reloc_ns);
 
     let t_uuid = runner.now_ns();
-    let digest = parallel_blake3_seeded(ID_DOMAIN, seed, &out[..], alloc, runner);
+    let digest = parallel_blake3_seeded(ID_DOMAIN, seed, &out[..], runner);
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
     if let Some(dst) = out.get_mut(id_at..id_at + 16) {

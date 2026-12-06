@@ -16,6 +16,8 @@
 //! Respects `#[allow(blaze::linear_in_loop)]`, `#[expect(blaze::linear_in_loop)]`, and inner
 //! `#![allow(blaze::linear_in_loop)]` / `#![expect(blaze::linear_in_loop)]` attributes.
 
+use blaze_own::Alloc;
+
 use crate::engine::{Cand, K, NO_MATCH_POS, Pass, Plan, Tok};
 use crate::rules::{View, scope_track::is_locally_allowed};
 use crate::sequences::{W_FN, W_FOR, W_LET, W_MUT, W_UNIQ};
@@ -363,7 +365,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     ///
     /// Uses lex-time `TF_IN_LOOP` / `TF_AFTER_DOT` / `TF_IN_ATTR` flags + O(1) `match_pos` +
     /// shared `is_locally_allowed` so non-method / non-loop tokens take a single bit test.
-    pub(crate) fn linear_in_loop_pass(&mut self) {
+    pub(crate) fn linear_in_loop_pass(&mut self) using alloc: Alloc<'_> {
         let len = self.toks.len();
         let mut i = 0usize;
         // Bounded: `i` advances by at least 1 each iteration up to `len`.
@@ -397,7 +399,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Checks a method call token `tok` (`w`, preceded by a single `.`) inside a loop.
     /// Returns `Some(next_i)` when a multi-segment chain was matched so the caller skips past it.
-    fn check_linear_method(&mut self, i: usize, tok: Tok, w: &str) -> Option<usize> {
+    fn check_linear_method(&mut self, i: usize, tok: Tok, w: &str) -> Option<usize> using alloc: Alloc<'_> {
         let dot_idx = i.checked_sub(1)?;
         let dot = *self.toks.get(dot_idx)?;
         let next_open = self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'('));

@@ -207,8 +207,11 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
             crate::ty::Form::Vector => {
                 let n = ty.const_words() as usize;
                 let bits = ty.bits(self.b.ptr_bits());
-                let mut words = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
-                words.resize(n, seed);
+                let mut words = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<u32>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
+    );
+                with alloc = blaze_own::testing::heap().alloc() { words.resize(n, seed) };
                 let spare = 32 * n as u32 - bits;
                 if spare > 0 {
                     words[n - 1] &= u32::MAX >> spare;

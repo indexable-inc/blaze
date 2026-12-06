@@ -31,7 +31,7 @@ use blaze_lir::{
     lto::tarjan_sccs,
     ty::Form,
 };
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, Vec, cap, with_brand};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 /// AAPCS64 C-ABI argument GPR cap (`x0..x7`).
@@ -277,8 +277,9 @@ type FnAbiRow<A> = (
 pub fn plan_module_abi<A: Allocator + Copy>(
     fns: &[AbiFnInput<'_>],
     opts: ZeroAbiOpts,
-    alloc: A,
+    output_alloc: A,
 ) -> ModuleAbiPlan<A> {
+    let alloc = output_alloc;
     let n = fns.len();
     if n == 0 {
         return ModuleAbiPlan {
@@ -292,12 +293,9 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     let max_fast_ret = opts.max_fast_returns.min(MAX_HW_FAST_RETS);
 
     // Single-slab per-function table (`n + 1` rows so CSR offset columns have length `n + 1`).
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
-    let mut fn_abi = LinearGuard::new(
-        UnmanagedSoa::<FnAbiRow<A>>::with_capacity_in(&balloc, n + 1),
-        |v| v.free(&balloc),
-    );
+    let allocator = Erased::new(&alloc);
+    let scratch = allocator.handle();
+    let mut fn_abi = with alloc = scratch { cap::Soa::<FnAbiRow<A>>::with_capacity(n + 1) };
 
     // Phase 1: Classify baseline convention per function (Rule 1 ABI safety + Rule 2 ColdPreserveAll).
     for input in fns {
@@ -311,36 +309,34 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         } else {
             CallConvKind::InternalFast
         };
-        fn_abi.push(
-            &balloc,
-            (
+        with alloc = scratch {
+            fn_abi.push((
                 conv,
                 0,
                 0,
                 0,
                 0,
-                Vec::new_in(alloc),
+                Vec::new_in(output_alloc),
                 DEFAULT_SCRATCH_GPR_ORDER,
                 DEFAULT_SCRATCH_FP_ORDER,
-            ),
-        );
+            ));
+        };
     }
-    fn_abi.push(
-        &balloc,
-        (
+    with alloc = scratch {
+        fn_abi.push((
             CallConvKind::CAbi,
             0,
             0,
             0,
             0,
-            Vec::new_in(alloc),
+            Vec::new_in(output_alloc),
             DEFAULT_SCRATCH_GPR_ORDER,
             DEFAULT_SCRATCH_FP_ORDER,
-        ),
-    );
+        ));
+    };
 
     // Phase 2: Build deterministic CSR forward call graph, reverse caller lists, and Tarjan SCCs.
-    let mut adj: Vec<u32, A> = Vec::with_capacity_in(n.saturating_mul(2), alloc);
+    let mut adj = with alloc = scratch { cap::Vec::with_capacity(n.saturating_mul(2)) };
     let (base_convs, adj_offsets, rev_offsets, rev_cursor, fn_scc, pinned_per_fn, scratch_gprs, scratch_fps) =
         fn_abi.columns_mut();
 
@@ -350,7 +346,7 @@ pub fn plan_module_abi<A: Allocator + Copy>(
             if callee < n
                 && let Ok(callee_u32) = u32::try_from(callee)
             {
-                adj.push(callee_u32);
+                with alloc = scratch { adj.push(callee_u32); };
             }
         }
         dedup_sorted_tail(&mut adj, edge_start);
@@ -381,10 +377,7 @@ pub fn plan_module_abi<A: Allocator + Copy>(
             *off = total_edges;
         }
     }
-    let mut rev_adj: Vec<usize, A> = Vec::with_capacity_in(total_edges, alloc);
-    for _ in 0..total_edges {
-        rev_adj.push(0);
-    }
+    let mut rev_adj = with alloc = scratch { cap::Vec::from_elem(0usize, total_edges) };
     for caller in 0..n {
         let start = adj_offsets.get(caller).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
         let end = adj_offsets.get(caller + 1).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(start);
@@ -403,6 +396,7 @@ pub fn plan_module_abi<A: Allocator + Copy>(
 
     // Compute Tarjan SCC ID per function (deterministic reverse topological order).
     let sccs = tarjan_sccs(n, adj_offsets, &adj, alloc);
+    adj.drop_with(scratch);
     let scc_count = sccs.offsets.len().saturating_sub(1);
     for scc_id in 0..scc_count {
         let start = sccs.offsets.get(scc_id).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
@@ -448,6 +442,8 @@ pub fn plan_module_abi<A: Allocator + Copy>(
             *slot = fp_order;
         }
     }
+
+    rev_adj.drop_with(scratch);
 
     // Phase 5: Rule 1/2/3 — Assemble parameter slots, return slots, preserved sets, and stats.
     let mut plans: Vec<CustomCallPlan<A>, A> = Vec::with_capacity_in(n, alloc);
@@ -510,12 +506,12 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         });
     }
 
+    fn_abi.drop_with(scratch);
     ModuleAbiPlan { plans, stats }
-    })
 }
 
 /// Deduplicates `adj[edge_start..]` in ascending order in place.
-fn dedup_sorted_tail<A: Allocator>(adj: &mut Vec<u32, A>, edge_start: usize) {
+fn dedup_sorted_tail(adj: &mut cap::Vec<u32>, edge_start: usize) {
     if let Some(slice) = adj.get_mut(edge_start..) {
         slice.sort_unstable();
     }

@@ -1068,6 +1068,8 @@ fn discover_counted_loops<A: Allocator + Copy>(
     cfg: &CfgInfo<A>,
     alloc: A,
 ) -> (Vec<CountedLoop<A>, A>, Vec<(u32, u32), A>) {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let mut all_natural_loops: Vec<(u32, u32), A> = Vec::new_in(alloc);
     let mut counted: Vec<CountedLoop<A>, A> = Vec::new_in(alloc);
@@ -1077,14 +1079,20 @@ fn discover_counted_loops<A: Allocator + Copy>(
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let mut back_latches: Vec<u32, A> = Vec::new_in(alloc);
-        let mut outside_preds: Vec<u32, A> = Vec::new_in(alloc);
+        let mut back_latches = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
+        let mut outside_preds = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         for &p in cfg.preds(header) {
             if cfg.dominates(header, p) {
-                back_latches.push(p);
+                with alloc = wave_alloc { back_latches.push(p) };
                 all_natural_loops.push((header, p));
             } else {
-                outside_preds.push(p);
+                with alloc = wave_alloc { outside_preds.push(p) };
             }
         }
         if back_latches.len() != 1 || outside_preds.len() != 1 {
@@ -1098,13 +1106,16 @@ fn discover_counted_loops<A: Allocator + Copy>(
 
         // Collect natural loop blocks via iterative backward BFS from `latch` to `header`.
         let mut in_loop = filled(blocks, false, &alloc);
-        let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+        let mut work = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         set_at(&mut in_loop, h, true);
         let mut block_count = 1usize;
         if latch != header {
             set_at(&mut in_loop, to_idx(latch), true);
             block_count += 1;
-            work.push(latch);
+            with alloc = wave_alloc { work.push(latch) };
         }
         let max_bfs = blocks.saturating_mul(4).saturating_add(8);
         for _ in 0..max_bfs {
@@ -1115,7 +1126,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 if !at(&in_loop, to_idx(pred)) {
                     set_at(&mut in_loop, to_idx(pred), true);
                     block_count += 1;
-                    work.push(pred);
+                    with alloc = wave_alloc { work.push(pred) };
                 }
             }
         }
@@ -2530,6 +2541,8 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     outer_idx: usize,
     alloc: A,
 ) -> Option<GemmKernel<A>> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let l0 = counted.get(outer_idx)?;
 
     // 1. Find the unique middle loop `l1` inside `l0` (contains a child counted loop).
@@ -2602,8 +2615,14 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     }
 
     // Scan every instruction in `l0`: collect all loads & stores and reject any other side effect.
-    let mut loads: Vec<u32, A> = Vec::new_in(alloc);
-    let mut stores: Vec<u32, A> = Vec::new_in(alloc);
+    let mut loads = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    let mut stores = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..view.blocks() {
         if !at(&l0.in_loop, b) {
             continue;
@@ -2617,13 +2636,13 @@ fn detect_gemm_nest<A: Allocator + Copy>(
                     if view.flags(inst).contains(Flags::VOLATILE) {
                         return None;
                     }
-                    loads.push(to_u32(inst));
+                    with alloc = wave_alloc { with alloc = wave_alloc { loads.push(to_u32(inst)) } };
                 }
                 Op::Store => {
                     if view.flags(inst).contains(Flags::VOLATILE) {
                         return None;
                     }
-                    stores.push(to_u32(inst));
+                    with alloc = wave_alloc { with alloc = wave_alloc { stores.push(to_u32(inst)) } };
                 }
                 _ => {
                     if !is_pure_op(op) {
@@ -2637,7 +2656,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
         if stores.len() != 2 || !(loads.len() == 2 || loads.len() == 3) {
             return None;
         }
-        for &ld in &loads {
+        for &ld in loads.iter() {
             if at(&lz.in_loop, to_idx(at(&cfg.inst_block, to_idx(ld)))) {
                 return None;
             }
@@ -2771,7 +2790,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     if loads.len() != expected_loads {
         return None;
     }
-    for &ld in &loads {
+    for &ld in loads.iter() {
         if ld != lhs_load && ld != rhs_load && Some(ld) != load_c_opt {
             return None;
         }
@@ -3011,6 +3030,8 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
     func: &mut Func<A>,
     alloc: A,
 ) -> Result<(), SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let elem_ty = kernel.elem.acc_ty();
     let elem_bytes = kernel.elem.acc_bytes();
     let elem_shift = kernel.elem.acc_shift();
@@ -3025,13 +3046,19 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
     let min_sme2 = opts.min_sme2_dim.max(1);
     let needs_alias = plan.check_ca || plan.check_cb;
 
-    let mut pre_args_new: Vec<u32, A> = Vec::with_capacity_in(kernel.outer_pre_args.len(), alloc);
+    let mut pre_args_new = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(kernel.outer_pre_args.len()) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for &a in &kernel.outer_pre_args {
-        pre_args_new.push(at(val_map, to_idx(a)));
+        with alloc = wave_alloc { pre_args_new.push(at(val_map, to_idx(a))) };
     }
-    let mut exit_args_new: Vec<u32, A> = Vec::with_capacity_in(kernel.outer_exit_args.len(), alloc);
+    let mut exit_args_new = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(kernel.outer_exit_args.len()) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for &a in &kernel.outer_exit_args {
-        exit_args_new.push(at(val_map, to_idx(a)));
+        with alloc = wave_alloc { exit_args_new.push(at(val_map, to_idx(a))) };
     }
 
     // Reserve exact sequential block IDs starting at `plan.dispatch_blk`.
@@ -3342,12 +3369,15 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         let c_j3 = push_param(func, Ty::PTR);
         let c_j_ptrs = [c_j0, c_j1, c_j2, c_j3];
 
-        let mut k_init_args: Vec<u32, A> = Vec::with_capacity_in(5 + 16, alloc);
-        k_init_args.push(a_i0);
-        k_init_args.push(a_i1);
-        k_init_args.push(a_i2);
-        k_init_args.push(a_i3);
-        k_init_args.push(b_j);
+        let mut k_init_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(5 + 16) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
+        with alloc = wave_alloc { k_init_args.push(a_i0) };
+        with alloc = wave_alloc { k_init_args.push(a_i1) };
+        with alloc = wave_alloc { k_init_args.push(a_i2) };
+        with alloc = wave_alloc { k_init_args.push(a_i3) };
+        with alloc = wave_alloc { k_init_args.push(b_j) };
         for &c_ptr_r in &c_j_ptrs {
             for u in 0..4i32 {
                 let acc0 = if kernel.is_accumulate_into_c {
@@ -3355,7 +3385,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
                 } else {
                     v_zero
                 };
-                k_init_args.push(acc0);
+                with alloc = wave_alloc { k_init_args.push(acc0) };
             }
         }
         push_jump(func, k_main_loop_blk, &k_init_args);
@@ -3402,14 +3432,17 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         let pa3_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, pa3, k_elem_bytes);
         let pb_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, pb, ldb_bytes);
 
-        let mut k_back_args: Vec<u32, A> = Vec::with_capacity_in(5 + 16, alloc);
-        k_back_args.push(pa0_next);
-        k_back_args.push(pa1_next);
-        k_back_args.push(pa2_next);
-        k_back_args.push(pa3_next);
-        k_back_args.push(pb_next);
+        let mut k_back_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(5 + 16) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
+        with alloc = wave_alloc { k_back_args.push(pa0_next) };
+        with alloc = wave_alloc { k_back_args.push(pa1_next) };
+        with alloc = wave_alloc { k_back_args.push(pa2_next) };
+        with alloc = wave_alloc { k_back_args.push(pa3_next) };
+        with alloc = wave_alloc { k_back_args.push(pb_next) };
         for &cn in &c_next {
-            k_back_args.push(cn);
+            with alloc = wave_alloc { k_back_args.push(cn) };
         }
         let keep_k = push_icmp(func, IntCond::Ult, pa0_next, pa0_end);
         push_br(func, keep_k, k_main_loop_blk, &k_back_args, j_main_store_blk, &c_next);
@@ -3985,16 +4018,24 @@ fn emit_epilogue_lowered<A: Allocator + Copy>(
     func: &mut Func<A>,
     alloc: A,
 ) -> Result<(), SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let min_len = opts.min_sme2_dim.max(1);
     let needs_alias = plan.check_out_src || plan.check_out_bias;
 
-    let mut pre_args_new: Vec<u32, A> = Vec::with_capacity_in(ep.pre_args.len(), alloc);
+    let mut pre_args_new = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(ep.pre_args.len()) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for &a in &ep.pre_args {
-        pre_args_new.push(at(val_map, to_idx(a)));
+        with alloc = wave_alloc { pre_args_new.push(at(val_map, to_idx(a))) };
     }
-    let mut exit_args_new: Vec<u32, A> = Vec::with_capacity_in(ep.exit_args.len(), alloc);
+    let mut exit_args_new = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(ep.exit_args.len()) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for &a in &ep.exit_args {
-        exit_args_new.push(at(val_map, to_idx(a)));
+        with alloc = wave_alloc { exit_args_new.push(at(val_map, to_idx(a))) };
     }
 
     let mut next_blk = plan.dispatch_blk;
@@ -4099,6 +4140,8 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     opts: GemmOpts,
     alloc: A,
 ) -> Result<GemmOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     if view.head.ptr_bits != 64
         || (!opts.enable_sme2 && !opts.enable_neon_4x16)
         || view.blocks() < 2
@@ -4123,7 +4166,10 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     let blocks = view.blocks();
     let mut claimed_blocks = filled(blocks, false, &alloc);
     let mut claimed_preheaders = filled(blocks, false, &alloc);
-    let mut kernels: Vec<GemmKernel<A>, A> = Vec::new_in(alloc);
+    let mut kernels = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<GemmKernel<A>>| with alloc = wave_alloc { v.free() },
+    );
 
     if counted.len() >= 3 {
         for outer_idx in 0..counted.len() {
@@ -4152,12 +4198,15 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
                     set_at(&mut claimed_blocks, b, true);
                 }
             }
-            kernels.push(k);
+            with alloc = wave_alloc { kernels.push(k) };
         }
     }
 
     // When SME2 is enabled, also collect disjoint 1D `f32` affine+ReLU epilogue loops.
-    let mut epilogues: Vec<EpilogueKernel<A>, A> = Vec::new_in(alloc);
+    let mut epilogues = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<EpilogueKernel<A>>| with alloc = wave_alloc { v.free() },
+    );
     if opts.enable_sme2 {
         for idx in 0..counted.len() {
             if epilogues.len() >= MAX_GEMMS_PER_FUNC {
@@ -4185,7 +4234,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
                     set_at(&mut claimed_blocks, b, true);
                 }
             }
-            epilogues.push(ep);
+            with alloc = wave_alloc { epilogues.push(ep) };
         }
     }
 
@@ -4197,14 +4246,20 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     }
 
     // Plan lowering paths and compute exact appended block indices for every selected GEMM & epilogue.
-    let mut plans: Vec<LowerPlan, A> = Vec::with_capacity_in(kernels.len(), alloc);
-    let mut ep_plans: Vec<EpiloguePlan, A> = Vec::with_capacity_in(epilogues.len(), alloc);
+    let mut plans = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(kernels.len()) },
+        move |v: blaze_own::cap::Vec<LowerPlan>| with alloc = wave_alloc { v.free() },
+    );
+    let mut ep_plans = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(epilogues.len()) },
+        move |v: blaze_own::cap::Vec<EpiloguePlan>| with alloc = wave_alloc { v.free() },
+    );
     let mut stats = GemmStats::default();
     let mut next_blk = to_u32(blocks);
     let mut preheader_redirect = filled(blocks, NONE, &alloc);
     let mut preheader_old_header = filled(blocks, NONE, &alloc);
 
-    for k in &kernels {
+    for k in kernels.iter() {
         let compact_strides = k.lda.matches_bound(&view, k.k_dim)
             && k.ldb.matches_bound(&view, k.n_dim)
             && k.ldc.matches_bound(&view, k.n_dim);
@@ -4214,13 +4269,13 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
             opts.enable_sme2 && k.elem.sme2_intrinsic().is_some() && compact_strides && sme2_rounding_ok;
         let emit_neon = opts.enable_neon_4x16 && k.elem.supports_neon_4x16();
         if !emit_sme2 && !emit_neon {
-            plans.push(LowerPlan {
+            with alloc = wave_alloc { plans.push(LowerPlan {
                 emit_sme2: false,
                 emit_neon: false,
                 check_ca: false,
                 check_cb: false,
                 dispatch_blk: NONE,
-            });
+            }) };
             continue;
         }
         let check_ca = !provably_noalias_bases(&view, k.c_ptr, k.a_ptr);
@@ -4237,17 +4292,17 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
 
         set_at(&mut preheader_redirect, to_idx(k.outer_preheader), dispatch_blk);
         set_at(&mut preheader_old_header, to_idx(k.outer_preheader), k.outer_header);
-        plans.push(LowerPlan {
+        with alloc = wave_alloc { plans.push(LowerPlan {
             emit_sme2,
             emit_neon,
             check_ca,
             check_cb,
             dispatch_blk,
-        });
+        }) };
     }
 
     let mut epilogues_planned = 0u32;
-    for ep in &epilogues {
+    for ep in epilogues.iter() {
         let check_out_src = !ep.in_place_src && !provably_noalias_bases(&view, ep.out_ptr, ep.src_ptr);
         let check_out_bias =
             !ep.in_place_bias && !provably_noalias_bases(&view, ep.out_ptr, ep.bias_ptr);
@@ -4258,11 +4313,11 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
 
         set_at(&mut preheader_redirect, to_idx(ep.preheader), dispatch_blk);
         set_at(&mut preheader_old_header, to_idx(ep.preheader), ep.header);
-        ep_plans.push(EpiloguePlan {
+        with alloc = wave_alloc { ep_plans.push(EpiloguePlan {
             check_out_src,
             check_out_bias,
             dispatch_blk,
-        });
+        }) };
     }
 
     if stats.gemms_detected == 0 && epilogues_planned == 0 {

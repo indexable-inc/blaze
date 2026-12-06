@@ -1334,6 +1334,8 @@ fn apply_lut_plan<A: Allocator + Copy>(
     plan: LutPlan,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let Some(v16i8) = Ty::vector(Scalar::I8, 16) else {
         return Err(SimplifyError::Refused { inst: 0, what: "vector type <16 x i8>" });
     };
@@ -1385,9 +1387,12 @@ fn apply_lut_plan<A: Allocator + Copy>(
         NONE
     };
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks {
-        blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) });
+        with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) }) } } };
     }
     let orig_hdr_new = at(&blk_map, to_idx(plan.lp.header));
     let orig_exit_new = if is_single { at(&blk_map, to_idx(single_exit_old)) } else { NONE };
@@ -2726,6 +2731,8 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<SimdIdiomOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 || len == 0 {
@@ -2739,7 +2746,10 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
 
     // 1. Detect `Select(Icmp(ord, a, b), a, b)` / `Select(Icmp(ord, a, b), b, a)` rewrites.
     let mut sel_rewrites: Vec<Option<SelectRewrite>, A> = filled(len, None, &alloc);
-    let mut sel_pairs: Vec<(u32, u32, bool), A> = Vec::new_in(alloc);
+    let mut sel_pairs = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, u32, bool)>| with alloc = wave_alloc { v.free() },
+    );
     let mut sel_swaps = 0u32;
 
     for inst in 0..len {
@@ -2783,20 +2793,23 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
             }
         }
         if !paired {
-            sel_pairs.push((k0, k1, is_min));
+            with alloc = wave_alloc { sel_pairs.push((k0, k1, is_min)) };
             sel_swaps = sel_swaps.saturating_add(1);
         }
     }
 
     // 2. Detect conditional compare-and-swap CFG diamonds (`if a > b { swap(a, b) }`).
-    let mut diamond_rewrites: Vec<Option<DiamondRewrite<A>>, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut diamond_rewrites = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<Option<DiamondRewrite<A>>>| with alloc = wave_alloc { v.free() },
+    );
     let mut diamond_swaps = 0u32;
     for b in 0..blocks {
         let plan = match_compare_swap_diamond(&view, &cfg, to_u32(b), alloc);
         if plan.is_some() {
             diamond_swaps = diamond_swaps.saturating_add(1);
         }
-        diamond_rewrites.push(plan);
+        with alloc = wave_alloc { diamond_rewrites.push(plan) };
     }
 
     let total_swaps = sel_swaps.saturating_add(diamond_swaps);
@@ -5073,13 +5086,18 @@ mod tests {
     }
 
     fn eval_crc32_func(callee: View<'_>, bytes: &[u8], align_off: usize, table: &[u32; 256]) -> u32 {
-        let mut padded: Vec<u8, TestHeap> = Vec::with_capacity_in(align_off + bytes.len().max(1), TestHeap);
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
+        let mut padded = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(align_off + bytes.len().max(1)) },
+            move |v: blaze_own::cap::Vec<u8>| with alloc = wave_alloc { v.free() },
+        );
         for _ in 0..align_off {
-            padded.push(0xAA);
+            with alloc = wave_alloc { padded.push(0xAA) };
         }
-        padded.extend_from_slice(bytes);
+        with alloc = wave_alloc { padded.extend_from_slice(bytes) };
         if padded.is_empty() {
-            padded.push(0);
+            with alloc = wave_alloc { padded.push(0) };
         }
         let mut table_bytes = [0u8; 1024];
         for (i, &w) in table.iter().enumerate() {

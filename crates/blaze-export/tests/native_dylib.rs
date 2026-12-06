@@ -15,15 +15,18 @@
 //!
 //! Without the piece: "unresolved import `blaze_export::native_dylib`".
 
-use blaze_export::native_dylib::{FLAT_LOOKUP, write};
+use blaze_export::native_dylib::{DylibError, FLAT_LOOKUP, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, FixedString, Vec, cap};
+use core::fmt::Write as _;
 
 const IDENT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const START: u64 = 0x4000;
 const RET: u32 = 0xd65f_03c0;
+const FITS: usize = 40;
+const TOO_MANY: usize = FITS + 10;
 
 fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -31,11 +34,13 @@ fn alloc() -> Alloc<'static> {
 
 /// `-l<name>` linked as the SDK's stub states `install` (blaze-native libraries.rs: a macOS
 /// library's install name is its stub's, read).
-fn mac_dylib(name: &'static str, install: &'static str) -> Linked<'static> {
+fn mac_dylib<'a>(name: &'a str, stub: &'a str) -> Linked<'a> {
     let Ok(Source::Stub(at)) = source(Platform::MacosArm64, Library { kind: LibraryKind::Dylib, name }) else { panic!("`{name}` is named by its stub") };
-    let stub = format!("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '{install}'\n...\n");
-    at.linked(Box::leak(stub.into_bytes().into_boxed_slice())).unwrap_or_else(|e| panic!("the stub of `{name}`: {e}"))
+    at.linked(stub.as_bytes()).unwrap_or_else(|e| panic!("the stub of `{name}`: {e}"))
 }
+
+const SYSTEM_STUB: &str = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+const Z_STUB: &str = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libz.1.dylib'\n...\n";
 
 fn put32(bytes: &mut [u8], at: u64, value: u32) {
     let i = (at - START) as usize;
@@ -50,9 +55,9 @@ fn put64(bytes: &mut [u8], at: u64, value: u64) {
 /// Two C functions (`_c_entry` at 0x4000, `_c_entry2` at 0x4004), one GOT cell bound to
 /// `_puts`, the descriptor, a data pointer to `_c_entry`, a data pointer to `_weak_hook + 8`,
 /// one Rust word, one initializer (`_c_entry2`), 16 bytes of zero fill; libraries c, z, m.
-fn image(word_pointer: bool) -> Image<'static> {
-    let a = alloc();
-    let mut regions: AVec<'static, Placed> = Vec::new_in(a);
+fn image<'a>(word_pointer: bool) -> Image<'a> {
+    let a: Alloc<'a> = alloc();
+    let mut regions: AVec<'a, Placed> = Vec::new_in(a);
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, 0x4000, 8, 2),
         (Region::Const, 0x4008, 0, 0),
@@ -70,7 +75,7 @@ fn image(word_pointer: bool) -> Image<'static> {
     for (region, at, len, align_log2) in rows {
         regions.push(Placed { region, at, len, align_log2 });
     }
-    let mut bytes: AVec<'static, u8> = Vec::new_in(a);
+    let mut bytes: AVec<'a, u8> = Vec::new_in(a);
     bytes.resize((0xC040 - START) as usize, 0);
     put32(&mut bytes, 0x4000, RET);
     put32(&mut bytes, 0x4004, RET);
@@ -80,25 +85,25 @@ fn image(word_pointer: bool) -> Image<'static> {
     put32(&mut bytes, 0xC008, 1);
     put64(&mut bytes, 0xC010, 0xC030);
     put64(&mut bytes, 0xC018, 0xC038);
-    let mut fixups: AVec<'static, Fixup> = Vec::new_in(a);
+    let mut fixups: AVec<'a, Fixup> = Vec::new_in(a);
     fixups.push(Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } });
     let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
     fixups.push(Fixup { at: 0xC020, to: first });
     fixups.push(Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } });
     fixups.push(Fixup { at: 0xC038, to: FixTo::rebase(0x4004) });
-    let mut imports: AVec<'static, Import<'static>> = Vec::new_in(a);
+    let mut imports: AVec<'a, Import<'a>> = Vec::new_in(a);
     imports.push(Import { name: b"_puts", weak: false });
     imports.push(Import { name: b"_weak_hook", weak: true });
-    let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(a);
+    let mut exports: AVec<'a, (&'a [u8], u64)> = Vec::new_in(a);
     exports.push((b"___blaze_native_v1", 0xC000));
     exports.push((b"_c_entry", 0x4000));
     exports.push((b"_c_entry2", 0x4004));
-    let mut words: AVec<'static, &'static [u8]> = Vec::new_in(a);
+    let mut words: AVec<'a, &'a [u8]> = Vec::new_in(a);
     words.push(b"_rust_six");
-    let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
-    libraries.push(mac_dylib("c", "/usr/lib/libSystem.B.dylib"));
-    libraries.push(mac_dylib("z", "/usr/lib/libz.1.dylib"));
-    libraries.push(mac_dylib("m", "/usr/lib/libSystem.B.dylib"));
+    let mut libraries = Vec::new_in(a);
+    libraries.push(mac_dylib("c", SYSTEM_STUB));
+    libraries.push(mac_dylib("z", Z_STUB));
+    libraries.push(mac_dylib("m", SYSTEM_STUB));
     Image {
         platform: Platform::MacosArm64,
         regions,
@@ -163,7 +168,7 @@ fn trie_lookup(trie: &[u8], name: &[u8]) -> Option<u64> {
     }
 }
 
-fn written(image: &Image<'static>) -> AVec<'static, u8> {
+fn written(image: &Image<'_>) -> AVec<'static, u8> {
     let mut out: AVec<'static, u8> = Vec::new_in(alloc());
     match write(image, IDENT, &mut out, alloc()) {
         Ok(()) => out,
@@ -181,14 +186,15 @@ fn writes_loadable_shape() {
     assert_eq!(u32_at(&file, 0), 0xfeed_facf, "mach_header_64 magic");
     assert_eq!(u32_at(&file, 12), 6, "filetype MH_DYLIB");
     let ncmds = u32_at(&file, 16);
-    let (mut id, mut loads) = (None, Vec::new_in(alloc()));
+    let alloc = alloc();
+    let (mut id, mut loads) = (None, cap::Vec::new());
     let (mut fixups, mut trie) = (None, None);
     let mut at = 32usize;
     for _ in 0..ncmds {
         let (cmd, size) = (u32_at(&file, at), u32_at(&file, at + 4) as usize);
         match cmd {
             0xd => id = Some(cstr(&file, at + u32_at(&file, at + 8) as usize)),
-            0xc => loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize)),
+            0xc => with alloc = alloc { loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize)) },
             0x8000_0034 => fixups = Some((u32_at(&file, at + 8) as usize, u32_at(&file, at + 12) as usize)),
             0x8000_0033 => trie = Some((u32_at(&file, at + 8) as usize, u32_at(&file, at + 12) as usize)),
             _ => {}
@@ -198,6 +204,7 @@ fn writes_loadable_shape() {
     assert_eq!(id, Some(IDENT.as_bytes()), "LC_ID_DYLIB is the identifier");
     let want: [&[u8]; 2] = [b"/usr/lib/libSystem.B.dylib", b"/usr/lib/libz.1.dylib"];
     assert_eq!(&loads[..], &want[..], "libSystem first, each install name once");
+    with alloc = alloc { loads.free() };
 
     let (f, _) = fixups.expect("LC_DYLD_CHAINED_FIXUPS");
     assert_eq!(u32_at(&file, f + 20), 3, "imports_format DYLD_CHAINED_IMPORT_ADDEND64");
@@ -272,25 +279,36 @@ fn every_command_is_counted_and_the_signature_is_read() {
 /// list's own size (each added `dylib_command` 24 + 304 bytes).
 #[test]
 fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type() {
-    use blaze_export::native_dylib::DylibError;
-    let long = |k: usize| -> &'static str { Box::leak(format!("/opt/blaze-room/{k:03}/{}", "n".repeat(280)).into_boxed_str()) };
+    let names: [FixedString<300>; TOO_MANY] = core::array::from_fn(|k| {
+        let mut name = FixedString::new();
+        write!(&mut name, "/opt/blaze-room/{k:03}/").unwrap();
+        let tail = [b'n'; 280];
+        name.write_str(core::str::from_utf8(&tail).unwrap()).unwrap();
+        name
+    });
+    let stubs: [FixedString<400>; TOO_MANY] = core::array::from_fn(|k| {
+        let mut stub = FixedString::new();
+        write!(&mut stub, "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '{}'\n...\n", names[k].as_str()).unwrap();
+        stub
+    });
     let with = |count: usize| {
         let mut img = image(false);
-        for k in 0..count {
-            img.libraries.push(mac_dylib("z", long(k)));
+        for stub in &stubs[..count] {
+            img.libraries.push(mac_dylib("z", stub.as_str()));
         }
         img
     };
-    assert_eq!(long(0).len(), 300, "a 300-byte install name");
-    let fits = 40;
+    assert_eq!(names[0].as_str().len(), 300, "a 300-byte install name");
+    let fits = FITS;
     let file = written(&with(fits));
     let (ncmds, sizeofcmds) = (u32_at(&file, 16), u32_at(&file, 20) as usize);
-    let (mut at, mut loads, mut signature) = (32usize, Vec::new_in(alloc()), None);
+    let alloc = alloc();
+    let (mut at, mut loads, mut signature) = (32usize, cap::Vec::new(), None);
     for _ in 0..ncmds {
         let (cmd, size) = (u32_at(&file, at), u32_at(&file, at + 4) as usize);
         assert!(size > 0 && size.is_multiple_of(8), "cmdsize {size} at {at:#x}");
         if cmd == 0xc {
-            loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize));
+            with alloc = alloc { loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize)) };
         }
         if cmd == 0x1d {
             signature = Some(u32_at(&file, at + 8) as usize);
@@ -302,13 +320,14 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
     assert_eq!(loads.len(), 2 + fits, "libSystem, libz, then each long name once");
     assert_eq!((loads[0], loads[1]), (&b"/usr/lib/libSystem.B.dylib"[..], &b"/usr/lib/libz.1.dylib"[..]));
     for k in 0..fits {
-        assert_eq!(loads[2 + k], long(k).as_bytes(), "LC_LOAD_DYLIB {k} reads back whole");
+        assert_eq!(loads[2 + k], names[k].as_str().as_bytes(), "LC_LOAD_DYLIB {k} reads back whole");
     }
+    with alloc = alloc { loads.free() };
     assert!(signature.is_some(), "LC_CODE_SIGNATURE is among the counted commands");
     // Twin: ten more do not fit the room; refused by type, the need the list's own size.
-    let too_many = fits + 10;
-    let mut out: AVec<'static, u8> = Vec::new_in(alloc());
-    match write(&with(too_many), IDENT, &mut out, alloc()) {
+    let too_many = TOO_MANY;
+    let mut out: AVec<'static, u8> = Vec::new_in(alloc);
+    match write(&with(too_many), IDENT, &mut out, alloc) {
         Err(DylibError::HeaderRoom { need, room }) => {
             assert_eq!(room, 0x4000, "the room is where Text starts");
             assert_eq!(need as usize, 32 + sizeofcmds + 10 * (24 + 304), "the need is the list's size");
@@ -324,7 +343,6 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
 /// untagged rebase has high8 0.
 #[test]
 fn a_rebase_keeps_its_top_byte_and_refuses_bits_36_to_55_by_slot() {
-    use blaze_export::native_dylib::DylibError;
     let mut tagged = image(false);
     tagged.fixups[1] = Fixup { at: 0xC020, to: FixTo::rebase((1 << 63) | 0x4000) };
     assert!(matches!(tagged.fixups[1].to, FixTo::Rebase { address, high8: 0x80 } if address.get() == 0x4000), "the tag is its own field");

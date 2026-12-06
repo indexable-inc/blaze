@@ -671,17 +671,15 @@ pub(crate) fn is_inside_move_closure(view: &View<'_>, from: usize, target: usize
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec as StdVec;
-
-    use crate::rules::tests::FILE;
+    use crate::rules::tests::{FILE, Rows};
     use crate::{Findings, Rule, RuleSet, Unit, lint};
 
-    fn rules_fired(rules: &[Rule], text: &str) -> StdVec<Rule> {
+    fn rules_fired(rules: &[Rule], text: &str) -> Rows<Rule> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: FILE };
         assert!(lint(&RuleSet::only(rules), &unit, alloc, &mut out).is_ok());
-        out.list.iter().map(|f| f.template.rule()).collect()
+        Rows::from_iter(out.list.iter().map(|f| f.template.rule()))
     }
 
     #[test]

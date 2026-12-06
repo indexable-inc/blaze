@@ -92,9 +92,6 @@ pub(crate) struct Form<A: Allocator> {
     /// Per placed data row, where it starts: in the code for a row holding no address, in the
     /// relro part for one that does.
     pub(crate) data_at: Vec<u32, A>,
-    /// The words naming another data row, resolved once every row is placed: (the word, the
-    /// row's index among the placed, the addend).
-    inner: Vec<(u32, u32, i64), A>,
     /// The bytes of instructions: what follows in the code is the data rows holding no
     /// address, and nothing else.
     pub(crate) insts: u32,
@@ -116,11 +113,17 @@ impl<A: Allocator + Clone> Form<A> {
             words: Vec::new_in(alloc.clone()),
             positions: Vec::new_in(alloc.clone()),
             data_at: Vec::new_in(alloc.clone()),
-            inner: Vec::new_in(alloc.clone()),
             insts: 0,
             unwind: super::unwind::Rows::new_in(alloc.clone()),
             unreachables: Vec::new_in(alloc),
         }
+    }
+}
+
+impl<A: Allocator> Form<A> {
+    #[blaze::consumes]
+    pub(crate) fn free(self) {
+        self.unwind.free();
     }
 }
 
@@ -198,6 +201,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
         form.insts = self.here();
         let view = self.view;
         let too_large = EmitError::TooLarge { what: "the relro part (4 GiB)" };
+        // Words naming another data row, resolved once every row is placed.
+        let scratch = self.scratch;
+        let mut inner = with alloc = scratch {
+            super::scratch_vec(blaze_own::cap::Vec::<(u32, u32, i64)>::new())
+        };
         let mut at = 0;
         // The list grows as it is walked: a row reached only from another row's address.
         while at < self.placed.len() {
@@ -262,7 +270,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(RefKind::Func) => RelocTo::Func(target.place),
                     Some(RefKind::Data) => {
                         let index = self.place_data(target.place);
-                        form.inner.push((word, index, r.addend));
+                        with alloc = scratch { inner.push((word, index, r.addend)); }
                         continue;
                     }
                     Some(RefKind::Tls) | None => {
@@ -273,8 +281,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             at += 1;
         }
-        for i in 0..form.inner.len() {
-            let (word, index, addend) = form.inner[i];
+        for &(word, index, addend) in inner.iter() {
             let row = self.placed[index as usize];
             let to = match view.data_relocs_of(DataId(row)).is_empty() {
                 true => WordTo::OwnCode,

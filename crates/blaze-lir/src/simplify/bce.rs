@@ -1704,11 +1704,11 @@ fn push_unique_bool<A: Allocator>(dst: &mut Vec<(u32, bool), A>, entry: (u32, bo
 /// instruction, unpacking up to 8 `Op::And` conjuncts and unwrapping boolean wrappers (`Not`,
 /// `Xor(_, 1)`, `Icmp(Eq|Ne, zext(i1), 0|1)`, `Freeze`) so `core::hint::assert_unchecked` and
 /// slice/pattern/NonNull assumes flow directly into BCE.
-fn extract_assume_facts<A: Allocator>(
+fn extract_assume_facts(
     view: &View<'_>,
     cond_val: u32,
-    rel_out: &mut Vec<RelFact, A>,
-    bool_out: &mut Vec<(u32, bool), A>,
+    mut add_rel: impl FnMut(RelFact),
+    mut add_bool: impl FnMut((u32, bool)),
 ) {
     let len = view.len();
     let mut work = [(NONE, true); 8];
@@ -1723,11 +1723,11 @@ fn extract_assume_facts<A: Allocator>(
         if cv == NONE {
             continue;
         }
-        push_unique_bool(bool_out, (cv, is_true));
+        add_bool((cv, is_true));
         let (raw_cv, flipped) = unwrap_bool_cond(view, cv);
         let eff_true = is_true ^ flipped;
         if raw_cv != cv {
-            push_unique_bool(bool_out, (raw_cv, eff_true));
+            add_bool((raw_cv, eff_true));
         }
         let cvi = to_idx(raw_cv);
         if cvi >= len {
@@ -1766,7 +1766,7 @@ fn extract_assume_facts<A: Allocator>(
                     let a = at_u32(view.extra, cat + 1);
                     let bv = at_u32(view.extra, cat + 2);
                     let implied = if eff_true { cond } else { invert_cond(cond) };
-                    push_unique_fact(rel_out, RelFact { cond: implied, a, b: bv });
+                    add_rel(RelFact { cond: implied, a, b: bv });
                 }
             }
             _ => {}
@@ -1865,12 +1865,37 @@ fn eval_icmp_with_value_info(
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeRhs {
+    Param(usize),
+    Inv(u32),
+}
+
+#[derive(Clone, Copy)]
+struct IcmpRewrite {
+    cond: IntCond,
+    bound: u32,
+    bound_ty: Ty,
+    zero_val: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct ThreadTarget {
+    param_pos: usize,
+    cond: Option<(IntCond, u128, u32)>, // None => direct `i1` param
+    br_inst: usize,
+    m_params_start: usize,
+    m_params_len: usize,
+}
+
 /// Eliminates redundant bounds checks and dominating comparisons implied by dominating branches,
 /// `Op::Assume` semantic invariants, and [`ValueInfo`] abstract ranges/known-bits.
 pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<BceOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 {
@@ -1918,11 +1943,6 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     // Edge-intersection `Ult(p_a, p_b | inv_b)` on block parameters (covers rotated do-while loops
     // like `if 0 < len { do { ... } while lo < hi; }` and `if 1 < len { do { ... } while i < len; }`
     // where every incoming edge is guarded by `Ult`).
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum EdgeRhs {
-        Param(usize),
-        Inv(u32),
-    }
     for &h_u32 in cfg_analysis.rpo.iter() {
         let h = to_idx(h_u32);
         if h == 0 {
@@ -2142,7 +2162,12 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
             for inst in view.block(Block(b_u32)) {
                 if view.op(inst) == Op::Assume {
                     let cv = at_u32(view.data, inst);
-                    extract_assume_facts(&view, cv, dst_rels, dst_bools);
+                    extract_assume_facts(
+                        &view,
+                        cv,
+                        |fact| push_unique_fact(dst_rels, fact),
+                        |fact| push_unique_bool(dst_bools, fact),
+                    );
                 }
             }
         }
@@ -2157,7 +2182,10 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     // holds at `H` and throughout every block dominated by `H` (including post-loop exit blocks!).
     // Visiting headers in RPO order ensures outer loops propagate into inner-loop entry edges first.
     if dom_converged && blocks <= 4096 {
-        let mut entry_edges: Vec<(u32, u32, u32), A> = Vec::new_in(alloc);
+        let mut entry_edges = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<(u32, u32, u32)>| with alloc = wave_alloc { v.free() },
+        );
         for &h_u32 in cfg_analysis.rpo.iter() {
             let h = to_idx(h_u32);
             if h == 0 {
@@ -2248,7 +2276,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                         if let Item::Edge(edge) = item && edge.block == h_u32 {
                             if let Some((astart, argc)) = edge.args && pos < argc {
                                 let arg = at_u32(view.extra, astart + pos);
-                                entry_edges.push((pre_u32, edge.ordinal, arg));
+                                with alloc = wave_alloc { entry_edges.push((pre_u32, edge.ordinal, arg)) };
                             } else {
                                 entries_ok = false;
                             }
@@ -2495,28 +2523,31 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
             }
         }
     }
-
-    #[derive(Clone, Copy)]
-    struct IcmpRewrite {
-        cond: IntCond,
-        bound: u32,
-        bound_ty: Ty,
-        zero_val: Option<u32>,
-    }
-
     // Fold any dominated `Op::Icmp` or `Op::Br` whose truth value is statically implied,
     // and rewrite masked bounds checks (`Ult(x & (len - 1), len)` -> `Ne(len, 0)`) into
     // loop-invariant zero checks on `len`!
-    let mut folded_const: Vec<Option<bool>, A> = Vec::with_capacity_in(len, alloc);
-    let mut rewritten_icmp: Vec<Option<IcmpRewrite>, A> = Vec::with_capacity_in(len, alloc);
+    let mut folded_const = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
+        move |v: blaze_own::cap::Vec<Option<bool>>| with alloc = wave_alloc { v.free() },
+    );
+    let mut rewritten_icmp = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
+        move |v: blaze_own::cap::Vec<Option<IcmpRewrite>>| with alloc = wave_alloc { v.free() },
+    );
     for _ in 0..len {
-        folded_const.push(None);
-        rewritten_icmp.push(None);
+        with alloc = wave_alloc { folded_const.push(None) };
+        with alloc = wave_alloc { rewritten_icmp.push(None) };
     }
     let mut eliminated = 0u32;
 
-    let mut local_facts: Vec<RelFact, A> = Vec::new_in(alloc);
-    let mut local_bools: Vec<(u32, bool), A> = Vec::new_in(alloc);
+    let mut local_facts = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<RelFact>| with alloc = wave_alloc { v.free() },
+    );
+    let mut local_bools = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, bool)>| with alloc = wave_alloc { v.free() },
+    );
 
     with_brand(|brand| {
     let balloc = BrandedAlloc::new(alloc, brand);
@@ -2536,9 +2567,9 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         };
         if has_local_assume {
             local_facts.clear();
-            local_facts.extend_from_slice(entry_facts);
+            with alloc = wave_alloc { local_facts.extend_from_slice(entry_facts) };
             local_bools.clear();
-            local_bools.extend_from_slice(entry_bools);
+            with alloc = wave_alloc { local_bools.extend_from_slice(entry_bools) };
         }
 
         for inst in view.block(blk) {
@@ -2546,7 +2577,20 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
             if op == Op::Assume {
                 if has_local_assume {
                     let cv = at_u32(view.data, inst);
-                    extract_assume_facts(&view, cv, &mut local_facts, &mut local_bools);
+                    extract_assume_facts(
+                        &view,
+                        cv,
+                        |fact| {
+                            if !local_facts.as_slice().contains(&fact) {
+                                with alloc = wave_alloc { local_facts.push(fact) };
+                            }
+                        },
+                        |fact| {
+                            if !local_bools.as_slice().contains(&fact) {
+                                with alloc = wave_alloc { local_bools.push(fact) };
+                            }
+                        },
+                    );
                 }
                 continue;
             }
@@ -2632,14 +2676,6 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     // Jump Threading: detect branch-only merge blocks `m` whose terminating `Br` depends solely on
     // one block parameter compared against a constant (e.g. `Option`/`Result` enum discriminant
     // after inlining!) and retarget incoming `Jump(m, args)` edges that pass a constant tag!
-    #[derive(Clone, Copy)]
-    struct ThreadTarget {
-        param_pos: usize,
-        cond: Option<(IntCond, u128, u32)>, // None => direct `i1` param
-        br_inst: usize,
-        m_params_start: usize,
-        m_params_len: usize,
-    }
     // Precompute which blocks define any value used outside that block: threading an incoming edge
     // past merge block `m` removes `m`'s dominance over its successors, so `m` is threadable ONLY
     // when zero instructions in any other block reference a value defined in `m` (params, `Iconst`,
@@ -2684,7 +2720,10 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         }
     }
 
-    let mut threadable: Vec<Option<ThreadTarget>, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut threadable = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<Option<ThreadTarget>>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks {
         let mut info = None;
         let b32 = to_u32(b);
@@ -2759,13 +2798,16 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                 }
             }
         }
-        threadable.push(info);
+        with alloc = wave_alloc { threadable.push(info) };
     }
 
     // Check which `Op::Jump` terminators can be threaded directly through `threadable[tgt]`.
-    let mut threaded_jumps: Vec<Option<(u32, bool)>, A> = Vec::with_capacity_in(len, alloc);
+    let mut threaded_jumps = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
+        move |v: blaze_own::cap::Vec<Option<(u32, bool)>>| with alloc = wave_alloc { v.free() },
+    );
     for _ in 0..len {
-        threaded_jumps.push(None);
+        with alloc = wave_alloc { threaded_jumps.push(None) };
     }
     for b in 0..blocks {
         if !cfg_analysis.is_reachable(to_u32(b)) {

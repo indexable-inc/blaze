@@ -348,14 +348,19 @@ fn splice_body_clone<A: Allocator + Copy>(
     func: &mut Func<A>,
     alloc: &A,
 ) {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = src.blocks();
     let len = src.len();
     let params = src.params(Block(0));
     let param_count = params.len();
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
+    let mut blk_map = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks {
-        blk_map.push(blk_offset + to_u32(b));
+        with alloc = wave_alloc { blk_map.push(blk_offset + to_u32(b)) };
     }
 
     let base_idx = to_u32(func.ops.len());
@@ -394,6 +399,8 @@ pub fn specialize_guarded_value<A: Allocator + Copy>(
     hint: ValueSpecHint,
     alloc: A,
 ) -> Result<SpeculateOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let entry_params = view.params(Block(0));
     let param_count = entry_params.len();
     if hint.param_idx >= param_count {
@@ -422,19 +429,25 @@ pub fn specialize_guarded_value<A: Allocator + Copy>(
     // Block 0: entry guard block.
     func.block_starts.push(0);
     func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-    let mut new_params: Vec<u32, A> = Vec::with_capacity_in(param_count, alloc);
+    let mut new_params = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(param_count) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for p in entry_params.start..entry_params.end {
         let np = push_inst(&mut func, Op::Param, Flags::NONE, Ty(at(view.tys, p)), 0, 0);
-        new_params.push(np);
+        with alloc = wave_alloc { with alloc = wave_alloc { new_params.push(np) } };
     }
     let k_hot = push_iconst(&mut func, param_ty, hint.hot_value);
     let is_hot = push_icmp(&mut func, IntCond::Eq, at(&new_params, hint.param_idx), k_hot);
     push_br(&mut func, Flags::NONE, is_hot, fast_entry, &[], slow_entry, &[]);
 
     // Blocks 1..1+B: fast specialized clone (`param[param_idx] -> k_hot`).
-    let mut fast_subst: Vec<u32, A> = Vec::with_capacity_in(param_count, alloc);
+    let mut fast_subst = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(param_count) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for (idx, &np) in new_params.iter().enumerate() {
-        fast_subst.push(if idx == hint.param_idx { k_hot } else { np });
+        with alloc = wave_alloc { fast_subst.push(if idx == hint.param_idx { k_hot } else { np }) };
     }
     splice_body_clone(&view, &fast_subst, fast_entry, &mut func, &alloc);
 
@@ -688,6 +701,8 @@ mod tests {
     /// Extracts block 0's exact emitted alias guard from `guarded` into a 3-block observer whose
     /// fast target returns `1` and whose slow fallback target returns `0`.
     fn build_guard_observer(guarded: &Func<TestHeap>) -> Func<TestHeap> {
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
         let gv = guarded.view();
         let term = gv.terminator(Block(0));
         assert_eq!(gv.op(term), Op::Br, "guard block must terminate in Op::Br");
@@ -722,11 +737,17 @@ mod tests {
         });
         guard_obs.head.sig = new_sig_idx;
 
-        let mut obs_val_map: Vec<u32, TestHeap> = Vec::with_capacity_in(gv.len(), TestHeap);
+        let mut obs_val_map = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(gv.len()) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         for i in 0..gv.len() {
-            obs_val_map.push(to_u32(i));
+            with alloc = wave_alloc { obs_val_map.push(to_u32(i)) };
         }
-        let mut obs_blk_map: Vec<u32, TestHeap> = Vec::from_elem_in(0u32, gv.blocks(), TestHeap);
+        let mut obs_blk_map = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(0u32, gv.blocks()) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         set_at(&mut obs_blk_map, 0, 0);
         set_at(&mut obs_blk_map, fast_blk, 1);
         set_at(&mut obs_blk_map, slow_blk, 2);
