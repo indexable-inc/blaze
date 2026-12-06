@@ -1751,7 +1751,7 @@ fn sharded_single_large_crate_one_edit_writes_one_shard_and_zero_unchanged_mount
     let fs = io.need_fs().expect("fs");
     let err = io.need_err().expect("err");
     let clock = io.need_clock().expect("clock");
-    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let lent = home
         .open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 71 }, heap.alloc())
@@ -1843,7 +1843,7 @@ fn sharded_delta_decouples_unit_graph_change_without_remounting_workspace_shards
     let fs = io.need_fs().expect("fs");
     let err = io.need_err().expect("err");
     let clock = io.need_clock().expect("clock");
-    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let lent = home
         .open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 72 }, heap.alloc())
@@ -1970,7 +1970,7 @@ fn sharded_corruption_tamper_and_external_refusal_are_typed_errors() {
     let fs = io.need_fs().expect("fs");
     let err = io.need_err().expect("err");
     let clock = io.need_clock().expect("clock");
-    let home = crate::store::Home::of(&cx, &fs, Some("/h2")).expect("home");
+    let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h2"))).expect("home");
     let lent = home.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 73 }, heap.alloc()).expect("open");
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);

@@ -5116,7 +5116,7 @@ mod tests {
         });
 
         let home_str = home_dir.to_str().expect("utf8 home");
-        let home = must_ok(crate::store::Home::of(&cx, &fs, Some(home_str)), "open e2e home");
+        let home = must_ok(crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome(home_str))), "open e2e home");
         let lent = must_ok(
             home.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 777 }, heap.alloc()),
             "open e2e store",
@@ -5256,7 +5256,7 @@ mod tests {
         let home_dir_b = root_path.join("home-swarm");
         std::fs::create_dir_all(&home_dir_b).expect("create home-swarm");
         let home_b_str = home_dir_b.to_str().expect("utf8 home-swarm");
-        let home_b = must_ok(crate::store::Home::of(&cx, &fs, Some(home_b_str)), "open home-swarm");
+        let home_b = must_ok(crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome(home_b_str))), "open home-swarm");
         let lent_b = must_ok(
             home_b.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 778 }, heap.alloc()),
             "open store-swarm",

@@ -90,7 +90,7 @@ pub(super) fn plant(io: &Io, cx: &Cx, home: &str, records: &Planted, reversed: b
         };
     }
     let fs = io.need_fs().expect("files");
-    let home = ok_must!(Home::of(cx, &fs, Some(home)), "the home");
+    let home = ok_must!(Home::of(cx, &fs, Some(crate::store::HomeRoot::UserHome(home))), "the home");
     // CI's settings: a trusted writer, whose puts may name the public namespace.
     let settings = Settings { trusted_writer: true, ..Settings::default() };
     let lent = ok_must!(
@@ -169,7 +169,7 @@ pub(super) fn developer_home(io: &Io, cx: &Cx, home: &str, nonce: u64) -> (Home,
         };
     }
     let fs = io.need_fs().expect("files");
-    let home = ok_must!(Home::of(cx, &fs, Some(home)), "the home");
+    let home = ok_must!(Home::of(cx, &fs, Some(crate::store::HomeRoot::UserHome(home))), "the home");
     let boot = super::boot_fact(&io.boot().expect("the simulation's boot"));
     let lent = ok_must!(
         home.open_store(&Settings::default(), Facts { boot: Some(boot), nonce }, blaze_own::testing::heap().alloc()),

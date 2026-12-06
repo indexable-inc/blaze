@@ -733,6 +733,7 @@ pub(crate) fn warm_toolchain(
     }
     let request = request_frame()?;
     let home_var = crate::user_home(env)?;
+    let home_root = crate::store::HomeRoot::from_env(env)?;
     if !cx.is_simulated()
         && let Some(home_str) = home_var
     {
@@ -759,7 +760,7 @@ pub(crate) fn warm_toolchain(
         let line = format_warm_clang_line(crate::graph::TRIPLE, &clang_outcome, &request);
         out.line(cx, format_args!("{}", line.as_str()))?;
     }
-    let home = crate::store::Home::of(cx, fs, home_var)?;
+    let home = crate::store::Home::of(cx, fs, home_root)?;
     let rel_ws = "warm-toolchain";
     write_warm_file(cx, home.dir(), "warm-toolchain/Cargo.toml", WARM_WORKSPACE_TOML, &request)?;
     write_warm_file(cx, home.dir(), "warm-toolchain/std_probe/Cargo.toml", WARM_STD_TOML, &request)?;
@@ -769,8 +770,8 @@ pub(crate) fn warm_toolchain(
     write_warm_file(cx, home.dir(), "warm-toolchain/pm_probe/Cargo.toml", WARM_PM_TOML, &request)?;
     write_warm_file(cx, home.dir(), "warm-toolchain/pm_probe/src/lib.rs", WARM_PM_LIB, &request)?;
     let ws_dir = home.dir().subdir(&Path::new(rel_ws)?);
-    let abs_at = match home_var {
-        Some(h) => bstd::mem::format_in!(&request, "{}/{}/{rel_ws}", h.trim_end_matches(['/', '\\']), blaze_paths::ROOT),
+    let abs_at = match home_root {
+        Some(root) => root.format_subpath(rel_ws, &request),
         None => bstd::mem::format_in!(&request, "{}/{rel_ws}", blaze_paths::ROOT),
     };
     let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "", manifest: None };
@@ -1253,6 +1254,8 @@ fn edge_at<'l, R>(
     // `SDKROOT` / non-macOS / simulated).
     let sdkroot = var("SDKROOT")?;
     let user_home_dir = crate::user_home(env)?;
+    let blaze_home_dir = crate::blaze_home(env)?;
+    let home_root = crate::store::HomeRoot::resolve(blaze_home_dir, user_home_dir);
     let xcrun_env = crate::sdk::XcrunEnv {
         path: var("PATH")?,
         developer_dir: var("DEVELOPER_DIR")?,
@@ -1291,7 +1294,7 @@ fn edge_at<'l, R>(
                 (located, true)
             }
             Some(raw) if why.is_none() && crate::single_file::is_script_arg(raw) => {
-                (crate::single_file::prepare(cx, fs, user_home_dir, raw, frame)?, false)
+                (crate::single_file::prepare(cx, fs, home_root, raw, frame)?, false)
             }
             _ => {
                 // `why`'s first word is its target, never a checkout: it stands where blaze was started.
@@ -1403,6 +1406,7 @@ fn edge_at<'l, R>(
             target: var(target_rustflags_var.as_str())?,
         },
         home: user_home_dir,
+        blaze_home: blaze_home_dir,
         max_store_bytes,
         cargo_home: cargo_home.as_ref().map(|cargo| cargo.as_str()),
         start: served.root_text(),
@@ -3348,6 +3352,7 @@ pub(crate) fn open_pinned_standing<R>(
         cert_dir,
         rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
         home: Some(store_home),
+        blaze_home: None,
         max_store_bytes,
         cargo_home: cargo_home_buf.as_ref().map(|c| c.as_str()),
         start: served.root_text().or(Some(checkout_abs)),
@@ -3366,7 +3371,7 @@ pub(crate) fn open_pinned_standing<R>(
         fs,
         host,
         rng,
-        Some(store_home),
+        place.home_root(),
         max_store_bytes,
         &root,
         place.checkout,
@@ -4558,7 +4563,7 @@ fn check_and_open<R>(
                 let (select, _) = expand_select(cx, root, raw_select, frame, heap.alloc())?;
                 let mut resolved = None;
                 if !opts().fresh && select.test_packages.len() <= 1 {
-                    let opened = crate::store::open_for_command(cx, fs, host, rng, place.home, place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
+                    let opened = crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
                     phases.mark_cx(cx, "store open", frame);
                     resolved = try_bin_selection_from_stored(cx, root, &opened, place.checkout, select, phases.clock(), heap, frame)?;
                     reused_store = Some(opened);
@@ -4591,7 +4596,7 @@ fn check_and_open<R>(
                 let (check_scope, packages, defer_all) = if !target_filter.is_empty() {
                     let mut resolved = None;
                     if !opts().fresh {
-                        let opened = crate::store::open_for_command(cx, fs, host, rng, place.home, place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
+                        let opened = crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
                         phases.mark_cx(cx, "store open", frame);
                         resolved = try_test_target_selection_from_stored(cx, root, &opened, place.checkout, select, target_filter, phases.clock(), heap, frame)?;
                         reused_store = Some(opened);
@@ -4624,7 +4629,7 @@ fn check_and_open<R>(
                         ref other => {
                             let mut resolved = None;
                             if !opts().fresh && select.bin.is_none() {
-                                let opened = crate::store::open_for_command(cx, fs, host, rng, place.home, place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
+                                let opened = crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?;
                                 phases.mark_cx(cx, "store open", frame);
                                 resolved = try_test_selection_from_stored(cx, root, &opened, place.checkout, select, other, phases.clock(), heap, frame)?;
                                 reused_store = Some(opened);
@@ -4680,7 +4685,7 @@ fn check_and_open<R>(
         // double-opens `~/.blaze` or re-reads store manifests.
         let opened = match reused_store {
             Some(opened) => opened,
-            None => crate::store::open_for_command(cx, fs, host, rng, place.home, place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
+            None => crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
         };
         let erased = blaze_own::Erased::new(frame);
         let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
@@ -4881,6 +4886,8 @@ pub(crate) struct Place<'f> {
     pub(crate) rustflags: blaze_manifest::rustflags::RustflagsEnv<'f>,
     /// `HOME`: the store and the sources are beneath it.
     pub(crate) home: Option<&'f str>,
+    /// Explicit `$BLAZE_HOME` override (when set and non-empty, used directly as the `.blaze` root).
+    pub(crate) blaze_home: Option<&'f str>,
     /// `BLAZE_STORE_MAX_BYTES` / `BLAZE_STORE_MAX_GB` parsed once at the CLI edge.
     pub(crate) max_store_bytes: Option<u64>,
     pub(crate) cargo_home: Option<&'f str>,
@@ -4898,6 +4905,11 @@ pub(crate) struct Place<'f> {
 }
 
 impl<'f> Place<'f> {
+    /// Canonical `.blaze` home root (`$BLAZE_HOME` directly when set and non-empty, else `$HOME/.blaze`).
+    pub(crate) fn home_root(&self) -> Option<crate::store::HomeRoot<'f>> {
+        crate::store::HomeRoot::resolve(self.blaze_home, self.home)
+    }
+
     /// The fetch environment over this place (fetch.rs): the check's stages', and the start's
     /// names readers' (engine_start.rs), made the one way.
     pub(crate) fn fetch_env(&self, clock: bstd::clock::Clock, toolchain: blaze_toolchain::ToolchainId, fs: bstd::fs::Fs, heap: &'static blaze_own::Heap) -> FetchEnv<'f> {
@@ -5653,7 +5665,7 @@ fn checking<'f, 's: 'f>(
     let (opened, store_reused) = match reuse_store.as_deref_mut().and_then(Option::take) {
         Some(opened) => (opened, true),
         None => (
-            crate::store::open_for_command(cx, fs, host, rng, place.home, place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
+            crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
             false,
         ),
     };
@@ -16491,6 +16503,7 @@ mod r4_tests {
                 cert_dir: None,
                 rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
                 home: Some("/h"),
+                blaze_home: None,
                 max_store_bytes: None,
                 cargo_home: None,
                 start: Some("/"),

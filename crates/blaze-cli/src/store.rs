@@ -751,7 +751,11 @@ impl Clash {
 impl fmt::Display for StoreFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreFailure::NoHome => write!(f, "HOME is not set: blaze's one store is under the home's .blaze/{} (rule: store.rs)", plain_place::STORE_DIR),
+            StoreFailure::NoHome => write!(
+                f,
+                "BLAZE_HOME and HOME are not set: blaze's one store is under $BLAZE_HOME/{0} or $HOME/.blaze/{0} (rule: store.rs)",
+                plain_place::STORE_DIR
+            ),
             StoreFailure::OtherForms { most } => write!(
                 f,
                 "the home's .blaze/{} holds more than {most} stores of other forms; blaze lists at most {most} (rule 18): remove them with `blaze clean`",
@@ -815,6 +819,89 @@ impl From<PlaceError> for CliError {
     }
 }
 
+/// Where blaze's `.blaze` home root lives, resolved at the command's edge (rule 75, rule 30):
+/// - [`HomeRoot::BlazeHome`]: explicit non-empty `$BLAZE_HOME`, used directly as the `.blaze` root
+///   (matching `docs/plan/design/caches.md` and `site/install.sh`).
+/// - [`HomeRoot::UserHome`]: user `$HOME` (`%USERPROFILE%` / `%LOCALAPPDATA%` on Windows),
+///   opening `<home>/.blaze`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HomeRoot<'a> {
+    BlazeHome(&'a str),
+    UserHome(&'a str),
+}
+
+impl<'a> HomeRoot<'a> {
+    /// Resolves the canonical `.blaze` root: non-empty `blaze_home` (`$BLAZE_HOME`) overrides
+    /// `user_home` (`$HOME`); otherwise falls back to `<user_home>/.blaze`.
+    pub fn resolve(blaze_home: Option<&'a str>, user_home: Option<&'a str>) -> Option<Self> {
+        if let Some(bh) = blaze_home.filter(|s| !s.is_empty()) {
+            return Some(Self::BlazeHome(bh));
+        }
+        user_home.filter(|s| !s.is_empty()).map(Self::UserHome)
+    }
+
+    /// Resolves the canonical `.blaze` root from the command's environment capability (rule 75):
+    /// `$BLAZE_HOME` first (when set and non-empty), else `user_home(env)` (`$HOME`).
+    pub fn from_env(env: Option<&'a bstd::env::Env>) -> Result<Option<Self>, CliError> {
+        if let Some(bh) = crate::blaze_home(env)? {
+            return Ok(Some(Self::BlazeHome(bh)));
+        }
+        Ok(crate::user_home(env)?.filter(|s| !s.is_empty()).map(Self::UserHome))
+    }
+
+    /// Splits this root into `(parent_abs, leaf_folder)` for `Fs::home` / `Fs::private_home`.
+    pub(crate) fn split_for_fs(self) -> Result<(&'a str, &'a str), bstd::fs::HomeError> {
+        match self {
+            HomeRoot::UserHome(home) => Ok((home, HOME_FOLDER)),
+            HomeRoot::BlazeHome(raw) => {
+                let refused = |why| bstd::fs::HomeError { home: raw.into(), why };
+                if blaze_paths::strip_absolute_prefix(raw).is_none() {
+                    return Err(refused(bstd::fs::HomeWhy::NotAbsolute));
+                }
+                let trimmed = raw.trim_end_matches(['/', '\\']);
+                let Some((parent, leaf)) = blaze_paths::split_parent(trimmed) else {
+                    return Err(refused(bstd::fs::HomeWhy::Dotted));
+                };
+                if leaf == "." || leaf == ".." {
+                    return Err(refused(bstd::fs::HomeWhy::Dotted));
+                }
+                let parent_root = if parent.is_empty() {
+                    "/"
+                } else if parent.len() == 2
+                    && parent.as_bytes()[0].is_ascii_alphabetic()
+                    && parent.as_bytes()[1] == b':'
+                {
+                    // Preserve Windows drive root separator (`C:\` or `C:/`) for `Fs::home`.
+                    &trimmed[..3]
+                } else {
+                    parent
+                };
+                Ok((parent_root, leaf))
+            }
+        }
+    }
+
+    /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`.
+    pub(crate) fn format_subpath<'f>(
+        self,
+        rel: &str,
+        frame: &'f bstd::mem::Frame,
+    ) -> blaze_own::String<&'f bstd::mem::Frame> {
+        match self {
+            HomeRoot::BlazeHome(bh) => bstd::mem::format_in!(frame, "{}/{rel}", bh.trim_end_matches(['/', '\\'])),
+            HomeRoot::UserHome(uh) => bstd::mem::format_in!(frame, "{}/{}/{rel}", uh.trim_end_matches(['/', '\\']), HOME_FOLDER),
+        }
+    }
+
+    /// Returns the user `$HOME` path when rooted under `$HOME/.blaze`, or `None` for `$BLAZE_HOME`.
+    pub(crate) fn user_home_dir(self) -> Option<&'a str> {
+        match self {
+            HomeRoot::UserHome(uh) => Some(uh),
+            HomeRoot::BlazeHome(_) => None,
+        }
+    }
+}
+
 /// blaze's folder in the home, passed in from the command's start (rule 75) and reached
 /// through the effect layer as a second tree ([`Fs::home`]), wherever it is.
 pub struct Home {
@@ -825,19 +912,30 @@ pub struct Home {
 }
 
 impl Home {
-    /// From `HOME` as main.rs read it (absolute). No home is a typed refusal: the one store is
-    /// under it.
-    pub fn of(cx: &Cx, fs: &Fs, home: Option<&str>) -> Result<Home, CliError> {
-        let Some(home) = home else { return Err(CliError::Store(StoreFailure::NoHome)) };
-        match fs.private_home(cx, home, &Path::new(HOME_FOLDER)?) {
+    /// Opens blaze's `.blaze` home directory: honors `$BLAZE_HOME` directly when set and non-empty
+    /// ([`HomeRoot::BlazeHome`]), otherwise falls back to `<HOME>/.blaze` ([`HomeRoot::UserHome`]).
+    /// No home is a typed refusal ([`StoreFailure::NoHome`]): the one store lives under it.
+    pub fn of(cx: &Cx, fs: &Fs, root: Option<HomeRoot<'_>>) -> Result<Home, CliError> {
+        let Some(root) = root else { return Err(CliError::Store(StoreFailure::NoHome)) };
+        let (parent, folder) = root.split_for_fs().map_err(|error| CliError::Store(StoreFailure::Home(error)))?;
+        match fs.private_home(cx, parent, &Path::new(folder)?) {
             Ok(dir) => Ok(Home {
                 dir,
                 bg_gc: crate::gc::BgGc::None,
                 #[cfg(target_os = "macos")]
-                host_store_root: (!cx.is_simulated()).then(|| std::path::Path::new(home).join(blaze_paths::home::STORE)),
+                host_store_root: (!cx.is_simulated()).then(|| {
+                    let base = root.format_subpath(blaze_paths::home::names::STORE, cx.frame());
+                    std::path::PathBuf::from(base.as_str())
+                }),
             }),
             Err(error) => Err(CliError::Store(StoreFailure::Home(error))),
         }
+    }
+
+    /// Convenience for [`Home::of`] directly from the command's `Env` capability (`$BLAZE_HOME`
+    /// first, falling back to `$HOME/.blaze`).
+    pub fn of_env(cx: &Cx, fs: &Fs, env: Option<&bstd::env::Env>) -> Result<Home, CliError> {
+        Self::of(cx, fs, HomeRoot::from_env(env)?)
     }
 
     pub fn dir(&self) -> &Dir<ReadWrite> {
@@ -850,7 +948,7 @@ impl Home {
         env_secret::load_or_create(cx, &self.dir, rng, frame).map_err(|err| CliError::Store(StoreFailure::EnvSecret(err)))
     }
 
-    fn host_store_root(&self) -> Option<&std::path::Path> {
+    pub(crate) fn host_store_root(&self) -> Option<&std::path::Path> {
         #[cfg(target_os = "macos")]
         {
             self.host_store_root.as_deref()
@@ -1126,7 +1224,7 @@ pub fn open_for_command(
     fs: &bstd::fs::Fs,
     host: &bstd::host::Host,
     rng: &mut bstd::rng::Rng,
-    home_str: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     max_store_bytes: Option<u64>,
     checkout_root: &Dir<ReadWrite>,
     checkout: &str,
@@ -1134,9 +1232,9 @@ pub fn open_for_command(
     err: &Out,
     heap: &'static blaze_own::Heap,
 ) -> Result<Opened, CliError> {
-    let mut home = Home::of(cx, fs, home_str)?;
+    let mut home = Home::of(cx, fs, home_root)?;
     let env_secret = home.load_env_secret(cx, rng, cx.frame())?;
-    home.bg_gc = crate::gc::BgGc::detached(cx, host, home_str, max_store_bytes, heap.alloc());
+    home.bg_gc = crate::gc::BgGc::detached(cx, host, home_root, max_store_bytes, heap.alloc());
     let boot = boot_or_said(cx, host, err)?;
     let nonce = nonce(rng);
     let ns = |clock: &Clock| u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
@@ -2504,7 +2602,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
 
         // 1. Put a record and run `after_answer_printed`: housekeeping is not due, so `slices == 0`
         //    -> commits in 1 flip with 0 barriers/seals!
@@ -2552,7 +2650,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
 
         let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).expect("open durable");
         let k = Key(ContentId::of("barrier default durability key", b"v1"));
@@ -2580,7 +2678,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
 
         let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 87 }, heap.alloc()).expect("open");
         assert!(!lent.has_root(plain_place::forms::OTHER_FORMS_LOOKED));
@@ -2653,7 +2751,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
         let lent = home.open_store_par(&cx, &Settings::default(), Facts { boot: Some(1), nonce: 91 }, heap.alloc()).expect("open_store_par");
         let k = Key(ContentId::of("cx_par snapshot demand key", b"v1"));
         lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"payload")
@@ -2679,7 +2777,7 @@ mod after_answer_commit_tests {
 
         // 1. Seed a trusted publisher home and publish 8 records into a folder origin.
         let tc = blaze_toolchain::ToolchainId([0x77; 32]);
-        let ci_home = Home::of(&cx, &fs, Some("/ci")).expect("ci home");
+        let ci_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/ci"))).expect("ci home");
         let ci_settings = Settings { trusted_writer: true, ..Settings::default() };
         let ci_lent = ci_home.open_store(&ci_settings, Facts { boot: Some(1), nonce: 9301 }, heap.alloc()).expect("ci store");
         let mut ci_place = PlainPlace::new(&ci_lent, true);
@@ -2708,7 +2806,7 @@ mod after_answer_commit_tests {
         published::folder::write(&cx, &dir, &plan, published::folder::Order::HeadLast, usize::MAX).expect("write");
 
         // 2. Open a fresh developer home with 1 key already local and 7 remote-only.
-        let dev_home = Home::of(&cx, &fs, Some("/dev")).expect("dev home");
+        let dev_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/dev"))).expect("dev home");
         let dev_lent = dev_home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9302 }, heap.alloc()).expect("dev store");
         let pub_hex = signer.public().to_string();
         let origin = NamedOrigin::published(&cx, &fs, None, "origin", Some(pub_hex.as_str()), set, &dev_lent, heap).expect("published origin");
@@ -2732,5 +2830,126 @@ mod after_answer_commit_tests {
             assert_eq!(held.bytes, expected.as_bytes());
         }
         assert_eq!(store.remote.as_ref().expect("remote").reader.report().asks, asks_before_gets, "0 extra remote asks after prefetch");
+    }
+
+    #[test]
+    fn blaze_home_overrides_user_home_and_falls_back_when_unset_or_empty() {
+        let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+
+        // 1. Non-empty `BLAZE_HOME` overrides `$HOME/.blaze` and uses `$BLAZE_HOME` directly.
+        let vars_override = bstd::env::Vars::from_pairs_in(
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "/isolated/custom-blaze/")],
+            heap.shared(),
+        );
+        let env_override = bstd::env::Env::from_vars(vars_override);
+        let resolved = HomeRoot::from_env(Some(&env_override)).expect("resolve env");
+        assert!(resolved == Some(HomeRoot::BlazeHome("/isolated/custom-blaze/")));
+        let blaze_home = Home::of_env(&cx, &fs, Some(&env_override)).expect("open BLAZE_HOME");
+        let lent = blaze_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9701 }, heap.alloc())
+            .expect("open store under BLAZE_HOME");
+        let k = Key(ContentId::of("blaze_home override key", b"v1"));
+        lent.put(
+            &blaze_cas::Key(k.0),
+            blaze_keyed::kind::Namespace::LOCAL,
+            blaze_keyed::kind::ReservedTag::Drive.tag(),
+            b"from-blaze-home",
+        )
+        .expect("put");
+        after_answer_printed(&cx, lent, &blaze_home, false, &clock, &err).expect("commit");
+
+        // Store lives directly at `<BLAZE_HOME>/<STORE_DIR>` (NOT `<BLAZE_HOME>/.blaze/...`),
+        // and `$HOME/.blaze` was never created.
+        let direct_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/{}/head", plain_place::STORE_DIR);
+        let nested_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/.blaze/{}/head", plain_place::STORE_DIR);
+        let fallback_head = bstd::mem::format_in!(cx.frame(), "user-home/.blaze/{}/head", plain_place::STORE_DIR);
+        assert!(
+            fs.root().stat(&cx, &Path::new(direct_head.as_str()).expect("direct path")).expect("stat").is_some(),
+            "store head must be written directly under BLAZE_HOME ({})", direct_head.as_str()
+        );
+        assert!(
+            fs.root().stat(&cx, &Path::new(nested_head.as_str()).expect("nested path")).expect("stat").is_none(),
+            "BLAZE_HOME must NOT nest an extra `.blaze/` directory"
+        );
+        assert!(
+            fs.root().stat(&cx, &Path::new(fallback_head.as_str()).expect("fallback path")).expect("stat").is_none(),
+            "$HOME/.blaze must remain untouched when BLAZE_HOME is set"
+        );
+
+        // Top-level absolute `BLAZE_HOME` (`/top-blaze`) opens cleanly with parent `/`.
+        let top_home = Home::of(&cx, &fs, Some(HomeRoot::BlazeHome("/top-blaze"))).expect("top-level BLAZE_HOME");
+        let top_lent = top_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9702 }, heap.alloc())
+            .expect("open top store");
+        top_lent
+            .put(
+                &blaze_cas::Key(k.0),
+                blaze_keyed::kind::Namespace::LOCAL,
+                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                b"top-blaze",
+            )
+            .expect("put top");
+        after_answer_printed(&cx, top_lent, &top_home, false, &clock, &err).expect("commit top");
+        let top_head = bstd::mem::format_in!(cx.frame(), "top-blaze/{}/head", plain_place::STORE_DIR);
+        assert!(
+            fs.root().stat(&cx, &Path::new(top_head.as_str()).expect("top path")).expect("stat").is_some(),
+            "top-level BLAZE_HOME store head must exist at {}", top_head.as_str()
+        );
+
+        // 2. Empty `BLAZE_HOME=""` or unset `BLAZE_HOME` falls back cleanly to `$HOME/.blaze`.
+        for pairs in [
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "")][..],
+            &[("HOME", "/user-home")][..],
+        ] {
+            let vars = bstd::env::Vars::from_pairs_in(pairs, heap.shared());
+            let env = bstd::env::Env::from_vars(vars);
+            assert!(HomeRoot::from_env(Some(&env)).expect("resolve") == Some(HomeRoot::UserHome("/user-home")));
+        }
+        let vars_empty_bh = bstd::env::Vars::from_pairs_in(
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "")],
+            heap.shared(),
+        );
+        let env_empty_bh = bstd::env::Env::from_vars(vars_empty_bh);
+        let fallback_home = Home::of_env(&cx, &fs, Some(&env_empty_bh)).expect("open fallback $HOME/.blaze");
+        let fb_lent = fallback_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9703 }, heap.alloc())
+            .expect("open fallback store");
+        fb_lent
+            .put(
+                &blaze_cas::Key(k.0),
+                blaze_keyed::kind::Namespace::LOCAL,
+                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                b"from-user-home",
+            )
+            .expect("put fallback");
+        after_answer_printed(&cx, fb_lent, &fallback_home, false, &clock, &err).expect("commit fallback");
+        assert!(
+            fs.root().stat(&cx, &Path::new(fallback_head.as_str()).expect("fallback path")).expect("stat").is_some(),
+            "fallback store head must be written under $HOME/.blaze ({})", fallback_head.as_str()
+        );
+
+        // 3. Invalid `BLAZE_HOME` (relative, root `/`, dotted) is refused loudly (rule 3).
+        for bad in ["relative/blaze", "/", "/tmp/.."] {
+            assert!(
+                matches!(
+                    Home::of(&cx, &fs, Some(HomeRoot::BlazeHome(bad))),
+                    Err(CliError::Store(StoreFailure::Home(_)))
+                ),
+                "invalid BLAZE_HOME `{bad}` must be refused as StoreFailure::Home"
+            );
+        }
+
+        // 4. Both unset returns `StoreFailure::NoHome`.
+        let vars_none = bstd::env::Vars::from_pairs_in(&[], heap.shared());
+        let env_none = bstd::env::Env::from_vars(vars_none);
+        assert!(matches!(
+            Home::of_env(&cx, &fs, Some(&env_none)),
+            Err(CliError::Store(StoreFailure::NoHome))
+        ));
     }
 }

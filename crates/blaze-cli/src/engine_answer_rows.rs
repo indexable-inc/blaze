@@ -1647,7 +1647,7 @@ mod d189_sidecar_reach_tests {
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
         let fs = io.need_fs().expect("fs");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();

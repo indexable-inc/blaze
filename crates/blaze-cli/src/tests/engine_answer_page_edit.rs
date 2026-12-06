@@ -31,7 +31,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
     let fs = io.need_fs().expect("filesystem");
-    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let alloc = heap.shared();
     let frame = cx.frame();
@@ -265,7 +265,7 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
     let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
     let fs = io.need_fs().expect("filesystem");
-    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let alloc = heap.shared();
     let frame = cx.frame();

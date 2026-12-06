@@ -96,7 +96,7 @@ fn gc_dry_run_and_budget_eviction_reclaims_oldest_roots_and_old_formats() {
     let err = io.need_err().expect("err");
     let heap = blaze_own::testing::heap();
 
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     // Seed 5 roots (~4 KiB each = ~20 KiB total) in the active f5s3 store.
     let names = ["ans.0", "ans.1", "ans.2", "ans.3", "ans.4"];
     for (i, name) in names.iter().enumerate() {
@@ -125,7 +125,7 @@ fn gc_dry_run_and_budget_eviction_reclaims_oldest_roots_and_old_formats() {
         &host,
         &clock,
         &mut rng,
-        Some("/h"),
+        Some(crate::store::HomeRoot::UserHome("/h")),
         GcOpts { max_store_bytes: Some(14 << 10), dry_run: true, all_formats: true, background: false },
         &out,
         &err,
@@ -149,7 +149,7 @@ fn gc_dry_run_and_budget_eviction_reclaims_oldest_roots_and_old_formats() {
         &host,
         &clock,
         &mut rng,
-        Some("/h"),
+        Some(crate::store::HomeRoot::UserHome("/h")),
         GcOpts { max_store_bytes: Some(14 << 10), dry_run: false, all_formats: false, background: false },
         &out,
         &err,
@@ -178,7 +178,7 @@ fn gc_dry_run_and_budget_eviction_reclaims_oldest_roots_and_old_formats() {
         &host,
         &clock,
         &mut rng,
-        Some("/h"),
+        Some(crate::store::HomeRoot::UserHome("/h")),
         GcOpts { max_store_bytes: Some(14 << 10), dry_run: false, all_formats: true, background: false },
         &out,
         &err,
@@ -204,7 +204,7 @@ fn gc_lock_prevents_concurrent_background_gc() {
     let err = io.need_err().expect("err");
     let heap = blaze_own::testing::heap();
 
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     // Hold the exclusive GC lock as if another background GC is already running.
     let held = try_acquire_gc_lock(&cx, home.dir()).expect("acquire").expect("lock free");
 
@@ -215,7 +215,7 @@ fn gc_lock_prevents_concurrent_background_gc() {
         &host,
         &clock,
         &mut rng,
-        Some("/h"),
+        Some(crate::store::HomeRoot::UserHome("/h")),
         GcOpts { max_store_bytes: None, dry_run: false, all_formats: false, background: true },
         &out,
         &err,
@@ -232,7 +232,7 @@ fn gc_lock_prevents_concurrent_background_gc() {
         &host,
         &clock,
         &mut rng,
-        Some("/h"),
+        Some(crate::store::HomeRoot::UserHome("/h")),
         GcOpts { max_store_bytes: None, dry_run: false, all_formats: false, background: true },
         &out,
         &err,
@@ -266,7 +266,7 @@ fn background_gc_preserves_background_qos_and_restores_caller_class() {
         &host,
         &clock,
         &mut rng,
-        Some("/h"),
+        Some(crate::store::HomeRoot::UserHome("/h")),
         GcOpts { max_store_bytes: None, dry_run: false, all_formats: false, background: true },
         &out,
         &err,
@@ -300,7 +300,7 @@ fn gc_sweeps_dead_runs_keeps_live_and_viewer_protected_with_planted_control() {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
     let fs = io.need_fs().expect("fs");
     let clock = io.need_clock().expect("clock");
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let now_ns = clock.wall().as_ns();
 
     let put = |rel: &str, bytes: &[u8]| {
@@ -360,7 +360,7 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
     let fs = io.need_fs().expect("fs");
     let clock = io.need_clock().expect("clock");
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let put = |rel: &str, bytes: &[u8]| {
         home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
     };
@@ -460,7 +460,7 @@ fn gc_aux_size_budget_lru_evicts_oldest_and_preserves_newest_and_live_jobs() {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
     let fs = io.need_fs().expect("fs");
     let clock = io.need_clock().expect("clock");
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let put = |rel: &str, bytes: &[u8]| {
         home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
     };
@@ -527,7 +527,7 @@ fn gc_native_work_pid_awareness_sweeps_dead_protects_live_and_fact_shim_with_pla
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
     let fs = io.need_fs().expect("fs");
     let clock = io.need_clock().expect("clock");
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let put = |rel: &str, bytes: &[u8]| {
         home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
     };
@@ -599,7 +599,7 @@ fn gc_aux_bounded_work_cap_limits_removals_and_converges_cleanly() {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
     let fs = io.need_fs().expect("fs");
     let clock = io.need_clock().expect("clock");
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let put = |rel: &str, bytes: &[u8]| {
         home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
     };
@@ -684,7 +684,7 @@ fn unlimited_budget_preserves_unexpired_build_script_files() {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
     let fs = io.need_fs().expect("fs");
     let clock = io.need_clock().expect("clock");
-    let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
 
     let put = |rel: &str, bytes: &[u8]| {
         home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
