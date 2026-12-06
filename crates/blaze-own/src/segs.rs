@@ -36,11 +36,11 @@ const FIRST_SHIFT: u32 = 3;
 /// The first segment's length: 8 values.
 const FIRST: usize = 1 << FIRST_SHIFT;
 /// Segments enough for every index below `usize::MAX - FIRST`.
-const SEGMENTS: usize = (usize::BITS - FIRST_SHIFT) as usize;
+pub(crate) const SEGMENTS: usize = (usize::BITS - FIRST_SHIFT) as usize;
 
 /// The segment and the offset in it of index `i`: a leading-zeros count and a shift.
 #[inline(always)]
-const fn locate(i: usize) -> (usize, usize) {
+pub(crate) const fn locate(i: usize) -> (usize, usize) {
     let j = i + FIRST;
     let top = usize::BITS - 1 - j.leading_zeros();
     let segment = (top - FIRST_SHIFT) as usize;
@@ -49,12 +49,12 @@ const fn locate(i: usize) -> (usize, usize) {
 
 /// The number of values segment `s` holds.
 #[inline(always)]
-const fn segment_len(s: usize) -> usize {
+pub(crate) const fn segment_len(s: usize) -> usize {
     FIRST << s
 }
 
 /// The layout of segment `s` of `T`, or the refusal naming the length.
-fn segment_layout<T>(s: usize, len: usize) -> Result<Layout, AllocFailure> {
+pub(crate) fn segment_layout<T>(s: usize, len: usize) -> Result<Layout, AllocFailure> {
     Layout::array::<T>(segment_len(s)).map_err(|_| AllocFailure::CapacityOverflow {
         what: core::any::type_name::<T>(),
         len,
@@ -63,7 +63,7 @@ fn segment_layout<T>(s: usize, len: usize) -> Result<Layout, AllocFailure> {
 }
 
 /// Allocates segment `s`; for a zero-sized `T`, no memory, a dangling pointer.
-fn allocate_segment<T, A: Allocator>(alloc: &A, s: usize, len: usize) -> Result<NonNull<T>, AllocFailure> {
+pub(crate) fn allocate_segment<T, A: Allocator>(alloc: &A, s: usize, len: usize) -> Result<NonNull<T>, AllocFailure> {
     if size_of::<T>() == 0 {
         return Ok(NonNull::dangling());
     }
@@ -81,7 +81,7 @@ fn allocate_segment<T, A: Allocator>(alloc: &A, s: usize, len: usize) -> Result<
 /// The first `len` slots across the segments hold values, every segment up to the one of slot
 /// `len - 1` is allocated by `alloc` (and any past it either allocated or null), and nothing
 /// uses them after.
-unsafe fn drop_and_free<T, A: Allocator>(segs: impl Iterator<Item = *mut T>, len: usize, alloc: &A) {
+pub(crate) unsafe fn drop_and_free<T, A: Allocator>(segs: impl Iterator<Item = *mut T>, len: usize, alloc: &A) {
     let mut left = len;
     for (s, seg) in segs.enumerate() {
         if seg.is_null() {
@@ -97,6 +97,29 @@ unsafe fn drop_and_free<T, A: Allocator>(segs: impl Iterator<Item = *mut T>, len
             // SAFETY: allocated by `alloc` with this layout, freed once.
             unsafe { alloc.deallocate(NonNull::new_unchecked(seg.cast::<u8>()), layout) };
         }
+    }
+}
+
+/// Drops the `len` values of the segments without deallocating (for O(1) bulk-reclaimed bump arenas).
+/// Compiles to 0 instructions when `!core::mem::needs_drop::<T>()`.
+///
+/// # Safety
+/// The first `len` slots across `segs` hold initialized values owned exclusively by caller.
+#[cfg(not(blaze_stage0_rustc))]
+#[inline]
+pub(crate) unsafe fn drop_elements_only<T>(segs: impl Iterator<Item = *mut T>, len: usize) {
+    if !core::mem::needs_drop::<T>() || len == 0 {
+        return;
+    }
+    let mut left = len;
+    for (s, seg) in segs.enumerate() {
+        if seg.is_null() || left == 0 {
+            break;
+        }
+        let here = left.min(segment_len(s));
+        left -= here;
+        // SAFETY: the first `here` slots of this segment hold initialized values, dropped once.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
     }
 }
 

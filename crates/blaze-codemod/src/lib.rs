@@ -42,6 +42,49 @@ const MAX_MATCH_STEPS: usize = 16_384;
 /// Maximum segments in a simple Rust path bound by a single metavariable (`$x` / `$ident`).
 const MAX_PATH_SEGMENTS: usize = 32;
 
+/// Canonical name of the built-in `using alloc: Alloc<'_>` container migration rule.
+pub const BUILTIN_MIGRATE_USING_ALLOC: &str = "migrate-using-alloc";
+
+/// Built-in deterministic multi-pattern codemod rules shipped with `blaze-codemod`
+/// (closed vocabulary, Rule 30).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinRule {
+    /// Mechanically migrates legacy `<A: Allocator>`, `A*`/`B*`, `Frame*`, and `Unmanaged*`
+    /// container types and `*_in(..., alloc)` calls onto the canonical zero-stored-allocator
+    /// `using alloc: Alloc<'_>` container surface.
+    MigrateUsingAlloc,
+}
+
+impl BuiltinRule {
+    /// Every built-in codemod rule name.
+    pub const ALL: &'static [Self] = &[Self::MigrateUsingAlloc];
+
+    /// Parses a built-in rule name (e.g. `"migrate-using-alloc"`).
+    #[inline]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            BUILTIN_MIGRATE_USING_ALLOC => Some(Self::MigrateUsingAlloc),
+            _ => None,
+        }
+    }
+
+    /// Canonical kebab-case CLI/RPC name of this built-in rule.
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MigrateUsingAlloc => BUILTIN_MIGRATE_USING_ALLOC,
+        }
+    }
+}
+
+/// Resolves a built-in rule name into a [`RuleKind::Builtin`] rule.
+#[inline]
+pub fn builtin_rule(name: &str) -> Result<RuleKind<'static>, CodemodError> {
+    BuiltinRule::parse(name)
+        .map(RuleKind::Builtin)
+        .ok_or(CodemodError::UnknownBuiltinRule)
+}
+
 /// Rewrite rule evaluated over a single Rust source file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleKind<'a> {
@@ -61,6 +104,8 @@ pub enum RuleKind<'a> {
         replace_expr: &'a str,
         skip_attrs: bool,
     },
+    /// Built-in deterministic AST/token migration pass (e.g. `migrate-using-alloc`).
+    Builtin(BuiltinRule),
 }
 
 /// How [`RuleKind::StringLiteral`] matches decoded Rust string literal values.
@@ -166,6 +211,8 @@ pub enum CodemodError {
     UnbalancedDelimiters { token_index: usize },
     /// Span edit had out-of-bounds, inverted, non-UTF-8-boundary, or overlapping byte offsets.
     InvalidSpanEdit { byte_start: usize, byte_end: usize },
+    /// Built-in rule name was not recognized.
+    UnknownBuiltinRule,
     /// Caller's allocator refused an allocation.
     Alloc(AllocFailure),
 }
@@ -203,6 +250,9 @@ impl fmt::Display for CodemodError {
             Self::InvalidSpanEdit { byte_start, byte_end } => {
                 write!(f, "invalid or overlapping span edit {byte_start}..{byte_end}")
             }
+            Self::UnknownBuiltinRule => {
+                f.write_str("unknown built-in codemod rule (supported: `migrate-using-alloc`)")
+            }
             Self::Alloc(err) => write!(f, "codemod allocation failed: {err}"),
         }
     }
@@ -239,8 +289,18 @@ pub fn validate_rule<A: Allocator + Copy>(
                 }
             }
         },
+        RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc) => {}
     }
     Ok(())
+}
+
+/// Convenience entry point running the built-in `migrate-using-alloc` migration pass on `src`.
+pub fn apply_migrate_using_alloc_in<A: Allocator + Copy>(
+    path: &str,
+    src: &str,
+    alloc: A,
+) -> Result<Option<FilePlan<A>>, CodemodError> {
+    apply_rule_to_file_in(path, src, &RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc), None, alloc)
 }
 
 /// Applies `rule` (and optional idempotent `add_use` import insertion) to a single Rust source
@@ -292,6 +352,10 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
                 &mut edits,
                 alloc,
             )?;
+        }
+        RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc) => {
+            let tokens = tokenize_significant(src, alloc)?;
+            find_migrate_using_alloc_edits(src, tokens.as_slice(), 0, tokens.len(), &mut edits, alloc)?;
         }
     }
 
@@ -2140,6 +2204,426 @@ fn insert_use_line<A: Allocator + Copy>(
 }
 
 // ---------------------------------------------------------------------------
+// Built-in `migrate-using-alloc` deterministic token/AST rewrite engine
+// ---------------------------------------------------------------------------
+
+/// Maximum recursive nesting depth for `migrate-using-alloc` generic/call rewrites (Rule 18).
+const MAX_MIGRATE_DEPTH: usize = 32;
+
+struct LegacyTypeSpec {
+    legacy: &'static str,
+    canonical: &'static str,
+    /// When `Some(n)`, truncates non-lifetime generic arguments to at most `n` (stripping a
+    /// trailing `<..., A>` allocator parameter on aliases like `HashMap<K, V, A>`).
+    max_type_args: Option<usize>,
+}
+
+const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
+    LegacyTypeSpec { legacy: "AVec", canonical: "Vec", max_type_args: None },
+    LegacyTypeSpec { legacy: "BVec", canonical: "Vec", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameVec", canonical: "Vec", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedVec", canonical: "Vec", max_type_args: None },
+    LegacyTypeSpec { legacy: "SmallFrameVec", canonical: "SmallVec", max_type_args: None },
+    LegacyTypeSpec { legacy: "SmallUnmanagedVec", canonical: "SmallVec", max_type_args: None },
+    LegacyTypeSpec { legacy: "LargeFrameVec", canonical: "Vec", max_type_args: None },
+    LegacyTypeSpec { legacy: "LargeUnmanagedVec", canonical: "Vec", max_type_args: None },
+    LegacyTypeSpec { legacy: "AString", canonical: "String", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "BString", canonical: "String", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "FrameString", canonical: "String", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "UnmanagedString", canonical: "String", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "SmallFrameString", canonical: "SmallString", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "SmallUnmanagedString", canonical: "SmallString", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "LargeFrameString", canonical: "String", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "LargeUnmanagedString", canonical: "String", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "ABox", canonical: "Box", max_type_args: None },
+    LegacyTypeSpec { legacy: "BBox", canonical: "Box", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameBox", canonical: "Box", max_type_args: None },
+    LegacyTypeSpec { legacy: "ADeque", canonical: "VecDeque", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameDeque", canonical: "VecDeque", max_type_args: None },
+    LegacyTypeSpec { legacy: "ABTreeMap", canonical: "BTreeMap", max_type_args: None },
+    LegacyTypeSpec { legacy: "ABTreeSet", canonical: "BTreeSet", max_type_args: None },
+    LegacyTypeSpec { legacy: "AArc", canonical: "Arc", max_type_args: None },
+    LegacyTypeSpec { legacy: "ARc", canonical: "Rc", max_type_args: None },
+    LegacyTypeSpec { legacy: "AThinArc", canonical: "ThinArc", max_type_args: None },
+    LegacyTypeSpec { legacy: "AThinArcSlice", canonical: "ThinArcSlice", max_type_args: None },
+    LegacyTypeSpec { legacy: "AThinStr", canonical: "ThinStr", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "FrameSoa", canonical: "Soa", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedSoa", canonical: "Soa", max_type_args: None },
+    LegacyTypeSpec { legacy: "HashMap", canonical: "Map", max_type_args: Some(2) },
+    LegacyTypeSpec { legacy: "ByHash", canonical: "Map", max_type_args: Some(2) },
+    LegacyTypeSpec { legacy: "FrameMap", canonical: "Map", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedMap", canonical: "Map", max_type_args: None },
+    LegacyTypeSpec { legacy: "HashSet", canonical: "Set", max_type_args: Some(1) },
+    LegacyTypeSpec { legacy: "ByHashSet", canonical: "Set", max_type_args: Some(1) },
+    LegacyTypeSpec { legacy: "FrameSet", canonical: "Set", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedSet", canonical: "Set", max_type_args: None },
+    LegacyTypeSpec { legacy: "IndexMap", canonical: "OrderMap", max_type_args: Some(2) },
+    LegacyTypeSpec { legacy: "IndexSet", canonical: "OrderSet", max_type_args: Some(1) },
+];
+
+struct CallInRewrite {
+    legacy: &'static str,
+    canonical: &'static str,
+    min_args: usize,
+}
+
+const ASSOC_IN_REWRITES: &[CallInRewrite] = &[
+    CallInRewrite { legacy: "new_in", canonical: "new", min_args: 1 },
+    CallInRewrite { legacy: "try_new_in", canonical: "try_new", min_args: 1 },
+    CallInRewrite { legacy: "with_capacity_in", canonical: "with_capacity", min_args: 2 },
+    CallInRewrite { legacy: "try_with_capacity_in", canonical: "try_with_capacity", min_args: 2 },
+    CallInRewrite { legacy: "from_str_in", canonical: "from_str", min_args: 2 },
+    CallInRewrite { legacy: "try_from_str_in", canonical: "try_from_str", min_args: 2 },
+    CallInRewrite { legacy: "from_slice_in", canonical: "from_slice", min_args: 2 },
+    CallInRewrite { legacy: "try_from_slice_in", canonical: "try_from_slice", min_args: 2 },
+    CallInRewrite { legacy: "from_elem_in", canonical: "from_elem", min_args: 3 },
+    CallInRewrite { legacy: "try_from_elem_in", canonical: "try_from_elem", min_args: 3 },
+    CallInRewrite { legacy: "with_hasher_in", canonical: "with_hasher", min_args: 2 },
+    CallInRewrite { legacy: "with_capacity_and_hasher_in", canonical: "with_capacity_and_hasher", min_args: 3 },
+];
+
+const METHOD_IN_REWRITES: &[CallInRewrite] = &[
+    CallInRewrite { legacy: "push_in", canonical: "push", min_args: 2 },
+    CallInRewrite { legacy: "try_push_in", canonical: "try_push", min_args: 2 },
+    CallInRewrite { legacy: "push_str_in", canonical: "push_str", min_args: 2 },
+    CallInRewrite { legacy: "try_push_str_in", canonical: "try_push_str", min_args: 2 },
+    CallInRewrite { legacy: "push_back_in", canonical: "push_back", min_args: 2 },
+    CallInRewrite { legacy: "try_push_back_in", canonical: "try_push_back", min_args: 2 },
+    CallInRewrite { legacy: "push_front_in", canonical: "push_front", min_args: 2 },
+    CallInRewrite { legacy: "try_push_front_in", canonical: "try_push_front", min_args: 2 },
+    CallInRewrite { legacy: "reserve_in", canonical: "reserve", min_args: 2 },
+    CallInRewrite { legacy: "try_reserve_in", canonical: "try_reserve", min_args: 2 },
+    CallInRewrite { legacy: "reserve_exact_in", canonical: "reserve_exact", min_args: 2 },
+    CallInRewrite { legacy: "try_reserve_exact_in", canonical: "try_reserve_exact", min_args: 2 },
+    CallInRewrite { legacy: "extend_from_slice_in", canonical: "extend_from_slice", min_args: 2 },
+    CallInRewrite { legacy: "try_extend_from_slice_in", canonical: "try_extend_from_slice", min_args: 2 },
+    CallInRewrite { legacy: "resize_in", canonical: "resize", min_args: 3 },
+    CallInRewrite { legacy: "try_resize_in", canonical: "try_resize", min_args: 3 },
+    CallInRewrite { legacy: "insert_in", canonical: "insert", min_args: 2 },
+    CallInRewrite { legacy: "try_insert_in", canonical: "try_insert", min_args: 2 },
+];
+
+fn lookup_legacy_type(ident: &str) -> Option<&'static LegacyTypeSpec> {
+    LEGACY_TYPE_SPECS.iter().find(|spec| spec.legacy == ident)
+}
+
+fn lookup_call_in(table: &'static [CallInRewrite], ident: &str) -> Option<&'static CallInRewrite> {
+    table.iter().find(|r| r.legacy == ident)
+}
+
+#[inline]
+fn is_lifetime_arg(tokens: &[SignificantToken], arg: ArgSpan) -> bool {
+    arg.tok_end == arg.tok_start + 1
+        && tokens
+            .get(arg.tok_start)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Lifetime { .. } | TokenKind::RawLifetime))
+}
+
+#[inline]
+fn is_decl_keyword(word: &str) -> bool {
+    matches!(word, "struct" | "enum" | "type" | "trait" | "mod" | "fn")
+}
+
+/// Finds the matching `>` for an opening `<` at `lt_idx` within `tokens[..end_idx]`.
+/// Returns `None` if a statement terminator `;` or block delimiter `{`/`}` is met at angle depth 0.
+fn find_matching_gt(tokens: &[SignificantToken], lt_idx: usize, end_idx: usize) -> Option<usize> {
+    let clamped = end_idx.min(tokens.len());
+    if tokens.get(lt_idx).is_none_or(|t| t.kind != TokenKind::Lt) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = lt_idx + 1;
+    while i < clamped {
+        let tok = tokens[i];
+        if close_for_open(tok.kind).is_some()
+            && tok.has_matching_close()
+            && tok.matching_close < clamped
+        {
+            i = tok.matching_close + 1;
+            continue;
+        }
+        match tok.kind {
+            TokenKind::Lt => depth += 1,
+            TokenKind::Gt => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Rewrites `src[byte_start..byte_end]` covering `tokens[tok_start..tok_end]` by recursively
+/// collecting `migrate-using-alloc` edits within that slice and splicing them locally.
+fn rewrite_migrate_subrange<A: Allocator + Copy>(
+    src: &str,
+    tokens: &[SignificantToken],
+    tok_start: usize,
+    tok_end: usize,
+    byte_start: usize,
+    byte_end: usize,
+    depth: usize,
+    alloc: A,
+) -> Result<String<A>, CodemodError> {
+    let mut sub_edits: Vec<SpanEdit<A>, A> = Vec::new_in(alloc);
+    if depth < MAX_MIGRATE_DEPTH {
+        find_migrate_using_alloc_edits_depth(
+            src,
+            tokens,
+            tok_start,
+            tok_end,
+            depth + 1,
+            &mut sub_edits,
+            alloc,
+        )?;
+    }
+    if sub_edits.is_empty() {
+        return Ok(String::try_from_str_in(src.get(byte_start..byte_end).unwrap_or(""), alloc)?);
+    }
+    let mut out = String::new_in(alloc);
+    let mut cursor = byte_start;
+    for edit in sub_edits.as_slice() {
+        if edit.byte_start < cursor || edit.byte_end > byte_end {
+            return Err(CodemodError::InvalidSpanEdit {
+                byte_start: edit.byte_start,
+                byte_end: edit.byte_end,
+            });
+        }
+        if let Some(gap) = src.get(cursor..edit.byte_start) {
+            out.try_push_str(gap)?;
+        }
+        out.try_push_str(edit.replacement.as_str())?;
+        cursor = edit.byte_end;
+    }
+    if let Some(tail) = src.get(cursor..byte_end) {
+        out.try_push_str(tail)?;
+    }
+    Ok(out)
+}
+
+fn find_migrate_using_alloc_edits<A: Allocator + Copy>(
+    src: &str,
+    tokens: &[SignificantToken],
+    start_idx: usize,
+    end_idx: usize,
+    edits: &mut Vec<SpanEdit<A>, A>,
+    alloc: A,
+) -> Result<(), CodemodError> {
+    find_migrate_using_alloc_edits_depth(src, tokens, start_idx, end_idx, 0, edits, alloc)
+}
+
+fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
+    src: &str,
+    tokens: &[SignificantToken],
+    start_idx: usize,
+    end_idx: usize,
+    depth: usize,
+    edits: &mut Vec<SpanEdit<A>, A>,
+    alloc: A,
+) -> Result<(), CodemodError> {
+    let clamped_end = end_idx.min(tokens.len());
+    let mut i = start_idx;
+    while i < clamped_end {
+        let tok = tokens[i];
+        if tok.in_attr {
+            i += 1;
+            continue;
+        }
+
+        // 1. Associated `::new_in(alloc)` / `::with_capacity_in(cap, alloc)` / `::from_str_in(...)`
+        if i + 3 < clamped_end
+            && is_double_colon(tokens, i)
+            && is_ident_tok(tokens[i + 2].kind)
+            && tokens[i + 3].kind == TokenKind::OpenParen
+            && tokens[i + 3].has_matching_close()
+            && tokens[i + 3].matching_close < clamped_end
+            && let Some(rule) = lookup_call_in(ASSOC_IN_REWRITES, tokens[i + 2].text(src))
+        {
+            let open_idx = i + 3;
+            let close_idx = tokens[open_idx].matching_close;
+            let args = split_delimited_args(tokens, open_idx, alloc)?;
+            if args.len() >= rule.min_args {
+                let mut repl = String::new_in(alloc);
+                repl.try_push_str("::")?;
+                repl.try_push_str(rule.canonical)?;
+                repl.try_push('(')?;
+                let kept_count = args.len() - 1;
+                for (arg_i, arg) in args.as_slice()[..kept_count].iter().enumerate() {
+                    if arg_i > 0 {
+                        repl.try_push_str(", ")?;
+                    }
+                    let rewritten = rewrite_migrate_subrange(
+                        src,
+                        tokens,
+                        arg.tok_start,
+                        arg.tok_end,
+                        arg.byte_start,
+                        arg.byte_end,
+                        depth,
+                        alloc,
+                    )?;
+                    repl.try_push_str(rewritten.as_str())?;
+                }
+                repl.try_push(')')?;
+                edits
+                    .try_push(SpanEdit {
+                        byte_start: tokens[i].start,
+                        byte_end: tokens[close_idx].end,
+                        replacement: repl,
+                    })
+                    .map_err(|r| r.why)?;
+                i = close_idx + 1;
+                continue;
+            }
+        }
+
+        // 2. Method `.push_in(x, alloc)` / `.reserve_in(n, alloc)` / `.insert_in(k, v, alloc)`
+        if i + 2 < clamped_end
+            && tokens[i].kind == TokenKind::Dot
+            && is_ident_tok(tokens[i + 1].kind)
+            && tokens[i + 2].kind == TokenKind::OpenParen
+            && tokens[i + 2].has_matching_close()
+            && tokens[i + 2].matching_close < clamped_end
+            && let Some(rule) = lookup_call_in(METHOD_IN_REWRITES, tokens[i + 1].text(src))
+        {
+            let open_idx = i + 2;
+            let close_idx = tokens[open_idx].matching_close;
+            let args = split_delimited_args(tokens, open_idx, alloc)?;
+            if args.len() >= rule.min_args {
+                let mut repl = String::new_in(alloc);
+                repl.try_push('.')?;
+                repl.try_push_str(rule.canonical)?;
+                repl.try_push('(')?;
+                let kept_count = args.len() - 1;
+                for (arg_i, arg) in args.as_slice()[..kept_count].iter().enumerate() {
+                    if arg_i > 0 {
+                        repl.try_push_str(", ")?;
+                    }
+                    let rewritten = rewrite_migrate_subrange(
+                        src,
+                        tokens,
+                        arg.tok_start,
+                        arg.tok_end,
+                        arg.byte_start,
+                        arg.byte_end,
+                        depth,
+                        alloc,
+                    )?;
+                    repl.try_push_str(rewritten.as_str())?;
+                }
+                repl.try_push(')')?;
+                edits
+                    .try_push(SpanEdit {
+                        byte_start: tokens[i].start,
+                        byte_end: tokens[close_idx].end,
+                        replacement: repl,
+                    })
+                    .map_err(|r| r.why)?;
+                i = close_idx + 1;
+                continue;
+            }
+        }
+
+        // 3. Legacy container type names (`AVec<'_, T>`, `FrameMap<'a, K, V>`, `HashMap<K, V, A>`, ...)
+        if is_ident_tok(tok.kind)
+            && let Some(spec) = lookup_legacy_type(tok.text(src))
+        {
+            let preceded_by_dot = i > start_idx && tokens[i - 1].kind == TokenKind::Dot;
+            let preceded_by_decl = i > start_idx
+                && is_ident_tok(tokens[i - 1].kind)
+                && is_decl_keyword(tokens[i - 1].text(src));
+            if !preceded_by_dot && !preceded_by_decl {
+                // Check for turbofish `::<...>` or generic `<...>`.
+                let (turbofish, lt_opt) = if i + 3 < clamped_end
+                    && is_double_colon(tokens, i + 1)
+                    && tokens[i + 3].kind == TokenKind::Lt
+                {
+                    (true, Some(i + 3))
+                } else if i + 1 < clamped_end && tokens[i + 1].kind == TokenKind::Lt {
+                    (false, Some(i + 1))
+                } else {
+                    (false, None)
+                };
+
+                if let Some(lt_idx) = lt_opt
+                    && let Some(gt_idx) = find_matching_gt(tokens, lt_idx, clamped_end)
+                {
+                    let gen_args =
+                        split_top_level_commas(tokens, lt_idx + 1, gt_idx, true, alloc)?;
+                    // Strip leading lifetime parameters (`'a`, `'_`, `'id`).
+                    let mut first_type_idx = 0usize;
+                    while first_type_idx < gen_args.len()
+                        && is_lifetime_arg(tokens, gen_args[first_type_idx])
+                    {
+                        first_type_idx += 1;
+                    }
+                    let remaining = &gen_args.as_slice()[first_type_idx..];
+                    let keep_len = match spec.max_type_args {
+                        Some(max_n) => remaining.len().min(max_n),
+                        None => remaining.len(),
+                    };
+
+                    let mut repl = String::new_in(alloc);
+                    repl.try_push_str(spec.canonical)?;
+                    if keep_len > 0 {
+                        if turbofish {
+                            repl.try_push_str("::")?;
+                        }
+                        repl.try_push('<')?;
+                        for (arg_i, arg) in remaining[..keep_len].iter().enumerate() {
+                            if arg_i > 0 {
+                                repl.try_push_str(", ")?;
+                            }
+                            let rewritten = rewrite_migrate_subrange(
+                                src,
+                                tokens,
+                                arg.tok_start,
+                                arg.tok_end,
+                                arg.byte_start,
+                                arg.byte_end,
+                                depth,
+                                alloc,
+                            )?;
+                            repl.try_push_str(rewritten.as_str())?;
+                        }
+                        repl.try_push('>')?;
+                    }
+                    edits
+                        .try_push(SpanEdit {
+                            byte_start: tok.start,
+                            byte_end: tokens[gt_idx].end,
+                            replacement: repl,
+                        })
+                        .map_err(|r| r.why)?;
+                    i = gt_idx + 1;
+                    continue;
+                }
+
+                // Bare type identifier (e.g., `use blaze_own::AVec;`, `AString`, `AVec::new_in(alloc)`).
+                let repl = String::try_from_str_in(spec.canonical, alloc)?;
+                edits
+                    .try_push(SpanEdit {
+                        byte_start: tok.start,
+                        byte_end: tok.end,
+                        replacement: repl,
+                    })
+                    .map_err(|r| r.why)?;
+                i += 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Formatting & line-slicing helpers
 // ---------------------------------------------------------------------------
 
@@ -2527,5 +3011,104 @@ fn paths() {
             splice_borrowed_edits("0123456789", &bad, a),
             Err(CodemodError::InvalidSpanEdit { byte_start: 3, byte_end: 7 })
         );
+    }
+
+    #[test]
+    fn builtin_migrate_using_alloc_rewrites_types_and_calls_deterministically() {
+        let a = heap();
+        assert_eq!(BuiltinRule::parse("migrate-using-alloc"), Some(BuiltinRule::MigrateUsingAlloc));
+        assert_eq!(BuiltinRule::MigrateUsingAlloc.name(), "migrate-using-alloc");
+        assert_eq!(builtin_rule("migrate-using-alloc"), Ok(RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc)));
+        assert_eq!(builtin_rule("nonexistent"), Err(CodemodError::UnknownBuiltinRule));
+
+        let src = r#"//! Keep comments untouched: AVec<'_, u32>, FrameMap<'a, K, V>, ::new_in(alloc)
+#[doc = "AVec<'_, u8> in attr stays verbatim"]
+use blaze_own::{AVec, AString, ABox, ADeque, ABTreeMap, ABTreeSet};
+use blaze_hash::{HashMap, IndexMap, ByHash, FrameMap, UnmanagedMap};
+
+struct State {
+    items: AVec<'_, ABox<'_, AString<'_>>>,
+    bytes: BVec<u8>,
+    frame_items: FrameVec<'a, u32>,
+    unmanaged_items: UnmanagedVec<'id, u64>,
+    label: FrameString<'a>,
+    unmanaged_label: UnmanagedString<'id>,
+    boxed_b: BBox<u32>,
+    frame_box: FrameBox<'a, u32>,
+    queue: ADeque<'_, u32>,
+    ordered_tree: ABTreeMap<'_, u32, AString<'_>>,
+    ordered_set: ABTreeSet<'_, u32>,
+    by_key: HashMap<AString<'_>, AVec<'_, u32>, Alloc<'_>>,
+    ordered: IndexMap<u32, u64, Alloc<'_>>,
+    by_hash: ByHash<[u8; 32], u32, Alloc<'_>>,
+    frame_map: FrameMap<'a, u32, u64, SipKey>,
+    unmanaged_map: UnmanagedMap<'id, u32, u64>,
+}
+
+fn build(alloc: Alloc<'_>) {
+    let mut v = AVec::<'_, u32>::new_in(alloc);
+    let mut s = AString::with_capacity_in(32, alloc);
+    let b = ABox::new_in(42u32, alloc);
+    v.push_in(1, alloc);
+    v.push_in(2, alloc);
+    s.push_str_in("AVec<'_, u8> inside string literal", alloc);
+    let mut nested = AVec::new_in(alloc);
+    nested.push_in(AString::from_str_in("hi", alloc), alloc);
+    let _ = (v, s, b, nested);
+}
+"#;
+
+        let rule = builtin_rule("migrate-using-alloc").expect("builtin rule");
+        validate_rule(&rule, None, a).expect("validate builtin rule");
+
+        let plan1 = apply_migrate_using_alloc_in("src/state.rs", src, a)
+            .expect("run 1 succeeds")
+            .expect("matches found");
+        let plan2 = apply_rule_to_file_in("src/state.rs", src, &rule, None, a)
+            .expect("run 2 succeeds")
+            .expect("matches found");
+        assert_eq!(plan1, plan2, "rewrite must be 100% deterministic");
+
+        let out = plan1.rewritten.as_str();
+        // Comments, attributes, and string literals are preserved verbatim.
+        assert!(out.contains("//! Keep comments untouched: AVec<'_, u32>, FrameMap<'a, K, V>, ::new_in(alloc)"));
+        assert!(out.contains("#[doc = \"AVec<'_, u8> in attr stays verbatim\"]"));
+        assert!(out.contains("\"AVec<'_, u8> inside string literal\""));
+
+        // Imports rewritten cleanly.
+        assert!(out.contains("use blaze_own::{Vec, String, Box, VecDeque, BTreeMap, BTreeSet};"));
+        assert!(out.contains("use blaze_hash::{Map, OrderMap, Map, Map, Map};"));
+
+        // Nested and flat container types rewritten cleanly.
+        assert!(out.contains("items: Vec<Box<String>>,"));
+        assert!(out.contains("bytes: Vec<u8>,"));
+        assert!(out.contains("frame_items: Vec<u32>,"));
+        assert!(out.contains("unmanaged_items: Vec<u64>,"));
+        assert!(out.contains("label: String,"));
+        assert!(out.contains("unmanaged_label: String,"));
+        assert!(out.contains("boxed_b: Box<u32>,"));
+        assert!(out.contains("frame_box: Box<u32>,"));
+        assert!(out.contains("queue: VecDeque<u32>,"));
+        assert!(out.contains("ordered_tree: BTreeMap<u32, String>,"));
+        assert!(out.contains("ordered_set: BTreeSet<u32>,"));
+        assert!(out.contains("by_key: Map<String, Vec<u32>>,"));
+        assert!(out.contains("ordered: OrderMap<u32, u64>,"));
+        assert!(out.contains("by_hash: Map<[u8; 32], u32>,"));
+        assert!(out.contains("frame_map: Map<u32, u64, SipKey>,"));
+        assert!(out.contains("unmanaged_map: Map<u32, u64>,"));
+
+        // Constructors and `*_in` methods stripped cleanly (including nested expressions).
+        assert!(out.contains("let mut v = Vec::<u32>::new();"));
+        assert!(out.contains("let mut s = String::with_capacity(32);"));
+        assert!(out.contains("let b = Box::new(42u32);"));
+        assert!(out.contains("v.push(1);"));
+        assert!(out.contains("v.push(2);"));
+        assert!(out.contains("s.push_str(\"AVec<'_, u8> inside string literal\");"));
+        assert!(out.contains("let mut nested = Vec::new();"));
+        assert!(out.contains("nested.push(String::from_str(\"hi\"));"));
+
+        // Idempotence: running `migrate-using-alloc` a second time produces zero edits.
+        let again = apply_migrate_using_alloc_in("src/state.rs", out, a).expect("second pass");
+        assert!(again.is_none(), "second pass must be a no-op (idempotent)");
     }
 }

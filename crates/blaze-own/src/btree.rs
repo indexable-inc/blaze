@@ -2966,6 +2966,296 @@ unsafe impl<T, A: Allocator> core::iter::TrustedLen for SetIntoIter<T, A> {}
 impl<T, A: Allocator> FusedIterator for SetIntoIter<T, A> {}
 
 // ---------------------------------------------------------------------------------------------
+// Zero-stored-allocator core (`RawBTree<K, V>`) for `crate::cap::BTreeMap` / `BTreeSet`
+// (Rule 30: one concept, one home — delegates 100% of balancing & splitting to `BTreeMap`).
+
+/// ZST allocator whose `deallocate` is a no-op, used solely by [`RawBTree::drop_elements_only`]
+/// to run `K`/`V` destructors in bump/arena storage without freeing individual nodes.
+#[cfg(not(blaze_stage0_rustc))]
+struct NoopDealloc;
+
+// SAFETY: `allocate` always fails; `deallocate` is a no-op for bump-owned nodes whose backing
+// arena reclaims all memory in O(1) on exit.
+#[cfg(not(blaze_stage0_rustc))]
+unsafe impl Allocator for NoopDealloc {
+    #[inline]
+    fn allocate(&self, _layout: Layout) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
+        Err(core::alloc::AllocError)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
+}
+
+/// Zero-stored-allocator B-tree core (`24 B` on 64-bit, `3 * usize`) with no `Drop` impl so
+/// [`crate::cap::BTreeMap`] stays purely `#[blaze::linear]`.
+#[cfg(not(blaze_stage0_rustc))]
+pub(crate) struct RawBTree<K, V> {
+    root: Option<Node<K, V>>,
+    height: usize,
+    len: usize,
+    _owns: PhantomData<(K, V)>,
+}
+
+#[cfg(not(blaze_stage0_rustc))]
+const _: () = assert!(mem::size_of::<RawBTree<u64, u64>>() == 3 * mem::size_of::<usize>());
+
+// SAFETY: `RawBTree` uniquely owns its nodes and `(K, V)` entries and stores no allocator.
+#[cfg(not(blaze_stage0_rustc))]
+unsafe impl<K: Send, V: Send> Send for RawBTree<K, V> {}
+// SAFETY: `&RawBTree` exposes only shared `&K` and `&V` references.
+#[cfg(not(blaze_stage0_rustc))]
+unsafe impl<K: Sync, V: Sync> Sync for RawBTree<K, V> {}
+
+#[cfg(not(blaze_stage0_rustc))]
+impl<K, V> RawBTree<K, V> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { root: None, height: 0, len: 0, _owns: PhantomData }
+    }
+
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn root_ref(&self) -> Option<NodeRef<'_, K, V>> {
+        self.root.map(|ptr| NodeRef { ptr, height: self.height, _borrow: PhantomData })
+    }
+
+    #[inline]
+    fn node_ref(&self, ptr: Node<K, V>, height: usize) -> NodeRef<'_, K, V> {
+        NodeRef { ptr, height, _borrow: PhantomData }
+    }
+
+    #[inline]
+    fn node_mut(&mut self, ptr: Node<K, V>, height: usize) -> NodeMut<'_, K, V> {
+        NodeMut { ptr, height, _borrow: PhantomData }
+    }
+
+    /// Runs `f` on a zero-cost temporary [`BTreeMap<K, V, &A>`] view of `self`, restoring
+    /// `(root, height, len)` back into `self` even if `f` unwinds.
+    #[inline]
+    fn with_map<A: Allocator, R>(&mut self, alloc: &A, f: impl FnOnce(&mut BTreeMap<K, V, &A>) -> R) -> R {
+        let map = ManuallyDrop::new(BTreeMap {
+            root: self.root.take(),
+            height: mem::take(&mut self.height),
+            len: mem::take(&mut self.len),
+            alloc: ManuallyDrop::new(alloc),
+            _owns: PhantomData,
+        });
+        let mut guard = DropGuard::new((self, map), |(raw, map)| {
+            raw.root = map.root;
+            raw.height = map.height;
+            raw.len = map.len;
+        });
+        f(&mut guard.1)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> Iter<'_, K, V> {
+        Iter { span: self.root_ref().map(SpanRef::whole), left: self.len }
+    }
+
+    #[inline]
+    pub(crate) fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        let left = self.len;
+        let span = self.root_ref().map(|r| SpanMut::new(r.first_gap(), r.last_gap()));
+        IterMut { span, left }
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> Keys<'_, K, V> {
+        Keys { inner: self.iter() }
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> Values<'_, K, V> {
+        Values { inner: self.iter() }
+    }
+
+    #[inline]
+    pub(crate) fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+        ValuesMut { inner: self.iter_mut() }
+    }
+
+    #[inline]
+    pub(crate) fn first_key_value(&self) -> Option<(&K, &V)> {
+        let gap = self.root_ref()?.first_gap();
+        Some(self.node_ref(gap.leaf, 0).leaf().key_val(0))
+    }
+
+    #[inline]
+    pub(crate) fn last_key_value(&self) -> Option<(&K, &V)> {
+        let gap = self.root_ref()?.last_gap();
+        Some(self.node_ref(gap.leaf, 0).leaf().key_val(gap.idx - 1))
+    }
+
+    #[inline]
+    pub(crate) fn pop_first_in<A: Allocator>(&mut self, alloc: &A) -> Option<(K, V)> {
+        self.with_map(alloc, |m| m.pop_first())
+    }
+
+    #[inline]
+    pub(crate) fn pop_last_in<A: Allocator>(&mut self, alloc: &A) -> Option<(K, V)> {
+        self.with_map(alloc, |m| m.pop_last())
+    }
+
+    #[inline]
+    pub(crate) fn clear_in<A: Allocator>(&mut self, alloc: &A) {
+        self.with_map(alloc, |m| m.clear());
+    }
+
+    #[inline]
+    pub(crate) fn try_clone_in<A: Allocator>(&self, alloc: &A) -> Result<Self, AllocFailure>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        let Some(root) = self.root_ref() else {
+            return Ok(Self::new());
+        };
+        let (copied, len) = clone_tree(root, alloc, &mut |k, v| Ok((k.clone(), v.clone())))?;
+        Ok(Self { root: Some(copied), height: self.height, len, _owns: PhantomData })
+    }
+
+    /// Drops every entry and frees every node in `alloc`.
+    ///
+    /// # Safety
+    /// Every node reachable from `self.root` was allocated in `alloc`.
+    #[inline]
+    pub(crate) unsafe fn free_in<A: Allocator>(self, alloc: &A) {
+        let Self { root, height, len, .. } = self;
+        // SAFETY: caller guarantees every node belongs to `alloc` and `self` is consumed once.
+        drop(unsafe { IntoIter::from_root(root, height, len, alloc) });
+    }
+
+    /// Drops every entry without freeing nodes (for O(1) bulk-reclaimed bump arenas).
+    /// Compiles to 0 instructions when `!core::mem::needs_drop::<(K, V)>()`.
+    #[inline]
+    pub(crate) fn drop_elements_only(self) {
+        if !mem::needs_drop::<(K, V)>() {
+            return;
+        }
+        let Self { root, height, len, .. } = self;
+        // SAFETY: `NoopDealloc::deallocate` is a no-op; `IntoIter` drops every initialized `(K, V)`
+        // once without freeing arena-owned node memory.
+        drop(unsafe { IntoIter::from_root(root, height, len, NoopDealloc) });
+    }
+}
+
+#[cfg(not(blaze_stage0_rustc))]
+impl<K: Ord, V> RawBTree<K, V> {
+    #[inline]
+    fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<At<K, V>>
+    where
+        K: Borrow<Q>,
+    {
+        self.root_ref()?.search(key).ok()
+    }
+
+    #[inline]
+    pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let at = self.find(key)?;
+        Some(self.node_ref(at.node, at.height).leaf().val_ref(at.idx))
+    }
+
+    #[inline]
+    pub(crate) fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        let at = self.find(key)?;
+        Some(self.node_ref(at.node, at.height).leaf().key_val(at.idx))
+    }
+
+    #[inline]
+    pub(crate) fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let at = self.find(key)?;
+        Some(self.node_mut(at.node, at.height).into_leaf_mut().val_mut(at.idx))
+    }
+
+    #[inline]
+    pub(crate) fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.find(key).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn try_insert_in<A: Allocator>(
+        &mut self,
+        alloc: &A,
+        key: K,
+        value: V,
+    ) -> Result<Option<V>, Refused<(K, V)>> {
+        self.with_map(alloc, |m| m.try_insert(key, value))
+    }
+
+    #[inline]
+    pub(crate) fn remove_entry_in<Q: Ord + ?Sized, A: Allocator>(
+        &mut self,
+        alloc: &A,
+        key: &Q,
+    ) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+    {
+        self.with_map(alloc, |m| m.remove_entry(key))
+    }
+
+    #[inline]
+    pub(crate) fn retain_in<A: Allocator>(&mut self, alloc: &A, keep: impl FnMut(&K, &mut V) -> bool) {
+        self.with_map(alloc, |m| m.retain(keep));
+    }
+
+    pub(crate) fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: R) -> Range<'_, K, V>
+    where
+        K: Borrow<Q>,
+    {
+        let (start, end) = (range.start_bound(), range.end_bound());
+        if let (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) =
+            (start, end)
+        {
+            match s.cmp(e) {
+                Ordering::Greater => panic!("blaze_own::cap::BTreeMap::range: start > end"),
+                Ordering::Equal if matches!((start, end), (Bound::Excluded(_), Bound::Excluded(_))) => {
+                    panic!("blaze_own::cap::BTreeMap::range: excluded equal bounds")
+                }
+                Ordering::Less | Ordering::Equal => {}
+            }
+        }
+        let span = self.root_ref().map(|root| {
+            let front = match start {
+                Bound::Included(s) => root.seek(s, false),
+                Bound::Excluded(s) => root.seek(s, true),
+                Bound::Unbounded => root.first_gap(),
+            };
+            let back = match end {
+                Bound::Included(e) => root.seek(e, true),
+                Bound::Excluded(e) => root.seek(e, false),
+                Bound::Unbounded => root.last_gap(),
+            };
+            SpanRef::new(front, back)
+        });
+        Range { span }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The shape's invariants, for the tests.
 
 #[cfg(test)]
