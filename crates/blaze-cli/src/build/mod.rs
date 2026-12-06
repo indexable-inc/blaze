@@ -1057,8 +1057,15 @@ fn export_program<'f>(
             (ckpt_res, io_res)
         };
         drop(codes);
-        ckpt_res?;
-        io_res?
+        match (ckpt_res, io_res) {
+            (Ok(()), Ok(written)) => written,
+            (Err(err), Ok(_)) => return Err(err),
+            (Ok(()), Err(err)) => return Err(err),
+            (Err(ckpt_err), Err(io_err)) => {
+                bstd::error::ignored(io_err, Ignore::AfterFailure);
+                return Err(ckpt_err);
+            }
+        }
     } else {
         if need_final_checkpoint {
             checkpoint_export_roots(
