@@ -3,8 +3,8 @@
  * pushed into one vertex buffer through this, in TypeScript, at start.
  *
  * A vertex is 32 bytes: position (3 x f32), normal (4 x snorm8), colour (4 x unorm8: sRGB, alpha is a baked shade),
- * aux (4 x uint8: bone, material, material parameter, outline id) and uv (2 x f32). What the fields mean to the
- * shader is in shaders.wgsl.ts. The outline id is what the ink pass draws lines between: each part gets its own
+ * aux (4 x uint8: bone, material with the thing's `WHO` in its top three bits, material parameter, outline id) and
+ * uv (2 x f32). What the fields mean to the shader is in shaders.wgsl.ts. The outline id is what the ink pass draws lines between: each part gets its own
  * (1..127 a full line, 128..254 a thin one, 0 none), so two planks side by side are two drawn planks.
  */
 import { type M4, type V3, TAU, add, cross, ident, mul, mulS, norm, sub, xdir, xform } from './math';
@@ -46,7 +46,18 @@ export const MAT = {
 	glass: 16,
 } as const;
 
-export type Opt = { col?: V3; ao?: number; mat?: number; param?: number; thin?: boolean; noline?: boolean; bone?: number };
+/**
+ * The things that can be pointed at and pressed, each one identity over all its parts (the top three bits of aux.y):
+ * the robot is every part on a robot bone, the fox every part on a fox bone, the terminal its box, screen and
+ * keyboard, the firebox its door (ring, glass, bolts, hinge, handle), the dial the day dial's gauge. The scene pass
+ * writes it to the mark target, so what the pointer is over is read from the picture (Engine.pick), and the hovered
+ * one's whole silhouette is drawn again for its outline (Engine `sel`). 0 is nothing.
+ */
+export const WHO = { robot: 1, fox: 2, terminal: 3, firebox: 4, dial: 5 } as const;
+export type Who = keyof typeof WHO;
+export const WHO_NAMES = Object.keys(WHO) as Who[];
+
+export type Opt = { col?: V3; ao?: number; mat?: number; param?: number; thin?: boolean; noline?: boolean; bone?: number; who?: number };
 
 export class Mesh {
 	private buf = new ArrayBuffer(STRIDE * 65536);
@@ -65,6 +76,7 @@ export class Mesh {
 	bone = 0;
 	thin = false;
 	noline = false;
+	who = 0;
 	private id = 1;
 	private held = 0;
 	private seq = 0;
@@ -78,7 +90,7 @@ export class Mesh {
 	}
 	/** Runs `fn` with these settings, then puts the old ones back. */
 	with(o: Opt, fn: () => void) {
-		const keep = { col: this.col, ao: this.ao, mat: this.mat, param: this.param, thin: this.thin, noline: this.noline, bone: this.bone };
+		const keep = { col: this.col, ao: this.ao, mat: this.mat, param: this.param, thin: this.thin, noline: this.noline, bone: this.bone, who: this.who };
 		this.set(o);
 		fn();
 		this.set(keep);
@@ -91,6 +103,7 @@ export class Mesh {
 		if (o.thin !== undefined) this.thin = o.thin;
 		if (o.noline !== undefined) this.noline = o.noline;
 		if (o.bone !== undefined) this.bone = o.bone;
+		if (o.who !== undefined) this.who = o.who;
 	}
 	/** Everything `fn` adds is one drawn part: no ink lines between its pieces (creases still draw). */
 	group(fn: () => void) {
@@ -139,7 +152,7 @@ export class Mesh {
 		this.u8[o + 18] = Math.round(Math.min(1, Math.max(0, col[2])) * 255);
 		this.u8[o + 19] = Math.round(Math.min(1, Math.max(0, this.ao * shade)) * 255);
 		this.u8[o + 20] = this.bone;
-		this.u8[o + 21] = this.mat;
+		this.u8[o + 21] = this.mat | (this.who << 5);
 		this.u8[o + 22] = this.param;
 		this.u8[o + 23] = this.outline();
 		this.f32[f + 6] = u;

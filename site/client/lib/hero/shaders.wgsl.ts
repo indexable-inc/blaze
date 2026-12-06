@@ -44,8 +44,8 @@ struct G {
   res: vec4f,        // internal width, height, and their inverses
   misc: vec4f,       // x: screen scroll, y: typing 0..1, z: shadow texel (world), w: focus band
   shade: vec4f,      // x: device pixels to an art pixel, y: light shafts 0..1, zw: the picture's slide when enlarged, device pixels
-  hover: vec4f,      // the thing under the pointer: its middle, w: 1 when there is one
-  hoverR: vec4f,     // its half-sizes along x, y, z  (w: how many of the rain's petals have fallen, 0..1)
+  hover: vec4f,      // x: the thing under the pointer, its WHO (mesh.ts), 0 for nothing; y: 1 the check's plant; z: 1 no ink (Engine.inkOff); w spare
+  hoverR: vec4f,     // x, y, z spare; w: how many of the rain's petals have fallen, 0..1
   fire: vec4f,       // the firebox door, for the heat above it; w: 1 while the scene is drawn as the water mirrors it
   wx: vec4f,         // weather: rain falling, wetness, how full the hollows are, fog and mist (each 0..1)
   wx2: vec4f,        // x: mist lifting, y: how far the cloud shadows have slid, z: cloud cover, w: 1 if water mirrors
@@ -418,7 +418,7 @@ struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32, sheen: f32 };
 // A hung wire (material 14) swings most at its middle: uv.x is the way along it, aux.z its length in decimetres.
 // The gust takes it as it takes the crowns, each stretch as the front reaches it; in the lull it hangs nearly still.
 fn hung(v: SIn) -> vec3f {
-  if (v.aux.y != 14u) { return vec3f(0.0); }
+  if ((v.aux.y & 31u) != 14u) { return vec3f(0.0); }
   let k = sin(3.14159 * clamp(v.uv.x / (f32(v.aux.z) * 0.1), 0.0, 1.0));
   return vec3f(g.wind.x, -0.25, g.wind.y) * k * (0.01 + 0.05 * gustCrown(v.pos)) * min(g.wind.z, 1.8);
 }
@@ -554,10 +554,19 @@ struct FOut { @location(0) col: vec4f, @location(1) mark: vec4f };
   o.nrm = (m * vec4f(v.nrm.xyz, 0.0)).xyz;
   o.col = v.col;
   o.uv = v.uv;
-  o.aux = v.aux;
+  // (aux.y's top three bits are the thing's WHO, mesh.ts: the fragment gets the material alone, and the WHO rides
+  // above the outline id in aux.w, 256 a step, to the mark target.)
+  o.aux = vec4u(v.aux.x, v.aux.y & 31u, v.aux.z, v.aux.w + 256u * (v.aux.y >> 5u));
   o.clip = clipOf(w.xyz);
   return o;
 }
+// The selection pass (engine.ts, sel): the thing under the pointer alone and whole, nothing in front of it, so its
+// outline goes round all of it, the parts behind grass or a neighbour too. Every other vertex is put off the picture.
+@vertex fn selV(v: SIn) -> @builtin(position) vec4f {
+  if (f32(v.aux.y >> 5u) != g.hover.x) { return vec4f(2.0, 2.0, 2.0, 1.0); }
+  return clipOf((g.bones[v.aux.x] * vec4f(v.pos + hung(v), 1.0)).xyz);
+}
+@fragment fn selF() -> @location(0) vec4f { return vec4f(1.0); }
 
 fn shadowAt(wpos: vec3f, n: vec3f) -> f32 {
   let tex = g.misc.z;
@@ -638,7 +647,9 @@ fn encode(c: vec3f) -> vec3f {
   return pow(clamp(x, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
 }
 fn markOf(n: vec3f, id: u32, spare: f32) -> vec4f {
-  return vec4f(dot(n, g.camRight.xyz) * 0.5 + 0.5, dot(n, g.camUp.xyz) * 0.5 + 0.5, spare, f32(id) / 255.0);
+  // (w: the outline id plus 256 times the WHO, whole numbers: the target is rgba16float, exact to 2048. compose
+  // takes them apart: idOf, whoOf.)
+  return vec4f(dot(n, g.camRight.xyz) * 0.5 + 0.5, dot(n, g.camUp.xyz) * 0.5 + 0.5, spare, f32(id));
 }
 
 // Standing water: dark, a strip of sky across it, rings where drops fall (a few always, many in rain), and every
@@ -1843,6 +1854,8 @@ ${FULL}
 @group(1) @binding(2) var depthT: texture_depth_2d;
 // The scene as standing water mirrors it (alpha 0 where it mirrors the open sky).
 @group(1) @binding(3) var mirT: texture_2d<f32>;
+// The thing under the pointer drawn alone (the selection pass): 1 where any of it is, in front of things or not.
+@group(1) @binding(4) var selT: texture_2d<f32>;
 
 const NPAL = ${PALETTE.length};
 const PAL = array<vec3f, NPAL>(${palWgsl});
@@ -1907,11 +1920,10 @@ fn ripple(p: vec2f) -> vec4f {
   let sy = -dot(push, normalize(g.camUp.xz));
   return vec4f(clamp(vec2f(sx, sy), vec2f(-3.0), vec2f(3.0)), crest, speck);
 }
-// Whether a surface point belongs to the thing under the pointer: inside its box, and not a blade of grass.
-fn heldBy(wp: vec3f, soft: bool, d: f32) -> bool {
-  let q = wp - g.hover.xyz;
-  return !soft && d < 0.9999 && all(abs(q) < g.hoverR.xyz);
-}
+// A mark's outline id (1..127 a full line, 128..254 a thin one, 0 none) and its thing's WHO (mesh.ts; 0 nothing).
+fn idOf(m: vec4f) -> f32 { return m.w - 256.0 * floor(m.w / 256.0); }
+fn whoOf(m: vec4f) -> f32 { return floor(m.w / 256.0); }
+const INK_SEL = vec3f(0.984, 0.949, 0.812);
 
 @fragment fn composeF(i: FV) -> @location(0) vec4f {
   let size = vec2i(textureDimensions(colT));
@@ -1930,7 +1942,7 @@ fn heldBy(wp: vec3f, soft: bool, d: f32) -> bool {
   let range = g.camFwd.w * 2.0;
   let n = m.xy * 2.0 - 1.0;
   let soft = m.z > 0.5;
-  let id = m.w * 255.0;
+  let id = idOf(m);
   var line = 0.0;
   var hi = 0.0;
   let sunV = vec2f(dot(g.sunDir.xyz, g.camRight.xyz), dot(g.sunDir.xyz, g.camUp.xyz));
@@ -1939,13 +1951,16 @@ fn heldBy(wp: vec3f, soft: bool, d: f32) -> bool {
     let q = clamp(px + offs[k], vec2i(0), size - 1);
     let mq = textureLoad(markT, q, 0);
     let far = (dAt(q) - d) * range;
-    let idq = mq.w * 255.0;
+    let idq = idOf(mq);
     if (soft) {
       if (far > 0.5) { line = max(line, 0.55); }
     } else if (id > 0.5) {
       let w = select(1.0, 0.6, id > 127.5);
       if (far > 0.14) { line = max(line, w); }
-      else if (far > -0.14 && abs(idq - id) > 0.5 && id > idq && mq.z < 0.5) { line = max(line, w * 0.8); }
+      // Where two parts meet, the line goes on the one in front, as the depth step's does, so it stays on one side
+      // as a limb swings across the body (by which id is the larger it went on either side, and jumped, or doubled,
+      // as the gap crossed 0.14). Only where they are level (they cross, or lie flat on one another) does the id say.
+      else if (far > -0.14 && abs(idq - id) > 0.5 && mq.z < 0.5 && (far > 0.01 || (far > -0.01 && id > idq))) { line = max(line, w * 0.8); }
       else if (abs(idq - id) < 0.5) {
         let nq = mq.xy * 2.0 - 1.0;
         let dn = nq - n;
@@ -1953,6 +1968,8 @@ fn heldBy(wp: vec3f, soft: bool, d: f32) -> bool {
       }
     }
   }
+  // (Engine.inkOff, for hero-shot --burst --ink: the picture without its lines, to tell the lines' own flicker.)
+  if (g.hover.z > 0.5) { line = 0.0; hi = 0.0; }
   var rgb = c.rgb;
   rgb = mix(rgb, rgb * 1.18 + vec3f(0.035, 0.03, 0.01), hi * (1.0 - line));
   rgb = mix(rgb, rgb * vec3f(0.36, 0.34, 0.46), line);
@@ -2083,17 +2100,25 @@ fn heldBy(wp: vec3f, soft: bool, d: f32) -> bool {
   // A drop's crown and its rebound on mirroring water: bright by the sky, gold by the fire.
   rgb += (g.skyCol.rgb * 1.3 + g.sunCol.rgb * 0.2 + glow * 0.4 + vec3f(0.015)) * splash;
   rgb += (g.skyCol.rgb * 0.75 + g.sunCol.rgb * 0.15 + glow * 0.22 + vec3f(0.03)) * crest;
-  // The thing under the pointer: a pale line round it.
-  if (g.hover.w > 0.5) {
-    let own = heldBy(wp, soft, d);
-    var edge = false;
-    for (var k = 0; k < 4; k++) {
-      let q = clamp(px + offs[k], vec2i(0), size - 1);
-      let dq = dAt(q);
-      let mq = textureLoad(markT, q, 0);
-      if (heldBy(worldAt(q, size, (dq - 0.5) * range), mq.z > 0.5, dq) && dq < d + 0.2 / range) { edge = true; }
+  // The thing under the pointer (g.hover.x, its WHO): a pale line on the ring of pixels just outside the whole of it
+  // (selT), solid where the part inside the ring is seen and dotted where it is behind something; what of it is
+  // hidden shows through faintly. Nothing else is touched: the line is the thing's own silhouette, never a box's.
+  let H = g.hover.x;
+  if (H > 0.5) {
+    // (The plant of scripts/hero-select-check.ts: the selection read two art pixels over, so the line sits off the thing.)
+    let sp = clamp(px + select(vec2i(0), vec2i(2, 1), g.hover.y > 0.5), vec2i(0), size - 1);
+    if (textureLoad(selT, sp, 0).r < 0.5) {
+      var touch = 0.0;
+      for (var k = 0; k < 4; k++) {
+        let q = clamp(sp + offs[k], vec2i(0), size - 1);
+        if (textureLoad(selT, q, 0).r > 0.5) { touch = max(touch, select(0.5, 1.0, abs(whoOf(textureLoad(markT, q, 0)) - H) < 0.5)); }
+      }
+      // (The dots on the world's grid, as the dither is: they go with the thing when the camera steps.)
+      let dot2 = ((px.x + i32(g.camUp.w) + px.y + i32(g.camPos.w)) & 1) == 0;
+      if (touch > 0.75 || (touch > 0.0 && dot2)) { return vec4f(nearestPal(INK_SEL), 0.0); }
+    } else if (abs(whoOf(m) - H) > 0.5) {
+      rgb = mix(rgb, INK_SEL, 0.22);
     }
-    if (!own && edge) { return vec4f(nearestPal(vec3f(0.984, 0.949, 0.812)), 0.0); }
   }
   // The quiet side: what is left of the light there is pressed down, and its colour thinned. Nothing in it is bright,
   // and a flash lifts it only a little.

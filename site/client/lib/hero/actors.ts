@@ -6,14 +6,14 @@
  */
 import { BONE, C, GLASS } from './world';
 import { type V3, TAU, add, chain, hex, rotX, rotY, rotZ, translate } from './math';
-import { MAT, type Mesh } from './mesh';
+import { MAT, type Mesh, WHO } from './mesh';
 import { ABONE, FX, RB, TAIL_LINK, TAIL_THICK } from './rig';
 
 export const RIG = { birds: [] as { at: V3; yaw: number }[] };
 
 export function buildActors(mb: Mesh, perches: { at: V3; yaw: number }[]) {
-	robot(mb);
-	fox(mb);
+	mb.with({ who: WHO.robot }, () => robot(mb));
+	mb.with({ who: WHO.fox }, () => fox(mb));
 	perches.slice(0, 2).forEach((p, i) => bird(mb, p.at, p.yaw, i === 0 ? BONE.birdA : BONE.birdB, i === 0 ? BONE.birdAHead : BONE.birdBHead));
 	RIG.birds = perches.slice(0, 2);
 }
@@ -51,16 +51,18 @@ function robot(mb: Mesh) {
 		});
 	});
 	// ---- arms: a ball at the shoulder, a short upper arm; a forearm with a mitten ----
+	// (The upper arm, the elbow and the forearm are one drawn part over two bones: the elbow's ball goes into the
+	// upper arm, and an ink line where they cross was a zigzag that changed shape at every bend.)
 	for (const [upper, fore] of [[ABONE.robotArmL, ABONE.robotForeL], [ABONE.robotArmR, ABONE.robotForeR]] as const) {
-		mb.with({ bone: upper }, () => {
-			mb.blob([0.085, 0.085, 0.085], () => 1, { col: dark, rings: 5, seg: 8 });
-			mb.rod([0, -0.03, 0], [0, -RB.upper, 0], 0.062, 0.058, 8, { col: shell });
-		});
-		mb.with({ bone: fore }, () => {
-			mb.group(() => {
+		mb.with({ bone: upper }, () => mb.blob([0.085, 0.085, 0.085], () => 1, { col: dark, rings: 5, seg: 8 }));
+		mb.group(() => {
+			mb.with({ bone: upper }, () => mb.rod([0, -0.03, 0], [0, -RB.upper, 0], 0.062, 0.058, 8, { col: shell }));
+			mb.with({ bone: fore }, () => {
 				mb.blob([0.064, 0.064, 0.064], () => 1, { col: shell, rings: 4, seg: 8 });
 				mb.rod([0, 0, 0], [0, -RB.fore + 0.07, 0], 0.057, 0.052, 8, { col: shell });
 			});
+		});
+		mb.with({ bone: fore }, () => {
 			mb.at(translate(0.008, -RB.fore + 0.02, 0), () => mb.blob([0.074, 0.086, 0.066], () => 1, { col: dark, rings: 5, seg: 8 }));
 		});
 	}

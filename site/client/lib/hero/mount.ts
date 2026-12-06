@@ -16,6 +16,7 @@
 import { type Frame, type Hdr, type View, cameraAxes, Engine } from './engine';
 import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
+import { WHO, type Who } from './mesh';
 import { buildModel } from './scene';
 import { type Env, type Spell, CLOUD_PACE, ambient, envAt, weatherAt } from './sky';
 import { type Input, CLICKS, REST, STILL_TIME, at, canStart, holdFire } from './story';
@@ -104,8 +105,11 @@ const artPxFor = (dpr: number, phone: boolean) => Math.max(2, Math.round(dpr * (
 
 export type Handle = { stop(): void };
 
-/** What can be pointed at and pressed: its middle and its half-sizes along x, y and z. */
-type Spot = { who: 'terminal' | 'fox' | 'robot' | 'firebox' | 'dial'; at: V3; half: V3 };
+/**
+ * What can be pointed at and pressed, and where its middle is (for the sound of a press and a still's `follow`). Which
+ * one the pointer is over is read from the picture (Engine.pick: each pixel's WHO), never from these places.
+ */
+type Spot = { who: Who; at: V3 };
 /**
  * Where those things are now: the terminal and the firebox stand still; the robot's and the fox's middles are the
  * story's to say (`CLICKS`, which it keeps at where they stand).
@@ -140,12 +144,12 @@ function wade(frame: Frame, t: number, pool: number) {
 function spots(): Spot[] {
 	const of = (who: 'robot' | 'fox', rest: V3): V3 => CLICKS.find((c) => c.who === who)?.at ?? rest;
 	return [
-		{ who: 'robot', at: of('robot', [ROBOT[0], FLOOR + 0.7, ROBOT[2]]), half: [0.46, 0.78, 0.46] },
-		{ who: 'fox', at: of('fox', [FOX[0], FLOOR + 0.4, FOX[2]]), half: [0.5, 0.52, 0.5] },
-		{ who: 'terminal', at: [DESK[0], FLOOR + 0.83, DESK[2] - 0.14], half: [0.39, 0.39, 0.27] },
-		{ who: 'firebox', at: [PLACES.door[0], PLACES.door[1] + 0.12, PLACES.door[2] - 0.075], half: [0.84, 0.84, 0.045] },
+		{ who: 'robot', at: of('robot', [ROBOT[0], FLOOR + 0.7, ROBOT[2]]) },
+		{ who: 'fox', at: of('fox', [FOX[0], FLOOR + 0.4, FOX[2]]) },
+		{ who: 'terminal', at: [DESK[0], FLOOR + 0.83, DESK[2] - 0.14] },
+		{ who: 'firebox', at: [PLACES.door[0], PLACES.door[1] + 0.12, PLACES.door[2] - 0.075] },
 		// The day dial: one of the firebox's gauges, whose needle tells the hour. To look at, not to press.
-		{ who: 'dial', at: PLACES.needles[DAY_DIAL], half: [0.24, 0.24, 0.09] },
+		{ who: 'dial', at: PLACES.needles[DAY_DIAL] },
 	];
 }
 /**
@@ -245,13 +249,16 @@ export function mount(figure: HTMLElement): Handle {
 			const p = add(view.centre, add(mulS(right, (x - mx) * view.upp), mulS(up, -(y - my) * view.upp)));
 			return add(p, mulS(fwd, (height - p[1]) / fwd[1]));
 		};
-		// The thing under a point of the canvas: the first whose box the ray from the eye passes through.
-		const pressable = (x: number, y: number): Spot | undefined =>
-			spots().find((c) => {
-				const s = toWorld(x, y, c.at[1]);
-				return Math.abs(s[0] - c.at[0]) < c.half[0] + 0.12 && Math.abs(s[2] - c.at[2]) < Math.max(c.half[2], 0.3) + 0.12;
-			});
-		let over: Spot['who'] | null = null;
+		// The thing under a point of the page (client pixels): what the next frame draws there (Engine.pick), so the
+		// thing pressed is the thing outlined. `pickN` drops an answer that a newer move or a leave has overtaken.
+		const WHO_OF = Object.fromEntries(Object.entries(WHO).map(([k, v]) => [v, k as Who])) as Record<number, Who>;
+		let pickN = 0;
+		const pressable = (clientX: number, clientY: number): Promise<{ who: Who | null; n: number }> => {
+			const cb = canvas.getBoundingClientRect();
+			const n = ++pickN;
+			return engine.pick(((clientX - cb.left) * canvas.width) / cb.width, ((clientY - cb.top) * canvas.height) / cb.height).then((w) => ({ who: WHO_OF[w] ?? null, n }));
+		};
+		let over: Who | null = null;
 		const calm = calmer();
 		const onMove = (e: PointerEvent) => {
 			const cb = canvas.getBoundingClientRect();
@@ -259,11 +266,16 @@ export function mount(figure: HTMLElement): Handle {
 			target.y = clamp(((e.clientY - cb.top) / cb.height) * 2 - 1, -1, 1);
 			target.on = true;
 			input.pointer = toWorld(e.clientX - cb.left, e.clientY - cb.top, 0.3);
-			over = pressable(e.clientX - cb.left, e.clientY - cb.top)?.who ?? null;
-			figure.style.cursor = over ? 'pointer' : '';
+			void pressable(e.clientX, e.clientY).then(({ who, n }) => {
+				if (n !== pickN || !target.on) return;
+				over = who;
+				figure.style.cursor = over ? 'pointer' : '';
+			});
 		};
 		const onLeave = () => {
+			pickN++;
 			over = null;
+			figure.style.cursor = '';
 			target.on = false;
 			target.x = 0;
 			target.y = 0;
@@ -287,9 +299,10 @@ export function mount(figure: HTMLElement): Handle {
 		holdFire(asked.get('hero-fire') === '1');
 		let cloudTravel = clock * CLOUD_PACE;
 		const start = clock;
-		const onClick = (e: MouseEvent) => {
+		const onClick = async (e: MouseEvent) => {
 			const cb = canvas.getBoundingClientRect();
-			const hit = pressable(e.clientX - cb.left, e.clientY - cb.top);
+			const who = (await pressable(e.clientX, e.clientY)).who;
+			const hit = who && spots().find((c) => c.who === who);
 			if (!hit) {
 				// A press on open ground: the fox goes to see what is there (behave.ts `investigate`).
 				const g = toWorld(e.clientX - cb.left, e.clientY - cb.top, FLOOR);
@@ -378,8 +391,7 @@ export function mount(figure: HTMLElement): Handle {
 			const env: Env = envAt(clock, weather);
 			cloudTravel += dt * CLOUD_PACE * (0.4 + 0.6 * weather.wind * weather.wind);
 			env.cloudTravel = cloudTravel;
-			const held = over && spots().find((c) => c.who === over);
-			if (held) env.hover = { at: held.at, half: held.half };
+			env.hover = over ? WHO[over] : 0;
 			view = viewFor(name, cw, ch, rect, px, artPx, pan);
 			engine.render(view, frame, env, view.internal);
 			tell(env, frame);
@@ -449,10 +461,35 @@ export type StillOpts = {
 	/** The side of an art pixel in the picture's pixels; the frame's own when left out. */
 	art?: number;
 	/** Draw the line round this thing, as when the pointer is over it. */
-	hover?: 'terminal' | 'fox' | 'robot' | 'firebox' | 'dial';
+	hover?: Who;
+	/** Also ask what is drawn at this canvas pixel (Engine.pick); `stillShown` gives the answer. */
+	pick?: [number, number];
+	/** The selection line drawn off the thing, two art pixels right and one down (Engine.plantSel): its check must fail. */
+	plantSel?: boolean;
 	/** Hold this weather (sky.ts `Spell.force`); fair when left out. */
 	weather?: Held;
 };
+
+/** The picture's rectangle for a still or a burst: the whole frame, or `zoom`'s closer look (on `follow` or `at` where they are at second `t`). */
+function rectOf(o: StillOpts, name: FrameName, t: number): ReturnType<typeof fullRect> {
+	const rect = fullRect(o.width, o.height);
+	if (!o.zoom) return rect;
+	let [u, v, k] = o.zoom;
+	if (o.follow || o.at) {
+		// Where that one is in the whole frame: the story is stepped to the second first, which places it.
+		at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, spellOf(o.weather)) });
+		const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
+		const whole = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
+		const { right, up } = cameraAxes(whole.yaw, whole.pitch);
+		const aim = o.at ?? spots().find((c) => c.who === o.follow)?.at;
+		if (aim) {
+			const d: V3 = [aim[0] - whole.centre[0], aim[1] - whole.centre[1], aim[2] - whole.centre[2]];
+			u = 0.5 + (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / whole.upp / o.width;
+			v = 0.5 - (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / whole.upp / o.height;
+		}
+	}
+	return { left: o.width / 2 - u * o.width * k, top: o.height / 2 - v * o.height * k, width: o.width * k, height: o.height * k };
+}
 
 /** One frame of the story, drawn into `canvas`. Resolves when it is issued, or with why not. */
 export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<string | null> {
@@ -464,25 +501,7 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 	const engine = await Engine.create(canvas, model, false, o.hdr ?? 'off');
 	if (typeof engine === 'string') return engine;
 	const name: FrameName = o.phone ? 'phone' : 'wide';
-	let rect = fullRect(o.width, o.height);
-	if (o.zoom) {
-		let [u, v, k] = o.zoom;
-		if (o.follow || o.at) {
-			// Where that one is in the whole frame: the story is stepped to the second first, which places it.
-			const t = o.time ?? STILL_TIME;
-			at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, spellOf(o.weather)) });
-			const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
-			const whole = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
-			const { right, up } = cameraAxes(whole.yaw, whole.pitch);
-			const aim = o.at ?? spots().find((c) => c.who === o.follow)?.at;
-			if (aim) {
-				const d: V3 = [aim[0] - whole.centre[0], aim[1] - whole.centre[1], aim[2] - whole.centre[2]];
-				u = 0.5 + (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / whole.upp / o.width;
-				v = 0.5 - (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / whole.upp / o.height;
-			}
-		}
-		rect = { left: o.width / 2 - u * o.width * k, top: o.height / 2 - v * o.height * k, width: o.width * k, height: o.height * k };
-	}
+	const rect = rectOf(o, name, o.time ?? STILL_TIME);
 	const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
 	const view = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
 	const t = o.time ?? STILL_TIME;
@@ -499,17 +518,26 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 		f.rings = [];
 	}
 	const env = envAt(t, weather);
-	if (o.hover) env.hover = spots().find((c) => c.who === o.hover) ?? null;
+	if (o.hover) env.hover = WHO[o.hover];
+	engine.plantSel = !!o.plantSel;
+	const picked = o.pick ? engine.pick(o.pick[0], o.pick[1]) : null;
 	engine.render(view, f, env, view.internal);
 	stillEngine = engine;
+	shown = { engine, view, picked };
 	return null;
 }
 let stillEngine: Engine | null = null;
+let shown: { engine: Engine; view: View; picked: Promise<number> | null } | null = null;
+/** After `still`: its engine (to read its targets), its view (where an art pixel lands) and its `pick`'s answer. For the checks. */
+export function stillShown(): { engine: Engine; view: View; picked: Promise<number> | null } | null {
+	return shown;
+}
 /** After `still`: waits for the GPU, then frees it. */
 export async function stillDone(): Promise<void> {
 	await stillEngine?.done();
 	stillEngine?.destroy();
 	stillEngine = null;
+	shown = null;
 }
 
 /** What `burst` counts in one part of the picture, a number per frame after the first. */
@@ -520,16 +548,25 @@ export type BurstPart = {
 	flips: number[];
 	/** The mean brightness, 0..255: a shadow crossing the part moves it one way. */
 	lum: number[];
+	/**
+	 * With `ink`: the pixels the ink lines and crease lights hold, per thousand of the part, and of those, per
+	 * thousand, the ones whose ink went on, off, on (or off, on, off) over three frames where the picture without ink
+	 * held still: the lines' own flicker, crawl and jumps, apart from what they are drawn on moving.
+	 */
+	ink?: number[];
+	inkFlicker?: number[];
 };
 /**
  * Draws `n` frames `1 / fps` apart from second `from`, as the page would in a row, and counts what changes from frame
  * to frame in each of `parts` (left, top, right, bottom as shares of the picture). Leaves `canvas` holding a map of
  * where pixels flipped back and forth (white: on most frames). The check that nothing buzzes and shadows move evenly.
+ * `zoom` (with `follow` or `at`, placed at second `from`) holds a closer look still for the whole burst; `keep`
+ * hands back the first that many frames as PNG data URLs (`frames`), to lay side by side.
  */
 export async function burst(
 	canvas: HTMLCanvasElement,
-	o: StillOpts & { from: number; n: number; fps: number; parts: Record<string, [number, number, number, number]>; drift?: number; still?: [number, number, number, number]; pan?: boolean; resize?: boolean },
-): Promise<string | (Record<string, BurstPart> & { shift?: BurstPart & { moved: [number, number][]; resizedAt?: number } })> {
+	o: StillOpts & { from: number; n: number; fps: number; parts: Record<string, [number, number, number, number]>; drift?: number; still?: [number, number, number, number]; pan?: boolean; resize?: boolean; keep?: number; ink?: boolean },
+): Promise<string | { parts: Record<string, BurstPart>; shift?: BurstPart & { moved: [number, number][]; resizedAt?: number }; frames: string[] }> {
 	const gl = document.createElement('canvas');
 	gl.width = o.width;
 	gl.height = o.height;
@@ -537,7 +574,9 @@ export async function burst(
 	if (typeof engine === 'string') return engine;
 	const name: FrameName = o.phone ? 'phone' : 'wide';
 	const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
-	let view = viewFor(name, o.width, o.height, fullRect(o.width, o.height), art, art, [0, 0]);
+	const rect = rectOf(o, name, o.from);
+	let view = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
+	const frames: string[] = [];
 	// With `drift` the view moves as the page's does (that many times as fast), and `still`, a part that holds still
 	// in the world (the cabinets), is followed: `moved` is how far it went from each frame to the next, in pixels.
 	const moved: [number, number][] = [];
@@ -553,7 +592,10 @@ export async function burst(
 	let b: Uint32Array | null = null;
 	const heat = new Uint16Array(px);
 	const out: Record<string, BurstPart> = {};
-	for (const k of Object.keys(o.parts)) out[k] = { changed: [], flips: [], lum: [] };
+	for (const k of Object.keys(o.parts)) out[k] = { changed: [], flips: [], lum: [], ...(o.ink ? { ink: [], inkFlicker: [] } : {}) };
+	// (`ink`: each frame drawn again without its lines; the last three of both, to tell the lines' flicker.)
+	const bare: Uint32Array[] = [];
+	const inked: Uint8Array[] = [];
 	const calm = calmer();
 	let step = -1;
 	let f: Frame | null = null;
@@ -588,7 +630,20 @@ export async function burst(
 		engine.render(view, f, envAt(t, weather), view.internal);
 		// The canvas holds the frame only until it is presented: copy it now.
 		c2.drawImage(gl, 0, 0);
+		if (i < (o.keep ?? 0)) frames.push(canvas.toDataURL('image/png'));
 		const cur = new Uint32Array(c2.getImageData(0, 0, o.width, o.height).data.buffer);
+		if (o.ink) {
+			engine.inkOff = true;
+			engine.render(view, f, envAt(t, weather), view.internal);
+			engine.inkOff = false;
+			c2.drawImage(gl, 0, 0);
+			const off = new Uint32Array(c2.getImageData(0, 0, o.width, o.height).data.buffer);
+			const m = new Uint8Array(px);
+			for (let j = 0; j < px; j++) m[j] = cur[j] !== off[j] ? 1 : 0;
+			bare.push(off);
+			inked.push(m);
+			if (bare.length > 3) (bare.shift(), inked.shift());
+		}
 		if (b && o.still) {
 			// The shift of the still part that leaves the fewest pixels different.
 			const [l, tp, r, bt] = o.still.map((v, k) => Math.floor(v * (k % 2 ? o.height : o.width)));
@@ -623,6 +678,21 @@ export async function burst(
 					}
 				}
 			}
+			if (o.ink) {
+				const [ma, mb, mc] = inked.length === 3 ? inked : [null, null, inked[inked.length - 1]];
+				const [oa, ob, oc] = bare;
+				let ink = 0;
+				let flick = 0;
+				for (let y = Math.floor(tp * o.height); y < Math.floor(bt * o.height); y++) {
+					for (let x = Math.floor(l * o.width); x < Math.floor(r * o.width); x++) {
+						const j = y * o.width + x;
+						ink += mc[j];
+						if (ma && mb && mc[j] !== mb[j] && mc[j] === ma[j] && oa[j] === ob[j] && ob[j] === oc[j]) flick++;
+					}
+				}
+				out[k].ink!.push(Math.round((ink / count) * 10000) / 10);
+				if (ma) out[k].inkFlicker!.push(Math.round((flick / Math.max(1, ink)) * 10000) / 10);
+			}
 			if (b) out[k].changed.push(Math.round((changed / count) * 10000) / 10);
 			if (a) out[k].flips.push(Math.round((flips / count) * 10000) / 10);
 			out[k].lum.push(Math.round((lum / count) * 100) / 100);
@@ -642,7 +712,7 @@ export async function burst(
 		img.data[j * 4 + 3] = 255;
 	}
 	c2.putImageData(img, 0, 0);
-	return o.still ? Object.assign(out, { shift: { changed: [], flips: [], lum: [], moved, resizedAt } }) : out;
+	return { parts: out, frames, ...(o.still ? { shift: { changed: [], flips: [], lum: [], moved, resizedAt } } : {}) };
 }
 
 /** Draws `frames` frames as the page would (canvas of `width` x `height` device pixels at `dpr`), and gives the GPU time of each in ms. */
