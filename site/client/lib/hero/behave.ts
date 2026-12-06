@@ -26,15 +26,16 @@
  * No DOM and no GPU: scripts/hero-nav-check.ts runs it for hours and asserts that nobody walks through anything.
  */
 import { Spring, Stepper, WADDLE, ease, easeAngle, foxGait, placeOf } from './gait';
-import { type M4, type Rng, type V3, clamp, lerp, lerp3, rng, smooth, translate, xform } from './math';
-import { type Disc, Field, Grid, type P2, type Pose, clear, dirOf, headingOf, turnTo, pathLength, poseSearch, solidDist } from './nav';
-import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_RS, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotHead, tailPoints, tailTo } from './rig';
+import { type M4, type Rng, type V3, add, chain, clamp, lerp, lerp3, mul, rng, rotY, rotZ, smooth, sub, translate, xform } from './math';
+import { type Disc, Field, Grid, type P2, type Pose, clear, dirOf, headingOf, turnTo, pathLength, poseSearch, solidDist, within } from './nav';
+import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_RS, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotBones, robotHead, tailPoints, tailTo } from './rig';
 import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
 import { fillOf, inWater, shelterAt } from './water';
-import { HAPPY, SHAKE, SHIVER, SNIFF, YAWN } from './foxacts';
+import { BEG, BIRD_CREEP, DIG, EXCITED, HAPPY, HOPEFUL, LEAN, NUDGE, PAWLIFT, POUNCE, PRESS, REAR, SAD, SHAKE, SHIVER, SIGH, SNEEZE, SNIFF, SNUGGLE, TAIL_FIRE, WIGGLE, YAWN } from './foxacts';
+import { type BirdMove, birdEvents, birdEye, birdFid, birdLeaving, birdLegs, birdPose, groundBirds } from './birds';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
-import { DESK, DESK_YAW, FLOOR, FOX, FOX_PRINT, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, printTake, slabAt } from './world';
+import { DESK, DESK_YAW, FINDS, FLOOR, FOX, FOX_PRINT, type FindName, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, groundAt, heightAt, onDesk, printTake, slabAt, wireAt } from './world';
 
 export const DT = 1 / 60;
 /** The fire story's beats, in seconds of its own clock. */
@@ -67,16 +68,99 @@ export type SimInput = {
  * plays it on the act's own clock. `yawn`, `shake`, `shiver`, `sniff`, `alert` (sent to look: ears up), `happy` (the
  * bow and bounce after a press), `sleepyLook` (pressed asleep: the head comes up), the acts of those names; `chirp`, a
  * press noticed (`poked`); `flinch`, the sky's flash or the fire catching (the pose's start); `breath`, one breath
- * asleep, from the chest's lowest (the pose's `breath`), `dur` its length.
+ * asleep, from the chest's lowest (the pose's `breath`), `dur` its length. Out exploring (`Fox.explore`, foxacts.ts):
+ * `pawLift` (a paw held up, listening), `dig` (the fore paws scraping in turn), `sneeze` (the sneeze itself `SNEEZE.at`
+ * in), the acts of those names; `pounce`, the spring of a pounce's leap, the landing `dur` (`POUNCE.air`) on. At a
+ * bird perched out of reach (`Fox.birdPart`, foxacts.ts `EXCITED`, `REAR`): `excited` (frozen at the sight, the
+ * tail going: an excited whine), at each of its two springs `rear` (up on its hind legs, `dur` till it lands:
+ * little yips) and `hop` (the hind paws off the ground, `dur` in the air).
  */
-export type FoxAct = 'yawn' | 'shake' | 'shiver' | 'sniff' | 'alert' | 'happy' | 'sleepyLook' | 'chirp' | 'flinch' | 'breath';
-const FOX_ACTS: ReadonlySet<string> = new Set<FoxAct>(['yawn', 'shake', 'shiver', 'sniff', 'alert', 'happy', 'sleepyLook']);
+export type FoxAct = 'yawn' | 'shake' | 'shiver' | 'sniff' | 'alert' | 'happy' | 'sleepyLook' | 'chirp' | 'flinch' | 'breath' | 'pawLift' | 'dig' | 'sneeze' | 'pounce' | 'excited' | 'rear' | 'hop';
+const FOX_ACTS: ReadonlySet<string> = new Set<FoxAct>(['yawn', 'shake', 'shiver', 'sniff', 'alert', 'happy', 'sleepyLook', 'pawLift', 'dig', 'sneeze', 'excited']);
 /**
  * Something that happened, for the picture and the ear: a foot set down (`step`; `splash` in a puddle), a fox's paw
  * (`paw`), a key struck (`key`: which hand landed on it, 0 left, 1 right; none for a line's last key, Enter), a fox's
- * moment (`fox`: which, and for how long its act runs).
+ * moment (`fox`: which, and for how long its act runs), the firebox's burner lit (`igniter`: from the gas opening, the
+ * igniter's ticks and the catch `dur` seconds on, `Igniter`), a perched bird stirred by the fox (`bird`: which, 0 the
+ * wire's and 1 the rail's, and how, `BirdStir`, over `dur` seconds; at its perch), a scene's moment (`scene`: `Beat`, which scene, whose, how
+ * long it lasts: 0 for an instant).
  */
-export type SimEvent = { x: number; z: number; time: number; strength: number } & ({ kind: 'step' | 'paw' | 'splash' } | { kind: 'key'; hand?: 0 | 1 } | { kind: 'fox'; act: FoxAct; dur: number });
+export type SimEvent = { x: number; z: number; time: number; strength: number } & ({ kind: 'step' | 'paw' | 'splash' } | { kind: 'key'; hand?: 0 | 1 } | { kind: 'fox'; act: FoxAct; dur: number } | ({ kind: 'igniter' } & Igniter) | { kind: 'bird'; bird: 0 | 1; what: BirdStir; dur: number } | { kind: 'scene'; beat: Beat; scene: SceneName; who: 'fox' | 'robot'; dur: number });
+/**
+ * How a perched bird the fox has stirred moves (`Sim.stirBird`; the ear: a startled chirp, a flutter of wings):
+ * `hop` along its perch, `flutter` up to a higher place.
+ */
+export type BirdStir = 'hop' | 'flutter' | 'peck' | 'tug' | 'gulp' | 'scold';
+/**
+ * The firebox's gas burner lit, in seconds from the gas opening: the piezo igniter's ticks (sound.ts clicks each, story.ts
+ * draws a spark at the burner on each) and the catch at `dur`, the story's `S.catch` (the flame blooms then).
+ */
+export type Igniter = { ticks: readonly number[]; dur: number };
+/**
+ * A lighting's ticks, `span` seconds from the gas opening to the catch. A stove's spark module ticks steadily until
+ * the gas takes: at its own rate, 3 to 6 a second here, each gap within about 3% of it (twenty recordings of real
+ * stoves measure 2.2 to 6.6 a second and 0 to 5%: scripts/igniter-reference.json). The last tick is the one that
+ * catches, just before `span`; none comes in the gas's first 0.18 s.
+ */
+export function igniter(r: Rng, span: number): Igniter {
+	const hz = 3 + 3 * r();
+	const ticks: number[] = [];
+	for (let t = span - 0.03; t >= 0.18; t -= (1 + 0.06 * (r() + r() + r() - 1.5)) / hz) ticks.unshift(t);
+	return { ticks, dur: span };
+}
+/**
+ * The little scenes the two act now and then between their routines (`Sim.direct` picks one by the hour, the weather
+ * and how long since the last; never the same one twice running):
+ *   pet       the robot is busy at the keys; the fox comes and sits close, looks up, nudges its leg; the robot stops,
+ *             looks down, turns and strokes its head; the fox leans into the hand, eyes shut, and lies at its feet
+ *   comfort   the fox lies curled and low (by the dead fire of a morning, or out in the rain); the robot notices from
+ *             where it is, comes over, settles beside it with a hand on its back (bent over it in the rain); the fox
+ *             lifts its head and presses against it; after a while it is fine again
+ *   greet     of a morning, both up: the fox runs to it, its whole back end wagging, and is patted
+ *   sleep     every dry night after the story: the fox curls up against the robot's feet by the fire; the robot's hand
+ *             rests on it before it powers down; the fox sleeps there, breathing slow, till after dawn
+ *   tailFire  rare (once in a long visit, never in the wet): its tail's flame sets a dry tuft alight; the fox jumps
+ *             back; the robot hurries for the kettle and puts it out (hiss, steam, a scorch that fades); a sheepish fox,
+ *             a forgiving pat
+ */
+export type SceneName = 'pet' | 'comfort' | 'greet' | 'sleep' | 'tailFire';
+/**
+ * A scene's moments, told as they happen (`SimEvent` kind `scene`), for the ear (sound.ts: a whine, a sigh, a
+ * contented rumble, the hiss) and the timeline (scripts/hero-timeline.ts). The fox's are timed by foxacts.ts.
+ */
+export type Beat =
+	| 'fox_beg' | 'fox_nudge' | 'robot_notice' | 'pet_start' | 'pet_stroke' | 'ear_scratch' | 'fox_lean' | 'pet_end'
+	| 'fox_sad' | 'fox_sigh' | 'robot_come' | 'comfort_touch' | 'fox_press' | 'comfort_end'
+	| 'fox_wiggle' | 'greet_pat'
+	| 'fox_snuggle' | 'goodnight_touch'
+	| 'tail_ignite' | 'fire_grow' | 'fox_startle' | 'robot_alarm' | 'kettle_grab' | 'douse' | 'steam' | 'fox_sheepish' | 'forgive_pat' | 'kettle_back';
+/** Whether the hand on the eye's side of the robot facing `h` is its right (its right, when it is turned squarely to or from the eye). */
+export function eyeSideRight(h: number): boolean {
+	return Math.sin(h) + Math.cos(h) > -0.25;
+}
+/** Whether the robot facing `h` is within the turns from the eye at which `act` is played (`ROBOT_ACTS` `turned`). */
+export function seenTurned(act: string, h: number): boolean {
+	const t = ROBOT_ACTS[act]?.turned;
+	if (!t) return true;
+	const deg = ((((h + Math.PI / 4) * 180) / Math.PI + 540) % 360) - 180;
+	return deg >= t[0] - 1e-6 && deg <= t[1] + 1e-6;
+}
+/**
+ * The robot with the fox along `to`, to lay a hand on it in `act`: whether the hand is its right (it turns the fox
+ * `off` radians round to that side, `Robot.turnFor`), so that the hand is the one on the eye's side and the facing
+ * within the act's `turned`; its right where both do, `null` where neither does.
+ */
+function handSide(act: string, to: number, off: number): boolean | null {
+	if (seenTurned(act, to + off) && eyeSideRight(to + off)) return true;
+	if (seenTurned(act, to - off) && !eyeSideRight(to - off)) return false;
+	return null;
+}
+/** How far off the fox's parts a hand laid on it (`Sim.touch`) is solved: the fur's tips, where a lean of the fox's in the next step meets it and does not go in. */
+export const HAND_ON = 0.012;
+/** The robot's acts that put a hand on the fox, and the fox's parts (body.ts `foxParts` names) each rests on. */
+const ON_FOX: Record<string, readonly string[]> = { pet: ['head', 'muzzle', 'neck'], pat: ['head', 'muzzle', 'neck'], comfort: ['neck', 'chest', 'belly'], goodnight: ['neck', 'chest', 'belly', 'hips'] };
+/** Their indices in `Fox.balls` (head, muzzle, nose, neck, chest, belly, hips). */
+const FOX_BALL = ['head', 'muzzle', 'nose', 'neck', 'chest', 'belly', 'hips'];
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
 /**
  * Whether a body standing at (x, z), `r` wide and `h` tall, is in the way of the fire's mirror image. From this
@@ -95,7 +179,8 @@ export function hidesFire(x: number, z: number, r: number, h: number): boolean {
 }
 
 /** The ground's height under a foot: the slabs' top, or the earth. */
-export const groundAt = (x: number, z: number) => (slabAt(x, z, -0.06) ? FLOOR : Math.max(heightAt(x, z), -0.02));
+/** (world.ts `groundAt`, for the walkers' importers.) */
+export { groundAt };
 
 /**
  * The ground under each foot. A planted foot stands on the ground that is under it: on the slab's top, in the
@@ -491,6 +576,8 @@ abstract class Walker {
 	blinkLen = 0.16;
 	/** At its story mark and waiting. */
 	ready = false;
+	/** The scene it is playing its part in (`Sim.scene`), or none. */
+	inScene: SceneName | null = null;
 	footing: Footing;
 	/** Counts what it has done, for the check's report. */
 	done: Record<string, number> = {};
@@ -585,6 +672,30 @@ abstract class Walker {
 		if (name === 'enter') this.sim.emit({ kind: 'key', x: this.mover.x, z: this.mover.z, time: this.sim.time + 0.36, strength: 1 });
 		while (this.actT < dur) yield;
 		this.act = '';
+	}
+	/** Plays an act to its end, telling each of `beats` (seconds into it) as it comes: a scene's moments. */
+	*playBeats(name: string, dur: number, beats: readonly [number, Beat, number?, number?][]): Run {
+		this.act = name;
+		this.actT = 0;
+		this.actDur = dur;
+		let next = 0;
+		while (this.actT < dur) {
+			while (next < beats.length && this.actT >= beats[next][0]) {
+				this.sim.beat(this, beats[next][1], beats[next][2] ?? 0, beats[next][3] ?? 1);
+				next++;
+			}
+			yield;
+		}
+		this.act = '';
+	}
+	/** Waits until `done` says so, or `sec` seconds: whether it did. */
+	*until(done: () => boolean, sec: number): Run<boolean> {
+		const end = this.sim.time + sec;
+		while (!done()) {
+			if (this.sim.time >= end) return false;
+			yield;
+		}
+		return true;
 	}
 	/** Starts an act and leaves it running (the caller ends it by starting another or calling `rest`). */
 	hold(name: string, dur = 1e9) {
@@ -699,6 +810,7 @@ abstract class Walker {
 		this.mover.halt();
 		this.rest();
 		this.ready = false;
+		this.inScene = null;
 		const self = this;
 		this.run = (function* (): Run {
 			if (first) yield* first;
@@ -812,9 +924,11 @@ const ARM_PALM = reach(0.43, 0.5, 0.35);
  * or `none` (hands on the keys or at its sides); and `spot`, for an act only ever played at one place (`SPOTS`), facing
  * as it is there. scripts/hero-nav-check.ts plays each after each (the arms against the robot's own body in every
  * blend), and each with acting hands at eight facings, or at its spot: an acting hand must not be behind its head or
- * barrel from the eye.
+ * barrel from the eye. `turned`, for an act a scene places (`Sim.sceneSpot`, `Robot.comfortPart`): the turns from
+ * facing the eye, in degrees the way its heading turns, at which it is ever played (`seenTurned`); the check plays it
+ * at the facings in them.
  */
-export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' | 'both' | 'none'; spot?: 'terminal' | 'gauge' | 'kettle' }> = {
+export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' | 'both' | 'none'; spot?: 'terminal' | 'gauge' | 'kettle'; turned?: readonly [number, number] }> = {
 	type: { dur: 2, hands: 'none' },
 	enter: { dur: 0.5, hands: 'lead', spot: 'terminal' },
 	glance: { dur: 1.4, hands: 'none' },
@@ -842,10 +956,27 @@ export const ROBOT_ACTS: Record<string, { dur: number; hands: 'lead' | 'right' |
 	wipe: { dur: 1.8, hands: 'lead' },
 	handOut: { dur: 1.9, hands: 'lead' },
 	peek: { dur: 2, hands: 'lead' },
+	// The scenes' (`SceneName`): a hand on the fox (to its head, or its back, wherever it is; out before the lead
+	// shoulder when it is not near), a held look down at it, a start at a fire, the kettle.
+	notice: { dur: 1.3, hands: 'none' },
+	pet: { dur: 5.6, hands: 'lead' },
+	pat: { dur: 2.6, hands: 'lead', turned: [-135, 90] },
+	comfort: { dur: 7, hands: 'lead', turned: [-135, 135] },
+	goodnight: { dur: 3.4, hands: 'lead', turned: [-135, 135] },
+	alarm: { dur: 0.9, hands: 'lead' },
+	kettleGrab: { dur: 1.2, hands: 'right', spot: 'kettle' },
+	douse: { dur: 2.6, hands: 'right', turned: [-45, 135] },
+	kettlePut: { dur: 1.2, hands: 'right', spot: 'kettle' },
 };
 /** The kettle's knob (the lid's top), and how far a hand's middle rides over what it holds. */
 const KNOB: V3 = [STOVE[0], STOVE[1] + 0.63, STOVE[2]];
 const GRIP = 0.06;
+/** The middle of the kettle's wooden grip as it stands on the stove (world.ts: the bail, turned 0.21 about the stove's up axis). */
+export const KETTLE_GRIP: V3 = xform(chain(translate(STOVE[0], STOVE[1], STOVE[2]), rotY(0.21)), [0, 0.692, 0.046]);
+/** The kettle's spout as it stands (world.ts `KETTLE_SPOUT`'s mouth). */
+export const KETTLE_MOUTH: V3 = [STOVE[0] + 0.229, STOVE[1] + 0.603, STOVE[2] - 0.035];
+/** Carrying the kettle: the right hand out before it and to its side, the kettle hanging clear of the barrel. */
+const ARM_KETTLE = reach(0.36, 0.46, 0.46);
 
 export class Robot extends Walker {
 	/** Powered down: squatting on its feet, eyes low. */
@@ -885,6 +1016,20 @@ export class Robot extends Walker {
 	/** In this rain it has gone to stand in the dry (it does not always). */
 	sheltering = false;
 	private wasDown = [true, true];
+	/**
+	 * The kettle in its right hand by the bail (the tail fire): where the kettle is now (world.ts `BONE.kettle`, the
+	 * kettle moved from where it stands on the stove), and its turn about the up axis and its tip toward the spout.
+	 */
+	holding = false;
+	kettle: M4 | null = null;
+	private kettleYaw = 0;
+	private kettleTilt = 0;
+	/** How hard it pours (0..1): the water story.ts draws from the spout. */
+	pouring = 0;
+	/** The hand a scene's touch is made with: its right if the fox is on its right (`foxRight`), chosen as it turns to it. */
+	private leadFox: boolean | null = null;
+	private readonly foxBuf: M4[] = [];
+	private readonly boneBuf: M4[] = [];
 
 	constructor(sim: Sim, at: Spot) {
 		super(sim, { r: RB.radius, top: 0.62, accel: 0.9, decel: 1.3, omega: 2.3, alpha: 9 }, at, RB.feet, 11);
@@ -908,6 +1053,12 @@ export class Robot extends Walker {
 	*life(): Run {
 		const sim = this.sim;
 		for (;;) {
+			// (Called away with the kettle in its hand, even by the story: it goes back on the stove first.)
+			if (this.holding) {
+				yield* this.returnKettle();
+				yield;
+				continue;
+			}
 			if (sim.story.phase !== 'none' && !sim.story.robotDone) {
 				yield* this.storyPart();
 				yield;
@@ -1017,6 +1168,27 @@ export class Robot extends Walker {
 		yield* this.play('glance', sec);
 	}
 	private tilt = 1;
+	/**
+	 * Keeps still while the fox is at bird `i` (`Sim.birdHold`): where it stands, the hands at rest, the head on the
+	 * fox now and then, and round to the bird, tipped, the moment it stirs (`Sim.birdStirAt`).
+	 */
+	*watchBird(i: 0 | 1): Run {
+		const sim = this.sim;
+		this.rest();
+		this.count('watchBird');
+		let seen = sim.birdStirAt;
+		while (sim.time < sim.birdHold) {
+			if (sim.birdStirAt !== seen) {
+				seen = sim.birdStirAt;
+				this.tilt = this.r() < 0.5 ? 1 : -1;
+				this.look(sim.birdHead(i), 1.8 + 0.6 * this.r());
+			} else if (!this.gaze && this.r() < 0.02) {
+				const f = sim.fox.mover;
+				this.look([f.x, 0.4, f.z], 1.2 + this.r());
+			}
+			yield;
+		}
+	}
 	*idle(sec: number): Run {
 		this.rest();
 		const until = this.sim.time + sec;
@@ -1241,6 +1413,237 @@ export class Robot extends Walker {
 		yield* this.play('wave', 1.5);
 	}
 
+	// ---- the scenes (`SceneName`, `Sim.direct`): its part in each ----
+	*scenePart(name: SceneName): Run {
+		this.inScene = name;
+		this.count(`scene ${name}`);
+		if (name === 'pet') yield* this.petPart();
+		else if (name === 'comfort') yield* this.comfortPart();
+		else if (name === 'greet') yield* this.greetPart();
+		else if (name === 'sleep') yield* this.sleepPart();
+		else yield* this.dousePart();
+		this.leadFox = null;
+		this.inScene = null;
+	}
+	/** Whether the fox is on its right. */
+	foxRight(): boolean {
+		const m = this.mover;
+		const f = this.sim.fox.mover;
+		return Math.sin(m.h) * (f.x - m.x) + Math.cos(m.h) * (f.z - m.z) > 0;
+	}
+	/** Turns so that (x, z) is `off` radians round to its right (or left), where that hand reaches it. */
+	private *turnFor(x: number, z: number, right: boolean, off: number): Run {
+		const m = this.mover;
+		yield* this.turnTo(headingOf(x - m.x, z - m.z) + (right ? off : -off));
+	}
+	/** The scene `name` is still on and the fox is still in it. */
+	private playing(name: SceneName): boolean {
+		return this.sim.scene.name === name && this.sim.fox.inScene === name;
+	}
+	/** What it does while it waits for the fox to get somewhere: works on at the keys if it is at them, else stands. */
+	private keepBusy() {
+		const t = SPOTS.terminal;
+		if (Math.hypot(this.mover.x - t.x, this.mover.z - t.z) < 0.15 && this.mover.still) this.hold('type');
+		else if (this.act === 'type') this.rest();
+	}
+	/** The fox at the desk, asking: it does not see it at first; the nudge stops it; a look down, a turn, a fuss. */
+	private *petPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const on = () => this.playing('pet');
+		// To its keys first, if it is not at them.
+		const t = SPOTS.terminal;
+		if (Math.hypot(this.mover.x - t.x, this.mover.z - t.z) > 0.15 && (!this.open(t) || !(yield* this.goTo(t.x, t.z, t.face, 0.5)))) return;
+		sc.phase = 'typing';
+		while (on() && sc.phase !== 'nudged' && sim.time - sc.began < 24) {
+			this.keepBusy();
+			yield;
+		}
+		if (!on() || sc.phase !== 'nudged') return;
+		// The hands stop on the keys; the head turns down to it; a beat.
+		yield* this.playBeats('notice', 1.3, [[0.3, 'robot_notice']]);
+		if (!on()) return;
+		// (The hand on the eye's side, as it will face: from behind, a stroke is a back bent over nothing.)
+		const f = sim.fox.mover;
+		const right = handSide('pet', headingOf(f.x - this.mover.x, f.z - this.mover.z), 0.75) ?? this.foxRight();
+		yield* this.turnFor(f.x, f.z, right, 0.75);
+		this.leadFox = right;
+		sc.phase = 'pet';
+		yield* this.playBeats('pet', ROBOT_ACTS.pet.dur, [[1.05, 'pet_start'], [1.35, 'pet_stroke'], [2.4, 'pet_stroke'], [3.45, 'pet_stroke'], [4.55, 'ear_scratch', 0.6]]);
+		sc.phase = 'after';
+		sim.beat(this, 'pet_end');
+		this.leadFox = null;
+		// Back to its work; one look back at the fox before it starts again.
+		yield* this.turnTo(SPOTS.terminal.face);
+		this.hold('type');
+		yield* this.wait(1.4);
+		this.look([sim.fox.mover.x, 0.45, sim.fox.mover.z], 1.2);
+		yield* this.play('glance', 1.6);
+	}
+	/** The fox lying low: it sees it from where it is, comes over carefully, settles by it with a hand on its back. */
+	private *comfortPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const on = () => this.playing('comfort');
+		let since = -1;
+		while (on() && sim.time - sc.began < 30) {
+			if (sc.phase === 'sad') {
+				if (since < 0) since = sim.time;
+				// (A few breaths before it sees: it is working.)
+				if (sim.time - since > 2.2) break;
+			}
+			this.keepBusy();
+			yield;
+		}
+		if (!on() || since < 0) return;
+		const fm = sim.fox.mover;
+		this.rest();
+		this.look([fm.x, 0.3, fm.z], 2.4);
+		yield* this.playBeats('notice', 1.6, [[0.25, 'robot_notice']]);
+		const s = sim.sceneSpot('comfort', this);
+		if (!on() || !s) return;
+		sim.beat(this, 'robot_come');
+		if (!(yield* this.goTo(s.x, s.z, null, 0.42)) || !on()) return;
+		const back = this.foxBack();
+		// (With the hand on the eye's side as it will stand: its right, unless only its left is. Its place was chosen so
+		// that one is; should the fox have shifted since so that neither is, the hand on the eye's side as it faces it.)
+		const to = headingOf(back[0] - this.mover.x, back[2] - this.mover.z);
+		const right = handSide('comfort', to, 1.0) ?? eyeSideRight(to);
+		yield* this.turnFor(back[0], back[2], right, 1.0);
+		this.leadFox = right;
+		sc.phase = 'touch';
+		yield* this.playBeats('comfort', ROBOT_ACTS.comfort.dur, [[1.4, 'comfort_touch', 4]]);
+		sc.phase = 'release';
+		sim.beat(this, 'comfort_end');
+		this.leadFox = null;
+		yield* this.play('nod', 0.8);
+	}
+	/** The fox's back, over its chest and belly: where a hand rests on it. */
+	private foxBack(): V3 {
+		foxBones(this.sim.fox.pose, this.foxBuf);
+		const c = this.foxBuf[ABONE.foxChest];
+		const b = this.foxBuf[ABONE.foxBelly];
+		return [(c[12] + b[12]) / 2, (c[13] + b[13]) / 2, (c[14] + b[14]) / 2];
+	}
+	/** Of a morning: the fox comes running; it turns to it and pats its head. */
+	private *greetPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const on = () => this.playing('greet');
+		const fm = sim.fox.mover;
+		while (on() && sc.phase !== 'here' && sim.time - sc.began < 10) {
+			this.look([fm.x, 0.45, fm.z], 0.3);
+			yield;
+		}
+		if (!on() || sc.phase !== 'here') return;
+		yield* this.playBeats('notice', 0.7, []);
+		const right = handSide('pat', headingOf(fm.x - this.mover.x, fm.z - this.mover.z), 0.75) ?? this.foxRight();
+		yield* this.turnFor(fm.x, fm.z, right, 0.75);
+		this.leadFox = right;
+		sc.phase = 'pat';
+		yield* this.playBeats('pat', ROBOT_ACTS.pat.dur, [[0.95, 'greet_pat'], [1.6, 'greet_pat']]);
+		sc.phase = 'done';
+	}
+	/**
+	 * Nightfall: a few steps to a place with room for a fox at its feet (`bedSpot`), facing the fire; the fox curls
+	 * up against its feet; a hand on it, and it powers down there with it. At dawn it wakes first, stretches, and
+	 * looks down at the fox still asleep before it goes about its day.
+	 */
+	private *sleepPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const m = this.mover;
+		const on = () => this.playing('sleep');
+		const s = sim.bedSpot();
+		if (!s || (Math.hypot(m.x - s.x, m.z - s.z) > 0.1 && !(yield* this.goTo(s.x, s.z, s.face, 0.6)))) return;
+		if (!on()) return;
+		sc.phase = 'settled';
+		const fm = sim.fox.mover;
+		while (on() && sc.phase !== 'curl' && sim.time - sc.began < 18) {
+			this.look([fm.x, 0.3, fm.z], 0.3);
+			yield;
+		}
+		if (on() && sc.phase === 'curl') {
+			yield* this.playBeats('notice', 1.2, []);
+			// A turn on the spot to it, the hand on the eye's side toward it: reached for round its own side, the hand would
+			// go wide, into whatever stands there.
+			const back = this.foxBack();
+			const to = headingOf(back[0] - m.x, back[2] - m.z);
+			yield* this.turnFor(back[0], back[2], handSide('goodnight', to, 0.9) ?? eyeSideRight(to), 0.9);
+			this.leadFox = this.foxRight();
+			sc.phase = 'touch';
+			yield* this.playBeats('goodnight', ROBOT_ACTS.goodnight.dur, [[1.3, 'goodnight_touch', 1.6]]);
+			sc.phase = 'night';
+			this.leadFox = null;
+		}
+		if (!sim.isNight) return;
+		yield* this.play('powerDown', 2.6);
+		this.down = true;
+		this.count('powerDown');
+		if (!on()) return;
+		while (sim.isNight) yield;
+		sim.sceneDay.slept = Math.floor((sim.time - DAWN) / DAY);
+		yield* this.rise();
+		// Its stretch stirs the fox; it looks down at it as it wakes, a moment longer than a glance.
+		sc.phase = 'morning';
+		yield* this.play('stretch', 1.5);
+		if (!on()) return;
+		this.look([fm.x, 0.25, fm.z], 2.2);
+		yield* this.wait(2.2);
+	}
+	/** The tuft alight: a start, the kettle, the fire put out; then a look at the fox, and a forgiving pat. */
+	private *dousePart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const b = sim.blaze;
+		const on = () => this.playing('tailFire');
+		while (on() && sc.phase !== 'fire' && sim.time - sc.began < 30) {
+			this.keepBusy();
+			yield;
+		}
+		if (!on() || sc.phase !== 'fire') return;
+		this.rest();
+		this.look([b.x, 0.25, b.z], 2.4);
+		yield* this.playBeats('alarm', 0.9, [[0.12, 'robot_alarm']]);
+		// To the kettle as fast as it can waddle.
+		const k = SPOTS.kettle;
+		if (!(yield* this.goTo(k.x, k.z, k.face, 0.62))) return;
+		yield* this.playBeats('kettleGrab', 1.2, [[0.7, 'kettle_grab']]);
+		const d = sim.sceneSpot('douse', this);
+		if (d && (yield* this.goTo(d.x, d.z, headingOf(b.x - d.x, b.z - d.z), 0.62))) {
+			yield* this.playBeats('douse', ROBOT_ACTS.douse.dur, [[0.95, 'douse'], [1.05, 'steam', 2.5]]);
+			sc.phase = 'out';
+			const fm = sim.fox.mover;
+			this.look([fm.x, 0.4, fm.z], 2.5);
+			yield* this.wait(1.2);
+			if ((yield* this.until(() => !on() || sc.phase === 'sorry', 9)) && on()) {
+				// (The kettle is in its right hand: the left pats.)
+				// (Turned so far round to the fox that the pat shows: at the first of these turns that is in `turned` with
+				// the left on the eye's side, or failing that in `turned`; with none, a look is all it gets.)
+				const to = headingOf(fm.x - this.mover.x, fm.z - this.mover.z);
+				const offs = [0.75, 0.45, 1.05];
+				const off = offs.find((o) => seenTurned('pat', to - o) && !eyeSideRight(to - o)) ?? offs.find((o) => seenTurned('pat', to - o));
+				this.leadFox = false;
+				if (off !== undefined) {
+					yield* this.turnFor(fm.x, fm.z, false, off);
+					yield* this.playBeats('pat', ROBOT_ACTS.pat.dur, [[0.95, 'forgive_pat'], [1.6, 'forgive_pat']]);
+				} else yield* this.wait(1.4);
+				sc.phase = 'forgiven';
+				this.leadFox = null;
+			}
+		}
+		yield* this.returnKettle();
+	}
+	/** The kettle back on the stove. */
+	*returnKettle(): Run {
+		const k = SPOTS.kettle;
+		if (!(yield* this.goTo(k.x, k.z, k.face, 0.5))) {
+			yield* this.wait(1);
+			return;
+		}
+		yield* this.playBeats('kettlePut', 1.2, [[0.75, 'kettle_back']]);
+	}
+
 	update(dt: number) {
 		this.upkeep(dt);
 		this.advance();
@@ -1259,6 +1662,25 @@ export class Robot extends Walker {
 			this.wasDown[i] = f.planted;
 		});
 		this.pose = this.makePose(dt);
+		this.carryKettle(dt);
+	}
+	/**
+	 * The kettle, held: it hangs from the hand by its grip, turned with the robot as it walks (its spout ahead; eased
+	 * round, so it swings on a little after a turn) and tipped toward its spout to pour. Picked up and put down it is
+	 * turned as it stood on the stove; let go, it is back on the stove as it stood.
+	 */
+	private carryKettle(dt: number) {
+		if (!this.holding) {
+			this.kettle = null;
+			this.kettleYaw = 0;
+			return;
+		}
+		const hand = robotBones(this.pose, this.boneBuf).handR;
+		const settling = this.act === 'kettleGrab' || this.act === 'kettlePut';
+		const to = settling ? 0 : this.mover.h;
+		this.kettleYaw = ease(this.kettleYaw, this.kettleYaw + turnTo(this.kettleYaw, to), dt, 0.35);
+		const g = KETTLE_GRIP;
+		this.kettle = chain(translate(hand[0], hand[1] - GRIP + 0.02, hand[2]), rotY(this.kettleYaw), rotZ(-this.kettleTilt), translate(-g[0], -g[1], -g[2]));
 	}
 
 	private makePose(dt: number): RobotPose {
@@ -1357,9 +1779,12 @@ export class Robot extends Walker {
 		// from the eye): chosen as the act begins and kept to its end. `ls`: 1 for the right hand, -1 for the left.
 		if (a !== this.actWas) {
 			this.actWas = a;
-			this.leadR = Math.sin(m.h) + Math.cos(m.h) > -0.25;
+			this.leadR = eyeSideRight(m.h);
 			// (The lid is to its right at the kettle, and the last key is the right hand's.)
 			if (a === 'kettleLid' || a === 'kettlePeer') this.leadR = true;
+			// (A hand on the fox is the hand on its side, chosen as it turned to it; the kettle's is the right.)
+			if (ON_FOX[a] && this.leadFox !== null) this.leadR = this.leadFox;
+			if (a === 'kettleGrab' || a === 'douse' || a === 'kettlePut') this.leadR = true;
 			// Both hands up (in wonder, a cheer, a stretch) and its back to the eye: its head, as wide as its shoulders,
 			// hides one hand from anywhere behind it. Standing, it turns on the spot until it is no further round than its
 			// barrel's own turn (`show`) can bring the rest of the way.
@@ -1383,7 +1808,225 @@ export class Robot extends Walker {
 		/** Its body and head as they were posed last step: for a hand that goes to a place in the world, or on its own head. */
 		const body = this.pose ? robotBody(this.pose) : IDENT;
 		const headIn = this.pose ? robotHead(this.pose, IDENT) : IDENT;
+		// ---- the scenes' acts ----
+		sim.touch = null;
+		/** Sends the lead hand to a place in the world (kept before its shoulder: played where the place is out of reach, it reaches toward it). */
+		const handTo = (p: V3, k: number, pole: V3 = [-0.2, 0.3, 1]) => {
+			const q = toLocal(body, p);
+			const r: V3 = [clamp(q[0], 0.18, 0.62), clamp(q[1], 0.12, 0.85), clamp(q[2] * ls, 0.22, 0.66)];
+			lead(elbowAt(1, r, pole), k);
+		};
+		/** Turns its head to look at a place (yaw and pitch from its body), by `k`. */
+		const lookAt = (p: V3, k: number) => {
+			const dx = p[0] - m.x;
+			const dz = p[2] - m.z;
+			hy = lerp(hy, clamp(turnTo(m.h, headingOf(dx, dz)), -1.3, 1.3), k);
+			// (The head rides the leant body: its pitch is from the body's.)
+			hp = lerp(hp, clamp(Math.atan2(p[1] - 1.05, Math.hypot(dx, dz)) + lean, -0.75, 0.45), k);
+		};
+		const fox = sim.fox;
+		/** Its hand is near enough the fox to be on it: the touch is told (`Sim.touch`). */
+		const foxNear = !!fox && !sim.rehearsing && Math.hypot(fox.mover.x - m.x, fox.mover.z - m.z) < 1.3;
+		/** A place on the fox: on its crown (`head`, `along` forward of the skull's middle, toward its nose) or its back, `lift` over where the hand rests on the fur. */
+		const onFox = (where: 'head' | 'back', along: number, lift: number, aside = 0): V3 => {
+			let c: V3;
+			let fx: number;
+			let fz: number;
+			const rest = where === 'head' ? HEAD_RS[0] + ARM_RS[2] - 0.045 : 0.1 + ARM_RS[2] - 0.04;
+			if (sim.rehearsing) {
+				// (A rehearsal plays the act at any facing, whatever the fox is doing meanwhile: the part where the scenes put
+				// it, in the robot's own frame (forward, toward the hand's side, up), as measured over them: a crown sat up
+				// before it, a back of a fox sat or stood, of one lying.)
+				const [fw, sd, up] = where === 'head' ? [0.34, 0.4, 0.45] : a === 'pet' || a === 'pat' ? [0.5, 0.5, 0.36] : [0.52, 0.6, 0.17];
+				const k = this.leadR ? 1 : -1;
+				c = [m.x + Math.cos(m.h) * fw + Math.sin(m.h) * sd * k, up, m.z - Math.sin(m.h) * fw + Math.cos(m.h) * sd * k];
+				fx = Math.cos(m.h);
+				fz = -Math.sin(m.h);
+			} else {
+				const fb = foxBones(fox.pose, this.foxBuf);
+				if (where === 'head') {
+					c = fb.head;
+					fx = fb.nose[0] - fb.head[0];
+					fz = fb.nose[2] - fb.head[2];
+				} else {
+					const p = this.foxBuf[ABONE.foxChest];
+					const q = this.foxBuf[ABONE.foxBelly];
+					c = [(p[12] + q[12]) / 2, (p[13] + q[13]) / 2, (p[14] + q[14]) / 2];
+					fx = p[12] - q[12];
+					fz = p[14] - q[14];
+				}
+			}
+			const l = Math.hypot(fx, fz) || 1;
+			fx /= l;
+			fz /= l;
+			// (Aside: toward the robot's side of it.)
+			const sx = m.x - c[0];
+			const sz = m.z - c[2];
+			const sl = Math.hypot(sx, sz) || 1;
+			return [c[0] + fx * along + (sx / sl) * aside, c[1] + rest + lift, c[2] + fz * along + (sz / sl) * aside];
+		};
+		// The kettle: carried in the right hand, its spout turned the way it walks (each act below may take the hand).
+		if (this.holding && a !== 'kettleGrab' && a !== 'kettlePut' && a !== 'douse') aR = mixArm(aR, ARM_KETTLE, 1);
+		let tilt = 0;
+		let pour = 0;
 		switch (a) {
+			case 'notice': {
+				// Stopped where it was (the hands stay on the keys if they were on them); the head turns down to the fox
+				// and holds there; a small tilt as it takes it in.
+				if (desk > 0.5) keys(1, 0, 0);
+				const k = smooth(0, 0.35, at);
+				if (fox) lookAt(fox.balls.length ? fox.balls[0].p : [fox.mover.x, 0.4, fox.mover.z], k);
+				hr += 0.12 * smooth(0.45, 0.8, at) * Math.sign(clamp(hy, -1, 1) || 1);
+				lean -= 0.03 * k;
+				lookFree = 0;
+				break;
+			}
+			case 'pet': {
+				// Anticipation (up a little, a breath), the lean and the reach; three slow strokes from the brow back over
+				// the crown, the hand lifted a little to come back for each; a scratch behind the ear; the hand off.
+				const D = this.actDur;
+				const k = span(at, 0.45, D - 0.35, 0.65);
+				const pre = bump(at, 0.25, 0.16);
+				lean += 0.22 * k - 0.04 * pre;
+				squat += 0.12 * k;
+				twist += 0.1 * ls * k;
+				const n = clamp((at - 1.35) / 3.15) * 3;
+				const u = n - Math.floor(Math.min(n, 2.999));
+				const strokes = at > 1.35 && at < 4.5;
+				let along = 0.05;
+				let lift = 0.07 * (1 - smooth(0.7, 1.15, at));
+				if (strokes) {
+					along = u < 0.7 ? 0.05 - 0.17 * smooth(0, 0.7, u) : -0.12 + 0.17 * smooth(0.7, 1, u);
+					lift = u < 0.7 ? 0 : 0.035 * Math.sin(Math.PI * (u - 0.7) / 0.3);
+				}
+				let aside = 0;
+				if (at >= 4.5) {
+					// Behind the ear on its side: a quick small scratch, then off.
+					const sc = smooth(4.5, 4.7, at);
+					along = lerp(0.05, -0.05, sc);
+					aside = 0.06 * sc;
+					lift = 0.012 * Math.sin(at * 48) * span(at, 4.6, 5.1, 0.1) + 0.1 * smooth(5.05, 5.5, at);
+				}
+				if (fox) {
+					const p = onFox('head', along, lift, aside);
+					handTo(p, k);
+					lookAt(p, smooth(0, 0.4, at));
+					if (foxNear && k > 0.3) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.pet };
+				}
+				hr += 0.14 * ls * k;
+				lookFree = 0;
+				break;
+			}
+			case 'pat': {
+				// A bend, and two pats on the head: up, down, up, down; then up and away.
+				const D = this.actDur;
+				const k = span(at, 0.3, D - 0.3, 0.55);
+				lean += 0.18 * k;
+				squat += 0.1 * k;
+				const lift = 0.09 * (1 - bump(at, 0.95, 0.14) - bump(at, 1.6, 0.14)) + 0.06 * smooth(1.8, 2.2, at);
+				if (fox) {
+					const p = onFox('head', 0, lift);
+					handTo(p, k);
+					lookAt(p, smooth(0, 0.3, at));
+					if (foxNear && k > 0.3 && lift < 0.03) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.pat };
+				}
+				hr += 0.12 * ls * k;
+				lookFree = 0;
+				break;
+			}
+			case 'comfort': {
+				// Settled down beside it, bent over it (more in the rain: a roof over it), a hand resting on its back
+				// with now and then a slow stroke; the head turned down to it, tipped.
+				const D = this.actDur;
+				const k = span(at, 0.5, D - 0.6, 0.9);
+				squat += 0.42 * k;
+				lean += (0.16 + 0.22 * sim.rainy) * k;
+				twist += 0.12 * ls * k;
+				const stroke = 0.5 - 0.5 * Math.cos(Math.max(0, at - 2.2) * ((2 * Math.PI) / 2.6));
+				const pressed = sim.scene.phase === 'press' ? 1 : 0;
+				if (fox) {
+					const p = onFox('back', 0.04 - 0.08 * stroke, 0.07 * (1 - smooth(0.9, 1.5, at)) + 0.08 * smooth(D - 1.1, D - 0.6, at));
+					handTo(p, k);
+					const head = fox.balls.length ? fox.balls[0].p : p;
+					lookAt(head, smooth(0, 0.5, at));
+					if (foxNear && k > 0.5 && at > 1.3 && at < D - 0.9) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.comfort };
+				}
+				hr += (0.14 + 0.08 * pressed) * ls * k;
+				lookFree = 0;
+				break;
+			}
+			case 'goodnight': {
+				// A hand down onto the curled fox, held there; the eyes going low.
+				const D = this.actDur;
+				const k = span(at, 0.4, D - 0.45, 0.75);
+				squat += 0.32 * k;
+				lean += 0.14 * k;
+				if (fox) {
+					const p = onFox('back', 0, 0.06 * (1 - smooth(0.9, 1.3, at)) + 0.08 * smooth(D - 0.9, D - 0.45, at));
+					handTo(p, k);
+					lookAt(p, smooth(0, 0.5, at));
+					if (foxNear && k > 0.5 && at > 1.2 && at < D - 0.8) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.goodnight };
+				}
+				eyes = 1 - 0.35 * smooth(1.8, D, at);
+				hr += 0.1 * ls * k;
+				lookFree = 0;
+				break;
+			}
+			case 'alarm': {
+				// The head snaps round to the fire; a start, the near hand flung up and the other half way; a beat; then off.
+				const st = span(at, 0.05, this.actDur, 0.15);
+				const b = sim.blaze;
+				lookAt([b.x, 0.25, b.z], smooth(0, 0.12, at));
+				lead(reach(0.3, 0.62, 0.55), st);
+				if (this.leadR) aL = mixArm(aL, reach(0.3, 0.62, 0.55), 0.45 * st);
+				else aR = mixArm(aR, reach(0.3, 0.62, 0.55), 0.45 * st);
+				hop = 0.04 * bump(at, 0.15, 0.08);
+				lean -= 0.1 * st;
+				eyes = 1.25;
+				lookFree = 0;
+				break;
+			}
+			case 'kettleGrab': {
+				// The right hand to the grip; it closes on it and lifts.
+				const out = span(at, 0.0, this.actDur + 0.5, 0.5);
+				const up = smooth(0.7, 1.15, at);
+				if (at >= 0.7 && !this.holding) {
+					this.holding = true;
+					this.kettleYaw = 0;
+				}
+				// (The hand's middle a grip's depth over the grip's middle: there the kettle hangs as it stood.)
+				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + 0.14 * up, KETTLE_GRIP[2]], out);
+				lean += 0.18 * out - 0.1 * up;
+				hp += -0.3 * out;
+				lookFree = 0;
+				break;
+			}
+			case 'kettlePut': {
+				// Down on the stove where it stood, and the hand off it.
+				const D = this.actDur;
+				const k = span(at, 0.0, D, 0.4);
+				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + 0.14 * (1 - smooth(0.1, 0.7, at)) + 0.1 * smooth(0.8, D, at), KETTLE_GRIP[2]], k);
+				if (at >= 0.75) this.holding = false;
+				lean += 0.18 * k;
+				hp += -0.3 * k;
+				lookFree = 0;
+				break;
+			}
+			case 'douse': {
+				// Up and out over the fire, and tipped: the water goes on it; held till it is out; a shake of the last drops.
+				const D = this.actDur;
+				const k = span(at, 0.0, D, 0.45);
+				tilt = 1.25 * span(at, 0.55, D - 0.35, 0.35) + 0.15 * Math.sin(at * 18) * span(at, D - 0.7, D - 0.3, 0.1);
+				pour = span(at, 0.8, D - 0.45, 0.15);
+				aR = mixArm(aR, reach(0.5, 0.62, 0.32), k);
+				aL = mixArm(aL, reach(0.42, 0.5, 0.25), 0.7 * k);
+				lean += 0.12 * k;
+				const b = sim.blaze;
+				lookAt([b.x, 0.1, b.z], smooth(0, 0.3, at));
+				if (at >= 0.9 && b.out < b.lit) b.out = sim.time;
+				lookFree = 0;
+				break;
+			}
 			case 'type': {
 				const k = smooth(0, 0.35, at);
 				keys(k, tapAt(0), tapAt(1));
@@ -1692,6 +2335,14 @@ export class Robot extends Walker {
 				break;
 			}
 		}
+		// A press during a scene: its head turns out to the one pressing, a tilt, eyes up; the scene goes on.
+		if (this.inScene && t - sim.scene.poked[1] < 1.8) {
+			const k = span(t - sim.scene.poked[1], 0, 1.8, 0.4);
+			hy = lerp(hy, cam, 0.65 * k);
+			hp += 0.1 * k;
+			hr += 0.12 * k;
+			eyes = Math.max(eyes, 1 + 0.2 * k);
+		}
 		// ---- where it looks when its head is its own: the pointer, a thing that caught its eye ----
 		const sight = this.gaze ?? (sim.attend > 0.3 ? sim.pointer : null);
 		const want = sight ? clamp(lookFree * (this.gaze ? 1 : sim.attend)) : 0;
@@ -1740,6 +2391,8 @@ export class Robot extends Walker {
 		const aer1 = sp.aer1.to(clamp(m.omega * 0.12 - this.roll * 0.8, -0.6, 0.6) + 0.55 * wr + 0.04 * wind.gust * Math.sin(t * 13), dt);
 		if (!this.down) lean -= 0.08 * wf;
 		this.prevHp = headPitch;
+		this.kettleTilt = ease(this.kettleTilt, tilt, dt, 0.22);
+		this.pouring = pour;
 		return this.giveWay({
 			x: m.x,
 			z: m.z,
@@ -1815,6 +2468,13 @@ export class Robot extends Walker {
 			balls: fox ? f.balls.concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) : [],
 			posts: [],
 		};
+		// (A hand laid on the fox in a scene (`Sim.touch`) is not pushed off the parts it rests on: the rest of the arm is.)
+		const touch = fox ? this.sim.touch : null;
+		const resting = touch ? new Set(touch.on.map((n) => FOX_BALL.indexOf(n))) : null;
+		const onFox: Around = resting ? { ...around, balls: f.balls.filter((_, k) => !resting.has(k)).concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) } : around;
+		// (The laid hand itself lands on the parts it rests on, on the fur and not into it: `HAND_ON` off them, for the
+		// fox leans up into it after the arm is solved, a step later.)
+		const laid: Around = resting ? { ...onFox, balls: onFox.balls.concat(f.balls.filter((_, k) => resting.has(k)).map((b) => ({ p: b.p, r: b.r + HAND_ON }))) } : around;
 		const limbs: Ball[] = [];
 		/** The arm solved before this one (the left), in the body's frame: the right is kept out of it. */
 		const others: Ball[] = [];
@@ -1838,7 +2498,7 @@ export class Robot extends Walker {
 				const pinched = (dx: number, dz: number) =>
 					hang.some((p, j) => {
 						const q: V3 = [p[0] + dx, p[1], p[2] + dz];
-						return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035) || around.balls.some((b) => Math.hypot(b.p[0] - q[0], b.p[1] - q[1], b.p[2] - q[2]) < ARM_RS[j] + b.r + 0.035);
+						return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035) || (touch?.hand === i ? onFox : around).balls.some((b) => Math.hypot(b.p[0] - q[0], b.p[1] - q[1], b.p[2] - q[2]) < ARM_RS[j] + b.r + 0.035);
 					});
 				const turned = (a: number) => hang.some((p, j) => {
 					const rx = p[0] - m.x;
@@ -1865,7 +2525,7 @@ export class Robot extends Walker {
 			if (!alone) {
 				// Out of the world and the fox, and not into itself on the way: the body's own parts push too.
 				const out = (p: V3, j: number, slack: number): V3 | null => {
-					const w = pushOut(p, ARM_RS[j] + slack, around, null);
+					const w = pushOut(p, ARM_RS[j] + slack, j === 2 && touch?.hand === i ? laid : around, null);
 					if (unclear) return w;
 					const q: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
 					const own = selfPush(toLocal(body, q), ARM_RS[j] + slack, headIn, others);
@@ -1934,11 +2594,11 @@ export class Robot extends Walker {
 		if (!super.free(x, z, h)) return false;
 		const f = this.sim.fox;
 		if (this.sim.plant.narrow || !f) return true;
-		// (Nor its barrel into any part of the fox, wherever the fox's head has got to; nor its arms, which hang
-		// wider than its barrel, into the fox's trunk: it passes a fox as one passes a dog, with room for its hands.)
-		const room = (px: number, pz: number) => f.balls.reduce((least, b, i) => Math.min(least, Math.hypot(px - b.p[0], pz - b.p[2]) - b.r - (i >= 3 ? ARMS_OUT : BARREL_R)), Infinity);
+		const room = (px: number, pz: number) => this.foxGap(px, pz);
 		const will = room(x, z);
-		if (!(will >= 0.05 || will > room(this.mover.x, this.mover.z) + 1e-5)) return false;
+		// (Turning where it stands its round barrel sweeps nothing: a fox come up close to be fussed does not pin it.)
+		const turning = x === this.mover.x && z === this.mover.z;
+		if (!(will >= 0.05 || turning || will > room(this.mover.x, this.mover.z) + 1e-5)) return false;
 		// (Nor on into a tail that is squeezed against it with nowhere to go: it waits the moment the tail takes to
 		// lift out of its way, as the fox itself does not back onto it.)
 		if (f.tail.deep > 0.002 && this.mover.blocked < 0.8) {
@@ -1947,6 +2607,14 @@ export class Robot extends Walker {
 			if (t < 0.02 && t < tail(this.mover.x, this.mover.z) - 1e-5) return false;
 		}
 		return true;
+	}
+	/**
+	 * Its room from the fox standing at (x, z): its barrel from any part of the fox, wherever the fox's head has got
+	 * to; its arms, which hang wider than its barrel, from the fox's trunk (it passes a fox as one passes a dog, with
+	 * room for its hands). `free` holds its steps to 0.05 m of it; a scene's place for it is chosen by it.
+	 */
+	foxGap(x: number, z: number): number {
+		return this.sim.fox.balls.reduce((least, b, i) => Math.min(least, Math.hypot(x - b.p[0], z - b.p[2]) - b.r - (i >= 3 ? ARMS_OUT : BARREL_R)), Infinity);
 	}
 	override planDiscs(): Disc[] {
 		const d = super.planDiscs();
@@ -2190,8 +2858,7 @@ export class Fox extends Walker {
 	}
 	/** The room its whole length has at a pose, as a search asks it (thousands of times: from the grid's distances). */
 	private roomFast = (x: number, z: number, h: number): number => {
-		const b = this.grid.bounds;
-		if (x < b.x0 + 0.12 || x > b.x1 - 0.12 || z < b.z0 + 0.12 || z > b.z1 - 0.12) return -1;
+		if (!within(this.grid.bounds, x, z, 0.12)) return -1;
 		const rm = this.sim.robot.mover;
 		const c = Math.cos(h);
 		const s = Math.sin(h);
@@ -2433,8 +3100,7 @@ export class Fox extends Walker {
 	 */
 	override free(x: number, z: number, h: number): boolean {
 		if (this.sim.plant.narrow) return super.free(x, z, h);
-		const b = this.grid.bounds;
-		if (x < b.x0 + 0.12 || x > b.x1 - 0.12 || z < b.z0 + 0.12 || z > b.z1 - 0.12) return false;
+		if (!within(this.grid.bounds, x, z, 0.12)) return false;
 		const m = this.mover;
 		// (Walking, its body sways a hand's breadth; turning where it stands, or stepping with care, it does not.)
 		const gap = lerp(TURN_GAP, BODY_GAP, clamp((Math.hypot(x - m.x, z - m.z) / DT - 0.3) / 0.5));
@@ -2535,7 +3201,9 @@ export class Fox extends Walker {
 		let base = foxBones(pose, this.tailScratch);
 		// (The robot's arms and its barrel where it leans: taken a little big, for the step it takes before the fox's next.)
 		// (Its shoes move a good deal faster than the rest of it.)
-		const limbs = robot ? sim.robot.barrel.map((b) => ({ p: b.p, r: b.r + 0.02 })).concat(sim.robot.limbs.map((b) => ({ p: b.p, r: b.r + 0.025 }))).concat(sim.robot.shoes.map((b) => ({ p: b.p, r: b.r + 0.035 }))) : [];
+		// (Less the robot's hand laid on it in a scene, `Sim.touch`: the head leans into that hand, not away from it.)
+		const laid = sim.touch ? (sim.touch.hand ? 5 : 2) : -1;
+		const limbs = robot ? sim.robot.barrel.map((b) => ({ p: b.p, r: b.r + 0.02 })).concat(sim.robot.limbs.filter((_, k) => k !== laid).map((b) => ({ p: b.p, r: b.r + 0.025 }))).concat(sim.robot.shoes.map((b) => ({ p: b.p, r: b.r + 0.035 }))) : [];
 		const around: Around = { solids: near, balls: limbs, posts: [] };
 		const moved = (Math.hypot(m.vx, m.vz) + Math.abs(m.omega) * 0.7) * dt + 0.02;
 		// It looks at the robot from a head's reach: where the turn of its head would put its nose to the barrel (the
@@ -2660,6 +3328,11 @@ export class Fox extends Walker {
 	private bobH = 0;
 	private roll = 0;
 	private rise0 = 0;
+	/** How far it is reared up on its hind legs (rig.ts `FoxPose.rear`), eased. */
+	private rear0 = 0;
+	/** When it last went after a bird perched out of reach (`birdPart`), and which bird. */
+	private birdLast = -1e9;
+	private birdAt: 0 | 1 = 0;
 	private effort = 0;
 	private breathT = 0;
 	private flick = 0;
@@ -2686,7 +3359,8 @@ export class Fox extends Walker {
 		return !this.asleep && this.posture !== 'curl';
 	}
 	get yields() {
-		return !this.ready && this.sim.story.phase !== 'run' && !this.mover.leaping;
+		// (Not up on its hind legs at a bird either: the robot goes round, or waits the few seconds.)
+		return !this.ready && !this.inScene && this.sim.story.phase !== 'run' && !this.mover.leaping && this.act !== 'rearUp';
 	}
 	/** A moment with a voice begins now (`FoxAct`): told to the ear, which plays it on the act's clock. */
 	private voice(act: FoxAct, dur: number, strength = 1, time = this.sim.time) {
@@ -2727,7 +3401,11 @@ export class Fox extends Walker {
 	private waiting: { first?: Run } | null = null;
 	interrupt(first?: Run) {
 		if (this.airborne) this.waiting = { first };
-		else super.interrupt(first);
+		else {
+			// (Called away from a bird (a press, a poke, the rain): the robot it held still is let go.)
+			if (this.sim.birdHold > this.sim.time) this.sim.birdHold = -1;
+			super.interrupt(first);
+		}
 	}
 	/**
 	 * Which side its tail lies round to when it sits or lies (and which way it curls): the side where the tail,
@@ -2836,7 +3514,9 @@ export class Fox extends Walker {
 			const left = sim.untilGather;
 			const k = this.r();
 			const robotOut = !sim.robot.mover.still || Math.hypot(sim.robot.mover.x - SPOTS.terminal.x, sim.robot.mover.z - SPOTS.terminal.z) > 0.8;
-			if (robotOut && k < 0.6) yield* this.follow(5 + 4 * this.r());
+			// (Off exploring up the meadow on about half the mornings it is free to.)
+			if (this.mayRoam && (this.roaming || this.r() < 0.55)) yield* this.explore();
+			else if (robotOut && k < 0.6) yield* this.follow(5 + 4 * this.r());
 			else if (k < 0.2 && left > 20) yield* this.nap(8 + 6 * this.r());
 			else if (k < 0.48 && left > 13 && sim.night < 0.3) yield* this.watchFly();
 			else if (k < 0.72 && left > 9) yield* this.sniffAbout(1 + Math.floor(this.r() * 2.2));
@@ -2966,32 +3646,9 @@ export class Fox extends Walker {
 				const h = headingOf(dx, dz);
 				const dir = dirOf(h);
 				const jump = Math.min(0.8, d - 0.3);
-				let ok = true;
-				for (let q = 0.05; q <= jump + 0.12; q += 0.05) if (!clear(this.mover.x + dir[0] * q, this.mover.z + dir[1] * q, this.cfg.r + 0.02, sim.solids) || Math.hypot(this.mover.x + dir[0] * q - sim.robot.mover.x, this.mover.z + dir[1] * q - sim.robot.mover.z) < this.cfg.r + RB.radius + 0.1) ok = false;
-				if (ok) {
+				if (this.roomToPounce(dir, jump)) {
 					pounced = true;
-					yield* this.settle('stand');
-					yield* this.turnTo(headingOf(sim.fly.x - this.mover.x, sim.fly.z - this.mover.z));
-					yield* this.play('crouch', 0.75);
-					this.hold('leap', 0.42);
-					this.mover.leap(jump, 0.4);
-					sim.fly.flee = 2.5;
-					this.airborne = true;
-					while (this.mover.leaping) yield;
-					this.airborne = false;
-					this.stepper.feet.forEach((ft) => {
-						ft.planted = true;
-						ft.y = 0;
-						ft.swing = 0;
-					});
-					this.count('pounce');
-					yield* this.play('land', 0.55);
-					if (this.waiting) {
-						const w = this.waiting;
-						this.waiting = null;
-						super.interrupt(w.first);
-						return;
-					}
+					if (!(yield* this.pounce(h, jump, () => (sim.fly.flee = 2.5)))) return;
 					// Missed. It looks up after it.
 					this.look([sim.fly.x, sim.fly.y, sim.fly.z], 1.6);
 					yield* this.wait(1.2);
@@ -3000,6 +3657,92 @@ export class Fox extends Walker {
 			}
 			yield;
 		}
+	}
+	/**
+	 * A bird perched in sight, up out of reach, now and then (`Sim.direct` asks twice a second, as for a scene; a few
+	 * times an hour of the page, never two within ten minutes): one at home on its perch, not far off, where the fox
+	 * can stand to rear at it, and only when the whole of it fits: the bird sits on till the fox stirs it, the robot is
+	 * free to keep still for it, and there is that long before the story (`seconds`, the estimate the robot holds still
+	 * for: `Sim.birdHold`). Begun, nothing cuts it off: so it is never begun where something would. Which, or null.
+	 */
+	birdWanted(): { i: 0 | 1; spot: Spot; seconds: number } | null {
+		const sim = this.sim;
+		// (Asked for, `--scene bird@second`: at the first bird at home that fits, wherever it is.)
+		const asked = sim.birdAsked <= sim.time;
+		const rb = sim.robot;
+		const left = sim.untilGather;
+		// (The robot need not be standing: it stops where it is to watch, `Robot.watchBird`. The fox is out and about,
+		// not asleep, not out exploring, not in the air, not at its own story or a scene.)
+		if (left < 12 || !rb.calm || rb.inScene || rb.holding || sim.scene.name || !this.calm || this.inScene || !this.awake || this.asleep || this.roaming || this.airborne || sim.raining || sim.storm) return null;
+		if (!asked && (sim.time - this.birdLast < 600 || sim.night > 0.3 || this.r() > 0.15)) return null;
+		const m = this.mover;
+		const home = ([0, 1] as const).filter((i) => asked || Math.hypot(PLACES.perches[i].at[0] - m.x, PLACES.perches[i].at[2] - m.z) < 4.2);
+		if (!home.length) return null;
+		const i = home[Math.floor(this.r() * home.length)];
+		const spot = sim.birdSpot(i, this);
+		if (!spot) return null;
+		// (The walk there at its own pace, the creep the last metre, a second or two of settling and turning.)
+		const far = Math.hypot(spot.x - m.x, spot.z - m.z);
+		const walk = far > 1.4 ? (1.4 * (far - 1)) / (far > 2.5 ? 1.3 : 0.62) : 0;
+		const seconds = walk + (1.2 * Math.min(far, 1)) / BIRD_CREEP.speed + 2 + EXCITED.dur + REAR.dur + HOPEFUL.dur;
+		// (The bird sits till the second spring has stirred it: it does not fly off from under the fox's nose by itself.)
+		if (left < seconds + 1.5 || sim.birdSitsFor(i) < seconds - HOPEFUL.dur - (REAR.dur - REAR.stir) + 1) return null;
+		return { i, spot, seconds };
+	}
+	/**
+	 * A bird up on its perch (the wire's, the rail's), out of reach: it freezes at the sight of it, ears up, the tail
+	 * high and going; creeps under it, low; springs up at it twice on its hind legs, the fore legs reaching up and out,
+	 * and drops back; at the second the bird, unbothered, hops along its perch or flutters up higher and settles (`Sim.stirBird`); down again, one more
+	 * hopeful look up; then sits staring up at it, the tail swishing, or trots off about its business.
+	 */
+	*birdPart({ i, spot: s, seconds }: { i: 0 | 1; spot: Spot; seconds: number }): Run {
+		const sim = this.sim;
+		const m = this.mover;
+		this.birdLast = sim.time;
+		this.count('bird');
+		this.birdAt = i;
+		// The robot keeps still meanwhile (and watches), and no scene starts: nothing walks through it.
+		sim.birdHold = sim.time + seconds;
+		sim.robot.interrupt(sim.robot.watchBird(i));
+		// (From further off it goes about its business that way first, at its own pace: the creep is the last metre.)
+		const far = Math.hypot(s.x - m.x, s.z - m.z);
+		if (far > 1.4) {
+			const ax = s.x + ((m.x - s.x) * 1) / far;
+			const az = s.z + ((m.z - s.z) * 1) / far;
+			if (this.grid.open(ax, az) && !(yield* this.goTo(ax, az, null, far > 2.5 ? 1.3 : 0.62))) return void (sim.birdHold = -1);
+		}
+		yield* this.settle('stand');
+		const p = sim.birdHead(i);
+		yield* this.turnTo(headingOf(p[0] - m.x, p[2] - m.z));
+		yield* this.play('excited', EXCITED.dur);
+		// (An asked one is done once begun: one called away before this, by the robot coming by, is tried again.)
+		sim.birdAsked = Infinity;
+		this.hold('creep');
+		if (!(yield* this.goTo(s.x, s.z, s.face, BIRD_CREEP.speed))) return void (sim.birdHold = -1);
+		const q = sim.birdHead(i);
+		yield* this.turnTo(headingOf(q[0] - m.x, q[2] - m.z));
+		// Up at it, its moments told as they come: up, each hop; and the bird stirs.
+		const marks = ([...REAR.springs.flatMap((h) => [[h, 'rear'], [h, 'hop']] as const), [REAR.stir, 'stir']] as const).slice().sort((a, b) => a[0] - b[0]);
+		this.hold('rearUp');
+		const t0 = sim.time;
+		let told = 0;
+		while (sim.time - t0 < REAR.dur) {
+			for (; told < marks.length && sim.time - t0 >= marks[told][0]; told++) {
+				const what = marks[told][1];
+				if (what === 'rear') this.voice('rear', REAR.lunge + REAR.top + REAR.drop);
+				else if (what === 'hop') this.voice('hop', REAR.hopAir);
+				else sim.stirBird(i, [m.x, 0, m.z]);
+			}
+			yield;
+		}
+		yield* this.play('hopeful', HOPEFUL.dur);
+		sim.birdHold = -1;
+		if (this.r() < 0.55 && sim.untilGather > 8) {
+			yield* this.settle('sit');
+			this.hold('gazeUp');
+			yield* this.wait(3 + 3 * this.r());
+		}
+		this.rest();
 	}
 	/** Noses about: a few places, a sniff at each. */
 	*sniffAbout(n: number): Run {
@@ -3011,6 +3754,243 @@ export class Fox extends Walker {
 			yield* this.play('sniff', 1.6 + 1.4 * this.r());
 			if (this.r() < 0.4) yield* this.idleSit(1 + 1.5 * this.r(), 'stand');
 		}
+	}
+	/**
+	 * When it last set out exploring (`explore`) and when it last turned for home from an outing; the finds still ahead
+	 * on this one (`going`); the finds it has been to, the latest last.
+	 */
+	private outAt = -1e9;
+	private backAt = -1e9;
+	private going: FindName[] = [];
+	private found: FindName[] = [];
+	/**
+	 * Out exploring with a find still ahead (`Sim.direct` starts no scene of the day then: the outing is the fox's own
+	 * scene). Called away on the way (out of the robot's way, say), it takes it up again at its next idle moment
+	 * (`life`); an outing is over a minute after it set out, whatever cut it short.
+	 */
+	get roaming(): boolean {
+		return this.going.length > 0 && this.outAt > this.backAt && this.sim.time - this.outAt < 60 && !this.inScene;
+	}
+	/**
+	 * Whether it may set out exploring now, or take up an outing again: by day, in the dry, in no scene with the robot,
+	 * not lately out (unless still out), and time in the day to get to a find before they set out for the fire story
+	 * (which calls it home from wherever it is: it trots to its mark in the ten seconds the story gives them).
+	 */
+	get mayRoam(): boolean {
+		const sim = this.sim;
+		return !this.inScene && !sim.raining && !sim.storm && sim.night < 0.2 && (this.roaming || sim.time - this.outAt > 60) && sim.untilGather > this.roamTime(0) + 11;
+	}
+	/**
+	 * About how long `n` finds take from where it is: there at a trot, then a trail and a find each. (The way home is not
+	 * counted: see `mayRoam`.)
+	 */
+	private roamTime(n: number): number {
+		const m = this.mover;
+		const way = Math.hypot(m.x - FINDS.log.x, m.z - FINDS.log.z) < 2.5 ? null : this.grid.path([m.x, m.z], [SPOTS.log.x, SPOTS.log.z]);
+		return (way ? pathLength(way) : 2) / 1.6 + n * 12 + 4;
+	}
+	/**
+	 * Off up the meadow to explore (world.ts `FINDS`, the places worth finding): to one, or two when the day leaves
+	 * room, never the one it saw last first. A trot to where the scent starts, then nose down along it in a zigzag,
+	 * stopping with a paw lifted and its ears forward, looking back at the robot now and then; at the find, what that
+	 * one asks for (a dig and a sneeze at the burrow, a pounce into the clover after the moth); then home to sit by
+	 * the robot. It gives it up for the fire story, the rain or the dark, as for anything else. `to`: those finds, in that
+	 * order, instead (hero-nav-check sends it to each). Still out (`roaming`), it goes on to the finds it had ahead.
+	 */
+	*explore(to?: readonly FindName[]): Run {
+		const sim = this.sim;
+		if (to || !this.roaming) {
+			this.outAt = sim.time;
+			const order = to ? [...to] : (Object.keys(FINDS) as FindName[]).filter((f) => f !== this.found[this.found.length - 1]);
+			for (let i = order.length - 1; i > 0 && !to; i--) {
+				const j = Math.floor(this.r() * (i + 1));
+				[order[i], order[j]] = [order[j], order[i]];
+			}
+			this.going = order.slice(0, to ? to.length : sim.untilGather > this.roamTime(2) && this.r() < 0.55 ? 2 : 1);
+			this.count('explore');
+		}
+		while (this.going.length) {
+			const name = this.going[0];
+			if (!this.calm || sim.raining || sim.night > 0.3 || sim.untilGather < this.roamTime(0) + 6) break;
+			if (!(yield* this.scentTo(name))) break;
+			this.going.shift();
+			this.count(`find ${name}`);
+			yield* this.atFind(name);
+			this.found.push(name);
+			if (this.found.length > 8) this.found.shift();
+			// Between two: a look back at the robot, far off at its keys.
+			yield* this.lookBack(1.2);
+		}
+		this.going = [];
+		if (!this.calm) return;
+		this.count('exploreHome');
+		this.backAt = sim.time;
+		yield* this.sitBy(2 + 3 * this.r());
+	}
+	/** A look back at the robot over its shoulder (the ears go with it), for about `sec` seconds, standing. */
+	private *lookBack(sec: number): Run {
+		const rm = this.sim.robot.mover;
+		this.look([rm.x, 0.9, rm.z], sec + 0.2);
+		yield* this.wait(sec);
+	}
+	/**
+	 * To find `name` by its scent: a trot to where it catches it (a metre or so short, on this side), then along it nose
+	 * down, side to side, at a walk, with a pause or two (a paw lifted, ears forward; a look back), to its spot. False
+	 * if there was no way, or no time left.
+	 */
+	private *scentTo(name: FindName): Run<boolean> {
+		const sim = this.sim;
+		const m = this.mover;
+		const s = SPOTS[name];
+		if (!this.open(s)) return false;
+		// Where the scent starts: as far short of it, along the way there, as is open (and the way it comes in by).
+		const way = this.grid.path([m.x, m.z], [s.x, s.z]);
+		if (!way) return false;
+		const back = (d: number): P2 => {
+			for (let i = way.length - 1; i > 0; i--) {
+				const l = Math.hypot(way[i][0] - way[i - 1][0], way[i][1] - way[i - 1][1]);
+				if (d <= l) return [lerp(way[i][0], way[i - 1][0], d / l), lerp(way[i][1], way[i - 1][1], d / l)];
+				d -= l;
+			}
+			return way[0];
+		};
+		let a: P2 | null = null;
+		for (let d = Math.min(1.35, pathLength(way) * 0.6); d > 0.6; d -= 0.25) {
+			const p = back(d);
+			if (this.grid.open(p[0], p[1])) {
+				a = p;
+				break;
+			}
+		}
+		const far = a ? Math.hypot(a[0] - s.x, a[1] - s.z) : 1;
+		const ux = a ? (a[0] - s.x) / far : 0;
+		const uz = a ? (a[1] - s.z) / far : 0;
+		if (a) {
+			// Along it, a little to one side and then the other of the straight way: a trot to where it is caught, then
+			// nose down at a walk (one leg more when the day leaves time), a pause after each.
+			const legs = sim.untilGather - this.roamTime(0) > 17 ? 3 : 2;
+			const side = this.r() < 0.5 ? 1 : -1;
+			for (let k = 1; k < legs && this.calm; k++) {
+				const bx = lerp(a[0], s.x, (k - 1) / (legs - 1));
+				const bz = lerp(a[1], s.z, (k - 1) / (legs - 1));
+				const off = (k % 2 ? 1 : -1) * side * (0.25 + 0.3 * this.r());
+				let to: P2 = [bx, bz];
+				for (const f of [1, 0.5])
+					if (this.grid.open(bx - uz * off * f, bz + ux * off * f)) {
+						to = [bx - uz * off * f, bz + ux * off * f];
+						break;
+					}
+				if (k > 1) this.hold('trail');
+				const went = yield* this.goTo(to[0], to[1], null, k > 1 ? 0.55 : 1.8);
+				this.rest();
+				if (!went) return false;
+				if (sim.untilGather < 3) return false;
+				// A pause: most often a sniff; now and then a paw lifted, still, ears forward; a look back at the robot.
+				const k2 = this.r();
+				if (k === 1 || k2 < 0.45) yield* this.play('sniff', 0.8 + 0.6 * this.r());
+				else if (k2 < 0.75) {
+					this.look([s.x, 0.15, s.z], 1.4);
+					yield* this.play('pawLift', 0.9 + 0.5 * this.r());
+				} else if (k2 < 0.85) yield* this.lookBack(0.8);
+			}
+		}
+		this.hold('trail');
+		const there = yield* this.goTo(s.x, s.z, s.face, a ? 0.45 : 1.2);
+		this.rest();
+		return there;
+	}
+	/** What it does at find `name`, standing at its spot: sniffs, and the rest by what it is and a little chance. */
+	private *atFind(name: FindName): Run {
+		const sim = this.sim;
+		const f = FINDS[name];
+		switch (name) {
+			case 'burrow': {
+				// A long sniff at the mouth; ears forward, a paw lifted; a dig; earth up its nose.
+				yield* this.play('sniff', 1.6 + this.r());
+				if (this.r() < 0.6) yield* this.play('pawLift', 0.9);
+				yield* this.play('dig', 1.6 + 0.9 * this.r());
+				if (this.r() < 0.75) yield* this.play('sneeze', 0.75);
+				yield* this.play('sniff', 0.8 + 0.6 * this.r());
+				break;
+			}
+			case 'log': {
+				// Along the log to the mushrooms: a sniff, a paw lifted at them, a sneeze (spores), maybe a second sniff.
+				yield* this.play('sniff', 1.4 + 0.8 * this.r());
+				const end: V3 = [f.x + Math.cos(f.face) * f.len * 0.4, 0.3, f.z - Math.sin(f.face) * f.len * 0.4];
+				this.look(end, 1.6);
+				yield* this.play('pawLift', 1.2 + 0.4 * this.r());
+				if (this.r() < 0.5) yield* this.play('sneeze', 0.75);
+				else yield* this.play('sniff', 1 + 0.6 * this.r());
+				break;
+			}
+			case 'clover': {
+				// The moth over the clover: watched, stalked, pounced at. It gets away; the fox looks up after it.
+				const mo = sim.moth;
+				this.look([mo.x, mo.y, mo.z], 1.2);
+				yield* this.play('pawLift', 0.8 + 0.5 * this.r());
+				const m = this.mover;
+				const h = headingOf(f.x - m.x, f.z - m.z);
+				const jump = clamp(Math.hypot(f.x - m.x, f.z - m.z) - 0.3, 0.3, 0.7);
+				if (this.calm && this.roomToPounce(dirOf(h), jump)) {
+					if (!(yield* this.pounce(h, jump, () => (sim.moth.flee = 3)))) return;
+					this.look([sim.moth.x, sim.moth.y + 0.4, sim.moth.z], 1.8);
+					yield* this.wait(1.2);
+					if (this.r() < 0.5) yield* this.play('sneeze', 0.75);
+					else yield* this.play('sniff', 1 + 0.6 * this.r());
+				} else yield* this.play('sniff', 1.6 + this.r());
+				break;
+			}
+			case 'spanner': {
+				// Something of the robot's, long lost: a sniff, a paw at it, and a look back at the robot.
+				yield* this.play('sniff', 1.4 + 0.8 * this.r());
+				yield* this.play('dig', 0.8 + 0.4 * this.r());
+				yield* this.lookBack(1.4);
+				if (this.r() < 0.4) yield* this.play('sneeze', 0.75);
+				break;
+			}
+		}
+	}
+	/** Whether every step of a jump `jump` metres along `dir` from where it stands is free: of footprints and of the robot. */
+	private roomToPounce(dir: P2, jump: number): boolean {
+		const m = this.mover;
+		const sim = this.sim;
+		for (let q = 0.05; q <= jump + 0.12; q += 0.05) {
+			const x = m.x + dir[0] * q;
+			const z = m.z + dir[1] * q;
+			if (!clear(x, z, this.cfg.r + 0.02, sim.solids) || Math.hypot(x - sim.robot.mover.x, z - sim.robot.mover.z) < this.cfg.r + RB.radius + 0.1) return false;
+		}
+		return true;
+	}
+	/**
+	 * A pounce `jump` metres along heading `h` (`roomToPounce` has said it may): up, round to it, down in a crouch, the leap (`pounce`, told
+	 * as it springs; `scare` the quarry then), down on its fore paws. False if something called it away in the air: it
+	 * has gone to that instead, and the caller stops.
+	 */
+	private *pounce(h: number, jump: number, scare: () => void): Run<boolean> {
+		yield* this.settle('stand');
+		yield* this.turnTo(h);
+		yield* this.play('crouch', 0.75);
+		this.voice('pounce', POUNCE.air);
+		this.hold('leap', POUNCE.air + 0.02);
+		this.mover.leap(jump, POUNCE.air);
+		scare();
+		this.airborne = true;
+		while (this.mover.leaping) yield;
+		this.airborne = false;
+		this.stepper.feet.forEach((ft) => {
+			ft.planted = true;
+			ft.y = 0;
+			ft.swing = 0;
+		});
+		this.count('pounce');
+		yield* this.play('land', 0.55);
+		if (this.waiting) {
+			const w = this.waiting;
+			this.waiting = null;
+			super.interrupt(w.first);
+			return false;
+		}
+		return true;
 	}
 	/**
 	 * A storm, and the fire is lit: to the fire's light, down on the dry stone at the door's near side, pressed round
@@ -3291,7 +4271,7 @@ export class Fox extends Walker {
 		// Walk to trot as it speeds up; back again as it slows.
 		this.gaitBlend = ease(this.gaitBlend, m.v > 0.95 ? 1 : 0, dt, 0.25);
 		this.pace = ease(this.pace, m.v, dt, 0.2);
-		this.flame = ease(this.flame, 1 - 0.4 * clamp(sim.wx.rain * 1.6), dt, 0.8);
+		this.flame = ease(this.flame, (1 - 0.4 * clamp(sim.wx.rain * 1.6)) * (this.act === 'sheepish' || this.act === 'fret' ? 0.5 : 1), dt, 0.8);
 		const at = { x: m.x, z: m.z, h: m.h, vx: m.vx, vz: m.vz, omega: m.omega };
 		if (this.airborne) {
 			// In the air: the paws go with the body, fore reaching, hind trailing.
@@ -3330,6 +4310,196 @@ export class Fox extends Walker {
 	}
 	private movedOver = -1e9;
 
+	// ---- the scenes (`SceneName`, `Sim.direct`): its part in each ----
+	/** How far the robot's hand on its back has soothed it (eased). */
+	private soothed = 0;
+	/** Where its tail is swept to, along the dry grass behind it (the tail fire). */
+	private fireAt: V3 = [0, 0, 0];
+	*scenePart(name: SceneName): Run {
+		this.inScene = name;
+		this.count(`scene ${name}`);
+		if (name === 'pet') yield* this.askPart();
+		else if (name === 'comfort') yield* this.lowPart();
+		else if (name === 'greet') yield* this.greetPart();
+		else if (name === 'sleep') yield* this.sleepPart();
+		else yield* this.firePart();
+		this.inScene = null;
+	}
+	private on(name: SceneName): boolean {
+		return this.sim.scene.name === name;
+	}
+	/** To the robot at its keys: sits close and looks up, the tail sweeping the ground; a nudge at its leg; the hand. */
+	private *askPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		// (Once the robot is at its keys, and has typed a moment.)
+		if (!(yield* this.until(() => !this.on('pet') || (sc.phase === 'typing' && sim.robot.act === 'type'), 14)) || !this.on('pet')) return;
+		// A look across at it, busy; and it makes up its mind.
+		const rm = sim.robot.mover;
+		this.look([rm.x, 0.75, rm.z], 1);
+		yield* this.wait(0.5 + 0.5 * this.r());
+		if (!this.on('pet')) return;
+		const s = sim.sceneSpot('near', this);
+		if (!s) return;
+		const far = Math.hypot(s.x - this.mover.x, s.z - this.mover.z);
+		if (!(yield* this.goTo(s.x, s.z, s.face, far > 1.8 ? 1.3 : 0.62)) || !this.on('pet')) return;
+		yield* this.settle('sit');
+		sc.phase = 'beg';
+		yield* this.playBeats('beg', BEG.dur, [[BEG.whine, 'fox_beg', BEG.whineDur]]);
+		if (!this.on('pet')) return;
+		yield* this.playBeats('nudge', NUDGE.dur, [[NUDGE.at[0], 'fox_nudge'], [NUDGE.at[1], 'fox_nudge', 0, NUDGE.second]]);
+		sc.phase = 'nudged';
+		this.hold('beg');
+		if (!(yield* this.until(() => !this.on('pet') || sc.phase === 'pet', 6)) || !this.on('pet')) {
+			yield* this.playBeats('sigh', SIGH.dur, [[SIGH.told, 'fox_sigh', SIGH.long]]);
+			return;
+		}
+		// The hand coming: still looking up at it; then eyes shut, head up into it.
+		yield* this.wait(LEAN.after);
+		sim.beat(this, 'fox_lean', LEAN.long);
+		this.hold('leanInto');
+		yield* this.until(() => !this.on('pet') || sc.phase !== 'pet', 8);
+		yield* this.play('content', LEAN.content);
+		// Then down at its feet a while, or off about its business.
+		if (this.r() < 0.65 && this.on('pet')) {
+			yield* this.settle('lie');
+			this.snug = true;
+			yield* this.idleSit(5 + 4 * this.r(), 'lie');
+			this.snug = false;
+		}
+	}
+	/** Low: lies curled out by the cold hearth (or in the rain), sighing; the robot's hand; the head comes up and it presses close. */
+	private *lowPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const m = this.mover;
+		const rm = sim.robot.mover;
+		// (A few steps off the robot, in the open: across the clearing its walk over would take the scene, and in a
+		// corner it would have nowhere to sit by it.)
+		const s = sim.sceneSpot('low', this);
+		if (!s) return;
+		// (A slow, low walk there.)
+		this.hold('sad');
+		if (!(yield* this.goTo(s.x, s.z, s.face, 0.42)) || !this.on('comfort')) return;
+		yield* this.turnTo(s.face + 2.4);
+		yield* this.turnTo(s.face);
+		this.hold('sad');
+		yield* this.settle('lie');
+		yield* this.settle('curl');
+		if (this.posture !== 'curl') yield* this.settle('lie');
+		sc.phase = 'sad';
+		sim.beat(this, 'fox_sad', SAD.long);
+		let next = sim.time + 1.6;
+		const end = sim.time + 24;
+		while (this.on('comfort') && sc.phase === 'sad' && sim.time < end) {
+			if (sim.time > next) {
+				yield* this.playBeats('sigh', SIGH.dur, [[SIGH.told, 'fox_sigh', SIGH.long]]);
+				this.hold('sad');
+				next = sim.time + SAD.every + SAD.more * this.r();
+			}
+			yield;
+		}
+		if (!this.on('comfort') || sc.phase === 'sad') {
+			yield* this.wakeUp();
+			return;
+		}
+		// The hand on its back: a moment, eyes closing; then the head comes up and it leans into the robot.
+		yield* this.wait(PRESS.after);
+		this.hold('press');
+		yield* this.settle('lie');
+		sc.phase = 'press';
+		sim.beat(this, 'fox_press', PRESS.long);
+		yield* this.until(() => !this.on('comfort') || sc.phase === 'release', 9);
+		yield* this.wait(0.6);
+		this.rest();
+		yield* this.settle('stand');
+		yield* this.play('shake', 1.0);
+		yield* this.play('happy', 1.5);
+	}
+	/** Of a morning: runs to the robot, all of its back end wagging; patted; a bounce. */
+	private *greetPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const s = sim.sceneSpot('near', this);
+		if (!s || !(yield* this.goTo(s.x, s.z, s.face, 1.7)) || !this.on('greet')) return;
+		sc.phase = 'here';
+		sim.beat(this, 'fox_wiggle', WIGGLE.long);
+		this.hold('wiggle');
+		yield* this.until(() => !this.on('greet') || sc.phase === 'done', 7);
+		yield* this.play('happy', 1.4);
+	}
+	/** Nightfall: curls up against the robot's feet by the fire, and sleeps there till dawn. */
+	private *sleepPart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const rm = sim.robot.mover;
+		// (The robot first: where it watched the fire, or its place by the firebox.)
+		yield* this.until(() => !this.on('sleep') || (sc.phase === 'settled' && rm.still), 14);
+		const s = this.on('sleep') ? sim.sceneSpot('curl', this) : null;
+		if (!s || !(yield* this.goTo(s.x, s.z, s.face + 0.5, 0.62)) || !this.on('sleep')) return;
+		// Round on the spot, and down, curled along its feet.
+		yield* this.turnTo(s.face);
+		yield* this.settle('lie');
+		sim.beat(this, 'fox_snuggle', SNUGGLE.long);
+		yield* this.settle('curl');
+		this.asleep = true;
+		sc.phase = 'curl';
+		this.count('nightSleep');
+		while (sim.isNight) yield;
+		// It sleeps in: on past dawn until the robot has risen beside it and stretched, and a breath or two more.
+		yield* this.until(() => !this.on('sleep') || sc.phase === 'morning', 12);
+		yield* this.wait(0.5 + 0.7 * this.r());
+		yield* this.wakeUp();
+	}
+	/** The tail fire: sat in the dry grass, the tail sweeping behind it; it catches; a jump back; then sorry. */
+	private *firePart(): Run {
+		const sim = this.sim;
+		const sc = sim.scene;
+		const b = sim.blaze;
+		const s = sim.sceneSpot('fire', this);
+		if (!s || !(yield* this.goTo(s.x, s.z, s.face, 0.62)) || !this.on('tailFire')) return;
+		yield* this.settle('sit');
+		this.fireAt = [s.x - Math.cos(s.face) * 0.42 + Math.sin(s.face) * 0.12, FLOOR + 0.05, s.z + Math.sin(s.face) * 0.42 + Math.cos(s.face) * 0.12];
+		// (One act, held on as it catches: played and then held again it would start over, the tail let go for a step.)
+		this.hold('tailSweep');
+		yield* this.wait(TAIL_FIRE.sweep);
+		// It catches where the tip lies.
+		const tip = foxBones(this.pose, this.tailScratch).tailTip;
+		b.x = tip[0];
+		b.z = tip[2];
+		b.lit = sim.time;
+		b.out = -1e9;
+		sim.beat(this, 'tail_ignite');
+		yield* this.wait(TAIL_FIRE.grow);
+		sim.beat(this, 'fire_grow', TAIL_FIRE.growDur);
+		// A sniff of smoke, a look round, and up and away from it.
+		this.look([b.x, 0.1, b.z], 3);
+		yield* this.wait(TAIL_FIRE.jump);
+		sc.phase = 'fire';
+		sim.beat(this, 'fox_startle');
+		const m = this.mover;
+		const ux = m.x - b.x;
+		const uz = m.z - b.z;
+		const ul = Math.hypot(ux, uz) || 1;
+		const away = { x: m.x + (ux / ul) * 0.7, z: m.z + (uz / ul) * 0.7 };
+		this.posture = this.posture === 'sit' ? 'stand' : this.posture;
+		this.hold('startle');
+		if (this.open(away) && this.grid.open(away.x, away.z)) yield* this.goTo(away.x, away.z, headingOf(b.x - away.x, b.z - away.z), 2);
+		this.hold('fret');
+		yield* this.until(() => !this.on('tailFire') || sc.phase === 'out', 30);
+		if (!this.on('tailFire')) return;
+		yield* this.wait(TAIL_FIRE.sorry);
+		// Sheepish, to the robot's side (its left: the kettle is in its right hand).
+		sim.beat(this, 'fox_sheepish', TAIL_FIRE.sheepish);
+		this.hold('sheepish');
+		const n = sim.sceneSpot('near', this);
+		if (n) yield* this.goTo(n.x, n.z, n.face, 0.4);
+		this.hold('sheepish');
+		sc.phase = 'sorry';
+		yield* this.until(() => !this.on('tailFire') || sc.phase === 'forgiven', 7);
+		yield* this.play('content', 1.5);
+	}
+
 	private makePose(dt: number): FoxPose {
 		const m = this.mover;
 		const sim = this.sim;
@@ -3350,6 +4520,9 @@ export class Fox extends Walker {
 		let bow = 0;
 		let hunker = 0;
 		let rise = 0;
+		/** Reared on its hind legs (rig.ts `FoxPose.rear`), and its fore paws' batting (`paw`). */
+		let rear = 0;
+		let paw = 0;
 		let roll = 0;
 		let bend = clamp(m.omega * 0.2, -0.6, 0.6) * (standing ? 1 : 0);
 		if (standing) {
@@ -3432,8 +4605,202 @@ export class Fox extends Walker {
 		const e0 = bump((t * 0.31 + 0.2) % 1, 0.5, 0.06);
 		const e1 = bump((t * 0.23 + 0.7) % 1, 0.5, 0.05);
 		earTurn = [0.7 * e0, 0.7 * e1];
-
+		// ---- the scenes' acts: what they look at, and a sigh's heave ----
+		let heave = 0;
+		const rmv = sim.robot.mover;
+		const rp = sim.robot.pose;
+		const rh = robotHead(rp, robotBody(rp));
+		/** The robot's face, and the side of it (1 left of its heading, -1 right) the robot is on. */
+		const face: V3 = [rh[12], rh[13] + 0.1, rh[14]];
+		const robotSide = Math.sign(turnTo(m.h, headingOf(rmv.x - m.x, rmv.z - m.z))) || 1;
+		/** Turns its head to a place (yaw and pitch, from the body's middle), by `k`. */
+		const toward = (p: V3, k: number) => {
+			const dx = p[0] - m.x;
+			const dz = p[2] - m.z;
+			hy = lerp(hy, clamp(turnTo(m.h + bend / 2, headingOf(dx, dz)), -1.45, 1.45), k);
+			hp = lerp(hp, clamp(Math.atan2(p[1] - 0.45, Math.hypot(dx, dz)), -0.6, 0.8), k);
+		};
+		/** Its head tipped up to a place high over it (a bird perched): as `toward`, but the head goes further back. */
+		const upTo = (p: V3, k: number) => {
+			const dx = p[0] - m.x;
+			const dz = p[2] - m.z;
+			hy = lerp(hy, clamp(turnTo(m.h + bend / 2, headingOf(dx, dz)), -1.45, 1.45), k);
+			hp = lerp(hp, clamp(Math.atan2(p[1] - 0.45 - 0.35 * this.rear0, Math.hypot(dx, dz)), -0.6, 1.0), k);
+		};
+		const sc = sim.scene;
+		/** The feet as drawn: the stepper's, but for a fore paw an act lifts off the ground (`pawLift`, `dig`). */
+		let paws = feet;
 		switch (a) {
+			case 'beg': {
+				// Sat close, looking up into its face; ears up, a tilt of the head this way and that; the tail sweeping the
+				// ground behind; a little bounce. Waiting, after the nudge: the same, keener.
+				const k = smooth(0, 0.45, at);
+				const keen = sc.phase === 'nudged' ? 1 : 0;
+				toward(face, k);
+				hr += (0.24 + 0.08 * keen) * Math.sin(at * 1.25) * k;
+				neck = lerp(neck, 1.05, k);
+				ty = [ty[0] + 0.32 * Math.sin(at * BEG.sweep) * k, ty[1] + 0.38 * Math.sin(at * BEG.sweep - 0.9) * k, ty[2] + 0.3 * Math.sin(at * BEG.sweep - 1.8) * k];
+				wag = 0;
+				rise = (0.01 + 0.008 * keen) * Math.abs(Math.sin(at * BEG.sweep)) * k;
+				earBack = 0;
+				earTurn = [0, 0];
+				lookFree = 0;
+				break;
+			}
+			case 'nudge': {
+				// Twice: the nose into the robot's leg, low, eyes half shut, and back.
+				const n = clamp(bump(at, NUDGE.at[0], 0.17) + 0.75 * bump(at, NUDGE.at[1], 0.15));
+				const leg: V3 = [rmv.x + (m.x - rmv.x) * 0.3, 0.3, rmv.z + (m.z - rmv.z) * 0.3];
+				toward(lerp3(face, leg, smooth(0, 0.3, at)), 1);
+				bow = 0.32 * n;
+				neck = lerp(1, 0.5, n);
+				hp -= 0.12 * n;
+				shut = 0.5 * n;
+				earBack = 0.3 * n;
+				ty = [ty[0] + 0.25 * Math.sin(at * 3), ty[1], ty[2]];
+				lookFree = 0;
+				break;
+			}
+			case 'leanInto': {
+				// The hand on its head: eyes shut, ears laid back with it, the chin pushed up into the hand, the head
+				// rolled toward it, a slow wag; leant a little into the robot.
+				const k = smooth(0, 0.5, at);
+				toward(face, 0.55 * k);
+				hp += 0.28 * k;
+				hr += 0.3 * robotSide * k + 0.05 * Math.sin(at * 1.4) * k;
+				neck = lerp(neck, 1.08, k);
+				shut = 0.92 * k;
+				earBack = 0.8 * k;
+				earTurn = [0, 0];
+				roll = 0.05 * robotSide * k;
+				wag = 0.16 * k;
+				wagHz = 0.65;
+				fluff = 1 + 0.08 * k;
+				lookFree = 0;
+				break;
+			}
+			case 'content': {
+				// Eyes opening slow, a lick of the lips, the tail going.
+				const k = span(at, 0, this.actDur, 0.3);
+				shut = 0.6 * (1 - smooth(0.2, 1.0, at));
+				jaw = 0.3 * bump(at, 0.55, 0.1);
+				toward(face, 0.6 * k);
+				hr += 0.12 * robotSide * k;
+				wag = 0.3 * k;
+				wagHz = 1.8;
+				earBack = 0.3 * (1 - smooth(0.4, 1.2, at));
+				earTurn = [0, 0];
+				lookFree = 0;
+				break;
+			}
+			case 'sad':
+			case 'sigh': {
+				// Low: ears back and down, eyes open (curled, it does not sleep), the head low. Its hand on it: the eyes
+				// close. A sigh: a big breath in, the head lifting with it, out, and down lower.
+				this.soothed = ease(this.soothed, sc.phase === 'touch' ? 1 : 0, dt, 0.6);
+				const touched = this.soothed;
+				shut = curl ? lerp(0.32, 0.78, touched) : lerp(0.25, 0.7, touched);
+				earBack = 0.95 - 0.25 * touched;
+				earTurn = [-0.15, -0.15];
+				hp -= standing ? 0.3 : 0.08;
+				if (standing) {
+					neck = lerp(neck, 0.35, 0.8);
+					tu = [-0.85, 0.05, 0.1];
+					wag = 0;
+				}
+				if (a === 'sigh') {
+					heave = bump(at, SIGH.inhale, 0.38) - 0.4 * bump(at, SIGH.exhale, 0.3);
+					hp += 0.14 * bump(at, SIGH.inhale - 0.05, 0.3) - 0.06 * bump(at, SIGH.exhale, 0.3);
+					shut = Math.max(shut, 0.7 * bump(at, 1.1, 0.4));
+				}
+				lookFree = 0;
+				break;
+			}
+			case 'press': {
+				// Head up off its paws and into the robot's side, the cheek rubbed against it; eyes shut; curled round toward it.
+				const k = smooth(0, 0.6, at);
+				const side: V3 = [rmv.x + (m.x - rmv.x) * 0.2, 0.42, rmv.z + (m.z - rmv.z) * 0.2];
+				toward(side, k);
+				hr += (0.35 * robotSide + 0.08 * Math.sin(at * 1.6)) * k;
+				neck = lerp(neck, 0.95, k);
+				bend = lerp(bend, 0.4 * robotSide, k);
+				shut = 0.8 * k;
+				earBack = 0.6 * k;
+				wag = 0.12 * k;
+				wagHz = 0.7;
+				lookFree = 0;
+				break;
+			}
+			case 'wiggle': {
+				// Every part of its back end going: hips swung side to side, the tail a blur, a play bow; ears back, eyes
+				// squeezed, looking up at it. (Calmer under the hand.)
+				const k = smooth(0, 0.3, at);
+				const calm = sc.phase === 'pat' ? 0.4 : 1;
+				const w = at * Math.PI * 2 * WIGGLE.hz;
+				bend += 0.34 * Math.sin(w) * k * calm;
+				roll = 0.08 * Math.sin(w + 1) * k * calm;
+				bow = 0.22 * k;
+				rise = 0.02 * Math.abs(Math.sin(w)) * k * calm;
+				tu = [0.35, 0.25, 0.2];
+				wag = 0.75 * k * calm;
+				wagHz = 3.8;
+				earBack = 0.55 * k;
+				shut = 0.35 * k + 0.4 * (1 - calm);
+				toward(face, k);
+				hr += 0.15 * Math.sin(w * 0.5) * k;
+				fluff = 1 + 0.12 * k;
+				lookFree = 0;
+				break;
+			}
+			case 'tailSweep': {
+				// Sat in the grass, idle: the tail swept to and fro along the ground behind it.
+				const k = span(at, 0.3, this.actDur + 10, 0.5);
+				const sw = 0.15 * Math.sin(at * 2.4) * (1 - smooth(TAIL_FIRE.sweep - 0.6, TAIL_FIRE.sweep, at));
+				aim = [this.fireAt[0] + Math.sin(m.h) * sw, this.fireAt[1], this.fireAt[2] + Math.cos(m.h) * sw];
+				aimW = 0.8 * k;
+				break;
+			}
+			case 'startle': {
+				// A jump: ears flat, fur and tail up, eyes on the fire.
+				const st = bump(at, 0.12, 0.12);
+				rise = 0.1 * st;
+				hunker = 0.55 * smooth(0, 0.15, at);
+				earBack = 1;
+				fluff = 1 + 0.45 * smooth(0, 0.2, at);
+				tu = [0.25, 0.15, -0.1];
+				// (A tail still laid where it swept, as it caught, is let go of over a moment, not flung up in a step.)
+				aimW = this.aimW * (1 - smooth(0, 0.4, at));
+				toward([sim.blaze.x, 0.15, sim.blaze.z], smooth(0, 0.12, at));
+				lookFree = 0;
+				break;
+			}
+			case 'fret': {
+				// From the fire to the robot and back: low, ears flat, tail down.
+				const k = smooth(0, 0.3, at);
+				const which = Math.floor(at / 1.3) % 2;
+				toward(which ? face : [sim.blaze.x, 0.15, sim.blaze.z], 0.85 * k);
+				hunker = 0.35 * k;
+				earBack = 0.9 * k;
+				tu = [-0.7, 0.1, 0.15];
+				wag = 0;
+				fluff = 1 + 0.2 * k;
+				lookFree = 0;
+				break;
+			}
+			case 'sheepish': {
+				// Sorry: head low, looking up at it from under its brows, ears back, tail tucked, the flame small.
+				const k = smooth(0, 0.5, at);
+				toward(face, 0.55 * k);
+				hp -= 0.32 * k;
+				neck = lerp(neck, 0.45, k);
+				earBack = 0.8 * k;
+				earTurn = [-0.2 * k, -0.2 * k];
+				tu = [-0.9, -0.05, 0.05];
+				wag = 0.04;
+				hr += 0.12 * robotSide * k;
+				lookFree = 0;
+				break;
+			}
 			case 'yawn': {
 				// The head goes back, the mouth wide, eyes shut, ears flat; then a lick of the lips.
 				const k = span(at, YAWN.open, YAWN.shut, YAWN.ease);
@@ -3499,6 +4866,71 @@ export class Fox extends Walker {
 				lookFree = 0;
 				break;
 			}
+			case 'trail': {
+				// On a scent, walking: nose low and working it from side to side, ears forward, the tail out level.
+				const k = smooth(0, 0.4, at);
+				neck = lerp(neck, -0.45, k);
+				hp += (-0.4 + 0.05 * Math.sin(at * SNIFF.bob)) * k;
+				hy += 0.3 * Math.sin(at * 2.2) * k;
+				earTurn = [0, 0];
+				tu = [lerp(tu[0], -0.12, k), 0.15, 0.12];
+				wag = 0.08;
+				wagHz = 1.8;
+				lookFree = 1 - k;
+				break;
+			}
+			case 'pawLift': {
+				// Stock still, one fore paw held up and drawn back, ears forward, head up and a little cocked: listening.
+				const k = span(at, 0, this.actDur, PAWLIFT.ease);
+				const i = (this.actDur * 7) % 2 < 1 ? 0 : 1;
+				if (standing && !m.path)
+					paws = feet.map((f, j) => (j === i ? { ...f, x: f.x - Math.cos(m.h) * 0.035 * k, z: f.z + Math.sin(m.h) * 0.035 * k, y: f.y + PAWLIFT.lift * k, planted: false } : f));
+				neck = lerp(neck, 0.95, k);
+				hp += 0.08 * k;
+				hr += (i ? 0.14 : -0.14) * k;
+				earTurn = [0, 0];
+				earBack = 0;
+				tu = [lerp(tu[0], 0.05, k), 0.2, 0.15];
+				wag = 0;
+				lookFree = 1;
+				break;
+			}
+			case 'dig': {
+				// Head down at it, the fore paws scraping back in turn, the tail up and going.
+				const k = span(at, 0, this.actDur, DIG.ease);
+				bow = 0.4 * k;
+				neck = lerp(neck, -0.6, k);
+				hp += -0.45 * k + 0.04 * Math.sin(at * DIG.stroke * 2) * k;
+				earTurn = [0, 0];
+				tu = [lerp(tu[0], 0.35, k), 0.2, 0.15];
+				wag = 0.15 * k;
+				wagHz = 2.4;
+				lookFree = 0;
+				if (standing && !m.path)
+					paws = feet.map((f, j) => {
+						if (j > 1) return f;
+						const w = at * DIG.stroke + j * Math.PI;
+						const back = 0.05 * Math.cos(w) * k;
+						return { ...f, x: f.x - Math.cos(m.h) * back, z: f.z + Math.sin(m.h) * back, y: f.y + 0.05 * Math.max(0, Math.sin(w)) * k, planted: k < 0.02 && f.planted };
+					});
+				break;
+			}
+			case 'sneeze': {
+				// A breath in, the head drawn back and up, eyes screwing shut; snapped down at `SNEEZE.at` (the sneeze);
+				// a shake of the head after.
+				const back = smooth(0.05, SNEEZE.at, at) * (1 - smooth(SNEEZE.at, SNEEZE.at + SNEEZE.snap, at));
+				const down = smooth(SNEEZE.at, SNEEZE.at + SNEEZE.snap, at) * (1 - smooth(SNEEZE.at + 0.15, this.actDur, at));
+				const shake = smooth(SNEEZE.at + 0.1, SNEEZE.at + 0.2, at) * (1 - smooth(SNEEZE.at + 0.2, this.actDur, at));
+				neck = lerp(lerp(neck, 0.9, back), 0.2, down);
+				hp += 0.35 * back - 0.5 * down;
+				hr += 0.25 * Math.sin((at - SNEEZE.at) * 30) * shake;
+				jaw = 0.3 * back;
+				shut = Math.max(back, down);
+				earBack = 0.6 * Math.max(back, down);
+				bow = 0.15 * down;
+				lookFree = 0;
+				break;
+			}
 			case 'reflect': {
 				// Head down over the water; a tilt one way, then the other; an ear turned; a paw is not risked.
 				const k = span(at, 0, this.actDur, 0.5);
@@ -3527,6 +4959,85 @@ export class Fox extends Walker {
 				shut = 0.55 * k;
 				earTurn = [0.6 * k, 0];
 				lookFree = k * 0.7;
+				break;
+			}
+			case 'excited': {
+				// Stock still at the sight of it: tall, ears pricked forward, the head tipped back to it, mouth a little
+				// open; the tail up high and going hard.
+				const k = smooth(0, 0.2, at);
+				upTo(sim.birdHead(this.birdAt), k);
+				neck = lerp(neck, 1, k);
+				jaw = 0.12 * k;
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [0.75, 0.45, 0.3];
+				wag = 0.3 * k;
+				wagHz = EXCITED.wagHz;
+				lookFree = 0;
+				break;
+			}
+			case 'creep': {
+				// Closer under it, low on bent legs, the head up to it all the way; the tail still high and going.
+				upTo(sim.birdHead(this.birdAt), 1);
+				hunker = 0.45;
+				neck = lerp(neck, 0.85, 0.8);
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [0.55, 0.35, 0.25];
+				wag = 0.2;
+				wagHz = 6;
+				lookFree = 0;
+				break;
+			}
+			case 'rearUp': {
+				// Twice a spring: the weight back onto the haunches, a quick lunge up off the hind legs with the fore legs
+				// reaching up and out at it, the head and neck stretched up to it, a pause at the top swiping the air, and
+				// a drop back onto the fore paws, sinking into the landing; the tail out behind and low, sweeping, to
+				// balance it; eyes on the bird all the while.
+				let up = 0;
+				for (const sp of REAR.springs) {
+					const u = sp + REAR.lunge + REAR.top;
+					up = Math.max(up, smooth(sp, sp + REAR.lunge, at) * (1 - smooth(u, u + REAR.drop, at)));
+					const load = smooth(sp - REAR.load, sp - 0.05, at) * (1 - smooth(sp, sp + 0.06, at));
+					const land = smooth(u + REAR.drop * 0.6, u + REAR.drop + 0.08, at) * (1 - smooth(u + REAR.drop + 0.1, u + REAR.drop + 0.45, at));
+					hunker = Math.max(hunker, 0.75 * load, 0.4 * land);
+					rise += 0.07 * Math.sin(Math.PI * clamp((at - sp) / REAR.hopAir));
+				}
+				rear = up;
+				paw = at * REAR.batHz;
+				upTo(sim.birdHead(this.birdAt), 1);
+				neck = 1;
+				jaw = (0.15 + 0.1 * Math.sin(at * 7)) * up;
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [lerp(0.6, -0.05, up), lerp(0.4, 0.08, up), lerp(0.3, 0.12, up)];
+				ty = [0.22 * Math.sin(at * 4.5) * up, 0.3 * Math.sin(at * 4.5 - 0.8) * up, 0.35 * Math.sin(at * 4.5 - 1.6) * up];
+				wag = 0;
+				lookFree = 0;
+				break;
+			}
+			case 'hopeful': {
+				// Down again: one more look up at it, the head cocked one way and the other, ears up; the tail slow.
+				const k = smooth(0, 0.3, at);
+				upTo(sim.birdHead(this.birdAt), k);
+				hr += 0.3 * Math.sin(at * 2.4) * k;
+				neck = lerp(neck, 1, k);
+				earBack = 0;
+				earTurn = [0, 0];
+				tu = [0.35, 0.25, 0.2];
+				wag = 0.12;
+				wagHz = 3;
+				lookFree = 0;
+				break;
+			}
+			case 'gazeUp': {
+				// Sat staring up at it, the tail swishing along the ground behind.
+				const k = smooth(0, 0.5, at);
+				upTo(sim.birdHead(this.birdAt), k);
+				neck = lerp(neck, 1, k);
+				earTurn = [0, 0];
+				ty = [ty[0] + 0.3 * Math.sin(at * 2.2) * k, ty[1] + 0.35 * Math.sin(at * 2.2 - 0.9) * k, ty[2] + 0.3 * Math.sin(at * 2.2 - 1.8) * k];
+				lookFree = 0;
 				break;
 			}
 			case 'crouch': {
@@ -3640,6 +5151,14 @@ export class Fox extends Walker {
 				break;
 			}
 		}
+		if (this.inScene && t - sc.poked[0] < 1.8) {
+			const k = span(t - sc.poked[0], 0, 1.8, 0.35);
+			hy = lerp(hy, clamp(turnTo(m.h, -Math.PI / 4), -1.3, 1.3), 0.7 * k);
+			hp += 0.15 * k;
+			earTurn = [0, 0];
+			wag = Math.max(wag, 0.3 * k);
+			wagHz = Math.max(wagHz, 2.2);
+		}
 		// ---- gait: the body rides its feet ----
 		const fl = (lift[0] + lift[1]) * moving;
 		const hl = (lift[2] + lift[3]) * moving;
@@ -3649,6 +5168,7 @@ export class Fox extends Walker {
 		this.roll = ease(this.roll, 0.11 * (lift[0] - lift[1]) * moving * (1 - 0.6 * trot), dt, 0.07);
 		this.rollH = ease(this.rollH, 0.11 * (lift[2] - lift[3]) * moving * (1 - 0.6 * trot), dt, 0.07);
 		this.rise0 = ease(this.rise0, rise, dt, 0.03);
+		this.rear0 = ease(this.rear0, rear, dt, 0.05);
 		// ---- breath: quicker after a run, slow and deep asleep ----
 		this.effort = ease(this.effort, m.v > 0.95 ? 1 : 0, dt, m.v > 0.95 ? 1.2 : 3.5);
 		const rate = this.asleep ? SLEEP_BREATH : 0.45 + 1.3 * this.effort;
@@ -3678,7 +5198,9 @@ export class Fox extends Walker {
 		}
 		const sp = this.sp;
 		// ---- wind and thunder: ears flatten into a wind, the tail streams down it; a flash makes it duck ----
-		const flash = bump(t - sim.flashAt, 0.12, 0.12) * (this.asleep ? 0.4 : 1);
+		// (And the splice's fizz, when it is near it: `Sim.fizzAt`.)
+		const zap = bump(t - sim.fizzAt, 0.1, 0.14) * (1 - smooth(1.2, 3, Math.hypot(m.x - PLACES.splice[0], m.z - PLACES.splice[2])));
+		const flash = Math.max(bump(t - sim.flashAt, 0.12, 0.12), 0.8 * zap) * (this.asleep ? 0.4 : 1);
 		// (The wind where it stands, in fronts, as the grass round it shows: `Sim.windOn`.)
 		const wind = sim.windOn(m.x, m.z);
 		const W = wind.dir;
@@ -3717,13 +5239,15 @@ export class Fox extends Walker {
 			z: m.z,
 			h: m.h,
 			ground: this.footing.update(feet, dt) as [number, number, number, number],
-			feet,
+			feet: paws,
 			bend: sp.bend.to(bend, dt),
 			sit: sp.sit.to(sit, dt),
 			lie: sp.lie.to(lie, dt),
 			bow: sp.bow.to(bow, dt),
 			hunker: sp.hunker.to(hunker, dt),
 			rise: this.rise0,
+			rear: this.rear0,
+			paw,
 			bobF: this.bobF,
 			bobH: this.bobH,
 			roll: this.roll + roll,
@@ -3741,6 +5265,7 @@ export class Fox extends Walker {
 			fluff: sp.fluff.to(fluff, dt),
 			breath,
 		};
+		pose.breath += 0.075 * heave;
 		if (aim) this.aim = aim;
 		this.aimW = ease(this.aimW, aimW, dt, 0.06);
 		if (this.aimW > 0.002) {
@@ -3769,6 +5294,11 @@ function stand(x: number, z: number, face: number, r: number): Spot {
 			if (clear(x + Math.cos(a) * d, z + Math.sin(a) * d, r + 0.01)) return { x: x + Math.cos(a) * d, z: z + Math.sin(a) * d, face };
 		}
 	return { x, z, face };
+}
+/** The fox's place at find `n`: `dx`, `dz` off it, facing the point `tx`, `tz` off it. */
+function atFind(n: FindName, dx: number, dz: number, tx = 0, tz = 0): Spot {
+	const f = FINDS[n];
+	return stand(f.x + dx, f.z + dz, headingOf(tx - dx, tz - dz), FX.radius);
 }
 /** The water that never dries (world.ts `POOLS` with a `base`), as it lies in fair weather: the lamp's pool and the small one by the post. */
 const POND = POOLS.filter((h) => h.base > 0).map((h) => ({ x: h.x, z: h.z, rx: h.rx * Math.sqrt(h.base), rz: h.rz * Math.sqrt(h.base) }));
@@ -3813,6 +5343,21 @@ export function rehearsal(text: string): Rehearsed[] {
 		return { act, dur: Number(dur), spot: where, face: face === undefined ? undefined : Number(face), at: at === undefined ? undefined : Number(at) };
 	});
 }
+const SCENE_NAMES: readonly SceneName[] = ['pet', 'comfort', 'greet', 'sleep', 'tailFire'];
+/**
+ * Scenes asked for at seconds, written as text (`Sim.asked`): `name@second`, `,` between. `pet@130,tailFire@300`
+ * starts the pet scene at the first moment from second 130 that one may start (nothing else acted, no story, no
+ * storm), and the tail fire from 300. `bird@second` sends the fox after a perched bird then (`Fox.birdPart`, not a
+ * scene of the two: the robot goes on as it was). (scripts/hero-timeline.ts and hero-shot.ts `--scene`.)
+ */
+export function askedScenes(text: string): { name: SceneName | 'bird'; at: number }[] {
+	return text.split(',').filter((t) => t.trim()).map((t) => {
+		const [, name, at] = /^\s*([A-Za-z]+)@([0-9.]+)\s*$/.exec(t) ?? [];
+		if (!name) throw new Error(`--scene: "${t}" is not name@second`);
+		if (name !== 'bird' && !SCENE_NAMES.includes(name as SceneName)) throw new Error(`--scene: no scene is named ${name}: ${SCENE_NAMES.join(', ')}, bird`);
+		return { name: name as SceneName | 'bird', at: Number(at) };
+	});
+}
 export const SPOTS = {
 	terminal: stand(ROBOT[0], ROBOT[2], Math.PI / 2 + DESK_YAW, RB.radius),
 	gauge: stand(PLACES.needles[1][0] - 0.3, M.z1 + 0.15 + RB.radius + 0.22, Math.PI / 2, RB.radius),
@@ -3843,10 +5388,14 @@ export const SPOTS = {
 	// Side on to the eye, so that its stretch on waking is seen from the side.
 	nest: stand(STOVE[0] + 0.73, STOVE[2] - 0.03, 0.35, FX.radius),
 	pool: stand(POND[0].x - 0.35, POND[0].z - POND[0].rz - 0.16, -Math.PI / 2 + 0.2, FX.radius),
+	// Up the meadow, the places worth finding (world.ts `FINDS`, `Fox.explore`): where it stands at each, nose to it.
+	// (The burrow from before its mouth; the log from the eye's side, at its mushroom end; the clover from a pounce
+	// off; the spanner from behind it, so the fox does not hide it.)
+	burrow: atFind('burrow', 0.21, 0.69, 0.09, 0.29),
+	log: atFind('log', 0.457, 0.402, 0.206, -0.141),
+	clover: atFind('clover', 0.75, 0.15),
+	spanner: atFind('spanner', -0.1, -0.42),
 } as const;
-
-/** Where the two birds sit (world.ts `PLACES.perches`: on the hung wire, and on the catwalk's rail). */
-const PERCH: V3[] = [[-3.72, 2.9, 0.89], [0.5, 3.48, -0.92]];
 
 // ---------------------------------------------------------------- the simulation
 
@@ -3856,17 +5405,26 @@ export class Sim {
 	/** The second of the day, and how dark it is (0 day to 1 night). */
 	d = 0;
 	night = 0;
+	/**
+	 * What the walkers have asked of the birds, oldest first (birds.ts `BirdMove`: a flush away from the fox, a hop or
+	 * a flutter off a perch): birds.ts plays each from its second. Push one with `moveBird`; keep the last minute's.
+	 */
+	birdMoves: BirdMove[] = [];
 	robot: Robot;
 	fox: Fox;
 	story = { phase: 'none' as 'none' | 'gather' | 'run', s: -1, dusk: false, waited: 0, robotDone: true, foxDone: true, ended: -1e9 };
 	private duskDay = -1;
 	/** When the firebox last caught (this clock's second), or long ago: story.ts keeps it burning low from then. */
 	caught = -1e9;
+	/** The firebox's last lighting by the story: when its gas opened (this clock's second), its ticks and catch. */
+	lighting: (Igniter & { at: number }) | null = null;
 	/** The pointer on the ground, eased, and how much the two attend to it. */
 	pointer: V3 = [0, 0, 0];
 	attend = 0;
 	/** The butterfly the fox watches. */
 	fly = { x: 0.5, y: 0.6, z: 4.0, vx: 0, vy: 0, vz: 0, flee: 0, heading: 0 };
+	/** The moth over the clover up the meadow (world.ts `FINDS.clover`), that the fox pounces at when it finds it. */
+	moth = { x: FINDS.clover.x, y: 0.3, z: FINDS.clover.z, vx: 0, vy: 0, vz: 0, flee: 0, heading: 0 };
 	/** The kettle's lid (0 shut to 1 jumping) and a knock on the gauge's glass. */
 	lid = 0;
 	kick = 0;
@@ -3920,6 +5478,9 @@ export class Sim {
 	}
 	flashAt = -1e9;
 	private flashed = false;
+	/** When the splice last fizzed where it shows (sky.ts `Weather.fizz`): the fox near it flinches. */
+	fizzAt = -1e9;
+	private fizzSeen = -1e9;
 	/** What happened lately (the last couple of dozen). */
 	events: SimEvent[] = [];
 	/** The line on the screen is entered: the text moves up one. */
@@ -3958,7 +5519,9 @@ export class Sim {
 	private printsOut = new Float32Array(PRINTS * 4);
 	/**
 	 * The prints (`Frame.prints`): the robot's newest first, then the fox's newest first. One array, filled again
-	 * each call (the engine copies it out).
+	 * each call (the engine copies it out). The tail fire's scorch takes the robot's oldest place while it lasts
+	 * (shaders.wgsl.ts `printsAt`, code bit 8192): darkening under the flames as they grow, then a black mark that
+	 * fades over a minute after it is put out.
 	 */
 	printsNow(): Float32Array {
 		const out = this.printsOut;
@@ -3968,12 +5531,44 @@ export class Sim {
 				const i = kind * half + ((this.printNext[kind] - 1 - k + half) % half);
 				out.set(this.prints.subarray(i * 4, i * 4 + 4), (kind * half + k) * 4);
 			}
+		const b = this.blaze;
+		const burning = this.time >= b.lit && b.out < b.lit;
+		if (burning || (b.out >= b.lit && this.time - b.out < 60)) {
+			// (How dark, in sevenths, as a print's take is: grown with the flames; whole once out. When: now while it burns, so it does not fade yet.)
+			const take = burning ? Math.max(1, Math.round(7 * clamp((this.time - b.lit) / 4.5))) : 7;
+			out.set([b.x, b.z, burning ? this.time : b.out, 8192 + 2 * take], (half - 1) * 4);
+		}
 		return out;
 	}
 	private seen = { pressed: -1e9, poked: [-1e9, -1e9] as [number, number], sent: -1e9, copied: -1e9 };
 	/** When the fire was last stirred by a Copy it could not answer with a story: it flickers up (story.ts). */
 	stoked = -1e9;
+	/**
+	 * The scene being acted (`SceneName`, `direct`), or none: where it has got to (`phase`, each part's own words:
+	 * the fox's 'beg' to 'nudged' to the robot's 'pet' and so on), when it began, when the last ended and which it was,
+	 * when each was last played, and when the fox (0) and the robot (1) were last pressed during it (answered in the
+	 * pose, a look out at the one pressing: a scene is not broken off for a press).
+	 */
+	scene = {
+		name: null as SceneName | null,
+		phase: '',
+		began: -1e9,
+		ended: -1e9,
+		last: null as SceneName | null,
+		played: {} as Partial<Record<SceneName, number>>,
+		poked: [-1e9, -1e9] as [number, number],
+	};
+	/** The tail fire: where it caught, when, and when it was put out (the scorch fades a minute after; story.ts draws it). */
+	blaze = { x: 0, z: 0, lit: -1e9, out: -1e9 };
+	/** A hand of the robot's on the fox (0 left, 1 right), and the fox's parts it rests on: kept out of each other's way-giving. */
+	touch: { hand: 0 | 1; on: readonly string[] } | null = null;
+	/** Scenes asked for at a second (scripts' `--scene name@second`): started then, whatever the dice say. */
+	asked: { name: SceneName | 'bird'; at: number }[] = [];
+	/** The day (counted from the first dawn) of the last day scene and which it was, of the last night scene, and of the morning after a night asleep together. */
+	sceneDay = { day: -1, last: null as SceneName | null, night: -1, slept: -1 };
 	private r: Rng;
+	/** The igniter's own stream: its ticks are drawn from nothing else's. */
+	private lightR: Rng;
 
 	/** `solids`: the footprints the two know of (all of them; the nav check leaves one out to see itself fail). */
 	constructor(
@@ -3981,6 +5576,7 @@ export class Sim {
 		readonly solids: readonly Solid[] = SOLIDS,
 	) {
 		this.r = rng(seed * 7919 + 13);
+		this.lightR = rng(seed * 15485863 + 31);
 		this.robot = new Robot(this, SPOTS.terminal);
 		this.fox = new Fox(this, SPOTS.beside);
 		this.robot.r = rng(seed * 104729 + 11);
@@ -4031,6 +5627,301 @@ export class Sim {
 		this.story.foxDone = false;
 		this.robot.interrupt();
 		this.fox.interrupt();
+		if (this.scene.name) this.endScene();
+	}
+
+	/** Tells a scene's moment (`Beat`) from where `w` is. */
+	beat(w: Walker, b: Beat, dur = 0, strength = 1) {
+		const name = this.scene.name ?? w.inScene;
+		if (!name) return;
+		this.emit({ kind: 'scene', beat: b, scene: name, who: w === this.fox ? 'fox' : 'robot', x: w.mover.x, z: w.mover.z, time: this.time, dur, strength });
+	}
+	/** How long each scene may run at most before it is called off (sleep: through the night and the lie-in after). */
+	private static readonly SCENE_MAX: Record<SceneName, number> = { pet: 34, comfort: 40, greet: 20, sleep: 40, tailFire: 44 };
+	/** How long before the two set out for the fire story each must be begun (about how long each takes; for pet, up to its look back, which their setting out may cut short). */
+	private static readonly SCENE_ROOM: Record<SceneName, number> = { pet: 17, comfort: 31, greet: 11, sleep: 0, tailFire: 46 };
+	/**
+	 * Picks the scenes (twice a second). Each night, once their parts in the fire story are done: in the rain the fox
+	 * lies low and the robot comes to shelter it; once in a long visit, on a dry night by the fire, the tail fire; else
+	 * the two fall asleep together. (A night scene may run on past dawn: there are some fifty seconds before they set
+	 * out for the next story.) By day (a day is `DAY` seconds: the morning has room for one short scene), most days: a
+	 * greeting, after a night apart; comfort for a fox left low by the dead fire, after a night apart; a fond moment at
+	 * the keys. Never the same day scene twice running, never into the fire story or a storm. A scene ends when both
+	 * have left it, or when it has run too long.
+	 */
+	private direct() {
+		const sc = this.scene;
+		const r = this.robot;
+		const f = this.fox;
+		if (sc.name) {
+			const over = this.time - sc.began > 1 && !r.inScene && !f.inScene;
+			if (over || this.time - sc.began > Sim.SCENE_MAX[sc.name]) this.endScene();
+			return;
+		}
+		if (this.tick % 30 !== 0) return;
+		const st = this.story;
+		// (At night the story's fire burns on after its two parts are done: they may settle down then.)
+		const free = st.phase === 'none' || (this.isNight && st.phase === 'run' && st.robotDone && st.foxDone);
+		if (this.rehearsing || !free || this.storm || this.birdHold > this.time) return;
+		const asked = this.asked.find((a) => this.time >= a.at);
+		if (asked) {
+			this.asked = this.asked.filter((a) => a !== asked);
+			if (asked.name === 'bird') this.birdAsked = this.time;
+			else this.startScene(asked.name);
+			return;
+		}
+		// The fox and a bird out of reach (`Fox.birdWanted`): whatever it was at, it leaves for this.
+		if (!this.isNight) {
+			const bird = f.birdWanted();
+			if (bird) {
+				f.interrupt(f.birdPart(bird));
+				return;
+			}
+		}
+		const day = Math.floor((this.time - DAWN) / DAY);
+		const dry = !this.raining && this.wx.rain < 0.05;
+		if (this.isNight) {
+			// (One night scene a night, decided as soon as both are free of the story.)
+			if (r.down || f.asleep || this.d >= 54 || this.sceneDay.night === day) return;
+			this.sceneDay.night = day;
+			if (this.raining && this.wx.rain < 0.8) this.startScene('comfort');
+			else if (dry && this.wx.pool < 0.15 && this.time > 150 && sc.played.tailFire === undefined && this.r() < 0.3) this.startScene('tailFire');
+			// (Most dry nights; on the others each sleeps where it likes, and the morning may bring a greeting.)
+			else if (dry && this.r() < 0.7) this.startScene('sleep');
+			return;
+		}
+		const awake = r.awake && !r.down && f.awake && !f.asleep && !f.roaming;
+		// (Straight on from a night's sleep together: they have only now got up.)
+		const rested = sc.last === 'sleep' ? 1 : 4;
+		if (!awake || this.sceneDay.day === day || this.time - sc.ended < rested || this.time - st.ended < 6) return;
+		const since = (((this.d - DAWN) % DAY) + DAY) % DAY;
+		// (Did they spend the night apart? Then a greeting, or a fox left low by the dead fire.)
+		const apart = this.sceneDay.slept !== day;
+		const can: [SceneName, number][] = [];
+		if (dry && apart && since > 1.5 && since < 10) can.push(['greet', 1]);
+		if (apart && since > 2 && since < 9) can.push(['comfort', this.raining ? 1 : 0.5]);
+		// (It is at its keys, or on its way to them of a morning from where it spent the night: from further they are a long walk.)
+		// (Its walk there, at its waddle, and the fox's, at its trot, have to fit before they set out too.)
+		const t = SPOTS.terminal;
+		// (Round the other where it stands; where it stands in the only way, through it and a little more: it moves over.)
+		const walk = (w: Walker) => {
+			const length = (p: P2[] | null) => (p ? p.reduce((n, q, i) => (i ? n + Math.hypot(q[0] - p[i - 1][0], q[1] - p[i - 1][1]) : 0), 0) : Infinity);
+			const round = length(w.grid.path([w.mover.x, w.mover.z], [t.x, t.z], w.planDiscs()));
+			return round < Infinity ? round : length(w.grid.path([w.mover.x, w.mover.z], [t.x, t.z], [])) + 1.5;
+		};
+		const rw = walk(r);
+		// (From early on, so that of a morning apart it may come over to ask instead of to greet: after a night asleep
+		// together the morning is mostly gone by the time they are up.)
+		if (dry && since > 1 && rw < 7.5 && this.untilGather > Sim.SCENE_ROOM.pet + Math.max(rw / 0.45, walk(f) / 0.8)) can.push(['pet', 1]);
+		// (And after a greeting or a comfort, still the walk to their places for the fire story: its gathering does not
+		// wait for one coming from the far end of the clearing with the fox underfoot. A pet ends at the keys.)
+		for (const [name, rate] of can) {
+			if (name === this.sceneDay.last || this.untilGather < Sim.SCENE_ROOM[name] + (name === 'pet' ? 0 : rw / 0.45)) continue;
+			if (this.r() < 0.12 * rate) {
+				this.sceneDay.day = day;
+				this.startScene(name);
+				return;
+			}
+		}
+	}
+	private startScene(name: SceneName) {
+		const sc = this.scene;
+		sc.name = name;
+		sc.phase = 'start';
+		sc.began = this.time;
+		sc.played[name] = this.time;
+		// (The last one played, night ones too: the same is never played twice running, and a night between is a scene.)
+		this.sceneDay.last = name;
+		sc.poked = [-1e9, -1e9];
+		this.robot.interrupt(this.robot.scenePart(name));
+		this.fox.interrupt(this.fox.scenePart(name));
+		this.robot.inScene = name;
+		this.fox.inScene = name;
+	}
+	private endScene() {
+		const sc = this.scene;
+		// Called off with one still in it: it goes back to its own life (a fox asleep for the night stays asleep).
+		if (this.robot.inScene) this.robot.interrupt();
+		if (this.fox.inScene && !this.fox.asleep) this.fox.interrupt();
+		this.fox.inScene = null;
+		// A fire nobody put out goes out by itself (it never spreads past its spot).
+		if (this.blaze.lit > this.blaze.out) this.blaze.out = this.time;
+		sc.last = sc.name;
+		sc.name = null;
+		sc.phase = '';
+		sc.ended = this.time;
+		this.touch = null;
+	}
+	/** The tail fire's flames now, 0 to 1: caught, growing over a few seconds; smothered quickly once put out. */
+	get blazeSize(): number {
+		const b = this.blaze;
+		if (this.time < b.lit) return 0;
+		const grown = 0.35 + 0.65 * smooth(b.lit, b.lit + 4.5, this.time);
+		return b.out >= b.lit ? grown * (1 - smooth(b.out, b.out + 0.7, this.time)) : grown;
+	}
+	/**
+	 * A place for a part of a scene (null where there is none): beside the robot, a fox's length off and turned to it
+	 * (`near`: for asking, greeting, sleeping at its feet); beside the fox, for the robot to settle by (`comfort`); a
+	 * step from the fire (`douse`); or, for the fox, a dry open place a way off from the robot and from everything
+	 * that could catch, for the tail fire (`fire`). Seen from the camera where there is a choice.
+	 */
+	/**
+	 * Where the robot settles for the night: near where it stands (the night is short, and a long walk would spend
+	 * it), toward the fox, a little toward the fire's warmth, facing the fire, and only where a fox would have room
+	 * to curl up along its feet (by the desk or against the firebox there is none).
+	 */
+	bedSpot(): Spot | null {
+		const rb = this.robot;
+		const m = rb.mover;
+		const fm = this.fox.mover;
+		const door = PLACES.door;
+		let best: Spot | null = null;
+		let bs = -Infinity;
+		for (let i = -12; i <= 12; i++) {
+			for (let j = -12; j <= 12; j++) {
+				const x = m.x + i * 0.25;
+				const z = m.z + j * 0.25;
+				const far = Math.hypot(x - m.x, z - m.z);
+				if (far > 3) continue;
+				const score = -far - 0.6 * Math.hypot(x - fm.x, z - fm.z) - 0.15 * Math.hypot(x - door[0], z - door[2]);
+				if (score <= bs || !rb.grid.open(x, z) || !clear(x, z, rb.cfg.r + 0.04, this.solids) || inWater(x, z, this.wx.pool)) continue;
+				// (Nor where the fox stands now, waiting for it: its steps are held off the fox's body, `Robot.foxGap`. Nor in
+				// the fire's mirror image, should the pool fill in the night: it would get up and move out of it, `clearMirror`.)
+				if (rb.foxGap(x, z) < 0.12 || hidesFire(x, z, rb.cfg.r, rb.tall)) continue;
+				const face = headingOf(door[0] - x, door[2] - z);
+				// (A fox's place along its feet, with a hand's breadth to spare, the robot counted where it would stand.)
+				const posts = [{ x, z, r: BARREL_R, top: 1.4 }];
+				let curl = false;
+				for (let k = 0; k < 16 && !curl; k++) {
+					const a = face + (k / 16) * Math.PI * 2;
+					const fx = x + Math.cos(a) * 0.64;
+					const fz = z - Math.sin(a) * 0.64;
+					if (!this.fox.grid.open(fx, fz)) continue;
+					curl = foxRoom(fx, fz, a + Math.PI / 2, this.solids, posts, []) > 0.16 || foxRoom(fx, fz, a - Math.PI / 2, this.solids, posts, []) > 0.16;
+				}
+				if (!curl || !rb.grid.path([m.x, m.z], [x, z], rb.planDiscs())) continue;
+				bs = score;
+				best = { x, z, face };
+			}
+		}
+		return best;
+	}
+	sceneSpot(kind: 'near' | 'curl' | 'low' | 'comfort' | 'douse' | 'fire', w: Walker): Spot | null {
+		const r = this.robot.mover;
+		const fm = this.fox.mover;
+		const me = w.mover;
+		let best: Spot | null = null;
+		let bs = -Infinity;
+		const tryAt = (x: number, z: number, face: number, score: number) => {
+			if (score <= bs || !w.grid.open(x, z) || !clear(x, z, w.cfg.r + 0.04, this.solids) || inWater(x, z, this.wx.pool)) return;
+			// (Never in the fire's mirror image, which a fire or the water coming up would make it leave: `clearMirror`.)
+			if (hidesFire(x, z, w.cfg.r, w.tall)) return;
+			const o = w.other().mover;
+			if (Math.hypot(x - o.x, z - o.z) < w.cfg.r + o.cfg.r + 0.06) return;
+			// (The fox's whole length must fit there among the walls as it will stand, a hand's breadth to spare: by a desk leg it
+			// would only edge about. The robot is not counted: the fox comes to touch it, and is held off it by the gap above.)
+			if (w === this.fox && foxRoom(x, z, face, this.solids, [], []) < 0.12) return;
+			// (And the robot's place where its own steps may go: `free` keeps it off the fox's body, not its circle.)
+			if (w === this.robot && this.robot.foxGap(x, z) < 0.06) return;
+			if (!w.grid.path([me.x, me.z], [x, z], w.planDiscs())) return;
+			bs = score;
+			best = { x, z, face };
+		};
+		if (kind === 'near') {
+			// Round its sides and front (the desk may be before it), nearest the camera and the fox.
+			for (let k = -10; k <= 10; k++) {
+				const a = r.h + (k / 10) * 2.1;
+				for (const d of [0.76, 0.84, 0.94]) {
+					const x = r.x + Math.cos(a) * d;
+					const z = r.z - Math.sin(a) * d;
+					const face = headingOf(r.x - x, r.z - z);
+					tryAt(x, z, face, 0.35 * (Math.cos(a) * Math.SQRT1_2 - Math.sin(a) * Math.SQRT1_2) - 0.2 * Math.hypot(x - me.x, z - me.z) - 2 * (d - 0.76) - 0.3 * Math.abs(k / 10));
+				}
+			}
+		} else if (kind === 'low') {
+			// A little way off the robot (it has to see it, and come over), near where it is, side on to the camera.
+			for (let k = 0; k < 24; k++) {
+				const a = (k / 24) * Math.PI * 2;
+				for (const d of [1.4, 1.8, 2.2]) {
+					const x = r.x + Math.cos(a) * d;
+					const z = r.z - Math.sin(a) * d;
+					const face = headingOf(r.x - x, r.z - z) + Math.PI / 2;
+					// (Room for the robot beside it, on the side it comes from at least.)
+					let beside = 0;
+					for (let j = 0; j < 12; j++) {
+						const bx = x + Math.cos((j / 12) * Math.PI * 2) * 0.86;
+						const bz = z + Math.sin((j / 12) * Math.PI * 2) * 0.86;
+						if (this.robot.grid.open(bx, bz) && clear(bx, bz, this.robot.cfg.r + 0.04, this.solids) && !inWater(bx, bz, this.wx.pool)) beside++;
+					}
+					if (beside < 4) continue;
+					tryAt(x, z, face, -Math.hypot(x - me.x, z - me.z) - 0.3 * Math.abs(d - 1.8));
+				}
+			}
+		} else if (kind === 'curl') {
+			// Lying along its feet, side on to it (nose on, by a wall or the firebox, there would be no room), before it
+			// rather than behind, and nearest the camera.
+			for (let k = 0; k < 24; k++) {
+				const a = r.h + (k / 24) * Math.PI * 2;
+				for (const d of [0.6, 0.66, 0.74]) {
+					const x = r.x + Math.cos(a) * d;
+					const z = r.z - Math.sin(a) * d;
+					// (Room round it for the robot's hand, which comes down onto it from either side: by a crate's corner it would go in.)
+					if (!clear(x, z, w.cfg.r + 0.18, this.solids)) continue;
+					const score = 0.3 * Math.cos(a - r.h) + 0.2 * (Math.cos(a) * Math.SQRT1_2 - Math.sin(a) * Math.SQRT1_2) - 3 * (d - 0.6);
+					tryAt(x, z, a + Math.PI / 2, score);
+					tryAt(x, z, a - Math.PI / 2, score - 0.01);
+				}
+			}
+		} else if (kind === 'comfort') {
+			// Beside it, side on to the camera so that both are seen and its hand on the fox is not hidden. (Round the
+			// middle of its body as it lies, which a curled fox has well off its feet's place.)
+			const bs0 = this.fox.balls;
+			const cx = bs0.length ? bs0.reduce((n, b) => n + b.p[0], 0) / bs0.length : fm.x;
+			const cz = bs0.length ? bs0.reduce((n, b) => n + b.p[2], 0) / bs0.length : fm.z;
+			for (let k = 0; k < 24; k++) {
+				const a = (k / 24) * Math.PI * 2;
+				for (const d of [0.7, 0.78, 0.86, 0.94, 1.02]) {
+					const ux = Math.cos(a);
+					const uz = Math.sin(a);
+					const x = cx + ux * d;
+					const z = cz + uz * d;
+					// (Not where neither hand on it would show from the eye, `turned`.)
+					const to = headingOf(-ux, -uz);
+					if (handSide('comfort', to, 1.0) === null) continue;
+					tryAt(x, z, to, -Math.abs((ux + uz) * Math.SQRT1_2 + 0.35) - 0.08 * Math.hypot(x - me.x, z - me.z) - 2 * (d - 0.7));
+				}
+			}
+		} else if (kind === 'douse') {
+			const b = this.blaze;
+			for (let k = 0; k < 24; k++) {
+				const a = (k / 24) * Math.PI * 2;
+				for (const d of [0.6, 0.68, 0.78]) {
+					const x = b.x + Math.cos(a) * d;
+					const z = b.z + Math.sin(a) * d;
+					// (Where the kettle's hand, its right, shows from the eye as it pours, `turned`.)
+					if (!seenTurned('douse', headingOf(b.x - x, b.z - z))) continue;
+					tryAt(x, z, headingOf(b.x - x, b.z - z) + 0.42, -Math.hypot(x - me.x, z - me.z) - 2 * (d - 0.6));
+				}
+			}
+		} else {
+			// Open ground well clear of anything that would catch (props, trees, the desk) and of standing water, a few
+			// steps from the robot (it has to hurry), and the place behind it, where the tail lies, as clear.
+			for (let k = 0; k < 16; k++) {
+				const a = (k / 16) * Math.PI * 2;
+				for (const d of [0.8, 1.3, 1.8]) {
+					const x = me.x + Math.cos(a) * d;
+					const z = me.z + Math.sin(a) * d;
+					const face = headingOf(r.x - x, r.z - z) + 1.2;
+					const bx = x - Math.cos(face) * 0.42;
+					const bz = z + Math.sin(face) * 0.42;
+					if (this.wallField.at(x, z) < 0.75 || this.wallField.at(bx, bz) < 0.7 || this.lowField.at(bx, bz) < 0.3 || inWater(bx, bz, 1)) continue;
+					const far = Math.hypot(x - r.x, z - r.z);
+					if (far < 1.7 || far > 3.6) continue;
+					tryAt(x, z, face, 0.4 * (Math.cos(a) + Math.sin(a)) - 0.3 * d - 0.3 * Math.abs(far - 2.4));
+				}
+			}
+		}
+		return best;
 	}
 
 	/** A place beside the robot (or where it is going) for the fox to sit: on the camera's side when there is room. */
@@ -4123,18 +6014,105 @@ export class Sim {
 		return fox.grid.refuge([fox.mover.x, fox.mover.z], fox.planDiscs(), ok, 7);
 	}
 	/**
-	 * A bird that has just left its perch (story.ts flies each off twice a day), and where it is: something to look up
+	 * A bird that has just left its perch (birds.ts flies each off twice a day), and where it is: something to look up
 	 * at. Null when both sit or are away.
 	 */
 	birdSight(): V3 | null {
-		for (let i = 0; i < 2; i++) {
-			const ft = (this.d + i * 19) % 36;
-			if (ft < 20 || ft > 22.4) continue;
-			const away = smooth(20, 21.6, ft);
-			const p = PERCH[i];
-			return [p[0] + (i === 0 ? -9 : 9) * away, p[1] + 3.2 * Math.sin(Math.PI * Math.min(1, away * 1.4)) + 2 * away, p[2] - 5 * away];
+		return birdLeaving(this.time, this.wx.wetAt);
+	}
+	/**
+	 * The birds on the ground this step (birds.ts `groundBirds`): what they do that is heard (`birdEvents`: a peck, a
+	 * tug, a gulp, a hop, a scold, as `SimEvent`s of kind `bird`), and a flush when something comes too near: the fox
+	 * within the bird's flight distance (`birdFid`, longer the more its head is up), or the robot walking within 0.9 m.
+	 * The flushed bird flies to the safe perch farthest from it and scolds there (birds.ts). The fox's stalk (freezing
+	 * while a head is up) is the fox's own; this only puts the bird up.
+	 */
+	private stepBirds() {
+		const t = this.time;
+		const wet = this.wx.wetAt;
+		for (const e of birdEvents(t - DT, t, wet, this.birdMoves)) this.emit({ kind: 'bird', bird: e.bird, what: e.what, dur: e.dur, x: e.x, z: e.z, time: e.at, strength: 1 });
+		const fox = this.fox.mover;
+		const rob = this.robot.mover;
+		for (const g of groundBirds(t, wet, this.birdMoves)) {
+			if (Math.hypot(fox.x - g.x, fox.z - g.z) < birdFid(g.i, g.headUp)) this.moveBird(g.i, 'flush', { from: [fox.x, 0, fox.z] });
+			else if (Math.hypot(rob.x - g.x, rob.z - g.z) < 0.9 && Math.abs(rob.v) > 0.05) this.moveBird(g.i, 'flush', { from: [rob.x, 0, rob.z] });
 		}
-		return null;
+	}
+	/** Asks a bird to move now (birds.ts plays it; a bird in the air ignores it): `flush` from `from`, `hop` or `flutter` (to `to`). */
+	moveBird(bird: number, kind: BirdMove['kind'], o: { from?: V3; to?: V3 } = {}) {
+		this.birdMoves = this.birdMoves.filter((m) => m.at > this.time - 60);
+		this.birdMoves.push({ bird, at: this.time, kind, ...o });
+	}
+	/** Where bird `i`'s head is now (birds.ts `birdEye`, with what the walkers asked of it): what the fox looks up at. */
+	birdHead(i: 0 | 1): V3 {
+		return birdEye(i, this.time, this.wx.wetAt, this.birdMoves);
+	}
+	/**
+	 * How many seconds more bird `i` sits where it is (birds.ts: its daily trips, and the walkers' moves): 0 in the air,
+	 * and 0 off its own perch (scared off to somewhere safe).
+	 */
+	birdSitsFor(i: 0 | 1): number {
+		const t = this.time;
+		if (Math.hypot(...sub(birdPose(i, t, this.wx.wetAt, this.birdMoves).at, PLACES.perches[i].at)) > 0.3) return 0;
+		let next = Infinity;
+		for (const l of birdLegs(i, t + 30, this.wx.wetAt, this.birdMoves)) {
+			if (l.t0 <= t && t < l.t0 + l.dur) return 0;
+			if (l.t0 > t) next = Math.min(next, l.t0);
+		}
+		return next - t;
+	}
+	/** A bird vignette asked for at a second (`askedScenes` `bird@second`): the fox goes after a bird at home at the first moment it may, whatever the dice say. */
+	birdAsked = Infinity;
+	/** Until when the robot keeps still for the fox at a bird (`Fox.birdPart`, `Robot.watchBird`) and no scene starts. */
+	birdHold = -1;
+	/** When a bird was last stirred by the fox (`stirBird`): the robot's head comes round to it. */
+	birdStirAt = -1;
+	/**
+	 * The fox up on its hind legs at bird `i` (from `fox`, where it stands): unbothered, the bird hops a little along
+	 * its perch away from it, or (four times in ten) flutters up off it and settles there (birds.ts `BirdMove`), told
+	 * (`SimEvent` kind `bird`); some seconds later, before its own next flight, it hops back home.
+	 */
+	stirBird(i: 0 | 1, fox: V3) {
+		const kind: BirdStir = this.r() < 0.4 ? 'flutter' : 'hop';
+		const home = PLACES.perches[i].at;
+		// (A hand's breadth along: on the wire about 13 cm, its own sag's height; on the rail as far.)
+		const along: V3[] = i === 0 ? [add(wireAt(6.5 / 16), [0, 0.012, 0]), add(wireAt(7.5 / 16), [0, 0.012, 0])] : [add(home, [-0.13, 0, 0]), add(home, [0.13, 0, 0])];
+		const off = (p: V3) => Math.hypot(p[0] - fox[0], p[2] - fox[2]);
+		const to = off(along[0]) > off(along[1]) ? along[0] : along[1];
+		const sits = this.birdSitsFor(i);
+		this.moveBird(i, kind, { to });
+		this.birdStirAt = this.time;
+		const back = Math.min(8 + 4 * this.r(), sits - 1.5);
+		if (back > 2) this.birdMoves.push({ bird: i, at: this.time + back, kind: 'hop', to: home });
+		// (`dur`: birds.ts's hop and flutter.)
+		this.emit({ kind: 'bird', bird: i, what: kind, dur: kind === 'flutter' ? 1 : 0.28, x: home[0], z: home[2], time: this.time, strength: 1 });
+	}
+	/**
+	 * Where the fox stands to rear up at bird `i`: on open ground out from under its perch, as near as its head can
+	 * still tip back to see it (about a radian up: right under, it could not), its whole length and the room ahead of
+	 * it clear, a way off the robot, toward the eye and near where it is. Null where there is none.
+	 */
+	birdSpot(i: 0 | 1, fox: Fox): Spot | null {
+		const p = PLACES.perches[i].at;
+		const fm = fox.mover;
+		const rm = this.robot.mover;
+		let best: Spot | null = null;
+		let bs = -Infinity;
+		const near = Math.max(0.9, (p[1] - 0.8) / 1.5);
+		for (const d of [0.8, 1.1, 1.4, 1.7, 2, 2.3])
+			for (let k = 0; k < 16; k++) {
+				const a = (k / 16) * Math.PI * 2;
+				const x = p[0] + Math.cos(a) * d;
+				const z = p[2] - Math.sin(a) * d;
+				const face = headingOf(p[0] - x, p[2] - z);
+				const score = -Math.abs(d - near) + (0.25 * (x + z)) / Math.SQRT2 - 0.1 * Math.hypot(x - fm.x, z - fm.z);
+				if (score <= bs || !fox.grid.open(x, z) || !clear(x, z, fox.cfg.r + 0.04, this.solids) || inWater(x, z, this.wx.pool)) continue;
+				if (Math.hypot(x - rm.x, z - rm.z) < 0.7 || foxRoom(x, z, face, this.solids, [], []) < 0.12) continue;
+				if (!fox.grid.path([fm.x, fm.z], [x, z], fox.planDiscs())) continue;
+				bs = score;
+				best = { x, z, face };
+			}
+		return best;
 	}
 	/** Something for an idle head to turn to. */
 	randomSight(m: Mover): V3 {
@@ -4160,6 +6138,12 @@ export class Sim {
 		this.gust = clamp((wx.wind - 0.55) * 0.5) * (0.72 + 0.2 * Math.sin(this.time * 0.9) + 0.14 * Math.sin(this.time * 2.3 + 1));
 		if (wx.flash > 0.5 && !this.flashed) this.flashAt = this.time;
 		this.flashed = wx.flash > 0.5;
+		// The splice fizzing: the robot, awake and free, looks over at it (it hears it under reduced motion too).
+		if (wx.fizz && wx.fizz.at !== this.fizzSeen && wx.sinceFizz < 0.5) {
+			this.fizzSeen = wx.fizz.at;
+			if (wx.fizz.glow > 0) this.fizzAt = this.time - wx.sinceFizz;
+			if (this.robot.awake && st.phase === 'none') this.robot.look([PLACES.splice[0], PLACES.splice[1] + 0.1, PLACES.splice[2]], 1.4);
+		}
 		if (!this.raining && wx.rain > 0.22) {
 			this.raining = true;
 			// The robot looks up at the first drops; the fox is off to the dry at once.
@@ -4210,11 +6194,17 @@ export class Sim {
 		}
 		if (input.poked[0] !== this.seen.poked[0] && this.time >= input.poked[0]) {
 			this.seen.poked[0] = input.poked[0];
-			if (input.poked[0] > this.time - 4 && st.phase !== 'run') this.fox.interrupt(this.fox.poked());
+			if (input.poked[0] > this.time - 4 && st.phase !== 'run') {
+				if (this.scene.name && this.fox.inScene) this.scene.poked[0] = this.time;
+				else this.fox.interrupt(this.fox.poked());
+			}
 		}
 		if (input.poked[1] !== this.seen.poked[1] && this.time >= input.poked[1]) {
 			this.seen.poked[1] = input.poked[1];
-			if (input.poked[1] > this.time - 4 && st.phase !== 'run') this.robot.interrupt(this.robot.poked());
+			if (input.poked[1] > this.time - 4 && st.phase !== 'run') {
+				if (this.scene.name && this.robot.inScene) this.scene.poked[1] = this.time;
+				else this.robot.interrupt(this.robot.poked());
+			}
 		}
 		if (input.sent && input.sent[2] !== this.seen.sent && this.time >= input.sent[2]) {
 			this.seen.sent = input.sent[2];
@@ -4242,6 +6232,12 @@ export class Sim {
 			}
 		} else if (st.phase === 'run') {
 			st.s += DT;
+			// The tail touches the terminal: the gas opens and the igniter ticks until the spark reaches the firebox.
+			if (st.s >= S.touch && st.s - DT < S.touch) {
+				const l = igniter(this.lightR, S.catch - S.touch);
+				this.lighting = { ...l, at: this.time };
+				this.emit({ kind: 'igniter', ...l, x: PLACES.door[0], z: PLACES.door[2], time: this.time, strength: 1 });
+			}
 			if (st.s >= S.catch && st.s - DT < S.catch) this.caught = this.time;
 			if (st.s >= S.end) {
 				st.phase = 'none';
@@ -4279,8 +6275,29 @@ export class Sim {
 			const turn = Math.atan2(Math.sin(Math.atan2(f.vz, f.vx) - f.heading), Math.cos(Math.atan2(f.vz, f.vx) - f.heading));
 			f.heading += turn * Math.min(1, DT * 12 * Math.min(1, speed / 0.3));
 		}
+		// ---- the moth: dithers low over its clover; up and away from a pounce, and back down to it after ----
+		const o = this.moth;
+		const c = FINDS.clover;
+		const tm = this.time * 0.7;
+		o.flee = Math.max(0, o.flee - DT);
+		const away = o.flee > 0 ? 1 : 0;
+		const mx = c.x + 0.28 * Math.sin(tm * 1.7) + 0.12 * Math.sin(tm * 4.3) - 0.9 * away;
+		const my = 0.26 + 0.09 * Math.sin(tm * 2.9) + 0.05 * Math.sin(this.time * 7) + 1.2 * away;
+		const mz = c.z + 0.22 * Math.cos(tm * 1.3) + 0.1 * Math.sin(tm * 3.7) - 0.7 * away;
+		const mp = away ? 7 : 3;
+		o.vx += ((mx - o.x) * mp - o.vx * 2.5) * DT;
+		o.vy += ((my - o.y) * mp - o.vy * 2.5) * DT;
+		o.vz += ((mz - o.z) * mp - o.vz * 2.5) * DT;
+		o.x += o.vx * DT;
+		o.y += o.vy * DT;
+		o.z += o.vz * DT;
+		const ms = Math.hypot(o.vx, o.vz);
+		if (ms > 0.02) o.heading += Math.atan2(Math.sin(Math.atan2(o.vz, o.vx) - o.heading), Math.cos(Math.atan2(o.vz, o.vx) - o.heading)) * Math.min(1, DT * 12 * Math.min(1, ms / 0.3));
 		this.lid = Math.max(0, this.lid - DT * 4);
 		this.kick = Math.max(0, this.kick - DT * 6);
+		this.stepBirds();
+		// ---- the scenes ----
+		this.direct();
 		// ---- the two of them: the robot first, the fox gives way ----
 		this.robot.update(DT);
 		this.fox.update(DT);

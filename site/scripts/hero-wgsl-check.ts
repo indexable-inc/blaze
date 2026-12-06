@@ -1,5 +1,5 @@
-// Compiles the four WGSL modules of the home page's picture (client/lib/hero/shaders.wgsl.ts: shadow, scene, compose,
-// present) in headless Chrome and fails with each error's module, line, message, the line itself and where that line
+// Compiles the five WGSL modules of the home page's picture (client/lib/hero/shaders.wgsl.ts: shadow, scene, compose,
+// present, trample) in headless Chrome and fails with each error's module, line, message, the line itself and where that line
 // is in the source file. A pipeline error from the page only says "invalid due to a previous error"; this says which.
 //
 //   bun scripts/hero-wgsl-check.ts [--dump <dir>]      (also `bun run check:wgsl`, after the film's)
@@ -16,12 +16,12 @@ const t0 = performance.now();
 
 // (engine.ts first: world.ts, engine.ts and shaders.wgsl.ts import one another, and only that order starts cleanly.)
 const entry = `import '${join(site, 'client/lib/hero/engine.ts')}';
-import { SHADOW, SCENE, COMPOSE, PRESENT } from '${join(site, 'client/lib/hero/shaders.wgsl.ts')}';
+import { SHADOW, SCENE, COMPOSE, PRESENT, TRAMPLE } from '${join(site, 'client/lib/hero/shaders.wgsl.ts')}';
 window.__run = async () => {
 	const adapter = await navigator.gpu?.requestAdapter();
 	if (!adapter) return { fatal: 'no WebGPU adapter' };
 	const device = await adapter.requestDevice();
-	const sources = { shadow: SHADOW, scene: SCENE, compose: COMPOSE, present: PRESENT };
+	const sources = { shadow: SHADOW, scene: SCENE, compose: COMPOSE, present: PRESENT, trample: TRAMPLE };
 	const errors = [];
 	for (const [module, code] of Object.entries(sources)) {
 		const info = await device.createShaderModule({ label: module, code }).getCompilationInfo();
@@ -85,5 +85,5 @@ for (const e of errors) {
 	console.error(`${e.module}:${e.line}:${e.col} ${e.message}`);
 	if (e.code) console.error(`    ${e.code.trim().slice(0, 200)}${home(e.code) ? `    (${home(e.code)})` : ''}`);
 }
-console.log(errors.length ? `hero-wgsl-check: ${errors.length} error(s)` : `hero-wgsl-check: 4 modules compiled (${Math.round(performance.now() - t0)} ms)`);
+console.log(errors.length ? `hero-wgsl-check: ${errors.length} error(s)` : `hero-wgsl-check: 5 modules compiled (${Math.round(performance.now() - t0)} ms)`);
 process.exit(errors.length ? 1 : 0);

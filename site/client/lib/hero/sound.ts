@@ -20,9 +20,12 @@
  * Random processes (the fire's crackle, leaves touching, drops) run at rates the frame sets, a few milliseconds ahead
  * on the audio clock.
  *
- * Place: every source sits on the screen. Its x (-1 left edge .. 1 right edge) pans it; its depth (metres behind
- * the robot along the view, negative in front) lowers and darkens it and sends more of it to a short outdoor
- * reverb (early reflections off the machine, a 0.4 s tail, no hall). Fog takes the top off what is far.
+ * Space (space.ts): every source has a place in the world, from the same numbers the picture is drawn from, and is
+ * heard from a head standing back along the view: a sphere head's two ears (each ear's delay and head shadow), 1/r
+ * from the head, darker with distance and fog, dulled when the machine or a tree stands between, and sent to a short
+ * outdoor reverb (early reflections off the machine's iron, the cabinets and the treeline from where they stand, a
+ * dark 0.6 s tail, no hall). Wind and rain are beds: wide, two ears apart above 500 Hz and one below, leaning toward
+ * where the gusts are; thunder's crack comes from its stroke's bearing and height, its roll wide and leaning that way.
  *
  * Families, each its own set of voices, so a render can solo one (`only`):
  * - wind: broadband air in three bands across the picture whose energy follows the gust field, the grass's hiss at
@@ -57,18 +60,19 @@
  */
 import { mulberry32 } from '../film-voices';
 import type { FoxAct } from './behave';
-import { HAPPY, SHAKE, SHIVER, SNIFF, YAWN } from './foxacts';
+import { HAPPY, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
+import type { V3 } from './math';
 import type { Strike, Weather } from './sky';
+import { Bed, type BedAt, type EarLaw, type Head, type Spot, Voice, dirSpot, lateral, spotOf, strikeDir } from './space';
 
 export type Family = 'wind' | 'fire' | 'machine' | 'life' | 'wild' | 'weather';
 export const FAMILIES: readonly Family[] = ['wind', 'fire', 'machine', 'life', 'wild', 'weather'];
 
-/** Where a source is: x across the screen (-1..1), depth in metres behind the robot along the view. */
-export type Spot = { x: number; depth: number };
-
 export type SoundFrame = {
 	/** The scene's clock, seconds. */
 	time: number;
+	/** The listener's head this frame (space.ts): every `Spot` below is where its source is to it. */
+	head: Head;
 	/** The hour, 0..1 of the day, and how much of each time of day it is (0..1 each). */
 	hour: number;
 	night: number;
@@ -86,6 +90,8 @@ export type SoundFrame = {
 	/** The gust in the tree's crown, and where the crown is. */
 	canopy: number;
 	canopyAt: Spot;
+	/** Where the wind's three bands are: the gust field's left, middle and right thirds of the grass. */
+	winds: [Spot, Spot, Spot];
 	/** The pointer moving through the grass: how hard (0..1) and where. */
 	brush: number;
 	brushAt: Spot;
@@ -117,8 +123,8 @@ export type SoundFrame = {
 		pond: Spot;
 	};
 	weather: Weather;
-	/** The lightning stroke now (null between strokes), with `x`, where its bearing sits across the screen (-1..1). */
-	strike: (Strike & { x: number }) | null;
+	/** The lightning stroke now (null between strokes); its sound comes from its bearing (space.ts `strikeDir`). */
+	strike: Strike | null;
 };
 
 /**
@@ -126,10 +132,11 @@ export type SoundFrame = {
  * down on a slab, in grass, in a puddle. The fox's moments (behave.ts `FoxAct`, on their act's clock: `ActCue`): a
  * yawn, a shake, a shiver, a sniff, `alert` (ears up: a huff, now and then a soft bark), `happy`, `sleepyLook`,
  * `chirp`, `flinch`, a `breath` asleep. `key`: a key pressed. `press`: the terminal or the firebox pressed by the
- * visitor; `poke-fox`, `poke-robot`: one of them pressed (the fox answers in its own voice, from the simulation). `spark`: the tail touches the terminal and the spark leaves. `ignite`: the
- * firebox catches. `puff`: the first puff from the stack. `gauge`: a needle ticks. `tap`: a knuckle on a gauge's
+ * visitor; `poke-fox`, `poke-robot`: one of them pressed (the fox answers in its own voice, from the simulation). `spark`: the tail touches the terminal and the spark leaves. `igniter`: the
+ * firebox's gas burner lit (behave.ts `Igniter`, on its own clock: the gas, the igniter's ticks, the catch). `ignite`: the
+ * firebox catches (lit any way; after an `igniter`, only its first crackles). `puff`: the first puff from the stack. `gauge`: a needle ticks. `tap`: a knuckle on a gauge's
  * glass. `lamp`: a machine lamp switched (strength 1 on, small off). `relay`: a panel lamp flips. `lid`: the kettle's
- * lid drops back. `takeoff`, `land`: a bird leaves or comes back; `to` is the far end of its flight, screen x.
+ * lid drops back. `takeoff`, `land`: a bird leaves or comes back; `to` is the far end of its flight.
  * `drip`: a drop into the puddle. Some are heard as nothing at all (`poke-fox`, `poke-robot`, `relay`).
  */
 /** The page's menu, in the scene's world (`HeroSound.ui`): a choice taken, the cursor moved. */
@@ -147,6 +154,7 @@ export type SoundKind =
 	| 'poke-fox'
 	| 'poke-robot'
 	| 'spark'
+	| 'igniter'
 	| 'ignite'
 	| 'puff'
 	| 'gauge'
@@ -156,7 +164,8 @@ export type SoundKind =
 	| 'lid'
 	| 'takeoff'
 	| 'land'
-	| 'drip';
+	| 'drip'
+	| 'fizz';
 
 const FAMILY_OF: Record<SoundKind, Family> = {
 	'step-stone': 'life',
@@ -168,6 +177,13 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	shake: 'life',
 	shiver: 'life',
 	sniff: 'life',
+	excited: 'life',
+	pawLift: 'life',
+	dig: 'life',
+	sneeze: 'life',
+	pounce: 'life',
+	rear: 'life',
+	hop: 'life',
 	alert: 'life',
 	happy: 'life',
 	sleepyLook: 'life',
@@ -184,11 +200,13 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	relay: 'machine',
 	lid: 'machine',
 	spark: 'fire',
+	igniter: 'fire',
 	ignite: 'fire',
 	puff: 'fire',
 	takeoff: 'wild',
 	land: 'wild',
 	drip: 'wild',
+	fizz: 'weather',
 };
 
 /** What is sounding: each running voice's gain now, and how many one-shots of each kind have played. */
@@ -215,7 +233,7 @@ export type HeroSound = {
 	readonly awake: boolean;
 	frame(s: SoundFrame): void;
 	/** An instant at a place; a key's extras (which hand, how far ahead it lands) in `key`; the fox's, in `act`. */
-	event(kind: SoundKind, x: number, depth: number, strength: number, to?: number, key?: KeyCue, act?: ActCue): void;
+	event(kind: SoundKind, at: Spot, strength: number, to?: Spot, key?: KeyCue, act?: ActCue): void;
 	/**
 	 * The page's menu (client/home.ts, through ear.ts): `select`, a choice taken, a relay pulling in with a soft rush of
 	 * air under the page's glide that dies away as it lands (`glide` seconds; none for 0); `tick`, the cursor moved,
@@ -235,6 +253,18 @@ export type SoundOpts = {
 	/** Only these families (a render's solo); all by default. */
 	only?: readonly Family[];
 	seed?: number;
+	/** How a head hears a spot (space.ts `earsOf`; scripts/hero-space-check.ts plants a wrong one to see its checks fail). */
+	law?: EarLaw;
+	/**
+	 * The bytes of static/sound/igniter.wav (`IGNITER_BANK`), fetched by the caller: the page's ear.ts, or a render's
+	 * script. `ready` waits for them; without them an `igniter` cue throws.
+	 */
+	igniter?: Promise<ArrayBuffer>;
+	/**
+	 * The planted control of scripts/hero-sound-render.ts: the splice's cracks scheduled where they fell, past or not
+	 * (c2917fd47e's bug: a render begun just after a fizz scheduled one before its zero, and the render stalled).
+	 */
+	untrimmed?: boolean;
 };
 
 /** The whole place's level after the limiter: the one knob for how loud the page is. */
@@ -245,6 +275,8 @@ const KEYS_LEVEL = 0.07;
  * The fox's sounds, each one's peak before its place (the fox's, panned and lowered by where it stands): its voice
  * under the keyboard, its breath asleep and its paws barely there.
  */
+/** The firebox's igniter (the gas, the ticks, the catch), its peak before its place: as quiet as the fox's voice. */
+const IGNITER_LEVEL = 0.05;
 const FOX_LEVEL = { yawn: 0.042, sniff: 0.045, breath: 0.018, shake: 0.055, shiver: 0.018, huff: 0.039, yip: 0.045, chirp: 0.037, happy: 0.034, sleepy: 0.025, whimper: 0.022 } as const;
 /** How far ahead of the audio clock frame-driven events are scheduled, seconds. */
 const LEAD = 0.012;
@@ -420,9 +452,10 @@ export type Keycap = 'alpha' | 'space' | 'enter' | 'back';
 export type KeyCue = { hand?: 0 | 1; delay?: number; cap?: Keycap };
 /**
  * A fox cue's extras: how many seconds from now its act's clock reads 0 (it may have begun up to a step ago: what is
- * already past is skipped, the rest keeps its place), and how long the act runs.
+ * already past is skipped, the rest keeps its place), and how long the act runs. The firebox's lighting is one too:
+ * `dur` is its catch, `ticks` its igniter's (seconds on the same clock).
  */
-export type ActCue = { delay: number; dur: number };
+export type ActCue = { delay: number; dur: number; ticks?: readonly number[] };
 /** A mode of the board: frequency (Hz), decay time constant (s), amplitude for a slow push (unit-area force). */
 type Mode = { f: number; tau: number; a: number };
 
@@ -918,6 +951,73 @@ function shiverOf(sr: number, r: Rand, dur: number): Float32Array {
 	return fadeOut(biquad(biquad(x, 'hp', 600, 0.6, sr), 'lp', 5000, 0.6, sr), sr);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The firebox's gas burner, lit as a gas stove's is: the gas opens, the spark module ticks until it takes, and it
+// catches with a soft whumph that settles into the fire's own bed. The ticks and the catch are recorded
+// (static/sound/igniter.wav); the gas is made here.
+
+/**
+ * The layout of static/sound/igniter.wav (cut by scripts/igniter-bank.ts from one CC0 recording of a gas stove lit,
+ * named in static/sound/LICENSE.txt): mono; `clicks` spark snaps, each in its own `slot` seconds from 0 with its crack
+ * `pre` into it; then from `catchAt`, `catchLen` seconds of the gas taking, from 0.03 s after the recording's last
+ * tick. Snaps and catch keep their recorded levels.
+ */
+export const IGNITER_BANK = { clicks: 6, slot: 0.04, pre: 0.001, catchAt: 0.24, catchLen: 0.7 } as const;
+/** The bank decoded at the context's rate: the snaps, the catch, and the loudest half millisecond of a snap (RMS). */
+type IgniterBank = { clicks: Float32Array[]; catch: Float32Array; clickRms: number };
+/**
+ * The gas under the ticks, dB: its RMS this far under a snap's loudest half millisecond. Recordings of stoves measure
+ * 32 to 53 (scripts/igniter-reference.json `hissUnderDb`): the gas is faint, the snaps stand far out of it.
+ */
+const GAS_UNDER = 45;
+
+async function bankOf(ctx: BaseAudioContext, bytes: ArrayBuffer): Promise<IgniterBank> {
+	const b = await ctx.decodeAudioData(bytes);
+	const B = IGNITER_BANK;
+	if (b.duration < B.catchAt + B.catchLen - 0.005) throw new Error(`static/sound/igniter.wav: ${b.duration.toFixed(3)} s, shorter than IGNITER_BANK's ${B.catchAt + B.catchLen} s`);
+	const x = b.getChannelData(0);
+	const sr = b.sampleRate;
+	const cut = (a: number, d: number) => x.slice(Math.round(a * sr), Math.min(x.length, Math.round((a + d) * sr)));
+	const clicks = Array.from({ length: B.clicks }, (_, k) => cut(k * B.slot, B.slot));
+	const h = Math.max(1, Math.round(0.0005 * sr));
+	let clickRms = 0;
+	for (const c of clicks)
+		for (let i = 0; i + h <= c.length; i += h) {
+			let s = 0;
+			for (let j = i; j < i + h; j++) s += c[j] ** 2;
+			clickRms = Math.max(clickRms, Math.sqrt(s / h));
+		}
+	return { clicks, catch: cut(B.catchAt, B.catchLen), clickRms };
+}
+
+/** Adds `x` times `gain` into `out` from second `at`. */
+function addAt(out: Float32Array, x: Float32Array, at: number, gain: number, sr: number) {
+	const o = Math.round(at * sr);
+	const n = Math.min(x.length, out.length - o);
+	for (let i = Math.max(0, -o); i < n; i++) out[o + i] += x[i] * gain;
+}
+
+/**
+ * A lighting (behave.ts `Igniter`), seconds from the gas opening: the gas, a faint high hiss `GAS_UNDER` dB under the
+ * snaps; on each of `ticks` a recorded snap of the spark (the bank's in turn from a random one, each a little louder or
+ * softer, as one spark is to the next); at `at` (0.03 s after the last tick) the recorded catch.
+ */
+function igniterOf(sr: number, r: Rand, bank: IgniterBank, ticks: readonly number[], at: number): Float32Array {
+	const B = IGNITER_BANK;
+	const out = new Float32Array(Math.round((at + B.catchLen + 0.05) * sr));
+	// The gas: a broad high hiss, up in a tenth of a second, steady, swallowed as it catches.
+	const gas = hiss(sr, r, at + 0.3, [[0, 0], [0.12, 1], [at, 1], [at + 0.3, 0]], [[0, 11000]], 1800);
+	let s = 0;
+	const a = Math.round(0.15 * sr);
+	const z = Math.max(a + 1, Math.round(at * sr));
+	for (let i = a; i < z; i++) s += gas[i] ** 2;
+	addAt(out, gas, 0, (bank.clickRms * 10 ** (-GAS_UNDER / 20)) / (Math.sqrt(s / (z - a)) || 1), sr);
+	const first = Math.floor(r() * bank.clicks.length);
+	ticks.forEach((t, i) => addAt(out, bank.clicks[(first + i) % bank.clicks.length], t - B.pre, 0.85 + 0.3 * r(), sr));
+	addAt(out, bank.catch, at, 1, sr);
+	return fadeOut(out, sr);
+}
+
 /** A key's sounds: presses (soft and hard) and releases, variants of each. */
 type KeySet ={ press: AudioBuffer[]; hard: AudioBuffer[]; release: AudioBuffer[] };
 type Board = { letters: KeySet[]; space: KeySet; enter: KeySet; back: KeySet; bumps: AudioBuffer[] };
@@ -1110,29 +1210,58 @@ async function makeBufs(ctx: BaseAudioContext, r: Rand, yieldNow: () => Promise<
 	});
 	await yieldNow();
 
-	// The place's reverb: early reflections off the machine's iron and the cabinets (alternating ears, darker as they
-	// come later), then a short diffuse tail, 0.4 s, no hall.
+	// The place's reverb, as the home view's head hears a source where the robot stands (space.ts; the numbers are
+	// that geometry's, the head fixed on the page): early reflections off the cabinets, the flank pipe and the
+	// machine's iron faces from 11 to 23 ms, each from its own side (the far ear later and duller), the great tree's
+	// trunk, then the treeline all round from 50 to 145 ms, scattered by leaves; then a dark diffuse tail (0.6 s below
+	// 700 Hz, half that above), the two ears alike in its lows as a diffuse field is (space.ts `Bed`).
 	const room = (() => {
 		const n = S(0.6);
 		const L = new Float32Array(n);
 		const R = new Float32Array(n);
-		const taps = [0.009, 0.013, 0.019, 0.026, 0.034, 0.045, 0.058, 0.072];
-		taps.forEach((t, j) => {
-			const g = 0.6 * Math.exp(-j * 0.28);
-			const pan = j % 2 ? 0.75 : 0.35;
-			const a = biquad(white(S(0.004), r), 'lp', 6000 - j * 500, 0.6, sr);
+		/** [ms after the direct sound, lateral sine (-1 left), gain, top Hz, scatter s] */
+		const taps: [number, number, number, number, number][] = [
+			[11.4, -0.14, 0.46, 6000, 0.0007],
+			[11.8, 0.09, 0.39, 5000, 0.0007],
+			[17.6, 0.11, 0.5, 7000, 0.0007],
+			[18.0, -0.22, 0.5, 7000, 0.0007],
+			[21.9, 0.38, 0.25, 3000, 0.002],
+			[22.8, 0.03, 0.39, 6000, 0.0009],
+			[49.8, -0.54, 0.11, 2500, 0.005],
+			[62.5, 0.77, 0.09, 2500, 0.005],
+			[76.3, -0.98, 0.08, 2200, 0.006],
+			[99.4, 0.96, 0.06, 2200, 0.006],
+			[111.9, -0.75, 0.06, 2000, 0.007],
+			[130.2, 0.66, 0.05, 2000, 0.007],
+			[137.2, -0.31, 0.05, 1800, 0.008],
+			[144.0, 0.19, 0.05, 1800, 0.008],
+		];
+		for (const [ms, lat, g, top, scatter] of taps) {
+			const a = biquad(white(S(scatter * 6 + 0.002), r), 'lp', top, 0.6, sr);
+			const dull = biquad(Float32Array.from(a), 'lp', 1200, 0.6, sr);
+			// The far ear: later by the head's delay (space.ts), and its highs shadowed in proportion.
+			const w = Math.abs(lat);
+			const itd = Math.round(((0.0875 / 343) * (Math.asin(w) + w)) * sr);
+			const at = S(ms / 1000);
 			for (let i = 0; i < a.length; i++) {
-				if (S(t) + i >= n) break;
-				const e = g * Math.exp(-i / (sr * 0.0007));
-				L[S(t) + i] += a[i] * e * (1 - pan);
-				R[S(t) + i] += a[i] * e * pan;
+				const e = g * Math.exp(-i / (sr * scatter));
+				const near = a[i] * e;
+				const far = ((1 - w) * a[i] + w * dull[i]) * e;
+				const [ln, rn] = lat < 0 ? [near, far] : [far, near];
+				const [li, ri] = lat < 0 ? [at + i, at + i + itd] : [at + i + itd, at + i];
+				if (li < n) L[li] += ln;
+				if (ri < n) R[ri] += rn;
 			}
-		});
+		}
+		const from = S(0.025);
+		const lo = [white(n, r), white(n, r), white(n, r)].map((x) => biquad(biquad(x, 'lp', 700, 0.5, sr), 'lp', 700, 0.5, sr));
+		const hi = [white(n, r), white(n, r)].map((x) => biquad(biquad(biquad(x, 'hp', 700, 0.5, sr), 'hp', 700, 0.5, sr), 'lp', 4500, 0.6, sr));
 		for (const [c, ch] of [L, R].entries()) {
-			const w = biquad(white(n, r), 'lp', 4200 - c * 300, 0.6, sr);
-			for (let i = S(0.02); i < n; i++) {
-				const t = i / sr - 0.02;
-				ch[i] += w[i] * 0.12 * Math.min(1, t / 0.02) * Math.exp(-t / 0.075);
+			for (let i = from; i < n; i++) {
+				const t = i / sr - 0.025;
+				const env = 0.12 * Math.min(1, t / 0.02);
+				// Below 700 Hz mostly one field at both ears (coherence about 0.7), above it the ears apart.
+				ch[i] += env * ((0.85 * lo[0][i] + 0.53 * lo[1 + c][i]) * Math.exp(-t / 0.085) - hi[c][i] * Math.exp(-t / 0.045));
 			}
 		}
 		let e = 0;
@@ -1149,62 +1278,11 @@ async function makeBufs(ctx: BaseAudioContext, r: Rand, yieldNow: () => Promise<
 // ---------------------------------------------------------------------------------------------------------------
 // The graph.
 
-const panOf = (x: number) => clamp(x * 0.78, -0.92, 0.92);
-/** Nearer is louder; past the screen's edges a source fades. */
-const gainOf = (x: number, depth: number) => (1 / (1 + 0.075 * Math.max(0, depth + 2.5))) * Math.exp(-Math.max(0, Math.abs(x) - 1) * 1.6);
-const lpOf = (depth: number) => clamp(14000 * 0.86 ** Math.max(0, depth), 1600, 14000);
-const sendOf = (depth: number) => clamp(0.14 + 0.025 * depth, 0.06, 0.45);
-
-/** A place on the screen: what goes into `input` comes out panned, darkened and lowered by distance, and sent to the reverb. */
-class Place {
-	readonly input: GainNode;
-	private readonly pan: StereoPannerNode;
-	private readonly lp: BiquadFilterNode;
-	private readonly out: GainNode;
-	private readonly send: GainNode;
-	private readonly ceiling: number;
-	lastUse = -1e9;
-	constructor(
-		ctx: BaseAudioContext,
-		dry: AudioNode,
-		wet: AudioNode,
-		private readonly air: { fog: number },
-		private readonly wetK = 1,
-		ceiling = 14000,
-	) {
-		this.input = ctx.createGain();
-		this.pan = ctx.createStereoPanner();
-		this.lp = ctx.createBiquadFilter();
-		this.lp.type = 'lowpass';
-		this.lp.Q.value = 0.5;
-		this.lp.frequency.value = ceiling;
-		this.ceiling = ceiling;
-		this.out = ctx.createGain();
-		this.send = ctx.createGain();
-		this.input.connect(this.lp).connect(this.pan).connect(this.out).connect(dry);
-		this.out.connect(this.send).connect(wet);
-	}
-	/** Eases toward a place (a moving source). */
-	at(s: Spot, t: number, tau = 0.06) {
-		this.pan.pan.setTargetAtTime(panOf(s.x), t, tau);
-		// Fog takes the top off what is far, and some of its level.
-		const far = clamp(s.depth / 12) * this.air.fog;
-		this.lp.frequency.setTargetAtTime(Math.min(this.ceiling, lpOf(s.depth)) * (1 - 0.6 * far), t, tau);
-		this.out.gain.setTargetAtTime(gainOf(s.x, s.depth) * (1 - 0.45 * far), t, tau);
-		this.send.gain.setTargetAtTime(sendOf(s.depth) * this.wetK, t, tau);
-	}
-	/** Moves there at `t` (a one-shot's place), quickly enough not to click whatever still rings. */
-	jump(s: Spot, t: number) {
-		this.at(s, t, 0.004);
-	}
-	/** Pans from where it is to `x` over `dur` seconds from `t`. */
-	sweep(from: number, to: number, t: number, dur: number) {
-		const p = this.pan.pan;
-		p.cancelScheduledValues(t);
-		p.setValueAtTime(panOf(from), t);
-		p.linearRampToValueAtTime(panOf(to), t + dur);
-	}
-}
+/** A bed's settings from where it leans, its level, its top and its send; fog lowers and darkens what is `depth` m off. */
+const bedOf = (air: { fog: number }, toward: number, level: number, lp: number, send: number, depth: number): BedAt => {
+	const far = clamp(depth / 12) * air.fog;
+	return { toward, level: level * (1 - 0.45 * far), lp: lp * (1 - 0.6 * far), send };
+};
 
 /**
  * Events at a rate that changes every frame (per second, constant within one window `from..until`): each wait is an
@@ -1242,6 +1320,13 @@ const smoothTo = (p: AudioParam, v: number, t: number, tau: number) => p.setTarg
  */
 type Hit = { dur: number; attack?: number; lp?: number; hp?: number; lpTo?: number; gain: number };
 
+/** A place on the ground around the head's `ground` (the robot's): `u` across the frame (-1..1 its edges), `d` metres further along the view. */
+function groundAt(h: Head, u: number, d: number): Spot {
+	const fl = Math.hypot(h.fwd[0], h.fwd[2]) || 1;
+	const w = u * h.reach;
+	return spotOf(h, [h.ground[0] + h.right[0] * w + (h.fwd[0] / fl) * d, h.ground[1], h.ground[2] + h.right[2] * w + (h.fwd[2] / fl) * d]);
+}
+
 export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const own = !o.ctx;
 	const ctx: BaseAudioContext = o.ctx ?? new AudioContext({ latencyHint: 'interactive' });
@@ -1251,6 +1336,12 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	// The thunder's own stream: a stroke's roll, crack and echo are its own, so how loud a storm is does not move with
 	// whatever else the scene's stream was asked for first.
 	const thunderRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x7d0e) >>> 0);
+	// The splice's fizz its own too (sky.ts `Weather.fizz`).
+	const fizzRand = mulberry32(((o.seed ?? 0x5eed) ^ 0xf122) >>> 0);
+	// The igniter's own stream, likewise.
+	const fireRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x1917) >>> 0);
+	/** The last lighting's catch on the audio clock: the `ignite` that follows it is its crackles alone. */
+	let igniterCatch = -1e9;
 	const on = (f: Family) => !o.only || o.only.includes(f);
 
 	// The master: dry and wet through a floor, a gentle glue, a limiter, and the one level that fades.
@@ -1343,15 +1434,19 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const nodes: AudioScheduledSourceNode[] = [];
 
 	const air = { fog: 0 };
-	const place = (wetK = 1, ceiling = 14000) => new Place(ctx, dry, wet, air, wetK, ceiling);
+	const place = (wetK = 1, ceiling = 14000) => new Voice(ctx, dry, wet, air, wetK, ceiling, o.law);
+	const bed = () => new Bed(ctx, dry, wet);
 	const P = {
-		windL: place(0.6),
-		windC: place(0.6),
-		windR: place(0.6),
-		near: place(0.3),
+		windL: bed(),
+		windC: bed(),
+		windR: bed(),
+		near: bed(),
 		brush: place(0.3),
 		tree: place(1),
 		fire: place(1, 6000),
+		// The igniter's spark at the burner: its snap is broadband up to 16 kHz (scripts/igniter-reference.json), so no
+		// ceiling of its own under the ear's (the fire's 6 kHz would leave a dull knock).
+		igniter: place(1),
 		stove: place(0.8, 6000),
 		tail: place(0.6, 6000),
 		machine: place(1.2, 5000),
@@ -1363,9 +1458,10 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		fox: place(0.7, 8000),
 		puddle: place(1, 6000),
 		pond: place(1.3, 6000),
-		rainAir: place(0.5),
-		bolt: place(1.4),
-		roll: place(0.7),
+		rainAir: bed(),
+		// The crack's top as its old place gave it (thunder sets its own by distance).
+		bolt: place(1.4, 5300),
+		roll: bed(),
 	};
 	/** Places for one-shots that have none of their own, used in turn. */
 	const pool = Array.from({ length: 10 }, () => place(1.1, 8000));
@@ -1385,8 +1481,13 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const count = (what: string) => {
 		hits[what] = (hits[what] ?? 0) + 1;
 	};
+	/** A one-shot's start must be a time the context has (Web Audio throws on one before zero, and a render's frame step then never resumes). */
+	const startable = (what: string, t: number) => {
+		if (!(Number.isFinite(t) && t >= 0)) throw new Error(`hero sound: ${what} scheduled at ${t} s (before the context's zero, or not a number)`);
+	};
 	/** One soft noise one-shot at `t` into `to` (see `Hit`). */
 	const hit = (to: AudioNode, t: number, h: Hit, r: Rand = rand) => {
+		startable('a hit', t);
 		if (!bufs || !(h.gain * eventsK > 1e-5)) return;
 		const s = ctx.createBufferSource();
 		s.buffer = bufs.noise;
@@ -1417,12 +1518,16 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		}
 		head.connect(g).connect(to);
 		const end = t + attack + h.dur * 7 + 0.01;
-		s.start(t, r() * (bufs.noise.duration - (end - t) - 0.01));
+		// Somewhere in the noise that has room for the whole hit (`dur` is its fall's time constant: it lasts seven of them).
+		const room = bufs.noise.duration - (end - t) - 0.01;
+		if (!(room >= 0)) throw new Error(`hero sound: a hit ${(end - t).toFixed(2)} s long, longer than the noise (${bufs.noise.duration} s)`);
+		s.start(t, r() * room);
 		s.stop(end);
 		s.onended = () => g.disconnect();
 	};
 	/** Plays a buffer into a place at `t`, rising over a few milliseconds. */
 	const play = (b: AudioBuffer, to: AudioNode, t: number, gain0: number, rate = 1, offset = 0) => {
+		startable('a buffer', t);
 		const gain = gain0 * eventsK;
 		if (!(gain > 1e-5)) return;
 		const s = ctx.createBufferSource();
@@ -1493,13 +1598,15 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		}
 		if (wet > 0.2) hit(to, t + 0.003, { dur: 0.008, attack: 0.002, hp: 700, lp: 4000, gain: 0.008 * wet * k }, r);
 	};
-	/** A fox's sound made for this moment, played on its act's clock from `t0` (what is already past skipped). */
-	const foxAt = (x: Float32Array, t0: number, gain: number) => {
+	/** A sound made for this moment, played into `to` on its act's clock from `t0` (what is already past skipped). */
+	const actAt = (x: Float32Array, to: AudioNode, t0: number, gain: number) => {
 		const b = ctx.createBuffer(1, x.length, ctx.sampleRate);
 		b.getChannelData(0).set(x);
 		const start = Math.max(t0, ctx.currentTime + LEAD);
-		if (start - t0 < b.duration) play(b, P.fox.input, start, gain * (0.85 + 0.3 * foxRand()), 1, start - t0);
+		if (start - t0 < b.duration) play(b, to, start, gain, 1, start - t0);
 	};
+	/** A fox's sound, likewise, from the fox. */
+	const foxAt = (x: Float32Array, t0: number, gain: number) => actAt(x, P.fox.input, t0, gain * (0.85 + 0.3 * foxRand()));
 	/** Plays a strike's buffer as it is (it starts at zero: no ramp to blur its onset). */
 	const sample = (b: AudioBuffer, to: AudioNode, t: number, gain0: number, rate: number) => {
 		const gain = gain0 * eventsK;
@@ -1583,25 +1690,25 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		const grass = loop('grass', B.grass);
 		grass.g.connect(P.near.input);
 		const brush = loop('brush', B.grass, 0.85);
-		brush.g.connect(P.brush.input);
+		brush.g.connect(P.brush.wide);
 		const canopy = loop('canopy', B.rustle);
 		const canopyLp = filter('lowpass', 3000);
-		canopy.g.connect(canopyLp).connect(P.tree.input);
+		canopy.g.connect(canopyLp).connect(P.tree.wide);
 
 		const breath = loop('breath', B.breath);
 		const breathLp = filter('lowpass', 300);
-		breath.g.connect(breathLp).connect(P.fire.input);
+		breath.g.connect(breathLp).connect(P.fire.wide);
 		const fireAir = loop('fireAir', B.hiss);
-		fireAir.g.connect(P.fire.input);
+		fireAir.g.connect(P.fire.wide);
 		const burner = loop('burner', B.hiss, 0.7);
-		burner.g.connect(filter('lowpass', 1800)).connect(P.stove.input);
+		burner.g.connect(filter('lowpass', 1800)).connect(P.stove.wide);
 		const tail = loop('tail', B.breath, 1.8);
-		tail.g.connect(P.tail.input);
+		tail.g.connect(P.tail.wide);
 
 		const thrum = loop('thrum', B.wind, 0.5);
-		thrum.g.connect(filter('lowpass', 90)).connect(P.machine.input);
+		thrum.g.connect(filter('lowpass', 90)).connect(P.machine.wide);
 		const simmer = loop('simmer', B.patter, 0.8);
-		simmer.g.connect(filter('lowpass', 2500)).connect(P.kettle.input);
+		simmer.g.connect(filter('lowpass', 2500)).connect(P.kettle.wide);
 
 		// The rain's three layers each pass a duck, which a near crack pulls down for a moment (the rain seems to hush).
 		const duck = [ctx.createGain(), ctx.createGain(), ctx.createGain()];
@@ -1609,14 +1716,18 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		const rainLp = filter('lowpass', 2000);
 		rainFar.g.connect(duck[0]).connect(rainLp).connect(P.rainAir.input);
 		const patter = loop('patter', B.patter);
-		patter.g.connect(duck[1]).connect(P.tree.input);
+		patter.g.connect(duck[1]).connect(P.tree.wide);
 		const spatter = loop('spatter', B.rainNear);
 		spatter.g.connect(duck[2]).connect(P.near.input);
 		return { windBands, grass, brush, canopy, canopyLp, breath, breathLp, fireAir, burner, tail, thrum, simmer, rainFar, rainLp, patter, spatter, duck };
 	}
 
+	/** The igniter's recorded snaps and catch (`SoundOpts.igniter`). */
+	let igniterBank: IgniterBank | null = null;
 	const ready = (async () => {
+		const bank = o.igniter?.then((bytes) => bankOf(ctx, bytes));
 		bufs = await makeBufs(ctx, rand, yieldNow);
+		if (bank) igniterBank = await bank;
 		v = build(bufs);
 	})();
 
@@ -1691,11 +1802,10 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 					smoothTo(b.g.gain, 0.13 * w * g ** (1.3 + 0.8 * dark), t, 0.5);
 					smoothTo(b.lp.frequency, (220 + 1100 * g ** 1.5) * (1 + 0.2 * storm + 0.25 * clearing), t, 0.6);
 				});
-				P.windL.at({ x: -0.75, depth: 3 }, t);
-				P.windC.at({ x: 0, depth: 2 }, t);
-				P.windR.at({ x: 0.75, depth: 3 }, t);
+				[P.windL, P.windC, P.windR].forEach((b, i) => b.at(bedOf(air, lateral(s.winds[i]), i === 1 ? 0.75 : 0.71, i === 1 ? 10400 : 8900, i === 1 ? 0.114 : 0.129, i === 1 ? 2 : 3), t));
 				smoothTo(v.grass.g.gain, 0.055 * w * (0.08 + 0.92 * s.near) ** 1.5, t, 0.3);
-				P.near.at({ x: clamp(s.gustX, -0.6, 0.6), depth: -1.5 }, t, 0.4);
+				// At the listener's feet, leaning toward the gust front (screen x to a lateral sine: the frame's edge is 45 degrees off).
+				P.near.at(bedOf(air, 0.7 * clamp(s.gustX, -0.6, 0.6), 0.93, 14000, 0.031, -1.5), t, 0.4);
 				smoothTo(v.brush.g.gain, 0.22 * s.brush, t, 0.06);
 				P.brush.at(s.brushAt, t, 0.03);
 				smoothTo(v.canopy.g.gain, 0.12 * w * (0.08 + 0.92 * canopy) ** 1.5 * (1 + 0.4 * storm), t, 0.4);
@@ -1733,11 +1843,11 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				// Rain: an even bed. Light rain is soft and dark; harder rain brighter and fuller, never sharp.
 				smoothTo(v.rainFar.g.gain, 0.1 * rain ** 0.5 * (1 + 0.7 * pour), t, 0.8);
 				smoothTo(v.rainLp.frequency, 1100 + 3000 * rain ** 0.8 + 800 * dark + 700 * pour, t, 0.8);
-				P.rainAir.at({ x: 0, depth: 4 }, t);
+				P.rainAir.at(bedOf(air, 0, 0.67, 7650, 0.12, 4), t);
 				smoothTo(v.patter.g.gain, 0.06 * rain ** 1.2 * (1 + 1.0 * pour), t, 0.8);
 				P.tree.at(s.canopyAt, t);
 				smoothTo(v.spatter.g.gain, 0.026 * rain ** 1.5 * (1 + 1.0 * pour), t, 0.8);
-				P.near.at({ x: clamp(s.gustX, -0.6, 0.6), depth: -1.5 }, t, 0.4);
+				P.near.at(bedOf(air, 0.7 * clamp(s.gustX, -0.6, 0.6), 0.93, 14000, 0.031, -1.5), t, 0.4);
 				P.machine.at(s.at.machine, t);
 			}
 		}
@@ -1764,8 +1874,8 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			pois.leaves.run(w * (1.6 * canopy ** 2 + 1.2 * s.gust ** 2) * sparse, from, until, (t) => {
 				count('leaf');
 				const inTree = rand() < canopy / (canopy + s.gust + 1e-3);
-				const p = inTree ? P.tree : [P.windL, P.windC, P.windR][Math.min(2, Math.floor(rand() * 3))];
-				hit(p.input, t, { dur: 0.002 + rand() * 0.004, attack: 0.0015, hp: 1200, lp: 5000, gain: 0.008 * size(rand, 0.6, 3) });
+				const p = inTree ? P.tree.input : [P.windL, P.windC, P.windR][Math.min(2, Math.floor(rand() * 3))].mono;
+				hit(p, t, { dur: 0.002 + rand() * 0.004, attack: 0.0015, hp: 1200, lp: 5000, gain: 0.008 * size(rand, 0.6, 3) });
 			});
 		}
 		if (on('machine')) {
@@ -1787,7 +1897,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		// carries the rain and only now and then one stands out.
 		pois.drops.run(rain > 0.001 ? (1 + 5 * rain) * (1 + dark) : 0, from, until, (t) => {
 			count('drop');
-			hit(placeAt({ x: rand() * 2.2 - 1.1, depth: -1.5 + rand() * 5 }, t), t, { dur: 0.0015 + rand() * 0.002, attack: 0.001, hp: 900, lp: 4500, gain: 0.012 * (0.5 + rand()) });
+			hit(placeAt(groundAt(s.head, rand() * 2.2 - 1.1, -1.5 + rand() * 5), t), t, { dur: 0.0015 + rand() * 0.002, attack: 0.001, hp: 900, lp: 4500, gain: 0.012 * (0.5 + rand()) });
 		});
 		// On the cabinets and the catwalk: dull, low, short.
 		pois.drums.run(3 * rain, from, until, (t) => {
@@ -1817,7 +1927,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			const distance = first ? Math.max(st.distance, 3000) : st.distance;
 			// Sound takes distance / 343 s from the flash; the flash was `time - at` ago (at most a frame or two).
 			const late = clamp(s.time - st.at, 0, 1);
-			thunder(st.x, distance, clamp(st.strength, 0.2, 1), Math.max(from, ctx.currentTime + LEAD + clamp(distance, 300, 6000) / 343 - late));
+			thunder(s, strikeDir(st.bearing, distance), distance, clamp(st.strength, 0.2, 1), Math.max(from, ctx.currentTime + LEAD + clamp(distance, 300, 6000) / 343 - late));
 		}
 	}
 
@@ -1828,8 +1938,10 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	 * irregularly (echoes off the channel's parts and the hills) and sinks lower as it fades. The crack comes from the
 	 * stroke's bearing, the roll spreads wide; a faint echo of the crack comes back off the machine and the trees.
 	 */
-	function thunder(x: number, distance: number, k: number, t0: number) {
+	function thunder(s: SoundFrame, dir: V3, distance: number, k: number, t0: number) {
 		if (!bufs || !v) return;
+		// The crack from the stroke's bearing and height, at its old level (thunder's own law sets how loud it is).
+		const crackAt = dirSpot(s.head, dir, 11.3);
 		count('thunder');
 		const d = clamp(distance, 300, 6000);
 		// 1 at 300 m, 0 at 6 km, by the logarithm of the distance.
@@ -1876,23 +1988,24 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		const g = ctx.createGain();
 		g.gain.value = 0;
 		g.gain.setValueCurveAtTime(curve, t0, dur);
-		P.roll.jump({ x: 0.3 * x, depth: 0 }, t0 - 0.01);
+		P.roll.at(bedOf(air, 0.3 * lateral(crackAt), 0.84, 14000, 0.098, 0), t0 - 0.01, 0.004);
 		src.connect(lp1).connect(lp2).connect(g).connect(P.roll.input);
 		src.start(t0, thunderRand() * (bufs.roll.duration - dur / src.playbackRate.value - 0.1));
 		src.stop(t0 + dur + 0.05);
 		src.onended = () => g.disconnect();
 
 		// The thump at mid distance: a dull low push before the roll.
-		if (thump > 0.02) hit(P.roll.input, t0, { dur: 0.12, attack: 0.025, lp: 160, gain: 0.2 * thump * k }, thunderRand);
+		if (thump > 0.02) hit(P.roll.mono, t0, { dur: 0.12, attack: 0.025, lp: 160, gain: 0.2 * thump * k }, thunderRand);
 
 		// The crack: a few close bursts, broadband, each with a few milliseconds of rise, then a tear that darkens.
 		if (crack > 0.02) {
 			count('crack');
-			P.bolt.jump({ x, depth: 6 }, t0 - 0.01);
+			P.bolt.jump(crackAt, t0 - 0.01);
 			const lp = 1800 + 6000 * crack;
 			const bursts = 3 + Math.floor(thunderRand() * 4);
 			const echo = free(t0);
-			echo.jump({ x: -0.6 * x, depth: 8 }, t0 - 0.01);
+			// Off the machine's iron, which faces the head (nothing between).
+			echo.jump({ ...s.at.machine, occ: 0 }, t0 - 0.01);
 			for (let j = 0; j < bursts; j++) {
 				const t = t0 + (j === 0 ? 0 : thunderRand() ** 0.8 * 0.22);
 				const a = (j === 0 ? 1 : 0.4 + 0.5 * thunderRand()) * crack * k;
@@ -1917,7 +2030,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		}
 	}
 
-	function event(kind: SoundKind, x: number, depth: number, strength: number, to?: number, key?: KeyCue, act?: ActCue) {
+	function event(kind: SoundKind, here: Spot, strength: number, to?: Spot, key?: KeyCue, act?: ActCue) {
 		if (!live() || !bufs || !on(FAMILY_OF[kind])) return;
 		const B = bufs;
 		const t = ctx.currentTime + LEAD + clamp(key?.delay ?? act?.delay ?? 0, 0, 0.6);
@@ -1928,7 +2041,6 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		const fr = foxRand;
 		const voice = (x: Float32Array, level: number, at = t0) => foxAt(toPeak(x, level), at, Math.min(1, k));
 		const k = clamp(strength, 0, 1.5);
-		const here: Spot = { x, depth };
 		const wetNow = clamp(last.s?.weather.wet ?? 0);
 		count(kind);
 		switch (kind) {
@@ -1976,6 +2088,10 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			case 'chirp':
 				voice(whineOf(sr, fr, 'chirp'), FOX_LEVEL.chirp, t0 + 0.03 * fr());
 				break;
+			case 'sneeze':
+				// (A stand-in until it has its own: a sharp huff as the head snaps down.)
+				voice(huffOf(sr, fr, true), FOX_LEVEL.huff, t0 + SNEEZE.at);
+				break;
 			case 'happy':
 				// Little whines on some of the bounces.
 				for (let m = 1; ; m++) {
@@ -2004,9 +2120,42 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				for (let i = 0; i < 5; i++) crackle(p, t + rand() * 0.35, 0.5 * size(rand, 0.6, 2));
 				break;
 			}
+			case 'fizz': {
+				// The splice shorting in the wet (sky.ts `Weather.fizz`), from the joint, quiet: at each crack (`act.ticks`,
+				// the second smaller) a sharp snap, then an arc's buzz (clicks at about the mains' 110 a second, uneven, thinning
+				// out over a fifth of a second) and the water on it sizzling off for half a second or so.
+				// A crack is heard from when it fell, or now if that is just past (the frame that saw it); one gone by more than
+				// a tenth of a second is not heard late (a render begun just after a fizz has one before its zero).
+				const now = ctx.currentTime + LEAD;
+				const p = placeAt(here, Math.max(t0, now));
+				(act?.ticks ?? [0]).forEach((pop, j) => {
+					const fell = t0 + pop;
+					if (!o.untrimmed && now - fell > 0.1) return;
+					const s0 = o.untrimmed ? fell : Math.max(fell, now);
+					const kk = k * (j ? 0.6 : 1);
+					hit(p, s0, { dur: 0.0015, attack: 0.0004, hp: 1400, lp: 9000, gain: 0.05 * kk }, fizzRand);
+					const n = Math.round(10 + 18 * kk * fizzRand());
+					let c = s0 + 0.004;
+					for (let i = 0; i < n; i++) {
+						hit(p, c, { dur: 0.0006 + 0.0008 * fizzRand(), attack: 0.0003, hp: 1000, lp: 6000 + 3000 * fizzRand(), gain: 0.022 * kk * (1 - i / n) ** 0.6 * (0.4 + 0.6 * fizzRand()) }, fizzRand);
+						c += (1 / 110) * (0.75 + 0.5 * fizzRand());
+					}
+					hit(p, s0 + 0.002, { dur: 0.05 + 0.1 * kk, attack: 0.003, hp: 2000, lp: 7000, gain: 0.006 * kk }, fizzRand);
+					hit(p, s0 + 0.04, { dur: 0.18 + 0.12 * kk, attack: 0.06, hp: 3500, lp: 9000, lpTo: 4500, gain: 0.005 * kk }, fizzRand);
+				});
+				break;
+			}
+			case 'igniter':
+				// The burner lit: the gas, the igniter's ticks and the catch, each on the lighting's own clock.
+				if (!igniterBank) throw new Error('sound.ts: an igniter cue, but no igniter bank (SoundOpts.igniter: the bytes of static/sound/igniter.wav)');
+				P.igniter.jump(here, t0 - 0.005);
+				actAt(toPeak(igniterOf(sr, fireRand, igniterBank, act?.ticks ?? [], dur), IGNITER_LEVEL), P.igniter.input, t0, Math.min(1, k));
+				igniterCatch = t0 + dur;
+				break;
 			case 'ignite': {
-				// The firebox takes: a soft rush of air that darkens, and the first crackles.
-				hit(P.fire.input, t, { dur: 0.5, attack: 0.08, hp: 80, lp: 1600, lpTo: 300, gain: 0.05 * k });
+				// The firebox takes: a soft rush of air that darkens (unless the burner's catch was just that), and the
+				// first crackles.
+				if (Math.abs(t - igniterCatch) > 1.5) hit(P.fire.input, t, { dur: 0.5, attack: 0.08, hp: 80, lp: 1600, lpTo: 300, gain: 0.05 * k });
 				for (let i = 0; i < 10; i++) crackle(P.fire.input, t + 0.1 + rand() ** 1.5 * 1.8, size(rand, 0.6, 3));
 				break;
 			}
@@ -2032,14 +2181,14 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			case 'takeoff': {
 				const p = free(t);
 				p.jump(here, t - 0.005);
-				p.sweep(x, to ?? x, t, 1.2);
+				p.sweep(here, to ?? here, t, 1.2);
 				play(B.flutter, p.input, t, 0.05 * k, 0.95 + rand() * 0.1);
 				break;
 			}
 			case 'land': {
 				const p = free(t);
-				p.jump({ x: to ?? x, depth }, t - 0.005);
-				p.sweep(to ?? x, x, t, 0.8);
+				p.jump(to ?? here, t - 0.005);
+				p.sweep(to ?? here, here, t, 0.8);
 				play(B.flutter, p.input, t, 0.03 * k, 1.05, 0.5);
 				break;
 			}

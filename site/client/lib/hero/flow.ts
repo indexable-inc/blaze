@@ -37,8 +37,19 @@ export const AIR_N = 120;
 export const SOLID_N = 240;
 /** Ranges the textures (rgba8unorm) hold: flow in free-wind units, heights in metres. */
 export const AIR_RANGE = { flow: 2.5, height: 10 } as const;
-/** What is this tall or more turns the flow aside; what is lower is ridden over. */
+/**
+ * What is this tall or more the flow (A) goes round; what is lower all that is carried rides over. What is carried
+ * within LIFT_REACH of a tall thing's top rides over it too (keepOut, airAtWhen): what it can clear, it clears, by its
+ * own height and not the thing's. (A wind line at 0.97 m beside a 1.02 m drum was put round its rim, and the flow,
+ * too coarse for a drum, bent it there: it popped 1.2 a second and turned 3.3 a second; hero-wind-check --shift.)
+ */
 export const TALL = 1;
+/**
+ * How far under a tall thing's top what is carried still rides over it (metres): what flies at one height goes round
+ * from 10 cm lower; what rises through it is blended over 20 cm (overTall). (At half a metre seeds at 0.75 m rode 60 cm
+ * up over the 1.2 m terminal, climbing 8 m/s, and popped.)
+ */
+export const LIFT_REACH = 0.35;
 /** How far the wind may turn (radians) before the lee is worked out again. */
 export const TURN = 0.02;
 /** How far from a surface what the wind carries keeps, metres (the textures' error is well under it). */
@@ -81,7 +92,12 @@ export type Air = {
 	flow: Uint8Array;
 	/** B: SOLID_N x SOLID_N, rgba8: stands (rounded up), the distance to the nearest footprint (FOOT, negative inside), rise, tall. */
 	solid: Uint8Array;
-	/** D: SOLID_N x SOLID_N, rgba8: the tall things alone (`TALL` and up): the distance to the nearest of their footprints (FOOT, negative inside), and their top (whole for `SPREAD` past the footprint, rounded up). */
+	/**
+	 * D: SOLID_N x SOLID_N, rgba8: the tall things alone (`TALL` and up): the distance to the nearest of their footprints
+	 * (FOOT, negative inside), and their top (whole for `SPREAD` past the footprint, rounded up); then the low things'
+	 * top, held whole over their rise (`SPREAD` and `RISE_RAMP`) and rounded up as the rise is, so that the rise over
+	 * it is the ramp's shape alone (keepOut).
+	 */
 	tallFoot: Uint8Array;
 	/** C's two fixed channels, per texel: the meadow's height and how much grass grows there (b, a). */
 	ground: Uint8Array;
@@ -118,6 +134,7 @@ export function solveAir(solids: Solid[] = airSolids()): Air {
 	const tall = new Float32Array(n * n);
 	const tallDist = new Float32Array(n * n).fill(2);
 	const tallTop = new Float32Array(n * n);
+	const lowHeld = new Float32Array(n * n);
 	const reach = 1.6;
 	for (const s of solids) {
 		const ext = Math.max(s.hx, s.hz) * 1.5 + reach;
@@ -133,8 +150,10 @@ export function solveAir(solids: Solid[] = airSolids()): Air {
 				}
 				if (d < 0) topIn[k] = Math.max(topIn[k], s.h);
 				if (d < reachIn) stands[k] = Math.max(stands[k], s.h);
-				if (s.h < TALL) rise[k] = Math.max(rise[k], s.h * (1 - smooth(SPREAD, SPREAD + RISE_RAMP, d)));
-				else {
+				if (s.h < TALL) {
+					rise[k] = Math.max(rise[k], s.h * (1 - smooth(SPREAD, SPREAD + RISE_RAMP, d)));
+					lowHeld[k] = Math.max(lowHeld[k], s.h * (1 - smooth(SPREAD + RISE_RAMP, SPREAD + RISE_RAMP + 0.4, d)));
+				} else {
 					tall[k] = Math.max(tall[k], s.h * (1 - smooth(0, 1.5, d)));
 					tallDist[k] = Math.min(tallDist[k], d);
 					if (d < SPREAD) tallTop[k] = Math.max(tallTop[k], s.h);
@@ -154,6 +173,7 @@ export function solveAir(solids: Solid[] = airSolids()): Air {
 		solid[k * 4 + 3] = byte(tall[k], 0, AIR_RANGE.height);
 		tallFoot[k * 4] = byte(tallDist[k], -FOOT, FOOT);
 		tallFoot[k * 4 + 1] = up(tallTop[k]);
+		tallFoot[k * 4 + 2] = up(lowHeld[k]);
 	}
 
 	// ---- A: the flow round the tall things ----
@@ -289,6 +309,20 @@ const w = (v: number) => (Number.isInteger(v) ? `${v}.0` : `${+v.toFixed(6)}`);
  * The air in the shader (COMMON). Group 0's bindings 1 to 4 (engine.ts). Every function here is a few texture reads;
  * `carry` is a short march of them, for what moves with the wind (cards, falling leaves), in their vertices only.
  */
+/**
+ * The tall things, each judged on its own by what is carried (overTall): its footprint as nav.ts `solidDist` has it
+ * (x, z, hx, hz; cos and sin of its yaw, its radius or -1, its top, negative for one nothing rides over). Nothing rides
+ * over the trees: their solid is the trunk up to the crown's top, and what flies that high goes through the leaves.
+ * (One field of the tops near p, held over each rise, could not say which thing a carried one is over: where a 4.9 m
+ * stack's held top fell away beside the 2.1 m cabinets, a wind line riding over the cabinets dropped 37 cm in a frame.)
+ */
+function clearable(): string {
+	const ss = airSolids().filter((s) => s.h >= TALL);
+	const a = ss.map((s) => `vec4f(${w(s.x)}, ${w(s.z)}, ${w(s.hx)}, ${w(s.hz)})`);
+	const b = ss.map((s) => `vec4f(${w(Math.cos(s.yaw))}, ${w(Math.sin(s.yaw))}, ${w(s.r ?? -1)}, ${w(s.name === 'tree' || s.name === 'great-tree' ? -s.h : s.h)})`);
+	return `const CLEAR_N = ${ss.length};\nconst CLEAR_AT = array<vec4f, ${ss.length}>(${a.join(', ')});\nconst CLEAR_HOW = array<vec4f, ${ss.length}>(${b.join(', ')});`;
+}
+
 export const AIR_WGSL = /* wgsl */ `
 @group(0) @binding(1) var airFlow: texture_2d<f32>;
 @group(0) @binding(2) var airSolid: texture_2d<f32>;
@@ -318,6 +352,53 @@ fn tallFoot(p: vec2f) -> vec2f {
   let c = textureSampleLevel(airTall, airSamp, airUv(p), 0.0);
   return vec2f(c.x * ${w(2 * FOOT)} - ${w(FOOT)}, c.y * ${w(AIR_RANGE.height)});
 }
+// What is carried at p, flying at height hy, and the tall things it can clear (CLEAR_*): x how much it rides over
+// them (0..1), the most any one of them takes it, as hy is within LIFT_REACH of that one's top, over a ramp from its
+// footprint; y how far up that takes p (the gap and 10 cm over the top, clear of keepOut's push below, times the
+// same). hy is the height it flies at, the same the whole flight (the height its carry runs at): judged on p's own
+// height, which bobs, a 20 cm band switching a half-metre lift made every bob a jump (seeds popped 8 to 13 a second).
+// held: hy is one height the whole flight (the wind lines, the seeds), and whether it rides over is yes or no, 10 cm
+// below LIFT_REACH under the top; else a 20 cm band of hy blends the two, for what rises through it (the embers).
+// (Blended for a held height too, a wind line at 0.58 m went 0.6 of the way over the 1.02 m drum, for good: lifted
+// to 0.97 m, under the top, and its flow 0.6 free, it went half through the drum and half round, shaking 1.6 px.)
+// The ramp is RISE_RAMP or six times the lift, whichever is longer: its bend, 6 lift / ramp², is under 1/(6 lift) a
+// metre. (At three times, seeds carried 6 m/s in a storm up 60 cm over the 1.2 m terminal popped at the ramp's ends.)
+// The flow is the free wind's (dir) in that measure (airAtWhen): what goes over a drum does not also swerve round it;
+// less where the free wind would take it, in its next half metre, into a tall thing it goes round, whose flow it
+// keeps there. (Over the 1.1 m socket in the free wind a wind line ran into the 15 cm between it and the 3 m firebox,
+// and keepOut threw it 14 cm round in a frame. Judged on how near that thing was, not on where the wind takes it, a
+// line over a drum 28 cm off the cabinets' end kept their flow, which parts round the drum: it swerved 50 degrees in a
+// tenth of a second, over the drum.)
+${clearable()}
+fn clearDist(i: i32, xz: vec2f) -> f32 {
+  let a = CLEAR_AT[i];
+  let b = CLEAR_HOW[i];
+  let dx = xz - a.xy;
+  if (b.z >= 0.0) { return length(dx) - b.z; }
+  let uv = abs(vec2f(dx.x * b.x - dx.y * b.y, dx.x * b.y + dx.y * b.x)) - a.zw;
+  return length(max(uv, vec2f(0.0))) + min(max(uv.x, uv.y), 0.0);
+}
+fn overTall(p: vec3f, hy: f32, dir: vec2f, held: bool) -> vec2f {
+  var o = vec2f(0.0);
+  var round = 0.0;
+  for (var i = 0; i < CLEAR_N; i++) {
+    let b = CLEAR_HOW[i];
+    let d = clearDist(i, p.xz);
+    let over = select(0.0, select(smoothstep(b.w - ${w(LIFT_REACH + 0.2)}, b.w - ${w(LIFT_REACH)}, hy), step(b.w - ${w(LIFT_REACH + 0.1)}, hy), held), b.w > 0.0);
+    round = max(round, (1.0 - over) * (1.0 - smoothstep(${w(SPREAD)}, ${w(SPREAD + 0.3)}, clearDist(i, p.xz + dir * 0.5))));
+    if (over <= 0.0) { continue; }
+    let top = b.w + AIR_GAP + 0.1;
+    let k = over * (1.0 - smoothstep(${w(SPREAD)}, ${w(SPREAD)} + max(${w(RISE_RAMP)}, 6.0 * wanted(top - hy)), d));
+    o = max(o, vec2f(k, k * wanted(top - p.y)));
+  }
+  return vec2f(o.x * (1.0 - round), o.y);
+}
+// The clearance still wanted when x is how far under it p is: a smooth max with 0 over 15 cm either way, never under
+// max(x, 0) (4 cm at 0). (A sharper one, over 8 cm, set what fell onto a low thing's top down hard: seeds popped.)
+fn wanted(x: f32) -> f32 {
+  let h = clamp(0.5 + x / 0.3, 0.0, 1.0);
+  return x * h + 0.15 * h * (1.0 - h);
+}
 fn shelterAt(p: vec3f) -> f32 {
   let c = textureSampleLevel(airLee, airSamp, airUv(p.xz), 0.0);
   let hs = c.y * ${w(AIR_RANGE.height)};
@@ -326,12 +407,12 @@ fn shelterAt(p: vec3f) -> f32 {
 // The air's flow at p, across the ground, in units of the free wind (g.wind.xy at 1): round the sides of what stands,
 // faster at its corners, still at a face it meets square on; free again above it; slow in its lee, and wandering
 // there, an eddy across the wind: airAtWhen as it was at second tm with the wind blowing along dir, airAt now.
-fn airAt(p: vec3f) -> vec2f { return airAtWhen(p, g.sunDir.w, g.wind.xy); }
-fn airAtWhen(p: vec3f, tm: f32, dir: vec2f) -> vec2f {
+fn airAt(p: vec3f) -> vec2f { return airAtWhen(p, g.sunDir.w, g.wind.xy, false); }
+fn airAtWhen(p: vec3f, tm: f32, dir: vec2f, held: bool) -> vec2f {
   let a = textureSampleLevel(airFlow, airSamp, airUv(p.xz), 0.0) * ${w(2 * AIR_RANGE.flow)} - ${w(AIR_RANGE.flow)};
   var v = a.xy * dir.x + a.zw * dir.y;
   let tall = riseAt(p.xz).y;
-  v = mix(v, dir, smoothstep(tall - 0.3, tall + 0.8, p.y));
+  v = mix(v, dir, max(smoothstep(tall - 0.3, tall + 0.8, p.y), overTall(p, p.y, dir, held).x));
   let s = shelterAt(p);
   return v * (1.0 - 0.6 * s) + vec2f(-dir.y, dir.x) * s * 0.45 * sin(tm * 1.3 + p.x * 1.7 + p.z * 1.1);
 }
@@ -345,23 +426,24 @@ fn airAtWhen(p: vec3f, tm: f32, dir: vec2f) -> vec2f {
 // swung with it, and one whose run met a post square on swept round it, 2 m in a fifth of a second.) Its run is then
 // one streamline, which it goes along: the caller keeps p0 fixed over the flight too (a start that slides each frame
 // is a new streamline each frame, and one either side of where the air parts round a post ends on the other side).
-fn carry(p0: vec3f, dist: f32) -> vec3f { return carrySince(p0, dist, g.sunDir.w); }
-fn carrySince(p0: vec3f, dist: f32, tm: f32) -> vec3f {
+// held: it flies at p0's height the whole flight (overTall).
+fn carry(p0: vec3f, dist: f32) -> vec3f { return carrySince(p0, dist, g.sunDir.w, false); }
+fn carrySince(p0: vec3f, dist: f32, tm: f32, held: bool) -> vec3f {
   let dir = windDirAt(tm);
   var p = p0;
   let h = max(0.2, dist / 48.0);
   let n = min(floor(dist / h), 47.0);
-  var v1 = airAtWhen(p, tm, dir);
+  var v1 = airAtWhen(p, tm, dir, held);
   for (var i = 0; i < 48; i++) {
     if (f32(i) >= n) { break; }
-    let v2 = airAtWhen(p + vec3f(v1.x, 0.0, v1.y) * (0.5 * h), tm, dir);
+    let v2 = airAtWhen(p + vec3f(v1.x, 0.0, v1.y) * (0.5 * h), tm, dir, held);
     p += vec3f(v2.x, 0.0, v2.y) * h;
-    v1 = airAtWhen(p, tm, dir);
+    v1 = airAtWhen(p, tm, dir, held);
   }
   let u = clamp(dist / h - n, 0.0, 1.0);
-  let v2 = airAtWhen(p + vec3f(v1.x, 0.0, v1.y) * (0.5 * h), tm, dir);
+  let v2 = airAtWhen(p + vec3f(v1.x, 0.0, v1.y) * (0.5 * h), tm, dir, held);
   let q = p + vec3f(v2.x, 0.0, v2.y) * h;
-  let v3 = airAtWhen(q, tm, dir);
+  let v3 = airAtWhen(q, tm, dir, held);
   let u2 = u * u;
   let u3 = u2 * u;
   return p * (2.0 * u3 - 3.0 * u2 + 1.0) + q * (3.0 * u2 - 2.0 * u3) + vec3f(v1.x, 0.0, v1.y) * (h * (u3 - 2.0 * u2 + u)) + vec3f(v3.x, 0.0, v3.y) * (h * (u3 - u2));
@@ -435,12 +517,20 @@ const AIR_GAP = ${w(AIR_GAP)};
 fn insideAir(p: vec3f, gap: f32) -> bool {
   return p.y < standsAt(p.xz) + gap;
 }
-fn keepOut(p0: vec3f) -> vec4f {
+// keepOutAt: and over the tall things it can clear, flying at height hy (overTall); keepOut, what has no set height
+// (the embers, motes, dust, butterflies), round every tall thing.
+fn keepOut(p0: vec3f) -> vec4f { return keepOutAt(p0, -100.0); }
+fn keepOutAt(p0: vec3f, hy: f32) -> vec4f {
   var p = p0;
-  let fl = riseAt(p.xz).x + AIR_GAP;
-  let k = 0.15;
-  let hh = clamp(0.5 + 0.5 * (p.y - fl) / k, 0.0, 1.0);
-  p.y = mix(fl, p.y, hh) + k * hh * (1.0 - hh);
+  // (Up by the clearance it wants under the top times the ramp's shape (the rise over the held top): whatever its
+  // height it climbs the whole ramp. A smooth max with the rise met the ramp where the rise reached it, high on its
+  // steepest part: a wind line at 0.62 m climbed 30 cm over 20 cm before a 0.85 m stove. Under AIR_GAP, where that
+  // is short of the rise by a little where low things overlap, the rise itself.)
+  let held = textureSampleLevel(airTall, airSamp, airUv(p.xz), 0.0).z * ${w(AIR_RANGE.height)};
+  let rise = riseAt(p.xz).x;
+  let low = max(p0.y + wanted(held + AIR_GAP - p0.y) * clamp(rise / max(held, 0.01), 0.0, 1.0), rise + AIR_GAP);
+  // (And over a tall thing it can clear: overTall.)
+  p.y = max(low, p0.y + overTall(p0, hy, vec2f(0.0), true).y);
   let tf = tallFoot(p.xz);
   if (tf.x >= AIR_GAP) { return vec4f(p, 1.0); }
   // (Over the top, by the gap and 10 cm more, it is free; between, put out partly: over the top it is out anyway.)
