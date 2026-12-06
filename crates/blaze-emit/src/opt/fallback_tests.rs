@@ -502,7 +502,7 @@ fn pre_skips_functions_over_256_blocks() {
     let alloc = heap.alloc();
 
     const NUM_ARMS: usize = 260;
-    let mut b: Builder<_, Full> = Builder::new_in(1024, alloc);
+    let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
     let sig = b.sig(
         Conv::C,
         Variadic::No,

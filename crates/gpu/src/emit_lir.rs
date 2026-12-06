@@ -69,7 +69,6 @@ impl fmt::Display for LowerGpuError {
 /// the unforgeable deterministic BLAKE3 [`GpuSafetyCert`] from `blaze-gpu-emit`.
 ///
 /// Uses zero-stored-allocator branded buffers released via [`Self::free`] or [`DropWith`].
-#[derive(Debug)]
 pub struct CompiledGpuKernel<'id> {
     pub entry_name: &'static str,
     pub workgroup_size: [u32; 3],
@@ -78,6 +77,20 @@ pub struct CompiledGpuKernel<'id> {
     pub wgsl: Option<UnmanagedString<'id>>,
     pub spirv: Option<SpirvModule<'id>>,
     pub spirv_stats: Option<SpirvStats>,
+}
+
+impl fmt::Debug for CompiledGpuKernel<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledGpuKernel")
+            .field("entry_name", &self.entry_name)
+            .field("workgroup_size", &self.workgroup_size)
+            .field("safety_cert", &self.safety_cert)
+            .field("msl_len", &self.msl.as_ref().map(|s| s.as_str().len()))
+            .field("wgsl_len", &self.wgsl.as_ref().map(|s| s.as_str().len()))
+            .field("spirv_words", &self.spirv.as_ref().map(|s| s.words.as_slice().len()))
+            .field("spirv_stats", &self.spirv_stats)
+            .finish()
+    }
 }
 
 impl<'id> CompiledGpuKernel<'id> {
@@ -152,7 +165,7 @@ pub fn lower_bound_kernel_to_lir<A: Allocator + Clone>(
         return Err(LowerGpuError::LirBuild);
     };
 
-    let mut b = Builder::<A, Full>::new_in(96, raw_alloc);
+    let mut b = Builder::<A, Full>::new_in(64, raw_alloc);
     let params = [
         Param::of(Ty::ptr_in(AddrSpace::Global)),
         Param::of(Ty::ptr_in(AddrSpace::Global)),

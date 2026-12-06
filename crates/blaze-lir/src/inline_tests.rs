@@ -719,6 +719,7 @@ fn bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection()
     crafted.extend_from_slice(&0u32.to_le_bytes()); // nsites
     crafted.extend_from_slice(&0u32.to_le_bytes()); // nbodies
     crafted.extend_from_slice(&1u32.to_le_bytes()); // nindirect
+    crafted.extend_from_slice(&0u32.to_le_bytes()); // nidentities
     crafted.extend_from_slice(&caller_a.0);
     crafted.extend_from_slice(&7u32.to_le_bytes());
     crafted.extend_from_slice(&impl_a.0);
@@ -726,7 +727,7 @@ fn bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection()
     crafted.extend_from_slice(&impl_b.0);
     crafted.extend_from_slice(&30u64.to_le_bytes());
     crafted.extend_from_slice(&50u64.to_le_bytes()); // INVALID: 50 < 80 + 30!
-    let mut hasher = blaze_ids::Hasher::new("blaze v2 lir pgo record 2");
+    let mut hasher = blaze_ids::Hasher::new("blaze v2 lir pgo record 3");
     hasher.update(&crafted);
     crafted.extend_from_slice(&hasher.finish().0);
     assert_eq!(PgoSiteTable::decode(&crafted, TestHeap).err(), Some(PgoRecordError::MalformedEntry));

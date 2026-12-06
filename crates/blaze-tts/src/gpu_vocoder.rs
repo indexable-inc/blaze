@@ -35,12 +35,12 @@ use blaze_lir::{
 };
 use blaze_own::{
     BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec,
-    pod::{Pod, bytes_of, try_pod_read_unaligned},
+    pod::{bytes_of, try_pod_read_unaligned},
 };
 use bstd::{
     digest::Blake3,
     gpu::{
-        AccelStructId, BindingAccess, Gpu, GpuBackend, GpuBuf, GpuBufId, GpuDispatchKind,
+        AccelStructId, BindingAccess, Gpu, GpuBackend, GpuBufId, GpuDispatchKind,
         GpuDispatchNeed, GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, SafeKernelDesc,
         SafeKernelRef, SubmissionId,
     },

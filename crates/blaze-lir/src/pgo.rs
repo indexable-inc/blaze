@@ -13,7 +13,6 @@ use crate::{
     func::BlockKind,
     inline::SiteWeights,
     lto::ModuleBody,
-    portable_pgo::{MatchConfidence, StaleMatchPolicy, StaleMatchStats},
     summary::FnSummary,
 };
 
@@ -1287,7 +1286,8 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::*;
-    use crate::func::{Conv, Param, Variadic};
+    use crate::builder::{Param, Variadic};
+    use crate::func::Conv;
     use crate::{Builder, Flags, Full, IntCond, Ty};
 
     fn make_straight_fn(const_val: u128) -> crate::Func<TestHeap> {

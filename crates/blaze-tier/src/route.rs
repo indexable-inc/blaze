@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn cold_jit_routes_cpu_functions_to_fast_and_hot_to_optimizer() {
-        let plain = dummy_func(&[Op::Param, Op::Add, Op::Ret], "");
+        let plain = dummy_func(&[Op::Param, Op::Add, Op::Return], "");
         let arm64_mac = Machine { arch: Arch::Arm64, os: Os::MacOs, features: Machine::LSE };
         let arm64_linux = Machine { arch: Arch::Arm64, os: Os::Linux, features: Machine::LSE };
         let x64_linux = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };

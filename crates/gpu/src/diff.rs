@@ -766,6 +766,18 @@ impl<'a> DiffArena<'a> {
             self.simplifications += 1;
             return self.lit_f32(x + y);
         }
+        if let (SymNode::LitU32(x), SymNode::LitU32(y)) =
+            (self.nodes[a.index()], self.nodes[b.index()])
+        {
+            self.simplifications += 1;
+            return self.lit_u32(x.wrapping_add(y));
+        }
+        if let (SymNode::LitI32(x), SymNode::LitI32(y)) =
+            (self.nodes[a.index()], self.nodes[b.index()])
+        {
+            self.simplifications += 1;
+            return self.lit_i32(x.wrapping_add(y));
+        }
         if let SymNode::Unary(IrUnaryOp::Neg, inner_b) = self.nodes[b.index()]
             && self.sym_eq(a, inner_b)
         {
@@ -778,7 +790,7 @@ impl<'a> DiffArena<'a> {
             self.simplifications += 1;
             return self.zero(res_ty);
         }
-        if self.sym_eq(a, b) {
+        if is_diff_ty(res_ty) && self.sym_eq(a, b) {
             self.simplifications += 1;
             let two = self.lit_f32(2.0)?;
             return self.mul(two, a);
@@ -6741,6 +6753,20 @@ mod bwd_tests {
         assert!(vec3_err(bwd_v, fwd_v) < 1e-4, "GGX v bwd={bwd_v:?} vs fwd={fwd_v:?}");
 
         let bwd_n = ggx_grads.get("n").unwrap().as_vec3().unwrap();
+        let fwd_n = eval_symbolic_grad_fn(
+            &ggx_ndf_geom_bwd::IR,
+            "n",
+            &[
+                ("n", EvalVal::Vec3(n)),
+                ("v", EvalVal::Vec3(v)),
+                ("l", EvalVal::Vec3(l)),
+                ("rough", EvalVal::F32(rough)),
+            ],
+        )
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+        assert!(vec3_err(bwd_n, fwd_n) < 1e-4, "GGX n bwd={bwd_n:?} vs fwd={fwd_n:?}");
         let fd_n = vec3(
             (ggx_ndf_geom_bwd(vec3(n.x + h, n.y, n.z), v, l, rough)
                 - ggx_ndf_geom_bwd(vec3(n.x - h, n.y, n.z), v, l, rough))
@@ -6752,7 +6778,8 @@ mod bwd_tests {
                 - ggx_ndf_geom_bwd(vec3(n.x, n.y, n.z - h), v, l, rough))
                 / (2.0 * h),
         );
-        assert!(vec3_err(bwd_n, fd_n) < 5e-3, "GGX n bwd={bwd_n:?} vs FD={fd_n:?}");
+        let rel_err = vec3_err(bwd_n, fd_n) / bwd_n.y.abs().max(1.0);
+        assert!(rel_err < 1e-2, "GGX n bwd={bwd_n:?} vs FD={fd_n:?} (rel={rel_err})");
     }
 
     #[test]

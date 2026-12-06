@@ -49,7 +49,7 @@ const NOT_MEMBERS: [(&str, &str); 1] = [
 /// The directories whose every child with a Cargo.toml is a member of Workspace 1 (`Cargo.toml`)
 /// or Workspace 2 (`apps/Cargo.toml`, when present, superseding D223), and the single members.
 const MEMBER_PARENTS: [&str; 3] = ["crates", "crates/harness", "tools/astlog"];
-const MEMBER_DIRS: [&str; 3] = ["scripts", "scripts-release", "site/explore/wasm"];
+const MEMBER_DIRS: [&str; 2] = ["scripts", "scripts-release"];
 
 /// The keys an entry may hold beside `workspace = true`.
 const ALLOWED: [&str; 4] = ["workspace", "features", "optional", "default-features"];

@@ -7007,7 +7007,7 @@ mod tests {
         // High-pressure loop caller: 20 live GPR parameters carried across `call work(acc)` ->
         // exceeds `RegBudget::AARCH64.gprs == 18`, triggering `estimated_gpr_spills > 0`!
         let (high_func, high_to_work) = {
-            let mut b = Builder::<_, Full>::new_in(128, alloc);
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
             let params_sig = [Param::of(Ty::I64); 21];
             let sig = b.sig(Conv::C, Variadic::No, &params_sig, &[Param::of(Ty::I64)]);
             let work_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
@@ -7148,7 +7148,7 @@ mod tests {
 
         // 1. Leaf `leaf_read(p: ptr) -> i64 { return load p; }` (#[inline(never)], non-escaping).
         let leaf_func = {
-            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             b.set_attrs(never_inline);
@@ -7164,7 +7164,7 @@ mod tests {
         //    Tests BOTH 2-hop bottom-up escape propagation (`leaf -> mid`) AND mixed `(ptr, i64)`
         //    parameters where `bias` contributes to return while `p` stays non-escaping!
         let (mid_func, mid_to_leaf) = {
-            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
                 Variadic::No,
@@ -7187,7 +7187,7 @@ mod tests {
 
         // 3. Planted escaping control `leak_ptr(p: ptr, sink: ptr) { store p into sink; }`.
         let leak_func = {
-            let mut b = Builder::<_, Full>::new_in(32, alloc);
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
             b.set_attrs(never_inline);
