@@ -1929,7 +1929,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// answers by revealing it (front2 opaque_auto.rs `after_auto_gap`). This body's own
     /// opaques are not asked for. `trait_` is the goal's: the auto trait itself, or the trait
     /// whose impl's where-clause reached it (axum's `Handler`, `Fut: Send`).
-    fn hidden_stall(&mut self, goal: Goal) -> Result<Option<CheckError>, Stop> {
+    pub(crate) fn hidden_stall(&mut self, goal: Goal) -> Result<Option<CheckError>, Stop> {
         let Goal::Trait { trait_, .. } = goal else { return Ok(None) };
         let defining = &self.defining;
         let skip = |k: ItemKey| defining.iter().any(|&(d, _)| d == k);

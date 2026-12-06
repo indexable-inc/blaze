@@ -1771,7 +1771,9 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             let mut read_owner_clauses = match owner_regions.outlives(owner) {
                 Ok(os) => os.iter().any(|o| matches!(o, tc::region_facts::Outlives::Type { .. })),
                 Err(unread) => {
-                    note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's outlives, for whether its clause columns are read", unread });
+                    if !(g.constant_initializer && unread.why == tc::region_facts::UnreadWhy::NoHead) {
+                        note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's outlives, for whether its clause columns are read", unread });
+                    }
                     true
                 }
             };
@@ -2265,6 +2267,14 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
                 }
             }
+        }
+        // Gather opaques in `owner`'s declared return type (`-> impl Trait + 'r` or nested
+        // `Result<impl Trait + 'static, E>`) so their head region outlives bounds are filed as
+        // body reads (Rule 21) even when the body's own type table holds only the hidden type.
+        if let Some(f) = r.store.fns.get(&owner) {
+            let stys = r.store.tys.view();
+            let out_cl = tc::PClause::TypeOutlives { ty: f.output, region: tc::regions::Region::Static };
+            push_clause_traits(stys, &out_cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
         }
 
         let mut ti = 0usize;
@@ -2974,7 +2984,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             let Ok(pty_id) = u32::try_from(idx) else { continue };
             if af.needs_drop && !af.drop_impl {
                 let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts.as_ref(), alloc));
-                if let Some(needs) = ev.eval_body_ty(r, langs, body_tys, tc::PTy(pty_id)) {
+                if let Some(needs) = ev.eval_body_ty(r, langs, owner, body_tys, tc::PTy(pty_id)) {
                     g.inst_drop.push((pty_id, needs));
                 }
             }
@@ -4053,9 +4063,34 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         return verdict;
     }
     // A fact the gathering could not read refuses the body by what and where, before any
-    // lowering reads the default the gathering went on with (rule 3).
+    // lowering reads the default the gathering went on with (rule 3). When the unread fact is
+    // the owner's own head regions (e.g. `Unlaid::ObjectDefault` for an ambiguous `dyn`
+    // lifetime default), report `BorrowRefused::RegionsUnread` with its typed `Unlaid` class
+    // and gap detail, matching `call_refused`.
     if let Some(why) = facts.unread() {
-        verdict.refused = Some(BorrowRefused::FactUnread(why));
+        verdict.refused = Some(match why {
+            FactUnread::Regions { unread, .. } if unread.item == body.owner => {
+                let (head, item) = (head_words(r, unread.item), r.keys.library_in(r.names, unread.item));
+                let unlaid = r.store.regions.unlaid_of(unread.item);
+                let (start, end) = if let Ok(tys) = body.tys.view(&r.store.tys) {
+                    let view = body.typeck.view(tys);
+                    view.expr_ranges.get(view.root.ix()).copied().map_or((0, 0), |rg| (rg.start, rg.end))
+                } else {
+                    (0, 0)
+                };
+                BorrowRefused::RegionsUnread {
+                    callee: unread.item,
+                    item,
+                    head,
+                    why: unread.why,
+                    unlaid,
+                    gap: gap_words(r, unread.item),
+                    start,
+                    end,
+                }
+            }
+            other => BorrowRefused::FactUnread(other),
+        });
         return verdict;
     }
     let tys = match body.tys.view(&r.store.tys) {
@@ -7550,6 +7585,21 @@ impl<'a> S<'a> {
         self.0.iter()
     }
 
+    // NEGATIVE: nested opaque inside `Result` promising `'static` over `'s`.
+    pub fn nested_static_bound_bad<'s>(&'s self) -> Result<impl Iterator<Item = &'s &'a str> + 'static, u8> {
+        Ok(self.0.iter())
+    }
+
+    // NEGATIVE: opaque promises `+ 'b` without `'s: 'b`.
+    pub fn other_lt_bound_bad<'s, 'b>(&'s self) -> impl Iterator<Item = &'s &'a str> + 'b {
+        self.0.iter()
+    }
+
+    // NEGATIVE: return-position `impl Future + 'static` capturing `&'s self`.
+    pub fn future_static_bound_bad<'s>(&'s self) -> impl core::future::Future<Output = usize> + 'static {
+        async move { self.0.len() }
+    }
+
     // NEGATIVE: the hidden type names `'o`, which the opaque does not capture (`use<..>`).
     pub fn uncaptured_bad<'s, 'o>(&'s self, o: &'o u8) -> impl Sized + use<'s, 'a> {
         let _ = self;
@@ -7575,47 +7625,203 @@ impl<'a> Inputs<'a> {
 fn main() {}
 "#;
 
-    #[test]
-    fn an_opaque_output_relates_free_regions_only() {
+    pub(super) fn with_single_file_world<F>(name: &'static str, dir: &'static str, root: &'static str, source: &'static str, f: F)
+    where
+        F: for<'n> FnOnce(&'n crate::front2::Names<'n>, &mut ProjectWorld<'n>, blaze_own::Alloc<'static>),
+    {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
         let shelf = blaze_own::format_in!(alloc, "{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
-        let files = [("/opaque_free/src/main.rs".to_string(), SOURCE.to_string())];
+        let files = [(root.to_string(), source.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
-        let user = UserCrate { name: "opaque_free", dir: "/opaque_free/", root: "/opaque_free/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let user = UserCrate { name, dir, root, files: &files, edition, panic: blaze_build::Panic::Unwind };
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
         let erased = blaze_own::Erased::new(&frame);
         let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
-        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let sources = [SourceFile { path: "src/main.rs", text: source }];
         let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
-        let bodies = world.bodies(alloc);
-        let member = |method: &str| {
-            bodies
-                .iter()
-                .find_map(|&(body, _)| {
-                    let BodyRef::Member { name, .. } = body else { return None };
-                    (name == method).then_some(body)
-                })
-                .unwrap_or_else(|| panic!("missing fixture method {method}"))
-        };
-        // Positives: Rust accepts each. A failure prints the flows the check ran over (which
-        // origin pair it could not prove: the deciding output if the cause is another).
-        for name in ["plain_iter", "dyn_capture_iter", "dyn_returned", "granted_where", "granted_implied"] {
-            let mut shown = std::string::String::new();
-            let (types, borrows) = world.check_borrows_shown(member(name), &mut shown, alloc);
-            assert!(types.is_clean(), "{name} types: {types:?}");
-            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}\n{shown}");
-        }
-        // Negatives: rustc rejects each (`+ 'static` over a `'s` hidden type; E0700 for `'o`).
-        for name in ["static_bound_bad", "uncaptured_bad"] {
-            let (types, bad) = world.check_borrows(member(name), alloc);
-            assert!(types.is_clean(), "{name} types: {types:?}");
-            assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
-            assert!(!bad.findings.is_empty(), "{name} must report a lifetime error: {bad:?}");
-        }
+        f(&names, &mut world, alloc);
+    }
+
+    #[test]
+    fn an_opaque_output_relates_free_regions_only() {
+        with_single_file_world("opaque_free", "/opaque_free/", "/opaque_free/src/main.rs", SOURCE, |_names, world, alloc| {
+            let bodies = world.bodies(alloc);
+            let member = |method: &str| {
+                bodies
+                    .iter()
+                    .find_map(|&(body, _)| {
+                        let BodyRef::Member { name, .. } = body else { return None };
+                        (name == method).then_some(body)
+                    })
+                    .unwrap_or_else(|| panic!("missing fixture method {method}"))
+            };
+            // Positives: Rust accepts each. A failure prints the flows the check ran over (which
+            // origin pair it could not prove: the deciding output if the cause is another).
+            for name in ["plain_iter", "dyn_capture_iter", "dyn_returned", "granted_where", "granted_implied"] {
+                let mut shown = blaze_own::String::new_in(alloc);
+                let (types, borrows) = world.check_borrows_shown(member(name), &mut shown, alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(borrows.is_clean(), "{name} borrows: {borrows:?}\n{}", shown.as_str());
+            }
+            // Negatives: rustc rejects each (`+ 'static` / `+ 'b` over a `'s` hidden type or future; E0700 for `'o`).
+            for name in [
+                "static_bound_bad",
+                "nested_static_bound_bad",
+                "other_lt_bound_bad",
+                "future_static_bound_bad",
+                "uncaptured_bad",
+            ] {
+                let (types, bad) = world.check_borrows(member(name), alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+                assert!(!bad.findings.is_empty(), "{name} must report a lifetime error: {bad:?}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod verified_bound_soundness_tests {
+    use super::opaque_output_free_regions_tests::with_single_file_world;
+    use crate::front2::project::BodyRef;
+
+    const SOURCE: &str = r#"
+use core::fmt;
+use core::marker::PhantomData;
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+pub unsafe trait Record: Copy + 'static {}
+
+pub trait Offset: Record + Copy + Eq + fmt::Debug + sealed::Sealed {
+    type Len: Record + Copy + Eq + fmt::Debug;
+}
+
+impl sealed::Sealed for i32 {}
+unsafe impl Record for i32 {}
+unsafe impl Record for u32 {}
+impl Offset for i32 {
+    type Len = u32;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct Rel<T, O: Offset = i32> {
+    pub offset: O,
+    of: PhantomData<fn() -> T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct Slice<T, O: Offset = i32> {
+    pub offset: O,
+    pub len: O::Len,
+    of: PhantomData<fn() -> T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct Text<O: Offset = i32> {
+    pub bytes: Slice<u8, O>,
+}
+
+impl<O: Offset> Text<O> {
+    pub fn between_as(s: Result<Slice<u8, O>, u8>) -> Result<Text<O>, u8> {
+        s.map(|bytes| Text { bytes })
+    }
+}
+
+pub fn copy_text_ok<O: Offset>(t: Text<O>) -> (Text<O>, Text<O>) {
+    (t, t)
+}
+
+pub fn copy_slice_ok<O: Offset>(s: Slice<u8, O>) -> (Slice<u8, O>, Slice<u8, O>) {
+    (s, s)
+}
+
+pub struct NonCopy(u8);
+
+pub trait NonCopyAssocOffset: Copy {
+    type Len;
+}
+
+pub struct NonCopyAssocSlice<O: NonCopyAssocOffset> {
+    pub offset: O,
+    pub len: O::Len,
+}
+
+impl<O: NonCopyAssocOffset> Clone for NonCopyAssocSlice<O>
+where
+    O::Len: Clone,
+{
+    fn clone(&self) -> Self {
+        Self { offset: self.offset, len: self.len.clone() }
+    }
+}
+
+impl<O: NonCopyAssocOffset> Copy for NonCopyAssocSlice<O> where O::Len: Copy {}
+
+pub fn copy_slice_non_copy_bad<O: Offset>(s: Slice<NonCopy, O>) -> (Slice<NonCopy, O>, Slice<NonCopy, O>) {
+    (s, s)
+}
+
+pub fn copy_generic_t_bad<T, O: Offset>(s: Slice<T, O>) -> (Slice<T, O>, Slice<T, O>) {
+    (s, s)
+}
+
+// NEGATIVE: `NonCopyAssocOffset::Len` has NO `Copy` bound, so copying `NonCopyAssocSlice<O>`
+// MUST still fail with a move error (never silently accept).
+pub fn copy_non_copy_assoc_bad<O: NonCopyAssocOffset>(s: NonCopyAssocSlice<O>) -> (NonCopyAssocSlice<O>, NonCopyAssocSlice<O>) {
+    (s, s)
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn verified_text_and_between_as_do_not_refuse_bound() {
+        with_single_file_world("verified_bound", "/verified_bound/", "/verified_bound/src/main.rs", SOURCE, |names, world, alloc| {
+            let bodies = world.bodies(alloc);
+            let free = |name: &str| {
+                bodies
+                    .iter()
+                    .find_map(|&(body, _)| {
+                        let BodyRef::Free(key) = body else { return None };
+                        (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                    })
+                    .unwrap_or_else(|| panic!("missing fixture body {name}"))
+            };
+            let member = |method: &str| {
+                bodies
+                    .iter()
+                    .find_map(|&(body, _)| {
+                        let BodyRef::Member { name, .. } = body else { return None };
+                        (name == method).then_some(body)
+                    })
+                    .unwrap_or_else(|| panic!("missing fixture method {method}"))
+            };
+
+            for body in [member("between_as"), free("copy_text_ok"), free("copy_slice_ok")] {
+                let (types, borrows) = world.check_borrows(body, alloc);
+                assert!(types.is_clean(), "{body:?} types: {types:?}");
+                assert!(borrows.is_clean(), "{body:?} borrows: {borrows:?}");
+            }
+
+            // Negative controls: `#[derive(Copy)]` on `Slice<T, O>` requires `T: Copy`, and an
+            // associated type without a `Copy` bound (`NonCopyAssocOffset::Len`) is NOT `Copy`!
+            for name in ["copy_slice_non_copy_bad", "copy_generic_t_bad", "copy_non_copy_assoc_bad"] {
+                let (types, bad) = world.check_borrows(free(name), alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+                assert!(!bad.findings.is_empty(), "{name} must report move error: {bad:?}");
+            }
+        });
     }
 }

@@ -46,7 +46,7 @@ pub(crate) const MOST_BODY_NEST: usize = 64;
 /// `slots` maps a laid output slot index to its group index in `groups`, which slices `caps`.
 pub(crate) struct RpitLaid<A: Allocator> {
     pub(crate) slots: Vec<(u32, u32), A>,
-    pub(crate) groups: Vec<(u32, u32), A>,
+    pub(crate) groups: Vec<(u32, u32, ItemKey), A>,
     pub(crate) caps: Vec<Region, A>,
 }
 
@@ -590,7 +590,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             continue 'frames;
                         }
                     }
-                    PNode::Opaque(..) => {
+                    PNode::Opaque(opaque_k, ..) => {
                         let n = match body.count(b) {
                             Ok(n) => n.get(),
                             Err(u) => return self.uncounted(u, e),
@@ -605,7 +605,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             let Ok(cap_end) = u32::try_from(rp.caps.len()) else { return self.refuse(Form::Bound, e) };
                             let cap_len = cap_end.saturating_sub(cap_start);
                             let Ok(gid) = u32::try_from(rp.groups.len()) else { return self.refuse(Form::Bound, e) };
-                            rp.groups.push((cap_start, cap_len));
+                            rp.groups.push((cap_start, cap_len, opaque_k));
                             for _ in 0..n {
                                 let Ok(slot_idx) = u32::try_from(out.len()) else { return self.refuse(Form::Bound, e) };
                                 rp.slots.push((slot_idx, gid));

@@ -1320,7 +1320,7 @@ impl<'f> Looked<'f> {
                 }
                 LeafKind::Manifest | LeafKind::MacroFile => wanted.push((path, row, 0)),
                 // The checkout's root is listed again whatever its stamp (`dir_stamp`).
-                LeafKind::Listing if !path.is_empty() => wanted.push((path, row, 0)),
+                LeafKind::Listing | LeafKind::MacroFolder if !path.is_empty() => wanted.push((path, row, 0)),
                 LeafKind::ScriptFile
                     if old.flags & DIRECT_PATH != 0
                         && !path.is_empty()
@@ -1508,8 +1508,8 @@ impl<'f> Looked<'f> {
             LeafKind::Slot => proved(0, false) && (!module || gone(1)),
             LeafKind::Manifest | LeafKind::MacroFile if old.absent() => gone(0),
             LeafKind::Manifest | LeafKind::MacroFile => proved(0, false),
-            LeafKind::Listing if old.absent() => gone(0),
-            LeafKind::Listing => proved(0, true),
+            LeafKind::Listing | LeafKind::MacroFolder if old.absent() => gone(0),
+            LeafKind::Listing | LeafKind::MacroFolder => proved(0, true),
             LeafKind::ScriptFile
                 if old.flags & DIRECT_PATH != 0
                     && old.id != crate::engine_script_reads::NONE

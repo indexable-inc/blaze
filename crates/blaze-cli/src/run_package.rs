@@ -43,15 +43,16 @@
 //! share one (rule 21).
 
 use blaze_drive::Name;
-use blaze_manifest::layout::{Entry, Layout, Member, Need, Pass, Target, Units};
+use blaze_manifest::layout::{Entry, Layout, Member, Need, Pass, Units};
 use blaze_own::Vec;
 use bstd::Cx;
-use bstd::fs::{AncestorError, AncestorKind, Dir, Fs, ReadWrite};
+use bstd::fs::{AncestorError, AncestorKind, Content, Dir, Durable, EntryKind, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
 use crate::CliError;
 use crate::checkout::Checkout;
+use crate::sweep::{FromMeta, Stamp, Stamps};
 
 /// Why run_package.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
@@ -327,34 +328,68 @@ fn owned(text: &str) -> Owned {
     Owned::from(text)
 }
 
-fn named<'u, 'a>(members: &'u [Member<'a>], asked: &str) -> Result<&'u Member<'a>, PickError> {
-    members.iter().find(|member| member.name.as_str() == asked).ok_or_else(|| PickError::NoSuchPackage {
+/// A binary target of a workspace member, kept in the request frame or decoded from the
+/// stat-validated workspace package index record (`BPI1`).
+#[derive(Clone, Copy)]
+struct IndexedBin<'f> {
+    name: &'f str,
+    root: &'f str,
+}
+
+/// One workspace member's selection metadata, unified across fresh `Layout` runs and `BPI1`
+/// stat-validated cache hits (rule 30: one selection path).
+#[derive(Clone, Copy)]
+struct IndexedMember<'f> {
+    name: &'f str,
+    dir: &'f str,
+    manifest: &'f str,
+    edition: &'f str,
+    is_root: bool,
+    bins: &'f [IndexedBin<'f>],
+}
+
+/// Resolved `workspace.default-members` state in a [`WorkspaceSnapshot`].
+enum IndexedDefaults<'f> {
+    Absent,
+    Empty,
+    Listed(&'f [u32]),
+    Invalid(Option<PickError>),
+}
+
+/// Workspace member table + default-members state used by both [`pick_with_manifest`] and
+/// [`test_selection_with_manifest`].
+struct WorkspaceSnapshot<'f> {
+    members: &'f [IndexedMember<'f>],
+    defaults: IndexedDefaults<'f>,
+}
+
+fn named<'u, 'f>(members: &'u [IndexedMember<'f>], asked: &str) -> Result<&'u IndexedMember<'f>, PickError> {
+    members.iter().find(|member| member.name == asked).ok_or_else(|| PickError::NoSuchPackage {
         asked: owned(asked),
-        packages: members.iter().map(|member| owned(member.name.as_str())).collect(),
+        packages: members.iter().map(|member| owned(member.name)).collect(),
     })
 }
 
 /// The member whose folder is `dir` (root-relative); `None` for `""`, the root, whose defaults
 /// are the root's rules. A folder no member is at is refused with the members' packages.
-fn at_dir<'u, 'a>(members: &'u [Member<'a>], dir: &str) -> Result<Option<&'u Member<'a>>, PickError> {
+fn at_dir<'u, 'f>(members: &'u [IndexedMember<'f>], dir: &str) -> Result<Option<&'u IndexedMember<'f>>, PickError> {
     if dir.is_empty() {
         return Ok(None);
     }
-    match members.iter().find(|member| member.dir.as_str() == dir) {
+    match members.iter().find(|member| member.dir == dir) {
         Some(member) => Ok(Some(member)),
-        None => Err(PickError::NotAMember { dir: owned(dir), packages: members.iter().map(|member| owned(member.name.as_str())).collect() }),
+        None => Err(PickError::NotAMember { dir: owned(dir), packages: members.iter().map(|member| owned(member.name)).collect() }),
     }
 }
 
-/// The package and binary `select` chooses from the workspace's layout, the root's manifest
-/// text beside it (for `default-members`).
-fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, frame: &Frame) -> Result<(&'u Member<'a>, &'u Target<'a>), PickError> {
-    let members = units.members.as_slice();
+/// The package and binary `select` chooses from the workspace snapshot.
+fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, frame: &Frame) -> Result<(&'u IndexedMember<'f>, &'u IndexedBin<'f>), PickError> {
+    let members = snapshot.members;
     if select.test_packages.len() > 1 {
         let Some(asked) = select.bin else {
             return Err(PickError::SeveralPackages { asked: select.test_packages.iter().map(|asked| owned(asked)).collect() });
         };
-        let mut selected: Vec<&Member<'_>, &Frame> = Vec::with_capacity_in(select.test_packages.len(), frame);
+        let mut selected: Vec<&IndexedMember<'f>, &Frame> = Vec::with_capacity_in(select.test_packages.len(), frame);
         for &pkg in select.test_packages {
             let member = named(members, pkg)?;
             if !selected.iter().any(|seen| core::ptr::eq(*seen, member)) {
@@ -362,15 +397,15 @@ fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, fra
             }
         }
         let mut matches = selected.iter().copied().filter_map(|member| {
-            member.bins.iter().find(|bin| bin.name.as_str() == asked).map(|bin| (member, bin))
+            member.bins.iter().find(|bin| bin.name == asked).map(|bin| (member, bin))
         });
         return match (matches.next(), matches.next()) {
             (Some(found), None) => Ok(found),
             (Some(_), Some(_)) => {
                 let packages = selected
                     .iter()
-                    .filter(|member| member.bins.iter().any(|bin| bin.name.as_str() == asked))
-                    .map(|member| owned(member.name.as_str()))
+                    .filter(|member| member.bins.iter().any(|bin| bin.name == asked))
+                    .map(|member| owned(member.name))
                     .collect();
                 Err(PickError::BinInSeveral { asked: owned(asked), packages })
             }
@@ -378,13 +413,13 @@ fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, fra
                 let bins = selected
                     .iter()
                     .flat_map(|member| member.bins.iter().map(move |bin| (member, bin)))
-                    .map(|(member, bin)| owned(&std::format!("{}/{}", member.name.as_str(), bin.name.as_str())))
+                    .map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str()))
                     .collect();
                 Err(PickError::NoSuchBin { asked: owned(asked), package: None, bins })
             }
         };
     }
-    let with_bins = || -> Owneds { members.iter().filter(|member| !member.bins.is_empty()).map(|member| owned(member.name.as_str())).collect() };
+    let with_bins = || -> Owneds { members.iter().filter(|member| !member.bins.is_empty()).map(|member| owned(member.name)).collect() };
     let here = at_dir(members, select.member)?;
     let asked_package = select.package.or_else(|| (select.test_packages.len() == 1).then(|| select.test_packages[0]));
     let member = match (asked_package, select.bin, here) {
@@ -392,34 +427,47 @@ fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, fra
         // In a member's folder that member is the package, its binaries the ones `--bin` names.
         (None, _, Some(member)) => member,
         (None, Some(asked), None) => {
-            let mut having = members.iter().filter(|member| member.bins.iter().any(|bin| bin.name.as_str() == asked));
+            let mut having = members.iter().filter(|member| member.bins.iter().any(|bin| bin.name == asked));
             match (having.next(), having.next()) {
                 (Some(member), None) => member,
                 (Some(_), Some(_)) => {
-                    let packages = members.iter().filter(|member| member.bins.iter().any(|bin| bin.name.as_str() == asked)).map(|member| owned(member.name.as_str())).collect();
+                    let packages = members.iter().filter(|member| member.bins.iter().any(|bin| bin.name == asked)).map(|member| owned(member.name)).collect();
                     return Err(PickError::BinInSeveral { asked: owned(asked), packages });
                 }
                 (None, _) => {
                     let bins = members.iter().flat_map(|member| member.bins.iter().map(move |bin| (member, bin)));
-                    let bins = bins.map(|(member, bin)| owned(&std::format!("{}/{}", member.name.as_str(), bin.name.as_str()))).collect();
+                    let bins = bins.map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
                     return Err(PickError::NoSuchBin { asked: owned(asked), package: None, bins });
                 }
             }
         }
-        (None, None, None) => match members.iter().find(|member| member.manifest == units.root) {
+        (None, None, None) => match members.iter().find(|member| member.is_root) {
             // The root's own package.
             Some(member) => member,
             None => {
                 // The members `default-members` names that have a binary (each once); with none
                 // written, every member.
-                let mut programs: Vec<&Member<'_>, &Frame> = Vec::new_in(frame);
-                let defaults = for_defaults(root_dir_of(units), root_text, members, frame, |member| {
-                    if !member.bins.is_empty() && !programs.iter().any(|seen| core::ptr::eq(*seen, member)) {
-                        programs.push(member);
+                let mut programs: Vec<&IndexedMember<'f>, &Frame> = Vec::new_in(frame);
+                match &mut snapshot.defaults {
+                    IndexedDefaults::Listed(indices) => {
+                        for &idx in *indices {
+                            if let Some(member) = u32_to_usize(idx).and_then(|at| members.get(at))
+                                && !member.bins.is_empty()
+                                && !programs.iter().any(|seen| core::ptr::eq(*seen, member))
+                            {
+                                programs.push(member);
+                            }
+                        }
                     }
-                })?;
-                if defaults != DefaultPaths::Listed {
-                    programs.extend(members.iter().filter(|member| !member.bins.is_empty()));
+                    IndexedDefaults::Absent | IndexedDefaults::Empty => {
+                        programs.extend(members.iter().filter(|member| !member.bins.is_empty()));
+                    }
+                    IndexedDefaults::Invalid(err) => {
+                        if let Some(err) = err.take() {
+                            return Err(err);
+                        }
+                        return Err(PickError::WhichPackage { packages: with_bins() });
+                    }
                 }
                 match programs.as_slice() {
                     [member] => *member,
@@ -429,19 +477,19 @@ fn choose<'u, 'a>(units: &'u Units<'a>, root_text: &str, select: Select<'_>, fra
         },
     };
     let bin = match select.bin {
-        Some(asked) => match member.bins.iter().find(|bin| bin.name.as_str() == asked) {
+        Some(asked) => match member.bins.iter().find(|bin| bin.name == asked) {
             Some(bin) => bin,
             None => {
-                let bins = member.bins.iter().map(|bin| owned(&std::format!("{}/{}", member.name.as_str(), bin.name.as_str()))).collect();
-                return Err(PickError::NoSuchBin { asked: owned(asked), package: Some(owned(member.name.as_str())), bins });
+                let bins = member.bins.iter().map(|bin| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
+                return Err(PickError::NoSuchBin { asked: owned(asked), package: Some(owned(member.name)), bins });
             }
         },
-        None => match member.bins.as_slice() {
-            [] => return Err(PickError::NoBinary { package: owned(member.name.as_str()) }),
+        None => match member.bins {
+            [] => return Err(PickError::NoBinary { package: owned(member.name) }),
             [bin] => bin,
             bins => {
-                let bins = bins.iter().map(|bin| owned(&std::format!("{} ({})", bin.name.as_str(), bin.root.as_str()))).collect();
-                return Err(PickError::WhichBin { package: owned(member.name.as_str()), bins });
+                let bins = bins.iter().map(|bin| owned(bstd::mem::format_in!(frame, "{} ({})", bin.name, bin.root).as_str())).collect();
+                return Err(PickError::WhichBin { package: owned(member.name), bins });
             }
         },
     };
@@ -1101,20 +1149,18 @@ pub(crate) fn pick_with_manifest<'f>(
         Some(path) => crate::units::manifest_start_dir(path, frame)?,
         None => "",
     };
-    with_layout(&cx, root, start, frame, |units, root_text| {
-        let (member, bin) = choose(units, root_text, select, frame).map_err(CliError::RunPackage)?;
-        let manifest = units.manifests.get(member.manifest.0 as usize).ok_or_else(|| CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
-        let edition = match member.edition.blaze {
-            Some(blaze) => blaze.manifest(),
-            None => &*bstd::mem::format_in!(frame, "{}", member.edition.syntax).into_bump_str(),
-        };
-        Ok(Program {
-            package: kept(member.name.as_str(), frame)?,
-            bin: kept(bin.name.as_str(), frame)?,
-            manifest: kept(manifest.as_str(), frame)?,
-            root: kept(bin.root.as_str(), frame)?,
-            edition,
-        })
+    let needs_defaults = select.test_packages.is_empty()
+        && select.package.is_none()
+        && select.bin.is_none()
+        && select.member.is_empty();
+    let mut snapshot = load_or_build_workspace(&cx, root, start, needs_defaults, frame)?;
+    let (member, bin) = choose(&mut snapshot, select, frame).map_err(CliError::RunPackage)?;
+    Ok(Program {
+        package: member.name,
+        bin: bin.name,
+        manifest: member.manifest,
+        root: bin.root,
+        edition: member.edition,
     })
 }
 
@@ -1231,49 +1277,67 @@ pub(crate) fn test_selection_with_manifest<'f>(
         Some(path) => crate::units::manifest_start_dir(path, frame)?,
         None => "",
     };
-    with_layout(&cx, root, start, frame, |units, root_text| {
-        let members = units.members.as_slice();
-        let total_members = members.len();
-        let mut selected = Vec::new_in(frame);
-        if !select.test_packages.is_empty() {
-            for package in select.test_packages {
-                selected.push(named(members, package).map_err(CliError::RunPackage)?);
-            }
-        } else if let Some(member) = at_dir(members, select.member).map_err(CliError::RunPackage)? {
-            selected.push(member);
-        } else if for_defaults(root_dir_of(units), root_text, members, frame, |member| selected.push(member)).map_err(CliError::RunPackage)? == DefaultPaths::Absent {
-            match members.iter().find(|member| member.manifest == units.root) {
-                Some(member) => selected.push(member),
-                None => selected.extend(members),
-            }
+    let needs_defaults = select.test_packages.is_empty() && select.member.is_empty();
+    let mut snapshot = load_or_build_workspace(&cx, root, start, needs_defaults, frame)?;
+    let members = snapshot.members;
+    let total_members = members.len();
+    let mut selected: Vec<&IndexedMember<'f>, &Frame> = Vec::new_in(frame);
+    if !select.test_packages.is_empty() {
+        for package in select.test_packages {
+            selected.push(named(members, package).map_err(CliError::RunPackage)?);
         }
-        let mut bin_roots = Vec::new_in(frame);
-        if let Some(asked) = select.bin {
-            let has_bin = |member: &&Member<'_>| member.bins.iter().any(|bin| bin.name.as_str() == asked);
-            if !selected.iter().any(has_bin) {
-                let bins = selected.iter().flat_map(|member| member.bins.iter().map(move |bin| (member, bin)));
-                let bins = bins.map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name.as_str(), bin.name.as_str()).as_str())).collect();
-                return Err(CliError::RunPackage(PickError::TestBin { asked: owned(asked), bins }));
-            }
-            selected.retain(has_bin);
-            for member in selected.iter() {
-                for bin in member.bins.iter() {
-                    if bin.name.as_str() == asked {
-                        bin_roots.push(kept(bin.root.as_str(), frame)?);
+    } else if let Some(member) = at_dir(members, select.member).map_err(CliError::RunPackage)? {
+        selected.push(member);
+    } else {
+        match &mut snapshot.defaults {
+            IndexedDefaults::Listed(indices) => {
+                for &idx in *indices {
+                    if let Some(member) = u32_to_usize(idx).and_then(|at| members.get(at)) {
+                        selected.push(member);
                     }
                 }
             }
-            bin_roots.sort_unstable();
-            bin_roots.dedup();
+            IndexedDefaults::Empty => {}
+            IndexedDefaults::Absent => {
+                match members.iter().find(|member| member.is_root) {
+                    Some(member) => selected.push(member),
+                    None => selected.extend(members.iter()),
+                }
+            }
+            IndexedDefaults::Invalid(err) => {
+                if let Some(err) = err.take() {
+                    return Err(CliError::RunPackage(err));
+                }
+                return Err(CliError::Text { what: "invalid default-members in workspace package index (run_package.rs)" });
+            }
         }
-        selected.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-        selected.dedup_by(|a, b| core::ptr::eq(*a, *b));
-        let mut names = Vec::with_capacity_in(selected.len(), frame);
-        for member in selected {
-            names.push(kept(member.name.as_str(), frame)?);
+    }
+    let mut bin_roots = Vec::new_in(frame);
+    if let Some(asked) = select.bin {
+        let has_bin = |member: &&IndexedMember<'f>| member.bins.iter().any(|bin| bin.name == asked);
+        if !selected.iter().any(has_bin) {
+            let bins = selected.iter().flat_map(|member| member.bins.iter().map(move |bin| (member, bin)));
+            let bins = bins.map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
+            return Err(CliError::RunPackage(PickError::TestBin { asked: owned(asked), bins }));
         }
-        Ok(TestSelection { packages: names, bin_roots, total_members })
-    })
+        selected.retain(has_bin);
+        for member in selected.iter() {
+            for bin in member.bins.iter() {
+                if bin.name == asked {
+                    bin_roots.push(bin.root);
+                }
+            }
+        }
+        bin_roots.sort_unstable();
+        bin_roots.dedup();
+    }
+    selected.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    selected.dedup_by(|a, b| core::ptr::eq(*a, *b));
+    let mut names = Vec::with_capacity_in(selected.len(), frame);
+    for member in selected {
+        names.push(member.name);
+    }
+    Ok(TestSelection { packages: names, bin_roots, total_members })
 }
 
 /// The packages `blaze test` runs the tests of, by name, sorted, each once (run_names.rs
@@ -1286,10 +1350,534 @@ fn kept<'f>(text: &str, frame: &'f Frame) -> Result<&'f str, CliError> {
     Ok(frame.alloc_str(text))
 }
 
+// ---- Stat-validated workspace package index record (`BPI1`, rule 51: outputs are records) ----
+//
+// Repeated `-p <pkg>` selection on warm no-op `blaze check` / `blaze test` / `blaze run` previously
+// re-ran `Layout` serially across every workspace member manifest and target directory (~44 ms on
+// blaze's 172-member workspace). Persisting a compact binary index record under `.blaze/records/`
+// guarded by settled `Stamp` / `Gone` rows for every manifest and directory `Layout` observed cuts
+// warm selection to one lock-free batched `Dir::facts_of` stat pass (< 1 ms) while invalidating
+// immediately when any manifest, directory listing, or `default-members` changes.
+
+const PKG_INDEX_MAGIC: &[u8; 4] = b"BPI1";
+const PKG_INDEX_HEADER: usize = 64;
+const PKG_INDEX_MEMBER_ROW: usize = 40;
+const PKG_INDEX_BIN_ROW: usize = 16;
+const PKG_INDEX_GUARD_ROW: usize = 52;
+const PKG_INDEX_DEFAULT: &blaze_paths::ConstPath = &blaze_paths::checkout::paths::RECORDS.join("pkg-index");
+
+const DEFAULTS_ABSENT: u8 = 0;
+const DEFAULTS_EMPTY: u8 = 1;
+const DEFAULTS_LISTED: u8 = 2;
+const DEFAULTS_INVALID: u8 = 3;
+
+const GUARD_PRESENT_FILE: u8 = 0;
+const GUARD_ABSENT_FILE: u8 = 1;
+const GUARD_PRESENT_DIR: u8 = 2;
+const GUARD_ABSENT_DIR: u8 = 3;
+
+const MEMBER_IS_ROOT_BIT: u32 = 1 << 31;
+
+#[cfg(test)]
+static PKG_INDEX_HITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static PKG_INDEX_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn pkg_index_counts() -> (u64, u64) {
+    use core::sync::atomic::Ordering;
+    (PKG_INDEX_HITS.load(Ordering::Relaxed), PKG_INDEX_MISSES.load(Ordering::Relaxed))
+}
+
+fn pkg_index_path(start: &str, frame: &Frame) -> Result<Path, CliError> {
+    if start.is_empty() {
+        return Ok(Path::new(PKG_INDEX_DEFAULT.as_str())?);
+    }
+    let id = Name::manifest(start.as_bytes()).subject.0;
+    let prefix = u64::from_le_bytes([id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]]);
+    let path = bstd::mem::format_in!(frame, "{}/pkg-index-{prefix:016x}", blaze_paths::checkout::RECORDS);
+    Ok(Path::new(path.as_str())?)
+}
+
+fn read_u32_le(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], at: usize) -> Option<u64> {
+    let slice = bytes.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_stamp(bytes: &[u8], at: usize) -> Option<Stamp> {
+    Some(Stamp {
+        len: read_u64_le(bytes, at)?,
+        mtime_ns: read_u64_le(bytes, at.checked_add(8)?)?,
+        ctime_ns: read_u64_le(bytes, at.checked_add(16)?)?,
+        ino: read_u64_le(bytes, at.checked_add(24)?)?,
+        dev: read_u64_le(bytes, at.checked_add(32)?)?,
+    })
+}
+
+fn push_stamp(out: &mut Vec<u8, &Frame>, stamp: Stamp) {
+    for part in [stamp.len, stamp.mtime_ns, stamp.ctime_ns, stamp.ino, stamp.dev] {
+        out.extend_from_slice(&part.to_le_bytes());
+    }
+}
+
+fn u32_to_usize(value: u32) -> Option<usize> {
+    Some(blaze_own::Int::widen_to::<usize>(value))
+}
+
+fn usize_to_u32(value: usize) -> Option<u32> {
+    if value > blaze_own::Int::widen_to::<usize>(u32::MAX) {
+        return None;
+    }
+    Some(blaze_own::Int::truncate_to::<u32>(value))
+}
+
+fn slice_str<'a>(strings: &'a str, off: u32, len: u32) -> Option<&'a str> {
+    let start = u32_to_usize(off)?;
+    let end = start.checked_add(u32_to_usize(len)?)?;
+    strings.get(start..end)
+}
+
+#[derive(Clone, Copy)]
+struct GuardRow {
+    kind: u8,
+    stamp: Stamp,
+}
+
+/// Attempts to load and stat-validate the persisted `BPI1` workspace package index record.
+/// Returns `Ok(None)` on any miss (absent, older magic, malformed, racy/unsettled stamp, or any
+/// moved manifest/directory), so the caller rebuilds from `Layout` and refreshes the record.
+fn try_load_workspace_index<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    start: &str,
+    stamps: &FromMeta,
+    needs_defaults: bool,
+    frame: &'f Frame,
+) -> Result<Option<WorkspaceSnapshot<'f>>, CliError> {
+    let index_path = pkg_index_path(start, frame)?;
+    let mut raw = Bytes::new_in(frame, "workspace package index");
+    match root.read_all(cx, &index_path, &mut raw) {
+        Ok(_) => {}
+        Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let bytes: &'f [u8] = frame.alloc_slice_copy(raw.as_slice());
+    if bytes.len() < PKG_INDEX_HEADER || bytes.get(0..4) != Some(PKG_INDEX_MAGIC.as_slice()) {
+        return Ok(None);
+    }
+    let Some(start_len) = read_u32_le(bytes, 4).and_then(u32_to_usize) else { return Ok(None) };
+    let Some(members_count) = read_u32_le(bytes, 8).and_then(u32_to_usize) else { return Ok(None) };
+    let Some(bins_count) = read_u32_le(bytes, 12).and_then(u32_to_usize) else { return Ok(None) };
+    let Some(&defaults_state) = bytes.get(16) else { return Ok(None) };
+    let Some(&root_listed) = bytes.get(17) else { return Ok(None) };
+    let Some(defaults_count) = read_u32_le(bytes, 20).and_then(u32_to_usize) else { return Ok(None) };
+    let Some(guards_count) = read_u32_le(bytes, 24).and_then(u32_to_usize) else { return Ok(None) };
+    let Some(strings_bytes) = read_u32_le(bytes, 28).and_then(u32_to_usize) else { return Ok(None) };
+    if defaults_state > DEFAULTS_INVALID || root_listed > 1 {
+        return Ok(None);
+    }
+    if needs_defaults && defaults_state == DEFAULTS_INVALID {
+        return Ok(None);
+    }
+    let Some(root_listing_id) = bytes.get(32..64) else { return Ok(None) };
+
+    let start_off = PKG_INDEX_HEADER;
+    let Some(strings_off) = start_off.checked_add(start_len) else { return Ok(None) };
+    let Some(members_off) = strings_off.checked_add(strings_bytes) else { return Ok(None) };
+    let Some(bins_off) = members_count.checked_mul(PKG_INDEX_MEMBER_ROW).and_then(|n| members_off.checked_add(n)) else { return Ok(None) };
+    let Some(defaults_off) = bins_count.checked_mul(PKG_INDEX_BIN_ROW).and_then(|n| bins_off.checked_add(n)) else { return Ok(None) };
+    let Some(guards_off) = defaults_count.checked_mul(4).and_then(|n| defaults_off.checked_add(n)) else { return Ok(None) };
+    let Some(total_end) = guards_count.checked_mul(PKG_INDEX_GUARD_ROW).and_then(|n| guards_off.checked_add(n)) else { return Ok(None) };
+    if bytes.len() != total_end {
+        return Ok(None);
+    }
+    let Some(start_slice) = bytes.get(start_off..strings_off) else { return Ok(None) };
+    let Ok(recorded_start) = core::str::from_utf8(start_slice) else { return Ok(None) };
+    if recorded_start != start {
+        return Ok(None);
+    }
+    let Some(strings_slice) = bytes.get(strings_off..members_off) else { return Ok(None) };
+    let Ok(strings) = core::str::from_utf8(strings_slice) else { return Ok(None) };
+
+    // Validate root directory listing if `Layout` listed `""`.
+    if root_listed == 1 {
+        let listing = crate::sweep::list_dir(cx, root, "", frame)?;
+        let (_, id) = crate::sweep::listing_id(listing.as_ref().map(crate::sweep::Listing::entries));
+        if id.0.as_slice() != root_listing_id {
+            return Ok(None);
+        }
+    }
+
+    // Parse & pre-check every guard row (strictly sorted by path bytes, settled stamps).
+    let mut guards: Vec<GuardRow, &Frame> = Vec::with_capacity_in(guards_count, frame);
+    let mut guard_paths: Vec<Path, &Frame> = Vec::with_capacity_in(guards_count, frame);
+    let mut prev_path: Option<&[u8]> = None;
+    for i in 0..guards_count {
+        let at = guards_off + i * PKG_INDEX_GUARD_ROW;
+        let Some(&kind) = bytes.get(at) else { return Ok(None) };
+        if kind > GUARD_ABSENT_DIR {
+            return Ok(None);
+        }
+        let Some(path_off) = read_u32_le(bytes, at + 4) else { return Ok(None) };
+        let Some(path_len) = read_u32_le(bytes, at + 8) else { return Ok(None) };
+        let Some(path_str) = slice_str(strings, path_off, path_len) else { return Ok(None) };
+        if let Some(prev) = prev_path
+            && prev >= path_str.as_bytes()
+        {
+            return Ok(None);
+        }
+        prev_path = Some(path_str.as_bytes());
+        let Some(stamp) = read_stamp(bytes, at + 12) else { return Ok(None) };
+        if matches!(kind, GUARD_PRESENT_FILE | GUARD_PRESENT_DIR)
+            && (stamp.ino == 0 || !stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns()))
+        {
+            return Ok(None);
+        }
+        let Ok(path) = Path::new(path_str) else { return Ok(None) };
+        guards.push(GuardRow { kind, stamp });
+        guard_paths.push(path);
+    }
+
+    // Stat-validate all guard paths in one batched `Dir::facts_of` call.
+    let mut guard_idx = 0usize;
+    for chunk in guard_paths.chunks(blaze_core::STAMP_MOST) {
+        let Ok(facts) = root.facts_of(cx, chunk, frame) else {
+            return Ok(None);
+        };
+        for look in facts.iter() {
+            let Some(&guard) = guards.get(guard_idx) else { return Ok(None) };
+            let valid = match guard.kind {
+                GUARD_PRESENT_FILE => stamps.look_proves(guard.stamp, &look, false),
+                GUARD_PRESENT_DIR => stamps.look_proves(guard.stamp, &look, true),
+                GUARD_ABSENT_FILE | GUARD_ABSENT_DIR => look.kind == EntryKind::Gone,
+                _ => false,
+            };
+            if !valid {
+                return Ok(None);
+            }
+            guard_idx += 1;
+        }
+    }
+
+    // All guards proved unchanged: decode bins, members, and defaults in-place into `frame`.
+    let mut all_bins: Vec<IndexedBin<'f>, &'f Frame> = Vec::with_capacity_in(bins_count, frame);
+    for i in 0..bins_count {
+        let at = bins_off + i * PKG_INDEX_BIN_ROW;
+        let Some(name_off) = read_u32_le(bytes, at) else { return Ok(None) };
+        let Some(name_len) = read_u32_le(bytes, at + 4) else { return Ok(None) };
+        let Some(root_off) = read_u32_le(bytes, at + 8) else { return Ok(None) };
+        let Some(root_len) = read_u32_le(bytes, at + 12) else { return Ok(None) };
+        let Some(name) = slice_str(strings, name_off, name_len) else { return Ok(None) };
+        let Some(root_str) = slice_str(strings, root_off, root_len) else { return Ok(None) };
+        all_bins.push(IndexedBin { name, root: root_str });
+    }
+    let bins_slice: &'f [IndexedBin<'f>] = all_bins.into_bump_slice();
+
+    let mut members: Vec<IndexedMember<'f>, &'f Frame> = Vec::with_capacity_in(members_count, frame);
+    for i in 0..members_count {
+        let at = members_off + i * PKG_INDEX_MEMBER_ROW;
+        let Some(name_off) = read_u32_le(bytes, at) else { return Ok(None) };
+        let Some(name_len) = read_u32_le(bytes, at + 4) else { return Ok(None) };
+        let Some(dir_off) = read_u32_le(bytes, at + 8) else { return Ok(None) };
+        let Some(dir_len) = read_u32_le(bytes, at + 12) else { return Ok(None) };
+        let Some(manifest_off) = read_u32_le(bytes, at + 16) else { return Ok(None) };
+        let Some(manifest_len) = read_u32_le(bytes, at + 20) else { return Ok(None) };
+        let Some(edition_off) = read_u32_le(bytes, at + 24) else { return Ok(None) };
+        let Some(edition_len) = read_u32_le(bytes, at + 28) else { return Ok(None) };
+        let Some(bins_start) = read_u32_le(bytes, at + 32).and_then(u32_to_usize) else { return Ok(None) };
+        let Some(bins_word) = read_u32_le(bytes, at + 36) else { return Ok(None) };
+        let is_root = (bins_word & MEMBER_IS_ROOT_BIT) != 0;
+        let Some(bcount) = u32_to_usize(bins_word & !MEMBER_IS_ROOT_BIT) else { return Ok(None) };
+        let Some(bins_end) = bins_start.checked_add(bcount) else { return Ok(None) };
+        let Some(member_bins) = bins_slice.get(bins_start..bins_end) else { return Ok(None) };
+        let Some(name) = slice_str(strings, name_off, name_len) else { return Ok(None) };
+        let Some(dir) = slice_str(strings, dir_off, dir_len) else { return Ok(None) };
+        let Some(manifest) = slice_str(strings, manifest_off, manifest_len) else { return Ok(None) };
+        let Some(edition) = slice_str(strings, edition_off, edition_len) else { return Ok(None) };
+        members.push(IndexedMember { name, dir, manifest, edition, is_root, bins: member_bins });
+    }
+
+    let defaults = match defaults_state {
+        DEFAULTS_ABSENT => IndexedDefaults::Absent,
+        DEFAULTS_EMPTY => IndexedDefaults::Empty,
+        DEFAULTS_LISTED => {
+            let mut indices: Vec<u32, &'f Frame> = Vec::with_capacity_in(defaults_count, frame);
+            for i in 0..defaults_count {
+                let Some(idx) = read_u32_le(bytes, defaults_off + i * 4) else { return Ok(None) };
+                let Some(idx_usize) = u32_to_usize(idx) else { return Ok(None) };
+                if idx_usize >= members_count {
+                    return Ok(None);
+                }
+                indices.push(idx);
+            }
+            IndexedDefaults::Listed(indices.into_bump_slice())
+        }
+        _ => IndexedDefaults::Invalid(None),
+    };
+
+    #[cfg(test)]
+    PKG_INDEX_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+
+    Ok(Some(WorkspaceSnapshot { members: members.into_bump_slice(), defaults }))
+}
+
+struct RecordedLayout<'f> {
+    guards: Vec<(u8, &'f str), &'f Frame>,
+    root_listed: bool,
+    root_listing_id: [u8; 32],
+}
+
+fn push_interned(strings: &mut Vec<u8, &Frame>, text: &str) -> Option<(u32, u32)> {
+    let off = usize_to_u32(strings.len())?;
+    let len = usize_to_u32(text.len())?;
+    strings.extend_from_slice(text.as_bytes());
+    Some((off, len))
+}
+
+/// Persists a `BPI1` workspace package index record after stamping all recorded guard paths in one
+/// batched `Dir::facts_of` call.
+fn write_workspace_index(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    start: &str,
+    stamps: &FromMeta,
+    snapshot: &WorkspaceSnapshot<'_>,
+    recorded: &mut RecordedLayout<'_>,
+    frame: &Frame,
+) -> Result<(), CliError> {
+    // Deduplicate guards by path (keeping the last observation per path) and sort strictly by path bytes.
+    recorded.guards.reverse();
+    recorded.guards.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+    recorded.guards.dedup_by(|a, b| a.1.as_bytes() == b.1.as_bytes());
+
+    let mut guard_paths: Vec<Path, &Frame> = Vec::with_capacity_in(recorded.guards.len(), frame);
+    for &(_, path_str) in recorded.guards.iter() {
+        let Ok(path) = Path::new(path_str) else {
+            return Ok(());
+        };
+        guard_paths.push(path);
+    }
+
+    let zero_stamp = Stamp { len: 0, mtime_ns: 0, ctime_ns: 0, ino: 0, dev: 0 };
+    let mut guard_stamps: Vec<Stamp, &Frame> = Vec::with_capacity_in(recorded.guards.len(), frame);
+    let mut idx = 0usize;
+    for chunk in guard_paths.chunks(blaze_core::STAMP_MOST) {
+        let Ok(facts) = root.facts_of(cx, chunk, frame) else {
+            return Ok(());
+        };
+        for look in facts.iter() {
+            let Some(&(kind, _)) = recorded.guards.get(idx) else { return Ok(()) };
+            let expected_kind = match kind {
+                GUARD_PRESENT_FILE => Some(EntryKind::File),
+                GUARD_PRESENT_DIR => Some(EntryKind::Dir),
+                _ => None,
+            };
+            let stamp = match expected_kind {
+                Some(want) if look.kind == want && look.ino != 0 => {
+                    let cand = Stamp {
+                        len: look.len,
+                        mtime_ns: look.modified_ns,
+                        ctime_ns: look.changed_ns,
+                        ino: look.ino,
+                        dev: look.dev,
+                    };
+                    if cand.settled(stamps.swept_at_ns(), stamps.granularity_ns()) {
+                        cand
+                    } else {
+                        zero_stamp
+                    }
+                }
+                _ => zero_stamp,
+            };
+            guard_stamps.push(stamp);
+            idx += 1;
+        }
+    }
+
+    let mut strings: Vec<u8, &Frame> = Vec::new_in(frame);
+    let mut member_rows: Vec<u8, &Frame> = Vec::with_capacity_in(snapshot.members.len() * PKG_INDEX_MEMBER_ROW, frame);
+    let total_bins: usize = snapshot.members.iter().map(|m| m.bins.len()).sum();
+    let mut bin_rows: Vec<u8, &Frame> = Vec::with_capacity_in(total_bins * PKG_INDEX_BIN_ROW, frame);
+    let mut bin_cursor: u32 = 0;
+
+    for member in snapshot.members.iter() {
+        let Some((name_off, name_len)) = push_interned(&mut strings, member.name) else { return Ok(()) };
+        let Some((dir_off, dir_len)) = push_interned(&mut strings, member.dir) else { return Ok(()) };
+        let Some((manifest_off, manifest_len)) = push_interned(&mut strings, member.manifest) else { return Ok(()) };
+        let Some((edition_off, edition_len)) = push_interned(&mut strings, member.edition) else { return Ok(()) };
+        let bins_start = bin_cursor;
+        let Ok(bcount) = u32::try_from(member.bins.len()) else { return Ok(()) };
+        if bcount >= MEMBER_IS_ROOT_BIT {
+            return Ok(());
+        }
+        let Some(next_cursor) = bin_cursor.checked_add(bcount) else { return Ok(()) };
+        bin_cursor = next_cursor;
+        let bins_word = bcount | if member.is_root { MEMBER_IS_ROOT_BIT } else { 0 };
+        for word in [name_off, name_len, dir_off, dir_len, manifest_off, manifest_len, edition_off, edition_len, bins_start, bins_word] {
+            member_rows.extend_from_slice(&word.to_le_bytes());
+        }
+        for bin in member.bins.iter() {
+            let Some((bname_off, bname_len)) = push_interned(&mut strings, bin.name) else { return Ok(()) };
+            let Some((broot_off, broot_len)) = push_interned(&mut strings, bin.root) else { return Ok(()) };
+            for word in [bname_off, bname_len, broot_off, broot_len] {
+                bin_rows.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+
+    let (defaults_state, defaults_slice): (u8, &[u32]) = match &snapshot.defaults {
+        IndexedDefaults::Absent => (DEFAULTS_ABSENT, &[]),
+        IndexedDefaults::Empty => (DEFAULTS_EMPTY, &[]),
+        IndexedDefaults::Listed(indices) => (DEFAULTS_LISTED, indices),
+        IndexedDefaults::Invalid(_) => (DEFAULTS_INVALID, &[]),
+    };
+
+    let mut guard_rows: Vec<u8, &Frame> = Vec::with_capacity_in(recorded.guards.len() * PKG_INDEX_GUARD_ROW, frame);
+    for (&(kind, path_str), &stamp) in recorded.guards.iter().zip(guard_stamps.iter()) {
+        let Some((path_off, path_len)) = push_interned(&mut strings, path_str) else { return Ok(()) };
+        guard_rows.extend_from_slice(&[kind, 0, 0, 0]);
+        guard_rows.extend_from_slice(&path_off.to_le_bytes());
+        guard_rows.extend_from_slice(&path_len.to_le_bytes());
+        push_stamp(&mut guard_rows, stamp);
+    }
+
+    let Ok(start_len) = u32::try_from(start.len()) else { return Ok(()) };
+    let Ok(members_count) = u32::try_from(snapshot.members.len()) else { return Ok(()) };
+    let Ok(bins_count) = u32::try_from(total_bins) else { return Ok(()) };
+    let Ok(defaults_count) = u32::try_from(defaults_slice.len()) else { return Ok(()) };
+    let Ok(guards_count) = u32::try_from(recorded.guards.len()) else { return Ok(()) };
+    let Ok(strings_bytes) = u32::try_from(strings.len()) else { return Ok(()) };
+
+    let total_bytes = PKG_INDEX_HEADER
+        + start.len()
+        + strings.len()
+        + member_rows.len()
+        + bin_rows.len()
+        + defaults_slice.len() * 4
+        + guard_rows.len();
+    let mut out: Vec<u8, &Frame> = Vec::with_capacity_in(total_bytes, frame);
+    out.extend_from_slice(PKG_INDEX_MAGIC);
+    out.extend_from_slice(&start_len.to_le_bytes());
+    out.extend_from_slice(&members_count.to_le_bytes());
+    out.extend_from_slice(&bins_count.to_le_bytes());
+    out.extend_from_slice(&[defaults_state, u8::from(recorded.root_listed), 0, 0]);
+    out.extend_from_slice(&defaults_count.to_le_bytes());
+    out.extend_from_slice(&guards_count.to_le_bytes());
+    out.extend_from_slice(&strings_bytes.to_le_bytes());
+    out.extend_from_slice(&recorded.root_listing_id);
+    out.extend_from_slice(start.as_bytes());
+    out.extend_from_slice(strings.as_slice());
+    out.extend_from_slice(member_rows.as_slice());
+    out.extend_from_slice(bin_rows.as_slice());
+    for &m_idx in defaults_slice.iter() {
+        out.extend_from_slice(&m_idx.to_le_bytes());
+    }
+    out.extend_from_slice(guard_rows.as_slice());
+
+    crate::print::ensure_checkout_ignore(cx, root)?;
+    let index_path = pkg_index_path(start, frame)?;
+    root.publish(cx, &index_path, Content::bytes(out.as_slice()), Durable::No)?;
+    Ok(())
+}
+
+/// Loads the stat-validated workspace package index record when warm, or runs `Layout` once,
+/// captures all manifest/directory guards, and publishes the updated `BPI1` record.
+fn load_or_build_workspace<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    start: &str,
+    needs_defaults: bool,
+    frame: &'f Frame,
+) -> Result<WorkspaceSnapshot<'f>, CliError> {
+    let clock = root.world().clock();
+    if let Some(clock) = &clock {
+        let stamps = FromMeta::now(clock);
+        if let Some(hit) = try_load_workspace_index(cx, root, start, &stamps, needs_defaults, frame)? {
+            return Ok(hit);
+        }
+    }
+    #[cfg(test)]
+    PKG_INDEX_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+
+    let stamps = clock.as_ref().map(FromMeta::now);
+    let mut recorded = RecordedLayout {
+        guards: Vec::new_in(frame),
+        root_listed: false,
+        root_listing_id: [0u8; 32],
+    };
+    let snapshot = with_layout_inner(cx, root, start, Some(&mut recorded), frame, |units, root_text| {
+        let raw_members = units.members.as_slice();
+        let mut members: Vec<IndexedMember<'f>, &'f Frame> = Vec::with_capacity_in(raw_members.len(), frame);
+        for member in raw_members.iter() {
+            let manifest = u32_to_usize(member.manifest.0)
+                .and_then(|at| units.manifests.get(at))
+                .ok_or_else(|| CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
+            let edition = match member.edition.blaze {
+                Some(blaze) => blaze.manifest(),
+                None => &*bstd::mem::format_in!(frame, "{}", member.edition.syntax).into_bump_str(),
+            };
+            let mut bins: Vec<IndexedBin<'f>, &'f Frame> = Vec::with_capacity_in(member.bins.len(), frame);
+            for bin in member.bins.iter() {
+                bins.push(IndexedBin {
+                    name: kept(bin.name.as_str(), frame)?,
+                    root: kept(bin.root.as_str(), frame)?,
+                });
+            }
+            members.push(IndexedMember {
+                name: kept(member.name.as_str(), frame)?,
+                dir: kept(member.dir.as_str(), frame)?,
+                manifest: kept(manifest.as_str(), frame)?,
+                edition,
+                is_root: member.manifest == units.root,
+                bins: bins.into_bump_slice(),
+            });
+        }
+        let mut default_indices: Vec<u32, &'f Frame> = Vec::new_in(frame);
+        let defaults = match for_defaults(root_dir_of(units), root_text, raw_members, frame, |member| {
+            if let Some(pos) = raw_members.iter().position(|cand| core::ptr::eq(cand, member))
+                && let Ok(idx) = u32::try_from(pos)
+            {
+                default_indices.push(idx);
+            }
+        }) {
+            Ok(DefaultPaths::Absent) => IndexedDefaults::Absent,
+            Ok(DefaultPaths::Empty) => IndexedDefaults::Empty,
+            Ok(DefaultPaths::Listed) => IndexedDefaults::Listed(default_indices.into_bump_slice()),
+            Err(err) => IndexedDefaults::Invalid(Some(err)),
+        };
+        Ok(WorkspaceSnapshot { members: members.into_bump_slice(), defaults })
+    })?;
+
+    if let Some(stamps) = &stamps {
+        write_workspace_index(cx, root, start, stamps, &snapshot, &mut recorded, frame)?;
+    }
+    Ok(snapshot)
+}
+
 /// The layout of the workspace of the package in `start` (beneath `root`; `""` for `root`
 /// itself), then `select` over it and the root manifest's text.
 fn with_layout<'f, T>(
     cx: &Cx, root: &Dir<ReadWrite>, start: &str, frame: &'f Frame, select: impl FnOnce(&Units<'_>, &str) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    with_layout_inner(cx, root, start, None, frame, select)
+}
+
+fn with_layout_inner<'f, T>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    start: &str,
+    mut recorded: Option<&mut RecordedLayout<'f>>,
+    frame: &'f Frame,
+    select: impl FnOnce(&Units<'_>, &str) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
     // Each manifest read (path, text), for the root's `default-members`.
@@ -1315,6 +1903,10 @@ fn with_layout<'f, T>(
                         Err(error) if error.kind == bstd::fs::FsKind::NotFound => None,
                         Err(error) => return Err(error.into()),
                     };
+                    if let Some(rec) = recorded.as_deref_mut() {
+                        let kind = if text.is_some() { GUARD_PRESENT_FILE } else { GUARD_ABSENT_FILE };
+                        rec.guards.push((kind, kept(path.as_str(), frame)?));
+                    }
                     if let Some(text) = text {
                         read.push((kept(path.as_str(), frame)?, text));
                     }
@@ -1324,6 +1916,15 @@ fn with_layout<'f, T>(
                     // Direct entries of `dir` (one level, same filter as `units::lay`), never
                     // `Dir::list` (which walks recursively and can truncate or emit nested paths).
                     let listing = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
+                    if let Some(rec) = recorded.as_deref_mut() {
+                        if dir.as_str().is_empty() {
+                            rec.root_listed = true;
+                            rec.root_listing_id = crate::sweep::listing_id(listing.as_ref().map(crate::sweep::Listing::entries)).1.0;
+                        } else {
+                            let kind = if listing.is_some() { GUARD_PRESENT_DIR } else { GUARD_ABSENT_DIR };
+                            rec.guards.push((kind, kept(dir.as_str(), frame)?));
+                        }
+                    }
                     let entries: Option<Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
                         let mut entries = Vec::with_capacity_in(listing.dirs.len(), frame);
                         entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
@@ -2033,5 +2634,116 @@ inner = { path = \"../../../libs/inner\" }
                 Ok(located) => panic!("regular file was accepted as checkout: {:?}", (located.at, located.member)),
             }
         });
+    }
+
+    /// Causality & invalidation test (rule 23): repeated `-p` selection and `pick` hit the
+    /// stat-validated `BPI1` workspace package index (`hits > 0`), never trust racy same-tick
+    /// writes, and invalidate immediately when a manifest, glob member directory, `default-members`,
+    /// or index magic changes.
+    #[test]
+    fn package_index_hits_invalidates_and_rejects_previous_magic() {
+        let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let clock = io.need_clock().expect("clock");
+        let root = io.need_fs().expect("fs").open_dir(&cx, &Path::new("ws").expect("path")).expect("open");
+        let write = |path: &str, text: &str| {
+            root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No)
+                .expect("write");
+        };
+        let ws_toml = "[workspace]\nmembers = [\"crates/*\"]\n";
+        let a_toml = package("alpha");
+        let b_toml = package("beta");
+        write("Cargo.toml", ws_toml);
+        write("crates/a/Cargo.toml", &a_toml);
+        write("crates/a/src/main.rs", "fn main() {}\n");
+        write("crates/b/Cargo.toml", &b_toml);
+        write("crates/b/src/lib.rs", "");
+
+        // 1. Cold call at t=0: misses and writes unsettled stamps (racy same tick).
+        let (h0, m0) = pkg_index_counts();
+        let sel1 = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("cold -p alpha");
+        let (h1, m1) = pkg_index_counts();
+        bstd::test::assert_eq!(sel1.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(sel1.total_members, 2);
+        bstd::test::assert_eq!(h1 - h0, 0, "cold call must not hit");
+        bstd::test::assert_eq!(m1 - m0, 1, "cold call must miss once");
+
+        // 2. Same-tick repeat (no clock advance): racy stamps must NOT be trusted as a hit.
+        let sel_racy = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("racy repeat");
+        let (h2, m2) = pkg_index_counts();
+        bstd::test::assert_eq!(sel_racy.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(h2 - h1, 0, "racy same-tick write must not hit");
+        bstd::test::assert_eq!(m2 - m1, 1, "racy repeat must miss");
+
+        // 3. Advance clock past granularity (50 ms): first call settles stamps on disk, then repeat HITS!
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance clock");
+        let sel_settle = test_selection(&cx, &root, asked(&["beta"]), cx.frame()).expect("settle -p beta");
+        bstd::test::assert_eq!(sel_settle.packages.as_slice(), ["beta"]);
+        let (h3, m3) = pkg_index_counts();
+        bstd::test::assert_eq!(h3 - h2, 0, "re-indexing after racy write misses once to write settled stamps");
+        bstd::test::assert_eq!(m3 - m2, 1);
+
+        let sel_hit = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("warm hit -p alpha");
+        let (h4, m4) = pkg_index_counts();
+        bstd::test::assert_eq!(sel_hit.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(sel_hit.total_members, 2);
+        bstd::test::assert_eq!(h4 - h3, 1, "warm settled repeat MUST hit BPI1 index");
+        bstd::test::assert_eq!(m4 - m3, 0, "warm settled repeat must not miss");
+
+        // `pick` also shares the exact same validated BPI1 index and hits!
+        let picked_hit = pick(&cx, &root, Select { package: Some("alpha"), ..Select::NONE }, cx.frame()).expect("warm hit pick");
+        let (h5, m5) = pkg_index_counts();
+        bstd::test::assert_eq!((picked_hit.package, picked_hit.bin, picked_hit.root), ("alpha", "alpha", "crates/a/src/main.rs"));
+        bstd::test::assert_eq!(h5 - h4, 1, "warm pick MUST hit BPI1 index");
+        bstd::test::assert_eq!(m5 - m4, 0);
+
+        // 4. Negative control: edit member Cargo.toml (rename package) -> immediate invalidation!
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance clock");
+        let renamed = package("alpha-renamed");
+        write("crates/a/Cargo.toml", &renamed);
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle rename");
+        let sel_renamed = test_selection(&cx, &root, asked(&["alpha-renamed"]), cx.frame()).expect("renamed pkg");
+        let (h6, m6) = pkg_index_counts();
+        bstd::test::assert_eq!(sel_renamed.packages.as_slice(), ["alpha-renamed"]);
+        bstd::test::assert_eq!(h6 - h5, 0, "manifest edit MUST invalidate BPI1 index");
+        bstd::test::assert_eq!(m6 - m5, 1);
+
+        // Next call after settled refresh hits again.
+        let sel_hit2 = test_selection(&cx, &root, asked(&["alpha-renamed"]), cx.frame()).expect("warm hit after rename");
+        let (h7, m7) = pkg_index_counts();
+        bstd::test::assert_eq!(sel_hit2.packages.as_slice(), ["alpha-renamed"]);
+        bstd::test::assert_eq!(h7 - h6, 1);
+        bstd::test::assert_eq!(m7 - m6, 0);
+
+        // 5. Negative control: add a new member directory under `crates/*` glob -> immediate invalidation!
+        let c_toml = package("gamma");
+        write("crates/c/Cargo.toml", &c_toml);
+        write("crates/c/src/lib.rs", "");
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle new crate");
+        let sel_gamma = test_selection(&cx, &root, asked(&["gamma"]), cx.frame()).expect("new glob member");
+        let (h8, m8) = pkg_index_counts();
+        bstd::test::assert_eq!(sel_gamma.packages.as_slice(), ["gamma"]);
+        bstd::test::assert_eq!(sel_gamma.total_members, 3);
+        bstd::test::assert_eq!(h8 - h7, 0, "new glob directory MUST invalidate BPI1 index");
+        bstd::test::assert_eq!(m8 - m7, 1);
+
+        // 6. Negative control: edit root Cargo.toml `default-members` -> immediate invalidation!
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\ndefault-members = [\"crates/b\"]\n");
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle defaults edit");
+        let sel_defaults = test_selection(&cx, &root, Select::NONE, cx.frame()).expect("default-members");
+        let (h9, m9) = pkg_index_counts();
+        bstd::test::assert_eq!(sel_defaults.packages.as_slice(), ["beta"]);
+        bstd::test::assert_eq!(sel_defaults.total_members, 3);
+        bstd::test::assert_eq!(h9 - h8, 0, "root Cargo.toml edit MUST invalidate BPI1 index");
+        bstd::test::assert_eq!(m9 - m8, 1);
+
+        // 7. Negative control: corrupt/older magic on disk -> cleanly misses and rebuilds!
+        let idx_path = Path::new(PKG_INDEX_DEFAULT.as_str()).expect("index path");
+        root.publish(&cx, &idx_path, Content::bytes(b"BPI0corrupt"), Durable::No).expect("corrupt index");
+        let sel_rebuilt = test_selection(&cx, &root, asked(&["gamma"]), cx.frame()).expect("rebuilt after corrupt");
+        let (h10, m10) = pkg_index_counts();
+        bstd::test::assert_eq!(sel_rebuilt.packages.as_slice(), ["gamma"]);
+        bstd::test::assert_eq!(h10 - h9, 0, "corrupt/older magic must miss and rebuild");
+        bstd::test::assert_eq!(m10 - m9, 1);
     }
 }

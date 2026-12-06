@@ -33,6 +33,9 @@ pub mod remote;
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
+/// Canonical CLI flag selecting all workspace members (`--workspace`, rule 30).
+pub const FLAG_WORKSPACE: &str = "--workspace";
+
 /// Origin of a parsed [`CliSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecSource {

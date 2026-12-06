@@ -154,9 +154,11 @@ fn overlapping_runs_of_same_key_use_disjoint_work_dirs_and_clean_up() {
     let out_a1_rel = blaze_own::format_in!(alloc, "out/{}", rk_a1.as_str());
     let out_b0_rel = blaze_own::format_in!(alloc, "out/{}", rk_b0.as_str());
     let lock_a0_rel = blaze_own::format_in!(alloc, "facts/{}.lock", rk_a0.as_str());
+    let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(work_dir.as_ref()).expect("fs root");
+    let work_root = crate::record::subdir_for_abs(&fs_root, &work_dir).expect("work root");
     {
-        let mut guard_a0 = crate::native_unit::RunWorkGuard::new(&work_dir, alloc);
-        let out_a0 = crate::native_unit::fresh_folder(&work_dir, out_a0_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out a0");
+        let mut guard_a0 = crate::native_unit::RunWorkGuard::with_world(&fs_root, blaze_own::Share::share(&work_root), alloc);
+        let out_a0 = crate::native_unit::fresh_folder(&work_root, &work_dir, out_a0_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out a0");
         guard_a0.push_dir(blaze_own::AString::from_str_in(out_a0_rel.as_str(), alloc));
         let _facts_a0 = crate::native_facts::prepare(&placed, &work_dir, rk_a0.as_str(), None, alloc).expect("facts a0");
         guard_a0.push_dir(blaze_own::format_in!(alloc, "facts/{}", rk_a0.as_str()));
@@ -168,22 +170,23 @@ fn overlapping_runs_of_same_key_use_disjoint_work_dirs_and_clean_up() {
         nf.write_at(&cx, 0, b"archive-a0", Durable::No).expect("write a0");
         nf.close(&cx, Durable::No).expect("close a0");
 
-        let mut guard_a1 = crate::native_unit::RunWorkGuard::new(&work_dir, alloc);
-        let _out_a1 = crate::native_unit::fresh_folder(&work_dir, out_a1_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out a1");
+        let mut guard_a1 = crate::native_unit::RunWorkGuard::with_world(&fs_root, blaze_own::Share::share(&work_root), alloc);
+        let _out_a1 = crate::native_unit::fresh_folder(&work_root, &work_dir, out_a1_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out a1");
         guard_a1.push_dir(blaze_own::AString::from_str_in(out_a1_rel.as_str(), alloc));
         let _facts_a1 = crate::native_facts::prepare(&placed, &work_dir, rk_a1.as_str(), None, alloc).expect("facts a1");
         guard_a1.push_dir(blaze_own::format_in!(alloc, "facts/{}", rk_a1.as_str()));
         guard_a1.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", rk_a1.as_str()));
 
-        let mut guard_b0 = crate::native_unit::RunWorkGuard::new(&work_dir, alloc);
-        let _out_b0 = crate::native_unit::fresh_folder(&work_dir, out_b0_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out b0");
+        let mut guard_b0 = crate::native_unit::RunWorkGuard::with_world(&fs_root, blaze_own::Share::share(&work_root), alloc);
+        let _out_b0 = crate::native_unit::fresh_folder(&work_root, &work_dir, out_b0_rel.as_str(), &[], "tikv-jemalloc-sys", alloc).expect("out b0");
         guard_b0.push_dir(blaze_own::AString::from_str_in(out_b0_rel.as_str(), alloc));
         let _facts_b0 = crate::native_facts::prepare(&placed, &work_dir, rk_b0.as_str(), None, alloc).expect("facts b0");
         guard_b0.push_dir(blaze_own::format_in!(alloc, "facts/{}", rk_b0.as_str()));
         guard_b0.push_file(blaze_own::format_in!(alloc, "facts/{}.lock", rk_b0.as_str()));
 
         // Run a0's `list_output` must still see its file cleanly (never ENOENT from a1/b0).
-        let out = crate::native_script::OutDir { root: blaze_roots::RootId(7), folder: &out_a0, package_root: None };
+        let out_a0_dir = crate::record::subdir_for_abs(&fs_root, &out_a0).expect("out a0 dir");
+        let out = crate::native_script::OutDir { root: blaze_roots::RootId(7), folder: &out_a0, dir: out_a0_dir, package_root: None };
         let mut count = 0usize;
         out.list_output(&mut |_path, _digest, len| {
             assert_eq!(len, 10);
@@ -202,7 +205,7 @@ fn overlapping_runs_of_same_key_use_disjoint_work_dirs_and_clean_up() {
 
     cmd_a.end().expect("end cmd_a");
     cmd_b.end().expect("end cmd_b");
-    let _ = crate::native_script::remove(&work_dir, "fake-shim");
+    let _ = crate::native_script::remove(&root, &work_dir, "fake-shim");
 }
 
 /// Placing two different `blaze-fact-shim` binaries into the same shared native work directory
@@ -248,6 +251,6 @@ fn place_shim_content_addresses_distinct_shims_without_clobbering() {
     assert_eq!(buf_a.get(..len_a), Some(bytes_a.as_slice()), "placing b must not clobber a");
     assert_eq!(buf_b.get(..len_b), Some(bytes_b.as_slice()), "placed b has its own bytes");
 
-    let _ = crate::native_script::remove(&work_dir, "fake-shim-a");
-    let _ = crate::native_script::remove(&work_dir, "fake-shim-b");
+    let _ = crate::native_script::remove(&root, &work_dir, "fake-shim-a");
+    let _ = crate::native_script::remove(&root, &work_dir, "fake-shim-b");
 }

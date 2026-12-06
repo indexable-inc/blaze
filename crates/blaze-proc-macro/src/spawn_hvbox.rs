@@ -46,14 +46,14 @@ use bstd::{
     path::Path as BPath,
 };
 
-use crate::record::native_world;
-
 /// The runner's hvbox executor: the helper's absolute path (the command's setting, never
 /// `PATH`), the command's scratch folder (absolute) where the request and answer files are
-/// written, and how long one spawn may take.
+/// written, the caller's already-open directory capability over that scratch folder, and how long
+/// one spawn may take.
 pub struct HvboxExecutor<'s> {
     pub helper: &'s str,
     pub scratch: &'s str,
+    pub scratch_dir: &'s bstd::fs::Dir<bstd::fs::ReadWrite>,
     pub deadline: Duration,
 }
 
@@ -477,8 +477,8 @@ impl Executor for HvboxExecutor<'_> {
         request.encode(&mut encoded);
 
         // The request file written, and an answer left by an earlier spawn of this key removed.
-        let (io, dir) = native_world(std::path::Path::new(scratch))
-            .map_err(|e| Self::refused(program, alloc, format_args!("{scratch}: the sandbox's scratch folder: {e}")))?;
+        let dir = self.scratch_dir;
+        let io = dir.world();
         let request_path = BPath::new(request_name.as_str())
             .map_err(|_| Self::refused(program, alloc, format_args!("{request_name:?}: not a relative path")))?;
         let answer_path = BPath::new(answer_name.as_str())

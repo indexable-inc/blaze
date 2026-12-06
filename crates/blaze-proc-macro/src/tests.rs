@@ -43,7 +43,8 @@ fn find<'a>(store: &DirStore, base: &blaze_ids::ContentId, package: &Package, ed
 }
 
 fn records_at(store: &Path) -> DirStore {
-    DirStore::new(store)
+    let (io, root) = crate::record::native_world(store).expect("test native world");
+    DirStore::expansions(io.spawner(), io.boot().ok(), &root)
 }
 
 fn folder(name: &str) -> PathBuf {

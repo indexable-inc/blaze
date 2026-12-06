@@ -824,7 +824,14 @@ impl Io {
         // clone: the world's environment and command line, `Arc`s.
         let (env, args) = (start.env.clone(), start.args.clone());
         // Chosen once, from the driver, before it moves under the lock.
-        let beside = fast::Beside::of(&start.driver, limits.trace_most);
+        #[cfg(target_os = "linux")]
+        let linux_root = start.native_root_dir.as_ref().map(blaze_own::Share::share);
+        let beside = fast::Beside::of(
+            &start.driver,
+            limits.trace_most,
+            #[cfg(target_os = "linux")]
+            linux_root,
+        );
         Io {
             // alloc: once per world.
             reach: Reach::Shared { world: Arc::new(Lock::new("bstd.io.world", World::new(start))), env, args, beside, workers },
@@ -1784,9 +1791,18 @@ impl Io {
             kind = effect.metered();
             effect
         };
-        let done = match self.inline_files() {
-            Some(files) => self.call_inline(cx, files, effect),
-            None => {
+        let done = if let Some(files) = self.inline_files() {
+            self.call_inline(cx, files, effect)
+        } else {
+            #[cfg(target_os = "linux")]
+            if let Some(root_fd) = self.linux_root_fd() {
+                self.call_linux_inline(cx, root_fd, effect)
+            } else {
+                let tag = self.submit(effect);
+                cx.wait(self, tag, Ends::Once)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
                 let tag = self.submit(effect);
                 cx.wait(self, tag, Ends::Once)
             }

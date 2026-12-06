@@ -291,11 +291,13 @@ pub struct Slot(u32);
 /// What a slot of the open table holds.
 #[derive(Clone, Copy, Debug)]
 enum Opened {
-    /// A span: its open, and what tasks nested in its stretch charged to its path apart.
-    Span { open: Open, nested: Brief },
-    /// A task: its id and name, its start, its snapshot, the path it charges, what tasks
-    /// nested in it charged to that path apart, and the task it ran on top of.
-    Task { task: u64, name: &'static str, start: u64, at: Brief, path: SpanPath, nested: Brief, below: Option<Current> },
+    /// A span: its open sequence number, its open, and what tasks nested in its stretch charged
+    /// to their paths apart.
+    Span { seq: u64, open: Open, nested: Brief },
+    /// A task: its open sequence number, its id and name, its start, its snapshot, the path it
+    /// charges, what tasks nested in it charged to their paths apart, and the task it ran on top
+    /// of.
+    Task { seq: u64, task: u64, name: &'static str, start: u64, at: Brief, path: SpanPath, nested: Brief, below: Option<Current> },
 }
 
 /// The task running on a worker now, for its waits' records.
@@ -330,6 +332,9 @@ pub struct Cell<A: core::alloc::Allocator + Copy> {
     sites: Sites<A>,
     /// The open table, [`OPENS`] slots from `Spans` (none below).
     opens: blaze_own::Vec<Option<Opened>, A>,
+    /// Monotonic sequence number for spans and tasks placed in [`Self::opens`], so a closing
+    /// task only subtracts its own use from stretches opened before it (enclosing stretches).
+    open_seq: u64,
     /// The task running on this worker now (from `Spans`).
     current: Option<Current>,
     /// Tasks begun on this worker: the next task's id is `worker << 40 | serial`.
@@ -365,6 +370,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
             chain: Chain::new(level.keeps(Level::Spans), alloc)?,
             sites: Sites::new(level.keeps(Level::Detail), alloc)?,
             opens,
+            open_seq: 0,
             current: None,
             serial: 0,
             depth: 0,
@@ -414,7 +420,9 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         let free = self.free_slot()?;
         let open = self.open(parent, name, wall_ns, at);
         let path = open.path;
-        self.opens[free] = Some(Opened::Span { open, nested: Brief::ZERO });
+        self.open_seq += 1;
+        let seq = self.open_seq;
+        self.opens[free] = Some(Opened::Span { seq, open, nested: Brief::ZERO });
         Some((Slot(free as u32), path))
     }
 
@@ -426,7 +434,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// is counted in [`Cell::unrecorded`], which the report prints: the drop that calls this
     /// has no way to return an error.
     pub fn span_close(&mut self, slot: Slot, wall_ns: u64, now: Brief) {
-        let Some(Opened::Span { open, nested }) = self.take_open(slot, true) else {
+        let Some(Opened::Span { open, nested, .. }) = self.take_open(slot, true) else {
             self.unrecorded += 1;
             return;
         };
@@ -448,8 +456,10 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         let task = (u64::from(self.worker) << 40) | self.serial;
         let slot = if self.level.keeps(Level::Spans) {
             self.free_slot().map(|free| {
+                self.open_seq += 1;
+                let seq = self.open_seq;
                 let below = self.current.replace(Current { task, waited: 0 });
-                self.opens[free] = Some(Opened::Task { task, name, start: wall_ns, at, path: *path, nested: Brief::ZERO, below });
+                self.opens[free] = Some(Opened::Task { seq, task, name, start: wall_ns, at, path: *path, nested: Brief::ZERO, below });
                 Slot(free as u32)
             })
         } else {
@@ -461,9 +471,10 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// The task `begun` ended at `wall_ns` (`failed`: its panic or error failed it), `now` its
     /// snapshot. The pool counts it (a task not nested in another on this worker adds its
     /// wall time to the worker's working time); from `Spans` the chain takes its record, its
-    /// use less what nested tasks charged is charged to its path, and every span or task open
-    /// on this worker with that same path (each encloses it: a worker's stretches nest) is told
-    /// it was charged apart, so no use is counted twice.
+    /// use less what nested tasks charged is charged to its path, and every span or task opened
+    /// before it on this worker (each encloses it: a worker's stretches nest) is told this task's
+    /// own disjoint use (`own`, never `whole` which already includes nested children's use) was
+    /// charged apart, so no use is counted twice or subtracted twice.
     ///
     /// A slot that holds no task (the world's workers were replaced while it ran) is counted
     /// in [`Cell::unrecorded`] and the task in the pool's counts only.
@@ -477,7 +488,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
             self.pool.task_ended(begun.name, wall, failed);
             return;
         };
-        let Some(Opened::Task { task, name, start, at, path, nested, below }) = self.take_open(slot, false) else {
+        let Some(Opened::Task { seq, task, name, start, at, path, nested, below }) = self.take_open(slot, false) else {
             self.unrecorded += 1;
             self.pool.task_ended(begun.name, wall, failed);
             return;
@@ -488,11 +499,16 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         let own = whole.since(&nested);
         let spans = &mut self.spans;
         path.each_up(|up| spans.charge(up, own));
-        // Every stretch still open on this worker encloses this task's (a worker's stretches
-        // nest): the task's use is its path's, charged above, never theirs.
+        // Every stretch still open on this worker that began before this task encloses it:
+        // propagate only `own` (never `whole`, whose nested children were already added to every
+        // enclosing stretch when those children closed, which previously double-subtracted nested
+        // tasks and underflowed `u64` counters to `~18.4e18`).
         for opened in self.opens.iter_mut().flatten() {
             match opened {
-                Opened::Span { nested, .. } | Opened::Task { nested, .. } => nested.plus(&whole),
+                Opened::Span { seq: open_seq, nested, .. } | Opened::Task { seq: open_seq, nested, .. } if *open_seq < seq => {
+                    nested.plus(&own);
+                }
+                _ => {}
             }
         }
         self.task_ended(TaskRec { task, name, start, end: wall_ns, own_ns: wall.saturating_sub(waited) }, failed);

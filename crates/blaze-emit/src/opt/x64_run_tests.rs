@@ -987,3 +987,78 @@ fn x64_vector_bitcast_keeps_the_bits() {
     }
     assert_eq!(out, want);
 }
+
+/// Hardware oracle for x86-64 vector `Shl`, `Lshr`, `Ashr`, `Not`, and `Neg` on both baseline SSE2
+/// and AVX2 (`vpsllvd`/`vpsrlvd`/`vpsravd`/`vpsllvq`/`vpsrlvq`), including modulo shift counts.
+#[test]
+fn x64_vector_shifts_not_neg_match_oracle() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    let alloc = test_alloc();
+    let mut machines = [LINUX_X64, LINUX_X64];
+    let n_machines = if std::arch::is_x86_feature_detected!("avx2") {
+        machines[1].features |= Machine::AVX2;
+        2
+    } else {
+        1
+    };
+    let v4 = Ty::vector(Scalar::I32, 4).unwrap();
+    let a: [u32; 4] = [0x8000_0001, 0xdead_beef, 0x1234_5678, 0xffff_ff00];
+    let counts: [u32; 4] = [0, 7, 12, 37]; // 37 mod 32 == 5
+    for &machine in &machines[..n_machines] {
+        for op in [Op::Shl, Op::Lshr, Op::Ashr] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let pb = b.param(Ty::PTR);
+            let pout = b.param(Ty::PTR);
+            let va = b.load(v4, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let vb = b.load(v4, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+            let res = b.binary(op, Flags::NONE, va, vb);
+            b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(0));
+            let zero = b.iconst(Ty::I64, 0);
+            b.ret(&[zero]);
+            let f = b.finish_checked().unwrap();
+            let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, machine, alloc).unwrap();
+            let exec = place_x64(&emitted).unwrap();
+            let mut out = [0u32; 4];
+            call(&exec, [addr_u64(a.as_ptr()), addr_u64(counts.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            let want: [u32; 4] = core::array::from_fn(|i| match op {
+                Op::Shl => a[i].wrapping_shl(counts[i]),
+                Op::Lshr => a[i].wrapping_shr(counts[i]),
+                _ => a[i].cast_signed().wrapping_shr(counts[i]).cast_unsigned(),
+            });
+            assert_eq!(out, want, "{op:?} features={:#x}", machine.features);
+        }
+
+        // Verify vector `Not` and `Neg` on `<4 x i32>`.
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pout = b.param(Ty::PTR);
+        let va = b.load(v4, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let inv = b.unary(Op::Not, Flags::NONE, va);
+        let neg = b.unary(Op::Neg, Flags::NONE, inv);
+        b.store(Flags::NONE, neg, pout, 0, MemAttrs::aligned(0));
+        let zero = b.iconst(Ty::I64, 0);
+        b.ret(&[zero]);
+        let f = b.finish_checked().unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, machine, alloc).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+        let mut out = [0u32; 4];
+        call(&exec, [addr_u64(a.as_ptr()), addr_u64(out.as_mut_ptr()), 0, 0]);
+        let want: [u32; 4] = core::array::from_fn(|i| (!a[i]).wrapping_neg());
+        assert_eq!(out, want, "not+neg features={:#x}", machine.features);
+    }
+}
