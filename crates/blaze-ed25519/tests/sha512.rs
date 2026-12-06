@@ -6,7 +6,7 @@
 //! The expected digests were checked in the session that wrote them against the system's
 //! `shasum -a 512` on the same inputs.
 
-use blaze_ed25519::sha512::{self, IV, K, Sha512};
+use blaze_ed25519::sha512::{self, IV, IV_384, K, Sha384, Sha512};
 use blaze_sim::Config;
 
 fn hex(text: &str) -> Vec<u8> {
@@ -27,6 +27,24 @@ fn the_standards_examples() {
     assert_eq!(sha512::hash(b"").to_vec(), hex(EMPTY));
     assert_eq!(sha512::hash(b"abc").to_vec(), hex(ABC));
     assert_eq!(sha512::hash(TWO_BLOCK_INPUT).to_vec(), hex(TWO_BLOCK));
+
+    // FIPS 180-4 SHA-384 examples.
+    assert_eq!(
+        sha512::hash_384(b"").to_vec(),
+        hex("38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+    );
+    assert_eq!(
+        sha512::hash_384(b"abc").to_vec(),
+        hex("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+    );
+    assert_eq!(
+        sha512::hash_384(TWO_BLOCK_INPUT).to_vec(),
+        hex("09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039")
+    );
+    let mut streamed = Sha384::new();
+    streamed.update(&TWO_BLOCK_INPUT[..17]);
+    streamed.update(&TWO_BLOCK_INPUT[17..]);
+    assert_eq!(streamed.finalize(), sha512::hash_384(TWO_BLOCK_INPUT));
 }
 
 /// A million 'a's, fed a thousand at a time (no buffer of a million bytes); under Miri, which
@@ -127,6 +145,9 @@ fn the_constants_are_the_standards_roots() {
     }
     for (i, &p) in primes[..8].iter().enumerate() {
         assert_eq!(integer_root(&Big::shifted(p, 128), 2) as u64, IV[i], "IV[{i}], the square root of {p}");
+    }
+    for (i, &p) in primes[8..16].iter().enumerate() {
+        assert_eq!(integer_root(&Big::shifted(p, 128), 2) as u64, IV_384[i], "IV_384[{i}], the square root of {p}");
     }
 }
 

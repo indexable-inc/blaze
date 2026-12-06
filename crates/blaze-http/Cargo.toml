@@ -30,10 +30,9 @@ blaze-deflate.workspace = true
 blaze-h1.workspace = true
 # Addresses: blaze's checked URL and host-and-port, ASCII only, userinfo refused.
 blaze-url.workspace = true
-# TLS, sans-IO (`ClientConnection` driven by hand), on blaze-pqc's PQ-default rustls provider.
-blaze-pqc = { workspace = true, features = ["rustls"] }
+# TLS, sans-IO (`ClientConnection` driven by hand), on rustls's pure-Rust blaze-pqc provider.
 rustls.workspace = true
-# QUIC under h3: quinn-proto's sans-IO endpoint and connections, on rustls with ring. Under `h3`.
+# QUIC under h3: quinn-proto's sans-IO endpoint and connections, on rustls with blaze-pqc. Under `h3`.
 quinn-proto = { workspace = true, optional = true }
 
 [features]
