@@ -12,7 +12,8 @@
 
 use super::*;
 
-/// The landing blocks of `text` (a printed LIR function) of kind `cleanup`: each block's lines.
+/// The landing blocks of `text` (a printed LIR function) of kind `cleanup`: each block's lines,
+/// following unconditional `jump blockN(...)` chains through shared `cold:` suffix pads.
 fn cleanups(text: &str) -> Vec<Vec<&str, Global>, Global> {
     let mut out: Vec<Vec<&str, Global>, Global> = Vec::new_in(Global);
     let mut lines = text.lines().peekable();
@@ -24,6 +25,20 @@ fn cleanups(text: &str) -> Vec<Vec<&str, Global>, Global> {
         while let Some(l) = lines.peek().copied().filter(|l| l.starts_with("  ")) {
             body.push(l);
             lines.next();
+        }
+        let mut hops = 0usize;
+        while let Some(target) = body
+            .last()
+            .and_then(|l| l.trim().strip_prefix("jump "))
+            .and_then(|rest| rest.split('(').next())
+        {
+            hops += 1;
+            assert!(hops <= 64, "cleanup jump chain cycled:\n{text}");
+            let header = format!("{target} cold:");
+            let mut block = text.lines().skip_while(|l| *l != header);
+            assert!(block.next().is_some(), "missing shared cold block `{header}`:\n{text}");
+            body.pop();
+            body.extend(block.take_while(|l| l.starts_with("  ")));
         }
         out.push(body);
     }

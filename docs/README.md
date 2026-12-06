@@ -9,7 +9,7 @@ are left out here; each names what replaced it. docs/upstream/ holds others' tex
 How blaze is now. Kept true: CI checks their links, paths and settings against the tree.
 
 - [contributing.md](contributing.md): How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing.
-- [docker.md](docker.md): Running blaze in Docker: minimal seccomp profile for io_uring and Landlock, multi-stage BuildKit Dockerfile, and persistent cache layout.
+- [docker.md](docker.md): Running blaze in Docker: minimal seccomp profile for io_uring, Landlock, and the Linux test sandbox, multi-stage BuildKit Dockerfile, and persistent cache layout.
 - [gc.md](gc.md): What `blaze gc` does: the store's byte budget and its two settings, compaction and root eviction in the plain store, removal of other-form stores and stale side files, and the background run a command starts after its answer.
 - [harness.md](harness.md): The harnesses that test blaze (real crates' own tests, and blaze held to itself), what each checks, and how CI runs them.
 - [install.md](install.md): Installing blaze: the install script, the release channels and what gets installed.

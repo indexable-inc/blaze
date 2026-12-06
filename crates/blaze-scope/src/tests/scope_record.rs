@@ -413,6 +413,52 @@ fn table_of(e: &RecordRead) -> Option<&'static str> {
     }
 }
 
+/// Exercises every read a dependent makes without `format!` allocations, for hostile-byte fuzzing.
+fn touch_reads<'d>(dep: Dep<'d>, modules: &[ItemKey], enums: &[ItemKey], macros: &[ItemKey], names: &[&'d str], absent: &[ItemKey]) {
+    use core::hint::black_box;
+    black_box((dep.key(), dep.root(), dep.name(), dep.edition(), dep.proc_key()));
+    let reaches = dep.reaches();
+    black_box((reaches.len(), reaches.get(reaches.len())));
+    for r in reaches.iter() {
+        black_box(r);
+    }
+    for m in modules.iter().chain(absent) {
+        if let Some(chain) = dep.chain(*m) {
+            for c in chain {
+                black_box(c);
+            }
+        }
+        let Some(s) = dep.scope(*m) else { continue };
+        let globs = s.globs();
+        black_box((globs.len(), globs.get(globs.len())));
+        for g in globs.iter() {
+            black_box(g);
+        }
+        black_box(s.textual());
+        for c in modules {
+            black_box(s.mark(*c));
+        }
+        for ns in [Namespace::Types, Namespace::Values, Namespace::Macros] {
+            for &n in names {
+                black_box(s.get(ns, n));
+            }
+        }
+    }
+    for e in enums.iter().chain(absent) {
+        let Some(v) = dep.enum_of(*e) else { continue };
+        black_box((v.len(), v.get(v.len())));
+        for it in v.iter() {
+            black_box(it);
+        }
+        for &n in names {
+            black_box(v.find(n));
+        }
+    }
+    for d in macros.iter().chain(absent) {
+        black_box(dep.macro_of(*d));
+    }
+}
+
 /// `bytes` as a record: refused, or every read answers (no panic either way).
 fn check_or_read(bytes: &[u8]) -> Result<(), RecordRead> {
     let aligned_buf = crate::resolve::AlignedBuf::copy_from(bytes, Alloc::global());
@@ -421,7 +467,7 @@ fn check_or_read(bytes: &[u8]) -> Result<(), RecordRead> {
     let modules: Vec<ItemKey> = record.modules().collect();
     let enums: Vec<ItemKey> = record.enums().collect();
     let macros: Vec<ItemKey> = record.macros().collect();
-    let _ = reads(Dep::InPlace(&record), &modules, &enums, &macros, &["a", "S", "E", "V", "missing"], &[key("absent", 0)]);
+    touch_reads(Dep::InPlace(&record), &modules, &enums, &macros, &["a", "S", "E", "V", "missing"], &[key("absent", 0)]);
     Ok(())
 }
 

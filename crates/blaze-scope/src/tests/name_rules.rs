@@ -896,6 +896,7 @@ fn r6g_macro_written_glob_shadows_used_prelude_name() {
     let prelude = w.module(std, "prelude", V::Pub);
     let pn = w.module(prelude, "n", V::Pub);
     ty(&mut w, pn, "x");
+    w.dep(root, "std", std);
     w.cr(root).head.prelude = Some(prelude);
     w.rules(root, "mk");
     let a = w.module(root, "a", V::Priv);

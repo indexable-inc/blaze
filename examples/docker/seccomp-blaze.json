@@ -30,6 +30,19 @@
       "action": "SCMP_ACT_ALLOW"
     },
     {
+      "comment": "Blaze additions for `blaze test` Linux test sandbox (crates/blaze-sys/src/linux/confine.rs): unprivileged user/net/ipc/mount namespaces, detached read-only mount isolation, and pivot_root for CARGO_BIN_EXE_* test binaries.",
+      "names": [
+        "unshare",
+        "mount",
+        "open_tree",
+        "move_mount",
+        "mount_setattr",
+        "pivot_root",
+        "umount2"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
       "comment": "Standard Docker default safe container syscalls (Linux x86-64 and ARM64).",
       "names": [
         "accept",

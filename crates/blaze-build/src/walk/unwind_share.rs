@@ -1128,7 +1128,7 @@ mod tests {
                     home: HomeKey::Slot(SlotId(i as u32)),
                     state: PatDropState::Live,
                 },
-                next: (i > 0).then_some(Block((i - 1) as u32)),
+                next: i.checked_sub(1).map(|prev| Block(prev as u32)),
             };
             assert_eq!(
                 share.insert(key, SharedPad { entry: Block(i as u32), landing: None }),
@@ -1166,7 +1166,7 @@ mod tests {
                     home: HomeKey::Slot(SlotId(i as u32)),
                     state: PatDropState::Live,
                 },
-                next: (i > 0).then_some(Block((i - 1) as u32)),
+                next: i.checked_sub(1).map(|prev| Block(prev as u32)),
             };
             assert_eq!(
                 share.lookup_readonly(key),

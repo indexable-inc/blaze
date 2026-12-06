@@ -690,7 +690,7 @@ macro_rules! binds_top { () => { macro_rules! inner { () => { 1 } } } }
     let n = solve_one(src, None);
     let bytes = encode(n, g).unwrap_or_else(|e| panic!("encode v21: {e:?}"));
     let aligned_bytes = aligned(&bytes, bump);
-    let rec = ItemsRecord::open(aligned_bytes, g).expect("open items v21");
+    let rec = one_file(aligned_bytes, src, bump);
     let mut saw_expr = false;
     let mut saw_impl = false;
     let mut saw_binds = false;

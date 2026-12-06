@@ -21,5 +21,9 @@ blaze-body.workspace = true
 # `Vec`: the pass's side tables, in the allocator it is given.
 blaze-own.workspace = true
 
+[dev-dependencies]
+# `blaze_own::testing`: `heap()`, the test allocator (never `Global`).
+blaze-own = { workspace = true, features = ["std", "testing"] }
+
 [lints]
 workspace = true

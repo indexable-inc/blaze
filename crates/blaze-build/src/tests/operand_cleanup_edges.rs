@@ -191,12 +191,12 @@ fn edges(built: &Built<Global>) -> Edges {
                     if item == DROP_IN_PLACE {
                         let p = o.values().get(0);
                         let slot = slot_of(&view, p, &text);
-                        // A landing block's drops are read below, from its invoke.
-                        if !kind.is_landing() {
+                        // A landing block's (or shared cold suffix pad's) drops are read below, from its invoke.
+                        if !kind.is_landing() && kind != BlockKind::Cold {
                             normal_drops.push(slot);
                         }
                     } else {
-                        assert!(!kind.is_landing(), "landing block {block} calls {item:?}, not drop glue:\n{text}");
+                        assert!(!kind.is_landing() && kind != BlockKind::Cold, "landing/cold block {block} calls {item:?}, not drop glue:\n{text}");
                         callees.push(item);
                     }
                 }
@@ -207,22 +207,41 @@ fn edges(built: &Built<Global>) -> Edges {
     }
     for l in landings.iter_mut() {
         assert_eq!(view.block_kind(l.pad), BlockKind::Cleanup, "the invoke of {:?} lands in {}, not a cleanup block:\n{text}", l.callee, l.pad);
-        let range = view.block(l.pad);
-        assert!(
-            range.end > range.start && view.op(range.end - 1) == Op::Resume,
-            "cleanup {} does not end in `resume` (a branching cleanup is not what these statically live values need):\n{text}",
-            l.pad
-        );
-        for at in range {
-            if view.op(at) == Op::Call {
-                let mut o = view.operands(at);
-                let Instance { item, args } = instance(built, &view, o.reference(), &text);
-                let _sig = o.sig();
-                assert_eq!(item, DROP_IN_PLACE, "cleanup {} calls {item:?}, not drop glue:\n{text}", l.pad);
-                let p = o.values().get(0);
-                let (slot, off) = place_of(&view, p, &text);
-                l.drops.push(slot);
-                l.parts.push(PartDrop { slot, off, ty: args });
+        let mut cur = l.pad;
+        let mut hops = 0usize;
+        loop {
+            assert!(hops <= view.blocks(), "cleanup chain from {} cycled:\n{text}", l.pad);
+            hops += 1;
+            let range = view.block(cur);
+            assert!(range.end > range.start, "cleanup block {cur} in chain from {} is empty:\n{text}", l.pad);
+            for at in range.clone() {
+                if view.op(at) == Op::Call {
+                    let mut o = view.operands(at);
+                    let Instance { item, args } = instance(built, &view, o.reference(), &text);
+                    let _sig = o.sig();
+                    assert_eq!(item, DROP_IN_PLACE, "cleanup {cur} (from {}) calls {item:?}, not drop glue:\n{text}", l.pad);
+                    let p = o.values().get(0);
+                    let (slot, off) = place_of(&view, p, &text);
+                    l.drops.push(slot);
+                    l.parts.push(PartDrop { slot, off, ty: args });
+                }
+            }
+            match view.op(range.end - 1) {
+                Op::Resume => break,
+                Op::Jump => {
+                    let next = view.operands(range.end - 1).target().block;
+                    assert_eq!(
+                        view.block_kind(next),
+                        BlockKind::Cold,
+                        "cleanup {cur} (from {}) jumps to {next}, which is not a shared `cold` suffix pad:\n{text}",
+                        l.pad
+                    );
+                    cur = next;
+                }
+                _ => panic!(
+                    "cleanup {cur} (from {}) does not end in `resume` or unconditional `jump` to shared `cold` pad:\n{text}",
+                    l.pad
+                ),
             }
         }
     }

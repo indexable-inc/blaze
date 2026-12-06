@@ -3883,7 +3883,7 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
     let (a, w0) = (b.bind("a"), b.pat(Pat::Wild));
     let pa = variant_pat(&mut b, "A", &[a, w0]);
     let e0509 = refusal(&mut w, &mut b, value, pa, e);
-    assert!(e0509.contains("a move out of an enum that implements `Drop` (E0509)"), "{e0509}");
+    assert!(e0509.contains("a move out of a type that implements `Drop` (E0509)"), "{e0509}");
 
     // `enum V { M(G, G, .. 65 of them) }`: `M(_, .., _, g)` moves the 65th (bit 64, word 1),
     // drops `g` (64) at the arm's end, then drops the remaining 64 fields (0..64) at `x`'s scope end.

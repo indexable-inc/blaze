@@ -48,6 +48,29 @@ fn the_table_pins_the_five_programs() {
     println!("shelf pins: {}", names.join(" "));
 }
 
+/// Both Linux targets in the checked-in table pin all five shelf binaries including `lib/libclang.so`
+/// (matching macOS `lib/libclang.dylib` parity, #3110).
+#[test]
+fn the_table_pins_the_five_linux_programs() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let want_names = ["clang-23", "libclang.so", "lld", "llvm-ar", "llvm-nm"];
+    let want_places = ["bin/clang-23", "lib/libclang.so", "bin/lld", "bin/llvm-ar", "bin/llvm-nm"];
+    for (target, member, head, tail) in [
+        ("aarch64-unknown-linux-gnu", "LLVM-23.1.4-Linux-ARM64/lib/libclang.so", [0xaf, 0x19, 0x07, 0xfd], [0xfb, 0x39, 0x0c, 0x4b]),
+        ("x86_64-unknown-linux-gnu", "LLVM-23.1.4-Linux-X64/lib/libclang.so", [0x8a, 0x03, 0xb2, 0x01], [0x91, 0x88, 0x2b, 0xf7]),
+    ] {
+        let rows = shelf_programs(PIN, target, alloc).expect("the Linux rows");
+        assert_eq!(rows.len(), want_names.len());
+        for (row, (name, place)) in rows.iter().zip(want_names.into_iter().zip(want_places)) {
+            assert_eq!((row.name, row.shelf_path), (name, place));
+        }
+        let libclang = shelf_program(PIN, target, "libclang.so").expect("libclang.so row");
+        assert_eq!(libclang.member, member);
+        assert_eq!(libclang.sha256[..4], head);
+        assert_eq!(libclang.sha256[28..], tail);
+    }
+}
+
 /// The placing step refuses an extracted member whose bytes differ from its row, naming the
 /// member, and puts nothing; the same member with its row's digest is placed at its shelf path.
 /// Prints "differs: LLVM-23.1.4-macOS-ARM64/bin/llvm-nm refused, nothing placed; pinned: placed at bin/llvm-nm".

@@ -5498,12 +5498,20 @@ mod tests {
 
         let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
         verify(out.func.view()).expect("DSE output verifies");
+        // Phase 1 (`eliminate_temp_bulk_copies_view`) elides the write-only temp slot `dead_s` and
+        // its `Memset`, and Phase 4 (`eliminate_dead_stores_memssa`) eliminates the overwritten
+        // `k1` and covered `v1` stores on `buf`.
         assert_eq!(
-            out.stats.dead_stores_eliminated, 3,
+            out.stats.dead_stores_eliminated + out.stats.temp_copies_elided,
+            3,
             "overwritten k1 store, covered v1 store, and unread dead_s memset must all be eliminated"
         );
-        assert_eq!(out.stats.slots_compacted, 1, "dead_s must be compacted out");
+        assert_eq!(out.stats.dead_stores_eliminated, 2, "k1 and v1 stores on buf must be eliminated by DSE");
+        assert_eq!(out.stats.temp_copies_elided, 1, "unread dead_s temp slot must be elided");
         assert_eq!(out.func.slots.len(), 1, "only live buf slot may remain");
+        let ov = out.func.view();
+        assert_eq!((0..ov.len()).filter(|&k| ov.op(k) == Op::Store).count(), 1, "only live k2 store may remain");
+        assert_eq!((0..ov.len()).filter(|&k| ov.op(k) == Op::Memset).count(), 1, "only live buf+8 memset may remain");
 
         let fuel = 50_000;
         for (idx_val, want) in [

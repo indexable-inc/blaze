@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Running blaze in Docker: minimal seccomp profile for io_uring and Landlock, multi-stage BuildKit Dockerfile, and persistent cache layout."
+summary: "Running blaze in Docker: minimal seccomp profile for io_uring, Landlock, and the Linux test sandbox, multi-stage BuildKit Dockerfile, and persistent cache layout."
 ---
 # Running blaze in Docker
 
@@ -9,7 +9,7 @@ incremental BuildKit cache and a minimal runtime image containing only your bina
 
 ## Minimal seccomp profile
 
-Docker's default seccomp profile blocks two syscall families that blaze relies on under Linux:
+Docker's default seccomp profile blocks three syscall families that blaze relies on under Linux:
 
 - **`io_uring`** (`io_uring_setup`, `io_uring_enter`, `io_uring_register`): used by blaze's async
   I/O engine (`crates/blaze-sys/src/linux/probe.rs`). Under Docker's default profile, `io_uring_setup`
@@ -17,10 +17,15 @@ Docker's default seccomp profile blocks two syscall families that blaze relies o
 - **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`): used
   together with seccomp (`crates/blaze-sys/src/linux/confine.rs`) to confine build scripts and proc
   macros without root privileges or user namespaces.
+- **Test sandbox namespaces & mount API** (`unshare`, `mount`, `open_tree`, `move_mount`,
+  `mount_setattr`, `pivot_root`, `umount2`): used by `blaze test`'s Linux test sandbox
+  (`crates/blaze-sys/src/linux/confine.rs`) to enter unprivileged user/net/IPC/mount namespaces,
+  isolate `/` read-only, mask host runtime directories, and mount `CARGO_BIN_EXE_*` test binaries
+  read-only. `clone` retains Docker's `CLONE_NEW*` mask.
 
 Rather than disabling seccomp completely (`--security-opt seccomp=unconfined`) or running
 `--privileged`, pass the minimal profile at `examples/docker/seccomp-blaze.json`. It starts from
-Docker's default allowlist for Linux x86-64 and ARM64 and adds only those six syscalls:
+Docker's default allowlist for Linux x86-64 and ARM64 and adds only those 13 syscalls:
 
 ```sh
 docker run --rm \
