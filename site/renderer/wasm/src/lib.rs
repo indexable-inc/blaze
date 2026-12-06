@@ -35,7 +35,7 @@ impl Handle {
 /// # Safety
 /// `ptr..ptr+len` must be readable (or `len` zero).
 unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
-    if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ptr, len) } }
+    if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
 }
 
 #[unsafe(no_mangle)]
@@ -47,7 +47,7 @@ pub extern "C" fn site_alloc(len: usize) -> *mut u8 {
 /// `ptr` and `len` from one `site_alloc`, freed once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_free(ptr: *mut u8, len: usize) {
-    drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) });
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }
 
 #[unsafe(no_mangle)]
@@ -74,50 +74,19 @@ pub unsafe extern "C" fn site_load(h: *mut Handle, ptr: *const u8, len: usize) -
     h.status(r)
 }
 
-fn write_json_str(out: &mut String, s: &str) {
-    use core::fmt::Write as _;
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn pages_json(pages: &[site_render::Page]) -> Vec<u8> {
-    let mut out = String::new();
-    out.push('[');
-    for (i, p) in pages.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"url\":");
-        write_json_str(&mut out, &p.url);
-        out.push_str(",\"file\":");
-        write_json_str(&mut out, &p.file);
-        out.push('}');
-    }
-    out.push(']');
-    out.into_bytes()
-}
-
 /// # Safety
 /// `h` from `site_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_pages(h: *mut Handle) -> i32 {
     let h = unsafe { &mut *h };
-    let r = h.site.as_ref().ok_or_else(|| "no site loaded".to_string()).map(|s| pages_json(s.pages()));
+    let r = h.site.as_ref().ok_or_else(|| "no site loaded".to_string()).map(|s| {
+        let pages: Vec<_> = s
+            .pages()
+            .iter()
+            .map(|p| serde_json::json!({ "url": p.url, "file": p.file }))
+            .collect();
+        serde_json::to_vec(&pages).expect("serialises")
+    });
     h.status(r)
 }
 
@@ -127,7 +96,7 @@ pub unsafe extern "C" fn site_pages(h: *mut Handle) -> i32 {
 pub unsafe extern "C" fn site_render(h: *mut Handle, url: *const u8, url_len: usize) -> i32 {
     let h = unsafe { &mut *h };
     let url = unsafe { bytes(url, url_len) };
-    let r = match (h.site.as_ref(), core::str::from_utf8(url)) {
+    let r = match (h.site.as_ref(), std::str::from_utf8(url)) {
         (None, _) => Err("no site loaded".to_string()),
         (_, Err(e)) => Err(format!("url: {e}")),
         (Some(s), Ok(url)) => s.render(url).map(String::into_bytes),
@@ -147,30 +116,4 @@ pub unsafe extern "C" fn site_output_ptr(h: *const Handle) -> *const u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_output_len(h: *const Handle) -> usize {
     unsafe { (*h).out.len() }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use site_render::Page;
-
-    #[test]
-    fn serializes_pages_json() {
-        assert_eq!(pages_json(&[]), b"[]");
-        let pages = vec![
-            Page { node: 0, url: "/".into(), file: "index.html".into() },
-            Page { node: 1, url: "/rfcs/x".into(), file: "rfcs/x.html".into() },
-        ];
-        assert_eq!(
-            String::from_utf8(pages_json(&pages)).unwrap(),
-            r#"[{"url":"/","file":"index.html"},{"url":"/rfcs/x","file":"rfcs/x.html"}]"#
-        );
-    }
-
-    #[test]
-    fn escapes_json_strings() {
-        let mut out = String::new();
-        write_json_str(&mut out, "a\"b\\c\n\r\t\u{08}\u{0c}\u{00}\u{1f}λ");
-        assert_eq!(out, r#""a\"b\\c\n\r\t\b\f\u0000\u001fλ""#);
-    }
 }

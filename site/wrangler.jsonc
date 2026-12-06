@@ -1,5 +1,10 @@
 {
-  "name": "ra-jit", // rename: old name, the Cloudflare resource is still called this
+  // Two workers serve https://ix.dev/blaze while the redesign is opt-in (worker/versions.ts): `ra-jit`, the site as it
+  // was deployed on 2026-12-05, which keeps the old hosts and which nobody redeploys; and this one, the redesign, in
+  // front of it on the zone route. This worker passes a visitor who has not opted in to `ra-jit` through the V1
+  // binding. `bun scripts/site-route.ts ra-jit` puts every visitor back on `ra-jit` alone. Never `wrangler delete`
+  // this worker while it holds the route: ix.dev/blaze would fall through to the rest of ix.dev.
+  "name": "blaze-site",
   "compatibility_date": "2026-10-01",
   "workers_dev": false,
   // The site is https://ix.dev/blaze/ (Served in content/site.flecs). worker/ takes every request: it redirects the old
@@ -19,21 +24,26 @@
   },
   // ix.dev/blaze* on the ix.dev zone: more specific than ix-web's ix.dev/* (indexable-inc/ix,
   // nix/terraform/cloudflare/template.json), so it wins. One pattern with the trailing *, because a pattern without
-  // one does not match a query (`ix.dev/blaze` missed /blaze?x=1); /blazefoo also lands here and gets a 404. ra-jit.ix.dev (the old home) and blaze.ix.dev are custom // rename: old name
-  // domains of this worker, which answers them with a 301 to the same path under https://ix.dev/blaze.
-  "routes": [
-    { "pattern": "ix.dev/blaze*", "zone_name": "ix.dev" },
-    { "pattern": "ra-jit.ix.dev", "custom_domain": true }, // rename: old name, the Cloudflare resource is still called this
-    { "pattern": "blaze.ix.dev", "custom_domain": true }
-  ],
-  // The Presence Durable Object (live presence and chat) is gone: v2 deletes its class and its storage. Keep both
-  // tags; Cloudflare applies each migration once, in order.
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["Presence"] },
-    { "tag": "v2", "deleted_classes": ["Presence"] }
-  ],
+  // one does not match a query (`ix.dev/blaze` missed /blaze?x=1); /blazefoo also lands here and gets a 404. The route
+  // was `ra-jit`'s and was moved here in one call (scripts/site-route.ts), so a deploy finds it already this worker's.
+  // The old hosts ra-jit.ix.dev and blaze.ix.dev are still custom domains of `ra-jit`, which redirects them here.
+  "routes": [{ "pattern": "ix.dev/blaze*", "zone_name": "ix.dev" }],
+  "services": [{ "binding": "V1", "service": "ra-jit" }],
+  // `wrangler dev` gives the worker its requests as if they came to the first route's host. Naming localhost here
+  // is how the worker knows it is local (worker/base.ts isLocal), where there is no `ra-jit` and every request gets
+  // this tree. `--local-upstream ix.dev` undoes it, to try the switch against a stand-in `ra-jit`.
+  "dev": { "host": "localhost" },
   // blaze's release metadata (docs/release.md, "latest.json"): `latest.json`, which release.yaml, promote.yaml and
   // yank.yaml put with `wrangler r2 object put` and worker/index.ts serves at /latest.json. Made once by hand:
   // `wrangler r2 bucket create blaze-releases`.
-  "r2_buckets": [{ "binding": "RELEASES", "bucket_name": "blaze-releases" }]
+  // First-party analytics (worker/events.ts): one object per event batch from client/lib/track.ts, read back through
+  // GET /e/export with the secret EVENTS_TOKEN (scripts/events.ts). Made once by hand:
+  // `wrangler r2 bucket create blaze-site-events`.
+  // At most 60 event batches a minute from one IP address to POST /e (a reader's tab sends a few), so a loop cannot fill
+  // the bucket. The namespace id is any number unique within the account (`ra-jit` has 4801).
+  "ratelimits": [{ "name": "EVENTS_LIMIT", "namespace_id": "4802", "simple": { "limit": 60, "period": 60 } }],
+  "r2_buckets": [
+    { "binding": "RELEASES", "bucket_name": "blaze-releases" },
+    { "binding": "EVENTS", "bucket_name": "blaze-site-events" }
+  ]
 }

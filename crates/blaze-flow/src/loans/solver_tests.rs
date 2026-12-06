@@ -326,3 +326,210 @@ fn huge_multi_placeholder_hot_local_body_stays_far_below_tier_two_budget() {
         meter.used(),
     );
 }
+
+/// Models Bevy's `#[derive(QueryData)]` `iter_access(state: &'a State)` chaining `n` nested
+/// `Chain<Chain<...>>` iterators (each step `k` introduces `k * origins_per_leaf` origins on the
+/// nested `Chain` temporary, yielding `O(n^2)` origins, `local_origins`, and `subsets`).
+/// When `force_conflict` is true, adds a benign reborrow conflict on a scratch local that forces
+/// Tier 1 to refuse so Tier 2 runs directly on the full nested-`Chain` origin graph.
+fn nested_chain_body(n: u32, origins_per_leaf: u32, force_tier_two: bool) -> Flow<blaze_own::Alloc<'static>> {
+    // Locals:
+    // 0: return value (`impl Iterator<Item = EcsAccessType<'a>>`)
+    // 1: `state: &'a State` (arg 1)
+    // 2: scratch local for forcing Tier 2 when requested
+    // 3: scratch ref local
+    // For each k in 0..n:
+    //   ref_k = 4 + 3*k
+    //   leaf_k = 4 + 3*k + 1
+    //   acc_k = 4 + 3*k + 2
+    let locals = 4 + 3 * n;
+    let mut b = FlowBuilder::new_in(locals, 1, crate::test_alloc());
+    let ph_a = b.origin(true);
+    let ph_ret = b.origin(true);
+    b.known(ph_a, ph_ret);
+    b.mentions(1, ph_a);
+    b.mentions(0, ph_ret);
+
+    let block = b.block();
+    b.start(block);
+
+    let deref_state = b.project_in(Place(1), crate::flow::Proj::Deref, crate::flow::PlaceMark::SharedDeref);
+
+    if force_tier_two {
+        // Assign local 2, borrow it into local 3, use local 3, then overwrite local 2 after the
+        // borrow ends (Tier 1 refuses because the write conflicts location-insensitively, while
+        // Tier 2 accepts with 0 findings because local 3 is already dead at the overwrite).
+        let o_tmp = b.origin(false);
+        b.mentions(3, o_tmp);
+        b.assign(Place(2), Operand::Const, SPAN);
+        b.borrow(Place(3), BorrowKind::Shared, Place(2), o_tmp, SPAN);
+        b.call(&[Operand::Copy(Place(3))], Place(0), SPAN);
+        b.assign(Place(2), Operand::Const, SPAN);
+    }
+
+    let mut prev_acc_origs: std::vec::Vec<crate::flow::Origin> = std::vec::Vec::new();
+    let mut prev_acc_local = 0u32;
+
+    for k in 0..n {
+        let ref_l = 4 + 3 * k;
+        let leaf_l = ref_l + 1;
+        let acc_l = ref_l + 2;
+
+        // `ref_k = &(*state).k`
+        let o_ref = b.origin(false);
+        b.mentions(ref_l, o_ref);
+        let field_p = b.project(deref_state, crate::flow::Proj::Field(k));
+        b.stmt(crate::flow::StmtKind::StorageLive(Local(ref_l)), SPAN);
+        b.borrow(Place(ref_l), BorrowKind::Shared, field_p, o_ref, SPAN);
+        b.subset(ph_a, o_ref);
+
+        // `leaf_k = F_k::iter_access(ref_k)`
+        let mut leaf_origs = std::vec::Vec::with_capacity(origins_per_leaf as usize);
+        for _ in 0..origins_per_leaf {
+            let o = b.origin(false);
+            b.mentions(leaf_l, o);
+            leaf_origs.push(o);
+        }
+        b.stmt(crate::flow::StmtKind::StorageLive(Local(leaf_l)), SPAN);
+        b.call(&[Operand::Move(Place(ref_l))], Place(leaf_l), SPAN);
+        for &lo in &leaf_origs {
+            b.subset(o_ref, lo);
+        }
+
+        // `acc_k = acc_{k-1}.chain(leaf_k)`
+        let acc_count = (k + 1) * origins_per_leaf;
+        let mut acc_origs = std::vec::Vec::with_capacity(acc_count as usize);
+        for _ in 0..acc_count {
+            let o = b.origin(false);
+            b.mentions(acc_l, o);
+            acc_origs.push(o);
+        }
+        b.stmt(crate::flow::StmtKind::StorageLive(Local(acc_l)), SPAN);
+        if k == 0 {
+            b.assign(Place(acc_l), Operand::Move(Place(leaf_l)), SPAN);
+            for (src, dst) in leaf_origs.iter().zip(acc_origs.iter()) {
+                b.subset(*src, *dst);
+            }
+        } else {
+            b.call(&[Operand::Move(Place(prev_acc_local)), Operand::Move(Place(leaf_l))], Place(acc_l), SPAN);
+            for (src, dst) in prev_acc_origs.iter().zip(acc_origs.iter()) {
+                b.subset(*src, *dst);
+                if force_tier_two {
+                    // Invariant / bidirectional edge as in `&mut` or invariant iterator adapters.
+                    b.subset(*dst, *src);
+                }
+            }
+            for (src, dst) in leaf_origs.iter().zip(acc_origs[prev_acc_origs.len()..].iter()) {
+                b.subset(*src, *dst);
+                if force_tier_two {
+                    b.subset(*dst, *src);
+                }
+            }
+        }
+        prev_acc_origs = acc_origs;
+        prev_acc_local = acc_l;
+    }
+
+    // Return `acc_{n-1}` into `Local(0)`.
+    b.assign(Place(0), Operand::Move(Place(prev_acc_local)), SPAN);
+    for &o in &prev_acc_origs {
+        b.subset(o, ph_ret);
+    }
+    if force_tier_two {
+        // Unproven placeholder edge from `acc_{n-1}` to a third placeholder forces `tier_one`
+        // to refuse AND keeps all `O(N^2)` origins in `filter::candidates` for `tier_two`.
+        let ph_other = b.origin(true);
+        for &o in &prev_acc_origs {
+            b.subset(o, ph_other);
+        }
+    }
+    for k in (0..n).rev() {
+        let ref_l = 4 + 3 * k;
+        b.stmt(crate::flow::StmtKind::StorageDead(Local(ref_l + 2)), SPAN);
+        b.stmt(crate::flow::StmtKind::StorageDead(Local(ref_l + 1)), SPAN);
+        b.stmt(crate::flow::StmtKind::StorageDead(Local(ref_l)), SPAN);
+    }
+    b.ret(SPAN);
+    b.finish().expect("nested chain flow builds")
+}
+
+/// Rule 23 scaling & soundness regression for Bevy `QueryData::iter_access` nested `Chain`
+/// iterators (`O(N^2)` origins, `local_origins`, and `subsets`):
+/// - Clean nested chain (`N = 8, 10, 12`) passes full `blaze_flow::check` (including live TCB
+///   witness emission + verification) well under 10ms/body and scales `O(N^2)`-`O(N^3)` instead
+///   of the former `O(N^5)` blowup (62.5ms at N=10, 160.2ms at N=12).
+/// - Forced Tier-2 nested chain (all `O(N^2)` origins retained through `filter::candidates`)
+///   completes within a tight quadratic step budget `<= 600 * N^2` and finds the exact unproven
+///   outlives violation.
+/// - Dead-end dead-bridge pruning in `Components::project`: `L` live origins feeding a dead
+///   chain of length `D` reaching no live origins stays `O(L + D)` instead of `O(L * D)`.
+#[test]
+fn nested_chain_origins_scale_without_n5_blowup_and_stay_sound() {
+    use std::time::Instant;
+
+    // 1. Clean nested `Chain` bodies: full `check` + TCB certification must pass cleanly and stay fast.
+    for &n in &[8u32, 10, 12] {
+        let flow = nested_chain_body(n, 4, false);
+        let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+        let step_cap = 128 * u64::from(n).pow(2);
+        let mut meter = Meter::new(step_cap);
+        let t2 = solve("iter_access", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
+            .expect("clean nested chain fits quadratic Tier-2 step budget");
+        assert!(t2.is_empty(), "clean nested chain must report 0 borrow findings");
+        assert!(meter.used() > 0 && meter.used() <= step_cap);
+
+        let t0 = Instant::now();
+        let rec = crate::check(&flow, crate::test_alloc()).expect("full check succeeds");
+        let elapsed = t0.elapsed();
+        assert!(rec.moves.is_empty() && rec.borrows.is_empty());
+        assert!(rec.proof.is_some_and(|p| p.tcb_proof().is_some()), "TCB proof must mint on N={n}");
+        std::println!(
+            "nested_chain_clean N={n:2} origins={} subsets={} t2_steps={} full_check={elapsed:?}",
+            flow.origins,
+            flow.subsets.len(),
+            meter.used(),
+        );
+    }
+
+    // 2. Forced Tier-2 nested `Chain` bodies: all `O(N^2)` origins survive `filter::candidates`.
+    for &n in &[8u32, 10, 12] {
+        let flow = nested_chain_body(n, 4, true);
+        let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+        assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
+        let step_cap = 600 * u64::from(n).pow(2);
+        let mut meter = Meter::new(step_cap);
+        let found = solve("iter_access_unproven", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
+            .expect("forced Tier-2 nested chain stays within quadratic step budget");
+        assert_eq!(found.len(), 1, "must catch exact UnprovenOutlives finding at N={n}: {found:?}");
+        assert!(matches!(found[0], BorrowFinding::UnprovenOutlives { .. }));
+        assert!(meter.used() > 0 && meter.used() <= step_cap);
+        std::println!(
+            "nested_chain_t2    N={n:2} origins={} subsets={} t2_steps={} cap={step_cap}",
+            flow.origins,
+            flow.subsets.len(),
+            meter.used(),
+        );
+    }
+
+    // 3. Dead-end dead-bridge pruning in `Components::project`: `L` live origins all pointing into
+    // a dead chain of `D` origins that reaches no live origins must stay `O(L + D)`, not `O(L * D)`.
+    let mut graph = super::components::Components::new(crate::test_alloc());
+    let l_count = 64u32;
+    let d_count = 128u32;
+    let mut edges = std::vec::Vec::new();
+    for i in 0..l_count {
+        edges.push((crate::flow::Origin(i), crate::flow::Origin(l_count)));
+    }
+    for j in 0..d_count - 1 {
+        edges.push((crate::flow::Origin(l_count + j), crate::flow::Origin(l_count + j + 1)));
+    }
+    let mut build_meter = Meter::new(LIMIT);
+    graph.build(&edges, &mut build_meter).expect("dead-bridge graph builds");
+    let mut out = blaze_own::Vec::new_in(crate::test_alloc());
+    let mut proj_meter = Meter::new(2_000);
+    graph
+        .project(|o| o.0 < l_count, &mut out, &mut proj_meter)
+        .expect("dead-end dead chain must be pruned in O(L + D), not O(L * D) = ~16,384 steps");
+    assert!(out.is_empty(), "dead-end dead chain emits no projected edges");
+    assert!(proj_meter.used() < 2_000, "pruned project steps={} must stay linear", proj_meter.used());
+}

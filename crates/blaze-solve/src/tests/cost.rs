@@ -818,3 +818,283 @@ fn cost_simd_blanket_env_chain_settles_bounded() {
     assert!(steps < 10_000, "simd_env: expected < 10,000 steps, got {steps}\n{line}");
     same_reads("simd_env", &s);
 }
+
+/// Issue #1636: Bevy ECS 0.19 `#[derive(QueryData)]` + 1..=15 tuple `WorldQuery`/`QueryData`/
+/// `ReadOnlyQueryData`/`ReleaseStateQueryData` impls + 10- and 29-field structs + `Chain` iterators.
+fn bevy_query_data_text(n_fields: usize) -> String {
+    let mut s = String::new();
+    s.push_str("struct ComponentId(u32)\n");
+    s.push_str("struct ReadFetch<T>(T)\n");
+    s.push_str("struct WriteFetch<T>(T)\n");
+    s.push_str("struct Mut<T>(T)\n");
+    s.push_str("struct OptionFetch<T>(T)\n");
+    s.push_str("struct EcsAccess(u32)\n");
+    s.push_str("struct Empty<T>(T)\n");
+    s.push_str("struct Once<T>(T)\n");
+    s.push_str("struct Chain<A, B>(A, B)\n");
+    s.push_str("impl<T> Iterator for Empty<T> { type Item = T; }\n");
+    s.push_str("impl<T> Iterator for Once<T> { type Item = T; }\n");
+    s.push_str("impl<A: Iterator, B: Iterator> Iterator for Chain<A, B> where <B as Iterator>::Item == <A as Iterator>::Item { type Item = <A as Iterator>::Item; }\n");
+
+    s.push_str("trait Component: Send + Sync\n");
+    s.push_str("trait WorldQuery { type Fetch: Clone; type State: Send + Sync; }\n");
+    s.push_str("trait QueryData: WorldQuery { type ReadOnly: ReadOnlyQueryData; type Item; }\n");
+    s.push_str("trait ReadOnlyQueryData: QueryData\n");
+    s.push_str("trait ReleaseStateQueryData: QueryData\n");
+    s.push_str("impl<T> Clone for ReadFetch<T>\n");
+    s.push_str("impl<T> Clone for WriteFetch<T>\n");
+    s.push_str("impl<T: Clone> Clone for OptionFetch<T>\n");
+
+    // Ref, MutRef, Option impls
+    s.push_str("impl<T: Component> WorldQuery for &T { type Fetch = ReadFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &T { type ReadOnly = &T; type Item = &T; }\n");
+    s.push_str("impl<T: Component> ReadOnlyQueryData for &T\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &T\n");
+
+    s.push_str("impl<T: Component> WorldQuery for &mut T { type Fetch = WriteFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &mut T { type ReadOnly = &T; type Item = Mut<T>; }\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &mut T\n");
+
+    s.push_str("impl<T: WorldQuery> WorldQuery for Option<T> { type Fetch = OptionFetch<<T as WorldQuery>::Fetch>; type State = <T as WorldQuery>::State; }\n");
+    s.push_str("impl<T: QueryData> QueryData for Option<T> { type ReadOnly = Option<<T as QueryData>::ReadOnly>; type Item = Option<<T as QueryData>::Item>; }\n");
+    s.push_str("impl<T: ReadOnlyQueryData> ReadOnlyQueryData for Option<T>\n");
+    s.push_str("impl<T: ReleaseStateQueryData> ReleaseStateQueryData for Option<T>\n");
+
+    // Tuple impls for arities 2..=15
+    for arity in 2..=15usize {
+        let params: Vec<String> = (0..arity).map(|i| format!("F{i}")).collect();
+        let wq_params: Vec<String> = (0..arity).map(|i| format!("F{i}: WorldQuery")).collect();
+        let qd_params: Vec<String> = (0..arity).map(|i| format!("F{i}: QueryData")).collect();
+        let ro_params: Vec<String> = (0..arity).map(|i| format!("F{i}: ReadOnlyQueryData")).collect();
+        let rs_params: Vec<String> = (0..arity).map(|i| format!("F{i}: ReleaseStateQueryData")).collect();
+        let tup = format!("({})", params.join(", "));
+        let fetches: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::Fetch")).collect();
+        let states: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::State")).collect();
+        let ros: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::ReadOnly")).collect();
+        let items: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::Item")).collect();
+        s.push_str(&format!(
+            "impl<{}> WorldQuery for {tup} {{ type Fetch = ({}); type State = ({}); }}\n",
+            wq_params.join(", "),
+            fetches.join(", "),
+            states.join(", "),
+        ));
+        s.push_str(&format!(
+            "impl<{}> QueryData for {tup} {{ type ReadOnly = ({}); type Item = ({}); }}\n",
+            qd_params.join(", "),
+            ros.join(", "),
+            items.join(", "),
+        ));
+        s.push_str(&format!("impl<{}> ReadOnlyQueryData for {tup}\n", ro_params.join(", ")));
+        s.push_str(&format!("impl<{}> ReleaseStateQueryData for {tup}\n", rs_params.join(", ")));
+    }
+
+    for i in 1..=n_fields {
+        s.push_str(&format!("struct C{i}(u32)\nimpl Component for C{i}\n"));
+    }
+
+    let field_ty = |i: usize| -> String {
+        match i % 3 {
+            0 => format!("&C{i}"),
+            1 => format!("Option<&C{i}>"),
+            _ => format!("&mut C{i}"),
+        }
+    };
+
+    // 10-element tuple and nested tuple of all n_fields
+    let first10: Vec<String> = (1..=10.min(n_fields)).map(&field_ty).collect();
+    let tup10 = format!("({})", first10.join(", "));
+
+    // Nested chain of n_fields
+    let mut chain = String::from("Empty<EcsAccess>");
+    for _ in 1..=n_fields {
+        chain = format!("Chain<{chain}, Once<EcsAccess>>");
+    }
+
+    s.push_str("case bevy_qd = fixture (cost.rs)\n");
+    s.push_str(&format!("goal {tup10}: QueryData => yes\n"));
+    s.push_str(&format!("goal {tup10}: ReleaseStateQueryData => yes\n"));
+    s.push_str(&format!("goal <{tup10} as QueryData>::ReadOnly == ?R => yes\n"));
+    s.push_str(&format!("goal <{tup10} as QueryData>::Item == ?I => yes\n"));
+    s.push_str(&format!("goal <{tup10} as WorldQuery>::Fetch == ?F => yes\n"));
+    s.push_str(&format!("goal <{tup10} as WorldQuery>::State == ?S => yes\n"));
+    s.push_str(&format!("goal <<{tup10} as QueryData>::ReadOnly as QueryData>::Item == ?RI => yes\n"));
+    s.push_str(&format!("goal {chain}: Iterator => yes\n"));
+    s.push_str(&format!("goal <{chain} as Iterator>::Item == ?CI => yes\n"));
+    s
+}
+
+#[test]
+fn cost_bevy_query_data_10_and_29_fields() {
+    for n in [10usize, 29] {
+        let text = bevy_query_data_text(n);
+        let r = match run(&text) {
+            Ok(r) => r,
+            Err(e) => panic!("bevy_qd(N={n}): {e}"),
+        };
+        let line = show(&format!("bevy_qd(N={n})"), &r);
+        all_yes(&format!("bevy_qd(N={n})"), &r);
+        assert_eq!(r.stats.reruns, 0, "bevy_qd(N={n}) must not rerun cycles\n{line}");
+        assert!(r.stats.frames <= 500, "bevy_qd(N={n}): expected <= 500 frames, got {}\n{line}", r.stats.frames);
+        assert!(r.stats.cache_hits > 0, "bevy_qd(N={n}): expected cache hits > 0\n{line}");
+        same_reads(&format!("bevy_qd(N={n})"), &text);
+    }
+}
+
+/// Regression for #1636: direct `ParamEnv` match inside a `K`-parameter `QueryData` `ParamEnv`
+/// with `<P_i as QueryData>::ReadOnly: ReadOnlyQueryData` and
+/// `<<P_i as QueryData>::ReadOnly as WorldQuery>::State == <P_i as WorldQuery>::State` clauses.
+/// Before short-circuiting on an unconstrained `Yes` non-global `ParamEnv` match and ordering
+/// direct self-type clauses first, `k = 15` took 644 frames / 1,515 candidates / 1 rerun /
+/// 643 provisional frames per goal; now it resolves in 1 frame / 1 candidate / 0 reruns.
+#[test]
+fn cost_bevy_query_data_clique_scaling() {
+    for k in [2usize, 5, 10, 15, 29] {
+        let mut s = String::new();
+        s.push_str("trait WorldQuery { type Fetch: Clone; type State: Send + Sync; }\n");
+        s.push_str("trait QueryData: WorldQuery { type ReadOnly: ReadOnlyQueryData; type Item; }\n");
+        s.push_str("trait ReadOnlyQueryData: QueryData\n");
+        s.push_str("impl<T: WorldQuery> WorldQuery for Option<T> { type Fetch = Option<<T as WorldQuery>::Fetch>; type State = <T as WorldQuery>::State; }\n");
+        s.push_str("impl<T: QueryData> QueryData for Option<T> { type ReadOnly = Option<<T as QueryData>::ReadOnly>; type Item = Option<<T as QueryData>::Item>; }\n");
+        s.push_str("case qd_clique = fixture (cost.rs)\n");
+        let pnames: Vec<String> = (0..k).map(|i| format!("P{i}")).collect();
+        s.push_str(&format!("params {}\n", pnames.join(" ")));
+        for i in 0..k {
+            // Put alias clauses BEFORE direct `P{i}: QueryData` to verify 3-tier ordering is
+            // independent of `ParamEnv` clause order.
+            s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: ReadOnlyQueryData\n"));
+            s.push_str(&format!("env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"));
+            s.push_str(&format!("env P{i}: QueryData\n"));
+        }
+        s.push_str(&format!("goal P{}: QueryData => yes\n", k - 1));
+        let r = match run(&s) {
+            Ok(r) => r,
+            Err(e) => panic!("qd_clique(k={k}): {e}"),
+        };
+        let line = show(&format!("qd_clique(k={k})"), &r);
+        all_yes(&format!("qd_clique(k={k})"), &r);
+        assert_eq!(r.stats.frames, 1, "qd_clique(k={k}): expected 1 frame\n{line}");
+        assert_eq!(r.stats.candidates, 1, "qd_clique(k={k}): expected 1 candidate\n{line}");
+        assert_eq!(r.stats.reruns, 0, "qd_clique(k={k}): expected 0 reruns\n{line}");
+        assert_eq!(r.stats.provisional, 0, "qd_clique(k={k}): expected 0 provisional\n{line}");
+    }
+}
+
+/// Regression for #1636: 15-element tuple `QueryData` `ParamEnv` (with elaborated
+/// `ReadOnly: ReadOnlyQueryData`, `ReadOnly::State == Self::State`, `State: Send + Sync`,
+/// `Fetch: Clone`) + 29-field `BigState`/`BigRoState` structs with alias fields.
+/// Before fixing `is_global_ground_goal` (checking normalized `g.self_ty` + `args[1..]`) and
+/// `ParamEnv` short-circuiting + direct-match ordering, these goals took 155,000–165,000 frames
+/// and 365,000–389,000 candidates EACH (240–255 reruns); after, every goal settles with 0 reruns,
+/// 0 provisional frames, and <= 1,200 frames (`(P0..P14): QueryData` drops from 164,281 to 61).
+#[test]
+fn cost_bevy_query_data_stress_env_and_auto_traits() {
+    let mut s = String::new();
+    s.push_str("struct ComponentId(u32)\n");
+    s.push_str("struct ReadFetch<T>(T)\n");
+    s.push_str("struct WriteFetch<T>(T)\n");
+    s.push_str("struct Mut<T>(T)\n");
+    s.push_str("struct OptionFetch<T>(T)\n");
+    s.push_str("trait Component: Send + Sync\n");
+    s.push_str("trait WorldQuery { type Fetch: Clone; type State: Send + Sync; }\n");
+    s.push_str("trait QueryData: WorldQuery { type ReadOnly: ReadOnlyQueryData; type Item; }\n");
+    s.push_str("trait ReadOnlyQueryData: QueryData\n");
+    s.push_str("trait ReleaseStateQueryData: QueryData\n");
+    s.push_str("impl<T> Clone for ReadFetch<T>\n");
+    s.push_str("impl<T> Clone for WriteFetch<T>\n");
+    s.push_str("impl<T: Clone> Clone for OptionFetch<T>\n");
+    s.push_str("impl<T: Component> WorldQuery for &T { type Fetch = ReadFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &T { type ReadOnly = &T; type Item = &T; }\n");
+    s.push_str("impl<T: Component> ReadOnlyQueryData for &T\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &T\n");
+    s.push_str("impl<T: Component> WorldQuery for &mut T { type Fetch = WriteFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &mut T { type ReadOnly = &T; type Item = Mut<T>; }\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &mut T\n");
+    s.push_str("impl<T: WorldQuery> WorldQuery for Option<T> { type Fetch = OptionFetch<<T as WorldQuery>::Fetch>; type State = <T as WorldQuery>::State; }\n");
+    s.push_str("impl<T: QueryData> QueryData for Option<T> { type ReadOnly = Option<<T as QueryData>::ReadOnly>; type Item = Option<<T as QueryData>::Item>; }\n");
+    s.push_str("impl<T: ReadOnlyQueryData> ReadOnlyQueryData for Option<T>\n");
+    s.push_str("impl<T: ReleaseStateQueryData> ReleaseStateQueryData for Option<T>\n");
+
+    for arity in 2..=15usize {
+        let params: Vec<String> = (0..arity).map(|i| format!("F{i}")).collect();
+        let wq_params: Vec<String> = (0..arity).map(|i| format!("F{i}: WorldQuery")).collect();
+        let qd_params: Vec<String> = (0..arity).map(|i| format!("F{i}: QueryData")).collect();
+        let ro_params: Vec<String> = (0..arity).map(|i| format!("F{i}: ReadOnlyQueryData")).collect();
+        let tup = format!("({})", params.join(", "));
+        let fetches: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::Fetch")).collect();
+        let states: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::State")).collect();
+        let ros: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::ReadOnly")).collect();
+        let items: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::Item")).collect();
+        s.push_str(&format!("impl<{}> WorldQuery for {tup} {{ type Fetch = ({}); type State = ({}); }}\n", wq_params.join(", "), fetches.join(", "), states.join(", ")));
+        s.push_str(&format!("impl<{}> QueryData for {tup} {{ type ReadOnly = ({}); type Item = ({}); }}\n", qd_params.join(", "), ros.join(", "), items.join(", ")));
+        s.push_str(&format!("impl<{}> ReadOnlyQueryData for {tup}\n", ro_params.join(", ")));
+    }
+
+    for i in 1..=29 {
+        s.push_str(&format!("struct C{i}(u32)\nimpl Component for C{i}\n"));
+    }
+    let field_ty = |i: usize| -> String {
+        match i % 3 {
+            0 => format!("&C{i}"),
+            1 => format!("Option<&C{i}>"),
+            _ => format!("&mut C{i}"),
+        }
+    };
+    let state_fields: Vec<String> = (1..=29).map(|i| format!("<{} as WorldQuery>::State", field_ty(i))).collect();
+    let ro_state_fields: Vec<String> = (1..=29).map(|i| format!("<<{} as QueryData>::ReadOnly as WorldQuery>::State", field_ty(i))).collect();
+    let fetch_fields: Vec<String> = (1..=29).map(|i| format!("<{} as WorldQuery>::Fetch", field_ty(i))).collect();
+    s.push_str("struct Missing(u32)\n");
+    s.push_str(&format!("struct BigState({})\n", state_fields.join(", ")));
+    s.push_str(&format!("struct BigRoState({})\n", ro_state_fields.join(", ")));
+    s.push_str(&format!("struct BigFetch({})\n", fetch_fields.join(", ")));
+
+    s.push_str("case bevy_stress = fixture (cost.rs)\n");
+    let pnames: Vec<String> = (0..15).map(|i| format!("P{i}")).collect();
+    s.push_str(&format!("params {}\n", pnames.join(" ")));
+    for i in 0..15 {
+        s.push_str(&format!("env P{i}: QueryData\n"));
+        s.push_str(&format!("env P{i}: WorldQuery\n"));
+        s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: ReadOnlyQueryData\n"));
+        s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: QueryData\n"));
+        s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: WorldQuery\n"));
+        s.push_str(&format!("env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"));
+        s.push_str(&format!("env <P{i} as WorldQuery>::State: Send\n"));
+        s.push_str(&format!("env <P{i} as WorldQuery>::State: Sync\n"));
+        s.push_str(&format!("env <P{i} as WorldQuery>::Fetch: Clone\n"));
+    }
+    let ptup = format!("({})", pnames.join(", "));
+    let goals: [(String, Answer, u64); 11] = [
+        ("goal BigState: Send => yes\n".into(), Answer::Yes, 1_200),
+        ("goal BigState: Sync => yes\n".into(), Answer::Yes, 1_200),
+        ("goal BigRoState: Send => yes\n".into(), Answer::Yes, 1_200),
+        ("goal BigRoState: Sync => yes\n".into(), Answer::Yes, 1_200),
+        (format!("goal {ptup}: QueryData => yes\n"), Answer::Yes, 100),
+        (format!("goal <{ptup} as WorldQuery>::State: Send => yes\n"), Answer::Yes, 500),
+        (format!("goal <{ptup} as WorldQuery>::State: Sync => yes\n"), Answer::Yes, 500),
+        (format!("goal <{ptup} as QueryData>::ReadOnly: ReadOnlyQueryData => yes\n"), Answer::Yes, 250),
+        (format!("goal <<{ptup} as QueryData>::ReadOnly as WorldQuery>::State == <{ptup} as WorldQuery>::State => yes\n"), Answer::Yes, 900),
+        ("goal Missing: QueryData => no\n".into(), Answer::No, 100),
+        ("goal P0: Clone => no\n".into(), Answer::No, 100),
+    ];
+    for (gi, (gline, want, max_frames)) in goals.iter().enumerate() {
+        let mut one = s.clone();
+        one.push_str(gline);
+        let r = match run(&one) {
+            Ok(r) => r,
+            Err(e) => panic!("bevy_stress[{gi}]: {e}"),
+        };
+        let line = show(&format!("bevy_stress[{gi}]"), &r);
+        assert_eq!(r.answers, [*want], "bevy_stress[{gi}]\n{line}");
+        assert_eq!(r.stats.reruns, 0, "bevy_stress[{gi}]: expected 0 reruns\n{line}");
+        assert_eq!(r.stats.provisional, 0, "bevy_stress[{gi}]: expected 0 provisional\n{line}");
+        assert!(
+            r.stats.frames <= *max_frames,
+            "bevy_stress[{gi}]: expected <= {max_frames} frames, got {}\n{line}",
+            r.stats.frames
+        );
+    }
+    let mut all_text = s;
+    for (gline, _, _) in &goals {
+        all_text.push_str(gline);
+    }
+    same_reads("bevy_stress_all", &all_text);
+}

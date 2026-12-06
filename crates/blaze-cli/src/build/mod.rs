@@ -17,9 +17,9 @@
 //!   +-> BuildMode::StandaloneAot (--aot-experimental)
 //!         standing.map_all -> StoreMapped -> body_ids -> ReadableRunIds
 //!         -> WalkInputs/WalkState -> run_export_walk_phase [walk.rs, walk_cache.rs]
-//!         -> run_export_lto_phase [lto.rs] -> detect_and_emit_tls_specials
+//!         -> run_export_lto_phase [lto.rs] -> emit_tls_specials_if_row_present
 //!         -> checkpoint_export_roots (BUILD_SHAPE + toolchain roots)
-//!         -> assemble_export_rows [assemble.rs] -> link_export_program [link.rs] -> atomic publish
+//!         -> assemble_export_rows [assemble.rs] (fused parallel TLS detection) -> link_export_program [link.rs] -> atomic publish
 //! ```
 
 mod assemble;
@@ -62,12 +62,12 @@ use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts, write_start_profile};
 use crate::graph::TargetTriple;
 use crate::phases::Phases;
-use crate::{CliError, program, run_names, run_package};
+use crate::{CliError, run_names, run_package};
 
-use assemble::{assemble_export_rows, detect_and_emit_tls_specials};
+use assemble::{assemble_export_rows, emit_tls_specials_if_row_present};
 use error::{Ignore, box_err, owned_fmt};
 use jit::{build_jit_program, print_jit_summary};
-use link::{DeltaLinkReport, link_export_program, write_export_outputs};
+use link::{DeltaLinkReport, OutputIoWorkerError, link_export_program, write_export_outputs, write_export_outputs_slices_send};
 use lto::run_export_lto_phase;
 use walk::{
     ExportWalkCounts, WalkInputs, WalkState, entry_of_roots, report_unbuilt_stubs,
@@ -371,19 +371,47 @@ struct ExportSummary<'f> {
     unified_stats: crate::run_parent::UnifiedFastPathStats,
 }
 
-/// Loads any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs under the
-/// checkout-path-free `build_shape` key, optionally lattice-merging an external `--pgo-profile`
-/// `.blzpgo` file, and roots both pointer and record in `dep_typed_program`.
-#[inline(never)]
-fn load_export_pgo<D: blaze_core::Driver>(
+/// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
+/// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass `[profile.release]`
+/// manifest parse plus optional external `--pgo-profile` file read.
+struct ExportStartupPrefetch {
+    release_profile: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), crate::engine_start::StartupPrefetchError>,
+    ext_pgo: Result<Option<Vec<u8, SharedAlloc<'static>>>, crate::engine_start::StartupPrefetchError>,
+}
+
+fn prefetch_export_startup(
     cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     fs: &Fs,
-    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
-    build_shape: blaze_ids::ContentId,
     pgo_profile: Option<&str>,
-    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
     heap: &'static blaze_own::Heap,
     frame: &Frame,
+) -> ExportStartupPrefetch {
+    let release_profile = crate::engine_start::release_profile_settings(cx, root, frame)
+        .map_err(crate::engine_start::StartupPrefetchError::from_cli);
+    let ext_pgo = match pgo_profile {
+        Some(ext_path) => crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)
+            .map(|(bytes, _digest)| {
+                let mut copied = Vec::with_capacity_in(bytes.len(), heap.shared());
+                copied.extend_from_slice(bytes.as_slice());
+                Some(copied)
+            })
+            .map_err(crate::engine_start::StartupPrefetchError::from_cli),
+        None => Ok(None),
+    };
+    ExportStartupPrefetch { release_profile, ext_pgo }
+}
+
+/// Loads any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs under the
+/// checkout-path-free `build_shape` key, optionally lattice-merging pre-read external `--pgo-profile`
+/// `.blzpgo` bytes, and roots both pointer and record in `dep_typed_program`.
+#[inline(never)]
+fn load_export_pgo<D: blaze_core::Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    build_shape: blaze_ids::ContentId,
+    prefetched_ext_pgo: Option<&[u8]>,
+    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+    heap: &'static blaze_own::Heap,
 ) -> Result<Option<AVec<'static, u8>>, CliError> {
     let pgo_ptr_key = crate::pgo_store::pgo_ptr_key(build_shape);
     let existing = match crate::pgo_store::load_pgo(lent, &pgo_ptr_key) {
@@ -395,11 +423,10 @@ fn load_export_pgo<D: blaze_core::Driver>(
         Ok(None) => None,
         Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
     };
-    if let Some(ext_path) = pgo_profile {
-        let (ext_bytes, _digest) = crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)?;
+    if let Some(ext_bytes) = prefetched_ext_pgo {
         let merged = crate::pgo_store::merge_bpg1_with_blzpgo(
             existing,
-            ext_bytes.as_slice(),
+            ext_bytes,
             blaze_lir::portable_pgo::SourceBucketWeights::DEFAULT,
             heap.alloc(),
         )
@@ -452,34 +479,63 @@ fn export_program<'f>(
     let bump = erased.bump();
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Crates));
-    // Ensure the store is mapped before reading records: on a warm certificate hit, `engine_check`
-    // skipped pool tasks and never triggered `Store::map_all`.
-    let _store_mapped: StoreMapped = standing.map_all(cx)?;
     let mut read = EngineRecords::new(heap.alloc());
     let seen = TreesSeen::default();
     let pack_dirs = SyncPackDirs::default();
     let root = standing.checkout;
-    let lints = crate::lints::of_root(cx, root, frame)?;
-    let mut facts = start_facts(&standing, fs, phases, lints);
+    // The start/export path does not run lints (`Standing::tools` already uses `Lints::NONE`);
+    // skip reading/parsing root `Cargo.toml` for unused lint rules, and overlap the single-pass
+    // `[profile.release]` manifest parse + external `--pgo-profile` read with `map_all`,
+    // `found_answered`, and `export_native_for` (`Max`, never `Sum`, Rule 100).
+    let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
-    let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame).map_err(CliError::RunNames)?;
-    let owner = run_names::Owner::At(at);
-    let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;
-    let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
-    let closure = program_found.closure_in(bump.alloc());
+    let asked = crate::run_ids::Asked::default();
+    let (front_res, export_prefetch) = {
+        let scope = (cx.workers() > 1).then(|| cx.scope());
+        let prefetch_handle = scope.as_ref().map(|scope| {
+            scope.may_overlap(
+                "export: prefetch release profile and pgo",
+                2 << 20,
+                move |wcx: &Cx| -> Result<ExportStartupPrefetch, core::convert::Infallible> {
+                    Ok(prefetch_export_startup(wcx, root, fs, pgo_profile, heap, wcx.frame()))
+                },
+            )
+        });
+        let front_res = (|| -> Result<_, CliError> {
+            // Ensure the store is mapped before reading records: on a warm certificate hit,
+            // `engine_check` skipped pool tasks and never triggered `Store::map_all`.
+            let _store_mapped: StoreMapped = standing.map_all(cx)?;
+            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame).map_err(CliError::RunNames)?;
+            let owner = run_names::Owner::At(at);
+            let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;
+            let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+            let closure = program_found.closure_in(bump.alloc());
 
-    // Native C image layout & C exports (returns `None` when the program links no C objects or
-    // non-system libraries).
-    let native_export = crate::engine_native::export_native_for(cx, &mut standing, &closure, watch, &export_frame, export_bump).map_err(|error| {
-        let shown = owned_fmt(format_args!("{error}"), frame, heap.alloc());
-        bstd::error::ignored(error, Ignore::KeptAsWords);
-        box_err(ExportCliError::Native { shown }, heap)
-    })?;
-    phases.mark_cx(cx, "export_crates", frame);
-
+            // Native C image layout & C exports (returns `None` when the program links no C objects or
+            // non-system libraries).
+            let native_export = crate::engine_native::export_native_for(cx, &mut standing, &closure, watch, &export_frame, export_bump).map_err(|error| {
+                let shown = owned_fmt(format_args!("{error}"), frame, heap.alloc());
+                bstd::error::ignored(error, Ignore::KeptAsWords);
+                box_err(ExportCliError::Native { shown }, heap)
+            })?;
+            phases.mark_cx(cx, "export_crates", frame);
+            Ok((at, owner, found, native_export))
+        })();
+        let prefetch = match prefetch_handle {
+            Some(handle) => match handle.join(cx) {
+                Ok(p) => p,
+                Err(_) => prefetch_export_startup(cx, root, fs, pgo_profile, heap, frame),
+            },
+            None => prefetch_export_startup(cx, root, fs, pgo_profile, heap, frame),
+        };
+        if let Some(scope) = scope {
+            let _ = scope.join(cx);
+        }
+        (front_res, prefetch)
+    };
+    let (at, owner, found, native_export) = front_res?;
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
     let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
-    let asked = crate::run_ids::Asked::default();
     let ids_snap = standing.store.snapshot()?;
     let began_ids = phases.now();
     let ids = body_ids(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
@@ -499,8 +555,21 @@ fn export_program<'f>(
     // `blaze export` produces a release native executable: use `[profile.release]` overflow and
     // panic settings (`OverflowChecks::Off` by default) so hot arithmetic loops compile without
     // per-add/sub panic branches and small helpers become pure leaves for bottom-up LTO inlining.
-    let overflow = program::release_overflow(cx, root, frame)?;
-    let panic_profile = program::release_profile_panic(cx, root, frame)?;
+    let (panic_profile, overflow) = match export_prefetch.release_profile {
+        Ok(v) => v,
+        Err(err) => err.into_cli_or(|| crate::engine_start::release_profile_settings(cx, root, frame))?,
+    };
+    let prefetched_ext_pgo = match export_prefetch.ext_pgo {
+        Ok(v) => v,
+        Err(err) => err.into_cli_or(|| match pgo_profile {
+            Some(ext_path) => crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame).map(|(bytes, _)| {
+                let mut copied = Vec::with_capacity_in(bytes.len(), heap.shared());
+                copied.extend_from_slice(bytes.as_slice());
+                Some(copied)
+            }),
+            None => Ok(None),
+        })?,
+    };
     let panic_ladder = blaze_ladder::panic_strategy::of_profile(panic_profile);
     let export_panic = match panic_profile {
         blaze_manifest::layout::panic::ProfilePanic::Unwind => Panic::Unwind,
@@ -584,7 +653,8 @@ fn export_program<'f>(
     let outcomes: AVec<'_, RowOutcome> = Vec::new_in(heap.alloc());
     let mut dep_typed_program: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
     let dep_typed_toolchain: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
-    let persisted_pgo = load_export_pgo(cx, fs, lent, build_shape, pgo_profile, &mut dep_typed_program, heap, frame)?;
+    let persisted_pgo = load_export_pgo(lent, build_shape, prefetched_ext_pgo.as_deref(), &mut dep_typed_program, heap)?;
+    drop(prefetched_ext_pgo);
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
     let export_verified_id = blaze_ids::ContentId::of(EXPORT_VERIFIED_DOMAIN, &today.name.id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
@@ -833,10 +903,9 @@ fn export_program<'f>(
         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
     }
 
-    let tls_keys = detect_and_emit_tls_specials(
+    let tls_keys = emit_tls_specials_if_row_present(
         &walk,
-        outcomes.as_slice(),
-        lent,
+        outcomes.len(),
         &mut codes,
         &builder,
         frame,
@@ -866,9 +935,10 @@ fn export_program<'f>(
     }
 
     // Assemble `ProgramIn` functions and data: pre-resolve store slices once on the coordinator,
-    // then fan out per-row `BLZOLT01`/entry decode, `CodeView::read`, `materialize_positionless`,
-    // `DatumView` decode, and symbol formatting across `cx.scope()` chunk-stealing workers with
-    // bounded per-worker frames and deterministic linear merge in exact `0..N` order (Rule 25).
+    // then fan out per-row `BLZOLT01`/entry decode, `materialize_positionless`, fused TLS target
+    // detection (Rule 100), `DatumView` decode, and symbol formatting across `cx.scope()`
+    // chunk-stealing workers with bounded per-worker frames and deterministic linear merge in
+    // exact `0..N` order (Rule 25).
     let assemble_began = phases.now();
     let assembled = assemble_export_rows(
         cx,
@@ -883,6 +953,7 @@ fn export_program<'f>(
         names.records,
         lent,
         &codes,
+        &builder,
         outcomes.as_slice(),
         tls_keys,
         assemble_began,
@@ -895,6 +966,11 @@ fn export_program<'f>(
     )?;
     let edge_cache_hits = walk.edge_cache_hits();
     drop(walk);
+    let has_late_tls = !assembled.late_tls_program_roots.is_empty() || !assembled.late_tls_toolchain_roots.is_empty();
+    if has_late_tls {
+        dep_typed_program.extend_from_slice(assembled.late_tls_program_roots.as_slice());
+        dep_typed_toolchain.extend_from_slice(assembled.late_tls_toolchain_roots.as_slice());
+    }
 
     let lto_hot = lto_phase.lto_hot_symbols.len();
     let export_profile = (!lto_phase.lto_hot_symbols.is_empty()).then_some(Profile {
@@ -940,25 +1016,66 @@ fn export_program<'f>(
     phases.mark_cx(cx, "export_link", frame);
 
     // Release immutable borrows of `codes` and `outcomes`, reclaiming heap buffers before I/O,
-    // and ensure any remaining store mutations are committed and rooted (Rule 3).
+    // and overlap any remaining store checkpoint (e.g., late TLS specials) with writing the
+    // output executable + sidecar (`Max`, never `Sum`, Rule 100).
     drop(assembled);
     drop(outcomes);
-    if lent.needs_commit() {
-        checkpoint_export_roots(
-            lent,
-            &today,
-            builder.toolchain,
-            &mut codes,
-            &maker.typing().kept,
-            dep_typed_program.as_slice(),
-            dep_typed_toolchain.as_slice(),
-            lto_phase.lto_touched_keys.as_slice(),
-            heap,
-        )?;
-    }
-    drop(codes);
-
-    let io_ns = write_export_outputs(cx, fs, output_path, &linked, phases, heap)?;
+    let need_final_checkpoint = lent.needs_commit() || has_late_tls;
+    let io_ns = if need_final_checkpoint && cx.workers() > 1 {
+        let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
+        let slot_pair = linked
+            .slot_path
+            .as_deref()
+            .zip(linked.next_slot_table_bytes.as_deref());
+        let phases_ref: &Phases = &*phases;
+        let shared = heap.shared();
+        let (ckpt_res, io_res) = {
+            let scope = cx.scope();
+            let io_handle = scope.may_overlap(
+                "export: write linked executable and sidecar",
+                1 << 20,
+                move |wcx: &Cx| -> Result<Result<u64, OutputIoWorkerError>, core::convert::Infallible> {
+                    Ok(write_export_outputs_slices_send(wcx, fs, output_path, exe_bytes, slot_pair, phases_ref, shared))
+                },
+            );
+            let ckpt_res = checkpoint_export_roots(
+                lent,
+                &today,
+                builder.toolchain,
+                &mut codes,
+                &maker.typing().kept,
+                dep_typed_program.as_slice(),
+                dep_typed_toolchain.as_slice(),
+                lto_phase.lto_touched_keys.as_slice(),
+                heap,
+            );
+            let io_res = match io_handle.join(cx) {
+                Ok(res) => res.map_err(|err| err.into_cli_error(heap)),
+                Err(_) => Err(OutputIoWorkerError::TaskStopped("export output write").into_cli_error(heap)),
+            };
+            let _ = scope.join(cx);
+            (ckpt_res, io_res)
+        };
+        drop(codes);
+        ckpt_res?;
+        io_res?
+    } else {
+        if need_final_checkpoint {
+            checkpoint_export_roots(
+                lent,
+                &today,
+                builder.toolchain,
+                &mut codes,
+                &maker.typing().kept,
+                dep_typed_program.as_slice(),
+                dep_typed_toolchain.as_slice(),
+                lto_phase.lto_touched_keys.as_slice(),
+                heap,
+            )?;
+        }
+        drop(codes);
+        write_export_outputs(cx, fs, output_path, &linked, phases, heap)?
+    };
     phases.mark_cx(cx, "export_io", frame);
     let link_ns = phases.since(link_began);
     let phase_times = ExportPhaseTimes {

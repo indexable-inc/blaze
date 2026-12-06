@@ -861,7 +861,14 @@ impl HeadsStage {
         if !self.semantic_deps_pending.is_empty() {
             let pending = core::mem::replace(&mut self.semantic_deps_pending, std::vec::Vec::new_in(Global));
             for (key, bytes) in pending {
-                store.put(cx, key, &bytes)?;
+                let put = store.put_record(
+                    cx,
+                    key,
+                    blaze_keyed::kind::ReservedTag::Drive.tag(),
+                    &[bytes.as_slice()],
+                    bytes.as_slice(),
+                )?;
+                ledger.put_sidecar(stage, key, bytes.as_slice(), put);
                 self.semantic_deps_keys.push(key);
                 count = count.saturating_add(1);
             }

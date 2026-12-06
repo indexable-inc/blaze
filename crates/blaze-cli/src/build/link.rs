@@ -466,8 +466,174 @@ pub(super) fn link_export_program(
     })
 }
 
+/// `Send`-safe typed error for overlapped export file read/write worker tasks (Rule 3, Rule 20),
+/// converting losslessly into the exact [`CliError`] / [`ExportCliError`] variants on join.
+#[derive(Debug)]
+pub(super) enum OutputIoWorkerError {
+    BadOutputPath { path: String<SharedAlloc<'static>>, why: OutputPathIssue },
+    OutputPath(bstd::path::PathError),
+    OutputHome(bstd::fs::HomeError),
+    WriteOutput(bstd::fs::FsError),
+    ReadOutput(bstd::fs::FsError),
+    #[cfg(unix)]
+    Chmod { path: String<SharedAlloc<'static>>, errno: blaze_sys::Errno },
+    Frame,
+    TaskStopped(&'static str),
+}
+
+impl OutputIoWorkerError {
+    pub(super) fn into_cli_error(self, heap: &'static blaze_own::Heap) -> CliError {
+        let err = match self {
+            OutputIoWorkerError::BadOutputPath { path, why } => ExportCliError::BadOutputPath {
+                path: owned_str(path.as_str(), heap.alloc()),
+                why,
+            },
+            OutputIoWorkerError::OutputPath(e) => ExportCliError::OutputPath(e),
+            OutputIoWorkerError::OutputHome(e) => ExportCliError::OutputHome(e),
+            OutputIoWorkerError::WriteOutput(e) => ExportCliError::WriteOutput(e),
+            OutputIoWorkerError::ReadOutput(e) => ExportCliError::ReadOutput(e),
+            #[cfg(unix)]
+            OutputIoWorkerError::Chmod { path, errno } => ExportCliError::Chmod {
+                path: owned_str(path.as_str(), heap.alloc()),
+                errno,
+            },
+            OutputIoWorkerError::Frame => ExportCliError::Frame,
+            OutputIoWorkerError::TaskStopped(what) => ExportCliError::Decode {
+                symbol: [0; 32],
+                what,
+                shown: owned_str("export I/O worker task stopped", heap.alloc()),
+            },
+        };
+        box_err(err, heap)
+    }
+}
+
+fn write_output_file_send(
+    cx: &Cx,
+    fs: &Fs,
+    output_path: &str,
+    bytes: &[u8],
+    executable: bool,
+    shared: SharedAlloc<'static>,
+) -> Result<(), OutputIoWorkerError> {
+    let target = parse_output_target(output_path).map_err(|why| OutputIoWorkerError::BadOutputPath {
+        path: String::from_str_in(output_path, shared),
+        why,
+    })?;
+    match target {
+        OutputTarget::Relative(rel) => {
+            let path = Path::new(rel).map_err(OutputIoWorkerError::OutputPath)?;
+            fs.root()
+                .publish(cx, &path, Content::bytes(bytes), Durable::No)
+                .map_err(OutputIoWorkerError::WriteOutput)?;
+        }
+        OutputTarget::Absolute { parent, dir, file } => {
+            let dir_path = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
+            let file_path = Path::new(file).map_err(OutputIoWorkerError::OutputPath)?;
+            let out_dir = fs.home(cx, parent, &dir_path).map_err(OutputIoWorkerError::OutputHome)?;
+            out_dir
+                .publish(cx, &file_path, Content::bytes(bytes), Durable::No)
+                .map_err(OutputIoWorkerError::WriteOutput)?;
+        }
+    }
+    #[cfg(unix)]
+    if executable && !cx.is_simulated() {
+        chmod_executable_send(output_path, shared)?;
+    }
+    Ok(())
+}
+
+fn read_existing_output_shared(
+    cx: &Cx,
+    fs: &Fs,
+    path_str: &str,
+    label: &'static str,
+    frame_reserve: Option<usize>,
+    shared: SharedAlloc<'static>,
+) -> Result<Option<Vec<u8, SharedAlloc<'static>>>, OutputIoWorkerError> {
+    let target = parse_output_target(path_str).map_err(|why| OutputIoWorkerError::BadOutputPath {
+        path: String::from_str_in(path_str, shared),
+        why,
+    })?;
+    let local_frame = match frame_reserve {
+        Some(reserve) => Some(Frame::with_reserve(reserve, bstd::mem::Tag::Other).map_err(|_| OutputIoWorkerError::Frame)?),
+        None => None,
+    };
+    let read_frame: &Frame = local_frame.as_ref().unwrap_or_else(|| cx.frame());
+    let mut bytes = bstd::mem::Bytes::new_in(read_frame, label);
+    let read_res = match target {
+        OutputTarget::Relative(rel) => {
+            let path = Path::new(rel).map_err(OutputIoWorkerError::OutputPath)?;
+            fs.root().read_all(cx, &path, &mut bytes)
+        }
+        OutputTarget::Absolute { parent, dir, file } => {
+            let dir_path = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
+            let file_path = Path::new(file).map_err(OutputIoWorkerError::OutputPath)?;
+            let out_dir = fs.home(cx, parent, &dir_path).map_err(OutputIoWorkerError::OutputHome)?;
+            out_dir.read_all(cx, &file_path, &mut bytes)
+        }
+    };
+    match read_res {
+        Ok(_) => {
+            let mut out = Vec::with_capacity_in(bytes.len(), shared);
+            out.extend_from_slice(bytes.as_slice());
+            Ok(Some(out))
+        }
+        Err(err) if err.kind == FsKind::NotFound => Ok(None),
+        Err(err) => Err(OutputIoWorkerError::ReadOutput(err)),
+    }
+}
+
+/// `Send`-safe entry point for [`write_export_outputs`] taking pure `&str` / `&[u8]` slices so
+/// callers can overlap it with disjoint store commits (`Max`, never `Sum`, Rule 100).
+#[inline(never)]
+pub(super) fn write_export_outputs_slices_send(
+    cx: &Cx,
+    fs: &Fs,
+    output_path: &str,
+    exe_bytes: Option<&[u8]>,
+    slot_pair: Option<(&str, &[u8])>,
+    phases: &Phases,
+    shared: SharedAlloc<'static>,
+) -> Result<u64, OutputIoWorkerError> {
+    let io_began = phases.now();
+    match (exe_bytes, slot_pair) {
+        (Some(exe_slice), Some((slot_path_str, slot_bytes_slice))) if cx.workers() > 1 => {
+            let scope = cx.scope();
+            let slot_handle = scope.may_overlap(
+                "export: write BLZSLT01 sidecar",
+                1 << 20,
+                move |wcx: &Cx| -> Result<Result<(), OutputIoWorkerError>, core::convert::Infallible> {
+                    Ok(write_output_file_send(wcx, fs, slot_path_str, slot_bytes_slice, false, shared))
+                },
+            );
+            let exe_res = write_output_file_send(cx, fs, output_path, exe_slice, true, shared);
+            let slot_res = match slot_handle.join(cx) {
+                Ok(res) => res,
+                Err(_) => Err(OutputIoWorkerError::TaskStopped("BLZSLT01 sidecar write")),
+            };
+            let _ = scope.join(cx);
+            exe_res?;
+            slot_res?;
+        }
+        (Some(exe_slice), Some((slot_path_str, slot_bytes_slice))) => {
+            write_output_file_send(cx, fs, output_path, exe_slice, true, shared)?;
+            write_output_file_send(cx, fs, slot_path_str, slot_bytes_slice, false, shared)?;
+        }
+        (Some(exe_slice), None) => {
+            write_output_file_send(cx, fs, output_path, exe_slice, true, shared)?;
+        }
+        (None, Some((slot_path_str, slot_bytes_slice))) => {
+            write_output_file_send(cx, fs, slot_path_str, slot_bytes_slice, false, shared)?;
+        }
+        (None, None) => {}
+    }
+    Ok(phases.since(io_began))
+}
+
 /// Atomically publishes the linked executable (when modified) and optional `.blaze-slots` sidecar,
-/// returning total I/O duration in nanoseconds.
+/// overlapping both independent file writes when multiple workers are available (`Max`, never
+/// `Sum`, Rule 100), and returning total I/O duration in nanoseconds.
 #[inline(never)]
 pub(super) fn write_export_outputs(
     cx: &Cx,
@@ -477,14 +643,13 @@ pub(super) fn write_export_outputs(
     phases: &Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<u64, CliError> {
-    let io_began = phases.now();
-    if !linked.skip_exe_write {
-        write_executable(cx, fs, output_path, linked.exe_bytes.as_slice(), heap)?;
-    }
-    if let (Some(slot_path), Some(slot_bytes)) = (linked.slot_path.as_ref(), linked.next_slot_table_bytes.as_ref()) {
-        write_output_file(cx, fs, slot_path.as_str(), slot_bytes.as_slice(), false, heap)?;
-    }
-    Ok(phases.since(io_began))
+    let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
+    let slot_pair = linked
+        .slot_path
+        .as_deref()
+        .zip(linked.next_slot_table_bytes.as_deref());
+    write_export_outputs_slices_send(cx, fs, output_path, exe_bytes, slot_pair, phases, heap.shared())
+        .map_err(|err| err.into_cli_error(heap))
 }
 
 /// Splits an explicit or default output path into either a relative path beneath `fs.root()`
@@ -651,10 +816,49 @@ pub(super) enum MachoDeltaAttempt<'a> {
     },
 }
 
+/// Pure sans-IO scan identifying every user function whose canonical `bzcode10` record digest
+/// changed relative to `prev_slots` (Rule 14, Rule 25).
+fn scan_delta_changed_functions<'p>(
+    functions: &[blaze_export::RecordFunction<'p>],
+    prev_slots: &SlotTable<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<Vec<(CodeSymbol, RecordView<'p>), SharedAlloc<'static>>, DeltaSkipNote> {
+    let mut seen_slots: Vec<bool, SharedAlloc<'static>> = Vec::from_elem_in(false, prev_slots.slots().len(), shared);
+    let mut changed: Vec<(CodeSymbol, RecordView<'p>), SharedAlloc<'static>> = Vec::new_in(shared);
+    for f in functions {
+        let Some(slot_idx) = prev_slots.slot_index(f.symbol) else {
+            return Err(DeltaSkipNote::FunctionSetChanged);
+        };
+        let Some(meta) = prev_slots.slot_meta(slot_idx) else {
+            return Err(DeltaSkipNote::MissingSlotMeta);
+        };
+        if !meta.is_user_fn {
+            return Err(DeltaSkipNote::FunctionSetChanged);
+        }
+        let Some(seen) = seen_slots.get_mut(slot_idx) else {
+            return Err(DeltaSkipNote::FunctionSetChanged);
+        };
+        if *seen {
+            return Err(DeltaSkipNote::FunctionSetChanged);
+        }
+        *seen = true;
+        if blaze_export::raw_record_digest(f.record.bytes()) != meta.record_digest {
+            changed.push((f.symbol, f.record));
+        }
+    }
+    Ok(changed)
+}
+
 /// Attempts an `O(|changed|)` incremental Mach-O delta patch-link against the previous executable
-/// at `output_path` and its persisted `BLZSLT01` sidecar at `slot_path` (Rules 3, 21, 25).
-/// Reads the baseline executable and sidecar into a local short-lived frame dropped on return so
-/// fallback full links never retain duplicate image bytes in `export_frame`.
+/// at `output_path` and its persisted `BLZSLT01` sidecar at `slot_path` (Rules 3, 21, 25, 100).
+///
+/// Pipelined two-stage overlap (`Max`, never `Sum`):
+/// 1. Overlaps reading `slot_path` on a worker with computing `records_delta_inputs_digest` on
+///    the coordinator, and bails out before reading `output_path` whenever the sidecar is
+///    absent/invalid or non-text inputs/function count changed (avoiding a wasted 10–100 MB disk
+///    read).
+/// 2. Overlaps reading `output_path` into a short-lived local frame with scanning per-function
+///    record digests across `program_in.functions` on a worker.
 #[expect(clippy::too_many_arguments, reason = "delta link coordinator joins fs, output paths, ProgramIn, error frame, heap, and runner")]
 pub(super) fn try_macho_delta_link<R: ExportRunner>(
     cx: &Cx,
@@ -668,64 +872,111 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
 ) -> Result<MachoDeltaAttempt<'static>, CliError> {
     let _delta_span = cx.span("export: macho_delta_link");
     let alloc = heap.alloc();
-    let delta_read_frame = Frame::with_reserve(DELTA_READ_FRAME_RESERVE, bstd::mem::Tag::Other)
-        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+    let shared = heap.shared();
 
-    let Some(slot_raw) =
-        read_existing_output_file(cx, fs, slot_path, &delta_read_frame, "BLZSLT01 slot table sidecar", heap)?
-    else {
+    // Stage 1: overlap reading `slot_path` (disk I/O on worker) with computing
+    // `records_delta_inputs_digest` (CPU BLAKE3 on coordinator, where `program_in` stays local).
+    let (slot_raw_res, inputs_digest) = if cx.workers() > 1 {
+        let scope = cx.scope();
+        let slot_handle = scope.may_overlap(
+            "export: read BLZSLT01 sidecar",
+            4 << 20,
+            move |wcx: &Cx| -> Result<Result<Option<Vec<u8, SharedAlloc<'static>>>, OutputIoWorkerError>, core::convert::Infallible> {
+                Ok(read_existing_output_shared(wcx, fs, slot_path, "BLZSLT01 slot table sidecar", None, shared))
+            },
+        );
+        let digest = blaze_export::records_delta_inputs_digest(program_in, alloc);
+        let slot_res = match slot_handle.join(cx) {
+            Ok(res) => res.map_err(|e| e.into_cli_error(heap)),
+            Err(_) => read_existing_output_shared(cx, fs, slot_path, "BLZSLT01 slot table sidecar", None, shared)
+                .map_err(|e| e.into_cli_error(heap)),
+        };
+        let _ = scope.join(cx);
+        (slot_res, digest)
+    } else {
+        let slot_res = read_existing_output_shared(cx, fs, slot_path, "BLZSLT01 slot table sidecar", None, shared)
+            .map_err(|e| e.into_cli_error(heap));
+        let digest = blaze_export::records_delta_inputs_digest(program_in, alloc);
+        (slot_res, digest)
+    };
+
+    let Some(slot_raw) = slot_raw_res? else {
         return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
     };
-    let Some(prev_binary) =
-        read_existing_output_file(cx, fs, output_path, &delta_read_frame, "previous Mach-O executable", heap)?
-    else {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
-    };
-    if prev_binary.as_slice().is_empty() {
-        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
-    }
-
     let prev_slots = match SlotTable::decode(slot_raw.as_slice(), alloc) {
         Ok(table) => table,
         Err(err) => return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::CorruptSidecar(err) }),
     };
+    drop(slot_raw);
     if !prev_slots.has_full_meta() {
         return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::MissingSlotMeta });
     }
-
-    let inputs_digest = blaze_export::records_delta_inputs_digest(program_in, alloc);
     if inputs_digest != prev_slots.inputs_digest() {
         return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged });
     }
-
     let total_fns = program_in.functions.len();
     if u32::try_from(total_fns).ok() != Some(prev_slots.user_fn_count()) {
         return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
     }
 
-    let mut seen_slots: AVec<'_, bool> = Vec::from_elem_in(false, prev_slots.slots().len(), alloc);
-    let mut changed: AVec<'_, (CodeSymbol, RecordView<'_>)> = Vec::new_in(alloc);
-    for f in program_in.functions {
-        let Some(slot_idx) = prev_slots.slot_index(f.symbol) else {
-            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
+    // Stage 2: only now that sidecar metadata, inputs digest, and function count match, overlap
+    // reading `prev_binary` (10-100 MB disk I/O on worker) with scanning per-function record
+    // digests (CPU on coordinator, where `prev_slots` stays local).
+    let (prev_binary_res, scan_res) = if cx.workers() > 1 {
+        let scope = cx.scope();
+        let bin_handle = scope.may_overlap(
+            "export: read previous Mach-O binary",
+            2 << 20,
+            move |wcx: &Cx| -> Result<Result<Option<Vec<u8, SharedAlloc<'static>>>, OutputIoWorkerError>, core::convert::Infallible> {
+                Ok(read_existing_output_shared(
+                    wcx,
+                    fs,
+                    output_path,
+                    "previous Mach-O executable",
+                    Some(DELTA_READ_FRAME_RESERVE),
+                    shared,
+                ))
+            },
+        );
+        let scan_res = scan_delta_changed_functions(program_in.functions, &prev_slots, shared);
+        let bin_res = match bin_handle.join(cx) {
+            Ok(res) => res.map_err(|e| e.into_cli_error(heap)),
+            Err(_) => read_existing_output_shared(
+                cx,
+                fs,
+                output_path,
+                "previous Mach-O executable",
+                Some(DELTA_READ_FRAME_RESERVE),
+                shared,
+            )
+            .map_err(|e| e.into_cli_error(heap)),
         };
-        let Some(meta) = prev_slots.slot_meta(slot_idx) else {
-            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::MissingSlotMeta });
-        };
-        if !meta.is_user_fn {
-            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
-        }
-        let Some(seen) = seen_slots.get_mut(slot_idx) else {
-            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
-        };
-        if *seen {
-            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
-        }
-        *seen = true;
-        if blaze_export::raw_record_digest(f.record.bytes()) != meta.record_digest {
-            changed.push((f.symbol, f.record));
-        }
+        let _ = scope.join(cx);
+        (bin_res, scan_res)
+    } else {
+        let bin_res = read_existing_output_shared(
+            cx,
+            fs,
+            output_path,
+            "previous Mach-O executable",
+            Some(DELTA_READ_FRAME_RESERVE),
+            shared,
+        )
+        .map_err(|e| e.into_cli_error(heap));
+        let scan_res = scan_delta_changed_functions(program_in.functions, &prev_slots, shared);
+        (bin_res, scan_res)
+    };
+
+    let Some(prev_binary) = prev_binary_res? else {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
+    };
+    if prev_binary.as_slice().is_empty() {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
     }
+    let changed = match scan_res {
+        Ok(changed) => changed,
+        Err(reason) => return Ok(MachoDeltaAttempt::NeedFullLink { reason }),
+    };
 
     let changed_len = changed.len();
     let exceeds_ratio = total_fns >= 64 && changed_len.saturating_mul(4) > total_fns;
@@ -783,44 +1034,49 @@ pub(super) fn try_macho_delta_link<R: ExportRunner>(
     }
 }
 
-/// Marks `output_path` executable (`0o755`) via safe `blaze_sys::posix` calls (`openat` + `fchmod`).
+/// Marks `output_path` executable (`0o755`) via safe `blaze_sys::posix` calls (`openat` + `fchmod`),
+/// returning a `Send`-safe [`OutputIoWorkerError`].
 #[cfg(unix)]
-pub(super) fn chmod_executable(output_path: &str, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
+fn chmod_executable_send(output_path: &str, shared: SharedAlloc<'static>) -> Result<(), OutputIoWorkerError> {
     use blaze_sys::posix::io::{CWD, OpenFlags, openat};
     use blaze_sys::posix::proc::change_mode;
 
     let bytes = output_path.as_bytes();
     let mut buf = [0u8; 4096];
     if bytes.len() >= buf.len() || bytes.contains(&0) {
-        return Err(box_err(
-            ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why: OutputPathIssue::ContainsNulOrTooLong },
-            heap,
-        ));
+        return Err(OutputIoWorkerError::BadOutputPath {
+            path: String::from_str_in(output_path, shared),
+            why: OutputPathIssue::ContainsNulOrTooLong,
+        });
     }
     let Some(dst) = buf.get_mut(..bytes.len()) else {
-        return Err(box_err(
-            ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why: OutputPathIssue::ContainsNulOrTooLong },
-            heap,
-        ));
+        return Err(OutputIoWorkerError::BadOutputPath {
+            path: String::from_str_in(output_path, shared),
+            why: OutputPathIssue::ContainsNulOrTooLong,
+        });
     };
     dst.copy_from_slice(bytes);
     let Some(with_nul) = buf.get(..=bytes.len()) else {
-        return Err(box_err(
-            ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why: OutputPathIssue::ContainsNulOrTooLong },
-            heap,
-        ));
+        return Err(OutputIoWorkerError::BadOutputPath {
+            path: String::from_str_in(output_path, shared),
+            why: OutputPathIssue::ContainsNulOrTooLong,
+        });
     };
     let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(with_nul) else {
-        return Err(box_err(
-            ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why: OutputPathIssue::ContainsNulOrTooLong },
-            heap,
-        ));
+        return Err(OutputIoWorkerError::BadOutputPath {
+            path: String::from_str_in(output_path, shared),
+            why: OutputPathIssue::ContainsNulOrTooLong,
+        });
     };
-    let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).map_err(|errno| {
-        box_err(ExportCliError::Chmod { path: owned_str(output_path, heap.alloc()), errno }, heap)
-    })?;
-    change_mode(fd.fd(), 0o755).map_err(|errno| {
-        box_err(ExportCliError::Chmod { path: owned_str(output_path, heap.alloc()), errno }, heap)
-    })?;
+    let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
+        .map_err(|errno| OutputIoWorkerError::Chmod { path: String::from_str_in(output_path, shared), errno })?;
+    change_mode(fd.fd(), 0o755)
+        .map_err(|errno| OutputIoWorkerError::Chmod { path: String::from_str_in(output_path, shared), errno })?;
     Ok(())
+}
+
+/// Marks `output_path` executable (`0o755`) via safe `blaze_sys::posix` calls (`openat` + `fchmod`).
+#[cfg(unix)]
+pub(super) fn chmod_executable(output_path: &str, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
+    chmod_executable_send(output_path, heap.shared()).map_err(|err| err.into_cli_error(heap))
 }

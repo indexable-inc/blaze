@@ -1136,10 +1136,23 @@ impl<'f> NamesStage<'f> {
         Ok((*key, bytes.as_slice()))
     }
 
-    pub(crate) fn put_semantic_deps(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>) -> Result<u32, CliError> {
+    pub(crate) fn put_semantic_deps(
+        &mut self,
+        cx: &Cx,
+        store: &mut dyn crate::store::Store<'_>,
+        ledger: &mut crate::engine_store::Ledger,
+        stage: blaze_engine::Stage,
+    ) -> Result<u32, CliError> {
         let mut count = 0u32;
         for (key, bytes) in self.semantic_deps_pending.iter() {
-            store.put(cx, *key, bytes.as_slice())?;
+            let put = store.put_record(
+                cx,
+                *key,
+                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                &[bytes.as_slice()],
+                bytes.as_slice(),
+            )?;
+            ledger.put_sidecar(stage, *key, bytes.as_slice(), put);
             self.semantic_deps_keys.push(*key);
             count = count.saturating_add(1);
         }
@@ -2603,12 +2616,12 @@ impl<'a> WorkerAnswer<'a> {
                 let mut made = header.clone_in(frame).map_err(|_| EngineCheckError::Grow { what: work::HELD_REFUSED, had: header.reads.len() })?;
                 crate::names::hand_payload(&mut resolved, &mut made)?;
                 if !d189_extras.is_empty() {
-                    made.extras.records.reserve(d189_extras.len());
+                    made.sidecars.reserve(d189_extras.len());
                     for entry in d189_extras {
-                        made.extras.records.push(entry);
+                        made.sidecars.push(entry);
                     }
-                    made.extras.records.sort_unstable_by_key(|(id, _)| *id);
-                    made.extras.records.dedup_by_key(|(id, _)| *id);
+                    made.sidecars.sort_unstable_by_key(|(id, _)| *id);
+                    made.sidecars.dedup_by_key(|(id, _)| *id);
                 }
                 Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), semantic_deps, cell_masks, reader_blooms })
             }
@@ -4585,6 +4598,9 @@ pub(crate) mod schedule_test {
                     row.wire.extend_from_slice(head.expect("a made record has its worker's header"));
                     row.wire.extend_from_slice(payload);
                     row.extras.extend(record.extras.records.iter().map(|(key, bytes)| (*key, bytes.to_vec())));
+                    row.extras.extend(record.sidecars.iter().map(|(key, bytes)| (*key, bytes.to_vec())));
+                    row.extras.sort_unstable_by_key(|(key, _)| *key);
+                    row.extras.dedup_by_key(|(key, _)| *key);
                 }
                 Err(failure) => row.failure = Some((failure.failure, failure.words.map(str::to_owned))),
             }

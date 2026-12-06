@@ -5,7 +5,7 @@
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_export::{
-    Data, DataPlace, DataWord, MaterializeRecordError, MaterializedRecord, RECORD_MAGIC,
+    Data, DataPlace, DataWord, MaterializeRecordError, MaterializedRecord,
     RecordFunction, RecordView, Tier, TlsRuntime, materialize_record_bytes, read_record,
 };
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
@@ -356,6 +356,9 @@ pub(super) struct AssembledRow<'a> {
     pub(super) func: Option<(CodeSymbol, AssembledRecord<'a>, Tier)>,
     pub(super) datums: Vec<AssembledDatum<'a>, SharedAlloc<'static>>,
     pub(super) sym_name: Option<String<SharedAlloc<'static>>>,
+    /// `true` when a zero-copy `Borrowed` function record already decoded in the worker references
+    /// any TLS target (fused into parallel assemble to eliminate a serial pre-pass; Rule 100).
+    pub(super) touches_tls: bool,
 }
 
 /// `Send`-safe typed error returned from parallel `assemble` workers (Rule 3, Rule 20).
@@ -660,7 +663,22 @@ pub(super) fn assemble_one_row<'a, 'n>(
             func_opt
         }
     };
-    Ok(AssembledRow { func, datums, sym_name })
+    let touches_tls = match func.as_ref() {
+        Some((_, AssembledRecord::Borrowed(view), _)) => code_touches_tls(
+            view,
+            blaze_ladder::symbols::tls_getter_symbol(),
+            blaze_ladder::symbols::tls_desc_symbol(),
+        ),
+        Some((_, AssembledRecord::Materialized(bytes), _)) => read_record(bytes.as_slice()).is_ok_and(|view| {
+            code_touches_tls(
+                &view,
+                blaze_ladder::symbols::tls_getter_symbol(),
+                blaze_ladder::symbols::tls_desc_symbol(),
+            )
+        }),
+        None => false,
+    };
+    Ok(AssembledRow { func, datums, sym_name, touches_tls })
 }
 
 /// Checks whether a `bzcode10` [`RecordView`] references any Rust thread-local symbol
@@ -678,20 +696,6 @@ pub(super) fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descri
     false
 }
 
-/// Checks whether raw stored `bzcode10` code record bytes reference any Rust thread-local symbol.
-fn code_bytes_touches_tls(
-    rec_bytes: &[u8],
-    symbol: CodeSymbol,
-    getter: CodeSymbol,
-    descriptor: CodeSymbol,
-    frame: &Frame,
-    heap: &'static blaze_own::Heap,
-) -> Result<bool, CliError> {
-    let view = read_record(rec_bytes)
-        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-    Ok(code_touches_tls(&view, getter, descriptor))
-}
-
 /// Assembled `RecordsProgramIn` slices produced by [`assemble_export_rows`].
 pub(super) struct AssembledProgram<'p> {
     pub(super) functions: AVec<'static, RecordFunction<'p>>,
@@ -699,84 +703,49 @@ pub(super) struct AssembledProgram<'p> {
     pub(super) data: AVec<'static, Data<'p>>,
     pub(super) tls_count: usize,
     pub(super) tls_runtime: Option<TlsRuntime>,
+    /// Any late-emitted TLS special CAS keys (`program_reached`, `toolchain_made`) discovered
+    /// during fused parallel assembly when no `RowKind::ThreadLocal` row existed in `walk`.
+    pub(super) late_tls_program_roots: AVec<'static, blaze_cas::Key>,
+    pub(super) late_tls_toolchain_roots: AVec<'static, blaze_cas::Key>,
 }
 
-/// Detects whether any walked row or emitted code record references Rust thread-local storage and,
-/// when present, emits the `Special::Getter` and `Special::Ender` runtime records into `codes`.
+/// Emits the `Special::Getter` and `Special::Ender` TLS runtime records into `codes`.
+fn emit_tls_specials_into_codes<D: blaze_core::Driver>(
+    codes: &mut HomeCodeStore<'_, D>,
+    builder: &blaze_ladder::code_records::Builder,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<(CodeKey, CodeKey), CliError> {
+    let getter = make_special(Special::Getter, builder, codes, heap.alloc()).map_err(|why| {
+        box_err(
+            ExportCliError::Special { what: "TLS getter", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
+            heap,
+        )
+    })?;
+    let ender = make_special(Special::Ender, builder, codes, heap.alloc()).map_err(|why| {
+        box_err(
+            ExportCliError::Special { what: "TLS ender", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
+            heap,
+        )
+    })?;
+    Ok((getter.key, ender.key))
+}
+
+/// Fast O(N) zero-CAS-read check for any `RowKind::ThreadLocal` walked row: emits `Special::Getter`
+/// and `Special::Ender` upfront before `checkpoint_export_roots` when present. When no
+/// `RowKind::ThreadLocal` row exists, skips any serial full-program CAS scan and defers
+/// `code_touches_tls` detection into the parallel `assemble_export_rows` pass (Rule 100).
 #[inline(never)]
-pub(super) fn detect_and_emit_tls_specials<D: blaze_core::Driver>(
+pub(super) fn emit_tls_specials_if_row_present<D: blaze_core::Driver>(
     walk: &Walk<'_>,
-    outcomes: &[RowOutcome],
-    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    outcomes_len: usize,
     codes: &mut HomeCodeStore<'_, D>,
     builder: &blaze_ladder::code_records::Builder,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<Option<(CodeKey, CodeKey)>, CliError> {
-    // Fast path: check `RowKind::ThreadLocal` across walked rows first (0 store reads!).
-    let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
-    let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
-    let mut has_tls = (0..outcomes.len()).any(|row| walk.kind(row) == RowKind::ThreadLocal);
-    if !has_tls {
-        for (row, outcome) in outcomes.iter().enumerate() {
-            if walk.kind(row) != RowKind::Instance {
-                continue;
-            }
-            let symbol = walk.symbol(row);
-            let rec_bytes = match outcome {
-                RowOutcome::Keyed(key) => {
-                    let entry_bytes = entry_of(&*codes, *key)
-                        .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
-                    statics::entry_record(entry_bytes)
-                        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                }
-                RowOutcome::Unkeyed(bytes) => statics::entry_record(bytes.as_slice())
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?,
-                RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) => {
-                    return Err(box_err(
-                        ExportCliError::Decode {
-                            symbol: symbol.0,
-                            what: "unemitted LIR-only walk stub",
-                            shown: owned_str("BLZLRS01 stub remained after all-crate LTO", heap.alloc()),
-                        },
-                        heap,
-                    ));
-                }
-                RowOutcome::Lto { record, .. } => record.as_slice(),
-                RowOutcome::LtoCached(cas_key) => {
-                    let rec = lent
-                        .get(cas_key)
-                        .map_err(|why| box_err(ExportCliError::StoreRead { symbol: symbol.0, why }, heap))?
-                        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
-                    let hdr = decode_lto_scc_header(rec.bytes)
-                        .ok_or_else(|| box_err(ExportCliError::Decode { symbol: symbol.0, what: "BLZOLT01 header", shown: owned_str("corrupt BLZOLT01 record", heap.alloc()) }, heap))?;
-                    hdr.record
-                }
-                RowOutcome::UnbuiltStub(bytes) => bytes.as_slice(),
-            };
-            if code_bytes_touches_tls(rec_bytes, symbol, tls_getter_sym, tls_desc_sym, frame, heap)? {
-                has_tls = true;
-                break;
-            }
-        }
-    }
-
-    // Emit TLS getter + ender special records into `codes` before borrowing `&codes` immutably.
-    if has_tls {
-        let getter = make_special(Special::Getter, builder, codes, heap.alloc()).map_err(|why| {
-            box_err(
-                ExportCliError::Special { what: "TLS getter", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        let ender = make_special(Special::Ender, builder, codes, heap.alloc()).map_err(|why| {
-            box_err(
-                ExportCliError::Special { what: "TLS ender", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        Ok(Some((getter.key, ender.key)))
+    if (0..outcomes_len).any(|row| walk.kind(row) == RowKind::ThreadLocal) {
+        Ok(Some(emit_tls_specials_into_codes(codes, builder, frame, heap)?))
     } else {
         Ok(None)
     }
@@ -807,6 +776,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     data: &mut AVec<'static, Data<'p>>,
     seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
     tls_count: &mut usize,
+    detected_tls: &mut bool,
     export_bump: Bump<'p>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
@@ -1009,11 +979,16 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     }
 
     // Fast deterministic linear merge in exact ascending `0..N` order (Rule 25).
+    let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
+    let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
     for (row_idx, slot) in assembled_slots.into_iter().enumerate() {
         let Some(res) = slot else {
             return Err(AssembleWorkerError::Worker("assemble worker missed row").into_cli_error(heap));
         };
         let assembled = res.map_err(|err| err.into_cli_error(heap))?;
+        if assembled.touches_tls {
+            *detected_tls = true;
+        }
         if let Some(name) = assembled.sym_name {
             let sym = inputs_slice.get(row_idx).map_or(CodeSymbol([0; 32]), |i| i.symbol);
             symbol_names.push((sym, export_bump.alloc_str(name.as_str())));
@@ -1023,7 +998,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                 AssembledRecord::Borrowed(v) => v,
                 AssembledRecord::Materialized(bytes) => {
                     let copied: &'p [u8] = export_bump.alloc_slice_copy(bytes.as_slice());
-                    read_record(copied).map_err(|why| {
+                    let view = read_record(copied).map_err(|why| {
                         box_err(
                             ExportCliError::Materialize {
                                 symbol: sym.0,
@@ -1031,7 +1006,11 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                             },
                             heap,
                         )
-                    })?
+                    })?;
+                    if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
+                        *detected_tls = true;
+                    }
+                    view
                 }
             };
             functions.push(RecordFunction { symbol: sym, record: view, tier });
@@ -1075,6 +1054,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
     data: &mut AVec<'static, Data<'p>>,
     seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
     tls_count: &mut usize,
+    detected_tls: &mut bool,
     export_bump: Bump<'p>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
@@ -1086,6 +1066,8 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
         Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(assemble_inputs.len() / 8) });
     let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
         .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+    let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
+    let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
 
     for (row, input) in assemble_inputs.iter().enumerate() {
         if row.is_multiple_of(256) {
@@ -1131,6 +1113,9 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                     heap,
                 )
                 .map_err(|e| box_err(e, heap))?;
+                if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
+                    *detected_tls = true;
+                }
                 functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized });
                 hdr.each_vtable(|vtable_sym, datum_bytes| {
                     push_datum(
@@ -1156,6 +1141,9 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                     heap,
                 )
                 .map_err(|e| box_err(e, heap))?;
+                if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
+                    *detected_tls = true;
+                }
                 functions.push(RecordFunction { symbol, record: view, tier: Tier::Optimized });
                 for (vtable_sym, datum_bytes) in vtable_data.iter() {
                     push_datum(
@@ -1181,6 +1169,9 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                     heap,
                 )
                 .map_err(|e| box_err(e, heap))?;
+                if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
+                    *detected_tls = true;
+                }
                 functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
             }
             AssemblePayload::Entry { entry_bytes } => {
@@ -1198,6 +1189,9 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
                             heap,
                         )
                         .map_err(|e| box_err(e, heap))?;
+                        if !*detected_tls && code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
+                            *detected_tls = true;
+                        }
                         functions.push(RecordFunction { symbol, record: view, tier: Tier::Fast });
                         statics::each_vtable_datum(
                             entry_bytes,
@@ -1297,6 +1291,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
     records: &'n blaze_ladder::front2::source::Records<'n>,
     lent: &'p blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     codes: &'p HomeCodeStore<'_, D>,
+    builder: &blaze_ladder::code_records::Builder,
     outcomes: &'p [RowOutcome],
     tls_keys: Option<(CodeKey, CodeKey)>,
     assemble_began: bstd::clock::Instant,
@@ -1314,6 +1309,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
     let mut seen_data: Set<Target, FixedState, Alloc<'static>> =
         Set::new(SetOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(outcomes.len() / 4) });
     let mut tls_count = 0usize;
+    let mut detected_tls = tls_keys.is_some();
 
     let mut assemble_inputs: AVec<'_, AssembleRowInput<'p>> = Vec::with_capacity_in(outcomes.len(), heap.alloc());
     for (row, outcome) in outcomes.iter().enumerate() {
@@ -1377,6 +1373,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             &mut data,
             &mut seen_data,
             &mut tls_count,
+            &mut detected_tls,
             export_bump,
             frame,
             heap,
@@ -1397,6 +1394,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             &mut data,
             &mut seen_data,
             &mut tls_count,
+            &mut detected_tls,
             export_bump,
             frame,
             heap,
@@ -1405,6 +1403,8 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
     drop(assemble_inputs);
     drop(seen_data);
 
+    let mut late_tls_program_roots: AVec<'static, blaze_cas::Key> = Vec::new_in(heap.alloc());
+    let mut late_tls_toolchain_roots: AVec<'static, blaze_cas::Key> = Vec::new_in(heap.alloc());
     let tls_runtime = match tls_keys {
         Some((getter_key, ender_key)) => {
             let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
@@ -1434,8 +1434,53 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             }
             Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
         }
+        None if detected_tls => {
+            // Fused parallel assemble discovered a function referencing TLS without any
+            // `RowKind::ThreadLocal` row in `walk`: emit the two tiny TLS runtime specials now
+            // into `lent` via a local `HomeCodeStore`, materialize them into `export_bump`, and
+            // hand back their CAS keys for post-link GC rooting.
+            let mut tls_codes = HomeCodeStore::new(lent);
+            let (getter_key, ender_key) = emit_tls_specials_into_codes(&mut tls_codes, builder, frame, heap)?;
+            let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
+            let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
+            let tls_ender_sym = blaze_ladder::tls_index::tls_ender_symbol();
+            for (sym, key, what, sym_name) in [
+                (tls_getter_sym, getter_key, "TLS getter", "__blaze_tls_getter"),
+                (tls_ender_sym, ender_key, "TLS ender", "__blaze_tls_ender"),
+            ] {
+                let entry_bytes = entry_of(&tls_codes, key)
+                    .map_err(|why| box_err(ExportCliError::Store { symbol: sym.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: sym.0 }, heap))?;
+                let rec_bytes = statics::entry_record(entry_bytes)
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: sym.0, what, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                let copied_rec: &'p [u8] = export_bump.alloc_slice_copy(rec_bytes);
+                let view = materialize_positionless(
+                    sym,
+                    copied_rec,
+                    what,
+                    |_, _| Err("TLS runtime record must not carry source positions"),
+                    frame,
+                    export_bump,
+                    heap,
+                )
+                .map_err(|e| box_err(e, heap))?;
+                functions.push(RecordFunction { symbol: sym, record: view, tier: Tier::Fast });
+                symbol_names.push((sym, sym_name));
+            }
+            late_tls_program_roots.extend_from_slice(tls_codes.reached().as_slice());
+            late_tls_toolchain_roots.extend_from_slice(tls_codes.toolchain_made().as_slice());
+            Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
+        }
         None => None,
     };
 
-    Ok(AssembledProgram { functions, symbol_names, data, tls_count, tls_runtime })
+    Ok(AssembledProgram {
+        functions,
+        symbol_names,
+        data,
+        tls_count,
+        tls_runtime,
+        late_tls_program_roots,
+        late_tls_toolchain_roots,
+    })
 }

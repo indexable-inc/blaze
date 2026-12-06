@@ -10504,7 +10504,7 @@ fn outline_copy<'r>(one: &Outlined<'_>, alloc: SharedAlloc<'r>) -> Result<Outlin
     let made = match &one.made {
         Err(why) => Err(*why),
         Ok(record) => {
-            if !record.extras.records.is_empty() {
+            if !record.extras.records.is_empty() || !record.sidecars.is_empty() {
                 return Err(EngineCheckError::MissingEntry { task: one.name, table: Table::FoundServed, key: record.name }.into());
             }
             let mut copy = work::Record::new_in(record.name, alloc);
@@ -12023,8 +12023,9 @@ fn ready_pre_heads<'f, 'r, 'm>(
                 payload,
                 head: crate::engine_store::PutHead::Build(listing),
                 extras: None,
+                sidecars: &[],
             });
-            put_resplit_sidecar(cx, store, name, key, resplit_sidecars)?;
+            put_resplit_sidecar(cx, store, name, key, resplit_sidecars, ledger)?;
         }
         let put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, Stage::Outlines, ledger, mem.alloc())?;
         drop(put);
@@ -12215,6 +12216,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
                 payload,
                 head: crate::engine_store::PutHead::Build(None),
                 extras: None,
+                sidecars: &[],
             });
         }
         let mut put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, Stage::Heads, ledger, mem.alloc())?;
@@ -12629,9 +12631,9 @@ fn ready_put<'m>(
         if matches!(stage, Stage::Bodies | Stage::Lints) && !fresh && crate::store::Store::get(&mut *store, cx, key)?.is_some() {
             continue;
         }
-        put.push(Put { key, name, source: task.planned.source, out, reads, payload, head: crate::engine_store::PutHead::Build(listing), extras: None });
+        put.push(Put { key, name, source: task.planned.source, out, reads, payload, head: crate::engine_store::PutHead::Build(listing), extras: None, sidecars: &[] });
         if stage == Stage::Outlines {
-            put_resplit_sidecar(cx, store, name, key, rq.resplit_sidecars)?;
+            put_resplit_sidecar(cx, store, name, key, rq.resplit_sidecars, &mut *rq.ledger)?;
         }
     }
     let mut put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, stage, &mut *rq.ledger, mem.alloc())?;
@@ -12820,11 +12822,12 @@ fn put_phase<'m>(
             continue;
         }
         marks.push((name, Some((key, out))));
-        // A crate's expansion records, put after its record (engine_store.rs `put_all`).
+        // A crate's expansion records and D189 sidecars, put after its record (engine_store.rs `put_all`).
         let extras = names_record.map(|(_, record)| &record.extras);
-        put.push(Put { key, name, source: task.planned.source, out, reads, payload, head, extras });
+        let sidecars = names_record.map_or(&[][..], |(_, record)| record.sidecars.as_slice());
+        put.push(Put { key, name, source: task.planned.source, out, reads, payload, head, extras, sidecars });
         if phase.stage == Stage::Outlines {
-            put_resplit_sidecar(cx, store, name, key, rq.resplit_sidecars)?;
+            put_resplit_sidecar(cx, store, name, key, rq.resplit_sidecars, &mut *rq.ledger)?;
         }
     }
     // The store borrows the Names workers' headers through the sorted put.
@@ -12833,7 +12836,7 @@ fn put_phase<'m>(
     // The head listings this phase made (engine_heads.rs `Listings`), put with its records.
     put_now += rq.heads.put_listings(cx, &mut *store, &mut *rq.ledger, phase.stage)?;
     if phase.stage == Stage::Names && let Some(stage) = rq.names.as_mut() {
-        put_now += stage.put_semantic_deps(cx, &mut *store)?;
+        put_now += stage.put_semantic_deps(cx, &mut *store, &mut *rq.ledger, phase.stage)?;
         stage.put_finished();
     }
     // The closed dependency heads frozen this phase, put under their keys (lane H9).
@@ -15281,6 +15284,7 @@ fn put_resplit_sidecar<'h>(
     name: Name,
     outline_key: blaze_drive::Key,
     sidecars: &[ResplitSidecarEntry<'h>],
+    ledger: &mut crate::engine_store::Ledger,
 ) -> Result<(), CliError> {
     if sidecars.is_empty() {
         return Ok(());
@@ -15288,7 +15292,16 @@ fn put_resplit_sidecar<'h>(
     if let Ok(at) = sidecars.binary_search_by_key(&name, |(one, _)| *one)
         && let Some((_, bytes)) = sidecars.get(at)
     {
-        store.put_local(cx, resplit_sidecar_key(outline_key), bytes.as_ref())?;
+        let sidecar_key = resplit_sidecar_key(outline_key);
+        let put = crate::store::Store::put_record(
+            store,
+            cx,
+            sidecar_key,
+            blaze_keyed::kind::ReservedTag::Drive.tag(),
+            &[],
+            bytes.as_ref(),
+        )?;
+        ledger.put_sidecar(Stage::Outlines, sidecar_key, bytes.as_ref(), put);
     }
     Ok(())
 }
@@ -16004,51 +16017,46 @@ fn outline_large_file_parallel<'h>(
         blaze_file_items::part_digests::<blaze_file_items::SideBySide>(text.as_bytes(), ranges_slice, digests.as_mut_slice());
     }
 
-    let mut part_outlines: blaze_own::Vec<blaze_file_items::Outline<'_>, &Frame> =
-        blaze_own::Vec::with_capacity_in(ranges.len(), scratch);
-    for r in ranges_slice.iter() {
-        let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end)) else {
-            return (None, None);
-        };
-        let Some(part_text) = text.get(start..end) else {
-            return (None, None);
-        };
-        part_outlines.push(blaze_file_items::outline_item(part_text, edition, erased.handle()));
-    }
-    let assembled = blaze_file_items::Assembled::new(
-        ranges_slice.iter().zip(part_outlines.iter()).map(|(r, out)| (r.start, out)),
-        erased.handle(),
-    );
-    let whole = assembled.to_outline(erased.handle());
+    let whole = blaze_file_items::outline(text, edition, erased.handle());
     let sidecar = if whole.file_attrs().is_empty() && whole.errors().is_empty() {
         let mut meta: blaze_own::Vec<SidecarPart, &Frame> = blaze_own::Vec::with_capacity_in(ranges.len(), scratch);
-        let mut cur_item = 0u32;
+        let items = whole.items();
+        let mut item_cursor = 0usize;
         let mut cur_attr = 0u32;
         let mut ok = true;
-        for ((r, d), part_out) in ranges_slice.iter().zip(digests.iter()).zip(part_outlines.iter()) {
-            let Ok(n_items) = u32::try_from(part_out.items().len()) else { ok = false; break };
-            let mut n_attrs = 0u32;
-            for item in part_out.items() {
-                let Some(next) = u32::try_from(part_out.attrs(item).len()).ok().and_then(|n| n_attrs.checked_add(n)) else {
+        for (r, d) in ranges_slice.iter().zip(digests.iter()) {
+            let Ok(item_start) = u32::try_from(item_cursor) else { ok = false; break };
+            let attr_start = cur_attr;
+            while let Some(item) = items.get(item_cursor) {
+                if item.range.start >= r.end {
+                    break;
+                }
+                if item.range.start < r.start || item.range.end > r.end {
+                    ok = false;
+                    break;
+                }
+                let Some(next) = u32::try_from(whole.attrs(item).len()).ok().and_then(|n| cur_attr.checked_add(n)) else {
                     ok = false;
                     break;
                 };
-                n_attrs = next;
+                cur_attr = next;
+                item_cursor += 1;
             }
-            let (Some(item_end), Some(attr_end)) = (cur_item.checked_add(n_items), cur_attr.checked_add(n_attrs)) else {
-                ok = false;
+            if !ok {
                 break;
-            };
+            }
+            let Ok(item_end) = u32::try_from(item_cursor) else { ok = false; break };
             meta.push(SidecarPart {
                 range: *r,
                 digest: *d,
-                item_start: cur_item,
+                item_start,
                 item_end,
-                attr_start: cur_attr,
-                attr_end,
+                attr_start,
+                attr_end: cur_attr,
             });
-            cur_item = item_end;
-            cur_attr = attr_end;
+        }
+        if item_cursor != items.len() {
+            ok = false;
         }
         if ok {
             let mut names: blaze_own::Vec<blaze_ids::ContentId, &Frame> = blaze_own::Vec::with_capacity_in(whole.items().len(), scratch);
@@ -16144,9 +16152,13 @@ fn outline_one_extra<'h>(
         {
             let plain_rust = blaze_file_items::detect_blaze_extensions(text) == blaze_file_items::Extensions::NONE;
             if text.len() >= HUGE_FILE_RESPLIT_BYTES && plain_rust {
+                // Isolate large-file fast-path scratch allocations from the task's bump frame so
+                // a `None` fallthrough (e.g., `mod foo;` / `include`) or unwind never leaks frame
+                // headroom into `work::outline_file`.
                 if let Some(last) = stored
+                    && let Ok(resplit_frame) = Frame::with_reserve(scratch.reserved(), bstd::mem::Tag::Other)
                     && let Ok(Some((record, sidecar))) = work::unwinding(|| {
-                        try_resplit_outline(want.name, real_path_str, want.edition, edition, flags, raw_source, text, effective_lints, last, scratch, alloc)
+                        try_resplit_outline(want.name, real_path_str, want.edition, edition, flags, raw_source, text, effective_lints, last, &resplit_frame, alloc)
                     })
                 {
                     extra.sidecar = Some((want.name, sidecar));
@@ -16156,9 +16168,11 @@ fn outline_one_extra<'h>(
                         extra,
                     ));
                 }
-                if let Ok((maybe_record, maybe_sidecar)) = work::unwinding(|| {
-                    outline_large_file_parallel(cx, want.name, real_path_str, want.edition, edition, flags, raw_source, text, effective_lints, workers, scratch, alloc)
-                }) {
+                if let Ok(large_frame) = Frame::with_reserve(scratch.reserved(), bstd::mem::Tag::Other)
+                    && let Ok((maybe_record, maybe_sidecar)) = work::unwinding(|| {
+                        outline_large_file_parallel(cx, want.name, real_path_str, want.edition, edition, flags, raw_source, text, effective_lints, workers, &large_frame, alloc)
+                    })
+                {
                     if let Some(sidecar) = maybe_sidecar {
                         extra.sidecar = Some((want.name, sidecar));
                     }
@@ -16488,9 +16502,8 @@ mod r4_tests {
             TestTargetFilter { lib: false, doc: false, tests: &["nonexistent"], bins: &[] },
             &frame,
         )) {
-            crate::CliError::Usage(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
-            crate::CliError::UsageText(msg) => assert!(msg.contains("nonexistent"), "{msg}"),
-            other => panic!("expected Usage/UsageText containing nonexistent, got {other}"),
+            crate::CliError::Program(refused) => assert!(refused.why.contains("nonexistent"), "{refused}"),
+            other => panic!("expected Program(ManifestRefused) containing nonexistent, got {other}"),
         }
 
         let binonly_select = crate::run_package::Select { test_packages: &["binonly"], ..crate::run_package::Select::NONE };
@@ -16501,9 +16514,8 @@ mod r4_tests {
             TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] },
             &frame,
         )) {
-            crate::CliError::Usage(msg) => assert!(msg.contains("--lib"), "{msg}"),
-            crate::CliError::UsageText(msg) => assert!(msg.contains("--lib"), "{msg}"),
-            other => panic!("expected Usage/UsageText containing --lib, got {other}"),
+            crate::CliError::Program(refused) => assert!(refused.why.contains("--lib"), "{refused}"),
+            other => panic!("expected Program(ManifestRefused) containing --lib, got {other}"),
         }
 
         // Checking `--lib` or `--test it_ok` skips `tests/it_broken.rs` (0 errors).
@@ -16537,7 +16549,20 @@ mod r4_tests {
     /// `units::lay` recomputation (Rule 21 control).
     #[test]
     fn unchanged_layout_read_back_skips_units_lay_with_external_path_dep_and_invalidates_on_manifest_edit() {
-        let io = Io::simulated(SimWorld::new(402, Limits::USUAL));
+        const LAYOUT_SPAN: &str = "units: the workspace's layout";
+        let trace_mark = |io: &Io| io.trace(|trace| trace.records().len());
+        let layout_opens_since = |io: &Io, mark: usize| {
+            io.trace(|trace| {
+                let since = trace.records().get(mark..).unwrap_or(&[]);
+                since
+                    .iter()
+                    .filter(|record| matches!(record.kind, bstd::trace::RecordKind::Opened { .. }) && record.span == LAYOUT_SPAN)
+                    .count()
+            })
+        };
+
+        let limits = Limits { trace_most: 1 << 20, ..Limits::USUAL };
+        let io = Io::simulated(SimWorld::new(402, limits));
         let toolchain = install_test_shelf(&io);
         write_file(
             &io,
@@ -16568,25 +16593,29 @@ mod r4_tests {
             "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"ext\",\n]\n\n[[package]]\nname = \"ext\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"pm\"\nversion = \"0.1.0\"\n",
         );
 
+        let cold_mark = trace_mark(&io);
         let (err0, cold) = run_check(&io, toolchain, CheckScope::Whole);
         assert_eq!(err0, 0, "cold check clean");
         assert_eq!(cold.units.discovered, 1);
+        assert!(layout_opens_since(&io, cold_mark) >= 1, "cold check must open units::lay");
 
         // Advance simulated clock so file stamps settle, then edit 1 body in `app/src/lib.rs`.
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
         write_file(&io, "app/src/lib.rs", "pub fn answer() -> u32 { ext::base() + 2 }\n");
+        let edit_mark = trace_mark(&io);
         let (err1, edit) = run_check(&io, toolchain, CheckScope::Whole);
         assert_eq!(err1, 0, "edit check clean");
         assert!(edit.plan.stood, "unchanged layout must keep `stood`");
         assert_eq!(edit.units.read_back, 1, "standing read-back must reuse stored UnitGraph");
+        assert_eq!(layout_opens_since(&io, edit_mark), 0, "unchanged layout must skip units::lay");
         let prof1 = read_profile(&io);
         assert!(prof1.contains("layout (standing read-back)"), "expected standing read-back in profile:\n{prof1}");
-        assert!(!prof1.contains("units: the workspace's layout"), "unchanged layout must skip units::lay:\n{prof1}");
 
         // Scoped `-p app` edit also hits standing read-back without falling back to `units::lay`.
         let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
         write_file(&io, "app/src/lib.rs", "pub fn answer() -> u32 { ext::base() + 3 }\n");
+        let scoped_mark = trace_mark(&io);
         let (err_scoped, scoped_edit) = run_check(
             &io,
             toolchain,
@@ -16595,9 +16624,9 @@ mod r4_tests {
         assert_eq!(err_scoped, 0, "scoped edit check clean");
         assert!(scoped_edit.plan.stood, "scoped unchanged layout must keep `stood`");
         assert_eq!(scoped_edit.units.read_back, 1, "scoped standing read-back must reuse stored UnitGraph");
+        assert_eq!(layout_opens_since(&io, scoped_mark), 0, "scoped unchanged layout must skip units::lay");
         let prof_scoped = read_profile(&io);
         assert!(prof_scoped.contains("layout (standing read-back)"), "expected scoped standing read-back:\n{prof_scoped}");
-        assert!(!prof_scoped.contains("units: the workspace's layout"), "scoped unchanged layout must skip units::lay:\n{prof_scoped}");
 
         // Rule 21 invalidation control: editing `vendor/ext/Cargo.toml` must invalidate `stood`
         // and force full `units::lay`.
@@ -16607,11 +16636,14 @@ mod r4_tests {
             "vendor/ext/Cargo.toml",
             "# edited manifest\n[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
+        let manifest_mark = trace_mark(&io);
         let (err2, manifest_edit) = run_check(&io, toolchain, CheckScope::Whole);
         assert_eq!(err2, 0, "manifest edit check clean");
         assert!(!manifest_edit.plan.stood, "manifest edit must invalidate `stood`");
+        assert!(layout_opens_since(&io, manifest_mark) >= 1, "manifest edit must re-run units::lay");
+        assert_eq!(io.trace(|trace| trace.dropped()), 0, "trace must not drop spans");
         let prof2 = read_profile(&io);
-        assert!(prof2.contains("units: the workspace's layout"), "manifest edit must re-run units::lay:\n{prof2}");
+        assert!(prof2.contains(LAYOUT_SPAN), "manifest edit must record units::lay in profile:\n{prof2}");
     }
 }
 

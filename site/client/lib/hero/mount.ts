@@ -1,0 +1,683 @@
+/**
+ * "First fire" on the page: `mount(figure)` finds `canvas.print-live` in the home page's `<figure class="print">`,
+ * builds the model, and draws it over the still for as long as the figure is on screen and the tab is showing.
+ *
+ * The picture is pixel art: the scene is drawn small (one art pixel is `artPx` device pixels a side) and enlarged
+ * without filtering. The camera sits on the art-pixel grid and moves in whole pixels (a slow drift, and a slide after
+ * the pointer), so what stands still stays still; the robot, the fox and the machine's parts move at `FPS` steps a
+ * second, like a game's sprites, while the wind, the fire and the air run smoothly, every frame.
+ *
+ * The live picture shows the same view as the still: the still is one of two fixed frames (`FRAMES`: the wide one and
+ * the phone one, whichever the `<picture>` chose), and the camera here is worked out from where the browser put that
+ * frame in the figure (its box, `object-fit`, `object-position`).
+ *
+ * `still` and `bench` are for scripts/hero-shot.ts: one frame at a given time and size, and the frame time.
+ */
+import { type Frame, type View, cameraAxes, Engine } from './engine';
+import { type V3, add, clamp, mulS } from './math';
+import { heroEar } from './ear';
+import { buildModel } from './scene';
+import { type Env, type Spell, CLOUD_PACE, ambient, envAt, weatherAt } from './sky';
+import { type Input, CLICKS, REST, STILL_TIME, at, canStart, holdFire } from './story';
+import { inWater, leafDump } from './water';
+import { DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT } from './world';
+
+const YAW = Math.PI / 4;
+/** 30 degrees down: lines along the ground's axes climb one pixel for every two across. */
+const PITCH = Math.PI / 6;
+/** Steps a second for everything on bones. */
+const FPS = 12;
+
+/**
+ * The two frames the stills are rendered in. `aspect` is width over height; `halfH` is how many metres of the world
+ * the frame shows from its middle to its top; `look` is the frame's middle, in metres to the right and up of the
+ * world's origin as the camera sees it; `art` is how many of the still's pixels make one art pixel.
+ */
+export const FRAMES = {
+	// (`quiet`: where the page's words lie, engine.ts View.quiet: the right of the wide picture from about 57% of its width, the top of the tall one.)
+	wide: { aspect: 2400 / 1350, halfH: 4.6, look: [1.5, 2.45] as [number, number], w: 2400, h: 1350, art: 2, quiet: [1, 0, 0.46, 0.6] as [number, number, number, number] },
+	phone: { aspect: 1200 / 1500, halfH: 4.0, look: [0.1, 2.3] as [number, number], w: 1200, h: 1500, art: 3, quiet: [0, -1, -0.4, -0.24] as [number, number, number, number] },
+} as const;
+export type FrameName = keyof typeof FRAMES;
+
+/** Where a frame sits in the canvas, in CSS pixels of the canvas's own box. */
+type Rect = { left: number; top: number; width: number; height: number };
+type Shot = View & { upp: number; internal: [number, number] };
+
+/**
+ * The camera for a canvas of `cw` x `ch` CSS pixels in which the frame `name` occupies `rect`. `px` is the side of an
+ * art pixel in CSS pixels, `artPx` in device pixels. `pan` moves the view, in art pixels and parts of one: the whole
+ * art pixels move the camera (so the scene is always drawn on the world's art-pixel grid and nothing shimmers), and
+ * the rest slides the finished picture by whole device pixels when it is enlarged (`present`). The scene is drawn an
+ * art pixel wider and taller than the canvas needs, so the slide never shows an edge.
+ */
+function viewFor(name: FrameName, cw: number, ch: number, rect: Rect, px: number, artPx: number, pan: [number, number]): Shot {
+	const f = FRAMES[name];
+	const upp = (2 * f.halfH) / rect.height;
+	const iw = Math.max(2, Math.ceil(cw / px - 1e-6)) + 1;
+	const ih = Math.max(2, Math.ceil(ch / px - 1e-6)) + 1;
+	// The art image starts at the canvas's top left corner and may run a part of a pixel past its right and bottom.
+	const dx = (iw * px) / 2 - (rect.left + rect.width / 2);
+	const dy = (ih * px) / 2 - (rect.top + rect.height / 2);
+	const u = upp * px;
+	// Rightwards the camera stands at the art pixel at or left of where it is asked to be, upwards at or above: what
+	// is left over slides the picture left and up, never the other way, so the spare column and row are enough.
+	const ia = Math.round((f.look[0] + dx * upp) / u) + Math.floor(pan[0]);
+	const ib = Math.round((f.look[1] - dy * upp) / u) + Math.ceil(pan[1]);
+	const slide: [number, number] = [Math.round((pan[0] - Math.floor(pan[0])) * artPx), Math.round((Math.ceil(pan[1]) - pan[1]) * artPx)];
+	const mod4 = (n: number) => ((n % 4) + 4) % 4;
+	const { right, up } = cameraAxes(YAW, PITCH);
+	return { centre: add(mulS(right, ia * u), mulS(up, ib * u)), halfH: (u * ih) / 2, yaw: YAW, pitch: PITCH, shadow: [artPx, slide[0], slide[1], 0], grid: [mod4(ia), mod4(-ib)], upp, internal: [iw, ih], quiet: rect.width > cw * 1.2 ? undefined : f.quiet };
+}
+
+/** The view's slow drift and its lean after the pointer, in art pixels (and parts of one: viewFor makes it a glide). */
+const driftAt = (since: number, px: number, py: number): [number, number] => [px * 5 + 3 * Math.sin(since * 0.11), -py * 3 + 2 * Math.sin(since * 0.07)];
+
+const fullRect = (w: number, h: number): Rect => ({ left: 0, top: 0, width: w, height: h });
+
+/** Where the browser drew the still inside the figure, relative to the canvas: from the image's box and object-fit. */
+function stillRect(img: HTMLImageElement, canvas: HTMLCanvasElement, name: FrameName): Rect {
+	const f = FRAMES[name];
+	const ib = img.getBoundingClientRect();
+	const cb = canvas.getBoundingClientRect();
+	const cs = getComputedStyle(img);
+	const fit = cs.objectFit;
+	let h = ib.height;
+	let w = ib.width;
+	if (fit === 'cover') h = Math.max(ib.height, ib.width / f.aspect);
+	else if (fit !== 'fill') h = Math.min(ib.height, ib.width / f.aspect);
+	if (fit !== 'fill') w = h * f.aspect;
+	const pos = cs.objectPosition.split(' ');
+	const frac = (s: string | undefined) => (s && s.endsWith('%') ? parseFloat(s) / 100 : 0.5);
+	const left = ib.left - cb.left + (ib.width - w) * frac(pos[0]);
+	const top = ib.top - cb.top + (ib.height - h) * frac(pos[1]);
+	return { left, top, width: w, height: h };
+}
+
+/** The side of an art pixel in device pixels: about a pixel and a half of the page on a desk, one on a phone. */
+const artPxFor = (dpr: number, phone: boolean) => Math.max(2, Math.round(dpr * (phone ? 1 : 1.5)));
+
+export type Handle = { stop(): void };
+
+/** What can be pointed at and pressed: its middle and its half-sizes along x, y and z. */
+type Spot = { who: 'terminal' | 'fox' | 'robot' | 'firebox' | 'dial'; at: V3; half: V3 };
+/**
+ * Where those things are now: the terminal and the firebox stand still; the robot's and the fox's middles are the
+ * story's to say (`CLICKS`, which it keeps at where they stand).
+ */
+/**
+ * Rings where the robot or the fox stands or walks in standing water (the mirror breaks under them): from each a
+ * ring every 0.45 s, strong when it moves and faint when it stands. `Frame.rings` holds six; these use four.
+ */
+const WADE = 0.45;
+const waded: Record<string, { x: number; z: number; t: number; speed: number }> = {};
+function wade(frame: Frame, t: number, pool: number) {
+	const rings: [number, number, number, number][] = [];
+	for (const c of CLICKS) {
+		if (c.who === 'terminal') continue;
+		const [x, , z] = c.at;
+		const was = waded[c.who];
+		const dt = was ? t - was.t : 0;
+		const speed = was && dt > 0.001 && dt < 0.5 ? Math.hypot(x - was.x, z - was.z) / dt : was && dt === 0 ? was.speed : 0;
+		waded[c.who] = { x, z, t, speed };
+		if (!inWater(x, z, pool)) continue;
+		const k = Math.floor(t / WADE);
+		const strength = Math.min(1, 0.12 + speed * 1.6);
+		for (let j = 0; j < 2; j++) rings.push([x, z, (k - j) * WADE, strength]);
+	}
+	frame.rings = rings;
+	// (And where the two stand, for the shadows they throw in the firebox's light.)
+	const of = (who: 'robot' | 'fox') => CLICKS.find((c) => c.who === who)?.at;
+	const r = of('robot');
+	const f = of('fox');
+	frame.walkers = [r ? [r[0], r[2], 0.3, FLOOR + 1.15] : [0, 0, 0, -100], f ? [f[0], f[2], 0.2, FLOOR + 0.5] : [0, 0, 0, -100]];
+}
+function spots(): Spot[] {
+	const of = (who: 'robot' | 'fox', rest: V3): V3 => CLICKS.find((c) => c.who === who)?.at ?? rest;
+	return [
+		{ who: 'robot', at: of('robot', [ROBOT[0], FLOOR + 0.7, ROBOT[2]]), half: [0.46, 0.78, 0.46] },
+		{ who: 'fox', at: of('fox', [FOX[0], FLOOR + 0.4, FOX[2]]), half: [0.5, 0.52, 0.5] },
+		{ who: 'terminal', at: [DESK[0], FLOOR + 0.83, DESK[2] - 0.14], half: [0.39, 0.39, 0.27] },
+		{ who: 'firebox', at: [PLACES.door[0], PLACES.door[1] + 0.12, PLACES.door[2] - 0.075], half: [0.84, 0.84, 0.045] },
+		// The day dial: one of the firebox's gauges, whose needle tells the hour. To look at, not to press.
+		{ who: 'dial', at: PLACES.needles[DAY_DIAL], half: [0.24, 0.24, 0.09] },
+	];
+}
+/**
+ * The lamps' and fires' light, eased on the smooth clock toward what the story's last step asked for: a jump in a
+ * light's strength flips the dither over everything it reaches, twelve times a second if it follows the steps.
+ * `aim` after each new step, `ease` before each frame drawn.
+ */
+function calmer() {
+	const held: number[] = [];
+	const want: number[] = [];
+	return {
+		aim(f: Frame) {
+			for (let i = 0; i < 12; i++) for (let c = 0; c < 3; c++) want[i * 3 + c] = f.lights[i]?.col[c] ?? 0;
+		},
+		ease(f: Frame, dt: number) {
+			const k = 1 - Math.exp(-dt * 7);
+			for (let i = 0; i < 12; i++) {
+				const L = f.lights[i];
+				for (let c = 0; c < 3; c++) {
+					const j = i * 3 + c;
+					held[j] = held[j] === undefined ? want[j] : held[j] + (want[j] - held[j]) * k;
+					if (L) L.col[c] = held[j];
+				}
+			}
+		},
+	};
+}
+
+export function mount(figure: HTMLElement): Handle {
+	const canvas = figure.querySelector<HTMLCanvasElement>('canvas.print-live');
+	const img = figure.querySelector<HTMLImageElement>('.print-still img, img');
+	let stopped = false;
+	let cleanup = () => {};
+	if (!canvas) return { stop() {} };
+	const phone = img?.currentSrc ? /phone/.test(img.currentSrc) : matchMedia('(max-width: 700px)').matches;
+	const name: FrameName = phone ? 'phone' : 'wide';
+
+	void (async () => {
+		// The model is a few hundred thousand vertices made in script: let the page paint first.
+		await new Promise((r) => setTimeout(r, 0));
+		if (stopped) return;
+		const model = buildModel(phone);
+		const engine = await Engine.create(canvas, model);
+		if (typeof engine === 'string' || stopped) {
+			if (typeof engine !== 'string') engine.destroy();
+			return;
+		}
+		const input: Input = { ...REST, poked: [-1e9, -1e9] };
+		// The scene's sound (ear.ts): off until a click or the speaker button; it hears each drawn frame.
+		const ear = heroEar(figure);
+		let frame: Frame | null = null;
+		let cw = 1;
+		let ch = 1;
+		let px = 1;
+		let artPx = 2;
+		let rect: Rect = fullRect(1, 1);
+		let dirty = true;
+		const size = () => {
+			const cb = canvas.getBoundingClientRect();
+			cw = Math.max(1, cb.width);
+			ch = Math.max(1, cb.height);
+			const dpr = Math.min(window.devicePixelRatio || 1, 3);
+			const w = Math.max(1, Math.round(cw * dpr));
+			const h = Math.max(1, Math.round(ch * dpr));
+			if (canvas.width !== w) canvas.width = w;
+			if (canvas.height !== h) canvas.height = h;
+			artPx = artPxFor(dpr, phone);
+			px = (artPx * cw) / w;
+			rect = img && img.getBoundingClientRect().width > 0 ? stillRect(img, canvas, name) : fullRect(cw, ch);
+			dirty = true;
+		};
+		size();
+		const ro = new ResizeObserver(size);
+		ro.observe(figure);
+
+		// The pointer: where it is over the picture (-1..1), eased, and where it touches the ground.
+		const target = { x: 0, y: 0, on: false };
+		const eased = { x: 0, y: 0, push: 0 };
+		let pan: [number, number] = [0, 0];
+		let view = viewFor(name, cw, ch, rect, px, artPx, pan);
+		const toWorld = (x: number, y: number, height: number): V3 => {
+			const { right, up, fwd } = cameraAxes(view.yaw, view.pitch);
+			const mx = (view.internal[0] * px) / 2;
+			const my = (view.internal[1] * px) / 2;
+			const p = add(view.centre, add(mulS(right, (x - mx) * view.upp), mulS(up, -(y - my) * view.upp)));
+			return add(p, mulS(fwd, (height - p[1]) / fwd[1]));
+		};
+		// The thing under a point of the canvas: the first whose box the ray from the eye passes through.
+		const pressable = (x: number, y: number): Spot | undefined =>
+			spots().find((c) => {
+				const s = toWorld(x, y, c.at[1]);
+				return Math.abs(s[0] - c.at[0]) < c.half[0] + 0.12 && Math.abs(s[2] - c.at[2]) < Math.max(c.half[2], 0.3) + 0.12;
+			});
+		let over: Spot['who'] | null = null;
+		const calm = calmer();
+		const onMove = (e: PointerEvent) => {
+			const cb = canvas.getBoundingClientRect();
+			target.x = clamp(((e.clientX - cb.left) / cb.width) * 2 - 1, -1, 1);
+			target.y = clamp(((e.clientY - cb.top) / cb.height) * 2 - 1, -1, 1);
+			target.on = true;
+			input.pointer = toWorld(e.clientX - cb.left, e.clientY - cb.top, 0.3);
+			over = pressable(e.clientX - cb.left, e.clientY - cb.top)?.who ?? null;
+			figure.style.cursor = over ? 'pointer' : '';
+		};
+		const onLeave = () => {
+			over = null;
+			target.on = false;
+			target.x = 0;
+			target.y = 0;
+		};
+		// The live picture starts at the moment the still shows, so nothing changes when it takes over.
+		let clock = STILL_TIME;
+		// For looking at another hour (scripts, by hand): `?hero-t=29` starts the clock there.
+		const asked = new URLSearchParams(location.search);
+		const from = Number(asked.get('hero-t'));
+		if (Number.isFinite(from) && from > 0) clock = from;
+		// This visit's weather: fair at the start (as the still is), then whatever its seed brings.
+		// `?hero-weather=rain|drizzle|storm|clearing|fog|clear` holds one weather; `?hero-seed=7` picks the seed.
+		// `?hero-fire=1` keeps the firebox lit at any hour (`?hero-weather=rain&hero-t=44&hero-fire=1`: the fire in the water).
+		// `?hero-age=30` says the visit is already that many seconds old (a seed's first shower starts at 36).
+		const held = asked.get('hero-weather');
+		const spell: Spell = {
+			seed: Number(asked.get('hero-seed')) || Math.floor(Math.random() * 1e6),
+			origin: clock - (Number(asked.get('hero-age')) || 0),
+			...(held === 'rain' || held === 'drizzle' || held === 'storm' || held === 'clearing' || held === 'fog' || held === 'clear' ? { force: held } : {}),
+		};
+		holdFire(asked.get('hero-fire') === '1');
+		let cloudTravel = clock * CLOUD_PACE;
+		const start = clock;
+		const onClick = (e: MouseEvent) => {
+			const cb = canvas.getBoundingClientRect();
+			const hit = pressable(e.clientX - cb.left, e.clientY - cb.top);
+			if (!hit) {
+				// A press on open ground: the fox goes to see what is there (behave.ts `investigate`).
+				const g = toWorld(e.clientX - cb.left, e.clientY - cb.top, FLOOR);
+				input.sent = [g[0], g[2], clock];
+				return;
+			}
+			if (hit.who === 'dial') return;
+			ear.press(hit.who, hit.at);
+			// The terminal, the firebox and the fox start the fire; the fox and the robot jump when poked.
+			if (hit.who !== 'robot' && canStart(clock, input.pressed)) input.pressed = clock - 1.3;
+			if (hit.who === 'fox') input.poked = [clock, input.poked[1]];
+			if (hit.who === 'robot') input.poked = [input.poked[0], clock];
+		};
+		figure.addEventListener('pointermove', onMove);
+		figure.addEventListener('pointerleave', onLeave);
+		figure.addEventListener('click', onClick);
+		// The page's Copy button (`hero-copy`, dispatched on the figure): the robot types the line and lights the fire (behave.ts `copied`).
+		const onCopy = () => {
+			input.copied = clock;
+		};
+		figure.addEventListener('hero-copy', onCopy);
+
+		let seen = true;
+		const io = new IntersectionObserver((es) => {
+			for (const e of es) seen = e.isIntersecting;
+			kick();
+		});
+		io.observe(figure);
+		const onVis = () => kick();
+		document.addEventListener('visibilitychange', onVis);
+
+		let raf = 0;
+		let last = 0;
+		let live = false;
+		let step = -1;
+		// The scene's light, told to the page: `--scene-light` (0..1: how bright the sky's and sun's light is; low at
+		// night and in a storm, up for a moment in a flash) and `--scene-warm` (0..1: how much firelight there is), on
+		// the nearest `.hero` (or the figure). Written a few times a second and only on a step one can see; a flash
+		// is written at once.
+		const told = { on: (figure.closest('.hero') as HTMLElement | null) ?? figure, light: -1, warm: -1, at: -1 };
+		const tell = (env: Env, f: Frame) => {
+			const lum = (c: V3) => 0.25 * c[0] + 0.6 * c[1] + 0.15 * c[2];
+			const light = Math.round(Math.min(1, (lum(env.up) + 0.45 * lum(env.sunCol)) / 0.88) ** 0.6 * 50) / 50;
+			const warm = Math.round(Math.min(1, Math.max(0, (f.lights[0]?.col[0] ?? 0) / 3.4)) * 50) / 50;
+			const jump = Math.abs(light - told.light) >= 0.1;
+			if (!jump && clock - told.at < 0.25) return;
+			if (light === told.light && warm === told.warm) return;
+			told.at = clock;
+			if (light !== told.light) told.on.style.setProperty('--scene-light', String((told.light = light)));
+			if (warm !== told.warm) told.on.style.setProperty('--scene-warm', String((told.warm = warm)));
+		};
+		const tick = (now: number) => {
+			raf = 0;
+			if (stopped || engine.lost) return;
+			if (!seen || document.visibilityState !== 'visible') {
+				last = 0;
+				return;
+			}
+			const dt = last ? Math.min(0.1, (now - last) / 1000) : 0;
+			last = now;
+			clock += dt;
+			const k = 1 - Math.exp(-dt * 3.2);
+			eased.x += (target.x - eased.x) * k;
+			eased.y += (target.y - eased.y) * k;
+			eased.push += ((target.on ? 0.55 : 0) - eased.push) * k;
+			input.push = eased.push;
+			// The view breathes: a slow drift of a few whole pixels, and a slide after the pointer.
+			const since = clock - start;
+			pan = driftAt(since, eased.x, eased.y);
+			// The sprites move in steps, like a game's; the wind, the fire and the air run on the smooth clock.
+			const s = Math.floor(clock * FPS);
+			if (s !== step || dirty || !frame) {
+				step = s;
+				dirty = false;
+				// The story reads the weather of its step from its input.
+				Object.assign(input, { weather: weatherAt(s / FPS, spell) });
+				frame = at(s / FPS, input);
+				calm.aim(frame);
+			}
+			calm.ease(frame, dt);
+			frame.time = clock;
+			ambient(frame, clock);
+			const weather = weatherAt(clock, spell);
+			wade(frame, clock, weather.pool);
+			frame.weather = weather;
+			const env: Env = envAt(clock, weather);
+			cloudTravel += dt * CLOUD_PACE * (0.4 + 0.6 * weather.wind * weather.wind);
+			env.cloudTravel = cloudTravel;
+			const held = over && spots().find((c) => c.who === over);
+			if (held) env.hover = { at: held.at, half: held.half };
+			view = viewFor(name, cw, ch, rect, px, artPx, pan);
+			engine.render(view, frame, env, view.internal);
+			tell(env, frame);
+			ear.hear(frame, input, view, step / FPS);
+			if (!live) {
+				live = true;
+				void engine.done().then(() => requestAnimationFrame(() => !stopped && figure.setAttribute('data-live', '')));
+			}
+			raf = requestAnimationFrame(tick);
+		};
+		const kick = () => {
+			if (!raf && !stopped) raf = requestAnimationFrame(tick);
+		};
+		kick();
+		cleanup = () => {
+			cancelAnimationFrame(raf);
+			ro.disconnect();
+			io.disconnect();
+			document.removeEventListener('visibilitychange', onVis);
+			figure.removeEventListener('pointermove', onMove);
+			figure.removeEventListener('pointerleave', onLeave);
+			figure.removeEventListener('click', onClick);
+			figure.removeEventListener('hero-copy', onCopy);
+			figure.style.cursor = '';
+			figure.removeAttribute('data-live');
+			ear.stop();
+			engine.destroy();
+		};
+		if (stopped) cleanup();
+	})();
+
+	return {
+		stop() {
+			stopped = true;
+			cleanup();
+		},
+	};
+}
+
+export type StillOpts = {
+	phone: boolean;
+	/** The second of the loop; `STILL_TIME` when left out. */
+	time?: number;
+	/** The picture's size in pixels; the canvas is set to it. */
+	width: number;
+	height: number;
+	/** Look closer: the frame point (0..1 from its left and top) to centre on, and how many times larger. */
+	zoom?: [number, number, number];
+	/** Centre the closer look on the fox or the robot, where it is at `time`, instead of on `zoom`'s point. */
+	follow?: 'fox' | 'robot';
+	/** Centre `zoom`'s look on this point of the world (x, y, z). */
+	at?: V3;
+	/** Draw the water's mirror image in the phone's frame too. */
+	mirror?: boolean;
+	/** Leave the robot and the fox out (their bones are made nothing): to judge the place without them. */
+	noWalkers?: boolean;
+	/** Keep the firebox lit at this second whatever the hour (story.ts `holdFire`). */
+	fire?: boolean;
+	/** The side of an art pixel in the picture's pixels; the frame's own when left out. */
+	art?: number;
+	/** Draw the line round this thing, as when the pointer is over it. */
+	hover?: 'terminal' | 'fox' | 'robot' | 'firebox' | 'dial';
+	/** Hold this weather (sky.ts `Spell.force`); fair when left out. */
+	weather?: Spell['force'];
+};
+
+/** One frame of the story, drawn into `canvas`. Resolves when it is issued, or with why not. */
+export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<string | null> {
+	canvas.width = o.width;
+	canvas.height = o.height;
+	// (A still may ask for the mirror image even in the phone's frame: it is drawn once, so its cost is nothing.)
+	const model = buildModel(o.phone);
+	if (o.mirror) model.mirror = true;
+	const engine = await Engine.create(canvas, model);
+	if (typeof engine === 'string') return engine;
+	const name: FrameName = o.phone ? 'phone' : 'wide';
+	let rect = fullRect(o.width, o.height);
+	if (o.zoom) {
+		let [u, v, k] = o.zoom;
+		if (o.follow || o.at) {
+			// Where that one is in the whole frame: the story is stepped to the second first, which places it.
+			const t = o.time ?? STILL_TIME;
+			at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }) });
+			const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
+			const whole = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
+			const { right, up } = cameraAxes(whole.yaw, whole.pitch);
+			const aim = o.at ?? spots().find((c) => c.who === o.follow)?.at;
+			if (aim) {
+				const d: V3 = [aim[0] - whole.centre[0], aim[1] - whole.centre[1], aim[2] - whole.centre[2]];
+				u = 0.5 + (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / whole.upp / o.width;
+				v = 0.5 - (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / whole.upp / o.height;
+			}
+		}
+		rect = { left: o.width / 2 - u * o.width * k, top: o.height / 2 - v * o.height * k, width: o.width * k, height: o.height * k };
+	}
+	const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
+	const view = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
+	const t = o.time ?? STILL_TIME;
+	holdFire(!!o.fire);
+	// (The two who live here are told the weather too: in a still of rain they have gone for shelter.)
+	const weather = weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' });
+	const f = at(Math.round(t * FPS) / FPS, { ...REST, weather });
+	f.time = t;
+	ambient(f, t);
+	wade(f, t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }).pool);
+	if (o.noWalkers) {
+		// (The animator's bones: 1..11 and 26..47. The world's own are 24 and 25.)
+		for (let i = 1; i < f.bones.length; i++) if (i <= 11 || i >= 26) f.bones[i] = f.bones[i].map(() => 0) as typeof f.bones[number];
+		f.rings = [];
+	}
+	const env = envAt(t, weather);
+	if (o.hover) env.hover = spots().find((c) => c.who === o.hover) ?? null;
+	engine.render(view, f, env, view.internal);
+	stillEngine = engine;
+	return null;
+}
+let stillEngine: Engine | null = null;
+/** After `still`: waits for the GPU, then frees it. */
+export async function stillDone(): Promise<void> {
+	await stillEngine?.done();
+	stillEngine?.destroy();
+	stillEngine = null;
+}
+
+/** What `burst` counts in one part of the picture, a number per frame after the first. */
+export type BurstPart = {
+	/** Pixels that differ from the frame before, per thousand. */
+	changed: number[];
+	/** Pixels that went A, B, A over three frames (a thing shaking between two places), per thousand. */
+	flips: number[];
+	/** The mean brightness, 0..255: a shadow crossing the part moves it one way. */
+	lum: number[];
+};
+/**
+ * Draws `n` frames `1 / fps` apart from second `from`, as the page would in a row, and counts what changes from frame
+ * to frame in each of `parts` (left, top, right, bottom as shares of the picture). Leaves `canvas` holding a map of
+ * where pixels flipped back and forth (white: on most frames). The check that nothing buzzes and shadows move evenly.
+ */
+export async function burst(
+	canvas: HTMLCanvasElement,
+	o: StillOpts & { from: number; n: number; fps: number; parts: Record<string, [number, number, number, number]>; drift?: number; still?: [number, number, number, number]; pan?: boolean; resize?: boolean },
+): Promise<string | (Record<string, BurstPart> & { shift?: BurstPart & { moved: [number, number][]; resizedAt?: number } })> {
+	const gl = document.createElement('canvas');
+	gl.width = o.width;
+	gl.height = o.height;
+	const engine = await Engine.create(gl, buildModel(o.phone));
+	if (typeof engine === 'string') return engine;
+	const name: FrameName = o.phone ? 'phone' : 'wide';
+	const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
+	let view = viewFor(name, o.width, o.height, fullRect(o.width, o.height), art, art, [0, 0]);
+	// With `drift` the view moves as the page's does (that many times as fast), and `still`, a part that holds still
+	// in the world (the cabinets), is followed: `moved` is how far it went from each frame to the next, in pixels.
+	const moved: [number, number][] = [];
+	const lean = [0, 0];
+	let size: [number, number] = [o.width, o.height];
+	let resizedAt: number | undefined;
+	canvas.width = o.width;
+	canvas.height = o.height;
+	const c2 = canvas.getContext('2d', { willReadFrequently: true });
+	if (!c2) return 'no 2d canvas';
+	const px = o.width * o.height;
+	let a: Uint32Array | null = null;
+	let b: Uint32Array | null = null;
+	const heat = new Uint16Array(px);
+	const out: Record<string, BurstPart> = {};
+	for (const k of Object.keys(o.parts)) out[k] = { changed: [], flips: [], lum: [] };
+	const calm = calmer();
+	let step = -1;
+	let f: Frame | null = null;
+	for (let i = 0; i < o.n; i++) {
+		const t = o.from + i / o.fps;
+		const s = Math.floor(t * FPS + 1e-6);
+		if (s !== step || !f) {
+			step = s;
+			f = at(s / FPS, { ...REST, weather: weatherAt(s / FPS, { seed: 1, origin: 0, force: o.weather ?? 'clear' }) });
+			calm.aim(f);
+		}
+		calm.ease(f, 1 / o.fps);
+		f.time = t;
+		ambient(f, t);
+		wade(f, t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }).pool);
+		// `pan`: the pointer goes to one corner of the picture, then the far one, then leaves, eased as the page eases
+		// it. `resize`: halfway, the canvas gets smaller, as when the window does (that one frame the picture is laid
+		// out anew: `resizedAt` names its pair, which is not a glide and not counted as one).
+		const since = i / o.fps;
+		const target = !o.pan ? [0, 0] : since >= 1 && since < 4 ? [0.9, -0.7] : since >= 4 && since < 7 ? [-0.8, 0.6] : [0, 0];
+		const ek = 1 - Math.exp(-3.2 / o.fps);
+		lean[0] += (target[0] - lean[0]) * ek;
+		lean[1] += (target[1] - lean[1]) * ek;
+		if (o.resize && i === Math.floor(o.n / 2)) {
+			size = [o.width - 38, o.height - 22];
+			gl.width = size[0];
+			gl.height = size[1];
+			resizedAt = moved.length;
+		}
+		if (o.drift || o.resize) view = viewFor(name, size[0], size[1], fullRect(size[0], size[1]), art, art, o.drift ? driftAt(since * o.drift, lean[0], lean[1]) : [0, 0]);
+		engine.render(view, f, envAt(t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' })), view.internal);
+		// The canvas holds the frame only until it is presented: copy it now.
+		c2.drawImage(gl, 0, 0);
+		const cur = new Uint32Array(c2.getImageData(0, 0, o.width, o.height).data.buffer);
+		if (b && o.still) {
+			// The shift of the still part that leaves the fewest pixels different.
+			const [l, tp, r, bt] = o.still.map((v, k) => Math.floor(v * (k % 2 ? o.height : o.width)));
+			let best: [number, number] = [0, 0];
+			let least = Infinity;
+			for (let dy = -5; dy <= 5; dy++) {
+				for (let dx = -5; dx <= 5; dx++) {
+					let diff = 0;
+					for (let y = tp; y < bt; y += 2) for (let x = l; x < r; x += 2) if (cur[y * o.width + x] !== b[(y + dy) * o.width + x + dx]) diff++;
+					if (diff < least || (diff === least && Math.abs(dx) + Math.abs(dy) < Math.abs(best[0]) + Math.abs(best[1]))) {
+						least = diff;
+						best = [dx, dy];
+					}
+				}
+			}
+			moved.push(best);
+		}
+		for (const [k, [l, tp, r, bt]] of Object.entries(o.parts)) {
+			let changed = 0;
+			let flips = 0;
+			let lum = 0;
+			let count = 0;
+			for (let y = Math.floor(tp * o.height); y < Math.floor(bt * o.height); y++) {
+				for (let x = Math.floor(l * o.width); x < Math.floor(r * o.width); x++) {
+					const j = y * o.width + x;
+					const v = cur[j];
+					count++;
+					lum += ((v & 255) * 3 + ((v >> 8) & 255) * 6 + ((v >> 16) & 255)) / 10;
+					if (b && v !== b[j]) {
+						changed++;
+						if (a && v === a[j]) flips++;
+					}
+				}
+			}
+			if (b) out[k].changed.push(Math.round((changed / count) * 10000) / 10);
+			if (a) out[k].flips.push(Math.round((flips / count) * 10000) / 10);
+			out[k].lum.push(Math.round((lum / count) * 100) / 100);
+		}
+		if (a && b) for (let j = 0; j < px; j++) if (cur[j] !== b[j] && cur[j] === a[j]) heat[j]++;
+		a = b;
+		b = cur;
+		await engine.done();
+	}
+	engine.destroy();
+	const img = c2.createImageData(o.width, o.height);
+	for (let j = 0; j < px; j++) {
+		const v = Math.min(255, Math.round((heat[j] / Math.max(1, o.n - 2)) * 2 * 255));
+		img.data[j * 4] = v;
+		img.data[j * 4 + 1] = v;
+		img.data[j * 4 + 2] = v;
+		img.data[j * 4 + 3] = 255;
+	}
+	c2.putImageData(img, 0, 0);
+	return o.still ? Object.assign(out, { shift: { changed: [], flips: [], lum: [], moved, resizedAt } }) : out;
+}
+
+/** Draws `frames` frames as the page would (canvas of `width` x `height` device pixels at `dpr`), and gives the GPU time of each in ms. */
+export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; width: number; height: number; dpr: number; frames: number; weather?: Spell['force'] }): Promise<{ gpu: number[]; cpu: number[]; internal: [number, number] } | string> {
+	canvas.width = o.width;
+	canvas.height = o.height;
+	const engine = await Engine.create(canvas, buildModel(o.phone), true);
+	if (typeof engine === 'string') return engine;
+	const name: FrameName = o.phone ? 'phone' : 'wide';
+	const cw = o.width / o.dpr;
+	const ch = o.height / o.dpr;
+	const f = FRAMES[name];
+	const h = Math.max(ch, cw / f.aspect);
+	const rect: Rect = { left: (cw - h * f.aspect) / 2, top: (ch - h) / 2, width: h * f.aspect, height: h };
+	const artPx = artPxFor(o.dpr, o.phone);
+	const view = viewFor(name, cw, ch, rect, artPx / o.dpr, artPx, [0, 0]);
+	const cpu: number[] = [];
+	for (let i = 0; i < o.frames; i++) {
+		const t0 = performance.now();
+		const t = STILL_TIME - 3 + i / 60;
+		const f = at(t, { ...REST, pointer: [0, 0.3, 0], push: 0.3 });
+		ambient(f, t);
+		wade(f, t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }).pool);
+		engine.render(view, f, envAt(t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' })), view.internal);
+		cpu.push(performance.now() - t0);
+		await engine.done();
+		await new Promise((r) => requestAnimationFrame(r));
+	}
+	await new Promise((r) => setTimeout(r, 100));
+	const gpu = engine.gpuMs.slice();
+	engine.destroy();
+	return { gpu, cpu, internal: view.internal };
+}
+
+/**
+ * The dripping leaf nearest a point, in the open if there is one near, and when it next dumps its water at or after
+ * `after` (for a close look: `hero-shot.ts --leaf-dump`).
+ */
+export function leafNear(p: V3, after: number, phone = false): { p: V3; key: number; open: number; at: number; period: number } | null {
+	const all = buildModel(phone).drippers ?? [];
+	let best: (typeof all)[number] | null = null;
+	let least = Infinity;
+	for (const d of all) {
+		const dist = Math.hypot(d.p[0] - p[0], d.p[1] - p[1], d.p[2] - p[2]) + (1 - d.open) * 2;
+		if (dist < least) [least, best] = [dist, d];
+	}
+	return best ? { ...best, ...leafDump(best.key, after) } : null;
+}
+
+/**
+ * Where plants of one kind are, nearest `near` first (for aiming a close look: `hero-shot.ts --where`). `kind` is a
+ * draw's name (grass, fern, stem, flower, crown, ivy, falling) or `dripper` / `ivy-dripper`: the leaves that let drops
+ * go, with the second each next dumps at or after `after`.
+ */
+export function where(kind: string, near: V3 = [-1, 0.5, 0.5], after = 0, phone = false): { kinds: string[]; found: { p: V3; key: number; at?: number }[] } {
+	const m = buildModel(phone);
+	const kinds = [...m.plantDraws.map((d) => d.name ?? '?'), 'dripper', 'ivy-dripper'];
+	const r3 = (p: ArrayLike<number>): V3 => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000, Math.round(p[2] * 1000) / 1000];
+	let found: { p: V3; key: number; at?: number }[] = [];
+	if (kind === 'dripper' || kind === 'ivy-dripper') found = (m.drippers ?? []).filter((d) => (kind === 'dripper') !== !!d.ivy).map((d) => ({ p: r3(d.p), key: d.key, at: leafDump(d.key, after).at }));
+	else for (const d of m.plantDraws) if (d.name === kind) for (let i = d.inst; i < d.inst + d.n; i++) found.push({ p: r3(m.plantInst.subarray(i * 12, i * 12 + 3)), key: m.plantInst[i * 12 + 6] });
+	const far = (p: V3) => Math.hypot(p[0] - near[0], p[1] - near[1], p[2] - near[2]);
+	return { kinds, found: found.sort((a, b) => far(a.p) - far(b.p)).slice(0, 6) };
+}

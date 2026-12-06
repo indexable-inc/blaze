@@ -683,6 +683,7 @@ struct FieldAliasWorld {
     adts: vec::Vec<(ItemKey, u32, u32, &'static [&'static str])>,
     field_regions: vec::Vec<(ItemKey, u32, &'static [FieldRegion])>,
     writes_lifetimes: bool,
+    trait_bounded_owner: Option<(ItemKey, &'static [u32])>,
 }
 
 impl Facts for FieldAliasWorld {
@@ -697,7 +698,11 @@ impl Facts for FieldAliasWorld {
     fn is_future(&self, _: PTy) -> Option<bool> { None }
     fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
     fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
-    fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+    fn call_bounds(&self, item: ItemKey) -> Option<crate::CallBounds<'_>> {
+        self.trait_bounded_owner
+            .filter(|&(owner, _)| owner == item)
+            .map(|(_, tb)| crate::CallBounds { outlives: &[], trait_bounded: tb, unread_below: 0 })
+    }
     fn trait_lifetimes(&self, tr: ItemKey) -> Option<u32> {
         self.traits.iter().find(|&&(k, _)| k == tr).map(|&(_, n)| n)
     }
@@ -862,6 +867,7 @@ fn normalized_alias_field_under_where_projection_bound_avoids_borrow_inexact() {
                 (lazy, 0, &LAZY_CX),
             ],
             writes_lifetimes: true,
+            trait_bounded_owner: None,
         };
 
         let mut b = Bb::new();
@@ -1006,6 +1012,7 @@ fn normalized_alias_field_via_selected_impl_avoids_borrow_inexact() {
                 (holder, 0, &HOLDER_CX),
             ],
             writes_lifetimes: false,
+            trait_bounded_owner: None,
         };
 
         let mut b = Bb::new();
@@ -1026,4 +1033,453 @@ fn normalized_alias_field_via_selected_impl_avoids_borrow_inexact() {
 
     let bad = run_case(true).expect("NEGATIVE: &'x as &'a must produce finding, not refusal");
     assert!(bad.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE: expected UnprovenOutlives, got {:?}", bad.lines);
+}
+
+fn struct_lit(b: &mut Bb, name: &str, n: u32) -> ExprId {
+    let at = b.path(&[name]);
+    let blaze_typeck::Expr::Path(path) = b.exprs[at.ix()] else { panic!("`Bb::path` made other than a path expression") };
+    b.exprs[at.ix()] = blaze_typeck::Expr::Struct { path, fields: List { start: 0, len: n }, base: StructBase::None };
+    at
+}
+
+/// Bevy `#[derive(QueryData)]` `Big::shrink_fetch` and `BigReadOnly::shrink_fetch` shape:
+/// `struct BigFetch<'w> { f0: <&'static C0 as WorldQuery>::Fetch<'w> }` and nested
+/// `struct BigReadOnlyFetch<'w> { f0: <<&'static C0 as QueryData>::ReadOnly as WorldQuery>::Fetch<'w> }`.
+/// Equating the `'static` subject slot in `field_slot_via_borrow` only emits one-way
+/// `outlives_static(probe)` (`(probe, static_)`), never `(static_, probe)`. Because `'static` is
+/// the top of the lifetime lattice, `(probe, static_)` IS bidirectional equivalence `probe <=>
+/// 'static` and resolves `fetch.f0` to exact slots `['w, 'static]` without refusing
+/// `PositionsNotSlots`.
+/// - POSITIVE 1 (`Big::shrink_fetch`): `shrink_inner(fetch.f0)` with `'wlong: 'wshort` succeeds.
+/// - POSITIVE 2 (`BigReadOnly::shrink_fetch`): nested `ReadOnly::Fetch` succeeds.
+/// - NEGATIVE: omitting `'wlong: 'wshort` still reports `UnprovenOutlives`.
+#[test]
+fn gat_field_with_static_subject_passes_shrink_fetch_without_positions_not_slots() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        BigOk,
+        ReadOnlyOk,
+        MissingOutlives,
+    }
+
+    fn run_case(case: Case) -> Result<region_fixture::Run, Refusal> {
+        let mut fx = Fx::new();
+        let c0 = fx.strukt("C0", 0, &[]);
+        let c0_ty = fx.adt(c0, &[]);
+        let r_c0 = fx.r(Mutbl::Not, c0_ty);
+        let wq = fx.tr("WorldQuery", 1, vec![], &["Fetch"]);
+        let qd = fx.tr("QueryData", 1, vec![], &["ReadOnly"]);
+        let (fetch_ty, bounds) = if matches!(case, Case::ReadOnlyOk) {
+            let ro = fx.alias(qd, "ReadOnly", &[r_c0]);
+            let b_qd = fx.bound(qd, &[r_c0]);
+            let b_wq = fx.bound(wq, &[ro]);
+            (fx.alias(wq, "Fetch", &[ro]), vec![b_qd, b_wq])
+        } else {
+            let b_wq = fx.bound(wq, &[r_c0]);
+            (fx.alias(wq, "Fetch", &[r_c0]), vec![b_wq])
+        };
+        let big_fetch = fx.strukt("BigFetch", 0, &[("f0", fetch_ty)]);
+        let big_fetch_ty = fx.adt(big_fetch, &[]);
+
+        // `fn shrink_inner<'wlong: 'wshort, 'wshort>(f: Fetch<'wlong>) -> Fetch<'wshort>`
+        let shrink_inner = fx.func("shrink_inner", 0, &[fetch_ty], fetch_ty, bounds.clone());
+        let caller = fx.func("shrink_fetch", 0, &[big_fetch_ty], fetch_ty, bounds);
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(c0, 0);
+        decls.adt(big_fetch, 1);
+        decls.trait_(wq, 0);
+        decls.trait_(qd, 0);
+        decls.alias(wq, "Fetch", 1);
+        decls.alias(qd, "ReadOnly", 0);
+        decls.field(big_fetch, 0, 0, fetch_ty, &[P0, Region::Static]);
+        decls.func(
+            shrink_inner,
+            FnHead {
+                lifetimes: 2,
+                late: &[],
+                outlives: &[(P0, P1)],
+                inputs: &[fetch_ty],
+                output: fetch_ty,
+                slots: &[P0, Region::Static, P1, Region::Static],
+            },
+        );
+        let caller_outlives: &[(Region, Region)] = if matches!(case, Case::MissingOutlives) { &[] } else { &[(P0, P1)] };
+        decls.func(
+            caller,
+            FnHead {
+                lifetimes: 2,
+                late: &[],
+                outlives: caller_outlives,
+                inputs: &[big_fetch_ty],
+                output: fetch_ty,
+                slots: &[P0, P1, Region::Static],
+            },
+        );
+
+        let world = FieldAliasWorld {
+            traits: vec![(wq, 0), (qd, 0)],
+            aliases: vec![(wq, "Fetch", 1), (qd, "ReadOnly", 0)],
+            adts: vec![(c0, 0, 0, &[]), (big_fetch, 1, 1, &["f0"])],
+            // `BigFetch::f0` intentionally omitted (`FieldAliasGuard`).
+            field_regions: vec![],
+            writes_lifetimes: true,
+            trait_bounded_owner: None,
+        };
+
+        let mut b = Bb::new();
+        let f = b.param("fetch");
+        let lf = b.local(f);
+        let f0 = field(&mut b, f, lf, "f0");
+        let callee = b.path(&["shrink_inner"]);
+        let call = b.call(callee, &[f0]);
+        let root = b.block(&[], Some(call));
+        let view = b.view(caller, root);
+        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+    }
+
+    let ok_big = run_case(Case::BigOk).expect("POSITIVE 1: Big::shrink_fetch must not refuse PositionsNotSlots");
+    assert!(ok_big.lines.is_empty(), "POSITIVE 1: expected 0 findings, got {:?}", ok_big.lines);
+    assert!(ok_big.coarse.is_none(), "POSITIVE 1: expected coarse.is_none(), got {:?}", ok_big.coarse);
+
+    let ok_ro = run_case(Case::ReadOnlyOk).expect("POSITIVE 2: BigReadOnly::shrink_fetch must not refuse PositionsNotSlots");
+    assert!(ok_ro.lines.is_empty(), "POSITIVE 2: expected 0 findings, got {:?}", ok_ro.lines);
+    assert!(ok_ro.coarse.is_none(), "POSITIVE 2: expected coarse.is_none(), got {:?}", ok_ro.coarse);
+
+    let bad = run_case(Case::MissingOutlives).expect("NEGATIVE: missing 'wlong: 'wshort must report finding");
+    assert!(bad.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE: expected UnprovenOutlives, got {:?}", bad.lines);
+}
+
+/// Bevy `#[derive(QueryData)]` `BigReadOnly::fetch` shape:
+/// `&mut fetch.f0` on `fetch: &mut BigReadOnlyFetch<'w>` where
+/// `BigReadOnlyFetch<'w>::f0: <<&'static C0 as QueryData>::ReadOnly as WorldQuery>::Fetch<'w>`.
+/// - POSITIVE: `&mut fetch.f0` succeeds with `coarse.is_none()` and 0 findings (no `BorrowInexact`).
+/// - NEGATIVE: simultaneous `&fetch.f0` and `&mut fetch.f0` still reports a borrow conflict.
+#[test]
+fn gat_field_with_static_subject_mut_borrow_avoids_borrow_inexact() {
+    fn run_case(conflict: bool) -> Result<region_fixture::Run, Refusal> {
+        let mut fx = Fx::new();
+        let u8t = fx.u8();
+        let c0 = fx.strukt("C0", 0, &[]);
+        let c0_ty = fx.adt(c0, &[]);
+        let r_c0 = fx.r(Mutbl::Not, c0_ty);
+        let wq = fx.tr("WorldQuery", 1, vec![], &["Fetch"]);
+        let qd = fx.tr("QueryData", 1, vec![], &["ReadOnly"]);
+        let ro = fx.alias(qd, "ReadOnly", &[r_c0]);
+        let fetch_ty = fx.alias(wq, "Fetch", &[ro]);
+        let r_fetch_mut = fx.r(Mutbl::Mut, fetch_ty);
+        let r_fetch_shr = fx.r(Mutbl::Not, fetch_ty);
+        let big_ro_fetch = fx.strukt("BigReadOnlyFetch", 0, &[("f0", fetch_ty)]);
+        let big_ro_fetch_ty = fx.adt(big_ro_fetch, &[]);
+        let r_big_mut = fx.r(Mutbl::Mut, big_ro_fetch_ty);
+        let bounds = vec![fx.bound(qd, &[r_c0]), fx.bound(wq, &[ro])];
+
+        let take_mut = fx.func("take_mut", 0, &[r_fetch_mut], u8t, bounds.clone());
+        let use_shr = fx.func("use_shr", 0, &[r_fetch_shr], u8t, bounds.clone());
+        let caller = fx.func("fetch", 0, &[r_big_mut], u8t, bounds);
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(c0, 0);
+        decls.adt(big_ro_fetch, 1);
+        decls.trait_(wq, 0);
+        decls.trait_(qd, 0);
+        decls.alias(wq, "Fetch", 1);
+        decls.alias(qd, "ReadOnly", 0);
+        decls.field(big_ro_fetch, 0, 0, fetch_ty, &[P0, Region::Static]);
+        decls.func(
+            take_mut,
+            FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[r_fetch_mut], output: u8t, slots: &[P0, P1, Region::Static] },
+        );
+        decls.func(
+            use_shr,
+            FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[r_fetch_shr], output: u8t, slots: &[P0, P1, Region::Static] },
+        );
+        decls.func(
+            caller,
+            FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[r_big_mut], output: u8t, slots: &[P0, P1] },
+        );
+
+        let world = FieldAliasWorld {
+            traits: vec![(wq, 0), (qd, 0)],
+            aliases: vec![(wq, "Fetch", 1), (qd, "ReadOnly", 0)],
+            adts: vec![(c0, 0, 0, &[]), (big_ro_fetch, 1, 1, &["f0"])],
+            field_regions: vec![],
+            writes_lifetimes: true,
+            trait_bounded_owner: None,
+        };
+
+        let mut b = Bb::new();
+        let f = b.param("fetch");
+        let root = if !conflict {
+            let lf = b.local(f);
+            let f0 = field(&mut b, f, lf, "f0");
+            let m0 = b.borrow(Mutbl::Mut, f0);
+            let callee = b.path(&["take_mut"]);
+            let call = b.call(callee, &[m0]);
+            b.block(&[], Some(call))
+        } else {
+            let lf1 = b.local(f);
+            let f0_1 = field(&mut b, f, lf1, "f0");
+            let r1 = b.borrow(Mutbl::Not, f0_1);
+            let rp = b.bind("r");
+            let let_r = b.let_(rp, None, r1);
+            let lf2 = b.local(f);
+            let f0_2 = field(&mut b, f, lf2, "f0");
+            let m2 = b.borrow(Mutbl::Mut, f0_2);
+            let mp = b.bind("m");
+            let let_m = b.let_(mp, None, m2);
+            let lr = b.local(rp);
+            let callee = b.path(&["use_shr"]);
+            let call = b.call(callee, &[lr]);
+            b.block(&[let_r, let_m], Some(call))
+        };
+        let view = b.view(caller, root);
+        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+    }
+
+    let ok = run_case(false).expect("POSITIVE: &mut fetch.f0 must not refuse BorrowInexact");
+    assert!(ok.lines.is_empty(), "POSITIVE: expected 0 findings, got {:?}", ok.lines);
+    assert!(ok.coarse.is_none(), "POSITIVE: expected coarse.is_none(), got {:?}", ok.coarse);
+
+    let bad = run_case(true).expect("NEGATIVE: conflicting &fetch.f0 and &mut fetch.f0 must produce finding");
+    assert!(!bad.lines.is_empty(), "NEGATIVE: expected borrow conflict finding, got 0 findings");
+}
+
+/// Bevy `#[derive(QueryData)]` `BigReadOnly::shrink` shape:
+/// constructing `BigReadOnlyItem<'wshort, 's> { f0: shrink_item(item.f0), f1: shrink_item(item.f1) }`
+/// where each field is `<<&'static C0 as QueryData>::ReadOnly as QueryData>::Item<'w, 's>`.
+/// - POSITIVE: struct literal succeeds with `coarse.is_none()` and 0 findings (no `AggregateHub`).
+/// - NEGATIVE: omitting `'wlong: 'wshort` still reports `UnprovenOutlives`.
+#[test]
+fn gat_field_with_static_subject_struct_literal_avoids_aggregate_hub() {
+    fn run_case(give_outlives: bool) -> Result<region_fixture::Run, Refusal> {
+        let mut fx = Fx::new();
+        let c0 = fx.strukt("C0", 0, &[]);
+        let c0_ty = fx.adt(c0, &[]);
+        let r_c0 = fx.r(Mutbl::Not, c0_ty);
+        let qd = fx.tr("QueryData", 1, vec![], &["ReadOnly", "Item"]);
+        let ro = fx.alias(qd, "ReadOnly", &[r_c0]);
+        let item_field_ty = fx.alias(qd, "Item", &[ro]);
+        let big_item = fx.strukt("BigReadOnlyItem", 0, &[("f0", item_field_ty), ("f1", item_field_ty)]);
+        let big_item_ty = fx.adt(big_item, &[]);
+        let bounds = vec![fx.bound(qd, &[r_c0]), fx.bound(qd, &[ro])];
+
+        let shrink_item = fx.func("shrink_item", 0, &[item_field_ty], item_field_ty, bounds.clone());
+        let caller = fx.func("shrink", 0, &[big_item_ty], big_item_ty, bounds);
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(c0, 0);
+        decls.adt(big_item, 2);
+        decls.trait_(qd, 0);
+        decls.alias(qd, "ReadOnly", 0);
+        decls.alias(qd, "Item", 2);
+        decls.field(big_item, 0, 0, item_field_ty, &[P0, P1, Region::Static]);
+        decls.field(big_item, 0, 1, item_field_ty, &[P0, P1, Region::Static]);
+        // P0 = 'wlong, P1 = 'wshort, P2 = 's
+        decls.func(
+            shrink_item,
+            FnHead {
+                lifetimes: 3,
+                late: &[],
+                outlives: &[(P0, P1)],
+                inputs: &[item_field_ty],
+                output: item_field_ty,
+                slots: &[P0, P2, Region::Static, P1, P2, Region::Static],
+            },
+        );
+        let caller_outlives: &[(Region, Region)] = if give_outlives { &[(P0, P1)] } else { &[] };
+        decls.func(
+            caller,
+            FnHead {
+                lifetimes: 3,
+                late: &[],
+                outlives: caller_outlives,
+                inputs: &[big_item_ty],
+                output: big_item_ty,
+                slots: &[P0, P2, P1, P2],
+            },
+        );
+
+        let world = FieldAliasWorld {
+            traits: vec![(qd, 0)],
+            aliases: vec![(qd, "ReadOnly", 0), (qd, "Item", 2)],
+            adts: vec![(c0, 0, 0, &[]), (big_item, 2, 2, &["f0", "f1"])],
+            field_regions: vec![],
+            writes_lifetimes: true,
+            trait_bounded_owner: None,
+        };
+
+        let mut b = Bb::new();
+        let it = b.param("item");
+        let l0 = b.local(it);
+        let f0 = field(&mut b, it, l0, "f0");
+        let c0_fn = b.path(&["shrink_item"]);
+        let v0 = b.call(c0_fn, &[f0]);
+        let l1 = b.local(it);
+        let f1 = field(&mut b, it, l1, "f1");
+        let c1_fn = b.path(&["shrink_item"]);
+        let v1 = b.call(c1_fn, &[f1]);
+        let lit = struct_lit(&mut b, "BigReadOnlyItem", 2);
+        let root = b.block(&[], Some(lit));
+        let inits = [FieldInit { name: Name::of("f0"), expr: v0 }, FieldInit { name: Name::of("f1"), expr: v1 }];
+        let mut view = b.view(caller, root);
+        view.field_inits = &inits;
+        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+    }
+
+    let ok = run_case(true).expect("POSITIVE: BigReadOnlyItem literal must not refuse AggregateHub");
+    assert!(ok.lines.is_empty(), "POSITIVE: expected 0 findings, got {:?}", ok.lines);
+    assert!(ok.coarse.is_none(), "POSITIVE: expected coarse.is_none(), got {:?}", ok.coarse);
+
+    let bad = run_case(false).expect("NEGATIVE: missing 'wlong: 'wshort must report finding");
+    assert!(bad.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE: expected UnprovenOutlives, got {:?}", bad.lines);
+}
+
+/// Bevy `Query::get_item` shape (`ParamOutlivesUnread { param: 0 }`) when `Facts::implied_bounds()`
+/// is `None` (because `Query<'w, 's, D>` contains a `PNode::Alias` field `D::Fetch<'w>`):
+/// - POSITIVE 1 (`sig_param_bounds` fix): `&'a Query<'w, 's, D>` unconditionally implies `D: 'a`
+///   even when `implied_bounds()` is `None` (`in_adt && !self.implied_given`).
+/// - POSITIVE 2 (supertrait outlives fix): `D: QueryData` with `QueryData: WorldQuery` and
+///   `WorldQuery: 'static` implies `D: 'static`.
+/// - POSITIVE 3 (ADT field implied bounds fallback): `Query<'w, 's, D>` holding
+///   `state: &'s QueryState<D>` implies `D: 's` even when `implied_bounds()` is `None`.
+/// - NEGATIVE 1: an unrelated lifetime `'other` is STILL rejected with `UnprovenOutlives`.
+/// - NEGATIVE 2: a trait without `: 'static` (`PlainTrait`) STILL fails `D: 'static` with
+///   `UnprovenOutlives` (and leaves `certain == false`, matching `ParamOutlivesUnread`).
+#[test]
+fn query_get_item_implied_ref_supertrait_and_adt_bounds_avoid_param_outlives_unread() {
+    const P3: Region = Region::Param(3);
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        ImpliedFromOuterRef,
+        SupertraitStatic,
+        AdtFieldRef,
+        BadUnrelatedLifetime,
+        BadPlainTraitStatic,
+    }
+
+    fn run_case(case: Case) -> Result<region_fixture::Run, Refusal> {
+        let mut fx = Fx::new();
+        let u8t = fx.u8();
+        let unit = fx.unit();
+        let ru8 = fx.r(Mutbl::Not, u8t);
+        let p0 = fx.param(0);
+        let wq = fx.tr("WorldQuery", 1, vec![], &["Fetch"]);
+        let qd = fx.tr("QueryData", 1, vec![], &[]);
+        let plain = fx.tr("PlainTrait", 1, vec![], &[]);
+        let d_fetch = fx.alias(wq, "Fetch", &[p0]);
+        let qstate = fx.strukt("QueryState", 1, &[("tag", u8t)]);
+        let qstate_p0 = fx.adt(qstate, &[p0]);
+        let r_qstate = fx.r(Mutbl::Not, qstate_p0);
+        let query = fx.strukt("Query", 1, &[("fetch", d_fetch), ("state", r_qstate)]);
+        let query_p0 = fx.adt(query, &[p0]);
+        let r_query = fx.r(Mutbl::Not, query_p0);
+
+        let need_static = fx.func("need_static", 1, &[r_query], unit, vec![]);
+        let hold_x = fx.func("hold_x", 1, &[ru8, r_query], ru8, vec![]);
+
+        let use_qd = matches!(case, Case::SupertraitStatic);
+        let owner_tr = if use_qd { qd } else { plain };
+        let owner_bound = fx.bound(owner_tr, &[p0]);
+        let (caller_ins, caller_out, caller_lts, caller_late, caller_slots): (&[PTy], PTy, u32, &[u32], &[Region]) = match case {
+            // P0 = 'a, P1 = 'w, P2 = 's
+            Case::ImpliedFromOuterRef => (&[r_query, ru8], ru8, 3, &[0, 1, 2], &[P0, P1, P2, P0, P0]),
+            Case::AdtFieldRef => (&[r_query, ru8], ru8, 3, &[0, 1, 2], &[P0, P1, P2, P2, P2]),
+            Case::SupertraitStatic | Case::BadPlainTraitStatic => (&[r_query], unit, 3, &[0, 1, 2], &[P0, P1, P2]),
+            // P0 = 'a, P1 = 'w, P2 = 's, P3 = 'other
+            Case::BadUnrelatedLifetime => (&[r_query, ru8], ru8, 4, &[0, 1, 2, 3], &[P0, P1, P2, P3, P3]),
+        };
+        let caller = fx.func("get_item", 1, caller_ins, caller_out, vec![owner_bound]);
+
+        let self_list = fx.list(&[p0]);
+        let ex_owner_tr = fx.ty(blaze_typeck::PNode::ExTrait(owner_tr, self_list));
+        let ex_wq_self = fx.ty(blaze_typeck::PNode::ExTrait(wq, self_list));
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(qstate, 0);
+        decls.adt(query, 2);
+        decls.trait_(wq, 0);
+        decls.trait_(qd, 0);
+        decls.trait_(plain, 0);
+        decls.alias(wq, "Fetch", 1);
+        // `Query<'w, 's, D>` fields: `fetch: D::Fetch<'w>` (P0), `state: &'s QueryState<D>` (P1).
+        decls.field(query, 0, 0, d_fetch, &[P0]);
+        decls.field(query, 0, 1, r_qstate, &[P1]);
+        // Supertrait chain: `QueryData: WorldQuery` and `WorldQuery: 'static`.
+        decls.opaque_clause(qd, 0, 0, 0, ex_wq_self, &[]);
+        decls.opaque_clause(wq, 0, 0, 0, p0, &[]);
+        decls.opaque_outlives(wq, 0, 0, Region::Static);
+
+        // `fn need_static<'q, 'w, 's, T: 'static>(q: &'q Query<'w, 's, T>)`
+        decls.func(
+            need_static,
+            FnHead { lifetimes: 3, late: &[0, 1, 2], outlives: &[], inputs: &[r_query], output: unit, slots: &[P0, P1, P2] },
+        );
+        decls.clause(need_static, 0, 0, p0, &[]);
+        decls.type_outlives(need_static, 0, Region::Static);
+
+        // `fn hold_x<'x, 'q, 'w, 's, T: 'x>(r: &'x u8, q: &'q Query<'w, 's, T>) -> &'x u8`
+        decls.func(
+            hold_x,
+            FnHead { lifetimes: 4, late: &[0, 1, 2, 3], outlives: &[], inputs: &[ru8, r_query], output: ru8, slots: &[P0, P1, P2, P3, P0] },
+        );
+        decls.clause(hold_x, 0, 0, p0, &[]);
+        decls.type_outlives(hold_x, 0, P0);
+
+        decls.func(
+            caller,
+            FnHead { lifetimes: caller_lts, late: caller_late, outlives: &[], inputs: caller_ins, output: caller_out, slots: caller_slots },
+        );
+        decls.clause(caller, 0, 0, ex_owner_tr, &[]);
+
+        static TB_P0: [u32; 1] = [0];
+        let world = FieldAliasWorld {
+            traits: vec![(wq, 0), (qd, 0), (plain, 0)],
+            aliases: vec![(wq, "Fetch", 1)],
+            adts: vec![(qstate, 0, 1, &["tag"]), (query, 2, 3, &["fetch", "state"])],
+            field_regions: vec![],
+            writes_lifetimes: true,
+            trait_bounded_owner: Some((caller, &TB_P0)),
+        };
+
+        let mut b = Bb::new();
+        let q = b.param("q");
+        let tail = match case {
+            Case::SupertraitStatic | Case::BadPlainTraitStatic => {
+                let lq = b.local(q);
+                let callee = b.path(&["need_static"]);
+                b.call(callee, &[lq])
+            }
+            Case::ImpliedFromOuterRef | Case::AdtFieldRef | Case::BadUnrelatedLifetime => {
+                let r = b.param("r");
+                let lr = b.local(r);
+                let lq = b.local(q);
+                let callee = b.path(&["hold_x"]);
+                b.call(callee, &[lr, lq])
+            }
+        };
+        let root = b.block(&[], Some(tail));
+        let view = b.view(caller, root);
+        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+    }
+
+    let ok_ref = run_case(Case::ImpliedFromOuterRef).expect("POSITIVE 1: &'a Query<D> must imply D: 'a");
+    assert!(ok_ref.lines.is_empty(), "POSITIVE 1: expected 0 findings, got {:?}", ok_ref.lines);
+
+    let ok_super = run_case(Case::SupertraitStatic).expect("POSITIVE 2: D: QueryData -> WorldQuery: 'static must imply D: 'static");
+    assert!(ok_super.lines.is_empty(), "POSITIVE 2: expected 0 findings, got {:?}", ok_super.lines);
+
+    let ok_field = run_case(Case::AdtFieldRef).expect("POSITIVE 3: Query<'w, 's, D> field &'s QueryState<D> must imply D: 's");
+    assert!(ok_field.lines.is_empty(), "POSITIVE 3: expected 0 findings, got {:?}", ok_field.lines);
+
+    let bad_other = run_case(Case::BadUnrelatedLifetime).expect("NEGATIVE 1: D: 'other must report finding");
+    assert!(bad_other.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE 1: expected UnprovenOutlives, got {:?}", bad_other.lines);
+
+    let bad_plain = run_case(Case::BadPlainTraitStatic).expect("NEGATIVE 2: PlainTrait without 'static must report finding");
+    assert!(bad_plain.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE 2: expected UnprovenOutlives, got {:?}", bad_plain.lines);
 }

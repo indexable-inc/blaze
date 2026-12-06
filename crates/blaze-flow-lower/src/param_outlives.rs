@@ -35,7 +35,7 @@ use blaze_flow::Origin;
 use blaze_own::Vec;
 use blaze_typeck::region_facts::{Outlives, UnreadWhy};
 use blaze_typeck::regions::{NotKnown, Region, Unknown, region_arity};
-use blaze_typeck::{ExprId, PNode, PTy};
+use blaze_typeck::{ExprId, ItemKey, List, PNode, PTy};
 use core::alloc::Allocator;
 
 use crate::{CallBounds, Facts, Form, Lower, MOST_POSITIONS, OutlivesType, Plant, Refusal, SigLife, TyD};
@@ -152,9 +152,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 PNode::Param(u) => {
                     if in_adt && !self.implied_given {
                         self.param_unsure.push(u);
-                    } else if under != u32::MAX {
+                    }
+                    // RFC 1214: `&'a Adt<'w, 's, D, F>` unconditionally implies `D: 'a` even
+                    // when `Facts::implied_bounds()` returned `None` (e.g. because `Adt` or
+                    // another signature type contains an unnormalized `PNode::Alias`). Keeping
+                    // `param_unsure` preserves refusal on unproven bounds from the ADT itself.
+                    if under != u32::MAX {
                         let outer = self.origs[(start + under) as usize];
-                        self.param_implied.push((u, outer));
+                        if !self.param_implied.contains(&(u, outer)) {
+                            self.param_implied.push((u, outer));
+                        }
                     }
                 }
                 PNode::Ref(_, i) | PNode::OutRef(i) => stack.push((i, at + 1, at, in_adt)),
@@ -167,7 +174,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     }
                 }
                 PNode::Adt(k, l) => {
-                    let lifetimes = self.adt_facts(k, e)?.lifetimes;
+                    let adt = self.adt_facts(k, e)?;
+                    let lifetimes = adt.lifetimes;
+                    if !self.implied_given {
+                        self.adt_implied_param_bounds(k, l, start + at, lifetimes, adt.is_enum, e)?;
+                    }
                     let mut off = at + lifetimes;
                     for &x in self.list(l, e)? {
                         stack.push((x, off, under, in_adt || lifetimes > 0));
@@ -275,42 +286,62 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             Err(unread) if unread.why == UnreadWhy::NoHead => return Ok(()),
             Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
         };
-        if !outs.iter().any(|o| matches!(o, Outlives::Type { region, .. } if matches!(region, Region::Param(_) | Region::Static))) {
-            return Ok(());
-        }
+        let has_type_outlives = outs.iter().any(|o| matches!(o, Outlives::Type { region, .. } if matches!(region, Region::Param(_) | Region::Static)));
         let views = match regions.clauses(owner) {
             Ok(views) => views,
+            Err(unread) if !has_type_outlives && unread.why == UnreadWhy::NoHead => return Ok(()),
             Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
         };
         let tys = facts.region_tys().unwrap_or(self.tys);
         let arity = crate::one_call::FactsArity { facts };
-        let mut stack: Vec<(PTy, bool), A> = Vec::new_in(self.alloc);
-        let mut regs: Vec<Region, A> = Vec::new_in(self.alloc);
-        let mut params: Vec<u32, A> = Vec::new_in(self.alloc);
-        for o in outs.iter() {
-            let Outlives::Type { clause, region: target } = *o else { continue };
-            if !matches!(target, Region::Param(_) | Region::Static) {
-                continue;
-            }
-            let Some(cv) = views.iter().find(|c| c.nth == clause) else {
-                return self.refuse(Form::SigUnaligned, e);
-            };
-            regs.clear();
-            params.clear();
-            if let Err(form) = decompose_type_outlives(tys, &arity, cv.col.ty(), cv.col.as_slice(), target, &mut stack, &mut regs, &mut params) {
-                return self.refuse(form, e);
-            }
-            if regs.is_empty() && params.is_empty() {
-                continue;
-            }
-            let ot = self.universal(target);
-            if self.plant != Plant::NoKnown {
-                for &r in regs.iter() {
-                    let or = self.universal(r);
-                    self.b.known(or, ot);
+        if has_type_outlives {
+            let mut stack: Vec<(PTy, bool), A> = Vec::new_in(self.alloc);
+            let mut regs: Vec<Region, A> = Vec::new_in(self.alloc);
+            let mut params: Vec<u32, A> = Vec::new_in(self.alloc);
+            for o in outs.iter() {
+                let Outlives::Type { clause, region: target } = *o else { continue };
+                if !matches!(target, Region::Param(_) | Region::Static) {
+                    continue;
+                }
+                let Some(cv) = views.iter().find(|c| c.nth == clause) else {
+                    return self.refuse(Form::SigUnaligned, e);
+                };
+                regs.clear();
+                params.clear();
+                if let Err(form) = decompose_type_outlives(tys, &arity, cv.col.ty(), cv.col.as_slice(), target, &mut stack, &mut regs, &mut params) {
+                    return self.refuse(form, e);
+                }
+                if regs.is_empty() && params.is_empty() {
+                    continue;
+                }
+                let ot = self.universal(target);
+                if self.plant != Plant::NoKnown {
+                    for &r in regs.iter() {
+                        let or = self.universal(r);
+                        self.b.known(or, ot);
+                    }
+                }
+                for &u in params.iter() {
+                    if !self.param_implied.contains(&(u, ot)) {
+                        self.param_implied.push((u, ot));
+                    }
                 }
             }
-            for &u in params.iter() {
+        }
+        // Supertrait outlives from the body owner's declared trait bounds (`where D: QueryData`
+        // with `trait QueryData: WorldQuery` and `trait WorldQuery: 'static` => `D: 'static`, or
+        // `where D: Tr<'a>` with `trait Tr<'x>: 'x` => `D: 'a`). Additive only: unread or
+        // non-outlives supertraits leave `param_origin`'s `certain = false` intact.
+        let mut super_regs: Vec<Region, A> = Vec::new_in(self.alloc);
+        for cv in views.iter() {
+            let Ok(PNode::ExTrait(tr, args_list)) = tys.node(cv.col.ty()) else { continue };
+            let Ok(args) = tys.list(args_list) else { continue };
+            let Some(&first) = args.first() else { continue };
+            let Ok(PNode::Param(u)) = tys.node(first) else { continue };
+            super_regs.clear();
+            collect_supertrait_self_outlives(regions, tys, tr, cv.col.own(), &mut super_regs, self.alloc);
+            for &r in super_regs.iter() {
+                let ot = self.universal(r);
                 if !self.param_implied.contains(&(u, ot)) {
                     self.param_implied.push((u, ot));
                 }
@@ -318,6 +349,309 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         }
         Ok(())
     }
+
+    /// Fallback RFC 1214 implied bounds on type parameters inside an ADT `k` appearing in the
+    /// body's signature when `Facts::implied_bounds()` returned `None` (e.g. because `k` or
+    /// another type in the signature holds a `PNode::Alias`). Reads:
+    /// 1. Declared `Outlives::Type` clauses on `k` (`struct Query<'w, 's, D: 's>`),
+    /// 2. Supertrait outlives of declared `ExTrait` bounds on `k` (`struct Query<D: QueryData>`),
+    /// 3. Concrete non-alias struct fields of `k` holding `&'r ...Param(p)...` (e.g.
+    ///    `state: &'s QueryState<D, F>` implies `D: 's` and `F: 's`, while stopping at
+    ///    `PNode::Alias`, `PNode::Opaque`, `PNode::Dynamic`, `PNode::FnPtr`, and `PNode::FnDef`).
+    fn adt_implied_param_bounds(
+        &mut self,
+        adt: ItemKey,
+        args_list: List,
+        lt_start: u32,
+        lifetimes: u32,
+        is_enum: bool,
+        e: ExprId,
+    ) -> Result<(), Refusal> {
+        let args = self.list(args_list, e)?;
+        if args.is_empty() {
+            return Ok(());
+        }
+        let facts: &'b F = self.facts;
+        let regions = facts.regions();
+        let tys = facts.region_tys().unwrap_or(self.tys);
+        let arity = crate::one_call::FactsArity { facts };
+        let mut extracted: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+
+        // 1 & 2. Declared outlives and supertrait bounds on the ADT header.
+        if let Ok(views) = regions.clauses(adt) {
+            if let Ok(outs) = regions.outlives(adt) {
+                let mut stack: Vec<(PTy, bool), A> = Vec::new_in(self.alloc);
+                let mut regs: Vec<Region, A> = Vec::new_in(self.alloc);
+                let mut params: Vec<u32, A> = Vec::new_in(self.alloc);
+                for o in outs.iter() {
+                    let Outlives::Type { clause, region: target } = *o else { continue };
+                    if !matches!(target, Region::Param(_) | Region::Static) {
+                        continue;
+                    }
+                    let Some(cv) = views.iter().find(|c| c.nth == clause) else { continue };
+                    regs.clear();
+                    params.clear();
+                    if decompose_type_outlives(tys, &arity, cv.col.ty(), cv.col.as_slice(), target, &mut stack, &mut regs, &mut params).is_ok() {
+                        for &p in params.iter() {
+                            extracted.push((p, target));
+                        }
+                    }
+                }
+            }
+            let mut super_regs: Vec<Region, A> = Vec::new_in(self.alloc);
+            for cv in views.iter() {
+                let Ok(PNode::ExTrait(tr, tr_args_list)) = tys.node(cv.col.ty()) else { continue };
+                let Ok(tr_args) = tys.list(tr_args_list) else { continue };
+                let Some(&first) = tr_args.first() else { continue };
+                let Ok(PNode::Param(p)) = tys.node(first) else { continue };
+                super_regs.clear();
+                collect_supertrait_self_outlives(regions, tys, tr, cv.col.own(), &mut super_regs, self.alloc);
+                for &r in super_regs.iter() {
+                    extracted.push((p, r));
+                }
+            }
+        }
+
+        // 3. Struct fields whose declared types directly enclose a type parameter under a `&'r`.
+        const MAX_ADT_FIELDS: u32 = 64;
+        if !is_enum
+            && let Some(nfields) = facts.field_count(adt, 0)
+            && nfields <= MAX_ADT_FIELDS
+        {
+            let mut fstack: Vec<(PTy, Option<Region>), A> = Vec::new_in(self.alloc);
+            let mut fparams: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+            for fi in 0..nfields {
+                let Ok(col) = regions.field(adt, 0, fi) else { continue };
+                fparams.clear();
+                if decompose_field_implied_params(tys, &arity, col.ty(), col.as_slice(), &mut fstack, &mut fparams).is_ok() {
+                    extracted.extend_from_slice(&fparams);
+                }
+            }
+        }
+
+        for &(p, r) in extracted.iter() {
+            let Some(&arg) = usize::try_from(p).ok().and_then(|i| args.get(i)) else { continue };
+            let outer = match r {
+                Region::Static => self.universal(Region::Static),
+                Region::Param(li) if li < lifetimes => {
+                    let Some(&o) = usize::try_from(lt_start + li).ok().and_then(|i| self.origs.get(i)) else { continue };
+                    o
+                }
+                _ => continue,
+            };
+            self.push_param_outlives_of_arg(arg, outer, e)?;
+        }
+        Ok(())
+    }
+
+    /// Walks a body type argument `arg` structurally (stopping at projections, opaques, closures,
+    /// futures, dynamic trait objects, and fn pointers) and records `(u, outer)` in
+    /// `self.param_implied` for every caller type parameter `PNode::Param(u)`.
+    fn push_param_outlives_of_arg(&mut self, arg: PTy, outer: Origin, e: ExprId) -> Result<(), Refusal> {
+        let mut stack = crate::TyStack::new(arg, self.alloc);
+        let mut steps = 0u32;
+        while let Some(t) = stack.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return self.refuse(Form::Bound, e);
+            }
+            match self.node(t, e)? {
+                PNode::Param(u) => {
+                    if !self.param_implied.contains(&(u, outer)) {
+                        self.param_implied.push((u, outer));
+                    }
+                }
+                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => {
+                    stack.push(i);
+                }
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => {
+                    stack.extend_from_slice(self.list(l, e)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+const MAX_TRAIT_LTS: usize = 16;
+const MAX_SUPERTRAITS: usize = 64;
+
+/// Walks `trait_` and its transitive supertraits (`Self: SuperTr<...>`) in `regions`, collecting
+/// every free region (`Region::Static` or `Region::Param(_)`) that `Self` (`PNode::Param(0)`) is
+/// declared to outlive, instantiated into the caller's region numbering via `own_lts`.
+fn collect_supertrait_self_outlives<A: Allocator + Copy>(
+    regions: &dyn blaze_typeck::region_facts::RegionFacts,
+    tys: blaze_typeck::PTys<'_>,
+    trait_: ItemKey,
+    own_lts: &[Region],
+    out: &mut Vec<Region, A>,
+    alloc: A,
+) {
+    type LtMap = [Option<Region>; MAX_TRAIT_LTS];
+    let map_region = |r: Region, map: &LtMap, len: usize| -> Option<Region> {
+        match r {
+            Region::Static => Some(Region::Static),
+            Region::Param(i) => {
+                usize::try_from(i)
+                    .ok()
+                    .filter(|&idx| idx < len)
+                    .and_then(|idx| map.get(idx).copied().flatten())
+            }
+            Region::Late { .. } => None,
+        }
+    };
+    let mut init_map: LtMap = [None; MAX_TRAIT_LTS];
+    let init_len = own_lts.len().min(MAX_TRAIT_LTS);
+    for (slot, &r) in init_map[..init_len].iter_mut().zip(own_lts[..init_len].iter()) {
+        *slot = match r {
+            Region::Static | Region::Param(_) => Some(r),
+            Region::Late { .. } => None,
+        };
+    }
+
+    let mut queue: Vec<(ItemKey, LtMap, usize), A> = Vec::new_in(alloc);
+    let mut visited: Vec<(ItemKey, LtMap, usize), A> = Vec::new_in(alloc);
+    queue.push((trait_, init_map, init_len));
+    visited.push((trait_, init_map, init_len));
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (cur_tr, cur_map, cur_len) = queue[head];
+        head += 1;
+        let Ok(cur_views) = regions.clauses(cur_tr) else { continue };
+        if let Ok(cur_outs) = regions.outlives(cur_tr) {
+            for o in cur_outs.iter() {
+                let Outlives::Type { clause, region: target } = *o else { continue };
+                let Some(tcv) = cur_views.iter().find(|c| c.nth == clause) else { continue };
+                if !matches!(tys.node(tcv.col.ty()), Ok(PNode::Param(0))) {
+                    continue;
+                }
+                if let Some(mapped) = map_region(target, &cur_map, cur_len)
+                    && !out.contains(&mapped)
+                {
+                    out.push(mapped);
+                }
+            }
+        }
+        for scv in cur_views.iter() {
+            if visited.len() >= MAX_SUPERTRAITS {
+                break;
+            }
+            let Ok(PNode::ExTrait(super_tr, super_args_list)) = tys.node(scv.col.ty()) else { continue };
+            if super_tr == cur_tr {
+                continue;
+            }
+            let Ok(super_args) = tys.list(super_args_list) else { continue };
+            let Some(&s0) = super_args.first() else { continue };
+            if !matches!(tys.node(s0), Ok(PNode::Param(0))) {
+                continue;
+            }
+            let super_own = scv.col.own();
+            let next_len = super_own.len().min(MAX_TRAIT_LTS);
+            let mut next_map: LtMap = [None; MAX_TRAIT_LTS];
+            for (slot, &r) in next_map[..next_len].iter_mut().zip(super_own[..next_len].iter()) {
+                *slot = map_region(r, &cur_map, cur_len);
+            }
+            let entry = (super_tr, next_map, next_len);
+            if !visited.contains(&entry) {
+                visited.push(entry);
+                queue.push(entry);
+            }
+        }
+    }
+}
+
+/// Walks an ADT field's declared type `root` in pre-order matching `RegionCol` (`slots`),
+/// collecting `(param_index, enclosing_ref_region)` for every `PNode::Param(p)` structurally
+/// under a `PNode::Ref`/`PNode::OutRef` (never crossing `Alias`, `Opaque`, `Dynamic`, `FnPtr`,
+/// or `FnDef`). Verifies `cursor == slots.len()` before returning `Ok(())`.
+fn decompose_field_implied_params<F: blaze_typeck::regions::Arity, A: Allocator>(
+    tys: blaze_typeck::PTys<'_>,
+    arity: &F,
+    root: PTy,
+    slots: &[Region],
+    stack: &mut Vec<(PTy, Option<Region>), A>,
+    out: &mut Vec<(u32, Region), A>,
+) -> Result<(), Form> {
+    stack.clear();
+    stack.push((root, None));
+    let mut cursor = 0usize;
+    let mut steps = 0u32;
+    while let Some((t, under)) = stack.pop() {
+        steps = steps.saturating_add(1);
+        if steps > MOST_POSITIONS {
+            return Err(Form::Bound);
+        }
+        let Ok(node) = tys.node(t) else { return Err(Form::SigColumnType) };
+        let own_u32 = match region_arity(t, node, arity) {
+            Ok(own) => own,
+            Err(NotKnown { what: Unknown::AdtLifetimes(_), .. }) => return Err(Form::UnknownAdt),
+            Err(NotKnown { what: Unknown::OpaqueCaptures(_) | Unknown::AliasLifetimes { .. } | Unknown::TraitLifetimes(_), .. }) => {
+                return Err(Form::TypeNode);
+            }
+        };
+        let Ok(own) = usize::try_from(own_u32) else { return Err(Form::Bound) };
+        let Some(end) = cursor.checked_add(own) else { return Err(Form::Bound) };
+        let Some(own_slots) = slots.get(cursor..end) else { return Err(Form::SigUnaligned) };
+        cursor = end;
+        match node {
+            PNode::Param(p) => {
+                if let Some(r) = under {
+                    out.push((p, r));
+                }
+            }
+            PNode::Ref(_, c) | PNode::OutRef(c) => {
+                let next_under = own_slots
+                    .first()
+                    .copied()
+                    .filter(|r| matches!(r, Region::Param(_) | Region::Static));
+                stack.push((c, next_under));
+            }
+            PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
+                stack.push((c, under));
+            }
+            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => {
+                let Ok(xs) = tys.list(l) else { return Err(Form::SigColumnType) };
+                for &c in xs.iter().rev() {
+                    stack.push((c, under));
+                }
+            }
+            // Never propagate an enclosing reference outlives across projections, opaques,
+            // dynamic trait objects, or fn pointers/defs; still advance `cursor` over their
+            // subtrees so alignment is checked end-to-end.
+            PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Opaque(_, l) | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l) => {
+                let Ok(xs) = tys.list(l) else { return Err(Form::SigColumnType) };
+                for &c in xs.iter().rev() {
+                    stack.push((c, None));
+                }
+            }
+            PNode::ExProj { args, term, .. } => {
+                stack.push((term, None));
+                let Ok(xs) = tys.list(args) else { return Err(Form::SigColumnType) };
+                for &c in xs.iter().rev() {
+                    stack.push((c, None));
+                }
+            }
+            PNode::Infer | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => return Err(Form::TypeNode),
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Error
+            | PNode::ConstValue { .. }
+            | PNode::ConstParam(_)
+            | PNode::ExAuto(_)
+            | PNode::Foreign(_) => {}
+        }
+    }
+    if cursor != slots.len() {
+        return Err(Form::SigUnaligned);
+    }
+    Ok(())
 }
 
 /// Decomposes a declared `subject: target` (`PClause::TypeOutlives`) into its RFC 1214 outlives

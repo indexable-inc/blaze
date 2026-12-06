@@ -2119,7 +2119,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             // `of`, `'static`, or a universal/param origin). Field projection origins must alias
             // the ADT's origins directly — leaving an unmentioned fresh origin with a point-scoped
             // subset at projection time would let Polonius drop the flow across later statements.
+            //
+            // Because `'static` is the top of the lifetime lattice (`'static: x` holds for every
+            // origin `x` and `blaze-borrow::relate` omits tautological `('static, x)` edges), a
+            // one-way `(x, static_)` edge from `outlives_static(x)` IS bidirectional equivalence
+            // `x <=> 'static` (e.g. `<&'static C0 as WorldQuery>::Fetch<'w>`). Conversely, a bare
+            // `(static_, x)` edge does NOT satisfy `bidir(x, static_)` and never falsely equates
+            // an unconstrained origin to `'static`.
             let has_edge = |u: Origin, v: Origin| buffered_subsets.iter().any(|&(a, b)| a == u && b == v);
+            let bidir = |u: Origin, v: Origin| (u == static_ || has_edge(u, v)) && (v == static_ || has_edge(v, u));
             let mut resolved_map: Vec<(Origin, Origin), A> = Vec::with_capacity_in(created_existentials.len(), self.alloc);
             let mut bfs: Vec<Origin, A> = Vec::new_in(self.alloc);
             for &cr in created_existentials.iter() {
@@ -2135,16 +2143,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     let cur = bfs[head];
                     head += 1;
                     if created_existentials.scan_for(&cur).is_none() {
-                        if pre_existing.is_none() {
+                        // Prefer a non-`'static` pre-existing origin (e.g. a lifetime of `of`)
+                        // over `'static` so an existential equated to both `o_w` and `'static`
+                        // preserves `o_w`'s loans while still emitting `(o_w, static_)` in
+                        // `final_subsets`. Never expand through pre-existing origins so distinct
+                        // existentials cannot cross-merge via a shared pre-existing `'static`.
+                        if pre_existing.is_none() || (pre_existing == Some(static_) && cur != static_) {
                             pre_existing = Some(cur);
                         }
-                    } else if first_probe.is_none() && probe_origs.scan_for(&cur).is_some() {
+                        continue;
+                    }
+                    if first_probe.is_none() && probe_origs.scan_for(&cur).is_some() {
                         first_probe = Some(cur);
                     }
                     for &(a, b) in buffered_subsets.iter() {
-                        let next = if a == cur && has_edge(b, a) {
+                        let next = if a == cur && bidir(cur, b) {
                             b
-                        } else if b == cur && has_edge(a, b) {
+                        } else if b == cur && bidir(cur, a) {
                             a
                         } else {
                             continue;
@@ -2162,9 +2177,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             resolved_map.push((member, target));
                         }
                     }
-                } else if let Some(rep) = first_probe {
-                    // An unconstrained bound region (e.g. `for<'r> fn(&'r u8)`): valid only if no
-                    // one-way edge connects this equivalence class to an outside origin.
+                } else {
+                    // An unconstrained bound region (e.g. `for<'r> fn(&'r u8)`) or an isolated
+                    // internal existential class: valid only if no one-way edge connects this
+                    // equivalence class to an outside origin.
+                    let rep = first_probe.unwrap_or(bfs[0]);
                     for &(a, b) in buffered_subsets.iter() {
                         let a_in = bfs.scan_for(&a).is_some();
                         let b_in = bfs.scan_for(&b).is_some();

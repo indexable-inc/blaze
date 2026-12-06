@@ -3039,3 +3039,325 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
         "control failed: oracle did not catch MissingBuiltLir when BLZLIR02 pinning is disabled"
     );
 }
+
+#[test]
+fn x86_64_bzcode10_opt_cas_persists_positionless_and_rejects_position_slots() {
+    use blaze_cas::Key as CasKey;
+    use blaze_cas::plain::Settings as StoreSettings;
+    use blaze_core::FileName;
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_export::seal_x86_64_record;
+    use blaze_ids::ContentId;
+    use blaze_keyed::kind::ReservedTag;
+
+    use crate::store::plain_place::{Facts, config, open};
+
+    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = Erased::new(&frame);
+    let bump = erased.bump();
+    let alloc = bump.alloc();
+    let heap = blaze_own::testing::heap();
+
+    // 1. Positionless x86-64 `bzcode10` record (`ret` = 0xC3).
+    let mut x64_clean = TierEmitted::new_in(alloc);
+    x64_clean.code.push(0xC3);
+    let mut x64_clean_bytes = Vec::new_in(alloc);
+    encode_record(&seal_x86_64_record(x64_clean).expect("seal x86_64 clean"), &mut x64_clean_bytes);
+
+    assert!(
+        is_positionless_opt_record(x64_clean_bytes.as_slice()),
+        "positionless x86-64 bzcode10 record must be accepted for public opt CAS"
+    );
+
+    // 2. Position-bearing x86-64 `bzcode10` record must be rejected.
+    let mut x64_pos = TierEmitted::new_in(alloc);
+    x64_pos.code.push(0xC3);
+    x64_pos.relro.extend_from_slice(&[0u8; 4]);
+    x64_pos.position_slots.push(PositionRow {
+        part: PositionPart::Relro,
+        at: 0,
+        field: PositionField::Line,
+        item: 0x42,
+        site: 1,
+    });
+    let mut x64_pos_bytes = Vec::new_in(alloc);
+    encode_record(&seal_x86_64_record(x64_pos).expect("seal x86_64 pos"), &mut x64_pos_bytes);
+    assert!(
+        !is_positionless_opt_record(x64_pos_bytes.as_slice()),
+        "x86-64 bzcode10 record with unresolved position_slots must NOT enter public opt CAS"
+    );
+
+    // 3. Positionless AArch64 `bzcode10` records are accepted; position-bearing AArch64 and
+    //    corrupt/legacy payloads are rejected.
+    let mut arm_clean = TierEmitted::new_in(alloc);
+    arm_clean.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    let mut arm_clean_bytes = Vec::new_in(alloc);
+    encode_record(&seal_record(arm_clean).expect("seal arm64 clean"), &mut arm_clean_bytes);
+    assert!(is_positionless_opt_record(arm_clean_bytes.as_slice()));
+
+    let mut arm_pos = TierEmitted::new_in(alloc);
+    arm_pos.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    arm_pos.relro.extend_from_slice(&[0u8; 4]);
+    arm_pos.position_slots.push(PositionRow {
+        part: PositionPart::Relro,
+        at: 0,
+        field: PositionField::Line,
+        item: 0x42,
+        site: 1,
+    });
+    let mut arm_pos_bytes = Vec::new_in(alloc);
+    encode_record(&seal_record(arm_pos).expect("seal arm64 pos"), &mut arm_pos_bytes);
+    assert!(!is_positionless_opt_record(arm_pos_bytes.as_slice()));
+
+    assert!(!is_positionless_opt_record(b"bzcode10truncated"));
+    assert!(!is_positionless_opt_record(b"bzcode09truncated"));
+    assert!(!is_positionless_opt_record(b""));
+
+    // 4. End-to-end persistence through `persist_public_toolchain_opt_record` into a simulated
+    //    `Lent` store under `Namespace::PUBLIC` + `ReservedTag::Code`.
+    let sim = Sim::new(404, Faults::default());
+    let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+    let cfg = config(
+        FileName::new("store").expect("dir"),
+        &settings,
+        Facts { boot: Some(1), nonce: 1 },
+        heap.alloc(),
+    );
+    let lent = open(sim, cfg, heap.alloc()).expect("open sim store");
+    let mut dep_typed_toolchain: AVec<'static, CasKey> = Vec::new_in(heap.alloc());
+
+    let clean_key = CasKey(ContentId::of("test x64 opt cas clean", b"k1"));
+    let saved = persist_public_toolchain_opt_record(
+        &lent,
+        clean_key,
+        x64_clean_bytes.as_slice(),
+        &mut dep_typed_toolchain,
+        heap,
+    )
+    .expect("persist x64 bzcode10");
+    assert!(saved, "positionless x86-64 bzcode10 must persist");
+    assert_eq!(dep_typed_toolchain.as_slice(), &[clean_key]);
+    let fetched = lent.get(&clean_key).expect("read saved opt key").expect("opt key present");
+    assert!(ReservedTag::Code.is(fetched.tag));
+    let decoded = read_record(fetched.bytes).expect("decode stored x86-64 bzcode10");
+    assert!(decoded.is_x86_64());
+    assert_eq!(decoded.position_slots(), 0);
+
+    let puts_before_pos = lent.counts().puts;
+    let pos_key = CasKey(ContentId::of("test x64 opt cas pos", b"k2"));
+    let saved_pos = persist_public_toolchain_opt_record(
+        &lent,
+        pos_key,
+        x64_pos_bytes.as_slice(),
+        &mut dep_typed_toolchain,
+        heap,
+    )
+    .expect("skip position-bearing x64 bzcode10");
+    assert!(!saved_pos, "position-bearing x86-64 bzcode10 must be skipped");
+    assert_eq!(lent.counts().puts, puts_before_pos, "skipped record must perform zero store puts");
+    assert_eq!(dep_typed_toolchain.as_slice(), &[clean_key]);
+    assert!(lent.get(&pos_key).expect("read pos opt key").is_none());
+}
+
+#[test]
+fn write_export_outputs_overlapped_and_delta_stage1_early_bailout_skips_binary_read() {
+    use bstd::io::{Io, Limits, SimWorld};
+
+    let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = Erased::new(&frame);
+    let alloc = erased.bump().alloc();
+    let heap = blaze_own::testing::heap();
+    let shared = heap.shared();
+
+    // Build a valid minimal Mach-O program + its `BLZSLT01` sidecar via `export_records_with_slots`.
+    let sym = CodeSymbol::of_name("delta_stage1_main");
+    let mut rec = TierEmitted::new_in(alloc);
+    rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+    declare_record(&mut rec, &TestBuildDeclares).expect("declare");
+    let mut rec_bytes = Vec::new_in(alloc);
+    encode_record(&seal_record(rec).expect("seal"), &mut rec_bytes);
+    let funcs = [RecordFunction {
+        symbol: sym,
+        record: read_record(rec_bytes.as_slice()).expect("view"),
+        tier: Tier::Fast,
+    }];
+    let prog_a = RecordsProgramIn {
+        name: "delta_stage1_a",
+        functions: &funcs,
+        data: &[],
+        entry: Entry::CMain { main: sym },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: Some("blaze test"),
+    };
+    let mut exe_out = Vec::new_in(alloc);
+    let (_exported, slot_table) =
+        blaze_export::export_records_with_slots(&prog_a, Platform::MacosArm64, &mut exe_out, alloc)
+            .expect("export with slots");
+    let slot_bytes = slot_table.expect("slot table").encode(alloc).expect("encode BLZSLT01");
+
+    // `prog_b` changes `Panic::Abort` -> `Panic::Unwind` so `records_delta_inputs_digest` differs.
+    let prog_b = RecordsProgramIn { panic: Panic::Unwind, ..prog_a };
+
+    let io = Io::simulated(SimWorld::new(505, Limits::USUAL));
+    let fs = io.fs().expect("sim fs");
+    let phases = Phases::new(io.clock().expect("sim clock"));
+    let workers_4 = core::num::NonZeroU32::new(4).expect("4 workers");
+
+    io.with_test_workers(workers_4, |cx| {
+        assert_eq!(cx.workers(), 4);
+
+        // 1. Overlapped output publishing writes BOTH executable and `.blaze-slots` sidecar cleanly.
+        let _io_ns = write_export_outputs_slices_send(
+            cx,
+            &fs,
+            "app_out",
+            Some(exe_out.as_slice()),
+            Some(("app_out.blaze-slots", slot_bytes.as_slice())),
+            &phases,
+            shared,
+        )
+        .expect("overlapped write_export_outputs_slices_send");
+
+        let mut read_exe = bstd::mem::Bytes::new_in(&frame, "read exe");
+        fs.root()
+            .read_all(cx, &Path::new("app_out").expect("path"), &mut read_exe)
+            .expect("read app_out");
+        assert_eq!(read_exe.as_slice(), exe_out.as_slice());
+
+        let mut read_slots = bstd::mem::Bytes::new_in(&frame, "read slots");
+        fs.root()
+            .read_all(cx, &Path::new("app_out.blaze-slots").expect("path"), &mut read_slots)
+            .expect("read app_out.blaze-slots");
+        assert_eq!(read_slots.as_slice(), slot_bytes.as_slice());
+
+        // 2. Stage-1 early bailout causality test (Rule 23, Rule 100):
+        //    Write ONLY the valid `BLZSLT01` sidecar for `prog_a`, and place a DIRECTORY at
+        //    `bail_out` so any attempt to read `prev_binary` would fail with a hard I/O error.
+        //    Running `try_macho_delta_link` on `prog_b` MUST bail out in Stage 1 with
+        //    `DeltaSkipNote::InputsChanged` without ever touching `bail_out`.
+        let _trap_dir = fs
+            .root()
+            .make_dir(cx, &Path::new("bail_out").expect("dir"), Durable::No)
+            .expect("create trap directory at output_path");
+        let _ = write_export_outputs_slices_send(
+            cx,
+            &fs,
+            "bail_out",
+            None,
+            Some(("bail_out.blaze-slots", slot_bytes.as_slice())),
+            &phases,
+            shared,
+        )
+        .expect("write bail_out sidecar");
+
+        let runner = blaze_export::SequentialExportRunner;
+        let attempt = try_macho_delta_link(
+            cx,
+            &fs,
+            "bail_out",
+            "bail_out.blaze-slots",
+            &prog_b,
+            &frame,
+            heap,
+            &runner,
+        )
+        .expect("Stage 1 must bail cleanly without reading trap directory at output_path");
+        match attempt {
+            MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged } => {}
+            MachoDeltaAttempt::NeedFullLink { reason } => {
+                panic!("expected InputsChanged Stage-1 bailout, got NeedFullLink({reason:?})");
+            }
+            MachoDeltaAttempt::Patched { .. } => {
+                panic!("expected InputsChanged Stage-1 bailout, got Patched");
+            }
+        }
+    });
+}
+
+#[test]
+fn emit_tls_specials_if_row_present_skips_store_reads_and_x64_tls_is_detected() {
+    use blaze_cas::plain::Settings as StoreSettings;
+    use blaze_core::FileName;
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_export::seal_x86_64_record;
+    use blaze_ladder::body_ids::Walk;
+    use blaze_ladder::code_records::Builder;
+    use blaze_ladder::run::OverflowChecks;
+
+    use crate::store::plain_place::{Facts, config, open};
+
+    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = Erased::new(&frame);
+    let alloc = erased.bump().alloc();
+    let heap = blaze_own::testing::heap();
+
+    // 1. With no `RowKind::ThreadLocal` rows in `Walk`, `emit_tls_specials_if_row_present`
+    //    must perform ZERO CAS reads (old `detect_and_emit_tls_specials` scanned every function
+    //    record serially from the store).
+    let sim = Sim::new(606, Faults::default());
+    let cfg = config(
+        FileName::new("store").expect("dir"),
+        &StoreSettings::default(),
+        Facts { boot: Some(1), nonce: 1 },
+        heap.alloc(),
+    );
+    let lent = open(sim, cfg, heap.alloc()).expect("open sim store");
+    let mut codes = HomeCodeStore::new(&lent);
+    let walk = Walk::new_in(heap.alloc());
+    let producer = blaze_ids::producer::Producers::for_tests(b"tls-test")
+        .get::<blaze_ids::producer::CodeBuilder>();
+    let isa = blaze_emit::Isa {
+        arch: blaze_emit::Arch::X86_64,
+        os: blaze_emit::Os::Linux,
+        lse: false,
+    };
+    let builder: Builder = crate::run_parent::builder_for(
+        "2024",
+        OverflowChecks::Off,
+        blaze_ladder::panic_strategy::of_profile(blaze_manifest::layout::panic::ProfilePanic::Abort),
+        producer,
+        isa,
+    )
+    .expect("x86_64 builder");
+
+    let gets_before = lent.counts().gets;
+    let res = emit_tls_specials_if_row_present(&walk, 0, &mut codes, &builder, &frame, heap)
+        .expect("emit_tls_specials_if_row_present");
+    assert!(res.is_none(), "empty walk without ThreadLocal rows must defer TLS special emission");
+    assert_eq!(lent.counts().gets, gets_before, "fast TLS row check must perform zero CAS reads");
+
+    // 2. Verify fused `code_touches_tls` handles x86-64 `bzcode10` records referencing
+    //    `Space::Tls`, `tls_getter_symbol`, and `tls_desc_symbol`.
+    let getter = blaze_ladder::symbols::tls_getter_symbol();
+    let desc = blaze_ladder::symbols::tls_desc_symbol();
+
+    let mut plain_x64 = TierEmitted::new_in(alloc);
+    plain_x64.code.push(0xC3);
+    let mut plain_bytes = Vec::new_in(alloc);
+    encode_record(&seal_x86_64_record(plain_x64).expect("seal plain x64"), &mut plain_bytes);
+    assert!(!code_touches_tls(&read_record(plain_bytes.as_slice()).expect("view"), getter, desc));
+
+    let mut getter_x64 = TierEmitted::new_in(alloc);
+    getter_x64.code.push(0xC3);
+    getter_x64.targets.push(Target { space: Space::Func, symbol: getter });
+    declare_record(&mut getter_x64, &TestBuildDeclares).expect("declare");
+    let mut getter_bytes = Vec::new_in(alloc);
+    encode_record(&seal_x86_64_record(getter_x64).expect("seal getter x64"), &mut getter_bytes);
+    assert!(code_touches_tls(&read_record(getter_bytes.as_slice()).expect("view"), getter, desc));
+
+    let mut desc_x64 = TierEmitted::new_in(alloc);
+    desc_x64.code.push(0xC3);
+    desc_x64.targets.push(Target { space: Space::Static, symbol: desc });
+    declare_record(&mut desc_x64, &TestBuildDeclares).expect("declare");
+    let mut desc_bytes = Vec::new_in(alloc);
+    encode_record(&seal_x86_64_record(desc_x64).expect("seal desc x64"), &mut desc_bytes);
+    assert!(code_touches_tls(&read_record(desc_bytes.as_slice()).expect("view"), getter, desc));
+}
