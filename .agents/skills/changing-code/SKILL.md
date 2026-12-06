@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep`, zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep`, zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -61,21 +61,31 @@ ban the removed name.
 
 ## whole-ports (rule 24)
 
-**Zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire protocols)
-can break at any time.** Never keep or add compat shims, aliases, synonyms, backwards-compat
-flag/API names, legacy modules, `#[deprecated]` wrappers, dual-format decoders, or legacy paths
-across language syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars, on-disk formats,
-wire encodings, types, or methods (`one-concept-one-home`). Strictly one canonical name and one
-cleanest 2040 abstraction per concept. Because LLMs own the codebase and rewrite callers trivially
-across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel subagents), always
-delete the old shape completely and ship the cleanest 2040 abstraction in one atomic whole-tree port
-so strictly one canonical name and one best path exist everywhere and the tree compiles at every
-save point. When renaming, replacing, or retiring a language construct, `bstd` primitive, flag,
-command, config key, format, wire tag, API, container, or slow path (e.g. unified `using alloc`
-containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder, memo, pooled worker,
-stored selection), delete the old shape/API/module completely (zero shims, zero aliases, zero
-deprecated wrappers) and port EVERY sibling command (`check`, `build`, `run`, `test`), script, doc,
-and caller in the same batch.
+**Subtraction-First / Delete-on-Sight & Zero Backward Compatibility (cure *scaffolding inertia*):**
+Everything (language, `bstd`, APIs, CLI, formats, wire protocols, scripts, CI workflows, runners)
+can break or be deleted at any time. **Treat ALL surrounding scaffolding as mutable product surface,
+never fixed scenery:** across every domain — compiler passes, crates, CLI, scripts, CI workflows,
+runners, and wire formats — whenever you touch or observe a slow runner, sidecar script, duplicate
+workflow/job, dead crate, dual pipeline, or wrapper tool, proactively question why it exists, absorb
+what is needed into the core product (`blaze` / `bstd`), and **delete the legacy layer in the same
+wave without waiting to be asked**. **Zero-scaffolding default:** prefer native compiler/core
+capabilities (`blaze lint`, `blaze ci`, `blaze release`, `blaze mcp`, `blaze codemod`) over external
+task runners (`justfile`, `Makefile`), Python/shell glue, or sidecar workspaces; aim for **negative
+net LOC** whenever retiring a mechanism. Never keep or add compat shims, aliases, synonyms,
+backwards-compat flag/API names, legacy modules, `#[deprecated]` wrappers, dual-format decoders, or
+legacy paths across language syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars,
+on-disk formats, wire encodings, types, or methods (`one-concept-one-home`). Strictly one canonical
+name and one cleanest 2040 abstraction per concept. Because LLMs own the codebase and rewrite
+callers trivially across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel
+subagents), always delete the old shape completely and ship the cleanest 2040 abstraction in one
+atomic whole-tree port so strictly one canonical name and one best path exist everywhere and the
+tree compiles at every save point. When renaming, replacing, or retiring a language construct,
+`bstd` primitive, flag, command, config key, format, wire tag, API, container, runner, wrapper, or
+slow path (e.g. unified `using alloc` containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates,
+parallel encoder, memo, pooled worker, stored selection, sidecar script, or OS build matrix), delete
+the old shape/API/module/scaffolding completely (zero shims, zero aliases, zero deprecated wrappers)
+and port EVERY sibling command (`check`, `build`, `run`, `test`), script, workflow, doc, and caller
+in the same batch.
 
 ## best-long-term-design (rule 28)
 
@@ -100,25 +110,32 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 Each concept has strictly ONE canonical name, one type, one constant/path, one rule, and one place
 it is computed: **zero aliases** — never keep or add aliases, synonyms, or backwards-compat flag/API
 names for anything (CLI flags, commands, config keys, env vars, types, or methods; `whole-ports`).
-**Closed-vocabulary DRY:** every closed vocabulary — wire/magic tags, CLI flags, env vars, paths,
-JSON/CBOR/schema keys — and every shared formatting, parsing, or escaping helper MUST live in ONE
-canonical enum or `const` table (`bstd::reflect::Enum` / `#[comptime]`) or shared helper, never
+**Zero-scaffolding single home:** extend one-concept-one-home beyond Rust symbols to surrounding
+build, CI, and developer infrastructure — prefer native core capabilities (`blaze lint`, `blaze ci`,
+`blaze release`, `blaze mcp`, `blaze codemod`) over external task runners (`justfile`, `Makefile`),
+Python/shell glue, wrapper tools, duplicate workflows/jobs, or sidecar workspaces. Whenever a core
+capability covers or can absorb a sidecar layer, fold the needed logic into `blaze`/`bstd` and
+delete the wrapper in the same wave without waiting to be asked (`whole-ports`, aiming for negative
+net LOC). **Closed-vocabulary DRY:** every closed vocabulary — wire/magic tags, CLI flags, env vars,
+paths, JSON/CBOR/schema keys — and every shared formatting, parsing, or escaping helper MUST live in
+ONE canonical enum or `const` table (`bstd::reflect::Enum` / `#[comptime]`) or shared helper, never
 repeated raw string literals or copy-pasted helpers across modules. Two names for one concept, two
 types for one thing (a `BuiltFor` in two crates), repeated raw literals/helpers across crates or
-tests, two copies of a rule (what a key covers), or two paths for one job are all bugs. Prefer
-creating small, zero-dependency (`#![no_std]`, `core`-only) leaf crates to unify shared primitives,
-paths, and wire constants over duplicating them across crates or tests: a leaf crate sits at the
-bottom of the graph so bare crates, tests, and scripts share one nominal source of truth with zero
-extra dependencies or cycles, making layout/protocol changes a 1-file edit instead of an 800-line
-grep. Before writing a helper, constant, or path (hex, hashing, paths/layout, encoder, matcher,
-codec, table), find its home in `tools/homes.txt`; a new home adds its row. Code that replaces other
-code adds its `tools/switches.txt` row in the same change; the change deleting the old path removes
-it. On duplicated logic or scattered literals, spawn a subagent to extract one shared leaf crate,
-sweep callers, ban the copies with a gate check or `replacement` (`edit-rust-by-syntax`) and land
-it; never merely file an issue. Gate checks: `homes-check`, `switches-check`, `orphans-check` (a
-library crate nothing depends on is listed with a reason in `tools/ratchets/orphans.txt`) and `dups
-check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`, never `clap`; `blaze-cli-spec`
-(`BLAZE_APP`) is the one source for `blaze` and `blaze-shell` completions.
+tests, two copies of a rule (what a key covers), or two paths/pipelines/runners for one job are all
+bugs. Prefer creating small, zero-dependency (`#![no_std]`, `core`-only) leaf crates to unify shared
+primitives, paths, and wire constants over duplicating them across crates or tests: a leaf crate
+sits at the bottom of the graph so bare crates, tests, and scripts share one nominal source of truth
+with zero extra dependencies or cycles, making layout/protocol changes a 1-file edit instead of an
+800-line grep. Before writing a helper, constant, or path (hex, hashing, paths/layout, encoder,
+matcher, codec, table), find its home in `tools/homes.txt`; a new home adds its row. Code that
+replaces other code adds its `tools/switches.txt` row in the same change; the change deleting the
+old path removes it. On duplicated logic, scattered literals, or redundant wrappers/sidecars, spawn
+a subagent to unify or absorb into one home, sweep callers, ban the copies with a gate check or
+`replacement` (`edit-rust-by-syntax`) and land it; never merely file an issue. Gate checks:
+`homes-check`, `switches-check`, `orphans-check` (a library crate nothing depends on is listed with
+a reason in `tools/ratchets/orphans.txt`) and `dups check` (`tools/ratchets/dups.txt`). CLIs use
+`bstd::cli`, never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is the one source for `blaze` and
+`blaze-shell` completions.
 
 ## scripts-take-typed-input (rule 42)
 
@@ -214,97 +231,103 @@ handshakes, or phase barriers as immutable constraints:** replace them outright 
 end-to-end design — single-flight framed streams, content-addressed Bloom/batch deltas, speculative
 multi-source racing with proactive cancellation, cooperative BDP work-stealing, Kahn forward-wake
 DAGs, zero-copy `#[repr(wire)]` / `#[repr(soa)]` layouts — even when it looks alien to existing
-systems. **Zero backward compatibility (`whole-ports`):** everything (language, `bstd`, APIs, CLI,
-formats, wire) can break at any time — lock the optimal path into types (`using`, `machine`,
-`#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens) and deny-by-default lints, and
-delete old shapes/shims/aliases/deprecated wrappers in one whole-port because LLMs rewrite callers
-trivially. **Everything is LLM-first (`scripts-take-typed-input`):** LLMs run ~95% of work and can
-express far richer operations than humans — never be CLI-only (Bash is limited): expose
-tools/capabilities as typed callable APIs in **`blaze-repl`** (`blaze repl`) and
-**`blaze-shell`/`blaze-sh`** for rich, stateful, typed workflows, and give LLMs the most powerful,
-high-bandwidth structured interfaces possible (typed schemas, multi-hypothesis/relational queries,
-batch ops, raw structured data), even when alien or out-of-distribution to normal human tools. Ship
-**dual front ends over one typed core** — a **non-terminal front end** (structured REPL,
-`blaze-tab`/CBOR/RPC, zero PTY/ANSI friction for LLMs/IDEs/apps) paired with a **terminal /
-`blaze-shell` front end** (so terminal users keep familiar `cd`/`ls`/commands/pipes/TUIs while
-calling the exact same typed Blaze APIs) — making human surfaces genuinely clear and great while
-ALWAYS preserving full-power LLM-native access (never weaken LLM power for human ergonomics).
-**Architecture-first before ANY optimization (avoid *micro-optimizing a flawed design*):** Whenever
-tasked with optimizing or speeding up anything — or whenever a profile shows unexpected cost — STOP
-before tuning the existing implementation and explicitly ask: *"Is the underlying protocol,
-approach, data model, or set of primitives fundamentally wrong?"* State specifically what better
-architecture or primitives reach a fundamentally higher ceiling or lower physical floor, and replace
-the flawed architecture outright in one sweep (`whole-ports`, `own-the-language`) instead of
-polishing a broken one. This applies across every subsystem class: (a) **lint/checker primitives** —
-replacing ad-hoc regex/text or per-file AST rescans with a single incremental
-semantic/Datalog/comptime-typed pass or making the invariant structural in the type system; (b)
-**incremental caching & indexing vs brute-force scans** — replacing full-tree walks, crate-wide
-revalidation, or `O(N)`/`O(N^2)` linear scans with item-grained content-addressed records, inverted
-indexes, and SoA packed tables (`incremental-first`, `granular-caching`); and (c) **protocols,
-startup, IPC, and execution pipelines** — replacing cache tarballs, sequential probes, multi-RTT
-handshakes, repeated process spawns, redundant deserialization/copy hops, or phase barriers with
-single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing,
-zero-copy `mmap` records, direct in-process native/JIT execution, or batched sans-IO protocols.
-Never settle for squeezing 20% out of an approach whose ceiling is 10x–100x worse than the right
-primitives. **LLM era = infinite engineering time — ALWAYS build the true 2040 SOTA end-state, even
-if unconventional** — never reject rewriting dependencies, frontends, protocols, or whole layers
-cleanly in `#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental
-workarounds when the end-design is cleaner. Target the **latest specs, hardware features, and OS/API
-versions** (e.g., Metal 4.x / MSL 4.1 + `tensor_ops`, Vulkan 1.4, DX12/WHPX, C23, modern
-`io_uring`/Winsock `RIO`, latest ARMv9/x86-64 ISAs) rather than legacy 2023/2024 baselines unless an
-explicit compatibility floor is required. You own and may modify **ANY layer we vertically control**
-(language, type system, `bstd`, MIR/LIR, ABI, JIT/SOTA, runtime, builder, CLI/REPL/MCP;
-`own-the-language`), and you **dogfood in apps/PoCs and graduate every proven general primitive
-straight into `bstd`** (`one-concept-one-home`). Whenever measurement, profiling, or architectural
-analysis shows an objective improvement with no contested tradeoff, **immediately implement the full
-SOTA design, verify with proof/DST/oracles/smoke, and admin-merge via PR without waiting to ask.**
-Whenever comparing or ranking options or work items, ALWAYS show two unitless proportional bars for
-each item — **Effort** and **Impact** (e.g. `Effort [███░░░░░░░] · Impact [█████████░]`), never
-Effort alone. Go straight to the ideal end-state in one parallel sweep (`agents-are-a-cost`,
-`fan-out-write-only`) and test everything all at once at the end — never step through piecemeal
-intermediate versions or per-wave check/profile loops. Build only what you are proud of, on the
-first iteration too: the first version of a design is already the one you would defend, never a
-placeholder. When something is behind the state of the art, do not improve it a notch at a time. (1)
-Aim at the floor from the start; missing it is allowed, aiming lower is not. The floor is what an
-oracle that already knows exactly which results changed would do: redo those and the direct readers
-of each changed value (a reader must rerun to learn whether its own value changed), plus unavoidable
-I/O (a process start, a socket round trip, the bytes of the result). The bar is bookkeeping of at
-most max(10% of that work, a few milliseconds). Before building, write the floor for each operation
-the design serves (no-op, comment edit, body edit, interface edit under many dependents, restart,
-idle memory, peak memory, bytes on disk) and the design's cost beside it as a formula in the things
-that grow (entries, reads, files, dependents); reject a cost that grows with what is reachable where
-the floor grows with what changed; count constants too (a check that costs microseconds where a mark
-costs nanoseconds is off by a hundred); where two measures trade, pick the point and say which pays;
-say plainly what no design reaches (direct readers rerun; every instantiation of an edited generic
-is recompiled; a restart on Linux stats every file). After building, every edit-loop measurement
-reports results changed, direct readers rerun, everything else touched, and the ratio of the last to
-the first two; a ratio over 1.1 is a defect with an owner. The compiler's own throughput (type
-checking, codegen) has no theoretical floor and is compared with the best existing tools instead.
-(2) Work out the best known design (read the competitor's code, the literature, the profile) and
-build that ideal end state directly in one sweep: split it into disjoint write-only lanes running in
-parallel (`agents-are-a-cost`), wire all pieces together, and then build, verify, and measure
-everything all at once. Never build intermediate stopgap waves. Delete what the end state replaces
-in the same piece of work: a new mechanism beside the old ones (a fourth validity check, a third
-store for one thing, a second way a crate is loaded), or an open `tools/switches.txt` row (old path
-beside new) kept longer than the build of the new one, fails this rule. (3) Stop on the second fix.
-A sequence of correct local fixes can stay inside a wrong design for weeks. Count fixes by mechanism
-and by symptom, not by cause: the second fix in one week to one mechanism (the memory gate,
-admission, a validity check, a loader) or for one symptom (a no-op that walks, memory that grows, a
-restart that recomputes, a cache that misses) stops all work on it, yours and every lane's, before
-that second fix lands. The stop ends only with an outside verdict: someone outside the work (a fresh
-agent given the code and the best competing system's source but not your reasoning, or a person)
-says whether the mechanism should exist at all; one that should not is deleted with what made it
-needed, not fixed. Other signs to stop on: a fast path that is an exception to a slower default and
-must survive a list of conditions; a list of special cases that keeps growing; a second mechanism
-added to cover the first one's gap; a fix whose explanation was a guess. The speed of the next fix
-is never a reason to keep the design. (4) Prove the result where it counts, judged by end-to-end
-measurements on a quiet machine before and after: the real target projects build and pass their own
-tests under blaze (tempoxyz/tempo and paradigmxyz/reth first, `verify-on-real-projects`), blaze's
-own invariants are tested and simulated (`testing` skill), parsers of hostile bytes are fuzzed, and
-the head-to-head against the best competitor on the same machine is won on every row
-(`incremental-first` says which rows come first). A change is not finished at "the micro-benchmark
-improved"; it is finished when the real targets work and the comparison is won, or when what still
-blocks that is written down with its evidence.
+systems. **Subtraction-first & zero-scaffolding (cure *scaffolding inertia*; `whole-ports`):** NEVER
+treat surrounding infrastructure — slow OS-specific CI runners/matrices, sidecar scripts, external
+task runners (`justfile`, `Makefile`), Python/shell glue, duplicate workflows/jobs, dead crates,
+wrapper tools, or dual pipelines — as fixed scenery. Whenever you touch or observe a redundant
+layer, question whether it should exist at all, absorb what is genuinely needed into `blaze`/`bstd`,
+and delete the legacy scaffolding unprompted in the same wave (aiming for negative net LOC):
+deleting an unnecessary layer always beats optimizing it. **Zero backward compatibility
+(`whole-ports`):** everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time —
+lock the optimal path into types (`using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`,
+`#[repr(soa)]`, proof tokens) and deny-by-default lints, and delete old
+shapes/shims/aliases/deprecated wrappers in one whole-port because LLMs rewrite callers trivially.
+**Everything is LLM-first (`scripts-take-typed-input`):** LLMs run ~95% of work and can express far
+richer operations than humans — never be CLI-only (Bash is limited): expose tools/capabilities as
+typed callable APIs in **`blaze-repl`** (`blaze repl`) and **`blaze-shell`/`blaze-sh`** for rich,
+stateful, typed workflows, and give LLMs the most powerful, high-bandwidth structured interfaces
+possible (typed schemas, multi-hypothesis/relational queries, batch ops, raw structured data), even
+when alien or out-of-distribution to normal human tools. Ship **dual front ends over one typed
+core** — a **non-terminal front end** (structured REPL, `blaze-tab`/CBOR/RPC, zero PTY/ANSI friction
+for LLMs/IDEs/apps) paired with a **terminal / `blaze-shell` front end** (so terminal users keep
+familiar `cd`/`ls`/commands/pipes/TUIs while calling the exact same typed Blaze APIs) — making human
+surfaces genuinely clear and great while ALWAYS preserving full-power LLM-native access (never
+weaken LLM power for human ergonomics). **Architecture-first before ANY optimization (avoid
+*micro-optimizing a flawed design*):** Whenever tasked with optimizing or speeding up anything — or
+whenever a profile shows unexpected cost — STOP before tuning the existing implementation and
+explicitly ask: *"Is the underlying protocol, approach, data model, or set of primitives
+fundamentally wrong?"* State specifically what better architecture or primitives reach a
+fundamentally higher ceiling or lower physical floor, and replace the flawed architecture outright
+in one sweep (`whole-ports`, `own-the-language`) instead of polishing a broken one. This applies
+across every subsystem class: (a) **lint/checker primitives** — replacing ad-hoc regex/text or
+per-file AST rescans with a single incremental semantic/Datalog/comptime-typed pass or making the
+invariant structural in the type system; (b) **incremental caching & indexing vs brute-force scans**
+— replacing full-tree walks, crate-wide revalidation, or `O(N)`/`O(N^2)` linear scans with
+item-grained content-addressed records, inverted indexes, and SoA packed tables
+(`incremental-first`, `granular-caching`); and (c) **protocols, startup, IPC, and execution
+pipelines** — replacing cache tarballs, sequential probes, multi-RTT handshakes, repeated process
+spawns, redundant deserialization/copy hops, or phase barriers with single-flight framed streams,
+content-addressed Bloom/batch deltas, speculative multi-source racing, zero-copy `mmap` records,
+direct in-process native/JIT execution, or batched sans-IO protocols. Never settle for squeezing 20%
+out of an approach whose ceiling is 10x–100x worse than the right primitives. **LLM era = infinite
+engineering time — ALWAYS build the true 2040 SOTA end-state, even if unconventional** — never
+reject rewriting dependencies, frontends, protocols, or whole layers cleanly in `#![no_std]` `bstd`
+Rust because of effort, and never ship band-aid or incremental workarounds when the end-design is
+cleaner. Target the **latest specs, hardware features, and OS/API versions** (e.g., Metal 4.x / MSL
+4.1 + `tensor_ops`, Vulkan 1.4, DX12/WHPX, C23, modern `io_uring`/Winsock `RIO`, latest ARMv9/x86-64
+ISAs) rather than legacy 2023/2024 baselines unless an explicit compatibility floor is required. You
+own and may modify **ANY layer we vertically control** (language, type system, `bstd`, MIR/LIR, ABI,
+JIT/SOTA, runtime, builder, CLI/REPL/MCP; `own-the-language`), and you **dogfood in apps/PoCs and
+graduate every proven general primitive straight into `bstd`** (`one-concept-one-home`). Whenever
+measurement, profiling, or architectural analysis shows an objective improvement with no contested
+tradeoff, **immediately implement the full SOTA design, verify with proof/DST/oracles/smoke, and
+admin-merge via PR without waiting to ask.** Whenever comparing or ranking options or work items,
+ALWAYS show two unitless proportional bars for each item — **Effort** and **Impact** (e.g. `Effort
+[███░░░░░░░] · Impact [█████████░]`), never Effort alone. Go straight to the ideal end-state in one
+parallel sweep (`agents-are-a-cost`, `fan-out-write-only`) and test everything all at once at the
+end — never step through piecemeal intermediate versions or per-wave check/profile loops. Build only
+what you are proud of, on the first iteration too: the first version of a design is already the one
+you would defend, never a placeholder. When something is behind the state of the art, do not improve
+it a notch at a time. (1) Aim at the floor from the start; missing it is allowed, aiming lower is
+not. The floor is what an oracle that already knows exactly which results changed would do: redo
+those and the direct readers of each changed value (a reader must rerun to learn whether its own
+value changed), plus unavoidable I/O (a process start, a socket round trip, the bytes of the
+result). The bar is bookkeeping of at most max(10% of that work, a few milliseconds). Before
+building, write the floor for each operation the design serves (no-op, comment edit, body edit,
+interface edit under many dependents, restart, idle memory, peak memory, bytes on disk) and the
+design's cost beside it as a formula in the things that grow (entries, reads, files, dependents);
+reject a cost that grows with what is reachable where the floor grows with what changed; count
+constants too (a check that costs microseconds where a mark costs nanoseconds is off by a hundred);
+where two measures trade, pick the point and say which pays; say plainly what no design reaches
+(direct readers rerun; every instantiation of an edited generic is recompiled; a restart on Linux
+stats every file). After building, every edit-loop measurement reports results changed, direct
+readers rerun, everything else touched, and the ratio of the last to the first two; a ratio over 1.1
+is a defect with an owner. The compiler's own throughput (type checking, codegen) has no theoretical
+floor and is compared with the best existing tools instead. (2) Work out the best known design (read
+the competitor's code, the literature, the profile) and build that ideal end state directly in one
+sweep: split it into disjoint write-only lanes running in parallel (`agents-are-a-cost`), wire all
+pieces together, and then build, verify, and measure everything all at once. Never build
+intermediate stopgap waves. Delete what the end state replaces in the same piece of work: a new
+mechanism beside the old ones (a fourth validity check, a third store for one thing, a second way a
+crate is loaded), or an open `tools/switches.txt` row (old path beside new) kept longer than the
+build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes
+can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the
+second fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or
+for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that
+misses) stops all work on it, yours and every lane's, before that second fix lands. The stop ends
+only with an outside verdict: someone outside the work (a fresh agent given the code and the best
+competing system's source but not your reasoning, or a person) says whether the mechanism should
+exist at all; one that should not is deleted with what made it needed, not fixed. Other signs to
+stop on: a fast path that is an exception to a slower default and must survive a list of conditions;
+a list of special cases that keeps growing; a second mechanism added to cover the first one's gap; a
+fix whose explanation was a guess. The speed of the next fix is never a reason to keep the design.
+(4) Prove the result where it counts, judged by end-to-end measurements on a quiet machine before
+and after: the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
+paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants are tested and simulated
+(`testing` skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best
+competitor on the same machine is won on every row (`incremental-first` says which rows come first).
+A change is not finished at "the micro-benchmark improved"; it is finished when the real targets
+work and the comparison is won, or when what still blocks that is written down with its evidence.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 

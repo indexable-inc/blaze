@@ -5,21 +5,21 @@ blaze owns every layer of a 2040 Rust stack (language, comptime reflection, pinn
 MIR/LIR, ABI, JIT/PGO, builder, linter, runtime & unikernels): one code path across 128-core Linux,
 Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hardware-floor speed.
 
-- **Open your third eye (silicon & speed-of-light):** 0-cost sans-IO cores hitting
-  **speed-of-light** (0-RTT UDP+FEC, min RTT) & **silicon** (<=10%, 0-copy DMA/NVMe, SIMD/L1/SoA; NO
-  TCP/HTTP/tarballs): NIC -> `io_uring`/`AF_XDP` -> ConnectX `mlx5`/BlueFlame/RDMA ->
-  ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC. Name bottleneck (BLAKE3+FEC, `IXTP01`, HW SFI, CAS) & FPGA/ASIC
-  payback.
+- **Open your third eye (silicon & speed-of-light):** 0-cost sans-IO cores hitting **SOL** (0-RTT
+  UDP+FEC, min RTT) & **silicon** (<=10%, 0-copy DMA/NVMe, SIMD/L1/SoA; NO TCP/HTTP/tarballs): NIC
+  -> `io_uring`/`AF_XDP` -> ConnectX `mlx5`/BlueFlame/RDMA -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC.
+  Name bottleneck (BLAKE3+FEC, `IXTP01`, HW SFI, CAS) & FPGA/ASIC payback.
 - **Rethink protocols & barriers (`Max`, never `Sum`):** NEVER keep legacy protocols, tarballs,
   probes, multi-RTT handshakes, or barriers. Replace clean-slate: single-flight streams, Bloom/batch
   deltas, speculative racing + cancel, BDP stealing, Kahn wake DAGs, 0-copy wire — even if alien.
   Overlap net, disk, CPU, build & agent waves so idle cores & RTTs -> 0.
-- **Make the old way impossible (2040 SOTA; 0 backcompat):** Dogfood Blaze (0 Python), break
-  APIs/formats/CLI anytime, graduate PoCs to `bstd`, lock optimal paths in types (`using`,
-  `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proofs) + deny lints; delete old
-  paths in 1 whole-port. Never pause: parallel subagents fix ALL SOTA gaps, verify & merge (stop
-  only on irreversible/security/billing). 5-Whys -> **lang/`inline for`/`bstd` -> type -> lint ->
-  rule**; show `Effort`/`Impact` bars.
+- **Subtraction-first & make the old way impossible (2040 SOTA; 0 backcompat):** Treat ALL
+  scaffolding (runners, scripts, workflows, dead crates, wrappers, dual pipelines) as mutable
+  surface, never scenery — absorb into `blaze`/`bstd` & delete legacy unprompted in 1 whole-port
+  (negative net LOC). Dogfood Blaze (0 Python), break APIs/formats/CLI anytime, lock optimal paths
+  in types (`using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proofs) + deny
+  lints. Never pause: parallel subagents fix ALL SOTA gaps & merge. 5-Whys -> **lang/`inline
+  for`/`bstd` -> type -> lint -> rule**; show `Effort`/`Impact` bars.
 - **Author/lints vs optimizer:** (1) **Author+lints** own layout (`#[repr(soa)]`), effects
   (`#[blaze::pure]`, `using`), alloc & algos (check-time/PGO, no heuristics). (2) **Functional**
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
@@ -90,16 +90,16 @@ The 36 rules below apply to every task; all 90 live in `.agents/skills/<skill>/S
 - **61. claims-from-evidence**: Calibrate confidence to prior misses; falsify cheaply before long runs; quote measured proof.
 
 ### Design and changing code (skill `changing-code`)
-- **24. whole-ports**: Zero backcompat: break lang/bstd/API/CLI/formats/wire; delete shims/aliases (LLMs rewrite callers).
-- **30. one-concept-one-home**: DRY: one home/enum/const table per concept, vocab (wire/flag/env/key), & helper; zero aliases.
-- **62. sota-first**: 2040 speed-of-light/HW floor: rethink protocols/arch clean-slate; within 10% of floor; 2-fix stop.
+- **24. whole-ports**: Subtraction-first (0 backcompat): absorb & delete shims/aliases/wrappers/scaffolding in 1 port.
+- **30. one-concept-one-home**: DRY: one home/enum/table per concept/vocab/helper; zero aliases; absorb wrappers/glue into core.
+- **62. sota-first**: 2040 HW/SOL floor: rethink arch/infra clean-slate; delete scaffolding; <=10% floor; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: Pinned nightly builds core; blaze is lazy JIT+PGO (no stubs), --compile-all, --aot-experimental.
-- **34. work-on-the-mac**: Agent builds/tests/smokes/benches run on Mac; Linux/Windows-only work runs in CI; no VM, no AWS.
+- **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
 - **48. agents-are-a-cost**: Root: ONLY subagents; queue in agents/tasks.json, pop disjoint waves, stage, ONE warm merge-train.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 
@@ -120,9 +120,9 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   order, overflow, const eval, traits, MIR, borrowck, linking), unless rustc is wrong there with
   rationale + test. Refusing a rustc soundness hole by name is right; opt-in extensions leave unused
   code unchanged.
-- **Fallbacks.** Flag fallbacks, stubs/stub callbacks (always-`NotFound`), unit-tested islands
-  (`blaze::test_only`), discarded decisions/sessions, compat shims, or retries (rustc/cargo, trap
-  stub, full rebuild, slower backend, old record). Safe path: loud error naming what/where.
+- **Fallbacks & scaffolding.** Flag fallbacks, stubs/stub callbacks (always-`NotFound`), unit-tested
+  islands (`blaze::test_only`), dropped decisions/sessions, shims, legacy sidecars/wrappers/OS
+  compile runners, or retries. Safe path: absorb into core, delete legacy, or fail loud.
 - **Keys.** Flag keys missing any input (text, name resolutions, cfg, features, target, toolchain,
   layout, late `env!`) or holding machine state (path, host, time, address).
 - **Unsafe.** Flag unsafe code (loader, patcher, launcher) whose assumption no comment states.
