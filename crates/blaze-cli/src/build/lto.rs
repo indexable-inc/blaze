@@ -11,7 +11,7 @@ use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{
     ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoMachine,
-    ExportLtoSyncReader, ExportLtoTimes, LtoProgressSink, LtoRowResult, built_lir_cache_key,
+    ExportLtoSyncReader, ExportLtoTimes, LtoProducerId, LtoProgressSink, LtoRowResult, built_lir_cache_key,
     decode_lto_scc_header, export_lto_run_dag_sequential, extract_direct_calls,
     optimize_export_all_par_with_calls,
 };
@@ -1102,7 +1102,7 @@ pub(super) struct HomeLtoCache<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze
     walk: &'w Walk<'w>,
     outcomes: &'o [RowOutcome],
     ids: &'i crate::run_ids::RunIds<'id>,
-    producer_digest: [u8; 32],
+    producer: LtoProducerId,
     phases: &'p Phases,
     began: bstd::clock::Instant,
     frame: &'f Frame,
@@ -1126,7 +1126,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         walk: &'w Walk<'w>,
         outcomes: &'o [RowOutcome],
         ids: &'i crate::run_ids::RunIds<'id>,
-        producer_digest: [u8; 32],
+        producer: LtoProducerId,
         phases: &'p Phases,
         began: bstd::clock::Instant,
         frame: &'f Frame,
@@ -1162,7 +1162,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             walk,
             outcomes,
             ids,
-            producer_digest,
+            producer,
             phases,
             began,
             frame,
@@ -1239,7 +1239,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             return None;
         }
         Some(built_lir_cache_key(
-            self.producer_digest,
+            self.producer,
             machine,
             self.walk.symbol(row),
             content_key.0.0,
@@ -1255,8 +1255,8 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         }
     }
 
-    fn producer_digest(&self) -> Option<[u8; 32]> {
-        Some(self.producer_digest)
+    fn producer_digest(&self) -> Option<LtoProducerId> {
+        Some(self.producer)
     }
 
     fn sync_reader(&self) -> Option<&dyn ExportLtoSyncReader> {
@@ -1682,7 +1682,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     build_shape: blaze_ids::ContentId,
     today: &crate::start_list::Today,
     closed_crates_digest: [u8; 32],
-    lto_producer_digest: [u8; 32],
+    lto_producer: LtoProducerId,
     lto_began: bstd::clock::Instant,
     walk: &mut Walk<'a>,
     next_row: &mut usize,
@@ -1808,7 +1808,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         &*walk,
         outcomes.as_slice(),
         ids,
-        lto_producer_digest,
+        lto_producer,
         phases,
         lto_began,
         frame,
@@ -2094,7 +2094,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             build_shape,
             *today.certificate.bytes(),
             closed_crates_digest,
-            lto_producer_digest,
+            *lto_producer.as_bytes(),
             dep_typed_program,
             frame,
             heap,
@@ -2409,5 +2409,64 @@ mod tests {
                 blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError::Refused { .. }
             ));
         });
+    }
+
+    /// Rule 23 + Rule 54 causal proof: `HomeLtoCache` keys (`lir_key` / `built_lir_cache_key` and
+    /// `producer_digest`) for the exact same LIR body are strictly disjoint across two different
+    /// compiler producer IDs (different `CodeBuilder`, different `LTO_DRIVER_SOURCE`, or different
+    /// `CARGO_PKG_VERSION`), preventing cross-version `~/.blaze/store` `TwoValues` collisions.
+    #[test]
+    fn home_lto_cache_keys_are_disjoint_across_producer_ids_for_same_lir_body() {
+        use blaze_emit::{Arch, Isa, Os};
+        use blaze_ids::producer::{CodeBuilder, Producers};
+        use blaze_ladder::body_ids::Read;
+        use blaze_ladder::run::{OverflowChecks, Panic};
+
+        assert_ne!(
+            crate::producers::LTO_DRIVER_SOURCE,
+            [0u8; 32],
+            "LTO_DRIVER_SOURCE must be a non-zero compile-time source digest"
+        );
+        let isa = Isa { arch: Arch::Arm64, os: Os::MacOs, lse: true };
+        let machine = export_lto_machine(isa);
+        let b1 = crate::run_parent::builder_for(
+            "2024",
+            OverflowChecks::Off,
+            Panic::Abort,
+            Producers::for_tests(b"blaze-binary-v1").get::<CodeBuilder>(),
+            isa,
+        )
+        .expect("builder v1");
+        let b2 = crate::run_parent::builder_for(
+            "2024",
+            OverflowChecks::Off,
+            Panic::Abort,
+            Producers::for_tests(b"blaze-binary-v2").get::<CodeBuilder>(),
+            isa,
+        )
+        .expect("builder v2");
+
+        let p_live_1 = crate::producers::lto_producer_id(&b1);
+        let p_live_2 = crate::producers::lto_producer_id(&b2);
+        let p_alt_driver = LtoProducerId::derive(&b1, b"alt-lto-driver-source", env!("CARGO_PKG_VERSION").as_bytes());
+        let p_alt_ver = LtoProducerId::derive(&b1, &crate::producers::LTO_DRIVER_SOURCE, b"0.99.0-next");
+
+        assert_ne!(p_live_1, p_live_2, "different CodeBuilder producer MUST change HomeLtoCache LtoProducerId");
+        assert_ne!(p_live_1, p_alt_driver, "different LTO driver source MUST change HomeLtoCache LtoProducerId");
+        assert_ne!(p_live_1, p_alt_ver, "different compiler version MUST change HomeLtoCache LtoProducerId");
+
+        let sym = CodeSymbol::of_name("shared_lir_body");
+        let content_key = [0x31; 32];
+        let body_key = [0x42; 32];
+        let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
+
+        let k1 = built_lir_cache_key(p_live_1, machine, sym, content_key, body_key, &reads);
+        let k2 = built_lir_cache_key(p_live_2, machine, sym, content_key, body_key, &reads);
+        let k_drv = built_lir_cache_key(p_alt_driver, machine, sym, content_key, body_key, &reads);
+        let k_ver = built_lir_cache_key(p_alt_ver, machine, sym, content_key, body_key, &reads);
+
+        assert_ne!(k1, k2, "two producer IDs MUST produce distinct HomeLtoCache keys for the same LIR body");
+        assert_ne!(k1, k_drv, "two LTO driver builds MUST produce distinct HomeLtoCache keys");
+        assert_ne!(k1, k_ver, "two blaze versions MUST produce distinct HomeLtoCache keys");
     }
 }

@@ -1010,10 +1010,9 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
             if into && matches!(ItemShown::of(r.names, &*r.keys, container).path(), Some("core::convert::Into")) {
                 return Ok(Callee::Plain);
             }
-            if !r.store.trait_defs.contains_key(&container) {
+            if !crate::front2::heads::is_trait_container(r.names, r.keys, r.store, container) {
                 if !r.store.impls.contains_key(&container)
                     && let Some(lib) = r.keys.library_in(r.names, container)
-                    && !r.store.maps.traits.contains_key(&lib)
                     && r.names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Impl)
                 {
                     super::ensure_fact(r, container, Want::Impl(lib), "the impl of a callee the linearity check classifies")?;

@@ -25,7 +25,9 @@
 
 use blaze_typeck::ItemKey;
 
-use super::heads::Store;
+use super::heads::{Store, is_trait_container};
+use super::keys::Keys;
+use super::source::NamesSource;
 
 /// A member's container whose head the store does not hold: the member's own head is made
 /// with its container's, so this is a store read out of order, refused by the container's key.
@@ -41,9 +43,14 @@ impl core::fmt::Display for NoContainer {
 /// The trait in scope in a body because of its `container` (a member fn's or associated
 /// constant's `FnHead::container`): the trait itself for a trait's member, the implemented
 /// trait for a trait impl's member, none for an inherent impl's member or a free item.
-pub fn of_member(store: &Store<'_>, container: Option<ItemKey>) -> Result<Option<ItemKey>, NoContainer> {
+pub fn of_member<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    store: &Store<'_>,
+    container: Option<ItemKey>,
+) -> Result<Option<ItemKey>, NoContainer> {
     let Some(c) = container else { return Ok(None) };
-    if store.trait_defs.contains_key(&c) {
+    if is_trait_container(names, keys, store, c) {
         return Ok(Some(c));
     }
     match store.impl_or_provisional(c) {

@@ -294,7 +294,7 @@ fn core_from_prim_the_walks_way() {
             store.fns.len(),
             store.impls.len(),
             if store.impls.contains_key(&checker_of(imp)) { "held" } else { "NOT held" },
-            if store.trait_defs.contains_key(&checker_of(eq)) { "held" } else { "not held" }
+            if matches!(store.trait_defs.probe(checker_of(eq)), blaze_ladder::front2::heads::CacheHit::Loaded(_)) { "held" } else { "not held" }
         );
         println!("1 from_prim the walk's way on a fresh store: {}", if clean { "CLEAN (h1 and h2 do not reproduce it alone)" } else { "REFUSED (see above)" });
     }

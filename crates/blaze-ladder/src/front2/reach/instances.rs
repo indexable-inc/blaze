@@ -514,13 +514,13 @@ fn supertrait_closure(r: &mut Records<'_, '_>, principals: &[ItemKey], out: &mut
             return false;
         }
         out.push(t);
-        if !r.store.trait_defs.contains_key(&t) {
+        if matches!(r.store.trait_defs.probe(t), super::super::heads::CacheHit::Unknown) {
             let Ok(want) = want_of_key(r.names, r.keys, t) else { return false };
             if r.store.ensure(r.names, r.keys, want).is_err() {
                 return false;
             }
         }
-        let Some(def) = r.store.trait_defs.get(&t) else { return false };
+        let Some(def) = r.store.trait_defs.probe(t).loaded() else { return false };
         for c in def.supertraits.iter() {
             match c {
                 tc::PClause::Trait { trait_, .. } | tc::PClause::Projection { trait_, .. } => stack.push(*trait_),

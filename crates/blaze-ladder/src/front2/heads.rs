@@ -3180,6 +3180,102 @@ pub struct PendingConstHolds {
     pub args: blaze_own::Vec<PTy, Alloc<'static>>,
 }
 
+/// Result of probing a lazily-populated partial cache (Rule 54).
+///
+/// `CacheHit::Unknown` means the item's head has NOT been loaded into the store yet — it does NOT
+/// mean the item is absent or not a trait. To test whether a container is a trait, call
+/// [`is_trait_container`] (which consults `NamesSource`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheHit<T> {
+    Loaded(T),
+    Unknown,
+}
+
+impl<T> CacheHit<T> {
+    /// Returns the loaded entry, or `None` when the cache has not loaded this key yet.
+    #[inline]
+    pub fn loaded(self) -> Option<T> {
+        match self {
+            CacheHit::Loaded(v) => Some(v),
+            CacheHit::Unknown => None,
+        }
+    }
+}
+
+mod partial_trait_cache {
+    use blaze_own::Alloc;
+    use blaze_typeck::ItemKey;
+
+    use super::{CacheHit, Rows, TraitExtra};
+
+    /// Encapsulated lazily-populated cache of trait `TraitExtra` heads (Rule 54).
+    ///
+    /// Deliberately does NOT expose `.contains_key(&ItemKey) -> bool`: on a partial cache a
+    /// `false` result means "not loaded yet", NEVER "not a trait". Callers checking whether a
+    /// container is a trait MUST call [`super::is_trait_container`]; callers checking whether to
+    /// populate a missing head MUST inspect [`Self::probe`] (`CacheHit::Loaded` vs
+    /// `CacheHit::Unknown`).
+    pub struct PartialTraitDefCache {
+        rows: Rows<ItemKey, TraitExtra>,
+    }
+
+    impl PartialTraitDefCache {
+        pub(super) fn new_in(alloc: Alloc<'static>) -> Self {
+            Self { rows: Rows::new_in(alloc) }
+        }
+
+        /// Probes whether `key`'s trait extra head is already loaded in this partial cache.
+        #[inline]
+        pub fn probe(&self, key: ItemKey) -> CacheHit<&TraitExtra> {
+            match self.rows.get(&key) {
+                Some(extra) => CacheHit::Loaded(extra),
+                None => CacheHit::Unknown,
+            }
+        }
+
+        /// Iterates the keys of trait heads currently loaded in this partial cache.
+        #[inline]
+        pub fn loaded_keys(&self) -> impl Iterator<Item = &ItemKey> {
+            self.rows.keys()
+        }
+
+        #[inline]
+        pub(super) fn insert(&self, key: ItemKey, extra: TraitExtra) {
+            self.rows.insert(key, extra);
+        }
+
+        #[inline]
+        pub(super) fn len(&self) -> usize {
+            self.rows.len()
+        }
+
+        #[inline]
+        pub(super) fn clear(&mut self) {
+            self.rows.clear();
+        }
+    }
+}
+
+pub use partial_trait_cache::PartialTraitDefCache;
+
+/// Canonical total predicate for whether `container` is a trait (Rule 30, Rule 54):
+/// returns `true` when `container`'s trait head is already loaded in `store.trait_defs`, OR when
+/// `container` resolves to a library item whose trait head is filed in `store.maps.traits` or
+/// whose surface kind in `names` is `ItemKind::Trait` (even on a cold cached-`Typed` run where
+/// `Want::Members` has not loaded `store.trait_defs` yet).
+pub fn is_trait_container<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    store: &Store<'_>,
+    container: ItemKey,
+) -> bool {
+    matches!(store.trait_defs.probe(container), CacheHit::Loaded(_))
+        || keys.library_in(names, container).is_some_and(|lib| {
+            store.maps.traits.contains_key(&lib)
+                || names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Trait)
+        })
+}
+
 pub struct Store<'n> {
     pub tys: PortableTys<'static>,
     /// Per-body scratch allocator (`BODY_SCRATCH` during stretch reuse; equal to `tys.alloc()`
@@ -3252,8 +3348,10 @@ pub struct Store<'n> {
     /// against for dyn compatibility ([`super::receiver::Pointers::find`]; set by the maker of
     /// the store: [`Store::new`] leaves them not looked up, so every such receiver is a gap).
     pub pointers: super::receiver::Pointers,
-    /// Each trait's parts of the checker's `TraitDef` that need its members lowered.
-    pub trait_defs: Rows<ItemKey, TraitExtra>,
+    /// Each trait's parts of the checker's `TraitDef` that need its members lowered, encapsulated
+    /// behind [`PartialTraitDefCache`] so raw `.contains_key()` on a partial cache cannot compile
+    /// (Rule 54).
+    pub trait_defs: PartialTraitDefCache,
     /// The member fns whose signature could not be made, by why: their container's head is
     /// made without them, and a body that uses one gets [`super::world_items::Gap::FnHead`]
     /// (a trait's head does not depend on its fns' signatures: `FnMut` and `extern "rust-call"`).
@@ -3960,7 +4058,7 @@ impl<'n> Store<'n> {
             from_trait: core::cell::Cell::new(None),
             alloc_shims: core::cell::Cell::new([None; 6]),
             pointers: super::receiver::Pointers::NOT_LOOKED_UP,
-            trait_defs: Rows::new_in(alloc),
+            trait_defs: PartialTraitDefCache::new_in(alloc),
             fn_gaps: Rows::new_in(alloc),
             gat_const_params: Rows::new_in(alloc),
             member_frames: Rows::new_in(alloc),
@@ -6372,7 +6470,7 @@ impl<'n> Store<'n> {
         let alloc = self.tys.alloc();
         let unfiled = |store: &Self, item: ItemKey| store.regions.made(item).is_none() && store.regions.unread(item).why == tc::region_facts::UnreadWhy::NoHead;
         let mut needing: blaze_own::Vec<ItemKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-        if let Some(def) = self.trait_defs.get(&ck) {
+        if let CacheHit::Loaded(def) = self.trait_defs.probe(ck) {
             needing.extend(def.assoc.iter().map(|a| a.item).filter(|&item| unfiled(self, item)));
         }
         if needing.is_empty() {
@@ -6454,7 +6552,7 @@ impl<'n> Store<'n> {
                 Ok(item) => item,
                 // No key to file under: the trait's def names the type's, so the refusal is
                 // filed there; a type the def does not name is the trait's failure.
-                Err(clash) => match self.trait_defs.get(&ck).and_then(|def| def.assoc.iter().find(|a| a.name == Name::of(m.name))).map(|a| a.item) {
+                Err(clash) => match self.trait_defs.probe(ck).loaded().and_then(|def| def.assoc.iter().find(|a| a.name == Name::of(m.name))).map(|a| a.item) {
                     Some(item) => {
                         file_regions(self, item, Err(RegionGap::Assoc(AssocRegionsFailed::Key(clash))));
                         continue;
@@ -10706,5 +10804,69 @@ pub extern \"C\" fn main() -> i32 {
             err_swap_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
             "unexpected error for `mem::swap`: {err_swap_msg}"
         );
+    }
+
+    /// Rule 54 + Rule 23 proof: `store.trait_defs` is an encapsulated [`PartialTraitDefCache`]
+    /// whose [`PartialTraitDefCache::probe`] returns [`CacheHit::Unknown`] when a trait's
+    /// `Want::Members` has not been loaded yet, while the single canonical total helper
+    /// [`super::is_trait_container`] (and [`crate::front2::own_trait::of_member`]) consults
+    /// `NamesSource` so unloaded traits are recognized cleanly and non-trait containers return
+    /// `false`.
+    #[test]
+    fn partial_trait_def_cache_and_is_trait_container_handle_unloaded_traits() {
+        const SRC: &str = "
+pub trait UnloadedTrait {
+    const N: u32 = 1;
+    fn m(&self) -> u32 { Self::N }
+}
+pub struct Holder;
+impl UnloadedTrait for Holder {}
+impl Holder {
+    pub fn inherent(&self) -> u32 { 0 }
+}
+";
+        let (names, sized, frame) = world_of(SRC);
+        let trait_lib = item(names, "UnloadedTrait");
+        let struct_lib = item(names, "Holder");
+        let trait_ck = checker_of(trait_lib);
+        let struct_ck = checker_of(struct_lib);
+        let mut impl_ck = None;
+        NamesSource::each_item(names, 0, &mut |key, _| {
+            if NamesSource::kind_of_item(names, key) == Some(blaze_surface::ItemKind::Impl) {
+                impl_ck = Some(checker_of(key));
+            }
+        });
+        let impl_ck = impl_ck.expect("impl item in fixture");
+
+        let mut store = Store::new(sized, frame, a());
+        let mut keys = Keys::new_in(a());
+
+        // 1. Before any `Want::Members` loads `trait_defs`, probing returns `CacheHit::Unknown`
+        //    (NOT a misleading `bool`!) — yet canonical `is_trait_container` and
+        //    `own_trait::of_member` both recognize the unloaded trait cleanly via `NamesSource`.
+        assert!(matches!(store.trait_defs.probe(trait_ck), super::CacheHit::Unknown));
+        assert!(
+            super::is_trait_container(names, &keys, &store, trait_ck),
+            "canonical is_trait_container MUST recognize an unloaded trait via NamesSource"
+        );
+        assert_eq!(
+            crate::front2::own_trait::of_member(names, &keys, &store, Some(trait_ck)),
+            Ok(Some(trait_ck)),
+            "own_trait::of_member MUST recognize an unloaded trait container cleanly"
+        );
+        assert!(
+            !super::is_trait_container(names, &keys, &store, struct_ck),
+            "struct must not be classified as a trait container"
+        );
+        assert!(
+            !super::is_trait_container(names, &keys, &store, impl_ck),
+            "impl block must not be classified as a trait container"
+        );
+
+        // 2. After loading `Want::Members`, `probe` transitions to `CacheHit::Loaded(_)` and
+        //    `is_trait_container` remains `true`.
+        store.ensure(names, &mut keys, Want::Members(trait_lib)).expect("ensure trait members");
+        assert!(matches!(store.trait_defs.probe(trait_ck), super::CacheHit::Loaded(_)));
+        assert!(super::is_trait_container(names, &keys, &store, trait_ck));
     }
 }

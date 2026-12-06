@@ -611,7 +611,7 @@ pub fn classify_closure_env_use<'a>(
                     return ClosureEnvUse::Unknown;
                 }
                 visited.push(t);
-                let Some(def) = store.trait_defs.get(&t) else {
+                let Some(def) = store.trait_defs.probe(t).loaded() else {
                     return ClosureEnvUse::Unknown;
                 };
                 for sc in def.supertraits.iter() {
@@ -675,7 +675,7 @@ pub fn classify_closure_env_use<'a>(
                                 return ClosureEnvUse::Unknown;
                             }
                             visited.push(t);
-                            let Some(def) = store.trait_defs.get(&t) else {
+                            let Some(def) = store.trait_defs.probe(t).loaded() else {
                                 return ClosureEnvUse::Unknown;
                             };
                             for sc in def.supertraits.iter() {

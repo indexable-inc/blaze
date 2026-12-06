@@ -12,7 +12,7 @@ use blaze_ladder::body_ids::{self, BodyIds as _, LIR_STUB_MAGIC, RowKind, Scratc
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
-use blaze_ladder::run::make_one::export_lto::ExportLtoMachine;
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId};
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED, Maker, RecordsProgram, Typing};
 use blaze_ladder::run::special::{EntryForm, Roots};
 use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, String, Vec};
@@ -188,7 +188,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
     stubs: &mut usize,
     verify_ns: &mut u64,
     top_stats: Option<&mut CompileTopStats>,
-    lto_lir_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
+    lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
     watch: &dyn blaze_screen::Watch,
     bin_label: &str,
     row_scratch: &mut Frame,
@@ -249,7 +249,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::D
         stubs: &'h mut usize,
         verify_ns: &'h mut u64,
         top_stats: Option<&'h mut CompileTopStats>,
-        lto_lir_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
+        lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
         put_flusher: ExportPutFlusher,
         store_failed: bool,
         row_scratch: &'h mut Frame,
@@ -1213,7 +1213,7 @@ pub(super) struct WalkInputs<'r, 'f, 'p, 'n, 's> {
     pub(super) closed_crates_digest: [u8; 32],
     pub(super) export_verified_id: blaze_ids::ContentId,
     pub(super) lto_producer_digest: [u8; 32],
-    pub(super) walk_lto_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
+    pub(super) walk_lto_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
     pub(super) phases: &'r Phases,
     pub(super) watch: &'r dyn blaze_screen::Watch,
     pub(super) bin_label: &'r str,
