@@ -14,7 +14,6 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 |---|---|---|---|
 | `Reference` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | no |
 | `Fast` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | yes (`native_module_compile.rs`, `own_process.rs`, `run_parent.rs`) |
-| `Optimized` | `crates/blaze-tier/src/seam.rs` | no | no |
 | `Optimizer` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/opt/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
@@ -33,7 +32,7 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 | `pins/base-tools.json` | `form 1` | `PENDING` | `digest=PENDING, release=PENDING` |
 
 ## Built vs. Unbuilt Rollup
-- **Unwired tiers:** 2/4 (`Reference`, `Optimized`)
+- **Unwired tiers:** 1/3 (`Reference`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
 - **Active replacement switches (`tools/switches.txt`):** 21
 - **Docs front matter (`docs/`):** `current` 40 · `plan` 118 (7 with `unbuilt:`) · `record` 4 · `superseded` 0

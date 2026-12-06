@@ -179,6 +179,12 @@ pub fn no_address_word(view: &RecordView<'_>, insts: u32) -> Result<usize, Addre
                 }
                 at += 8;
             }
+            (RelocKind::Page21, RelocKind::PageOff12 { scale: 3 }) => {
+                if (second & !0x1f) != (0xf940_0000 | (rd << 5)) {
+                    return Err(AddressWord::SiteForm { at: here, what: "ldr xD/xzr, [xN]" });
+                }
+                at += 8;
+            }
             (RelocKind::GotPage21, RelocKind::GotPageOff12) => {
                 if (second & !0x1f) != (0xf940_0000 | (rd << 5)) || (second & 0x1f) == 31 {
                     return Err(AddressWord::SiteForm { at: here, what: "ldr xD, [xN]" });

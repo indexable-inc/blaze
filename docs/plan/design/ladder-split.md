@@ -119,7 +119,7 @@ No proposed name collides with `ls crates` (V). `blaze-check` exists and is the 
 | E builder-side files out of `front2` | `git mv` `front2/coroutine_needs.rs` and `builtins_shim.rs` under `run/`; edits `run/lay_states.rs`, `export_lto_all.rs:51`, `tls_index.rs`, `front2/mod.rs` | cli's one `builtins_shim` use |
 | F LTO pre-cut | new `run/export_lir_builder.rs` taking `MakerLirBuilder` and `prepare_and_encode_built_lir`; edits `export_lto.rs`, `export_lto_all.rs` | none |
 | G dead code | removes `direct_comptime.rs` (nothing names it; it is ladder's only `blaze_inproc` user, V), with the owner's consent | drop the `blaze-inproc` dependency |
-| M second LTO driver (D2) | none | deletes `crates/blaze-emit/src/opt/module.rs` (`compile_module_a64` and its types), its re-exports in `opt/mod.rs` and `lib.rs`, and the tests that call it; owns only those blaze-emit files |
+| M second LTO driver (D2) | none | Done: deleted `blaze-emit`'s duplicate `opt/module.rs` driver (`compile_module_a64`) and its re-exports/tests |
 
 C, E and F all touch `make_one.rs` or `export_lto_all.rs`, so run them in sequence C, E, F, or hand those two files' import edits to one of them. A's `task.rs` edit and D's `borrows.rs` edit wait for the lanes holding those files.
 

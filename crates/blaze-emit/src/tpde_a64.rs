@@ -686,8 +686,12 @@ impl<'a> TpdeLivenessPlan<'a> {
             let blk = Block(b);
             let param_end = view.params(blk).end;
             for inst in view.block(blk) {
-                first_rpo[inst] = r;
-                last_rpo[inst] = r;
+                if first_rpo[inst] == NONE || r < first_rpo[inst] {
+                    first_rpo[inst] = r;
+                }
+                if last_rpo[inst] < r {
+                    last_rpo[inst] = r;
+                }
                 if b_is_hdr && inst < param_end {
                     is_loop_phi[inst] = 1;
                     max_loop_depth[inst] = max_loop_depth[inst].max(b_depth.max(1));
@@ -704,6 +708,21 @@ impl<'a> TpdeLivenessPlan<'a> {
                         }
                     }
                 });
+            }
+            // Block parameters of each successor are defined by the edge parallel-copy emitted at
+            // the end of predecessor `b` (at RPO rank `r` and loop depth `b_depth`).
+            for &succ in cfg.succs(b) {
+                for p in view.params(Block(succ)) {
+                    if first_rpo[p] == NONE || r < first_rpo[p] {
+                        first_rpo[p] = r;
+                    }
+                    if last_rpo[p] < r {
+                        last_rpo[p] = r;
+                    }
+                    if max_loop_depth[p] < b_depth {
+                        max_loop_depth[p] = b_depth;
+                    }
+                }
             }
         }
 
@@ -2940,7 +2959,7 @@ mod tests {
         );
 
         // Float op -> refused cleanly (routes to Optimizer::fast()).
-        let mut bf = Builder::<Alloc<'static>, Full>::new_in(16, alloc);
+        let mut bf = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig_f = bf.sig(
             Conv::C,
             Variadic::No,
@@ -2958,7 +2977,7 @@ mod tests {
         assert!(!supports_tpde_stream(f_func.view()), "floats must not take DirectEncodeSink");
 
         // Popcnt (uses NEON `cnt.8b`) -> refused cleanly.
-        let mut bp = Builder::<Alloc<'static>, Full>::new_in(16, alloc);
+        let mut bp = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig_p = bp.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         bp.set_signature(sig_p);
         let pb0 = bp.create_block(BlockKind::Normal);
@@ -2970,7 +2989,7 @@ mod tests {
         assert!(!supports_tpde_stream(p_func.view()), "popcnt needs NEON and must be excluded");
 
         // >8 integer params -> refused cleanly.
-        let mut bw = Builder::<Alloc<'static>, Full>::new_in(16, alloc);
+        let mut bw = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let params9 = [Param::of(Ty::I64); 9];
         let sig_w = bw.sig(Conv::C, Variadic::No, &params9, &[Param::of(Ty::I64)]);
         bw.set_signature(sig_w);

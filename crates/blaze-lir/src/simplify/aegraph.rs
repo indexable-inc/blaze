@@ -5160,8 +5160,25 @@ fn emit_enode(
             if !is_rem {
                 quot
             } else {
-                let c_d = emit_int_const(func, Ty::I64, u128::from(divisor), loc);
-                let prod = push_bin(func, Op::Mul, quot, c_d);
+                // For 2-bit divisors (`divisor == 2^hi + 2^lo`, e.g. 3, 5, 6, 9, 10, 12, ...),
+                // synthesize `quot * divisor` via shift-add so scalar code avoids the multiply
+                // pipe and `<2 x i64>` NEON vectorizers (which lack `mul.2d`) vectorize `i % D`!
+                let prod = if divisor.count_ones() == 2 {
+                    let lo = divisor.trailing_zeros();
+                    let hi = (divisor ^ (1u64 << lo)).trailing_zeros();
+                    let c_hi = emit_int_const(func, Ty::I64, u128::from(hi), loc);
+                    let t_hi = push_bin(func, Op::Shl, quot, c_hi);
+                    let t_lo = if lo == 0 {
+                        quot
+                    } else {
+                        let c_lo = emit_int_const(func, Ty::I64, u128::from(lo), loc);
+                        push_bin(func, Op::Shl, quot, c_lo)
+                    };
+                    push_bin(func, Op::Add, t_hi, t_lo)
+                } else {
+                    let c_d = emit_int_const(func, Ty::I64, u128::from(divisor), loc);
+                    push_bin(func, Op::Mul, quot, c_d)
+                };
                 push_bin_fix(func, fixups, Op::Sub, a_root, prod)
             }
         }

@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: our pinned nightly rustc (`pins/toolchain`) builds, checks and tests the core compiler in seconds while blaze builds, checks and tests everything else (user projects, demos, extension crates, and self-host verification — default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export), fail-fast by cost order (cheapest falsifier first across compiler, CI/release, protocol, test, and agent loops: µs/ms graph/hash/schema -> ms syntax/sigs -> s unit/check -> min build/release; never hide a cheap check behind an expensive stage), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes — including code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` fast-mode workers in an isolated git worktree for large multi-file refactors with zero git push/merge/PR/CI/Cloudflare/deploy actions — plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (default `blaze build` is lazy JIT+PGO with zero stubs, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is standalone Mach-O/ELF/PE export; the pinned-toolchain bootstrap seed is strictly for fresh-machine seeding or broken-binary recovery), fail-fast by cost order (cheapest falsifier first across compiler, CI/release, protocol, test, and agent loops: µs/ms graph/hash/schema -> ms syntax/sigs -> s unit/check -> min build/release; never hide a cheap check behind an expensive stage), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass), while the root coordinator delegates purely to subagents (write-only coding lanes — including code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` fast-mode workers in an isolated git worktree for simple tasks and large mechanical/multi-file refactors with zero git push/merge/PR/CI/Cloudflare/deploy actions — plus a dedicated verifier/builder subagent that builds once and admits each piece onto the last green head, cleaning up and measuring the exact tree). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -9,34 +9,35 @@ description: "How blaze is built, checked, tested and measured, and how a lane r
 
 ## blaze-builds-blaze (rule 2)
 
-**Two-layer bootstrap split & JIT-first execution (zero stubs):** (1) **Core compiler (`Stage 0`)**:
-our pinned nightly `rustc` (`cargo +$(cat pins/toolchain)` using `pins/toolchain`, where small
-pinned-fork edits are permitted) ALWAYS compiles, checks, and unit/DST-tests the core compiler
-(`blaze-cli`, `blaze-launcher`, `scripts`, and core crates) in seconds. Keep the core compiler
-cleanly buildable on pinned nightly `rustc` at all times so compiler iteration obeys `ms > seconds >
-minutes` (`sharpen-your-tools`) and is never paralyzed by self-hosting rebuild loops; use `--profile
-dev-fast` for fast inner-loop compiler binaries and reserve `--release` for final Rule-68 smokes and
-benchmarks. (2) **Everything else (JIT-first, zero stubs)**: slot-based JIT + persisted
-`CodeRecord`s + persisted PGO (`BPG1`) is THE primary execution, test, build, and Stage-1 dogfooding
-path for `blaze` (`blaze check`, `blaze build`, `blaze run`, `blaze test`, and Stage-1 dogfooding)
-across all user projects, demos, examples, and Blaze-edition (`edition = "blaze-2026.11"`) / `bstd`
-extension crates. Three explicit modes, zero aliases (`whole-ports`, `one-concept-one-home`):
-default `blaze build` is lazy JIT + PGO; `--compile-all` eagerly compiles all reachable
-`CodeRecord`s in parallel (zero AOT linking); and `--aot-experimental` is strictly opt-in standalone
-Mach-O/ELF export (never part of inner-loop dev, testing, or dogfooding). Unbuilt stubs are NEVER
-allowed and are always refused by default everywhere (zero silent trap stubs, no `--deny-stubs`
-opt-in flag; `no-fallback`). Never shell out to `rustc` or `cargo` from inside `blaze` at runtime
-(`no-rustc`). **Fast discovery:** verify core compiler fixes first with targeted `cargo +$(cat
-pins/toolchain) test` unit tests and DSTs in milliseconds/seconds, then verify end-to-end with a
-`dev-fast` / release `blaze` on the JIT path (`blaze-smoke 2`, `blaze build`/`run`/`test`, and
-real-project suites). Promote verified binaries into the CAS shelf (`~/.blaze/bins/<hash>/` via
-`bin_shelf`). Never sccache. **Bootstrap hops only (never architecture):** In the narrow sliver of
-one-time bootstrapping / release-hop bottlenecks (jumping past a slow unoptimized stage-0 compiler,
-publishing an already-built optimized local release binary, cross-compiling a bootstrap artifact
-from a faster host, or seeding an empty initial cache), take the fastest clean bootstrap shortcut —
-**never** take shortcuts in architecture, protocols, types, soundness, or long-term design
-(`sota-first` still governs 100% of code). **Mechanical tripwire on unavoidable stopgaps:** any
-unavoidable one-release bootstrap stopgap (across CI/release scripts, compiler/toolchain flags,
+**100% pure `blaze` (zero `cargo`/`rustc`, JIT-first, zero stubs):** `blaze` itself builds, checks,
+tests, runs, and smokes EVERYTHING — including the compiler (`blaze-cli`, `blaze-launcher`,
+`scripts`, and core crates), user projects, demos, examples, and `bstd` / Blaze-edition (`edition =
+"blaze-2026.11"`) extension crates — via `blaze check`, targeted `blaze test -p <crate>`, `blaze run
+-q -p scripts --bin ...`, and `blaze build --aot-experimental -p blaze-cli -p blaze-launcher` (zero
+`cargo` or `rustc` in normal dev, testing, scripts, or Rule-68 landing). Slot-based JIT + persisted
+`CodeRecord`s + persisted PGO (`BPG1`) is THE primary execution, test, build, and dogfooding path.
+Three explicit modes, zero aliases (`whole-ports`, `one-concept-one-home`): default `blaze build` is
+lazy JIT + PGO; `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel (zero AOT
+linking); and `--aot-experimental` is opt-in standalone Mach-O/ELF/PE export (used for standalone
+`blaze-cli`/`blaze-launcher` binaries, releases, and real-`std` AOT canaries, never needed for
+inner-loop check/test). Unbuilt stubs are NEVER allowed and are always refused loudly by default
+everywhere (zero silent trap stubs, no `--deny-stubs` opt-in flag; `no-fallback`). Never shell out
+to `rustc` or `cargo` from inside `blaze` at runtime (`no-rustc`). **Fast discovery:** verify fixes
+first with targeted `blaze test -p <crate>` unit tests and DSTs in milliseconds/seconds
+(`sharpen-your-tools`), then verify end-to-end on the JIT path (`blaze-smoke 2`, `blaze
+build`/`run`/`test`, and real-project suites). Promote verified binaries into the CAS shelf
+(`~/.blaze/bins/<hash>/` via `bin_shelf`). Never sccache. **Bootstrap seed ONLY for fresh-machine /
+broken-binary recovery:** the pinned-toolchain bootstrap seed (`pins/toolchain`) is strictly for
+initial fresh-machine seeding or recovering from a broken local `blaze` binary — never for normal
+dev, testing, scripts, or Rule-68 smokes. If `blaze` hits a bug building, checking, or testing
+itself, log it in `agents/feature-requests.md` and fix `blaze` directly rather than quietly falling
+back to `cargo` (`no-fallback`). **Bootstrap hops only (never architecture):** In the narrow sliver
+of one-time bootstrapping / release-hop bottlenecks (jumping past a slow unoptimized stage-0
+compiler, publishing an already-built optimized local release binary, cross-compiling a bootstrap
+artifact from a faster host, or seeding an empty initial cache), take the fastest clean bootstrap
+shortcut — **never** take shortcuts in architecture, protocols, types, soundness, or long-term
+design (`sota-first` still governs 100% of code). **Mechanical tripwire on unavoidable stopgaps:**
+any unavoidable one-release bootstrap stopgap (across CI/release scripts, compiler/toolchain flags,
 runtime/protocol pins, or migrations) MUST be mechanically trip-wired to the exact broken version,
 pin, or condition (`if pin != "<broken>" { fail("delete stopgap") }`) so advancing the pin forces
 immediate loud deletion — never leave an undated or unbounded workaround that silently calcifies.
@@ -347,19 +348,20 @@ test passes end-to-end through the real new path and any replaced legacy path is
 
 ## codex-for-big-refactors (rule 104)
 
-**3-layer big-refactor pyramid (`blaze codemod` -> code-only `codex` `gpt-6.2-sol` fast -> our
-verifier):** For big refactors and large multi-file code sweeps, combine deterministic syntax tools
-with a strictly code-only external Codex worker inside an isolated git worktree: (1) **Deterministic
-sweep first:** run `blaze codemod` (or `astlog` / `ast-grep`) for all mechanical token-pattern,
-path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` fast worker in an
-isolated git worktree:** for the remaining large multi-file semantic refactor or sweep, invoke `bunx
-@openai/codex@latest --yolo -m gpt-6.2-sol` (fast mode) inside a dedicated isolated git worktree.
-**Strict boundary — code changes ONLY:** external `codex` subagents MUST NOT run any git remote,
-release, or ops actions — zero `git push`, zero `git merge`, zero PR creation/merging (`gh pr`),
-zero CI triggers, zero Cloudflare commands, and zero deploy/publish actions. (3) **Our
-verifier/coordinator owns verification & landing:** our own verifier/coordinator reviews the
-worktree diff, runs `blaze check` / `blaze test` (and exact-tree Rule-68 smoke), opens and merges
-the PR, and cleans up the worktree.
+**3-layer fast-coding & big-refactor pyramid (`blaze codemod` -> code-only `codex` `gpt-6.2-sol`
+fast -> our verifier):** Use `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in **fast mode** for
+**simple tasks and large mechanical/multi-file refactors** (paired with `blaze codemod` where
+syntax-driven), strictly **code-only** inside an isolated git worktree: (1) **Deterministic sweep
+first (where syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical
+token-pattern, path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex`
+fast-mode worker in an isolated git worktree:** for simple well-scoped tasks and the remaining large
+mechanical/multi-file refactors, invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in fast
+mode inside a dedicated isolated git worktree. **Strict boundary — code changes ONLY:** external
+`codex` workers MUST NOT run any git remote, release, or ops actions — zero `git push`, zero `git
+merge`, zero PR creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero
+deploy/publish actions. (3) **Our verifier/coordinator owns verification & landing:** our own
+verifier/coordinator reviews the worktree diff, runs `blaze check` / `blaze test` (and exact-tree
+Rule-68 smoke), opens and merges the PR, and cleans up the worktree.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
