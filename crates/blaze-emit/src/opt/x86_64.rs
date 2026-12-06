@@ -1075,6 +1075,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     && matches!(
                         op,
                         Op::Param | Op::Load | Op::Uninit | Op::Freeze | Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor
+                            | Op::Shl | Op::Lshr | Op::Ashr
                             | Op::Splat
                     )
                     && (op != Op::Splat || extract_const_u64(view, to_idx(at_u32(view.data, inst))) == Some(0))
@@ -1096,7 +1097,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                         let a = view.operands(inst).value();
                         is_x64_vec_ty(ty_at(view.tys, to_idx(a.0)), has_avx2, has_avx512).is_some_and(|(_, _, aw)| aw != VecW::W512)
                     }
-                    Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => !vfp,
+                    Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Not | Op::Neg => !vfp,
                     Op::Mul => !vfp && (vsize == 1 || (has_avx2 && vsize == 2)), // pmullw / vpmulld
                     Op::Smin | Op::Smax | Op::Umin | Op::Umax => !vfp && has_avx2 && vsize <= 2,
                     Op::Fadd | Op::Fsub | Op::Fmul => vfp,
@@ -3908,6 +3909,121 @@ fn emit_x64_vec_inst<'a>(
                                 }
                                 x64::vec_int_bin(&mut code, opc, vd, vb);
                             }
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Not => {
+                        let (vd, sp) = dst_vec(inst)?;
+                        let va = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        if has_avx2 {
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0x76, XMM15, XMM15, XMM15); // vpcmpeqd all-1s
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, vd, va, XMM15); // vpxor
+                        } else {
+                            x64::vec_int_bin(&mut code, 0x76, XMM15, XMM15); // pcmpeqd all-1s
+                            if vd != va {
+                                x64::movdqa_rr(&mut code, vd, va);
+                            }
+                            x64::vec_int_bin(&mut code, 0xef, vd, XMM15); // pxor
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Neg => {
+                        let (vd, sp) = dst_vec(inst)?;
+                        let va = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        let sub_opc = match vsize {
+                            0 => 0xf8u8,
+                            1 => 0xf9,
+                            2 => 0xfa,
+                            _ => 0xfb,
+                        };
+                        if has_avx2 {
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, XMM15, XMM15, XMM15); // vpxor zero
+                            x64::avx_vec_int_bin_w(&mut code, l256, sub_opc, vd, XMM15, va); // vpsub*
+                        } else {
+                            x64::vec_int_bin(&mut code, 0xef, XMM15, XMM15); // pxor zero
+                            x64::vec_int_bin(&mut code, sub_opc, XMM15, va); // psub*
+                            if vd != XMM15 {
+                                x64::movdqa_rr(&mut code, vd, XMM15);
+                            }
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Shl | Op::Lshr | Op::Ashr => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let (lhs_v, rhs_v) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                        let (vd, sp) = dst_vec(inst)?;
+                        if has_avx2 && !l512 && (vsize == 2 || (vsize == 3 && op != Op::Ashr)) {
+                            // AVX2 1-instruction per-lane variable shift (`vpsllvd`/`vpsrlvd`/`vpsravd`/
+                            // `vpsllvq`/`vpsrlvq`), masking counts modulo lane width to match LIR semantics.
+                            let vb = load_vec(&mut code, rhs_v, XMM15)?;
+                            let mask = (8u64 << vsize) - 1;
+                            x64::mov_imm64(&mut code, R10, mask);
+                            x64::mov_gpr_to_xmm(&mut code, vsize == 3, XMM14, R10);
+                            x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM14, XMM14);
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xdb, XMM15, vb, XMM14); // vpand
+                            let va = load_vec(&mut code, lhs_v, XMM14)?;
+                            let opc = match op {
+                                Op::Shl => 0x47u8,
+                                Op::Lshr => 0x45,
+                                _ => 0x46,
+                            };
+                            x64::avx_vec_int_0f38_w(&mut code, l256, vsize == 3, opc, vd, va, XMM15);
+                        } else {
+                            // Baseline SSE2 (`!has_avx2`), `i8`/`i16`, `i64` `ashr`, or 512-bit:
+                            // spill both vectors to a temporary stack scratch (no red zone needed) and
+                            // shift lane-by-lane with exact modulo-width LIR semantics.
+                            let va = load_vec(&mut code, lhs_v, XMM14)?;
+                            let vb = load_vec(&mut code, rhs_v, XMM15)?;
+                            let vec_bytes: i32 = match vw {
+                                VecW::W128 => 16,
+                                VecW::W256 => 32,
+                                VecW::W512 => 64,
+                            };
+                            let lane_bytes: i32 = 1i32 << vsize;
+                            let lane_u8 = u8::try_from(lane_bytes).map_err(|_| TierError::Refused {
+                                tier: TIER,
+                                inst: Some(u32_of(inst)),
+                                what: "x86-64 vector shift lane width",
+                            })?;
+                            let lane_bits: u32 = 8u32 << vsize;
+                            let lanes = vec_bytes / lane_bytes;
+                            let ext = match op {
+                                Op::Shl => 4u8,
+                                Op::Lshr => 5,
+                                _ => 7,
+                            };
+                            x64::push_r64(&mut code, RCX);
+                            x64::alu_ri(&mut code, true, 5, RSP, 2 * vec_bytes);
+                            if l512 {
+                                x64::avx512_vmovdqu64_store(&mut code, va, RSP, 0);
+                                x64::avx512_vmovdqu64_store(&mut code, vb, RSP, vec_bytes);
+                            } else if has_avx2 {
+                                x64::vmovdqu_store(&mut code, l256, va, RSP, 0);
+                                x64::vmovdqu_store(&mut code, l256, vb, RSP, vec_bytes);
+                            } else {
+                                x64::movdqu_store(&mut code, va, RSP, 0);
+                                x64::movdqu_store(&mut code, vb, RSP, vec_bytes);
+                            }
+                            for k in 0..lanes {
+                                let off = k * lane_bytes;
+                                x64::load_disp(&mut code, lane_u8, R10, RSP, off);
+                                x64::load_disp(&mut code, lane_u8, RCX, RSP, vec_bytes + off);
+                                if lane_bits < 32 {
+                                    X64EmitCtx::extend_x64(&mut code, R10, R10, lane_bits, op == Op::Ashr);
+                                    x64::alu_ri(&mut code, false, 4, RCX, i32_of(u64::from(lane_bits - 1)));
+                                }
+                                x64::shift_cl(&mut code, lane_bits == 64, ext, R10);
+                                x64::store_disp(&mut code, lane_u8, R10, RSP, off);
+                            }
+                            if l512 {
+                                x64::avx512_vmovdqu64_load(&mut code, vd, RSP, 0);
+                            } else if has_avx2 {
+                                x64::vmovdqu_load(&mut code, l256, vd, RSP, 0);
+                            } else {
+                                x64::movdqu_load(&mut code, vd, RSP, 0);
+                            }
+                            x64::alu_ri(&mut code, true, 0, RSP, 2 * vec_bytes);
+                            x64::pop_r64(&mut code, RCX);
                         }
                         store_vec_spill(&mut code, vd, sp);
                     }
@@ -8383,6 +8499,60 @@ mod tests {
             "expected xgetbv opcode 0F 01 D0 in {:02x?}",
             emitted.code.as_slice()
         );
+    }
+
+    #[test]
+    fn emits_vector_shifts_not_and_neg_sse2_and_avx2() {
+        let alloc = test_alloc();
+        // Verify all 3 vector shifts on baseline SSE2 (0) and AVX2 across i8/i16/i32/i64 lanes.
+        for (scalar, lanes, avx2_only) in [
+            (Scalar::I8, 16u32, false),
+            (Scalar::I16, 8, false),
+            (Scalar::I32, 4, false),
+            (Scalar::I64, 2, false),
+            (Scalar::I32, 8, true),
+            (Scalar::I64, 4, true),
+        ] {
+            let vty = Ty::vector(scalar, lanes).expect("vec ty");
+            for (op, avx2_opc) in [(Op::Shl, 0x47u8), (Op::Lshr, 0x45), (Op::Ashr, 0x46)] {
+                let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                let sig = b.sig(
+                    Conv::C,
+                    Variadic::No,
+                    &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                    &[],
+                );
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let pa = b.param(Ty::PTR);
+                let pb = b.param(Ty::PTR);
+                let pout = b.param(Ty::PTR);
+                let va = b.load(vty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+                let vb = b.load(vty, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+                let shifted = b.binary(op, Flags::NONE, va, vb);
+                let flipped = b.unary(Op::Not, Flags::NONE, shifted);
+                let negated = b.unary(Op::Neg, Flags::NONE, flipped);
+                b.store(Flags::NONE, negated, pout, 0, MemAttrs::aligned(0));
+                b.ret(&[]);
+                let func = b.finish_checked().expect("vec shift LIR builds");
+
+                if !avx2_only {
+                    let sse2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                        .expect("baseline SSE2 vector shift/not/neg emits");
+                    assert!(!sse2.code.is_empty());
+                }
+                let avx2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+                    .expect("AVX2 vector shift/not/neg emits");
+                let l256 = lanes * scalar.bits(64) == 256;
+                if scalar == Scalar::I32 || (scalar == Scalar::I64 && op != Op::Ashr) {
+                    assert!(
+                        has_vex3(&avx2.code, 2, scalar == Scalar::I64, l256, avx2_opc),
+                        "expected AVX2 variable shift opcode {avx2_opc:#x} for {scalar:?}x{lanes} {op:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

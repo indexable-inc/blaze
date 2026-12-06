@@ -35,8 +35,9 @@
 //!   [`spmd::Varying`]) matching `blaze-typeck`'s 3-level join-semilattice.
 //! - [`diff`]: zero-allocation forward-mode JVP and reverse-mode AD (`bwd_diff`, [`Accum`],
 //!   [`PrimalTape`]) over [`emit::IrFn`] shaders.
-//! - [`emit_lir`]: real [`BoundKernel`] → `blaze_lir::Func` → `blaze-gpu-emit` verified
-//!   Metal 4 / MSL 4.1, WGSL, and SPIR-V 1.6 lowering bridge carrying [`blaze_gpu_emit::GpuSafetyCert`].
+//! - [`emit_lir`]: real [`BoundKernel`] → structured RVSDG `blaze_hlir::HlirModule` →
+//!   `blaze-gpu-emit` verified Metal 4 / MSL, WGSL, SPIR-V 1.6, and NVIDIA PTX 8.4/8.7 lowering
+//!   bridge carrying [`blaze_gpu_emit::HlirGpuSafetyCert`] (zero Relooper).
 //! - [`worklist`]: algebraic [`Monoid`] tree reductions ([`reduce_tree`], [`reduce_seq`]), bounded
 //!   `#![no_std]` persistent wavefront [`Worklist`]s ([`run_worklist`]), and fused online-softmax
 //!   [`flash_attention_f32`] vs [`naive_attention_f32`].
@@ -98,7 +99,7 @@ pub use emit_abi::{
 };
 pub use emit_lir::{
     CompiledGpuKernel, GpuBackendTarget, LowerGpuError, compile_bound_kernel_verified,
-    lower_bound_kernel_to_lir,
+    lower_bound_kernel_to_hlir,
 };
 pub use entry::{
     AddressMode, Code, Entries, Entry, EntryDesc, Field, FieldKind, Filter, Flat, HostTexture2d,

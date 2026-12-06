@@ -1,22 +1,21 @@
-//! Real `BoundKernel -> blaze_lir::Func -> blaze_gpu_emit::verify_and_harden_gpu_kernel ->
-//! MSL 4.1 / WGSL / SPIR-V 1.6` lowering bridge.
+//! Real `BoundKernel -> blaze_hlir::HlirModule -> blaze_gpu_emit::verify_safe_gpu_hlir ->
+//! MSL 4.1 / WGSL / SPIR-V 1.6 / NVIDIA PTX 8.7` structured RVSDG lowering bridge (zero Relooper).
 //!
 //! Strictly `#![no_std]`, zero implicit heap allocations (every temporary and output buffer lives
-//! in the caller-supplied `Allocator` / `BrandedAlloc<'id, A>`), and zero `unsafe`.
+//! in the caller-supplied `BrandedAlloc<'id, A>`), and zero `unsafe`.
 
 use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_gpu_emit::{
-    BufferSpec, DEFAULT_MAX_SHARED_BYTES, EmitError, GpuSafetyCert, GpuSafetyError,
-    GpuSafetyPolicy, MslOpts, SpirvModule, SpirvOpts, SpirvStats, SpirvValidationError, WgslOpts,
-    emit_msl, emit_spirv, emit_wgsl, validate_spirv, verify_and_harden_gpu_kernel,
+    DEFAULT_MAX_SHARED_BYTES, GpuEmitOpts, GpuSafetyPolicy, HlirGpuSafetyCert, HlirVerifyError,
+    LowerGpuError as HlirEmitError, PtxEmitOpts, PtxTarget, SpirvModule, SpirvStats,
+    SpirvValidationError, emit_msl, emit_ptx, emit_spirv, emit_wgsl, validate_spirv, verify_module,
+    verify_safe_gpu_hlir,
 };
-use blaze_lir::{
-    AddrSpace, BlockKind, Builder, Flags, Func, GpuBuiltinKind, IntCond, Op, Ordering, Scalar, Ty,
-    builder::{Full, MemAttrs, Param, Variadic},
-    func::{Conv, FnAttrs, SlotKind},
-    gpu_barrier, verify_in,
+use blaze_hlir::{
+    AddrSpace, BinaryOp, EffectMask, GpuBuiltinKind, HlirModule, HlirTy, NodeKind, NumericPolicy,
+    RegionKind, ScalarTy, Uniformity,
 };
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedString};
 
@@ -25,29 +24,27 @@ use crate::schedule::BoundKernel;
 /// Backend target selection for [`compile_bound_kernel_verified`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GpuBackendTarget {
-    /// Metal 4 / MSL 4.1 only.
+    /// Metal 4 / MSL only.
     Msl41,
     /// WebGPU WGSL only.
     Wgsl,
     /// Structurally validated SPIR-V 1.6 binary only.
     Spirv16,
-    /// Emit and verify all three GPU backends (`MSL 4.1`, `WGSL`, `SPIR-V 1.6`).
+    /// NVIDIA PTX 8.7 (`sm_90a` Hopper) only.
+    Ptx,
+    /// Emit and verify all four GPU backends (`MSL`, `WGSL`, `SPIR-V 1.6`, `PTX`).
     All,
 }
 
-/// Typed failure returned by [`lower_bound_kernel_to_lir`] and [`compile_bound_kernel_verified`].
+/// Typed failure returned by [`lower_bound_kernel_to_hlir`] and [`compile_bound_kernel_verified`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LowerGpuError {
-    /// Bound kernel geometry or shared-memory layout is invalid for LIR lowering.
+    /// Bound kernel geometry or shared-memory layout is invalid for HLIR lowering.
     InvalidKernel,
-    /// `blaze_lir::Builder::finish` refused the lowered function.
-    LirBuild,
-    /// `blaze_lir::verify_in` refused the lowered LIR function.
-    LirVerify,
-    /// `blaze_gpu_emit::verify_and_harden_gpu_kernel` refused a safety invariant.
-    Safety(GpuSafetyError),
-    /// Target shader emitter (`MSL 4.1` / `WGSL` / `SPIR-V 1.6`) refused emission.
-    Emit(EmitError),
+    /// `blaze_hlir::verify_module` or `verify_safe_gpu_hlir` refused a safety invariant.
+    Safety(HlirVerifyError),
+    /// Target shader emitter (`MSL` / `WGSL` / `SPIR-V 1.6` / `PTX`) refused emission.
+    Emit(HlirEmitError),
     /// Built-in SPIR-V 1.6 structural/dominance validator refused the emitted module.
     SpirvValidation(SpirvValidationError),
 }
@@ -56,27 +53,26 @@ impl fmt::Display for LowerGpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::InvalidKernel => f.write_str("gpu::emit_lir: invalid BoundKernel geometry"),
-            Self::LirBuild => f.write_str("gpu::emit_lir: blaze-lir Builder::finish failed"),
-            Self::LirVerify => f.write_str("gpu::emit_lir: blaze-lir verify_in failed"),
-            Self::Safety(e) => write!(f, "gpu::emit_lir: safe GPU verification failed: {e}"),
-            Self::Emit(e) => write!(f, "gpu::emit_lir: GPU shader emission failed: {e}"),
+            Self::Safety(e) => write!(f, "gpu::emit_lir: safe HLIR GPU verification failed: {e}"),
+            Self::Emit(e) => write!(f, "gpu::emit_lir: HLIR GPU shader emission failed: {e}"),
             Self::SpirvValidation(e) => write!(f, "gpu::emit_lir: SPIR-V 1.6 validation failed: {e}"),
         }
     }
 }
 
 /// Verified compiled GPU shader bundle produced by [`compile_bound_kernel_verified`], carrying
-/// the unforgeable deterministic BLAKE3 [`GpuSafetyCert`] from `blaze-gpu-emit`.
+/// the unforgeable deterministic BLAKE3 [`HlirGpuSafetyCert`] from `blaze-hlir` / `blaze-gpu-emit`.
 ///
 /// Uses zero-stored-allocator branded buffers released via [`Self::free`] or [`DropWith`].
 pub struct CompiledGpuKernel<'id> {
     pub entry_name: &'static str,
     pub workgroup_size: [u32; 3],
-    pub safety_cert: GpuSafetyCert,
+    pub safety_cert: HlirGpuSafetyCert,
     pub msl: Option<UnmanagedString<'id>>,
     pub wgsl: Option<UnmanagedString<'id>>,
     pub spirv: Option<SpirvModule<'id>>,
     pub spirv_stats: Option<SpirvStats>,
+    pub ptx: Option<UnmanagedString<'id>>,
 }
 
 impl fmt::Debug for CompiledGpuKernel<'_> {
@@ -89,12 +85,13 @@ impl fmt::Debug for CompiledGpuKernel<'_> {
             .field("wgsl_len", &self.wgsl.as_ref().map(|s| s.as_str().len()))
             .field("spirv_words", &self.spirv.as_ref().map(|s| s.words.as_slice().len()))
             .field("spirv_stats", &self.spirv_stats)
+            .field("ptx_len", &self.ptx.as_ref().map(|s| s.as_str().len()))
             .finish()
     }
 }
 
 impl<'id> CompiledGpuKernel<'id> {
-    /// Emitted Metal 4 / MSL 4.1 source, if requested.
+    /// Emitted Metal 4 / MSL source, if requested.
     #[inline]
     pub fn msl_str(&self) -> Option<&str> {
         self.msl.as_ref().map(UnmanagedString::as_str)
@@ -112,6 +109,12 @@ impl<'id> CompiledGpuKernel<'id> {
         self.spirv.as_ref().map(SpirvModule::as_words)
     }
 
+    /// Emitted NVIDIA PTX 8.7 source, if requested.
+    #[inline]
+    pub fn ptx_str(&self) -> Option<&str> {
+        self.ptx.as_ref().map(UnmanagedString::as_str)
+    }
+
     /// Releases every emitted shader buffer back into `alloc`.
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         if let Some(s) = self.msl {
@@ -123,6 +126,9 @@ impl<'id> CompiledGpuKernel<'id> {
         if let Some(m) = self.spirv {
             m.free(alloc);
         }
+        if let Some(p) = self.ptx {
+            p.free(alloc);
+        }
     }
 }
 
@@ -133,16 +139,18 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CompiledGpuKe
     }
 }
 
-/// Lowers a verified [`BoundKernel`] into a real `Conv::GpuKernel` [`blaze_lir::Func`] encoding:
-/// - Global buffer parameters `(A, B, C)` + constant uniform parameter (`dims/scale`).
-/// - Workgroup-shared SRAM tile slots sized directly from `kernel.tile_a()` and `kernel.tile_b()`.
+/// Lowers a verified [`BoundKernel`] directly into a structured RVSDG [`HlirModule`] encoding:
+/// - Global device buffer parameters `(A, B, C)` + constant uniform parameter (`dims/scale`) +
+///   workgroup-shared SRAM tiles `(sh_a, sh_b)`.
 /// - Global-to-shared cooperative tile staging + uniform workgroup barrier.
-/// - Statically bounded `0..tile_k` multiply-accumulate reduction loop (0% loop-fuel overhead).
+/// - Statically bounded `0..tile_k` structured `NodeKind::For` multiply-accumulate reduction loop
+///   (0% loop-fuel overhead, zero Relooper).
 /// - Convergent post-loop workgroup barrier + scaled output writeback.
-pub fn lower_bound_kernel_to_lir<A: Allocator + Clone>(
+pub fn lower_bound_kernel_to_hlir<'id, A: Allocator>(
     kernel: &BoundKernel,
-    raw_alloc: A,
-) -> Result<Func<A>, LowerGpuError> {
+    entry_name: &'static str,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<HlirModule<'id>, LowerGpuError> {
     let cfg = kernel.config();
     let target = kernel.target();
     if cfg.tile_m == 0 || cfg.tile_n == 0 || cfg.tile_k == 0 || cfg.elem_bytes == 0 {
@@ -161,138 +169,357 @@ pub fn lower_bound_kernel_to_lir<A: Allocator + Clone>(
         return Err(LowerGpuError::InvalidKernel);
     }
 
-    let Some(vec4_i32) = Ty::vector(Scalar::I32, 4) else {
-        return Err(LowerGpuError::LirBuild);
-    };
+    let wg = kernel.workgroup_size();
+    let mut m = HlirModule::new();
+    let root = m.create_region(
+        alloc,
+        RegionKind::FuncRoot,
+        &[
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Uniform },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Workgroup },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Workgroup },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+        ],
+    );
+    let p_a = m.region_params(root)[0];
+    let p_b = m.region_params(root)[1];
+    let p_c = m.region_params(root)[2];
+    let p_dims = m.region_params(root)[3];
+    let sh_a = m.region_params(root)[4];
+    let sh_b = m.region_params(root)[5];
+    let s0 = m.region_params(root)[6];
 
-    let mut b = Builder::<A, Full>::new_in(64, raw_alloc);
-    let params = [
-        Param::of(Ty::ptr_in(AddrSpace::Global)),
-        Param::of(Ty::ptr_in(AddrSpace::Global)),
-        Param::of(Ty::ptr_in(AddrSpace::Global)),
-        Param::of(Ty::ptr_in(AddrSpace::Constant)),
-    ];
-    let sig = b.sig(Conv::GpuKernel, Variadic::No, &params, &[]);
-    b.set_signature(sig);
-    b.set_attrs(FnAttrs(FnAttrs::NOUNWIND | FnAttrs::GPU_CONVERGENT));
+    let gid_n = m.push_node(
+        alloc,
+        NodeKind::GpuThreadId { axis: 0 },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let gx = m.node_outputs(gid_n)[0];
 
-    // Align = 2 -> 2^2 = 4-byte workgroup-shared SRAM alignment.
-    let slot_a = b.slot(tile_a_bytes, 2, SlotKind::WorkgroupShared);
-    let slot_b = b.slot(tile_b_bytes, 2, SlotKind::WorkgroupShared);
+    let lid_n = m.push_node(
+        alloc,
+        NodeKind::GpuBuiltin { kind: GpuBuiltinKind::LocalId, axis: 0 },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let lx = m.node_outputs(lid_n)[0];
 
-    let entry = b.create_block(BlockKind::Normal);
-    let k_hdr = b.create_block(BlockKind::Normal);
-    let k_body = b.create_block(BlockKind::Normal);
-    let exit_bb = b.create_block(BlockKind::Normal);
+    let c0_n = m.push_node(
+        alloc,
+        NodeKind::ConstU32(0),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c0 = m.node_outputs(c0_n)[0];
 
-    b.begin(entry);
-    let p_a = b.param(Ty::ptr_in(AddrSpace::Global));
-    let p_b = b.param(Ty::ptr_in(AddrSpace::Global));
-    let p_c = b.param(Ty::ptr_in(AddrSpace::Global));
-    let p_dims = b.param(Ty::ptr_in(AddrSpace::Constant));
+    let c1_n = m.push_node(
+        alloc,
+        NodeKind::ConstU32(1),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c1 = m.node_outputs(c1_n)[0];
 
-    let sh_a = b.slot_addr_in(slot_a, AddrSpace::Shared);
-    let sh_b = b.slot_addr_in(slot_b, AddrSpace::Shared);
+    let ck_n = m.push_node(
+        alloc,
+        NodeKind::ConstU32(cfg.tile_k),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let k_bound = m.node_outputs(ck_n)[0];
 
-    let gid = b.gpu_builtin(vec4_i32, GpuBuiltinKind::GlobalId);
-    let lid = b.gpu_builtin(vec4_i32, GpuBuiltinKind::LocalId);
-    let gx = b.extract(gid, 0);
-    let lx = b.extract(lid, 0);
+    let czf_n = m.push_node(
+        alloc,
+        NodeKind::ConstF32(0.0_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let zero_f = m.node_outputs(czf_n)[0];
 
-    let c4 = b.iconst(Ty::I32, 4);
-    let g_byte = b.binary(Op::Mul, Flags::NONE, gx, c4);
-    let l_byte = b.binary(Op::Mul, Flags::NONE, lx, c4);
+    let ld_scale = m.push_node(
+        alloc,
+        NodeKind::Load { buf: p_dims, idx: c0, state: s0 },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let scale = m.node_outputs(ld_scale)[0];
+    let s1 = m.node_outputs(ld_scale)[1];
 
-    let p_a_tid = b.ptr_add(Flags::NONE, p_a, g_byte);
-    let p_b_tid = b.ptr_add(Flags::NONE, p_b, g_byte);
-    let p_c_tid = b.ptr_add(Flags::NONE, p_c, g_byte);
-    let sh_a_tid = b.ptr_add(Flags::NONE, sh_a, l_byte);
-    let sh_b_tid = b.ptr_add(Flags::NONE, sh_b, l_byte);
+    let ld_a = m.push_node(
+        alloc,
+        NodeKind::Load { buf: p_a, idx: gx, state: s1 },
+        EffectMask::READ_MEM,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+            (HlirTy::State, Uniformity::ThreadVarying, EffectMask::READ_MEM),
+        ],
+    );
+    let a_tile = m.node_outputs(ld_a)[0];
+    let s2 = m.node_outputs(ld_a)[1];
 
-    let scale = b.load(Ty::F32, Flags::NONE, p_dims, 0, MemAttrs::default());
-    let a_tile = b.load(Ty::F32, Flags::NONE, p_a_tid, 0, MemAttrs::default());
-    let b_tile = b.load(Ty::F32, Flags::NONE, p_b_tid, 0, MemAttrs::default());
-    b.store(Flags::NONE, a_tile, sh_a_tid, 0, MemAttrs::default());
-    b.store(Flags::NONE, b_tile, sh_b_tid, 0, MemAttrs::default());
+    let ld_b = m.push_node(
+        alloc,
+        NodeKind::Load { buf: p_b, idx: gx, state: s2 },
+        EffectMask::READ_MEM,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+            (HlirTy::State, Uniformity::ThreadVarying, EffectMask::READ_MEM),
+        ],
+    );
+    let b_tile = m.node_outputs(ld_b)[0];
+    let s3 = m.node_outputs(ld_b)[1];
+
+    let st_sh_a = m.push_node(
+        alloc,
+        NodeKind::Store { buf: sh_a, idx: lx, val: a_tile, state: s3 },
+        EffectMask::WRITE_MEM,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::State, Uniformity::ThreadVarying, EffectMask::WRITE_MEM)],
+    );
+    let s4 = m.node_outputs(st_sh_a)[0];
+
+    let st_sh_b = m.push_node(
+        alloc,
+        NodeKind::Store { buf: sh_b, idx: lx, val: b_tile, state: s4 },
+        EffectMask::WRITE_MEM,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::State, Uniformity::ThreadVarying, EffectMask::WRITE_MEM)],
+    );
+    let s5 = m.node_outputs(st_sh_b)[0];
 
     // Uniform workgroup barrier separating global->SRAM tile staging from K-loop reads.
-    b.gpu_barrier(
-        Flags::NONE.with_ordering(Ordering::AcqRel),
-        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+    let bar1 = m.push_node(
+        alloc,
+        NodeKind::Barrier { state: s5 },
+        EffectMask::BARRIER,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::State, Uniformity::Uniform, EffectMask::BARRIER)],
+    );
+    let s6 = m.node_outputs(bar1)[0];
+
+    // Statically bounded structured K-loop (`0..tile_k`): 0% loop-fuel overhead.
+    let for_body = m.create_region(
+        alloc,
+        RegionKind::ForBody,
+        &[
+            (HlirTy::U32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+        ],
+    );
+    let k_iv = m.region_params(for_body)[0];
+    let acc_in = m.region_params(for_body)[1];
+    let loop_s0 = m.region_params(for_body)[2];
+
+    let ld_ka = m.push_node(
+        alloc,
+        NodeKind::Load { buf: sh_a, idx: k_iv, state: loop_s0 },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let va = m.node_outputs(ld_ka)[0];
+    let loop_s1 = m.node_outputs(ld_ka)[1];
+
+    let ld_kb = m.push_node(
+        alloc,
+        NodeKind::Load { buf: sh_b, idx: k_iv, state: loop_s1 },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let vb = m.node_outputs(ld_kb)[0];
+    let loop_s2 = m.node_outputs(ld_kb)[1];
+
+    let prod_n = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Mul, lhs: va, rhs: vb },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let prod = m.node_outputs(prod_n)[0];
+
+    let acc_next_n = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Add, lhs: acc_in, rhs: prod },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let acc_next = m.node_outputs(acc_next_n)[0];
+
+    m.seal_region(
+        alloc,
+        for_body,
+        &[ld_ka, ld_kb, prod_n, acc_next_n],
+        &[acc_next, loop_s2],
     );
 
-    let zero_i = b.iconst(Ty::I32, 0);
-    let one_i = b.iconst(Ty::I32, 1);
-    let k_bound = b.iconst(Ty::I32, u128::from(cfg.tile_k));
-    let zero_f = b.fconst(Ty::F32, u128::from(0.0_f32.to_bits()));
-    b.jump((k_hdr, &[zero_i, zero_f]));
-
-    b.begin(k_hdr);
-    let k_iv = b.param(Ty::I32);
-    let acc = b.param(Ty::F32);
-    let keep = b.icmp(IntCond::Slt, k_iv, k_bound);
-    b.br(Flags::NONE, keep, (k_body, &[]), (exit_bb, &[acc]));
-
-    b.begin(k_body);
-    let k_byte = b.binary(Op::Mul, Flags::NONE, k_iv, c4);
-    let sh_a_k = b.ptr_add(Flags::NONE, sh_a, k_byte);
-    let sh_b_k = b.ptr_add(Flags::NONE, sh_b, k_byte);
-    let va = b.load(Ty::F32, Flags::NONE, sh_a_k, 0, MemAttrs::default());
-    let vb = b.load(Ty::F32, Flags::NONE, sh_b_k, 0, MemAttrs::default());
-    let prod = b.binary(Op::Fmul, Flags::NONE, va, vb);
-    let acc_next = b.binary(Op::Fadd, Flags::NONE, acc, prod);
-    let k_next = b.binary(Op::Add, Flags::NONE, k_iv, one_i);
-    b.jump((k_hdr, &[k_next, acc_next]));
-
-    b.begin(exit_bb);
-    let final_acc = b.param(Ty::F32);
-    b.gpu_barrier(
-        Flags::NONE.with_ordering(Ordering::AcqRel),
-        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+    let for_inits = m.push_val_list(alloc, &[zero_f, s6]);
+    let for_n = m.push_node(
+        alloc,
+        NodeKind::For {
+            start: c0,
+            end: k_bound,
+            step: c1,
+            init_vals: for_inits,
+            body_region: for_body,
+            unroll_hint: 0,
+        },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
     );
-    let scaled = b.binary(Op::Fmul, Flags::NONE, final_acc, scale);
-    b.store(Flags::NONE, scaled, p_c_tid, 0, MemAttrs::default());
-    b.ret(&[]);
+    let final_acc = m.node_outputs(for_n)[0];
+    let s7 = m.node_outputs(for_n)[1];
 
-    b.finish().map_err(|_| LowerGpuError::LirBuild)
+    let bar2 = m.push_node(
+        alloc,
+        NodeKind::Barrier { state: s7 },
+        EffectMask::BARRIER,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::State, Uniformity::Uniform, EffectMask::BARRIER)],
+    );
+    let s8 = m.node_outputs(bar2)[0];
+
+    let scaled_n = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Mul, lhs: final_acc, rhs: scale },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let scaled = m.node_outputs(scaled_n)[0];
+
+    let st_c = m.push_node(
+        alloc,
+        NodeKind::Store { buf: p_c, idx: gx, val: scaled, state: s8 },
+        EffectMask::WRITE_MEM,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::State, Uniformity::ThreadVarying, EffectMask::WRITE_MEM)],
+    );
+    let s9 = m.node_outputs(st_c)[0];
+
+    m.seal_region(
+        alloc,
+        root,
+        &[
+            gid_n, lid_n, c0_n, c1_n, ck_n, czf_n, ld_scale, ld_a, ld_b, st_sh_a, st_sh_b, bar1,
+            for_n, bar2, scaled_n, st_c,
+        ],
+        &[s9],
+    );
+    m.push_func(alloc, entry_name, root, true, wg);
+    Ok(m)
 }
 
-/// Lowers `kernel` to `Conv::GpuKernel` LIR, verifies & hardens it once via
-/// `blaze_gpu_emit::verify_and_harden_gpu_kernel`, and emits verified Metal 4 / MSL 4.1, WGSL,
-/// and/or structurally validated SPIR-V 1.6 carrying a real [`GpuSafetyCert`].
+/// Lowers `kernel` directly to structured RVSDG `blaze-hlir`, verifies GPU safety once via
+/// `blaze_gpu_emit::verify_safe_gpu_hlir` (Rule 74), and emits verified Metal 4 / MSL, WGSL,
+/// structurally validated SPIR-V 1.6, and/or NVIDIA PTX 8.7 (`sm_90a`) carrying a real
+/// deterministic BLAKE3 [`HlirGpuSafetyCert`].
 pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
     kernel: &BoundKernel,
     entry_name: &'static str,
     target_backend: GpuBackendTarget,
     alloc: &BrandedAlloc<'id, A>,
-    raw_alloc: A,
+    _raw_alloc: A,
 ) -> Result<CompiledGpuKernel<'id>, LowerGpuError> {
-    let func = lower_bound_kernel_to_lir(kernel, raw_alloc)?;
-    let verified = verify_in(func.view(), raw_alloc).map_err(|_| LowerGpuError::LirVerify)?;
-
-    let buf_specs = [
-        BufferSpec { param_index: 0, static_len_bytes: None },
-        BufferSpec { param_index: 1, static_len_bytes: None },
-        BufferSpec { param_index: 2, static_len_bytes: None },
-    ];
-    let max_shared = kernel.target().shared_mem_bytes.max(DEFAULT_MAX_SHARED_BYTES);
-    let policy = GpuSafetyPolicy::DEFAULT
-        .with_max_shared_bytes(max_shared)
-        .with_buffer_specs(&buf_specs);
-
-    let safe = LinearGuard::new(
-        verify_and_harden_gpu_kernel(verified, policy, alloc).map_err(LowerGpuError::Safety)?,
-        |k| k.free(alloc),
+    let module = LinearGuard::new(
+        lower_bound_kernel_to_hlir(kernel, entry_name, alloc)?,
+        |m: HlirModule<'id>| m.free(alloc),
     );
+    let verified = verify_module(&module, alloc).map_err(LowerGpuError::Safety)?;
+
+    let max_shared = kernel.target().shared_mem_bytes.max(DEFAULT_MAX_SHARED_BYTES);
+    let policy = GpuSafetyPolicy { max_shared_bytes: max_shared, ..GpuSafetyPolicy::default() };
+    let safe = verify_safe_gpu_hlir(&module, &verified, 0, policy, alloc)
+        .map_err(LowerGpuError::Safety)?;
     let safety_cert = safe.cert();
     let wg = kernel.workgroup_size();
+    let emit_opts = GpuEmitOpts::new()
+        .with_entry_name(entry_name)
+        .with_workgroup_size(wg[0], wg[1], wg[2]);
 
     let want_msl = matches!(target_backend, GpuBackendTarget::Msl41 | GpuBackendTarget::All);
     let want_wgsl = matches!(target_backend, GpuBackendTarget::Wgsl | GpuBackendTarget::All);
     let want_spirv = matches!(target_backend, GpuBackendTarget::Spirv16 | GpuBackendTarget::All);
+    let want_ptx = matches!(target_backend, GpuBackendTarget::Ptx | GpuBackendTarget::All);
 
     let msl = if want_msl {
-        Some(emit_msl(&safe, MslOpts::new(entry_name), alloc).map_err(LowerGpuError::Emit)?)
+        Some(
+            emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts, alloc)
+                .map_err(LowerGpuError::Emit)?,
+        )
     } else {
         None
     };
@@ -304,12 +531,8 @@ pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
 
     let wgsl = if want_wgsl {
         Some(
-            emit_wgsl(
-                &safe,
-                WgslOpts::new(entry_name).with_workgroup_size(wg[0], wg[1], wg[2]),
-                alloc,
-            )
-            .map_err(LowerGpuError::Emit)?,
+            emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts, alloc)
+                .map_err(LowerGpuError::Emit)?,
         )
     } else {
         None
@@ -321,12 +544,8 @@ pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
     });
 
     let (spirv, spirv_stats) = if want_spirv {
-        let spv = emit_spirv(
-            &safe,
-            SpirvOpts::new(entry_name).with_workgroup_size(wg[0], wg[1], wg[2]),
-            alloc,
-        )
-        .map_err(LowerGpuError::Emit)?;
+        let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts, alloc)
+            .map_err(LowerGpuError::Emit)?;
         let spv_guard = LinearGuard::new(spv, |m: SpirvModule<'id>| m.free(alloc));
         let stats = validate_spirv(spv_guard.as_words(), alloc)
             .map_err(LowerGpuError::SpirvValidation)?;
@@ -334,10 +553,34 @@ pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
     } else {
         (None, None)
     };
+    let spv_guard = LinearGuard::new(spirv, |opt: Option<SpirvModule<'id>>| {
+        if let Some(m) = opt {
+            m.free(alloc);
+        }
+    });
+
+    let ptx = if want_ptx {
+        Some(
+            emit_ptx(
+                &module,
+                safe.verified(),
+                safe.func_idx(),
+                PtxEmitOpts::new()
+                    .with_entry_name(entry_name)
+                    .with_target(PtxTarget::Sm90aHopper)
+                    .with_workgroup_size(wg[0], wg[1], wg[2]),
+                alloc,
+            )
+            .map_err(LowerGpuError::Emit)?,
+        )
+    } else {
+        None
+    };
 
     let msl = LinearGuard::dismiss(msl_guard);
     let wgsl = LinearGuard::dismiss(wgsl_guard);
-    drop(safe);
+    let spirv = LinearGuard::dismiss(spv_guard);
+    drop(module);
 
     Ok(CompiledGpuKernel {
         entry_name,
@@ -347,5 +590,6 @@ pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
         wgsl,
         spirv,
         spirv_stats,
+        ptx,
     })
 }

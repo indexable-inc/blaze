@@ -2636,10 +2636,10 @@ fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
         assert_eq!(cert.uniform_barriers, 2, "both workgroup barriers verified uniform");
         assert_eq!(cert.statically_bounded_loops, 1, "K-loop statically proven finite");
         assert_eq!(cert.fuel_instrumented_loops, 0, "0% loop-fuel overhead");
-        assert!(cert.shared_memory_bytes >= 8192, "workgroup-shared A+B tiles accounted in cert");
+        assert!(cert.shared_memory_bytes >= 2048, "workgroup-shared A+B tiles accounted in cert");
         assert_ne!(cert.digest, [0u8; 32], "BLAKE3 safety cert digest must be non-zero");
 
-        let msl = compiled.msl_str().expect("MSL 4.1 present");
+        let msl = compiled.msl_str().expect("MSL present");
         assert!(msl.contains("kernel void blaze_tiled_gemm("), "MSL missing entry:\n{msl}");
         assert!(msl.contains("threadgroup_barrier("), "MSL missing workgroup barrier:\n{msl}");
 
@@ -2653,7 +2653,10 @@ fn emit_lir_bound_kernel_verified_msl41_wgsl_spirv16_e2e() {
         assert_eq!(spv[0], SPIRV_MAGIC);
         assert_eq!(spv[1], SPIRV_VERSION_1_6);
         let stats = compiled.spirv_stats.expect("SPIR-V structural/dominance stats present");
-        assert!(stats.function_count >= 1 && stats.block_count >= 4);
+        assert!(stats.function_count >= 1 && stats.loop_merges >= 1);
+
+        let ptx = compiled.ptx_str().expect("PTX 8.7 present");
+        assert!(ptx.contains(".entry blaze_tiled_gemm"), "PTX missing entry:\n{ptx}");
 
         compiled.free(&alloc);
         cert

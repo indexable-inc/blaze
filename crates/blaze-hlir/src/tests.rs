@@ -20,12 +20,18 @@ use crate::cir_bridge::{
 };
 use crate::fuse::fuse_module;
 use crate::ir::{
-    AddrSpace, BinaryOp, EffectMask, HlirModule, HlirTy, MonoidOp, NodeId, NodeKind, NumericPolicy,
-    RegionKind, ScalarTy, Uniformity,
+    AddrSpace, BinaryOp, EffectMask, GpuBuiltinKind, HlirModule, HlirTy, MonoidOp, NodeId,
+    NodeKind, NumericPolicy, RegionKind, ScalarTy, SwitchArm, UnaryOp, Uniformity,
 };
-use crate::lower_gpu::{GpuEmitOpts, emit_msl, emit_wgsl};
+use crate::lower_gpu::{GpuAbiMode, GpuEmitOpts, emit_msl, emit_wgsl};
 use crate::lower_lir::lower_func_to_lir;
-use crate::verify::{HlirVerifyError, verify_module};
+use crate::lower_ptx::{PtxEmitOpts, PtxTarget, emit_ptx};
+use crate::lower_spirv::{
+    SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvValidationError, emit_spirv, validate_spirv,
+};
+use crate::verify::{
+    DEFAULT_GPU_LOOP_FUEL, GpuSafetyPolicy, HlirVerifyError, verify_module, verify_safe_gpu_hlir,
+};
 
 /// Builds a 3-stage RVSDG pipeline:
 /// `Source(in_buf, len=6, f32) -> Map(x * 2.0) -> Filter(x > 5.0) -> Reduce(Add, 0.0)`
@@ -750,6 +756,683 @@ fn fusion_4_stage_map_filter_map_reduce_and_zip_reduce_eliminate_all_intermediat
         wgsl.drop_with(&alloc);
         fused.drop_with(&alloc);
         m.drop_with(&alloc);
+    });
+    assert_eq!(alloc_raw.live(), 0, "zero leaks");
+}
+
+/// Builds a rich GPU kernel exercising `GpuBuiltin` (all 4 kinds), `Barrier`, workgroup shared
+/// memory, `Switch`, `For` (static), `While` (dynamic), `If`, and all extended math ops.
+fn build_rich_gpu_kernel<'id, A: core::alloc::Allocator>(
+    alloc: &BrandedAlloc<'id, A>,
+    policy: NumericPolicy,
+) -> HlirModule<'id> {
+    let mut m = HlirModule::new();
+    let root = m.create_region(
+        alloc,
+        RegionKind::FuncRoot,
+        &[
+            (HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device }, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Workgroup }, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::U32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+        ],
+    );
+    let dev_buf = m.region_params(root)[0];
+    let smem_buf = m.region_params(root)[1];
+    let mode = m.region_params(root)[2];
+    let s0 = m.region_params(root)[3];
+
+    let g_id = m.push_node(
+        alloc,
+        NodeKind::GpuBuiltin { kind: GpuBuiltinKind::GlobalId, axis: 0 },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let l_id = m.push_node(
+        alloc,
+        NodeKind::GpuBuiltin { kind: GpuBuiltinKind::LocalId, axis: 0 },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let wg_id = m.push_node(
+        alloc,
+        NodeKind::GpuBuiltin { kind: GpuBuiltinKind::WorkgroupId, axis: 1 },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let nwg = m.push_node(
+        alloc,
+        NodeKind::GpuBuiltin { kind: GpuBuiltinKind::NumWorkgroups, axis: 2 },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let g_v = m.node_outputs(g_id)[0];
+    let l_v = m.node_outputs(l_id)[0];
+    let _wg_v = m.node_outputs(wg_id)[0];
+    let _nwg_v = m.node_outputs(nwg)[0];
+
+    let ld = m.push_node(
+        alloc,
+        NodeKind::Load { buf: dev_buf, idx: g_v, state: s0 },
+        EffectMask::READ_MEM,
+        Uniformity::ThreadVarying,
+        policy,
+        &[
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let x = m.node_outputs(ld)[0];
+    let s1 = m.node_outputs(ld)[1];
+
+    // Store into workgroup shared memory + uniform barrier + reload.
+    let st_sm = m.push_node(
+        alloc,
+        NodeKind::Store { buf: smem_buf, idx: l_v, val: x, state: s1 },
+        EffectMask::WRITE_MEM,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
+    );
+    let s2 = m.node_outputs(st_sm)[0];
+    let bar = m.push_node(
+        alloc,
+        NodeKind::Barrier { state: s2 },
+        EffectMask::BARRIER,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::State, Uniformity::Uniform, EffectMask::BARRIER)],
+    );
+    let s3 = m.node_outputs(bar)[0];
+    let ld_sm = m.push_node(
+        alloc,
+        NodeKind::Load { buf: smem_buf, idx: l_v, state: s3 },
+        EffectMask::READ_MEM,
+        Uniformity::ThreadVarying,
+        policy,
+        &[
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let sx = m.node_outputs(ld_sm)[0];
+    let s4 = m.node_outputs(ld_sm)[1];
+
+    // Lossless float constants + extended math ops + FMA candidate `sx * c_scale + c_bias`.
+    let c_scale = m.push_node(
+        alloc,
+        NodeKind::ConstF32(0.35355338_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c_bias = m.push_node(
+        alloc,
+        NodeKind::ConstF32(1.2345679e-6_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let prod = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Mul, lhs: sx, rhs: m.node_outputs(c_scale)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let fma_add = m.push_node(
+        alloc,
+        NodeKind::Binary {
+            op: BinaryOp::Add,
+            lhs: m.node_outputs(prod)[0],
+            rhs: m.node_outputs(c_bias)[0],
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let n_sin = m.push_node(
+        alloc,
+        NodeKind::Unary { op: UnaryOp::Sin, arg: m.node_outputs(fma_add)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let n_cos = m.push_node(
+        alloc,
+        NodeKind::Unary { op: UnaryOp::Cos, arg: m.node_outputs(n_sin)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let n_flr = m.push_node(
+        alloc,
+        NodeKind::Unary { op: UnaryOp::Floor, arg: m.node_outputs(n_cos)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let n_frc = m.push_node(
+        alloc,
+        NodeKind::Unary { op: UnaryOp::Fract, arg: m.node_outputs(n_flr)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let c_one = m.push_node(
+        alloc,
+        NodeKind::ConstF32(1.0_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let pos_val = m.push_node(
+        alloc,
+        NodeKind::Binary {
+            op: BinaryOp::Max,
+            lhs: m.node_outputs(n_frc)[0],
+            rhs: m.node_outputs(c_one)[0],
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let n_rsqrt = m.push_node(
+        alloc,
+        NodeKind::Unary { op: UnaryOp::Rsqrt, arg: m.node_outputs(pos_val)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let n_pow = m.push_node(
+        alloc,
+        NodeKind::Binary {
+            op: BinaryOp::Pow,
+            lhs: m.node_outputs(n_rsqrt)[0],
+            rhs: m.node_outputs(c_scale)[0],
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let n_atan2 = m.push_node(
+        alloc,
+        NodeKind::Binary {
+            op: BinaryOp::Atan2,
+            lhs: m.node_outputs(n_pow)[0],
+            rhs: m.node_outputs(c_one)[0],
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+
+    // Structured `Switch` on uniform `mode`.
+    let arm0_r = m.create_region(
+        alloc,
+        RegionKind::SwitchArm,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let a0_in = m.region_params(arm0_r)[0];
+    let a0_add = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Add, lhs: a0_in, rhs: a0_in },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    m.seal_region(alloc, arm0_r, &[a0_add], &[m.node_outputs(a0_add)[0]]);
+
+    let def_r = m.create_region(
+        alloc,
+        RegionKind::SwitchArm,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    let d_in = m.region_params(def_r)[0];
+    m.seal_region(alloc, def_r, &[], &[d_in]);
+
+    let sw_ins = m.push_val_list(alloc, &[m.node_outputs(n_atan2)[0]]);
+    let sw_arms = m.push_switch_arms(alloc, &[SwitchArm { value: 1, region: arm0_r }]);
+    let sw_n = m.push_node(
+        alloc,
+        NodeKind::Switch {
+            scrutinee: mode,
+            inputs: sw_ins,
+            arms: sw_arms,
+            default_region: def_r,
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+
+    // Statically bounded `For` loop (`0..4 step 1`) + dynamic `While` loop.
+    let c0_u = m.push_node(
+        alloc,
+        NodeKind::ConstU32(0),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c1_u = m.push_node(
+        alloc,
+        NodeKind::ConstU32(1),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c4_u = m.push_node(
+        alloc,
+        NodeKind::ConstU32(4),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+
+    let for_r = m.create_region(
+        alloc,
+        RegionKind::ForBody,
+        &[
+            (HlirTy::U32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+        ],
+    );
+    let f_acc = m.region_params(for_r)[1];
+    let f_step = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Add, lhs: f_acc, rhs: m.node_outputs(c_one)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    m.seal_region(alloc, for_r, &[f_step], &[m.node_outputs(f_step)[0]]);
+
+    let for_inits = m.push_val_list(alloc, &[m.node_outputs(sw_n)[0]]);
+    let for_n = m.push_node(
+        alloc,
+        NodeKind::For {
+            start: m.node_outputs(c0_u)[0],
+            end: m.node_outputs(c4_u)[0],
+            step: m.node_outputs(c1_u)[0],
+            init_vals: for_inits,
+            body_region: for_r,
+            unroll_hint: 0,
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+
+    let w_cond = m.create_region(
+        alloc,
+        RegionKind::WhileCond,
+        &[
+            (HlirTy::U32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+        ],
+    );
+    let wc_i = m.region_params(w_cond)[0];
+    let wc_lt = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Lt, lhs: wc_i, rhs: mode },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::BOOL, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    m.seal_region(alloc, w_cond, &[wc_lt], &[m.node_outputs(wc_lt)[0]]);
+
+    let w_body = m.create_region(
+        alloc,
+        RegionKind::WhileBody,
+        &[
+            (HlirTy::U32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+        ],
+    );
+    let wb_i = m.region_params(w_body)[0];
+    let wb_a = m.region_params(w_body)[1];
+    let wb_next_i = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Add, lhs: wb_i, rhs: m.node_outputs(c1_u)[0] },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        policy,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let wb_next_a = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Add, lhs: wb_a, rhs: m.node_outputs(c_one)[0] },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    m.seal_region(
+        alloc,
+        w_body,
+        &[wb_next_i, wb_next_a],
+        &[m.node_outputs(wb_next_i)[0], m.node_outputs(wb_next_a)[0]],
+    );
+
+    let w_inits = m.push_val_list(alloc, &[m.node_outputs(c0_u)[0], m.node_outputs(for_n)[0]]);
+    let while_n = m.push_node(
+        alloc,
+        NodeKind::While { init_vals: w_inits, cond_region: w_cond, body_region: w_body },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        policy,
+        &[
+            (HlirTy::U32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+        ],
+    );
+
+    let st_out = m.push_node(
+        alloc,
+        NodeKind::Store { buf: dev_buf, idx: g_v, val: m.node_outputs(while_n)[1], state: s4 },
+        EffectMask::WRITE_MEM,
+        Uniformity::ThreadVarying,
+        policy,
+        &[(HlirTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
+    );
+    let s5 = m.node_outputs(st_out)[0];
+
+    m.seal_region(
+        alloc,
+        root,
+        &[
+            g_id, l_id, wg_id, nwg, ld, st_sm, bar, ld_sm, c_scale, c_bias, prod, fma_add, n_sin,
+            n_cos, n_flr, n_frc, c_one, pos_val, n_rsqrt, n_pow, n_atan2, sw_n, c0_u, c1_u, c4_u,
+            for_n, while_n, st_out,
+        ],
+        &[s5],
+    );
+    m.push_func(alloc, "rich_gpu_kernel", root, true, [64, 1, 1]);
+    m
+}
+
+#[test]
+fn gpu_safety_certificate_verifies_barriers_loops_shared_mem_and_pod() {
+    let alloc_raw = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&alloc_raw, brand);
+        let m = build_rich_gpu_kernel(&alloc, NumericPolicy::STRICT);
+        let ver = verify_module(&m, &alloc).expect("rich kernel verifies");
+
+        let safe1 = verify_safe_gpu_hlir(&m, &ver, 0, GpuSafetyPolicy::default(), &alloc)
+            .expect("safe GPU verification passes");
+        let safe2 = verify_safe_gpu_hlir(&m, &ver, 0, GpuSafetyPolicy::default(), &alloc)
+            .expect("safe GPU verification is deterministic");
+
+        assert_eq!(safe1.digest(), safe2.digest(), "certificate digest must be deterministic");
+        assert_eq!(safe1.verified().digest(), ver.digest());
+        assert_eq!(safe1.cert().uniform_barriers, 1);
+        assert_eq!(safe1.cert().statically_bounded_loops, 1, "static For(0..4)");
+        assert_eq!(safe1.cert().fuel_instrumented_loops, 1, "dynamic While");
+        assert_eq!(safe1.cert().checked_memory_ops, 4, "2 loads + 2 stores");
+        assert_eq!(safe1.cert().shared_memory_bytes, 1024, "256 * 4 B workgroup slot");
+
+        // Tighter static iter limit reclassifies the static For(0..4) as fuel-instrumented.
+        let tight_policy = GpuSafetyPolicy { max_static_iters: 2, ..GpuSafetyPolicy::default() };
+        let safe_tight = verify_safe_gpu_hlir(&m, &ver, 0, tight_policy, &alloc)
+            .expect("tight policy verifies with fuel");
+        assert_eq!(safe_tight.cert().statically_bounded_loops, 0);
+        assert_eq!(safe_tight.cert().fuel_instrumented_loops, 2);
+        assert_ne!(safe_tight.digest(), safe1.digest());
+
+        // Zero fuel must fail when dynamic loops exist.
+        let zero_fuel = GpuSafetyPolicy { loop_fuel: 0, ..GpuSafetyPolicy::default() };
+        assert_eq!(
+            verify_safe_gpu_hlir(&m, &ver, 0, zero_fuel, &alloc),
+            Err(HlirVerifyError::ZeroLoopFuel)
+        );
+
+        // Exceeding shared memory limit must fail loud.
+        let tiny_smem = GpuSafetyPolicy { max_shared_bytes: 512, ..GpuSafetyPolicy::default() };
+        assert!(matches!(
+            verify_safe_gpu_hlir(&m, &ver, 0, tiny_smem, &alloc),
+            Err(HlirVerifyError::SharedMemoryLimitExceeded { bytes: 1024, limit: 512 })
+        ));
+
+        m.drop_with(&alloc);
+
+        // Non-Pod F64 kernel must be rejected under `require_pod: true` and accepted under `false`.
+        let mut f64_m = HlirModule::new();
+        let r = f64_m.create_region(
+            &alloc,
+            RegionKind::FuncRoot,
+            &[(HlirTy::F64, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let p0 = f64_m.region_params(r)[0];
+        f64_m.seal_region(&alloc, r, &[], &[p0]);
+        f64_m.push_func(&alloc, "f64_kernel", r, true, [64, 1, 1]);
+        let f64_ver = verify_module(&f64_m, &alloc).expect("f64 HLIR verifies");
+        assert!(matches!(
+            verify_safe_gpu_hlir(&f64_m, &f64_ver, 0, GpuSafetyPolicy::default(), &alloc),
+            Err(HlirVerifyError::NonPodGpuType { ty: ScalarTy::F64, .. })
+        ));
+        let allow_f64 = GpuSafetyPolicy { require_pod: false, ..GpuSafetyPolicy::default() };
+        assert!(verify_safe_gpu_hlir(&f64_m, &f64_ver, 0, allow_f64, &alloc).is_ok());
+        f64_m.drop_with(&alloc);
+    });
+    assert_eq!(alloc_raw.live(), 0, "zero leaks");
+}
+
+#[test]
+fn lossless_floats_root_pointer_abi_builtins_math_and_loop_fuel_emit_cleanly() {
+    let alloc_raw = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&alloc_raw, brand);
+        let m = build_rich_gpu_kernel(&alloc, NumericPolicy::STRICT);
+        let ver = verify_module(&m, &alloc).expect("verify rich kernel");
+
+        // CPU LIR lowering must also accept all new math ops + GpuBuiltin and verify with 0 errors.
+        let _lir = lower_func_to_lir(&m, &ver, 0, &alloc, TestHeap)
+            .expect("rich kernel lowers to verified LIR");
+
+        let opts = GpuEmitOpts::new()
+            .with_abi_mode(GpuAbiMode::RootPointer)
+            .with_loop_fuel(Some(DEFAULT_GPU_LOOP_FUEL));
+        let msl = emit_msl(&m, &ver, 0, opts, &alloc).expect("MSL emit");
+        let wgsl = emit_wgsl(&m, &ver, 0, opts, &alloc).expect("WGSL emit");
+
+        let msl_s = msl.as_str();
+        assert!(msl_s.contains("struct Root {"), "missing Root struct:\n{msl_s}");
+        assert!(msl_s.contains("constant Root& root [[buffer(0)]]"), "missing single root ptr:\n{msl_s}");
+        assert!(msl_s.contains("device float*"), "missing device float* in Root:\n{msl_s}");
+        assert!(msl_s.contains("0.35355338f"), "lossless float formatting failed:\n{msl_s}");
+        assert!(msl_s.contains("1.2345679e-6f"), "scientific lossless float failed:\n{msl_s}");
+        assert!(msl_s.contains("lid.x") && msl_s.contains("wgid.y") && msl_s.contains("nwg.z"));
+        assert!(msl_s.contains("sin(") && msl_s.contains("cos(") && msl_s.contains("floor("));
+        assert!(msl_s.contains("fract(") && msl_s.contains("rsqrt(") && msl_s.contains("pow(") && msl_s.contains("atan2("));
+        assert!(msl_s.contains("uint _bz_gpu_fuel = 65536u;"), "missing MSL loop fuel:\n{msl_s}");
+
+        let wgsl_s = wgsl.as_str();
+        assert!(wgsl_s.contains("struct Root {"), "missing WGSL Root struct:\n{wgsl_s}");
+        assert!(wgsl_s.contains("0.35355338"), "lossless WGSL float failed:\n{wgsl_s}");
+        assert!(wgsl_s.contains("inverseSqrt("), "missing WGSL inverseSqrt:\n{wgsl_s}");
+        assert!(wgsl_s.contains("var _bz_gpu_fuel: u32 = 65536u;"), "missing WGSL loop fuel:\n{wgsl_s}");
+        assert!(wgsl_s.contains("@builtin(local_invocation_id) lid"));
+        assert!(wgsl_s.contains("@builtin(workgroup_id) wgid"));
+        assert!(wgsl_s.contains("@builtin(num_workgroups) nwg"));
+
+        msl.drop_with(&alloc);
+        wgsl.drop_with(&alloc);
+        m.drop_with(&alloc);
+    });
+    assert_eq!(alloc_raw.live(), 0, "zero leaks");
+}
+
+#[test]
+fn direct_spirv_16_emits_and_validates_fused_and_structured_kernels() {
+    let alloc_raw = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&alloc_raw, brand);
+
+        // 1. Fused 3-stage pipeline -> SPIR-V 1.6 + validator.
+        let mfr = build_map_filter_reduce(&alloc);
+        let mfr_ver = verify_module(&mfr, &alloc).expect("verify mfr");
+        let (fused, fused_ver, stats) = fuse_module(&mfr, &mfr_ver, &alloc).expect("fuse mfr");
+        assert_eq!(stats.loops_eliminated, 2);
+
+        let spv_mfr = emit_spirv(&fused, &fused_ver, 0, GpuEmitOpts::new(), &alloc)
+            .expect("emit SPIR-V for fused pipeline");
+        let words = spv_mfr.as_words();
+        assert_eq!(words[0], SPIRV_MAGIC);
+        assert_eq!(words[1], SPIRV_VERSION_1_6);
+        let spv_stats = validate_spirv(words, &alloc).expect("fused SPIR-V 1.6 must validate");
+        assert_eq!(spv_stats.word_count, words.len());
+        assert_eq!(spv_stats.function_count, 1);
+        assert!(spv_stats.block_count >= 5);
+        assert!(spv_stats.loop_merges >= 1);
+        assert!(spv_stats.selection_merges >= 1);
+
+        // Negative validation tests (Rule 23 causal proof).
+        let mut bad_magic = blaze_own::UnmanagedVec::new();
+        bad_magic.extend_from_slice(&alloc, words);
+        bad_magic.as_mut_slice()[0] = 0xDEAD_BEEF;
+        assert_eq!(
+            validate_spirv(bad_magic.as_slice(), &alloc),
+            Err(SpirvValidationError::BadMagic { got: 0xDEAD_BEEF })
+        );
+        bad_magic.free(&alloc);
+        assert_eq!(
+            validate_spirv(&words[..3], &alloc),
+            Err(SpirvValidationError::TooShort { words: 3 })
+        );
+
+        spv_mfr.drop_with(&alloc);
+        fused.drop_with(&alloc);
+        mfr.drop_with(&alloc);
+
+        // 2. Rich kernel (Switch + For + While + Barrier + all 4 GpuBuiltins + math + loop fuel).
+        let rich = build_rich_gpu_kernel(&alloc, NumericPolicy::STRICT);
+        let rich_ver = verify_module(&rich, &alloc).expect("verify rich");
+        let spv_rich = emit_spirv(
+            &rich,
+            &rich_ver,
+            0,
+            GpuEmitOpts::new().with_loop_fuel(Some(DEFAULT_GPU_LOOP_FUEL)),
+            &alloc,
+        )
+        .expect("emit SPIR-V for rich kernel");
+        let rich_stats =
+            validate_spirv(spv_rich.as_words(), &alloc).expect("rich SPIR-V 1.6 must validate");
+        assert_eq!(rich_stats.function_count, 1);
+        assert!(rich_stats.loop_merges >= 2, "For + While loop merges: {rich_stats:?}");
+        assert!(rich_stats.selection_merges >= 2, "Switch + fuel/cond merges: {rich_stats:?}");
+
+        spv_rich.drop_with(&alloc);
+        rich.drop_with(&alloc);
+    });
+    assert_eq!(alloc_raw.live(), 0, "zero leaks");
+}
+
+#[test]
+fn direct_ptx_84_and_87_respects_numeric_policy_and_structured_cfg() {
+    let alloc_raw = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&alloc_raw, brand);
+
+        // 1. Strict IEEE kernel on Ampere (PTX 8.4, sm_80): separate mul.rn.f32 + add.rn.f32.
+        let strict_k = build_rich_gpu_kernel(&alloc, NumericPolicy::STRICT);
+        let strict_ver = verify_module(&strict_k, &alloc).expect("verify strict");
+        let ptx_strict = emit_ptx(
+            &strict_k,
+            &strict_ver,
+            0,
+            PtxEmitOpts::new().with_target(PtxTarget::Sm80Ampere),
+            &alloc,
+        )
+        .expect("emit PTX 8.4");
+        let ps = ptx_strict.as_str();
+        assert!(ps.contains(".version 8.4"), "missing .version 8.4:\n{ps}");
+        assert!(ps.contains(".target sm_80"), "missing .target sm_80:\n{ps}");
+        assert!(ps.contains(".address_size 64"));
+        assert!(ps.contains(".visible .entry rich_gpu_kernel("));
+        assert!(ps.contains("0f3EB504F3"), "exact IEEE hex for 0.35355338f:\n{ps}");
+        assert!(ps.contains("mul.rn.f32"));
+        assert!(ps.contains("add.rn.f32"));
+        assert!(!ps.contains("fma.rn.f32"), "STRICT policy must NOT emit fma.rn.f32:\n{ps}");
+        assert!(ps.contains("bar.sync 0;"));
+        assert!(ps.contains("%ctaid.x") && ps.contains("%ntid.x") && ps.contains("%tid.x"));
+        assert!(ps.contains("ld.global.f32") && ps.contains("st.global.f32"));
+        assert!(ps.contains("ld.shared.f32") && ps.contains("st.shared.f32"));
+        assert!(ps.contains("L_for_hdr_") && ps.contains("L_while_hdr_") && ps.contains("L_sw_arm_"));
+        assert!(ps.contains("ret;"));
+
+        ptx_strict.drop_with(&alloc);
+        strict_k.drop_with(&alloc);
+
+        // 2. Relaxed kernel on Blackwell (PTX 8.7, sm_100a): contracts `a * b + c` to `fma.rn.f32`.
+        let relaxed_k = build_rich_gpu_kernel(&alloc, NumericPolicy::RELAXED);
+        let relaxed_ver = verify_module(&relaxed_k, &alloc).expect("verify relaxed");
+        let ptx_relaxed = emit_ptx(
+            &relaxed_k,
+            &relaxed_ver,
+            0,
+            PtxEmitOpts::new().with_target(PtxTarget::Sm100aBlackwell),
+            &alloc,
+        )
+        .expect("emit PTX 8.7");
+        let pr = ptx_relaxed.as_str();
+        assert!(pr.contains(".version 8.7"), "missing .version 8.7:\n{pr}");
+        assert!(pr.contains(".target sm_100a"), "missing .target sm_100a:\n{pr}");
+        assert!(pr.contains("fma.rn.f32"), "RELAXED contract_fma must emit fma.rn.f32:\n{pr}");
+
+        ptx_relaxed.drop_with(&alloc);
+        relaxed_k.drop_with(&alloc);
+
+        // 3. Fused 3-stage pipeline on Hopper (PTX 8.7, sm_90a).
+        let mfr = build_map_filter_reduce(&alloc);
+        let mfr_ver = verify_module(&mfr, &alloc).expect("verify mfr");
+        let (fused, fused_ver, _) = fuse_module(&mfr, &mfr_ver, &alloc).expect("fuse mfr");
+        let ptx_fused = emit_ptx(
+            &fused,
+            &fused_ver,
+            0,
+            PtxEmitOpts::new().with_target(PtxTarget::Sm90aHopper).with_entry_name("fused_ptx"),
+            &alloc,
+        )
+        .expect("emit fused PTX");
+        assert!(ptx_fused.as_str().contains(".version 8.7"));
+        assert!(ptx_fused.as_str().contains(".target sm_90a"));
+        assert!(ptx_fused.as_str().contains(".visible .entry fused_ptx("));
+        assert!(ptx_fused.as_str().contains("L_fused_hdr_"));
+        assert!(ptx_fused.as_str().contains("0f40000000"), "exact hex for 2.0f");
+
+        ptx_fused.drop_with(&alloc);
+        fused.drop_with(&alloc);
+        mfr.drop_with(&alloc);
     });
     assert_eq!(alloc_raw.live(), 0, "zero leaks");
 }

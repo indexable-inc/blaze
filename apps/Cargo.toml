@@ -297,13 +297,13 @@ blaze-gpu-emit = { path = "../crates/blaze-gpu-emit", default-features = false }
 blaze-h2 = { path = "../crates/blaze-h2" }
 blaze-hash = { path = "../crates/blaze-hash", features = ["shared"] }
 blaze-hex = { path = "../crates/blaze-hex" }
+blaze-hlir = { path = "../crates/blaze-hlir", default-features = false }
 blaze-html = { path = "../crates/blaze-html" }
 blaze-hw-probe = { path = "../crates/blaze-hw-probe" }
 blaze-ids = { path = "../crates/blaze-ids" }
 blaze-int = { path = "../crates/blaze-int" }
 blaze-json = { path = "../crates/blaze-json" }
 blaze-lex = { path = "../crates/blaze-lex" }
-blaze-lir = { path = "../crates/blaze-lir", default-features = false }
 blaze-machine = { path = "../crates/blaze-machine" }
 blaze-manifest = { path = "../crates/blaze-manifest" }
 blaze-math = { path = "../crates/blaze-math" }
