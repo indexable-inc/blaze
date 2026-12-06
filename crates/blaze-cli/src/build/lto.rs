@@ -11,8 +11,9 @@ use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{
     ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoDagReadyHeap, ExportLtoMachine,
-    ExportLtoTimes, LtoProgressSink, LtoRowResult, built_lir_cache_key, decode_lto_scc_header,
-    export_lto_run_dag_sequential, extract_direct_calls, optimize_export_all_par_with_calls,
+    ExportLtoSyncReader, ExportLtoTimes, LtoProgressSink, LtoRowResult, built_lir_cache_key,
+    decode_lto_scc_header, export_lto_run_dag_sequential, extract_direct_calls,
+    optimize_export_all_par_with_calls,
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
 use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, Vec};
@@ -35,13 +36,34 @@ use super::walk::{EXPORT_PAR_MIN_MISSES, ExportWalkCounts, walk_remaining_parall
 use super::walk_cache::*;
 
 /// Virtual reservation for each parallel export LTO worker's reusable scratch frame (reset after
-/// every body, trimmed when committed exceeds [`EXPORT_LTO_WORKER_TRIM`]). Untouched virtual pages
-/// cost zero RSS; 8 GiB avoids exhausting bump space on large post-inline functions.
+/// every body, trimmed ONLY when committed exceeds [`EXPORT_LTO_WORKER_TRIM`]). Untouched virtual
+/// pages cost zero RSS; keeping up to 256 MiB warm eliminates per-function `madvise(MADV_FREE)` /
+/// `madvise(MADV_FREE_REUSE)` kernel trap storms while still trimming after mega-function outliers
+/// and releasing the entire frame once on worker exit.
 const EXPORT_LTO_WORKER_FRAME: usize = 8 << 30;
-const EXPORT_LTO_WORKER_KEEP: usize = 4 << 20;
-const EXPORT_LTO_WORKER_TRIM: usize = 32 << 20;
+const EXPORT_LTO_WORKER_KEEP: usize = 64 << 20;
+const EXPORT_LTO_WORKER_TRIM: usize = 256 << 20;
+/// Uncommitted arena ceiling during whole-program export LTO before issuing a parallel mid-LTO
+/// commit (`Lent::commit_par`): 512 MiB eliminates the 32 MiB `COMMIT_BYTES` 68-fsync storm while
+/// staying well below `blaze-cas`'s 4 GiB `ARENA_BLOCKS` reservation; remaining uncommitted puts
+/// commit once at `checkpoint_export_roots` after LTO completes.
+const EXPORT_LTO_COMMIT_BYTES: u64 = 512 << 20;
 /// Minimum batch count to fan out export LTO work across worker threads.
 const EXPORT_LTO_PAR_MIN: usize = 2;
+
+/// Resets an export LTO worker's reusable bump scratch frame cursor with zero syscalls on the
+/// common path, trimming back to [`EXPORT_LTO_WORKER_KEEP`] only when committed pages exceed
+/// [`EXPORT_LTO_WORKER_TRIM`]. Returns `true` iff a trim (`madvise`) occurred.
+#[inline]
+pub(super) fn reset_lto_worker_scratch(scratch: &mut Frame) -> bool {
+    scratch.reset();
+    if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
+        scratch.trim(EXPORT_LTO_WORKER_KEEP);
+        true
+    } else {
+        false
+    }
+}
 
 /// Chooses the dynamic work-stealing batch size for `count` items across `worker_count` workers.
 #[inline]
@@ -212,10 +234,7 @@ where
             if bstd::procs::CancelToken::active().is_cancelled() {
                 return Err("export LTO worker stopped");
             }
-            scratch.reset();
-            if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
-                scratch.trim(EXPORT_LTO_WORKER_KEEP);
-            }
+            reset_lto_worker_scratch(&mut scratch);
             let erased = Erased::new(&scratch);
             local.push((idx, f(idx, erased.handle())));
         }
@@ -304,10 +323,7 @@ where
             tokens.close();
             return Err("export LTO DAG task id out of range");
         };
-        scratch.reset();
-        if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
-            scratch.trim(EXPORT_LTO_WORKER_KEEP);
-        }
+        reset_lto_worker_scratch(&mut scratch);
         let erased = Erased::new(&scratch);
         let val = f(u, &dag_view, erased.handle());
         let Some(slot) = outputs.get(u) else {
@@ -411,10 +427,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
                 if self.cx.check().is_err() {
                     return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO worker stopped" });
                 }
-                scratch.reset();
-                if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
-                    scratch.trim(EXPORT_LTO_WORKER_KEEP);
-                }
+                reset_lto_worker_scratch(&mut scratch);
                 let erased = Erased::new(&scratch);
                 out.push(f(idx, erased.handle()));
             }
@@ -843,12 +856,41 @@ impl LtoProgressSink for CliLtoProgress<'_> {
     }
 }
 
+/// Lock-free `Send + Sync` read-only snapshot view over the plain store for parallel export LTO
+/// workers (`BLZOLT01` SCC probes, zero-copy `BLZLIR02` parallel decode, and `InlineBody`
+/// frontier reloads; Rule 16, Rule 51).
+struct HomeLtoSyncReader {
+    snapshot: blaze_cas::plain::Snapshot<crate::store::plain_place::StoreAlloc>,
+}
+
+impl ExportLtoSyncReader for HomeLtoSyncReader {
+    fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool {
+        let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
+        match self.snapshot.get(&cas_key) {
+            Ok(Some(bytes)) => {
+                on_hit(bytes);
+                true
+            }
+            Ok(None) => false,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::SnapshotProbe);
+                false
+            }
+        }
+    }
+}
+
 /// Content-addressed local LTO cache over the command's plain store (`Namespace::LOCAL`,
 /// `ReservedTag::Code`), keeping pre-LTO [`BuiltLir`] and post-LTO emitted host-ISA bodies
-/// across incremental `blaze build` invocations and tracking every read/written key so
-/// `checkpoint_export_roots` roots them against GC (Rule 21, Rule 51).
-pub(super) struct HomeLtoCache<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver> {
+/// across incremental `blaze build` invocations, exposing a lock-free `Sync` [`HomeLtoSyncReader`]
+/// snapshot for parallel worker reads, batching writes via `Lent::put_batch_with_crc` + coarse
+/// parallel commits (`EXPORT_LTO_COMMIT_BYTES`), and tracking every read/written key so
+/// `checkpoint_export_roots` roots them against GC (Rule 16, Rule 21, Rule 51).
+pub(super) struct HomeLtoCache<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver> {
+    cx: &'c Cx,
+    workers: core::num::NonZeroU32,
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    sync_reader: Option<HomeLtoSyncReader>,
     walk: &'w Walk<'w>,
     outcomes: &'o [RowOutcome],
     ids: &'i crate::run_ids::RunIds<'id>,
@@ -865,11 +907,13 @@ pub(super) struct HomeLtoCache<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_cor
     io_error: core::cell::RefCell<Option<LtoCacheFault>>,
 }
 
-impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
-    HomeLtoCache<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D>
+impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
+    HomeLtoCache<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D>
 {
-    #[expect(clippy::too_many_arguments, reason = "local LTO cache borrows store, walk, outcomes, ids, precomputed keys, progress sink, producer digest, clock, and allocators")]
+    #[expect(clippy::too_many_arguments, reason = "local LTO cache borrows cx, worker cap, store, walk, outcomes, ids, precomputed keys, progress sink, producer digest, clock, and allocators")]
     pub(super) fn new(
+        cx: &'c Cx,
+        workers: core::num::NonZeroU32,
         lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
         walk: &'w Walk<'w>,
         outcomes: &'o [RowOutcome],
@@ -883,8 +927,30 @@ impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         row_lir_keys: &'r [Option<[u8; 32]>],
         progress: Option<&'g CliLtoProgress<'g>>,
     ) -> Self {
+        let mut init_fault: Option<LtoCacheFault> = None;
+        let par = crate::store::CxPar::with_workers(cx, workers);
+        let sync_reader = match lent.map_all_par(&par) {
+            Ok(()) => match lent.snapshot_in(*lent.alloc()) {
+                Ok(snapshot) => Some(HomeLtoSyncReader { snapshot }),
+                Err(why) => {
+                    let shown = Self::format_display_in(&why, frame, heap);
+                    bstd::error::ignored(why, Ignore::KeptAsWords);
+                    init_fault = Some(LtoCacheFault::Read { key: [0u8; 32], why: shown });
+                    None
+                }
+            },
+            Err(why) => {
+                let shown = Self::format_display_in(&why, frame, heap);
+                bstd::error::ignored(why, Ignore::KeptAsWords);
+                init_fault = Some(LtoCacheFault::Read { key: [0u8; 32], why: shown });
+                None
+            }
+        };
         Self {
+            cx,
+            workers,
             lent,
+            sync_reader,
             walk,
             outcomes,
             ids,
@@ -898,7 +964,7 @@ impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             progress,
             touched_program: core::cell::RefCell::new(blaze_own::Vec::new_in(*lent.alloc())),
             touched_toolchain: core::cell::RefCell::new(blaze_own::Vec::new_in(*lent.alloc())),
-            io_error: core::cell::RefCell::new(None),
+            io_error: core::cell::RefCell::new(init_fault),
         }
     }
 
@@ -906,8 +972,16 @@ impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         self.io_error.borrow_mut().take()
     }
 
+    fn format_display_in(
+        why: &dyn core::fmt::Display,
+        frame: &Frame,
+        heap: &'static blaze_own::Heap,
+    ) -> AString<'static> {
+        owned_fmt(format_args!("{why}"), frame, heap.alloc())
+    }
+
     fn format_lent(&self, why: blaze_cas::plain::LentError) -> AString<'static> {
-        let shown = owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc());
+        let shown = Self::format_display_in(&why, self.frame, self.heap);
         bstd::error::ignored(why, Ignore::KeptAsWords);
         shown
     }
@@ -940,7 +1014,7 @@ impl<'m, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
     }
 }
 
-impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
+impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
     fn lir_key(&self, row: usize, machine: ExportLtoMachine) -> Option<[u8; 32]> {
         if machine == self.row_lir_machine
             && let Some(Some(precomputed)) = self.row_lir_keys.get(row).copied()
@@ -977,21 +1051,36 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         Some(self.producer_digest)
     }
 
+    fn sync_reader(&self) -> Option<&dyn ExportLtoSyncReader> {
+        if self.io_error.borrow().is_some() {
+            return None;
+        }
+        self.sync_reader.as_ref().map(|r| r as &dyn ExportLtoSyncReader)
+    }
+
     fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
         if self.io_error.borrow().is_some() {
             return None;
         }
         let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-        match self.lent.get(&cas_key) {
-            Ok(Some(rec)) => {
-                if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    self.keep_fault(LtoCacheFault::Tag { key, tag: rec.tag });
+        let mut out: Option<Vec<u8, SharedAlloc<'static>>> = None;
+        let mut bad_tag: Option<blaze_keyed::kind::Tag> = None;
+        match self.lent.with_bytes(&cas_key, |tag, _ns, bytes| {
+            if !blaze_keyed::kind::ReservedTag::Code.is(tag) {
+                bad_tag = Some(tag);
+                return;
+            }
+            let mut copy: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(bytes.len(), alloc);
+            copy.extend_from_slice(bytes);
+            out = Some(copy);
+        }) {
+            Ok(Some(())) => {
+                if let Some(tag) = bad_tag {
+                    self.keep_fault(LtoCacheFault::Tag { key, tag });
                     return None;
                 }
                 self.touched_program.borrow_mut().push(cas_key);
-                let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(rec.bytes.len(), alloc);
-                out.extend_from_slice(rec.bytes);
-                Some(out)
+                out
             }
             Ok(None) => None,
             Err(why) => {
@@ -1007,13 +1096,21 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             return Some(false);
         }
         let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-        match self.lent.get(&cas_key) {
-            Ok(Some(rec)) => {
-                if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    self.keep_fault(LtoCacheFault::Tag { key, tag: rec.tag });
+        let mut bad_tag: Option<blaze_keyed::kind::Tag> = None;
+        // Use `with_bytes` (non-lending) so reading an uncommitted put never pins the shared arena
+        // past commit.
+        match self.lent.with_bytes(&cas_key, |tag, _ns, bytes| {
+            if !blaze_keyed::kind::ReservedTag::Code.is(tag) {
+                bad_tag = Some(tag);
+                return;
+            }
+            on_hit(bytes);
+        }) {
+            Ok(Some(())) => {
+                if let Some(tag) = bad_tag {
+                    self.keep_fault(LtoCacheFault::Tag { key, tag });
                     return Some(false);
                 }
-                on_hit(rec.bytes);
                 Some(true)
             }
             Ok(None) => Some(false),
@@ -1034,12 +1131,13 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             return;
         }
         let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-        if self.lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES
-            && let Err(why) = self.lent.commit()
-        {
-            let why = self.format_lent(why);
-            self.keep_fault(LtoCacheFault::Commit { why });
-            return;
+        if self.lent.uncommitted_bytes() > EXPORT_LTO_COMMIT_BYTES {
+            let par = crate::store::CxPar::with_workers(self.cx, self.workers);
+            if let Err(why) = self.lent.commit_par(&par) {
+                let why = self.format_lent(why);
+                self.keep_fault(LtoCacheFault::Commit { why });
+                return;
+            }
         }
         let ns = if is_toolchain && crate::store::TRUSTED_BUILDER {
             blaze_cas::plain::Namespace::PUBLIC
@@ -1059,6 +1157,82 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                 let why = self.format_lent(why);
                 self.keep_fault(LtoCacheFault::Write { key, why });
             }
+        }
+    }
+
+    fn put_batch(&self, items: &[(bool, [u8; 32], &[u8])]) {
+        if items.is_empty() || self.io_error.borrow().is_some() {
+            return;
+        }
+        let par = crate::store::CxPar::with_workers(self.cx, self.workers);
+        if self.lent.uncommitted_bytes() > EXPORT_LTO_COMMIT_BYTES
+            && let Err(why) = self.lent.commit_par(&par)
+        {
+            let why = self.format_lent(why);
+            self.keep_fault(LtoCacheFault::Commit { why });
+            return;
+        }
+        let code_tag = blaze_keyed::kind::ReservedTag::Code.tag();
+        let shared = self.heap.shared();
+        use blaze_cas::plain::Par as _;
+        let crc_chunks = par.map_range(items.len(), 64, shared, |lo, hi| {
+            let mut local: Vec<u32, SharedAlloc<'static>> =
+                Vec::with_capacity_in(hi.saturating_sub(lo), shared);
+            if let Some(slice) = items.get(lo..hi) {
+                for &(_, key, bytes) in slice {
+                    local.push(blaze_cas::plain::record_crc(
+                        &blaze_ids::ContentId(key),
+                        code_tag,
+                        bytes,
+                    ));
+                }
+            }
+            local
+        });
+        let mut local_items: Vec<(blaze_cas::Key, blaze_keyed::kind::Tag, &[u8], u32), SharedAlloc<'static>> =
+            Vec::with_capacity_in(items.len(), shared);
+        let mut public_items: Vec<(blaze_cas::Key, blaze_keyed::kind::Tag, &[u8], u32), SharedAlloc<'static>> =
+            Vec::new_in(shared);
+        let mut idx = 0usize;
+        for chunk in crc_chunks {
+            for crc in chunk {
+                if let Some(&(is_toolchain, key, bytes)) = items.get(idx) {
+                    let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
+                    if is_toolchain && crate::store::TRUSTED_BUILDER {
+                        public_items.push((cas_key, code_tag, bytes, crc));
+                    } else {
+                        local_items.push((cas_key, code_tag, bytes, crc));
+                    }
+                }
+                idx = idx.saturating_add(1);
+            }
+        }
+        if !local_items.is_empty()
+            && let Err((fail_idx, why)) = self.lent.put_batch_with_crc(
+                blaze_cas::plain::Namespace::LOCAL,
+                local_items.as_slice(),
+                &par,
+            )
+        {
+            let fail_key = local_items.get(fail_idx).map_or([0u8; 32], |it| it.0.0.0);
+            let why = self.format_lent(why);
+            self.keep_fault(LtoCacheFault::Write { key: fail_key, why });
+            return;
+        }
+        if !public_items.is_empty()
+            && let Err((fail_idx, why)) = self.lent.put_batch_with_crc(
+                blaze_cas::plain::Namespace::PUBLIC,
+                public_items.as_slice(),
+                &par,
+            )
+        {
+            let fail_key = public_items.get(fail_idx).map_or([0u8; 32], |it| it.0.0.0);
+            let why = self.format_lent(why);
+            self.keep_fault(LtoCacheFault::Write { key: fail_key, why });
+            return;
+        }
+        for &(is_toolchain, key, _) in items {
+            self.record_touched(is_toolchain, blaze_cas::Key(blaze_ids::ContentId(key)));
         }
     }
 
@@ -1115,9 +1289,9 @@ impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
 /// Resolves the effective [`AotTierPolicy`] for standalone AOT export (Rule 3, Rule 16):
 /// - `--opt-all` always optimizes every non-`#[cold]`, non-`#[noreturn]` function.
 /// - Without `--opt-all` and WITH a persisted `BPG1` PGO profile, uses `PgoGated` tiering.
-/// - Without `--opt-all` and WITHOUT a PGO profile (`has_pgo == false`), resolves to `OptAll` so
-///   an unprofiled `--aot-experimental` binary never silently degrades to unoptimized
-///   `EmitProfile::Fast` codegen.
+/// - Without `--opt-all` and WITHOUT a PGO profile (`has_pgo == false`), resolves to
+///   `NoPgoBehavior::StaticLoopsOnly` so loop-bearing and `#[inline(always)]` functions get full
+///   ThinLTO + `EmitProfile::Opt` while loop-free cold functions take `EmitProfile::Fast`.
 pub(super) const fn select_export_tier_policy(
     opt_all: bool,
     has_pgo: bool,
@@ -1151,7 +1325,7 @@ pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
     if !is_positionless_opt_record(record) {
         return Ok(false);
     }
-    if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
+    if lent.uncommitted_bytes() > EXPORT_LTO_COMMIT_BYTES {
         lent.commit().map_err(|why| {
             box_err(ExportCliError::KeepStore { class: "public toolchain opt commit", why }, heap)
         })?;
@@ -1277,7 +1451,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     .flatten()
                     .map(DirectCallSource::LirStub),
                 RowOutcome::Lto { record, .. } => Some(DirectCallSource::Record(record.as_slice())),
-                RowOutcome::LtoCached(_) | RowOutcome::UnbuiltStub(_) => None,
+                RowOutcome::LtoCached(_) | RowOutcome::UnbuiltStub(_) | RowOutcome::DeadStripped => None,
             }
         } else {
             None
@@ -1301,6 +1475,8 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         heap.shared(),
     );
     let lto_cache = HomeLtoCache::new(
+        cx,
+        workers,
         lent,
         &*walk,
         outcomes.as_slice(),
@@ -1467,6 +1643,11 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     extra_roots.push((None, tabled, name_bytes));
                 }
             }
+            LtoRowResult::DeadStripped { row, .. } => {
+                if let Some(slot) = outcomes.get_mut(row) {
+                    *slot = RowOutcome::DeadStripped;
+                }
+            }
         }
     }
     for (declarer_row, tabled, name_bytes) in lto_out.extra_walk_instances {
@@ -1611,4 +1792,68 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         extra_walked,
         unified_stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lto_worker_scratch_reset_avoids_madvise_trim_below_ceiling() {
+        // Rule 23 causal proof: allocating 48 MiB (well past the old 32 MiB trim cliff, below
+        // the new 256 MiB ceiling) and resetting 50 times MUST trigger 0 `madvise` trims while
+        // keeping the warm working set committed.
+        let mut scratch = Frame::with_reserve(512 << 20, bstd::mem::Tag::Other).expect("reserve frame");
+        let warm_bytes = 48usize << 20;
+        let mut trims = 0usize;
+        for _ in 0..50 {
+            if reset_lto_worker_scratch(&mut scratch) {
+                trims += 1;
+            }
+            let erased = Erased::new(&scratch);
+            let mut buf: Vec<u8, Alloc<'_>> = Vec::with_capacity_in(warm_bytes, erased.handle());
+            buf.resize(warm_bytes, 0x5A);
+            core::hint::black_box(buf.as_slice());
+        }
+        bstd::test::assert_eq!(trims, 0, "worker scratch reset below 256 MiB must trigger zero per-fn madvise trims");
+        assert!(
+            scratch.committed() >= warm_bytes,
+            "warm working set must remain committed without purge/reuse churn (committed={})",
+            scratch.committed()
+        );
+
+        // Outlier past 256 MiB MUST trim once back to EXPORT_LTO_WORKER_KEEP (64 MiB).
+        {
+            let erased = Erased::new(&scratch);
+            let outlier = EXPORT_LTO_WORKER_TRIM.saturating_add(8 << 20);
+            let mut buf: Vec<u8, Alloc<'_>> = Vec::with_capacity_in(outlier, erased.handle());
+            buf.resize(outlier, 0xA5);
+            core::hint::black_box(buf.as_slice());
+        }
+        assert!(
+            reset_lto_worker_scratch(&mut scratch),
+            "outlier > 256 MiB must trim once to bound peak RSS"
+        );
+        assert!(
+            scratch.committed() <= EXPORT_LTO_WORKER_KEEP.saturating_add(1 << 20),
+            "post-trim committed bytes must drop near EXPORT_LTO_WORKER_KEEP (got {})",
+            scratch.committed()
+        );
+    }
+
+    #[test]
+    fn lto_select_export_tier_policy_defaults_to_static_loops_only() {
+        use blaze_ladder::run::make_one::export_lto::{AotTierPolicy, NoPgoBehavior};
+
+        bstd::test::assert_eq!(
+            select_export_tier_policy(false, false),
+            AotTierPolicy::PgoGated {
+                min_pgo_weight: 100,
+                promote_unprofiled_loops: true,
+                without_pgo: NoPgoBehavior::StaticLoopsOnly,
+            }
+        );
+        bstd::test::assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
+        bstd::test::assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
+    }
 }
