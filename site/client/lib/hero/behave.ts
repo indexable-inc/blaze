@@ -3877,9 +3877,12 @@ export class Sim {
 		this.events.push(e);
 		if (this.events.length > 24) this.events.shift();
 	}
-	/** The footprints on the ground, `PRINTS` of them in a ring, each x, z, when (seconds) and its code (`print`). */
+	/**
+	 * The footprints on the ground, each x, z, when (seconds) and its code (`print`): two rings of `PRINTS` / 2, the
+	 * robot's then the fox's, so the fox's quick paws never push the robot's trail out.
+	 */
 	private prints = new Float32Array(PRINTS * 4).fill(-1e9);
-	private printNext = 0;
+	private printNext = [0, 0];
 	/**
 	 * A foot or paw set down at (x, z) facing `yaw` leaves a print, where the ground takes one (world.ts `printTake`):
 	 * `kind` 0 the robot's shoe, 1 the fox's paw. The code packs the kind (bit 0), how well the ground took it (bits
@@ -3890,17 +3893,23 @@ export class Sim {
 		const take = printTake(x, z);
 		if (take <= 0) return;
 		const turn = Math.round((((yaw / (2 * Math.PI)) % 1) + 1) % 1 * 256) % 256;
-		this.prints.set([x, z, this.time, kind + 2 * Math.max(1, Math.round(take * 7)) + 16 * turn + (right ? 4096 : 0)], this.printNext * 4);
-		this.printNext = (this.printNext + 1) % PRINTS;
+		const half = PRINTS / 2;
+		this.prints.set([x, z, this.time, kind + 2 * Math.max(1, Math.round(take * 7)) + 16 * turn + (right ? 4096 : 0)], (kind * half + this.printNext[kind]) * 4);
+		this.printNext[kind] = (this.printNext[kind] + 1) % half;
 	}
 	private printsOut = new Float32Array(PRINTS * 4);
-	/** The prints, newest first (`Frame.prints`): one array, filled again each call (the engine copies it out). */
+	/**
+	 * The prints (`Frame.prints`): the robot's newest first, then the fox's newest first. One array, filled again
+	 * each call (the engine copies it out).
+	 */
 	printsNow(): Float32Array {
 		const out = this.printsOut;
-		for (let k = 0; k < PRINTS; k++) {
-			const i = (this.printNext - 1 - k + 2 * PRINTS) % PRINTS;
-			out.set(this.prints.subarray(i * 4, i * 4 + 4), k * 4);
-		}
+		const half = PRINTS / 2;
+		for (const kind of [0, 1])
+			for (let k = 0; k < half; k++) {
+				const i = kind * half + ((this.printNext[kind] - 1 - k + half) % half);
+				out.set(this.prints.subarray(i * 4, i * 4 + 4), (kind * half + k) * 4);
+			}
 		return out;
 	}
 	private seen = { pressed: -1e9, poked: [-1e9, -1e9] as [number, number], sent: -1e9, copied: -1e9 };
