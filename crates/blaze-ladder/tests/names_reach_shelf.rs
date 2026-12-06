@@ -145,13 +145,11 @@ impl Row {
 }
 
 /// What a table no group holds is, in its crate's names: an enum (its variants' pseudo-module),
-/// a module the walk found or a macro made but no group wrote, a module that failed, an item
+/// a module the walk found or a macro made but no group wrote, an item
 /// with text (a trait, a struct: an associated-name table), or none of those.
 fn table_kind(c: &blaze_scope::resolve::CrateNames<'_>, table: ItemKey) -> &'static str {
     if c.tables.enums.contains_key(&table) {
         "enum"
-    } else if c.failed.contains_key(&table) {
-        "module whose task failed"
     } else if c.tree.by_key.contains_key(&table) {
         if c.done.contains_key(&table) { "walked module, done, in no group" } else { "walked module, not done" }
     } else if c.made.contains_key(&table) {

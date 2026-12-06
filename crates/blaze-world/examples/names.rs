@@ -2143,19 +2143,6 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         for (ns, pkg, ver, n) in by_time.iter().take(15) {
             println!("    {:>9.1} ms  {pkg} {ver}: modules {}, imports {}, unresolved {}, macro paths {}, unresolved {}", *ns as f64 / 1e6, n.modules, n.imports, n.unresolved, n.macro_paths, n.macro_unresolved);
         }
-        // The solver's counters of the slowest crates (blaze-scope `FillStats`): where a fill's
-        // time went, counted in the sans-IO core.
-        let mut order: Vec<usize> = (0..world.crates.len()).collect();
-        order.sort_by(|a, b| took[*b].cmp(&took[*a]));
-        println!("  solver counters (slowest crates):");
-        for &i in order.iter().take(5) {
-            let r = names.krate(i).report;
-            let f = r.fill;
-            println!(
-                "    {} {}: steps {}, reads {}, expansions {}, groups {} (largest {}), passes {}, relax rounds {} (queued {}), plans {} (imports {}, globs {}), lookups {}, agains {} (spared {}), touches {} (parks {}), member nodes {}, stalls {} (items {}, edges {}), events {}, wakes {}",
-                world.crates[i].package, world.crates[i].version, r.steps, r.reads, r.expansions, r.groups, r.largest, f.passes, f.relax_rounds, f.relax_queued, f.plans, f.plan_imports, f.plan_globs, f.lookups, f.agains, f.agains_spared, f.touches, f.parks, f.member_nodes, f.stalls, f.stall_items, f.stall_edges, f.events, f.wakes
-            );
-        }
         if per_crate {
             println!("  per crate:");
             for (ns, pkg, ver, n) in &rows {

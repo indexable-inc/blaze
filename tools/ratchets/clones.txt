@@ -63,7 +63,7 @@ blaze-radix	5
 blaze-remote	45
 blaze-repl	13
 blaze-report	10
-blaze-scope	74
+blaze-scope	32
 blaze-script	39
 blaze-search	123
 blaze-semver	12

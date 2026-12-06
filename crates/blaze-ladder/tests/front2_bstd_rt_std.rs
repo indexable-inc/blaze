@@ -86,7 +86,7 @@ fn bstd_rt_names_std_over_records_as_over_names() {
             mods.extend(names.modules(bstd).filter(|m| m.parent == Some(root)).map(|m| m.path));
             panic!("bstd's `mod rt`: {mods:?}")
         });
-    println!("bstd rt module {rt:?}, failed {:?}", c.failed.get(&rt));
+    println!("bstd rt module {rt:?}");
     println!("bstd rt `std` solved binding: {:?}", names.lookup(rt, Namespace::Types, "std"));
 
     // bstd is the owner (reader 0), as when its own bodies are checked; then every other crate.

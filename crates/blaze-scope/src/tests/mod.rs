@@ -535,8 +535,7 @@ pub(crate) fn solve(w: &World, tape: Option<&Tape>) -> Result<Solved, String> {
     solve_with(w, w, tape)
 }
 
-/// Whether two runs gave one result: the same scopes (as record bytes) and read lists, or the
-/// same error.
+/// Whether two runs wrote the same scopes and record bytes, or gave the same error.
 pub(crate) fn same(a: &Result<Solved, String>, b: &Result<Solved, String>) -> Result<(), String> {
     match (a, b) {
         (Ok(a), Ok(b)) => {
@@ -551,16 +550,6 @@ pub(crate) fn same(a: &Result<Solved, String>, b: &Result<Solved, String>) -> Re
                 let (wa, wb) = (bytes(ra), bytes(rb));
                 if wa.is_err() != wb.is_err() || wa.as_ref().ok() != wb.as_ref().ok() || ra.scope != rb.scope {
                     return Err(format!("the runs differ on the scope of {m:x}: {}", scope_diff(&ra.scope, &rb.scope)));
-                }
-                if ra.reads != rb.reads {
-                    let only = |x: &Resolved<'static, N>, y: &Resolved<'static, N>| -> Vec<String> {
-                        x.reads.entries.iter().filter(|e| !y.reads.entries.contains(e)).take(3).map(|e| format!("{e:?}")).collect()
-                    };
-                    return Err(format!(
-                        "the runs differ on the reads of {m:x}:\n only first: {:?}\n only second: {:?}",
-                        only(ra, rb),
-                        only(rb, ra)
-                    ));
                 }
             }
             Ok(())
