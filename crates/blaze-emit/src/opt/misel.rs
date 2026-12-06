@@ -3117,11 +3117,6 @@ impl SelInstFlags {
     fn set(&mut self, bit: u8) {
         self.0 |= bit;
     }
-
-    #[inline]
-    fn clear(&mut self, bit: u8) {
-        self.0 &= !bit;
-    }
 }
 
 #[inline]
@@ -3133,13 +3128,6 @@ fn flag_at(flags: &[SelInstFlags], i: usize, bit: u8, default: bool) -> bool {
 fn set_flag(flags: &mut [SelInstFlags], i: usize, bit: u8) {
     if let Some(f) = flags.get_mut(i) {
         f.set(bit);
-    }
-}
-
-#[inline]
-fn clear_flag(flags: &mut [SelInstFlags], i: usize, bit: u8) {
-    if let Some(f) = flags.get_mut(i) {
-        f.clear(bit);
     }
 }
 
@@ -12957,8 +12945,18 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         }
 
         // 6. Terminate `Op::Invoke` / `Op::InvokeIndirect` with branch to its normal successor.
+        //    Any OSR live-cell store for the invoke's return value (and any back-edge poll) MUST
+        //    be emitted here on the normal-return path BEFORE the terminating `B normal_mblk`.
         if let Some((normal_blk, _)) = invoke {
+            let cell_off = at(&self.osr_cell_off, inst, NONE_U32);
+            if cell_off != NONE_U32 && res_ty != Ty::NONE {
+                let sr = self.get_val(Value(u32_of(inst).unwrap_or(0)), !is_scalar_fp(res_ty));
+                self.emit_store_osr_cell(cell_off, sr, res_ty);
+            }
             let normal_mblk = at(self.block_sel.mblocks(), normal_blk.index(), MBlock(0));
+            if self.is_osr_back_edge(normal_blk) {
+                self.emit_osr_poll()?;
+            }
             self.push_op(MOp::B { target: normal_mblk }, MInstFlags::TERMINATOR);
         }
         Ok(())
@@ -14481,7 +14479,7 @@ fn plan_osr_loops<'a>(
                     let is_hdr_param = def_b == hdr_b && hdr_params.contains(&vi);
                     let def_pos = at(ord_pos, def_b, NONE_U32);
                     let outside_or_enclosing =
-                        !at(&in_loop, def_b, false) || (def_b != hdr_b && def_pos < hdr_pos);
+                        !at(&in_loop, def_b, false) || (def_b != hdr_b && def_b != b && def_pos < hdr_pos);
                     if is_hdr_param || outside_or_enclosing {
                         keys.push(v.0);
                     }
@@ -14805,43 +14803,14 @@ fn select_mfunc_ssa<'a>(
         compute_use_counts(view, use_count);
     }
 
-    match_patterns(view, &mut *inst_sel, &slot_off, &balloc);
-
-    // 4. Create `MFunc`, pre-allocate entry `MBlock`s and block-parameter `VReg`s.
-    let fn_sig = view.sig(SigId(view.head.sig));
-    let mut ret_gpr_mask: u32 = 0;
-    let mut ret_fp_mask: u32 = 0;
-    {
-        let mut gr: u8 = 0;
-        let mut fr: u8 = 0;
-        for r in fn_sig.rets {
-            let ty = Ty(r.ty);
-            if ty == Ty::I128 {
-                ret_gpr_mask |= (1u32 << u32::from(gr)) | (1u32 << u32::from(gr + 1));
-                gr += 2;
-            } else if is_scalar_fp(ty) {
-                ret_fp_mask |= 1u32 << u32::from(fr);
-                fr += 1;
-            } else {
-                ret_gpr_mask |= 1u32 << u32::from(gr);
-                gr += 1;
-            }
-        }
-    }
-
-    let mfunc = MFunc::new(MFuncOpts {
-        os: opts.machine.os,
-        is_ssa: true,
-        ret_live_gprs: DEFAULT_RET_LIVE_GPRS | ret_gpr_mask,
-        alloc,
-    });
-
-    // Identify unwind landing blocks and all blocks reachable from `Cleanup | Terminate` via
-    // ordinary edges (`is_cleanup`: calls inside cleanup code get NO unwind row).
     // Compute CFG reachability from entry block `0` (including both normal and unwind edges of
-    // `Op::Invoke`/`Op::InvokeIndirect`) so dead/unreachable blocks left in unoptimized LIR
-    // (e.g. orphaned `Cleanup` blocks under `EmitProfile::Fast` after `blaze-body-drops`) are
-    // never lowered into `MFunc` with 0-predecessor `Op::Param` `VReg`s (`UndefinedVReg`).
+    // `Op::Invoke`/`Op::InvokeIndirect`) BEFORE `plan_osr_loops` and `match_patterns` so:
+    // 1. Dead/unreachable blocks left in unoptimized LIR (e.g. orphaned `Cleanup` blocks under
+    //    `EmitProfile::Fast` after `blaze-body-drops`) are never lowered into `MFunc` with
+    //    0-predecessor `Op::Param` `VReg`s (`UndefinedVReg`).
+    // 2. `plan_osr_loops` runs BEFORE `match_patterns` and accounts for every non-constant OSR
+    //    cell store as a real consumer in `use_count`, preventing `match_patterns` from marking
+    //    any OSR-live instruction `SKIP` or `CMP_ALL_FUSED` (or skipping its transitive children).
     let mut reachable_blk: Vec<bool, Alloc<'a>> = vec_filled(n_blocks, false, alloc);
     if n_blocks > 0 {
         let mut reach_work: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks.min(256), alloc);
@@ -14910,6 +14879,84 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
+    let mut reachable_order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(layout.order.len(), alloc);
+    let mut ord_pos: Vec<u32, Alloc<'a>> = vec_filled(n_blocks, NONE_U32, alloc);
+    for &b in layout.order.iter() {
+        if at(&reachable_blk, b, false) {
+            let pos = u32_of(reachable_order.len()).unwrap_or(NONE_U32);
+            set(&mut ord_pos, b, pos);
+            reachable_order.push(b);
+        }
+    }
+
+    let (mut osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off) = if emit_osr_polls {
+        plan_osr_loops(
+            view,
+            &reachable_order,
+            &ord_pos,
+            inst_sel.inst_blocks(),
+            &mut cursor,
+            alloc,
+        )?
+    } else {
+        (
+            Vec::new_in(alloc),
+            Vec::new_in(alloc),
+            vec_filled(n_blocks, false, alloc),
+            vec_filled(n_insts, NONE_U32, alloc),
+        )
+    };
+
+    // Account for every non-constant OSR cell store as a real use BEFORE `match_patterns` runs so
+    // no pattern can fold, fuse (`CMP_ALL_FUSED`), or elide (`SKIP` / `use_count == 0`) an
+    // OSR-live instruction (or leave its transitive children skipped).
+    if !osr_headers.is_empty() {
+        let (_, const_u64, use_count, _, _) = inst_sel.columns_mut();
+        let const_fp = inst_lower.const_fp_bits();
+        for inst in 0..n_insts {
+            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32
+                && at(const_u64, inst, None).is_none()
+                && at(const_fp, inst, None).is_none()
+                && view.op(inst) != Op::Uninit
+            {
+                sat_inc_u32(use_count, inst, 1);
+            }
+        }
+    }
+
+    match_patterns(view, &mut *inst_sel, &slot_off, &balloc);
+
+    // 4. Create `MFunc`, pre-allocate entry `MBlock`s and block-parameter `VReg`s.
+    let fn_sig = view.sig(SigId(view.head.sig));
+    let mut ret_gpr_mask: u32 = 0;
+    let mut ret_fp_mask: u32 = 0;
+    {
+        let mut gr: u8 = 0;
+        let mut fr: u8 = 0;
+        for r in fn_sig.rets {
+            let ty = Ty(r.ty);
+            if ty == Ty::I128 {
+                ret_gpr_mask |= (1u32 << u32::from(gr)) | (1u32 << u32::from(gr + 1));
+                gr += 2;
+            } else if is_scalar_fp(ty) {
+                ret_fp_mask |= 1u32 << u32::from(fr);
+                fr += 1;
+            } else {
+                ret_gpr_mask |= 1u32 << u32::from(gr);
+                gr += 1;
+            }
+        }
+    }
+
+    let mfunc = MFunc::new(MFuncOpts {
+        os: opts.machine.os,
+        is_ssa: true,
+        ret_live_gprs: DEFAULT_RET_LIVE_GPRS | ret_gpr_mask,
+        alloc,
+    });
+
+    // Identify unwind landing blocks and all blocks reachable from `Cleanup | Terminate` via
+    // ordinary edges (`is_cleanup`: calls inside cleanup code get NO unwind row).
     let mut has_landing_blocks = false;
     let mut block_sel = blaze_own::LinearGuard::new(
         BlockSelSoa::from_elem_in(
@@ -15056,54 +15103,12 @@ fn select_mfunc_ssa<'a>(
             {
                 continue;
             }
-            if inst + 1 < n_insts && view.op(inst + 1) == Op::Return {
+            if inst + 1 < n_insts
+                && view.op(inst + 1) == Op::Return
+                && at(&osr_cell_off, inst, NONE_U32) == NONE_U32
+            {
                 set_flag(flags, inst, SelInstFlags::IMPLICIT_TAIL_CALL);
                 set_flag(flags, inst + 1, SelInstFlags::SKIP);
-            }
-        }
-    }
-
-    let mut reachable_order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(layout.order.len(), alloc);
-    let mut ord_pos: Vec<u32, Alloc<'a>> = vec_filled(n_blocks, NONE_U32, alloc);
-    for &b in layout.order.iter() {
-        if at(&reachable_blk, b, false) {
-            let pos = u32_of(reachable_order.len()).unwrap_or(NONE_U32);
-            set(&mut ord_pos, b, pos);
-            reachable_order.push(b);
-        }
-    }
-
-    let (mut osr_headers, osr_live_keys, is_osr_hdr, osr_cell_off) = if emit_osr_polls {
-        plan_osr_loops(
-            view,
-            &reachable_order,
-            &ord_pos,
-            inst_sel.inst_blocks(),
-            &mut cursor,
-            alloc,
-        )?
-    } else {
-        (
-            Vec::new_in(alloc),
-            Vec::new_in(alloc),
-            vec_filled(n_blocks, false, alloc),
-            vec_filled(n_insts, NONE_U32, alloc),
-        )
-    };
-
-    // Un-skip any non-constant instruction (e.g. folded `Op::SlotAddr`) whose value must be
-    // materialized into an OSR cell so `val_vreg[inst]` is always defined before storing.
-    if !osr_headers.is_empty() {
-        let (_, const_u64, _, flags, _) = inst_sel.columns_mut();
-        let const_fp = inst_lower.const_fp_bits();
-        for inst in 0..n_insts {
-            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32
-                && flag_at(flags, inst, SelInstFlags::SKIP, false)
-                && at(const_u64, inst, None).is_none()
-                && at(const_fp, inst, None).is_none()
-                && view.op(inst) != Op::Uninit
-            {
-                clear_flag(flags, inst, SelInstFlags::SKIP);
             }
         }
     }
@@ -15332,7 +15337,9 @@ fn select_mfunc_ssa<'a>(
         for inst in start_inst..range.end {
             sel.origin.mark(sel.mfunc.ops.len(), u32_of(inst).unwrap_or(NONE_U32));
             sel.lower_inst(inst, next_lir, &mut scratch_pairs)?;
-            if !osr_headers.is_empty() {
+            // `Op::Invoke` / `Op::InvokeIndirect` terminate `cur_blk` with `B normal_mblk`, so
+            // `lower_call` already emitted their OSR cell store before that terminator.
+            if !osr_headers.is_empty() && !matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect) {
                 let cell_off = at(&sel.osr_cell_off, inst, NONE_U32);
                 if cell_off != NONE_U32 {
                     let ty = ty_at(view, inst);
@@ -24411,5 +24418,200 @@ mod tests {
         let view = blaze_tier::record::read(&bytes).expect("encoded OSR record must read cleanly");
         assert_eq!(view.polls(), 1);
         assert_eq!(view.loops(), 1);
+    }
+
+    /// Regression for `misel mra: UndefinedVReg` and `mverify: InvalidTerminatorPlacement` under
+    /// fast-mode OSR (`fast_mode: true, CallMode::GotSlot`):
+    /// 1. An `Op::Icmp` whose LIR uses are all fusible `Br`/`Select` (so `match_patterns` would
+    ///    mark `CMP_ALL_FUSED`) AND that is live across an OSR loop header must still materialize
+    ///    its result `VReg` before `emit_store_osr_cell` stores it.
+    /// 2. A folded ALU/address op (`Op::Shl` / `Op::Add`) live across an OSR header must never
+    ///    leave itself or its children `SKIP`ped.
+    /// 3. An `Op::Invoke` returning a scalar value live across an OSR header must emit its OSR
+    ///    cell store BEFORE the terminating `B normal_blk` (never after the terminator).
+    #[test]
+    fn misel_osr_fused_cmp_folded_alu_and_invoke_live_values_pass_mverify_and_mra() {
+        use blaze_lir::builder::{Builder, Full, Param, Variadic};
+        use blaze_lir::func::{Conv, RefKind};
+        use blaze_lir::{BlockKind, Flags, IntCond, Op, Ty, verify};
+        use blaze_tier::{Named, Names, Outside, RoutinePlaces};
+
+        struct CalleeNames;
+        impl Names for CalleeNames {
+            fn name(&self, of: Outside) -> Option<Named<'_>> {
+                match of {
+                    Outside::Func(0) => Some(Named::C("test_osr_callee")),
+                    _ => None,
+                }
+            }
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
+            }
+        }
+
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let fn_sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(fn_sig);
+        let callee = b.reference(RefKind::Func, 0);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let outer_hdr = b.create_block(BlockKind::Normal);
+        let after_invoke = b.create_block(BlockKind::Normal);
+        let inner_hdr = b.create_block(BlockKind::Normal);
+        let inner_body = b.create_block(BlockKind::Normal);
+        let outer_latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        let cleanup = b.create_block(BlockKind::Cleanup);
+
+        // Entry: invoke a callee whose return value `inv_val` is live across both loops,
+        // compute a fused-candidate `Icmp` used by `Br` AND `Select` inside the loop, and
+        // compute a shifted ALU expression live into the loop.
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let seed = b.param(Ty::I64);
+        let inv_val = b.invoke(Flags::NONE, callee, callee_sig, &[seed], after_invoke, cleanup);
+
+        b.begin(after_invoke);
+        let k0 = b.iconst(Ty::I64, 0);
+        let k1 = b.iconst(Ty::I64, 1);
+        let k2 = b.iconst(Ty::I64, 2);
+        let sh = b.binary(Op::Shl, Flags::NONE, inv_val, k2);
+        let base_acc = b.binary(Op::Add, Flags::NONE, sh, seed);
+        let init_cmp = b.icmp(IntCond::Eq, n, k1);
+        b.br(Flags::NONE, init_cmp, (outer_hdr, &[k0, base_acc]), (exit, &[base_acc]));
+
+        // Outer loop enclosing an inner loop; `outer_cmp` is used only by `Br` in `outer_hdr`,
+        // exercising both enclosing-block same-block cmp (`def_b == b`) and cross-loop `init_cmp`.
+        b.begin(outer_hdr);
+        let oi = b.param(Ty::I64);
+        let oacc = b.param(Ty::I64);
+        let outer_cmp = b.icmp(IntCond::Ult, oi, n);
+        b.br(Flags::NONE, outer_cmp, (inner_hdr, &[k0, oacc]), (exit, &[oacc]));
+
+        b.begin(inner_hdr);
+        let ii = b.param(Ty::I64);
+        let iacc = b.param(Ty::I64);
+        let inner_cmp = b.icmp(IntCond::Ult, ii, n);
+        b.br(Flags::NONE, inner_cmp, (inner_body, &[]), (outer_latch, &[iacc]));
+
+        b.begin(inner_body);
+        // Uses `init_cmp` (a `Select` consumer — same fusible kind as `Br`), `inv_val`, and `sh`.
+        let step = b.select(Flags::NONE, init_cmp, inv_val, sh);
+        let next_iacc = b.binary(Op::Add, Flags::NONE, iacc, step);
+        let next_ii = b.binary(Op::Add, Flags::NONE, ii, k1);
+        b.jump((inner_hdr, &[next_ii, next_iacc]));
+
+        b.begin(outer_latch);
+        let latch_acc = b.param(Ty::I64);
+        let next_oi = b.binary(Op::Add, Flags::NONE, oi, k1);
+        b.jump((outer_hdr, &[next_oi, latch_acc]));
+
+        b.begin(exit);
+        let res = b.param(Ty::I64);
+        b.ret(&[res]);
+
+        b.begin(cleanup);
+        let exc = b.param(Ty::PTR);
+        b.resume(exc);
+
+        let func = b.finish_checked().expect("osr regression LIR builds");
+        let verified = verify(func.view()).expect("osr regression LIR verifies");
+
+        let mut jit_fast = default_opts();
+        jit_fast.fast_mode = true;
+        jit_fast.call_mode = CallMode::GotSlot;
+        let (emitted, _, stats) =
+            super::emit_mfunc_ssa_a64_with_verify(verified, &CalleeNames, jit_fast, true, alloc)
+                .expect("fast-mode OSR with fused cmp + folded ALU + invoke must pass mverify and mra");
+        assert!(stats.fast_path_hit);
+        assert!(!emitted.loops.is_empty(), "must emit OSR loop headers");
+        assert!(!emitted.polls.is_empty(), "must emit OSR back-edge polls");
+        let sealed = blaze_tier::record::seal(emitted).expect("OSR regression record must seal");
+        let mut bytes = Vec::new_in(alloc);
+        blaze_tier::record::encode(&sealed, &mut bytes);
+        let view = blaze_tier::record::read(&bytes).expect("encoded OSR regression record must read");
+        assert!(view.polls() >= 2);
+    }
+
+    /// Targeted regression specifically reproducing `MRaError::UndefinedVReg` on a release-mode
+    /// (`verify_intermediate = false`) fast-mode OSR function where an `Op::Icmp` is marked
+    /// `SelInstFlags::CMP_ALL_FUSED` by `match_patterns` (all LIR uses are `Br`) yet selected as
+    /// OSR-live by `plan_osr_loops` (both enclosing-block `Icmp` and cross-loop `Icmp` + `Select`).
+    #[test]
+    fn misel_osr_fused_icmp_does_not_fail_undefined_vreg() {
+        use blaze_lir::builder::{Builder, Full, Param, Variadic};
+        use blaze_lir::func::Conv;
+        use blaze_lir::{BlockKind, Flags, IntCond, Op, Ty, verify};
+
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let fn_sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(fn_sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let outer_hdr = b.create_block(BlockKind::Normal);
+        let inner_hdr = b.create_block(BlockKind::Normal);
+        let inner_body = b.create_block(BlockKind::Normal);
+        let outer_latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let seed = b.param(Ty::I64);
+        let k0 = b.iconst(Ty::I64, 0);
+        let k1 = b.iconst(Ty::I64, 1);
+        b.jump((outer_hdr, &[k0, seed]));
+
+        b.begin(outer_hdr);
+        let oi = b.param(Ty::I64);
+        let oacc = b.param(Ty::I64);
+        // Same-block `Icmp` used solely by `Br` in an enclosing outer loop header (`CMP_ALL_FUSED`).
+        let outer_cmp = b.icmp(IntCond::Ult, oi, n);
+        b.br(Flags::NONE, outer_cmp, (inner_hdr, &[k0, oacc]), (exit, &[oacc]));
+
+        b.begin(inner_hdr);
+        let ii = b.param(Ty::I64);
+        let iacc = b.param(Ty::I64);
+        let inner_cmp = b.icmp(IntCond::Ult, ii, n);
+        b.br(Flags::NONE, inner_cmp, (inner_body, &[]), (outer_latch, &[iacc]));
+
+        b.begin(inner_body);
+        let next_iacc = b.binary(Op::Add, Flags::NONE, iacc, ii);
+        let next_ii = b.binary(Op::Add, Flags::NONE, ii, k1);
+        b.jump((inner_hdr, &[next_ii, next_iacc]));
+
+        b.begin(outer_latch);
+        let latch_acc = b.param(Ty::I64);
+        let next_oi = b.binary(Op::Add, Flags::NONE, oi, k1);
+        b.jump((outer_hdr, &[next_oi, latch_acc]));
+
+        b.begin(exit);
+        let res = b.param(Ty::I64);
+        b.ret(&[res]);
+
+        let func = b.finish_checked().expect("nested OSR LIR builds");
+        let verified = verify(func.view()).expect("nested OSR LIR verifies");
+
+        let mut jit_fast = default_opts();
+        jit_fast.fast_mode = true;
+        jit_fast.call_mode = CallMode::GotSlot;
+        let (emitted, _, stats) =
+            super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, jit_fast, false, alloc)
+                .expect("fast-mode OSR nested loop with fused Icmp must not fail UndefinedVReg");
+        assert!(stats.fast_path_hit);
+        assert_eq!(emitted.loops.len(), 2);
+        assert_eq!(emitted.polls.len(), 2);
     }
 }
