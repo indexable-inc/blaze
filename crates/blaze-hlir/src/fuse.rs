@@ -1109,7 +1109,8 @@ fn apply_val_remaps(module: &mut HlirModule<'_>, remap: &[ValId]) {
             | NodeKind::ConstI64(_)
             | NodeKind::ConstF32(_)
             | NodeKind::ConstBool(_)
-            | NodeKind::GpuThreadId { .. } => {}
+            | NodeKind::GpuThreadId { .. }
+            | NodeKind::GpuBuiltin { .. } => {}
             NodeKind::Unary { arg, .. } => *arg = resolve_val(remap, *arg),
             NodeKind::Binary { lhs, rhs, .. } => {
                 *lhs = resolve_val(remap, *lhs);

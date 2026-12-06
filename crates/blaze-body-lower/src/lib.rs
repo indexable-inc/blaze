@@ -33,6 +33,7 @@ mod closure;
 mod control;
 mod coroutine;
 mod expr;
+pub mod hlir;
 mod pat;
 mod scope;
 

@@ -24,6 +24,8 @@
 )]
 #![deny(blaze::std_use)]
 
+pub mod abi;
+pub mod abi_driver;
 pub mod ane;
 pub mod error;
 pub mod fp16;
@@ -38,6 +40,19 @@ pub mod window;
 #[cfg(test)]
 mod tests;
 
+pub use abi::{
+    BarrierCmd, BlendFactor, BlendOp, BlendState, CmdError, CompareOp, CullMode, DepthFormat,
+    DepthStencilState, DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc,
+    HazardFlags, HazardTracker, HeapOutOfBounds, MAX_COLOR_ATTACHMENTS, PipelineKey, PixelFormat,
+    Pod, RasterState, RootPtr, ScissorRect, StageFlags, StageReadKind, StageWriteKind, TexDesc256,
+    TexId, ThinRasterDesc, TimelineSignal, UnifiedCmd, UnifiedCmdBuf, Viewport,
+};
+pub use abi_driver::{
+    MAX_TIMELINE_COUNTERS, MTL_BARRIER_SCOPE_BUFFERS, MTL_BARRIER_SCOPE_BUFFERS_AND_TEXTURES,
+    MTL_BARRIER_SCOPE_TEXTURES, MetalFrameBuffer, MetalFrameScope, MetalUnifiedRunner,
+    UnifiedExecConfig, UnifiedExecStats, UnifiedPipeline, UnifiedPipelineMeta, UnifiedPlanSummary,
+    barrier_metal_scope, resolve_root_offset, validate_unified_plan,
+};
 pub use ane::{
     ANE_WEIGHT_BLOB_HEADER_BYTES, AneDeviceInfo, AneEvalTiming, AneProgram, IoSurfaceBuf,
     build_fp16_weight_blob_header,

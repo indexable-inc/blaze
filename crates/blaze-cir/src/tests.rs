@@ -2806,3 +2806,70 @@ fn galley_sparsity_cardinality_and_mosaic_hw_capabilities() {
     assert_eq!(dec.chosen, Placement::Gpu);
     assert_eq!(cap_opt.map(|c| c.cap), Some(HwKernelCap::Metal4CoopMatmul));
 }
+
+#[test]
+fn cir_graph_roundtrips_through_unified_hlir_to_validated_spirv_and_ptx() {
+    use blaze_hlir::{PtxEmitOpts, PtxTarget as HlirPtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6};
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{BrandedAlloc, DropWith, with_brand};
+    use crate::hlir_bridge::{emit_cir_ptx_via_hlir, emit_cir_spirv_via_hlir};
+
+    let alloc = test_alloc();
+    let mut g = ComputeGraph::new(alloc);
+    let x = g.input(0, Shape::d1(16), ScalarTy::F32, NumericPolicy::STRICT);
+    let scaled = g.map_unary(x, ElemOp::scale(2.5), NumericPolicy::STRICT);
+    let total = g.reduce(scaled, MonoidOp::Add, 0, NumericPolicy::STRICT);
+    g.set_output(total);
+    g.verify().expect("CIR graph must verify");
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let b_alloc = BrandedAlloc::new(&counting, brand);
+
+        // ComputeGraph -> blaze-hlir -> fuse_module -> validated SPIR-V 1.6 binary.
+        let (spv, spv_stats, spv_fuse) =
+            emit_cir_spirv_via_hlir(&g, "cir_hlir_spv_sum", &b_alloc)
+                .expect("ComputeGraph -> blaze-hlir -> validated SPIR-V 1.6 must succeed");
+        assert_eq!(spv_fuse.fused_stages, 2);
+        assert_eq!(spv_fuse.loops_eliminated, 1);
+        assert_eq!(spv.as_words()[0], SPIRV_MAGIC);
+        assert_eq!(spv.as_words()[1], SPIRV_VERSION_1_6);
+        assert_eq!(spv_stats.word_count, spv.as_words().len());
+        assert_eq!(spv_stats.function_count, 1);
+        assert!(spv_stats.loop_merges >= 1);
+        spv.drop_with(&b_alloc);
+
+        // ComputeGraph -> blaze-hlir -> fuse_module -> PTX 8.4 (Ampere) & PTX 8.7 (Blackwell).
+        let (ptx84, ptx84_fuse) = emit_cir_ptx_via_hlir(
+            &g,
+            "cir_hlir_ptx84_sum",
+            PtxEmitOpts::new().with_target(HlirPtxTarget::Sm80Ampere),
+            &b_alloc,
+        )
+        .expect("ComputeGraph -> blaze-hlir -> PTX 8.4 must succeed");
+        assert_eq!(ptx84_fuse.loops_eliminated, 1);
+        assert!(ptx84.as_str().contains(".version 8.4"));
+        assert!(ptx84.as_str().contains(".target sm_80"));
+        assert!(ptx84.as_str().contains(".visible .entry cir_hlir_ptx84_sum("));
+        assert!(ptx84.as_str().contains("0f40200000"), "exact IEEE-754 hex for 2.5f");
+        assert!(ptx84.as_str().contains("mul.rn.f32"));
+        assert!(ptx84.as_str().contains("add.rn.f32"));
+        assert!(ptx84.as_str().contains("st.global.f32"));
+        assert!(ptx84.as_str().contains("ret;"));
+        ptx84.drop_with(&b_alloc);
+
+        let (ptx87, ptx87_fuse) = emit_cir_ptx_via_hlir(
+            &g,
+            "cir_hlir_ptx87_sum",
+            PtxEmitOpts::new().with_target(HlirPtxTarget::Sm100aBlackwell),
+            &b_alloc,
+        )
+        .expect("ComputeGraph -> blaze-hlir -> PTX 8.7 must succeed");
+        assert_eq!(ptx87_fuse.loops_eliminated, 1);
+        assert!(ptx87.as_str().contains(".version 8.7"));
+        assert!(ptx87.as_str().contains(".target sm_100a"));
+        assert!(ptx87.as_str().contains(".visible .entry cir_hlir_ptx87_sum("));
+        ptx87.drop_with(&b_alloc);
+    });
+    assert_eq!(counting.live(), 0, "zero leaks in CIR->HLIR SPIR-V/PTX bridge");
+}

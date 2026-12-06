@@ -1,20 +1,18 @@
-//! Blaze-native SOTA GPU code generation (`blaze-gpu-emit`):
-//! - **Safe GPU Shaders REQUIRED by Default** via Rule-74 proof token
-//!   [`VerifiedSafeGpuKernel`] + deterministic BLAKE3 [`GpuSafetyCert`] ([`safe_kernel`]):
-//!   - WGSL-grade uniformity & convergent-barrier / convergent-call verification ([`uniformity`]).
-//!   - `Pod` buffer element, raw-pointer rejection & branchless bounds clamping ([`bounds`]).
-//!   - Static bounded-iteration proof (0% overhead) & 1-register thread-local GPU loop-fuel
-//!     instrumentation including mandatory ray-traversal loop fuel ([`gpu_fuel`]).
-//! - Ramsey "Beyond Relooper" CFG structurizer ([`structurize`]) over [`blaze_lir::Verified`] LIR
-//!   reusing [`blaze_lir::cfg::CfgAnalysis`] & [`blaze_lir::cfg::LoopAnalysis`] directly.
-//! - Direct **Metal 4 / MSL 4.1** emitter ([`msl`]).
-//! - Direct **SPIR-V 1.6** binary emitter + built-in structural/dominance validator ([`spirv`]).
-//! - Direct **WGSL** emitter ([`wgsl`]).
+//! Blaze-native SOTA GPU code generation & hot-reload delta producer (`blaze-gpu-emit`).
+//!
+//! All structured GPU emission (**Metal / MSL**, **WGSL**, **SPIR-V 1.6** + validator, and
+//! **NVIDIA PTX 8.4 / 8.7**) and GPU safety verification ([`verify_safe_gpu_hlir`],
+//! [`HlirGpuSafetyCert`], [`VerifiedSafeGpuHlir`]) delegate directly to [`blaze_hlir`] —
+//! **ZERO Relooper** and zero flat-CFG re-structurization (Rule 24 & Rule 30).
+//!
+//! [`hot_gpu`] owns deterministic shader identity ([`ShaderId`]), content hashing
+//! ([`ShaderContentHash`]), uniform layout hashing & field diffing ([`UniformSchemaHash`],
+//! [`hash_uniform_layout`]), content-addressed binary archive keys ([`binary_archive_key`]),
+//! and minimal live shader + `#[comptime]` LUT hot-reload deltas ([`compile_shader_blob`],
+//! [`diff_shader_blobs`], [`diff_shader_and_const_blobs`]).
 //!
 //! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero third-party deps,
-//! and **zero stored allocators**: every owning structure uses Blaze's branded unmanaged linear
-//! collections (`BrandedAlloc<'id, A>`, `UnmanagedVec<'id, T>`, `UnmanagedString<'id>`,
-//! `DropWith`).
+//! and **zero stored allocators**.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -29,55 +27,29 @@
 #[cfg(test)]
 extern crate std;
 
-pub mod bounds;
-pub mod error;
-pub mod gpu_fuel;
 pub mod hot_gpu;
-pub mod msl;
-pub mod plant;
-pub mod safe_kernel;
-pub mod spirv;
-pub mod structurize;
-pub mod uniformity;
-pub mod wgsl;
+pub mod msl_coop;
 
 #[cfg(test)]
 mod tests;
 
-pub use bounds::{
-    BoundsAction, BoundsPlan, MemAccessPlan, NonPodReason, PtrRoot, analyze_gpu_bounds,
-    analyze_gpu_bounds_planted, is_pod_gpu_ty, verify_shared_buffers,
+pub use blaze_hlir::{
+    DEFAULT_GPU_LOOP_FUEL, DEFAULT_MAX_SHARED_BYTES, DEFAULT_MAX_STATIC_ITERS, GpuAbiMode,
+    GpuEmitOpts, GpuSafetyPolicy, HlirGpuSafetyCert, HlirVerifyError, LowerGpuError, PtxEmitOpts,
+    PtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvStats, SpirvValidationError,
+    VerifiedHlir, VerifiedSafeGpuHlir, emit_msl, emit_ptx, emit_spirv, emit_wgsl, validate_spirv,
+    verify_module, verify_safe_gpu_hlir,
 };
-pub use error::EmitError;
-pub use gpu_fuel::{
-    IvRange, LoopFuelAction, LoopFuelPlan, analyze_gpu_loops, analyze_gpu_loops_planted,
+pub use msl_coop::{
+    MSL_STD_FLAG, MslCoopBridgeOp, MslCoopElemTy, MslCoopError, MslCoopMatmulMode,
+    MslCoopMatmulSpec, MslCoopMatmulStage, MslVersion, emit_msl41_coop_matmul_chain,
 };
 pub use hot_gpu::{
     BINARY_ARCHIVE_KEY_DOMAIN, COMPTIME_CONST_DOMAIN, CompiledShaderBlob, ComptimeConstBlob,
-    ConstTableDeltaEntry, SHADER_CONTENT_DOMAIN, SHADER_ID_DOMAIN, ShaderBlobOpts,
+    ConstTableDeltaEntry, EmitError, SHADER_CONTENT_DOMAIN, SHADER_ID_DOMAIN, ShaderBlobOpts,
     ShaderChangeKind, ShaderContentHash, ShaderDelta, ShaderDeltaEntry, ShaderId, ShaderStage,
     ShaderTarget, UNIFORM_LAYOUT_DOMAIN, UniformFieldDiff, UniformFieldDiffKind,
     UniformFieldOwned, UniformFieldSpec, UniformLayoutChange, UniformLayoutSnapshot,
     UniformLayoutSpec, UniformSchemaHash, binary_archive_key, compile_shader_blob,
     diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout,
 };
-pub use msl::{MSL_STD_FLAG, MslOpts, emit_msl, emit_msl_safe, emit_msl_unchecked_opt_out};
-pub use plant::{SafetyPlant, StructurizePlant};
-pub use safe_kernel::{
-    BufferSpec, DEFAULT_MAX_SHARED_BYTES, GpuSafetyCert, GpuSafetyError, GpuSafetyPolicy,
-    SharedBufferSpec, SharedElemTy, UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel,
-    verify_and_harden_gpu_kernel, verify_and_harden_gpu_kernel_planted,
-};
-pub use spirv::{
-    BLAZE_GENERATOR_ID, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvOpts, SpirvStats,
-    SpirvValidationError, emit_spirv, emit_spirv_safe, emit_spirv_unchecked_opt_out,
-    validate_spirv,
-};
-pub use structurize::{
-    EdgeMove, JumpKind, MAX_SCOPE_DEPTH, RangeU32, Stmt, StmtId, StructuredCfg, StructurizeError,
-    SwitchArm, structurize, structurize_planted,
-};
-pub use uniformity::{
-    Uniformity, UniformityReport, verify_uniformity, verify_uniformity_planted,
-};
-pub use wgsl::{WgslOpts, emit_wgsl, emit_wgsl_safe, emit_wgsl_unchecked_opt_out};

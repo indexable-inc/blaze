@@ -20,14 +20,19 @@ blaze-body.workspace = true
 # `Facts`, `AdtFacts`, `CalleeFacts`: the input seam blaze-flow-lower already takes, kept so
 # both lowerings are asked the same questions until the switch.
 blaze-flow-lower.workspace = true
+# `HlirModule`, `VerifiedHlir`, `NodeKind`: structured RVSDG lowering target.
+blaze-hlir.workspace = true
 # `Vec`: the lowering's scratch tables, in the allocator it is given.
 blaze-own.workspace = true
 # `BodyView`, `Checked`, `PTy`, `PNode`: the checked body read.
 blaze-typeck.workspace = true
 
 [dev-dependencies]
-blaze-typeck = { workspace = true, features = ["testing"] }
+blaze-lir = { workspace = true, features = ["eval"] }
+blaze-lower.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-silicon.workspace = true
+blaze-typeck = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

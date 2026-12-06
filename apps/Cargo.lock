@@ -422,6 +422,7 @@ dependencies = [
 name = "blaze-cir"
 version = "0.0.0"
 dependencies = [
+ "blaze-hlir",
  "blaze-hw-probe",
  "blaze-ids",
  "blaze-lir",
@@ -678,6 +679,15 @@ dependencies = [
 name = "blaze-hex"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-hlir"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-lir",
  "blaze-own",
 ]
 
