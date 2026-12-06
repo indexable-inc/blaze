@@ -67,7 +67,7 @@ use crate::error::ExportError;
 use crate::input::Platform;
 use crate::layout::{Laid, Member};
 use crate::native_merge::MergeError;
-use crate::par::{ExportRunner, SequentialExportRunner};
+use crate::par::{ExportRunner, SequentialExportRunner, resize_zero};
 
 /// `DW_EH_PE_pcrel | DW_EH_PE_sdata4`.
 pub const PCREL_SDATA4: u8 = 0x1b;
@@ -781,7 +781,7 @@ fn tables_par<'a, R: ExportRunner>(
 
     // Pass 2 (parallel): write every landing function's LSDA directly into its disjoint slice of `except`.
     let mut except: AVec<'a, u8> = Vec::with_capacity_in(except_len, alloc);
-    except.resize(except_len, 0);
+    resize_zero(&mut except, except_len);
     if !lsda_indices.is_empty() {
         let mut lsda_done: AVec<'_, Option<()>> = Vec::with_capacity_in(lsda_indices.len(), alloc);
         lsda_done.resize(lsda_indices.len(), None);
@@ -889,7 +889,7 @@ fn tables_par<'a, R: ExportRunner>(
 
     // Pass 4 (parallel): allocate final `eh_frame` once and write every FDE directly into its disjoint slice.
     let mut f: AVec<'a, u8> = Vec::with_capacity_in(eh_frame_len, alloc);
-    f.resize(eh_frame_len, 0);
+    resize_zero(&mut f, eh_frame_len);
     if let Some(dst) = f.get_mut(..cie_len) {
         dst.copy_from_slice(cie_bytes.as_slice());
     }
