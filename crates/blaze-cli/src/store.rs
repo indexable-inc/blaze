@@ -940,7 +940,6 @@ impl Home {
 
     /// Convenience for [`Home::of`] directly from the command's `Env` capability (`$BLAZE_HOME`
     /// first, falling back to `$HOME/.blaze`).
-    #[allow(dead_code, reason = "canonical Env-based Home::of entry point")]
     pub fn of_env(cx: &Cx, fs: &Fs, env: Option<&bstd::env::Env>) -> Result<Home, CliError> {
         Self::of(cx, fs, HomeRoot::from_env(env)?)
     }

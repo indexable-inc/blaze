@@ -811,14 +811,14 @@ mod rustc_probe_tests {
         // File-backed `rustc` probe snippets enforce the exact same 4 MiB bound as stdin probes.
         let ok_file = root.join("probe.rs");
         std::fs::write(&ok_file, b"#![no_std]\n").expect("write ok probe");
-        let ok_bytes = super::read_file_bounded(&ok_file, alloc).expect("small probe file allowed");
+        let ok_bytes = blaze_fact_shim::read_file_bounded(&ok_file, alloc).expect("small probe file allowed");
         assert_eq!(ok_bytes.as_slice(), b"#![no_std]\n");
 
         let huge_file = root.join("huge.rs");
         let f = std::fs::File::create(&huge_file).expect("create huge probe");
-        f.set_len(super::MAX_PROBE_SNIPPET_BYTES + 1).expect("set_len huge probe");
+        f.set_len(blaze_fact_shim::MAX_PROBE_SNIPPET_BYTES + 1).expect("set_len huge probe");
         drop(f);
-        let err = super::read_file_bounded(&huge_file, alloc).expect_err("over-4MiB probe file must be refused");
+        let err = blaze_fact_shim::read_file_bounded(&huge_file, alloc).expect_err("over-4MiB probe file must be refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         // `cargo metadata` is refused honestly with exit 127 and recorded in `asked.refused`.

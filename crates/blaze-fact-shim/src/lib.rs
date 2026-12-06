@@ -58,7 +58,8 @@ use blaze_sys::{
 /// Receipt prefix for versioned pkg-config reply digests in the native fact log.
 pub const REPLY_V1: &str = "pkg-config-reply-v1\n";
 
-const MAX_PROBE_SNIPPET_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum byte length accepted for a `rustc` probe snippet (stdin or file).
+pub const MAX_PROBE_SNIPPET_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const RPC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -132,7 +133,9 @@ pub fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Re
     Ok(out)
 }
 
-fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<AVec<'a, u8>> {
+/// Reads a regular file up to [`MAX_PROBE_SNIPPET_BYTES`] into `alloc`, refusing larger inputs
+/// with `InvalidData`.
+pub fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<AVec<'a, u8>> {
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
