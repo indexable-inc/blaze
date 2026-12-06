@@ -63,7 +63,7 @@ blaze-cunit	8	1	26	37	32
 blaze-data	4	7	11	38	59
 blaze-deflate	4	0	17	32	14
 blaze-diag-parse	0	0	3	0	0
-blaze-drive	8	0	45	31	31
+blaze-drive	8	0	43	31	31
 blaze-dust	0	0	6	3	1
 blaze-ecs	3	4	19	121	32
 blaze-ecs-wasm	0	0	0	0	5

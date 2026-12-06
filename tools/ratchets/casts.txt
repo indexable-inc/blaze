@@ -50,7 +50,7 @@ blaze-ctx	27
 blaze-cunit	62
 blaze-data	1
 blaze-deflate	152
-blaze-drive	42
+blaze-drive	41
 blaze-dust	5
 blaze-ed25519	5
 blaze-effects	4

@@ -57,7 +57,7 @@ blaze-cunit	1
 blaze-data	21
 blaze-deflate	3
 blaze-diag-parse	1
-blaze-drive	7
+blaze-drive	6
 blaze-dust	3
 blaze-ecs	459
 blaze-ecs-wasm	8
