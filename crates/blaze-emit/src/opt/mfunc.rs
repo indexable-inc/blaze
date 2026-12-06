@@ -2646,6 +2646,19 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
         return Err(MEncodeError::StillInSsa);
     }
     mverify(func).map_err(MEncodeError::VerifyFailed)?;
+    mencode_preverified(func, alloc)
+}
+
+/// Same as [`mencode`] for callers (`misel::emit_mfunc_ssa_a64`) that just ran `mverify(func)` on
+/// the exact same post-RA [`MFunc`] with zero intervening mutations, avoiding a duplicate full
+/// verification walk right before binary encoding.
+pub(crate) fn mencode_preverified<'a>(
+    func: &MFunc<'a>,
+    alloc: Alloc<'a>,
+) -> Result<EncodedMFunc<'a>, MEncodeError> {
+    if func.is_ssa {
+        return Err(MEncodeError::StillInSsa);
+    }
 
     let n_ops = func.ops.len();
     let n_blocks = func.block_insts.len();

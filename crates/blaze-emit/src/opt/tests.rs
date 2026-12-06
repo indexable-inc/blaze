@@ -3606,4 +3606,325 @@ block4 normal:
             "x86-64 TCO must refuse call taking local SlotAddr"
         );
     }
+
+    #[test]
+    fn tiny_loop_free_fast_path_and_gated_verify_causal_proof() {
+        let alloc = test_alloc();
+        let x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
+
+        // 1. Build 4 representative tiny loop-free functions (<= 2 blocks, <= 16 insts, 0 loops):
+        //    (a) constant ret, (b) field getter, (c) arithmetic wrapper, (d) 2-block branch.
+        let fn_ret = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let e = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let k = b.iconst(Ty::I64, 42);
+            b.ret(&[k]);
+            b.finish_verified().unwrap()
+        };
+        let fn_getter = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let e = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let p = b.param(Ty::PTR);
+            let v = b.load(Ty::I64, Flags::NONE, p, 8, MemAttrs::aligned(3));
+            b.ret(&[v]);
+            b.finish_verified().unwrap()
+        };
+        let fn_arith = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let e = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let c3 = b.iconst(Ty::I64, 3);
+            let p = b.binary(Op::Mul, Flags::NONE, x, c3);
+            let s = b.binary(Op::Add, Flags::NONE, p, y);
+            b.ret(&[s]);
+            b.finish_verified().unwrap()
+        };
+        let fn_branch = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let e = b.create_block(BlockKind::Normal);
+            let t = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let z = b.iconst(Ty::I64, 0);
+            let cond = b.icmp(IntCond::Eq, x, z);
+            let c1 = b.iconst(Ty::I64, 1);
+            let y1 = b.binary(Op::Add, Flags::NONE, y, c1);
+            b.br(Flags::NONE, cond, (t, &[y]), (t, &[y1]));
+            b.begin(t);
+            let out = b.param(Ty::I64);
+            b.ret(&[out]);
+            b.finish_verified().unwrap()
+        };
+
+        // Control: loop-bearing function with a stack slot MUST NOT take the tiny fast path.
+        let fn_loop = {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let slot = b.slot(8, 3, SlotKind::Named);
+            let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let sp = b.slot_addr(slot);
+            b.store(Flags::NONE, zero, sp, 0, MemAttrs::aligned(3));
+            b.jump((header, &[zero]));
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let c = b.icmp(IntCond::Ult, i, n);
+            b.br(Flags::NONE, c, (body, &[]), (exit, &[]));
+            b.begin(body);
+            let cur = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
+            let next_acc = b.binary(Op::Add, Flags::NONE, cur, i);
+            b.store(Flags::NONE, next_acc, sp, 0, MemAttrs::aligned(3));
+            let one = b.iconst(Ty::I64, 1);
+            let next_i = b.binary(Op::Add, Flags::NONE, i, one);
+            b.jump((header, &[next_i]));
+            b.begin(exit);
+            let final_v = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
+            b.ret(&[final_v]);
+            b.finish_verified().unwrap()
+        };
+
+        // Rule 23 causal assertions: tiny loop-free functions hit the fast path; loop fn does not.
+        let tiny_fns = [&fn_ret, &fn_getter, &fn_arith, &fn_branch];
+        let mut fast_path_hits = 0usize;
+        for f in tiny_fns {
+            assert!(crate::opt::is_tiny_loop_free_fn(f.view()), "tiny fn must match structural predicate");
+            assert!(crate::opt::is_tiny_backend_fast_fn(f.view()), "tiny scalar fn must select fast backend");
+            let staged_rel = crate::opt::optimize_opt_midend_with_verify(
+                f.verified(),
+                Some(&NoNames),
+                MAC_ARM64,
+                3,
+                true,
+                Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+                crate::opt::Plant::None,
+                false,
+                alloc,
+            )
+            .expect("tiny midend (release-gated verify) must succeed");
+            assert!(staged_rel.fast_path_hit(), "tiny loop-free fn must hit mid-end fast path");
+            assert_eq!(staged_rel.verify_runs(), 0, "slot-free tiny fn must stay AtInput with zero mid-end verifies");
+            fast_path_hits += 1;
+
+            // Emit both AArch64 and x86-64 cleanly and assert valid non-empty machine code.
+            let em_a64 = Optimizer::standalone()
+                .emit(f.verified(), &NoNames, MAC_ARM64, alloc)
+                .expect("AArch64 emit of tiny fn must succeed");
+            assert!(!em_a64.code.is_empty());
+            let em_x64 = Optimizer::standalone()
+                .emit(f.verified(), &NoNames, x64, alloc)
+                .expect("x86-64 emit of tiny fn must succeed");
+            assert!(!em_x64.code.is_empty());
+
+            // Gated `mverify` in `misel` must run exactly 1 final PostRa check in release mode
+            // vs 6 (opt) / 3 (fast) in debug mode, while emitting 100% bit-identical machine code!
+            for fast_mode in [false, true] {
+                let opts = super::super::misel::MIseOpts {
+                    machine: MAC_ARM64,
+                    call_mode: crate::CallMode::DirectBl,
+                    scratch_gpr_order: None,
+                    preserve_all_cold: false,
+                    call_clobbers: &[],
+                    internal_fast: false,
+                    internal_fast_calls: &[],
+                    fast_mode,
+                    sfi: None,
+                };
+                let (em_dbg, clob_dbg, st_dbg) =
+                    super::super::misel::emit_mfunc_ssa_a64_with_verify(f.verified(), &NoNames, opts, true, alloc)
+                        .expect("misel debug-verify emit");
+                let (em_rel, clob_rel, st_rel) =
+                    super::super::misel::emit_mfunc_ssa_a64_with_verify(f.verified(), &NoNames, opts, false, alloc)
+                        .expect("misel release-verify emit");
+                assert_eq!(st_rel.mverify_runs, 1, "release mode must run exactly 1 final PostRa mverify");
+                let expected_dbg = if fast_mode { 3 } else { 6 };
+                assert_eq!(st_dbg.mverify_runs, expected_dbg, "debug mode must run all intermediate + final mverify checks");
+                assert_eq!(st_rel.fast_path_hit, fast_mode);
+                assert_eq!(em_rel.code.as_slice(), em_dbg.code.as_slice(), "gated mverify must emit bit-identical ARM64 bytes");
+                assert_eq!(clob_rel, clob_dbg, "gated mverify must report identical IPRA CallClobbers");
+            }
+        }
+        assert_eq!(fast_path_hits, 4, "all 4 tiny loop-free functions must hit the fast path");
+
+        // Loop-bearing function: MUST bypass tiny fast-path, and release-gated verify MUST drop
+        // intermediate `VerifiedFunc::new` calls from multiple to exactly 1 final verify!
+        assert!(!crate::opt::is_tiny_loop_free_fn(fn_loop.view()));
+        let loop_dbg = crate::opt::optimize_opt_midend_with_verify(
+            fn_loop.verified(),
+            Some(&NoNames),
+            MAC_ARM64,
+            3,
+            true,
+            Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+            crate::opt::Plant::None,
+            true,
+            alloc,
+        )
+        .expect("loop midend debug-verify");
+        let loop_rel = crate::opt::optimize_opt_midend_with_verify(
+            fn_loop.verified(),
+            Some(&NoNames),
+            MAC_ARM64,
+            3,
+            true,
+            Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+            crate::opt::Plant::None,
+            false,
+            alloc,
+        )
+        .expect("loop midend release-verify");
+        assert!(!loop_rel.fast_path_hit(), "loop-bearing fn must not hit tiny fast path");
+        assert_eq!(loop_rel.verify_runs(), 1, "release-gated mid-end must verify modified loop fn exactly once");
+        assert!(
+            loop_dbg.verify_runs() > loop_rel.verify_runs(),
+            "debug verify ({}) must run more per-pass verifies than release-gated ({})",
+            loop_dbg.verify_runs(),
+            loop_rel.verify_runs()
+        );
+        assert_eq!(
+            loop_dbg.view().ops,
+            loop_rel.view().ops,
+            "deferred release verification must produce bit-identical mid-end LIR"
+        );
+
+        // Native ARM64 execution verification on tiny functions!
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let em_arith = Optimizer::standalone().emit(fn_arith.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
+            let (ex_arith, _) = load_exec(em_arith);
+            let f_arith: extern "C" fn(i64, i64) -> i64 = unsafe { ex_arith.as_fn() };
+            assert_eq!(f_arith(10, 7), 37);
+            assert_eq!(f_arith(-4, 20), 8);
+
+            let em_br = Optimizer::standalone().emit(fn_branch.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
+            let (ex_br, _) = load_exec(em_br);
+            let f_br: extern "C" fn(i64, i64) -> i64 = unsafe { ex_br.as_fn() };
+            assert_eq!(f_br(0, 50), 50);
+            assert_eq!(f_br(9, 50), 51);
+        }
+
+        // Micro-benchmark: tiny functions apples-to-apples (full mid-end + per-pass verify +
+        // full misel 6x mverify vs tiny fast-path + zero mid-end verify + fast misel 1x mverify)
+        // AND loop-bearing function (per-pass verify + 6x mverify vs 1x + 1x).
+        const ITERS: usize = 64;
+        let opts_full = super::super::misel::MIseOpts {
+            machine: MAC_ARM64,
+            call_mode: crate::CallMode::DirectBl,
+            scratch_gpr_order: None,
+            preserve_all_cold: false,
+            call_clobbers: &[],
+            internal_fast: false,
+            internal_fast_calls: &[],
+            fast_mode: false,
+            sfi: None,
+        };
+        let opts_fast = super::super::misel::MIseOpts { fast_mode: true, ..opts_full };
+        let t_before = std::time::Instant::now();
+        for i in 0..ITERS {
+            let f = tiny_fns[i % tiny_fns.len()];
+            let st = crate::opt::optimize_opt_midend_with_verify(
+                f.verified(),
+                Some(&NoNames),
+                MAC_ARM64,
+                3,
+                true,
+                Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+                crate::opt::Plant::PassFails(crate::opt::MidendPass::SuperoptA64),
+                true,
+                alloc,
+            )
+            .unwrap();
+            let _ = super::super::misel::emit_mfunc_ssa_a64_with_verify(st.verified(), &NoNames, opts_full, true, alloc).unwrap();
+        }
+        let before_us = t_before.elapsed().as_micros();
+
+        let t_after = std::time::Instant::now();
+        for i in 0..ITERS {
+            let f = tiny_fns[i % tiny_fns.len()];
+            let st = crate::opt::optimize_opt_midend_with_verify(
+                f.verified(),
+                Some(&NoNames),
+                MAC_ARM64,
+                3,
+                true,
+                Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+                crate::opt::Plant::None,
+                false,
+                alloc,
+            )
+            .unwrap();
+            let _ = super::super::misel::emit_mfunc_ssa_a64_with_verify(st.verified(), &NoNames, opts_fast, false, alloc).unwrap();
+        }
+        let after_us = t_after.elapsed().as_micros();
+
+        const LOOP_ITERS: usize = 16;
+        let t_loop_before = std::time::Instant::now();
+        for _ in 0..LOOP_ITERS {
+            let st = crate::opt::optimize_opt_midend_with_verify(
+                fn_loop.verified(),
+                Some(&NoNames),
+                MAC_ARM64,
+                3,
+                true,
+                Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+                crate::opt::Plant::None,
+                true,
+                alloc,
+            )
+            .unwrap();
+            let _ = super::super::misel::emit_mfunc_ssa_a64_with_verify(st.verified(), &NoNames, opts_full, true, alloc).unwrap();
+        }
+        let loop_before_us = t_loop_before.elapsed().as_micros();
+
+        let t_loop_after = std::time::Instant::now();
+        for _ in 0..LOOP_ITERS {
+            let st = crate::opt::optimize_opt_midend_with_verify(
+                fn_loop.verified(),
+                Some(&NoNames),
+                MAC_ARM64,
+                3,
+                true,
+                Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+                crate::opt::Plant::None,
+                false,
+                alloc,
+            )
+            .unwrap();
+            let _ = super::super::misel::emit_mfunc_ssa_a64_with_verify(st.verified(), &NoNames, opts_full, false, alloc).unwrap();
+        }
+        let loop_after_us = t_loop_after.elapsed().as_micros();
+
+        std::eprintln!(
+            "[bench:p1_tiny] iters={ITERS} before_full_dbg={before_us}us after_fast_rel={after_us}us speedup={:.2}x | [bench:p1_loop_verify] iters={LOOP_ITERS} dbg_verify={loop_before_us}us rel_verify={loop_after_us}us speedup={:.2}x (loop_dbg_verifies={} loop_rel_verifies={})",
+            (before_us as f64) / (after_us.max(1) as f64),
+            (loop_before_us as f64) / (loop_after_us.max(1) as f64),
+            loop_dbg.verify_runs(),
+            loop_rel.verify_runs(),
+        );
+    }
 }

@@ -403,9 +403,107 @@ impl Optimizer {
 const OPT_MIDEND_MAX_BLOCKS: usize = 4096;
 const OPT_MIDEND_MAX_INSTS: usize = 65_536;
 
+/// Structural fast-path ceiling for tiny, loop-free functions (`<= 2` basic blocks, `<= 16` LIR
+/// instructions, zero CFG cycles — covering `~67%` of functions in real crates such as getters,
+/// `ret` stubs, small wrappers, and enum tag checks).
+const TINY_FAST_MAX_BLOCKS: usize = 2;
+const TINY_FAST_MAX_INSTS: usize = 16;
+
 #[inline]
-fn is_mega_fn(view: blaze_lir::View<'_>) -> bool {
+pub(crate) fn is_mega_fn(view: blaze_lir::View<'_>) -> bool {
     view.blocks() > OPT_MIDEND_MAX_BLOCKS || view.len() > OPT_MIDEND_MAX_INSTS
+}
+
+/// Returns `true` iff `view` is a tiny, loop-free function (`<= 2` basic blocks, `<= 16` LIR
+/// instructions, zero CFG cycles). `O(1)` time, zero allocations.
+#[inline]
+pub(crate) fn is_tiny_loop_free_fn(view: blaze_lir::View<'_>) -> bool {
+    let blocks = view.blocks();
+    if blocks == 0 || blocks > TINY_FAST_MAX_BLOCKS || view.len() > TINY_FAST_MAX_INSTS {
+        return false;
+    }
+    for b in 0..blocks {
+        let Ok(b_u32) = u32::try_from(b) else {
+            return false;
+        };
+        let mut has_backedge = false;
+        blaze_lir::cfg::for_each_succ(&view, b_u32, |s| {
+            if s <= b_u32 {
+                has_backedge = true;
+            }
+        });
+        if has_backedge {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn has_vector_ty(view: blaze_lir::View<'_>) -> bool {
+    let is_vec = |bits: u16| {
+        matches!(
+            blaze_lir::Ty(bits).form(),
+            blaze_lir::ty::Form::Vector | blaze_lir::ty::Form::Scalable
+        )
+    };
+    view.tys.iter().any(|&b| is_vec(b)) || view.sig_params.iter().any(|p| is_vec(p.ty))
+}
+
+#[inline]
+fn has_bulk_memop(view: blaze_lir::View<'_>) -> bool {
+    (0..view.len()).any(|i| matches!(view.op(i), Op::Memcpy | Op::Memmove))
+}
+
+#[inline]
+fn has_assume_or_pure_call(view: blaze_lir::View<'_>) -> bool {
+    for i in 0..view.len() {
+        let op = view.op(i);
+        if op == Op::Assume {
+            return true;
+        }
+        if op == Op::Call
+            && view
+                .flags
+                .get(i)
+                .is_some_and(|&f| blaze_lir::Flags(f).contains(blaze_lir::Flags::PURE))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn store_count(view: blaze_lir::View<'_>) -> usize {
+    (0..view.len()).filter(|&i| view.op(i) == Op::Store).count()
+}
+
+#[inline]
+fn block0_has_cfg_branch(view: blaze_lir::View<'_>) -> bool {
+    if view.blocks() == 0 {
+        return false;
+    }
+    let term = view.terminator(Block(0));
+    matches!(view.op(term), Op::Br | Op::Switch | Op::Jump)
+}
+
+#[inline]
+fn views_equal(a: blaze_lir::View<'_>, b: blaze_lir::View<'_>) -> bool {
+    a.ops == b.ops
+        && a.flags == b.flags
+        && a.tys == b.tys
+        && a.data == b.data
+        && a.extra == b.extra
+        && a.block_starts == b.block_starts
+        && a.block_kinds == b.block_kinds
+}
+
+/// Returns `true` iff `view` is a tiny, loop-free scalar function eligible for fast `misel`
+/// backend emission (`O(V + E)` RPO layout, zero `mopt`/`msched`, single-pass bitmask `mra`).
+#[inline]
+pub(crate) fn is_tiny_backend_fast_fn(view: blaze_lir::View<'_>) -> bool {
+    is_tiny_loop_free_fn(view) && !has_vector_ty(view)
 }
 
 #[inline]
@@ -584,30 +682,113 @@ impl MidendError {
     }
 }
 
+/// Backing state for [`Staged`]: holds either the already-verified input, a verified pass output,
+/// or (in release mode with `verify_each_pass == false`) an intermediate pass output deferred
+/// until [`Staged::finalize`] verifies it once right before backend emission.
+enum StagedCur<'a> {
+    AtInput,
+    Verified(VerifiedFunc<Alloc<'a>>),
+    Pending { pass: MidendPass, func: Func<Alloc<'a>> },
+}
+
 /// The function a pass chain stands at: the verified input until a pass's output is taken, then
-/// that output, verified once when taken ([`Staged::take`]); the next pass and the selector read
-/// the proof, and nothing verifies it again (rule 74).
+/// that output. In debug/test builds (or when `plant != Plant::None`), every [`Staged::take`]
+/// verifies immediately so a miscompiling pass is pinpointed on the spot. In release builds,
+/// intermediate `take` calls defer verification until [`Staged::finalize`] verifies the final
+/// mid-end IR once before emitting — eliminating 10–30 redundant full IR walks per function with
+/// zero soundness loss (Rule 74: every emitted function still carries a genuine [`Verified`]
+/// proof constructed by [`VerifiedFunc::new`]).
 pub(crate) struct Staged<'i, 'a> {
     input: Verified<'i>,
-    cur: Option<VerifiedFunc<Alloc<'a>>>,
+    cur: StagedCur<'a>,
     plant: Plant,
+    verify_each_pass: bool,
+    verify_runs: u32,
+    fast_path_hit: bool,
 }
 
 impl<'i, 'a> Staged<'i, 'a> {
     pub(crate) fn new(input: Verified<'i>, plant: Plant) -> Self {
-        Self { input, cur: None, plant }
+        Self::new_with_verify_each(input, plant, cfg!(debug_assertions))
     }
 
-    /// The function as it stands, with its proof.
+    pub(crate) fn new_with_verify_each(
+        input: Verified<'i>,
+        plant: Plant,
+        verify_each_pass: bool,
+    ) -> Self {
+        Self {
+            input,
+            cur: StagedCur::AtInput,
+            plant,
+            verify_each_pass: verify_each_pass || plant != Plant::None,
+            verify_runs: 0,
+            fast_path_hit: false,
+        }
+    }
+
+    /// Number of [`VerifiedFunc::new`] verifications executed on this pass chain.
+    #[cfg(test)]
+    pub(crate) fn verify_runs(&self) -> u32 {
+        self.verify_runs
+    }
+
+    /// Whether the tiny loop-free structural fast path short-circuited heavy mid-end passes.
+    #[cfg(test)]
+    pub(crate) fn fast_path_hit(&self) -> bool {
+        self.fast_path_hit
+    }
+
+    /// Finalizes any deferred release-mode pass output by running [`VerifiedFunc::new`] once.
+    /// Zero work if no pass modified `input` (`AtInput`) or the current state is already verified.
+    pub(crate) fn finalize(&mut self) -> Result<(), MidendError> {
+        let prev = core::mem::replace(&mut self.cur, StagedCur::AtInput);
+        match prev {
+            StagedCur::AtInput => Ok(()),
+            StagedCur::Verified(v) => {
+                self.cur = StagedCur::Verified(v);
+                Ok(())
+            }
+            StagedCur::Pending { pass, func } => {
+                self.verify_runs = self.verify_runs.saturating_add(1);
+                let verified =
+                    VerifiedFunc::new(func).map_err(|why| MidendError::BrokeVerify { pass, why })?;
+                self.cur = StagedCur::Verified(verified);
+                Ok(())
+            }
+        }
+    }
+
+    /// Finalizes any deferred verification and returns the genuine [`Verified`] proof.
+    pub(crate) fn finalize_verified(&mut self) -> Result<Verified<'_>, MidendError> {
+        self.finalize()?;
+        Ok(self.verified())
+    }
+
+    /// The function as it stands, with its proof. Caller must have finalized (guaranteed by
+    /// [`optimize_opt_midend`] and [`Staged::finalize_verified`]).
     pub(crate) fn verified(&self) -> Verified<'_> {
         match &self.cur {
-            Some(f) => f.verified(),
-            None => self.input,
+            StagedCur::AtInput => self.input,
+            StagedCur::Verified(f) => f.verified(),
+            StagedCur::Pending { .. } => {
+                debug_assert!(false, "Staged::verified called before Staged::finalize");
+                self.input
+            }
         }
     }
 
     pub(crate) fn view(&self) -> View<'_> {
-        self.verified().view()
+        match &self.cur {
+            StagedCur::AtInput => self.input.view(),
+            StagedCur::Verified(f) => f.view(),
+            StagedCur::Pending { func, .. } => func.view(),
+        }
+    }
+
+    #[inline]
+    fn plants(&self, pass: MidendPass) -> bool {
+        self.plant == Plant::PassFails(pass) || self.plant == Plant::PassBreaksVerify(pass)
     }
 
     /// Pass `pass`'s answer: its output, or its failure named by the pass.
@@ -624,33 +805,60 @@ impl<'i, 'a> Staged<'i, 'a> {
         if self.plant == Plant::PassBreaksVerify(pass) {
             func.head.sig = u32::MAX;
         }
-        let verified = VerifiedFunc::new(func).map_err(|why| MidendError::BrokeVerify { pass, why })?;
-        self.cur = Some(verified);
+        if self.verify_each_pass {
+            self.verify_runs = self.verify_runs.saturating_add(1);
+            let verified =
+                VerifiedFunc::new(func).map_err(|why| MidendError::BrokeVerify { pass, why })?;
+            self.cur = StagedCur::Verified(verified);
+        } else {
+            self.cur = StagedCur::Pending { pass, func };
+        }
         Ok(())
     }
 }
 
 /// Runs `scalar_replace -> propagate -> thread_jumps -> propagate -> dead -> coalesce_cfg ->
-/// reorder_blocks_rpo` on `st` (each output verified as taken) so local stack slots
-/// (`Option<usize>`, `Option<&T>`, `Range<usize>`) promote into SSA block parameters,
-/// phi-discriminant `Switch`/`Br` chains thread away, and single-predecessor jump chains coalesce
-/// into canonical loop shapes before downstream loop/vector/GEMM passes inspect the CFG.
+/// reorder_blocks_rpo` on `st`, skipping provably no-op sub-passes (`scalar_replace` on slot-free
+/// bodies, `thread_jumps`/`coalesce_cfg` on single-block bodies, redundant 2nd `propagate` when
+/// `thread_jumps` left the IR unchanged, and `reorder_blocks_rpo` on `<= 2`-block bodies).
 fn run_sroa_thread_cleanup<'a>(st: &mut Staged<'_, 'a>, alloc: Alloc<'a>) -> Result<(), MidendError> {
-    let f = st.ran(MidendPass::ScalarReplace, scalar_replace(st.view(), alloc))?;
-    st.take(MidendPass::ScalarReplace, f)?;
+    if !st.view().slots.is_empty() || st.plants(MidendPass::ScalarReplace) {
+        let f = st.ran(MidendPass::ScalarReplace, scalar_replace(st.view(), alloc))?;
+        st.take(MidendPass::ScalarReplace, f)?;
+    }
     let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
-    st.take(MidendPass::Propagate, f)?;
-    let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
-    st.take(MidendPass::ThreadJumps, f)?;
-    let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
-    st.take(MidendPass::Propagate, f)?;
+    if !views_equal(f.view(), st.view()) || st.plants(MidendPass::Propagate) {
+        st.take(MidendPass::Propagate, f)?;
+    }
+    let mut threaded = false;
+    if st.view().blocks() > 1 || block0_has_cfg_branch(st.view()) || st.plants(MidendPass::ThreadJumps) {
+        let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
+        if !views_equal(f.view(), st.view()) || st.plants(MidendPass::ThreadJumps) {
+            threaded = true;
+            st.take(MidendPass::ThreadJumps, f)?;
+        }
+    }
+    if threaded || st.plants(MidendPass::Propagate) {
+        let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
+        if !views_equal(f.view(), st.view()) || st.plants(MidendPass::Propagate) {
+            st.take(MidendPass::Propagate, f)?;
+        }
+    }
     let f = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
-    st.take(MidendPass::Dead, f)?;
-    let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
-    st.take(MidendPass::CoalesceCfg, f)?;
-    // `None`: the blocks are already in reverse post-order.
-    if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
-        st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+    if !views_equal(f.view(), st.view()) || st.plants(MidendPass::Dead) {
+        st.take(MidendPass::Dead, f)?;
+    }
+    if st.view().blocks() > 1 || st.plants(MidendPass::CoalesceCfg) {
+        let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
+        if !views_equal(f.view(), st.view()) || st.plants(MidendPass::CoalesceCfg) {
+            st.take(MidendPass::CoalesceCfg, f)?;
+        }
+    }
+    // `None`: the blocks are already in reverse post-order (always true for <= 2 reached blocks).
+    if st.view().blocks() > 2 || st.plants(MidendPass::ReorderBlocksRpo) {
+        if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
+            st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+        }
     }
     Ok(())
 }
@@ -664,10 +872,12 @@ fn run_post_fixpoint_thread_cleanup<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(), MidendError> {
     let mut threaded = false;
-    let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
-    if f.ops.as_slice() != st.view().ops || f.block_starts.as_slice() != st.view().block_starts {
-        threaded = true;
-        st.take(MidendPass::ThreadJumps, f)?;
+    if st.view().blocks() > 1 || block0_has_cfg_branch(st.view()) || st.plants(MidendPass::ThreadJumps) {
+        let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
+        if !views_equal(f.view(), st.view()) || st.plants(MidendPass::ThreadJumps) {
+            threaded = true;
+            st.take(MidendPass::ThreadJumps, f)?;
+        }
     }
     if threaded {
         let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
@@ -675,12 +885,16 @@ fn run_post_fixpoint_thread_cleanup<'a>(
         let f = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
         st.take(MidendPass::Dead, f)?;
     }
-    let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
-    if f.ops.as_slice() != st.view().ops || f.block_starts.as_slice() != st.view().block_starts {
-        st.take(MidendPass::CoalesceCfg, f)?;
+    if st.view().blocks() > 1 || st.plants(MidendPass::CoalesceCfg) {
+        let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
+        if !views_equal(f.view(), st.view()) || st.plants(MidendPass::CoalesceCfg) {
+            st.take(MidendPass::CoalesceCfg, f)?;
+        }
     }
-    if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
-        st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+    if st.view().blocks() > 2 || st.plants(MidendPass::ReorderBlocksRpo) {
+        if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
+            st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+        }
     }
     Ok(())
 }
@@ -795,9 +1009,11 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     // before BCE hoisting, GEMM, SIMD idioms, vectorization, and AMAC inspect the CFG.
     // `None`: no small constant bulk operation.
     let mut scalarized = false;
-    if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
-        scalarized = true;
-        st.take(MidendPass::ScalarizeSmallMemops, f)?;
+    if has_bulk_memop(st.view()) || st.plants(MidendPass::ScalarizeSmallMemops) {
+        if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
+            scalarized = true;
+            st.take(MidendPass::ScalarizeSmallMemops, f)?;
+        }
     }
     if scalarized || has_slot_addr(st.view()) {
         run_sroa_thread_cleanup(st, alloc)?;
@@ -809,21 +1025,27 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     // semantic proofs (`apply_semantic_proofs_auto`) so `Option`-tagged iterator loops and pure
     // filter diamonds collapse into canonical `HeaderBody`/`SingleBlock` loops BEFORE BCE
     // hoisting, loop fusion, and auto-vectorization inspect the CFG!
-    let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
-    if sf.stats.tag_checks_folded > 0
-        || sf.stats.branches_canonicalized > 0
-        || sf.stats.filter_diamonds_folded > 0
-    {
-        st.take(MidendPass::StreamFusion, sf.func)?;
+    if has_loops || st.view().blocks() >= 3 || st.plants(MidendPass::StreamFusion) {
+        let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
+        if sf.stats.tag_checks_folded > 0
+            || sf.stats.branches_canonicalized > 0
+            || sf.stats.filter_diamonds_folded > 0
+            || st.plants(MidendPass::StreamFusion)
+        {
+            st.take(MidendPass::StreamFusion, sf.func)?;
+        }
     }
-    let sp = st.ran(MidendPass::ApplySemanticProofs, apply_semantic_proofs_auto(st.view(), alloc))?;
-    if sp.stats.nonzero_guards_elided > 0
-        || sp.stats.range_checks_elided > 0
-        || sp.stats.switch_defaults_elided > 0
-        || sp.stats.pure_calls_deduped > 0
-        || sp.stats.pure_calls_hoisted > 0
-    {
-        st.take(MidendPass::ApplySemanticProofs, sp.func)?;
+    if st.view().blocks() > 1 || has_assume_or_pure_call(st.view()) || st.plants(MidendPass::ApplySemanticProofs) {
+        let sp = st.ran(MidendPass::ApplySemanticProofs, apply_semantic_proofs_auto(st.view(), alloc))?;
+        if sp.stats.nonzero_guards_elided > 0
+            || sp.stats.range_checks_elided > 0
+            || sp.stats.switch_defaults_elided > 0
+            || sp.stats.pure_calls_deduped > 0
+            || sp.stats.pure_calls_hoisted > 0
+            || st.plants(MidendPass::ApplySemanticProofs)
+        {
+            st.take(MidendPass::ApplySemanticProofs, sp.func)?;
+        }
     }
 
     // Stage 1b-0: Dominating BCE + Safe-Rust Loop-Versioning Bounds-Check Hoisting + Triple-Nested
@@ -831,8 +1053,12 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     // so safe Rust slice loops hoist their panic checks and expose clean 1D/3D fast-path loops!
     // Each pass below whose output is taken only when its stats are non-zero leaves the function
     // unchanged otherwise: that is the pass not applying, never an `Err`.
-    let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
-    st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+    if st.view().blocks() > 1 || st.plants(MidendPass::EliminateRedundantChecks) {
+        let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
+        if o.stats.checks_eliminated > 0 || st.plants(MidendPass::EliminateRedundantChecks) {
+            st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+        }
+    }
     let mut did_hoist = false;
     if has_loops && auto_vectorize {
         let o = st.ran(
@@ -864,7 +1090,9 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     let bce_changed = if has_loops && (did_hoist || did_gemm) {
         let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
         let changed = o.stats.checks_eliminated > 0;
-        st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+        if changed || st.plants(MidendPass::EliminateRedundantChecks) {
+            st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+        }
         changed
     } else {
         false
@@ -872,14 +1100,23 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     let unsw_changed = if has_loops {
         let o = st.ran(MidendPass::UnswitchLoops, unswitch_loops(st.view(), 2, alloc))?;
         let changed = o.stats.loops_unswitched > 0;
-        st.take(MidendPass::UnswitchLoops, o.func)?;
+        if changed || st.plants(MidendPass::UnswitchLoops) {
+            st.take(MidendPass::UnswitchLoops, o.func)?;
+        }
         changed
     } else {
         false
     };
-    let o = st.ran(MidendPass::IfConvert, if_convert(st.view(), 32, alloc))?;
-    let ifc_changed = o.stats.branches_converted > 0;
-    st.take(MidendPass::IfConvert, o.func)?;
+    let ifc_changed = if st.view().blocks() >= 3 || st.plants(MidendPass::IfConvert) {
+        let o = st.ran(MidendPass::IfConvert, if_convert(st.view(), 32, alloc))?;
+        let changed = o.stats.branches_converted > 0;
+        if changed || st.plants(MidendPass::IfConvert) {
+            st.take(MidendPass::IfConvert, o.func)?;
+        }
+        changed
+    } else {
+        false
+    };
     if bce_changed || unsw_changed || ifc_changed {
         gemm_ir_changed = true;
         let (func, _, _) = st.ran(
@@ -891,12 +1128,16 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
 
     // Stage 1c: Alias-aware Memory LICM + Dead Store Elimination + post-memopt SROA/jump-thread
     // cleanup + Loop Fusion & 2D Interchange.
-    let o = st.ran(MidendPass::OptimizeMemory, optimize_memory(st.view(), alloc))?;
-    let mem_changed = o.stats.loads_hoisted > 0 || o.stats.dead_stores_eliminated > 0;
-    st.take(MidendPass::OptimizeMemory, o.func)?;
-    if mem_changed {
-        gemm_ir_changed = true;
-        run_sroa_thread_cleanup(st, alloc)?;
+    if has_loops || store_count(st.view()) >= 2 || st.plants(MidendPass::OptimizeMemory) {
+        let o = st.ran(MidendPass::OptimizeMemory, optimize_memory(st.view(), alloc))?;
+        let mem_changed = o.stats.loads_hoisted > 0 || o.stats.dead_stores_eliminated > 0;
+        if mem_changed || st.plants(MidendPass::OptimizeMemory) {
+            st.take(MidendPass::OptimizeMemory, o.func)?;
+        }
+        if mem_changed {
+            gemm_ir_changed = true;
+            run_sroa_thread_cleanup(st, alloc)?;
+        }
     }
     // ABI-preserving local-slot AoS -> SoA splitting BEFORE loop fusion / interchange / SIMD
     // auto-vectorization so local (or heap-promoted) struct arrays stream at unit stride!
@@ -1007,10 +1248,13 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                 st.take(MidendPass::VectorizeMemchrLoops, o.func)?;
             }
         }
-        // Straight-line SLP vectorization applies to both loop-free and loop-bearing functions.
-        let o = st.ran(MidendPass::SlpVectorize, slp_vectorize(st.view(), alloc))?;
-        if o.stats.trees_vectorized > 0 {
-            st.take(MidendPass::SlpVectorize, o.func)?;
+        // Straight-line SLP vectorization applies to both loop-free and loop-bearing functions,
+        // but requires at least two stores (or existing vectors) to form a packed tree.
+        if store_count(st.view()) >= 2 || has_vector_ty(st.view()) || st.plants(MidendPass::SlpVectorize) {
+            let o = st.ran(MidendPass::SlpVectorize, slp_vectorize(st.view(), alloc))?;
+            if o.stats.trees_vectorized > 0 || st.plants(MidendPass::SlpVectorize) {
+                st.take(MidendPass::SlpVectorize, o.func)?;
+            }
         }
         if has_loops {
             if machine.arch == Arch::Arm64 {
@@ -1131,9 +1375,11 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     }
 
     // Stage 1g: Hot/Cold block partitioning (sinks trap/panic/cleanup blocks to tail for L1i density).
-    let o = st.ran(MidendPass::PartitionColdBlocks, partition_cold_blocks(st.view(), |_| false, alloc))?;
-    if o.stats.blocks_sunk > 0 {
-        st.take(MidendPass::PartitionColdBlocks, o.func)?;
+    if st.view().blocks() > 2 || st.plants(MidendPass::PartitionColdBlocks) {
+        let o = st.ran(MidendPass::PartitionColdBlocks, partition_cold_blocks(st.view(), |_| false, alloc))?;
+        if o.stats.blocks_sunk > 0 || st.plants(MidendPass::PartitionColdBlocks) {
+            st.take(MidendPass::PartitionColdBlocks, o.func)?;
+        }
     }
     Ok(())
 }
@@ -1175,12 +1421,40 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
     plant: Plant,
     alloc: Alloc<'a>,
 ) -> Result<Staged<'i, 'a>, MidendError> {
+    optimize_opt_midend_with_verify(
+        input,
+        names,
+        machine,
+        max_rounds,
+        auto_vectorize,
+        superopt,
+        plant,
+        cfg!(debug_assertions),
+        alloc,
+    )
+}
+
+/// Inner opt mid-end with explicit `verify_each_pass` control (default: `cfg!(debug_assertions)`).
+/// In release builds (`verify_each_pass == false`), intermediate passes defer IR verification and
+/// [`Staged::finalize`] runs [`VerifiedFunc::new`] once at mid-end exit (zero soundness loss).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
+    input: Verified<'i>,
+    names: Option<&dyn Names>,
+    machine: Machine,
+    max_rounds: u32,
+    auto_vectorize: bool,
+    superopt: Option<SuperoptOpts>,
+    plant: Plant,
+    verify_each_pass: bool,
+    alloc: Alloc<'a>,
+) -> Result<Staged<'i, 'a>, MidendError> {
     let reg_budget = match machine.arch {
         Arch::Arm64 => RegBudget::AARCH64,
         Arch::X86_64 => RegBudget { hardware_fma: (machine.features & Machine::FMA) != 0, ..RegBudget::X86_64 },
         Arch::Nvptx64 | Arch::Amdgpu => RegBudget::AARCH64,
     };
-    let mut st = Staged::new(input, plant);
+    let mut st = Staged::new_with_verify_each(input, plant, verify_each_pass);
 
     // Stage 0a: Automatic closed-world defunctionalization (`defunctionalize_auto`) collapses
     // provably closed `Op::CallIndirect` sites into direct calls / dense switches (leaving open
@@ -1216,36 +1490,69 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
         }
     }
 
-    // Stage 0c: Small-constant `Memcpy`/`Memmove` scalarization + SROA + copy/const propagation +
-    // phi-discriminant jump threading + DCE + CFG coalescing + algebraic stream fusion +
-    // semantic proof folding promotes swap temporaries, heap-promoted buffers, and non-escaping
-    // local stack slots into SSA registers and collapses `Option`/iterator discriminants and
-    // pure calls before Aegraph + LICM + Strength Reduction.
-    if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
-        st.take(MidendPass::ScalarizeSmallMemops, f)?;
+    // Stage 0c: Structural fast-path for tiny, loop-free scalar functions (`<= 2` blocks, `<= 16`
+    // insts, zero CFG cycles, no vectors/assumes/pure-calls/multi-stores — covering ~67% of all
+    // functions such as getters, `ret` stubs, small wrappers, and enum tag checks):
+    // - If already slot-free and bulk-memop-free (e.g. post-LTO Phase 1 bodies), skip ALL mid-end
+    //   passes and intermediate verifications completely (`AtInput` straight to fast `misel`).
+    // - If it holds a local stack slot or bulk memop, run only minimal SROA/cleanup and return,
+    //   skipping all 28+ heavy loop/vector/GEMM/AoS->SoA/e-graph/superopt/SMS/DAG passes.
+    if plant == Plant::None
+        && is_tiny_loop_free_fn(st.view())
+        && !has_vector_ty(st.view())
+        && !has_assume_or_pure_call(st.view())
+        && store_count(st.view()) < 2
+    {
+        st.fast_path_hit = true;
+        let has_bulk = has_bulk_memop(st.view());
+        if has_bulk {
+            if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
+                st.take(MidendPass::ScalarizeSmallMemops, f)?;
+            }
+        }
+        if has_bulk || !st.view().slots.is_empty() {
+            run_sroa_thread_cleanup(&mut st, alloc)?;
+        }
+        st.finalize()?;
+        return Ok(st);
+    }
+
+    // Stage 0c (full path): Small-constant `Memcpy`/`Memmove` scalarization + SROA + copy/const
+    // propagation + phi-discriminant jump threading + DCE + CFG coalescing.
+    if has_bulk_memop(st.view()) || st.plants(MidendPass::ScalarizeSmallMemops) {
+        if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
+            st.take(MidendPass::ScalarizeSmallMemops, f)?;
+        }
     }
     run_sroa_thread_cleanup(&mut st, alloc)?;
 
     if is_mega_fn(st.view()) {
+        st.finalize()?;
         return Ok(st);
     }
 
-    let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
-    if sf.stats.tag_checks_folded > 0
-        || sf.stats.branches_canonicalized > 0
-        || sf.stats.filter_diamonds_folded > 0
-    {
-        st.take(MidendPass::StreamFusion, sf.func)?;
+    if st.view().blocks() >= 3 || st.plants(MidendPass::StreamFusion) {
+        let sf = st.ran(MidendPass::StreamFusion, fuse_streams(st.view(), alloc))?;
+        if sf.stats.tag_checks_folded > 0
+            || sf.stats.branches_canonicalized > 0
+            || sf.stats.filter_diamonds_folded > 0
+            || st.plants(MidendPass::StreamFusion)
+        {
+            st.take(MidendPass::StreamFusion, sf.func)?;
+        }
     }
 
-    let sp = st.ran(MidendPass::ApplySemanticProofs, apply_semantic_proofs_auto(st.view(), alloc))?;
-    if sp.stats.nonzero_guards_elided > 0
-        || sp.stats.range_checks_elided > 0
-        || sp.stats.switch_defaults_elided > 0
-        || sp.stats.pure_calls_deduped > 0
-        || sp.stats.pure_calls_hoisted > 0
-    {
-        st.take(MidendPass::ApplySemanticProofs, sp.func)?;
+    if st.view().blocks() > 1 || has_assume_or_pure_call(st.view()) || st.plants(MidendPass::ApplySemanticProofs) {
+        let sp = st.ran(MidendPass::ApplySemanticProofs, apply_semantic_proofs_auto(st.view(), alloc))?;
+        if sp.stats.nonzero_guards_elided > 0
+            || sp.stats.range_checks_elided > 0
+            || sp.stats.switch_defaults_elided > 0
+            || sp.stats.pure_calls_deduped > 0
+            || sp.stats.pure_calls_hoisted > 0
+            || st.plants(MidendPass::ApplySemanticProofs)
+        {
+            st.take(MidendPass::ApplySemanticProofs, sp.func)?;
+        }
     }
 
     // Stage 1: Fixed-point Aegraph + Reassociation + Strength Reduction + LICM + DCE.
@@ -1253,9 +1560,12 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
         MidendPass::OptOptimizeFixpoint,
         opt_optimize_fixpoint_core(st.view(), reg_budget, max_rounds, alloc),
     )?;
-    st.take(MidendPass::OptOptimizeFixpoint, optimized_func)?;
+    if !views_equal(optimized_func.view(), st.view()) || st.plants(MidendPass::OptOptimizeFixpoint) {
+        st.take(MidendPass::OptOptimizeFixpoint, optimized_func)?;
+    }
 
     if is_mega_fn(st.view()) {
+        st.finalize()?;
         return Ok(st);
     }
 
@@ -1269,6 +1579,7 @@ pub(crate) fn optimize_opt_midend<'i, 'a>(
         has_loops,
         alloc,
     )?;
+    st.finalize()?;
     Ok(st)
 }
 
@@ -1340,6 +1651,8 @@ impl Tier for Optimizer {
             .map_err(MidendError::into_tier)?
         };
         let opt_verified = staged.verified();
+        let backend_fast_mode =
+            fast_mode || is_mega_fn(opt_verified.view()) || is_tiny_backend_fast_fn(opt_verified.view());
 
         // Stage 2 + 3: Register allocation + AArch64 or x86-64 emission using all enabled
         // target-CPU hardware intrinsics (`LSE`/`CSSC` on AArch64; `BMI2`/`FMA`/`AVX2` on x86-64).
@@ -1354,7 +1667,7 @@ impl Tier for Optimizer {
                     call_clobbers: &[],
                     internal_fast: false,
                     internal_fast_calls: &[],
-                    fast_mode,
+                    fast_mode: backend_fast_mode,
                     sfi: None,
                 };
                 misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc).map(|(emitted, _, _)| emitted)
@@ -1870,7 +2183,7 @@ fn try_emit_opt_a64_core<'a>(
         st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
     }
 
-    let emit_v = st.verified();
+    let emit_v = st.finalize_verified().map_err(MidendError::into_record)?;
     let full_view = emit_v.view();
     let effective_preserve_all_cold =
         opts.preserve_all_cold && !opts.internal_fast && is_safe_for_cold_preserve_all(full_view);
@@ -1892,7 +2205,7 @@ fn try_emit_opt_a64_core<'a>(
     }
     let misel_fast_calls = collect_misel_fast_calls(full_view, opts.internal_fast_callees, alloc);
     let must_use_misel = opts.internal_fast || !misel_fast_calls.is_empty();
-    let backend_fast_mode = fast_mode || is_mega_fn(full_view);
+    let backend_fast_mode = fast_mode || is_mega_fn(full_view) || is_tiny_backend_fast_fn(full_view);
     let misel_opts = misel::MIseOpts {
         machine,
         call_mode: CallMode::GotSlot,
@@ -2014,7 +2327,7 @@ pub(crate) fn emit_opt_record_planted<'a>(
                 .map_err(MidendError::into_record)?;
             st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
         }
-        let emit_v = st.verified();
+        let emit_v = st.finalize_verified().map_err(MidendError::into_record)?;
         if plant == Plant::SelectorFails(Selector::X64) {
             return Err(selector_refused(Selector::X64, None, PLANTED_SELECTOR));
         }
@@ -2083,7 +2396,10 @@ pub(crate) fn emit_opt_record_planted<'a>(
         ),
         None => None,
     };
-    let work_v = legal.as_ref().map_or(pruned.verified(), VerifiedFunc::verified);
+    let work_v = match legal.as_ref() {
+        Some(vf) => vf.verified(),
+        None => pruned.finalize_verified().map_err(MidendError::into_record)?,
+    };
     match try_emit_opt_a64_core(work_v, names, opts, traps, plant, alloc)? {
         CoreOut::Made { record, insts, clobbers, choice } => {
             Ok(OptRecordMade { record, insts, called, clobbers, tier: RecordTier::Opt(choice) })

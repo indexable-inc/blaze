@@ -234,6 +234,10 @@ pub struct MRaOpts<'a> {
     /// Optional bitmask of GPRs (`bit r` = `Xr`) excluded from general-purpose register
     /// allocation (e.g. `x23..=x27` under [`super::SfiEmitConfig`]; `0` by default).
     pub reserved_gprs: u32,
+    /// When `true` (default in debug/test builds), runs `mverify` at register-allocator entry
+    /// and exit. In release builds (`false`), `misel` still runs the final post-RA `mverify`
+    /// right before binary encoding, avoiding two redundant full-function verification walks.
+    pub verify_ir: bool,
 }
 
 impl Default for MRaOpts<'_> {
@@ -246,6 +250,7 @@ impl Default for MRaOpts<'_> {
             spill_base_off: 0,
             fast_mode: false,
             reserved_gprs: 0,
+            verify_ir: cfg!(debug_assertions),
         }
     }
 }
@@ -3262,7 +3267,9 @@ pub fn allocate_mfunc<'a>(
     if (opts.spill_base_off & 15) != 0 {
         return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
     }
-    mverify(func).map_err(MRaError::InputMalformed)?;
+    if opts.verify_ir {
+        mverify(func).map_err(MRaError::InputMalformed)?;
+    }
 
     let n_blocks = func.block_insts.len();
     let n_vregs = func.vreg_class.len();
@@ -4258,7 +4265,9 @@ pub fn allocate_mfunc<'a>(
     };
     let spill_bytes = spills.total_bytes_aligned16()?;
 
-    mverify(func).map_err(MRaError::OutputMalformed)?;
+    if opts.verify_ir {
+        mverify(func).map_err(MRaError::OutputMalformed)?;
+    }
 
     Ok(MRaOut {
         clobbers,

@@ -47,6 +47,7 @@ use super::mfunc::{
     AddrMode, DEFAULT_RET_LIVE_GPRS, EncodedMFunc, FpAluOp, LocalStubKind, LogicalKind, MBlock,
     MCond, MEncodeError, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MLseOp, MNoteKind, MOp, MReg,
     MShift, MemSize, NO_NOTE, NO_VFLAG, PReg, ShiftKind, VReg, VRegClass, VecAluOp, mencode,
+    mencode_preverified,
 };
 use super::mfunc::{MVerifyError, mverify};
 use super::mopt::{MOptStats, optimize_mfunc};
@@ -218,15 +219,36 @@ pub struct MIseStats {
     pub mra: MRaStats,
     pub mopt_post: MOptStats,
     pub msched_post: MSchedStats,
+    /// Total `mverify` walks executed across `misel` + `mra` (`1` in release builds: final
+    /// post-RA check before `mencode_preverified`; `3` in fast debug builds; `6` in full debug
+    /// builds).
+    pub mverify_runs: u32,
+    /// `true` when the fast cold/tiny/SFI backend path ran (`O(V + E)` RPO layout, skipped
+    /// pre/post-RA `mopt` and `msched`, single-pass bitmask `mra`).
+    pub fast_path_hit: bool,
 }
 
 /// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline into native AArch64 code:
-/// `check_misel_subset -> select_mfunc_ssa -> mverify -> mopt (pre-RA) -> msched (pre-RA) ->
-///  mra -> prologue/epilogue -> mopt (post-RA) -> msched (post-RA) -> mverify -> mencode`.
+/// `check_misel_subset -> select_mfunc_ssa -> [debug mverify] -> mopt (pre-RA) -> [debug mverify] ->
+///  msched (pre-RA) -> [debug mverify] -> mra -> prologue/epilogue -> mopt (post-RA) ->
+///  msched (post-RA) -> mverify (PostRa) -> mencode_preverified`.
 pub fn emit_mfunc_ssa_a64<'a>(
     verified: Verified<'_>,
     names: &dyn Names,
     opts: MIseOpts<'_>,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
+    emit_mfunc_ssa_a64_with_verify(verified, names, opts, cfg!(debug_assertions), alloc)
+}
+
+/// Inner V3 pipeline driver with explicit `verify_intermediate` control so release builds skip
+/// redundant intermediate `mverify` passes (keeping the mandatory final post-RA `mverify` right
+/// before `mencode_preverified`) while debug builds and causal unit tests can exercise both modes.
+pub(crate) fn emit_mfunc_ssa_a64_with_verify<'a>(
+    verified: Verified<'_>,
+    names: &dyn Names,
+    opts: MIseOpts<'_>,
+    verify_intermediate: bool,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, CallClobbers, MIseStats), TierError> {
     let view = verified.view();
@@ -235,6 +257,7 @@ pub fn emit_mfunc_ssa_a64<'a>(
     check_misel_subset(&view, names, opts)?;
 
     let fast_or_sfi = opts.fast_mode || opts.sfi.is_some();
+    let mut mverify_runs: u32 = 0;
 
     // 2. Block layout: O(V + E) RPO in fast/SFI mode; Ext-TSP + BlockFreq in full opt mode.
     let layout = if fast_or_sfi {
@@ -254,16 +277,25 @@ pub fn emit_mfunc_ssa_a64<'a>(
         }
         (MOptStats::default(), MSchedStats::default())
     } else {
-        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::Selected, e, Some(&sel.origin)))?;
+        if verify_intermediate {
+            mverify_runs += 1;
+            mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::Selected, e, Some(&sel.origin)))?;
+        }
         let target_model = TargetModel::from_machine(opts.machine);
         let mopt_pre = optimize_mfunc(&mut sel.mfunc, alloc);
         if !sel.unwind_entries.is_empty() {
             add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
         }
         // `mopt` renumbers instructions: from here an `MInst` names no LIR instruction.
-        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMoptPre, e, None))?;
+        if verify_intermediate {
+            mverify_runs += 1;
+            mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMoptPre, e, None))?;
+        }
         let msched_pre = schedule_mfunc(&mut sel.mfunc, target_model, alloc);
-        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMschedPre, e, None))?;
+        if verify_intermediate {
+            mverify_runs += 1;
+            mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMschedPre, e, None))?;
+        }
         (mopt_pre, msched_pre)
     };
 
@@ -281,7 +313,12 @@ pub fn emit_mfunc_ssa_a64<'a>(
         spill_base_off: sel.spill_base_off,
         fast_mode: fast_or_sfi,
         reserved_gprs: opts.sfi.map_or(0, super::SfiEmitConfig::reserved_gpr_mask),
+        verify_ir: verify_intermediate,
     };
+    if verify_intermediate {
+        // `allocate_mfunc` runs both entry and exit `mverify` checks when `verify_ir` is true.
+        mverify_runs += 2;
+    }
     // In fast/SFI mode no pass ran between selection and `mra`: the input's `MInst`s are the
     // selection's, so a refusal naming one names the LIR instruction it was selected for, and
     // `mra`'s input check is the first check of the selection's output.
@@ -318,9 +355,11 @@ pub fn emit_mfunc_ssa_a64<'a>(
         lower_sfi_mfunc(&mut sel.mfunc, sfi, alloc)?;
     }
 
-    // 10. Post-RA structural verification & 1-pass binary encoding with >32KB branch relaxation.
+    // 10. Mandatory final post-RA structural verification & 1-pass binary encoding with >32KB
+    // branch relaxation (`mencode_preverified` avoids running a duplicate `mverify` right after).
+    mverify_runs += 1;
     mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::PostRa, e, None))?;
-    let encoded = mencode(&sel.mfunc, alloc).map_err(map_encode_err)?;
+    let encoded = mencode_preverified(&sel.mfunc, alloc).map_err(map_encode_err)?;
 
     // 11. Assemble final `Emitted<'a>` code record directly from `EncodedMFunc` + side tables.
     let emitted = build_emitted(
@@ -340,6 +379,8 @@ pub fn emit_mfunc_ssa_a64<'a>(
         mra: mra_out.stats,
         mopt_post,
         msched_post,
+        mverify_runs,
+        fast_path_hit: fast_or_sfi,
     };
 
     Ok((emitted, frame_info.final_clobbers, stats))
@@ -13800,12 +13841,14 @@ fn select_mfunc_ssa<'a>(
     }
 
     // Implicit Tail-Call Optimization (`r = call f(args); return r` -> `b f` / `br x9`):
-    // enabled under standard C ABI when local stack slots provably do not escape.
-    if !opts.fast_mode
+    // enabled under standard C ABI when local stack slots provably do not escape, including
+    // fast-mode `DirectBl` export wrappers (turning tiny wrappers into a single `b target`).
+    if (!opts.fast_mode || opts.call_mode == CallMode::DirectBl)
         && !opts.internal_fast
         && !opts.preserve_all_cold
         && opts.sfi.is_none()
         && !has_landing_blocks
+        && (0..n_insts).any(|i| matches!(view.op(i), Op::Call | Op::CallIndirect))
     {
         let emit_os = match opts.machine.os {
             blaze_tier::Os::MacOs => crate::Os::MacOs,
@@ -17837,6 +17880,7 @@ mod tests {
                 spill_base_off: sel.spill_base_off,
                 fast_mode: false,
                 reserved_gprs: 0,
+                verify_ir: true,
             },
             alloc,
         )
