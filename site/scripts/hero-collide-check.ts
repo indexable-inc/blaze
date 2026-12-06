@@ -67,14 +67,15 @@ import '../client/lib/hero/engine';
 import { type RouteWalker, routeLegs, routeStarts, walkRoutes } from '../client/lib/hero/routes';
 import { DT, OPENING, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
 import { Hull, WHO_HULL } from '../client/lib/hero/hull';
+import { SQ_REHEARSAL, legAt, squirrelBones } from '../client/lib/hero/squirrel';
 import { type Give, drawnSolids } from '../client/lib/hero/body';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { ABONE, foxBones, robotBones } from '../client/lib/hero/rig';
 import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
-import { SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
+import { BONE, CATWALK, CRATES, FLOOR, SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
-import { WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
+import { AT, PARTS, WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
 import { type Part, foxHeld, robotActParts, robotHeld, sceneParts, spellPart, worksParts } from './hero-rehearsal';
 import { solidDist3 } from '../client/lib/hero/body';
 
@@ -208,16 +209,16 @@ const TURNS = 6;
  * (metres into or of a pop, turns a second). Any change to what the two do sends their minutes another way, and a
  * breach a little deeper by that is not a new one; a part into something new is, however shallow.
  */
-const SLACK = { into: 0.001, pop: 0.003, shake: 1 };
+const SLACK = { into: 0.001, pop: 0.003, shake: 1, float: 0.003 };
 const slack = (b: Breach) => Math.max(SLACK[b.kind], b.worst * 0.1);
 /**
  * A breach: a kind, who, which part, what it is into (`into`: a capsule of the other body, a solid, the ground), how
  * bad at worst (metres; a shake's turns a second) and where that was, and the acts it happened in (both bodies' for
  * the two in each other).
  */
-type Breach = { kind: 'into' | 'pop' | 'shake'; who: string; part: string; into: string; worst: number; at: string; acts: string[] };
+type Breach = { kind: 'into' | 'pop' | 'shake' | 'float'; who: string; part: string; into: string; worst: number; at: string; acts: string[] };
 const keyOf = (b: Breach) => `${b.kind} | ${b.who} ${b.part} | ${b.into}`;
-const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
+const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : b.kind === 'float' ? `${b.who} ${b.part} off ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
 /** The two as one, worst of both, every act of both. */
 const merge = (a: Breach | undefined, b: Breach): Breach => {
 	if (!a) return b;
@@ -232,11 +233,15 @@ const solidsBare = drawnSolids(false);
 const hull = new Hull().setWorld(solids);
 const caps = hull.caps;
 const pieceIx = new Map(hull.pieces.map((p, i) => [p.bone, i]));
-const WHO = ['robot', 'fox', 'bird A', 'bird B'];
+const WHO = ['robot', 'fox', 'bird A', 'bird B', 'squirrel'];
 /** What each body is at: the robot's act (or idle, walking), the fox's posture and act. */
 /** In a part of the rehearsal that walks the routes: who walks them, and the leg it is on (from > to). */
 let walkingLeg: [number, () => string] | null = null;
 const actOf = (sim: Sim, who: number) => {
+	if (who === WHO_HULL.squirrel) {
+		const l = legAt(sim.squirrel.legs, sim.time);
+		return `squirrel ${l?.kind === 'still' ? l.act : (l?.kind ?? 'away')} on ${l?.where ?? 'gone'}`;
+	}
 	const w = who === WHO_HULL.robot ? sim.robot : sim.fox;
 	const act = w.act || (w.mover.still ? 'idle' : walkingLeg && walkingLeg[0] === who ? `walking ${walkingLeg[1]()}` : 'walking');
 	return who === WHO_HULL.robot ? `robot ${act}` : `fox ${sim.fox.posture} ${act}`;
@@ -245,6 +250,15 @@ const actOf = (sim: Sim, who: number) => {
 const FORE = new Set<number>([ABONE.robotForeL, ABONE.robotForeR]);
 /** What the robot builds, by part (the `works` breaches' parts). */
 const WORKS_PART = ['post', 'tray', 'tin'];
+/** The squirrel's hind feet (they stand on what it is on: `float`), and how far off it they may be. */
+const SQ_FEET = pieceIx.get(BONE.sqHind) as number;
+const SQ_FLOAT = 0.02;
+/**
+ * What else it stands on that the walkers' solids do not have as drawn: the crates' tops (world.ts `CRATES`, stood on
+ * the floor or on another), the catwalk's top rail.
+ */
+const CRATE_TOPS = CRATES.map((c) => ({ name: c.up > 0 ? 'crate (stacked)' : 'crate top', x: c.x, z: c.z, hx: c.w / 2, hz: c.d / 2, yaw: c.yaw, h: FLOOR + c.up + c.h }));
+const RAIL_TOP = { y: CATWALK.y + 1.0, z: CATWALK.z1, r: 0.028 };
 /** The soles: the robot's shoes and legs, the fox's lower legs and paws (they stand on the ground: hero-nav-check). */
 const SOLE = new Set<number>([ABONE.robotFootL, ABONE.robotFootR, ABONE.foxLFl, ABONE.foxRFl, ABONE.foxLHl, ABONE.foxRHl]);
 /**
@@ -372,6 +386,48 @@ const REHEARSAL: Part[] = [
 	spellPart('still'),
 	spellPart('palm'),
 	...sceneParts(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof']),
+	// The squirrel's visits (squirrel.ts `SQ_REHEARSAL`): asked for from the first second, the two held at the robot's
+	// keys; to the wood's edge again. The feeder's raid with the feeder built and its tray full.
+	...SQ_REHEARSAL.map(({ name, kind, secs, feeder }): Part => ({
+		name,
+		secs,
+		at: OPENING,
+		start: (sim) => {
+			robotHeld(sim);
+			foxHeld(sim);
+			if (feeder) {
+				PARTS.forEach((p, k) => {
+					if (p.project === 0) sim.works.at[k] = AT.fitted;
+				});
+				sim.works.fill = 1;
+			}
+			sim.squirrel.ask(1, kind);
+			return () => sim.time > 2 && sim.squirrel.gone;
+		},
+	})),
+	// The fox after the squirrel (behave.ts `Fox.chasePart`): asked for from the first second, the fox stood out on the
+	// pad where it will see it come, the robot stood at its keys (not a rehearsal, which the fox's own doings wait out);
+	// over ten seconds after the fox gives up.
+	{
+		name: 'squirrel chase',
+		secs: 120,
+		at: { ...OPENING, fox: { x: -1.9, z: 1.3, face: Math.PI }, foxPosture: 'stand' },
+		start: (sim) => {
+			sim.robot.interrupt(
+				(function* () {
+					for (;;) yield;
+				})(),
+			);
+			sim.asked = askedScenes('chase@1');
+			let on = false;
+			let off = Infinity;
+			return () => {
+				if (sim.fox.chaseOn) on = true;
+				else if (on && off === Infinity) off = sim.time + 10;
+				return sim.time > off;
+			};
+		},
+	},
 	// What the robot builds (projects.ts), from its start to its end.
 	...worksParts(),
 ];
@@ -415,10 +471,15 @@ function run(sim: Sim, drive: Drive) {
 
 		robotBones(sim.robot.pose, bones);
 		foxBones(sim.fox.pose, bones);
+		// The squirrel, while it is in the clearing (squirrel.ts): posed and held like the two.
+		const sqLeg = legAt(sim.squirrel.legs, sim.time);
+		const sqHere = !!sqLeg && sqLeg.where !== 'gone';
+		squirrelBones(bones, sim.squirrel.legs, sim.time);
+		hull.on[WHO_HULL.squirrel] = sqHere;
 		if (DUMP) for (const w of DUMP[2].split(',').map(Number)) if (Math.abs(t - w) < DT / 2) dumped.push({ t, bones: bones.map((m) => (m ? [...m] : [])), kettle: sim.robot.kettle ? [...sim.robot.kettle] : null });
 		const c0 = performance.now();
 		if (!sim.robot.kettle !== kettleOn) hull.setWorld((kettleOn = !sim.robot.kettle) ? solids : solidsBare);
-		hull.pose(bones, [WHO_HULL.robot, WHO_HULL.fox]);
+		hull.pose(bones, sqHere ? [WHO_HULL.robot, WHO_HULL.fox, WHO_HULL.squirrel] : [WHO_HULL.robot, WHO_HULL.fox]);
 		contacts.length = 0;
 		hull.pairs(0.02, contacts);
 		const dc = performance.now() - c0;
@@ -430,6 +491,33 @@ function run(sim: Sim, drive: Drive) {
 		if (contacts.some((c) => c.depth > 0)) {
 			const md = hull.meshDepth(WHO_HULL.robot, WHO_HULL.fox);
 			if (md.depth > 0) found.push({ a: md.a, into: `${WHO[hull.pieces[md.b].who]} ${hull.pieces[md.b].part}`, acts: both2, depth: md.depth, p: md.p });
+		}
+		// The squirrel into neither of the two (the fox never catches it), and its hind feet on what it stands on.
+		if (sqHere && sqLeg) {
+			for (const other of [WHO_HULL.robot, WHO_HULL.fox]) {
+				const md = hull.meshDepth(WHO_HULL.squirrel, other);
+				if (md.depth > 0) found.push({ a: md.a, into: `${WHO[hull.pieces[md.b].who]} ${hull.pieces[md.b].part}`, acts: `${actOf(sim, WHO_HULL.squirrel)}; ${actOf(sim, other)}`, depth: md.depth, p: md.p });
+			}
+			// (Sat, foraging, eating, at rest upright: not in a leap, a run's bound or on the ladder.)
+			if (sqLeg.kind === 'still' && sqLeg.u[1] > 0.9) {
+				// (Its soles: the places of the piece within a centimetre of its lowest; the gap is the least of any to what is under it.)
+				const m = bones[BONE.sqHind];
+				const at = hull.pieces[SQ_FEET].at;
+				const pts: V3[] = [];
+				for (let i = 0; i < at.length; i += 3) pts.push([m[0] * at[i] + m[4] * at[i + 1] + m[8] * at[i + 2] + m[12], m[1] * at[i] + m[5] * at[i + 1] + m[9] * at[i + 2] + m[13], m[2] * at[i] + m[6] * at[i + 1] + m[10] * at[i + 2] + m[14]]);
+				const lowest = Math.min(...pts.map((q) => q[1]));
+				let gap = Infinity;
+				let on = '';
+				let low: V3 = pts[0];
+				for (const q of pts) {
+					if (q[1] > lowest + 0.01) continue;
+					const tries: [number, string][] = [[q[1] - drawnGroundAt(q[0], q[2]), 'the ground'], ...[...(kettleOn ? solids : solidsBare), ...CRATE_TOPS].map((k): [number, string] => [solidDist3(k, q), k.name])];
+					// (On the rail its feet grip it either side of its top: within a foot's width of it across.)
+					if (q[0] > CATWALK.x0 && q[0] < CATWALK.x1 && Math.abs(q[2] - RAIL_TOP.z) < 0.07) tries.push([q[1] - (RAIL_TOP.y + RAIL_TOP.r), 'the catwalk rail']);
+					for (const [d, n] of tries) if (d < gap) [gap, on, low] = [d, n, q];
+				}
+				if (gap > SQ_FLOAT) breach({ kind: 'float', who: 'squirrel', part: 'hind feet', into: sqLeg.where, worst: gap }, actOf(sim, WHO_HULL.squirrel), `(${low.map((v) => v.toFixed(2)).join(', ')}) over ${on}, ${seed}, ${sim.time.toFixed(2)} s`);
+			}
 		}
 		const touching: ReturnType<Hull['pairs']> = [];
 		hull.world(0, touching);
@@ -446,7 +534,7 @@ function run(sim: Sim, drive: Drive) {
 		// (Up on the machine, its floor is that place's top: world.ts `SURFACES`.)
 		const lv = g.depth > 0 ? hull.levelAt(g.p[0], g.p[1], g.p[2]) : 0;
 		if (g.depth > 0) found.push({ a: g.a, into: lv ? `the ${SURFACES[lv].name}'s top` : 'the ground', acts: actOf(sim, hull.pieces[g.a].who), depth: g.depth, p: g.p });
-		// What the robot builds, carried, laid out or fitted (projects.ts `worksBalls`): into neither body (but the
+		// What the robot builds, carried, laid out or fitted (projects.ts `worksBalls`): into no body (but the
 		// robot's forearms, which end in its hands, on a part it holds or in an act of the works, whose script puts
 		// them on what it handles), nor into the world's solids but its own (`works-feeder`), nor into the ground.
 		const handling = sim.robot.act in WORKS_ACTS;
@@ -454,7 +542,7 @@ function run(sim: Sim, drive: Drive) {
 			const [x, y, z] = b.p;
 			for (let pi = 0; pi < hull.pieces.length; pi++) {
 				const pc = hull.pieces[pi];
-				if (pc.who !== WHO_HULL.robot && pc.who !== WHO_HULL.fox) continue;
+				if (pc.who !== WHO_HULL.robot && pc.who !== WHO_HULL.fox && pc.who !== WHO_HULL.squirrel) continue;
 				if (pc.who === WHO_HULL.robot && FORE.has(pc.bone) && (b.held || handling)) continue;
 				const d = hull.depthIn(pi, x, y, z) + b.r;
 				if (d > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: `${WHO[pc.who]} ${pc.part}`, acts: actOf(sim, WHO_HULL.robot), depth: d, p: b.p });

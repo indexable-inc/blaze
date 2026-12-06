@@ -726,26 +726,35 @@ export const TRUST = { settle: 1.5, odds: 0.6, sit: [3, 9] as const, margin: 1, 
  * the grey tit picking along the ivy, it may: the move cuts that short where it is), or the flight there or the one
  * home, as `birdLegs` would draw them, passes where `clear` says no (the Sim's test, what stands and the robot as
  * drawn: a ball of radius `room` round its path; within `PERCH_ROOM` of where it leaves or lands, where it stands
- * right on what holds it, its body's ball, `BODY_BALL`).
+ * right on what holds it, its body's ball, `BODY_BALL`). Why not, if `no` is given: `no.why` (`VisitNo`).
  */
-export function robotVisitFlight(i: number, time: number, wetAt: WetAt, moves: readonly BirdMove[], to: V3, yaw: number, clear: (p: V3, room: number) => boolean, on: 'robot' | 'feeder' = 'robot'): number | null {
+export function robotVisitFlight(i: number, time: number, wetAt: WetAt, moves: readonly BirdMove[], to: V3, yaw: number, clear: (p: V3, room: number) => boolean, on: 'robot' | 'feeder' = 'robot', no?: { why: VisitNo }): number | null {
+	const refuse = (why: VisitNo) => {
+		if (no) no.why = why;
+		return null;
+	};
 	const w = where(birdLegs(i, time, wetAt, moves), home(i), time);
-	if (w.leg ? !afoot(w.leg) : w.since < 1) return null;
+	if (w.leg ? !afoot(w.leg) : w.since < 1) return refuse(w.leg ? 'flying' : 'landed');
 	const m: BirdMove = { bird: i, at: time, kind: 'perch', to, yaw, stay: 30, on };
 	const legs = birdLegs(i, time + 40, wetAt, [...moves, m]).filter((l) => l.t0 >= time - 1e-6);
 	const there = legs[0];
 	const back = legs.find((l) => l.kind === 'fly' && l.from.on === on);
-	if (!there || !back) return null;
-	for (const [l, a, b] of [[there, there.from.at, to], [back, to, back.to.at]] as const) {
+	if (!there || !back) return refuse('legs');
+	for (const [l, a, b, why] of [[there, there.from.at, to, 'wayThere'], [back, to, back.to.at, 'wayBack']] as const) {
 		for (let k = 1; k < 48; k++) {
 			const p = pathAt(l, l.t0 + CROUCH + ((l.dur - CROUCH) * k) / 48, null);
 			// (Near a perch it stands right on what holds it: there its body, a ball, keeps off it.)
 			const near = Math.min(Math.hypot(...sub(p, a)), Math.hypot(...sub(p, b))) < PERCH_ROOM;
-			if (near ? !clear([p[0], p[1] + BODY_BALL[0], p[2]], BODY_BALL[1]) : !clear(p, TRUST.room)) return null;
+			if (near ? !clear([p[0], p[1] + BODY_BALL[0], p[2]], BODY_BALL[1]) : !clear(p, TRUST.room)) return refuse(why);
 		}
 	}
 	return there.dur;
 }
+/**
+ * Why `robotVisitFlight` refused: the bird in the air (`flying`) or just landed (`landed`), no flight there and back
+ * drawn (`legs`), or the flight there or home not clear of what stands (`wayThere`, `wayBack`).
+ */
+export type VisitNo = 'flying' | 'landed' | 'legs' | 'wayThere' | 'wayBack';
 /**
  * Whether bird `i`'s visit `m` to the robot keeps its body and wing tips, as drawn, out of the robot all the while it
  * is within `PERCH_ROOM` of where it stands there: coming in, sat, off again, and put up from there by something at

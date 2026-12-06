@@ -16,6 +16,7 @@ import { Math } from './dmath';
 import { type Frame, SUN } from './engine';
 import { type V3, about, clamp, lerp, lerp3, norm, rotZ, smooth } from './math';
 import { WORM_CARD, birdBones, wormCards } from './birds';
+import { squirrelBones } from './squirrel';
 import { WORMS } from './worms';
 import { flicker, reelsAt } from './motion';
 import { ANSWER, WIND_TURN, gustWide } from './wind';
@@ -504,6 +505,8 @@ export function ambient(frame: Frame, time: number, weather: Weather) {
 	frame.spin = reelsAt(wrap(time), DAY).map((r) => [r.angle, r.speed, r.pack] as [number, number, number]);
 	// The birds fly on the smooth clock: a wingbeat is a key a sixtieth of a second (birds.ts).
 	birdBones(frame.bones, time, weather.wetAt, frame.birdMoves);
+	// The squirrel too (squirrel.ts): its runs and flicks are quick.
+	if (frame.squirrel) squirrelBones(frame.bones, frame.squirrel, time);
 	// And the worms with them (story.ts put their cards first): one in the robin's beak goes where the beak is.
 	if (frame.cards.length >= WORMS * 12 && frame.cards[4] === WORM_CARD) wormCards(frame.cards, 0, time, weather.wetAt, frame.birdMoves);
 	// The firebox burns on the smooth clock too: its level is the story's step's, its flicker this moment's. (Once per

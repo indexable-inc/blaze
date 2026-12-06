@@ -28,6 +28,7 @@ import { mulberry32 } from '../client/lib/film-voices';
 import { barkOf, growlOf, whineOf, yipOf } from '../client/lib/hero/sound';
 import { type Call, measure, outside, readReference, said } from './fox-voice-measure';
 import { readBank } from './igniter-bank';
+import { readSquirrelBank } from './squirrel-bank';
 import { readThornBank } from './thorn-bank';
 import { measure as levels, wav16 } from './loudness';
 
@@ -112,6 +113,7 @@ if (process.argv.includes('--scene')) {
 	const unpack = (b64: string) => new Float32Array(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer);
 	const igniter = await readBank();
 	const thorn = await readThornBank();
+	const squirrel = await readSquirrelBank();
 	const FROM = 60;
 	const cut = (x: Float32Array) => x.slice(FROM * SR);
 	const runs: Record<string, { L: Float32Array; R: Float32Array; cues: Record<string, number> }> = {};
@@ -121,9 +123,9 @@ if (process.argv.includes('--scene')) {
 		page.on('pageerror', (e) => errors.push(e.stack ?? e.message));
 		await page.addScriptTag({ content: await built.outputs[0]!.text() });
 		for (const [name, a] of [
-			['before', { only: null, seed: 7, seconds: 72, igniter, thorn }],
-			['after', { only: null, seed: 7, seconds: 72, igniter, thorn, more }],
-			['alone', { only: ['life'], kinds: ['growl', 'bark'], seed: 7, seconds: 72, igniter, thorn, more }],
+			['before', { only: null, seed: 7, seconds: 72, igniter, thorn, squirrel }],
+			['after', { only: null, seed: 7, seconds: 72, igniter, thorn, squirrel, more }],
+			['alone', { only: ['life'], kinds: ['growl', 'bark'], seed: 7, seconds: 72, igniter, thorn, squirrel, more }],
 		] as const) {
 			const o = await Promise.race([
 				page.evaluate((x) => (globalThis as unknown as { heroSim: { renderHero(y: typeof x): Promise<SimOut> } }).heroSim.renderHero(x), a),

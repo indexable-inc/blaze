@@ -22,6 +22,7 @@
  */
 import { Math } from './dmath';
 import { birdBones, wormCards } from './birds';
+import { squirrelBones } from './squirrel';
 import { worksBones } from './projects';
 import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, THORN_PAD, askedScenes, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
@@ -139,6 +140,7 @@ export const SIM_FNS: Fns = {
 	thornR: 'rng (r)',
 	spellR: 'rng (r)',
 	stalkR: 'rng (r)',
+	chaseR: 'rng (r)',
 	in: "rng's helpers: they call it",
 	pick: "rng's helpers",
 	s: "rng's helpers",
@@ -354,6 +356,9 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	// on the smooth clock, so the wingbeat is drawn at the screen's rate.
 	const birdMoves = w.birdMoves.slice();
 	birdBones(bones, time, (input.weather ?? CLEAR).wetAt, birdMoves);
+	// The squirrel (squirrel.ts), from the legs the Sim planned: sky.ts `ambient` poses it again on the smooth clock.
+	const squirrel = w.squirrel.legs.slice();
+	squirrelBones(bones, squirrel, time);
 	// What the robot builds (projects.ts): each part where it is, on the heap, in its hands, laid out or fitted.
 	worksBones(w, bones);
 	for (let i = 0; i < BONES; i++) if (!bones[i]) bones[i] = IDENT;
@@ -525,5 +530,5 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 			}
 		}
 	}
-	return { time, bones, birdMoves, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, prints: w.printsNow(), wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
+	return { time, bones, birdMoves, squirrel, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, prints: w.printsNow(), wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
 }

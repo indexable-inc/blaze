@@ -65,15 +65,20 @@ export function drawnSolids(kettleOnStove: boolean, solids: readonly Solid[] = S
 
 /**
  * The solids as bodies meet them. The desk's footprint is one box as tall as the terminal; here it is the crate and
- * the terminal standing on it, so hands may lie on the keys and a tail may cross the crate's corner.
+ * the terminal standing on it, so hands may lie on the keys and a tail may cross the crate's corner. The terminal is
+ * two boxes, as world.ts `monitor` draws it: its face and shell full width and height, and the tube's back, narrower
+ * and lower as it tapers (one box for both stood 10 cm out past the back's top corners: a bowed head's aerial met
+ * the air there).
  */
 export function bodySolids(solids: readonly Solid[] = SOLIDS): Solid[] {
 	return solids.flatMap((s) => {
 		if (s.name !== 'desk') return [s];
-		const t = onDesk(0, 0, -0.137);
+		const face = onDesk(0, 0, -0.028);
+		const back = onDesk(0, 0, -0.273);
 		return [
 			{ ...s, name: 'desk-crate', h: FLOOR + 0.42 },
-			{ name: 'terminal', x: t[0], z: t[2], hx: 0.36, hz: 0.245, yaw: DESK_YAW, h: FLOOR + 1.1 },
+			{ name: 'terminal', x: face[0], z: face[2], hx: 0.36, hz: 0.136, yaw: DESK_YAW, h: FLOOR + 1.1 },
+			{ name: 'terminal', x: back[0], z: back[2], hx: 0.3, hz: 0.109, yaw: DESK_YAW, h: FLOOR + 1.03 },
 		];
 	});
 }
@@ -272,7 +277,10 @@ export class Give {
 	drawnPts(): V3[] | null {
 		return this.gave ? this.pts : this.posedPts();
 	}
-	/** `stiff`: how unwilling each angle is to change (the damping on it). `reach`: the furthest any point may go in a step, metres. */
+	/**
+	 * `stiff`: how unwilling each angle is to change (the damping on it). `reach`: the furthest any point may go in a
+	 * step, metres.
+	 */
 	constructor(
 		private readonly stiff: readonly number[],
 		private readonly reach = 0.08,
@@ -305,10 +313,13 @@ export class Give {
 	 * angles. `out`: how far point `j` at `p` must move to be clear (null: clear), with `slack` metres to spare.
 	 * `crowd`: whether anything is near enough to matter (with nothing near it goes back to the pose and lets go).
 	 * `shift`: how far its root went this step, which its points may go besides. `alts`: other ways to hold itself,
-	 * to take to when it is squeezed where it lies and bending further does not free it (a tail held up).
+	 * to take to when it is squeezed where it lies and bending further does not free it (a tail held up). `toward`: a
+	 * step's way from its angles toward the pose's, for a rig whose angles turn about one line somewhere (an arm:
+	 * behave.ts `ARM_TOWARD`); else each angle goes a share of its way, a little at most. (Handed in each step, as `at`
+	 * and `out` are, and not kept: a function in a field is state the opening's record cannot hold, state.ts.)
 	 * Returns the angles, or null for the pose's own.
 	 */
-	fit(posed: readonly number[], lo: readonly number[], hi: readonly number[], at: (a: number[]) => V3[], out: (p: V3, j: number, slack: number) => V3 | null, crowd: boolean, shift = 0, alts: readonly (readonly number[])[] = []): number[] | null {
+	fit(posed: readonly number[], lo: readonly number[], hi: readonly number[], at: (a: number[]) => V3[], out: (p: V3, j: number, slack: number) => V3 | null, crowd: boolean, shift = 0, alts: readonly (readonly number[])[] = [], toward: ((from: readonly number[], to: readonly number[]) => number[]) | null = null): number[] | null {
 		this.lastAt = at;
 		this.lastPosed = posed.slice();
 		this.gave = false;
@@ -325,10 +336,9 @@ export class Give {
 			if (this.otherFor <= 0 || !crowd) this.other = null;
 		}
 		const goal = this.other ?? posed;
-		for (let i = 0; i < n; i++) {
-			off = Math.max(off, Math.abs(posed[i] - th[i]));
-			th[i] += Math.min(0.12, Math.max(-0.12, (goal[i] - th[i]) * 0.3));
-		}
+		for (let i = 0; i < n; i++) off = Math.max(off, Math.abs(posed[i] - th[i]));
+		if (toward) th = toward(th, goal);
+		else for (let i = 0; i < n; i++) th[i] += Math.min(0.12, Math.max(-0.12, (goal[i] - th[i]) * 0.3));
 		if (!crowd && off < 0.04) {
 			this.drop();
 			return null;

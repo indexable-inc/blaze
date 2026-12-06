@@ -307,6 +307,11 @@ export class Listener {
 					cues.push({ kind: 'igniter', at: s, strength: e.strength, act: { delay, dur: e.dur, ticks: e.ticks } });
 					continue;
 				}
+				if (e.kind === 'squirrel') {
+					// The squirrel (squirrel.ts `SqSound`): from where it is, on its own clock.
+					cues.push({ kind: `sq-${e.what}`, at: at([e.x, e.y + 0.1, e.z]), strength: e.strength, act: { delay, dur: e.dur } });
+					continue;
+				}
 				if (e.kind === 'scene') {
 					// The thorn scene: the fox's voice from its head, its licks and tugs from its muzzle at the paw, the robot's
 					// from where it kneels (the thorn's tink from where it lands), each on the beat's clock.
@@ -567,7 +572,14 @@ export function heroEar(figure: HTMLElement): Ear {
 				if (!r.ok) throw new Error(`ear.ts: ${thornAt}: HTTP ${r.status}`);
 				return r.arrayBuffer();
 			});
-			sound = createHeroSound({ igniter, thorn });
+			// The squirrel's recorded calls and nut (sound.ts `SQUIRREL_BANK`), likewise.
+			const squirrelAt = figure.dataset.squirrel;
+			if (!squirrelAt) throw new Error('ear.ts: the hero figure has no data-squirrel (gen/home.ts: the URL of static/sound/squirrel.wav)');
+			const squirrel = fetch(squirrelAt).then((r) => {
+				if (!r.ok) throw new Error(`ear.ts: ${squirrelAt}: HTTP ${r.status}`);
+				return r.arrayBuffer();
+			});
+			sound = createHeroSound({ igniter, thorn, squirrel });
 			listener.reset();
 			// `?hero-sound-debug` lets a script ask what is sounding (`heroSound.debug()`).
 			if (new URLSearchParams(location.search).has('hero-sound-debug')) Object.assign(globalThis, { heroSound: sound });

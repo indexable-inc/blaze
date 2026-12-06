@@ -1,0 +1,16 @@
+static/sound/squirrel.wav: the home page scene's red squirrel (client/lib/hero/sound.ts SQUIRREL_BANK).
+
+Cut by site/scripts/squirrel-bank.ts from two recordings, both under Creative Commons Zero 1.0 (CC0 1.0), as
+stated on their pages (https://creativecommons.org/publicdomain/zero/1.0/):
+
+  The scold and the chatter: "Red_Squirrel_chatter.wav" by philberts
+  https://freesound.org/people/philberts/sounds/111393/
+
+  The nut cracked: "ckracking a hazelnut stereo.wav" by rolle Andersson
+  https://freesound.org/people/rolle%20Andersson/sounds/371544/
+
+Taken from Freesound's HQ previews of them (sha256s in site/scripts/squirrel-reference.json): 1.6 s of 111393's
+rattle from 10 ms before its onset (1.62 s) and 0.9 s of its single chucks from 10 ms before the first (11.17 s),
+both band-passed 2 to 12 kHz; 1.45 s of 371544's crack and the crunching after it, from 5 ms before its onset
+(0.61 s), band-passed 700 Hz to 12 kHz; each faded in over a few milliseconds and out over its last 0.1 s and
+scaled to a peak of 0.9, 48 kHz 16-bit mono. CC0 asks for no credit; it is given here so the sources can be found.

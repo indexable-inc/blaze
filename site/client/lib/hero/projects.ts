@@ -1,7 +1,7 @@
 /**
  * The robot's works: things it builds for the place, one project after another (`PROJECTS`), each through the same
- * beats. It chooses (looks at the place, then at the scrap heap, and thinks); it gathers, one part at a time, from
- * the heap (world.ts `WORKS.heap`), rummaging and carrying the part back (a long part in both hands, crosswise; a
+ * beats. It chooses (goes over to the place, and thinks); it gathers what is not laid out yet, one part at a time,
+ * from the heap (world.ts `WORKS.heap`), rummaging and carrying the part back (a long part in both hands, crosswise; a
  * small one in the hand that took it), and lays each out at the place, where it stays between trips; it builds
  * (the post planted and tapped home, the tray set on it and bolted, the seeds poured); and then the place is used:
  * the birds come to the feeder (`stepWorks`).
@@ -21,8 +21,9 @@ import type { Robot, Sim } from './behave';
 import { toLocal } from './body';
 import { type M4, type V3, clamp, cross, dot, lerp3, mulS, norm, rotX, rotY, rotZ, scale, smooth, sub, translate, xform, chain } from './math';
 import { headingOf, pathLength, turnTo } from './nav';
+import { isSqAsk } from './squirrel';
 import { POLE, type Reach, type RobotPose, elbowAt, robotBody, robotBones } from './rig';
-import { robotVisitFlight } from './birds';
+import { type VisitNo, birdAbout, robotVisitFlight } from './birds';
 import { BONE, FLOOR, WORKS, drawnGroundAt, heightAt } from './world';
 
 type Run<T = void> = Generator<void, T, void>;
@@ -126,10 +127,10 @@ export const PARTS: readonly Part[] = [
 		project: 0,
 		hands: 2,
 		grips: [[0, 0.08, 0], [0, F.len - 0.08, 0]],
-		// (Fallen off the heap at its foot, crosswise before the stand there; laid out, crosswise before its feet. Its foot
-		// to the left hand both times, as it is carried: lifted and set down without a turn. Clear of its toes, TOES.)
-		from: lying(onGround(ahead(STANDS.heap, TOES + F.r, -F.len / 2, 0), F.r), STANDS.heap.face - Math.PI / 2),
-		onHeap: true,
+		// (Fetched from the heap before the page opens and laid out with the others, crosswise before its feet, its foot to
+		// the left hand, as it is carried: lifted without a turn. Clear of its toes, TOES.)
+		from: lying(ahead(STANDS.lay, TOES + F.r, 0.07 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
+		onHeap: false,
 		lay: lying(ahead(STANDS.lay, TOES + F.r, 0.07 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
 		at: 'lay',
 		fit: upright([F.x, FLOOR, F.z], 0),
@@ -169,15 +170,21 @@ const TIN = 2;
 const SEEDS: V3 = [F.x + 0.03, TOP + F.tray.t, F.z + 0.02];
 const POUR = upright([F.x - 0.02, TOP + 0.13, F.z + 0.04], 0, -1.9);
 
-/** What each project is built of (`PARTS` indices) and the beats it is built in, in order. */
 /**
- * The feeder's: chosen, and its tray and tin found and laid out, before the page opens (the opening shows it begun);
- * the post fetched from the heap and laid by them; the post planted and the tray set on it; the seeds poured. Each
- * beat fits in a morning (the stretch from dawn to the fire story's gathering, 31 s to spare), so the feeder stands
- * with seed on it on the third morning after the page opens, a little over three minutes in.
+ * The beats a project is built in. `choose`: over to its place, a think, and a nod (the feeder's: straight on to stand
+ * its post up instead, if the morning has room); `fetch`: its part on the heap fetched (`onHeap`)
+ * and laid out at its place; `assemble`: its parts fitted, as many as the morning has room for; `fill`: the feeder's
+ * seeds poured.
  */
-export const PROJECTS = [{ name: 'feeder', beats: ['choose', 'fetchPost', 'assemble', 'fill'] }] as const;
-type BeatName = (typeof PROJECTS)[number]['beats'][number];
+type BeatName = 'choose' | 'fetch' | 'assemble' | 'fill';
+/**
+ * Each project, and the beats it is built in, in order. The feeder's parts were fetched from the heap and laid out
+ * before the page opens (the opening shows it begun): chosen, and the post stood up, the first morning; the tray set
+ * on it and the seeds poured on the next dry one. Each beat fits in a morning (the stretch from dawn to the fire
+ * story's gathering, 31 s to spare; the first, from the page's opening, 18 s); on most visits the second morning is
+ * rained off, so the feeder stands with seed on it about two and a half minutes in, on the third.
+ */
+export const PROJECTS: readonly { name: string; beats: readonly BeatName[] }[] = [{ name: 'feeder', beats: ['choose', 'assemble', 'fill'] }];
 
 /** Where each part is: on the heap (or wherever it began), in the robot's hands, laid out at the place, fitted. */
 export const AT = { start: 0, held: 1, laid: 2, fitted: 3 } as const;
@@ -187,15 +194,15 @@ export const AT = { start: 0, held: 1, laid: 2, fitted: 3 } as const;
  * next beat may begin from. `busy`: a beat is under way (no scene or spell starts then, `Sim.direct`). `fill`: how
  * full the tray is of seeds. `done`: when each project was finished (Infinity before). `asked`: a beat asked for at a
  * second (scripts' `--scene build@second`), begun at the first moment it may whatever the wait. `birdNext`: the
- * second from which each bird may next come down to the feeder; `feeding`: until when each is down at it. `layPost`:
- * the post laid by the others when fetched even if the morning has room to plant it (`worksRehearse`, for that way).
+ * second from which each bird may next come down to the feeder; `feeding`: until when each is down at it; `no`: why
+ * each did not at its last try (`FeedNo`; null before the feeder is ready), for scripts/hero-bird-check.ts.
  */
-export type Works = { layPost: boolean; at: number[]; lift: number; held: number; hand: number; place: M4 | null; project: number; beat: number; next: number; busy: boolean; fill: number; done: number[]; asked: number; birdNext: number[]; feeding: number[] };
+export type Works = { at: number[]; lift: number; held: number; hand: number; place: M4 | null; project: number; beat: number; next: number; busy: boolean; fill: number; done: number[]; asked: number; birdNext: number[]; feeding: number[]; no: (FeedNo | null)[] };
 export function newWorks(): Works {
-	return { layPost: false, at: PARTS.map(() => AT.start), lift: AT.start, held: -1, hand: 1, place: null, project: 0, beat: 0, next: 0, busy: false, fill: 0, done: PROJECTS.map(() => Infinity), asked: Infinity, birdNext: [0, 0], feeding: [-Infinity, -Infinity] };
+	return { at: PARTS.map(() => AT.start), lift: AT.start, held: -1, hand: 1, place: null, project: 0, beat: 0, next: 0, busy: false, fill: 0, done: PROJECTS.map(() => Infinity), asked: Infinity, birdNext: [0, 0], feeding: [-Infinity, -Infinity], no: [null, null] };
 }
-/** Whether the feeder stands built (its post and tray fitted), for whatever comes to it. */
-export function feederStands(sim: Sim): boolean {
+/** Whether the feeder stands built (its post and tray fitted), for whatever comes to it (the birds, squirrel.ts's raid). */
+export function feederStands(sim: { works: Works }): boolean {
 	const w = sim.works;
 	return w.at[POST] === AT.fitted && w.at[TRAY] === AT.fitted;
 }
@@ -462,6 +469,8 @@ function walkFor(r: Robot, to: Stand, speed: number, from?: Stand): number {
 }
 const PACE = 0.85;
 const WALK = 0.52;
+/** How it walks to begin a project, the first morning's short stretch before it (`choose`): a little brisker. */
+const KEEN = 0.62;
 /** How it walks with a part: slower, its steps shorter. */
 const CARRY = 0.45;
 
@@ -474,16 +483,20 @@ export function estimate(r: Robot, b: BeatName): number {
 	const A = WORKS_ACTS;
 	switch (b) {
 		case 'choose':
-			return 6.5;
-		case 'fetchPost':
+			return walkFor(r, STANDS.lay, KEEN) + 2.8;
+		case 'fetch': {
 			// (Laid by the others already, cut short by the gathering on the way: nothing left to do.)
-			return r.sim.works.at[POST] !== AT.start ? 0 : walkFor(r, STANDS.heap, WALK) + A.rummage.dur + A.pickUp.dur + walkFor(r, STANDS.lay, CARRY, STANDS.heap) + A.layDown.dur;
+			const k = heapPart(r.sim.works);
+			return k < 0 ? 0 : walkFor(r, STANDS.heap, WALK) + A.rummage.dur + A.pickUp.dur + walkFor(r, STANDS[PARTS[k].at], CARRY, STANDS.heap) + A.layDown.dur;
+		}
 		case 'assemble':
 			return r.sim.works.at[POST] === AT.fitted ? takeFor(r, TRAY) + A.setOn.dur + A.bolt.dur + A.tap.dur + SETTLE : takeFor(r, POST) + A.plant.dur + SETTLE;
 		case 'fill':
 			return r.sim.works.at[TIN] === AT.fitted ? 0 : takeFor(r, TIN) + A.fill.dur + SETTLE;
 	}
 }
+/** The project under way's part still on the heap (`onHeap`, not yet fetched), or -1. */
+const heapPart = (w: Works): number => PARTS.findIndex((p, k) => p.project === w.project && p.onHeap && w.at[k] === AT.start);
 /** How long it takes to walk to laid part `k`, pick it up and carry it to where it is fitted, about. */
 function takeFor(r: Robot, k: number): number {
 	const at = STANDS[PARTS[k].at];
@@ -530,8 +543,8 @@ export function worksDue(sim: Sim): BeatName | null {
 	const proj = PROJECTS[w.project];
 	if (!proj || w.busy || w.held >= 0 || sim.rehearsing || sim.raining || sim.storm || sim.isNight) return null;
 	// (Not in a scene, nor with the fox out on the machine (`Fox.outing`, from setting out till down again), nor before a
-	// scene asked for (`--scene`, not the works' own) has begun: the robot sees to the fox first.)
-	if (sim.scene.name || sim.fox.mover.level !== 0 || sim.fox.outing || sim.asked.some((a) => a.name !== WORKS_ASK)) return null;
+	// scene asked for (`--scene`, not the works' own, nor the squirrel's: no scene) has begun: the robot sees to the fox first.)
+	if (sim.scene.name || sim.fox.mover.level !== 0 || sim.fox.outing || sim.asked.some((a) => a.name !== WORKS_ASK && !isSqAsk(a.name))) return null;
 	if (sim.time < w.asked && sim.time < w.next) return null;
 	const b = proj.beats[w.beat];
 	return b && room(sim.robot, estimate(sim.robot, b)) ? b : null;
@@ -561,13 +574,11 @@ function* beat(r: Robot, b: BeatName): Run {
 /**
  * Project `n` from its start to its end, every beat one after another with no rest between (`Sim.rehearsing` keeps
  * the story off), then held still: what scripts/hero-collide-check.ts rehearses, run in place of the robot's life
- * (`Robot.interrupt`). A beat that cannot go on (its way shut) is tried again after a second. `layPost`: the post laid
- * by the others and taken up again, the way a morning too short to plant it goes (else it is planted from the heap).
+ * (`Robot.interrupt`). A beat that cannot go on (its way shut) is tried again after a second.
  */
-export function* worksRehearse(r: Robot, n = 0, layPost = false): Run {
+export function* worksRehearse(r: Robot, n = 0): Run {
 	const w = r.sim.works;
 	r.sim.rehearsing = true;
-	w.layPost = layPost;
 	while (w.project < n) {
 		w.done[w.project++] = r.sim.time;
 		w.beat = 0;
@@ -669,28 +680,32 @@ function* beatBody(r: Robot, b: BeatName): Run<boolean> {
 	const site: V3 = [F.x, TOP, F.z];
 	switch (b) {
 		case 'choose': {
-			// Where the feeder will stand, then the heap, a think, and a nod: that is the plan.
+			// Over to its parts laid out, keen (`KEEN`), an eye on where the feeder will stand as it goes (from where it is,
+			// if the way is shut); a long look down over the parts, hands behind its back (`peer`: the hand to its chin, the
+			// think, is an act of the keys, where the hands start before it; from its side the arm came up through its
+			// barrel); and that is the plan: straight on to stand its post up, when the morning has room for it (the
+			// feeder's), else a nod, and the next beat does.
 			r.look(site, 2);
-			yield* r.wait(2);
-			r.look([H.x, heapY + 0.3, H.z], 1.8);
-			yield* r.play('think', 2);
-			r.look(site, 1.2);
-			yield* r.play('nod', 0.8);
-			return true;
-		}
-		case 'fetchPost': {
-			// (Cut short with it in its hands, it laid it by the others: fetched.)
-			if (w.at[POST] === AT.laid) return true;
-			if (!(yield* go(r, STANDS.heap, WALK))) return false;
-			yield* r.play('rummage', WORKS_ACTS.rummage.dur);
-			yield* pickUp(r, POST);
-			// Straight to its place and stood up there, when the morning has room for it; else laid by the others.
-			if (!w.layPost && room(r, walkFor(r, STANDS.build, CARRY) + WORKS_ACTS.plant.dur + SETTLE) && (yield* go(r, STANDS.build, CARRY))) {
+			if (!(yield* go(r, STANDS.lay, KEEN))) yield* r.wait(2);
+			r.look(posOf(PARTS[POST].lay), 1);
+			yield* r.play('peer', 2);
+			if (PARTS[POST].project === w.project && w.at[POST] !== AT.fitted && room(r, takeFor(r, POST) + WORKS_ACTS.plant.dur + SETTLE) && (yield* take(r, POST))) {
 				yield* fit(r, POST, 'plant');
 				yield* r.wait(SETTLE);
 				return true;
 			}
-			return yield* bring(r, POST);
+			r.look(site, 1.2);
+			yield* r.play('nod', 0.8);
+			return true;
+		}
+		case 'fetch': {
+			// (Cut short with it in its hands, it laid it by the others: fetched.)
+			const k = heapPart(w);
+			if (k < 0) return true;
+			if (!(yield* go(r, STANDS.heap, WALK))) return false;
+			yield* r.play('rummage', WORKS_ACTS.rummage.dur);
+			yield* pickUp(r, k);
+			return yield* bring(r, k);
 		}
 		case 'assemble': {
 			// The post planted; then the tray set on it, bolted and tapped (the next morning, if this one has no room left).
@@ -746,10 +761,10 @@ export function* worksCarry(r: Robot): Run {
 
 /**
  * The birds and the feeder once it stands with seed on it: now and then one down from its perch to the tray for a
- * while of pecking (a `visit` `on` the feeder, birds.ts: no fox stalks it up there), if it is sat at home with time
- * to come and go, its way clear of what stands, the fox and the robot not `near` the post, the robot in no quiet spell
- * (behave.ts `Robot.spellPart`: a crumb held out is the tit's first), and dry, by day; `gap`
- * seconds between, a range. Put up from it by the fox or by the robot walking, within `near`. The seeds never run
+ * while of pecking (a `visit` `on` the feeder, birds.ts: no fox stalks it up there), if it is about (sat, or the grey
+ * tit picking along the ivy) with time to come and go, its way clear of what stands, the fox and the robot not `near`
+ * the post, the robot in no quiet spell (behave.ts `Robot.spellPart`: a crumb held out is the tit's first), and dry,
+ * by day; `gap` seconds between, a range. Put up from it by the fox or by the robot walking, within `near`. The seeds never run
  * out.
  */
 const FEED = { near: 1.3, stay: [6, 12] as const, gap: [20, 60] as const } as const;
@@ -766,33 +781,51 @@ export function worksStep(sim: Sim) {
 	const m = r.mover;
 	const foxNear = Math.hypot(f.x - F.x, f.z - F.z) < FEED.near;
 	const robNear = Math.hypot(m.x - F.x, m.z - F.z) < FEED.near && Math.abs(m.v) > 0.05;
+	// (The squirrel up on it, raiding it (squirrel.ts `Squirrel.atFeeder`): the birds give way to it, and scold.)
+	const sq = sim.squirrel.atFeeder(sim.time) ? sim.squirrel.at(sim.time).p : null;
 	for (const i of [0, 1] as const) {
 		const on = w.feeding[i];
-		if (on > sim.time && (foxNear || robNear)) {
-			sim.moveBird(i, 'flush', { from: foxNear ? [f.x, 0, f.z] : [m.x, 0, m.z] });
+		if (on > sim.time && (foxNear || robNear || sq)) {
+			sim.moveBird(i, 'flush', { from: foxNear ? [f.x, 0, f.z] : sq ?? [m.x, 0, m.z] });
 			w.feeding[i] = -Infinity;
 		}
 	}
 	// (Nor while the robot holds a crumb out or is on its way to: the tit is wanted at its palm, not off at the tray.)
-	if (sim.raining || sim.storm || sim.isNight || foxNear || Math.hypot(m.x - F.x, m.z - F.z) < FEED.near || sim.robotSpell || r.spellComing) return;
+	const none: FeedNo | null = sim.raining || sim.storm ? 'wet' : sim.isNight ? 'night' : foxNear ? 'fox' : sq ? 'squirrel' : Math.hypot(m.x - F.x, m.z - F.z) < FEED.near ? 'robot' : sim.robotSpell || r.spellComing ? 'spell' : null;
+	if (none) {
+		w.no = [none, none];
+		return;
+	}
 	for (const i of [0, 1] as const) {
+		// (Waiting: `no` still says why, from its last try or visit.)
 		if (sim.time < w.birdNext[i]) continue;
 		const to = PERCH[i];
 		const yaw = Math.atan2(-(F.z - to[2]), F.x + 0.01 - to[0]);
 		const u = frac(Math.sin(sim.time * 12.9898 + i * 78.233) * 43758.5453);
 		const stay = FEED.stay[0] + (FEED.stay[1] - FEED.stay[0]) * u;
-		const dur = robotVisitFlight(i, sim.time, sim.wx.wetAt, sim.birdMoves, to, yaw, (p, room) => sim.visitRoom(p, room, false), 'feeder');
-		if (dur === null || sim.birdSitsFor(i) < dur + stay + 6) {
+		const no: { why: VisitNo } = { why: 'legs' };
+		const dur = robotVisitFlight(i, sim.time, sim.wx.wetAt, sim.birdMoves, to, yaw, (p, room) => sim.visitRoom(p, room, false), 'feeder', no);
+		// (About for the while of it, as for a crumb, birds.ts `birdAbout`: sat, or the grey tit picking along the ivy.)
+		if (dur === null || !birdAbout(i, sim.time, dur + stay + 6, sim.wx.wetAt, sim.birdMoves)) {
 			w.birdNext[i] = sim.time + 2;
+			w.no[i] = dur === null ? no.why : 'away';
 			continue;
 		}
 		sim.moveBird(i, 'visit', { to, yaw, stay, on: 'feeder' });
 		w.feeding[i] = sim.time + dur + stay + 0.3;
 		w.birdNext[i] = sim.time + dur + stay + FEED.gap[0] + (FEED.gap[1] - FEED.gap[0]) * u;
 		w.birdNext[1 - i] = Math.max(w.birdNext[1 - i], sim.time + 4);
+		w.no[i] = 'gap';
 		return;
 	}
 }
+/**
+ * Why a bird is not down at the feeder at a try (`Works.no`): the weather (`wet`), `night`, the `fox` or the `robot`
+ * near the post, the `squirrel` on the feeder, a quiet spell under way (`spell`), the gap after its last visit (`gap`), not about for the while of
+ * the visit (`away`: off on its daily trip or due to go, birds.ts `birdAbout`), or its flight refused (birds.ts
+ * `VisitNo`).
+ */
+export type FeedNo = 'wet' | 'night' | 'fox' | 'robot' | 'squirrel' | 'spell' | 'gap' | 'away' | VisitNo;
 
 // ---------------------------------------------------------------- drawing
 
