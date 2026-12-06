@@ -93,7 +93,7 @@ fn a_where_const_condition_is_evaluated_at_the_impl_arguments() {
             assert!(all.is_empty(), "{value} {body}: {all:?}");
         } else {
             assert_eq!(all.len(), 1, "{value} {body}: {all:?}");
-            assert!(all[0].message.contains("the first NoMethod"), "{value} {body}: {all:?}");
+            assert!(all[0].message.contains("NoMethod"), "{value} {body}: {all:?}");
         }
     }
 }

@@ -438,6 +438,26 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
                 })?;
                 b.sight(r.names, seen, ba).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
             }
+            Question::Inherent(shape, _) => {
+                let seen = match seen_cache {
+                    Some(s) => s,
+                    None => match Seen::of_checked_body(r.names, scope.module) {
+                        Ok(s) => {
+                            seen_cache = Some(s);
+                            s
+                        }
+                        Err(why) => return Err(CheckFail::Buckets { owner, error: Unfilled::Sight(why) }),
+                    },
+                };
+                let home = inherent_home(r.names, r.keys, r.store, shape).map_err(|error| CheckFail::Head { owner, error })?;
+                let b = r.buckets.get_or_insert_with(|| Buckets::for_source_in(r.names, r.index, alloc));
+                let bucket_alloc = b.alloc();
+                b.admit_shared(r.names, r.keys, home, Ask::Inherent(shape), bucket_alloc).map_err(|e| match e {
+                    AdmitError::Tables(error) => CheckFail::Tables { owner, error },
+                    AdmitError::Question(error) => CheckFail::ImplQuestion { owner, error },
+                })?;
+                b.sight(r.names, seen, bucket_alloc).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+            }
             Question::Lang(item) => {
                 if let Ok(Some(lib)) = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, item) {
                     let _ = r.keys.item(lib);
@@ -1925,13 +1945,17 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         },
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19).
-        Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {
+        Some(tc::Because::Unmet { goal, leaf }) if d.code == tc::DiagCode::NoMethod => {
             let method = d.name.map_or_else(|| String::from("the method"), |n| match spell.get(n) {
                 Ok(text) => format!("the method `{text}`"),
                 Err(_) => String::from("the method"),
             });
             let on = ty(d.found).map_or_else(String::new, |t| format!(" for `{t}`"));
-            format!("{method} exists{on}, but its trait bounds were not satisfied: {}", unmet_shown(r, tys, goal))
+            let bound = match leaf {
+                Some(l) => concat(&[unmet_shown(r, tys, l).as_str(), " which is required by ", unmet_shown(r, tys, goal).as_str()]),
+                None => unmet_shown(r, tys, goal).into(),
+            };
+            format!("{method} exists{on}, but its trait bounds were not satisfied: {bound}")
         }
         Some(tc::Because::Unmet { goal, leaf }) => {
             let shown = |g: tc::UnmetGoal| unmet_shown(r, tys, g);
