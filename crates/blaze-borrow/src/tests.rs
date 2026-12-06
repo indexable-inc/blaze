@@ -3937,3 +3937,152 @@ fn adversarial_hrtb_fn_ptr_lifetime_laundering_rejected() {
         rec.subsets
     );
 }
+
+/// Issue #1636 Part A: `bevy_ecs 0.19` `QueryData::fetch<'w, 's>` on `Option<&'static C1>`.
+///
+/// `<Option<&'static C1> as QueryData>::fetch<'w, 's>(state: &'s State, fetch: &'f mut OptionFetch<'w, &'static C1>) -> Option<Option<&'w C1>>`:
+/// - Positive: passing a local reborrow `&'local mut fetch_field` (origin 1) of a `Fetch<'w>`
+///   (world origin 2) into `dest` (`Option<Option<&'ret C1>>`, origin 3) relates `'w -> 'ret`
+///   and MUST NOT constrain the local reborrow origin 1 to reach `'ret` (no false E0515).
+/// - Negative control (rule 23): a signature whose output borrows the outer `&'f mut` lifetime
+///   instead of `'w` MUST constrain local origin 1 to reach `'ret` (real E0515).
+#[test]
+fn issue_1636_query_data_option_static_gat_fetch_no_false_e0515() {
+    let mut t = Tys::new();
+    let comp = t.u8();
+    let ref_comp = t.r(comp);
+    let opt_ref = t.adt(K_WRAP, &[ref_comp]); // Option<&C1>
+    let opt_opt_ref = t.adt(K_WRAP, &[opt_ref]); // Option<Option<&C1>>
+    let state_ty = t.u8();
+    let ref_state = t.r(state_ty); // &'s State
+    let opt_fetch = t.adt(K_HOLD, &[opt_ref]); // OptionFetch<'w, Option<&'static C1>>: 1 own lifetime `'w`, 1 type param `T`
+    let ref_mut_fetch = t.rm(opt_fetch); // &'f mut OptionFetch<'w, Option<&'static C1>>
+
+    const F_QD_FETCH: ItemKey = ItemKey(0x1636_01);
+    const F_QD_FETCH_BAD: ItemKey = ItemKey(0x1636_02);
+    const T_QD: ItemKey = ItemKey(0x1636_10);
+    const IMP_OPT_QD: ItemKey = ItemKey(0x1636_20);
+    const ITEM_ASSOC: Name = Name::of("Item");
+    const FETCH_ASSOC: Name = Name::of("Fetch");
+
+    let facts = Facts::default()
+        .adt(K_WRAP, 0, &[Variance::Co])
+        .adt(K_HOLD, 1, &[Variance::Co, Variance::In])
+        .trait_(T_QD, 0)
+        .alias(T_QD, ITEM_ASSOC, 2) // GAT `Item<'w, 's>`
+        .alias(T_QD, FETCH_ASSOC, 1); // GAT `Fetch<'w>`
+
+    // Callee signature:
+    // `fn fetch<'w, 's, 'f>(state: &'s u8, fetch: &'f mut Self::Fetch<'w>) -> Option<Self::Item<'w, 's>>`
+    // Params: 0='w, 1='s, 2='f (all late-bound). Type param 0 = Self.
+    let p_self = t.param(0);
+    let alias_fetch = t.alias(T_QD, FETCH_ASSOC, &[p_self]);
+    let in_fetch = t.rm(alias_fetch);
+    let alias_item = t.alias(T_QD, ITEM_ASSOC, &[p_self]);
+    let out_opt_item = t.adt(K_WRAP, &[alias_item]);
+
+    // Selected impl for `Option<&'static C1>`:
+    // `impl<T> QueryData for Option<T> { type Fetch<'w> = OptionFetch<'w, T>; type Item<'w, 's> = Option<&'w C1>; }`
+    let impl_self = t.adt(K_WRAP, &[ref_comp]);
+    let impl_tr = t.extrait(T_QD, &[impl_self]);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let impl_head = ImplHead {
+        imp: IMP_OPT_QD,
+        lifetimes: 1, // 'c in Option<&'c C1>
+        types: 0,
+        trait_ref: ty(impl_tr, P0),
+    };
+    // `Fetch<'w>` (gat lifetime = Param(1)): `OptionFetch<'w, Option<&'c C1>>` -> own='w (Param(1)), kid=Option<&'c C1> (Param(0))
+    const FETCH_VAL_COL: &[Region] = &[Region::Param(1), Region::Param(0)];
+    let fetch_val = ImplValue { value: ty(opt_fetch, FETCH_VAL_COL), gat_lifetimes: 1 };
+    // `Item<'w, 's>` (gat lifetimes = Param(1)='w, Param(2)='s): `Option<&'w C1>` -> [Param(1)]
+    let item_val = ImplValue { value: ty(opt_ref, P1), gat_lifetimes: 2 };
+
+    struct QdSel<'a> {
+        head: ImplHead<'a>,
+        fetch: ImplValue<'a>,
+        item: ImplValue<'a>,
+    }
+    impl Selected for QdSel<'_> {
+        fn select(&self, ask: Ask) -> Selection<'_> {
+            match ask.name {
+                Some(n) if n == FETCH_ASSOC => Selection::Impl { head: self.head, value: Some(self.fetch) },
+                Some(n) if n == ITEM_ASSOC => Selection::Impl { head: self.head, value: Some(self.item) },
+                _ => Selection::Not(NotSelected::Unanswered),
+            }
+        }
+        fn impl_where(&self, _: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
+            Ok(ImplWhere { params: &[], outlives: &[], views: &[] })
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+    let sel = QdSel { head: impl_head, fetch: fetch_val, item: item_val };
+
+    // Positive: `fetch<'w, 's, 'f>(state: &'s u8, fetch: &'f mut Self::Fetch<'w>) -> Option<Self::Item<'w, 's>>`
+    // `in_fetch` slots: ['f = Param(2), 'w = Param(0)]
+    // `out_opt_item` slots: ['w = Param(0), 's = Param(1)]
+    const IN_STATE_COL: &[Region] = &[Region::Param(1)];
+    const IN_FETCH_COL: &[Region] = &[Region::Param(2), Region::Param(0)];
+    const OUT_ITEM_COL: &[Region] = &[Region::Param(0), Region::Param(1)];
+    let sig_params = params(3, &[0, 1, 2]);
+    let sig_inputs = [ty(ref_state, IN_STATE_COL), ty(in_fetch, IN_FETCH_COL)];
+    let sig = Sig {
+        item: F_QD_FETCH,
+        params: ParamsView::of(&sig_params),
+        inputs: &sig_inputs,
+        output: ty(out_opt_item, OUT_ITEM_COL),
+        clauses: &[],
+    };
+
+    // Caller origins:
+    //   0 = 's (state ref), 1 = 'local (reborrow &mut fetch.f1), 2 = 'w (world lifetime in OptionFetch),
+    //   3 = 'static (in Option<&'static C1>), 4 = 'ret (returned Option<Option<&'ret C1>>)
+    let (res, rec) = run(
+        &cols,
+        &sel,
+        &Own::default(),
+        5,
+        Callee::Method { trait_: T_QD, sig },
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(opt_ref, 3, 1)] },
+        &[arg(ref_state, 0, 1), arg(ref_mut_fetch, 1, 3)],
+        arg(opt_opt_ref, 4, 1),
+    );
+    assert_eq!(res, Ok(()), "POSITIVE: QueryData::fetch on Option<&'static C1> must relate cleanly: {res:?}");
+    assert!(
+        reach(&rec, 2).contains(&4),
+        "POSITIVE: world lifetime 'w (origin 2) must flow into return origin 4: subsets={:?}",
+        rec.subsets
+    );
+    assert!(
+        !reach(&rec, 1).contains(&4),
+        "POSITIVE: local `&mut fetch.f1` reborrow (origin 1) MUST NOT reach return origin 4 (would cause false E0515): subsets={:?}",
+        rec.subsets
+    );
+
+    // Negative control (rule 23): if `fetch_bad` returns `Option<Self::Item<'f, 's>>` borrowing the
+    // outer `&'f mut` lifetime instead of `'w`, local origin 1 MUST reach return origin 4 (E0515).
+    const BAD_OUT_COL: &[Region] = &[Region::Param(2), Region::Param(1)];
+    let sig_bad = Sig {
+        item: F_QD_FETCH_BAD,
+        params: ParamsView::of(&sig_params),
+        inputs: &sig_inputs,
+        output: ty(out_opt_item, BAD_OUT_COL),
+        clauses: &[],
+    };
+    let (res_bad, rec_bad) = run(
+        &cols,
+        &sel,
+        &Own::default(),
+        5,
+        Callee::Method { trait_: T_QD, sig: sig_bad },
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(opt_ref, 3, 1)] },
+        &[arg(ref_state, 0, 1), arg(ref_mut_fetch, 1, 3)],
+        arg(opt_opt_ref, 4, 1),
+    );
+    assert_eq!(res_bad, Ok(()));
+    assert!(
+        reach(&rec_bad, 1).contains(&4),
+        "CONTROL (rule 23): returning outer &'f mut borrow MUST constrain local origin 1 -> return origin 4: subsets={:?}",
+        rec_bad.subsets
+    );
+}

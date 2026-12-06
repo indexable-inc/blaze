@@ -158,13 +158,59 @@ fn is_global_ground_goal<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, g: TraitGoal) 
     if cx.tys.flags(g.self_ty).has(non_global) {
         return false;
     }
-    (0..g.args.len).all(|i| !cx.tys.flags(cx.resolve(cx.arg(g.args, i))).has(non_global))
+    // `g.self_ty` is the normalized `args[0]` (already checked above), so only check `args[1..]`.
+    (1..g.args.len).all(|i| !cx.tys.flags(cx.resolve(cx.arg(g.args, i))).has(non_global))
+}
+
+/// Whether `clause_self` directly matches `self_ty` (exact term equality, or the same alias
+/// ignoring rigidity: Stage 0 normalizes rigid aliases while `ParamEnv` stores non-rigid ones).
+fn direct_self_match<T: Tys>(tys: &T, self_ty: Ty, clause_self: Ty) -> bool {
+    if clause_self == self_ty {
+        return true;
+    }
+    let mut stack = [(self_ty, clause_self); 32];
+    let mut top = 1usize;
+    while top > 0 {
+        top -= 1;
+        let Some(&(a, b)) = stack.get(top) else {
+            return false;
+        };
+        if a == b {
+            continue;
+        }
+        let (TyKind::Alias(_, k1, d1, l1), TyKind::Alias(_, k2, d2, l2)) = (tys.kind(a), tys.kind(b)) else {
+            return false;
+        };
+        if k1 != k2 || d1 != d2 || l1.len != l2.len {
+            return false;
+        }
+        for i in 0..l1.len {
+            let next_a = tys.shallow_resolve(tys.list_get(l1, i));
+            let next_b = tys.list_get(l2, i);
+            if next_a == next_b {
+                continue;
+            }
+            let Some(slot) = stack.get_mut(top) else {
+                return false;
+            };
+            *slot = (next_a, next_b);
+            top += 1;
+        }
+    }
+    true
 }
 
 /// `assemble_param_env_candidates`: every clause of the env the goal may match
 /// (`fast_reject_assumption`: the same trait and polarity, or a `MetaSized` goal against a
 /// `Sized` clause). When `skip_unquantified` is true, `bound == 0` clauses are deferred to
 /// [`assemble_deferred_global_env`].
+///
+/// Clauses are ordered in three tiers: (0) direct self-type matches (`direct_self_match`,
+/// including rigid-vs-non-rigid alias self types), (1) other non-alias-headed clauses, and
+/// (2) remaining alias-headed clauses. Paired with `end_probe`'s short-circuit on an
+/// unconstrained `Yes` non-global `ParamEnv` match, this avoids O(K^2) probing of unrelated
+/// `<P_i as QueryData>::ReadOnly` / `<P_i as WorldQuery>::State` clauses in large `ParamEnv`s
+/// (#1636).
 fn assemble_env<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
@@ -173,18 +219,43 @@ fn assemble_env<T: Tys, F: Facts>(
 ) -> Result<(), Stop> {
     let meta = cx.lang(Lang::MetaSized)? == Some(g.trait_);
     let sized = if meta { cx.lang(Lang::Sized)? } else { None };
-    for (i, c) in cx.env.iter().enumerate() {
-        if skip_unquantified && c.bound == 0 {
+    let mut need_tier1 = false;
+    let mut need_tier2 = false;
+    for tier in 0..3u8 {
+        if (tier == 1 && !need_tier1) || (tier == 2 && !need_tier2) {
             continue;
         }
-        let Pred::Trait { trait_, polarity, .. } = c.pred else { continue };
-        let same = trait_ == g.trait_ && polarity == g.polarity;
-        let sizedness = meta && Some(trait_) == sized && g.polarity == Polarity::Positive;
-        if !same && !sizedness {
-            continue;
+        for (i, c) in cx.env.iter().enumerate() {
+            if skip_unquantified && c.bound == 0 {
+                continue;
+            }
+            let Pred::Trait { trait_, args, polarity } = c.pred else { continue };
+            let same = trait_ == g.trait_ && polarity == g.polarity;
+            let sizedness = meta && Some(trait_) == sized && g.polarity == Polarity::Positive;
+            if !same && !sizedness {
+                continue;
+            }
+            let c_tier = if args.len > 0 && direct_self_match(&*cx.tys, g.self_ty, cx.arg(args, 0)) {
+                0u8
+            } else if args.len > 0 && cx.tys.flags(cx.arg(args, 0)).has(Flags::HAS_NON_RIGID_ALIAS) {
+                2u8
+            } else {
+                1u8
+            };
+            if c_tier != tier {
+                if tier == 0 {
+                    if c_tier == 1 {
+                        need_tier1 = true;
+                    } else if c_tier == 2 {
+                        need_tier2 = true;
+                    }
+                }
+                continue;
+            }
+            let Ok(idx) = u32::try_from(i) else { continue };
+            // The probe classifies the matched assumption in its parameter environment.
+            out.push(Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(idx))));
         }
-        // The probe classifies the matched assumption in its parameter environment.
-        out.push(Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(i as u32))));
     }
     Ok(())
 }

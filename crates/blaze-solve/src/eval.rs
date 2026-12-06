@@ -2244,9 +2244,18 @@ impl<'a, E: Emit> Solver<'a, E> {
             // In non-coherence modes, `trait_goals::merge` unconditionally selects a winning
             // `BuiltinSource::Trivial` candidate (`Sized`/`MetaSized`), or (when
             // `prefer_alias_bounds` holds and `Trivial` already ran first) an unconstrained
-            // `Yes` `AliasBound { self_bounds: true }` candidate, discarding all `ParamEnv` and
+            // `Yes` `AliasBound { self_bounds: true }` candidate, or an unconstrained `Yes`
+            // non-global `ParamEnv` candidate (provided no `AliasBound { self_bounds: true }`
+            // beat it under `prefer_alias_bounds`), discarding all remaining `ParamEnv` and
             // `Impl` candidates. Short-circuiting here skips probing unrelated `ParamEnv`
-            // alias-bound clauses whose normalization cannot affect the result (#2964).
+            // alias-bound clauses whose normalization cannot affect the result (#2964, #1636).
+            let alias_bound_blocks_env = fr.tstate.prefer_alias_bounds
+                && usize::try_from(fr.dones_lo)
+                    .ok()
+                    .and_then(|lo| self.dones.get(lo..))
+                    .is_some_and(|slice| {
+                        slice.iter().any(|d| d.cand.source == Source::AliasBound { self_bounds: true })
+                    });
             if fr.kind == Kind::Trait
                 && fr.mode != TypingMode::Coherence
                 && !self.why_on
@@ -2256,7 +2265,8 @@ impl<'a, E: Emit> Solver<'a, E> {
                 && self.resps.is_identity(r)
                 && (fr.cand.source == Source::Builtin(crate::assembly::BuiltinSource::Trivial)
                     || (fr.tstate.prefer_alias_bounds
-                        && fr.cand.source == Source::AliasBound { self_bounds: true }))
+                        && fr.cand.source == Source::AliasBound { self_bounds: true })
+                    || (fr.cand.source == Source::ParamEnv { global: false } && !alias_bound_blocks_env))
             {
                 fr.impls_done = true;
                 fr.phase = Phase::Merge;
