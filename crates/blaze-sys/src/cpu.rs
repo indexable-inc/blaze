@@ -437,8 +437,8 @@ mod x86 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
     /// CPUID's leaves 1 and 7, and XCR0 where OSXSAVE is set.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::noalloc(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never allocates")]
+    #[blaze::nopanic(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never panics")]
     pub(super) fn cpuid() -> Cpuid {
         // SAFETY: CPUID exists on every x86-64 CPU, and leaf 0 says the highest leaf; leaf 7 is
         // read only at or below it. (`allow`: newer `core`s mark CPUID safe.)
