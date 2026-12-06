@@ -29,6 +29,80 @@ impl IndexSpace {
         }
     }
 
+    /// Lossless bridge from legacy [`IndexSpace`] into Finch's 8-Looplet algebra ([`LoopletNode`]).
+    ///
+    /// - `Dense { len }` -> contiguous unit-stride [`LoopletKind::Lookup`] over `[0, len)`.
+    /// - `Ragged { rows, max_row_len }` -> sequential [`LoopletKind::Stepper`] with row-stride hint.
+    /// - `Sparse { rows, nnz }` -> galloping [`LoopletKind::Jumper`] with average gap stride hint.
+    #[inline]
+    pub const fn to_looplet(self) -> LoopletNode {
+        match self {
+            Self::Dense { len } => LoopletNode {
+                lo: 0,
+                hi: len,
+                kind: LoopletKind::Lookup { buf_slot: 0, stride: 1, offset: 0 },
+            },
+            Self::Ragged { rows, max_row_len } => {
+                let bound = rows.saturating_mul(max_row_len);
+                let stride_hint = if max_row_len == 0 { 1 } else { max_row_len };
+                LoopletNode {
+                    lo: 0,
+                    hi: bound,
+                    kind: LoopletKind::Stepper {
+                        idx_slot: 1,
+                        val_slot: 0,
+                        pos: 0,
+                        nnz: bound,
+                        stride_hint,
+                    },
+                }
+            }
+            Self::Sparse { rows, nnz } => {
+                let stride_hint = if nnz == 0 {
+                    if rows == 0 { 1 } else { rows }
+                } else {
+                    let q = rows / nnz;
+                    if q == 0 { 1 } else { q }
+                };
+                LoopletNode {
+                    lo: 0,
+                    hi: rows,
+                    kind: LoopletKind::Jumper {
+                        idx_slot: 1,
+                        val_slot: 0,
+                        pos: 0,
+                        nnz,
+                        stride_hint,
+                    },
+                }
+            }
+        }
+    }
+
+    /// Materializes a standalone [`LoopletProgram`] for this [`IndexSpace`] bound to `val_slot`
+    /// and (for ragged/sparse spaces) coordinate index slot `idx_slot`.
+    pub fn to_looplet_program<'a>(
+        self,
+        val_slot: u16,
+        idx_slot: u16,
+        alloc: Alloc<'a>,
+    ) -> LoopletProgram<'a> {
+        let mut prog = LoopletProgram::new(alloc);
+        let mut node = self.to_looplet();
+        match &mut node.kind {
+            LoopletKind::Lookup { buf_slot, .. } => *buf_slot = val_slot,
+            LoopletKind::Stepper { idx_slot: i, val_slot: v, .. }
+            | LoopletKind::Jumper { idx_slot: i, val_slot: v, .. } => {
+                *i = idx_slot;
+                *v = val_slot;
+            }
+            _ => {}
+        }
+        let root = prog.push(node);
+        prog.set_root(root);
+        prog
+    }
+
     #[inline]
     fn hash_into(self, h: &mut Hasher) {
         match self {
@@ -1415,5 +1489,834 @@ impl<'a> ComputeGraph<'a> {
                 self.tensor_bytes(initial).saturating_mul(2).saturating_mul(max_waves as u64)
             }
         }
+    }
+}
+
+// ============================================================================
+// Finch 8-Looplet Algebra (OOPSLA '25): Structured Sparse & Dense Co-Iteration
+// ============================================================================
+
+/// Maximum recursion depth for looplet simplification and co-iteration (`bounded-progress`).
+const MAX_LOOPLET_DEPTH: usize = 64;
+
+/// Dense typed handle to a [`LoopletNode`] inside a [`LoopletProgram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct LoopletId(pub u32);
+
+impl LoopletId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// The 8 canonical Finch Looplet primitives unifying dense, constant-run, piecewise, sparse,
+/// and lazily fused co-iteration loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoopletKind {
+    /// Random-access dense lookup: `in[buf_slot][offset + i * stride]`.
+    Lookup { buf_slot: u16, stride: u32, offset: u32 },
+    /// Constant run over `[lo, hi)` holding `f32::from_bits(value_bits)`.
+    Run { value_bits: u32 },
+    /// Constant/sub-looplet `body` over `[lo, hi - 1)` followed by a single tail value at `hi - 1`.
+    Spike { body: LoopletId, tail_bits: u32 },
+    /// Runtime guard dispatching to `then_branch` when `cond_slot < threshold` else `else_branch`.
+    Switch { cond_slot: u16, threshold: u32, then_branch: LoopletId, else_branch: LoopletId },
+    /// Lazy suspended elementwise expression combining child looplets during co-iteration.
+    Thunk { expr_op: ElemOp, lhs: LoopletId, rhs: Option<LoopletId> },
+    /// Contiguous two-phase partition: `first` over `[lo, split)` then `second` over `[split, hi)`.
+    Sequence { split: u32, first: LoopletId, second: LoopletId },
+    /// Sequential forward-advancing sparse cursor (`O(1)` amortized step, ideal for dense/small-gap sparsity).
+    Stepper { idx_slot: u16, val_slot: u16, pos: u32, nnz: u32, stride_hint: u32 },
+    /// Galloping / binary-search sparse cursor (`O(log gap)` seek, ideal for large-stride sparsity).
+    Jumper { idx_slot: u16, val_slot: u16, pos: u32, nnz: u32, stride_hint: u32 },
+}
+
+impl LoopletKind {
+    /// Constructs a [`LoopletKind::Run`] from an `f32`, normalizing `-0.0` to `+0.0`.
+    #[inline]
+    pub const fn run_f32(value: f32) -> Self {
+        let raw = value.to_bits();
+        let bits = if (raw & 0x7fff_ffff) == 0 { 0 } else { raw };
+        Self::Run { value_bits: bits }
+    }
+
+    /// Returns the constant `f32` value if this looplet is a [`LoopletKind::Run`].
+    #[inline]
+    pub const fn run_value(self) -> Option<f32> {
+        match self {
+            Self::Run { value_bits } => Some(f32::from_bits(value_bits)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this looplet is an algebraic zero constant run (`Run(0.0)`).
+    #[inline]
+    pub const fn is_zero_run(self) -> bool {
+        match self {
+            Self::Run { value_bits } => (value_bits & 0x7fff_ffff) == 0,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` iff this looplet is a multiplicative unit run (`Run(1.0)`).
+    #[inline]
+    pub const fn is_one_run(self) -> bool {
+        match self {
+            Self::Run { value_bits } => value_bits == 0x3f80_0000,
+            _ => false,
+        }
+    }
+
+    /// Canonical static name of this looplet primitive.
+    #[inline]
+    pub const fn kind_name(self) -> &'static str {
+        match self {
+            Self::Lookup { .. } => "Lookup",
+            Self::Run { .. } => "Run",
+            Self::Spike { .. } => "Spike",
+            Self::Switch { .. } => "Switch",
+            Self::Thunk { .. } => "Thunk",
+            Self::Sequence { .. } => "Sequence",
+            Self::Stepper { .. } => "Stepper",
+            Self::Jumper { .. } => "Jumper",
+        }
+    }
+
+    fn hash_into(self, h: &mut Hasher) {
+        match self {
+            Self::Lookup { buf_slot, stride, offset } => {
+                h.update(&[0])
+                    .update(&buf_slot.to_le_bytes())
+                    .update(&stride.to_le_bytes())
+                    .update(&offset.to_le_bytes());
+            }
+            Self::Run { value_bits } => {
+                h.update(&[1]).update(&value_bits.to_le_bytes());
+            }
+            Self::Spike { body, tail_bits } => {
+                h.update(&[2]).update(&body.0.to_le_bytes()).update(&tail_bits.to_le_bytes());
+            }
+            Self::Switch { cond_slot, threshold, then_branch, else_branch } => {
+                h.update(&[3])
+                    .update(&cond_slot.to_le_bytes())
+                    .update(&threshold.to_le_bytes())
+                    .update(&then_branch.0.to_le_bytes())
+                    .update(&else_branch.0.to_le_bytes());
+            }
+            Self::Thunk { expr_op, lhs, rhs } => {
+                h.update(&[4]);
+                expr_op.hash_into(h);
+                h.update(&lhs.0.to_le_bytes());
+                match rhs {
+                    Some(r) => {
+                        h.update(&[1]).update(&r.0.to_le_bytes());
+                    }
+                    None => {
+                        h.update(&[0]);
+                    }
+                }
+            }
+            Self::Sequence { split, first, second } => {
+                h.update(&[5])
+                    .update(&split.to_le_bytes())
+                    .update(&first.0.to_le_bytes())
+                    .update(&second.0.to_le_bytes());
+            }
+            Self::Stepper { idx_slot, val_slot, pos, nnz, stride_hint } => {
+                h.update(&[6])
+                    .update(&idx_slot.to_le_bytes())
+                    .update(&val_slot.to_le_bytes())
+                    .update(&pos.to_le_bytes())
+                    .update(&nnz.to_le_bytes())
+                    .update(&stride_hint.to_le_bytes());
+            }
+            Self::Jumper { idx_slot, val_slot, pos, nnz, stride_hint } => {
+                h.update(&[7])
+                    .update(&idx_slot.to_le_bytes())
+                    .update(&val_slot.to_le_bytes())
+                    .update(&pos.to_le_bytes())
+                    .update(&nnz.to_le_bytes())
+                    .update(&stride_hint.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// One interval-bounded looplet node `[lo, hi)` in a [`LoopletProgram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LoopletNode {
+    pub lo: u32,
+    pub hi: u32,
+    pub kind: LoopletKind,
+}
+
+impl LoopletNode {
+    /// Number of logical coordinates covered by `[lo, hi)`.
+    #[inline]
+    pub const fn len(self) -> u32 {
+        self.hi.saturating_sub(self.lo)
+    }
+
+    /// Returns `true` iff `lo >= hi`.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.lo >= self.hi
+    }
+
+    fn hash_into(self, h: &mut Hasher) {
+        h.update(&self.lo.to_le_bytes()).update(&self.hi.to_le_bytes());
+        self.kind.hash_into(h);
+    }
+}
+
+/// Algebraic simplification and co-iteration counters recorded by [`LoopletProgram`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoopletSimplifyStats {
+    /// Count of zero-annihilator collapses (`Run(0) * x -> Run(0)`, `Scale(0)(x) -> Run(0)`).
+    pub zero_collapses: u32,
+    /// Count of constant-run folds (`Run(c) + Run(d) -> Run(c + d)`, identical `Sequence`/`Spike` merges).
+    pub run_folds: u32,
+    /// Count of algebraic identity eliminations (`Run(0) + x -> x`, `Run(1) * x -> x`).
+    pub identity_eliminations: u32,
+    /// Count of empty-interval `[lo, lo)` eliminations.
+    pub empty_eliminations: u32,
+    /// Count of Finch co-iteration `Jumper + Jumper` demotions (smaller-stride `Jumper` -> `Stepper`).
+    pub jumper_demotions: u32,
+}
+
+/// Arena-backed Finch 8-Looplet IR program supporting algebraic simplification, closed-form
+/// constant-run reduction, and sparse/dense co-iteration intersection.
+#[derive(Debug)]
+pub struct LoopletProgram<'a> {
+    nodes: AVec<'a, LoopletNode>,
+    root: Option<LoopletId>,
+    stats: LoopletSimplifyStats,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> LoopletProgram<'a> {
+    /// Creates an empty [`LoopletProgram`] backed by `alloc`.
+    #[inline]
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            nodes: AVec::new_in(alloc),
+            root: None,
+            stats: LoopletSimplifyStats::default(),
+            alloc,
+        }
+    }
+
+    #[inline]
+    pub const fn allocator(&self) -> Alloc<'a> {
+        self.alloc
+    }
+
+    #[inline]
+    pub fn nodes(&self) -> &[LoopletNode] {
+        &self.nodes
+    }
+
+    #[inline]
+    pub fn node(&self, id: LoopletId) -> Option<&LoopletNode> {
+        self.nodes.get(id.index())
+    }
+
+    #[inline]
+    pub const fn root(&self) -> Option<LoopletId> {
+        self.root
+    }
+
+    #[inline]
+    pub fn set_root(&mut self, id: LoopletId) {
+        self.root = Some(id);
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> LoopletSimplifyStats {
+        self.stats
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Appends a [`LoopletNode`] and returns its [`LoopletId`].
+    #[inline]
+    pub fn push(&mut self, node: LoopletNode) -> LoopletId {
+        let id = LoopletId(self.nodes.len() as u32);
+        self.nodes.push(node);
+        id
+    }
+
+    /// Adds a dense [`LoopletKind::Lookup`] over `[lo, hi)`.
+    pub fn lookup(&mut self, lo: u32, hi: u32, buf_slot: u16, stride: u32, offset: u32) -> LoopletId {
+        self.push(LoopletNode { lo, hi, kind: LoopletKind::Lookup { buf_slot, stride, offset } })
+    }
+
+    /// Adds a constant [`LoopletKind::Run`] over `[lo, hi)`.
+    pub fn run(&mut self, lo: u32, hi: u32, value: f32) -> LoopletId {
+        self.push(LoopletNode { lo, hi, kind: LoopletKind::run_f32(value) })
+    }
+
+    /// Adds a [`LoopletKind::Spike`] (`body` over `[lo, hi - 1)` + `tail` at `hi - 1`).
+    pub fn spike(&mut self, lo: u32, hi: u32, body: LoopletId, tail: f32) -> LoopletId {
+        let raw = tail.to_bits();
+        let tail_bits = if (raw & 0x7fff_ffff) == 0 { 0 } else { raw };
+        self.push(LoopletNode { lo, hi, kind: LoopletKind::Spike { body, tail_bits } })
+    }
+
+    /// Adds a runtime conditional [`LoopletKind::Switch`] over `[lo, hi)`.
+    pub fn switch(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        cond_slot: u16,
+        threshold: u32,
+        then_branch: LoopletId,
+        else_branch: LoopletId,
+    ) -> LoopletId {
+        self.push(LoopletNode {
+            lo,
+            hi,
+            kind: LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch },
+        })
+    }
+
+    /// Adds a unary lazy [`LoopletKind::Thunk`] over `[lo, hi)`.
+    pub fn thunk_unary(&mut self, lo: u32, hi: u32, expr_op: ElemOp, lhs: LoopletId) -> LoopletId {
+        self.push(LoopletNode { lo, hi, kind: LoopletKind::Thunk { expr_op, lhs, rhs: None } })
+    }
+
+    /// Adds a binary lazy [`LoopletKind::Thunk`] over `[lo, hi)`.
+    pub fn thunk_binary(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        expr_op: ElemOp,
+        lhs: LoopletId,
+        rhs: LoopletId,
+    ) -> LoopletId {
+        self.push(LoopletNode { lo, hi, kind: LoopletKind::Thunk { expr_op, lhs, rhs: Some(rhs) } })
+    }
+
+    /// Adds a contiguous two-phase [`LoopletKind::Sequence`] split at `split`.
+    pub fn sequence(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        split: u32,
+        first: LoopletId,
+        second: LoopletId,
+    ) -> LoopletId {
+        self.push(LoopletNode { lo, hi, kind: LoopletKind::Sequence { split, first, second } })
+    }
+
+    /// Adds a sequential sparse [`LoopletKind::Stepper`] over `[lo, hi)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stepper(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        idx_slot: u16,
+        val_slot: u16,
+        pos: u32,
+        nnz: u32,
+        stride_hint: u32,
+    ) -> LoopletId {
+        self.push(LoopletNode {
+            lo,
+            hi,
+            kind: LoopletKind::Stepper {
+                idx_slot,
+                val_slot,
+                pos,
+                nnz,
+                stride_hint: stride_hint.max(1),
+            },
+        })
+    }
+
+    /// Adds a galloping sparse [`LoopletKind::Jumper`] over `[lo, hi)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn jumper(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        idx_slot: u16,
+        val_slot: u16,
+        pos: u32,
+        nnz: u32,
+        stride_hint: u32,
+    ) -> LoopletId {
+        self.push(LoopletNode {
+            lo,
+            hi,
+            kind: LoopletKind::Jumper {
+                idx_slot,
+                val_slot,
+                pos,
+                nnz,
+                stride_hint: stride_hint.max(1),
+            },
+        })
+    }
+
+    /// Simplifies the program's root node (if set) and updates `self.root` to the canonical result.
+    pub fn simplify_root(&mut self) -> Option<LoopletId> {
+        let root = self.root?;
+        let simplified = self.simplify(root);
+        self.root = Some(simplified);
+        Some(simplified)
+    }
+
+    /// Algebraically simplifies `id` using Finch rewrite laws:
+    /// - Empty interval `[lo, hi)` (`lo >= hi`) -> `Run(0.0)`
+    /// - Zero-collapse: `Run(0) * x -> Run(0)`, `x * Run(0) -> Run(0)`, `Scale(0)(x) -> Run(0)`
+    /// - Constant folding: `Run(c) + Run(d) -> Run(c + d)`, `Run(c) - Run(d) -> Run(c - d)`,
+    ///   `Run(c) * Run(d) -> Run(c * d)`, `Scale(s)(Run(c)) -> Run(c * s)`
+    /// - Algebraic identities: `Run(0) + x -> x`, `x + Run(0) -> x`, `x - Run(0) -> x`,
+    ///   `Run(1) * x -> x`, `x * Run(1) -> x`, `Scale(1)(x) -> x`
+    /// - Piecewise merges: identical adjacent `Sequence(Run(c), Run(c)) -> Run(c)`,
+    ///   degenerate `Spike(Run(c), c) -> Run(c)`, empty-half `Sequence` collapse.
+    pub fn simplify(&mut self, id: LoopletId) -> LoopletId {
+        self.simplify_depth(id, 0)
+    }
+
+    fn simplify_depth(&mut self, id: LoopletId, depth: usize) -> LoopletId {
+        if depth >= MAX_LOOPLET_DEPTH {
+            return id;
+        }
+        let Some(node) = self.nodes.get(id.index()).copied() else {
+            return id;
+        };
+        if node.lo >= node.hi {
+            if !node.kind.is_zero_run() {
+                self.stats.empty_eliminations += 1;
+                return self.run(node.lo, node.lo, 0.0);
+            }
+            return id;
+        }
+
+        match node.kind {
+            LoopletKind::Lookup { .. }
+            | LoopletKind::Run { .. }
+            | LoopletKind::Stepper { .. }
+            | LoopletKind::Jumper { .. } => id,
+
+            LoopletKind::Spike { body, tail_bits } => {
+                let tail = f32::from_bits(tail_bits);
+                if node.hi == node.lo.saturating_add(1) {
+                    self.stats.run_folds += 1;
+                    return self.run(node.lo, node.hi, tail);
+                }
+                let s_body = self.simplify_depth(body, depth + 1);
+                if let Some(bn) = self.nodes.get(s_body.index()).copied()
+                    && let Some(c) = bn.kind.run_value()
+                    && c.to_bits() == tail_bits
+                {
+                    self.stats.run_folds += 1;
+                    return self.run(node.lo, node.hi, c);
+                }
+                if s_body != body {
+                    return self.spike(node.lo, node.hi, s_body, tail);
+                }
+                id
+            }
+
+            LoopletKind::Sequence { split, first, second } => {
+                if split <= node.lo {
+                    self.stats.empty_eliminations += 1;
+                    return self.simplify_depth(second, depth + 1);
+                }
+                if split >= node.hi {
+                    self.stats.empty_eliminations += 1;
+                    return self.simplify_depth(first, depth + 1);
+                }
+                let sf = self.simplify_depth(first, depth + 1);
+                let ss = self.simplify_depth(second, depth + 1);
+                if let (Some(fn_), Some(sn_)) =
+                    (self.nodes.get(sf.index()).copied(), self.nodes.get(ss.index()).copied())
+                    && let (Some(cf), Some(cs)) = (fn_.kind.run_value(), sn_.kind.run_value())
+                    && cf.to_bits() == cs.to_bits()
+                {
+                    self.stats.run_folds += 1;
+                    return self.run(node.lo, node.hi, cf);
+                }
+                if sf != first || ss != second {
+                    return self.sequence(node.lo, node.hi, split, sf, ss);
+                }
+                id
+            }
+
+            LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch } => {
+                let st = self.simplify_depth(then_branch, depth + 1);
+                let se = self.simplify_depth(else_branch, depth + 1);
+                if st == se {
+                    self.stats.identity_eliminations += 1;
+                    return st;
+                }
+                if let (Some(tn), Some(en)) =
+                    (self.nodes.get(st.index()).copied(), self.nodes.get(se.index()).copied())
+                    && let (Some(ct), Some(ce)) = (tn.kind.run_value(), en.kind.run_value())
+                    && ct.to_bits() == ce.to_bits()
+                {
+                    self.stats.run_folds += 1;
+                    return self.run(node.lo, node.hi, ct);
+                }
+                if st != then_branch || se != else_branch {
+                    return self.switch(node.lo, node.hi, cond_slot, threshold, st, se);
+                }
+                id
+            }
+
+            LoopletKind::Thunk { expr_op, lhs, rhs } => {
+                let sl = self.simplify_depth(lhs, depth + 1);
+                let sr = rhs.map(|r| self.simplify_depth(r, depth + 1));
+                let l_node = self.nodes.get(sl.index()).copied();
+                let r_node = sr.and_then(|r| self.nodes.get(r.index()).copied());
+
+                match expr_op {
+                    ElemOp::Mul => {
+                        let r_id = sr.unwrap_or(sl);
+                        let r_kind = r_node.map(|n| n.kind).or_else(|| l_node.map(|n| n.kind));
+                        let l_kind = l_node.map(|n| n.kind);
+                        if l_kind.is_some_and(LoopletKind::is_zero_run)
+                            || r_kind.is_some_and(LoopletKind::is_zero_run)
+                        {
+                            self.stats.zero_collapses += 1;
+                            return self.run(node.lo, node.hi, 0.0);
+                        }
+                        if let (Some(lc), Some(rc)) =
+                            (l_kind.and_then(LoopletKind::run_value), r_kind.and_then(LoopletKind::run_value))
+                        {
+                            self.stats.run_folds += 1;
+                            return self.run(node.lo, node.hi, lc * rc);
+                        }
+                        if l_kind.is_some_and(LoopletKind::is_one_run) {
+                            self.stats.identity_eliminations += 1;
+                            return r_id;
+                        }
+                        if r_kind.is_some_and(LoopletKind::is_one_run) {
+                            self.stats.identity_eliminations += 1;
+                            return sl;
+                        }
+                    }
+                    ElemOp::Add => {
+                        let r_id = sr.unwrap_or(sl);
+                        let l_kind = l_node.map(|n| n.kind);
+                        let r_kind = r_node.map(|n| n.kind).or(l_kind);
+                        if let (Some(lc), Some(rc)) =
+                            (l_kind.and_then(LoopletKind::run_value), r_kind.and_then(LoopletKind::run_value))
+                        {
+                            self.stats.run_folds += 1;
+                            return self.run(node.lo, node.hi, lc + rc);
+                        }
+                        if l_kind.is_some_and(LoopletKind::is_zero_run) {
+                            self.stats.identity_eliminations += 1;
+                            return r_id;
+                        }
+                        if r_kind.is_some_and(LoopletKind::is_zero_run) {
+                            self.stats.identity_eliminations += 1;
+                            return sl;
+                        }
+                    }
+                    ElemOp::Sub => {
+                        let l_kind = l_node.map(|n| n.kind);
+                        let r_kind = r_node.map(|n| n.kind).or(l_kind);
+                        if let (Some(lc), Some(rc)) =
+                            (l_kind.and_then(LoopletKind::run_value), r_kind.and_then(LoopletKind::run_value))
+                        {
+                            self.stats.run_folds += 1;
+                            return self.run(node.lo, node.hi, lc - rc);
+                        }
+                        if r_kind.is_some_and(LoopletKind::is_zero_run) {
+                            self.stats.identity_eliminations += 1;
+                            return sl;
+                        }
+                    }
+                    ElemOp::Scale(bits) => {
+                        if (bits & 0x7fff_ffff) == 0 {
+                            self.stats.zero_collapses += 1;
+                            return self.run(node.lo, node.hi, 0.0);
+                        }
+                        if bits == 0x3f80_0000 {
+                            self.stats.identity_eliminations += 1;
+                            return sl;
+                        }
+                        if let Some(lc) = l_node.and_then(|n| n.kind.run_value()) {
+                            self.stats.run_folds += 1;
+                            return self.run(node.lo, node.hi, lc * f32::from_bits(bits));
+                        }
+                    }
+                    ElemOp::Cast => {
+                        if let Some(lc) = l_node.and_then(|n| n.kind.run_value()) {
+                            self.stats.run_folds += 1;
+                            return self.run(node.lo, node.hi, lc);
+                        }
+                    }
+                    ElemOp::Exp | ElemOp::NegInfMask => {}
+                }
+
+                if sl != lhs || sr != rhs {
+                    return self.push(LoopletNode {
+                        lo: node.lo,
+                        hi: node.hi,
+                        kind: LoopletKind::Thunk { expr_op, lhs: sl, rhs: sr },
+                    });
+                }
+                id
+            }
+        }
+    }
+
+    /// Closed-form algebraic summation over `[lo, hi)`:
+    /// - `sum_{lo..hi} Run(c) -> Some(c * (hi - lo))`
+    /// - `sum_{lo..hi} Spike(body, tail) -> Some(sum_{lo..hi-1}(body) + tail)`
+    /// - `sum_{lo..hi} Sequence(first, second) -> Some(sum(first) + sum(second))`
+    ///
+    /// Returns `None` if the looplet depends on runtime memory (`Lookup`, `Stepper`, `Jumper`, `Switch`).
+    pub fn reduce_sum(&mut self, id: LoopletId) -> Option<f32> {
+        let simplified = self.simplify(id);
+        self.reduce_sum_depth(simplified, 0)
+    }
+
+    fn reduce_sum_depth(&self, id: LoopletId, depth: usize) -> Option<f32> {
+        if depth >= MAX_LOOPLET_DEPTH {
+            return None;
+        }
+        let node = *self.nodes.get(id.index())?;
+        if node.lo >= node.hi {
+            return Some(0.0);
+        }
+        match node.kind {
+            LoopletKind::Run { value_bits } => {
+                let count = node.hi.saturating_sub(node.lo) as f32;
+                Some(f32::from_bits(value_bits) * count)
+            }
+            LoopletKind::Spike { body, tail_bits } => {
+                let tail = f32::from_bits(tail_bits);
+                if node.hi == node.lo.saturating_add(1) {
+                    return Some(tail);
+                }
+                let body_node = *self.nodes.get(body.index())?;
+                let body_sum = if let Some(c) = body_node.kind.run_value() {
+                    let body_len = node.hi.saturating_sub(node.lo).saturating_sub(1) as f32;
+                    c * body_len
+                } else {
+                    self.reduce_sum_depth(body, depth + 1)?
+                };
+                Some(body_sum + tail)
+            }
+            LoopletKind::Sequence { first, second, .. } => {
+                let s1 = self.reduce_sum_depth(first, depth + 1)?;
+                let s2 = self.reduce_sum_depth(second, depth + 1)?;
+                Some(s1 + s2)
+            }
+            LoopletKind::Lookup { .. }
+            | LoopletKind::Switch { .. }
+            | LoopletKind::Thunk { .. }
+            | LoopletKind::Stepper { .. }
+            | LoopletKind::Jumper { .. } => None,
+        }
+    }
+
+    /// Finch co-iteration combining two looplets `a` and `b` under `combine_op` (intersection for
+    /// [`ElemOp::Mul`], union for [`ElemOp::Add`]/[`ElemOp::Sub`]):
+    /// - Enforces algebraic zero-collapse (`Run(0) * x -> Run(0)`) and run folding.
+    /// - Splits [`LoopletKind::Sequence`] and [`LoopletKind::Spike`] boundaries cleanly.
+    /// - **Jumper-Demotion Rule (OOPSLA '25):** when co-iterating two [`LoopletKind::Jumper`]
+    ///   looplets, demotes the smaller-stride (denser) `Jumper` to a [`LoopletKind::Stepper`]
+    ///   while keeping the larger-stride (sparser) `Jumper` as the galloping leader!
+    pub fn coiterate(&mut self, a: LoopletId, b: LoopletId, combine_op: ElemOp) -> LoopletId {
+        self.coiterate_depth(a, b, combine_op, 0)
+    }
+
+    fn coiterate_depth(
+        &mut self,
+        a: LoopletId,
+        b: LoopletId,
+        combine_op: ElemOp,
+        depth: usize,
+    ) -> LoopletId {
+        let sa = self.simplify(a);
+        let sb = self.simplify(b);
+        let (Some(na), Some(nb)) =
+            (self.nodes.get(sa.index()).copied(), self.nodes.get(sb.index()).copied())
+        else {
+            return sa;
+        };
+
+        let lo = na.lo.max(nb.lo);
+        let hi = na.hi.min(nb.hi);
+        if lo >= hi {
+            self.stats.empty_eliminations += 1;
+            return self.run(lo, lo, 0.0);
+        }
+
+        // Fast algebraic short-circuits before structural splitting.
+        if combine_op == ElemOp::Mul
+            && (na.kind.is_zero_run() || nb.kind.is_zero_run())
+        {
+            self.stats.zero_collapses += 1;
+            return self.run(lo, hi, 0.0);
+        }
+        if let (Some(ca), Some(cb)) = (na.kind.run_value(), nb.kind.run_value()) {
+            let folded = match combine_op {
+                ElemOp::Add => Some(ca + cb),
+                ElemOp::Sub => Some(ca - cb),
+                ElemOp::Mul => Some(ca * cb),
+                _ => None,
+            };
+            if let Some(val) = folded {
+                self.stats.run_folds += 1;
+                return self.run(lo, hi, val);
+            }
+        }
+        if combine_op == ElemOp::Add {
+            if na.kind.is_zero_run() {
+                self.stats.identity_eliminations += 1;
+                return self.clamp_interval(sb, lo, hi);
+            }
+            if nb.kind.is_zero_run() {
+                self.stats.identity_eliminations += 1;
+                return self.clamp_interval(sa, lo, hi);
+            }
+        }
+
+        if depth < MAX_LOOPLET_DEPTH {
+            // Split Sequence boundaries to expose per-phase zero-runs and constant folds.
+            if let LoopletKind::Sequence { split, first, second } = na.kind
+                && split > lo
+                && split < hi
+            {
+                let b_left = self.clamp_interval(sb, lo, split);
+                let b_right = self.clamp_interval(sb, split, hi);
+                let left = self.coiterate_depth(first, b_left, combine_op, depth + 1);
+                let right = self.coiterate_depth(second, b_right, combine_op, depth + 1);
+                let seq = self.sequence(lo, hi, split, left, right);
+                return self.simplify(seq);
+            }
+            if let LoopletKind::Sequence { split, first, second } = nb.kind
+                && split > lo
+                && split < hi
+            {
+                let a_left = self.clamp_interval(sa, lo, split);
+                let a_right = self.clamp_interval(sa, split, hi);
+                let left = self.coiterate_depth(a_left, first, combine_op, depth + 1);
+                let right = self.coiterate_depth(a_right, second, combine_op, depth + 1);
+                let seq = self.sequence(lo, hi, split, left, right);
+                return self.simplify(seq);
+            }
+
+            // Split Spike at `hi - 1` so body-vs-body simplifies without a branch in the hot loop.
+            if let LoopletKind::Spike { body, tail_bits } = na.kind
+                && hi > lo.saturating_add(1)
+            {
+                let split = hi - 1;
+                let b_body = self.clamp_interval(sb, lo, split);
+                let b_tail = self.clamp_interval(sb, split, hi);
+                let a_tail = self.run(split, hi, f32::from_bits(tail_bits));
+                let left = self.coiterate_depth(body, b_body, combine_op, depth + 1);
+                let right = self.coiterate_depth(a_tail, b_tail, combine_op, depth + 1);
+                let seq = self.sequence(lo, hi, split, left, right);
+                return self.simplify(seq);
+            }
+        }
+
+        // Finch OOPSLA '25 Jumper-Demotion Rule:
+        // Two simultaneous Jumpers demote the smaller-stride (denser) one to a Stepper so the
+        // larger-stride (sparser) Jumper leads galloping seeks without ping-ponging.
+        if let (
+            LoopletKind::Jumper {
+                idx_slot: a_idx,
+                val_slot: a_val,
+                pos: a_pos,
+                nnz: a_nnz,
+                stride_hint: a_stride,
+            },
+            LoopletKind::Jumper {
+                idx_slot: b_idx,
+                val_slot: b_val,
+                pos: b_pos,
+                nnz: b_nnz,
+                stride_hint: b_stride,
+            },
+        ) = (na.kind, nb.kind)
+        {
+            self.stats.jumper_demotions += 1;
+            let (lhs_id, rhs_id) = if a_stride <= b_stride {
+                let demoted_a = self.stepper(lo, hi, a_idx, a_val, a_pos, a_nnz, a_stride);
+                let kept_b = self.jumper(lo, hi, b_idx, b_val, b_pos, b_nnz, b_stride);
+                (demoted_a, kept_b)
+            } else {
+                let kept_a = self.jumper(lo, hi, a_idx, a_val, a_pos, a_nnz, a_stride);
+                let demoted_b = self.stepper(lo, hi, b_idx, b_val, b_pos, b_nnz, b_stride);
+                (kept_a, demoted_b)
+            };
+            return self.thunk_binary(lo, hi, combine_op, lhs_id, rhs_id);
+        }
+
+        let thunk = self.thunk_binary(lo, hi, combine_op, sa, sb);
+        self.simplify(thunk)
+    }
+
+    fn clamp_interval(&mut self, id: LoopletId, lo: u32, hi: u32) -> LoopletId {
+        let Some(node) = self.nodes.get(id.index()).copied() else {
+            return id;
+        };
+        if node.lo == lo && node.hi == hi {
+            return id;
+        }
+        self.push(LoopletNode { lo, hi, kind: node.kind })
+    }
+
+    /// Returns the number of input buffer pointer slots referenced across all nodes (`max_slot + 1`).
+    pub fn input_slot_count(&self) -> usize {
+        let mut count = 0usize;
+        for node in self.nodes.iter() {
+            match node.kind {
+                LoopletKind::Lookup { buf_slot, .. } => {
+                    count = count.max(usize::from(buf_slot) + 1);
+                }
+                LoopletKind::Switch { cond_slot, .. } => {
+                    count = count.max(usize::from(cond_slot) + 1);
+                }
+                LoopletKind::Stepper { idx_slot, val_slot, .. }
+                | LoopletKind::Jumper { idx_slot, val_slot, .. } => {
+                    count = count.max(usize::from(idx_slot) + 1).max(usize::from(val_slot) + 1);
+                }
+                LoopletKind::Run { .. }
+                | LoopletKind::Spike { .. }
+                | LoopletKind::Thunk { .. }
+                | LoopletKind::Sequence { .. } => {}
+            }
+        }
+        count
+    }
+
+    /// Deterministic BLAKE3 [`ContentId`] over this [`LoopletProgram`].
+    pub fn content_id(&self) -> ContentId {
+        let mut h = Hasher::new("blaze cir looplet 1");
+        h.update(&(self.nodes.len() as u32).to_le_bytes());
+        for &node in self.nodes.iter() {
+            node.hash_into(&mut h);
+        }
+        match self.root {
+            Some(r) => {
+                h.update(&[1]).update(&r.0.to_le_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        h.finish()
     }
 }
