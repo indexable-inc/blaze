@@ -36,6 +36,7 @@ use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
 use crate::error::ExportError;
@@ -56,6 +57,15 @@ const STUB_LDR_X16: u32 = 0xF940_0210;
 const STUB_LEN: u64 = 16;
 /// Sentinel indicating an import needs no direct-branch PLT stub.
 const NO_STUB: u64 = u64::MAX;
+/// AArch64 `b` / `bl` signed 26-bit word-offset reach (`±128 MiB`).
+const A64_BRANCH26_REACH: u64 = 1 << 27;
+/// Target maximum byte span per function chunk between AArch64 veneer islands (`64 MiB`), keeping
+/// every normal call site well inside `±128 MiB` even after island growth.
+const A64_VENEER_CHUNK_BYTES: u64 = 64 << 20;
+/// Size of one AArch64 range-extension veneer (`adrp x16; add x16; br x16; nop`), 16-byte aligned.
+const VENEER_LEN: u64 = 16;
+/// Base `add x16, x16, #0` instruction for AArch64 range-extension veneers.
+const VENEER_ADD_X16: u32 = 0x9100_0210;
 
 /// The image may not reach past 4 GiB: `adrp` reaches ±4 GiB and a chained fixup's target is
 /// 36 bits; one bound for both keeps every encoding exact.
@@ -236,6 +246,9 @@ pub struct Laid<'a, 'r> {
     pub has_tls: bool,
     /// Number of Rust thread-local statics (`Space::Tls`) laid out in `DESC.vars`.
     pub tls_count: u32,
+    /// Number of synthesized 16-byte AArch64 `> 128 MiB` range-extension veneers emitted in
+    /// `__text` (`0` when `.text <= 128 MiB` or on x86-64).
+    pub veneers: u32,
 }
 
 impl Laid<'_, '_> {
@@ -420,6 +433,13 @@ fn x64_disp32(pc: u64, to: u64, addend: i64, symbol: Symbol) -> Result<u32, Expo
         .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "x86-64 pc32 (±2 GiB)" }))
 }
 
+/// Returns `true` iff an AArch64 `b` or `bl` at `pc` directly reaches `to` (`±128 MiB`, 4-byte aligned).
+#[inline]
+fn branch_in_reach(pc: u64, to: u64) -> bool {
+    let delta = i128::from(to) - i128::from(pc);
+    delta % 4 == 0 && (-(1i128 << 27)..(1i128 << 27)).contains(&delta)
+}
+
 /// `inst`, an AArch64 `b` or `bl` at `pc`, made to reach `to`.
 fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportError> {
     let delta = i128::from(to) - i128::from(pc);
@@ -430,6 +450,58 @@ fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportErro
         .map(i32::cast_unsigned)
         .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }))?;
     Ok((inst & 0xFC00_0000) | (shifted & 0x03FF_FFFF))
+}
+
+/// One synthesized 16-byte AArch64 range-extension veneer (`adrp x16; add x16; br x16; nop`)
+/// placed inside a veneer island in `__text`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PlacedVeneer {
+    /// Image offset of the 16-byte veneer inside `__text` (16-byte aligned).
+    pub(crate) at: u64,
+    /// Destination image offset (`Space::Func` + addend, `OWN_CODE` + addend, or PLT stub).
+    pub(crate) target_addr: u64,
+    /// Target symbol used to name any `adrp` out-of-reach diagnostic.
+    pub(crate) symbol: Symbol,
+}
+
+/// Finds a synthesized veneer in `veneers` (sorted ascending by `(target_addr, at)`) targeting
+/// `target_addr` within `±128 MiB` `Branch26` reach of `pc`, choosing the nearest reachable one.
+#[inline]
+fn find_veneer(veneers: &[PlacedVeneer], pc: u64, target_addr: u64) -> Option<u64> {
+    if veneers.is_empty() {
+        return None;
+    }
+    let start = veneers.partition_point(|v| v.target_addr < target_addr);
+    let mut best: Option<(u64, u64)> = None;
+    for v in veneers.get(start..)? {
+        if v.target_addr != target_addr {
+            break;
+        }
+        if branch_in_reach(pc, v.at) {
+            let dist = v.at.abs_diff(pc);
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, v.at));
+            }
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
+/// Counts how many members in `members` share an identical [`StencilDigest`] with an earlier
+/// member (`members.len() - unique_stencils`), recognizing identical-stencil generic
+/// monomorphizations whose `.text` differs only in external symbol bindings.
+pub fn count_shared_stencils(members: &[Member<'_>], alloc: Alloc<'_>) -> usize {
+    if members.len() < 2 {
+        return 0;
+    }
+    let mut digests: AVec<'_, StencilDigest> = Vec::with_capacity_in(members.len(), alloc);
+    for m in members {
+        digests.push(stencil_digest(m.record));
+    }
+    digests.sort_unstable();
+    let total = digests.len();
+    digests.dedup();
+    total.saturating_sub(digests.len())
 }
 
 impl Member<'_> {
@@ -1294,6 +1366,11 @@ impl FastIndicesView<'_> {
     }
 
     #[inline]
+    fn member_of(self, symbol: Symbol) -> Option<usize> {
+        Self::lookup_sym(self.sym_to_member, symbol)
+    }
+
+    #[inline]
     fn import_of(self, symbol: Symbol) -> Option<usize> {
         Self::lookup_sym(self.import_to_idx, symbol)
     }
@@ -1555,6 +1632,7 @@ impl<'a, 'r> ConstAndData<'a, 'r> {
             native_inits_at,
             has_tls,
             tls_count,
+            veneers: 0,
         };
         let tables = TextEmitTables {
             relro_at,
@@ -3316,6 +3394,7 @@ pub(crate) struct TextEmitPlan<'a> {
     total_text_len: usize,
     is_x86_64: bool,
     stub_at: AVec<'a, u64>,
+    veneers: AVec<'a, PlacedVeneer>,
     indices: FastIndices<'a>,
 }
 
@@ -3352,6 +3431,7 @@ impl<'a> TextEmitPlan<'a> {
         let tls_desc = self.tls_desc;
         let got_at = self.got_at;
         let stub_at_slice = self.stub_at.as_slice();
+        let veneers_slice = self.veneers.as_slice();
         let indices_view = self.indices.view();
         let is_x86_64 = self.is_x86_64;
         let fns_text_len = self.fns_text_len;
@@ -3482,7 +3562,14 @@ impl<'a> TextEmitPlan<'a> {
                                         }
                                     },
                                 };
-                                write32(slice, x, branch(inst, pc, to, symbol)?);
+                                let branch_to = if branch_in_reach(pc, to) {
+                                    to
+                                } else if let Some(veneer_at) = find_veneer(veneers_slice, pc, to) {
+                                    veneer_at
+                                } else {
+                                    to
+                                };
+                                write32(slice, x, branch(inst, pc, branch_to, symbol)?);
                             }
                             RelocKind::Page21 => {
                                 let inst = expect(slice, x, ADRP, symbol, "adrp")?;
@@ -3685,6 +3772,15 @@ impl<'a> TextEmitPlan<'a> {
             }
         }
 
+        // Write synthesized AArch64 `> 128 MiB` range-extension veneers (`adrp x16; add x16; br x16; nop`).
+        for v in self.veneers.iter() {
+            let x = v.at - self.text_at;
+            write32(text, x, adrp(STUB_ADRP_X16, v.at, v.target_addr, v.symbol)?);
+            write32(text, x + 4, add_lo12(VENEER_ADD_X16, v.target_addr));
+            write32(text, x + 8, BR_X16);
+            write32(text, x + 12, NOP);
+        }
+
         // Write direct-branch PLT stubs in the tail of `text`.
         for k in 0..imports.len() {
             let at = self.stub_at[k];
@@ -3711,6 +3807,254 @@ impl<'a> TextEmitPlan<'a> {
         }
         Ok(())
     }
+}
+
+/// Canonical, input-order-invariant key for deduplicating veneers inside an AArch64 veneer island.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct VeneerKey {
+    is_import: bool,
+    symbol: Symbol,
+    addend: i64,
+}
+
+#[derive(Clone, Copy)]
+struct IslandVeneer {
+    key: VeneerKey,
+    target_idx: u32,
+    at: u64,
+}
+
+/// Inserts chunked 16-byte AArch64 range-extension veneer islands (`<= 64 MiB` chunks, with a
+/// leading island slot before chunk 0 and a trailing island slot after every chunk) whenever
+/// `.text >= 128 MiB` and any `Branch26` target exceeds `±128 MiB`, converging function, island,
+/// and PLT stub addresses to a deterministic fixed point (Rule 25).
+fn plan_a64_veneers<'a>(
+    members: &[Member<'_>],
+    order: &[u32],
+    rep: &[u32],
+    unique_placed: &mut [(u32, usize)],
+    home: &mut [u64],
+    placed: &mut [Placed],
+    stub_at: &mut [u64],
+    imports: &[Import<'_>],
+    indices_view: FastIndicesView<'_>,
+    text_at: u64,
+    veneers_out: &mut AVec<'a, PlacedVeneer>,
+    alloc: Alloc<'a>,
+) -> Result<u64, ExportError> {
+    let u_len = unique_placed.len();
+    if u_len == 0 {
+        return Ok(0);
+    }
+
+    // Map every member index to its canonical ICF representative's symbol so folded aliases share
+    // one deduplicated veneer per island.
+    let mut rep_sym: AVec<'_, Symbol> = Vec::from_elem_in(Symbol([0; 32]), members.len(), alloc);
+    for (pos, &i) in order.iter().enumerate() {
+        let r = to_idx(rep[pos]);
+        rep_sym[to_idx(i)] = members[to_idx(order[r])].symbol;
+    }
+
+    // Partition `unique_placed` into chunks of at most `A64_VENEER_CHUNK_BYTES` (`64 MiB`),
+    // closing a chunk immediately before any function that would overflow the budget (including
+    // oversized `> 64 MiB` single functions so islands sit both immediately before and after them).
+    let mut chunk_ranges: AVec<'_, (usize, usize)> = Vec::new_in(alloc);
+    let mut chunk_start = 0usize;
+    let mut chunk_bytes = 0u64;
+    for u_idx in 0..u_len {
+        let member_idx = to_idx(unique_placed[u_idx].0);
+        let code_len = u64::try_from(members[member_idx].record.code().len()).unwrap_or(u64::MAX);
+        let aligned_len = up(code_len, CODE_ALIGN_BYTES);
+        if chunk_bytes > 0 && chunk_bytes.saturating_add(aligned_len) > A64_VENEER_CHUNK_BYTES {
+            chunk_ranges.push((chunk_start, u_idx));
+            chunk_start = u_idx;
+            chunk_bytes = aligned_len;
+        } else {
+            chunk_bytes = chunk_bytes.saturating_add(aligned_len);
+        }
+    }
+    chunk_ranges.push((chunk_start, u_len));
+
+    let num_islands = chunk_ranges.len().saturating_add(1);
+    let mut island_at: AVec<'_, u64> = Vec::from_elem_in(0u64, num_islands, alloc);
+    let mut island_count: AVec<'_, usize> = Vec::from_elem_in(0usize, num_islands, alloc);
+    let mut entries: AVec<'_, (usize, IslandVeneer)> = Vec::new_in(alloc);
+    let mut final_cursor = 0u64;
+
+    const MAX_VENEER_PASSES: usize = 16;
+    for _pass in 0..MAX_VENEER_PASSES {
+        island_count.fill(0);
+        for &(isl, _) in entries.iter() {
+            if let Some(slot) = island_count.get_mut(isl) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+
+        let mut cursor = 0u64;
+        if island_count[0] > 0 {
+            let aligned = up(text_at + cursor, VENEER_LEN) - text_at;
+            island_at[0] = text_at + aligned;
+            cursor = aligned + u64::try_from(island_count[0]).unwrap_or(u64::MAX).saturating_mul(VENEER_LEN);
+        } else {
+            island_at[0] = up(text_at + cursor, VENEER_LEN);
+        }
+
+        for (c, &(u_start, u_end)) in chunk_ranges.iter().enumerate() {
+            for item in &mut unique_placed[u_start..u_end] {
+                let member_idx = item.0;
+                let code_len = u64::try_from(members[to_idx(member_idx)].record.code().len()).unwrap_or(u64::MAX);
+                let aligned = up(text_at + cursor, CODE_ALIGN_BYTES) - text_at;
+                let at = text_at + aligned;
+                let aligned_usize = usize::try_from(aligned)
+                    .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
+                *item = (member_idx, aligned_usize);
+                home[to_idx(member_idx)] = at;
+                cursor = aligned + code_len;
+            }
+            let isl = c + 1;
+            if island_count[isl] > 0 {
+                let aligned = up(text_at + cursor, VENEER_LEN) - text_at;
+                island_at[isl] = text_at + aligned;
+                cursor = aligned + u64::try_from(island_count[isl]).unwrap_or(u64::MAX).saturating_mul(VENEER_LEN);
+            } else {
+                island_at[isl] = up(text_at + cursor, VENEER_LEN);
+            }
+        }
+
+        for (pos, &i) in order.iter().enumerate() {
+            let r = to_idx(rep[pos]);
+            let at = home[to_idx(order[r])];
+            home[to_idx(i)] = at;
+            placed[pos].at = at;
+        }
+
+        for slot in stub_at.iter_mut() {
+            if *slot == NO_STUB {
+                continue;
+            }
+            let aligned = up(text_at + cursor, STUB_LEN) - text_at;
+            *slot = text_at + aligned;
+            cursor = aligned + STUB_LEN;
+        }
+
+        let mut cur_isl = usize::MAX;
+        let mut slot_in_isl = 0u64;
+        for &mut (isl, ref mut ev) in entries.iter_mut() {
+            if isl != cur_isl {
+                cur_isl = isl;
+                slot_in_isl = 0;
+            }
+            ev.at = island_at[isl] + slot_in_isl.saturating_mul(VENEER_LEN);
+            slot_in_isl = slot_in_isl.saturating_add(1);
+        }
+
+        let old_len = entries.len();
+        let mut added = false;
+        for (c, &(u_start, u_end)) in chunk_ranges.iter().enumerate() {
+            let own_trailing_isl = c + 1;
+            for &(i, _) in &unique_placed[u_start..u_end] {
+                let m = &members[to_idx(i)];
+                let r = m.record;
+                let at_home = home[to_idx(i)];
+                for k in 0..r.relocs() {
+                    let reloc = r.reloc(k);
+                    if reloc.kind != RelocKind::Branch26 || reloc.in_relro || in_poll(&r, reloc.at) {
+                        continue;
+                    }
+                    let pc = at_home + u64::from(reloc.at);
+                    let Some((to, key, target_idx)) = (match named(&r, reloc.target) {
+                        None if reloc.target == OWN_CODE => {
+                            let to = at_home.wrapping_add_signed(reloc.addend);
+                            Some((
+                                to,
+                                VeneerKey { is_import: false, symbol: rep_sym[to_idx(i)], addend: reloc.addend },
+                                i,
+                            ))
+                        }
+                        None => None,
+                        Some(t) => match t.space {
+                            Space::Func => indices_view.member_of(t.symbol).map(|target_m| {
+                                let to = home[target_m].wrapping_add_signed(reloc.addend);
+                                (
+                                    to,
+                                    VeneerKey { is_import: false, symbol: rep_sym[target_m], addend: reloc.addend },
+                                    to_u32(target_m),
+                                )
+                            }),
+                            Space::Outside | Space::WeakOutside => indices_view.import_of(t.symbol).and_then(|imp| {
+                                let stub = stub_at[imp];
+                                (stub != NO_STUB).then(|| {
+                                    (
+                                        stub,
+                                        VeneerKey { is_import: true, symbol: imports[imp].symbol, addend: 0 },
+                                        to_u32(imp),
+                                    )
+                                })
+                            }),
+                            Space::Static | Space::Vtable | Space::Tls => None,
+                        },
+                    }) else {
+                        continue;
+                    };
+                    if pc % 4 != 0 || to % 4 != 0 || branch_in_reach(pc, to) {
+                        continue;
+                    }
+                    // Prefer the chunk's own trailing island when it is within ±128 MiB so
+                    // chunk 0's entry function stays at `text_at` whenever possible; otherwise
+                    // pick the nearest island whose whole range is within ±128 MiB of `pc`.
+                    let island_fits = |isl: usize| -> bool {
+                        let base = island_at[isl];
+                        let end = base + u64::try_from(island_count[isl]).unwrap_or(0).saturating_mul(VENEER_LEN);
+                        branch_in_reach(pc, base) && branch_in_reach(pc, end)
+                    };
+                    let chosen_isl = if island_fits(own_trailing_isl) {
+                        Some(own_trailing_isl)
+                    } else {
+                        let mut best: Option<(u64, usize)> = None;
+                        for (isl, &isl_at) in island_at.iter().enumerate() {
+                            if island_fits(isl) {
+                                let dist = isl_at.abs_diff(pc);
+                                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                                    best = Some((dist, isl));
+                                }
+                            }
+                        }
+                        best.map(|(_, isl)| isl)
+                    };
+                    let Some(isl) = chosen_isl else {
+                        continue;
+                    };
+                    let already = entries[..old_len]
+                        .binary_search_by(|&(e_isl, ref ev)| (e_isl, ev.key).cmp(&(isl, key)))
+                        .is_ok();
+                    if !already {
+                        entries.push((isl, IslandVeneer { key, target_idx, at: 0 }));
+                        added = true;
+                    }
+                }
+            }
+        }
+
+        final_cursor = cursor;
+        if !added {
+            break;
+        }
+        entries.sort_unstable_by(|a, b| (a.0, a.1.key).cmp(&(b.0, b.1.key)));
+        entries.dedup_by(|later, kept| later.0 == kept.0 && later.1.key == kept.1.key);
+    }
+
+    veneers_out.clear();
+    veneers_out.reserve(entries.len());
+    for &(_, ev) in entries.iter() {
+        let target_addr = if ev.key.is_import {
+            stub_at[to_idx(ev.target_idx)]
+        } else {
+            home[to_idx(ev.target_idx)].wrapping_add_signed(ev.key.addend)
+        };
+        veneers_out.push(PlacedVeneer { at: ev.at, target_addr, symbol: ev.key.symbol });
+    }
+    veneers_out.sort_unstable_by(|a, b| (a.target_addr, a.at).cmp(&(b.target_addr, b.at)));
+    Ok(final_cursor)
 }
 
 /// `mold`-style parallel layout planner: runs parallel BOLT ordering, 256-way parallel radix ICF
@@ -3836,7 +4180,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, R: ExportRunner>(
     drop(raw_lens);
     drop(aligned_offsets);
     drop(pos_home);
-    let fns_text_len = usize::try_from(text_cursor)
+    let mut fns_text_len = usize::try_from(text_cursor)
         .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
 
     // Every target a placed record actually USES (loop polls are NOP-ed and never bound; dead
@@ -3928,6 +4272,28 @@ pub(crate) fn lay_out_plan_par<'a, 'r, R: ExportRunner>(
         *slot = plan.text_at + aligned;
         text_cursor = aligned + STUB_LEN;
     }
+    let mut veneers: AVec<'a, PlacedVeneer> = Vec::new_in(alloc);
+    if !is_x86_64 && text_cursor >= A64_BRANCH26_REACH {
+        text_cursor = plan_a64_veneers(
+            members,
+            &order,
+            &rep,
+            unique_placed.as_mut_slice(),
+            home.as_mut_slice(),
+            placed.as_mut_slice(),
+            stub_at.as_mut_slice(),
+            imports.as_slice(),
+            indices_view,
+            plan.text_at,
+            &mut veneers,
+            alloc,
+        )?;
+        fns_text_len = unique_placed.last().map_or(0, |&(i, rel_off)| {
+            rel_off.saturating_add(members[to_idx(i)].record.code().len())
+        });
+    }
+    let veneer_count = u32::try_from(veneers.len())
+        .map_err(|_| ExportError::TooLarge { what: "AArch64 range-extension veneers", len: u64::MAX })?;
     let total_text_len = usize::try_from(text_cursor)
         .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
     let text_end = plan.text_at + text_cursor;
@@ -3991,7 +4357,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, R: ExportRunner>(
             }
         }
     }
-    let (laid, tables) = regions.finish_with_indices(
+    let (mut laid, tables) = regions.finish_with_indices(
         members,
         &indices,
         &order,
@@ -4009,6 +4375,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, R: ExportRunner>(
         placed,
         alloc,
     )?;
+    laid.veneers = veneer_count;
     times.fixups_ns = runner.now_ns().saturating_sub(t_fixups);
     let text_plan = TextEmitPlan {
         unique_placed,
@@ -4024,6 +4391,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, R: ExportRunner>(
         total_text_len,
         is_x86_64,
         stub_at,
+        veneers,
         indices,
     };
     Ok((laid, text_plan))

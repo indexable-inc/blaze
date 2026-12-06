@@ -24,8 +24,11 @@ use super::run::Symbol;
 use super::{LONGEST_FRAME, RecordId, WireError, id};
 use crate::Slot;
 
-/// Schema version of the background opt tier-up wire.
-pub const TIER_UP_SCHEMA: u32 = 2;
+/// Schema version of the background opt tier-up and mid-loop OSR wire.
+pub const TIER_UP_SCHEMA: u32 = 3;
+
+/// Maximum 3-bit OSR urgency (`0..=7`, matching V8's `osr_urgency > loop_depth` gating).
+pub const OSR_URGENCY_MAX: u8 = 7;
 
 /// Default call count at which a `-O0` JIT'd function queues a non-blocking opt tier-up.
 pub const TIER_UP_CALL_THRESHOLD: u32 = 64;
@@ -71,6 +74,15 @@ pub enum TierUpUp<'a> {
     /// Real observed call counts `(slot: u32 LE, calls: u32 LE)` flushed on child exit so
     /// persisted `BPG1` ranks truly hot functions accurately instead of flat cold weights.
     Heat { entries: &'a [u8] },
+    /// Non-blocking mid-loop OSR request for loop header index `header` of hot function `slot`
+    /// (`loop_depth`: 0 = outermost loop; `urgency`: 3-bit `0..=7`).
+    OsrRequest {
+        slot: Slot,
+        symbol: Symbol,
+        header: u32,
+        loop_depth: u8,
+        urgency: u8,
+    },
 }
 
 /// Decodes packed little-endian `(Slot, calls)` pairs from [`TierUpUp::Heat::entries`].
@@ -92,6 +104,16 @@ pub enum TierUpDown<'a> {
     /// Declines opt promotion for `slot` so the child frees its `MAX_INFLIGHT_TIERUP` slot
     /// instead of leaking capacity when optimization fails or is ineligible.
     Skip { slot: Slot, symbol: Symbol },
+    /// Delivers an opt-compiled OSR loop-entry variant for `(slot, header)` to register in the
+    /// runtime `OsrRegistry` and arm `blaze_poll_page` (`PROT_NONE`).
+    OsrReady {
+        slot: Slot,
+        symbol: Symbol,
+        header: u32,
+        record: RecordId,
+        code_record: &'a [u8],
+        values: &'a [u8],
+    },
 }
 
 /// Returns `true` iff `item` (the payload of one frame returned by [`super::split`]) carries the
@@ -229,6 +251,20 @@ impl<'a> TierUpUp<'a> {
                 to.text("entries");
                 to.bytes(entries);
             }
+            TierUpUp::OsrRequest { slot, symbol, header, loop_depth, urgency } => {
+                // Canonical key order: "slot"(4), "header"(6), "symbol"(6), "urgency"(7), "loop_depth"(10).
+                to.variant("OsrRequest", 5);
+                to.text("slot");
+                to.uint(u64::from(slot.0));
+                to.text("header");
+                to.uint(u64::from(header));
+                to.text("symbol");
+                to.bytes(&symbol.0);
+                to.text("urgency");
+                to.uint(u64::from(urgency));
+                to.text("loop_depth");
+                to.uint(u64::from(loop_depth));
+            }
         })
     }
 
@@ -258,6 +294,31 @@ impl<'a> TierUpUp<'a> {
                     });
                 }
                 TierUpUp::Heat { entries }
+            }
+            "OsrRequest" => {
+                from.map(5, "OsrRequest, a map of 5")?;
+                from.key("slot")?;
+                let slot = Slot(from.uint32("a slot past the 32 bits a table has")?);
+                from.key("header")?;
+                let header = from.uint32("an OSR loop header index past 32 bits")?;
+                from.key("symbol")?;
+                let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
+                from.key("urgency")?;
+                let urgency_at = from.at();
+                let urgency_raw = from.uint()?;
+                let Ok(urgency) = u8::try_from(urgency_raw) else {
+                    return Err(WireError::Range { at: urgency_at, what: "OSR urgency must be 0..=7" });
+                };
+                if urgency > OSR_URGENCY_MAX {
+                    return Err(WireError::Range { at: urgency_at, what: "OSR urgency must be 0..=7" });
+                }
+                from.key("loop_depth")?;
+                let depth_at = from.at();
+                let depth_raw = from.uint()?;
+                let Ok(loop_depth) = u8::try_from(depth_raw) else {
+                    return Err(WireError::Range { at: depth_at, what: "OSR loop_depth past u8" });
+                };
+                TierUpUp::OsrRequest { slot, symbol, header, loop_depth, urgency }
             }
             _ => return Err(WireError::Variant { at: named }),
         };
@@ -299,6 +360,22 @@ impl<'a> TierUpDown<'a> {
                 to.uint(u64::from(slot.0));
                 to.text("symbol");
                 to.bytes(&symbol.0);
+            }
+            TierUpDown::OsrReady { slot, symbol, header, record, code_record, values } => {
+                // Canonical key order: "slot"(4), "header"(6), "record"(6), "symbol"(6), "values"(6), "code_record"(11).
+                to.variant("OsrReady", 6);
+                to.text("slot");
+                to.uint(u64::from(slot.0));
+                to.text("header");
+                to.uint(u64::from(header));
+                to.text("record");
+                to.bytes(&record.0);
+                to.text("symbol");
+                to.bytes(&symbol.0);
+                to.text("values");
+                to.bytes(values);
+                to.text("code_record");
+                to.bytes(code_record);
             }
         })
     }
@@ -350,6 +427,26 @@ impl<'a> TierUpDown<'a> {
                 from.key("symbol")?;
                 let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
                 TierUpDown::Skip { slot, symbol }
+            }
+            "OsrReady" => {
+                from.map(6, "OsrReady, a map of 6")?;
+                from.key("slot")?;
+                let slot = Slot(from.uint32("a slot past the 32 bits a table has")?);
+                from.key("header")?;
+                let header = from.uint32("an OSR loop header index past 32 bits")?;
+                from.key("record")?;
+                let record = RecordId(id(&mut from, "a record id is 32 bytes")?);
+                from.key("symbol")?;
+                let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
+                from.key("values")?;
+                let values = from.bytes()?;
+                from.key("code_record")?;
+                let code_at = from.at();
+                let code_record = from.bytes()?;
+                if code_record.is_empty() {
+                    return Err(WireError::Range { at: code_at, what: "an empty OSR code record" });
+                }
+                TierUpDown::OsrReady { slot, symbol, header, record, code_record, values }
             }
             _ => return Err(WireError::Variant { at: named }),
         };
@@ -465,5 +562,79 @@ mod tests {
         bad_heat.encode(13, &mut buf).expect("encode bad heat");
         let (bad_item, _) = split(&buf).expect("split").expect("whole");
         assert!(matches!(TierUpUp::decode(bad_item), Err(WireError::Range { .. })));
+    }
+
+    #[test]
+    fn osr_messages_round_trip_canonical_cbor_and_validate_bounds() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut buf = Vec::new_in(alloc);
+
+        // 1. `TierUpUp::OsrRequest` canonical CBOR round-trip + truncation rejection.
+        let osr_req = TierUpUp::OsrRequest {
+            slot: Slot(42),
+            symbol: Symbol([0x33; 32]),
+            header: 2,
+            loop_depth: 1,
+            urgency: 3,
+        };
+        osr_req.encode(21, &mut buf).expect("encode OsrRequest");
+        let (item, took) = split(&buf).expect("split").expect("whole");
+        assert_eq!(took, buf.len());
+        assert!(is_tier_up_frame(item));
+        assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(TierUpUp::decode(item), Ok((21, osr_req)));
+        assert!(TierUpDown::decode(item).is_err());
+        assert!(Up::decode(item).is_err());
+        for cut in 0..item.len() {
+            assert!(TierUpUp::decode(&item[..cut]).is_err());
+        }
+
+        // Urgency past 3-bit `OSR_URGENCY_MAX` (7) is refused.
+        let bad_urgency = TierUpUp::OsrRequest {
+            slot: Slot(42),
+            symbol: Symbol([0x33; 32]),
+            header: 0,
+            loop_depth: 0,
+            urgency: OSR_URGENCY_MAX + 1,
+        };
+        buf.clear();
+        bad_urgency.encode(22, &mut buf).expect("encode bad urgency");
+        let (bad_item, _) = split(&buf).expect("split").expect("whole");
+        assert!(matches!(TierUpUp::decode(bad_item), Err(WireError::Range { .. })));
+
+        // 2. `TierUpDown::OsrReady` canonical CBOR round-trip + truncation + empty-record rejection.
+        let osr_ready = TierUpDown::OsrReady {
+            slot: Slot(42),
+            symbol: Symbol([0x33; 32]),
+            header: 2,
+            record: RecordId([0xaa; 32]),
+            code_record: b"opt-osr-loop-variant-record",
+            values: &[7, 0, 0, 0, 11, 0, 0, 0],
+        };
+        buf.clear();
+        osr_ready.encode(23, &mut buf).expect("encode OsrReady");
+        let (item, took) = split(&buf).expect("split").expect("whole");
+        assert_eq!(took, buf.len());
+        assert!(is_tier_up_frame(item));
+        assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(TierUpDown::decode(item), Ok((23, osr_ready)));
+        assert!(TierUpUp::decode(item).is_err());
+        assert!(Up::decode(item).is_err());
+        for cut in 0..item.len() {
+            assert!(TierUpDown::decode(&item[..cut]).is_err());
+        }
+
+        let empty_osr = TierUpDown::OsrReady {
+            slot: Slot(42),
+            symbol: Symbol([0x33; 32]),
+            header: 0,
+            record: RecordId([0xbb; 32]),
+            code_record: &[],
+            values: &[],
+        };
+        buf.clear();
+        empty_osr.encode(24, &mut buf).expect("encode empty OsrReady");
+        let (empty_item, _) = split(&buf).expect("split").expect("whole");
+        assert!(matches!(TierUpDown::decode(empty_item), Err(WireError::Range { .. })));
     }
 }

@@ -33,6 +33,10 @@
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{Machine, Os};
 
+use super::facile::{
+    FACILE_MAX_INSTS, FacileTarget, ParetoVerdict, analyze_mfunc_block, analyze_window_with_order,
+    pareto_strictly_better,
+};
 use super::mfunc::{
     AddrMode, FpAluOp, LogicalKind, MBlock, MCond, MFunc, MInstFlags, MNoteKind, MOp, MReg,
     NO_NOTE, NO_VFLAG, PReg, VecAluOp,
@@ -216,10 +220,11 @@ pub struct TargetModel {
 }
 
 impl TargetModel {
-    /// Apple Silicon M5 (macOS arm64): 10-wide decode, 6 ALU / 3 LDST / 4 FP / 2 MUL, 16 KiB pages.
+    /// Apple Silicon M5 (macOS arm64): 10-wide decode, 8 ALU / 3 LD / 2 ST (`ldst_pipes = 3` load
+    /// cap; exact 3-ld / 2-st split modeled in [`FacileTarget::APPLE_M5`]) / 4 FP / 2 MUL, 16 KiB pages.
     pub const APPLE_M5: Self = Self {
         decode_width: 10,
-        alu_pipes: 6,
+        alu_pipes: 8,
         ldst_pipes: 3,
         fp_pipes: 4,
         mul_pipes: 2,
@@ -284,6 +289,12 @@ impl TargetModel {
         model.branch_mispredict_cycles =
             if opts.branch_mispredict_cycles == 0 { 1 } else { opts.branch_mispredict_cycles };
         model
+    }
+
+    /// Converts this [`TargetModel`] to its calibrated [`FacileTarget`] microarchitecture profile.
+    #[inline]
+    pub const fn to_facile(self) -> FacileTarget {
+        FacileTarget::from_target_model(self)
     }
 }
 
@@ -2644,6 +2655,7 @@ fn beam_search_window(
 #[allow(clippy::too_many_arguments)]
 fn schedule_window(
     func: &mut MFunc<'_>,
+    blk: MBlock,
     w_start: usize,
     w_end: usize,
     followed_by_flag_branch: bool,
@@ -3256,24 +3268,56 @@ fn schedule_window(
     }
 
     // 4b. Post-RA Bounded Optimal Beam-4 Lookahead on hot inner loops (`4..=96` insts):
-    //     compare exact simulated `(makespan, rec_done, last_issue_cycle, neg_fused)` against
-    //     greedy and emit beam only when strictly better (guaranteed never worse than greedy!).
+    //     compare exact simulated `(makespan, rec_done, last_issue_cycle, neg_fused)` AND analytical
+    //     `FacileCostVector` (`T_loop`, fused µOps, code bytes) against greedy; accept beam only
+    //     when it strictly beats greedy on simulated cost (without regressing `Facile`) or achieves
+    //     a strict `Facile` Pareto win on a simulated tie.
     //     Strictly guarded to `!ctx.is_ssa` so beam-4 never increases pre-RA register pressure.
+    let facile_target = target.to_facile();
+    let has_tail_branch = followed_by_flag_branch || followed_by_cbz_rt.is_some();
     if !ctx.is_ssa
         && (in_loop || has_any_recurrence)
         && (BEAM_MIN_LEN..=BEAM_MAX_LEN).contains(&len)
     {
-        let greedy_cost = simulate_schedule_cost(&ctx, order.get(..len).unwrap_or(&[]));
-        if let Some((beam_order, beam_cost)) = beam_search_window(&ctx, &init_pred_rem)
-            && beam_cost < greedy_cost
-        {
-            order = beam_order;
+        let greedy_slice = order.get(..len).unwrap_or(&[]);
+        let greedy_cost = simulate_schedule_cost(&ctx, greedy_slice);
+        if let Some((beam_order, beam_cost)) = beam_search_window(&ctx, &init_pred_rem) {
+            let beam_slice = beam_order.get(..len).unwrap_or(&[]);
+            let greedy_facile = analyze_window_with_order(
+                func,
+                w_start,
+                greedy_slice,
+                has_tail_branch,
+                in_loop,
+                facile_target,
+            );
+            let beam_facile = analyze_window_with_order(
+                func,
+                w_start,
+                beam_slice,
+                has_tail_branch,
+                in_loop,
+                facile_target,
+            );
+            let facile_no_regress = beam_facile.t_loop_millicycles
+                <= greedy_facile.t_loop_millicycles
+                && beam_facile.fused_uops <= greedy_facile.fused_uops
+                && beam_facile.code_bytes <= greedy_facile.code_bytes;
+            let accept_beam = (beam_cost < greedy_cost && facile_no_regress)
+                || (beam_cost == greedy_cost
+                    && pareto_strictly_better(greedy_facile, beam_facile, in_loop)
+                        == ParetoVerdict::StrictlyBetter);
+            if accept_beam {
+                order = beam_order;
+            }
         }
     }
 
     stats.regions_scheduled = stats.regions_scheduled.saturating_add(1);
 
-    // 5. Commit lockstep SoA permutation only when at least one instruction moved.
+    // 5. Commit lockstep SoA permutation only when at least one instruction moved, guarded by
+    //    `Facile` analytical block analysis so loop windows never regress `T_loop`, fused µOps,
+    //    code bytes, or critical SSA register pressure.
     let mut moved = 0u32;
     for (step, &orig) in order.iter().enumerate().take(len) {
         if orig != step {
@@ -3283,6 +3327,14 @@ fn schedule_window(
     if moved == 0 {
         return;
     }
+
+    let blk_range = func.block_inst_range(blk);
+    let check_facile = in_loop && blk_range.end.saturating_sub(blk_range.start) <= FACILE_MAX_INSTS;
+    let pre_facile = if check_facile {
+        Some(analyze_mfunc_block(func, blk, true, facile_target))
+    } else {
+        None
+    };
 
     let mut saved_ops = [MOp::Nop; WINDOW_MAX];
     let mut saved_flags = [MInstFlags::NONE; WINDOW_MAX];
@@ -3307,6 +3359,28 @@ fn schedule_window(
         set(&mut func.vflag_def, dst, at(&saved_vflag_def, orig, NO_VFLAG));
         set(&mut func.vflag_use, dst, at(&saved_vflag_use, orig, NO_VFLAG));
         set(&mut func.note_idx, dst, at(&saved_note_idx, orig, NO_NOTE));
+    }
+
+    if let Some(pre) = pre_facile {
+        let post = analyze_mfunc_block(func, blk, true, facile_target);
+        let ssa_spill_regress = func.is_ssa
+            && post.peak_regs > pre.peak_regs
+            && post.peak_regs > SSA_GPR_CRITICAL_THRESHOLD;
+        let regressed = post.t_loop_millicycles > pre.t_loop_millicycles
+            || post.fused_uops > pre.fused_uops
+            || post.code_bytes > pre.code_bytes
+            || ssa_spill_regress;
+        if regressed {
+            for i in 0..len {
+                let dst = w_start + i;
+                set(&mut func.ops, dst, at(&saved_ops, i, MOp::Nop));
+                set(&mut func.flags, dst, at(&saved_flags, i, MInstFlags::NONE));
+                set(&mut func.vflag_def, dst, at(&saved_vflag_def, i, NO_VFLAG));
+                set(&mut func.vflag_use, dst, at(&saved_vflag_use, i, NO_VFLAG));
+                set(&mut func.note_idx, dst, at(&saved_note_idx, i, NO_NOTE));
+            }
+            return;
+        }
     }
 
     stats.insts_reordered = stats.insts_reordered.saturating_add(moved);
@@ -3430,6 +3504,7 @@ pub fn schedule_mfunc<'a>(
                 let is_last_window = w_idx + 1 == num_windows;
                 schedule_window(
                     func,
+                    blk,
                     w_start,
                     w_end,
                     is_last_window && followed_by_flag_branch,
@@ -5272,6 +5347,75 @@ mod tests {
         assert!(
             pos_str < pos_add,
             "pre-RA msched must defer AddReg ptr step behind unscheduled Str [v_ptr]: str={pos_str}, add={pos_add}"
+        );
+    }
+
+    #[test]
+    fn msched_apple_m5_specs_and_facile_fusion_improvement() {
+        assert_eq!(TargetModel::APPLE_M5.decode_width, 10);
+        assert_eq!(TargetModel::APPLE_M5.alu_pipes, 8);
+        assert_eq!(TargetModel::APPLE_M5.ldst_pipes, 3);
+        let ft = TargetModel::APPLE_M5.to_facile();
+        assert_eq!(ft, crate::opt::facile::FacileTarget::APPLE_M5);
+        assert_eq!(ft.int_alu_ports(), 8);
+        assert_eq!(ft.load_ports(), 3);
+        assert_eq!(ft.store_ports(), 2);
+
+        let alloc = test_alloc();
+        let mut func = new_post_ra(Os::MacOs);
+        let b_loop = func.new_block(true);
+        let b_exit = func.new_block(false);
+
+        // Unfused loop block: `cmp` separated from `b.lt` by independent ALU work.
+        func.begin_block(b_loop);
+        let i_cmp = func.push_inst(
+            MOp::CmpReg {
+                rn: MReg::p(PReg::X0),
+                rm: MReg::p(PReg::X1),
+                shift: None,
+                wide: true,
+            },
+            MInstFlags::NONE,
+        );
+        func.set_vflag_def(i_cmp, 0);
+        func.push_inst(
+            MOp::AddImm {
+                dst: MReg::p(PReg::X2),
+                rn: MReg::p(PReg::X2),
+                imm12: 3,
+                shift12: false,
+                wide: true,
+                sets_flags: false,
+            },
+            MInstFlags::NONE,
+        );
+        let i_br = func.push_inst(
+            MOp::BCond { cond: MCond::Lt, target: b_loop },
+            MInstFlags::TERMINATOR,
+        );
+        func.set_vflag_use(i_br, 0);
+        func.end_block(b_loop);
+
+        func.begin_block(b_exit);
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(b_exit);
+
+        func.rebuild_cfg(alloc);
+        assert_eq!(mverify(&func), Ok(()));
+
+        let pre = crate::opt::facile::analyze_mfunc_block(&func, b_loop, true, ft);
+        let stats = schedule_mfunc(&mut func, TargetModel::APPLE_M5, alloc);
+        assert!(stats.insts_reordered > 0);
+        assert_eq!(mverify(&func), Ok(()));
+
+        let post = crate::opt::facile::analyze_mfunc_block(&func, b_loop, true, ft);
+        assert!(
+            post.fused_uops < pre.fused_uops,
+            "msched must fuse cmp+b.lt and reduce Facile fused_uops: pre={pre:?}, post={post:?}"
+        );
+        assert!(
+            post.t_loop_millicycles <= pre.t_loop_millicycles,
+            "msched must never regress Facile T_loop: pre={pre:?}, post={post:?}"
         );
     }
 }

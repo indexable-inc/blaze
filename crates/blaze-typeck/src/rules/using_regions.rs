@@ -13,6 +13,12 @@
 //!   ownership into `Machine::local_region_owners` (read by `front2/drop_with.rs`).
 
 use blaze_own::{Alloc, Vec};
+use blaze_ty::effect_ty::{
+    CapClassId, CapClassifier, CapClassifierError, RcapSet, ReachCap, rcap_filter_check,
+};
+use blaze_ty::mode_ty::{
+    ModalKind, Mode, ModeCrossVerdict, can_cross_actor_spawn, can_escape_region,
+};
 use blaze_ty::region_ty::{LexicalRegionId, RegionScope, RegionTyId};
 
 use crate::body::{Expr, Pat, Stmt, StructBase};
@@ -21,14 +27,39 @@ use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId, StmtId};
 use crate::machine::Machine;
+use crate::portable::PNode;
 use crate::rules::region_escape::RegionEnv;
 use crate::ty::{Goal, Ty, TyList, TyView, TypeCtx};
-use crate::world::{Def, World};
+use crate::world::{Adt, Def, TypeAttrs, World};
 
 /// Maximum iterative work-stack steps in one body pass (Rule 18).
 const MAX_STEPS: usize = 1 << 16;
 /// Maximum structural type comparison depth (Rule 18).
 const MAX_TY_DEPTH: usize = 32;
+/// Maximum iterative steps when classifying a type's OxCaml [`ModalKind`] (Rule 18).
+const MAX_MODAL_STEPS: usize = 256;
+
+/// Validates a set of captured `using` / reach capabilities (`rcaps`) against
+/// [`CapClassifier::ACTOR_SPAWN_SAFE`] (`except(LocalRegion) ∩ except(ThreadLocal) ∩
+/// except(NonPortable)`) at an `actors.spawn` isolation boundary.
+#[inline]
+pub(crate) const fn check_actor_spawn_rcaps(rcaps: &RcapSet) -> Result<(), CapClassifierError> {
+    rcap_filter_check(rcaps, &CapClassifier::ACTOR_SPAWN_SAFE)
+}
+
+/// Lifts a closure or value's captured capabilities (`rcaps`) into existential reach capabilities
+/// (`container_id*`) for a generic container (`Vec<Box<dyn Fn>>`, iterator, tuple, struct) and
+/// validates them against `classifier`.
+#[inline]
+pub(crate) fn check_container_rcaps(
+    rcaps: &RcapSet,
+    container_id: u32,
+    classifier: &CapClassifier,
+) -> Result<RcapSet, CapClassifierError> {
+    let lifted = rcaps.lift_through_container(container_id)?;
+    rcap_filter_check(&lifted, classifier)?;
+    Ok(lifted)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ActiveCap {
@@ -327,12 +358,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // outer-declared region types and owner pats captured by that closure/async block.
         let mut closure_captures: Vec<Vec<(RegionTyId, Option<PatId>), Alloc<'a>>, Alloc<'a>> =
             Vec::new_in(alloc);
+        // Per enclosing closure/async block frame: Capless reach capabilities (`RcapSet`)
+        // witnessing outer `using` / local-region capabilities captured by that closure.
+        let mut closure_rcaps: Vec<RcapSet, Alloc<'a>> = Vec::new_in(alloc);
+
+        let mut pat_rcaps: Vec<RcapSet, Alloc<'a>> = Vec::with_capacity_in(n_pats, alloc);
+        pat_rcaps.resize(n_pats, RcapSet::EMPTY);
 
         let mut expr_region_ty: Vec<RegionTyId, Alloc<'a>> = Vec::with_capacity_in(n_exprs, alloc);
         expr_region_ty.resize(n_exprs, scalar_rty);
         let mut expr_owner_region: Vec<Option<PatId>, Alloc<'a>> =
             Vec::with_capacity_in(n_exprs, alloc);
         expr_owner_region.resize(n_exprs, None);
+        let mut expr_rcaps: Vec<RcapSet, Alloc<'a>> = Vec::with_capacity_in(n_exprs, alloc);
+        expr_rcaps.resize(n_exprs, RcapSet::EMPTY);
 
         // Seed caller regions from all function parameters (both explicit and `using`).
         for &p in self.body.params {
@@ -422,6 +461,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let local_regions_start = local_region_stack.len();
                             return_region_base.push(local_regions_start);
                             closure_captures.push(Vec::new_in(alloc));
+                            closure_rcaps.push(RcapSet::EMPTY);
                             let cur_closure_depth =
                                 u16::try_from(closure_captures.len()).unwrap_or(u16::MAX);
                             let cur_local_reg = local_region_stack.last().copied();
@@ -450,6 +490,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let local_regions_start = local_region_stack.len();
                             return_region_base.push(local_regions_start);
                             closure_captures.push(Vec::new_in(alloc));
+                            closure_rcaps.push(RcapSet::EMPTY);
                             work.push(Action::ExitBlock {
                                 expr: e,
                                 ctx_mark,
@@ -495,9 +536,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         &mut pat_closure_depth,
                     );
 
-                    let (init_rty, init_owner) = match init {
-                        Some(ini) => (expr_region_ty[ini.ix()], expr_owner_region[ini.ix()]),
-                        None => (scalar_rty, None),
+                    let (init_rty, init_owner, init_rcaps) = match init {
+                        Some(ini) => (
+                            expr_region_ty[ini.ix()],
+                            expr_owner_region[ini.ix()],
+                            expr_rcaps[ini.ix()],
+                        ),
+                        None => (scalar_rty, None, RcapSet::EMPTY),
                     };
 
                     let is_region = self.body.is_region_stmt(s);
@@ -603,19 +648,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             pat,
                             combined_rty,
                             first_owner,
+                            init_rcaps,
                             scalar_rty,
                             &mut pat_region_ty,
                             &mut pat_owner_region,
-                        );
+                            &mut pat_rcaps,
+                        )?;
                     } else {
                         self.propagate_pat_region(
                             pat,
                             init_rty,
                             init_owner,
+                            init_rcaps,
                             scalar_rty,
                             &mut pat_region_ty,
                             &mut pat_owner_region,
-                        );
+                            &mut pat_rcaps,
+                        )?;
                     }
                 }
                 Action::BindPat { pat, from_expr } => {
@@ -632,36 +681,58 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     );
                     let src_rty = expr_region_ty[from_expr.ix()];
                     let src_owner = expr_owner_region[from_expr.ix()];
+                    let src_rcaps = expr_rcaps[from_expr.ix()];
                     self.propagate_pat_region(
                         pat,
                         src_rty,
                         src_owner,
+                        src_rcaps,
                         scalar_rty,
                         &mut pat_region_ty,
                         &mut pat_owner_region,
-                    );
+                        &mut pat_rcaps,
+                    )?;
                 }
                 Action::ExitBlock { expr, ctx_mark, reg_mark, local_regions_start } => {
-                    let (tail_rty, tail_owner, tail_expr, is_closure_like) = match self.body.expr(expr)? {
-                        Expr::Block { tail: Some(t), .. }
-                        | Expr::ConstBlock { tail: Some(t), .. } => {
-                            (expr_region_ty[t.ix()], expr_owner_region[t.ix()], Some(t), false)
-                        }
-                        Expr::Closure { body: t, .. } | Expr::AsyncBlock { body: t, .. } => {
-                            (expr_region_ty[t.ix()], expr_owner_region[t.ix()], Some(t), true)
-                        }
-                        _ => (scalar_rty, None, None, false),
-                    };
+                    let (mut tail_rty, mut tail_owner, tail_rcaps, tail_expr, is_closure_like) =
+                        match self.body.expr(expr)? {
+                            Expr::Block { tail: Some(t), .. }
+                            | Expr::ConstBlock { tail: Some(t), .. } => (
+                                expr_region_ty[t.ix()],
+                                expr_owner_region[t.ix()],
+                                expr_rcaps[t.ix()],
+                                Some(t),
+                                false,
+                            ),
+                            Expr::Closure { body: t, .. } | Expr::AsyncBlock { body: t, .. } => (
+                                expr_region_ty[t.ix()],
+                                expr_owner_region[t.ix()],
+                                expr_rcaps[t.ix()],
+                                Some(t),
+                                true,
+                            ),
+                            _ => (scalar_rty, None, RcapSet::EMPTY, None, false),
+                        };
 
-                    // Reject returning any value tagged with a local region declared in this block.
+                    // OxCaml modal mode crossing at lexical region exit:
+                    // POD scalars/tuples/structs (`ModalKind::POD_SCALAR`) automatically cross
+                    // `Local -> Global` out of `region tmp`, while opaque handles (`Fd(u32)`,
+                    // `SlotId`), `#[blaze::linear]` resources, and region-borrowed values
+                    // (`T in tmp`) are rejected with `DiagCode::RegionEscape`.
                     if let Some(t) = tail_expr {
                         for &rid in &local_region_stack[local_regions_start..] {
                             if region_env.analysis.escapes_scope(tail_rty, rid) == Ok(true) {
-                                self.diag(
-                                    DiagCode::RegionEscape,
-                                    At::Expr(t),
-                                    About::found(self.expr_ty[t.ix()]),
-                                );
+                                let verdict = self.region_escape_verdict(self.expr_ty[t.ix()])?;
+                                if verdict.is_rejected() {
+                                    self.diag(
+                                        DiagCode::RegionEscape,
+                                        At::Expr(t),
+                                        About::found(self.expr_ty[t.ix()]),
+                                    );
+                                } else {
+                                    tail_rty = scalar_rty;
+                                    tail_owner = None;
+                                }
                                 break;
                             }
                         }
@@ -678,6 +749,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let _ = ctx_frames.pop();
                     if is_closure_like {
                         let _ = return_region_base.pop();
+                        let popped_rcaps = closure_rcaps.pop().unwrap_or(RcapSet::EMPTY);
+                        expr_rcaps[expr.ix()] = popped_rcaps;
                         // A closure/async block's environment carries the region provenance of
                         // every outer binding (and outer local `region`) it captures, so returning
                         // or storing the closure past a captured region's scope is rejected as
@@ -704,14 +777,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     } else {
                         expr_region_ty[expr.ix()] = tail_rty;
                         expr_owner_region[expr.ix()] = tail_owner;
+                        expr_rcaps[expr.ix()] = tail_rcaps;
                     }
                 }
                 Action::ExitExpr(e) => {
                     let expr = self.body.expr(e)?;
-                    let (mut rty, mut owner) = match expr {
+                    let (mut rty, mut owner, expr_rcap) = match expr {
                         Expr::Local(p) => {
                             let loc_rty = pat_region_ty[p.ix()];
                             let loc_owner = pat_owner_region[p.ix()];
+                            let loc_rcap = pat_rcaps[p.ix()];
                             // If `p` is itself an active local `region` binding, capturing `p`
                             // inside a closure ties the closure to `p`'s region lifetime.
                             let cap_rty_owner = if loc_rty != scalar_rty {
@@ -729,24 +804,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             } else {
                                 None
                             };
-                            if !closure_captures.is_empty()
-                                && let Some((crty, cown)) = cap_rty_owner
-                            {
+                            if !closure_captures.is_empty() {
                                 let p_depth = pat_closure_depth[p.ix()] as usize;
-                                for (k, frame) in closure_captures.iter_mut().enumerate() {
-                                    if k + 1 > p_depth {
-                                        frame.push((crty, cown));
+                                if let Some((crty, cown)) = cap_rty_owner {
+                                    for (k, frame) in closure_captures.iter_mut().enumerate() {
+                                        if k + 1 > p_depth {
+                                            frame.push((crty, cown));
+                                        }
+                                    }
+                                    if let Some(rc_frames) = closure_rcaps.get_mut(..) {
+                                        for (k, rc_frame) in rc_frames.iter_mut().enumerate() {
+                                            if k + 1 > p_depth {
+                                                let _ = rc_frame
+                                                    .insert(ReachCap::direct(CapClassId::LocalRegion))
+                                                    .is_ok();
+                                            }
+                                        }
+                                    }
+                                }
+                                if !loc_rcap.is_empty() {
+                                    for (k, rc_frame) in closure_rcaps.iter_mut().enumerate() {
+                                        if k + 1 > p_depth
+                                            && let Ok(merged) = rc_frame.union(&loc_rcap)
+                                        {
+                                            *rc_frame = merged;
+                                        }
                                     }
                                 }
                             }
-                            (loc_rty, loc_owner)
+                            (loc_rty, loc_owner, loc_rcap)
                         }
-                        Expr::Paren(inner) => {
-                            (expr_region_ty[inner.ix()], expr_owner_region[inner.ix()])
-                        }
+                        Expr::Paren(inner) => (
+                            expr_region_ty[inner.ix()],
+                            expr_owner_region[inner.ix()],
+                            expr_rcaps[inner.ix()],
+                        ),
                         Expr::Ref { operand: inner, .. } | Expr::RawRef { operand: inner, .. } => {
                             let irty = expr_region_ty[inner.ix()];
                             let iown = expr_owner_region[inner.ix()];
+                            let irc = expr_rcaps[inner.ix()];
                             if irty == scalar_rty
                                 && let Some(p) = self.peel_local_expr(inner)?
                                 && let Some(ar) = active_regions
@@ -758,9 +854,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 (
                                     region_env.analysis.region_ref(ar.id, scalar_rty, None),
                                     Some(ar.pat),
+                                    RcapSet::single(ReachCap::direct(CapClassId::LocalRegion)),
                                 )
                             } else {
-                                (irty, iown)
+                                (irty, iown, irc)
                             }
                         }
                         Expr::Cast { operand: inner, .. }
@@ -768,14 +865,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         | Expr::Field { base: inner, .. }
                         | Expr::TupleField { base: inner, .. }
                         | Expr::Index { base: inner, .. } => {
-                            // Reading a plain primitive scalar (`u32`, `bool`, `()`, ...) out of
-                            // a region-owned aggregate copies an unowned value with no region
-                            // attachment; non-primitive projections (references, ADTs, pointers,
-                            // slices, etc.) preserve the base's region ownership.
-                            if self.is_region_free_primitive(self.expr_ty[e.ix()]) {
-                                (scalar_rty, None)
+                            // OxCaml mode crossing: projecting a POD scalar/tuple/struct out of a
+                            // region-owned aggregate crosses `Local -> Global` cleanly, whereas
+                            // opaque handles (`Fd(u32)`), linear resources, and references preserve
+                            // the base's region ownership.
+                            if self.can_mode_cross_locality(self.expr_ty[e.ix()])? {
+                                (scalar_rty, None, RcapSet::EMPTY)
                             } else {
-                                (expr_region_ty[inner.ix()], expr_owner_region[inner.ix()])
+                                (
+                                    expr_region_ty[inner.ix()],
+                                    expr_owner_region[inner.ix()],
+                                    expr_rcaps[inner.ix()],
+                                )
                             }
                         }
                         Expr::Tuple { elems } | Expr::Array { elems } => {
@@ -783,27 +884,47 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let mut kids: Vec<RegionTyId, Alloc<'a>> =
                                 Vec::with_capacity_in(list.len(), alloc);
                             let mut first_owner = None;
+                            let mut combined_rcaps = RcapSet::EMPTY;
                             for &k in list {
                                 kids.push(expr_region_ty[k.ix()]);
                                 if first_owner.is_none() {
                                     first_owner = expr_owner_region[k.ix()];
                                 }
+                                if let Ok(merged) = combined_rcaps.union(&expr_rcaps[k.ix()]) {
+                                    combined_rcaps = merged;
+                                }
                             }
-                            (region_env.analysis.tuple(kids.as_slice()), first_owner)
+                            let lifted =
+                                check_container_rcaps(&combined_rcaps, e.0, &CapClassifier::ALL)
+                                    .unwrap_or(combined_rcaps);
+                            (region_env.analysis.tuple(kids.as_slice()), first_owner, lifted)
                         }
-                        Expr::Repeat { elem, .. } => (
-                            region_env.analysis.array(expr_region_ty[elem.ix()], 1),
-                            expr_owner_region[elem.ix()],
-                        ),
+                        Expr::Repeat { elem, .. } => {
+                            let lifted = check_container_rcaps(
+                                &expr_rcaps[elem.ix()],
+                                e.0,
+                                &CapClassifier::ALL,
+                            )
+                            .unwrap_or(expr_rcaps[elem.ix()]);
+                            (
+                                region_env.analysis.array(expr_region_ty[elem.ix()], 1),
+                                expr_owner_region[elem.ix()],
+                                lifted,
+                            )
+                        }
                         Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                             let finits = self.body.field_init_list(fields)?;
                             let mut kids: Vec<RegionTyId, Alloc<'a>> =
                                 Vec::with_capacity_in(finits.len() + 1, alloc);
                             let mut first_owner = None;
+                            let mut combined_rcaps = RcapSet::EMPTY;
                             for fi in finits {
                                 kids.push(expr_region_ty[fi.expr.ix()]);
                                 if first_owner.is_none() {
                                     first_owner = expr_owner_region[fi.expr.ix()];
+                                }
+                                if let Ok(merged) = combined_rcaps.union(&expr_rcaps[fi.expr.ix()]) {
+                                    combined_rcaps = merged;
                                 }
                             }
                             if let StructBase::Expr(b) = base {
@@ -811,18 +932,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 if first_owner.is_none() {
                                     first_owner = expr_owner_region[b.ix()];
                                 }
+                                if let Ok(merged) = combined_rcaps.union(&expr_rcaps[b.ix()]) {
+                                    combined_rcaps = merged;
+                                }
                             }
-                            (region_env.analysis.struct_ty(None, kids.as_slice()), first_owner)
+                            let lifted =
+                                check_container_rcaps(&combined_rcaps, e.0, &CapClassifier::ALL)
+                                    .unwrap_or(combined_rcaps);
+                            (region_env.analysis.struct_ty(None, kids.as_slice()), first_owner, lifted)
                         }
                         Expr::If { then, else_, .. } => {
                             let t_rty = expr_region_ty[then.ix()];
                             let t_own = expr_owner_region[then.ix()];
+                            let t_rc = expr_rcaps[then.ix()];
                             if let Some(el) = else_ {
                                 let e_rty = expr_region_ty[el.ix()];
                                 let combined = region_env.analysis.enum_ty(None, &[t_rty, e_rty]);
-                                (combined, t_own.or(expr_owner_region[el.ix()]))
+                                let merged_rc = t_rc.union(&expr_rcaps[el.ix()]).unwrap_or(t_rc);
+                                (combined, t_own.or(expr_owner_region[el.ix()]), merged_rc)
                             } else {
-                                (t_rty, t_own)
+                                (t_rty, t_own, t_rc)
                             }
                         }
                         Expr::Match { arms, .. } => {
@@ -830,13 +959,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let mut kids: Vec<RegionTyId, Alloc<'a>> =
                                 Vec::with_capacity_in(arm_list.len(), alloc);
                             let mut first_owner = None;
+                            let mut combined_rcaps = RcapSet::EMPTY;
                             for arm in arm_list {
                                 kids.push(expr_region_ty[arm.body.ix()]);
                                 if first_owner.is_none() {
                                     first_owner = expr_owner_region[arm.body.ix()];
                                 }
+                                if let Ok(merged) = combined_rcaps.union(&expr_rcaps[arm.body.ix()]) {
+                                    combined_rcaps = merged;
+                                }
                             }
-                            (region_env.analysis.enum_ty(None, kids.as_slice()), first_owner)
+                            (region_env.analysis.enum_ty(None, kids.as_slice()), first_owner, combined_rcaps)
                         }
                         Expr::Call { callee, args } => {
                             let arg_list = self.body.expr_list(args)?;
@@ -856,6 +989,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 &local_region_stack,
                                 &pat_closure_depth,
                                 &mut closure_captures,
+                                &mut closure_rcaps,
                                 &mut region_env,
                                 scalar_rty,
                                 alloc,
@@ -880,24 +1014,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let mut kids: Vec<RegionTyId, Alloc<'a>> =
                                     Vec::with_capacity_in(arg_list.len(), alloc);
                                 let mut first_owner = None;
+                                let mut combined_rcaps = RcapSet::EMPTY;
                                 for &a in arg_list {
                                     kids.push(expr_region_ty[a.ix()]);
                                     if first_owner.is_none() {
                                         first_owner = expr_owner_region[a.ix()];
                                     }
+                                    if let Ok(merged) = combined_rcaps.union(&expr_rcaps[a.ix()]) {
+                                        combined_rcaps = merged;
+                                    }
                                 }
-                                (region_env.analysis.struct_ty(None, kids.as_slice()), first_owner)
+                                let lifted =
+                                    check_container_rcaps(&combined_rcaps, e.0, &CapClassifier::ALL)
+                                        .unwrap_or(combined_rcaps);
+                                (region_env.analysis.struct_ty(None, kids.as_slice()), first_owner, lifted)
                             } else {
-                                self.propagate_call_return_region(
+                                let (ret_rty, ret_own) = self.propagate_call_return_region(
                                     e,
                                     args,
                                     &active_regions,
                                     &mut region_env,
                                     scalar_rty,
-                                )?
+                                )?;
+                                (ret_rty, ret_own, RcapSet::EMPTY)
                             }
                         }
-                        Expr::MethodCall { receiver, args, .. } => {
+                        Expr::MethodCall { receiver, name, args, .. } => {
                             let target = self.call_target_from_receiver(
                                 receiver,
                                 &expr_owner_region,
@@ -914,12 +1056,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 &local_region_stack,
                                 &pat_closure_depth,
                                 &mut closure_captures,
+                                &mut closure_rcaps,
                                 &mut region_env,
                                 scalar_rty,
                                 alloc,
                             )?;
+                            let arg_list = self.body.expr_list(args)?;
                             if target.recv_is_mut {
-                                let arg_list = self.body.expr_list(args)?;
                                 self.check_mut_call_arg_regions(
                                     arg_list,
                                     target,
@@ -929,13 +1072,39 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     &region_env,
                                 )?;
                             }
-                            self.propagate_call_return_region(
+                            // Capless `RcapSet` + `CapClassifier::ACTOR_SPAWN_SAFE` + OxCaml
+                            // `can_cross_actor_spawn` enforcement at `actors.spawn(...)` boundaries.
+                            if name == Name::of("spawn") {
+                                for &arg_e in arg_list {
+                                    let rcap_bad =
+                                        check_actor_spawn_rcaps(&expr_rcaps[arg_e.ix()]).is_err();
+                                    let arg_rty = expr_region_ty[arg_e.ix()];
+                                    let local_escape = local_region_stack.iter().any(|&rid| {
+                                        region_env.analysis.escapes_scope(arg_rty, rid) == Ok(true)
+                                    });
+                                    let modal_bad = local_escape && {
+                                        let kind =
+                                            self.classify_modal_kind(self.expr_ty[arg_e.ix()])?;
+                                        can_cross_actor_spawn(Mode::LOCAL_NONPORTABLE, kind)
+                                            .is_rejected()
+                                    };
+                                    if rcap_bad || modal_bad {
+                                        self.diag(
+                                            DiagCode::RegionEscape,
+                                            At::Expr(arg_e),
+                                            About::found(self.expr_ty[arg_e.ix()]),
+                                        );
+                                    }
+                                }
+                            }
+                            let (ret_rty, ret_own) = self.propagate_call_return_region(
                                 e,
                                 args,
                                 &active_regions,
                                 &mut region_env,
                                 scalar_rty,
-                            )?
+                            )?;
+                            (ret_rty, ret_own, RcapSet::EMPTY)
                         }
                         Expr::Return { value: Some(val) } | Expr::Break { value: Some(val), .. } => {
                             let val_rty = expr_region_ty[val.ix()];
@@ -946,15 +1115,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             };
                             for &rid in &local_region_stack[base..] {
                                 if region_env.analysis.escapes_scope(val_rty, rid) == Ok(true) {
-                                    self.diag(
-                                        DiagCode::RegionEscape,
-                                        At::Expr(val),
-                                        About::found(self.expr_ty[val.ix()]),
-                                    );
+                                    let verdict =
+                                        self.region_escape_verdict(self.expr_ty[val.ix()])?;
+                                    if verdict.is_rejected() {
+                                        self.diag(
+                                            DiagCode::RegionEscape,
+                                            At::Expr(val),
+                                            About::found(self.expr_ty[val.ix()]),
+                                        );
+                                    }
                                     break;
                                 }
                             }
-                            (scalar_rty, None)
+                            (scalar_rty, None, RcapSet::EMPTY)
                         }
                         Expr::Assign { lhs, rhs } => {
                             let rhs_rty = expr_region_ty[rhs.ix()];
@@ -966,17 +1139,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     .escapes_to_target(rhs_rty, rid, target_scope)
                                     == Ok(true)
                                 {
-                                    self.diag(
-                                        DiagCode::RegionEscape,
-                                        At::Expr(e),
-                                        About::found(self.expr_ty[rhs.ix()]),
-                                    );
+                                    let verdict =
+                                        self.region_escape_verdict(self.expr_ty[rhs.ix()])?;
+                                    if verdict.is_rejected() {
+                                        self.diag(
+                                            DiagCode::RegionEscape,
+                                            At::Expr(e),
+                                            About::found(self.expr_ty[rhs.ix()]),
+                                        );
+                                    }
                                     break;
                                 }
                             }
-                            (scalar_rty, None)
+                            (scalar_rty, None, RcapSet::EMPTY)
                         }
-                        _ => (scalar_rty, None),
+                        _ => (scalar_rty, None, RcapSet::EMPTY),
                     };
 
                     // Apply any explicit `T in r` annotations on this expression (e.g. casts).
@@ -998,6 +1175,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
                     expr_region_ty[e.ix()] = rty;
                     expr_owner_region[e.ix()] = owner;
+                    expr_rcaps[e.ix()] = expr_rcap;
                 }
             }
         }
@@ -1020,6 +1198,244 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | TyView::Never => true,
             TyView::Tuple(l) => self.ty.list_len(l) == 0,
             _ => false,
+        }
+    }
+
+    /// Classifies `ty` into its OxCaml [`ModalKind`] using an explicit iterative worklist bounded
+    /// by [`MAX_TY_DEPTH`] and [`MAX_MODAL_STEPS`] (zero recursion, zero heap allocation).
+    ///
+    /// - Scalars (`u32`, `f64`, `bool`, `char`, `!`), POD tuples/arrays/records, and verified
+    ///   `#[blaze::pod]` / transparent `AUTO_COPY_PUB` value structs yield [`ModalKind::POD_SCALAR`],
+    ///   enabling automatic `Local -> Global` mode crossing out of `region tmp`.
+    /// - Opaque nominal handles (`struct Fd(u32)`, `#[blaze::handle]`, `#[blaze::capability]`,
+    ///   references `&T`, closures) yield [`ModalKind::OPAQUE_HANDLE`] (blocking `Locality` and
+    ///   `Portability` crossing).
+    /// - Immovable / linear resources (`#[blaze::immovable]`) yield [`ModalKind::LINEAR_RESOURCE`].
+    fn classify_modal_kind(&mut self, ty: Ty) -> Result<ModalKind, Stop> {
+        const STACK_CAP: usize = 64;
+        let mut stack = [(ty, 0usize); STACK_CAP];
+        let mut sp = 1usize;
+        let mut steps = 0usize;
+        let mut acc = ModalKind::POD_SCALAR;
+
+        while sp > 0 {
+            sp -= 1;
+            steps += 1;
+            if steps > MAX_MODAL_STEPS {
+                return Ok(ModalKind::NON_CROSSING);
+            }
+            let Some(&(raw_ty, depth)) = stack.get(sp) else {
+                return Ok(ModalKind::NON_CROSSING);
+            };
+            if depth > MAX_TY_DEPTH {
+                return Ok(ModalKind::NON_CROSSING);
+            }
+            let cur = match self.ty.resolve(raw_ty) {
+                Ok(t) => t,
+                Err(_) => self.ty.shallow_resolve(raw_ty),
+            };
+            match self.ty.view(cur) {
+                TyView::Bool
+                | TyView::Char
+                | TyView::Int(_)
+                | TyView::Uint(_)
+                | TyView::Float(_)
+                | TyView::Never
+                | TyView::FnDef(_, _)
+                | TyView::FnPtr(_, _)
+                | TyView::ConstValue { .. }
+                | TyView::ConstParam(_)
+                | TyView::ConstInfer(_) => {}
+                TyView::Tuple(list) | TyView::Record(_, list) | TyView::Union(list) => {
+                    let n = self.ty.list_len(list);
+                    for i in 0..n {
+                        let elem = self.ty.list_get(list, i);
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (elem, depth + 1);
+                            sp += 1;
+                        } else {
+                            return Ok(ModalKind::NON_CROSSING);
+                        }
+                    }
+                }
+                TyView::Array(elem, _) | TyView::Pat(elem, _) => {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (elem, depth + 1);
+                        sp += 1;
+                    } else {
+                        return Ok(ModalKind::NON_CROSSING);
+                    }
+                }
+                TyView::Ref(_, _)
+                | TyView::OutRef(_)
+                | TyView::Ptr(_, _)
+                | TyView::Slice(_)
+                | TyView::Str
+                | TyView::Closure(_, _)
+                | TyView::ClosureOf { .. }
+                | TyView::CoroutineOf { .. }
+                | TyView::Future(_, _, _)
+                | TyView::Dynamic(_)
+                | TyView::ExTrait(_, _)
+                | TyView::ExProj { .. }
+                | TyView::ExAuto(_)
+                | TyView::Foreign(_) => {
+                    acc = acc.join(ModalKind::OPAQUE_HANDLE);
+                }
+                TyView::Adt(adt_key, args) => {
+                    let attrs = self.reads.attrs(adt_key)?;
+                    if attrs.is_immovable() {
+                        return Ok(ModalKind::LINEAR_RESOURCE);
+                    }
+                    if attrs.is_handle() || attrs.is_capability() || attrs.is_interior_mut() {
+                        acc = acc.join(ModalKind::OPAQUE_HANDLE);
+                    } else if attrs.is_pod() {
+                        let n = self.ty.list_len(args);
+                        for i in 0..n {
+                            let arg = self.ty.list_get(args, i);
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (arg, depth + 1);
+                                sp += 1;
+                            } else {
+                                return Ok(ModalKind::NON_CROSSING);
+                            }
+                        }
+                    } else if (attrs.0 & TypeAttrs::AUTO_COPY_PUB) != 0 {
+                        let n = self.ty.list_len(args);
+                        for i in 0..n {
+                            let arg = self.ty.list_get(args, i);
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (arg, depth + 1);
+                                sp += 1;
+                            } else {
+                                return Ok(ModalKind::NON_CROSSING);
+                            }
+                        }
+                        if let Some(def) = self.reads.adt(adt_key)? {
+                            let fields_kind = self.classify_adt_fields_modal_kind(def)?;
+                            acc = acc.join(fields_kind);
+                        } else {
+                            acc = acc.join(ModalKind::OPAQUE_HANDLE);
+                        }
+                    } else {
+                        // Nominal/opaque ADT (e.g. `struct Fd(u32)` or `SlotId` without
+                        // `#[blaze::pod]` / `AUTO_COPY_PUB`): explicitly blocks locality and
+                        // portability crossing.
+                        acc = acc.join(ModalKind::OPAQUE_HANDLE);
+                    }
+                }
+                TyView::Param(_)
+                | TyView::Alias { .. }
+                | TyView::Opaque(_, _)
+                | TyView::Infer(_)
+                | TyView::Error => {
+                    acc = acc.join(ModalKind::NON_CROSSING);
+                }
+            }
+            if acc == ModalKind::LINEAR_RESOURCE {
+                return Ok(acc);
+            }
+        }
+        Ok(acc)
+    }
+
+    /// Inspects the concrete portable fields of a transparent `AUTO_COPY_PUB` ADT to verify every
+    /// field is POD-crossing (`Param`s are checked separately via the instantiated `args`).
+    fn classify_adt_fields_modal_kind(&mut self, def: Adt<'_>) -> Result<ModalKind, Stop> {
+        let mut acc = ModalKind::POD_SCALAR;
+        for field in def.fields {
+            let Ok(node) = def.types.node(field.ty) else {
+                return Ok(ModalKind::NON_CROSSING);
+            };
+            match node {
+                PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Never
+                | PNode::Param(_)
+                | PNode::FnDef(_, _)
+                | PNode::FnPtr(_, _)
+                | PNode::ConstValue { .. }
+                | PNode::ConstParam(_) => {}
+                PNode::Adt(inner_key, _) => {
+                    let inner_attrs = self.reads.attrs(inner_key)?;
+                    if inner_attrs.is_immovable() {
+                        return Ok(ModalKind::LINEAR_RESOURCE);
+                    }
+                    if !inner_attrs.is_pod()
+                        || inner_attrs.is_handle()
+                        || inner_attrs.is_capability()
+                        || inner_attrs.is_interior_mut()
+                    {
+                        acc = acc.join(ModalKind::OPAQUE_HANDLE);
+                    }
+                }
+                PNode::Tuple(_)
+                | PNode::Record(_, _)
+                | PNode::Union(_)
+                | PNode::Ref(_, _)
+                | PNode::OutRef(_)
+                | PNode::Ptr(_, _)
+                | PNode::Array(_, _)
+                | PNode::Slice(_)
+                | PNode::Pat(_, _)
+                | PNode::Str
+                | PNode::Closure { .. }
+                | PNode::Future(_, _, _)
+                | PNode::Coroutine { .. }
+                | PNode::Alias { .. }
+                | PNode::Opaque(_, _)
+                | PNode::Infer
+                | PNode::Error
+                | PNode::Dynamic(_)
+                | PNode::ExTrait(_, _)
+                | PNode::ExProj { .. }
+                | PNode::ExAuto(_)
+                | PNode::Foreign(_) => {
+                    acc = acc.join(ModalKind::OPAQUE_HANDLE);
+                }
+            }
+        }
+        Ok(acc)
+    }
+
+    /// Evaluates OxCaml modal mode crossing for returning/escaping a local value of type `ty` out
+    /// of a lexical `region tmp` block.
+    fn region_escape_verdict(&mut self, ty: Ty) -> Result<ModeCrossVerdict, Stop> {
+        let kind = self.classify_modal_kind(ty)?;
+        Ok(can_escape_region(Mode::LOCAL_VALUE, kind))
+    }
+
+    /// Returns `true` iff `ty` mode-crosses `Locality::Local -> Locality::Global`.
+    fn can_mode_cross_locality(&mut self, ty: Ty) -> Result<bool, Stop> {
+        Ok(self.region_escape_verdict(ty)?.is_allowed())
+    }
+
+    /// Classifies a captured `using` capability type into its Scala 3 [`CapClassId`] for Capless
+    /// reach-capability (`RcapSet`) tracking.
+    fn classify_using_cap_class(
+        &mut self,
+        cap_ty: Ty,
+        is_local_region: bool,
+    ) -> Result<CapClassId, Stop> {
+        if is_local_region {
+            return Ok(CapClassId::LocalRegion);
+        }
+        let inner = peel_ref_ty(self.ty, cap_ty);
+        match self.ty.view(inner) {
+            TyView::Adt(adt_key, _) => {
+                let attrs = self.reads.attrs(adt_key)?;
+                if attrs.is_immovable() {
+                    Ok(CapClassId::NonPortable)
+                } else if attrs.is_capability() {
+                    Ok(CapClassId::Root)
+                } else {
+                    Ok(CapClassId::Alloc)
+                }
+            }
+            _ => Ok(CapClassId::Alloc),
         }
     }
 
@@ -1325,8 +1741,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 );
                 continue;
             }
-            // 2. Non-primitive value carrying a region strictly shorter-lived than the receiver.
-            if self.is_region_free_primitive(self.expr_ty[arg_e.ix()]) {
+            // 2. Non-crossing value carrying a region strictly shorter-lived than the receiver.
+            if self.can_mode_cross_locality(self.expr_ty[arg_e.ix()])? {
                 continue;
             }
             let arg_rty = expr_region_ty[arg_e.ix()];
@@ -1347,7 +1763,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_call_capabilities(
         &mut self,
         call: ExprId,
@@ -1358,6 +1773,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         local_region_stack: &[LexicalRegionId],
         pat_closure_depth: &[u16],
         closure_captures: &mut [Vec<(RegionTyId, Option<PatId>), Alloc<'a>>],
+        closure_rcaps: &mut [RcapSet],
         region_env: &mut RegionEnv<'a>,
         scalar_rty: RegionTyId,
         alloc: Alloc<'a>,
@@ -1523,18 +1939,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             resolved_here.push((cap.pat, req_is_mut));
-            if !closure_captures.is_empty()
-                && let Some(ar) = active_regions
+            if !closure_captures.is_empty() {
+                let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
+                let local_ar = active_regions
                     .iter()
                     .rev()
                     .find(|r| r.pat == cap.pat && !r.is_caller)
-                    .copied()
-            {
-                let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
-                let cap_rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
-                for (k, frame) in closure_captures.iter_mut().enumerate() {
+                    .copied();
+                if let Some(ar) = local_ar {
+                    let cap_rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
+                    for (k, frame) in closure_captures.iter_mut().enumerate() {
+                        if k + 1 > p_depth {
+                            frame.push((cap_rty, Some(ar.pat)));
+                        }
+                    }
+                }
+                let cap_class = self.classify_using_cap_class(cap.ty, local_ar.is_some())?;
+                for (k, rc_frame) in closure_rcaps.iter_mut().enumerate() {
                     if k + 1 > p_depth {
-                        frame.push((cap_rty, Some(ar.pat)));
+                        let _ = rc_frame.insert(ReachCap::direct(cap_class)).is_ok();
                     }
                 }
             }
@@ -1648,17 +2071,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         Ok(None)
     }
-    /// Propagates `(rty, owner)` into every non-primitive `Pat::Bind` reachable inside `root`
+    /// Propagates `(rty, owner, rcaps)` into every non-crossing `Pat::Bind` reachable inside `root`
     /// (covering destructuring `let (a, b) = ...`, `match ... { Some(x) => ... }`, `if let`).
     fn propagate_pat_region(
         &mut self,
         root: PatId,
         rty: RegionTyId,
         owner: Option<PatId>,
+        rcaps: RcapSet,
         scalar_rty: RegionTyId,
         pat_region_ty: &mut [RegionTyId],
         pat_owner_region: &mut [Option<PatId>],
-    ) {
+        pat_rcaps: &mut [RcapSet],
+    ) -> Result<(), Stop> {
         let mut stack = [PatId(0); 32];
         let mut sp = 1usize;
         stack[0] = root;
@@ -1670,18 +2095,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let Ok(pat) = self.body.pat(p) else { continue };
             match pat {
                 Pat::Bind { sub, .. } => {
-                    let is_prim = p != root
-                        && self
-                            .local_ty
-                            .get(p.ix())
-                            .copied()
-                            .is_some_and(|t| self.is_region_free_primitive(t));
-                    if !is_prim {
+                    let crosses = if p != root
+                        && let Some(&t) = self.local_ty.get(p.ix())
+                    {
+                        self.can_mode_cross_locality(t)?
+                    } else {
+                        false
+                    };
+                    if !crosses {
                         if let Some(slot) = pat_region_ty.get_mut(p.ix()) {
                             *slot = rty;
                         }
                         if let Some(slot) = pat_owner_region.get_mut(p.ix()) {
                             *slot = owner;
+                        }
+                        if let Some(slot) = pat_rcaps.get_mut(p.ix()) {
+                            *slot = rcaps;
                         }
                         if let Some(owner_pat) = owner {
                             self.local_region_owners.push((p, owner_pat));
@@ -1728,6 +2157,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 _ => {}
             }
         }
+        Ok(())
     }
 }
 
@@ -1774,17 +2204,370 @@ fn record_pat_decl_info(
                     }
                 }
             }
-            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                if let Ok(list) = body.field_pat_list(fields) {
-                    for fp in list {
-                        if sp < stack.len() {
-                            stack[sp] = fp.pat;
-                            sp += 1;
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    if let Ok(list) = body.field_pat_list(fields) {
+                        for fp in list {
+                            if sp < stack.len() {
+                                stack[sp] = fp.pat;
+                                sp += 1;
+                            }
                         }
                     }
                 }
+                _ => {}
             }
-            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_ty::effect_ty::{CapClassId, CapClassifier, CapClassifierError, RcapSet, ReachCap};
+
+    use super::{check_actor_spawn_rcaps, check_container_rcaps};
+    use crate::body::IntSuffix;
+    use crate::diag::DiagCode;
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{FloatTy, LangItem, Mutbl, Name, UintTy};
+    use crate::infer::InferCtx;
+    use crate::portable::PNode;
+    use crate::world::{Needs, TypeAttrs, UsingParam};
+    use crate::{Outcome, check};
+
+    fn run_check(fx: &Fx, bb: &Bb, owner: crate::ids::ItemKey, root: crate::ids::ExprId) -> crate::Checked<'static> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        match check(&bb.view(owner, root), fx, &mut cx, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("world missed {:?}", n.questions),
+            Err(e) => panic!("check error: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn pod_scalar_and_tuple_cross_out_of_region_while_opaque_and_linear_escape_is_rejected() {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
+        let copy = fx.tr("Copy", 1, [].into(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        fx.lang(LangItem::Copy, copy);
+
+        let u32_ = fx.u32();
+        let f64_ = fx.ty(PNode::Float(FloatTy::F64));
+        let pair_ty = fx.tuple(&[u32_, f64_]);
+        fx.imp("impl Copy for u32", 0, u32_, Some((copy, &[])), &[], [].into());
+        fx.imp("impl Copy for f64", 0, f64_, Some((copy, &[])), &[], [].into());
+
+        let arena = fx.strukt("Arena", 0, &[]);
+        let arena_ty = fx.adt(arena, &[]);
+        let _mk_arena = fx.func("mk_arena", 0, &[], arena_ty, [].into());
+
+        // Verified `#[blaze::pod]` struct `Point { x: u32, y: u32 }`.
+        let point = fx.strukt("Point", 0, &[("x", u32_), ("y", u32_)]);
+        fx.set_attrs(point, TypeAttrs(TypeAttrs::POD | TypeAttrs::REPR_C));
+        let point_ty = fx.adt(point, &[]);
+        let _mk_point = fx.func("mk_point", 0, &[], point_ty, [].into());
+
+        // Integer-backed opaque handle `#[blaze::handle] struct Fd { raw: u32 }`.
+        let fd = fx.strukt("Fd", 0, &[("raw", u32_)]);
+        fx.set_attrs(fd, TypeAttrs(TypeAttrs::HANDLE));
+        let fd_ty = fx.adt(fd, &[]);
+        let _mk_fd = fx.func("mk_fd", 0, &[], fd_ty, [].into());
+
+        // Unmarked nominal opaque handle `struct SlotId { raw: u32 }`.
+        let slot_id = fx.strukt("SlotId", 0, &[("raw", u32_)]);
+        let slot_ty = fx.adt(slot_id, &[]);
+        let _mk_slot = fx.func("mk_slot", 0, &[], slot_ty, [].into());
+
+        // Linear / immovable resource `#[blaze::immovable] struct LinearRes { id: u32 }`.
+        let linear_res = fx.strukt("LinearRes", 0, &[("id", u32_)]);
+        fx.set_attrs(linear_res, TypeAttrs(TypeAttrs::IMMOVABLE));
+        let linear_ty = fx.adt(linear_res, &[]);
+        let _mk_linear = fx.func("mk_linear", 0, &[], linear_ty, [].into());
+
+        let f_u32 = fx.func("ret_u32_in_tmp", 0, &[], u32_, [].into());
+        let f_pair = fx.func("ret_pair_in_tmp", 0, &[], pair_ty, [].into());
+        let f_pod = fx.func("ret_pod_in_tmp", 0, &[], point_ty, [].into());
+        let f_fd = fx.func("ret_fd_in_tmp", 0, &[], fd_ty, [].into());
+        let f_slot = fx.func("ret_slot_in_tmp", 0, &[], slot_ty, [].into());
+        let f_lin = fx.func("ret_linear_in_tmp", 0, &[], linear_ty, [].into());
+        fx.finish();
+
+        // 1. POD `u32` tagged `in tmp` automatically mode-crosses out of `region tmp` -> 0 diags.
+        {
+            let mut bb = Bb::new();
+            let tmp = bb.bind("tmp");
+            let c = bb.path(&["mk_arena"]);
+            let i = bb.call(c, &[]);
+            let s_tmp = bb.let_(tmp, None, i);
+            bb.mark_region(s_tmp);
+
+            let x = bb.bind("x");
+            bb.pat_in_region(x, "tmp");
+            let val = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
+            let sx = bb.let_(x, None, val);
+            let tail = bb.local(x);
+            let root = bb.block(&[s_tmp, sx], Some(tail));
+
+            let checked = run_check(&fx, &bb, f_u32, root);
+            assert!(checked.diags.is_empty(), "POD u32 must mode-cross out of region tmp: {:?}", checked.diags);
+        }
+
+        // 2. POD tuple `(u32, f64)` tagged `in tmp` mode-crosses out of `region tmp` -> 0 diags.
+        {
+            let mut bb = Bb::new();
+            let tmp = bb.bind("tmp");
+            let c = bb.path(&["mk_arena"]);
+            let i = bb.call(c, &[]);
+            let s_tmp = bb.let_(tmp, None, i);
+            bb.mark_region(s_tmp);
+
+            let p = bb.bind("p");
+            bb.pat_in_region(p, "tmp");
+            let a = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
+            let b = bb.float(Some(FloatTy::F64));
+            let tup = bb.tuple(&[a, b]);
+            let sp = bb.let_(p, None, tup);
+            let tail = bb.local(p);
+            let root = bb.block(&[s_tmp, sp], Some(tail));
+
+            let checked = run_check(&fx, &bb, f_pair, root);
+            assert!(checked.diags.is_empty(), "POD tuple (u32, f64) must mode-cross out of region tmp: {:?}", checked.diags);
+        }
+
+        // 3. Verified `#[blaze::pod]` struct `Point` tagged `in tmp` mode-crosses -> 0 diags.
+        {
+            let mut bb = Bb::new();
+            let tmp = bb.bind("tmp");
+            let c = bb.path(&["mk_arena"]);
+            let i = bb.call(c, &[]);
+            let s_tmp = bb.let_(tmp, None, i);
+            bb.mark_region(s_tmp);
+
+            let pt = bb.bind("pt");
+            bb.pat_in_region(pt, "tmp");
+            let mp = bb.path(&["mk_point"]);
+            let ip = bb.call(mp, &[]);
+            let spt = bb.let_(pt, None, ip);
+            let tail = bb.local(pt);
+            let root = bb.block(&[s_tmp, spt], Some(tail));
+
+            let checked = run_check(&fx, &bb, f_pod, root);
+            assert!(checked.diags.is_empty(), "#[blaze::pod] Point must mode-cross out of region tmp: {:?}", checked.diags);
+        }
+
+        // 4. Opaque `#[blaze::handle] struct Fd(u32)` tagged `in tmp` MUST be rejected!
+        {
+            let mut bb = Bb::new();
+            let tmp = bb.bind("tmp");
+            let c = bb.path(&["mk_arena"]);
+            let i = bb.call(c, &[]);
+            let s_tmp = bb.let_(tmp, None, i);
+            bb.mark_region(s_tmp);
+
+            let h = bb.bind("fd");
+            bb.pat_in_region(h, "tmp");
+            let mf = bb.path(&["mk_fd"]);
+            let init = bb.call(mf, &[]);
+            let sh = bb.let_(h, None, init);
+            let tail = bb.local(h);
+            let root = bb.block(&[s_tmp, sh], Some(tail));
+
+            let checked = run_check(&fx, &bb, f_fd, root);
+            assert!(
+                checked.diags.iter().any(|d| d.code == DiagCode::RegionEscape),
+                "opaque handle Fd(u32) must NOT escape region tmp: {:?}",
+                checked.diags
+            );
+        }
+
+        // 5. Unmarked nominal opaque `SlotId(u32)` tagged `in tmp` MUST be rejected!
+        {
+            let mut bb = Bb::new();
+            let tmp = bb.bind("tmp");
+            let c = bb.path(&["mk_arena"]);
+            let i = bb.call(c, &[]);
+            let s_tmp = bb.let_(tmp, None, i);
+            bb.mark_region(s_tmp);
+
+            let h = bb.bind("slot");
+            bb.pat_in_region(h, "tmp");
+            let ms = bb.path(&["mk_slot"]);
+            let init = bb.call(ms, &[]);
+            let sh = bb.let_(h, None, init);
+            let tail = bb.local(h);
+            let root = bb.block(&[s_tmp, sh], Some(tail));
+
+            let checked = run_check(&fx, &bb, f_slot, root);
+            assert!(
+                checked.diags.iter().any(|d| d.code == DiagCode::RegionEscape),
+                "opaque SlotId(u32) must NOT escape region tmp: {:?}",
+                checked.diags
+            );
+        }
+
+        // 6. `#[blaze::immovable]` linear resource tagged `in tmp` MUST be rejected!
+        {
+            let mut bb = Bb::new();
+            let tmp = bb.bind("tmp");
+            let c = bb.path(&["mk_arena"]);
+            let i = bb.call(c, &[]);
+            let s_tmp = bb.let_(tmp, None, i);
+            bb.mark_region(s_tmp);
+
+            let lin = bb.bind("lin");
+            bb.pat_in_region(lin, "tmp");
+            let ml = bb.path(&["mk_linear"]);
+            let init = bb.call(ml, &[]);
+            let sl = bb.let_(lin, None, init);
+            let tail = bb.local(lin);
+            let root = bb.block(&[s_tmp, sl], Some(tail));
+
+            let checked = run_check(&fx, &bb, f_lin, root);
+            assert!(
+                checked.diags.iter().any(|d| d.code == DiagCode::RegionEscape),
+                "linear resource must NOT escape region tmp: {:?}",
+                checked.diags
+            );
+        }
+    }
+
+    #[test]
+    fn rcap_actor_spawn_boundary_propagates_through_container_and_enforces_classifier() {
+        // 1. Direct Capless reach-capability helper verification.
+        let mut portable_caps = RcapSet::EMPTY;
+        assert_eq!(portable_caps.insert(ReachCap::direct(CapClassId::Alloc)), Ok(()));
+        assert_eq!(portable_caps.insert(ReachCap::direct(CapClassId::IoNet)), Ok(()));
+        let container_ok =
+            check_container_rcaps(&portable_caps, 11, &CapClassifier::ACTOR_SPAWN_SAFE)
+                .expect("Alloc + IoNet allowed across actor spawn");
+        assert_eq!(check_actor_spawn_rcaps(&container_ok), Ok(()));
+
+        let local_caps = RcapSet::single(ReachCap::direct(CapClassId::LocalRegion));
+        assert_eq!(
+            check_container_rcaps(&local_caps, 12, &CapClassifier::ACTOR_SPAWN_SAFE),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::through_container(12, CapClassId::LocalRegion),
+                classifier: CapClassifier::ACTOR_SPAWN_SAFE,
+            })
+        );
+
+        let non_portable_caps = RcapSet::single(ReachCap::direct(CapClassId::NonPortable));
+        assert_eq!(
+            check_actor_spawn_rcaps(&non_portable_caps),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::direct(CapClassId::NonPortable),
+                classifier: CapClassifier::ACTOR_SPAWN_SAFE,
+            })
+        );
+
+        // 2. End-to-end body check: closure capturing `region tmp` wrapped in a generic tuple
+        //    container passed to `actors.spawn(...)` is rejected with `RegionEscape`, while a
+        //    closure capturing portable `using alloc: Alloc` passes cleanly.
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
+        let copy = fx.tr("Copy", 1, [].into(), &[]);
+        let fn_once = fx.tr("FnOnce", 2, [].into(), &[]);
+        let fn_mut = fx.tr("FnMut", 2, [].into(), &[]);
+        let fn_ = fx.tr("Fn", 2, [].into(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        fx.lang(LangItem::Copy, copy);
+        fx.lang(LangItem::FnOnce, fn_once);
+        fx.lang(LangItem::FnMut, fn_mut);
+        fx.lang(LangItem::Fn, fn_);
+
+        let unit = fx.unit();
+        let p0 = fx.param(0);
+        let arena = fx.strukt("Arena", 0, &[]);
+        let arena_ty = fx.adt(arena, &[]);
+        let r_arena = fx.r(Mutbl::Not, arena_ty);
+        let _mk_arena = fx.func("mk_arena", 0, &[], arena_ty, [].into());
+
+        let alloc_adt = fx.strukt("Alloc", 0, &[]);
+        let alloc_ty = fx.adt(alloc_adt, &[]);
+        fx.imp("impl Copy for Alloc", 0, alloc_ty, Some((copy, &[])), &[], [].into());
+
+        let use_arena = fx.func("use_arena", 0, &[r_arena], unit, [].into());
+        fx.set_using_params(
+            use_arena,
+            &[UsingParam { name: Name::of("alloc"), param_index: 0, mutbl: Mutbl::Not }],
+        );
+        let use_alloc = fx.func("use_alloc", 0, &[alloc_ty], unit, [].into());
+        fx.set_using_params(
+            use_alloc,
+            &[UsingParam { name: Name::of("alloc"), param_index: 0, mutbl: Mutbl::Not }],
+        );
+
+        let actors = fx.strukt("Actors", 0, &[]);
+        let actors_ty = fx.adt(actors, &[]);
+        let r_actors = fx.r(Mutbl::Not, actors_ty);
+        let actors_imp = fx.imp("impl Actors", 0, actors_ty, None, &[], [].into());
+        let _spawn_fn =
+            fx.impl_fn_own(actors_imp, "spawn", true, 1, &[r_actors, p0], unit, [].into());
+
+        let f_bad_spawn = fx.func("spawn_local_region", 0, &[r_actors], unit, [].into());
+        let f_ok_spawn = fx.func("spawn_portable_alloc", 0, &[r_actors, alloc_ty], unit, [].into());
+        fx.set_using_params(
+            f_ok_spawn,
+            &[UsingParam { name: Name::of("alloc"), param_index: 1, mutbl: Mutbl::Not }],
+        );
+        fx.finish();
+
+        // Case A: closure captures local `region tmp`, placed in tuple container, passed to `actors.spawn`.
+        {
+            let mut bb = Bb::new();
+            let actors_p = bb.param("actors");
+
+            let tmp = bb.bind("tmp");
+            let ma = bb.path(&["mk_arena"]);
+            let ia = bb.call(ma, &[]);
+            let s_tmp = bb.let_(tmp, None, ia);
+            bb.mark_region(s_tmp);
+
+            let ua = bb.path(&["use_arena"]);
+            let call_ua = bb.call(ua, &[]);
+            let cl = bb.closure(&[], call_ua);
+            let boxed = bb.tuple(&[cl]);
+            let box_pat = bb.bind("boxed");
+            let s_box = bb.let_(box_pat, None, boxed);
+
+            let a_use = bb.local(actors_p);
+            let b_use = bb.local(box_pat);
+            let sp_call = bb.method(a_use, "spawn", &[b_use]);
+            let root = bb.block(&[s_tmp, s_box], Some(sp_call));
+
+            let checked = run_check(&fx, &bb, f_bad_spawn, root);
+            assert!(
+                checked.diags.iter().any(|d| d.code == DiagCode::RegionEscape),
+                "spawning container holding LocalRegion-capturing closure must emit RegionEscape: {:?}",
+                checked.diags
+            );
+        }
+
+        // Case B: closure captures portable `using alloc: Alloc`, placed in tuple container, passed to `actors.spawn`.
+        {
+            let mut bb = Bb::new();
+            let actors_p = bb.param("actors");
+            let _alloc_p = bb.param("alloc");
+
+            let ua = bb.path(&["use_alloc"]);
+            let call_ua = bb.call(ua, &[]);
+            let cl = bb.closure(&[], call_ua);
+            let boxed = bb.tuple(&[cl]);
+            let box_pat = bb.bind("boxed");
+            let s_box = bb.let_(box_pat, None, boxed);
+
+            let a_use = bb.local(actors_p);
+            let b_use = bb.local(box_pat);
+            let sp_call = bb.method(a_use, "spawn", &[b_use]);
+            let root = bb.block(&[s_box], Some(sp_call));
+
+            let checked = run_check(&fx, &bb, f_ok_spawn, root);
+            assert!(
+                checked.diags.is_empty(),
+                "spawning container holding portable Alloc-capturing closure must pass: {:?}",
+                checked.diags
+            );
         }
     }
 }

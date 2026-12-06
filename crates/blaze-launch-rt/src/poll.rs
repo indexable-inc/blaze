@@ -39,9 +39,11 @@
 //! address is the poll page before it calls here.
 
 use core::fmt;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use blaze_code::unwind::{Frame, reg};
-use blaze_tier::record::RecordView;
+use blaze_tier::record::{RecordView, read as read_record};
 use blaze_tier::{Place, RegClass};
 
 /// Words passed in registers: `x0..x7`.
@@ -306,4 +308,419 @@ pub fn apply<M: StackMemory>(resume: &Resume, regs: &mut ThreadRegs, mem: &mut M
 #[unsafe(naked)]
 pub unsafe extern "C" fn loop_exit() {
     core::arch::naked_asm!("mov sp, x29", "ldp x29, x30, [sp], #16", "ret")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runtime OSR poll page (`blaze_poll_page`) and async-signal-safe `OsrRegistry`
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum placed fast-tier records tracked for OSR poll lookup (Rule 18).
+pub const MAX_OSR_RECORDS: usize = 2048;
+
+/// Maximum compiled OSR loop-entry variants registered concurrently (Rule 18).
+pub const MAX_OSR_VARIANTS: usize = 2048;
+
+const SLOT_EMPTY: usize = 0;
+const SLOT_WRITING: usize = 1;
+const SLOT_READY: usize = 2;
+
+#[cfg(unix)]
+static POLL_PAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(unix)]
+static POLL_PAGE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the page-aligned address of the process's dedicated OSR poll page (`blaze_poll_page`).
+///
+/// The page is mapped lazily once with `PROT_READ` (so ordinary back-edge `ldr xzr, [x16, ...]`
+/// polls execute at hardware speed with zero faults) and never unmapped. Flipping it to
+/// `PROT_NONE` via [`arm_poll_page`] traps running loops into `signals::dispatch` ->
+/// [`on_poll_fault`].
+#[cfg(unix)]
+pub fn poll_page_addr() -> u64 {
+    let existing = POLL_PAGE_BASE.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing as u64;
+    }
+    use blaze_sys::posix::io;
+    let page = crate::sys::page().unwrap_or(4096);
+    // SAFETY: anonymous private 1-page read-only mapping; never unmapped once published.
+    let Ok(mapped) = (unsafe {
+        io::mmap(
+            None,
+            page,
+            io::Prot::READ,
+            io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS,
+            None,
+            0,
+        )
+    }) else {
+        return 0;
+    };
+    let addr = mapped.as_ptr() as usize;
+    POLL_PAGE_LEN.store(page, Ordering::Release);
+    match POLL_PAGE_BASE.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => addr as u64,
+        Err(winner) => {
+            // Another thread published first; drop our duplicate mapping cleanly.
+            // SAFETY: `mapped` was just allocated by `mmap` above and never published.
+            let _ = unsafe { io::munmap(mapped, page) };
+            winner as u64
+        }
+    }
+}
+
+/// Returns `true` if `address` falls within the process's OSR poll page (`blaze_poll_page`).
+/// Async-signal-safe: performs only two `Acquire` loads.
+#[cfg(unix)]
+#[inline]
+pub fn is_poll_page_addr(address: usize) -> bool {
+    let base = POLL_PAGE_BASE.load(Ordering::Acquire);
+    let len = POLL_PAGE_LEN.load(Ordering::Acquire);
+    base != 0 && address >= base && address < base.saturating_add(len)
+}
+
+/// Arms `blaze_poll_page` (`mprotect PROT_NONE`) so the next fast-tier loop back-edge traps
+/// into [`on_poll_fault`] and enters its compiled `Opt` loop-entry variant.
+#[cfg(unix)]
+pub fn arm_poll_page() -> Result<(), crate::sys::SysError> {
+    use blaze_sys::posix::io;
+    let base = poll_page_addr() as usize;
+    let len = POLL_PAGE_LEN.load(Ordering::Acquire);
+    let Some(ptr) = core::ptr::NonNull::new(base as *mut u8) else {
+        return Err(crate::sys::SysError {
+            call: "poll::arm_poll_page (mmap failed)",
+            errno: i32::from(blaze_sys::Errno::NoMem.raw()),
+            at: 0,
+            len: 0,
+        });
+    };
+    // SAFETY: `ptr..ptr + len` is the process's dedicated poll page owned by this module.
+    unsafe { io::mprotect(ptr, len, io::Prot::NONE) }.map_err(|errno| crate::sys::SysError {
+        call: "mprotect (arm blaze_poll_page PROT_NONE)",
+        errno: i32::from(errno.raw()),
+        at: base,
+        len,
+    })
+}
+
+/// Disarms `blaze_poll_page` (`mprotect PROT_READ`) so back-edge polls run without faulting.
+/// Async-signal-safe (`mprotect` is POSIX async-signal-safe).
+#[cfg(unix)]
+pub fn disarm_poll_page() -> Result<(), crate::sys::SysError> {
+    use blaze_sys::posix::io;
+    let base = POLL_PAGE_BASE.load(Ordering::Acquire);
+    let len = POLL_PAGE_LEN.load(Ordering::Acquire);
+    let Some(ptr) = core::ptr::NonNull::new(base as *mut u8) else {
+        return Ok(());
+    };
+    // SAFETY: `ptr..ptr + len` is the process's dedicated poll page owned by this module.
+    unsafe { io::mprotect(ptr, len, io::Prot::READ) }.map_err(|errno| crate::sys::SysError {
+        call: "mprotect (disarm blaze_poll_page PROT_READ)",
+        errno: i32::from(errno.raw()),
+        at: base,
+        len,
+    })
+}
+
+struct FastRecordSlot {
+    code_start: AtomicU64,
+    code_end: AtomicU64,
+    bytes_ptr: AtomicPtr<u8>,
+    bytes_len: AtomicUsize,
+    state: AtomicUsize,
+}
+
+impl FastRecordSlot {
+    const fn empty() -> Self {
+        Self {
+            code_start: AtomicU64::new(0),
+            code_end: AtomicU64::new(0),
+            bytes_ptr: AtomicPtr::new(ptr::null_mut()),
+            bytes_len: AtomicUsize::new(0),
+            state: AtomicUsize::new(SLOT_EMPTY),
+        }
+    }
+}
+
+struct VariantSlot {
+    fast_base: AtomicU64,
+    header: AtomicU32,
+    entry: AtomicU64,
+    state: AtomicUsize,
+}
+
+impl VariantSlot {
+    const fn empty() -> Self {
+        Self {
+            fast_base: AtomicU64::new(0),
+            header: AtomicU32::new(0),
+            entry: AtomicU64::new(0),
+            state: AtomicUsize::new(SLOT_EMPTY),
+        }
+    }
+}
+
+/// Lock-free, async-signal-safe [`PlacedRecords`] registry tracking placed fast-tier records
+/// (those carrying back-edge OSR polls) and their compiled `Opt` loop-entry variant addresses.
+pub struct OsrRegistry {
+    records: [FastRecordSlot; MAX_OSR_RECORDS],
+    record_count: AtomicUsize,
+    variants: [VariantSlot; MAX_OSR_VARIANTS],
+    variant_count: AtomicUsize,
+    exit_stub_override: AtomicU64,
+}
+
+impl OsrRegistry {
+    pub const fn new() -> Self {
+        Self {
+            records: [const { FastRecordSlot::empty() }; MAX_OSR_RECORDS],
+            record_count: AtomicUsize::new(0),
+            variants: [const { VariantSlot::empty() }; MAX_OSR_VARIANTS],
+            variant_count: AtomicUsize::new(0),
+            exit_stub_override: AtomicU64::new(0),
+        }
+    }
+
+    /// Overrides the `loop_exit` return stub address (used by deterministic simulation tests).
+    #[cfg(test)]
+    pub fn set_exit_stub_for_test(&self, addr: u64) {
+        self.exit_stub_override.store(addr, Ordering::Release);
+    }
+
+    /// Registers a placed fast-tier code record `[code_base .. code_base + code_len)` with its
+    /// pinned `'static` sealed `bzcode10` record bytes. Returns `false` if full.
+    pub fn register_fast_record(
+        &self,
+        code_base: u64,
+        code_len: u64,
+        record_bytes: &'static [u8],
+    ) -> bool {
+        if code_len == 0 || record_bytes.is_empty() {
+            return false;
+        }
+        let idx = self.record_count.fetch_add(1, Ordering::AcqRel);
+        if idx >= MAX_OSR_RECORDS {
+            return false;
+        }
+        let slot = &self.records[idx];
+        slot.state.store(SLOT_WRITING, Ordering::Relaxed);
+        slot.code_start.store(code_base, Ordering::Relaxed);
+        slot.code_end.store(code_base.saturating_add(code_len), Ordering::Relaxed);
+        slot.bytes_ptr.store(record_bytes.as_ptr().cast_mut(), Ordering::Relaxed);
+        slot.bytes_len.store(record_bytes.len(), Ordering::Relaxed);
+        slot.state.store(SLOT_READY, Ordering::Release);
+        true
+    }
+
+    /// Registers (or updates) the compiled `Opt` loop-entry variant `variant_entry` for
+    /// `(fast_base, header)`. Returns `false` if the bounded variant table is full.
+    pub fn register_variant(&self, fast_base: u64, header: u32, variant_entry: u64) -> bool {
+        if fast_base == 0 || variant_entry == 0 {
+            return false;
+        }
+        let existing = self.variant_count.load(Ordering::Acquire).min(MAX_OSR_VARIANTS);
+        for i in 0..existing {
+            let slot = &self.variants[i];
+            if slot.state.load(Ordering::Acquire) == SLOT_READY
+                && slot.fast_base.load(Ordering::Relaxed) == fast_base
+                && slot.header.load(Ordering::Relaxed) == header
+            {
+                slot.entry.store(variant_entry, Ordering::Release);
+                return true;
+            }
+        }
+        let idx = self.variant_count.fetch_add(1, Ordering::AcqRel);
+        if idx >= MAX_OSR_VARIANTS {
+            return false;
+        }
+        let slot = &self.variants[idx];
+        slot.state.store(SLOT_WRITING, Ordering::Relaxed);
+        slot.fast_base.store(fast_base, Ordering::Relaxed);
+        slot.header.store(header, Ordering::Relaxed);
+        slot.entry.store(variant_entry, Ordering::Relaxed);
+        slot.state.store(SLOT_READY, Ordering::Release);
+        true
+    }
+
+    /// Number of registered fast records.
+    pub fn record_count(&self) -> usize {
+        self.record_count.load(Ordering::Acquire).min(MAX_OSR_RECORDS)
+    }
+
+    /// Number of registered OSR loop-entry variants.
+    pub fn variant_count(&self) -> usize {
+        self.variant_count.load(Ordering::Acquire).min(MAX_OSR_VARIANTS)
+    }
+}
+
+impl PlacedRecords for OsrRegistry {
+    fn holding(&self, pc: u64) -> Option<(u64, RecordView<'_>)> {
+        let count = self.record_count.load(Ordering::Acquire).min(MAX_OSR_RECORDS);
+        for i in 0..count {
+            let slot = &self.records[i];
+            if slot.state.load(Ordering::Acquire) != SLOT_READY {
+                continue;
+            }
+            let start = slot.code_start.load(Ordering::Relaxed);
+            let end = slot.code_end.load(Ordering::Relaxed);
+            if pc >= start && pc < end {
+                let ptr = slot.bytes_ptr.load(Ordering::Relaxed);
+                let len = slot.bytes_len.load(Ordering::Relaxed);
+                if ptr.is_null() || len == 0 {
+                    continue;
+                }
+                // SAFETY: `register_fast_record` published a valid `&'static [u8]` slice before
+                // setting `state = SLOT_READY` with `Release`, matched by our `Acquire` load.
+                let bytes = unsafe { core::slice::from_raw_parts(ptr.cast_const(), len) };
+                let view = read_record(bytes).ok()?;
+                return Some((start, view));
+            }
+        }
+        None
+    }
+
+    fn variant(&self, base: u64, header: u32) -> Option<u64> {
+        let count = self.variant_count.load(Ordering::Acquire).min(MAX_OSR_VARIANTS);
+        for i in 0..count {
+            let slot = &self.variants[i];
+            if slot.state.load(Ordering::Acquire) != SLOT_READY {
+                continue;
+            }
+            if slot.fast_base.load(Ordering::Relaxed) == base
+                && slot.header.load(Ordering::Relaxed) == header
+            {
+                return Some(slot.entry.load(Ordering::Acquire));
+            }
+        }
+        None
+    }
+
+    fn exit_stub(&self) -> u64 {
+        let ov = self.exit_stub_override.load(Ordering::Acquire);
+        if ov != 0 {
+            return ov;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            loop_exit as *const () as u64
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            0
+        }
+    }
+}
+
+static GLOBAL_OSR_REGISTRY: OsrRegistry = OsrRegistry::new();
+
+/// Process-wide async-signal-safe [`OsrRegistry`] read by `signals::dispatch` on `blaze_poll_page`
+/// faults and populated by `run_mode` as fast-tier loops and compiled `Opt` OSR variants land.
+pub fn global_osr_registry() -> &'static OsrRegistry {
+    &GLOBAL_OSR_REGISTRY
+}
+
+#[cfg(test)]
+mod osr_registry_tests {
+    use blaze_code::unwind::Frame;
+    use blaze_own::Vec;
+    use blaze_tier::record::{encode, seal};
+    use blaze_tier::{Emitted, Live, LoopHeader, Place, Poll, Reg};
+
+    use super::*;
+
+    const STACK_LO: u64 = 0x6000_0000;
+    const STACK_WORDS: usize = 256;
+
+    struct ModelStack {
+        words: [u64; STACK_WORDS],
+    }
+
+    impl StackMemory for ModelStack {
+        fn read(&self, at: u64) -> Option<u64> {
+            let off = at.checked_sub(STACK_LO)?;
+            (off % 8 == 0 && (off / 8) < STACK_WORDS as u64).then(|| self.words[(off / 8) as usize])
+        }
+        fn write(&mut self, at: u64, word: u64) -> Option<()> {
+            let off = at.checked_sub(STACK_LO)?;
+            if off % 8 != 0 || (off / 8) >= STACK_WORDS as u64 {
+                return None;
+            }
+            self.words[(off / 8) as usize] = word;
+            Some(())
+        }
+    }
+
+    #[test]
+    fn osr_registry_on_poll_fault_and_apply_transitions_to_opt_variant() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut e = Emitted::new_in(alloc);
+        e.code.extend_from_slice(&[0u8; 32]);
+        e.frame = 32;
+        e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
+        e.live.push(Live { value: 1, place: Place::Reg(Reg(19)) });
+        e.live.push(Live { value: 2, place: Place::Cell { sp_offset: 16 } });
+        e.live.push(Live { value: 10, place: Place::Slot { sp_offset: 32 } });
+        e.loops.push(LoopHeader { at: 0, first: 0, count: 3 });
+        e.polls.push(Poll { at: 8, header: 0 });
+        let sealed = seal(e).expect("seal fast record");
+        let mut buf = Vec::new_in(alloc);
+        encode(&sealed, &mut buf);
+        let static_bytes: &'static [u8] = std::vec::Vec::from(buf.as_slice()).leak();
+
+        let fast_base = 0x1000_0000u64;
+        let variant_entry = 0x2000_0000u64;
+        let exit_stub = 0x3000_0000u64;
+
+        let reg = OsrRegistry::new();
+        reg.set_exit_stub_for_test(exit_stub);
+        assert!(reg.register_fast_record(fast_base, 32, static_bytes));
+
+        // Before variant is registered, poll fault reports `NoVariant`.
+        let mut regs = ThreadRegs { sp: STACK_LO + 512, pc: fast_base + 12, ..ThreadRegs::default() };
+        assert_eq!(
+            on_poll_fault(regs.pc, &mut regs, &reg),
+            Err(PollError::NoVariant { offset: 12, header: 0 })
+        );
+
+        // Register compiled `Opt` variant for `(fast_base, header 0)`.
+        assert!(reg.register_variant(fast_base, 0, variant_entry));
+        assert_eq!(reg.record_count(), 1);
+        assert_eq!(reg.variant_count(), 1);
+
+        // Prepare fast frame stack & registers:
+        // - `x19` holds live value 1 (`0xAAAA`)
+        // - `[sp + 16]` holds live value 2 (`0xBBBB`)
+        // - slot is at `sp + 32`
+        // - caller's `x20` saved at `fp - 16` (`0x2020`), `x19` saved at `fp - 8` (`0x1919`).
+        let mut stack = ModelStack { words: [0; STACK_WORDS] };
+        let fp = STACK_LO + 1024;
+        let sp = fp - 256;
+        stack.write(sp + 16, 0xBBBB).expect("cell write");
+        stack.write(fp - 16, 0x2020).expect("saved x20");
+        stack.write(fp - 8, 0x1919).expect("saved x19");
+
+        regs = ThreadRegs { sp, pc: fast_base + 12, ..ThreadRegs::default() };
+        regs.x[19] = 0xAAAA;
+        regs.x[29] = fp;
+        regs.x[30] = 0xDEAD;
+
+        let resume = on_poll_fault(regs.pc, &mut regs, &reg).expect("on_poll_fault succeeds");
+        apply(&resume, &mut regs, &mut stack).expect("apply succeeds");
+
+        assert_eq!(regs.pc, variant_entry, "pc jumps straight into compiled Opt variant");
+        assert_eq!(regs.x[30], exit_stub, "lr points to loop_exit stub");
+        assert_eq!(regs.x[29], fp, "fp stays anchored to fast frame");
+        assert_eq!(regs.x[0], 0xAAAA, "x0 receives Reg live value");
+        assert_eq!(regs.x[1], 0xBBBB, "x1 receives Cell live value");
+        assert_eq!(regs.x[2], sp + 32, "x2 receives Slot address in fast frame");
+        assert_eq!(regs.x[19], 0x1919, "caller's x19 restored from save area");
+        assert_eq!(regs.x[20], 0x2020, "caller's x20 restored from save area");
+
+        // Non-poll offset is rejected cleanly.
+        let mut bad_regs = ThreadRegs { sp, pc: fast_base + 20, ..ThreadRegs::default() };
+        assert_eq!(
+            on_poll_fault(bad_regs.pc, &mut bad_regs, &reg),
+            Err(PollError::NotAPoll { offset: 20 })
+        );
+    }
 }

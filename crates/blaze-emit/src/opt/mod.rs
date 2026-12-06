@@ -36,6 +36,7 @@ pub mod abi;
 pub mod aegraph;
 pub mod bolt;
 mod enc_x64;
+pub mod facile;
 mod layout;
 mod lir_helpers;
 pub mod memitter;

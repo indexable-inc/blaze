@@ -209,6 +209,10 @@ pub enum Act {
     /// Place `record`, `slot`'s optimized code, in the hot region and publish it by one store of
     /// the slot word ([`RunMode::promote`]); no thread waits on it.
     Promote { slot: SlotId, record: RecordId },
+    /// Place `record`, a compiled `Opt` mid-loop OSR entry variant for `(slot, header)`, in the
+    /// hot region, register it in [`crate::poll::global_osr_registry`], and arm `blaze_poll_page`
+    /// ([`RunMode::install_osr`]).
+    InstallOsr { slot: SlotId, header: u32, record: RecordId },
     /// Wake `thread`, waiting in `slot`'s stub, to load the word again: it names the body.
     Wake { thread: Thread, slot: SlotId },
     /// End the process with [`STOPPED`], saying why.
@@ -1076,8 +1080,11 @@ pub struct RunMode<'a> {
     received: received::Received<'a>,
     /// Per-slot tiering state and bounded inflight queue for background opt tier-up.
     tier_up: TierUpTracker<'a>,
-    /// Verified opt `CodeRecord` bytes delivered inline via `TierUpDown::Ready`.
+    /// Verified opt `CodeRecord` bytes delivered inline via `TierUpDown::Ready` / `OsrReady`.
     tier_up_records: TierUpRecords<'a>,
+    /// Per-local-slot placed fast-tier code base address (`0` until `Region::Area` places it),
+    /// used to bind compiled OSR variants `(fast_base, header) -> variant_entry`.
+    fast_code_at: AVec<'a, u64>,
     /// Per-local-slot live `FnSigHash` enforced on every `Down::PatchSlot` transaction.
     sig_hashes: AVec<'a, Option<FnSigHash>>,
     /// Queued live `Down::PatchSlot` transactions waiting for `Act::HotPatch`.
@@ -1131,6 +1138,7 @@ impl<'a> RunMode<'a> {
             received: received::Received::new(alloc),
             tier_up: TierUpTracker::new(alloc),
             tier_up_records: TierUpRecords::new(alloc),
+            fast_code_at: Vec::new_in(alloc),
             sig_hashes: Vec::new_in(alloc),
             pending_patches: VecDeque::new_in(alloc),
             pending_blobs: VecDeque::new_in(alloc),
@@ -1280,6 +1288,15 @@ impl<'a> RunMode<'a> {
                     return Err(RunModeError::Redeclared { slot, symbol });
                 }
                 let _ = self.tier_up.mark_skipped(local);
+                Ok(())
+            }
+            TierUpDown::OsrReady { slot, symbol, header, record, code_record, values } => {
+                let local = self.slots.local(slot)?;
+                if self.slots.symbol(local).0 != symbol.0 {
+                    return Err(RunModeError::Redeclared { slot, symbol });
+                }
+                self.tier_up_records.insert_verified(record, code_record)?;
+                self.queue_placement(Act::InstallOsr { slot: local, header, record }, values, out);
                 Ok(())
             }
         }
@@ -1614,6 +1631,150 @@ impl<'a> RunMode<'a> {
         Ok(true)
     }
 
+    /// Enqueues a non-blocking `TierUpUp::OsrRequest` asking the parent to compile an `Opt`
+    /// loop-entry OSR variant for `(slot, header)` at `loop_depth` and `urgency`.
+    pub fn request_osr(
+        &mut self,
+        slot: SlotId,
+        header: u32,
+        loop_depth: u8,
+        urgency: u8,
+    ) -> Result<bool, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(false);
+        }
+        let Some(wire_slot) = self.slots.wire(slot) else {
+            return Ok(false);
+        };
+        let symbol = WireSymbol(self.slots.symbol(slot).0);
+        let clamped_urgency = urgency.min(blaze_launch::wire::tier_up::OSR_URGENCY_MAX);
+        let mut frame_buf: AVec<'_, u8> = Vec::new_in(self.alloc);
+        TierUpUp::OsrRequest {
+            slot: wire_slot,
+            symbol,
+            header,
+            loop_depth,
+            urgency: clamped_urgency,
+        }
+        .encode(self.next_id, &mut frame_buf)?;
+        self.next_id += 1;
+        self.outbox.extend_from_slice(frame_buf.as_slice());
+        Ok(true)
+    }
+
+    /// Carries [`Act::InstallOsr`]: places the compiled `Opt` loop-entry variant `record` into
+    /// `Region::Hot` (`Copy -> Flush -> Register`, leaving `slot`'s main entry word untouched),
+    /// registers `(fast_base, header) -> variant_entry` in [`crate::poll::global_osr_registry`],
+    /// and arms `blaze_poll_page` (`mprotect PROT_NONE`) so the running loop transitions mid-loop.
+    pub fn install_osr(
+        &mut self,
+        slot: SlotId,
+        header: u32,
+        record: RecordId,
+        source: &impl RecordSource,
+        memory: &mut impl Memory,
+    ) -> Result<(), RunModeError> {
+        let placement = Act::InstallOsr { slot, header, record };
+        let queued = self.position_inputs.front().map(|(act, _, _)| *act);
+        if queued != Some(placement) {
+            return Err(RunModeError::PositionOrder { placement, queued });
+        }
+        let (_, values, _) = self
+            .position_inputs
+            .pop_front()
+            .expect("the placement at the front was just checked");
+        let mut scratch = std::vec::Vec::new();
+        let bytes = match self.tier_up_records.get(record) {
+            Some(bytes) => bytes,
+            None => self.received.bytes_of(record, source, &mut scratch)?,
+        };
+        let view = read_record(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
+        let code_at = memory.reserve_hot(view.code().len(), 1 << view.code_align())?;
+        let relro_at = memory.reserve(view.relro().len(), 1 << view.relro_align())?;
+        let mut code: AVec<'_, u8> = Vec::from_elem_in(0, view.code().len(), self.alloc);
+        let mut relro: AVec<'_, u8> = Vec::from_elem_in(0, view.relro().len(), self.alloc);
+        let symbol = self.slots.symbol(slot);
+        {
+            let mut binder = Binder {
+                slots: &mut self.slots,
+                statics: &self.statics,
+                thread_locals: &mut self.thread_locals,
+                memory: &mut *memory,
+                names: Names::Code(view),
+                record,
+                refused: None,
+            };
+            let placed = place_resolved(
+                &view,
+                symbol,
+                At { code: code_at, relro: relro_at },
+                &mut binder,
+                &mut code,
+                &mut relro,
+                &values,
+            );
+            if let Some(why) = binder.refused {
+                return Err(why);
+            }
+            placed.map_err(|why| RunModeError::Place { record, why })?;
+        }
+        let mut entry_bytes: AVec<'_, u8> = Vec::new_in(self.alloc);
+        let personality = self.personality_at(&*memory);
+        let entry = match unwind.frame() {
+            None => None,
+            Some(_) => {
+                let eh = |why| RunModeError::Eh { record, why };
+                eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut entry_bytes)
+                    .map_err(eh)?;
+                let entry_at = memory.reserve(entry_bytes.len(), 8)?;
+                let parts =
+                    eh::entry(&unwind, Placed { entry_at, code_at, personality }, &mut entry_bytes)
+                        .map_err(eh)?;
+                Some((entry_at, parts))
+            }
+        };
+        let placing = Placing {
+            slot,
+            code_at,
+            code: &code,
+            relro_at,
+            relro: &relro,
+            entry: entry.map(|(at, parts)| (at, &entry_bytes[..], parts)),
+        };
+        // Exact `code_unwind` ordering before exposing the variant entry to the poll handler:
+        // Copy -> Flush -> Register (do NOT overwrite `slot`'s main entry word).
+        memory.carry(Step::Copy, &placing)?;
+        memory.carry(Step::Flush, &placing)?;
+        memory.carry(Step::Register, &placing)?;
+
+        memory.note(fault_report::Row::new(
+            fault_report::Kind::Code,
+            code_at,
+            code.len() as u64,
+            symbol,
+            record,
+        ));
+        if !relro.is_empty() {
+            memory.note(fault_report::Row::new(
+                fault_report::Kind::Relro,
+                relro_at,
+                relro.len() as u64,
+                symbol,
+                record,
+            ));
+        }
+
+        let fast_base = self.fast_code_at.get(slot.index()).copied().unwrap_or(0);
+        if fast_base != 0 {
+            if crate::poll::global_osr_registry().register_variant(fast_base, header, code_at) {
+                #[cfg(unix)]
+                let _ = crate::poll::arm_poll_page();
+            }
+        }
+        Ok(())
+    }
+
     /// Drains hot count stubs from `memory`, drains deferred hot slots whenever inflight capacity
     /// opens up, and enqueues non-blocking `TierUpUp::Request` frames without stalling mutators.
     pub fn poll_hot_counters(&mut self, memory: &mut impl Memory) -> Result<usize, RunModeError> {
@@ -1885,6 +2046,23 @@ impl<'a> RunMode<'a> {
         code_unwind::publish(&mut publication, order);
         if let Some(why) = publication.failed {
             return Err(why);
+        }
+        if region == Region::Area {
+            let idx = slot.index();
+            if self.fast_code_at.len() <= idx {
+                self.fast_code_at.resize(idx + 1, 0);
+            }
+            self.fast_code_at[idx] = code_at;
+            if view.polls() > 0 {
+                let mut pinned: std::vec::Vec<u8, _> = std::vec::Vec::new_in(blaze_launch::KEPT);
+                pinned.extend_from_slice(bytes);
+                let leaked: &'static [u8] = pinned.leak();
+                let _ = crate::poll::global_osr_registry().register_fast_record(
+                    code_at,
+                    code.len() as u64,
+                    leaked,
+                );
+            }
         }
         memory.note(fault_report::Row::new(fault_report::Kind::Code, code_at, code.len() as u64, symbol, record));
         if !relro.is_empty() {
@@ -4072,6 +4250,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                 Act::Stub { slot } => memory.stub(slot),
                 Act::Place { slot, record } => mode.place(slot, record, source, &mut memory, Plant::None, &mut acts),
                 Act::Promote { slot, record } => mode.promote(slot, record, source, &mut memory, Plant::None),
+                Act::InstallOsr { slot, header, record } => mode.install_osr(slot, header, record, source, &mut memory),
                 Act::Statics => mode.place_statics(source, &mut memory),
                 Act::ThreadLocals => mode.make_thread_locals(&mut memory),
                 Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory),
