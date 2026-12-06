@@ -244,7 +244,7 @@ function renderMarqueeRow(ids: string[], href: (p: string) => string): string {
 	);
 }
 
-/** One measured row: cargo time and blaze time in milliseconds (docs/benchmarks.md, blaze v1). */
+/** One measured row: cargo time and blaze time in milliseconds (blaze v1 measurements). */
 type SpeedRow = { label: string; note: string; cargoMs: number; blazeMs: number };
 
 /** The measured rebuilds, as the page has always printed them: one edit to one function, then a rebuild. */
