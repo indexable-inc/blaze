@@ -50,7 +50,7 @@
 //! FLOOR (rule 67): a hit costs one hash of the key's inputs and one get; the floor of a miss
 //! is clang's own time on the misses spread over the workers, plus laying the package once.
 
-use core::fmt;
+use core::fmt::{self, Display};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::io::{Read as _, Write as _};
 
@@ -323,7 +323,7 @@ fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
     crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
 }
 
-fn kept_display<'s>(scratch: &'s Frame, prefix: Option<&str>, value: &impl fmt::Display) -> &'s str {
+fn kept_display<'s>(scratch: &'s Frame, prefix: Option<&str>, value: &impl Display) -> &'s str {
     let text = blaze_text::text_in(scratch, |out| {
         if let Some(p) = prefix {
             out.push_str(p);
