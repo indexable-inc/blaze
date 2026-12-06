@@ -1596,6 +1596,12 @@ fn command(
         None
     };
     let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path);
+    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test") {
+        extract_packages(args, cx.frame())
+    } else {
+        Vec::new_in(cx.frame())
+    };
+    let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice());
     let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
@@ -1668,6 +1674,33 @@ fn extract_manifest_path(args: &Args) -> Result<Option<&str>, CliError> {
         }
     }
     Ok(found)
+}
+
+/// Extracts explicit `-p` / `--package` values from `args` before any `--` passthrough
+/// separator so `units::lay` and `Graph::new` prune unreachable workspace proc-macros and
+/// external crate fetches. Returns empty when `--workspace` / `--all` is present.
+fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> Vec<&'a str, &'f Frame> {
+    let mut out = Vec::new_in(frame);
+    let mut iter = args.each().skip(2).take_while(|a| *a != "--");
+    while let Some(arg) = iter.next() {
+        if matches!(arg, "--workspace" | "--all") {
+            out.clear();
+            return out;
+        }
+        if matches!(arg, "-p" | "--package") {
+            if let Some(val) = iter.next()
+                && !val.is_empty()
+                && !val.starts_with('-')
+            {
+                out.push(val);
+            }
+        } else if let Some(val) = arg.strip_prefix("--package=").or_else(|| arg.strip_prefix("-p=")) {
+            if !val.is_empty() {
+                out.push(val);
+            }
+        }
+    }
+    out
 }
 
 /// Maximum size of a JSON request read from stdin by `blaze rpc` (1 MiB, rule 18).
@@ -3557,6 +3590,22 @@ mod tests {
         let parsed = flags(&after_passthrough).expect("run passthrough");
         assert_eq!(parsed.manifest_path, None);
         assert_eq!(parsed.program, ["--manifest-path", "child/Cargo.toml"]);
+    }
+
+    #[test]
+    fn extract_packages_handles_all_forms_and_passthrough() {
+        let args_of = |words: &[&str]| {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let a = args_of(&["blaze", "check", "-p", "blaze-own", "--package", "blaze-int", "--package=blaze-sim", "-p=blaze-rng", "--", "-p", "ignored"]);
+        assert_eq!(extract_packages(&a, &frame).as_slice(), &["blaze-own", "blaze-int", "blaze-sim", "blaze-rng"]);
+        let ws = args_of(&["blaze", "check", "-p", "blaze-own", "--workspace"]);
+        assert!(extract_packages(&ws, &frame).is_empty(), "--workspace overrides -p");
+        let none = args_of(&["blaze", "check"]);
+        assert!(extract_packages(&none, &frame).is_empty());
     }
 
     #[test]

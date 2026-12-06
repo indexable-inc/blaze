@@ -46,6 +46,7 @@ const LOCK: &str = "Cargo.lock";
 
 std::thread_local! {
     static ACTIVE_MANIFEST_PATH: core::cell::RefCell<Option<std::boxed::Box<str>>> = const { core::cell::RefCell::new(None) };
+    static ACTIVE_PACKAGES: core::cell::RefCell<std::vec::Vec<std::boxed::Box<str>>> = const { core::cell::RefCell::new(std::vec::Vec::new()) };
 }
 
 /// RAII guard binding `--manifest-path` for the duration of a single CLI command on the current
@@ -72,6 +73,80 @@ impl Drop for ActiveManifestGuard {
 /// Returns the active command's `--manifest-path` copied into `frame`, if set.
 pub(crate) fn active_manifest_path<'f>(frame: &'f Frame) -> Option<&'f str> {
     ACTIVE_MANIFEST_PATH.with(|cell| cell.borrow().as_deref().map(|s| &*frame.alloc_str(s)))
+}
+
+/// RAII guard binding explicit `-p` / `--package` selections for the duration of a single CLI
+/// command on the current thread, restoring the previous selection on drop.
+pub(crate) struct ActivePackagesGuard {
+    prev: std::vec::Vec<std::boxed::Box<str>>,
+}
+
+impl ActivePackagesGuard {
+    pub(crate) fn enter(packages: &[&str]) -> Self {
+        let next: std::vec::Vec<std::boxed::Box<str>> = packages.iter().map(|s| std::boxed::Box::<str>::from(*s)).collect();
+        let prev = ACTIVE_PACKAGES.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), next));
+        Self { prev }
+    }
+}
+
+impl Drop for ActivePackagesGuard {
+    fn drop(&mut self) {
+        let prev = core::mem::take(&mut self.prev);
+        ACTIVE_PACKAGES.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+/// Returns the active command's `-p` / `--package` selections copied into `frame`, empty when
+/// the whole workspace is selected.
+pub(crate) fn active_packages<'f>(frame: &'f Frame) -> Vec<&'f str, &'f Frame> {
+    ACTIVE_PACKAGES.with(|cell| {
+        let borrowed = cell.borrow();
+        let mut out = Vec::with_capacity_in(borrowed.len(), frame);
+        for pkg in borrowed.iter() {
+            out.push(&*frame.alloc_str(pkg));
+        }
+        out
+    })
+}
+
+/// Whether all `-p` selectors are plain package names or simple `*`/`?` globs (no Cargo PkgID
+/// `@`/`/`/`:` specifiers or `[...]` character classes). Complex selectors safely fall back to
+/// unscoped workspace resolution.
+pub(crate) fn all_selectors_simple(selectors: &[&str]) -> bool {
+    selectors.iter().all(|s| !s.is_empty() && !s.bytes().any(|b| matches!(b, b'@' | b':' | b'/' | b'[')))
+}
+
+/// Matches a `-p` package selector (exact name or simple `*`/`?` glob) against a package name.
+pub(crate) fn package_selector_matches(spec: &str, name: &str) -> bool {
+    if !spec.bytes().any(|b| matches!(b, b'*' | b'?')) {
+        return spec == name;
+    }
+    glob_match(spec.as_bytes(), name.as_bytes())
+}
+
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            p += 1;
+            star_t = t;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// Normalizes a `--manifest-path` CLI argument to its anchor-relative start directory
@@ -439,10 +514,145 @@ pub fn lay_with_manifest<'f, 'l>(
     Ok(Laid { root: root_made, members, path_roots, lock, parts, graph: None, rustflags, member_deps })
 }
 
+/// Computes the set of workspace members and checkout path packages reachable from the active
+/// `-p` / `--package` selection (or `None` when the whole workspace is in scope). Selected root
+/// members walk `Normal | Build | Dev` edges (matching `tests = true`); transitive packages walk
+/// `Normal | Build` edges, hopping across non-path `Registry | Git` dependencies through
+/// `Cargo.lock` so `[patch.*]` checkout crates reached through registry deps stay included
+/// (Rule 21).
+fn reachable_for_selected_packages<'a, 'f>(
+    units: &'a layout::Units<'_>,
+    lock: Option<&'a crate::fetch::Lockfile<'_>>,
+    parts: Option<&'a crate::graph::Parts>,
+    frame: &'f Frame,
+) -> Option<(Vec<bool, &'f Frame>, Vec<bool, &'f Frame>)> {
+    let selected = active_packages(frame);
+    if selected.is_empty() || !all_selectors_simple(&selected) {
+        return None;
+    }
+    let all_matched = selected
+        .iter()
+        .all(|sel| units.members.iter().any(|m| package_selector_matches(sel, m.name.as_str())));
+    if !all_matched {
+        return None;
+    }
+    let mut reach_members = Vec::with_capacity_in(units.members.len(), frame);
+    reach_members.resize(units.members.len(), false);
+    let mut reach_paths = Vec::with_capacity_in(units.path_packages.len(), frame);
+    reach_paths.resize(units.path_packages.len(), false);
+
+    // `(is_path, idx, is_root)`
+    let mut stack: Vec<(bool, usize, bool), &Frame> = Vec::new_in(frame);
+    let mut root_count = 0usize;
+    for (idx, m) in units.members.iter().enumerate() {
+        if selected.iter().any(|sel| package_selector_matches(sel, m.name.as_str())) {
+            reach_members[idx] = true;
+            stack.push((false, idx, true));
+            root_count += 1;
+        }
+    }
+    if root_count == 0 || root_count == units.members.len() {
+        return None;
+    }
+
+    let mut dir_of_lock: Vec<Option<&'a str>, &Frame> = Vec::new_in(frame);
+    let mut seen_lock: Vec<bool, &Frame> = Vec::new_in(frame);
+    let mut lock_stack: Vec<blaze_manifest::lock::LockId, &Frame> = Vec::new_in(frame);
+    if let (Some(lockfile), Some(parts)) = (lock, parts) {
+        let pkg_count = lockfile.lock.packages.len();
+        dir_of_lock.resize(pkg_count, None);
+        for entry in parts.member_dirs().iter() {
+            if let Some(slot) = dir_of_lock.get_mut(entry.id.index()) {
+                *slot = Some(entry.dir.as_str());
+            }
+        }
+        seen_lock.resize(pkg_count, false);
+    }
+
+    let push_checkout = |is_path: bool, idx: usize, reach_m: &mut [bool], reach_p: &mut [bool], stk: &mut Vec<(bool, usize, bool), &Frame>| {
+        let slot = if is_path { reach_p.get_mut(idx) } else { reach_m.get_mut(idx) };
+        if let Some(slot) = slot
+            && !*slot
+        {
+            *slot = true;
+            stk.push((is_path, idx, false));
+        }
+    };
+
+    loop {
+        while let Some((is_path, idx, is_root)) = stack.pop() {
+            let Some(pkg) = (if is_path { units.path_packages.get(idx) } else { units.members.get(idx) }) else {
+                continue;
+            };
+            let lock_pkg = lock.zip(parts).and_then(|(lf, p)| {
+                let entry = p.member_dirs().iter().find(|e| e.dir.as_str() == pkg.dir.as_str())?;
+                lf.lock.packages.get(entry.id.index())
+            });
+            for dep in pkg.dependencies.iter() {
+                if !is_root && dep.kind == blaze_manifest::layout::DepKind::Dev {
+                    continue;
+                }
+                match &dep.source {
+                    blaze_manifest::layout::Source::Member(m_idx) => {
+                        push_checkout(false, *m_idx, &mut reach_members, &mut reach_paths, &mut stack);
+                    }
+                    blaze_manifest::layout::Source::Path(dir) => {
+                        if let Some(p_idx) = units.path_packages.iter().position(|p| p.dir.as_str() == dir.as_str()) {
+                            push_checkout(true, p_idx, &mut reach_members, &mut reach_paths, &mut stack);
+                        } else if let Some(m_idx) = units.members.iter().position(|m| m.dir.as_str() == dir.as_str()) {
+                            push_checkout(false, m_idx, &mut reach_members, &mut reach_paths, &mut stack);
+                        }
+                    }
+                    _ => {
+                        if let (Some(lockfile), Some(lpkg)) = (lock, lock_pkg) {
+                            for &child in lpkg.deps.iter() {
+                                if lockfile.lock.packages.get(child.index()).is_some_and(|p| p.name.as_str() == dep.package.as_str())
+                                    && let Some(slot) = seen_lock.get_mut(child.index())
+                                    && !*slot
+                                {
+                                    *slot = true;
+                                    lock_stack.push(child);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if lock_stack.is_empty() {
+            break;
+        }
+        while let Some(id) = lock_stack.pop() {
+            if let Some(Some(dir)) = dir_of_lock.get(id.index()) {
+                if let Some(p_idx) = units.path_packages.iter().position(|p| p.dir.as_str() == *dir) {
+                    push_checkout(true, p_idx, &mut reach_members, &mut reach_paths, &mut stack);
+                } else if let Some(m_idx) = units.members.iter().position(|m| m.dir.as_str() == *dir) {
+                    push_checkout(false, m_idx, &mut reach_members, &mut reach_paths, &mut stack);
+                }
+                continue;
+            }
+            if let Some(lockfile) = lock
+                && let Some(pkg) = lockfile.lock.packages.get(id.index())
+            {
+                for &dep in pkg.deps.iter() {
+                    if let Some(slot) = seen_lock.get_mut(dep.index())
+                        && !*slot
+                    {
+                        *slot = true;
+                        lock_stack.push(dep);
+                    }
+                }
+            }
+        }
+    }
+    Some((reach_members, reach_paths))
+}
+
 /// Emit `LeafKind::MacroFiles` (whole-package files digest) and `LeafKind::MacroFile`
 /// (build-script file) sweep rows for workspace members and checkout path packages whose files
 /// enter a proc-macro or build-script module key (rule 21), without eagerly sweeping unrelated
-/// regular workspace members (rule 60).
+/// regular workspace members (rule 60). When `-p` / `--package` selects a subset of workspace
+/// members, only proc-macro crates and build scripts reachable from that selection are scanned.
 #[expect(clippy::too_many_arguments, reason = "layout sweep handles, resolved layout, lock and parts")]
 fn emit_macro_files<'a>(
     cx: &Cx,
@@ -454,6 +664,10 @@ fn emit_macro_files<'a>(
     rows: &mut Rows<'_>,
     frame: &Frame,
 ) -> Result<(), CliError> {
+    let scoped_reach = reachable_for_selected_packages(units, lock, parts, frame);
+    let member_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|(m, _)| m.get(idx).copied().unwrap_or(false));
+    let path_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|(_, p)| p.get(idx).copied().unwrap_or(false));
+
     let mut whole_dirs: blaze_own::BTreeSet<&'a str, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut dep_stack: Vec<(bool, usize), &Frame> = Vec::new_in(frame);
     let mut seen_pkgs: blaze_own::BTreeSet<(bool, usize), &Frame> = blaze_own::BTreeSet::new_in(frame);
@@ -476,6 +690,9 @@ fn emit_macro_files<'a>(
         }
     };
     for (idx, m) in units.members.iter().enumerate() {
+        if !member_in_scope(idx) {
+            continue;
+        }
         if m.lib.iter().any(|lib| lib.proc_macro) {
             push_pkg(false, idx, &mut seen_pkgs, &mut dep_stack);
         }
@@ -488,6 +705,9 @@ fn emit_macro_files<'a>(
         }
     }
     for (idx, p) in units.path_packages.iter().enumerate() {
+        if !path_in_scope(idx) {
+            continue;
+        }
         if p.lib.iter().any(|lib| lib.proc_macro) {
             push_pkg(true, idx, &mut seen_pkgs, &mut dep_stack);
         }
@@ -512,8 +732,8 @@ fn emit_macro_files<'a>(
     }
     // Augment `whole_dirs` from the resolved `Cargo.lock` dependency graph:
     // `LockedPackages::closure_with` walks the full `Cargo.lock` `dependencies` closure
-    // (including dev-deps and registry-to-path `[patch.*]` hops) of every proc-macro crate and
-    // asks `Place::member_files(LockId)` for every reached `LockSource::Path` package.
+    // (including dev-deps and registry-to-path `[patch.*]` hops) of every reachable proc-macro crate
+    // and asks `Place::member_files(LockId)` for every reached `LockSource::Path` package.
     if let (Some(lockfile), Some(parts)) = (lock, parts) {
         let lock = lockfile.lock;
         let checkout_dirs = parts.member_dirs();
@@ -536,14 +756,19 @@ fn emit_macro_files<'a>(
                 stack.push(id);
             }
         };
-        // Seed every checkout proc-macro crate (member or external path package) so its full
-        // `Cargo.lock` transitive closure (including dev-deps and registry hops) is pinned.
+        // Seed every in-scope checkout proc-macro crate (member or external path package) so its
+        // full `Cargo.lock` transitive closure (including dev-deps and registry hops) is pinned.
         // Registry/git proc-macro roots are NOT known until `UnitGraph` resolves and are handled
         // surgically by [`emit_proc_macro_lock_files`] so used runtime `[patch.*]` dependencies
         // never pollute `units_source` (rule 60).
         let mut proc_macro_dirs: blaze_own::BTreeSet<&'a str, &Frame> = blaze_own::BTreeSet::new_in(frame);
-        for pkg in units.members.iter().chain(units.path_packages.iter()) {
-            if pkg.lib.iter().any(|lib| lib.proc_macro) {
+        for (idx, pkg) in units.members.iter().enumerate() {
+            if member_in_scope(idx) && pkg.lib.iter().any(|lib| lib.proc_macro) {
+                proc_macro_dirs.insert(pkg.dir.as_str());
+            }
+        }
+        for (idx, pkg) in units.path_packages.iter().enumerate() {
+            if path_in_scope(idx) && pkg.lib.iter().any(|lib| lib.proc_macro) {
                 proc_macro_dirs.insert(pkg.dir.as_str());
             }
         }
@@ -562,15 +787,30 @@ fn emit_macro_files<'a>(
                 }
             }
         }
-        // Also follow non-path (`Registry`/`Git`) `[build-dependencies]` of checkout packages with
-        // `build.rs` through `Cargo.lock` so `[patch.*]` checkout path crates reached by a build
-        // script are swept into `units_source` too (rule 21). Stop the lock walk at checkout path
-        // packages and continue only via manifest `Normal | Build` edges (`dep_stack`) so member
-        // `[dev-dependencies]` in `Cargo.lock` never enter `units_source` (rule 60).
+        // Also follow non-path (`Registry`/`Git`) `[build-dependencies]` of in-scope checkout
+        // packages with `build.rs` through `Cargo.lock` so `[patch.*]` checkout path crates
+        // reached by a build script are swept into `units_source` too (rule 21). Stop the lock
+        // walk at checkout path packages and continue only via manifest `Normal | Build` edges
+        // (`dep_stack`) so member `[dev-dependencies]` in `Cargo.lock` never enter `units_source`
+        // (rule 60).
         let mut build_seen: Vec<bool, &Frame> = Vec::with_capacity_in(pkg_count, frame);
         build_seen.resize(pkg_count, false);
         let mut build_lock_stack: Vec<blaze_manifest::lock::LockId, &Frame> = Vec::new_in(frame);
-        for pkg in units.members.iter().chain(units.path_packages.iter()) {
+        let scoped_pkgs = units
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| member_in_scope(*idx))
+            .map(|(_, pkg)| pkg)
+            .chain(
+                units
+                    .path_packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| path_in_scope(*idx))
+                    .map(|(_, pkg)| pkg),
+            );
+        for pkg in scoped_pkgs {
             if pkg.build.is_none() {
                 continue;
             }
@@ -623,14 +863,34 @@ fn emit_macro_files<'a>(
         }
     }
     let mut emitted_dirs: blaze_own::BTreeSet<&'a str, &Frame> = blaze_own::BTreeSet::new_in(frame);
-    for pkg in units.members.iter().chain(units.path_packages.iter()) {
+    for (idx, pkg) in units.members.iter().enumerate() {
         let dir = pkg.dir.as_str();
         if !emitted_dirs.insert(dir) {
             continue;
         }
         if whole_dirs.contains(dir) {
             crate::macro_files::read_row(cx, root, stamps, dir, rows, frame)?;
-        } else if let Some(build) = &pkg.build {
+        } else if member_in_scope(idx)
+            && let Some(build) = &pkg.build
+        {
+            let rel = if dir.is_empty() {
+                build.root.as_str()
+            } else {
+                build.root.as_str().strip_prefix(dir).and_then(|s| s.strip_prefix('/')).unwrap_or(build.root.as_str())
+            };
+            crate::macro_files::read_script_files(cx, root, stamps, dir, rel, rows, frame)?;
+        }
+    }
+    for (idx, pkg) in units.path_packages.iter().enumerate() {
+        let dir = pkg.dir.as_str();
+        if !emitted_dirs.insert(dir) {
+            continue;
+        }
+        if whole_dirs.contains(dir) {
+            crate::macro_files::read_row(cx, root, stamps, dir, rows, frame)?;
+        } else if path_in_scope(idx)
+            && let Some(build) = &pkg.build
+        {
             let rel = if dir.is_empty() {
                 build.root.as_str()
             } else {
@@ -740,6 +1000,80 @@ struct Walked<'a> {
     digest: ContentId,
 }
 
+/// Extracts the exact `[build-dependencies]` and `[target.*.build-dependencies]` package names
+/// declared in `<dir>/Cargo.toml` (resolving `package = "..."` aliases and workspace-inherited
+/// `[workspace.dependencies]` renames). Returns `None` if the manifest is absent or unreadable,
+/// in which case callers fall back conservatively to walking all `Cargo.lock` edges of the root.
+fn build_dep_package_names<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    dir: &str,
+    frame: &'f Frame,
+) -> Option<blaze_own::BTreeSet<&'f str, &'f Frame>> {
+    let manifest_rel = if dir.is_empty() {
+        blaze_own::String::from_str_in("Cargo.toml", frame)
+    } else {
+        let mut s = blaze_own::String::with_capacity_in(dir.len() + 1 + "Cargo.toml".len(), frame);
+        s.push_str(dir);
+        s.push('/');
+        s.push_str("Cargo.toml");
+        s
+    };
+    let path = bstd::path::Path::new(manifest_rel.as_str()).ok()?;
+    let mut bytes = Bytes::new_in(frame, "build-dependencies manifest scan");
+    root.read_all(cx, &path, &mut bytes).ok()?;
+    let text = core::str::from_utf8(bytes.as_slice()).ok()?;
+    let (mut names, workspace_keys) = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+        let mut names: blaze_own::BTreeSet<&'f str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+        let mut ws_keys: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+        let mut collect = |table: blaze_toml::Item<'_, '_, '_>| {
+            for dep in table.children() {
+                if let Some(pkg) = dep.get("package").and_then(|p| p.as_str()) {
+                    names.insert(&*frame.alloc_str(pkg));
+                } else {
+                    let key: &'f str = &*frame.alloc_str(dep.key());
+                    names.insert(key);
+                    if dep.get("workspace").and_then(|w| w.as_bool()) == Some(true) {
+                        ws_keys.push(key);
+                    }
+                }
+            }
+        };
+        if let Some(bd) = doc.root().get("build-dependencies") {
+            collect(bd);
+        }
+        if let Some(targets) = doc.root().get("target") {
+            for target in targets.children() {
+                if let Some(bd) = target.get("build-dependencies") {
+                    collect(bd);
+                }
+            }
+        }
+        (names, ws_keys)
+    })
+    .ok()?;
+    if !workspace_keys.is_empty() {
+        let ws_manifest = active_manifest_path(frame).unwrap_or("Cargo.toml");
+        if let Ok(ws_path) = bstd::path::Path::new(ws_manifest) {
+            let mut ws_bytes = Bytes::new_in(frame, "workspace dependencies alias scan");
+            if root.read_all(cx, &ws_path, &mut ws_bytes).is_ok()
+                && let Ok(ws_text) = core::str::from_utf8(ws_bytes.as_slice())
+            {
+                let _ = blaze_toml::Document::with_parsed(ws_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                    if let Some(ws_deps) = doc.root().get("workspace").and_then(|w| w.get("dependencies")) {
+                        for &key in workspace_keys.iter() {
+                            if let Some(pkg) = ws_deps.get(key).and_then(|d| d.get("package")).and_then(|p| p.as_str()) {
+                                names.insert(&*frame.alloc_str(pkg));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    Some(names)
+}
+
 /// The one lock walk of [`emit_proc_macro_lock_files`] and [`script_closure_digests`] (rule 30):
 /// for each root (first of a subject), the checkout path packages it reaches in `lock`; each such
 /// directory's rows read once (copied from `standing_followed` when it stood), tagged
@@ -793,8 +1127,35 @@ fn closure_digests<'a, 'f>(
                 epoch = 1;
             }
             lock_stack.clear();
+            // For a checkout build script (`OwnDir::Out`), `Cargo.lock`'s `pkg.deps` mixes normal
+            // `[dependencies]` and `[dev-dependencies]` with `[build-dependencies]`. Restrict the
+            // root hop to declared `[build-dependencies]` from its `Cargo.toml` so normal runtime
+            // workspace deps (e.g. `blaze-cli`'s 141 workspace deps) are never swept or hashed as
+            // build-script inputs (Rules 21 & 60).
+            let build_dep_filter = if own == OwnDir::Out
+                && let Some(Some(root_dir)) = dir_of_lock.get(root_id.index())
+            {
+                build_dep_package_names(cx, root, root_dir, frame)
+            } else {
+                None
+            };
             if let Some(slot) = seen_gen.get_mut(root_id.index()) {
                 *slot = epoch;
+            }
+            if let Some(filter) = build_dep_filter {
+                if let Some(pkg) = lock.packages.get(root_id.index()) {
+                    for &dep in pkg.deps.iter() {
+                        if let Some(dep_pkg) = lock.packages.get(dep.index())
+                            && filter.contains(dep_pkg.name.as_str())
+                            && let Some(slot) = seen_gen.get_mut(dep.index())
+                            && *slot != epoch
+                        {
+                            *slot = epoch;
+                            lock_stack.push(dep);
+                        }
+                    }
+                }
+            } else {
                 lock_stack.push(root_id);
             }
             while let Some(id) = lock_stack.pop() {
@@ -3153,5 +3514,185 @@ cfg-if = { path = \"../outside/cfg-if\" }
             }
             other => panic!("expected PathOutsideAnchor for outside-anchor [patch.crates-io], got {}", match other { Err(e) => format!("{e}"), _ => "Ok".into() }),
         }
+    }
+
+    /// Rule 23 causal test for cold leaf-crate pruning & build-script closure scoping:
+    /// 1. With `ActivePackagesGuard::enter(&["leaf"])`, `units::lay` scans 0 unrelated proc-macro
+    ///    crates or build scripts (`MacroFiles`/`MacroFile` = 0), and `Graph::new` scopes
+    ///    `Ask::roots` strictly to `leaf`.
+    /// 2. Negative control: with `ActivePackagesGuard::enter(&["macro-user"])`, `units::lay` DOES
+    ///    scan `crates/mac` and `crates/mac-dep` and invalidates `units_source` when `crates/mac`
+    ///    changes (Rule 21), while still skipping unrelated `crates/build-helper`.
+    /// 3. Whole-workspace `script_closure_digests` on `script-pkg` scans ONLY `[build-dependencies]`
+    ///    (`crates/build-helper`) and NEVER normal `[dependencies]` (`crates/normal-dep`), while
+    ///    invalidating when `crates/build-helper` changes (Rule 21).
+    #[test]
+    fn selected_package_prunes_unrelated_macro_files_and_build_script_normal_deps() {
+        const ROOT_TOML: &str = "\
+[workspace]
+members = [
+    \"crates/leaf\",
+    \"crates/macro-user\",
+    \"crates/mac\",
+    \"crates/mac-dep\",
+    \"crates/script-pkg\",
+    \"crates/build-helper\",
+    \"crates/normal-dep\",
+]
+";
+        const LEAF_TOML: &str = "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        const MACRO_USER_TOML: &str = "\
+[package]
+name = \"macro-user\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+mac = { path = \"../mac\" }
+";
+        const MAC_TOML: &str = "\
+[package]
+name = \"mac\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+mac-dep = { path = \"../mac-dep\" }
+";
+        const MAC_DEP_TOML: &str = "[package]\nname = \"mac-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        const SCRIPT_PKG_TOML: &str = "\
+[package]
+name = \"script-pkg\"
+version = \"0.1.0\"
+edition = \"2024\"
+build = \"build.rs\"
+
+[dependencies]
+normal-dep = { path = \"../normal-dep\" }
+
+[build-dependencies]
+build-helper = { path = \"../build-helper\" }
+";
+        const BUILD_HELPER_TOML: &str = "[package]\nname = \"build-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        const NORMAL_DEP_TOML: &str = "[package]\nname = \"normal-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+        let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
+            triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
+            cfg: blaze_own::Vec::new_in(heap.alloc()),
+        };
+
+        let setup = |mac_src: &str, build_helper_src: &str, normal_dep_src: &str| {
+            let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let root = io.need_fs().expect("fs").open_dir(&cx, &Path::new("ws").expect("ws")).expect("open");
+            let put = |path: &str, text: &str| {
+                root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            };
+            put("Cargo.toml", ROOT_TOML);
+            put("crates/leaf/Cargo.toml", LEAF_TOML);
+            put("crates/leaf/src/lib.rs", "pub fn leaf() -> u32 { 1 }\n");
+            put("crates/macro-user/Cargo.toml", MACRO_USER_TOML);
+            put("crates/macro-user/src/lib.rs", "pub fn use_mac() {}\n");
+            put("crates/mac/Cargo.toml", MAC_TOML);
+            put("crates/mac/src/lib.rs", mac_src);
+            put("crates/mac-dep/Cargo.toml", MAC_DEP_TOML);
+            put("crates/mac-dep/src/lib.rs", "pub fn helper() {}\n");
+            put("crates/script-pkg/Cargo.toml", SCRIPT_PKG_TOML);
+            put("crates/script-pkg/build.rs", "fn main() {}\n");
+            put("crates/script-pkg/src/lib.rs", "pub fn s() {}\n");
+            put("crates/build-helper/Cargo.toml", BUILD_HELPER_TOML);
+            put("crates/build-helper/src/lib.rs", build_helper_src);
+            put("crates/normal-dep/Cargo.toml", NORMAL_DEP_TOML);
+            put("crates/normal-dep/src/lib.rs", normal_dep_src);
+            (io, root)
+        };
+
+        let heap = blaze_own::testing::heap();
+
+        // 1. Leaf selection (`-p leaf`): 0 MacroFiles/MacroFile rows scanned, Ask::roots == [leaf].
+        {
+            let (io, root) = setup("pub fn m1() {}", "pub fn bh1() {}", "pub fn nd1() {}");
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let frame = cx.frame();
+            let erased = blaze_own::Erased::new(frame);
+            let mut rows = Rows::new_in(frame);
+            let _guard = ActivePackagesGuard::enter(&["leaf"]);
+            let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid leaf");
+            assert_eq!(rows.of(sweep::LeafKind::MacroFiles).count(), 0, "leaf selection must scan 0 proc-macro crates");
+            assert_eq!(rows.of(sweep::LeafKind::MacroFile).count(), 0, "leaf selection must scan 0 macro/build-script files");
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let parts = laid.parts.take().expect("parts");
+            let lock = laid.lock.as_ref().expect("lock");
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), true, heap, frame);
+            assert_eq!(graph.inputs().ask.roots.len(), 1, "scoped Graph::new must have exactly 1 root for -p leaf");
+            let root_id = graph.inputs().ask.roots[0];
+            assert_eq!(lock.lock.package(root_id).name.as_str(), "leaf");
+        }
+
+        // 2. Negative control (`-p macro-user`): scans crates/mac + crates/mac-dep, skips build-helper,
+        //    and moves units_source when crates/mac changes (Rule 21).
+        let run_macro_user = |mac_src: &str| {
+            let (io, root) = setup(mac_src, "pub fn bh1() {}", "pub fn nd1() {}");
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let frame = cx.frame();
+            let erased = blaze_own::Erased::new(frame);
+            let mut rows = Rows::new_in(frame);
+            let _guard = ActivePackagesGuard::enter(&["macro-user"]);
+            let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid macro-user");
+            let dirs: std::vec::Vec<std::string::String> = rows.of(sweep::LeafKind::MacroFiles).map(|l| std::string::String::from(rows.path(l))).collect();
+            assert!(dirs.iter().any(|d| d == "crates/mac"), "selected macro-user must scan reachable crates/mac: {dirs:?}");
+            assert!(dirs.iter().any(|d| d == "crates/mac-dep"), "selected macro-user must scan transitive crates/mac-dep: {dirs:?}");
+            assert!(!dirs.iter().any(|d| d == "crates/build-helper"), "selected macro-user must skip unrelated crates/build-helper: {dirs:?}");
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let parts = laid.parts.take().expect("parts");
+            let lock = laid.lock.as_ref().expect("lock");
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), true, heap, frame);
+            assert_eq!(graph.inputs().ask.roots.len(), 1);
+            assert_eq!(lock.lock.package(graph.inputs().ask.roots[0]).name.as_str(), "macro-user");
+            source
+        };
+        let mac_src_a = run_macro_user("pub fn m1() {}");
+        let mac_src_b = run_macro_user("pub fn m2() {}");
+        assert_ne!(mac_src_a, mac_src_b, "editing reachable proc-macro crate must invalidate units_source (Rule 21)");
+
+        // 3. Whole-workspace `script_closure_digests`: scans ONLY [build-dependencies] (`crates/build-helper`),
+        //    never normal `[dependencies]` (`crates/normal-dep`).
+        let run_script_closure = |build_helper_src: &str, normal_dep_src: &str| {
+            let (io, root) = setup("pub fn m1() {}", build_helper_src, normal_dep_src);
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let frame = cx.frame();
+            let erased = blaze_own::Erased::new(frame);
+            let mut rows = Rows::new_in(frame);
+            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid whole");
+            let lock = laid.lock.as_ref().expect("lock").lock;
+            let members = laid.parts.as_ref().expect("parts").member_dirs();
+            let subj = ContentId::of("test script subj", b"script-pkg");
+            let digests = script_closure_digests(
+                &cx,
+                &root,
+                &FromMeta { swept_at_ns: 0 },
+                core::iter::once((subj, "script-pkg", "0.1.0")),
+                lock,
+                members,
+                None,
+                &mut rows,
+                frame,
+                heap.alloc(),
+            )
+            .expect("io")
+            .expect("locked");
+            let dirs: std::vec::Vec<std::string::String> = rows.of(sweep::LeafKind::MacroFiles).map(|l| std::string::String::from(rows.path(l))).collect();
+            assert!(dirs.iter().any(|d| d == "crates/build-helper"), "build-dep must be scanned: {dirs:?}");
+            assert!(!dirs.iter().any(|d| d == "crates/normal-dep"), "normal dep of script-pkg must NOT be scanned as build-script closure: {dirs:?}");
+            digests[0].1
+        };
+        let d_base = run_script_closure("pub fn bh1() {}", "pub fn nd1() {}");
+        let d_normal_edit = run_script_closure("pub fn bh1() {}", "pub fn nd2_edited() {}");
+        let d_build_edit = run_script_closure("pub fn bh2_edited() {}", "pub fn nd1() {}");
+        assert_eq!(d_base, d_normal_edit, "editing normal dep must NOT change build-script closure digest (Rule 60)");
+        assert_ne!(d_base, d_build_edit, "editing build-dep MUST change build-script closure digest (Rule 21)");
     }
 }
