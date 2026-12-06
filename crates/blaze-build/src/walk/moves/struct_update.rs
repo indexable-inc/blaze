@@ -275,8 +275,11 @@ impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, '_, A> {
     /// `scan_flags`: a local that is (or whose field path is) the base of a struct update
     /// taking a field that needs drop gets field flags (`partial`): the word `take_field`
     /// clears and its drop reads.
-    pub(in crate::walk) fn scan_update_moves(&mut self) -> Result<(), BuildError> {
+    pub(in crate::walk) fn scan_update_moves(&mut self, in_region: Option<&[u8]>) -> Result<(), BuildError> {
         for i in 0..self.body.exprs.len() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             let e = ExprId(i as u32);
             let base = match self.expr(e)? {
                 Expr::Struct { base: blaze_typeck::StructBase::Expr(base), .. }
