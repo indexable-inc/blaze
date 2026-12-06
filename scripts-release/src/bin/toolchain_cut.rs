@@ -467,6 +467,40 @@ fn resolve(side: &mut Side, root: &str, features: &[&str], target: &'static Targ
     fail(&format!("{}: no unit graph after 64 passes", side.dir.display()))
 }
 
+/// Whether a host file carries a POSIX execute bit (always `false` on non-Unix hosts such as
+/// Windows, where executable status is not stored in mode bits).
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Marks a placed helper binary executable (`0o755`) on Unix; no-op on non-Unix hosts.
+fn set_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Strips a single trailing `\r\n` or `\n` from `crates/blaze-toolchain/PINNED`.
+fn strip_pin_newline(bytes: &[u8]) -> &[u8] {
+    bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(bytes)
+}
+
 /// Every file under `dir` (relative to `top`), skipping dot folders and `target`: (path, bytes, mode).
 fn walk(top: &Path, dir: &str, out: &mut Vec<(String, Vec<u8>, Mode)>) {
     let at = top.join(dir);
@@ -486,7 +520,8 @@ fn walk(top: &Path, dir: &str, out: &mut Vec<(String, Vec<u8>, Mode)>) {
             out.push((path, target.to_string_lossy().into_owned().into_bytes(), Mode::Link));
         } else {
             let bytes = std::fs::read(entry.path()).unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
-            let exec = std::os::unix::fs::PermissionsExt::mode(&entry.metadata().unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display()))).permissions()) & 0o111 != 0;
+            let meta = entry.metadata().unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
+            let exec = is_executable(&meta);
             out.push((path, bytes, if exec { Mode::Exec } else { Mode::File }));
         }
     }
@@ -721,11 +756,10 @@ fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
 }
 
 /// D174: the blaze-cfront helper of the unpacked blaze LLVM prefix `prefix` on the shelf, as
-/// `<shelf>/cfront/<sha256>/blaze-cfront` (mode 0755). The prefix's `blaze-llvm.json` names its
-/// target; `pins/cfront.json` pins the helper's sha256 for that target, which the bytes must
-/// have. Written to a temporary name and renamed; a helper already there is compared.
+/// `<shelf>/cfront/<sha256>/blaze-cfront` (mode 0755 on Unix). The prefix's `blaze-llvm.json`
+/// names its target; `pins/cfront.json` pins the helper's sha256 for that target, which the bytes
+/// must have. Written to a temporary name and renamed; a helper already there is compared.
 fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let json = |path: &Path| -> blaze_script::Value {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
@@ -762,8 +796,7 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     }
     let temporary = dir.join(format!(".blaze-cfront.{}", std::process::id()));
     std::fs::write(&temporary, &bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", temporary.display())));
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| fail(&format!("{}: {e}", temporary.display())));
+    set_executable(&temporary);
     std::fs::rename(&temporary, &path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
     println!("cfront        {}", path.display());
 }
@@ -986,8 +1019,8 @@ fn main() {
     let pinned_path = tree.join("crates/blaze-toolchain/PINNED");
     if args.check {
         let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
-        // The pin file is the 64 digits and an optional newline.
-        if blaze_hex::decode_lower_array::<32>(pinned.strip_suffix(b"\n").unwrap_or(&pinned)) != Ok(id.0) {
+        // The pin file is the 64 digits and an optional LF or CRLF newline.
+        if blaze_hex::decode_lower_array::<32>(strip_pin_newline(&pinned)) != Ok(id.0) {
             fail(&format!("{} is not {id}: run toolchain_cut with \"write_pin\": true", pinned_path.display()));
         }
         println!("check         {} is the tree's toolchain", pinned_path.display());
@@ -1066,5 +1099,39 @@ mod tests {
             assert!(!bare.iter().any(|d| d == "addr2line"), "{triple}: std has `addr2line` with `backtrace` off: {bare:?}");
             println!("{triple}: std -> addr2line, miniz_oxide, object; gimli, adler2 in the graph; none without backtrace");
         }
+    }
+
+    /// Windows MSVC targets are recorded in `pins/answers/rustc.json`, accepted by `cut_triples`,
+    /// and resolve `library/` sysroot units with `windows_link` (without `libc`, since MSVC std
+    /// uses Win32 APIs directly).
+    #[test]
+    fn windows_msvc_targets_are_recorded_and_resolve_sysroot() {
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("scripts-release/ is a folder of the tree");
+        let recorded = recorded_targets(tree);
+        let recorded_refs: Vec<&str> = recorded.iter().map(String::as_str).collect();
+        let frame = blaze_mem::Frame::with_reserve(1 << 20, blaze_mem::Tag::Other).expect("the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            assert!(recorded_refs.contains(&triple), "recorded targets missing `{triple}`");
+            let cut = cut_triples(&[SideTriple::target(triple)], Some(SideTriple::macros()), &recorded_refs, alloc)
+                .unwrap_or_else(|e| panic!("{triple}: cut_triples failed: {e}"));
+            assert!(cut.as_slice().contains(&triple), "{triple} missing from cut_triples: {:?}", cut.as_slice());
+
+            let (deps, names) = std_deps(SYSROOT_FEATURES, triple);
+            assert!(deps.iter().any(|d| d == "windows_link"), "{triple}: std missing `windows_link`: {deps:?}");
+            assert!(!deps.iter().any(|d| d == "libc"), "{triple}: MSVC std unexpectedly depends on `libc`: {deps:?}");
+            for unit in ["core", "alloc", "std", "panic_unwind", "windows-link"] {
+                assert!(names.iter().any(|n| n == unit), "{triple}: sysroot graph missing `{unit}`: {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_pin_newline_handles_lf_and_crlf() {
+        assert_eq!(strip_pin_newline(b"deadbeef\n"), b"deadbeef");
+        assert_eq!(strip_pin_newline(b"deadbeef\r\n"), b"deadbeef");
+        assert_eq!(strip_pin_newline(b"deadbeef"), b"deadbeef");
     }
 }

@@ -106,7 +106,7 @@ one tree name one instance alike (rule 25).
 
 ## Tests
 
-`crates/blaze-ladder/tests/poly_canon_pipeline.rs` runs the ladder's walk and code records on
+`crates/blaze-ladder/tests/jit_run/poly_canon_pipeline.rs` runs the ladder's walk and code records on
 fixtures: references and opaque pointers share one code record while distinct types stay apart;
 reflection and trait dispatch stay concrete; a multi-type fixture reports generic instances
 before and after. `poly_canon.rs` has unit tests of the analysis and the shapes.
