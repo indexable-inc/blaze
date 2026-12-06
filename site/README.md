@@ -501,6 +501,30 @@ WebGPU (no `prefers-reduced-motion` gate).
   drift. Bones move at 12 steps a second, like sprites; the wind in the grass and leaves, the flames, smoke, insects
   and cloud shadows run in the shaders on the smooth clock, so a frame is drawn every display frame while on screen.
 
+### How a model should look (read before changing any model, and paste into a modeller's brief)
+
+Beautiful, not detailed. The viewer's mind fills in what a few good shapes suggest; every extra detail takes that
+away. The owner, comparing the soft old fox with a detailed remodel (2026-12-05): "you want things to be beautiful,
+but you don't want things to be so detailed. It removes your brain filling in things." And: "some things can be
+detailed ... but things that are overly detailed look a little too realistic and not charming anymore." Detail is
+not banned; realism is the failure. Spend detail where it carries character or story (a face, the fire, the tape
+deck's reels, a glowing screen) and keep the rest simple, so the eye has somewhere to rest and somewhere to land. So:
+
+- Few, big, rounded shapes. A thing is three to five main volumes, and its silhouette must read at home zoom, which
+  is the view that counts. Close-ups are not the judge.
+- Suggest, do not describe. A single scallop of fur, one seam, one dent or one knot says "fur", "panel", "worn" or
+  "wood". Never cover a surface with tufts, screws, rings, cracks or planks. If a detail is smaller than about two art
+  pixels at home zoom, leave it out: it turns into noise or splinters.
+- Smooth, calm shading: two or three clean bands across a form. Facets must not each get their own band. No thin
+  pale shards or slivers along an edge.
+- Colour does the describing: markings are a few clean flat shapes (a cream muzzle, dark socks) with soft one-step
+  edges, never patches shaped like triangles.
+- Faces: big, clear, simple eyes with a catchlight. Charm comes before anatomy.
+- Match the scene. A model that looks more "3D" or more finished than its neighbours is wrong, even if it is better
+  on its own.
+- Judge it side by side: old against new at home zoom, day and night (`hero-shot.ts --beside`). When the new one is
+  busier, cut it back.
+
 Stills and measurements come from the same renderer, in a headless Chrome on Metal (no dev server needed):
 
 ```sh

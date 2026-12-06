@@ -1901,8 +1901,13 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let a = t * 0.5 + i1.y * 40.0;
     pos += vec3f(sin(a * 1.3) * 1.3 + sin(a * 3.1) * 0.3, sin(a * 2.3) * 0.35 + 0.1 * sin(t * 6.0 + i1.y * 9.0), cos(a * 0.9) * 1.1 + cos(a * 2.7) * 0.3) * i2.w;
     pos = keepOut(pos).xyz;
-    flap = 0.25 + 0.75 * abs(sin(t * 11.0 + i1.y * 31.0));
+    // (The fox's butterfly flies on the CPU, strength 0: its phase is then its heading, and its beat its own.)
+    let led = i2.w == 0.0;
+    flap = 0.25 + 0.75 * abs(sin(t * 11.0 + select(i1.y * 31.0, 9.6, led)));
     size *= max(lit, i1.w);
+    // (Which way it flies, level: the loop's own heading, so it faces where it goes; cardV lays it along this.)
+    let fly = vec2f(1.69 * cos(a * 1.3) + 0.93 * cos(a * 3.1), -0.99 * sin(a * 0.9) - 0.81 * sin(a * 2.7)) * sign(i2.w);
+    seg = vec3f(select(normalize(fly + vec2f(0.0001, 0.0)), vec2f(cos(i1.y), sin(i1.y)), led), 0.0);
   }
   size *= 1.0 - smoothstep(0.15, 0.4, moved);
   // (Nothing that flies or falls crosses the quiet side.)
@@ -1938,6 +1943,15 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let q = c.axis * v.corner.x + across * v.corner.y * c.thin;
     w = pos + (g.camRight.xyz * q.x + upv * q.y) * size;
     wp = pos + c.seg * v.corner.x * size;
+  }
+  if (v.i1.x > 4.5 && v.i1.x < 5.5) {
+    // A butterfly flies head first: its body lies level along its heading (uv.y, the head at +1), its wings out to
+    // either side (uv.x), and each beat folds them up over its back.
+    let head = vec3f(c.seg.x, 0.0, c.seg.y);
+    let side = vec3f(-c.seg.y, 0.0, c.seg.x);
+    let lift = sqrt(max(1.0 - c.flap * c.flap, 0.0));
+    w = pos + (side * v.corner.x * c.flap + vec3f(0.0, 1.0, 0.0) * abs(v.corner.x) * lift + head * v.corner.y) * size;
+    wp = w;
   }
   if (c.flat > 0.5) {
     // (Lying on the ground, turned its own way.)

@@ -3815,7 +3815,7 @@ export class Sim {
 	pointer: V3 = [0, 0, 0];
 	attend = 0;
 	/** The butterfly the fox watches. */
-	fly = { x: 0.5, y: 0.6, z: 4.0, vx: 0, vy: 0, vz: 0, flee: 0 };
+	fly = { x: 0.5, y: 0.6, z: 4.0, vx: 0, vy: 0, vz: 0, flee: 0, heading: 0 };
 	/** The kettle's lid (0 shut to 1 jumping) and a knock on the gauge's glass. */
 	lid = 0;
 	kick = 0;
@@ -4222,6 +4222,12 @@ export class Sim {
 		f.x += f.vx * DT;
 		f.y += f.vy * DT;
 		f.z += f.vz * DT;
+		// It turns to face the way it flies, quickly when it flies fast, and holds its heading when it hovers.
+		const speed = Math.hypot(f.vx, f.vz);
+		if (speed > 0.02) {
+			const turn = Math.atan2(Math.sin(Math.atan2(f.vz, f.vx) - f.heading), Math.cos(Math.atan2(f.vz, f.vx) - f.heading));
+			f.heading += turn * Math.min(1, DT * 12 * Math.min(1, speed / 0.3));
+		}
 		this.lid = Math.max(0, this.lid - DT * 4);
 		this.kick = Math.max(0, this.kick - DT * 6);
 		// ---- the two of them: the robot first, the fox gives way ----

@@ -203,7 +203,8 @@ export function at(time: number, input: Input): Frame {
 	// In the rain it hisses: a wisp of steam off it.
 	if (w.rainy > 0.05) card(add(tailTip, [0, 0.1, 0]), 0.1 * w.rainy, 2, 0.37, 11, 0, C.cream);
 	// The butterfly the fox watches (by day).
-	card([w.fly.x, w.fly.y, w.fly.z], 0.13, 5, 0.31, 9, 0, C.yellow, 0);
+	// (It does not loop on the GPU, strength 0: its phase is its heading instead, so it faces the way it flies.)
+	card([w.fly.x, w.fly.y, w.fly.z], 0.13, 5, w.fly.heading, 9, 0, C.yellow, 0);
 	// A foot down in a puddle: drops thrown up and out.
 	for (const e of w.events) {
 		const age = w.time - e.time;
