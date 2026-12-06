@@ -202,26 +202,102 @@ pub(crate) enum NativeSysrootId {
     Pinned([u8; 32]),
 }
 
-/// The identity of the command's target C library sysroot (macOS `SdkId`, Linux host sysroot
-/// content SHA-256, or pinned sysroot SHA-256, never its folder), selected strictly by
-/// `host_sysroot(crate::graph::TRIPLE)` so keying matches `open_shared` even if `SDKROOT` is set
-/// on a Linux host (Rule 21); `None` when the command has none, and then a native run fails naming
-/// why ([`run`]).
-pub(crate) fn sdk_identity(env: &FetchEnv<'_>) -> Option<NativeSysrootId> {
-    sdk_identity_for_host(env, crate::graph::TRIPLE)
+/// Target C library sysroot model selected strictly from `(host, target)`:
+/// - host builds (`target == host`) follow `pins/clang.json` (`host_sysroot(host)`),
+/// - cross-target builds (`target != host`) ALWAYS require `Sysroot::Pinned` for `target`
+///   so a cross-compiled build script can never silently compile against the host's `/usr`
+///   headers or macOS SDK (Rule 3, Rule 21).
+enum TargetSysrootKind<'t> {
+    Host(blaze_build_script::toolchain::Sysroot),
+    CrossPinned(&'t str),
 }
 
-fn sdk_identity_for_host(env: &FetchEnv<'_>, host: &str) -> Option<NativeSysrootId> {
-    match blaze_proc_macro::native_setting::host_sysroot(host) {
-        Ok(blaze_build_script::toolchain::Sysroot::MacosSdk) => {
+fn target_sysroot_kind<'h, 't>(
+    host: &'h str,
+    target: &'t str,
+) -> Result<TargetSysrootKind<'t>, blaze_build_script::toolchain::PinError<'h>> {
+    if target == host {
+        blaze_proc_macro::native_setting::host_sysroot(host).map(TargetSysrootKind::Host)
+    } else {
+        Ok(TargetSysrootKind::CrossPinned(target))
+    }
+}
+
+/// Resolves the pinned cross-sysroot SHA-256 for `target`, auto-fetching Blaze's pinned
+/// sysroot archive first when `env.target_sysroot_env` is unset and `pins/clang.json` pins a URL.
+fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 32]> {
+    let scratch = match Frame::new(bstd::mem::Tag::Other) {
+        Ok(frame) => frame,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::SaidInSetup);
+            return None;
+        }
+    };
+    let erased = blaze_own::Erased::new(&scratch);
+    let alloc: Alloc<'_> = erased.handle();
+    if env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
+        && let Some(home) = env.home
+        && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target).is_ok()
+        && let Err(err) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
+            blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
+                home,
+                target,
+                mode: env.shelf_mode,
+                tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                    cert_file: env.cert_file,
+                    cert_dir: env.cert_dir,
+                },
+                heap: env.heap,
+            },
+            None,
+        )
+    {
+        bstd::error::ignored(err, Ignore::SaidInSetup);
+    }
+    match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
+        target,
+        env.target_sysroot_env,
+        env.home,
+        alloc,
+    ) {
+        Ok((_, observed_sha256, _)) => Some(observed_sha256),
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::SaidInSetup);
+            None
+        }
+    }
+}
+
+/// The identity of the command's target C library sysroot (macOS `SdkId`, Linux host sysroot
+/// content SHA-256, or pinned sysroot SHA-256, never its folder), selected strictly by
+/// `(crate::graph::TRIPLE, env.target)` so keying matches `open_native_run` on both host and
+/// cross-target builds (Rule 21); `None` when the command has none, and then a native run fails
+/// naming why ([`run`]).
+pub(crate) fn sdk_identity(env: &FetchEnv<'_>) -> Option<NativeSysrootId> {
+    sdk_identity_for(env, crate::graph::TRIPLE, env.target.as_str())
+}
+
+fn sdk_identity_for(env: &FetchEnv<'_>, host: &str, target: &str) -> Option<NativeSysrootId> {
+    match target_sysroot_kind(host, target) {
+        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::MacosSdk)) => {
             env.sdk.ok().map(|sdk| NativeSysrootId::Macos(sdk.identity()))
         }
-        Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => {
+        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::LinuxHost)) => {
             env.linux_sysroot.ok().flatten().map(|linux| NativeSysrootId::LinuxHost(linux.id))
         }
-        Ok(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => Some(NativeSysrootId::Pinned(sha256)),
+        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::Pinned { sha256 })) => {
+            Some(NativeSysrootId::Pinned(sha256))
+        }
+        Ok(TargetSysrootKind::CrossPinned(cross_target)) => {
+            cross_pinned_sysroot_sha256(env, cross_target).map(NativeSysrootId::Pinned)
+        }
         Err(_) => None,
     }
+}
+
+#[cfg(test)]
+fn sdk_identity_for_host(env: &FetchEnv<'_>, host: &str) -> Option<NativeSysrootId> {
+    sdk_identity_for(env, host, host)
 }
 
 const MAX_SDK_KEY_LEN: usize = if blaze_apple_sdk::SdkId::KEY_LEN > 32 {
@@ -717,7 +793,11 @@ impl<'f> Scripts<'f> {
         // The edge's resolved root, copied into the frame the shared state lives in: never
         // resolved again here.
         let checkout = env.served.within(frame);
-        let linux_sysroot = env.linux_sysroot.ok().flatten().map(|linux| linux.within(frame));
+        let linux_sysroot = if env.target.is_host() {
+            env.linux_sysroot.ok().flatten().map(|linux| linux.within(frame))
+        } else {
+            None
+        };
         let no_sdk = sdk_identity(env).is_none();
         let c_probes = match probes.c_probes(cx) {
             Ok(Some(c_probes)) => c_probes,
@@ -1493,8 +1573,8 @@ fn open_native_run(
     };
     let scratch_erased = blaze_own::Erased::new(&scratch);
     let scratch_alloc: Alloc<'_> = scratch_erased.handle();
-    let owned = match blaze_proc_macro::native_setting::host_sysroot(host) {
-        Ok(blaze_build_script::toolchain::Sysroot::MacosSdk) => match sdk {
+    let owned = match target_sysroot_kind(host, env.target.as_str()) {
+        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::MacosSdk)) => match sdk {
             Err(refused) => {
                 let text = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &refused));
                 return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, text.as_str(), shared));
@@ -1517,7 +1597,7 @@ fn open_native_run(
                 }
             }
         },
-        Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => {
+        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::LinuxHost)) => {
             if let Ok(Some(_)) = env.linux_sysroot {
                 if let Err(error) = ensure_shelf() {
                     let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
@@ -1531,7 +1611,12 @@ fn open_native_run(
                 Err(why) => return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, why, shared)),
             }
         }
-        Ok(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => {
+        Ok(kind @ (TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::Pinned { .. }) | TargetSysrootKind::CrossPinned(_))) => {
+            let (sysroot_target, expected_sha256) = match kind {
+                TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => (host, Some(sha256)),
+                TargetSysrootKind::CrossPinned(cross_target) => (cross_target, None),
+                TargetSysrootKind::Host(_) => unreachable!(),
+            };
             if let Err(error) = ensure_shelf() {
                 let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
                 let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
@@ -1539,11 +1624,11 @@ fn open_native_run(
                 return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
             }
             if env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
-                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, host).is_ok()
+                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, sysroot_target).is_ok()
                 && let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
                     blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
                         home,
-                        target: host,
+                        target: sysroot_target,
                         mode: env.shelf_mode,
                         tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
                             cert_file: env.cert_file,
@@ -1560,7 +1645,7 @@ fn open_native_run(
                 return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
             }
             let (sysroot_path, observed_sha256, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
-                host,
+                sysroot_target,
                 env.target_sysroot_env,
                 Some(home),
                 scratch_alloc,
@@ -1572,10 +1657,10 @@ fn open_native_run(
                 }
             };
             let verified = match blaze_build_script::toolchain::verify_pinned_sysroot(
-                host,
+                sysroot_target,
                 sysroot_path.as_str(),
                 source,
-                sha256,
+                expected_sha256.unwrap_or(observed_sha256),
                 |_| Some(observed_sha256),
             ) {
                 Ok(v) => v,

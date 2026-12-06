@@ -477,6 +477,7 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
     );
     assert!(cfg.as_str().contains("\"--target=x86_64-unknown-linux-gnu\"\n"));
     assert!(cfg.as_str().contains("\"--sysroot=/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu\"\n"));
+    assert!(cfg.as_str().contains("-idirafter\n\"/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu/include\"\n"));
     assert!(cfg.as_str().contains("\"-ffile-prefix-map=/work/pkg=/pkg\"\n"));
     assert!(!cfg.as_str().contains("-mmacosx-version-min="));
 
