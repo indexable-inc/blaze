@@ -60,6 +60,7 @@ pub(crate) mod parallel_maps;
 pub(crate) mod path_by_spelling;
 pub(crate) mod pointer_chasing_collection;
 pub(crate) mod prefer_bstd_battery;
+pub(crate) mod prefer_expect_over_allow;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
 pub(crate) mod raw_thread_math;
@@ -118,6 +119,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &temp_vec_between_loops::RULE,
     &impure_combinator_capture::RULE,
     &manual_option_result_combinator::RULE,
+    &prefer_expect_over_allow::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -507,6 +509,10 @@ pub(crate) fn run_residual(
     if (saw & crate::sequences::SAW_MATCH) != 0 && rules.runs(Rule::ManualOptionResultCombinator) {
         let mut sink = Sink { cands, template: Template::ManualOptionResultCombinator };
         manual_option_result_combinator::check(view, &mut sink);
+    }
+    if view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow) {
+        let mut sink = Sink { cands, template: Template::PreferExpectOverAllow };
+        prefer_expect_over_allow::check(view, &mut sink);
     }
 }
 

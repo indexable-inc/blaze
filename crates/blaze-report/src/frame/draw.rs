@@ -213,6 +213,22 @@ pub(super) fn frames(
             pen.end();
         }
         group(&mut pen, input, &order[at..end], file_lines, counts, alloc, plant, true, 0);
+        // Emit each unique lint FixBox once beneath the frame group it applies to.
+        let mut shown_shared_lock = false;
+        let mut shown_prefer_expect = false;
+        for &idx in &order[at..end] {
+            let rule = input.findings[idx as usize].rule;
+            if let Some(callout) = super::lint_fix_box(rule) {
+                let dup = match rule.as_bytes() {
+                    b"shared-lock" => core::mem::replace(&mut shown_shared_lock, true),
+                    b"prefer-expect-over-allow" => core::mem::replace(&mut shown_prefer_expect, true),
+                    _ => false,
+                };
+                if !dup {
+                    fix_callout(pen.out, &callout, caps);
+                }
+            }
+        }
         at = end;
     }
 }
