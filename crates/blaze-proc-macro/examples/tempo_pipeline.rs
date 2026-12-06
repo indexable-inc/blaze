@@ -656,7 +656,11 @@ fn add(into: &mut FileStats, s: FileStats) {
     into.unhandled += s.unhandled;
 }
 
-fn main() -> Result<(), RunError> {
+fn main() -> bstd::entry::Exit {
+    bstd::entry::run_with(bstd::entry::Os::process(), |cx, io| run_pipeline(cx, io).map_err(|e| e.0))
+}
+
+fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), RunError> {
     let args: Vec<String> = std::env::args().collect();
     // `--no-proc-macros`: register no macro crate, so every procedural macro call is left
     // unresolved: the "before" of the bodies' check.
@@ -679,7 +683,10 @@ fn main() -> Result<(), RunError> {
     let locked = blaze_proc_macro::module::LockedPackages::of(&parsed);
     let mut built = modules(store, checkout, &locked, heap.alloc())?;
     let runtime = Runtime::new(heap).expect("the runtime");
-    let records = expansion_records(&out);
+    let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("fs root: {e}")))?;
+    let records = expansion_records(&fs_root, &out)
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("expansion records: {e}")))?;
     let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
         runtime: &runtime,
         store: &records,
