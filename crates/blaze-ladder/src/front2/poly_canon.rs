@@ -923,6 +923,14 @@ pub trait AnalysisFacts {
         let _ = item;
         false
     }
+
+    /// Returns `true` iff field `field_name` (named identifier or tuple index like `"0"`) of
+    /// struct `adt` has a built-in primitive integer/bool/char type (never an ADT or generic
+    /// parameter), proving operators like `self.len == 0` cannot invoke any user `PartialEq` impl.
+    fn adt_field_is_primitive(&self, adt: ItemKey, field_name: &str) -> bool {
+        let _ = (adt, field_name);
+        false
+    }
 }
 
 /// Empty facts implementation: 100% conservative default (every unknown ADT/intrinsic forces
@@ -3035,19 +3043,20 @@ pub fn canonicalize_instance_key<'a>(
     })
 }
 
-const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 2";
+const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 3";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
-/// generic function's item text (without whitespace or comments), its resolved signature
-/// (`FnSig`), and its declared [`Abi`].
+/// generic function's item text (without whitespace or comments), its optional enclosing `impl`
+/// header text (for `impl<T>` methods), its resolved signature (`FnSig`), and its declared [`Abi`].
 ///
 /// Used by `ReadKind::PolyBodyText` (Rule 21 `keys-cover-every-input`) so a caller that emitted a
 /// call to a canonicalized callee verifies in O(|text|) from the callee's head row alone (zero
-/// `check_one` body checks on warm cache hits) and invalidates immediately if the callee's body or
-/// signature changes. A signature type the table does not hold, or one past the walk's cap, is
-/// an error ([`PolyError`]), never a sentinel byte in the digest.
+/// `check_one` body checks on warm cache hits) and invalidates immediately if the callee's body,
+/// enclosing `impl` header, or signature changes. A signature type the table does not hold, or one
+/// past the walk's cap, is an error ([`PolyError`]), never a sentinel byte in the digest.
 pub fn poly_body_text_digest(
     text: &str,
+    impl_header: Option<&str>,
     sig: &blaze_typeck::FnSig<'_>,
     abi: blaze_build::Abi,
     scratch: Alloc<'_>,
@@ -3076,6 +3085,24 @@ pub fn poly_body_text_digest(
     let mut sig_bytes: AVec<'_, u8> = Vec::new_in(scratch);
     encode_sig_types_structural(sig_tys.as_slice(), sig.types, scratch, &mut sig_bytes)?;
     h.part(sig_bytes.as_slice());
+
+    match impl_header {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(hdr) => {
+            h.update(&[1u8]);
+            let hdr_lexed = LexedStr::new(Edition::Edition2024, hdr);
+            let mut hdr_tokens: u64 = 0;
+            for i in 0..hdr_lexed.len() {
+                if !hdr_lexed.kind(i).is_trivia() {
+                    h.part(hdr_lexed.text(i).as_bytes());
+                    hdr_tokens += 1;
+                }
+            }
+            h.update(&hdr_tokens.to_le_bytes());
+        }
+    }
 
     let lexed = LexedStr::new(Edition::Edition2024, text);
     let mut tokens: u64 = 0;
@@ -3582,11 +3609,15 @@ pub fn analyze_witness_free_text<'a>(
 /// parallel workers (Rules 4, 21, 25).
 #[derive(Clone, PartialEq, Eq)]
 pub enum WitnessFreePlan<'a> {
-    /// Ordinary parameter usage vector (`Unused`, `OpaquePtr`, `LayoutOnly`, `Concrete`).
+    /// Ordinary parameter usage vector (`Unused`, `OpaquePtr`, `LayoutOnly`, `Concrete`) covering
+    /// both `impl<T>` parent params (`0..parent_count`) and own params (`parent_count..total`).
     Usage {
         usage: AVec<'a, ParamUse>,
+        /// Generic ADT `ItemKey`s whose `AdtParamUse` informed `usage` (so callers log
+        /// `ReadKind::Adt` on canonical rewrite; Rule 21).
+        adt_deps: AVec<'a, ItemKey>,
         can_canon: bool,
-        /// `true` iff no entry is `CanonLevel::LayoutOnly` (eligible for `SharedLazyFront::poly_witness_free`).
+        /// `true` iff this plan is eligible to be published to `SharedLazyFront::poly_witness_free`.
         shared_witness_eligible: bool,
     },
     /// `core::ptr::drop_in_place<T: PointeeSized>(to_drop: *mut T) { unsafe { drop_glue(&mut *to_drop) } }`.
@@ -3599,17 +3630,24 @@ pub enum WitnessFreePlan<'a> {
     PtrSliceFromRawParts,
     /// `core::slice::from_raw_parts(_mut)<'a, T>(data: *const/*mut T, len: usize) -> &'a (mut) [T]`.
     SliceFromRawParts,
+    /// `impl<T> [T]` thin-element slice methods (`len`, `is_empty`, `as_ptr`, `as_mut_ptr`):
+    /// canonicalize any thin `T` to `()` so `&[()]` emits `NONNULL` only (zero false
+    /// `NOALIAS | READONLY` on `&mut [T]` or `&[UnsafeCell<T>]`).
+    SliceThinElem,
 }
 
 impl<'a> WitnessFreePlan<'a> {
     /// Copies this plan into allocator `alloc`.
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> WitnessFreePlan<'b> {
         match self {
-            WitnessFreePlan::Usage { usage, can_canon, shared_witness_eligible } => {
+            WitnessFreePlan::Usage { usage, adt_deps, can_canon, shared_witness_eligible } => {
                 let mut u = Vec::with_capacity_in(usage.len(), alloc);
                 u.extend_from_slice(usage.as_slice());
+                let mut deps = Vec::with_capacity_in(adt_deps.len(), alloc);
+                deps.extend_from_slice(adt_deps.as_slice());
                 WitnessFreePlan::Usage {
                     usage: u,
+                    adt_deps: deps,
                     can_canon: *can_canon,
                     shared_witness_eligible: *shared_witness_eligible,
                 }
@@ -3621,18 +3659,22 @@ impl<'a> WitnessFreePlan<'a> {
             }
             WitnessFreePlan::PtrSliceFromRawParts => WitnessFreePlan::PtrSliceFromRawParts,
             WitnessFreePlan::SliceFromRawParts => WitnessFreePlan::SliceFromRawParts,
+            WitnessFreePlan::SliceThinElem => WitnessFreePlan::SliceThinElem,
         }
     }
 }
 
-/// Computes the worker-order-independent [`WitnessFreePlan`] for a generic function from its
-/// immutable `(sig, abi, is_impl_method, text)` alone (zero `check_one`, Rule 25).
+/// Computes the worker-order-independent [`WitnessFreePlan`] for a generic function or `impl<T>`
+/// method from its immutable `(sig, abi, is_impl_method, text, impl_header)` and ADT-field
+/// summaries `facts` alone (zero `check_one`, Rule 25).
+#[expect(clippy::too_many_arguments, reason = "pure sans-IO entry taking immutable head facts + scratch/output allocators")]
 pub fn analyze_witness_free_plan<'a>(
     sig: &blaze_typeck::FnSig<'_>,
     abi: blaze_build::Abi,
     is_impl_method: bool,
     text: &str,
-    phantom_data: Option<ItemKey>,
+    impl_header: Option<&str>,
+    facts: &dyn AnalysisFacts,
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<WitnessFreePlan<'a>, PolyError> {
@@ -3642,6 +3684,7 @@ pub fn analyze_witness_free_plan<'a>(
     if param_count_u32 == 0 {
         return Ok(WitnessFreePlan::Usage {
             usage: Vec::new_in(alloc),
+            adt_deps: Vec::new_in(alloc),
             can_canon: false,
             shared_witness_eligible: true,
         });
@@ -3650,7 +3693,7 @@ pub fn analyze_witness_free_plan<'a>(
         return Err(PolyError::TooManyParams { count: param_count_u32 });
     }
     let param_count = blaze_own::blaze_int::idx(param_count_u32);
-    let _parent_count = blaze_own::blaze_int::idx(sig.parent_count);
+    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
     let own_count = blaze_own::blaze_int::idx(sig.own_count);
 
     let concrete_plan = |flag: ParamUse| -> WitnessFreePlan<'a> {
@@ -3658,7 +3701,12 @@ pub fn analyze_witness_free_plan<'a>(
         for _ in 0..param_count {
             u.push(flag);
         }
-        WitnessFreePlan::Usage { usage: u, can_canon: false, shared_witness_eligible: true }
+        WitnessFreePlan::Usage {
+            usage: u,
+            adt_deps: Vec::new_in(alloc),
+            can_canon: false,
+            shared_witness_eligible: true,
+        }
     };
 
     if abi != blaze_build::Abi::Rust || sig.c_variadic || !sig.legacy_const_generics.is_empty() {
@@ -3764,11 +3812,39 @@ pub fn analyze_witness_free_plan<'a>(
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     };
 
-    // 3. Structural recognizers for high-impact pure-layout / pointer-metadata / drop-wrapper
-    //    `core::ptr` / `core::slice` / `core::mem` helpers (including `impl<T> *const/*mut T` casts).
+    // 2b. Parse optional enclosing `impl<...>` header parent generic parameters (`0..parent_count`).
+    let impl_lexed = impl_header
+        .filter(|h| !h.is_empty() && parent_count > 0)
+        .map(|hdr| LexedStr::new(Edition::Edition2024, hdr));
+    let mut impl_toks: AVec<'_, (&str, SyntaxKind)> = Vec::new_in(scratch);
+    let mut parent_params: AVec<'_, OwnGenericParam<'_>> = Vec::with_capacity_in(parent_count, scratch);
+    let mut impl_gen_span: Option<(usize, usize)> = None;
+    let mut impl_where_start: Option<usize> = None;
+    if let Some(ref lexed_hdr) = impl_lexed {
+        if let Some((g_span, w_start)) = parse_impl_header_params(
+            lexed_hdr,
+            parent_count,
+            &mut impl_toks,
+            &mut parent_params,
+        ) {
+            impl_gen_span = g_span;
+            impl_where_start = w_start;
+        } else {
+            impl_toks.clear();
+            parent_params.clear();
+        }
+    }
+    let impl_where_toks = impl_where_start.and_then(|s| impl_toks.get(s..));
+
+    // 3. Structural recognizers for high-impact pure-layout / pointer-metadata / drop-wrapper /
+    //    slice & raw-pointer `impl<T>` helpers.
     if let Some(special) = match_special_witness_free_plan(
         sig,
         is_impl_method,
+        parent_params.as_slice(),
+        impl_gen_span,
+        impl_toks.as_slice(),
+        impl_where_toks,
         own_params.as_slice(),
         gen_span,
         toks.as_slice(),
@@ -3780,18 +3856,52 @@ pub fn analyze_witness_free_plan<'a>(
         return Ok(special);
     }
 
-    // 4. First run existing `Unused` / `OpaquePtr` analysis (shared-front compatible).
-    let mut usage = analyze_witness_free_text(sig, abi, is_impl_method, text, phantom_data, scratch, alloc)?;
-    let has_wf_canon = usage.iter().any(|u| matches!(u.level(), CanonLevel::Unused | CanonLevel::OpaquePtr));
-    if has_wf_canon {
-        return Ok(WitnessFreePlan::Usage {
-            usage,
-            can_canon: true,
-            shared_witness_eligible: true,
-        });
+    // 4. Existing free-fn `Unused` / `OpaquePtr` analysis (preserves fast path for `parent_count == 0`).
+    let phantom_data = facts.phantom_data();
+    if parent_count == 0 {
+        let usage = analyze_witness_free_text(sig, abi, is_impl_method, text, phantom_data, scratch, alloc)?;
+        let has_wf_canon = usage.iter().any(|u| matches!(u.level(), CanonLevel::Unused | CanonLevel::OpaquePtr));
+        if has_wf_canon {
+            return Ok(WitnessFreePlan::Usage {
+                usage,
+                adt_deps: Vec::new_in(alloc),
+                can_canon: true,
+                shared_witness_eligible: true,
+            });
+        }
     }
 
-    // 5. General pure-move `LayoutOnly` analysis for unbounded own type parameters (e.g.
+    // 5. Unified 4-tier `impl<T>` parent-param + ADT-aware witness-free analysis (`Unused` /
+    //    `OpaquePtr` / `LayoutOnly` / `Concrete`) covering `Idx<Tag>`, `NonNull<T>`, `Vec<T>`,
+    //    `Box<T>`, `Arc<T>`, `Option<T>`, `Result<T, E>`, `ManuallyDrop<T>`, `Soa<C>`, and user ADTs.
+    if let Some((impl_usage, adt_deps)) = analyze_witness_free_impl_and_adts(
+        sig,
+        parent_params.as_slice(),
+        impl_gen_span,
+        impl_toks.as_slice(),
+        impl_where_toks,
+        own_params.as_slice(),
+        gen_span,
+        toks.as_slice(),
+        param_pats.as_slice(),
+        header_after_params,
+        body,
+        facts,
+        scratch,
+        alloc,
+    )? {
+        let can_canon = impl_usage.iter().any(|u| u.level() != CanonLevel::Concrete);
+        if can_canon {
+            return Ok(WitnessFreePlan::Usage {
+                usage: impl_usage,
+                adt_deps,
+                can_canon: true,
+                shared_witness_eligible: true,
+            });
+        }
+    }
+
+    // 6. General pure-move `LayoutOnly` analysis for unbounded own type parameters (e.g.
     //    `fn id<T>(x: T) -> T { x }`, `fn select<T>(c: bool, a: T, b: T) -> T`,
     //    `fn pair<T>(a: T, b: T) -> (T, T)`, `fn read_ptr<T>(p: *const T) -> T { unsafe { *p } }`).
     if own_count > 0 && own_params.len() == own_count {
@@ -3807,15 +3917,17 @@ pub fn analyze_witness_free_plan<'a>(
             scratch,
             alloc,
         )? {
-            usage = layout_usage;
-            let can_canon = usage.iter().any(|u| u.level() != CanonLevel::Concrete);
-            let shared_witness_eligible =
-                !usage.iter().any(|u| u.level() == CanonLevel::LayoutOnly);
-            return Ok(WitnessFreePlan::Usage { usage, can_canon, shared_witness_eligible });
+            let can_canon = layout_usage.iter().any(|u| u.level() != CanonLevel::Concrete);
+            return Ok(WitnessFreePlan::Usage {
+                usage: layout_usage,
+                adt_deps: Vec::new_in(alloc),
+                can_canon,
+                shared_witness_eligible: true,
+            });
         }
     }
 
-    Ok(WitnessFreePlan::Usage { usage, can_canon: false, shared_witness_eligible: true })
+    Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE))
 }
 
 /// Strips optional outer `unsafe { ... }` blocks and a single trailing `;` from a token slice.
@@ -4038,10 +4150,14 @@ fn where_clause_trivial_for_param(where_toks: &[(&str, parser::SyntaxKind)], t_n
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "pure structural recognizer taking parsed header/body token slices")]
 fn match_special_witness_free_plan<'a>(
     sig: &blaze_typeck::FnSig<'_>,
     is_impl_method: bool,
+    parent_params: &[OwnGenericParam<'_>],
+    impl_gen_span: Option<(usize, usize)>,
+    impl_toks: &[(&str, parser::SyntaxKind)],
+    impl_where_toks: Option<&[(&str, parser::SyntaxKind)]>,
     own_params: &[OwnGenericParam<'_>],
     gen_span: Option<(usize, usize)>,
     toks: &[(&str, parser::SyntaxKind)],
@@ -4060,28 +4176,103 @@ fn match_special_witness_free_plan<'a>(
         let mut u: AVec<'a, ParamUse> = Vec::with_capacity_in(flags.len(), alloc);
         u.extend_from_slice(flags);
         let can_canon = u.iter().any(|p| p.level() != CanonLevel::Concrete);
-        WitnessFreePlan::Usage { usage: u, can_canon, shared_witness_eligible: shared_ok }
+        WitnessFreePlan::Usage {
+            usage: u,
+            adt_deps: Vec::new_in(alloc),
+            can_canon,
+            shared_witness_eligible: shared_ok,
+        }
     };
 
-    // Case 0: `impl<T> *const/*mut T` trivial identity casts: `{ self as _ }` (`cast_mut`, `cast_const`, `cast<U>`).
+    // Case 0: `impl<T> *const/*mut T` trivial identity casts (`{ self as _ }`, `{ self as usize }`).
     if is_impl_method
         && parent_count == 1
         && own_count <= 1
         && sig.inputs.len() == 1
         && is_ptr_to_param(tys, sig.inputs[0], 0)
-        && ((own_count == 0 && is_ptr_to_param(tys, sig.output, 0))
-            || (own_count == 1
-                && own_params.len() == 1
-                && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
-                && is_ptr_to_param(tys, sig.output, 1)))
     {
-        let is_self_as_under = inner.len() == 3 && inner[0].0 == "self" && inner[1].0 == "as" && inner[2].0 == "_";
-        if is_self_as_under {
-            if param_count == 1 {
-                return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
-            } else {
-                return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR, ParamUse::OPAQUE_PTR], true)));
+        let parent_bounds_ok = parent_params.is_empty()
+            || (parent_params.len() == 1
+                && has_only_trivial_bounds_with_where(
+                    parent_params,
+                    impl_gen_span,
+                    impl_toks,
+                    impl_where_toks,
+                    header_after_params,
+                ));
+        if parent_bounds_ok {
+            let is_cast_out = (own_count == 0 && is_ptr_to_param(tys, sig.output, 0))
+                || (own_count == 1
+                    && own_params.len() == 1
+                    && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+                    && is_ptr_to_param(tys, sig.output, 1));
+            if is_cast_out
+                && inner.len() == 3
+                && inner[0].0 == "self"
+                && inner[1].0 == "as"
+                && inner[2].0 == "_"
+            {
+                if param_count == 1 {
+                    return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
+                } else {
+                    return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR, ParamUse::OPAQUE_PTR], true)));
+                }
             }
+            if own_count == 0
+                && is_usize_pty(tys, sig.output)
+                && inner.len() == 3
+                && inner[0].0 == "self"
+                && inner[1].0 == "as"
+                && inner[2].0 == "usize"
+            {
+                return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
+            }
+        }
+    }
+
+    // Case 0b: `impl<T> [T]` thin-element slice methods (`len`, `is_empty`, `as_ptr`, `as_mut_ptr`).
+    // Maps any thin `T` to `()` so `&[()]` emits `NONNULL` only (zero false `NOALIAS|READONLY`
+    // on `&mut [T]` or `&[UnsafeCell<T>]`).
+    if is_impl_method
+        && parent_count == 1
+        && own_count == 0
+        && parent_params.len() == 1
+        && has_only_trivial_bounds_with_where(
+            parent_params,
+            impl_gen_span,
+            impl_toks,
+            impl_where_toks,
+            header_after_params,
+        )
+        && sig.inputs.len() == 1
+        && is_ref_to_slice_param(tys, sig.inputs[0], 0)
+        && let Some(t_name) = parent_params[0].name
+    {
+        // `pub const fn len(&self) -> usize { ptr::metadata(self) }`
+        if is_usize_pty(tys, sig.output)
+            && let Some(("metadata", args)) = match_simple_call(inner)
+            && args.len() == 1
+            && args[0].0 == "self"
+        {
+            return Ok(Some(WitnessFreePlan::SliceThinElem));
+        }
+        // `pub const fn is_empty(&self) -> bool { self.len() == 0 }` (`==` lexes as `=` `=`).
+        if matches!(tys.node(sig.output), Ok(PNode::Bool))
+            && inner.len() == 8
+            && inner[0].0 == "self"
+            && inner[1].0 == "."
+            && inner[2].0 == "len"
+            && inner[3].0 == "("
+            && inner[4].0 == ")"
+            && inner[5].0 == "="
+            && inner[6].0 == "="
+            && inner[7].0 == "0"
+        {
+            return Ok(Some(WitnessFreePlan::SliceThinElem));
+        }
+        // `pub const fn as_ptr(&self) -> *const T { self as *const [T] as *const T }` (and `_mut`)
+        if is_ptr_to_param(tys, sig.output, 0) && is_slice_self_as_ptr(inner, t_name) {
+            return Ok(Some(WitnessFreePlan::SliceThinElem));
         }
     }
 
@@ -4737,6 +4928,1329 @@ fn analyze_witness_free_pure_layout<'a>(
     }
 }
 
+/// Parses a lexed enclosing `impl<...>` header (before `{`) to extract its `parent_count`
+/// generic parameters (`0..parent_count`), `<...>` token span, and optional `where` clause start.
+fn parse_impl_header_params<'t>(
+    lexed: &'t parser::LexedStr<'t>,
+    parent_count: usize,
+    impl_toks: &mut AVec<'_, (&'t str, parser::SyntaxKind)>,
+    parent_params: &mut AVec<'_, OwnGenericParam<'t>>,
+) -> Option<(Option<(usize, usize)>, Option<usize>)> {
+    impl_toks.clear();
+    parent_params.clear();
+    for i in 0..lexed.len() {
+        let kind = lexed.kind(i);
+        if !kind.is_trivia() {
+            if impl_toks.len() >= MAX_WITNESS_FREE_TOKENS {
+                return None;
+            }
+            let text = lexed.text(i);
+            // Reject `where const { ... }` or any block inside the impl header.
+            if text == "{" {
+                return None;
+            }
+            impl_toks.push((text, kind));
+        }
+    }
+    let slice = impl_toks.as_slice();
+    let mut pos = 0usize;
+    while slice.get(pos).map(|(t, _)| *t) == Some("#")
+        && slice.get(pos + 1).map(|(t, _)| *t) == Some("[")
+    {
+        let end = skip_balanced_delim(slice, pos + 1, "[", "]")?;
+        pos = end + 1;
+    }
+    while let Some(&(tok, _)) = slice.get(pos) {
+        if tok == "impl" {
+            break;
+        }
+        match tok {
+            "unsafe" | "default" | "const" => pos += 1,
+            _ => return None,
+        }
+    }
+    if slice.get(pos).map(|(t, _)| *t) != Some("impl") {
+        return None;
+    }
+    pos += 1;
+    let mut gen_span: Option<(usize, usize)> = None;
+    if slice.get(pos).map(|(t, _)| *t) == Some("<") {
+        let gen_start = pos;
+        let gen_end = parse_own_generic_names(slice, gen_start, parent_params)?;
+        gen_span = Some((gen_start, gen_end));
+        pos = gen_end + 1;
+    }
+    if parent_params.len() != parent_count {
+        return None;
+    }
+    // Locate top-level `where` clause in the impl header, if any.
+    let mut where_start: Option<usize> = None;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut i = pos;
+    while let Some(&(t, _)) = slice.get(i) {
+        if angle == 0 && paren == 0 && bracket == 0 && t == "where" {
+            where_start = Some(i + 1);
+            break;
+        }
+        match t {
+            "<" if paren == 0 && bracket == 0 => angle += 1,
+            ">" if paren == 0 && bracket == 0 && (i == 0 || !matches!(slice[i - 1].0, "-" | "=")) => {
+                angle = angle.saturating_sub(1);
+            }
+            "(" => paren += 1,
+            ")" => paren = paren.saturating_sub(1),
+            "[" => bracket += 1,
+            "]" => bracket = bracket.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Some((gen_span, where_start))
+}
+
+/// Checks trivial bounds for `params` across their `<...>` span, an optional enclosing `impl`
+/// `where` clause, and the method's own `header_after_params`.
+fn has_only_trivial_bounds_with_where(
+    params: &[OwnGenericParam<'_>],
+    gen_span: Option<(usize, usize)>,
+    decl_toks: &[(&str, parser::SyntaxKind)],
+    impl_where_toks: Option<&[(&str, parser::SyntaxKind)]>,
+    header_after_params: &[(&str, parser::SyntaxKind)],
+) -> bool {
+    let fn_where = header_after_params
+        .iter()
+        .position(|(t, _)| *t == "where")
+        .and_then(|rel| header_after_params.get(rel + 1..));
+    for param in params.iter() {
+        let Some(t_name) = param.name else {
+            return false;
+        };
+        if let Some((gen_start, gen_end)) = gen_span {
+            let Some(suffix) = decl_toks.get(param.decl_idx + 1..param.suffix_end) else {
+                return false;
+            };
+            let mentioned_elsewhere = (gen_start + 1..gen_end)
+                .any(|k| k != param.decl_idx && decl_toks.get(k).map(|(t, _)| *t) == Some(t_name));
+            if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
+                return false;
+            }
+        }
+        if let Some(wt) = impl_where_toks
+            && !where_clause_trivial_for_param(wt, t_name)
+        {
+            return false;
+        }
+        if let Some(wt) = fn_where
+            && !where_clause_trivial_for_param(wt, t_name)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Matches `self as *(const|mut) ([T] | _) as *(const|mut) (T | _)` for `[T]::as_ptr(_mut)`.
+fn is_slice_self_as_ptr(inner: &[(&str, parser::SyntaxKind)], t_name: &str) -> bool {
+    // Form A: `self as *const [T] as *const T` (11 tokens) or `as *mut`
+    if inner.len() == 11
+        && inner[0].0 == "self"
+        && inner[1].0 == "as"
+        && inner[2].0 == "*"
+        && matches!(inner[3].0, "const" | "mut")
+        && inner[4].0 == "["
+        && (inner[5].0 == t_name || inner[5].0 == "_")
+        && inner[6].0 == "]"
+        && inner[7].0 == "as"
+        && inner[8].0 == "*"
+        && matches!(inner[9].0, "const" | "mut")
+        && (inner[10].0 == t_name || inner[10].0 == "_")
+    {
+        return true;
+    }
+    // Form B: `self as *const _ as *const T` (9 tokens)
+    if inner.len() == 9
+        && inner[0].0 == "self"
+        && inner[1].0 == "as"
+        && inner[2].0 == "*"
+        && matches!(inner[3].0, "const" | "mut")
+        && inner[4].0 == "_"
+        && inner[5].0 == "as"
+        && inner[6].0 == "*"
+        && matches!(inner[7].0, "const" | "mut")
+        && (inner[8].0 == t_name || inner[8].0 == "_")
+    {
+        return true;
+    }
+    false
+}
+
+/// Unified 4-tier (`Unused` / `OpaquePtr` / `LayoutOnly` / `Concrete`) witness-free analyzer for
+/// `impl<T>` methods (`0..parent_count`) and ADT-carrying generic functions using immutable
+/// `impl` header tokens + ADT `AdtParamUse` summaries (`facts`).
+///
+/// Soundness invariants:
+/// - Never runs `check_one` / `try_ensure` (100% worker-order independent, Rule 25).
+/// - Non-trivial inline or `where` bounds (on `impl` or `fn`), reflection tokens, closures,
+///   `const { .. }`, `asm!`, `inline for`, arbitrary calls, or by-value `Drop`-implementing ADTs
+///   stay `Concrete`.
+/// - `&Adt<T>` where `AdtParamUse::ByValue` (e.g. `&Option<T>`, `&Result<T, E>`,
+///   `&ManuallyDrop<T>`) is strictly `LayoutOnly` (never `OpaquePtr`), preserving exact
+///   `LayoutShape` (`size`, `align`, `AbiClass`, `NicheShape`, `uninhabited`).
+#[expect(clippy::too_many_arguments, reason = "pure sans-IO analyzer taking parsed impl/fn headers, body tokens, and ADT facts")]
+fn analyze_witness_free_impl_and_adts<'a>(
+    sig: &blaze_typeck::FnSig<'_>,
+    parent_params: &[OwnGenericParam<'_>],
+    impl_gen_span: Option<(usize, usize)>,
+    impl_toks: &[(&str, parser::SyntaxKind)],
+    impl_where_toks: Option<&[(&str, parser::SyntaxKind)]>,
+    own_params: &[OwnGenericParam<'_>],
+    gen_span: Option<(usize, usize)>,
+    fn_toks: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    header_after_params: &[(&str, parser::SyntaxKind)],
+    body: &[(&str, parser::SyntaxKind)],
+    facts: &dyn AnalysisFacts,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+) -> Result<Option<(AVec<'a, ParamUse>, AVec<'a, ItemKey>)>, PolyError> {
+    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
+    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let param_count = parent_count + own_count;
+    if param_count == 0 {
+        return Ok(None);
+    }
+
+    let inner = strip_unsafe_and_semi(body);
+
+    // 1. Whole-body reflection / unsafe-construct disqualifiers.
+    let mut has_macro = false;
+    for (idx, &(t, _)) in body.iter().enumerate() {
+        if matches!(
+            t,
+            "TypeId"
+                | "type_id"
+                | "type_name"
+                | "type_name_of_val"
+                | "variant_count"
+                | "asm"
+                | "global_asm"
+                | "inline"
+                | "dyn"
+                | "impl"
+                | "trait"
+                | "struct"
+                | "enum"
+                | "union"
+                | "fn"
+                | "type"
+                | "static"
+                | "mod"
+                | "use"
+                | "macro_rules"
+                | "async"
+                | "await"
+                | "do"
+                | "defer"
+                | "yield"
+                | "offset_of"
+                | "format_args"
+                | "move"
+                | "|"
+        ) {
+            return Ok(None);
+        }
+        if t == "const" && body.get(idx + 1).is_some_and(|(n, _)| *n == "{") {
+            return Ok(None);
+        }
+        if t == "!" && body.get(idx + 1).is_some_and(|(n, _)| matches!(*n, "(" | "[" | "{")) {
+            has_macro = true;
+        }
+    }
+
+    // 2. Collect generic parameter names `0..param_count` and validate header bounds.
+    let fn_where_toks = header_after_params
+        .iter()
+        .position(|(t, _)| *t == "where")
+        .and_then(|rel| header_after_params.get(rel + 1..));
+
+    let mut usage: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count, alloc);
+    let mut param_names: AVec<'_, Option<&str>> = Vec::with_capacity_in(param_count, scratch);
+    for p in 0..param_count {
+        usage.push(ParamUse::NONE);
+        if p < parent_count {
+            if let Some(pp) = parent_params.get(p) {
+                param_names.push(pp.name);
+                let Some(t_name) = pp.name else {
+                    usage[p] |= ParamUse::CONST_PARAM;
+                    continue;
+                };
+                if let Some((gs, ge)) = impl_gen_span {
+                    let suffix = impl_toks.get(pp.decl_idx + 1..pp.suffix_end).unwrap_or(&[]);
+                    let mentioned_elsewhere = (gs + 1..ge)
+                        .any(|k| k != pp.decl_idx && impl_toks.get(k).map(|(t, _)| *t) == Some(t_name));
+                    if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
+                        usage[p] |= ParamUse::TRAIT_DISPATCH;
+                        continue;
+                    }
+                }
+                if let Some(wt) = impl_where_toks
+                    && !where_clause_trivial_for_param(wt, t_name)
+                {
+                    usage[p] |= ParamUse::TRAIT_DISPATCH;
+                    continue;
+                }
+                if let Some(wt) = fn_where_toks
+                    && !where_clause_trivial_for_param(wt, t_name)
+                {
+                    usage[p] |= ParamUse::TRAIT_DISPATCH;
+                    continue;
+                }
+                if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name)) {
+                    usage[p] |= ParamUse::UNANALYZED_CALLEE;
+                }
+            } else {
+                param_names.push(None);
+                usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            }
+        } else {
+            let own_idx = p - parent_count;
+            if let Some(op) = own_params.get(own_idx) {
+                param_names.push(op.name);
+                let Some(t_name) = op.name else {
+                    usage[p] |= ParamUse::CONST_PARAM;
+                    continue;
+                };
+                if let Some((gs, ge)) = gen_span {
+                    let suffix = fn_toks.get(op.decl_idx + 1..op.suffix_end).unwrap_or(&[]);
+                    let mentioned_elsewhere = (gs + 1..ge)
+                        .any(|k| k != op.decl_idx && fn_toks.get(k).map(|(t, _)| *t) == Some(t_name));
+                    if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
+                        usage[p] |= ParamUse::TRAIT_DISPATCH;
+                        continue;
+                    }
+                }
+                if let Some(wt) = fn_where_toks
+                    && !where_clause_trivial_for_param(wt, t_name)
+                {
+                    usage[p] |= ParamUse::TRAIT_DISPATCH;
+                    continue;
+                }
+                if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name)) {
+                    usage[p] |= ParamUse::UNANALYZED_CALLEE;
+                }
+            } else {
+                param_names.push(None);
+                usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            }
+        }
+    }
+    // Reject any duplicate generic parameter name shadowing.
+    for i in 0..param_count {
+        if let Some(ni) = param_names[i] {
+            for j in (i + 1)..param_count {
+                if param_names[j] == Some(ni) {
+                    usage[i] |= ParamUse::UNANALYZED_CALLEE;
+                    usage[j] |= ParamUse::UNANALYZED_CALLEE;
+                }
+            }
+        }
+    }
+
+    // 3. ADT-aware signature walk over `sig.inputs` (`check_drop = true`) and `sig.output` (`false`).
+    let mut adt_deps: AVec<'a, ItemKey> = Vec::new_in(alloc);
+    let mut input_adts: AVec<'_, Option<(ItemKey, bool, bool)>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
+    for (k, &in_ty) in sig.inputs.iter().enumerate() {
+        let adt_info = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
+            PNode::Adt(adt_k, _) => {
+                let has_drop = facts.adt_summary(adt_k).map_or(true, |(_, d)| d);
+                Some((adt_k, false, has_drop))
+            }
+            PNode::Ref(mutbl, inner_ty) => match sig.types.node(inner_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner_ty)))? {
+                PNode::Adt(adt_k, _) => {
+                    let has_drop = facts.adt_summary(adt_k).map_or(true, |(_, d)| d);
+                    Some((adt_k, mutbl == Mutbl::Mut, has_drop))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        input_adts.push(adt_info);
+        if matches!(param_pats.get(k), Some(WitnessParamPat::Complex)) {
+            mark_all_params_in_ty(in_ty, sig.types, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
+        } else {
+            witness_free_walk_sig_ty_with_facts(in_ty, sig.types, true, facts, &mut usage, &mut adt_deps, scratch)?;
+        }
+    }
+    witness_free_walk_sig_ty_with_facts(sig.output, sig.types, false, facts, &mut usage, &mut adt_deps, scratch)?;
+
+    if !usage.iter().any(|u| u.level() != CanonLevel::Concrete) {
+        return Ok(None);
+    }
+
+    // 4. Verify `inner` against strictly whitelisted zero-arbitrary-callee body forms.
+    enum BodyFormMatch {
+        Standard,
+        TransmutePtr(usize),
+        VecLenAssume { param_idx: usize },
+    }
+
+    let matched = if has_macro {
+        if is_whitelisted_matches_macro(inner, param_pats, sig) {
+            Some(BodyFormMatch::Standard)
+        } else {
+            None
+        }
+    } else if let Some(p_idx) = match_nonnull_transmute_as_ptr(inner, param_pats, param_names.as_slice(), sig, facts) {
+        Some(BodyFormMatch::TransmutePtr(p_idx))
+    } else if let Some(p_idx) = match_vec_len_assume_body(inner, param_pats, param_names.as_slice(), sig) {
+        Some(BodyFormMatch::VecLenAssume { param_idx: p_idx })
+    } else if is_pure_field_proj_expr(inner, param_pats, param_names.as_slice())
+        || is_pure_ctor_expr(inner, param_pats, param_names.as_slice())
+        || is_pure_enum_match_expr(inner, param_pats)
+        || is_pure_primitive_field_cmp(inner, param_pats, input_adts.as_slice(), sig, facts)
+        || is_pure_direct_move_or_empty(inner, param_pats, sig)
+    {
+        Some(BodyFormMatch::Standard)
+    } else if let Some(val_k) = match_pure_field_setter(inner, param_pats, input_adts.as_slice(), sig) {
+        if let Some(&val_ty) = sig.inputs.get(val_k) {
+            mark_all_params_in_ty(val_ty, sig.types, ParamUse::DROP_GLUE, &mut usage, scratch)?;
+        }
+        Some(BodyFormMatch::Standard)
+    } else {
+        None
+    };
+
+    let Some(form) = matched else {
+        return Ok(None);
+    };
+
+    if let BodyFormMatch::VecLenAssume { param_idx } = form
+        && let Some(slot) = usage.get_mut(param_idx)
+    {
+        *slot |= ParamUse::SIZE_ALIGN;
+    }
+
+    // 5. Verify every occurrence of any candidate generic type parameter name `t_name` in `inner`.
+    for p in 0..param_count {
+        let level = usage[p].level();
+        if level == CanonLevel::Concrete {
+            continue;
+        }
+        let Some(t_name) = param_names[p] else {
+            usage[p] |= ParamUse::CONST_PARAM;
+            continue;
+        };
+        let mut ok = true;
+        for (j, &(tok, _)) in inner.iter().enumerate() {
+            if tok != t_name {
+                continue;
+            }
+            match form {
+                BodyFormMatch::TransmutePtr(tp) if tp == p => {
+                    // Only allowed inside `transmute::<Self, *mut/*const T>(self)`.
+                    let ok_pos = j >= 2
+                        && inner[j - 2].0 == "*"
+                        && matches!(inner[j - 1].0, "mut" | "const")
+                        && inner.get(j + 1).map(|(t, _)| *t) == Some(">");
+                    if !ok_pos {
+                        ok = false;
+                        break;
+                    }
+                }
+                BodyFormMatch::VecLenAssume { param_idx } if param_idx == p => {
+                    // Only allowed as `T::MAX_SLICE_LEN`.
+                    let ok_pos = inner.get(j + 1).map(|(t, _)| *t) == Some(":")
+                        && inner.get(j + 2).map(|(t, _)| *t) == Some(":")
+                        && inner.get(j + 3).map(|(t, _)| *t) == Some("MAX_SLICE_LEN");
+                    if !ok_pos {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    if level != CanonLevel::OpaquePtr {
+                        ok = false;
+                        break;
+                    }
+                    // `OpaquePtr`: ONLY allowed in `as *const T` / `as *mut T` (never `T:` or `T<`).
+                    let preceded_by_as_ptr = j >= 3
+                        && inner[j - 3].0 == "as"
+                        && inner[j - 2].0 == "*"
+                        && matches!(inner[j - 1].0, "const" | "mut");
+                    let next_bad = matches!(inner.get(j + 1).map(|(t, _)| *t), Some(":" | "<"));
+                    if !preceded_by_as_ptr || next_bad {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok {
+            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+        }
+    }
+
+    if usage.iter().any(|u| u.level() != CanonLevel::Concrete) {
+        Ok(Some((usage, adt_deps)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// ADT-aware signature type walker for witness-free `impl<T>` analysis.
+///
+/// Key soundness invariant: `&Adt<T>` where `AdtParamUse::ByValue` (such as `&Option<T>`,
+/// `&Result<T, E>`, `&ManuallyDrop<T>`) yields `LayoutOnly` (`BY_VALUE | SIZE_ALIGN`), NEVER
+/// `OpaquePtr`, because the method may inspect the enum discriminant/niche or project fields
+/// whose offsets depend on `T`'s `LayoutShape`.
+fn witness_free_walk_sig_ty_with_facts<'a>(
+    root: PTy,
+    tys: PTys<'_>,
+    root_check_drop: bool,
+    facts: &dyn AnalysisFacts,
+    usage: &mut [ParamUse],
+    adt_deps: &mut AVec<'a, ItemKey>,
+    scratch: Alloc<'_>,
+) -> Result<(), PolyError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SigCtx {
+        Phantom,
+        BehindThinPtr,
+        ByValue,
+        Concrete,
+    }
+
+    let mut stack: AVec<'_, (PTy, SigCtx, bool)> = Vec::with_capacity_in(16, scratch);
+    stack.push((root, SigCtx::ByValue, root_check_drop));
+    let mut visited = 0usize;
+    let param_count_u32 = blaze_own::blaze_int::Int::saturate::<u32>(usage.len());
+
+    while let Some((ty, ctx, check_drop)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_TYPE_WALK_NODES {
+            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+        }
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        match node {
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Foreign(_)
+            | PNode::ExAuto(_)
+            | PNode::Infer
+            | PNode::Error => {}
+            PNode::Param(i) => {
+                let idx = blaze_own::blaze_int::idx(i);
+                let Some(slot) = usage.get_mut(idx) else {
+                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                };
+                let flag = match ctx {
+                    SigCtx::Phantom => ParamUse::PHANTOM,
+                    SigCtx::BehindThinPtr => ParamUse::OPAQUE_PTR,
+                    SigCtx::ByValue => {
+                        let base = ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN;
+                        if check_drop { base | ParamUse::DROP_GLUE } else { base }
+                    }
+                    SigCtx::Concrete => ParamUse::UNANALYZED_CALLEE,
+                };
+                *slot |= flag;
+            }
+            PNode::ConstParam(i) => {
+                let idx = blaze_own::blaze_int::idx(i);
+                let Some(slot) = usage.get_mut(idx) else {
+                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                };
+                *slot |= ParamUse::CONST_PARAM;
+            }
+            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
+                if ctx == SigCtx::Phantom {
+                    stack.push((inner, SigCtx::Phantom, false));
+                } else if ctx == SigCtx::Concrete {
+                    stack.push((inner, SigCtx::Concrete, false));
+                } else {
+                    match tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+                        PNode::Param(_) => stack.push((inner, SigCtx::BehindThinPtr, false)),
+                        PNode::Adt(_, _) => {
+                            // Behind `&`/`*`, `check_drop` is `false`, while `ByValue` ADTs
+                            // (`&Option<T>`, `&ManuallyDrop<T>`) stay `SigCtx::ByValue` (`LayoutOnly`).
+                            stack.push((inner, SigCtx::ByValue, false));
+                        }
+                        PNode::Slice(_) => stack.push((inner, SigCtx::Concrete, false)),
+                        _ => stack.push((inner, SigCtx::ByValue, false)),
+                    }
+                }
+            }
+            PNode::Adt(k, l) => {
+                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                if args.is_empty() {
+                    continue;
+                }
+                if ctx == SigCtx::Phantom {
+                    for &arg in args {
+                        stack.push((arg, SigCtx::Phantom, false));
+                    }
+                } else if ctx == SigCtx::Concrete {
+                    for &arg in args {
+                        stack.push((arg, SigCtx::Concrete, false));
+                    }
+                } else if facts.phantom_data() == Some(k) {
+                    for &arg in args {
+                        stack.push((arg, SigCtx::Phantom, false));
+                    }
+                } else if facts.non_null() == Some(k) {
+                    for &arg in args {
+                        stack.push((arg, SigCtx::BehindThinPtr, false));
+                    }
+                } else if facts.manually_drop() == Some(k) {
+                    for &arg in args {
+                        stack.push((arg, SigCtx::ByValue, false));
+                    }
+                } else if let Some((param_uses, has_drop_impl)) = facts.adt_summary(k) {
+                    if !adt_deps.contains(&k) {
+                        adt_deps.push(k);
+                    }
+                    if check_drop && has_drop_impl {
+                        // By-value input of a Drop-implementing ADT (e.g. `Vec<T>`, `Box<T>`)
+                        // could run custom `Drop::drop` observing `T`: keep Concrete.
+                        for &arg in args {
+                            stack.push((arg, SigCtx::Concrete, false));
+                        }
+                    } else if param_uses.len() == args.len() {
+                        for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
+                            let (child_ctx, child_drop) = match pu {
+                                AdtParamUse::Unused => (SigCtx::Phantom, false),
+                                AdtParamUse::OpaquePtr => (SigCtx::BehindThinPtr, false),
+                                AdtParamUse::ByValue => (SigCtx::ByValue, check_drop),
+                                AdtParamUse::Concrete => (SigCtx::Concrete, false),
+                            };
+                            stack.push((arg, child_ctx, child_drop));
+                        }
+                    } else {
+                        for &arg in args {
+                            stack.push((arg, SigCtx::Concrete, false));
+                        }
+                    }
+                } else {
+                    for &arg in args {
+                        stack.push((arg, SigCtx::Concrete, false));
+                    }
+                }
+            }
+            PNode::Tuple(l) | PNode::Record(_, l) => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                for &child in items {
+                    stack.push((child, ctx, check_drop));
+                }
+            }
+            PNode::Union(l) => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                for &child in items {
+                    stack.push((child, ctx, false));
+                }
+            }
+            PNode::Array(elem, len) => {
+                stack.push((elem, ctx, check_drop));
+                let len_ctx = if ctx == SigCtx::Phantom { SigCtx::Phantom } else { SigCtx::Concrete };
+                stack.push((len, len_ctx, false));
+            }
+            PNode::Slice(elem) => {
+                let next_ctx = if ctx == SigCtx::Phantom { SigCtx::Phantom } else { SigCtx::Concrete };
+                stack.push((elem, next_ctx, false));
+            }
+            PNode::Pat(base, ranges) => {
+                stack.push((base, ctx, check_drop));
+                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                for &r in items {
+                    stack.push((r, SigCtx::Concrete, false));
+                }
+            }
+            PNode::ConstValue { ty: cty, .. } => {
+                let next_ctx = if ctx == SigCtx::Phantom { SigCtx::Phantom } else { SigCtx::Concrete };
+                stack.push((cty, next_ctx, false));
+            }
+            PNode::FnPtr(l, _)
+            | PNode::FnDef(_, l)
+            | PNode::Alias { args: l, .. }
+            | PNode::Opaque(_, l)
+            | PNode::Dynamic(l)
+            | PNode::ExTrait(_, l)
+            | PNode::Closure { args: l, .. }
+            | PNode::Coroutine { args: l, .. } => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                for &child in items {
+                    stack.push((child, SigCtx::Concrete, false));
+                }
+            }
+            PNode::ExProj { args, term, .. } => {
+                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                for &child in items {
+                    stack.push((child, SigCtx::Concrete, false));
+                }
+                stack.push((term, SigCtx::Concrete, false));
+            }
+            PNode::Future(_, a, b) => {
+                stack.push((a, SigCtx::Concrete, false));
+                stack.push((b, SigCtx::Concrete, false));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_param_index(name: &str, param_pats: &[WitnessParamPat<'_>]) -> Option<usize> {
+    param_pats
+        .iter()
+        .position(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == name))
+}
+
+fn is_field_step(tok: (&str, parser::SyntaxKind)) -> bool {
+    tok.1 == parser::SyntaxKind::IDENT || tok.1 == parser::SyntaxKind::INT_NUMBER
+}
+
+/// Checks `[& [mut]] <param> (. (<ident> | <int>))+ [as <safe_cast>]*`.
+fn is_pure_field_proj_expr(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    param_names: &[Option<&str>],
+) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    if inner.get(pos).map(|(t, _)| *t) == Some("&") {
+        pos += 1;
+        if inner.get(pos).map(|(t, _)| *t) == Some("mut") {
+            pos += 1;
+        }
+    }
+    let Some(&(base, _)) = inner.get(pos) else {
+        return false;
+    };
+    if find_param_index(base, param_pats).is_none() {
+        return false;
+    }
+    pos += 1;
+    let mut field_steps = 0usize;
+    while inner.get(pos).map(|(t, _)| *t) == Some(".") {
+        let Some(&step) = inner.get(pos + 1) else {
+            return false;
+        };
+        if !is_field_step(step) {
+            return false;
+        }
+        // Reject method calls `self.foo(...)`.
+        if matches!(inner.get(pos + 2).map(|(t, _)| *t), Some("(" | ":")) {
+            return false;
+        }
+        pos += 2;
+        field_steps += 1;
+    }
+    if field_steps == 0 {
+        return false;
+    }
+    // Optional safe cast suffix (`as *const T`, `as *mut T`, `as _`, `as usize`, etc.).
+    while inner.get(pos).map(|(t, _)| *t) == Some("as") {
+        pos += 1;
+        if inner.get(pos).map(|(t, _)| *t) == Some("*") {
+            if !matches!(inner.get(pos + 1).map(|(t, _)| *t), Some("const" | "mut")) {
+                return false;
+            }
+            pos += 2;
+            if inner.get(pos).map(|(t, _)| *t) == Some("(")
+                && inner.get(pos + 1).map(|(t, _)| *t) == Some(")")
+            {
+                pos += 2;
+            } else if let Some(&(ty_tok, _)) = inner.get(pos)
+                && (ty_tok == "_"
+                    || matches!(ty_tok, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")
+                    || param_names.iter().any(|pn| *pn == Some(ty_tok)))
+            {
+                pos += 1;
+            } else {
+                return false;
+            }
+        } else if let Some(&(ty_tok, _)) = inner.get(pos)
+            && matches!(ty_tok, "_" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64")
+        {
+            pos += 1;
+        } else {
+            return false;
+        }
+    }
+    pos == inner.len()
+}
+
+/// Matches `NonNull::as_ptr`: `<path>::transmute [::<Self, *(mut|const) T>] (self)`.
+fn match_nonnull_transmute_as_ptr(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    param_names: &[Option<&str>],
+    sig: &blaze_typeck::FnSig<'_>,
+    facts: &dyn AnalysisFacts,
+) -> Option<usize> {
+    if sig.inputs.len() != 1 || inner.len() < 4 || inner.last().map(|(t, _)| *t) != Some(")") {
+        return None;
+    }
+    let PNode::Ptr(_, out_inner) = sig.types.node(sig.output).ok()? else {
+        return None;
+    };
+    let PNode::Param(out_p) = sig.types.node(out_inner).ok()? else {
+        return None;
+    };
+    let p_idx = blaze_own::blaze_int::idx(out_p);
+    let t_name = (*param_names.get(p_idx)?)?;
+    // Input must be an `OpaquePtr` ADT (like `NonNull<T>`).
+    let PNode::Adt(adt_k, args_l) = sig.types.node(sig.inputs[0]).ok()? else {
+        return None;
+    };
+    let is_opaque_adt = facts.non_null() == Some(adt_k)
+        || facts.adt_summary(adt_k).is_some_and(|(uses, has_drop)| {
+            !has_drop
+                && sig
+                    .types
+                    .list(args_l)
+                    .ok()
+                    .is_some_and(|args| {
+                        uses.len() == args.len()
+                            && uses.iter().zip(args.iter()).any(|(&u, &a)| {
+                                u == AdtParamUse::OpaquePtr
+                                    && matches!(sig.types.node(a), Ok(PNode::Param(p)) if p == out_p)
+                            })
+                    })
+        });
+    if !is_opaque_adt {
+        return None;
+    }
+    let WitnessParamPat::Ident(p0) = param_pats[0] else {
+        return None;
+    };
+    // Check trailing `(p0)`.
+    if inner.len() < 4
+        || inner[inner.len() - 3].0 != "("
+        || inner[inner.len() - 2].0 != p0
+        || inner[inner.len() - 1].0 != ")"
+    {
+        return None;
+    }
+    let callee = &inner[..inner.len() - 3];
+    // Either `<path>::transmute` or `<path>::transmute::<Self, *(mut|const) T>`.
+    if let Some(turbo) = callee.iter().position(|(t, _)| *t == "<") {
+        if turbo < 3 || callee[turbo - 1].0 != ":" || callee[turbo - 2].0 != ":" {
+            return None;
+        }
+        if path_last_ident(&callee[..turbo - 2]) != Some("transmute") {
+            return None;
+        }
+        let gen_args = &callee[turbo..];
+        if gen_args.len() == 7
+            && gen_args[0].0 == "<"
+            && gen_args[1].0 == "Self"
+            && gen_args[2].0 == ","
+            && gen_args[3].0 == "*"
+            && matches!(gen_args[4].0, "mut" | "const")
+            && gen_args[5].0 == t_name
+            && gen_args[6].0 == ">"
+        {
+            return Some(p_idx);
+        }
+        None
+    } else if path_last_ident(callee) == Some("transmute") {
+        Some(p_idx)
+    } else {
+        None
+    }
+}
+
+/// Matches `alloc::vec::Vec::len`:
+/// `let <id> = self.<field>; unsafe { <path>::assume(<id> <= <T>::MAX_SLICE_LEN) }; <id>`.
+fn match_vec_len_assume_body(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    param_names: &[Option<&str>],
+    sig: &blaze_typeck::FnSig<'_>,
+) -> Option<usize> {
+    if sig.inputs.len() != 1 || !is_usize_pty(sig.types, sig.output) {
+        return None;
+    }
+    let WitnessParamPat::Ident(p0) = param_pats[0] else {
+        return None;
+    };
+    // `let id = p0 . field ;`
+    if inner.len() < 12
+        || inner[0].0 != "let"
+        || inner[1].1 != parser::SyntaxKind::IDENT
+        || inner[2].0 != "="
+        || inner[3].0 != p0
+        || inner[4].0 != "."
+        || !is_field_step(inner[5])
+        || inner[6].0 != ";"
+    {
+        return None;
+    }
+    let var_id = inner[1].0;
+    if inner.last().map(|(t, _)| *t) != Some(var_id) {
+        return None;
+    }
+    // Middle statement: `unsafe { <path>::assume(var_id <= T::MAX_SLICE_LEN) } ;`
+    let mid = inner.get(7..inner.len() - 1)?;
+    let mid = strip_unsafe_and_semi(mid);
+    let ("assume", args) = match_simple_call(mid)? else {
+        return None;
+    };
+    if args.len() == 7
+        && args[0].0 == var_id
+        && args[1].0 == "<"
+        && args[2].0 == "="
+        && args[4].0 == ":"
+        && args[5].0 == ":"
+        && args[6].0 == "MAX_SLICE_LEN"
+    {
+        let t_tok = args[3].0;
+        return param_names.iter().position(|pn| *pn == Some(t_tok));
+    }
+    None
+}
+
+/// Matches pure struct/tuple constructors: `Self(a, PhantomData)` or `ManuallyDrop { value }`.
+fn is_pure_ctor_expr(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    param_names: &[Option<&str>],
+) -> bool {
+    if inner.len() < 3 {
+        return false;
+    }
+    let last = inner.last().map(|(t, _)| *t);
+    let (open_ch, close_ch) = match last {
+        Some(")") => ("(", ")"),
+        Some("}") => ("{", "}"),
+        _ => return false,
+    };
+    let Some(open_idx) = inner.iter().position(|(t, _)| *t == open_ch) else {
+        return false;
+    };
+    if open_idx == 0 || skip_balanced_delim(inner, open_idx, open_ch, close_ch) != Some(inner.len() - 1) {
+        return false;
+    }
+    // Constructor head must be `Self` or a plain path (no turbofish).
+    let head = &inner[..open_idx];
+    let head_ok = (head.len() == 1 && head[0].0 == "Self")
+        || path_last_ident(head).is_some_and(|id| {
+            id.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        });
+    if !head_ok {
+        return false;
+    }
+    let Some(body_inside) = inner.get(open_idx + 1..inner.len() - 1) else {
+        return false;
+    };
+    let is_ctor_atom = |expr: &[(&str, parser::SyntaxKind)]| -> bool {
+        if expr.is_empty() {
+            return false;
+        }
+        // Parameter ident (`value`, `raw`, `ptr`)
+        if expr.len() == 1 && find_param_index(expr[0].0, param_pats).is_some() {
+            return true;
+        }
+        // Literal (`0`, `true`, `false`)
+        if expr.len() == 1
+            && (expr[0].1 == parser::SyntaxKind::INT_NUMBER || matches!(expr[0].0, "true" | "false"))
+        {
+            return true;
+        }
+        // `PhantomData` / `core::marker::PhantomData`
+        if path_last_ident(expr) == Some("PhantomData") {
+            return true;
+        }
+        // Pure field projection (`self.0`, `self.len`, `ptr as *const T`)
+        if is_pure_field_proj_expr(expr, param_pats, param_names) {
+            return true;
+        }
+        // `<param> as *(const|mut) (T | _)`
+        if expr.len() == 5
+            && find_param_index(expr[0].0, param_pats).is_some()
+            && expr[1].0 == "as"
+            && expr[2].0 == "*"
+            && matches!(expr[3].0, "const" | "mut")
+            && (expr[4].0 == "_" || param_names.iter().any(|pn| *pn == Some(expr[4].0)))
+        {
+            return true;
+        }
+        false
+    };
+
+    // Split top-level comma-separated items inside `(...)` or `{...}`.
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= body_inside.len() {
+        let at_end = i == body_inside.len();
+        let is_comma = !at_end && body_inside[i].0 == ",";
+        if at_end || is_comma {
+            let item = &body_inside[start..i];
+            if !item.is_empty() {
+                if open_ch == "{" {
+                    // Shorthand `field` (must be param ident) or `field: expr`.
+                    if item.len() == 1 {
+                        if find_param_index(item[0].0, param_pats).is_none() {
+                            return false;
+                        }
+                    } else if item.len() >= 3
+                        && item[0].1 == parser::SyntaxKind::IDENT
+                        && item[1].0 == ":"
+                    {
+                        if !is_ctor_atom(&item[2..]) {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else if !is_ctor_atom(item) {
+                    return false;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Matches `[!] matches!([*] <param>, <simple_enum_pat>)` returning `bool`.
+fn is_whitelisted_matches_macro(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    sig: &blaze_typeck::FnSig<'_>,
+) -> bool {
+    if !matches!(sig.types.node(sig.output), Ok(PNode::Bool)) {
+        return false;
+    }
+    let slice = if inner.first().map(|(t, _)| *t) == Some("!") {
+        inner.get(1..).unwrap_or(&[])
+    } else {
+        inner
+    };
+    if slice.len() < 6
+        || slice[0].0 != "matches"
+        || slice[1].0 != "!"
+        || slice[2].0 != "("
+        || slice.last().map(|(t, _)| *t) != Some(")")
+        || skip_balanced_delim(slice, 2, "(", ")") != Some(slice.len() - 1)
+    {
+        return false;
+    }
+    let Some(args) = slice.get(3..slice.len() - 1) else {
+        return false;
+    };
+    let Some(comma) = args.iter().position(|(t, _)| *t == ",") else {
+        return false;
+    };
+    let scrut = &args[..comma];
+    let pat = &args[comma + 1..];
+    let scrut_ok = match scrut {
+        [(p, _)] => find_param_index(p, param_pats).is_some(),
+        [("*", _), (p, _)] => find_param_index(p, param_pats).is_some(),
+        _ => false,
+    };
+    if !scrut_ok {
+        return false;
+    }
+    let mut bound: [&str; 4] = [""; 4];
+    let mut bound_len = 0usize;
+    parse_simple_enum_pat(pat, &mut bound, &mut bound_len)
+}
+
+/// Matches a simple enum variant pattern without guards or literal payload patterns:
+/// `_` | `[Path::]Variant [ ( (_ | .. | [ref [mut]] ident),* ) | { .. } ]`.
+fn parse_simple_enum_pat<'t>(
+    pat: &[(&'t str, parser::SyntaxKind)],
+    bound: &mut [&'t str; 4],
+    bound_len: &mut usize,
+) -> bool {
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.len() == 1 && pat[0].0 == "_" {
+        return true;
+    }
+    // Split optional payload `(...)` or `{ .. }` from variant path.
+    let (head, payload) = if let Some(open) = pat.iter().position(|(t, _)| matches!(*t, "(" | "{")) {
+        let close_ch = if pat[open].0 == "(" { ")" } else { "}" };
+        if skip_balanced_delim(pat, open, pat[open].0, close_ch) != Some(pat.len() - 1) {
+            return false;
+        }
+        (&pat[..open], Some((pat[open].0, &pat[open + 1..pat.len() - 1])))
+    } else {
+        (pat, None)
+    };
+    let head_ok = path_last_ident(head).is_some_and(|id| {
+        id.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+    });
+    if !head_ok {
+        return false;
+    }
+    let Some((delim, inside)) = payload else {
+        return true;
+    };
+    if delim == "{" {
+        return inside.len() == 2 && inside[0].0 == "." && inside[1].0 == ".";
+    }
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= inside.len() {
+        let at_end = i == inside.len();
+        let is_comma = !at_end && inside[i].0 == ",";
+        if at_end || is_comma {
+            let elem = &inside[start..i];
+            if !elem.is_empty() {
+                match elem {
+                    [("_", _)] | [(".", _), (".", _)] => {}
+                    [(id, parser::SyntaxKind::IDENT)]
+                    | [("ref", _), (id, parser::SyntaxKind::IDENT)]
+                    | [("ref", _), ("mut", _), (id, parser::SyntaxKind::IDENT)] => {
+                        if *bound_len >= bound.len() {
+                            return false;
+                        }
+                        bound[*bound_len] = id;
+                        *bound_len += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Matches pure structural enum `match`: `match [*] <param> { <arm>, ... }`.
+fn is_pure_enum_match_expr(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+) -> bool {
+    if inner.len() < 6 || inner[0].0 != "match" || inner.last().map(|(t, _)| *t) != Some("}") {
+        return false;
+    }
+    let (brace_idx, scrut_ok) = if inner.get(1).map(|(t, _)| *t) == Some("*")
+        && inner.get(2).is_some_and(|(p, _)| find_param_index(p, param_pats).is_some())
+        && inner.get(3).map(|(t, _)| *t) == Some("{")
+    {
+        (3usize, true)
+    } else if inner.get(1).is_some_and(|(p, _)| find_param_index(p, param_pats).is_some())
+        && inner.get(2).map(|(t, _)| *t) == Some("{")
+    {
+        (2usize, true)
+    } else {
+        (0usize, false)
+    };
+    if !scrut_ok || skip_balanced_delim(inner, brace_idx, "{", "}") != Some(inner.len() - 1) {
+        return false;
+    }
+    let Some(arms_toks) = inner.get(brace_idx + 1..inner.len() - 1) else {
+        return false;
+    };
+    if arms_toks.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut arm_count = 0usize;
+    while pos < arms_toks.len() {
+        // Find top-level `=>` (`=` `>`).
+        let mut arrow = None;
+        let mut depth = 0usize;
+        let mut k = pos;
+        while k < arms_toks.len() {
+            match arms_toks[k].0 {
+                "(" | "{" | "[" => depth += 1,
+                ")" | "}" | "]" => depth = depth.saturating_sub(1),
+                "=" if depth == 0 && arms_toks.get(k + 1).map(|(t, _)| *t) == Some(">") => {
+                    arrow = Some(k);
+                    break;
+                }
+                "if" if depth == 0 => return false, // No match guards!
+                _ => {}
+            }
+            k += 1;
+        }
+        let Some(arrow_idx) = arrow else {
+            return false;
+        };
+        let pat = &arms_toks[pos..arrow_idx];
+        let mut bound: [&str; 4] = [""; 4];
+        let mut bound_len = 0usize;
+        if !parse_simple_enum_pat(pat, &mut bound, &mut bound_len) {
+            return false;
+        }
+        // Find end of arm RHS (top-level `,` or end of `arms_toks`).
+        let rhs_start = arrow_idx + 2;
+        let mut rhs_end = rhs_start;
+        depth = 0;
+        while rhs_end < arms_toks.len() {
+            match arms_toks[rhs_end].0 {
+                "(" | "{" | "[" => depth += 1,
+                ")" | "}" | "]" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => break,
+                _ => {}
+            }
+            rhs_end += 1;
+        }
+        let rhs = &arms_toks[rhs_start..rhs_end];
+        if !is_pure_match_arm_rhs(rhs, &bound[..bound_len], param_pats) {
+            return false;
+        }
+        arm_count += 1;
+        pos = if rhs_end < arms_toks.len() && arms_toks[rhs_end].0 == "," {
+            rhs_end + 1
+        } else {
+            rhs_end
+        };
+    }
+    arm_count > 0
+}
+
+fn is_pure_match_arm_rhs(
+    rhs: &[(&str, parser::SyntaxKind)],
+    bound: &[&str],
+    param_pats: &[WitnessParamPat<'_>],
+) -> bool {
+    if rhs.is_empty() {
+        return false;
+    }
+    let is_val_ident = |tok: &str| {
+        bound.contains(&tok) || find_param_index(tok, param_pats).is_some()
+    };
+    // Bool / int literal or bound/param identifier.
+    if rhs.len() == 1 {
+        let (t, kind) = rhs[0];
+        if matches!(t, "true" | "false")
+            || kind == parser::SyntaxKind::INT_NUMBER
+            || is_val_ident(t)
+        {
+            return true;
+        }
+    }
+    // Unit enum variant (`None`, `Option::None`).
+    if path_last_ident(rhs).is_some_and(|id| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase)) {
+        return true;
+    }
+    // 1-arg enum variant ctor (`Some(x)`, `Ok(x)`, `Err(e)`).
+    if let Some(open) = rhs.iter().position(|(t, _)| *t == "(")
+        && open > 0
+        && skip_balanced_delim(rhs, open, "(", ")") == Some(rhs.len() - 1)
+        && path_last_ident(&rhs[..open]).is_some_and(|id| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
+        && let Some([(arg_tok, _)]) = rhs.get(open + 1..rhs.len() - 1)
+        && is_val_ident(arg_tok)
+    {
+        return true;
+    }
+    false
+}
+
+/// Matches `<param>.<field> (== | != | < | <= | > | >=) <int_lit>` returning `bool` ONLY when
+/// `facts.adt_field_is_primitive(adt_k, field)` proves the field is a built-in primitive.
+fn is_pure_primitive_field_cmp(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    input_adts: &[Option<(ItemKey, bool, bool)>],
+    sig: &blaze_typeck::FnSig<'_>,
+    facts: &dyn AnalysisFacts,
+) -> bool {
+    if !matches!(sig.types.node(sig.output), Ok(PNode::Bool)) {
+        return false;
+    }
+    let Some(k) = inner.first().and_then(|(t, _)| find_param_index(t, param_pats)) else {
+        return false;
+    };
+    let Some((adt_k, _, _)) = input_adts.get(k).copied().flatten() else {
+        return false;
+    };
+    if inner.get(1).map(|(t, _)| *t) != Some(".")
+        || !inner.get(2).copied().is_some_and(is_field_step)
+        || !facts.adt_field_is_primitive(adt_k, inner[2].0)
+    {
+        return false;
+    }
+    // Single-char ops `<`, `>` (len 5) or two-char ops `==`, `!=`, `<=`, `>=` (len 6).
+    let op_and_lit = match inner.get(3..) {
+        Some([("<" | ">", _), (_, parser::SyntaxKind::INT_NUMBER)]) => true,
+        Some([("=" | "!" | "<" | ">", _), ("=", _), (_, parser::SyntaxKind::INT_NUMBER)]) => true,
+        _ => false,
+    };
+    op_and_lit
+}
+
+/// Matches `<mut_ref_adt_param>.<field> = <val_param>` returning `()` on a `!has_drop_impl` ADT.
+fn match_pure_field_setter(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    input_adts: &[Option<(ItemKey, bool, bool)>],
+    sig: &blaze_typeck::FnSig<'_>,
+) -> Option<usize> {
+    if !is_unit_pty(sig.types, sig.output) || inner.len() != 5 {
+        return None;
+    }
+    let dst_k = find_param_index(inner[0].0, param_pats)?;
+    let (_, is_mut_ref, has_drop) = input_adts.get(dst_k).copied().flatten()?;
+    if !is_mut_ref || has_drop {
+        return None;
+    }
+    if inner[1].0 != "." || !is_field_step(inner[2]) || inner[3].0 != "=" {
+        return None;
+    }
+    find_param_index(inner[4].0, param_pats)
+}
+
+/// Matches trivial direct move / copy / discard / empty bodies on ADT/impl params.
+fn is_pure_direct_move_or_empty(
+    inner: &[(&str, parser::SyntaxKind)],
+    param_pats: &[WitnessParamPat<'_>],
+    sig: &blaze_typeck::FnSig<'_>,
+) -> bool {
+    if inner.is_empty() {
+        return is_unit_pty(sig.types, sig.output);
+    }
+    // `let _ = <param>`
+    if inner.len() == 4
+        && inner[0].0 == "let"
+        && inner[1].0 == "_"
+        && inner[2].0 == "="
+        && find_param_index(inner[3].0, param_pats).is_some()
+        && is_unit_pty(sig.types, sig.output)
+    {
+        return true;
+    }
+    // `<param>` or `return <param>`
+    if inner.len() == 1
+        && let Some(k) = find_param_index(inner[0].0, param_pats)
+        && sig.inputs.get(k) == Some(&sig.output)
+    {
+        return true;
+    }
+    if inner.len() == 2
+        && inner[0].0 == "return"
+        && let Some(k) = find_param_index(inner[1].0, param_pats)
+        && sig.inputs.get(k) == Some(&sig.output)
+    {
+        return true;
+    }
+    // `*<param>` (e.g. `fn get_copy(&self) -> Self { *self }`)
+    if inner.len() == 2
+        && inner[0].0 == "*"
+        && let Some(k) = find_param_index(inner[1].0, param_pats)
+        && let Some(&in_ty) = sig.inputs.get(k)
+        && matches!(sig.types.node(in_ty), Ok(PNode::Ref(_, target) | PNode::Ptr(_, target)) if target == sig.output)
+    {
+        return true;
+    }
+    false
+}
+
 fn is_direct_tuple_return_var(
     inner: &[(&str, parser::SyntaxKind)],
     idx: usize,
@@ -5231,6 +6745,20 @@ fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessP
         };
         k = end + 1;
     }
+    // Recognize shorthand `self` receivers: `self`, `mut self`, `&self`, `&mut self`, `&'a self`, `&'a mut self`.
+    if let Some(rest) = slice.get(k..) {
+        match rest {
+            [("self", _)]
+            | [("mut", _), ("self", _)]
+            | [("&", _), ("self", _)]
+            | [("&", _), ("mut", _), ("self", _)] => return WitnessParamPat::Ident("self"),
+            [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("self", _)]
+            | [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("mut", _), ("self", _)] => {
+                return WitnessParamPat::Ident("self");
+            }
+            _ => {}
+        }
+    }
     if slice.get(k).map(|(t, _)| *t) == Some("mut") {
         k += 1;
     }
@@ -5242,7 +6770,7 @@ fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessP
     }
     if tok == "_" {
         WitnessParamPat::Wildcard
-    } else if kind == parser::SyntaxKind::IDENT {
+    } else if tok == "self" || kind == parser::SyntaxKind::IDENT {
         WitnessParamPat::Ident(tok)
     } else {
         WitnessParamPat::Complex
@@ -8267,21 +9795,25 @@ mod tests {
         };
         let sig_diff = blaze_typeck::FnSig { output: u64_b, ..sig_b };
 
-        let d1 = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d2 = poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", &sig_b, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_body_edit = poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_sig_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_diff, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_abi_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_a, blaze_build::Abi::C, alloc).expect("a signature the table holds");
+        let d1 = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d2 = poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", None, &sig_b, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d_body_edit = poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", None, &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d_sig_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_diff, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d_abi_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::C, alloc).expect("a signature the table holds");
+        let d_impl_hdr = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d_impl_hdr_bound = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T: Debug> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
 
         assert_eq!(d1, d2, "trivia & PTy table order must not change digest");
         assert_ne!(d1, d_body_edit, "body token edit must change digest");
         assert_ne!(d1, d_sig_edit, "signature type edit must change digest");
         assert_ne!(d1, d_abi_edit, "ABI edit must change digest");
+        assert_ne!(d1, d_impl_hdr, "enclosing impl header must change digest");
+        assert_ne!(d_impl_hdr, d_impl_hdr_bound, "impl header bound edit must invalidate digest (Rule 21)");
 
         // A signature type its table does not hold is refused, never digested with a sentinel
         // (the cause: remove the unheld handle and the digest comes back, as `d1` above).
         let sig_unheld = blaze_typeck::FnSig { inputs: &[p0_b], output: p0_b, ..sig_a };
-        let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_unheld, blaze_build::Abi::Rust, alloc);
+        let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_unheld, blaze_build::Abi::Rust, alloc);
         assert_eq!(unheld, Err(PolyError::Ty(TyError::NotInRecord(p0_b))), "an unheld signature type must be an error");
     }
 
@@ -9299,6 +10831,14 @@ mod tests {
             }
         }
 
+        struct PhantomOnlyFacts(ItemKey);
+        impl AnalysisFacts for PhantomOnlyFacts {
+            fn phantom_data(&self) -> Option<ItemKey> {
+                Some(self.0)
+            }
+        }
+        let wf_facts = PhantomOnlyFacts(phantom_k);
+
         // 1. `core::ptr::drop_in_place` wrapper -> DropInPlaceWrapper
         let in_dip = [ptr_mut_p0];
         let s_dip = mk_sig(t_view, 0, 1, &in_dip, unit);
@@ -9307,7 +10847,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const unsafe fn drop_in_place<T: PointeeSized>(to_drop: *mut T) where T: [const] Destruct { unsafe { drop_glue(&mut *to_drop) } }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9322,7 +10863,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const fn metadata<T: PointeeSized>(ptr: *const T) -> <T as Pointee>::Metadata { ptr_metadata(ptr) }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9337,7 +10879,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const fn from_raw_parts<T: PointeeSized, U: Thin>(data_pointer: *const U, metadata: <T as Pointee>::Metadata) -> *const T { aggregate_raw_ptr(data_pointer, metadata) }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9352,7 +10895,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const fn slice_from_raw_parts<T>(data: *const T, len: usize) -> *const [T] { from_raw_parts(data, len) }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9366,7 +10910,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T] { unsafe { ub_checks::assert_unsafe_precondition!(check_language_ub, \"msg\", (size: usize = size_of::<T>(), align: usize = align_of::<T>()) => true); &*ptr::slice_from_raw_parts(data, len) } }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9381,7 +10926,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const fn from_ref<T: PointeeSized>(r: &T) -> *const T { r }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9398,7 +10944,8 @@ mod tests {
             Abi::Rust,
             true,
             "pub const fn cast_mut(self) -> *mut T { self as _ }",
-            Some(phantom_k),
+            Some("impl<T: ?Sized> *const T"),
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9416,7 +10963,8 @@ mod tests {
             Abi::Rust,
             false,
             "fn id<T>(x: T) -> T { x }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9433,7 +10981,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const fn replace<T>(dest: &mut T, src: T) -> T { unsafe { let result = crate::intrinsics::read_via_copy(dest); crate::intrinsics::write_via_move(dest, src); result } }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9450,7 +10999,8 @@ mod tests {
             Abi::Rust,
             false,
             "pub const unsafe fn read<T>(src: *const T) -> T { unsafe { crate::intrinsics::read_via_copy(src) } }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9497,7 +11047,7 @@ mod tests {
             "fn vcnt<T>() -> usize { variant_count::<T>() }",
         ] {
             let WitnessFreePlan::Usage { can_canon, .. } =
-                analyze_witness_free_plan(&s_tid, Abi::Rust, false, bad, Some(phantom_k), alloc, alloc).unwrap()
+                analyze_witness_free_plan(&s_tid, Abi::Rust, false, bad, None, &wf_facts, alloc, alloc).unwrap()
             else {
                 panic!("reflection fn must stay Concrete: {bad}");
             };
@@ -9510,7 +11060,8 @@ mod tests {
             Abi::Rust,
             false,
             "fn add<T: Add<Output = T>>(a: T, b: T) -> T { a + b }",
-            Some(phantom_k),
+            None,
+            &wf_facts,
             alloc,
             alloc,
         )
@@ -9520,5 +11071,637 @@ mod tests {
         };
         assert!(!c_add, "arithmetic generic MUST NOT canonicalize");
         let _ = bool_ty;
+    }
+
+    #[test]
+    fn impl_parent_param_witness_free_canon_and_soundness_controls() {
+        use blaze_build::Abi;
+
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        // Synthetic ADT keys for Idx<Tag>, NonNull<T>, Vec<T>, Option<T>, ManuallyDrop<T>, Outer<T>.
+        let phantom_k = ItemKey(0xFACE_0100);
+        let idx_k = ItemKey(0xFACE_0101);
+        let nonnull_k = ItemKey(0xFACE_0102);
+        let vec_k = ItemKey(0xFACE_0103);
+        let option_k = ItemKey(0xFACE_0104);
+        let md_k = ItemKey(0xFACE_0105);
+        let outer_sneaky_k = ItemKey(0xFACE_0106);
+
+        let mut t = PortableTys::new_in(alloc);
+        let p0 = t.intern(PNode::Param(0)).unwrap();
+        let u32_ty = t.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let usize_ty = t.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let bool_ty = t.intern(PNode::Bool).unwrap();
+        let unit = t.intern(PNode::Tuple(List::EMPTY)).unwrap();
+        let ptr_const_p0 = t.intern(PNode::Ptr(Mutbl::Not, p0)).unwrap();
+        let ptr_mut_p0 = t.intern(PNode::Ptr(Mutbl::Mut, p0)).unwrap();
+        let slice_p0 = t.intern(PNode::Slice(p0)).unwrap();
+        let ref_slice_p0 = t.intern(PNode::Ref(Mutbl::Not, slice_p0)).unwrap();
+        let p0_list = t.intern_list(&[p0]).unwrap();
+        let idx_p0 = t.intern(PNode::Adt(idx_k, p0_list)).unwrap();
+        let ref_idx_p0 = t.intern(PNode::Ref(Mutbl::Not, idx_p0)).unwrap();
+        let nonnull_p0 = t.intern(PNode::Adt(nonnull_k, p0_list)).unwrap();
+        let vec_p0 = t.intern(PNode::Adt(vec_k, p0_list)).unwrap();
+        let ref_vec_p0 = t.intern(PNode::Ref(Mutbl::Not, vec_p0)).unwrap();
+        let option_p0 = t.intern(PNode::Adt(option_k, p0_list)).unwrap();
+        let ref_option_p0 = t.intern(PNode::Ref(Mutbl::Not, option_p0)).unwrap();
+        let md_p0 = t.intern(PNode::Adt(md_k, p0_list)).unwrap();
+        let outer_p0 = t.intern(PNode::Adt(outer_sneaky_k, p0_list)).unwrap();
+        let ref_outer_p0 = t.intern(PNode::Ref(Mutbl::Not, outer_p0)).unwrap();
+        let t_view = t.view();
+
+        struct ImplTestFacts {
+            phantom: ItemKey,
+            idx: ItemKey,
+            nonnull: ItemKey,
+            vec: ItemKey,
+            option: ItemKey,
+            md: ItemKey,
+            outer: ItemKey,
+        }
+        impl AnalysisFacts for ImplTestFacts {
+            fn phantom_data(&self) -> Option<ItemKey> { Some(self.phantom) }
+            fn non_null(&self) -> Option<ItemKey> { Some(self.nonnull) }
+            fn manually_drop(&self) -> Option<ItemKey> { Some(self.md) }
+            fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+                const UNUSED_1: [AdtParamUse; 1] = [AdtParamUse::Unused];
+                const OPAQUE_1: [AdtParamUse; 1] = [AdtParamUse::OpaquePtr];
+                const BYVAL_1: [AdtParamUse; 1] = [AdtParamUse::ByValue];
+                if adt == self.idx {
+                    Some((&UNUSED_1, false))
+                } else if adt == self.nonnull {
+                    Some((&OPAQUE_1, false))
+                } else if adt == self.vec {
+                    Some((&OPAQUE_1, true))
+                } else if adt == self.option || adt == self.md {
+                    Some((&BYVAL_1, false))
+                } else if adt == self.outer {
+                    Some((&UNUSED_1, false))
+                } else {
+                    None
+                }
+            }
+            fn adt_field_is_primitive(&self, adt: ItemKey, field_name: &str) -> bool {
+                (adt == self.idx && field_name == "0") || (adt == self.vec && field_name == "len")
+            }
+        }
+        let facts = ImplTestFacts {
+            phantom: phantom_k,
+            idx: idx_k,
+            nonnull: nonnull_k,
+            vec: vec_k,
+            option: option_k,
+            md: md_k,
+            outer: outer_sneaky_k,
+        };
+
+        let mk_impl_sig = |inputs: &'static [PTy], output: PTy| blaze_typeck::FnSig {
+            types: t_view,
+            parent_count: 1,
+            own_count: 0,
+            declared_count: 0,
+            self_param: true,
+            inputs,
+            output,
+            header: blaze_typeck::FnPtrHeader::RUST,
+            c_variadic: false,
+            legacy_const_generics: &[],
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            return_regions: &[],
+            param_regions: &[],
+            param_views: &[],
+        };
+        let _ = mk_impl_sig;
+
+        fn mk_sig<'a>(
+            types: PTys<'a>,
+            parent_count: u32,
+            own_count: u32,
+            self_param: bool,
+            inputs: &'a [PTy],
+            output: PTy,
+        ) -> blaze_typeck::FnSig<'a> {
+            blaze_typeck::FnSig {
+                types,
+                parent_count,
+                own_count,
+                declared_count: own_count,
+                self_param,
+                inputs,
+                output,
+                header: blaze_typeck::FnPtrHeader::RUST,
+                c_variadic: false,
+                legacy_const_generics: &[],
+                using_params: &[],
+                explicit_empty_using: false,
+                return_region: None,
+                return_regions: &[],
+                param_regions: &[],
+                param_views: &[],
+            }
+        }
+
+        // Ground types for canonical symbol equality checks.
+        let mut g = PortableTys::new_in(alloc);
+        let g_u8 = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+        let g_i8 = g.intern(PNode::Int(IntTy::I8)).unwrap();
+        let g_u32 = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let g_i32 = g.intern(PNode::Int(IntTy::I32)).unwrap();
+        let g_u64 = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let g_bool = g.intern(PNode::Bool).unwrap();
+        let g_ptr_u8 = g.intern(PNode::Ptr(Mutbl::Not, g_u8)).unwrap();
+        let g_ptr_u64 = g.intern(PNode::Ptr(Mutbl::Not, g_u64)).unwrap();
+        let g_ref_u8 = g.intern(PNode::Ref(Mutbl::Not, g_u8)).unwrap();
+        let g_ref_u64 = g.intern(PNode::Ref(Mutbl::Not, g_u64)).unwrap();
+        let g_drop_a = g.intern(PNode::Adt(ItemKey(0xDD01), List::EMPTY)).unwrap();
+        let g_drop_b = g.intern(PNode::Adt(ItemKey(0xDD02), List::EMPTY)).unwrap();
+
+        // Helper: canonicalize a batch of concrete instantiations and count unique symbols + hits.
+        let measure_sharing = |fn_key: ItemKey, usage: &[ParamUse], args_batch: &[ArgInfo], g: &mut PortableTys<'_>| -> (usize, usize) {
+            let mut seen: AVec<'_, Symbol> = Vec::new_in(alloc);
+            let mut canonical_hits = 0usize;
+            for &arg in args_batch {
+                let ci = canonicalize_instance_key(fn_key, usage, &[arg], g, alloc, alloc).unwrap();
+                if seen.contains(&ci.symbol) {
+                    canonical_hits += 1;
+                } else {
+                    seen.push(ci.symbol);
+                }
+            }
+            (seen.len(), canonical_hits)
+        };
+
+        // 1. `impl<Tag> Idx<Tag>` (`Unused`): `raw(self)`, `from_raw(u32)`, `is_zero(&self)`.
+        let in_idx = [idx_p0];
+        let s_idx_raw = mk_sig(t_view, 1, 0, true, &in_idx, u32_ty);
+        let WitnessFreePlan::Usage { usage: u_idx, adt_deps: deps_idx, can_canon: c_idx, .. } =
+            analyze_witness_free_plan(
+                &s_idx_raw,
+                Abi::Rust,
+                true,
+                "pub const fn raw(self) -> u32 { self.0 }",
+                Some("impl<Tag> Idx<Tag>"),
+                &facts,
+                alloc,
+                alloc,
+            )
+            .unwrap()
+        else {
+            panic!("Idx::raw must yield Usage");
+        };
+        assert!(c_idx && u_idx[0].level() == CanonLevel::Unused);
+        assert!(deps_idx.contains(&idx_k), "Idx::raw must record Idx in adt_deps");
+        let (uniq_idx, hits_idx) = measure_sharing(
+            ItemKey(0xB001),
+            u_idx.as_slice(),
+            &[
+                ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false),
+                ArgInfo::sized(g_drop_a, LayoutShape::INT64, true),
+                ArgInfo::sized(g_drop_b, LayoutShape::INT64, true),
+            ],
+            &mut g,
+        );
+        assert_eq!(uniq_idx, 1, "Idx<Tag>::raw must collapse all tags to 1 canonical symbol");
+        assert_eq!(hits_idx, 2, "Idx<Tag>::raw must achieve canonical_hits == 2");
+
+        let in_u32 = [u32_ty];
+        let s_idx_from = mk_sig(t_view, 1, 0, false, &in_u32, idx_p0);
+        let WitnessFreePlan::Usage { usage: u_from, can_canon: c_from, .. } = analyze_witness_free_plan(
+            &s_idx_from,
+            Abi::Rust,
+            true,
+            "pub const fn from_raw(n: u32) -> Self { Self(n, PhantomData) }",
+            Some("impl<Tag> Idx<Tag>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("Idx::from_raw must yield Usage");
+        };
+        assert!(c_from && u_from[0].level() == CanonLevel::Unused);
+
+        let in_ref_idx = [ref_idx_p0];
+        let s_idx_zero = mk_sig(t_view, 1, 0, true, &in_ref_idx, bool_ty);
+        let WitnessFreePlan::Usage { usage: u_zero, can_canon: c_zero, .. } = analyze_witness_free_plan(
+            &s_idx_zero,
+            Abi::Rust,
+            true,
+            "pub const fn is_zero(&self) -> bool { self.0 == 0 }",
+            Some("impl<Tag> Idx<Tag>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("Idx::is_zero must yield Usage");
+        };
+        assert!(c_zero && u_zero[0].level() == CanonLevel::Unused);
+
+        // 2. `impl<T> NonNull<T>::as_ptr` & `impl<T> Vec<T>::{len, as_ptr}` (`OpaquePtr`).
+        let in_nn = [nonnull_p0];
+        let s_nn = mk_sig(t_view, 1, 0, true, &in_nn, ptr_mut_p0);
+        let WitnessFreePlan::Usage { usage: u_nn, can_canon: c_nn, .. } = analyze_witness_free_plan(
+            &s_nn,
+            Abi::Rust,
+            true,
+            "pub const fn as_ptr(self) -> *mut T { unsafe { mem::transmute::<Self, *mut T>(self) } }",
+            Some("impl<T: ?Sized> NonNull<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("NonNull::as_ptr must yield Usage");
+        };
+        assert!(c_nn && u_nn[0].level() == CanonLevel::OpaquePtr);
+        let (uniq_nn, hits_nn) = measure_sharing(
+            ItemKey(0xB002),
+            u_nn.as_slice(),
+            &[
+                ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false),
+                ArgInfo::sized(g_u64, LayoutShape::INT64, false),
+                ArgInfo::sized(g_drop_a, LayoutShape::INT64, true),
+            ],
+            &mut g,
+        );
+        assert_eq!(uniq_nn, 1, "NonNull<T>::as_ptr must collapse all thin T to 1 symbol");
+        assert_eq!(hits_nn, 2);
+
+        let in_ref_vec = [ref_vec_p0];
+        let s_vec_len = mk_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
+        let WitnessFreePlan::Usage { usage: u_vlen, can_canon: c_vlen, .. } = analyze_witness_free_plan(
+            &s_vec_len,
+            Abi::Rust,
+            true,
+            "pub const fn len(&self) -> usize { self.len }",
+            Some("impl<T> Vec<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("Vec::len must yield Usage");
+        };
+        assert!(c_vlen && u_vlen[0].level() == CanonLevel::OpaquePtr);
+        let (uniq_vlen, hits_vlen) = measure_sharing(
+            ItemKey(0xB003),
+            u_vlen.as_slice(),
+            &[
+                ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false),
+                ArgInfo::sized(g_u64, LayoutShape::INT64, false),
+                ArgInfo::sized(g_drop_a, LayoutShape::INT64, true),
+            ],
+            &mut g,
+        );
+        assert_eq!(uniq_vlen, 1, "Vec<T>::len must collapse all thin T (even Drop) to 1 symbol");
+        assert_eq!(hits_vlen, 2);
+
+        let s_vec_ptr = mk_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
+        let WitnessFreePlan::Usage { usage: u_vptr, can_canon: c_vptr, .. } = analyze_witness_free_plan(
+            &s_vec_ptr,
+            Abi::Rust,
+            true,
+            "pub const fn as_ptr(&self) -> *const T { self.ptr }",
+            Some("impl<T> Vec<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("Vec::as_ptr must yield Usage");
+        };
+        assert!(c_vptr && u_vptr[0].level() == CanonLevel::OpaquePtr);
+
+        // `impl<T> [T]`: `len` / `as_ptr` -> `SliceThinElem` (`&[()]` rep, zero false NOALIAS|READONLY).
+        let in_slice = [ref_slice_p0];
+        let s_slice_len = mk_sig(t_view, 1, 0, true, &in_slice, usize_ty);
+        let plan_sl_len = analyze_witness_free_plan(
+            &s_slice_len,
+            Abi::Rust,
+            true,
+            "pub const fn len(&self) -> usize { ptr::metadata(self) }",
+            Some("impl<T> [T]"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(plan_sl_len == WitnessFreePlan::SliceThinElem);
+        let s_slice_ptr = mk_sig(t_view, 1, 0, true, &in_slice, ptr_const_p0);
+        let plan_sl_ptr = analyze_witness_free_plan(
+            &s_slice_ptr,
+            Abi::Rust,
+            true,
+            "pub const fn as_ptr(&self) -> *const T { self as *const [T] as *const T }",
+            Some("impl<T> [T]"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(plan_sl_ptr == WitnessFreePlan::SliceThinElem);
+
+        // 3. `impl<T> Option<T>::is_some` & `impl<T> ManuallyDrop<T>::{new, into_inner}` (`LayoutOnly`).
+        let in_ref_opt = [ref_option_p0];
+        let s_opt_some = mk_sig(t_view, 1, 0, true, &in_ref_opt, bool_ty);
+        for body_src in [
+            "pub const fn is_some(&self) -> bool { matches!(*self, Some(_)) }",
+            "pub const fn is_some(&self) -> bool { match self { Some(_) => true, None => false } }",
+        ] {
+            let WitnessFreePlan::Usage { usage: u_opt, can_canon: c_opt, .. } = analyze_witness_free_plan(
+                &s_opt_some,
+                Abi::Rust,
+                true,
+                body_src,
+                Some("impl<T> Option<T>"),
+                &facts,
+                alloc,
+                alloc,
+            )
+            .unwrap()
+            else {
+                panic!("Option::is_some must yield Usage: {body_src}");
+            };
+            assert!(c_opt && u_opt[0].level() == CanonLevel::LayoutOnly);
+            // Same-shape `*const u8` vs `*const u64` -> 1 symbol!
+            let (uniq_ptr, hits_ptr) = measure_sharing(
+                ItemKey(0xB004),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_ptr_u8, LayoutShape::PTR64, false),
+                    ArgInfo::sized(g_ptr_u64, LayoutShape::PTR64, false),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_ptr, 1, "Option<*const u8> vs Option<*const u64> must share 1 symbol");
+            assert_eq!(hits_ptr, 1);
+
+            // Same-shape `u32` vs `i32` (`AbiClass::Int32`) -> 1 symbol!
+            let (uniq_i32, hits_i32) = measure_sharing(
+                ItemKey(0xB005),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_u32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+                    ArgInfo::sized(g_i32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_i32, 1, "Option<u32> vs Option<i32> must share 1 symbol");
+            assert_eq!(hits_i32, 1);
+
+            // Soundness negative: mismatched `Sext` vs `Zext` (`i8` vs `u8`) MUST stay distinct!
+            let (uniq_sign, _) = measure_sharing(
+                ItemKey(0xB006),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false),
+                    ArgInfo::sized(g_i8, LayoutShape::plain(1, 1, AbiClass::Int8Sext), false),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_sign, 2, "Option<u8> (Zext) vs Option<i8> (Sext) MUST stay distinct");
+
+            // Soundness negative: mismatched `NicheShape` (`&u8` NON_NULL_PTR vs `*const u8` None,
+            // and `bool` BOOL vs `u8` None) MUST stay distinct!
+            let (uniq_niche_ptr, _) = measure_sharing(
+                ItemKey(0xB007),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_ref_u8, LayoutShape::NON_NULL_PTR, false),
+                    ArgInfo::sized(g_ptr_u8, LayoutShape::PTR64, false),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_niche_ptr, 2, "Option<&u8> (NON_NULL niche) vs Option<*const u8> (no niche) MUST stay distinct");
+            let (uniq_niche_bool, _) = measure_sharing(
+                ItemKey(0xB008),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_bool, LayoutShape::with_niche(1, 1, AbiClass::Int8Zext, NicheShape::BOOL), false),
+                    ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_niche_bool, 2, "Option<bool> (BOOL niche) vs Option<u8> (no niche) MUST stay distinct");
+
+            // Soundness negative: `Ptr64` vs `Int64` (`*const u8` vs `u64`) MUST stay distinct!
+            let (uniq_ptr_int, _) = measure_sharing(
+                ItemKey(0xB009),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_ptr_u8, LayoutShape::PTR64, false),
+                    ArgInfo::sized(g_u64, LayoutShape::INT64, false),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_ptr_int, 2, "Option<*const u8> (Ptr64) vs Option<u64> (Int64) MUST stay distinct");
+
+            // Soundness negative: `needs_drop == true` MUST stay Concrete (2 distinct symbols)!
+            let (uniq_drop, _) = measure_sharing(
+                ItemKey(0xB00A),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_drop_a, LayoutShape::INT64, true),
+                    ArgInfo::sized(g_drop_b, LayoutShape::INT64, true),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_drop, 2, "needs_drop types MUST stay distinct under LayoutOnly");
+
+            // Positive control: `&u8` vs `&u64` share `NON_NULL_PTR` niche -> 1 symbol!
+            let (uniq_refs, hits_refs) = measure_sharing(
+                ItemKey(0xB00B),
+                u_opt.as_slice(),
+                &[
+                    ArgInfo::sized(g_ref_u8, LayoutShape::NON_NULL_PTR, false),
+                    ArgInfo::sized(g_ref_u64, LayoutShape::NON_NULL_PTR, false),
+                ],
+                &mut g,
+            );
+            assert_eq!(uniq_refs, 1, "Option<&u8> vs Option<&u64> must share 1 symbol");
+            assert_eq!(hits_refs, 1);
+        }
+
+        // `ManuallyDrop<T>::new` & `ManuallyDrop<T>::into_inner` -> `LayoutOnly`!
+        let in_p0 = [p0];
+        let s_md_new = mk_sig(t_view, 1, 0, false, &in_p0, md_p0);
+        let WitnessFreePlan::Usage { usage: u_md_new, can_canon: c_md_new, .. } = analyze_witness_free_plan(
+            &s_md_new,
+            Abi::Rust,
+            true,
+            "pub const fn new(value: T) -> ManuallyDrop<T> { ManuallyDrop { value } }",
+            Some("impl<T> ManuallyDrop<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("ManuallyDrop::new must yield Usage");
+        };
+        assert!(c_md_new && u_md_new[0].level() == CanonLevel::LayoutOnly);
+        let (uniq_md, hits_md) = measure_sharing(
+            ItemKey(0xB00C),
+            u_md_new.as_slice(),
+            &[
+                ArgInfo::sized(g_u32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+                ArgInfo::sized(g_i32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+            ],
+            &mut g,
+        );
+        assert_eq!(uniq_md, 1);
+        assert_eq!(hits_md, 1);
+
+        let in_md = [md_p0];
+        let s_md_into = mk_sig(t_view, 1, 0, false, &in_md, p0);
+        let WitnessFreePlan::Usage { usage: u_md_into, can_canon: c_md_into, .. } = analyze_witness_free_plan(
+            &s_md_into,
+            Abi::Rust,
+            true,
+            "pub const fn into_inner(slot: ManuallyDrop<T>) -> T { slot.value }",
+            Some("impl<T> ManuallyDrop<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("ManuallyDrop::into_inner must yield Usage");
+        };
+        assert!(c_md_into && u_md_into[0].level() == CanonLevel::LayoutOnly);
+
+        // 4. Soundness Negative Controls: MUST stay Concrete (`can_canon == false`, `unique_symbols == 2`)!
+        // (a) `impl<T>` with `TypeId::of::<T>()` reflection:
+        let s_impl_tid = mk_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
+        let WitnessFreePlan::Usage { usage: u_tid, can_canon: c_tid, .. } = analyze_witness_free_plan(
+            &s_impl_tid,
+            Abi::Rust,
+            true,
+            "pub fn tid(&self) -> usize { core::any::TypeId::of::<T>() as usize }",
+            Some("impl<T> Vec<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("impl TypeId must yield Usage");
+        };
+        assert!(!c_tid && u_tid[0].level() == CanonLevel::Concrete);
+        let (uniq_tid, _) = measure_sharing(
+            ItemKey(0xB010),
+            u_tid.as_slice(),
+            &[
+                ArgInfo::sized(g_u32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+                ArgInfo::sized(g_i32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+            ],
+            &mut g,
+        );
+        assert_eq!(uniq_tid, 2, "impl<T> with TypeId::of::<T>() MUST stay Concrete");
+
+        // (b) `impl<T: MyTrait>` with trait method call on `T`:
+        let WitnessFreePlan::Usage { usage: u_trait, can_canon: c_trait, .. } = analyze_witness_free_plan(
+            &s_opt_some,
+            Abi::Rust,
+            true,
+            "pub fn check(&self) -> bool { match self { Some(x) => x.is_valid(), None => false } }",
+            Some("impl<T: MyTrait> Option<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("impl trait bound must yield Usage");
+        };
+        assert!(!c_trait && u_trait[0].level() == CanonLevel::Concrete);
+        let (uniq_trait, _) = measure_sharing(
+            ItemKey(0xB011),
+            u_trait.as_slice(),
+            &[
+                ArgInfo::sized(g_u32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+                ArgInfo::sized(g_i32, LayoutShape::plain(4, 4, AbiClass::Int32), false),
+            ],
+            &mut g,
+        );
+        assert_eq!(uniq_trait, 2, "impl<T: MyTrait> trait method MUST stay Concrete");
+
+        // (c) By-value `Vec<T>` (`has_drop_impl == true`) MUST stay Concrete (custom Drop::drop):
+        let in_vec_val = [vec_p0];
+        let s_vec_consume = mk_sig(t_view, 1, 0, true, &in_vec_val, usize_ty);
+        let WitnessFreePlan::Usage { usage: u_vdrop, can_canon: c_vdrop, .. } = analyze_witness_free_plan(
+            &s_vec_consume,
+            Abi::Rust,
+            true,
+            "pub fn consume(self) -> usize { self.len }",
+            Some("impl<T> Vec<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("by-value Vec must yield Usage");
+        };
+        assert!(!c_vdrop && u_vdrop[0].level() == CanonLevel::Concrete, "by-value Drop ADT must stay Concrete");
+
+        // (d) Non-primitive field comparison (`Outer<T>(Sneaky<T>)` with `self.0 == 0`):
+        let in_outer = [ref_outer_p0];
+        let s_outer = mk_sig(t_view, 1, 0, true, &in_outer, bool_ty);
+        let WitnessFreePlan::Usage { can_canon: c_outer, .. } = analyze_witness_free_plan(
+            &s_outer,
+            Abi::Rust,
+            true,
+            "pub fn check(&self) -> bool { self.0 == 0 }",
+            Some("impl<T> Outer<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("Sneaky field cmp must yield Usage");
+        };
+        assert!(!c_outer, "non-primitive field `== 0` (potential PartialEq<u32> on T) MUST stay Concrete");
+
+        // (e) `impl<T> Option<T>` drop-by-value with `needs_drop`:
+        let in_opt_val = [option_p0];
+        let s_opt_drop = mk_sig(t_view, 1, 0, true, &in_opt_val, unit);
+        let WitnessFreePlan::Usage { usage: u_odrop, .. } = analyze_witness_free_plan(
+            &s_opt_drop,
+            Abi::Rust,
+            true,
+            "pub fn discard(self) { let _ = self; }",
+            Some("impl<T> Option<T>"),
+            &facts,
+            alloc,
+            alloc,
+        )
+        .unwrap()
+        else {
+            panic!("Option::discard must yield Usage");
+        };
+        assert!(u_odrop[0].contains(ParamUse::DROP_GLUE), "by-value Option<T> must set DROP_GLUE");
+        let (uniq_odrop, _) = measure_sharing(
+            ItemKey(0xB012),
+            u_odrop.as_slice(),
+            &[
+                ArgInfo::sized(g_drop_a, LayoutShape::INT64, true),
+                ArgInfo::sized(g_drop_b, LayoutShape::INT64, true),
+            ],
+            &mut g,
+        );
+        assert_eq!(uniq_odrop, 2, "Option<DropA>::discard vs Option<DropB>::discard MUST stay distinct");
     }
 }

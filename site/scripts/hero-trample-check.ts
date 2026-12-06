@@ -30,6 +30,10 @@ import '../client/lib/hero/engine';
 import { routeLegs } from '../client/lib/hero/routes';
 import type { TrampleResult, TrampleRun } from '../client/lib/hero/trampleprobe';
 import { clientDir, inChrome } from './hero-chrome';
+import { heavyProcess } from './heavy';
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('hero-trample-check');
 
 const arg = (name: string) => {
 	const i = process.argv.indexOf(`--${name}`);

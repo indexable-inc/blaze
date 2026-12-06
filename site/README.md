@@ -77,10 +77,25 @@ bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...|=target]  # 
 bun scripts/pictures.ts          # fails naming each picture from the scene that is stale (site-ship re-renders them)
 bun scripts/commit-check.ts --commit <rev> --hero  # build, check, check:hero on an archive of one commit, past other lanes' edits
 bun scripts/igniter-bank.ts      # static/sound/igniter.wav, the scene's gas igniter, cut from two CC0 recordings (static/sound/igniter-LICENSE.txt)
+bun scripts/thorn-bank.ts        # static/sound/thorn.wav, the fox's yelp and whimper in the thorn scene, cut from two CC0 fox recordings (static/sound/thorn-LICENSE.txt)
 bun scripts/igniter-measure.ts --fetch  # twenty CC0 recordings of real igniters re-fetched and measured: the range hero-sound-render.ts holds the scene's to
 bun run dev      # wrangler dev: rebuilds on change
 bun run deploy   # build + wrangler deploy
+bun scripts/heavy.ts             # who holds the Mac's three heavy slots now
+bun scripts/heavy-check.ts       # proves the slots and the tree lock (six at once, kill -9, nested), a few seconds
 ```
+
+**Heavy runs queue: at most three at once on this Mac.** commit-check (one slot for its whole run), site-ship (one for
+its build and checks), `pictures.ts --render`, hero-shot, og-video and the hero checks (hero-nav-check,
+hero-collide-check, hero-trample-check, hero-bird-check) each take one of three Mac-wide slots (`scripts/heavy.ts`,
+lock files under `~/.cache/blaze-site-heavy`), across every lane and checkout; with all three held, a run waits and
+says every 30 s `waiting for slot (held by: <label> [pid], ...)`. So a check may sit for minutes before it starts:
+that is the queue, not a hang. What a holder runs (commit-check's `check:hero`, pictures.ts's hero-shot) uses its
+parent's slot, found by pid among its ancestors, so nesting never waits for a fourth. A slot is an flock, so a holder
+that dies, even by `kill -9`, frees it at once. A new heavy script takes one with `await heavyProcess('<name>')` at
+its top (or `await heavy('<label>', fn)` around a stretch). Writing into a checkout has its own one-writer lock,
+`exclusive(treeLock(dir), ...)`: site-ship holds the preview checkout's for its whole run and `pictures.ts --render`
+its tree's, so two lanes no longer render into the preview checkout at once ("inputs ... changed while rendering").
 
 ## Two versions (the redesign is the default)
 
@@ -592,11 +607,15 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     (hero-timeline, hero-shot, hero-collide-check) asks for one at the first moment it fits from that second on.
   - The robot's quiet spells (`Robot.spellPart`, chosen by `Sim.direct` like a scene, `Robot.spellWanted`; about
     two an hour, at least ten minutes apart, `SPELL`): `still`, it settles where it stands and holds still, its
-    breath and the sway of its weight slower and smaller (`stillK`, on its own clock `calmT`, so nothing jumps);
+    breath and the sway of its weight slower and smaller (`stillK`, its sway's clock held back by `calmLag`, so nothing jumps);
     `palm`, it holds a crumb out on its open palm for a bird (`CRUMB`; a step back from the desk if it is at it),
     the head turned to it and tipped, the palm a pale cup rolled in toward it with the crumb in it (world.ts
-    `BONE.crumb`, from `Robot.crumb`). Only by day, dry, free of the story and scenes, with the fox not after a bird
-    (`Fox.stalking`) and over `SPELL.clear` metres off; the fox within `SPELL.stay` calls it off, the arm lowered as
+    `BONE.crumb`, from `Robot.crumb`). The crumb only when the tit could come (`Robot.palmMay`, the one home for it):
+    the fox asleep, roaming or `CRUMB.fox` past the tit's flight distance at ease, the tit about (birds.ts
+    `birdAbout`: not away on its daily trip) till it could have come; a crumb drawn waits up to `CRUMB.wait` for
+    that, away from the desk it turns to face the tit's perch first, and the tit comes to every one it may. Only by
+    day, dry, free of the story and scenes, with time for the shortest before the gathering, with the fox not after
+    a bird (`Fox.stalking`) and over `SPELL.clear` metres off; the fox within `SPELL.stay` calls it off, the arm lowered as
     slowly as at its end. Planned whole as it begins (`Sim.robotSpell`): birds read `Sim.robotStill(t)` (settled,
     `{from, to}`) and `Sim.palmOut(t)` (also `perch`, the top of the hand as drawn, hull.ts `Hull.perch`, each
     step). `--scene still@300` or `palm@300` asks for one, and no scene starts while it waits.
