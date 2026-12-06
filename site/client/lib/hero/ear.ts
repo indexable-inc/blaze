@@ -30,7 +30,8 @@
  * and a `hero-sound` event on the figure for client/home.ts to count. The AudioContext is made only inside a gesture.
  */
 import { RIG } from './actors';
-import { type Frame, type View, cameraAxes } from './engine';
+import { type Frame, type View } from './engine';
+import { cameraAxes } from './frames';
 import { type M4, type V3, clamp, dot, smooth, sub, xform } from './math';
 import { ABONE, RB } from './rig';
 import { CLEAR, DAY, hour } from './sky';

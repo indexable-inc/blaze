@@ -19,6 +19,7 @@ import { STRIDE } from './mesh';
 import { COMPOSE, HDR, PRESENT, SCENE, SHADOW, TRAMPLE } from './shaders.wgsl';
 import { TRAMPLE_FLOATS, Trample } from './trample';
 import { BONES, PRINTS } from './world';
+import { cameraAxes } from './frames';
 import { BOLT_FAR, type Env, type Weather } from './sky';
 
 /** A draw of one plant shape over a run of instances. */
@@ -152,12 +153,6 @@ export function boltPlace(bearing: number, yaw: number, pitch: number): { face: 
 	const ahead = (Math.cos(bearing) * fwd[0] + Math.sin(bearing) * fwd[2]) / fl;
 	const across = (Math.cos(bearing) * right[0] + Math.sin(bearing) * right[2]) / rl;
 	return { face: Math.min(1, Math.max(0, (ahead + 0.35) / 0.5)), x: 0.03 + 0.24 * (0.5 + 0.5 * across) };
-}
-export function cameraAxes(yaw: number, pitch: number): { right: V3; up: V3; fwd: V3 } {
-	const fwd: V3 = [-Math.cos(pitch) * Math.sin(yaw), -Math.sin(pitch), -Math.cos(pitch) * Math.cos(yaw)];
-	const right = norm(cross(fwd, [0, 1, 0]));
-	const up = cross(right, fwd);
-	return { right, up, fwd };
 }
 
 export type Hdr = 'off' | 'on' | 'map' | 'sim';

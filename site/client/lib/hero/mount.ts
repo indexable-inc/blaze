@@ -13,7 +13,8 @@
  *
  * `still` and `bench` are for scripts/hero-shot.ts: one frame at a given time and size, and the frame time.
  */
-import { type Frame, type Hdr, type Peak, type View, cameraAxes, Engine } from './engine';
+import { type Frame, type Hdr, type Peak, type View, Engine } from './engine';
+import { FRAMES, type FrameName, PITCH, YAW, cameraAxes } from './frames';
 import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
 import { BIRD_NAMES, type BirdName, birdEye } from './birds';
@@ -26,22 +27,6 @@ import { type Input, CLICKS, FPS, OPENING, REST, STILL_TIME, at, canStart, holdF
 import { inWater, leafDump } from './water';
 import { WIND_TURN } from './wind';
 import { BONE, DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT, WORLD_BONE } from './world';
-
-export const YAW = Math.PI / 4;
-/** 30 degrees down: lines along the ground's axes climb one pixel for every two across. */
-export const PITCH = Math.PI / 6;
-
-/**
- * The two frames the stills are rendered in. `aspect` is width over height; `halfH` is how many metres of the world
- * the frame shows from its middle to its top; `look` is the frame's middle, in metres to the right and up of the
- * world's origin as the camera sees it; `art` is how many of the still's pixels make one art pixel.
- */
-export const FRAMES = {
-	// (`quiet`: where the page's words lie, engine.ts View.quiet: the right of the wide picture from about 57% of its width, the top of the tall one.)
-	wide: { aspect: 2400 / 1350, halfH: 4.6, look: [1.5, 2.45] as [number, number], w: 2400, h: 1350, art: 2, quiet: [1, 0, 0.46, 0.6] as [number, number, number, number] },
-	phone: { aspect: 1200 / 1500, halfH: 4.0, look: [0.1, 2.3] as [number, number], w: 1200, h: 1500, art: 3, quiet: [0, -1, -0.4, -0.24] as [number, number, number, number] },
-} as const;
-export type FrameName = keyof typeof FRAMES;
 
 /** Where a frame sits in the canvas, in CSS pixels of the canvas's own box. */
 type Rect = { left: number; top: number; width: number; height: number };

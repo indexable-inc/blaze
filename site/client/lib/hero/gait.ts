@@ -112,28 +112,32 @@ export class Stepper {
 	 * way through its swing, so the ground it is coming down on is known before it gets there. `stretch`: the furthest
 	 * a planted foot may be left from its resting place: beyond it (the body bolting from a stand, faster than the
 	 * gait's clock had planned for) the foot comes up out of its turn and takes a quick step to catch up, where it
-	 * would have been left behind at the end of a leg that cannot reach it. `landIsHome`: standing, a foot where a step
-	 * to its resting place would come down (`land`, a resting place astride a slab's edge) is home, and does not step
-	 * in place for ever (the robot, whose hand rocked 5 cm with it under a perched tit). Not yet the fox: its lie and
-	 * curl on the roof start from where its paws stood, and settled there a foreleg goes 2 mm further into the roof
-	 * (hero-collide-check's roof scene).
+	 * would have been left behind at the end of a leg that cannot reach it. Standing, a resting place astride a slab's
+	 * edge is not stepped to for ever (`offHome`).
 	 */
-	update(dt: number, at: BodyAt, gait: Gait, homes?: P2[], reach = 0.3, settleRate = 1.5, tol = 0.035, land?: (x: number, z: number, ux: number, uz: number) => P2, stretch?: number, landIsHome = false): void {
+	update(dt: number, at: BodyAt, gait: Gait, homes?: P2[], reach = 0.3, settleRate = 1.5, tol = 0.035, land?: (x: number, z: number, ux: number, uz: number) => P2, stretch?: number): void {
 		const n = this.feet.length;
 		const speed = Math.hypot(at.vx, at.vz);
 		const travel = speed + Math.abs(at.omega) * reach;
 		this.homes = this.defs.map((d, i) => place(at, homes ? homes[i][0] : d.fwd, homes ? homes[i][1] : d.side));
 		const moving = travel > 0.03;
-		// How far each foot is from home: from its resting place, or, the body standing, from where a step from it to
-		// there comes down (`land`, stepping along as below: a resting place astride a slab's edge is stepped to off
-		// it, level, and a foot there is home; else, standing, it would step in place for ever, twice a second, the body
-		// rocking with it).
+		// How far each foot is from home: from its resting place, or, the body standing, from as near it as a foot can
+		// stand. A resting place astride a slab's edge is stepped to off it, level (`land`, stepping along as below),
+		// and a foot there is home; so is one standing level no further from it than that. (The landing place swaps
+		// sides with the side the step comes from: judged by it alone, the foot would step over the edge and back for
+		// ever, twice a second, the body rocking with it: the fox on a slab's edge, the robot's hand under a perched tit.)
 		const offHome = (i: number) => {
 			const f = this.feet[i];
 			const [hx, hz] = this.homes[i];
 			const d = Math.hypot(f.x - hx, f.z - hz);
-			if (!landIsHome || moving || d <= tol * 0.6 || !land || !f.planted) return d;
-			const [px, pz] = land(hx, hz, d > 0.02 ? (hx - f.x) / d : Math.cos(at.h), d > 0.02 ? (hz - f.z) / d : -Math.sin(at.h));
+			if (moving || d <= tol * 0.6 || !land || !f.planted) return d;
+			const ux = d > 0.02 ? (hx - f.x) / d : Math.cos(at.h);
+			const uz = d > 0.02 ? (hz - f.z) / d : -Math.sin(at.h);
+			const [px, pz] = land(hx, hz, ux, uz);
+			const shift = Math.hypot(px - hx, pz - hz);
+			if (shift < 0.002) return d;
+			const [qx, qz] = land(f.x, f.z, ux, uz);
+			if (qx === f.x && qz === f.z && d <= shift + tol * 0.6) return 0;
 			return Math.min(d, Math.hypot(f.x - px, f.z - pz));
 		};
 		const off = this.feet.map((_, i) => offHome(i));

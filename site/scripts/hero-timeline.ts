@@ -48,7 +48,7 @@
  */
 import { boltPlace } from '../client/lib/hero/engine';
 import { DT, Sim, type SimEvent, askedScenes, rehearsal } from '../client/lib/hero/behave';
-import { PITCH, YAW } from '../client/lib/hero/mount';
+import { PITCH, YAW } from '../client/lib/hero/frames';
 import { layWorld } from '../client/lib/hero/scene';
 import { BOLT_FAR, DAY, type Fizz, type Spell, type Strike, fizzesAt, hour, strikesAt, weatherAt } from '../client/lib/hero/sky';
 import { legAt } from '../client/lib/hero/squirrel';

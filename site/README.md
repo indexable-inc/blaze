@@ -829,9 +829,10 @@ may pass over a low thing, not through a tall one). What keeps the parts out, in
 - Feet (`gait.ts` `Stepper`, `behave.ts` `Footing`, `landing`): a foot chooses its landing place when it lifts, on
   level ground (not astride a slab's edge, not on a lump), and its sole comes to that ground's height by the time it
   lands; a foot left too far from its hip takes a quick step after the body, and one whose place has gone out of
-  reach (the body pulled up) reaches on instead of coming down there; the robot standing, a foot where a step to a
-  resting place astride a slab's edge would come down is home, not stepped in place for ever (`landIsHome`; not yet
-  the fox, whose lie on the roof starts from those paws); the body sinks to its planted paws
+  reach (the body pulled up) reaches on instead of coming down there; standing, a foot where a step to a resting
+  place astride a slab's edge would come down is home, and so is one standing level no nearer the edge than that (the
+  landing place swaps sides with the side it is stepped from: judged by it alone, the fox stepped over a slab's edge
+  and back twice a second); the body sinks to its planted paws
   (`rig.ts` `foxBones`).
 - A body going one way at speed pulls up before it goes another (`Mover.step`), and steps backward or sideways at no
   more than a careful pace: nobody runs backward.

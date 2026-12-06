@@ -27,7 +27,8 @@
  * far one (only its roll) and a nearer one (its crack).
  */
 // The engine first, as the page loads it: world.ts and shaders.wgsl.ts import each other through it.
-import { type Frame, cameraAxes } from '../client/lib/hero/engine';
+import { type Frame } from '../client/lib/hero/engine';
+import { cameraAxes } from '../client/lib/hero/frames';
 import { RIG } from '../client/lib/hero/actors';
 import { type Beat, S, type SimEvent, igniter } from '../client/lib/hero/behave';
 import { type Cue, Listener, type ViewNow, headFor } from '../client/lib/hero/ear';
