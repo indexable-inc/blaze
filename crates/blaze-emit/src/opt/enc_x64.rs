@@ -1177,6 +1177,21 @@ pub(crate) fn avx_vec_int_bin_w<A: Allocator>(
 }
 
 /// AVX2 3-operand `0F38` integer SIMD (`vpcmpeqq=0x29`, `vpcmpgtq=0x37`, `vpmulld=0x40`).
+/// AVX2 3-operand `0F 38` integer SIMD with explicit `VEX.W` (`vpsllvd/vq=0x47`,
+/// `vpsrlvd/vq=0x45`, `vpsravd=0x46`).
+pub(crate) fn avx_vec_int_0f38_w<A: Allocator>(
+    buf: &mut Vec<u8, A>,
+    l256: bool,
+    w64: bool,
+    opc: u8,
+    dst: XReg,
+    src1: XReg,
+    src2: XReg,
+) {
+    emit_vex3(buf, w64, dst, 0, src2, 2, src1, l256, 1); // VEX.{128,256}.66.0F38.W{0,1} <opc> /r
+    buf.extend_from_slice(&[opc, modrm(3, dst, src2)]);
+}
+
 pub(crate) fn avx_vec_int_0f38<A: Allocator>(
     buf: &mut Vec<u8, A>,
     l256: bool,
@@ -1185,8 +1200,7 @@ pub(crate) fn avx_vec_int_0f38<A: Allocator>(
     src1: XReg,
     src2: XReg,
 ) {
-    emit_vex3(buf, false, dst, 0, src2, 2, src1, l256, 1); // VEX.{128,256}.66.0F38.WIG <opc> /r
-    buf.extend_from_slice(&[opc, modrm(3, dst, src2)]);
+    avx_vec_int_0f38_w(buf, l256, false, opc, dst, src1, src2);
 }
 
 /// AVX 3-operand non-destructive 128-bit or 256-bit FP SIMD (`vaddpd/ps`, `vmulpd/ps`, `vsubpd/ps`).

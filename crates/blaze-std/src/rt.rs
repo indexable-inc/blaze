@@ -1915,6 +1915,12 @@ impl NativeRootDir {
         self.opened.get().ok_or(LockFault::RootNotOpened)
     }
 
+    /// Returns the already-pinned root directory descriptor when the root existed at world open.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn opened_fd(&self) -> Option<blaze_sys::Fd> {
+        self.opened.get().map(|opened| opened.fd.fd())
+    }
+
     fn verify_unchanged_against(&self, expected: &OpenedRootDir) -> Result<(), LockFault> {
         let cstr = self.cpath()?;
         let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;

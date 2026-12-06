@@ -279,11 +279,11 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
 
-        // 1. Compile & verify all 5 neural TTS vocoder kernels through `blaze-gpu-emit`!
-        let kernels = VocoderKernelBundle::compile_and_verify(&alloc, &counting, 100_000)
+        // 1. Compile & verify all 5 neural TTS vocoder kernels through `blaze-hlir`!
+        let kernels = VocoderKernelBundle::compile_and_verify(&alloc, 100_000)
             .expect("verify all 5 vocoder GPU kernels");
 
-        // Every kernel has a real non-zero BLAKE3 GpuSafetyCert digest & distinct ShaderId.
+        // Every kernel has a real non-zero BLAKE3 HlirGpuSafetyCert digest & distinct ShaderId.
         let stage_kernels = [
             kernels.conv1d,
             kernels.layer_norm,
@@ -294,17 +294,19 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         for sk in stage_kernels {
             assert!(
                 sk.safety_cert.digest.iter().any(|&b| b != 0),
-                "expected non-zero GpuSafetyCert digest"
+                "expected non-zero HlirGpuSafetyCert digest"
             );
+            assert_eq!(sk.safety_cert.statically_bounded_loops, 1);
+            assert_eq!(sk.safety_cert.fuel_instrumented_loops, 0);
             assert_eq!(sk.kernel_ref.safety_cert_digest(), sk.safety_cert.digest);
             assert_eq!(sk.kernel_ref.kernel_id(), sk.shader_id.as_u128());
             assert_ne!(sk.uniform_schema_hash.as_u128(), 0);
         }
 
-        // Emit real WGSL & Metal 4 (MSL 4.1) shaders for Conv1D and OverlapAddIstft.
+        // Emit real structured WGSL & MSL shaders for Conv1D and OverlapAddIstft (zero Relooper).
         for stage in [VocoderStage::Conv1D, VocoderStage::OverlapAddIstft] {
-            let emitted = emit_verified_stage_shaders(stage, &alloc, &counting)
-                .expect("emit verified WGSL & MSL 4.1");
+            let emitted = emit_verified_stage_shaders(stage, &alloc)
+                .expect("emit verified structured WGSL & MSL");
             assert!(
                 emitted.wgsl.as_str().contains("@compute"),
                 "expected @compute in WGSL:\n{}",
@@ -315,8 +317,18 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
                 "expected entry name in WGSL"
             );
             assert!(
+                emitted.wgsl.as_str().contains("for ("),
+                "expected structured for loop in WGSL:\n{}",
+                emitted.wgsl.as_str()
+            );
+            assert!(
                 emitted.msl.as_str().contains("kernel void"),
-                "expected MSL 4.1 kernel void:\n{}",
+                "expected MSL kernel void:\n{}",
+                emitted.msl.as_str()
+            );
+            assert!(
+                emitted.msl.as_str().contains("for ("),
+                "expected structured for loop in MSL:\n{}",
                 emitted.msl.as_str()
             );
             emitted.free(&alloc);

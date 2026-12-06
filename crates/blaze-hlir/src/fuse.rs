@@ -432,7 +432,8 @@ fn for_each_node_val(module: &HlirModule<'_>, kind: NodeKind, mut f: impl FnMut(
         | NodeKind::ConstI64(_)
         | NodeKind::ConstF32(_)
         | NodeKind::ConstBool(_)
-        | NodeKind::GpuThreadId { .. } => {}
+        | NodeKind::GpuThreadId { .. }
+        | NodeKind::GpuBuiltin { .. } => {}
         NodeKind::Unary { arg, .. } => f(arg),
         NodeKind::Binary { lhs, rhs, .. } => {
             f(lhs);
@@ -541,7 +542,8 @@ fn apply_val_remaps(module: &mut HlirModule<'_>, remap: &[ValId]) {
             | NodeKind::ConstI64(_)
             | NodeKind::ConstF32(_)
             | NodeKind::ConstBool(_)
-            | NodeKind::GpuThreadId { .. } => {}
+            | NodeKind::GpuThreadId { .. }
+            | NodeKind::GpuBuiltin { .. } => {}
             NodeKind::Unary { arg, .. } => *arg = resolve_val(remap, *arg),
             NodeKind::Binary { lhs, rhs, .. } => {
                 *lhs = resolve_val(remap, *lhs);

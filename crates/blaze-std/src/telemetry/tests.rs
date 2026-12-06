@@ -455,6 +455,78 @@ fn a_parallel_spans_use_is_the_sum_over_workers_and_its_wall_is_the_openers() {
     assert_eq!((rec.end - rec.start, rec.own_ns), (8, 6));
 }
 
+/// Regression for the `u64` alloc/free underflow (`18,446,744,073,709,542,247 allocs` in
+/// `span answer: reach`): when tasks nest inside an open span on the same worker
+/// (`Span -> Task1 -> Task2 -> Task3`, and interleaved `Span1 -> Task1 -> Span2 -> Task2`),
+/// closing `Task1` must propagate only its own disjoint slice (`own`), never `whole` (which
+/// already contains `Task2`/`Task3` and previously double-subtracted nested tasks from every
+/// enclosing span, underflowing `u64` counters). Also verifies non-LIFO span/task closure and
+/// `Brief::since` monotonicity clamping.
+#[test]
+fn nested_inline_tasks_and_spans_never_double_subtract_or_underflow() {
+    let alloc = blaze_own::testing::heap().shared();
+    let level = Level::Spans;
+    let mut cell = Cell::new(CellOpts { worker: 0, level }, alloc).expect("a cell");
+    let tally = Tally::ZERO;
+    let allocs = |n: u64| {
+        let mut b = Brief::ZERO;
+        b.v[super::Field::Allocs as usize] = n;
+        b.v[super::Field::Frees as usize] = n / 2;
+        b
+    };
+
+    // Case 1: Span("answer: reach") -> Task1 -> Task2 -> Task3 with 0 self-allocs in the span
+    // and 9,369 allocs in Task2 (the exact shape that produced u64::MAX - 9368 = 18,446,744,073,709,542,247).
+    let (reach_slot, reach_path) = cell.span_open(&SpanPath::ROOT, "answer: reach", 0, allocs(100)).expect("reach slot");
+    let t1 = cell.task_open("outer_task", &reach_path, 1, allocs(100));
+    let t2 = cell.task_open("mid_task", &reach_path, 2, allocs(110));
+    let t3 = cell.task_open("leaf_task", &reach_path, 3, allocs(110));
+    cell.task_close(t3, 4, allocs(110 + 4_000), false);
+    cell.task_close(t2, 5, allocs(110 + 9_369), false);
+    // Task1 does 50 more allocs after Task2 ends; span does 20 allocs after Task1 ends.
+    cell.task_close(t1, 6, allocs(110 + 9_369 + 50), false);
+    cell.span_close(reach_slot, 7, allocs(110 + 9_369 + 50 + 20));
+
+    // Case 2: Interleaved Span1 -> Task1 -> Span2 -> Task2, where Span2 closes inside Task1.
+    let (s1_slot, s1_path) = cell.span_open(&SpanPath::ROOT, "outer_span", 10, allocs(20_000)).expect("s1 slot");
+    let outer_t = cell.task_open("outer_t", &s1_path, 11, allocs(20_005));
+    let (s2_slot, s2_path) = cell.span_open(&s1_path, "inner_span", 12, allocs(20_015)).expect("s2 slot");
+    let inner_t = cell.task_open("inner_t", &s2_path, 13, allocs(20_020));
+    cell.task_close(inner_t, 14, allocs(20_520), false); // inner_t: 500
+    cell.span_close(s2_slot, 15, allocs(20_550)); // inner_span total: 550 - 15 = 535 (500 from inner_t + 35 self)
+    cell.task_close(outer_t, 16, allocs(20_600), false); // outer_t total: 595 (500 inner_t + 95 own)
+    cell.span_close(s1_slot, 17, allocs(20_610)); // outer_span total: 610 (595 tasks + 15 self)
+
+    // Case 3: Non-LIFO span opened inside a task that closes before the span drops.
+    let t_nonlifo = cell.task_open("nonlifo_t", &SpanPath::ROOT, 20, allocs(30_000));
+    let (late_slot, _) = cell.span_open(&SpanPath::ROOT, "late_span", 21, allocs(30_100)).expect("late slot");
+    cell.task_close(t_nonlifo, 22, allocs(30_120), false);
+    cell.span_close(late_slot, 23, allocs(30_150));
+
+    cell.stop(30);
+    let mut report = Report::new(ReportOpts { level, most_workers: 1 }, alloc).expect("a report");
+    report.merge(&tally, &cell).expect("merge");
+    report.finish(Exit::Returned).expect("finish");
+
+    let row = |names: &[&str]| *report.spans().iter().find(|r| r.path.names() == names).expect("span row");
+    let reach = row(&["answer: reach"]);
+    assert_eq!(reach.sum.get(super::Field::Allocs), 10 + 9_369 + 50 + 20, "exact inclusive allocs for answer: reach (no double-subtraction or u64 underflow)");
+    assert!(reach.sum.get(super::Field::Allocs) < 1_000_000, "alloc count must never underflow near u64::MAX");
+
+    let inner_span = row(&["outer_span", "inner_span"]);
+    assert_eq!(inner_span.sum.get(super::Field::Allocs), 535, "inner_span inclusive allocs = 500 (inner_t) + 35 (self)");
+    let outer_span = row(&["outer_span"]);
+    assert_eq!(outer_span.sum.get(super::Field::Allocs), 610, "outer_span inclusive allocs = 500 (inner_t) + 95 (outer_t) + 15 (self)");
+
+    let late_span = row(&["late_span"]);
+    assert_eq!(late_span.sum.get(super::Field::Allocs), 50, "non-LIFO span opened inside task must not subtract task's pre-span allocs");
+
+    // Direct check on Brief::since: non-monotonic snapshot saturates to 0 rather than wrapping to ~u64::MAX.
+    let dipped = allocs(50).since(&allocs(200));
+    assert_eq!(dipped.get(super::Field::Allocs), 0);
+    assert_eq!(dipped.get(super::Field::Frees), 0);
+}
+
 /// Decision 4: at `Totals` a cell reserves nothing, and no hook allocates. The control: the
 /// same hooks at `Spans` allocate (so the counter sees the cell's allocator).
 #[test]

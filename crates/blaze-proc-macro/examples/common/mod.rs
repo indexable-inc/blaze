@@ -5,14 +5,13 @@ use std::path::{Path, PathBuf};
 
 use blaze_proc_macro::{
     module::{CrateId, LockedPackages, ModuleRecord, Source, package_files_digest_in, read_module},
-    record::{DirStore, native_world},
+    record::DirStore,
     sandbox::{Files, Package},
 };
 
-/// The expansion records under the folder `store`, through a world this program opens over it.
-pub fn expansion_records(store: &Path) -> DirStore {
-    let (io, root) = native_world(store).unwrap_or_else(|error| panic!("the records at {}: {error}", store.display()));
-    DirStore::expansions(io.spawner(), io.boot().ok(), &root)
+/// The expansion records under the folder `store`, reusing the entry's `fs_root` capability.
+pub fn expansion_records(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, store: &Path) -> Result<DirStore, bstd::fs::HomeError> {
+    DirStore::expansions_under(fs_root, store.to_str().unwrap_or("/"))
 }
 
 /// Typed error returned from example entry points so failures exit non-zero cleanly without

@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use blaze_build_script::{
     Env,
@@ -142,6 +142,18 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
         seen: blaze_expand::seen::SeenRoot::Package,
         macos_min: "11.0",
     };
+    let io = bstd::io::Io::native(bstd::io::NativeWorld {
+        root: Path::new("/"),
+        threads: 1,
+        env: bstd::env::Vars::given(Default::default()),
+        args: bstd::args::ArgList::given(Default::default()),
+        host_name: Default::default(),
+        seed: Some(0),
+        above: 0,
+        limits: bstd::io::Limits::USUAL,
+    })
+    .expect("native root world");
+    let fs_root = io.need_fs().expect("fs").root();
     let script = NativeScript {
         // A test's run: no record is kept, so any key names its trees.
         key: blaze_ids::ContentId([7; 32]),
@@ -157,6 +169,7 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
         limits: RunLimits::STANDARD,
         deadline: Duration::from_secs(60),
         files: &files,
+        fs_root: &fs_root,
     };
     let ran = run_script(&script, alloc).unwrap_or_else(|e| panic!("{e}"));
     // A stored file of the record: its bytes in the file area under its digest.
@@ -365,6 +378,18 @@ fn run_probe_case(
         seen: blaze_expand::seen::SeenRoot::Package,
         macos_min: "11.0",
     };
+    let io = bstd::io::Io::native(bstd::io::NativeWorld {
+        root: Path::new("/"),
+        threads: 1,
+        env: bstd::env::Vars::given(Default::default()),
+        args: bstd::args::ArgList::given(Default::default()),
+        host_name: Default::default(),
+        seed: Some(0),
+        above: 0,
+        limits: bstd::io::Limits::USUAL,
+    })
+    .expect("native root world");
+    let fs_root = io.need_fs().expect("fs").root();
     let script = NativeScript {
         key: ContentId([9; 32]),
         program: &exe,
@@ -379,6 +404,7 @@ fn run_probe_case(
         limits: RunLimits::STANDARD,
         deadline: Duration::from_secs(60),
         files: &files,
+        fs_root: &fs_root,
     };
     let ran = run_script(&script, alloc).unwrap_or_else(|e| panic!("{e}"));
     let rpc_report = rpc_server.map(|s| s.finish().unwrap_or_else(|e| panic!("{e}")));

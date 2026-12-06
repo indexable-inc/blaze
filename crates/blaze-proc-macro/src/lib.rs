@@ -20,6 +20,9 @@
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
+#[doc(hidden)]
+pub use bstd;
+
 // Without `runtime`: a module's identity and key, the module store's lookup, the expansion
 // record's key and lookup.
 pub mod comptime_patch;

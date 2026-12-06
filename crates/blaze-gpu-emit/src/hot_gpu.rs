@@ -1,8 +1,9 @@
 //! Live GPU shader & `#[comptime]` lookup-table hot-reload delta producer (`hot_gpu`).
 //!
-//! Compiles verified GPU LIR functions into deterministic [`CompiledShaderBlob`] records
-//! (covering WGSL, Metal 4 / MSL 4.1, and SPIR-V 1.6) tagged with their stable [`ShaderId`],
-//! [`ShaderContentHash`], and uniform-buffer [`UniformSchemaHash`] (agreeing bit-for-bit with
+//! Compiles verified structured RVSDG [`HlirModule`] functions into deterministic
+//! [`CompiledShaderBlob`] records (covering WGSL, Metal / MSL, SPIR-V 1.6, and PTX 8.4/8.7)
+//! tagged with their stable [`ShaderId`], [`ShaderContentHash`], Rule-74 [`HlirGpuSafetyCert`],
+//! and uniform-buffer [`UniformSchemaHash`] (agreeing bit-for-bit with
 //! `HotTypeSchema::schema_hash` / `bstd::reflect::type_schema_hash_u128::<U>()`).
 //!
 //! [`diff_shader_blobs`] and [`diff_shader_and_const_blobs`] compute minimal, deterministically
@@ -18,16 +19,56 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_blake3::Hasher;
-use blaze_lir::{
-    Verified,
-    func::{Conv, SigId},
+use blaze_hlir::{
+    GpuEmitOpts, GpuSafetyPolicy, HlirGpuSafetyCert, HlirModule, HlirVerifyError, LowerGpuError,
+    PtxEmitOpts, PtxTarget, SpirvValidationError, VerifiedHlir, emit_msl, emit_ptx, emit_spirv,
+    emit_wgsl, validate_spirv, verify_safe_gpu_hlir,
 };
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
-use crate::{
-    EmitError, GpuSafetyPolicy, MslOpts, SpirvOpts, VerifiedSafeGpuKernel, WgslOpts, emit_msl,
-    emit_spirv, emit_wgsl, verify_and_harden_gpu_kernel,
-};
+/// Typed emission error returned by [`compile_shader_blob`] (Rule 3: never silently fall back).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmitError {
+    /// HLIR GPU safety verification failed (non-uniform barrier, non-Pod scalar, shared memory, or loop fuel).
+    Safety(HlirVerifyError),
+    /// Direct structured HLIR -> GPU lowering failed.
+    Lower(LowerGpuError),
+    /// Emitted SPIR-V 1.6 binary failed structural/dominance validation.
+    SpirvValidation(SpirvValidationError),
+}
+
+impl From<HlirVerifyError> for EmitError {
+    #[inline]
+    fn from(err: HlirVerifyError) -> Self {
+        Self::Safety(err)
+    }
+}
+
+impl From<LowerGpuError> for EmitError {
+    #[inline]
+    fn from(err: LowerGpuError) -> Self {
+        Self::Lower(err)
+    }
+}
+
+impl From<SpirvValidationError> for EmitError {
+    #[inline]
+    fn from(err: SpirvValidationError) -> Self {
+        Self::SpirvValidation(err)
+    }
+}
+
+impl fmt::Display for EmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Safety(e) => write!(f, "GPU safety verification failed: {e}"),
+            Self::Lower(e) => write!(f, "HLIR GPU lowering failed: {e}"),
+            Self::SpirvValidation(e) => write!(f, "SPIR-V validation failed: {e:?}"),
+        }
+    }
+}
+
+impl core::error::Error for EmitError {}
 
 /// BLAKE3 derive-key domain for stable shader identity (`canonical_path + stage + target + entry`).
 pub const SHADER_ID_DOMAIN: &str = "blaze hot shader id 1";
@@ -161,19 +202,6 @@ pub enum ShaderStage {
     Device = 3,
 }
 
-impl ShaderStage {
-    /// Converts a GPU LIR [`Conv`] into its [`ShaderStage`], refusing non-GPU conventions loudly.
-    pub const fn from_conv(conv: Conv) -> Result<Self, EmitError> {
-        match conv {
-            Conv::GpuVertex => Ok(ShaderStage::Vertex),
-            Conv::GpuFragment => Ok(ShaderStage::Fragment),
-            Conv::GpuKernel => Ok(ShaderStage::Compute),
-            Conv::GpuDevice => Ok(ShaderStage::Device),
-            other => Err(EmitError::UnsupportedConv(other)),
-        }
-    }
-}
-
 /// Emitted GPU shader target backend.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
@@ -181,6 +209,7 @@ pub enum ShaderTarget {
     Wgsl = 0,
     Msl = 1,
     Spirv = 2,
+    Ptx = 3,
 }
 
 /// Borrowed descriptor of one field in a uniform buffer struct (aligned with `HotFieldSchema`).
@@ -294,6 +323,7 @@ pub struct CompiledShaderBlob<'id> {
     pub target: ShaderTarget,
     pub entry_point: UnmanagedString<'id>,
     pub content_hash: ShaderContentHash,
+    pub safety_cert: HlirGpuSafetyCert,
     pub uniform_schema_hash: UniformSchemaHash,
     pub uniform_layout: Option<UniformLayoutSnapshot<'id>>,
     pub source_bytes: UnmanagedVec<'id, u8>,
@@ -325,7 +355,9 @@ pub fn binary_archive_key(blob: &CompiledShaderBlob<'_>, device_name: &str) -> S
 pub struct ShaderBlobOpts<'a> {
     /// Canonical module-qualified Rust path of the shader function (never a host file path).
     pub canonical_path: &'a str,
-    /// Target shader backend (`Wgsl`, `Msl`, or `Spirv`).
+    /// GPU shader execution stage (`Compute` default).
+    pub stage: ShaderStage,
+    /// Target shader backend (`Wgsl`, `Msl`, `Spirv`, or `Ptx`).
     pub target: ShaderTarget,
     /// Entry point symbol emitted in shader source/binary.
     pub entry_point: &'a str,
@@ -335,66 +367,104 @@ pub struct ShaderBlobOpts<'a> {
     pub uniform_schema_hash: UniformSchemaHash,
     /// Optional detailed uniform field layout for reporting field-level diffs on mismatch.
     pub uniform_layout: Option<&'a UniformLayoutSpec<'a>>,
+    /// GPU safety verification policy enforced before emission.
+    pub safety_policy: GpuSafetyPolicy,
+    /// NVIDIA SM architecture when `target == ShaderTarget::Ptx`.
+    pub ptx_target: PtxTarget,
 }
 
-/// Compiles a verified GPU LIR function into a deterministic [`CompiledShaderBlob`] for live
-/// hot-reload diffing.
+impl<'a> ShaderBlobOpts<'a> {
+    /// Constructs default compute-stage options for `(canonical_path, target, entry_point)`.
+    #[inline]
+    pub fn compute(canonical_path: &'a str, target: ShaderTarget, entry_point: &'a str) -> Self {
+        Self {
+            canonical_path,
+            stage: ShaderStage::Compute,
+            target,
+            entry_point,
+            workgroup_size: [64, 1, 1],
+            uniform_schema_hash: UniformSchemaHash::NONE,
+            uniform_layout: None,
+            safety_policy: GpuSafetyPolicy::default(),
+            ptx_target: PtxTarget::Sm80Ampere,
+        }
+    }
+}
+
+/// Verifies GPU safety invariants via [`verify_safe_gpu_hlir`] and compiles function `func_idx`
+/// of a verified RVSDG [`HlirModule`] directly into a deterministic [`CompiledShaderBlob`] for
+/// live hot-reload diffing (zero Relooper).
 pub fn compile_shader_blob<'id, A: Allocator>(
-    func: Verified<'_>,
+    module: &HlirModule<'id>,
+    verified: &VerifiedHlir,
+    func_idx: usize,
     opts: ShaderBlobOpts<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<CompiledShaderBlob<'id>, EmitError> {
-    let view = func.view();
-    let sig = view.sig(SigId(view.head.sig));
-    let conv = Conv::from_byte(sig.conv).ok_or(EmitError::UnsupportedConv(Conv::C))?;
-    let stage = ShaderStage::from_conv(conv)?;
-
-    let kernel = LinearGuard::new(
-        verify_and_harden_gpu_kernel(func, GpuSafetyPolicy::DEFAULT, alloc)?,
-        |k: VerifiedSafeGpuKernel<'_, 'id>| k.free(alloc),
-    );
+    let safe = verify_safe_gpu_hlir(module, verified, func_idx, opts.safety_policy, alloc)?;
+    let safety_cert = *safe.cert();
+    let emit_opts = GpuEmitOpts::new()
+        .with_entry_name(opts.entry_point)
+        .with_workgroup_size(
+            opts.workgroup_size[0],
+            opts.workgroup_size[1],
+            opts.workgroup_size[2],
+        )
+        .with_loop_fuel(if safety_cert.fuel_instrumented_loops > 0 {
+            Some(opts.safety_policy.loop_fuel)
+        } else {
+            None
+        });
 
     let mut source_bytes =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
 
     match opts.target {
         ShaderTarget::Wgsl => {
-            let wgsl_opts = WgslOpts::new(opts.entry_point).with_workgroup_size(
-                opts.workgroup_size[0],
-                opts.workgroup_size[1],
-                opts.workgroup_size[2],
-            );
             let emitted = LinearGuard::new(
-                emit_wgsl(&kernel, wgsl_opts, alloc)?,
+                emit_wgsl(module, safe.verified(), safe.func_idx(), emit_opts, alloc)?,
                 |s: UnmanagedString<'id>| s.free(alloc),
             );
             source_bytes.extend_from_slice(alloc, emitted.as_str().as_bytes());
         }
         ShaderTarget::Msl => {
             let emitted = LinearGuard::new(
-                emit_msl(&kernel, MslOpts::new(opts.entry_point), alloc)?,
+                emit_msl(module, safe.verified(), safe.func_idx(), emit_opts, alloc)?,
                 |s: UnmanagedString<'id>| s.free(alloc),
             );
             source_bytes.extend_from_slice(alloc, emitted.as_str().as_bytes());
         }
         ShaderTarget::Spirv => {
-            let spv_opts = SpirvOpts::new(opts.entry_point).with_workgroup_size(
-                opts.workgroup_size[0],
-                opts.workgroup_size[1],
-                opts.workgroup_size[2],
+            let spv = LinearGuard::new(
+                emit_spirv(module, safe.verified(), safe.func_idx(), emit_opts, alloc)?,
+                |m| m.free(alloc),
             );
-            let module = emit_spirv(&kernel, spv_opts, alloc)?;
-            let module = LinearGuard::new(module, |m| m.free(alloc));
-            source_bytes.reserve(alloc, module.as_words().len().saturating_mul(4));
-            for &word in module.as_words() {
+            let _stats = validate_spirv(spv.as_words(), alloc)?;
+            source_bytes.reserve(alloc, spv.as_words().len().saturating_mul(4));
+            for &word in spv.as_words() {
                 source_bytes.extend_from_slice(alloc, &word.to_le_bytes());
             }
         }
+        ShaderTarget::Ptx => {
+            let ptx_opts = PtxEmitOpts::new()
+                .with_entry_name(opts.entry_point)
+                .with_target(opts.ptx_target)
+                .with_workgroup_size(
+                    opts.workgroup_size[0],
+                    opts.workgroup_size[1],
+                    opts.workgroup_size[2],
+                );
+            let emitted = LinearGuard::new(
+                emit_ptx(module, safe.verified(), safe.func_idx(), ptx_opts, alloc)?,
+                |s: UnmanagedString<'id>| s.free(alloc),
+            );
+            source_bytes.extend_from_slice(alloc, emitted.as_str().as_bytes());
+        }
     }
 
-    let shader_id = ShaderId::derive(opts.canonical_path, stage, opts.target, opts.entry_point);
+    let shader_id = ShaderId::derive(opts.canonical_path, opts.stage, opts.target, opts.entry_point);
     let content_hash = ShaderContentHash::compute(
-        stage,
+        opts.stage,
         opts.target,
         opts.entry_point,
         source_bytes.as_slice(),
@@ -409,10 +479,11 @@ pub fn compile_shader_blob<'id, A: Allocator>(
 
     Ok(CompiledShaderBlob {
         shader_id,
-        stage,
+        stage: opts.stage,
         target: opts.target,
         entry_point,
         content_hash,
+        safety_cert,
         uniform_schema_hash: opts.uniform_schema_hash,
         uniform_layout,
         source_bytes: LinearGuard::dismiss(source_bytes),
@@ -840,11 +911,11 @@ pub fn diff_shader_and_const_blobs<'id, A: Allocator>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_lir::{
-        AddrSpace, BlockKind, Builder, Flags, Func, Op, Ty,
-        builder::{Full, Param, Variadic},
-        func::Conv,
-        verify_in,
+    use core::alloc::Allocator;
+
+    use blaze_hlir::{
+        AddrSpace, BinaryOp, EffectMask, GpuSafetyPolicy, HlirModule, HlirTy, NodeKind,
+        NumericPolicy, PtxTarget, RegionKind, ScalarTy, Uniformity, verify_module,
     };
     use blaze_own::{
         BrandedAlloc,
@@ -858,27 +929,95 @@ mod tests {
         diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout,
     };
 
-    fn make_compute_shader(add_const: i64) -> Func<TestHeap> {
-        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let p_buf = Ty::ptr_in(AddrSpace::Global);
-        let p_uni = Ty::ptr_in(AddrSpace::Constant);
-        let sig = b.sig(
-            Conv::GpuKernel,
-            Variadic::No,
-            &[Param::of(p_buf), Param::of(p_uni)],
-            &[],
+    fn make_compute_shader<'id, A: Allocator>(
+        add_const: i32,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> HlirModule<'id> {
+        let mut m = HlirModule::new();
+        let root = m.create_region(
+            alloc,
+            RegionKind::FuncRoot,
+            &[
+                (
+                    HlirTy::Ptr { elem: ScalarTy::I32, space: AddrSpace::Device },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (
+                    HlirTy::Ptr { elem: ScalarTy::I32, space: AddrSpace::Uniform },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+            ],
         );
-        b.set_signature(sig);
-        let entry = b.create_block(BlockKind::Normal);
-        b.begin(entry);
-        let buf = b.param(p_buf);
-        let _uni = b.param(p_uni);
-        let k = b.iconst(Ty::I32, add_const as u128);
-        let one = b.iconst(Ty::I32, 1);
-        let sum = b.binary(Op::Add, Flags::NONE, k, one);
-        let _ = (buf, sum);
-        b.ret(&[]);
-        b.finish().expect("build compute shader")
+        let buf = m.region_params(root)[0];
+        let uni = m.region_params(root)[1];
+        let s0 = m.region_params(root)[2];
+
+        let gid = m.push_node(
+            alloc,
+            NodeKind::GpuThreadId { axis: 0 },
+            EffectMask::PURE,
+            Uniformity::ThreadVarying,
+            NumericPolicy::STRICT,
+            &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
+        );
+        let idx0 = m.push_node(
+            alloc,
+            NodeKind::ConstU32(0),
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let u_ld = m.push_node(
+            alloc,
+            NodeKind::Load { buf: uni, idx: m.node_outputs(idx0)[0], state: s0 },
+            EffectMask::READ_MEM,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[
+                (HlirTy::I32, Uniformity::Uniform, EffectMask::PURE),
+                (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+            ],
+        );
+        let u_val = m.node_outputs(u_ld)[0];
+        let s1 = m.node_outputs(u_ld)[1];
+
+        let k = m.push_node(
+            alloc,
+            NodeKind::ConstI32(add_const),
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(HlirTy::I32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let sum = m.push_node(
+            alloc,
+            NodeKind::Binary { op: BinaryOp::Add, lhs: u_val, rhs: m.node_outputs(k)[0] },
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(HlirTy::I32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let st = m.push_node(
+            alloc,
+            NodeKind::Store {
+                buf,
+                idx: m.node_outputs(gid)[0],
+                val: m.node_outputs(sum)[0],
+                state: s1,
+            },
+            EffectMask::WRITE_MEM,
+            Uniformity::ThreadVarying,
+            NumericPolicy::STRICT,
+            &[(HlirTy::State, Uniformity::ThreadVarying, EffectMask::WRITE_MEM)],
+        );
+        let s2 = m.node_outputs(st)[0];
+        m.seal_region(alloc, root, &[gid, idx0, u_ld, k, sum, st], &[s2]);
+        m.push_func(alloc, "compute_main", root, true, [64, 1, 1]);
+        m
     }
 
     #[test]
@@ -912,37 +1051,47 @@ mod tests {
                 fields: &u_fields_v2_changed,
             };
 
-            let f_unchanged = make_compute_shader(10);
-            let f_edited_v1 = make_compute_shader(20);
-            let f_edited_v2 = make_compute_shader(99);
+            let m_unchanged = make_compute_shader(10, &alloc);
+            let m_edited_v1 = make_compute_shader(20, &alloc);
+            let m_edited_v2 = make_compute_shader(99, &alloc);
 
-            let v_unchanged = verify_in(f_unchanged.view(), TestHeap).unwrap();
-            let v_edited_v1 = verify_in(f_edited_v1.view(), TestHeap).unwrap();
-            let v_edited_v2 = verify_in(f_edited_v2.view(), TestHeap).unwrap();
+            let v_unchanged = verify_module(&m_unchanged, &alloc).unwrap();
+            let v_edited_v1 = verify_module(&m_edited_v1, &alloc).unwrap();
+            let v_edited_v2 = verify_module(&m_edited_v2, &alloc).unwrap();
 
             // Build snapshot 1 (2 shaders: one WGSL unchanged, one MSL edited)
             let b_wgsl_old = compile_shader_blob(
-                v_unchanged,
+                &m_unchanged,
+                &v_unchanged,
+                0,
                 ShaderBlobOpts {
                     canonical_path: "scene::cull_cs",
+                    stage: ShaderStage::Compute,
                     target: ShaderTarget::Wgsl,
                     entry_point: "main",
                     workgroup_size: [64, 1, 1],
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
+                    safety_policy: GpuSafetyPolicy::default(),
+                    ptx_target: PtxTarget::Sm80Ampere,
                 },
                 &alloc,
             )
             .unwrap();
             let b_msl_old = compile_shader_blob(
-                v_edited_v1,
+                &m_edited_v1,
+                &v_edited_v1,
+                0,
                 ShaderBlobOpts {
                     canonical_path: "scene::shade_cs",
+                    stage: ShaderStage::Compute,
                     target: ShaderTarget::Msl,
                     entry_point: "shade_main",
                     workgroup_size: [64, 1, 1],
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
+                    safety_policy: GpuSafetyPolicy::default(),
+                    ptx_target: PtxTarget::Sm80Ampere,
                 },
                 &alloc,
             )
@@ -950,27 +1099,37 @@ mod tests {
 
             // Build snapshot 2: `cull_cs` unchanged, `shade_cs` edited with SAME uniform schema!
             let b_wgsl_new = compile_shader_blob(
-                v_unchanged,
+                &m_unchanged,
+                &v_unchanged,
+                0,
                 ShaderBlobOpts {
                     canonical_path: "scene::cull_cs",
+                    stage: ShaderStage::Compute,
                     target: ShaderTarget::Wgsl,
                     entry_point: "main",
                     workgroup_size: [64, 1, 1],
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
+                    safety_policy: GpuSafetyPolicy::default(),
+                    ptx_target: PtxTarget::Sm80Ampere,
                 },
                 &alloc,
             )
             .unwrap();
             let b_msl_new_compat = compile_shader_blob(
-                v_edited_v2,
+                &m_edited_v2,
+                &v_edited_v2,
+                0,
                 ShaderBlobOpts {
                     canonical_path: "scene::shade_cs",
+                    stage: ShaderStage::Compute,
                     target: ShaderTarget::Msl,
                     entry_point: "shade_main",
                     workgroup_size: [64, 1, 1],
                     uniform_schema_hash: u_hash_v1,
                     uniform_layout: Some(&u_spec_v1),
+                    safety_policy: GpuSafetyPolicy::default(),
+                    ptx_target: PtxTarget::Sm80Ampere,
                 },
                 &alloc,
             )
@@ -1006,14 +1165,19 @@ mod tests {
 
             // Snapshot 3: uniform buffer struct layout changes -> delta reports exact field diffs!
             let b_msl_new_incompat = compile_shader_blob(
-                v_edited_v2,
+                &m_edited_v2,
+                &v_edited_v2,
+                0,
                 ShaderBlobOpts {
                     canonical_path: "scene::shade_cs",
+                    stage: ShaderStage::Compute,
                     target: ShaderTarget::Msl,
                     entry_point: "shade_main",
                     workgroup_size: [64, 1, 1],
                     uniform_schema_hash: u_hash_v2,
                     uniform_layout: Some(&u_spec_v2),
+                    safety_policy: GpuSafetyPolicy::default(),
+                    ptx_target: PtxTarget::Sm80Ampere,
                 },
                 &alloc,
             )
@@ -1063,6 +1227,9 @@ mod tests {
             b_msl_new_incompat.free(&alloc);
             lut_old.free(&alloc);
             lut_new.free(&alloc);
+            m_unchanged.free(&alloc);
+            m_edited_v1.free(&alloc);
+            m_edited_v2.free(&alloc);
         });
 
         counting.assert_empty();

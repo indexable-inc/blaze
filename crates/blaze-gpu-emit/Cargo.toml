@@ -1,6 +1,6 @@
 [package]
 name = "blaze-gpu-emit"
-description = "Blaze-native SOTA GPU backends: zero-stored-allocator Ramsey Beyond-Relooper structurizer and direct Metal 4 / MSL 4.1, SPIR-V 1.6 (Vulkan 1.4) binary, and WGSL emitters over Verified LIR"
+description = "Blaze-native SOTA GPU hot-reload delta producer & direct HLIR backend facade (MSL, WGSL, SPIR-V 1.6, PTX 8.4/8.7) with zero Relooper"
 publish = false
 
 version.workspace = true
@@ -14,22 +14,16 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# Deterministic `#![no_std]` zero-alloc BLAKE3 hashing for `ShaderId`/`ShaderContentHash` (`hot_gpu`) and `GpuSafetyCert` proof digests.
+# Deterministic `#![no_std]` zero-alloc BLAKE3 hashing for `ShaderId`/`ShaderContentHash`/`UniformSchemaHash` (`hot_gpu`).
 blaze-blake3.workspace = true
-# Planted-bug seam (`Planted`, `NoPlant`, `Plant`) and invariant lifetime `Brand`.
-blaze-fixed.workspace = true
-# Verified columnar SSA LIR + canonical CSR CFG, dominators, post-dominators, and loop analysis.
-blaze-lir.workspace = true
+# Unified RVSDG structured HLIR, GPU safety verification (`verify_safe_gpu_hlir`), and zero-Relooper MSL/WGSL/SPIR-V/PTX emitters.
+blaze-hlir.workspace = true
 # Zero-stored-allocator branded collections (`BrandedAlloc`, `DropWith`, `UnmanagedVec`, `UnmanagedString`, `LinearGuard`).
 blaze-own.workspace = true
 
 [dev-dependencies]
-# Reference LIR evaluator for differential CFG structurizer verification.
-blaze-lir = { workspace = true, features = ["eval"] }
 # Leak-counting allocator (`Counting`) and `TestHeap` for zero-leak proofs.
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# Deterministic simulation engine with shrinking choice tapes and planted-bug controls.
-blaze-sim.workspace = true
 
 [lints]
 workspace = true

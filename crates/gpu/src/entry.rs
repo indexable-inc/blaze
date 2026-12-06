@@ -566,71 +566,15 @@ pub trait Output {
     const OUT: Out;
 }
 
-/// Plain old data: any bit pattern of its size is a value and it has no padding, so the host may
-/// write its bytes into a buffer and the device read them back (`#[derive(gpu::Pod)]`, which
-/// checks the fields and the padding).
-///
-/// # Safety
-///
-/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and `Self` has no padding.
-pub unsafe trait Pod: Copy + 'static {
-    /// Views `self` as its exact byte representation (zero copy, no uninitialized padding).
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        let ptr = (&raw const *self).cast::<u8>();
-        let len = core::mem::size_of::<Self>();
-        // SAFETY: `Self: Pod` has no padding, so all `size_of::<Self>()` bytes starting at `ptr`
-        // are initialized and valid for reading for the lifetime of `&self`.
-        unsafe { core::slice::from_raw_parts(ptr, len) }
-    }
-
-    /// Views `self` as a mutable byte slice.
-    #[inline]
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = (&raw mut *self).cast::<u8>();
-        let len = core::mem::size_of::<Self>();
-        // SAFETY: `Self: Pod` accepts every bit pattern and has no padding, so mutating any byte
-        // within `size_of::<Self>()` preserves validity of `Self`.
-        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
-    }
-
-    /// Zero-copy borrows `bytes` as `&Self` if its length equals `size_of::<Self>()` and its
-    /// pointer meets `align_of::<Self>()`.
-    #[inline]
-    fn from_bytes(bytes: &[u8]) -> Option<&Self> {
-        if bytes.len() != core::mem::size_of::<Self>() {
-            return None;
-        }
-        let ptr = bytes.as_ptr().cast::<Self>();
-        if !ptr.is_aligned() {
-            return None;
-        }
-        // SAFETY: `bytes.len() == size_of::<Self>()`, `ptr` is aligned to `align_of::<Self>()`,
-        // all bytes are initialized, and `Self: Pod` allows any bit pattern.
-        Some(unsafe { &*ptr })
-    }
-
-    /// Copies a `Self` from `bytes` (alignment-independent) if `bytes.len() == size_of::<Self>()`.
-    #[inline]
-    fn from_bytes_copy(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != core::mem::size_of::<Self>() {
-            return None;
-        }
-        let ptr = bytes.as_ptr().cast::<Self>();
-        // SAFETY: `bytes.len() == size_of::<Self>()` and `Self: Pod` accepts every bit pattern.
-        Some(unsafe { core::ptr::read_unaligned(ptr) })
-    }
-}
+pub use blaze_silicon::abi::Pod;
 
 macro_rules! pod {
     ($($t:ty),+) => {$(
-        // SAFETY: a plain number or a `#[repr(C)]` struct of plain numbers of one size, so no padding.
+        // SAFETY: a `#[repr(C)]` vector/matrix struct of plain `Pod` numbers of one size, so no padding.
         unsafe impl Pod for $t {}
     )+};
 }
-pod!(f32, u32, i32, Vec2, Vec3, Vec4, UVec2, UVec3, UVec4, IVec2, IVec3, IVec4, Mat2, Mat3, Mat4);
-// SAFETY: an array of `Pod` has no padding between its elements and every bit pattern is a value.
-unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
+pod!(Vec2, Vec3, Vec4, UVec2, UVec3, UVec4, IVec2, IVec3, IVec4, Mat2, Mat3, Mat4);
 
 /// A value that crosses an interface by itself: its [`ValueTy`].
 pub trait Value: Copy {

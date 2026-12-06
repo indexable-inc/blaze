@@ -25,9 +25,9 @@ use blaze_own::{Alloc, Vec};
 use blaze_ty::out_ref_ty::{
     FieldInitMask, InitPathVerdict, InitState, MAX_TRACKED_FIELDS, OutRefError, OutRefTy,
     PlacementProof, UnwindDropPlan, check_escape, check_exit_state, check_read, check_read_field,
-    join_states, transition_assign, transition_drop_in_place, transition_finish_slice,
-    transition_move_out, transition_move_out_field, transition_write_field, transition_write_full,
-    transition_write_slice_prefix,
+    join_states, transition_assign, transition_assign_field, transition_drop_in_place,
+    transition_finish_slice, transition_move_out, transition_move_out_field, transition_write_field,
+    transition_write_full, transition_write_slice_prefix,
 };
 
 use crate::body::{Expr, Pat, Stmt, UnOp};
@@ -75,9 +75,15 @@ pub enum OutFlowOp {
     /// drop-and-overwrite on the promoted `&mut T` view when already `Init`.
     Assign { expr: ExprId, param: OutParamId },
     /// Piecewise initialization of struct/tuple field `field` (out of `field_count` fields) via
-    /// `dst.a = val` or `callee(&out dst.a)`. Refuses double-init of an already-initialized field
-    /// and promotes to `InitState::Init` once all `field_count` fields are initialized.
+    /// `callee(&out dst.a)`. Refuses double-init of an already-initialized field (even when whole
+    /// `param` is already `Init`) and promotes to `InitState::Init` once all `field_count` fields
+    /// are initialized.
     WriteField { expr: ExprId, param: OutParamId, field: u8, field_count: u8 },
+    /// Surface-language `(*dst).field = val` / `dst.field = val` assignment: piecewise init when
+    /// `Uninit`/`MovedOut`/`PartialFields` (still refusing double-init of an already-initialized
+    /// field while partially initialized), or normal drop-and-overwrite on the promoted `&mut T`
+    /// view when already `Init`.
+    AssignField { expr: ExprId, param: OutParamId, field: u8, field_count: u8 },
     /// Reads or borrows field `field` of an `&out Struct`/`&out Tuple`; succeeds when `field` is
     /// already initialized even if sibling fields remain uninitialized.
     ReadField { expr: ExprId, param: OutParamId, field: u8 },
@@ -468,6 +474,27 @@ pub fn check_out_ref_flow<'a>(
                             })?;
                         *slot = next;
                         if let Some(pw) = piecewise_counts.get_mut(ix) {
+                            *pw = Some(field_count);
+                        }
+                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                    }
+                    OutFlowOp::AssignField { expr, param, field, field_count } => {
+                        let ix = find_param_index(body.params, expr, param)?;
+                        let (Some(param_info), Some(slot)) =
+                            (body.params.get(ix), states.get_mut(ix))
+                        else {
+                            return Err(OutInitDiagnostic::UnknownParam { expr, param });
+                        };
+                        let was_init = matches!(slot.normalize(), InitState::Init);
+                        let next = transition_assign_field(param_info.ty, *slot, field, field_count)
+                            .map_err(|error| OutInitDiagnostic::Violation {
+                                expr,
+                                param,
+                                name: param_info.name,
+                                error,
+                            })?;
+                        *slot = next;
+                        if !was_init && let Some(pw) = piecewise_counts.get_mut(ix) {
                             *pw = Some(field_count);
                         }
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
@@ -1397,11 +1424,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 param_field_counts.as_slice(),
                                 lhs,
                             ) {
-                                // Piecewise field init (`dst.a = x` / `(*dst).a = x` / `dst.0 = x`):
-                                // evaluate RHS first so `dst.a = dst.a` catches uninit read.
+                                // Surface field assignment (`dst.a = x` / `(*dst).a = x` / `dst.0 = x`):
+                                // piecewise init when uninit/partial, or normal `&mut` field overwrite
+                                // once `dst` is already fully initialized. Evaluate RHS first so
+                                // `dst.a = dst.a` catches uninit read.
                                 tasks.push(LowerTask::Op {
                                     block,
-                                    op: OutFlowOp::WriteField { expr, param, field, field_count },
+                                    op: OutFlowOp::AssignField { expr, param, field, field_count },
                                 });
                                 tasks.push(LowerTask::Expr { block, expr: rhs });
                             } else if let Some((param, idx_e)) = index_out_param(&self.body, &pat_map, lhs) {

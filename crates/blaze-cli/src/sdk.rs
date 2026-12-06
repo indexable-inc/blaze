@@ -2642,7 +2642,8 @@ mod linux_sysroot_tests {
         let area_real = canonicalize(&area).expect("canon area");
         let clang_real = canonicalize(bstd::mem::format_in!(&frame, "{}/bin/clang", owned.shelf.as_str()).as_str()).expect("canon clang");
 
-        let (world, _) = blaze_proc_macro::record::native_world(base.path()).expect("native_world");
+        let world = bstd::test::native("/".as_ref()).expect("native root world");
+        let fs_root = world.need_fs().expect("fs").root();
         let spawner = world.need_host().and_then(|h| h.spawner()).expect("spawner");
         let clock = world.need_clock().expect("clock");
         let hermetic = bstd::procs::hermetic::Hermetic::new(bstd::procs::hermetic::HermeticCapOpts {
@@ -2650,7 +2651,7 @@ mod linux_sysroot_tests {
             clock: world.need_clock().expect("clock2"),
         });
         let cx = world.cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME).expect("cx");
-        let facts = DiskFacts::new(alloc);
+        let facts = DiskFacts::new(&fs_root, alloc);
         let sources = [Laid {
             guest: "/package",
             host: pkg_real.to_str().expect("utf8"),
@@ -2694,6 +2695,7 @@ mod linux_sysroot_tests {
             task_out: task_real.to_str().expect("utf8"),
             area: area_real.to_str().expect("utf8"),
             facts: &facts,
+            fs_root: &fs_root,
             deadline: core::time::Duration::from_secs(60),
         };
         let mut args = blaze_own::Vec::new_in(alloc);

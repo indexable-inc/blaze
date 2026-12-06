@@ -5271,11 +5271,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             let rpit_future = is_out && !async_body && matches!(self.node(t.ty, root)?, PNode::Future(..));
             // A non-async RPIT (`fn each(&self) -> impl Iterator<Item = &str>`): the declared
-            // output is `PNode::Opaque` whose column slots `regions` are its captured lifetimes.
-            // Every position of the concrete return type sits inside that opaque, so it may hold
-            // any lifetime the opaque captures (and `'static`), via `future_region(regions)`:
-            // local borrows and uncaptured lifetimes are still refused.
-            let rpit_opaque = is_out && !async_body && !rpit_future && matches!(self.head_node(declared, root)?, PNode::Opaque(..));
+            // output is `PNode::Opaque` whose column slots `regions` are its captured lifetimes
+            // and whose head's `Outlives::Type` clauses are its declared `+ 'r` / `+ 'static`
+            // item bounds. Every free region of the concrete return type sits inside that opaque,
+            // so it must outlive `future_region(regions)` (capturing / E0700) AND every declared
+            // `+ 'r` / `+ 'static` item bound of the opaque.
+            let rpit_opaque_key = if is_out && !async_body && !rpit_future {
+                match self.head_node(declared, root)? {
+                    PNode::Opaque(k, _) => Some(k),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let rpit_opaque = rpit_opaque_key.is_some();
             // An `async fn`'s body returns its future, the root async block's value (the
             // Reference, "Async functions"; `BodyOut`): ONE region. What the future yields is
             // checked in the root block's own flow, against the written return type
@@ -5291,10 +5300,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let input = (!is_out).then_some(i);
             let unaligned = |site| Form::SigPositionsUnaligned { positions: n as usize, regions: regions.len(), site };
             let mut rpit_laid = grain::RpitLaid::new_in(self.alloc);
-            if future {
-                if !matches!(self.head_node(declared, root)?, PNode::Opaque(..)) {
-                    return self.refuse(unaligned(SigSite::FutureNotOpaque), root);
+            let future_opaque_key = if future {
+                match self.head_node(declared, root)? {
+                    PNode::Opaque(k, _) => Some(k),
+                    _ => return self.refuse(unaligned(SigSite::FutureNotOpaque), root),
                 }
+            } else {
+                None
+            };
+            let top_opaque_key = rpit_opaque_key.or(if rpit_future { future_opaque_key } else { None });
+            if future {
+                // Verified above (`future_opaque_key`).
             } else if rpit_opaque {
                 if t.wrap.is_some() {
                     return self.refuse(unaligned(SigSite::Wrapped { input }), root);
@@ -5331,7 +5347,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 &rpit_laid,
                 async_body,
                 rpit_future,
-                rpit_opaque,
+                top_opaque_key,
                 input,
                 root,
             )?;
@@ -5396,10 +5412,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         rpit_laid: &grain::RpitLaid<A>,
         async_body: bool,
         rpit_future: bool,
-        rpit_opaque: bool,
+        top_opaque_key: Option<ItemKey>,
         input: Option<u32>,
         root: ExprId,
     ) -> Result<u32, Refusal> {
+        let rpit_opaque = top_opaque_key.is_some();
         let start = self.origs.len() as u32;
         let unaligned = |site| Form::SigPositionsUnaligned { positions: n as usize, regions: regions.len(), site };
         // The return value's slots an opaque output relates (each into its region below):
@@ -5420,20 +5437,30 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.refuse(unaligned(SigSite::Count { input }), root);
             }
         }
-        if rpit_opaque {
-            let out_o = self.future_region(regions);
+        if let Some(opaque_k) = top_opaque_key {
+            let mut bounds: Vec<Origin, A> = Vec::new_in(self.alloc);
+            self.collect_opaque_out_bounds(opaque_k, regions, &mut bounds, root)?;
             for k in 0..n {
-                if free.get(k as usize).copied() == Some(true) {
-                    self.rpit_outs.push((k, out_o));
+                let is_free = match usize::try_from(k) {
+                    Ok(ki) => free.get(ki).copied() == Some(true),
+                    Err(_) => false,
+                };
+                if is_free {
+                    for &bound_o in bounds.iter() {
+                        self.rpit_outs.push((k, bound_o));
+                    }
                 }
             }
         }
-        let mut rpit_group_origins: Vec<Origin, A> = Vec::new_in(self.alloc);
-        for &(cap_start, cap_len) in rpit_laid.groups.iter() {
+        let mut rpit_group_bounds: Vec<Origin, A> = Vec::new_in(self.alloc);
+        let mut rpit_group_ranges: Vec<(usize, usize), A> = Vec::new_in(self.alloc);
+        for &(cap_start, cap_len, opaque_k) in rpit_laid.groups.iter() {
             let lo = usize::try_from(cap_start).unwrap_or(usize::MAX);
             let hi = lo.saturating_add(usize::try_from(cap_len).unwrap_or(0));
             let caps = rpit_laid.caps.get(lo..hi).unwrap_or(&[]);
-            rpit_group_origins.push(self.future_region(caps));
+            let b_lo = rpit_group_bounds.len();
+            self.collect_opaque_out_bounds(opaque_k, caps, &mut rpit_group_bounds, root)?;
+            rpit_group_ranges.push((b_lo, rpit_group_bounds.len()));
         }
         let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
         if n > 0 && !async_body {
@@ -5447,17 +5474,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // The concrete future's or RPIT opaque's positions: distinct existentials,
                 // never one shared placeholder (that would relate independent captures or
                 // conflict with invariant positions like `&'static` in a closure). For
-                // `rpit_opaque`, each return constrains every position one-way into
-                // `self.rpit_outs` (`future_region(regions)`).
+                // `rpit_opaque`, each return constrains every free position one-way into
+                // `self.rpit_outs` (`future_region(regions)` and each `+ 'r` / `+ 'static`
+                // item outlives bound on the opaque).
                 self.b.origin(false)
             } else if let Ok(k32) = u32::try_from(k)
                 && let Some(&(_, gid)) = rpit_laid.slots.iter().find(|&&(slot, _)| slot == k32)
-                && let Some(&out_o) = usize::try_from(gid).ok().and_then(|gi| rpit_group_origins.get(gi))
+                && let Ok(gi) = usize::try_from(gid)
+                && let Some(&(b_lo, b_hi)) = rpit_group_ranges.get(gi)
             {
-                // A slot under a nested opaque: related into its group's region when it
-                // is an outlives component (`free`, above), as the whole opaque's are.
-                if free.get(k).copied() == Some(true) {
-                    self.rpit_outs.push((k32, out_o));
+                // A slot under a nested opaque: related into its group's capture region and
+                // declared item outlives bounds when it is an outlives component (`free`).
+                if free.get(k).copied() == Some(true)
+                    && let Some(bounds) = rpit_group_bounds.get(b_lo..b_hi)
+                {
+                    for &bound_o in bounds {
+                        self.rpit_outs.push((k32, bound_o));
+                    }
                 }
                 self.b.origin(false)
             } else {
@@ -6149,6 +6182,39 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.b.known(c, o);
         }
         o
+    }
+
+    /// Collects every region origin that a free region inside opaque `opaque_k` (with captured
+    /// lifetimes `caps`) must outlive:
+    /// 1. `future_region(caps)` (enforcing opaque lifetime capturing / E0700), and
+    /// 2. every declared `+ 'r` / `+ 'static` item outlives bound (`Outlives::Type`) on
+    ///    `opaque_k`'s head (enforcing `-> impl Trait + 'static` and `-> impl Trait + 'r`).
+    /// Refuses by name (`Form::RegionsUnread`) if `opaque_k`'s outlives bounds cannot be read.
+    fn collect_opaque_out_bounds(
+        &mut self,
+        opaque_k: ItemKey,
+        caps: &[Region],
+        out: &mut Vec<Origin, A>,
+        root: ExprId,
+    ) -> Result<(), Refusal> {
+        use blaze_typeck::region_facts::Outlives;
+        out.push(self.future_region(caps));
+        let os = match self.facts.regions().outlives(opaque_k) {
+            Ok(os) => os,
+            Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, root),
+        };
+        let mut seen: Vec<Region, A> = Vec::new_in(self.alloc);
+        for o in os.iter() {
+            let Outlives::Type { region, .. } = *o else { continue };
+            if matches!(region, Region::Late { .. }) || seen.contains(&region) {
+                continue;
+            }
+            seen.push(region);
+        }
+        for region in seen {
+            out.push(self.universal(region));
+        }
+        Ok(())
     }
 
     /// The origin a callee's region takes at one call: `'static` is the body's; every other is

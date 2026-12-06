@@ -18,7 +18,7 @@ blaze-bytes	0	0	0	3
 blaze-cad-out	0	0	0	1
 blaze-cas	8	0	36	60
 blaze-check	54	0	0	37
-blaze-cli	1	0	332	152
+blaze-cli	1	0	329	152
 blaze-columns	0	0	0	3
 blaze-consteval	0	0	0	3
 blaze-core	809	0	245	237
@@ -53,7 +53,7 @@ blaze-native	0	0	5	0
 blaze-new	0	0	9	7
 blaze-own	0	0	24	20
 blaze-pqc	0	0	0	1
-blaze-proc-macro	0	0	31	231
+blaze-proc-macro	0	0	31	230
 blaze-queue	0	0	8	0
 blaze-radix	1	0	0	6
 blaze-reclaim	3	0	0	0
