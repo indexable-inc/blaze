@@ -21,7 +21,9 @@
  *      commit is what ships from here on (archived and mirrored again), so the deploy is a committed tree whose
  *      pictures are of its own scene. (Re-rendering at deploy time instead, without a commit, would ship a tree that
  *      is no commit, and main would land stale pictures.) refs/site-ship/shipped keeps it reachable.
- *   3. There: install, build, `check`, `check:wgsl`, `check:hero` (which fails on a stale picture), versions-check.
+ *   3. There: install, build, `check`, `check:wgsl`, `check:hero` (which fails on a stale picture), versions-check,
+ *      preview-check (what link previews get: og:video, the range answers, install.sh for a shell, Apple's
+ *      LinkPresentation; the built site in `wrangler dev`).
  *   4. Notes blaze-site's live version, `wrangler deploy`, then the smoke check (below) on the live default. A
  *      failed check rolls blaze-site back to the noted version and exits 1.
  *   5. Lands: a branch off origin/main in SITE_LAND (default /Volumes/Projects/blaze-site-land), with this branch's
@@ -344,6 +346,8 @@ try {
       say(`${script} passes`);
     }
     await run(["bun", "scripts/versions-check.ts"], PREVIEW, 60_000);
+    await run(["bun", "scripts/preview-check.ts"], PREVIEW, 300_000);
+    say("preview-check passes");
 
     // 4. Deploy, check live, roll back on failure.
     const before = await liveVersion();
@@ -448,7 +452,7 @@ try {
         LAND,
         180_000,
       );
-      const body = `Site-only. Tree of ${commit}, deployed as ${WORKER} ${now} and checked live by site/scripts/site-ship.ts: build, check, check:wgsl, check:hero, versions-check, then the live default page in Chrome (no page errors, scene live and moving, with and without reduced motion) and the curl installer byte-identical.`;
+      const body = `Site-only. Tree of ${commit}, deployed as ${WORKER} ${now} and checked live by site/scripts/site-ship.ts: build, check, check:wgsl, check:hero, versions-check, preview-check (link previews), then the live default page in Chrome (no page errors, scene live and moving, with and without reduced motion) and the curl installer byte-identical.`;
       const url = (
         await run(
           [

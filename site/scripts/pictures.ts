@@ -9,11 +9,14 @@
  *   still  static/brand/first-fire*.webp       every file the bundle of client/hero.ts reads (Bun's metafile),
  *                                              scripts/hero-shot.ts, its recipe below
  *   art    static/brand/world/<name>-<when>.webp   the same, scripts/world-art.ts, its recipe
- *   og     static/og.png                       scripts/world-art.ts, the fonts it sets, the night still's bytes, the
- *                                              logo (gen/home.ts flameSvg()'s markup), its recipe
+ *   og     static/og.png                       scripts/world-art.ts, scripts/og-card.ts, the fonts it sets, the night
+ *                                              still's bytes, the logo (gen/home.ts flameSvg()'s markup), its recipe
+ *   video  static/og.mp4                       the bundle's files as a still's, scripts/hero-shot.ts, scripts/og-video.ts,
+ *                                              scripts/og-card.ts, the card's fonts and logo, its recipe
  *
  * Tools (Chrome, ImageMagick, bun) are not inputs: on this Mac the same inputs give the same bytes (each picture
- * rendered twice, and the 2026-12-05 stills reproduced byte for byte from the commits that made them). The film's
+ * rendered twice, and the 2026-12-05 stills reproduced byte for byte from the commits that made them; og.mp4's frames
+ * and its x264 encode too, `bun scripts/og-video.ts --twice`). The film's
  * poster (static/film/poster.jpg) is not here: the film renderer draws it, which reads none of the scene's files.
  *
  *   bun scripts/pictures.ts                  # the check (first in check:hero): exit 1 naming each stale picture and why
@@ -34,7 +37,39 @@ export const MANIFEST = 'scripts/pictures.json';
 export type Still = { kind: 'still'; file: string; time: number; size: [number, number]; quality: number; phone?: true; weather?: string; fire?: true; mirror?: true };
 export type Art = { kind: 'art'; file: string; time: number; at: [number, number]; zoom: number; frame: [number, number]; strip: [number, number]; quality: number };
 export type Og = { kind: 'og'; file: string; size: [number, number]; still: string; fonts: string[]; after: string[] };
-export type Recipe = Still | Art | Og;
+/**
+ * The link preview's loop (scripts/og-video.ts): og.png's card over the scene alive, `size` cut from a `frame`-sized
+ * render as og.png cuts its still, `fps` frames a second, in `weather` with the firebox lit and the sky's hour held at
+ * `light`. Where it starts and how long it runs are chosen by the story (story.ts `at`), never named here: the
+ * stretches of `length` seconds (on the story's twelfth-second steps) starting in `search` whose last `fade` seconds
+ * match their first `fade` (closer than `seamMax`: the walkers' bones' entries, summed over those steps), the fox and
+ * the robot both within `near` metres of the desk at each end, ranked by that and by how still the walkers are there,
+ * starts `spread` seconds apart; the best `tries` are rendered in turn until one's loop point passes. Encoded with x264 at `crf`
+ * (rising a step a frame to `crfEnds` at both ends, where the loop closes), `crf` raised a step at a time while the
+ * file is over `budget` bytes, up to `crfMax`.
+ */
+export type Video = {
+	kind: 'video';
+	file: string;
+	size: [number, number];
+	frame: [number, number];
+	fps: number;
+	weather: 'clear' | 'drizzle';
+	light: number;
+	search: [number, number];
+	length: [number, number];
+	fade: number;
+	near: number;
+	seamMax: number;
+	spread: number;
+	tries: number;
+	crf: number;
+	crfEnds: number;
+	crfMax: number;
+	budget: number;
+	fonts: string[];
+};
+export type Recipe = Still | Art | Og | Video;
 export type Kind = Recipe['kind'];
 
 /** The opening's pair (lossless) and the ending's night pair: in light rain at nightfall, the firebox lit. */
@@ -65,14 +100,24 @@ const ARTS: Record<string, Art> = Object.fromEntries(
 	),
 );
 
+/** The faces og.png and og.mp4's card set (scripts/og-card.ts): Inter, Departure Mono, Jersey 10. */
+const OG_FONTS = ['static/fonts/InterVariable-latin.woff2', 'static/fonts/DepartureMono-Regular-subset.woff2', 'static/fonts/Jersey10-Regular-subset.woff2'];
+
 /** Every picture, in the order they are made (og is composed from the night still, so it comes after it). */
 export const PICTURES: Record<string, Recipe> = {
 	...STILLS,
 	...ARTS,
-	og: { kind: 'og', file: 'static/og.png', size: [1200, 630], still: STILLS['first-fire-night']!.file, fonts: ['static/fonts/InterVariable-latin.woff2', 'static/fonts/DepartureMono-Regular-subset.woff2', 'static/fonts/Jersey10-Regular-subset.woff2'], after: ['first-fire-night'] },
+	og: { kind: 'og', file: 'static/og.png', size: [1200, 630], still: STILLS['first-fire-night']!.file, fonts: OG_FONTS, after: ['first-fire-night'] },
+	// Clear, in firelight (the hour held at og.png's second), by the desk: the robot typing, the fox at its side. Which
+	// seconds is the story's to say (scripts/og-video.ts --seams lists them), as every lane's change moves them. At
+	// 1200x675 the art's pixel is one of the file's, as in og.png; 24 frames a second is two a story step.
+	'og-video': { kind: 'video', file: 'static/og.mp4', size: [1200, 630], frame: [1200, 675], fps: 24, weather: 'clear', light: 44, search: [100, 220], length: [5, 8], fade: 0.5, near: 2.5, seamMax: 250, spread: 1, tries: 8, crf: 28, crfEnds: 14, crfMax: 30, budget: 2_000_000, fonts: OG_FONTS },
 };
 
-export const commandOf = (name: string): string => (PICTURES[name]!.kind === 'still' ? `bun scripts/hero-shot.ts --brand ${name}` : `bun scripts/world-art.ts --only ${name}`);
+export const commandOf = (name: string): string => {
+	const kind = PICTURES[name]!.kind;
+	return kind === 'still' ? `bun scripts/hero-shot.ts --brand ${name}` : kind === 'video' ? 'bun scripts/og-video.ts' : `bun scripts/world-art.ts --only ${name}`;
+};
 
 /** What a picture was made from, at one moment: its recipe, each input's digest, and the digest of all of it. */
 export type Snap = { recipe: Recipe; inputs: Record<string, string>; digest: string };
@@ -106,10 +151,16 @@ export async function snapshot(root: string, names: string[]): Promise<Record<st
 	for (const name of names) {
 		const recipe = PICTURES[name]!;
 		const files =
-			recipe.kind === 'still' ? [...hero, 'scripts/hero-shot.ts'] : recipe.kind === 'art' ? [...hero, 'scripts/hero-shot.ts', 'scripts/world-art.ts'] : ['scripts/world-art.ts', recipe.still, ...recipe.fonts];
+			recipe.kind === 'still'
+				? [...hero, 'scripts/hero-shot.ts']
+				: recipe.kind === 'art'
+					? [...hero, 'scripts/hero-shot.ts', 'scripts/world-art.ts']
+					: recipe.kind === 'video'
+						? [...hero, 'scripts/hero-shot.ts', 'scripts/og-video.ts', 'scripts/og-card.ts', ...recipe.fonts]
+						: ['scripts/world-art.ts', 'scripts/og-card.ts', recipe.still, ...recipe.fonts];
 		const inputs: Record<string, string> = {};
 		for (const f of [...new Set(files)].sort()) inputs[f] = await fileDigest(f);
-		if (recipe.kind === 'og') {
+		if (recipe.kind === 'og' || recipe.kind === 'video') {
 			const home = (await import(path.join(root, 'gen/home.ts'))) as typeof import('../gen/home');
 			inputs['gen/home.ts#flameSvg()'] = sha256(home.flameSvg());
 		}
@@ -188,17 +239,18 @@ async function generate(root: string, cmd: string[], timeoutMs: number): Promise
 
 /**
  * Renders the stale pictures of the tree at `root` (or exactly `want`, stale or not), stills first, then the manual's art,
- * then og (which is made from a still). Returns the names rendered and the seconds each kind took.
+ * then og (which is made from a still), then og's loop. Returns the names rendered and the seconds each kind took.
  */
 export async function render(root: string, want?: string[]): Promise<{ rendered: string[]; seconds: Record<string, number> }> {
 	const rendered: string[] = [];
 	const seconds: Record<string, number> = {};
-	for (const kind of ['still', 'art', 'og'] as const) {
+	for (const kind of ['still', 'art', 'og', 'video'] as const) {
 		const stalen = new Set((await stale(root)).map((s) => s.name));
 		const names = Object.keys(PICTURES).filter((n) => PICTURES[n]!.kind === kind && (want ? want.includes(n) : stalen.has(n)));
 		if (!names.length) continue;
 		const t0 = performance.now();
 		if (kind === 'still') await generate(root, ['bun', 'scripts/hero-shot.ts', '--brand', names.join(',')], 300_000);
+		else if (kind === 'video') await generate(root, ['bun', 'scripts/og-video.ts'], 600_000);
 		else await generate(root, ['bun', 'scripts/world-art.ts', '--only', names.join(',')], 600_000);
 		seconds[kind] = Math.round((performance.now() - t0) / 100) / 10;
 		rendered.push(...names);
