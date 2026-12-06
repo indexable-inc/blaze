@@ -853,9 +853,7 @@ ${renderDefs()}
         ${renderInstall('top')}
         <nav class="paths" aria-label="Start here">
           <a class="path path-on" href="#drop-in" data-track="path-rust">${px('px-play', 10, 18, 'path-cur')}I write Rust</a>
-          <a class="path" href="#why" data-track="path-new">${px('px-play', 10, 18, 'path-cur')}I write Python, Go or TypeScript</a>
-          <a class="path" href="#sign" data-track="path-back">${px('px-play', 10, 18, 'path-cur')}I invest</a>
-        </nav>
+          <a class="path" href="#why" data-track="path-new">${px('px-play', 10, 18, 'path-cur')}I write Python, Go or TypeScript</a>        </nav>
       </div>
     </div>
   </section>

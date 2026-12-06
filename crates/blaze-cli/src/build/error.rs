@@ -39,6 +39,9 @@ pub(super) enum Ignore {
     /// Optional snapshot probe for unified BZIR01 / extended head / dep body IR fast-path reuse:
     /// a snapshot read refusal falls through to the regular lowering path.
     SnapshotProbe,
+    /// A non-`Send` error inside an overlapped prefetch worker whose exact typed error is
+    /// recomputed on the coordinator thread upon join.
+    RecomputeOnCoordinator,
 }
 
 impl bstd::error::Why for Ignore {
@@ -52,6 +55,7 @@ impl bstd::error::Why for Ignore {
             Ignore::ProcsAnswerNotTaken => "procs-answer-not-taken: the proc-macro runner answer was not taken; the stop it returns fails the export",
             Ignore::KeptAsWords => "kept-as-words: the export's refusal holds the error's words, which are returned: the error borrows the export's frame or crate list (`NativeError<'r>`) and the command's error outlives both",
             Ignore::SnapshotProbe => "snapshot-probe: optional snapshot fast-path lookup for BZIR01/head reuse failed; returning None falls through to regular lowering",
+            Ignore::RecomputeOnCoordinator => "recompute-on-coordinator: non-Send prefetch worker error is discarded here and recomputed verbatim on the coordinator thread",
         }
     }
 }
