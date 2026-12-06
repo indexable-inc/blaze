@@ -627,11 +627,11 @@ impl ArgInfo {
     /// nullable pointer scalars (`*const T`, `Option<&T>`) or non-pointer non-null scalars
     /// (`NonZero<u64>`).
     pub const fn sized(ty: PTy, shape: LayoutShape, needs_drop: bool) -> ArgInfo {
-        let lir_ptr_scalar = shape.abi as u8 == AbiClass::Ptr64 as u8
-            || (shape.abi as u8 == AbiClass::Int64 as u8
+        let lir_ptr_scalar = matches!(shape.abi, AbiClass::Ptr64)
+            || (matches!(shape.abi, AbiClass::Int64)
                 && matches!(
                     shape.niche,
-                    Some(n) if n.offset == 0 && n.scalar_bytes == 8 && n.valid_start == 1 && n.valid_end == u64::MAX as u128
+                    Some(n) if n.offset == 0 && n.scalar_bytes == 8 && n.valid_start == 1 && n.valid_end == 0xFFFF_FFFF_FFFF_FFFFu128
                 ));
         ArgInfo { ty, kind: ParamKind::Type, thin_pointee: true, needs_drop, layout: Some(shape), lir_ptr_scalar }
     }
@@ -3123,8 +3123,8 @@ pub fn analyze_witness_free_text<'a>(
         return Err(PolyError::TooManyParams { count: param_count_u32 });
     }
     let param_count = param_count_u32 as usize;
-    let parent_count = sig.parent_count as usize;
-    let own_count = sig.own_count as usize;
+    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
+    let own_count = blaze_own::blaze_int::idx(sig.own_count);
 
     let mut usage: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count, alloc);
     let fill_concrete = |u: &mut AVec<'a, ParamUse>, flag: ParamUse| {
@@ -3462,8 +3462,10 @@ pub fn analyze_witness_free_text<'a>(
                 break;
             }
         }
-        if !ok {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+        if !ok
+            && let Some(slot) = usage.get_mut(p)
+        {
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -3544,8 +3546,10 @@ pub fn analyze_witness_free_text<'a>(
                 break;
             }
         }
-        if !ok {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+        if !ok
+            && let Some(slot) = usage.get_mut(p)
+        {
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -3576,7 +3580,7 @@ pub fn analyze_witness_free_text<'a>(
 ///
 /// Every variant performs ZERO `check_one` / `try_ensure` calls and is 100% deterministic across
 /// parallel workers (Rules 4, 21, 25).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum WitnessFreePlan<'a> {
     /// Ordinary parameter usage vector (`Unused`, `OpaquePtr`, `LayoutOnly`, `Concrete`).
     Usage {
@@ -3645,9 +3649,9 @@ pub fn analyze_witness_free_plan<'a>(
     if param_count_u32 > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: param_count_u32 });
     }
-    let param_count = param_count_u32 as usize;
-    let parent_count = sig.parent_count as usize;
-    let own_count = sig.own_count as usize;
+    let param_count = blaze_own::blaze_int::idx(param_count_u32);
+    let _parent_count = blaze_own::blaze_int::idx(sig.parent_count);
+    let own_count = blaze_own::blaze_int::idx(sig.own_count);
 
     let concrete_plan = |flag: ParamUse| -> WitnessFreePlan<'a> {
         let mut u: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count, alloc);
@@ -3681,19 +3685,25 @@ pub fn analyze_witness_free_plan<'a>(
     }
 
     // 2. Parse function header (`#[attr]* qualifiers fn name <own_generics>? (params) ... { body }`).
+    let tok_slice = toks.as_slice();
     let mut pos: usize = 0;
-    while pos + 1 < toks.len() && toks[pos].0 == "#" && toks[pos + 1].0 == "[" {
-        let Some(end) = skip_balanced_delim(toks.as_slice(), pos + 1, "[", "]") else {
+    while tok_slice.get(pos).map(|(t, _)| *t) == Some("#")
+        && tok_slice.get(pos + 1).map(|(t, _)| *t) == Some("[")
+    {
+        let Some(end) = skip_balanced_delim(tok_slice, pos + 1, "[", "]") else {
             return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
         };
         pos = end + 1;
     }
-    while pos < toks.len() && toks[pos].0 != "fn" {
-        match toks[pos].0 {
+    while let Some(&(tok, _)) = tok_slice.get(pos) {
+        if tok == "fn" {
+            break;
+        }
+        match tok {
             "pub" => {
                 pos += 1;
-                if pos < toks.len() && toks[pos].0 == "(" {
-                    let Some(end) = skip_balanced_delim(toks.as_slice(), pos, "(", ")") else {
+                if tok_slice.get(pos).map(|(t, _)| *t) == Some("(") {
+                    let Some(end) = skip_balanced_delim(tok_slice, pos, "(", ")") else {
                         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
                     };
                     pos = end + 1;
@@ -3702,47 +3712,57 @@ pub fn analyze_witness_free_plan<'a>(
             "default" | "const" | "unsafe" => pos += 1,
             "extern" => {
                 pos += 1;
-                if pos < toks.len() && toks[pos].1 == SyntaxKind::STRING {
+                if tok_slice.get(pos).map(|(_, k)| *k) == Some(SyntaxKind::STRING) {
                     pos += 1;
                 }
             }
             _ => return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE)),
         }
     }
-    if pos + 2 >= toks.len() || toks[pos].0 != "fn" || toks[pos + 1].1 != SyntaxKind::IDENT {
+    if tok_slice.get(pos).map(|(t, _)| *t) != Some("fn")
+        || tok_slice.get(pos + 1).map(|(_, k)| *k) != Some(SyntaxKind::IDENT)
+        || pos + 2 >= tok_slice.len()
+    {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     }
     pos += 2;
 
     let mut own_params: AVec<'_, OwnGenericParam<'_>> = Vec::with_capacity_in(own_count, scratch);
     let mut gen_span: Option<(usize, usize)> = None;
-    if pos < toks.len() && toks[pos].0 == "<" {
+    if tok_slice.get(pos).map(|(t, _)| *t) == Some("<") {
         let gen_start = pos;
-        let Some(gen_end) = parse_own_generic_names(toks.as_slice(), gen_start, &mut own_params) else {
+        let Some(gen_end) = parse_own_generic_names(tok_slice, gen_start, &mut own_params) else {
             return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
         };
         gen_span = Some((gen_start, gen_end));
         pos = gen_end + 1;
     }
-    if pos >= toks.len() || toks[pos].0 != "(" {
+    if tok_slice.get(pos).map(|(t, _)| *t) != Some("(") {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     }
-    let Some(params_end) = skip_balanced_delim(toks.as_slice(), pos, "(", ")") else {
+    let Some(params_end) = skip_balanced_delim(tok_slice, pos, "(", ")") else {
+        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
+    };
+    let Some(param_toks) = tok_slice.get(pos + 1..params_end) else {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     };
     let mut param_pats: AVec<'_, WitnessParamPat<'_>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
-    if !extract_param_patterns(&toks[pos + 1..params_end], &mut param_pats) || param_pats.len() != sig.inputs.len() {
+    if !extract_param_patterns(param_toks, &mut param_pats) || param_pats.len() != sig.inputs.len() {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     }
-    let body_end = toks.len() - 1;
-    let Some(body_start) = find_matching_open_brace(toks.as_slice(), body_end) else {
+    let body_end = tok_slice.len() - 1;
+    let Some(body_start) = find_matching_open_brace(tok_slice, body_end) else {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     };
-    if body_start <= params_end || toks[params_end + 1..body_start].iter().any(|(t, _)| *t == "{") {
+    let Some(header_after_params) = tok_slice.get(params_end + 1..body_start) else {
+        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
+    };
+    if header_after_params.iter().any(|(t, _)| *t == "{") {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     }
-    let header_after_params = &toks[params_end + 1..body_start];
-    let body = &toks[body_start + 1..body_end];
+    let Some(body) = tok_slice.get(body_start + 1..body_end) else {
+        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
+    };
 
     // 3. Structural recognizers for high-impact pure-layout / pointer-metadata / drop-wrapper
     //    `core::ptr` / `core::slice` / `core::mem` helpers (including `impl<T> *const/*mut T` casts).
@@ -3801,14 +3821,18 @@ pub fn analyze_witness_free_plan<'a>(
 /// Strips optional outer `unsafe { ... }` blocks and a single trailing `;` from a token slice.
 fn strip_unsafe_and_semi<'t>(mut body: &'t [(&'t str, parser::SyntaxKind)]) -> &'t [(&'t str, parser::SyntaxKind)] {
     loop {
-        while body.last().map(|(t, _)| *t) == Some(";") {
-            body = &body[..body.len() - 1];
+        while let Some((&(";", _), rest)) = body.split_last() {
+            body = rest;
         }
-        if body.len() >= 3 && body[0].0 == "unsafe" && body[1].0 == "{" && body.last().map(|(t, _)| *t) == Some("}") {
-            if skip_balanced_delim(body, 1, "{", "}") == Some(body.len() - 1) {
-                body = &body[2..body.len() - 1];
-                continue;
-            }
+        if body.len() >= 3
+            && body.first().map(|(t, _)| *t) == Some("unsafe")
+            && body.get(1).map(|(t, _)| *t) == Some("{")
+            && body.last().map(|(t, _)| *t) == Some("}")
+            && skip_balanced_delim(body, 1, "{", "}") == Some(body.len() - 1)
+            && let Some(inner) = body.get(2..body.len() - 1)
+        {
+            body = inner;
+            continue;
         }
         break;
     }
@@ -3855,8 +3879,8 @@ fn match_simple_call<'t>(
     if skip_balanced_delim(toks, open, "(", ")") != Some(toks.len() - 1) {
         return None;
     }
-    let ident = path_last_ident(&toks[..open])?;
-    Some((ident, &toks[open + 1..toks.len() - 1]))
+    let ident = path_last_ident(toks.get(..open)?)?;
+    Some((ident, toks.get(open + 1..toks.len() - 1)?))
 }
 
 /// Strips a leading `#[cfg(...)]? ub_checks::assert_unsafe_precondition!(...);` statement (if
@@ -3865,17 +3889,20 @@ fn strip_leading_ub_precondition<'t>(
     mut toks: &'t [(&'t str, parser::SyntaxKind)],
 ) -> Option<&'t [(&'t str, parser::SyntaxKind)]> {
     // Skip optional `#[cfg(...)]` attribute directly preceding the UB precondition macro.
-    if toks.len() >= 4 && toks[0].0 == "#" && toks[1].0 == "[" {
+    if toks.len() >= 4
+        && toks.first().map(|(t, _)| *t) == Some("#")
+        && toks.get(1).map(|(t, _)| *t) == Some("[")
+    {
         let attr_end = skip_balanced_delim(toks, 1, "[", "]")?;
-        let attr_inner = &toks[2..attr_end];
+        let attr_inner = toks.get(2..attr_end)?;
         if attr_inner.first().map(|(t, _)| *t) == Some("cfg") {
-            toks = &toks[attr_end + 1..];
+            toks = toks.get(attr_end + 1..)?;
         } else {
             return None;
         }
     }
     let bang = toks.iter().position(|(t, _)| *t == "!")?;
-    if path_last_ident(&toks[..bang]) != Some("assert_unsafe_precondition") {
+    if path_last_ident(toks.get(..bang)?) != Some("assert_unsafe_precondition") {
         return None;
     }
     let open = bang + 1;
@@ -3887,14 +3914,14 @@ fn strip_leading_ub_precondition<'t>(
     };
     let close = skip_balanced_delim(toks, open, open_ch, close_ch)?;
     // Soundness guard: precondition must never inspect TypeId / type_name / variant_count.
-    for &(t, _) in &toks[open + 1..close] {
+    for &(t, _) in toks.get(open + 1..close)? {
         if matches!(t, "TypeId" | "type_id" | "type_name" | "type_name_of_val" | "variant_count") {
             return None;
         }
     }
-    let mut rest = &toks[close + 1..];
-    if rest.first().map(|(t, _)| *t) == Some(";") {
-        rest = &rest[1..];
+    let mut rest = toks.get(close + 1..)?;
+    if let Some((&(";", _), after)) = rest.split_first() {
+        rest = after;
     }
     Some(rest)
 }
@@ -3946,18 +3973,20 @@ fn has_only_trivial_bounds(
             return false;
         };
         if let Some((gen_start, gen_end)) = gen_span {
-            let suffix = &toks[param.decl_idx + 1..param.suffix_end];
+            let Some(suffix) = toks.get(param.decl_idx + 1..param.suffix_end) else {
+                return false;
+            };
             let mentioned_elsewhere = (gen_start + 1..gen_end)
-                .any(|k| k != param.decl_idx && toks[k].0 == t_name);
+                .any(|k| k != param.decl_idx && toks.get(k).map(|(t, _)| *t) == Some(t_name));
             if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
                 return false;
             }
         }
-        if let Some(where_rel) = header_after_params.iter().position(|(t, _)| *t == "where") {
-            let where_toks = &header_after_params[where_rel + 1..];
-            if !where_clause_trivial_for_param(where_toks, t_name) {
-                return false;
-            }
+        if let Some(where_rel) = header_after_params.iter().position(|(t, _)| *t == "where")
+            && let Some(where_toks) = header_after_params.get(where_rel + 1..)
+            && !where_clause_trivial_for_param(where_toks, t_name)
+        {
+            return false;
         }
     }
     true
@@ -3976,15 +4005,18 @@ fn where_clause_trivial_for_param(where_toks: &[(&str, parser::SyntaxKind)], t_n
     let mut bracket = 0usize;
     let mut i = 0usize;
     while i <= where_toks.len() {
-        let at_end = i == where_toks.len();
-        let is_comma = !at_end && angle == 0 && paren == 0 && bracket == 0 && where_toks[i].0 == ",";
+        let tok = where_toks.get(i).map(|(t, _)| *t);
+        let at_end = tok.is_none();
+        let is_comma = angle == 0 && paren == 0 && bracket == 0 && tok == Some(",");
         if at_end || is_comma {
-            let pred = &where_toks[start..i];
+            let pred = where_toks.get(start..i).unwrap_or(&[]);
             if !pred.is_empty() && pred.iter().any(|(t, _)| *t == t_name) {
-                if pred.len() < 2 || pred[0].0 != t_name || pred[1].0 != ":" {
+                if pred.first().map(|(t, _)| *t) != Some(t_name) || pred.get(1).map(|(t, _)| *t) != Some(":") {
                     return false;
                 }
-                if pred[2..].iter().any(|(t, _)| *t == t_name) || !is_trivial_inline_bounds(&pred[1..]) {
+                let rest_after_colon = pred.get(2..).unwrap_or(&[]);
+                let bounds_slice = pred.get(1..).unwrap_or(&[]);
+                if rest_after_colon.iter().any(|(t, _)| *t == t_name) || !is_trivial_inline_bounds(bounds_slice) {
                     return false;
                 }
             }
@@ -3992,13 +4024,13 @@ fn where_clause_trivial_for_param(where_toks: &[(&str, parser::SyntaxKind)], t_n
             i += 1;
             continue;
         }
-        match where_toks[i].0 {
-            "<" => angle += 1,
-            ">" => angle = angle.saturating_sub(1),
-            "(" => paren += 1,
-            ")" => paren = paren.saturating_sub(1),
-            "[" => bracket += 1,
-            "]" => bracket = bracket.saturating_sub(1),
+        match tok {
+            Some("<") => angle += 1,
+            Some(">") => angle = angle.saturating_sub(1),
+            Some("(") => paren += 1,
+            Some(")") => paren = paren.saturating_sub(1),
+            Some("[") => bracket += 1,
+            Some("]") => bracket = bracket.saturating_sub(1),
             _ => {}
         }
         i += 1;
@@ -4018,8 +4050,8 @@ fn match_special_witness_free_plan<'a>(
     body: &[(&str, parser::SyntaxKind)],
     alloc: Alloc<'a>,
 ) -> Result<Option<WitnessFreePlan<'a>>, PolyError> {
-    let parent_count = sig.parent_count as usize;
-    let own_count = sig.own_count as usize;
+    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
+    let own_count = blaze_own::blaze_int::idx(sig.own_count);
     let param_count = parent_count + own_count;
     let tys = sig.types;
     let inner = strip_unsafe_and_semi(body);
@@ -4117,8 +4149,9 @@ fn match_special_witness_free_plan<'a>(
         && is_usize_pty(tys, sig.inputs[1])
         && is_ptr_to_slice_param(tys, sig.output, 0)
         && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
-        && let Some((callee_name, args)) = match_simple_call(inner)
-        && matches!(callee_name, "from_raw_parts" | "from_raw_parts_mut")
+        && let Some((callee_tok, args)) = match_simple_call(inner)
+        && super::witness_spellings::classify_witness_callee(callee_tok)
+            == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
         && args.len() == 3
         && args[0].0 == p0
         && args[1].0 == ","
@@ -4139,16 +4172,19 @@ fn match_special_witness_free_plan<'a>(
     {
         let tail = strip_leading_ub_precondition(inner).unwrap_or(inner);
         let deref_call = if tail.len() >= 3 && tail[0].0 == "&" && tail[1].0 == "*" {
-            Some((false, &tail[2..]))
+            tail.get(2..).map(|rest| (false, rest))
         } else if tail.len() >= 4 && tail[0].0 == "&" && tail[1].0 == "mut" && tail[2].0 == "*" {
-            Some((true, &tail[3..]))
+            tail.get(3..).map(|rest| (true, rest))
         } else {
             None
         };
         if let Some((is_mut, call_toks)) = deref_call
-            && let Some((callee_name, args)) = match_simple_call(call_toks)
-            && ((!is_mut && callee_name == "slice_from_raw_parts")
-                || (is_mut && callee_name == "slice_from_raw_parts_mut"))
+            && let Some((callee_tok, args)) = match_simple_call(call_toks)
+            && matches!(
+                (is_mut, super::witness_spellings::classify_witness_callee(callee_tok)),
+                (false, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawParts))
+                    | (true, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawPartsMut))
+            )
             && args.len() == 3
             && args[0].0 == p0
             && args[1].0 == ","
@@ -4166,8 +4202,9 @@ fn match_special_witness_free_plan<'a>(
     {
         // `pub const fn null<T: PointeeSized + Thin>() -> *const T { from_raw_parts(without_provenance::<()>(0), ()) }`
         if sig.inputs.is_empty()
-            && let Some((callee_name, args)) = match_simple_call(inner)
-            && matches!(callee_name, "from_raw_parts" | "from_raw_parts_mut")
+            && let Some((callee_tok, args)) = match_simple_call(inner)
+            && super::witness_spellings::classify_witness_callee(callee_tok)
+                == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
             && args.len() >= 5
             && !args.iter().any(|(t, _)| Some(*t) == own_params[0].name)
         {
@@ -4256,8 +4293,13 @@ fn match_special_witness_free_plan<'a>(
             }
         }
         if matches!(tys.node(sig.output), Ok(PNode::Bool)) {
-            let nd_body = if inner.len() >= 3 && inner[0].0 == "const" && inner[1].0 == "{" && inner.last().map(|(t, _)| *t) == Some("}") {
-                &inner[2..inner.len() - 1]
+            let nd_body = if inner.len() >= 3
+                && inner[0].0 == "const"
+                && inner[1].0 == "{"
+                && inner.last().map(|(t, _)| *t) == Some("}")
+                && let Some(mid) = inner.get(2..inner.len() - 1)
+            {
+                mid
             } else {
                 inner
             };
@@ -4300,18 +4342,21 @@ fn match_special_witness_free_plan<'a>(
     {
         let res_ident = inner[1].0;
         if let Some(semi1) = inner.iter().position(|(t, _)| *t == ";")
-            && let Some(("read_via_copy", r_args)) = match_simple_call(&inner[3..semi1])
+            && let Some(rhs1) = inner.get(3..semi1)
+            && let Some(("read_via_copy", r_args)) = match_simple_call(rhs1)
             && r_args.len() == 1
             && r_args[0].0 == dest
-            && let Some(semi2_rel) = inner[semi1 + 1..].iter().position(|(t, _)| *t == ";")
+            && let Some(after_semi1) = inner.get(semi1 + 1..)
+            && let Some(semi2_rel) = after_semi1.iter().position(|(t, _)| *t == ";")
             && let semi2 = semi1 + 1 + semi2_rel
-            && let Some(("write_via_move", w_args)) = match_simple_call(&inner[semi1 + 1..semi2])
+            && let Some(stmt2) = inner.get(semi1 + 1..semi2)
+            && let Some(("write_via_move", w_args)) = match_simple_call(stmt2)
             && w_args.len() == 3
             && w_args[0].0 == dest
             && w_args[1].0 == ","
             && w_args[2].0 == src
-            && inner[semi2 + 1..].len() == 1
-            && inner[semi2 + 1].0 == res_ident
+            && let Some(&[(tail_ident, _)]) = inner.get(semi2 + 1..)
+            && tail_ident == res_ident
         {
             return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
         }
@@ -4357,9 +4402,13 @@ fn match_special_witness_free_plan<'a>(
                 WitnessParamPat::Ident(p1),
                 WitnessParamPat::Ident(p2),
             ) = (param_pats[0], param_pats[1], param_pats[2])
-            && let Some((callee_name, args)) = match_simple_call(tail)
-            && ((matches!(callee_name, "copy_nonoverlapping" | "copy") && is_ptr_to_param(tys, sig.inputs[1], 0))
-                || (callee_name == "write_bytes" && matches!(tys.node(sig.inputs[1]), Ok(PNode::Uint(UintTy::U8)))))
+            && let Some((callee_tok, args)) = match_simple_call(tail)
+            && ((super::witness_spellings::classify_witness_callee(callee_tok)
+                == Some(super::witness_spellings::WitnessCalleeSpelling::CopyPtr)
+                && is_ptr_to_param(tys, sig.inputs[1], 0))
+                || (super::witness_spellings::classify_witness_callee(callee_tok)
+                    == Some(super::witness_spellings::WitnessCalleeSpelling::WriteBytes)
+                    && matches!(tys.node(sig.inputs[1]), Ok(PNode::Uint(UintTy::U8)))))
             && args.len() == 5
             && args[0].0 == p0
             && args[1].0 == ","
@@ -4380,21 +4429,14 @@ fn is_zero_arg_intrinsic_of_param(
     allowed_names: &[&str],
     t_name: &str,
 ) -> bool {
-    if toks.len() < 7 {
+    let Some((prefix, [(t0, _), (t1, _), (t2, _), (t3, _), (t4, _), (t5, _), (t6, _)])) = toks.split_last_chunk::<7>()
+    else {
+        return false;
+    };
+    if *t0 != ":" || *t1 != ":" || *t2 != "<" || *t3 != t_name || *t4 != ">" || *t5 != "(" || *t6 != ")" {
         return false;
     }
-    let n = toks.len();
-    if toks[n - 1].0 != ")"
-        || toks[n - 2].0 != "("
-        || toks[n - 3].0 != ">"
-        || toks[n - 4].0 != t_name
-        || toks[n - 5].0 != "<"
-        || toks[n - 6].0 != ":"
-        || toks[n - 7].0 != ":"
-    {
-        return false;
-    }
-    let Some(ident) = path_last_ident(&toks[..n - 7]) else {
+    let Some(ident) = path_last_ident(prefix) else {
         return false;
     };
     allowed_names.contains(&ident)
@@ -4426,8 +4468,8 @@ fn analyze_witness_free_pure_layout<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<AVec<'a, ParamUse>>, PolyError> {
-    let parent_count = sig.parent_count as usize;
-    let own_count = sig.own_count as usize;
+    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
+    let own_count = blaze_own::blaze_int::idx(sig.own_count);
     let param_count = parent_count + own_count;
 
     // Reject whole-body disqualifiers immediately.
@@ -4480,32 +4522,40 @@ fn analyze_witness_free_pure_layout<'a>(
     let where_toks = header_after_params
         .iter()
         .position(|(t, _)| *t == "where")
-        .map(|rel| &header_after_params[rel + 1..]);
+        .and_then(|rel| header_after_params.get(rel + 1..));
     for (idx, param) in own_params.iter().enumerate() {
         let p = parent_count + idx;
         let Some(t_name) = param.name else {
-            usage[p] |= ParamUse::CONST_PARAM;
+            if let Some(slot) = usage.get_mut(p) {
+                *slot |= ParamUse::CONST_PARAM;
+            }
             continue;
         };
         if let Some((gen_start, gen_end)) = gen_span {
-            let suffix = &toks[param.decl_idx + 1..param.suffix_end];
+            let suffix = toks.get(param.decl_idx + 1..param.suffix_end).unwrap_or(&[]);
             let mentioned_elsewhere = (gen_start + 1..gen_end)
-                .any(|k| k != param.decl_idx && toks[k].0 == t_name);
+                .any(|k| k != param.decl_idx && toks.get(k).map(|(t, _)| *t) == Some(t_name));
             if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
-                usage[p] |= ParamUse::TRAIT_DISPATCH;
+                if let Some(slot) = usage.get_mut(p) {
+                    *slot |= ParamUse::TRAIT_DISPATCH;
+                }
                 continue;
             }
         }
         if let Some(wt) = where_toks
             && !where_clause_trivial_for_param(wt, t_name)
         {
-            usage[p] |= ParamUse::TRAIT_DISPATCH;
+            if let Some(slot) = usage.get_mut(p) {
+                *slot |= ParamUse::TRAIT_DISPATCH;
+            }
             continue;
         }
         if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name))
             || body.iter().any(|(t, _)| *t == t_name)
         {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            if let Some(slot) = usage.get_mut(p) {
+                *slot |= ParamUse::UNANALYZED_CALLEE;
+            }
         }
     }
 
@@ -4515,14 +4565,26 @@ fn analyze_witness_free_pure_layout<'a>(
     let mut input_param: AVec<'_, Option<(usize, bool)>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
     for &in_ty in sig.inputs {
         let kind = match tys.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
-            PNode::Param(p) if (p as usize) >= parent_count && (p as usize) < param_count => {
-                usage[p as usize] |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
-                Some((p as usize, false))
+            PNode::Param(p) => {
+                let pi = blaze_own::blaze_int::idx(p);
+                if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
+                    *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
+                    Some((pi, false))
+                } else {
+                    mark_all_params_in_ty(in_ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
+                    None
+                }
             }
             PNode::Ptr(_, inner) => match tys.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
-                PNode::Param(p) if (p as usize) >= parent_count && (p as usize) < param_count => {
-                    usage[p as usize] |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
-                    Some((p as usize, true))
+                PNode::Param(p) => {
+                    let pi = blaze_own::blaze_int::idx(p);
+                    if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
+                        *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
+                        Some((pi, true))
+                    } else {
+                        mark_all_params_in_ty(in_ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
+                        None
+                    }
                 }
                 _ => {
                     mark_all_params_in_ty(in_ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
@@ -4537,15 +4599,25 @@ fn analyze_witness_free_pure_layout<'a>(
         input_param.push(kind);
     }
     match tys.node(sig.output).map_err(|_| PolyError::Ty(TyError::NotInRecord(sig.output)))? {
-        PNode::Param(p) if (p as usize) >= parent_count && (p as usize) < param_count => {
-            usage[p as usize] |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
+        PNode::Param(p) => {
+            let pi = blaze_own::blaze_int::idx(p);
+            if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
+                *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
+            } else {
+                mark_all_params_in_ty(sig.output, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
+            }
         }
         PNode::Tuple(l) => {
             let elems = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
             for &el in elems {
                 match tys.node(el).map_err(|_| PolyError::Ty(TyError::NotInRecord(el)))? {
-                    PNode::Param(p) if (p as usize) >= parent_count && (p as usize) < param_count => {
-                        usage[p as usize] |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
+                    PNode::Param(p) => {
+                        let pi = blaze_own::blaze_int::idx(p);
+                        if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
+                            *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
+                        } else {
+                            mark_all_params_in_ty(el, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
+                        }
                     }
                     _ => mark_all_params_in_ty(el, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?,
                 }
@@ -4557,9 +4629,12 @@ fn analyze_witness_free_pure_layout<'a>(
     let inner = strip_unsafe_and_semi(body);
     // Verify each candidate own param `p` against strictly whitelisted pure-move body shapes.
     for p in parent_count..param_count {
-        if usage[p].level() != CanonLevel::LayoutOnly {
+        if usage.get(p).copied().map(ParamUse::level) != Some(CanonLevel::LayoutOnly) {
             continue;
         }
+        let Ok(p_u32) = u32::try_from(p) else {
+            continue;
+        };
         let mut ok = true;
         for (k, &ip) in input_param.iter().enumerate() {
             let Some((bound_p, is_raw_ptr)) = ip else {
@@ -4568,10 +4643,10 @@ fn analyze_witness_free_pure_layout<'a>(
             if bound_p != p {
                 continue;
             }
-            let pname = match param_pats[k] {
-                WitnessParamPat::Wildcard => continue,
-                WitnessParamPat::Ident(n) => n,
-                WitnessParamPat::Complex => {
+            let pname = match param_pats.get(k).copied() {
+                Some(WitnessParamPat::Wildcard) => continue,
+                Some(WitnessParamPat::Ident(n)) => n,
+                Some(WitnessParamPat::Complex) | None => {
                     ok = false;
                     break;
                 }
@@ -4582,10 +4657,9 @@ fn analyze_witness_free_pure_layout<'a>(
                 if tok != pname {
                     continue;
                 }
-                if idx > 0
-                    && (inner[idx - 1].0 == "."
-                        || (idx >= 2 && inner[idx - 2].0 == ":" && inner[idx - 1].0 == ":"))
-                {
+                let prev1 = idx.checked_sub(1).and_then(|j| inner.get(j)).map(|(t, _)| *t);
+                let prev2 = idx.checked_sub(2).and_then(|j| inner.get(j)).map(|(t, _)| *t);
+                if prev1 == Some(".") || (prev2 == Some(":") && prev1 == Some(":")) {
                     continue;
                 }
                 saw_any = true;
@@ -4594,7 +4668,7 @@ fn analyze_witness_free_pure_layout<'a>(
                 }
                 if !is_raw_ptr {
                     // Direct by-value return `{ x }`, `{ return x; }`, `{ if c { a } else { b } }`.
-                    if sig.output == sig.inputs[k] && is_direct_return_var(inner, idx) {
+                    if sig.inputs.get(k) == Some(&sig.output) && is_direct_return_var(inner, idx) {
                         continue;
                     }
                     // Direct tuple return `{ (a, b) }` where tuple element types match exact input types.
@@ -4605,7 +4679,7 @@ fn analyze_witness_free_pure_layout<'a>(
                     if sig.inputs.len() == 2
                         && k == 1
                         && is_unit_pty(tys, sig.output)
-                        && is_ptr_to_param(tys, sig.inputs[0], p as u32)
+                        && is_ptr_to_param(tys, sig.inputs[0], p_u32)
                         && let WitnessParamPat::Ident(dst_name) = param_pats[0]
                         && inner.len() == 4
                         && inner[0].0 == "*"
@@ -4619,7 +4693,7 @@ fn analyze_witness_free_pure_layout<'a>(
                     // Direct raw-pointer load `{ unsafe { *p } }` (1 param: `*const/*mut T` -> `T`).
                     if sig.inputs.len() == 1
                         && k == 0
-                        && is_param_pty(tys, sig.output, p as u32)
+                        && is_param_pty(tys, sig.output, p_u32)
                         && inner.len() == 2
                         && inner[0].0 == "*"
                         && inner[1].0 == pname
@@ -4630,7 +4704,7 @@ fn analyze_witness_free_pure_layout<'a>(
                     if sig.inputs.len() == 2
                         && k == 0
                         && is_unit_pty(tys, sig.output)
-                        && is_param_pty(tys, sig.inputs[1], p as u32)
+                        && is_param_pty(tys, sig.inputs[1], p_u32)
                         && let WitnessParamPat::Ident(src_name) = param_pats[1]
                         && inner.len() == 4
                         && inner[0].0 == "*"
@@ -4649,8 +4723,10 @@ fn analyze_witness_free_pure_layout<'a>(
                 break;
             }
         }
-        if !ok {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+        if !ok
+            && let Some(slot) = usage.get_mut(p)
+        {
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -4676,28 +4752,29 @@ fn is_direct_tuple_return_var(
     if out_elems.is_empty() || inner.len() < 3 || inner[0].0 != "(" || inner.last().map(|(t, _)| *t) != Some(")") {
         return false;
     }
-    let inside = &inner[1..inner.len() - 1];
+    let Some(inside) = inner.get(1..inner.len() - 1) else {
+        return false;
+    };
     if idx == 0 || idx + 1 >= inner.len() {
         return false;
     }
     // Every element of `(a, b, ...)` must be a plain input parameter ident matching `out_elems[pos]`.
     let mut pos = 0usize;
     let mut elem_i = 0usize;
-    while pos < inside.len() {
-        if elem_i >= out_elems.len() {
+    while let Some(&(ident, _)) = inside.get(pos) {
+        let Some(&out_ty) = out_elems.get(elem_i) else {
             return false;
-        }
-        let ident = inside[pos].0;
+        };
         let Some(p_idx) = param_pats.iter().position(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == ident)) else {
             return false;
         };
-        if sig.inputs[p_idx] != out_elems[elem_i] {
+        if sig.inputs.get(p_idx) != Some(&out_ty) {
             return false;
         }
         elem_i += 1;
         pos += 1;
-        if pos < inside.len() {
-            if inside[pos].0 != "," {
+        if let Some(&(sep, _)) = inside.get(pos) {
+            if sep != "," {
                 return false;
             }
             pos += 1;
@@ -4717,6 +4794,7 @@ fn mark_all_params_in_ty(
     let mut children: AVec<'_, PTy> = Vec::new_in(scratch);
     stack.push(root);
     let mut visited = 0usize;
+    let param_count_u32 = blaze_own::blaze_int::Int::saturate::<u32>(usage.len());
     while let Some(ty) = stack.pop() {
         visited += 1;
         if visited > MAX_TYPE_WALK_NODES {
@@ -4725,18 +4803,18 @@ fn mark_all_params_in_ty(
         let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
         match node {
             PNode::Param(i) => {
-                let idx = i as usize;
-                if idx >= usage.len() {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: usage.len() as u32 });
-                }
-                usage[idx] |= flag;
+                let idx = blaze_own::blaze_int::idx(i);
+                let Some(slot) = usage.get_mut(idx) else {
+                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                };
+                *slot |= flag;
             }
             PNode::ConstParam(i) => {
-                let idx = i as usize;
-                if idx >= usage.len() {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: usage.len() as u32 });
-                }
-                usage[idx] |= ParamUse::CONST_PARAM;
+                let idx = blaze_own::blaze_int::idx(i);
+                let Some(slot) = usage.get_mut(idx) else {
+                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                };
+                *slot |= ParamUse::CONST_PARAM;
             }
             _ => {
                 children.clear();
@@ -4968,16 +5046,17 @@ fn is_trivial_inline_bounds(suffix: &[(&str, parser::SyntaxKind)]) -> bool {
             // (plain or `::`-qualified, e.g. `core::marker::PointeeSized`, `ptr::Thin`).
             let start = i;
             let mut j = i;
-            if j + 1 < suffix.len() && suffix[j].0 == ":" && suffix[j + 1].0 == ":" {
+            if suffix.get(j).map(|(t, _)| *t) == Some(":") && suffix.get(j + 1).map(|(t, _)| *t) == Some(":") {
                 j += 2;
             }
             let mut last_ident: Option<&str> = None;
-            while j < suffix.len()
-                && (suffix[j].1 == SyntaxKind::IDENT || matches!(suffix[j].0, "crate" | "super" | "self"))
-            {
-                last_ident = Some(suffix[j].0);
+            while let Some(&(tok, kind)) = suffix.get(j) {
+                if kind != SyntaxKind::IDENT && !matches!(tok, "crate" | "super" | "self") {
+                    break;
+                }
+                last_ident = Some(tok);
                 j += 1;
-                if j + 1 < suffix.len() && suffix[j].0 == ":" && suffix[j + 1].0 == ":" {
+                if suffix.get(j).map(|(t, _)| *t) == Some(":") && suffix.get(j + 1).map(|(t, _)| *t) == Some(":") {
                     j += 2;
                 } else {
                     break;
@@ -7568,12 +7647,12 @@ mod tests {
         let sh_ref = shape_of(&mut g3, &mut layouts, l_ref).unwrap();
         let sh_ref_str = shape_of(&mut g3, &mut layouts, l_ref_str).unwrap();
 
-        assert_eq!(sh_u64, LayoutShape::INT64);
-        assert_eq!(sh_ptr, LayoutShape::PTR64);
-        assert_eq!(sh_f64, LayoutShape::FLOAT64);
-        assert_eq!(sh_ref, LayoutShape::NON_NULL_PTR);
-        assert_eq!(sh_ref_str.abi, AbiClass::WideSlice);
-        assert_eq!(sh_ref_str.niche, Some(NicheShape::NON_NULL_PTR));
+        bstd::test::assert_eq!(sh_u64, LayoutShape::INT64);
+        bstd::test::assert_eq!(sh_ptr, LayoutShape::PTR64);
+        bstd::test::assert_eq!(sh_f64, LayoutShape::FLOAT64);
+        bstd::test::assert_eq!(sh_ref, LayoutShape::NON_NULL_PTR);
+        bstd::test::assert_eq!(sh_ref_str.abi, AbiClass::WideSlice);
+        bstd::test::assert_eq!(sh_ref_str.niche, Some(NicheShape::NON_NULL_PTR));
 
         // Representative PTy round-trips back to the exact same LayoutShape!
         for sh in [sh_u64, sh_ptr, sh_f64, sh_ref, sh_ref_str, LayoutShape::plain(24, 8, AbiClass::Indirect)] {
@@ -9233,7 +9312,7 @@ mod tests {
             alloc,
         )
         .unwrap();
-        assert_eq!(plan_dip, WitnessFreePlan::DropInPlaceWrapper);
+        assert!(plan_dip == WitnessFreePlan::DropInPlaceWrapper);
 
         // 2. `core::ptr::metadata` -> PtrMetadata
         let in_meta = [ptr_const_p0];
@@ -9248,7 +9327,7 @@ mod tests {
             alloc,
         )
         .unwrap();
-        assert_eq!(plan_meta, WitnessFreePlan::PtrMetadata);
+        assert!(plan_meta == WitnessFreePlan::PtrMetadata);
 
         // 3. `core::ptr::from_raw_parts` -> PtrFromRawParts
         let in_frp = [ptr_const_p1, meta_alias];
@@ -9263,7 +9342,7 @@ mod tests {
             alloc,
         )
         .unwrap();
-        assert_eq!(plan_frp, WitnessFreePlan::PtrFromRawParts { t_param: 0, u_param: Some(1) });
+        assert!(plan_frp == WitnessFreePlan::PtrFromRawParts { t_param: 0, u_param: Some(1) });
 
         // 4. `core::ptr::slice_from_raw_parts` -> PtrSliceFromRawParts
         let in_sfrp = [ptr_const_p0, usize_ty];
@@ -9278,7 +9357,7 @@ mod tests {
             alloc,
         )
         .unwrap();
-        assert_eq!(plan_sfrp, WitnessFreePlan::PtrSliceFromRawParts);
+        assert!(plan_sfrp == WitnessFreePlan::PtrSliceFromRawParts);
 
         // 5. `core::slice::from_raw_parts` -> SliceFromRawParts
         let s_slice_raw = mk_sig(t_view, 0, 1, &in_sfrp, ref_slice_p0);
@@ -9292,7 +9371,7 @@ mod tests {
             alloc,
         )
         .unwrap();
-        assert_eq!(plan_slice_raw, WitnessFreePlan::SliceFromRawParts);
+        assert!(plan_slice_raw == WitnessFreePlan::SliceFromRawParts);
 
         // 6. `core::ptr::from_ref<T: PointeeSized>` & `(*const T)::cast_mut` -> OpaquePtr
         let in_from_ref = [ref_p0];
@@ -9406,8 +9485,8 @@ mod tests {
         )
         .unwrap();
         assert!(k_pa.is_canonicalized && k_pa.lir_signature_invariant);
-        assert_eq!(k_pa.symbol, k_pb.symbol);
-        assert_eq!(k_pa.rep_list, k_pb.rep_list);
+        bstd::test::assert_eq!(k_pa.symbol, k_pb.symbol);
+        bstd::test::assert_eq!(k_pa.rep_list, k_pb.rep_list);
 
         // 9. Adversarial controls: TypeId::of / type_name / arithmetic MUST stay Concrete!
         let in_empty: [PTy; 0] = [];

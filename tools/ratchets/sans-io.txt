@@ -30,7 +30,7 @@ blaze-body-flow	0	0	0	1	0	0	0	0	0	0	0	0	0	1	0	1	0	0	3
 blaze-body-lower	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
 blaze-borrow	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	8
 blaze-bstd-convert	6	14	0	0	0	0	794	0	0	1	0	43	0	1	0	0	0	0	0
-blaze-build	1	0	4	638	0	289	0	0	0	0	0	0	1	1	0	1	0	0	5
+blaze-build	1	0	4	637	0	289	0	0	0	0	0	0	1	1	0	1	0	0	5
 blaze-build-script	16	0	0	0	0	46	52	0	0	1	0	37	1	1	0	1	0	0	48
 blaze-bytes	0	3	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
 blaze-bzip2	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	2
@@ -132,7 +132,7 @@ blaze-pg	0	7	0	20	0	0	0	0	0	0	0	0	0	1	0	0	0	0	2
 blaze-pins	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
 blaze-pqc	1	0	0	0	0	0	22	0	0	0	0	0	1	1	0	1	0	0	0
 blaze-preview	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	8
-blaze-proc-macro	686	0	35	0	6	4	1606	9	20	26	0	433	1	1	0	1	4	4	0
+blaze-proc-macro	686	0	35	0	6	4	1602	9	20	26	0	433	1	1	0	1	4	4	0
 blaze-producers	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
 blaze-queue	0	3	10	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	4
 blaze-radix	1	1	0	13	0	0	7	1	0	0	0	0	1	1	0	1	0	0	0

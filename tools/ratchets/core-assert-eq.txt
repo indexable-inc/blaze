@@ -12,7 +12,7 @@ blaze-code-db	137
 blaze-cond	35
 blaze-consteval	460
 blaze-ctx	87
-blaze-ladder	3718
+blaze-ladder	3712
 blaze-launcher	10
 blaze-lint	655
 blaze-proc-macro	1034

@@ -2035,7 +2035,7 @@ fn g_lit(b: &mut BodyBuf, v: u128) -> ExprId {
 }
 
 /// How many calls the function makes of its `n`th reference.
-fn calls_of(built: &Built<Global>, n: usize) -> usize {
+fn calls_of<A: core::alloc::Allocator>(built: &Built<A>, n: usize) -> usize {
     let text = blaze_lir::print(built.func.view());
     let name = format!("ref{n}");
     text.lines().filter(|l| l.contains("call") && l.split(|c: char| !c.is_alphanumeric()).any(|w| w == name)).count()
@@ -2206,7 +2206,7 @@ fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
     let mut ground = PortableTys::new_in(alloc);
     let sig = w.sig(noop_fn).expect("elided sig");
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, alloc)
         .unwrap_or_else(|e| panic!("elided build failed: {e}"));
     let text = blaze_lir::print(built.func.view());
     assert!(
@@ -2238,7 +2238,7 @@ fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
     };
     let sig2 = w.sig(drop_fn).expect("kept sig");
     let mut subst2 = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built2 = crate::build(&view2, &checked2, &sig2, &mut subst2, &TestAdts { world: &w, body: &b2 }, Global)
+    let built2 = crate::build(&view2, &checked2, &sig2, &mut subst2, &TestAdts { world: &w, body: &b2 }, alloc)
         .unwrap_or_else(|e| panic!("kept build failed: {e}"));
     let text2 = blaze_lir::print(built2.func.view());
     assert_eq!(built2.refs.len(), 1, "drop_in_place::<G> must emit 1 ref:\n{text2}");

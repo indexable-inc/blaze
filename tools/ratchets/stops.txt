@@ -94,7 +94,7 @@ blaze-js	45
 blaze-json	32
 blaze-keyed	594
 blaze-kit	165
-blaze-ladder	1426
+blaze-ladder	1424
 blaze-launch	92
 blaze-launch-rt	234
 blaze-launcher	8

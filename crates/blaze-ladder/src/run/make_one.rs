@@ -6075,12 +6075,15 @@ fn canonical_size_align_carrier_ty(
     size: u64,
     align: u64,
     ground: &mut PortableTys<'static>,
-) -> Option<PTy> {
+    name: &dyn Fn() -> Named,
+) -> Result<Option<PTy>, RunError> {
+    let malformed = |what| RunError::Build { function: name(), error: BuildError::Malformed { what }, range: None };
     if size == 0 && align == 1 {
-        return ground.intern(PNode::Tuple(List::EMPTY)).ok();
+        let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| malformed("the ground table is full"))?;
+        return Ok(Some(unit));
     }
     if !matches!(align, 1 | 2 | 4 | 8 | 16) || size % align != 0 {
-        return None;
+        return Ok(None);
     }
     let elem_node = match align {
         1 => PNode::Uint(blaze_typeck::UintTy::U8),
@@ -6088,15 +6091,20 @@ fn canonical_size_align_carrier_ty(
         4 => PNode::Uint(blaze_typeck::UintTy::U32),
         8 => PNode::Uint(blaze_typeck::UintTy::U64),
         16 => PNode::Uint(blaze_typeck::UintTy::U128),
-        _ => return None,
+        _ => return Ok(None),
     };
-    let elem = ground.intern(elem_node).ok()?;
+    let elem = ground.intern(elem_node).map_err(|_| malformed("the ground table is full"))?;
     if size == align {
-        return Some(elem);
+        return Ok(Some(elem));
     }
-    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).ok()?;
-    let count = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(size / align) }).ok()?;
-    ground.intern(PNode::Array(elem, count)).ok()
+    let usize_ty = ground
+        .intern(PNode::Uint(blaze_typeck::UintTy::Usize))
+        .map_err(|_| malformed("the ground table is full"))?;
+    let count = ground
+        .intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(size / align) })
+        .map_err(|_| malformed("the ground table is full"))?;
+    let arr = ground.intern(PNode::Array(elem, count)).map_err(|_| malformed("the ground table is full"))?;
+    Ok(Some(arr))
 }
 
 /// Attempts to canonicalize a resolved direct generic call `callee` to its canonical ground
@@ -6209,24 +6217,27 @@ fn canonicalize_callee<'f, P: FrontEnd>(
             let mut raw_args: AVec<'f, PTy> = AVec::new_in(alloc);
             let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
             raw_args.extend_from_slice(list);
-            if *t_param < raw_args.len() {
+            if let Some(&t_ty) = raw_args.get(*t_param) {
                 let mut changed = false;
-                if let Some(rep_t) = canonical_ptr_meta_ty(raw_args[*t_param], program, world, ground, layouts, alloc, name)?
-                    && rep_t != raw_args[*t_param]
+                if let Some(rep_t) = canonical_ptr_meta_ty(t_ty, program, world, ground, layouts, alloc, name)?
+                    && rep_t != t_ty
+                    && let Some(slot) = raw_args.get_mut(*t_param)
                 {
-                    raw_args[*t_param] = rep_t;
+                    *slot = rep_t;
                     changed = true;
                 }
                 if let Some(up) = *u_param
-                    && up < raw_args.len()
+                    && let Some(&u_ty) = raw_args.get(up)
                 {
-                    let arg_u = poly_arg_info(raw_args[up], CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
+                    let arg_u = poly_arg_info(u_ty, CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
                     if arg_u.kind == ParamKind::Type && arg_u.thin_pointee {
                         let opaque = ground
                             .intern(PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY))
                             .map_err(|_| malformed("the ground table is full"))?;
-                        if opaque != raw_args[up] {
-                            raw_args[up] = opaque;
+                        if opaque != u_ty
+                            && let Some(slot) = raw_args.get_mut(up)
+                        {
+                            *slot = opaque;
                             changed = true;
                         }
                     }
@@ -6270,7 +6281,7 @@ fn canonicalize_callee<'f, P: FrontEnd>(
                     let arg = poly_arg_info(ty, CanonLevel::LayoutOnly, program, world, ground, layouts, alloc, name)?;
                     if arg.kind == ParamKind::Type
                         && let Some(shape) = arg.layout
-                        && let Some(carrier) = canonical_size_align_carrier_ty(shape.size, shape.align, ground)
+                        && let Some(carrier) = canonical_size_align_carrier_ty(shape.size, shape.align, ground, name)?
                     {
                         let rep_list = ground.intern_list(&[carrier]).map_err(|_| malformed("the ground table is full"))?;
                         return record_wf_rewrite(rep_list, poly_stats);
@@ -8756,7 +8767,7 @@ fn main() -> i32 {
         encode_instance(ptr_addr_key, u64_args, ground.view(), alloc, &mut ptr_u64_name).expect("ptr_u64 name");
 
         let shared: SharedLazyFrontHandle =
-            std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+            SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
         let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
 
         // Worker A: compiles `caller` BEFORE `ptr_addr`. Must NOT trigger `NeedPoly`,
@@ -9564,19 +9575,19 @@ pub extern "C" fn main() -> i32 {
         };
 
         let (direct_drops, direct_exit) = walk_drop_rows(SRC_DIRECT, "drop_direct_elide");
-        assert_eq!(
+        bstd::test::assert_eq!(
             direct_drops, 0,
             "direct drop_glue calls on 4 !needs_drop types must produce ZERO drop_glue Walk rows"
         );
-        assert_eq!(direct_exit, 10);
+        bstd::test::assert_eq!(direct_exit, 10);
 
         let (vtable_drops, vtable_exit) = walk_drop_rows(SRC_VTABLE, "drop_vtable_shared");
-        assert_eq!(
+        bstd::test::assert_eq!(
             vtable_drops, 2,
             "4 !needs_drop vtables + 1 Drop vtable must produce EXACTLY 2 drop_glue Walk rows (1 shared noop_drop_glue<()> + 1 TrackedDrop), not 5!"
         );
         // 1 + (2+4) + 3 + 5 + 10 + 10 (from TrackedDrop::drop) = 35
-        assert_eq!(vtable_exit, 35);
+        bstd::test::assert_eq!(vtable_exit, 35);
     }
 
     #[test]
@@ -9716,7 +9727,7 @@ pub extern "C" fn main() -> i32 {
         let tname_key = value_key("type_name_len");
 
         let shared: SharedLazyFrontHandle =
-            std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+            SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
         lazy.attach_shared(&shared);
@@ -9780,19 +9791,19 @@ pub extern "C" fn main() -> i32 {
         // - `id::<*const TagA>`, `id::<*const TagB>` merge -> 1 Walk row (`*const ()`)
         // - `id::<f64>` stays distinct -> 1 Walk row (`f64`)
         // Total `id` Walk rows = 3 (down from 6 concrete instantiations!).
-        assert_eq!(
+        bstd::test::assert_eq!(
             id_rows, 3,
             "id::<u64/i64/usize> + id::<*const A/B> + id::<f64> must collapse from 6 -> 3 Walk rows"
         );
         // - `metadata::<TagA/TagB/u32>` merge -> 1 Walk row (`()`)
         // - `metadata::<[u32]/[u64]/str>` merge -> 1 Walk row (`[u8]`)
         // Total `metadata` Walk rows = 2 (down from 6 concrete instantiations!).
-        assert_eq!(
+        bstd::test::assert_eq!(
             meta_rows, 2,
             "ptr::metadata across 3 thin + 3 slice/str types must collapse from 6 -> 2 Walk rows"
         );
         // - `type_name_len::<u64>` vs `type_name_len::<TagA>` MUST stay 2 distinct Walk rows!
-        assert_eq!(
+        bstd::test::assert_eq!(
             tname_rows, 2,
             "type_name::<T>() reflection functions MUST NOT merge across distinct types"
         );
@@ -9805,6 +9816,6 @@ pub extern "C" fn main() -> i32 {
         // End-to-end execution check: 10 + 20 + 30 + 4 + 3 + 2 + 4 + 1 = 74.
         let exit = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
             .unwrap_or_else(|e| panic!("run walk_poly_dedup: {e}"));
-        assert_eq!(exit, 74);
+        bstd::test::assert_eq!(exit, 74);
     }
 }

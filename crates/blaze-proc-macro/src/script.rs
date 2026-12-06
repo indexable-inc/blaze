@@ -1566,19 +1566,19 @@ fn append_nix_elf_interp_helper(binary: &Path, push_helper: &mut dyn FnMut(&str)
 /// required by OS confinement (Seatbelt / Landlock) to run a `#!/bin/sh` script such as
 /// `pinned-rustc-<sha256>.sh`.
 pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: &mut Vec<String>) {
-    let push_unique = |list: &mut Vec<String>, path: String| {
-        if !list.iter().any(|existing| existing == &path) {
-            list.push(path);
+    let push_unique = |list: &mut Vec<String>, path: &str| {
+        if !list.iter().any(|existing| existing == path) {
+            list.push(path.to_owned());
         }
     };
     if Path::new("/bin/sh").exists() {
-        push_unique(helpers, "/bin/sh".to_owned());
+        push_unique(helpers, "/bin/sh");
         if let Ok(real_sh) = fs::canonicalize("/bin/sh")
             && let Some(s) = real_sh.to_str()
         {
-            push_unique(helpers, s.to_owned());
+            push_unique(helpers, s);
             #[cfg(target_os = "linux")]
-            append_nix_elf_interp_helper(&real_sh, &mut |interp| push_unique(helpers, interp.to_owned()));
+            append_nix_elf_interp_helper(&real_sh, &mut |interp| push_unique(helpers, interp));
         }
     }
     #[cfg(target_os = "macos")]
@@ -1587,17 +1587,17 @@ pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: 
         // (`/bin/bash`, `/bin/dash`, or `/bin/zsh`) — matching `blaze-std` `process_tests.rs`.
         for shell in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
             if Path::new(shell).exists() {
-                push_unique(helpers, shell.to_owned());
+                push_unique(helpers, shell);
             }
         }
         if let Ok(selected) = fs::canonicalize("/private/var/select/sh")
             && selected.is_file()
             && let Some(s) = selected.to_str()
         {
-            push_unique(helpers, s.to_owned());
+            push_unique(helpers, s);
         }
         if Path::new("/private/var/select").is_dir() {
-            push_unique(read_dirs, "/private/var/select".to_owned());
+            push_unique(read_dirs, "/private/var/select");
         }
     }
     #[cfg(not(target_os = "macos"))]
