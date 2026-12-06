@@ -72,7 +72,7 @@
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it, and entered at world.ts the shader
 // module runs before `POOLS` exists.)
 import '../client/lib/hero/engine';
-import { cameraAxes } from '../client/lib/hero/engine';
+import { cameraAxes } from '../client/lib/hero/frames';
 import { DT, Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, arcY, askedScenes, groundAt, hidesFire, seenTurned } from '../client/lib/hero/behave';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { CELL, Grid, nearest, pathLength, within } from '../client/lib/hero/nav';

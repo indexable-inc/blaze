@@ -5,7 +5,8 @@
  */
 import { ROPE, type RopePlant, colliderDist, nearest } from './ivy';
 import { solidDist3 } from './body';
-import { Engine, type Frame, cameraAxes } from './engine';
+import { Engine, type Frame } from './engine';
+import { cameraAxes } from './frames';
 import { airSolids, groundHeight } from './flow';
 import { frameView } from './mount';
 import { buildModel } from './scene';

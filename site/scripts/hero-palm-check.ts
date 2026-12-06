@@ -8,8 +8,10 @@
  * Each seed prints its first palm and the crumb taken, then the seconds from `CRUMB.first` to that palm by the reason
  * the robot gives (`Robot.palmNo`, behave.ts `PalmNo`: busy, night, rain, fox, late, gap, tit, way), or `walk` (a
  * walk to a palm cut short, and the `CRUMB.retry` after it), or `held` (it would, and `Sim.direct` did not ask: a
- * beat of the works, say). Fails if a seed has no palm by `to`, or none before `soon` seconds on all but one, or
- * the crumb was not taken on any seed (the tit comes to every crumb it may: `Sim.palmTitBy`).
+ * beat of the works, say). Then when the crumb was taken, and on which palm: one the tit did not come to (the fox
+ * near, the tit off on its way) is held out again at the next chance (`Robot.spellOver`), and why it waited while
+ * each was out. Fails if a seed has no palm by `to`, or none before `soon` seconds on all but one, or the crumb
+ * was not taken by `to` on any seed (the tit comes to every crumb it may: `Sim.palmTitBy`).
  *
  * `--why <seed>`: that seed's first palm, the plan (`RobotSpell.plan`: where `Robot.palmAt` planned the crumb and when
  * the tit could come) beside what the tit's check sees every half second while it is out (`Sim.trustNo`, the palm as it
@@ -30,13 +32,14 @@ type Why = PalmNo | 'walk' | 'held';
 const SOON = 600;
 /** Why the tit had not taken the crumb, each half second it was out (`Sim.trustNo`; `none`: not refused, not yet asked or on its way). */
 type Wait = TrustNo | 'none';
-type Row = { seed: number; palm: number | null; taken: number | null; why: Partial<Record<Why, number>>; wait: Partial<Record<Wait, number>>; cut: number };
+type Row = { seed: number; palm: number | null; taken: number | null; tries: number; why: Partial<Record<Why, number>>; wait: Partial<Record<Wait, number>>; cut: number };
 
 function firstPalm(seed: number, to: number): Row {
 	layWorld();
 	const sim = new Sim(seed);
 	const r = sim.robot;
-	const row: Row = { seed, palm: null, taken: null, why: {}, wait: {}, cut: 0 };
+	const row: Row = { seed, palm: null, taken: null, tries: 0, why: {}, wait: {}, cut: 0 };
+	let last: unknown = null;
 	let walkFrom = -1;
 	let cutAt = Number.NEGATIVE_INFINITY;
 	let next = CRUMB.first;
@@ -44,6 +47,10 @@ function firstPalm(seed: number, to: number): Row {
 	while (sim.time < to) {
 		sim.step({ ...REST, weather: weatherAt(sim.time, { seed, origin: 0 }) });
 		const s = sim.robotSpell;
+		if (s?.kind === 'palm' && s !== last) {
+			last = s;
+			row.tries++;
+		}
 		if (row.palm === null) {
 			if (s?.kind === 'palm') row.palm = +sim.time.toFixed(1);
 			else if (r.spellComing && walkFrom < 0) walkFrom = sim.time;
@@ -65,7 +72,7 @@ function firstPalm(seed: number, to: number): Row {
 			const w: Wait = sim.trustNo ?? 'none';
 			row.wait[w] = (row.wait[w] ?? 0) + 0.5;
 		}
-		if (row.palm !== null && (row.taken !== null || sim.time > row.palm + 30)) break;
+		if (row.taken !== null) break;
 	}
 	return row;
 }
@@ -132,7 +139,8 @@ const rows = await Promise.all(
 for (const o of rows) {
 	const why = Object.entries(o.why).sort((x, y) => y[1] - x[1]).map(([k, n]) => `${k} ${n}s`).join(', ');
 	const wait = Object.entries(o.wait).sort((x, y) => y[1] - x[1]).map(([k, n]) => `${k} ${n}s`).join(', ');
-	console.log(`seed ${o.seed}: palm ${o.palm ?? 'none'}${o.palm === null ? '' : o.taken === null ? `, crumb not taken (the tit: ${wait || '-'})` : `, taken ${o.taken}`}; before it from ${CRUMB.first} s: ${why || '-'}${o.cut ? `; walks cut ${o.cut}` : ''}`);
+	const on = `${o.tries} palm${o.tries === 1 ? '' : 's'}${wait ? `, the tit waited: ${wait}` : ''}`;
+	console.log(`seed ${o.seed}: palm ${o.palm ?? 'none'}${o.palm === null ? '' : o.taken === null ? `, crumb not taken by ${to} s (${on})` : `, taken ${o.taken} (${on})`}; before it from ${CRUMB.first} s: ${why || '-'}${o.cut ? `; walks cut ${o.cut}` : ''}`);
 }
 const none = rows.filter((o) => o.palm === null).length;
 const soon = rows.filter((o) => o.palm !== null && o.palm < SOON).length;
