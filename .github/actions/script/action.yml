@@ -1,8 +1,8 @@
 # The repository's scripts (`scripts/src/bin/<name>.rs` for gate/lean, `scripts-release/src/bin/<name>.rs`
-# for release), job-scoped and built via fast default JIT with pinned v2 `blaze` (.github/blaze-cli-version)
+# for release), job-scoped and built via `blaze build --compile-all` with pinned v2 `blaze` (.github/blaze-cli-version)
 # and exposed as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. On self-hosted
 # runners (`ix-cpu-32`), persistent local NVMe caches both `~/.blaze/store` and `blaze-scripts`; on
-# hosted runners, `actions/blaze` restores `~/.blaze/store` and builds the JIT launcher in seconds
+# hosted runners, `actions/blaze` restores `~/.blaze/store` and compiles the JIT launcher upfront
 # (zero cargo, zero rustc, zero rustup, zero `--aot-experimental`).
 name: script
 description: the repository's job-scoped built scripts, from local NVMe (self-hosted) or Actions cache (hosted), or built with pinned v2 blaze
