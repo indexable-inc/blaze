@@ -80,15 +80,17 @@ const WALK_LIMITS: WalkLimits = WalkLimits {
 
 /// Maximum size of a single `.rs` source file read for formal verification (4 MiB, Rule 18).
 const MAX_SOURCE_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SOURCE_FILE_BYTES_U64: u64 = 4 * 1024 * 1024;
 
 /// Maximum passes for workspace `Layout` resolution during scoped verify discovery (Rule 18).
-const MOST_LAYOUT_PASSES: usize = 64;
+const MAX_MANIFEST_PASSES: usize = 64;
 
 /// Maximum stamp entries persisted in a `.blaze/answer` clean-verify receipt (Rule 18).
 const MAX_RECEIPT_ENTRIES: usize = 16_384;
 
 /// Maximum byte size accepted when reading a `.blaze/answer` clean-verify receipt (Rule 18).
 const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECEIPT_BYTES_U64: u64 = 2 * 1024 * 1024;
 
 /// Header line for `.blaze/answer` clean zero-obligation verification receipts.
 const VERIFY_RECEIPT_HEADER: &str = "verify-clean-v1";
@@ -3619,33 +3621,36 @@ fn prove_unsafe_blocks_in_fn<'a, 's>(
 /// mentioning `requires`/`ensures`/`is`) to skip full CST parsing in O(N) byte time.
 pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
     let bytes = source.as_bytes();
-    let len = bytes.len();
     let mut i = 0usize;
 
     let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
     let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
 
-    while i < len {
-        let b = bytes[i];
-
+    while let Some(&b) = bytes.get(i) {
         // 1. Line comment: `// ... \n`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' {
+                    break;
+                }
                 i += 1;
             }
             continue;
         }
 
         // 2. Nested block comment: `/* ... */`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            while depth > 0 {
+                let Some(&c) = bytes.get(i) else {
+                    break;
+                };
+                if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                } else if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -3658,24 +3663,24 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
         // 3. Raw string literal: `r#"..."#`, `r"..."`, `br#"..."#`, `cr#"..."#`
         let raw_prefix = if b == b'r' {
             Some(i + 1)
-        } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+        } else if (b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'r') {
             Some(i + 2)
         } else {
             None
         };
         if let Some(mut j) = raw_prefix {
             let mut hashes = 0usize;
-            while j < len && bytes[j] == b'#' {
+            while bytes.get(j) == Some(&b'#') {
                 hashes += 1;
                 j += 1;
             }
-            if j < len && bytes[j] == b'"' {
+            if bytes.get(j) == Some(&b'"') {
                 j += 1;
-                while j < len {
-                    if bytes[j] == b'"' {
+                while let Some(&c) = bytes.get(j) {
+                    if c == b'"' {
                         let mut k = j + 1;
                         let mut matched = 0usize;
-                        while matched < hashes && k < len && bytes[k] == b'#' {
+                        while matched < hashes && bytes.get(k) == Some(&b'#') {
                             matched += 1;
                             k += 1;
                         }
@@ -3694,12 +3699,12 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
         // 4. Normal string literal: `"..."`
         if b == b'"' {
             i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\' {
                     i = i.saturating_add(2);
                     continue;
                 }
-                if bytes[i] == b'"' {
+                if c == b'"' {
                     i += 1;
                     break;
                 }
@@ -3710,44 +3715,47 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
 
         // 5. Char literal (`'x'` or `'\x'`), avoiding Rust lifetimes (`'a`, `'static`)
         if b == b'\'' {
-            if i + 1 < len && bytes[i + 1] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\\') {
                 i += 2;
-                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    if bytes[i] == b'\\' {
+                while let Some(&c) = bytes.get(i) {
+                    if c == b'\'' || c == b'\n' {
+                        break;
+                    }
+                    if c == b'\\' {
                         i = i.saturating_add(2);
                     } else {
                         i += 1;
                     }
                 }
-                if i < len && bytes[i] == b'\'' {
+                if bytes.get(i) == Some(&b'\'') {
                     i += 1;
                 }
                 continue;
-            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
+            } else if bytes.get(i + 2) == Some(&b'\'') && bytes.get(i + 1) != Some(&b'\n') {
                 i += 3;
                 continue;
             }
         }
 
         // 6. Named return type: `-> (ident:` (for `-> (r: T where ...)`)
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
+        if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
             let mut j = i + 2;
-            while j < len && bytes[j].is_ascii_whitespace() {
+            while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                 j += 1;
             }
-            if j < len && bytes[j] == b'(' {
+            if bytes.get(j) == Some(&b'(') {
                 j += 1;
-                while j < len && bytes[j].is_ascii_whitespace() {
+                while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                     j += 1;
                 }
-                if j < len && is_ident_start(bytes[j]) {
-                    while j < len && is_ident_cont(bytes[j]) {
+                if bytes.get(j).is_some_and(|&c| is_ident_start(c)) {
+                    while bytes.get(j).is_some_and(|&c| is_ident_cont(c)) {
                         j += 1;
                     }
-                    while j < len && bytes[j].is_ascii_whitespace() {
+                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                         j += 1;
                     }
-                    if j < len && bytes[j] == b':' && (j + 1 >= len || bytes[j + 1] != b':') {
+                    if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
                         return true;
                     }
                 }
@@ -3760,10 +3768,10 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
         if is_ident_start(b) {
             let start = i;
             i += 1;
-            while i < len && is_ident_cont(bytes[i]) {
+            while bytes.get(i).is_some_and(|&c| is_ident_cont(c)) {
                 i += 1;
             }
-            let word = &bytes[start..i];
+            let word = bytes.get(start..i).unwrap_or_default();
             if matches!(
                 word,
                 b"blaze_verify" | b"ensures" | b"recommends" | b"decreases" | b"is"
@@ -3772,22 +3780,22 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
             }
             if word == b"blaze" {
                 let mut j = i;
-                while j < len && bytes[j].is_ascii_whitespace() {
+                while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                     j += 1;
                 }
-                if j + 1 < len && bytes[j] == b':' && bytes[j + 1] == b':' {
+                if bytes.get(j) == Some(&b':') && bytes.get(j + 1) == Some(&b':') {
                     j += 2;
-                    while j < len && bytes[j].is_ascii_whitespace() {
+                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                         j += 1;
                     }
-                    if j < len && is_ident_start(bytes[j]) {
+                    if bytes.get(j).is_some_and(|&c| is_ident_start(c)) {
                         let s2 = j;
                         j += 1;
-                        while j < len && is_ident_cont(bytes[j]) {
+                        while bytes.get(j).is_some_and(|&c| is_ident_cont(c)) {
                             j += 1;
                         }
                         if matches!(
-                            &bytes[s2..j],
+                            bytes.get(s2..j).unwrap_or_default(),
                             b"theorem"
                                 | b"synthesize"
                                 | b"proof"
@@ -5358,7 +5366,7 @@ fn should_skip_dir(name: &str) -> bool {
 }
 
 /// Policy when a single `.rs` source file exceeds [`MAX_SOURCE_FILE_BYTES`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SizeLimitPolicy {
     /// Explicit `blaze prove` / `blaze check --verify`: report the offending path and fail loudly.
     FailLoudly,
@@ -5368,7 +5376,7 @@ enum SizeLimitPolicy {
 }
 
 /// Telemetry counters from one verification pass (Rule 23: directly asserts fast-path hits).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VerifyScanStats {
     pub(crate) warm_cache_hit: bool,
     pub(crate) files_walked: usize,
@@ -5379,7 +5387,7 @@ pub(crate) struct VerifyScanStats {
 }
 
 /// Full outcome returned by [`run_verify_after_check_with_stats`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VerifyCheckOutcome {
     pub(crate) status: Status,
     pub(crate) stats: VerifyScanStats,
@@ -5503,19 +5511,21 @@ fn stream_verify_source_file<'f>(
     reports: &mut AVec<'static, ObligationReport<'static>>,
 ) -> Result<(), CliError> {
     stats.files_walked += 1;
-    let max_bytes_u64 = u64::try_from(MAX_SOURCE_FILE_BYTES).unwrap_or(u64::MAX);
     let stat_meta = dir.stat(cx, path)?;
     if let Some(meta) = stat_meta {
-        if meta.len > max_bytes_u64 {
+        if meta.len > MAX_SOURCE_FILE_BYTES_U64 {
             match size_policy {
                 SizeLimitPolicy::FailLoudly => {
-                    err.line(
-                        cx,
-                        format_args!(
-                            "error: `{display}` ({} bytes) exceeds `blaze prove` single-file limit ({MAX_SOURCE_FILE_BYTES} bytes)",
-                            meta.len
-                        ),
-                    )?;
+                    use blaze_text::Writes as _;
+                    let mut msg = OwnString::new_in(frame);
+                    msg.str("error: `")
+                        .str(display)
+                        .str("` (")
+                        .int(meta.len)
+                        .str(" bytes) exceeds `blaze prove` single-file limit (")
+                        .int(MAX_SOURCE_FILE_BYTES)
+                        .str(" bytes)\n");
+                    err.write_all(cx, msg.as_bytes())?;
                     return Err(CliError::Text {
                         what: "source file exceeds `blaze prove` single-file size limit",
                     });
@@ -5544,12 +5554,16 @@ fn stream_verify_source_file<'f>(
     if len > MAX_SOURCE_FILE_BYTES {
         match size_policy {
             SizeLimitPolicy::FailLoudly => {
-                err.line(
-                    cx,
-                    format_args!(
-                        "error: `{display}` ({len} bytes) exceeds `blaze prove` single-file limit ({MAX_SOURCE_FILE_BYTES} bytes)"
-                    ),
-                )?;
+                use blaze_text::Writes as _;
+                let mut msg = OwnString::new_in(frame);
+                msg.str("error: `")
+                    .str(display)
+                    .str("` (")
+                    .int(len)
+                    .str(" bytes) exceeds `blaze prove` single-file limit (")
+                    .int(MAX_SOURCE_FILE_BYTES)
+                    .str(" bytes)\n");
+                err.write_all(cx, msg.as_bytes())?;
                 return Err(CliError::Text {
                     what: "source file exceeds `blaze prove` single-file size limit",
                 });
@@ -5608,11 +5622,15 @@ fn stream_verify_walk<'f>(
             rec.record_path(cx, dir, start, true, frame);
         }
     } else if let Some(rec) = receipt.as_deref_mut() {
-        if let Ok(manifest_path) = Path::new("Cargo.toml")
-            && let Ok(Some(meta)) = dir.stat(cx, &manifest_path)
-            && !meta.dir
-        {
-            rec.record_meta("Cargo.toml", false, meta.stamp, frame);
+        match Path::new("Cargo.toml") {
+            Ok(manifest_path) => match dir.stat(cx, &manifest_path) {
+                Ok(Some(meta)) if !meta.dir => {
+                    rec.record_meta("Cargo.toml", false, meta.stamp, frame);
+                }
+                Ok(_) => {}
+                Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+            },
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
         }
     }
 
@@ -5888,7 +5906,21 @@ fn read_manifest_pkg_name<'f>(
     });
     match parsed {
         Ok(res) => res,
-        Err(_) => Ok(None),
+        Err(e) => {
+            bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+            Ok(None)
+        }
+    }
+}
+
+/// Resolves a manifest table index from `units.manifests` without unchecked casts or silent drops.
+fn manifest_str<'a>(units: &'a LayoutUnits<'a>, id: u32) -> &'a str {
+    match usize::try_from(id) {
+        Ok(idx) => units.manifests.get(idx).map(|s| s.as_str()).unwrap_or(""),
+        Err(e) => {
+            bstd::error::ignored(e, VerifyIgnore::ManifestIndexOverflow);
+            ""
+        }
     }
 }
 
@@ -5901,11 +5933,14 @@ fn with_verify_layout<'f, T>(
     frame: &'f Frame,
     select: impl FnOnce(&LayoutUnits<'_>) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
-    let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
     let erased = Erased::new(frame);
-    let mut layout = Layout::new(start, erased.handle()).map_err(|e| refused(&e))?;
-    for _ in 0..MOST_LAYOUT_PASSES {
-        let needs = match layout.pass().map_err(|e| refused(&e))? {
+    let mut layout =
+        Layout::new(start, erased.handle()).map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?;
+    for _ in 0..MAX_MANIFEST_PASSES {
+        let needs = match layout
+            .pass()
+            .map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?
+        {
             LayoutPass::Need(needs) => needs,
             LayoutPass::Done(units) => return select(&units),
         };
@@ -5923,7 +5958,9 @@ fn with_verify_layout<'f, T>(
                         Err(e) if e.kind == FsKind::NotFound => None,
                         Err(e) => return Err(CliError::Fs(e)),
                     };
-                    layout.manifest(path.as_str(), text).map_err(|e| refused(&e))?;
+                    layout
+                        .manifest(path.as_str(), text)
+                        .map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?;
                 }
                 LayoutNeed::Listing(dir) => {
                     let listing = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
@@ -6078,11 +6115,7 @@ fn resolve_check_verify_scope<'a, 'f>(
             with_verify_layout(cx, &root, ws_start, frame, |units| {
                 for &pkg in unresolved.as_slice() {
                     if let Some(member) = units.members.iter().find(|m| m.name.as_str() == pkg) {
-                        let m_manifest = units
-                            .manifests
-                            .get(usize::try_from(member.manifest.0).unwrap_or(usize::MAX))
-                            .map(|s| s.as_str())
-                            .unwrap_or("");
+                        let m_manifest = manifest_str(units, member.manifest.0);
                         let m_dir = parent_rel(m_manifest);
                         if m_dir == ws_start {
                             selected_root_pkg = true;
@@ -6092,11 +6125,7 @@ fn resolve_check_verify_scope<'a, 'f>(
                 }
                 if selected_root_pkg && root_has_workspace {
                     for member in units.members.iter() {
-                        let m_manifest = units
-                            .manifests
-                            .get(usize::try_from(member.manifest.0).unwrap_or(usize::MAX))
-                            .map(|s| s.as_str())
-                            .unwrap_or("");
+                        let m_manifest = manifest_str(units, member.manifest.0);
                         let m_dir = parent_rel(m_manifest);
                         if !m_dir.is_empty() && m_dir != ws_start {
                             excluded_dirs.push(frame.alloc_str(m_dir));
@@ -6133,22 +6162,22 @@ fn resolve_check_verify_scope<'a, 'f>(
 
     // Case 2: No `-p`, invoked on or inside a workspace member directory.
     if !located.member.is_empty() {
-        let mut target_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::with_capacity_in(1, frame);
-        target_dirs.push(located.member);
+        let mut member_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::with_capacity_in(1, frame);
+        member_dirs.push(located.member);
         return Ok(ResolvedVerifyScope::Workspace {
             root,
             manifest_rel,
-            target_dirs,
+            target_dirs: member_dirs,
             excluded_dirs: OwnVec::new_in(frame),
         });
     }
 
     // Case 3: No `-p`, invoked at the workspace/package root.
-    let mut target_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
+    let mut root_target_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
     let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
     let mut is_workspace = false;
     let mut all_literal_no_exclude = false;
-    let mut literal_members: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
+    let mut root_literal_members: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
     let mut has_root_pkg = false;
     if root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes).is_ok()
         && let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice())
@@ -6166,12 +6195,12 @@ fn resolve_check_verify_scope<'a, 'f>(
                                 any_glob = true;
                             } else {
                                 let joined = join_rel(ws_start, raw_m, frame);
-                                literal_members.push(&*frame.alloc_str(joined.as_str()));
+                                root_literal_members.push(&*frame.alloc_str(joined.as_str()));
                             }
                         }
                     }
                 }
-                all_literal_no_exclude = !any_glob && !has_exclude && !literal_members.is_empty();
+                all_literal_no_exclude = !any_glob && !has_exclude && !root_literal_members.is_empty();
             }
             Ok::<(), CliError>(())
         })
@@ -6181,35 +6210,31 @@ fn resolve_check_verify_scope<'a, 'f>(
 
     if is_workspace {
         if all_literal_no_exclude && !has_root_pkg {
-            for &m_dir in literal_members.as_slice() {
-                target_dirs.push(m_dir);
+            for &m_dir in root_literal_members.as_slice() {
+                root_target_dirs.push(m_dir);
             }
         } else {
             with_verify_layout(cx, &root, ws_start, frame, |units| {
                 for member in units.members.iter() {
-                    let m_manifest = units
-                        .manifests
-                        .get(usize::try_from(member.manifest.0).unwrap_or(usize::MAX))
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
-                    target_dirs.push(frame.alloc_str(parent_rel(m_manifest)));
+                    let m_manifest = manifest_str(units, member.manifest.0);
+                    root_target_dirs.push(frame.alloc_str(parent_rel(m_manifest)));
                 }
                 Ok(())
             })?;
         }
-        target_dirs.sort_unstable();
-        target_dirs.dedup();
+        root_target_dirs.sort_unstable();
+        root_target_dirs.dedup();
     } else {
-        target_dirs.push(frame.alloc_str(ws_start));
+        root_target_dirs.push(frame.alloc_str(ws_start));
     }
 
-    if target_dirs.is_empty() {
+    if root_target_dirs.is_empty() {
         return Ok(ResolvedVerifyScope::Skip);
     }
     Ok(ResolvedVerifyScope::Workspace {
         root,
         manifest_rel,
-        target_dirs,
+        target_dirs: root_target_dirs,
         excluded_dirs: OwnVec::new_in(frame),
     })
 }
@@ -6282,9 +6307,8 @@ fn verify_clean_receipt_valid(
     let Ok(answer_path) = Path::new(crate::clean::CheckoutEntry::Answer.path()) else {
         return false;
     };
-    let max_u64 = u64::try_from(MAX_RECEIPT_BYTES).unwrap_or(u64::MAX);
     match root.stat(cx, &answer_path) {
-        Ok(Some(meta)) if !meta.dir && meta.len > 0 && meta.len <= max_u64 => {}
+        Ok(Some(meta)) if !meta.dir && meta.len > 0 && meta.len <= MAX_RECEIPT_BYTES_U64 => {}
         _ => return false,
     }
     let mut raw = Bytes::new_in(frame, "verify clean receipt");
@@ -6377,6 +6401,8 @@ fn verify_clean_receipt_valid(
 enum VerifyIgnore {
     /// Fast manifest probe failed to parse; falls through to canonical `blaze_manifest::Layout`.
     FastManifestProbeFallback,
+    /// Manifest index did not fit `usize` (only possible on 16-bit targets).
+    ManifestIndexOverflow,
     /// Clean-verify cache receipt write or invalidation is purely an optimization; failure leaves
     /// verification sound (next run simply re-verifies).
     ReceiptCacheBestEffort,
@@ -6388,14 +6414,17 @@ impl bstd::error::Why for VerifyIgnore {
             VerifyIgnore::FastManifestProbeFallback => {
                 "fast-manifest-probe-fallback: falls through to canonical blaze_manifest::Layout"
             }
+            VerifyIgnore::ManifestIndexOverflow => {
+                "manifest-index-overflow: u32 manifest index could not fit usize"
+            }
             VerifyIgnore::ReceiptCacheBestEffort => {
-                "receipt-cache-best-effort: .blaze/answer is a warm-skip cache; IO refusal simply re-verifies next run"
+                "receipt-cache-best-effort: verify clean receipt is a warm-skip cache; IO refusal simply re-verifies next run"
             }
         }
     }
 }
 
-/// Persists a clean zero-obligation verification receipt to `.blaze/answer` under `root`.
+/// Persists a clean zero-obligation verification receipt under `root`.
 fn write_clean_verify_receipt(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -6417,21 +6446,23 @@ fn write_clean_verify_receipt(
     body.push_str(scope_hex);
     body.push('\n');
     for entry in collector.entries.as_slice() {
+        use blaze_text::Writes as _;
         let tag = if entry.is_dir { 'D' } else { 'F' };
         let s = entry.stamp;
-        if let Err(e) = writeln!(
-            body,
-            "{tag}\t{}\t{}\t{}\t{}\t{}\t{}",
-            s.len,
-            s.modified_ns,
-            s.changed_ns,
-            s.ino,
-            s.dev,
-            entry.rel_path.as_str()
-        ) {
-            bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
-            return;
-        }
+        body.char(tag)
+            .char('\t')
+            .int(s.len)
+            .char('\t')
+            .int(s.modified_ns)
+            .char('\t')
+            .int(s.changed_ns)
+            .char('\t')
+            .int(s.ino)
+            .char('\t')
+            .int(s.dev)
+            .char('\t')
+            .str(entry.rel_path.as_str())
+            .char('\n');
     }
     if body.len() > MAX_RECEIPT_BYTES {
         remove_clean_verify_receipt(cx, root);
@@ -6446,16 +6477,19 @@ fn write_clean_verify_receipt(
     }
 }
 
-/// Removes any cached clean-verify receipt at `.blaze/answer` under `root`.
+/// Removes any cached clean-verify receipt under `root`.
 fn remove_clean_verify_receipt(cx: &Cx, root: &Dir<ReadWrite>) {
-    if let Ok(answer_path) = Path::new(crate::clean::CheckoutEntry::Answer.path())
-        && let Err(e) = root.remove(cx, &answer_path, Durable::No)
-    {
-        bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
+    match Path::new(crate::clean::CheckoutEntry::Answer.path()) {
+        Ok(answer_path) => {
+            if let Err(e) = root.remove(cx, &answer_path, Durable::No) {
+                bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
+            }
+        }
+        Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
     }
 }
 
-/// Invalidates the `.blaze/answer` clean-verify receipt for the checkout targeted by `dir` and
+/// Invalidates the clean-verify receipt for the checkout targeted by `dir` and
 /// `manifest_path` (called when `blaze check --no-verify` runs so a subsequent default
 /// `blaze check` will never trust a pre-edit clean receipt).
 pub(crate) fn invalidate_check_verify_cache(
@@ -6475,10 +6509,12 @@ pub(crate) fn invalidate_check_verify_cache(
         return;
     }
     let frame = cx.frame();
-    if let Ok(checkout) = crate::checkout::checkout(dir, frame)
-        && let Ok(located) = crate::run_package::locate_with_manifest(cx, fs, &checkout, manifest_path, frame)
-    {
-        remove_clean_verify_receipt(cx, &located.root);
+    match crate::checkout::checkout(dir, frame) {
+        Ok(checkout) => match crate::run_package::locate_with_manifest(cx, fs, &checkout, manifest_path, frame) {
+            Ok(located) => remove_clean_verify_receipt(cx, &located.root),
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+        },
+        Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
     }
 }
 
@@ -7260,16 +7296,18 @@ pub(crate) fn run_verify_after_check_with_stats(
             let mut scratch = Bytes::new_in(frame, "blaze prove source");
             let mut collector = ReceiptCollector::new(frame);
             // Pin the workspace manifest so edits to `[workspace].members` always bust the receipt.
-            if let Ok(mp) = Path::new(manifest_rel) {
-                collector.record_path(&cx, &root, &mp, false, frame);
+            match Path::new(manifest_rel) {
+                Ok(mp) => collector.record_path(&cx, &root, &mp, false, frame),
+                Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
             }
             for &target_dir in target_dirs.as_slice() {
                 if !target_dir.is_empty() {
                     let pkg_manifest = join_rel(target_dir, "Cargo.toml", frame);
-                    if pkg_manifest.as_str() != manifest_rel
-                        && let Ok(mp) = Path::new(pkg_manifest.as_str())
-                    {
-                        collector.record_path(&cx, &root, &mp, false, frame);
+                    if pkg_manifest.as_str() != manifest_rel {
+                        match Path::new(pkg_manifest.as_str()) {
+                            Ok(mp) => collector.record_path(&cx, &root, &mp, false, frame),
+                            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+                        }
                     }
                 }
                 if target_dir.is_empty() {
@@ -7321,13 +7359,14 @@ pub(crate) fn run_verify_after_check_with_stats(
     scan_stats.obligations = reports.len();
     if reports.is_empty() {
         if stats && scan_stats.skipped_oversized > 0 {
-            err.line(
-                &cx,
-                format_args!(
-                    "prove stats: 0 obligations ({} oversized source file(s) > {MAX_SOURCE_FILE_BYTES} bytes skipped; pass `--verify` to enforce limit)",
-                    scan_stats.skipped_oversized
-                ),
-            )?;
+            use blaze_text::Writes as _;
+            let mut msg = OwnString::new_in(frame);
+            msg.str("prove stats: 0 obligations (")
+                .int(scan_stats.skipped_oversized)
+                .str(" oversized source file(s) > ")
+                .int(MAX_SOURCE_FILE_BYTES)
+                .str(" bytes skipped; pass `--verify` to enforce limit)\n");
+            err.write_all(&cx, msg.as_bytes())?;
         }
         return Ok(VerifyCheckOutcome {
             status: Status::OK,
@@ -8275,12 +8314,12 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             heap,
         )
         .expect("pkg_a verify must succeed");
-        assert_eq!(ok_a.status, Status::OK);
+        bstd::test::assert_eq!(ok_a.status, Status::OK);
         assert!(!ok_a.stats.warm_cache_hit, "first cold run must not hit warm cache");
-        assert_eq!(ok_a.stats.files_walked, 1, "must walk ONLY pkg_a's single .rs file");
-        assert_eq!(ok_a.stats.files_read, 1, "must read ONLY pkg_a's single .rs file");
-        assert_eq!(ok_a.stats.files_parsed, 0, "pre-filter must skip CST parse for plain Rust");
-        assert_eq!(ok_a.stats.obligations, 0);
+        bstd::test::assert_eq!(ok_a.stats.files_walked, 1, "must walk ONLY pkg_a's single .rs file");
+        bstd::test::assert_eq!(ok_a.stats.files_read, 1, "must read ONLY pkg_a's single .rs file");
+        bstd::test::assert_eq!(ok_a.stats.files_parsed, 0, "pre-filter must skip CST parse for plain Rust");
+        bstd::test::assert_eq!(ok_a.stats.obligations, 0);
 
         // 2. Selecting `-p pkg_b` with explicit `--verify` MUST fail loudly on the oversized file.
         let err_b = run_verify_after_check_with_stats(
@@ -8304,7 +8343,7 @@ pub fn ordinary(x: u32) -> (u32, u32) {
                     what: "source file exceeds `blaze prove` single-file size limit"
                 })
             ),
-            "explicit --verify on oversized pkg_b must fail loudly, got {err_b:?}"
+            "explicit --verify on oversized pkg_b must fail loudly"
         );
 
         // 3. Default auto-verify on `-p pkg_b` (without `--verify`) skips the oversized file cleanly.
@@ -8323,9 +8362,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             heap,
         )
         .expect("default auto-verify must not crash on oversized generated file");
-        assert_eq!(skip_b.status, Status::OK);
-        assert_eq!(skip_b.stats.skipped_oversized, 1);
-        assert_eq!(skip_b.stats.files_read, 0, "oversized file must be caught via stat before read");
+        bstd::test::assert_eq!(skip_b.status, Status::OK);
+        bstd::test::assert_eq!(skip_b.stats.skipped_oversized, 1);
+        bstd::test::assert_eq!(skip_b.stats.files_read, 0, "oversized file must be caught via stat before read");
 
         // 4. Negative soundness control: selecting `-p pkg_bad` MUST catch the failing contract.
         let bad = run_verify_after_check_with_stats(
@@ -8343,9 +8382,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             heap,
         )
         .expect("pkg_bad verify must return Status(1) rather than IO error");
-        assert_eq!(bad.status, Status(1), "refuted contract in selected package must exit 1");
-        assert_eq!(bad.stats.obligations, 1);
-        assert_eq!(bad.stats.files_parsed, 1);
+        bstd::test::assert_eq!(bad.status, Status(1), "refuted contract in selected package must exit 1");
+        bstd::test::assert_eq!(bad.stats.obligations, 1);
+        bstd::test::assert_eq!(bad.stats.files_parsed, 1);
     }
 
     #[test]
@@ -8391,10 +8430,10 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             heap,
         )
         .expect("cold run");
-        assert_eq!(cold.status, Status::OK);
+        bstd::test::assert_eq!(cold.status, Status::OK);
         assert!(!cold.stats.warm_cache_hit);
-        assert_eq!(cold.stats.files_read, 1);
-        assert_eq!(cold.stats.files_parsed, 0);
+        bstd::test::assert_eq!(cold.stats.files_read, 1);
+        bstd::test::assert_eq!(cold.stats.files_parsed, 0);
 
         // Simulate `engine_check` certifying on the subsequent warm no-op run.
         root.publish(
@@ -8421,11 +8460,11 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             heap,
         )
         .expect("warm no-op run");
-        assert_eq!(warm.status, Status::OK);
+        bstd::test::assert_eq!(warm.status, Status::OK);
         assert!(warm.stats.warm_cache_hit, "warm no-op MUST hit clean receipt fast path");
-        assert_eq!(warm.stats.files_walked, 0, "warm no-op must walk 0 files");
-        assert_eq!(warm.stats.files_read, 0, "warm no-op must read 0 files");
-        assert_eq!(warm.stats.files_parsed, 0, "warm no-op must parse 0 files");
+        bstd::test::assert_eq!(warm.stats.files_walked, 0, "warm no-op must walk 0 files");
+        bstd::test::assert_eq!(warm.stats.files_read, 0, "warm no-op must read 0 files");
+        bstd::test::assert_eq!(warm.stats.files_parsed, 0, "warm no-op must parse 0 files");
 
         // 3. Explicit `--verify` MUST bypass the warm skip and re-scan the package.
         let forced = run_verify_after_check_with_stats(
@@ -8443,9 +8482,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             heap,
         )
         .expect("explicit --verify run");
-        assert_eq!(forced.status, Status::OK);
+        bstd::test::assert_eq!(forced.status, Status::OK);
         assert!(!forced.stats.warm_cache_hit, "explicit --verify must never skip");
-        assert_eq!(forced.stats.files_read, 1);
+        bstd::test::assert_eq!(forced.stats.files_read, 1);
 
         // 4. `--no-verify` invalidation clears the clean receipt so the next run re-verifies.
         invalidate_check_verify_cache(&cx, &fs, None, None);
@@ -8464,9 +8503,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             heap,
         )
         .expect("post-invalidation run");
-        assert_eq!(after_inval.status, Status::OK);
+        bstd::test::assert_eq!(after_inval.status, Status::OK);
         assert!(!after_inval.stats.warm_cache_hit, "invalidated receipt must miss");
-        assert_eq!(after_inval.stats.files_read, 1);
+        bstd::test::assert_eq!(after_inval.stats.files_read, 1);
 
         // 5. Soundness control: edit `pkg_a/src/lib.rs` to add a failing contract EVEN WHILE
         //    `.blaze/profile.txt` still claims `certificate stood:` (simulating an out-of-band
@@ -8496,8 +8535,8 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         )
         .expect("edited failing contract run");
         assert!(!caught.stats.warm_cache_hit, "edited file stamp must invalidate receipt");
-        assert_eq!(caught.status, Status(1), "refuted contract after edit must exit 1");
-        assert_eq!(caught.stats.obligations, 1);
+        bstd::test::assert_eq!(caught.status, Status(1), "refuted contract after edit must exit 1");
+        bstd::test::assert_eq!(caught.stats.obligations, 1);
 
         // 6. Repeat run with failing contract STILL present and certified profile STILL present:
         //    receipt was cleared on failure, so it MUST STILL exit 1 (zero soundness hole!).
@@ -8517,6 +8556,6 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         )
         .expect("repeat failing contract run");
         assert!(!repeat_bad.stats.warm_cache_hit);
-        assert_eq!(repeat_bad.status, Status(1), "repeat run with failing contract must still exit 1");
+        bstd::test::assert_eq!(repeat_bad.status, Status(1), "repeat run with failing contract must still exit 1");
     }
 }

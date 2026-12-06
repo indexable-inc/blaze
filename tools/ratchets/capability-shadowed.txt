@@ -20,7 +20,7 @@ blaze-core	1
 blaze-data	1
 blaze-deflate	1
 blaze-emit	9
-blaze-engine	9
+blaze-engine	7
 blaze-expand	7
 blaze-export	1
 blaze-fetch	1
