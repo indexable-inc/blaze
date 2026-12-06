@@ -3942,7 +3942,7 @@ mod tests {
         assert_eq!(super::checking_target(&flags, None, &frame).as_str(), r".\hello");
 
         let mut world = bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL);
-        world.env = std::vec![("PWD".into(), r"C:\Users\runneradmin\hello\".into())];
+        world.env = vec![("PWD".into(), r"C:\Users\runneradmin\hello\".into())];
         let io = bstd::io::Io::simulated(world);
         let env = io.env();
         let empty = crate::Flags::empty();

@@ -132,7 +132,7 @@ blaze-pg	16	2	33	82	57
 blaze-pins	0	0	3	1	0
 blaze-pqc	10	25	30	13	115
 blaze-preview	0	0	13	14	1
-blaze-proc-macro	49	6	171	1272	201
+blaze-proc-macro	49	6	171	1245	201
 blaze-producers	1	0	4	13	4
 blaze-project	1	0	9	3	4
 blaze-project-ruby	0	0	5	0	0
@@ -155,7 +155,7 @@ blaze-sh	1	0	66	102	29
 blaze-shell	6	0	102	612	22
 blaze-shell-config	0	0	5	0	0
 blaze-silicon	2	1	22	46	14
-blaze-sim	21	2	101	141	90
+blaze-sim	21	2	101	140	90
 blaze-site	0	0	34	21	2
 blaze-sniff	0	0	3	1	2
 blaze-solve	2	0	163	61	6

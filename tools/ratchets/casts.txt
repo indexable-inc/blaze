@@ -88,7 +88,7 @@ blaze-leb128	16
 blaze-lex	4
 blaze-lint	269
 blaze-lint-defs	26
-blaze-lir	1419
+blaze-lir	1416
 blaze-lower	325
 blaze-machine	17
 blaze-manifest	5
@@ -100,7 +100,7 @@ blaze-own	262
 blaze-pbr	64
 blaze-phf	26
 blaze-preview	2
-blaze-proc-macro	195
+blaze-proc-macro	193
 blaze-producers	3
 blaze-project	6
 blaze-project-ruby	5

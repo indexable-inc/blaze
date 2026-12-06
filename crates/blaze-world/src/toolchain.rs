@@ -415,21 +415,18 @@ mod std_script_cfg_tests {
 
     #[test]
     fn windows_toolchain_opens_std_with_script_cfg() {
-        use std::string::String as StdString;
-        use std::vec::Vec as StdVec;
-
-        struct MemShelf(StdVec<(StdString, StdVec<u8>)>);
-        impl blaze_toolchain::Shelf for MemShelf {
+        struct MemShelf<'a, S, B>(&'a [(S, B)]);
+        impl<'a, S: AsRef<str>, B: AsRef<[u8]>> blaze_toolchain::Shelf for MemShelf<'a, S, B> {
             type Error = &'static str;
-            type Bytes = StdVec<u8>;
+            type Bytes = &'a [u8];
             fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
                 blaze_toolchain::shelf::ShelfAt::Elsewhere
             }
             fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
-                Ok(self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.len() as u64))
+                Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref().len() as u64))
             }
             fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
-                self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()).ok_or("missing")
+                self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
             }
         }
 
@@ -442,7 +439,7 @@ mod std_script_cfg_tests {
         ];
         let heap = blaze_own::testing::heap();
         let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
-        let mut shelf = MemShelf(files);
+        let mut shelf = MemShelf(&files);
         let bump = blaze_own::testing::bump();
         let tc = super::Toolchain::open(
             &mut shelf,

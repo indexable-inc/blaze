@@ -1039,8 +1039,7 @@ fn report_not_a_function(
     again: &Ended,
 ) -> String {
     let mut tape_text = blaze_own::String::new_in(Root::default());
-    #[expect(clippy::let_underscore_must_use, reason = "writing to `blaze_own::String` cannot fail")]
-    let _ = text::write_tape(&mut tape_text, tape);
+    text::write_tape_in(&mut tape_text, tape);
     let tape = tape_text.as_str();
     let found = match seed {
         Some(seed) => format!(" {}", as_found(seed)),
@@ -1075,8 +1074,7 @@ fn report_failed(failed: &Failed, place: &str) -> String {
     let mut values = blaze_own::Vec::new_in(Root::default());
     failed.least.values_in(&mut values);
     let mut tape_text = blaze_own::String::new_in(Root::default());
-    #[expect(clippy::let_underscore_must_use, reason = "writing to `blaze_own::String` cannot fail")]
-    let _ = text::write_tape(&mut tape_text, &values);
+    text::write_tape_in(&mut tape_text, &values);
     let tape = tape_text.as_str();
     let mut out = failed_what(failed, place);
     failed_tape(&mut out, failed, tape);

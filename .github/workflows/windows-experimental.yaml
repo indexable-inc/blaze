@@ -157,7 +157,8 @@ jobs:
         timeout-minutes: 20
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-cli --bin blaze --bin blaze-fact-shim
+          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-cli --bin blaze
+          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-fact-shim --bin blaze-fact-shim
           cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-launcher --bin blaze-launcher
 
           $smokeId = [System.Guid]::NewGuid().ToString('N')

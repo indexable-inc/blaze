@@ -131,7 +131,7 @@ blaze-sh	14	0	0	6	0	0	0	0	0	0
 blaze-sha1	2	0	0	5	0	0	0	0	0	0
 blaze-sha256	7	0	0	10	0	0	0	0	0	0
 blaze-shell	42	0	0	28	12	23	2	3	0	0
-blaze-sim	21	0	0	139	0	0	0	0	0	0
+blaze-sim	21	0	0	135	0	0	0	0	0	0
 blaze-sniff	6	0	0	4	0	0	0	0	0	0
 blaze-solve	1	0	0	0	0	0	0	1	0	0
 blaze-sort	4	0	0	16	0	0	0	0	0	0

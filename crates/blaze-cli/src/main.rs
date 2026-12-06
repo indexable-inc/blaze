@@ -3948,7 +3948,7 @@ mod tests {
         assert!(show_windows_banner("test"));
 
         let mut world = SimWorld::new(1, Limits::USUAL);
-        world.env = std::vec![
+        world.env = vec![
             ("HOME".into(), "".into()),
             ("USERPROFILE".into(), r"C:\Users\runneradmin".into()),
         ];
