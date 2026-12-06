@@ -543,9 +543,12 @@ pub unsafe fn unmap_view(base: NonNull<c_void>) -> Result<(), WinError> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn create_pagefile_mapping(bytes: usize, protect: Protect) -> Result<Handle, WinError> {
-    let size = bytes as u64;
-    let hi = (size >> 32) as u32;
-    let lo = size as u32;
+    let Ok(size) = u64::try_from(bytes) else {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    };
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = size.to_le_bytes();
+    let lo = u32::from_le_bytes([b0, b1, b2, b3]);
+    let hi = u32::from_le_bytes([b4, b5, b6, b7]);
     // SAFETY: `Handle::INVALID` creates an unnamed pagefile-backed section of `bytes` length.
     let mapping = unsafe {
         CreateFileMappingW(Handle::INVALID, core::ptr::null(), protect.bits() | SEC_COMMIT, hi, lo, core::ptr::null())
@@ -562,10 +565,13 @@ pub fn map_view_with_access(
     offset: u64,
     bytes: usize,
 ) -> Result<NonNull<c_void>, WinError> {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = offset.to_le_bytes();
+    let lo = u32::from_le_bytes([b0, b1, b2, b3]);
+    let hi = u32::from_le_bytes([b4, b5, b6, b7]);
     // SAFETY: `MapViewOfFile` creates a fresh view at an OS-chosen address; invalid handles or
     // misaligned offsets return null with `GetLastError` set.
     let view = unsafe {
-        MapViewOfFile(mapping, access, (offset >> 32) as u32, offset as u32, bytes)
+        MapViewOfFile(mapping, access, hi, lo, bytes)
     };
     NonNull::new(view.Value).ok_or_else(WinError::last)
 }

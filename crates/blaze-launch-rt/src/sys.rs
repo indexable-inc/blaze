@@ -1102,27 +1102,44 @@ impl Code {
         };
         use blaze_sys::windows::system::get_system_info;
 
-        struct SectionGuard(Option<Handle>);
-        impl Drop for SectionGuard {
-            fn drop(&mut self) {
-                if let Some(h) = self.0.take() {
-                    // SAFETY: `h` was created in `map_with_data` and not yet disarmed.
-                    let _ = unsafe { close_handle(h) };
-                }
+        struct SectionGuard(Handle);
+        impl SectionGuard {
+            fn into_inner(self) -> Handle {
+                let handle = self.0;
+                core::mem::forget(self);
+                handle
             }
         }
-        struct ViewGuard(Option<NonNull<core::ffi::c_void>>);
+        impl Drop for SectionGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created in `map_with_data` and not yet disarmed.
+                let _closed = unsafe { close_handle(self.0) };
+            }
+        }
+        struct ViewGuard(NonNull<core::ffi::c_void>);
+        impl ViewGuard {
+            fn into_inner(self) -> NonNull<core::ffi::c_void> {
+                let base = self.0;
+                core::mem::forget(self);
+                base
+            }
+        }
         impl Drop for ViewGuard {
             fn drop(&mut self) {
-                if let Some(base) = self.0.take() {
-                    // SAFETY: `base` was mapped in `map_with_data` and never exposed.
-                    let _ = unsafe { unmap_view(base) };
-                }
+                // SAFETY: `self.0` was mapped in `map_with_data` and never exposed.
+                let _unmapped = unsafe { unmap_view(self.0) };
             }
         }
 
         let whole = Code::layout(len, data)?;
-        let gran = (get_system_info().dwAllocationGranularity as usize).max(1);
+        let gran = usize::try_from(get_system_info().dwAllocationGranularity)
+            .map_err(|_err| SysError {
+                call: "GetSystemInfo(dwAllocationGranularity)",
+                errno: Errno::Inval.raw().into(),
+                at: 0,
+                len: whole,
+            })?
+            .max(1);
         let use_placeholder = data > 0 && len % gran == 0 && whole % gran == 0;
         let section_len = if data == 0 || use_placeholder { len } else { whole };
 
@@ -1135,7 +1152,7 @@ impl Code {
                     len: section_len,
                 }
             })?;
-        let mut section = SectionGuard(Some(section_raw));
+        let section = SectionGuard(section_raw);
 
         let exec_raw = if data == 0 {
             map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, len).map_err(
@@ -1171,17 +1188,17 @@ impl Code {
             };
             // SAFETY: `len` is a nonzero multiple of `dwAllocationGranularity` strictly inside
             // `placeholder..placeholder + whole`, splitting it into `[0..len)` and `[len..whole)`.
-            if let Err(err) = unsafe {
+            let split_ok = unsafe {
                 VirtualFreeEx(
                     current,
                     placeholder.as_ptr(),
                     len,
                     MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
                 )
-            }
-            .ok()
-            {
-                let _ = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
+            };
+            if !split_ok.is_true() {
+                let err = blaze_sys::windows::WinError::last();
+                let _freed = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
                 return Err(SysError {
                     call: "VirtualFreeEx(split placeholder)",
                     errno: err.code().cast_signed(),
@@ -1205,9 +1222,9 @@ impl Code {
             };
             let Some(exec_ptr) = NonNull::new(view.Value) else {
                 let err = blaze_sys::windows::WinError::last();
-                let _ = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
+                let _freed_code = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
                 let data_ph = unsafe { placeholder.cast::<u8>().add(len).as_ptr().cast() };
-                let _ = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
+                let _freed_data = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
                 return Err(SysError {
                     call: "MapViewOfFile3(the run view)",
                     errno: err.code().cast_signed(),
@@ -1230,8 +1247,8 @@ impl Code {
             };
             if data_mem.is_null() {
                 let err = blaze_sys::windows::WinError::last();
-                let _ = unsafe { unmap_view(exec_ptr) };
-                let _ = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
+                let _unmapped = unsafe { unmap_view(exec_ptr) };
+                let _freed = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
                 return Err(SysError {
                     call: "VirtualAlloc2(the code data suffix)",
                     errno: err.code().cast_signed(),
@@ -1253,7 +1270,7 @@ impl Code {
                 at: 0,
                 len: whole,
             })?;
-            let mut guard = ViewGuard(Some(combined));
+            let guard = ViewGuard(combined);
             // SAFETY: `combined` is brand-new and unexposed; tighten `0..len` to RX and
             // `len..whole` to RW before returning `Code`.
             unsafe { virtual_protect(combined, len, Protect::ExecuteRead) }.map_err(|err| {
@@ -1273,9 +1290,9 @@ impl Code {
                     len: data,
                 }
             })?;
-            guard.0.take().unwrap()
+            guard.into_inner()
         };
-        let mut exec_guard = ViewGuard(Some(exec_raw));
+        let exec_guard = ViewGuard(exec_raw);
 
         let write_raw = map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_WRITE, 0, len)
             .map_err(|err| SysError {
@@ -1285,8 +1302,8 @@ impl Code {
                 len,
             })?;
 
-        let section = section.0.take().unwrap();
-        let exec = exec_guard.0.take().unwrap().cast::<u8>();
+        let section = section.into_inner();
+        let exec = exec_guard.into_inner().cast::<u8>();
         let write = write_raw.cast::<u8>();
         Ok(Code { exec, write, section, len, data })
     }
@@ -1561,14 +1578,14 @@ impl<T> HandoffGuard<'_, T> {
         #[cfg(windows)]
         // SAFETY: `lock` is held exclusively by this guard and both `cond` and `lock` live at
         // fixed addresses; `SleepConditionVariableSRW` releases and re-acquires `lock`.
-        unsafe {
-            let _ = blaze_sys::windows::threading::SleepConditionVariableSRW(
+        let _slept = unsafe {
+            blaze_sys::windows::threading::SleepConditionVariableSRW(
                 self.handoff.cond.get(),
                 self.handoff.lock.get(),
                 blaze_sys::windows::threading::INFINITE,
                 0,
-            );
-        }
+            )
+        };
     }
 }
 

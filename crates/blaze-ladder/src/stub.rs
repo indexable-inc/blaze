@@ -230,10 +230,25 @@ pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
         // not its last words could be written.
         let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, part);
         #[cfg(windows)]
-        if let Ok(Some(stderr)) =
-            blaze_sys::windows::console::std_handle(blaze_sys::windows::console::StdStream::Error)
         {
-            let _ = blaze_sys::windows::fs::write_file_sync(stderr, part);
+            let stderr = match blaze_sys::windows::console::std_handle(
+                blaze_sys::windows::console::StdStream::Error,
+            ) {
+                Ok(Some(handle)) => handle,
+                Ok(None) => break,
+                Err(err) => {
+                    // Best-effort last words on stderr right before `ExitProcess`.
+                    core::mem::drop(err);
+                    break;
+                }
+            };
+            match blaze_sys::windows::fs::write_file_sync(stderr, part) {
+                Ok(_wrote) => {}
+                Err(err) => {
+                    core::mem::drop(err);
+                    break;
+                }
+            }
         }
     }
     #[cfg(unix)]

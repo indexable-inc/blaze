@@ -119,7 +119,9 @@ pub(crate) fn wait_word(
         if left.is_zero() {
             return Ok(Waited::Deadline);
         }
-        let ms = u32::try_from(left.as_millis().max(1)).unwrap_or(u32::MAX - 1);
+        let clamped = left.as_millis().clamp(1, u128::from(u32::MAX - 1));
+        let [b0, b1, b2, b3, ..] = clamped.to_le_bytes();
+        let ms = u32::from_le_bytes([b0, b1, b2, b3]);
         // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
         // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
         let low = unsafe { &*core::ptr::from_ref(word).cast::<AtomicU32>() };
@@ -172,10 +174,7 @@ pub const ASK_BOUND_NS: u64 = 300_000_000_000;
 
 /// The most threads waiting in stubs at once: run mode's FirstCall `Config::most_waiters`,
 /// for the old daemon path's driver too.
-pub const MOST_WAITERS: NonZeroU32 = match NonZeroU32::new(MOST_WAITERS_COUNT) {
-    Some(most) => most,
-    None => panic!("MOST_WAITERS_COUNT is 0: a stub could never wait"),
-};
+pub const MOST_WAITERS: NonZeroU32 = NonZeroU32::MIN.saturating_add(MOST_WAITERS_COUNT - 1);
 
 /// How long a stub waits for its code before the process stops (rule 18): FirstCall's
 /// `ask_bound` (after which the control thread fails the ask itself)
@@ -541,7 +540,9 @@ impl Waiters {
             if state != WAITING {
                 return Ok(answered(row, state));
             }
-            match wait_word(WHAT, &at.state, WAITING as u32, deadline, clock) {
+            const WAITING_U32: u32 = 1;
+            const { assert!(WAITING == 1); }
+            match wait_word(WHAT, &at.state, WAITING_U32, deadline, clock) {
                 // Woken, or the word moved: look again.
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => {
@@ -735,27 +736,47 @@ impl Line {
     /// line the process goes on after). A failed or short-ended write is not tried again: the
     /// line is said once, and what could not be written is lost (descriptor 2 is gone).
     pub(crate) fn say(&self) {
-        #[cfg(unix)]
-        {
-            let mut done = 0;
-            while done < self.len {
-                match write(Fd::STDERR, &self.bytes[done..self.len]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(wrote) => done += wrote,
-                }
+        let mut done = 0;
+        while let Some(chunk) = self.bytes.get(done..self.len) {
+            if chunk.is_empty() {
+                break;
             }
+            let wrote = write_stderr_once(chunk);
+            if wrote == 0 {
+                break;
+            }
+            done += wrote;
         }
-        #[cfg(windows)]
-        {
-            use blaze_sys::windows::console::{StdStream, std_handle};
-            if let Ok(Some(stderr)) = std_handle(StdStream::Error) {
-                let mut done = 0;
-                while done < self.len {
-                    match blaze_sys::windows::fs::write_file_sync(stderr, &self.bytes[done..self.len]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(wrote) => done += wrote,
-                    }
-                }
+    }
+}
+
+fn write_stderr_once(chunk: &[u8]) -> usize {
+    #[cfg(unix)]
+    match write(Fd::STDERR, chunk) {
+        Ok(wrote) => wrote,
+        Err(err) => {
+            // Stop-path best-effort write to fd 2 right before `_exit`: descriptor 2 is gone.
+            core::mem::drop(err);
+            0
+        }
+    }
+    #[cfg(windows)]
+    {
+        use blaze_sys::windows::console::{StdStream, std_handle};
+        let stderr = match std_handle(StdStream::Error) {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return 0,
+            Err(err) => {
+                // Stop-path best-effort write to stderr right before `ExitProcess`.
+                core::mem::drop(err);
+                return 0;
+            }
+        };
+        match blaze_sys::windows::fs::write_file_sync(stderr, chunk) {
+            Ok(wrote) => wrote,
+            Err(err) => {
+                core::mem::drop(err);
+                0
             }
         }
     }

@@ -445,29 +445,30 @@ impl Driver {
     /// and page size; the table's and the area's offsets in the mapping are this driver's;
     /// every range is the core's. A failure leaves the process with no program to run, and
     /// says why (rule `no-fallback`): the daemon made the image for this launcher.
-    #[cfg(target_os = "windows")]
-    pub fn image(&mut self, image: Image, _records: &mut dyn Records) -> Result<(usize, Vec<usize>), Error> {
-        Err(Error::Image {
-            why: format!(
-                "made for {:?} on {:?} in pages of {}, and pre-placed launcher images are not yet \
-                 supported on Windows (`blaze_launch::wire::Os` covers Linux/macOS; track #1389)",
-                image.arch, image.os, image.page
-            ),
-        })
-    }
-
-    #[cfg(not(target_os = "windows"))]
+    #[cfg_attr(target_os = "windows", expect(unused_mut, unused_variables, reason = "Windows rejects pre-placed launcher images before mutating `image` or calling `records`"))]
     pub fn image(&mut self, mut image: Image, records: &mut dyn Records) -> Result<(usize, Vec<usize>), Error> {
-        let refuse = |why: String| Error::Image { why };
-        let page = sys::page()?;
-        if self.core.declared() != 0 {
-            return Err(refuse(format!("{} slots are declared already: an image is a launcher's start", self.core.declared())));
+        #[cfg(target_os = "windows")]
+        {
+            return Err(Error::Image {
+                why: format!(
+                    "made for {:?} on {:?} in pages of {}, and pre-placed launcher images are not yet \
+                     supported on Windows (`blaze_launch::wire::Os` covers Linux/macOS; track #1389)",
+                    image.arch, image.os, image.page
+                ),
+            });
         }
-        #[cfg(target_arch = "aarch64")]
-        let arch = wire::Arch::Aarch64;
-        #[cfg(target_arch = "x86_64")]
-        let arch = wire::Arch::X86_64;
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "windows"))]
+        {
+            let refuse = |why: String| Error::Image { why };
+            let page = sys::page()?;
+            if self.core.declared() != 0 {
+                return Err(refuse(format!("{} slots are declared already: an image is a launcher's start", self.core.declared())));
+            }
+            #[cfg(target_arch = "aarch64")]
+            let arch = wire::Arch::Aarch64;
+            #[cfg(target_arch = "x86_64")]
+            let arch = wire::Arch::X86_64;
+            #[cfg(target_os = "macos")]
         let os = wire::Os::Macos;
         #[cfg(target_os = "linux")]
         let os = wire::Os::Linux;
@@ -536,6 +537,7 @@ impl Driver {
             }
         }
         Ok((entry, inits))
+        }
     }
 
     /// Carries out the writes of a `stage`: code and gates into ranges nothing names.
