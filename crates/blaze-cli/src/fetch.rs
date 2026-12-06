@@ -296,6 +296,14 @@ pub struct FetchEnv<'f> {
     /// Whether on-demand pinned clang shelf fetch may access the network (`--offline` / simulated
     /// worlds set `Offline`, rule 75).
     pub shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    /// Runtime compilation target (`--target <TRIPLE>`), defaulting to the host target triple.
+    pub(crate) target: crate::graph::TargetTriple,
+    /// Whether `--target <TRIPLE>` was passed explicitly on the CLI (affecting cargo's rustflags
+    /// resolution and target cfg selection).
+    pub(crate) target_given: bool,
+    /// Optional explicit pinned cross-sysroot override read once at the CLI edge from
+    /// `BLAZE_SYSROOT_<TARGET_TRIPLE>` (Rule 75).
+    pub(crate) target_sysroot_env: Option<&'f str>,
     /// The process's heap, handed from `main` (D102, D120; never reached for deeper): what the
     /// command keeps beyond a task's frame (the lock, its plan, the fetch machine) and what a
     /// task hands to the store is made on it.

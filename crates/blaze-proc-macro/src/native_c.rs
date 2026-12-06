@@ -401,8 +401,12 @@ pub struct ShelfClang<'s> {
     /// Optional extra read-only root for split Linux kernel headers (NixOS `linux-headers`).
     pub sdk_extra: Option<Laid<'s>>,
     /// Sysroot model for clang (`-isysroot <sdk>` on macOS, `--sysroot=/` or
-    /// `--sysroot=<sdk> -idirafter <sdk>/include` + `-resource-dir` on Linux).
+    /// `--sysroot=<sdk> -idirafter <sdk>/include` + `-resource-dir` on Linux,
+    /// `--sysroot <sdk> --target=<target>` + `-mmacosx-version-min=13.0` for Darwin on `Pinned`).
     pub sysroot: Sysroot,
+    /// Target triple for C/C++/asm compilation (e.g. `"aarch64-apple-darwin"`,
+    /// `"aarch64-unknown-linux-gnu"`, `"x86_64-unknown-linux-gnu"`).
+    pub target: &'s str,
     /// The package, the script's `OUT_DIR` as its record laid, each dependency's laid
     /// `OUT_DIR`: the roots a read list names.
     pub sources: &'s [Laid<'s>],
@@ -538,6 +542,44 @@ pub(crate) fn push_linux_sysroot_flags<'a>(sdk_host: &str, out: &mut AVec<'a, AS
     }
 }
 
+/// Appends Clang cross-compilation flags for a [`Sysroot::Pinned`] sysroot targeting `target`:
+/// `--target=<target>` (when not already in `existing_args`), `--sysroot <sdk_host>` (when no
+/// `-isysroot` / `--sysroot` is already present), and `-mmacosx-version-min=13.0` for Darwin
+/// targets (when not already present). Sans-IO.
+pub fn push_pinned_sysroot_flags<'a>(
+    target: &str,
+    sdk_host: &str,
+    existing_args: &[&str],
+    out: &mut AVec<'a, AString<'a>>,
+    alloc: Alloc<'a>,
+) {
+    let has_target = existing_args
+        .iter()
+        .any(|arg| arg.starts_with("--target") || *arg == "-target");
+    if !has_target && !target.is_empty() {
+        let mut flag = String::from_str_in("--target=", alloc);
+        flag.push_str(target);
+        out.push(flag);
+    }
+    let has_sysroot = existing_args
+        .iter()
+        .any(|arg| arg.starts_with("-isysroot") || arg.starts_with("--sysroot"));
+    if !has_sysroot {
+        out.push(String::from_str_in("--sysroot", alloc));
+        out.push(String::from_str_in(sdk_host, alloc));
+    }
+    if target.contains("-apple-darwin") {
+        let has_min = existing_args
+            .iter()
+            .any(|arg| arg.starts_with("-mmacosx-version-min"));
+        if !has_min {
+            let mut flag = String::from_str_in("-mmacosx-version-min=", alloc);
+            flag.push_str(toolchain::DARWIN_CROSS_MIN);
+            out.push(flag);
+        }
+    }
+}
+
 impl CCompiler for ShelfClang<'_> {
     const KIND: CompilerKind = CompilerKind::ShelfClang;
 
@@ -585,18 +627,20 @@ impl CCompiler for ShelfClang<'_> {
             has_sysroot |= arg.starts_with("-isysroot") || arg.starts_with("--sysroot");
             held.push(self.host_arg(arg, alloc)?);
         }
-        if !has_sysroot {
-            match self.sysroot {
-                Sysroot::MacosSdk => {
+        match self.sysroot {
+            Sysroot::MacosSdk => {
+                if !has_sysroot {
                     held.push(text(&["-isysroot"]));
                     held.push(text(&[self.sdk.host]));
                 }
-                Sysroot::LinuxHost => {
+            }
+            Sysroot::LinuxHost => {
+                if !has_sysroot {
                     push_linux_sysroot_flags(self.sdk.host, &mut held, alloc);
                 }
-                Sysroot::Pinned { .. } => {
-                    held.push(text(&["--sysroot=", self.sdk.host]));
-                }
+            }
+            Sysroot::Pinned { .. } => {
+                push_pinned_sysroot_flags(self.target, self.sdk.host, unit.args.as_slice(), &mut held, alloc);
             }
         }
         // The maps last: a later map wins where two match (clang applies them last first).

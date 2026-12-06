@@ -253,7 +253,7 @@ pub(crate) fn command(
                 BuildMode::JitOnCall => {
                     let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, flags.pgo_profile, phases, watch)?;
                     if let Some(bundle_dir) = flags.emit_stream_bundle {
-                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, summary.output, flags.quiet, out, frame, heap)?;
+                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
@@ -264,7 +264,7 @@ pub(crate) fn command(
                 BuildMode::StandaloneAot => {
                     let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.pgo_profile, started_ns, phases, bg)?;
                     if let Some(bundle_dir) = flags.emit_stream_bundle {
-                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, summary.output, flags.quiet, out, frame, heap)?;
+                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
@@ -286,6 +286,7 @@ fn emit_built_stream_bundle(
     fs: &Fs,
     bundle_dir: &str,
     picked: &run_package::Program<'_>,
+    target: TargetTriple,
     artifact_path: &str,
     quiet: bool,
     out: &Out,
@@ -303,7 +304,7 @@ fn emit_built_stream_bundle(
     .ok_or_else(|| {
         crate::prebuilt_run::stream_error_to_cli(&crate::prebuilt_run::StreamDriverError::BundleIoFailed)
     })?;
-    let target_triple = crate::prebuilt_run::host_target_triple();
+    let target_triple = target.as_str();
     let emitted = crate::prebuilt_run::emit_stream_bundle_to_dir(
         cx,
         fs,

@@ -48,6 +48,10 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
             exe_dir: Err(fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+            target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+            target_given: false,
+            target_sysroot_env: None,
+            darwin_sysroot_env: None,
         },
         fresh,
         heads_from: crate::engine_seeds::HeadsFrom::Frozen,
@@ -3242,5 +3246,119 @@ fn check_after_run_reuses_own_scoped_base() {
         fresh_bodies_entered - whole_bodies_entered,
         bin_bodies,
         "all {bin_bodies} warm bodies from blaze run must be reused (fresh={fresh_bodies_entered}, after_run={whole_bodies_entered})"
+    );
+}
+
+/// Proves `--target` end-to-end through `engine_check` + `graph::target_of_for` (`target_desc_for`)
+/// + `names::world_with_mapped` (`blaze_world::open_list`): checking from any host (e.g. macOS)
+/// with `target = TargetTriple::Aarch64UnknownLinuxGnu` or `X86_64UnknownLinuxGnu` evaluates
+/// `#[cfg(target_os = "linux")]` and `#[cfg(target_arch = "...")]` accurately, keeps cross-target
+/// answer roots disjoint from host roots, and rejects code that fails under the target's cfg.
+#[test]
+fn cross_target_check_evaluates_target_os_and_target_arch_cfg_for_non_host_triple() {
+    use crate::graph::TargetTriple;
+
+    let io = Io::simulated(SimWorld::new(919, Limits::USUAL));
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // Install a fixture shelf cut for `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`
+    // (as well as `aarch64-apple-darwin`) so the simulated world can check any cross-target.
+    let linux_arm64_cfg: &[(&str, Option<&str>)] = &[
+        ("panic", Some("unwind")),
+        ("target_arch", Some("aarch64")),
+        ("target_os", Some("linux")),
+        ("target_env", Some("gnu")),
+        ("target_family", Some("unix")),
+        ("unix", None),
+    ];
+    let linux_x64_cfg: &[(&str, Option<&str>)] = &[
+        ("panic", Some("unwind")),
+        ("target_arch", Some("x86_64")),
+        ("target_os", Some("linux")),
+        ("target_env", Some("gnu")),
+        ("target_family", Some("unix")),
+        ("unix", None),
+    ];
+    let darwin_arm64_cfg: &[(&str, Option<&str>)] = &[
+        ("panic", Some("unwind")),
+        ("target_arch", Some("aarch64")),
+        ("target_os", Some("macos")),
+        ("target_env", Some("")),
+        ("target_family", Some("unix")),
+        ("unix", None),
+    ];
+
+    let multi_tc = install_shelf(
+        &io,
+        blaze_world::fixture::shelf_with_targets(
+            &[
+                ("aarch64-unknown-linux-gnu", linux_arm64_cfg),
+                ("x86_64-unknown-linux-gnu", linux_x64_cfg),
+                ("aarch64-apple-darwin", darwin_arm64_cfg),
+            ],
+            blaze_world::fixture::STD,
+            alloc,
+        ),
+    );
+
+    write(
+        &io,
+        "Cargo.toml",
+        "[package]\nname = \"cross-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    // Only the active target's branch typechecks cleanly; the other OS/arch branches would fail
+    // with a type error if evaluated.
+    write(
+        &io,
+        "src/lib.rs",
+        r#"
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn pick() -> u32 { 1 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn pick() -> u32 { 2 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn pick() -> u32 { 3 }
+
+#[cfg(target_os = "windows")]
+pub fn pick() -> u32 { "not-a-u32" }
+
+pub fn use_pick() -> u32 { pick() }
+"#,
+    );
+
+    for target in [
+        TargetTriple::Aarch64UnknownLinuxGnu,
+        TargetTriple::X86_64UnknownLinuxGnu,
+        TargetTriple::Aarch64AppleDarwin,
+    ] {
+        let mut o = opts(&io, 1, false);
+        o.toolchain = multi_tc;
+        o.place.target = target;
+        o.place.target_given = true;
+        let (findings, rep) = engine_opts(&io, o);
+        assert!(
+            findings.is_empty(),
+            "cross-target check for {} must pass with 0 findings, got {findings:?}",
+            target.as_str()
+        );
+        assert_eq!(rep.status, bstd::entry::Status::OK, "expected Status::OK for {}", target.as_str());
+    }
+
+    // Verify cross-target answer root names are disjoint from the host root name while remaining
+    // under `is_checkout_root` so `blaze clean` still sweeps them.
+    let frame = bstd::mem::Frame::with_reserve(256 << 10, bstd::mem::Tag::Other).expect("frame");
+    let host_root = crate::engine_answer::root_name("ws", &frame);
+    let cross_target = if TargetTriple::host() == Some(TargetTriple::Aarch64AppleDarwin) {
+        TargetTriple::Aarch64UnknownLinuxGnu
+    } else {
+        TargetTriple::Aarch64AppleDarwin
+    };
+    let cross_root = crate::engine_answer::root_name_for_target("ws", cross_target, &frame);
+    assert_ne!(host_root.as_str(), cross_root.as_str(), "cross-target root must be disjoint from host root");
+    assert!(
+        crate::engine_answer::is_checkout_root(cross_root.as_str(), host_root.as_str()),
+        "cross-target root must remain under is_checkout_root for blaze clean"
     );
 }

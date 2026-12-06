@@ -770,3 +770,113 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
     }
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_clang_args() {
+    use blaze_build_script::toolchain::{PinnedSysrootSource, SHELF_MEMBERS_LINUX, Sysroot, verify_pinned_sysroot};
+    use crate::native_c::push_pinned_sysroot_flags;
+    use crate::native_setting::{
+        LinuxLinkInputs, command_native_setting_for_pinned, native_setting_with_link_in,
+        resolve_verified_pinned_sysroot,
+    };
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let home = folder("pinned-sysroot");
+    let linux_host = "x86_64-unknown-linux-gnu";
+    let linux_pin = blaze_build_script::toolchain::clang_pin(blaze_pins::CLANG_JSON, linux_host).expect("x86_64 linux clang pin");
+    let linux_pin_hex = blaze_hex::encode_in(&linux_pin.sha256, alloc);
+    let shelf = home.join(SHELF_DIR).join(linux_pin_hex.as_str());
+    for member in SHELF_MEMBERS_LINUX {
+        let path = shelf.join(member);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("linux shelf dir");
+        }
+        fs::write(&path, b"").expect("linux shelf member");
+    }
+
+    // 1. Pinned Darwin sysroot with `SDKSettings.json` + `SystemVersion.plist`.
+    let darwin_sdk = home.join("sysroots/MacOSX15.sdk");
+    fs::create_dir_all(darwin_sdk.join("System/Library/CoreServices")).expect("darwin sdk dirs");
+    fs::write(darwin_sdk.join("SDKSettings.json"), br#"{"Version": "15.2"}"#).expect("SDKSettings.json");
+    fs::write(
+        darwin_sdk.join("System/Library/CoreServices/SystemVersion.plist"),
+        b"<plist><dict><key>ProductBuildVersion</key><string>24C101</string></dict></plist>",
+    )
+    .expect("SystemVersion.plist");
+
+    let home_s = home.to_str().expect("utf8 home");
+    let darwin_s = darwin_sdk.to_str().expect("utf8 darwin sdk");
+
+    let (real_path, digest, source) =
+        resolve_verified_pinned_sysroot("aarch64-apple-darwin", Some(darwin_s), Some(home_s), alloc)
+            .expect("resolve pinned darwin sysroot via env override");
+    assert!(source == PinnedSysrootSource::EnvVar);
+    let Ok(verified) = verify_pinned_sysroot("aarch64-apple-darwin", real_path.as_str(), source, digest, |_| Some(digest)) else {
+        panic!("verified proof token");
+    };
+
+    let owned = command_native_setting_for_pinned(home_s, &verified, "cross-darwin", linux_host, alloc)
+        .expect("command_native_setting_for_pinned must accept VerifiedPinnedSysroot");
+    assert_eq!(owned.sysroot, Sysroot::Pinned { sha256: digest });
+    assert_eq!(owned.sdk.as_str(), real_path.as_str());
+    let digest_hex = blaze_hex::encode_in(&digest, alloc);
+    assert_eq!(owned.sdk_version.as_str(), digest_hex.as_str());
+
+    // 2. Pin table specifying a 64-hex pinned sysroot directly is accepted by `native_setting_with_link_in` (never refused with `PinnedSysroot`).
+    let custom_table = format!(
+        r#"{{"release": "https://example.invalid/llvm", "targets": {{"{linux_host}": {{"name": "LLVM-23.1.4-Linux-X64.tar.xz", "size": 1, "sha256": "{}"}}}}, "sysroots": {{"{linux_host}": "{}"}}}}"#,
+        linux_pin_hex.as_str(),
+        digest_hex.as_str(),
+    );
+    let work = home.join("work-pinned");
+    let from_table = native_setting_with_link_in(
+        custom_table.as_str(),
+        shelf.to_str().expect("utf8 shelf"),
+        darwin_s,
+        LinuxLinkInputs::default(),
+        work.to_str().expect("utf8 work"),
+        linux_host,
+        alloc,
+    )
+    .expect("Sysroot::Pinned in clang table must be accepted");
+    assert_eq!(from_table.sysroot, Sysroot::Pinned { sha256: digest });
+    assert_eq!(from_table.sdk_version.as_str(), digest_hex.as_str());
+
+    // 3. Missing pinned sysroot fails loudly naming `BLAZE_SYSROOT_<TRIPLE>` and `~/.blaze/sysroots/<triple>`.
+    let Err(missing_err) = resolve_verified_pinned_sysroot(
+        "aarch64-apple-darwin",
+        Some(home.join("does-not-exist").to_str().expect("utf8")),
+        Some(home_s),
+        alloc,
+    ) else {
+        panic!("missing pinned sysroot must fail loudly");
+    };
+    let missing_msg = missing_err.to_string();
+    assert!(missing_msg.contains("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN"), "{missing_msg}");
+    assert!(missing_msg.contains("~/.blaze/sysroots/aarch64-apple-darwin"), "{missing_msg}");
+
+    // 4. `push_pinned_sysroot_flags` emits `--target=<triple>`, `--sysroot <root>`, and `-mmacosx-version-min=13.0` for Darwin.
+    let mut darwin_flags: AVec<'_, AString<'_>> = blaze_own::Vec::new_in(alloc);
+    push_pinned_sysroot_flags("aarch64-apple-darwin", real_path.as_str(), &["-O2"], &mut darwin_flags, alloc);
+    let darwin_strs: std::vec::Vec<&str> = darwin_flags.iter().map(|s| s.as_str()).collect();
+    assert_eq!(
+        darwin_strs,
+        std::vec![
+            "--target=aarch64-apple-darwin",
+            "--sysroot",
+            real_path.as_str(),
+            "-mmacosx-version-min=13.0",
+        ]
+    );
+
+    // 5. Linux cross target emits `--target` and `--sysroot <root>` WITHOUT `-mmacosx-version-min`.
+    let mut linux_flags: AVec<'_, AString<'_>> = blaze_own::Vec::new_in(alloc);
+    push_pinned_sysroot_flags("aarch64-unknown-linux-gnu", "/opt/sysroots/linux-arm64", &["-O2"], &mut linux_flags, alloc);
+    let linux_strs: std::vec::Vec<&str> = linux_flags.iter().map(|s| s.as_str()).collect();
+    assert_eq!(
+        linux_strs,
+        std::vec!["--target=aarch64-unknown-linux-gnu", "--sysroot", "/opt/sysroots/linux-arm64"]
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}

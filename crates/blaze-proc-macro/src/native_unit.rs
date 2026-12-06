@@ -992,8 +992,9 @@ pub fn native_outputs<'a>(
             // header/lib/gcc/rpath/dynamic-linker content tree (Rule 21).
             join_parts(&["linux-host ", native.sdk_version], alloc)
         }
-        Sysroot::Pinned { .. } => {
-            return Err(pin(join_parts(&[CLANG_PATH, ": ", setting.host, "'s pinned sysroot is not fetched yet (D69)"], alloc).as_str().to_owned()));
+        Sysroot::Pinned { sha256 } => {
+            let hex = blaze_hex::encode_in(&sha256, alloc);
+            join_parts(&["pinned ", hex.as_str()], alloc)
         }
     };
     let compiler = hex32(native.shelf.rsplit('/').next().unwrap_or("")).ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?;

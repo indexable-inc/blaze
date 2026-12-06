@@ -186,10 +186,10 @@ impl<'a> NativeRun<'a> {
 /// Why the command has no native setting; each names the path or the pin row.
 #[derive(Debug)]
 pub enum NativeSettingError<'a> {
-    /// The pin table has no toolchain or no macOS SDK sysroot for the host.
+    /// The pin table has no toolchain or no sysroot for the host.
     Pin(PinError<'a>),
-    /// The host's sysroot is a pinned one (Linux's form): not built yet, refused by name.
-    PinnedSysroot { host: &'a str },
+    /// A pinned cross-sysroot failed path resolution, marker check, or SHA-256 verification.
+    PinnedSysrootInvalid { words: AString<'a> },
     /// The pinned toolchain is not unpacked on the shelf.
     NoShelf { path: AString<'a>, error: io::Error },
     /// The shelf resolves to a folder not named by the pin's SHA-256 (its name is the key's
@@ -214,11 +214,7 @@ impl core::fmt::Display for NativeSettingError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeSettingError::Pin(error) => write!(f, "{error}: no native setting, so the tool-spawning build scripts cannot run (D112)"),
-            NativeSettingError::PinnedSysroot { host } => write!(
-                f,
-                "{}: {host}'s sysroot is a pinned archive, which native scripts do not take yet (only `macos-sdk` is built, D112)",
-                CLANG_PATH
-            ),
+            NativeSettingError::PinnedSysrootInvalid { words } => f.write_str(words.as_str()),
             NativeSettingError::NoShelf { path, error } => write!(
                 f,
                 "{}: {error}: the pinned C toolchain ({}) is not unpacked there, so the tool-spawning build scripts cannot run (D112)",
@@ -1151,9 +1147,19 @@ pub fn native_setting_from_resolved_linux<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
     let (shelf, sysroot) = validate_shelf(shelf, host, alloc)?;
-    if sysroot != Sysroot::LinuxHost {
-        return Err(NativeSettingError::PinnedSysroot { host });
-    }
+    let sdk_version = match sysroot {
+        Sysroot::LinuxHost => String::from_str_in(linux.sdk_version, alloc),
+        Sysroot::Pinned { sha256 } => blaze_hex::encode_in(&sha256, alloc),
+        Sysroot::MacosSdk => {
+            return Err(NativeSettingError::NoSdk {
+                path: String::from_str_in(linux.sdk, alloc),
+                error: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "resolved Linux host sysroot cannot be used with a macOS host SDK shelf",
+                ),
+            });
+        }
+    };
     let mut sdk_rpaths: AVec<'a, AString<'a>> = Vec::with_capacity_in(linux.sdk_rpaths.len(), alloc);
     for rpath in linux.sdk_rpaths {
         sdk_rpaths.push(String::from_str_in(rpath, alloc));
@@ -1172,7 +1178,135 @@ pub fn native_setting_from_resolved_linux<'a>(
         linux.sdk_dynamic_linker.map(|s| String::from_str_in(s, alloc)),
         sdk_rpaths,
         sdk_extra_reads,
-        String::from_str_in(linux.sdk_version, alloc),
+        sdk_version,
+        work,
+        alloc,
+    )
+}
+
+/// Validates a pinned cross-sysroot directory at `path` for `target` against its marker file
+/// (from `pins/clang.json`'s `cross_sysroots`) and computes its deterministic 32-byte content
+/// SHA-256. Returns `None` when `path` or `<path>/<marker>` does not exist.
+pub fn probe_pinned_sysroot_sha256(path: &str, marker: &str, alloc: Alloc<'_>) -> Option<[u8; 32]> {
+    let meta = stat_meta(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let marker_path = text(&[path.trim_end_matches('/'), "/", marker], alloc);
+    let mut sha = blaze_sha256::Sha256::new();
+    sha.update(b"blaze pinned sysroot marker 1\0");
+    sha.update(marker.as_bytes());
+    sha.update(&[0]);
+    hash_regular(&mut sha, marker_path.as_str()).ok()?;
+    // For Darwin SDK sysroots, also fold `SystemVersion.plist` so two SDK builds with the same
+    // `SDKSettings.json` Version stay distinct (Rule 21).
+    if marker == blaze_apple_sdk::SETTINGS {
+        let sys_ver = text(&[path.trim_end_matches('/'), "/", blaze_apple_sdk::SYSTEM_VERSION], alloc);
+        if stat_meta(sys_ver.as_str()).is_ok_and(|m| m.is_file()) {
+            sha.update(b"system-version\0");
+            hash_regular(&mut sha, sys_ver.as_str()).ok()?;
+        }
+    }
+    Some(sha.finish())
+}
+
+/// Resolves and verifies a [`Sysroot::Pinned`] directory for `target` via
+/// `BLAZE_SYSROOT_<TRIPLE>` (if set) or `<home>/.blaze/sysroots/<target>`, checking the marker
+/// from `pins/clang.json` (`cross_sysroots`) and verifying against the pinned SHA-256 when set
+/// (Rule 74). Returns `(canonical_path, verified_proof)`.
+pub fn resolve_verified_pinned_sysroot<'t, 'a>(
+    target: &'t str,
+    env_override: Option<&str>,
+    home: Option<&str>,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, [u8; 32], toolchain::PinnedSysrootSource), NativeSettingError<'a>>
+where
+    't: 'a,
+{
+    let pin = toolchain::cross_sysroot_pin(CLANG_JSON, target).map_err(NativeSettingError::Pin)?;
+    let (candidate, source) = toolchain::resolve_pinned_sysroot_path(target, env_override, home, alloc)
+        .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) })?;
+    let expected_or_observed = match pin.sha256 {
+        Some(expected) => expected,
+        None => match probe_pinned_sysroot_sha256(candidate.as_str(), pin.marker, alloc) {
+            Some(digest) => digest,
+            None => {
+                let err = toolchain::PinnedSysrootError::Missing {
+                    target,
+                    path: candidate.as_str(),
+                    source,
+                };
+                return Err(NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) });
+            }
+        },
+    };
+    let verified = toolchain::verify_pinned_sysroot(
+        target,
+        candidate.as_str(),
+        source,
+        expected_or_observed,
+        |p| probe_pinned_sysroot_sha256(p, pin.marker, alloc),
+    )
+    .map_err(|err| NativeSettingError::PinnedSysrootInvalid { words: err.format_message(alloc) })?;
+    let real = resolved(&candidate, |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
+    Ok((real, verified.sha256(), verified.source()))
+}
+
+/// Builds an [`OwnedNativeSetting`] for a verified [`toolchain::VerifiedPinnedSysroot`] proof
+/// token (Rule 74), validating the host's pinned `clang-23` shelf under `home` and wiring
+/// `Sysroot::Pinned { sha256 }` for cross-compilation (`--sysroot <root>`, `--target=<triple>`,
+/// and `-mmacosx-version-min=13.0` for Darwin targets).
+pub fn command_native_setting_for_pinned<'a>(
+    home: &str,
+    verified: &toolchain::VerifiedPinnedSysroot<'_>,
+    command: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    let digest = blaze_hex::encode_in(&pin.sha256, alloc);
+    let shelf = text(&[home, "/", SHELF_DIR, "/", digest.as_str()], alloc);
+    let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command], alloc);
+    native_setting_for_pinned(shelf.as_str(), verified, work.as_str(), host, alloc)
+}
+
+/// [`command_native_setting_for_pinned`] with explicit `shelf` and `work` paths (also used by
+/// unit tests).
+pub fn native_setting_for_pinned<'a>(
+    shelf: &str,
+    verified: &toolchain::VerifiedPinnedSysroot<'_>,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let (shelf, _host_sysroot) = validate_shelf(shelf, host, alloc)?;
+    let sdk = resolved(
+        &String::from_str_in(verified.path(), alloc),
+        |path, error| NativeSettingError::NoSdk { path, error },
+        alloc,
+    )?;
+    let meta = stat_meta(sdk.as_str()).map_err(|error| NativeSettingError::NoSdk {
+        path: String::from_str_in(sdk.as_str(), alloc),
+        error,
+    })?;
+    if !meta.is_dir() {
+        return Err(NativeSettingError::NoSdk {
+            path: sdk,
+            error: io::Error::new(io::ErrorKind::NotADirectory, "pinned sysroot path is not a directory"),
+        });
+    }
+    let sdk_version = blaze_hex::encode_in(&verified.sha256(), alloc);
+    finish_native_setting(
+        shelf,
+        verified.as_sysroot(),
+        sdk,
+        None,
+        None,
+        None,
+        None,
+        Vec::new_in(alloc),
+        Vec::new_in(alloc),
+        sdk_version,
         work,
         alloc,
     )
@@ -1183,11 +1317,17 @@ fn validate_shelf<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<(AString<'a>, Sysroot), NativeSettingError<'a>> {
-    let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-    let sysroot = toolchain::sysroot(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-    if matches!(sysroot, Sysroot::Pinned { .. }) {
-        return Err(NativeSettingError::PinnedSysroot { host });
-    }
+    validate_shelf_in(CLANG_JSON, shelf, host, alloc)
+}
+
+fn validate_shelf_in<'a>(
+    clang_json: &'a str,
+    shelf: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, Sysroot), NativeSettingError<'a>> {
+    let pin = toolchain::clang_pin(clang_json, host).map_err(NativeSettingError::Pin)?;
+    let sysroot = toolchain::sysroot(clang_json, host).map_err(NativeSettingError::Pin)?;
 
     let digest = blaze_hex::encode_in(&pin.sha256, alloc);
     let named = String::from_str_in(shelf, alloc);
@@ -1265,7 +1405,20 @@ pub fn native_setting_with_link<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let (shelf, sysroot) = validate_shelf(shelf, host, alloc)?;
+    native_setting_with_link_in(CLANG_JSON, shelf, sdk, link, work, host, alloc)
+}
+
+#[cfg_attr(not(test), allow(dead_code, reason = "custom pin table seam exercised by native_setting_tests"))]
+pub(crate) fn native_setting_with_link_in<'a>(
+    clang_json: &'a str,
+    shelf: &str,
+    sdk: &str,
+    link: LinuxLinkInputs<'_>,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let (shelf, sysroot) = validate_shelf_in(clang_json, shelf, host, alloc)?;
 
     let (sdk, sdk_extra, sdk_lib, sdk_gcc_lib, sdk_dynamic_linker, sdk_rpaths, sdk_extra_reads, sdk_version) = match sysroot {
         Sysroot::MacosSdk => {
@@ -1293,7 +1446,21 @@ pub fn native_setting_with_link<'a>(
                 linux.sdk_version,
             )
         }
-        Sysroot::Pinned { .. } => return Err(NativeSettingError::PinnedSysroot { host }),
+        Sysroot::Pinned { sha256 } => {
+            let sdk = resolved(&String::from_str_in(sdk, alloc), |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
+            let meta = stat_meta(sdk.as_str()).map_err(|error| NativeSettingError::NoSdk {
+                path: String::from_str_in(sdk.as_str(), alloc),
+                error,
+            })?;
+            if !meta.is_dir() {
+                return Err(NativeSettingError::NoSdk {
+                    path: sdk,
+                    error: io::Error::new(io::ErrorKind::NotADirectory, "pinned sysroot path is not a directory"),
+                });
+            }
+            let version = blaze_hex::encode_in(&sha256, alloc);
+            (sdk, None, None, None, None, Vec::new_in(alloc), Vec::new_in(alloc), version)
+        }
     };
 
     finish_native_setting(

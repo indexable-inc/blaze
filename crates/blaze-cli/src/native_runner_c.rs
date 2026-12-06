@@ -174,12 +174,15 @@ impl fmt::Display for Said<'_> {
 /// compiler wrappers.
 pub(crate) type LinuxSysrootResolver<'e> = &'e (dyn Fn() -> Result<Option<crate::sdk::LinuxHostSysroot<'e>>, crate::sdk::LinuxSysrootError<'e>> + 'e);
 
-/// Target C library sysroot for [`CTasks`]: macOS Apple SDK or a lazy Linux host sysroot resolver
-/// (`/usr` on FHS Linux, or NixOS glibc-dev resolved at the command's edge on first C-task demand).
+/// Target C library sysroot for [`CTasks`]: native macOS Apple SDK, pinned Darwin cross-sysroot,
+/// lazy Linux host sysroot resolver (`/usr` on FHS Linux or NixOS glibc-dev), or a pinned
+/// non-Darwin cross-sysroot (`BLAZE_SYSROOT_<TRIPLE>` / `~/.blaze/sysroots/<triple>`).
 #[derive(Clone, Copy)]
 pub(crate) enum TargetSdk<'e> {
     Macos(blaze_apple_sdk::Sdk<'e>),
+    PinnedDarwin(blaze_apple_sdk::Sdk<'e>),
     LinuxHost(LinuxSysrootResolver<'e>),
+    PinnedCross { env_override: Option<&'e str> },
 }
 
 /// Target sysroot identity bytes hashed into `Toolchain::sdk` and `Setup::sdk_digest`.
@@ -187,6 +190,7 @@ pub(crate) enum TargetSdk<'e> {
 enum SdkKey {
     Macos([u8; blaze_apple_sdk::SdkId::KEY_LEN]),
     LinuxHost([u8; 32]),
+    Pinned([u8; 32]),
 }
 
 impl SdkKey {
@@ -194,6 +198,7 @@ impl SdkKey {
         match self {
             SdkKey::Macos(bytes) => bytes,
             SdkKey::LinuxHost(bytes) => bytes,
+            SdkKey::Pinned(bytes) => bytes,
         }
     }
 }
@@ -257,6 +262,7 @@ pub(crate) struct CTasks<'e, 'f> {
     /// The checkout's canonical root directory resolved once at the command's edge
     /// (`Served::root_text`), used to locate `Place::Checkout | Place::CheckoutDep` packages.
     checkout_root: Option<&'e str>,
+    target: crate::graph::TargetTriple,
     sdk: TargetSdk<'e>,
     fs: &'f bstd::fs::Fs,
     workers: u32,
@@ -272,6 +278,7 @@ impl<'e, 'f> CTasks<'e, 'f> {
     pub(crate) fn new(
         home: Option<&'e str>,
         checkout_root: Option<&'e str>,
+        target: crate::graph::TargetTriple,
         sdk: TargetSdk<'e>,
         fs: &'f bstd::fs::Fs,
         workers: u32,
@@ -279,13 +286,13 @@ impl<'e, 'f> CTasks<'e, 'f> {
         shelf_mode: ShelfMode,
         tls: TlsCertPlaces<'e>,
     ) -> CTasks<'e, 'f> {
-        CTasks { home, checkout_root, sdk, fs, workers, heap, shelf_mode, tls, setup: None, dirs: PackDirs::default() }
+        CTasks { home, checkout_root, target, sdk, fs, workers, heap, shelf_mode, tls, setup: None, dirs: PackDirs::default() }
     }
 
     /// The toolchain, set up once.
     fn setup<'w>(&mut self, scratch: &'w Frame) -> Result<&Setup, CTaskWhy<'w>> {
         if self.setup.is_none() {
-            self.setup = Some(set_up(self.home, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
+            self.setup = Some(set_up(self.home, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
         Ok(self.setup.as_ref().expect("native_runner_c: set up just above"))
     }
@@ -318,6 +325,7 @@ fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
 
 fn set_up<'w>(
     home: Option<&str>,
+    target: crate::graph::TargetTriple,
     sdk: TargetSdk<'_>,
     shelf_mode: ShelfMode,
     tls: TlsCertPlaces<'_>,
@@ -327,27 +335,102 @@ fn set_up<'w>(
     let alloc: Alloc<'static> = heap.alloc();
     let words = |what: fmt::Arguments<'_>| CTaskWhy::Setup { words: kept(scratch, what) };
     let Some(home) = home else { return Err(words(format_args!("HOME is not set, and the shelf and the work folder are beneath it"))) };
-    let (sdk_folder, link) = match sdk {
-        TargetSdk::Macos(sdk) => (sdk.folder(), LinuxLinkInputs::default()),
-        TargetSdk::LinuxHost(resolve) => match resolve().map_err(|e| words(format_args!("{e}")))? {
-            Some(sysroot) => (
-                sysroot.dir,
-                LinuxLinkInputs {
-                    lib_dir: sysroot.lib_dir,
-                    dynamic_linker: sysroot.dynamic_linker,
-                    rpaths: sysroot.rpaths,
-                },
-            ),
-            None => (blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR, LinuxLinkInputs::default()),
-        },
-    };
     ensure_clang_shelf(
         EnsureClangShelfOpts { home, host: crate::graph::TRIPLE, mode: shelf_mode, tls, heap },
         None,
     )
     .map_err(|e| words(format_args!("{e}")))?;
-    let setting = command_native_setting_with_link(home, sdk_folder, link, WORK, crate::graph::TRIPLE, alloc)
-        .map_err(|e| words(format_args!("{e}")))?;
+    let (setting, sdk_key, linux_pin) = match sdk {
+        TargetSdk::Macos(apple_sdk) => {
+            let setting = command_native_setting_with_link(
+                home,
+                apple_sdk.folder(),
+                LinuxLinkInputs::default(),
+                WORK,
+                crate::graph::TRIPLE,
+                alloc,
+            )
+            .map_err(|e| words(format_args!("{e}")))?;
+            (setting, SdkKey::Macos(apple_sdk.identity().key()), None)
+        }
+        TargetSdk::PinnedDarwin(apple_sdk) => {
+            let id_key = apple_sdk.identity().key();
+            let sha256 = blaze_sha256::digest(&id_key);
+            let verified = blaze_build_script::toolchain::verify_pinned_sysroot(
+                target.as_str(),
+                apple_sdk.folder(),
+                blaze_build_script::toolchain::PinnedSysrootSource::EnvVar,
+                sha256,
+                |_| Some(sha256),
+            )
+            .map_err(|err| words(format_args!("{}", err.format_message(alloc).as_str())))?;
+            let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
+                home,
+                &verified,
+                WORK,
+                crate::graph::TRIPLE,
+                alloc,
+            )
+            .map_err(|e| words(format_args!("{e}")))?;
+            (setting, SdkKey::Macos(id_key), None)
+        }
+        TargetSdk::LinuxHost(resolve) => {
+            let (sdk_folder, link) = match resolve().map_err(|e| words(format_args!("{e}")))? {
+                Some(sysroot) => (
+                    sysroot.dir,
+                    LinuxLinkInputs {
+                        lib_dir: sysroot.lib_dir,
+                        dynamic_linker: sysroot.dynamic_linker,
+                        rpaths: sysroot.rpaths,
+                    },
+                ),
+                None => (blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR, LinuxLinkInputs::default()),
+            };
+            let setting = command_native_setting_with_link(home, sdk_folder, link, WORK, crate::graph::TRIPLE, alloc)
+                .map_err(|e| words(format_args!("{e}")))?;
+            let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
+                .ok()
+                .ok_or_else(|| words(format_args!("Linux host sysroot digest is malformed: {}", setting.sdk_version.as_str())))?;
+            let mut pin_rpaths: AVec<'static, AString<'static>> = Vec::with_capacity_in(link.rpaths.len(), alloc);
+            for rpath in link.rpaths {
+                pin_rpaths.push(String::from_str_in(rpath, alloc));
+            }
+            let pin = LinuxSysrootPin {
+                dir: String::from_str_in(sdk_folder, alloc),
+                lib_dir: link.lib_dir.map(|s| String::from_str_in(s, alloc)),
+                dynamic_linker: link.dynamic_linker.map(|s| String::from_str_in(s, alloc)),
+                rpaths: pin_rpaths,
+                expected_digest: bytes,
+            };
+            (setting, SdkKey::LinuxHost(bytes), Some(pin))
+        }
+        TargetSdk::PinnedCross { env_override } => {
+            let (path, sha256, source) = blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
+                target.as_str(),
+                env_override,
+                Some(home),
+                alloc,
+            )
+            .map_err(|e| words(format_args!("{e}")))?;
+            let verified = blaze_build_script::toolchain::verify_pinned_sysroot(
+                target.as_str(),
+                path.as_str(),
+                source,
+                sha256,
+                |_| Some(sha256),
+            )
+            .map_err(|err| words(format_args!("{}", err.format_message(alloc).as_str())))?;
+            let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
+                home,
+                &verified,
+                WORK,
+                crate::graph::TRIPLE,
+                alloc,
+            )
+            .map_err(|e| words(format_args!("{e}")))?;
+            (setting, SdkKey::Pinned(sha256), None)
+        }
+    };
     let mut clang = String::from_str_in(setting.shelf.as_str(), alloc);
     clang.push_str("/bin/clang");
     let real = std::fs::canonicalize(clang.as_str()).map_err(|e| words(format_args!("{}: {e}", clang.as_str())))?;
@@ -363,26 +446,6 @@ fn set_up<'w>(
     let real = std::fs::canonicalize(area.as_str()).map_err(|e| words(format_args!("{}: {e}", area.as_str())))?;
     let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", area.as_str())))?;
     let area = String::from_str_in(real, alloc);
-    let (sdk_key, linux_pin) = match sdk {
-        TargetSdk::Macos(sdk) => (SdkKey::Macos(sdk.identity().key()), None),
-        TargetSdk::LinuxHost(_) => {
-            let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
-                .ok()
-                .ok_or_else(|| words(format_args!("Linux host sysroot digest is malformed: {}", setting.sdk_version.as_str())))?;
-            let mut pin_rpaths: AVec<'static, AString<'static>> = Vec::with_capacity_in(link.rpaths.len(), alloc);
-            for rpath in link.rpaths {
-                pin_rpaths.push(String::from_str_in(rpath, alloc));
-            }
-            let pin = LinuxSysrootPin {
-                dir: String::from_str_in(sdk_folder, alloc),
-                lib_dir: link.lib_dir.map(|s| String::from_str_in(s, alloc)),
-                dynamic_linker: link.dynamic_linker.map(|s| String::from_str_in(s, alloc)),
-                rpaths: pin_rpaths,
-                expected_digest: bytes,
-            };
-            (SdkKey::LinuxHost(bytes), Some(pin))
-        }
-    };
     let mut digest = Hasher::new("blaze-cli c tasks sdk root 1");
     digest.update(sdk_key.as_bytes());
     let sysroot = setting.sysroot;
@@ -548,7 +611,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         let setup = c.setup(scratch)?;
         (setup.compiler, setup.sdk_key)
     };
-    let toolchain = Toolchain { kind: CompilerKind::ShelfClang, compiler, sdk: sdk_key.as_bytes(), target: crate::graph::TRIPLE };
+    let toolchain = Toolchain { kind: CompilerKind::ShelfClang, compiler, sdk: sdk_key.as_bytes(), target: c.target.as_str() };
     // A crate with process-tree requests (`sh configure`, `make`): the host tools the table
     // grants it and the OS build, read and keyed once (native_c_tasks.rs `tree_tools`); their
     // digest is in the built key, so a changed tool is another built record (rule 21).
@@ -677,6 +740,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         sdk_rpaths: sdk_rpaths.as_slice(),
         sdk_extra_reads: sdk_extra_reads.as_slice(),
         sysroot: setup.sysroot,
+        target: c.target.as_str(),
         work: setup.setting.work.as_str(),
         area: setup.area.as_str(),
         workers: c.workers,

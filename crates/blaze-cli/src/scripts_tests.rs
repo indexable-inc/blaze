@@ -239,6 +239,9 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+        target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+        target_given: false,
+        target_sysroot_env: None,
         heap: blaze_own::testing::heap(),
     };
     const LINUX_HOST: &str = "aarch64-unknown-linux-gnu";
