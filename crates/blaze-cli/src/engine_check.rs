@@ -581,7 +581,7 @@ pub(crate) fn why(
     serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode), blaze_toolchain::PINNED)
 }
 
-const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
+const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--target <triple>] [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
 
 const WARM_WORKSPACE_TOML: &[u8] = b"[workspace]\nmembers = [\"std_probe\", \"bstd_probe\", \"pm_probe\"]\nresolver = \"2\"\n";
 const WARM_STD_TOML: &[u8] = b"[package]\nname = \"std_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
@@ -673,38 +673,32 @@ pub(crate) fn configure_warm_toolchain_shown(shown: &mut print::Shown<'_>) {
     shown.quiet_when_clean = true;
 }
 
-/// `blaze warm-toolchain`: pre-warms `core`/`alloc`/`std` (edition 2024), `bstd`
-/// (edition `blaze-2026.11`), and the pinned clang shelf (`pins/clang.json`) into the shared
-/// `~/.blaze` home and refreshes `tool-base.<PINNED>.<TRIPLE>.<tools>` so every fresh project
-/// and worktree reuses them.
-#[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
-pub(crate) fn warm_toolchain(
-    cx: &Cx,
-    args: &bstd::args::Args,
-    fs: &bstd::fs::Fs,
-    env: Option<&bstd::env::Env>,
-    net: Option<&bstd::net::Net>,
-    host: &bstd::host::Host,
-    _clock: &bstd::clock::Clock,
-    rng: &mut bstd::rng::Rng,
-    out: &Out,
-    err: &Out,
-    phases: &mut Phases,
-    heap: &'static blaze_own::Heap,
-) -> Result<Status, CliError> {
+/// Parsed `blaze warm-toolchain` CLI arguments.
+enum WarmToolchainParsed<'a> {
+    Help,
+    Run {
+        flags: crate::Flags<'a>,
+        fresh: bool,
+        target: crate::graph::TargetTriple,
+    },
+}
+
+fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolchainParsed<'a>, CliError> {
     let mut flags = crate::Flags::empty();
     let mut fresh = false;
     let mut at = 2;
     while let Some(arg) = args.get(at) {
         at += 1;
         match arg {
-            "-h" | "--help" => {
-                out.line(cx, WARM_TOOLCHAIN_USAGE)?;
-                return Ok(Status::OK);
-            }
+            "-h" | "--help" => return Ok(WarmToolchainParsed::Help),
             "--fresh" => fresh = true,
             "--offline" => flags.offline = true,
             "--stats" => flags.stats = true,
+            "--target" => {
+                let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
+                at += 1;
+                flags.target = Some(raw);
+            }
             "--workers" => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
@@ -722,7 +716,12 @@ pub(crate) fn warm_toolchain(
                 flags.origin_key = Some(raw);
             }
             other => {
-                if let Some(raw) = other.strip_prefix("--workers=") {
+                if let Some(raw) = other.strip_prefix("--target=") {
+                    if raw.is_empty() {
+                        return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
+                    }
+                    flags.target = Some(raw);
+                } else if let Some(raw) = other.strip_prefix("--workers=") {
                     let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
                     flags.workers = Some(parsed);
                 } else {
@@ -731,6 +730,36 @@ pub(crate) fn warm_toolchain(
             }
         }
     }
+    let target = flags.target_triple()?;
+    Ok(WarmToolchainParsed::Run { flags, fresh, target })
+}
+
+/// `blaze warm-toolchain`: pre-warms `core`/`alloc`/`std` (edition 2024), `bstd`
+/// (edition `blaze-2026.11`), and the pinned clang shelf (`pins/clang.json`) into the shared
+/// `~/.blaze` home and refreshes `tool-base.<PINNED>.<target>.<tools>` so every fresh project
+/// and worktree on that target reuses them.
+#[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
+pub(crate) fn warm_toolchain(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    _clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+) -> Result<Status, CliError> {
+    let (flags, fresh, target) = match parse_warm_toolchain_args(args)? {
+        WarmToolchainParsed::Help => {
+            out.line(cx, WARM_TOOLCHAIN_USAGE)?;
+            return Ok(Status::OK);
+        }
+        WarmToolchainParsed::Run { flags, fresh, target } => (flags, fresh, target),
+    };
     let request = request_frame()?;
     let home_var = crate::user_home(env)?;
     let home_root = crate::store::HomeRoot::from_env(env)?;
@@ -785,7 +814,7 @@ pub(crate) fn warm_toolchain(
         let tc_hex = blaze_toolchain::PINNED.hex();
         let line = format_warm_toolchain_line(
             &tc_hex.as_str()[..16],
-            crate::graph::TRIPLE,
+            target.as_str(),
             checked.status,
             checked.entered,
             checked.tasks,
@@ -1498,6 +1527,7 @@ fn edge_at<'l, R>(
         driver: flags.driver,
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: CheckScope::Whole,
+        skip_lints: false,
     };
     let edge = Edge {
         root: &root, opts: &opts, shown, err, caps, view, shown_root: shown_root.as_str(), frame, place, lazy_sdk, tools, workers, producers: &producers, member, is_remote, unsafe_policy,
@@ -4673,8 +4703,10 @@ fn check_and_open<R>(
                 (false, CheckScope::Whole, None, None, false)
             }
         };
+        let skip_lints = matches!(mode, OpenMode::Start { .. });
         let mut opts = opts();
         opts.scope = check_scope;
+        opts.skip_lints = skip_lints;
         let toolchain = opts.toolchain;
         let command_probes = crate::scripts::SharedCommandProbes::new();
         let checked = check_live(cx, fs, host, rng, args, net, root, opts, unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), Some(&command_probes), Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
@@ -5010,6 +5042,11 @@ pub(crate) struct Opts<'f> {
     /// Which workspace units to check (`Whole` for `blaze check` / `blaze ci`, or the selected
     /// target's transitive closure for scoped `blaze test` / `blaze run` / `blaze export`).
     pub(crate) scope: CheckScope<'f>,
+    /// Skip `Stage::Lints` planning and execution when downstream consumers use `Lints::NONE`
+    /// (`check_for_start` in `blaze build`/`run`/`test`/`export`), while recording
+    /// `Printed::lints_skipped = true` so `blaze check` (`skip_lints = false`) never falsely
+    /// certifies from a lint-skipped answer.
+    pub(crate) skip_lints: bool,
 }
 
 /// The most one request's frame takes: its blocks are taken as it is used (blaze-mem
@@ -5656,7 +5693,7 @@ fn checking<'f, 's: 'f>(
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
-    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, remote_cas, names_oracle, driver, ready_plant, scope: check_scope } = opts;
+    let &Opts { tools, producers, workers, toolchain, heap, place, fresh, heads_from, head_units, head_jobs, head_sources, frame, scope_reads, unreadable: planted_unreadable, body_locals, status: _, origin, remote_cas, names_oracle, driver, ready_plant, scope: check_scope, skip_lints } = opts;
     // The oracle compares every crate's names, so every crate is entered: no stored answer read.
     let fresh = fresh || recovery == StoredRecovery::Fresh || names_oracle.on();
     let erased = blaze_own::Erased::new(frame);
@@ -5693,6 +5730,7 @@ fn checking<'f, 's: 'f>(
         check_scope: CheckScope<'_>,
         whole_root: &str,
         toolchain: blaze_toolchain::ToolchainId,
+        target: crate::graph::TargetTriple,
         tools: &blaze_engine::Tools,
         exclude: Option<blaze_drive::Key>,
         require_current_tools: bool,
@@ -5771,7 +5809,7 @@ fn checking<'f, 's: 'f>(
             return Ok(Some((loaded, FallbackFrom::OtherWorkspace)));
         }
         if include_tool_base
-            && let Some(loaded) = crate::engine_answer::open_toolchain_base(cx, store, lent, toolchain, tools, alloc, frame)?
+            && let Some(loaded) = crate::engine_answer::open_toolchain_base(cx, store, lent, toolchain, target, tools, alloc, frame)?
         {
             return Ok(Some((loaded, FallbackFrom::Toolchain)));
         }
@@ -5795,7 +5833,7 @@ fn checking<'f, 's: 'f>(
         if !fresh {
             match recovery {
                 StoredRecovery::SkipOwn { exclude } => {
-                    if let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, Some(exclude), false, false, request_mem_of(request_mem_slot)?.shared(), frame)?
+                    if let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(exclude), false, false, request_mem_of(request_mem_slot)?.shared(), frame)?
                         && from != FallbackFrom::Toolchain
                     {
                         pointer = Some(loaded.pointer);
@@ -5853,7 +5891,7 @@ fn checking<'f, 's: 'f>(
                                 base_line.from = BaseFrom::OwnWhole;
                             }
                             if !loaded_own_whole
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
@@ -5875,7 +5913,7 @@ fn checking<'f, 's: 'f>(
                             let why = hole_is_an_error(answer_root.as_str(), why)?;
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             if allow_stale_fallback
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
@@ -5905,7 +5943,7 @@ fn checking<'f, 's: 'f>(
                             let mut used_fallback = false;
                             if !own_ptr.certifies_under(&tools)
                                 && allow_stale_fallback
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, Some(own_ptr.key), true, false, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(own_ptr.key), true, false, request_mem_of(request_mem_slot)?.shared(), frame)?
                                 && from != FallbackFrom::Toolchain
                             {
                                 pointer = Some(loaded.pointer);
@@ -5928,7 +5966,7 @@ fn checking<'f, 's: 'f>(
                                     Err(why) => {
                                         let why = hole_is_an_error(answer_root.as_str(), why)?;
                                         if allow_stale_fallback
-                                            && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, Some(own_ptr.key), false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                            && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(own_ptr.key), false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                                         {
                                             pointer = Some(loaded.pointer);
                                             last_lines = Some(loaded.lines);
@@ -6137,7 +6175,8 @@ fn checking<'f, 's: 'f>(
             && pointer.leaves.len() > 0
             && pointer.certifies_under(&tools)
             && preopened_root.is_some();
-        if !moved && facts.printed.replayable && facts.owed == 0 && (own_certifies || other_certifies) {
+        let lints_satisfied = skip_lints || !facts.printed.lints_skipped;
+        if !moved && facts.printed.replayable && lints_satisfied && facts.owed == 0 && (own_certifies || other_certifies) {
             let adopted = match preopened_root.as_ref() {
                 Some(root_dir) if other_certifies => crate::engine_answer::adopt_certified(
                     cx,
@@ -6229,6 +6268,7 @@ fn checking<'f, 's: 'f>(
         && whole_ptr.certifies_under(&tools)
         && whole_ptr.facts.owed == 0
         && whole_ptr.facts.printed.replayable
+        && (skip_lints || !whole_ptr.facts.printed.lints_skipped)
         && let Ok(whole_lines) = crate::engine_answer::load_lines_in(cx, &mut store, whole_ptr.lines, frame, heap.shared())?
     {
         let whole_chosen = crate::journal_checkpoint::read(cx, &mut store, whole_root.as_str(), whole_ptr.key, whole_ptr.journal, frame)?;
@@ -6389,7 +6429,7 @@ fn checking<'f, 's: 'f>(
                         | crate::engine_answer::Unreadable::MissingReach { .. }
                 );
                 let fallback = if !other_checkout && allow_stale_fallback {
-                    open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, Some(ptr.key), false, include_tool_base, request, frame)?
+                    open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(ptr.key), false, include_tool_base, request, frame)?
                 } else {
                     None
                 };
@@ -6696,7 +6736,7 @@ fn checking<'f, 's: 'f>(
             given_answers.extend(given_planned.iter().map(|(one, answer, _)| (one.name, *answer)));
             let mut planned: SVec<'_, Planned> = SVec::new_in(alloc);
             planned.extend(given_planned.iter().map(|(one, _, _)| *one));
-            crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), &linting.rules, reach, alloc, &mut planned);
+            crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), (!skip_lints).then_some(&linting.rules), reach, alloc, &mut planned);
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -7170,7 +7210,7 @@ fn checking<'f, 's: 'f>(
                     }
                 }
             }
-            crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), &linting.rules, reach, alloc, &mut planned);
+            crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), (!skip_lints).then_some(&linting.rules), reach, alloc, &mut planned);
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -7228,8 +7268,12 @@ fn checking<'f, 's: 'f>(
     let scoped = setup.scoped.as_ref();
     let resplit_sidecars = &setup.resplit_sidecars;
     let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new(linting.rules, tools.0[blaze_drive::Kind::Lint.index()].0));
-    for (file, source, bytes) in setup.lint_texts.drain(..) {
-        lints.keep_text(file, source, bytes);
+    if skip_lints {
+        setup.lint_texts.clear();
+    } else {
+        for (file, source, bytes) in setup.lint_texts.drain(..) {
+            lints.keep_text(file, source, bytes);
+        }
     }
     let mut heads = made_boxed(heap, || crate::engine_heads::HeadsStage::new(scope_reads));
     heads.set_expansion_cache(blaze_own::Share::share(&expansion_cache));
@@ -7621,7 +7665,7 @@ fn checking<'f, 's: 'f>(
     let scope = cx.scope();
     let mut pipeline = crate::engine_scripts::Pipeline::new(&scope, job_frame, job_alloc.handle(), &handles);
     // What the names say of the found files, set once by the drive ([`serve_found`]).
-    let serving = ServeFound { rules: linting.rules, unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, served: core::cell::OnceCell::new() };
+    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, served: core::cell::OnceCell::new() };
     // The drive's state, made once and placed in the request's frame: every stage from here is
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
@@ -7907,7 +7951,7 @@ fn checking<'f, 's: 'f>(
         // Whether every line printed beyond the closing one and its coverage is in the lines record,
         // or the next certificate cannot stand (it prints that record alone).
         let replayable = unprinted == 0 && bodies.ownerless == 0;
-        let printed = crate::engine_answer::Printed { names: names.is_some(), bodies_whole, replayable };
+        let printed = crate::engine_answer::Printed { names: names.is_some(), bodies_whole, replayable, lints_skipped: skip_lints };
         // Carry forward the standing `.grains` / `.members` keys when this request did not enter a
         // Bodies phase (e.g. scoped `blaze test -p` narrowing `own_whole` with zero entered bodies
         // or a Lint/FileItems-only edit) so the next request stays on `Ready` with zero
@@ -7976,8 +8020,8 @@ fn checking<'f, 's: 'f>(
             crate::engine_answer::SaveBase::Skip
         };
         let saved = match (chosen, stored.as_ref()) {
-            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, &tools, &kept_answer, printed, (lines_key, &lines_bytes), last, &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base, save_hint),
-            _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, &tools, &kept_answer, printed, (lines_key, &lines_bytes), stored.as_ref(), &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
+            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), last, &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base, save_hint),
+            _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), stored.as_ref(), &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
         }?;
         if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, answer_root.as_str(), &rows, frame)?; sweep_counts.status = Some(sweep.counts()); }
         let stored_keys = crate::engine_answer::StoredKeys::of(&saved, stored.as_ref());
@@ -8942,8 +8986,9 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
 /// and where it leaves its answer ([`Served`]) for the drive and the answer's tail. One reference
 /// in [`Drive`], so the drive stays small.
 struct ServeFound<'d, 'r> {
-    /// The lint rules a file's plan names (engine_ready_edit.rs `file_tasks`).
-    rules: blaze_lint::RuleSet,
+    /// The lint rules a file's plan names (engine_ready_edit.rs `file_tasks`), or `None` when
+    /// `Stage::Lints` is skipped (`check_for_start`).
+    rules: Option<blaze_lint::RuleSet>,
     /// Policy governing `unsafe` blocks/items in dynamically found `BodyCheck` tasks (Rule 21).
     unsafe_policy: crate::names::UnsafePolicy,
     /// The files of skipped targets only, sorted (their bodies are not planned).
@@ -9321,16 +9366,38 @@ impl PipelinedDag {
         self.file_members_flat.get(from..to).unwrap_or(&[])
     }
 
-    fn should_try_heads(&self) -> bool {
-        self.names_gen > self.last_heads_gen
-            && (self.member_names_since_heads >= 1 || self.names_since_heads >= 4)
+    /// Minimum member crates settled since the last pipelined `Heads` or `Bodies` wave while
+    /// upstream `Scripts`/`Names` still saturate the worker pool (`runnable_upstream >= workers / 2`).
+    const MEMBER_BATCH: u32 = 16;
+    /// Minimum total `Names` crates settled since the last pipelined `Heads` wave while saturated.
+    const NAMES_BATCH: u32 = 32;
+
+    fn upstream_underfilled(runnable_upstream: usize, workers: usize) -> bool {
+        let half_workers = (workers / 2).max(1);
+        runnable_upstream < half_workers
     }
 
-    fn should_try_bodies(&self, slow_tail: bool) -> bool {
+    fn should_try_heads(&self, runnable_upstream: usize, workers: usize) -> bool {
+        if self.names_gen <= self.last_heads_gen {
+            return false;
+        }
+        if Self::upstream_underfilled(runnable_upstream, workers) {
+            self.member_names_since_heads >= 1 || self.names_since_heads >= 4
+        } else {
+            self.member_names_since_heads >= Self::MEMBER_BATCH
+                || self.names_since_heads >= Self::NAMES_BATCH
+        }
+    }
+
+    fn should_try_bodies(&self, slow_tail: bool, runnable_upstream: usize, workers: usize) -> bool {
         if self.heads_gen <= self.last_bodies_gen {
             return false;
         }
-        slow_tail || self.member_heads_since_bodies >= 1
+        if Self::upstream_underfilled(runnable_upstream, workers) {
+            slow_tail || self.member_heads_since_bodies >= 1
+        } else {
+            self.member_heads_since_bodies >= Self::MEMBER_BATCH
+        }
     }
 
     fn mark_heads_tried(&mut self) {
@@ -9360,20 +9427,27 @@ impl PipelinedDag {
             }
             Stage::Heads => {
                 self.heads_gen = self.heads_gen.saturating_add(1);
+                // Count member crates (`ImplBucket`) rather than every individual `Signature` item
+                // so a single member crate with dozens of signatures does not prematurely trip
+                // `MEMBER_BATCH` while upstream `Scripts`/`Names` saturate the worker pool; if an
+                // incremental wave settled only `Signature` tasks (standing `ImplBucket`), credit 1.
+                let mut member_impls: u32 = 0;
+                let mut any_sig = false;
                 for task in entered.iter() {
-                    let is_member_head = match task.planned.name.kind {
-                        Kind::Signature => true,
-                        Kind::ImplBucket => self
-                            .impl_by_name
-                            .binary_search_by_key(&task.planned.name, |&(n, _)| n)
-                            .ok()
-                            .is_some_and(|at| self.is_member.get(self.impl_by_name[at].1 as usize).copied().unwrap_or(false)),
-                        _ => false,
-                    };
-                    if is_member_head {
-                        self.member_heads_since_bodies = self.member_heads_since_bodies.saturating_add(1);
+                    match task.planned.name.kind {
+                        Kind::Signature => any_sig = true,
+                        Kind::ImplBucket => {
+                            if let Ok(at) = self.impl_by_name.binary_search_by_key(&task.planned.name, |&(n, _)| n)
+                                && self.is_member.get(self.impl_by_name[at].1 as usize).copied().unwrap_or(false)
+                            {
+                                member_impls = member_impls.saturating_add(1);
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                let credit = if member_impls > 0 { member_impls } else { u32::from(any_sig) };
+                self.member_heads_since_bodies = self.member_heads_since_bodies.saturating_add(credit);
             }
             _ => {}
         }
@@ -9927,13 +10001,13 @@ where
     'f: 's,
     'm: 's,
 {
-    let mut heads_snap: core::cell::OnceCell<crate::store::SharedSnapshot> = core::cell::OnceCell::new();
+    let mut heads_snaps = crate::front_load::HeadsSnaps::new();
+    let mut heads_snap_stale = false;
     let mut heads_once: Option<crate::engine_heads_once::HeadsOnce> = None;
     let mut pipelined_dag: Option<PipelinedDag> = None;
     loop {
         let mut heads_lazy: Option<crate::front_load::ScopeRecords<'_>> = None;
         let mut reset_heads = false;
-        let mut refresh_snap = false;
         let mut more = true;
         while more {
             let mut ran_stage = None;
@@ -9947,7 +10021,8 @@ where
                 last_lines,
                 stored,
                 files,
-                &heads_snap,
+                &heads_snaps,
+                &mut heads_snap_stale,
                 &mut heads_lazy,
                 &mut heads_once,
                 &mut pipelined_dag,
@@ -9963,17 +10038,19 @@ where
                 reset_heads = true;
                 break;
             }
-            if ran_stage == Some(Stage::Names) && heads_snap.get().is_some() {
-                refresh_snap = true;
-                break;
+            if ran_stage == Some(Stage::Names) && heads_lazy.is_some() {
+                // Keep `heads_lazy` alive across `Names` waves (preserving already-opened
+                // `core`/`alloc`/`std`/dep `ScopeRecords` slots); `heads_phase` appends a fresh
+                // snapshot to `heads_snaps` and advances `heads_lazy`'s active snapshot on the
+                // next `Stage::Heads` wave without re-opening or re-validating prior crates.
+                heads_snap_stale = true;
             }
         }
         drop(heads_lazy);
         if reset_heads {
             heads_once = None;
-            heads_snap = core::cell::OnceCell::new();
-        } else if refresh_snap {
-            heads_snap = core::cell::OnceCell::new();
+            heads_snaps = crate::front_load::HeadsSnaps::new();
+            heads_snap_stale = false;
         }
         if !more {
             break;
@@ -10004,7 +10081,8 @@ fn one_phase<'d, 'f, 'r, 's, 'w, 'm, 'l>(
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
     stored: Option<&crate::engine_answer::Stored<'_>>,
     files: &[(Name, &[Planned])],
-    heads_snap: &'l core::cell::OnceCell<crate::store::SharedSnapshot>,
+    heads_snaps: &'l crate::front_load::HeadsSnaps,
+    heads_snap_stale: &mut bool,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
     pipelined_dag: &mut Option<PipelinedDag>,
@@ -10059,8 +10137,10 @@ where
         });
         let allow_checkout = stage.found().iter().all(|one| one.outlined.is_empty());
         let slow_tail = first_mixed.planned.phase.stage == Stage::Scripts || !stage.feeds_names(first_mixed.planned.name);
+        let runnable_upstream = pipeline.runnable_upstream();
+        let workers = rq.workers.get() as usize;
         let mut snap_cache: Option<crate::store::SharedSnapshot> = None;
-        if engine.has_pending_stage(Stage::Heads) && dag.should_try_heads() {
+        if engine.has_pending_stage(Stage::Heads) && dag.should_try_heads(runnable_upstream, workers) {
             dag.mark_heads_tried();
             let scratch = Frame::new(bstd::mem::Tag::Query)
                 .map_err(|_| CliError::Text { what: "the pipelined Heads readiness frame could not be reserved (engine_check.rs)" })?;
@@ -10078,7 +10158,7 @@ where
         if prior.is_none()
             && allow_checkout
             && engine.has_pending_stage(Stage::Bodies)
-            && dag.should_try_bodies(slow_tail)
+            && dag.should_try_bodies(slow_tail, runnable_upstream, workers)
         {
             dag.mark_bodies_tried();
             let scratch = Frame::new(bstd::mem::Tag::Query)
@@ -10134,7 +10214,7 @@ where
     rq.times.coordinator(Coordinator::Planning, ns(planning.since_start()), ns(began.since_start()));
     // The Bodies phase's run facts, in this phase's arena: made by `run_phase`, copied into the
     // put below, dropped with the phase's other buffers.
-    let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snap, heads_lazy, heads_once)?;
+    let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snaps, heads_snap_stale, heads_lazy, heads_once)?;
     *ran_stage = Some(phase.stage);
     *rq.active = Some(phase);
     // Pipelined: the coordinator filed finished Scripts and Names tasks in order; else it ran
@@ -10482,7 +10562,7 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
         skipped_now.dedup();
     }
     let mut plan_now: SVec<'r, Planned> = SVec::new_in(alloc);
-    crate::engine_ready_edit::file_tasks(&merged, &skipped_now, &external_now, true, &serve.rules, reach, alloc, &mut plan_now);
+    crate::engine_ready_edit::file_tasks(&merged, &skipped_now, &external_now, true, serve.rules.as_ref(), reach, alloc, &mut plan_now);
     if serve.unsafe_policy.forbids_non_blessed() {
         for one in plan_now.iter_mut() {
             if one.name.kind == Kind::BodyCheck {
@@ -10656,7 +10736,8 @@ fn run_stage<'d, 'f, 'r, 's, 'w, 'm, 'p, 'l>(
     mixed: Option<Task>,
     entered: &mut SVec<'_, Task>,
     at_phase: SharedAlloc<'p>,
-    heads_snap: &'l core::cell::OnceCell<crate::store::SharedSnapshot>,
+    heads_snaps: &'l crate::front_load::HeadsSnaps,
+    heads_snap_stale: &mut bool,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
 ) -> Result<Option<crate::engine_bodies::MadeFacts<'p>>, CliError>
@@ -10712,7 +10793,7 @@ where
         // PHASE-MEM-DEBT(Scripts): as Names': `ScriptsStage::results` on the request frame and
         // the process heap, kept to the command's end; to take `at_phase`.
         (None, Stage::Scripts) => rq.buffers[0].done.extend(entered.iter().map(|task| crate::engine_tasks::failed(task, alloc))),
-        (None, Stage::Heads) => heads_phase(rq, engine, store, read, &entered[..], at_phase, heads_snap, heads_lazy, heads_once)?,
+        (None, Stage::Heads) => heads_phase(rq, engine, store, read, &entered[..], at_phase, heads_snaps, heads_snap_stale, heads_lazy, heads_once)?,
         // PHASE-MEM-DEBT(Lints): `LintsStage::made` on the process heap, kept to the command's
         // end for the put and the print; to take `at_phase`.
         (None, Stage::Lints) => {
@@ -12155,7 +12236,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
     let names_inputs = names_stage.map(|stage| crate::engine_names::NamesInputs::stood(stage, names_stood));
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
     let mut heads_once = crate::engine_heads_once::HeadsOnce::new(heap, crate::engine_heads_once::OncePlant::Rule, heads.head_sources);
-    let heads_snap: core::cell::OnceCell<crate::store::SharedSnapshot> = core::cell::OnceCell::new();
+    let heads_snaps = crate::front_load::HeadsSnaps::new();
     let mut heads_lazy: Option<crate::front_load::ScopeRecords<'_>> = None;
 
     if let (Some(inputs), Some(graph_in)) = (names_inputs, graph)
@@ -12171,10 +12252,10 @@ fn ready_pre_heads<'f, 'r, 'm>(
             crate::engine_seeds::tool_of(tools),
         ));
         if let Some(snapshot_owner) = crate::store::Store::snapshot(&*store)? {
-            let lazy_snap = heads_snap.get_or_init(|| snapshot_owner);
+            let lazy_snap = heads_snaps.push(snapshot_owner, heap.alloc());
             heads_lazy = Some(
                 crate::front_load::ScopeRecords::with_pack_outlines(
-                    lazy_snap.as_ref(),
+                    lazy_snap,
                     blaze_world::crate_list::CrateGraph::len(&list),
                     blaze_own::Share::share(pack_outlines),
                     Some(&env.clock),
@@ -12298,7 +12379,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
             alloc,
             at_phase,
             frame,
-            &heads_snap,
+            &heads_snaps,
             &mut heads_lazy,
             &heads_once,
         )?;
@@ -12769,7 +12850,8 @@ fn heads_phase<'d, 'r, 'm, 'p, 'l>(
     read: &mut crate::engine_records::EngineRecords<'m>,
     entered: &[Task],
     at_phase: SharedAlloc<'p>,
-    heads_snap: &'l core::cell::OnceCell<crate::store::SharedSnapshot>,
+    heads_snaps: &'l crate::front_load::HeadsSnaps,
+    heads_snap_stale: &mut bool,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
 ) -> Result<(), CliError>
@@ -12786,6 +12868,14 @@ where
     let once = heads_once.get_or_insert_with(|| {
         crate::engine_heads_once::HeadsOnce::new(heap, crate::engine_heads_once::OncePlant::Rule, rq.heads.head_sources)
     });
+    if *heads_snap_stale
+        && let Some(lazy) = heads_lazy.as_mut()
+        && let Some(snapshot_owner) = crate::store::Store::snapshot(&*store)?
+    {
+        let lazy_snap = heads_snaps.push(snapshot_owner, heap.alloc());
+        lazy.advance_snapshot(lazy_snap);
+        *heads_snap_stale = false;
+    }
     if let (Some(stage), Some(graph)) = (rq.names.as_ref(), rq.graph) {
         if let Some(list) = kept.list(cx, &mut *store, &graph, frame)? {
             let records = store.snapshot_in(heap.shared())?;
@@ -12796,10 +12886,11 @@ where
             if heads_lazy.is_none()
                 && let Some(snapshot_owner) = crate::store::Store::snapshot(&*store)?
             {
-                let lazy_snap = heads_snap.get_or_init(|| snapshot_owner);
+                let lazy_snap = heads_snaps.push(snapshot_owner, heap.alloc());
+                *heads_snap_stale = false;
                 *heads_lazy = Some(
                     crate::front_load::ScopeRecords::with_pack_outlines(
-                        lazy_snap.as_ref(),
+                        lazy_snap,
                         blaze_world::crate_list::CrateGraph::len(&list),
                         blaze_own::Share::share(pack_outlines),
                         Some(env_clock),
@@ -12810,7 +12901,7 @@ where
             }
         }
     }
-    rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snap, heads_lazy, once)
+    rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snaps, heads_lazy, once)
 }
 
 /// The phase's records to the store, sorted by key, committed before the next phase reads
@@ -16533,6 +16624,7 @@ mod r4_tests {
             driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
             scope,
+            skip_lints: false,
         };
         let mut shown = crate::print::Shown::new(
             blaze_report::frame::Caps::LINES,
@@ -16863,7 +16955,7 @@ mod pipelined_dag_tests {
         // Non-member leaf completions (< 4) must NOT trigger `should_try_heads` (no per-leaf spin).
         dag.note_stage_finished(Stage::Names, &[test_task(s_core, s_core, Stage::Names)]);
         dag.note_stage_finished(Stage::Names, &[test_task(s_dep_fast, s_dep_fast, Stage::Names)]);
-        assert!(!dag.should_try_heads(), "fewer than 4 non-member Names must not trigger Heads scan");
+        assert!(!dag.should_try_heads(0, 8), "fewer than 4 non-member Names must not trigger Heads scan");
         let mut h2 = dag.prepare_heads_core(&|n| unsettled.contains(&n), true, &frame);
         let mut h2_no_co = dag.prepare_heads_core(&|n| unsettled.contains(&n), false, &frame);
         assert!(dag.head_ready_from(i_core, &mut h2));
@@ -16877,7 +16969,8 @@ mod pipelined_dag_tests {
         unsettled.remove(&s_mem_fast);
         dag.mark_held_for_test(f_fast_lib);
         dag.note_stage_finished(Stage::Names, &[test_task(s_mem_fast, s_mem_fast, Stage::Names)]);
-        assert!(dag.should_try_heads(), "settling a member Names task must trigger Heads admission immediately");
+        assert!(!dag.should_try_heads(8, 8), "saturated upstream must batch instead of flushing Heads after 1 member");
+        assert!(dag.should_try_heads(2, 8), "underfilled upstream (< workers/2) must trigger Heads admission immediately");
         let mut h3 = dag.prepare_heads_core(&|n| unsettled.contains(&n), true, &frame);
         let mut h3_no_co = dag.prepare_heads_core(&|n| unsettled.contains(&n), false, &frame);
         assert!(dag.head_ready_from(i_mem_fast, &mut h3));
@@ -16896,7 +16989,8 @@ mod pipelined_dag_tests {
         unsettled.remove(&i_mem_fast);
         unsettled.remove(&sig_fast_lib);
         dag.note_stage_finished(Stage::Heads, &[test_task(sig_fast_lib, f_fast_lib, Stage::Heads)]);
-        assert!(dag.should_try_bodies(false), "settling a member Head must trigger Bodies admission check");
+        assert!(!dag.should_try_bodies(false, 8, 8), "saturated upstream must batch instead of flushing Bodies after 1 member");
+        assert!(dag.should_try_bodies(false, 2, 8), "underfilled upstream (< workers/2) must trigger Bodies admission check");
         // Checkout crate `mem_slow` is still in Names, so `BodyCheck` stays gated to preserve
         // D161 `serve_found` (`Engine::plan_file` invariant 14).
         let mut b4 = dag.prepare_bodies_core(&|n| unsettled.contains(&n), true, &frame);
@@ -16917,8 +17011,8 @@ mod pipelined_dag_tests {
 
         dag.mark_heads_tried();
         dag.mark_bodies_tried();
-        assert!(!dag.should_try_heads());
-        assert!(!dag.should_try_bodies(true));
+        assert!(!dag.should_try_heads(0, 8));
+        assert!(!dag.should_try_bodies(true, 0, 8));
     }
 
     #[test]
@@ -17144,6 +17238,69 @@ mod pipelined_dag_tests {
         );
     }
 
+    /// Rule 23 causal test: while upstream `Scripts`/`Names` saturate the worker pool
+    /// (`runnable_upstream >= workers / 2`), `PipelinedDag` batches flushes to `MEMBER_BATCH` (16)
+    /// member crates instead of triggering a synchronous `Heads`/`Bodies` barrier after every
+    /// single member crate — and flushes immediately once upstream parallelism drops below
+    /// `workers / 2`. Also proves per-item `Signature` tasks in one member crate do not inflate
+    /// `member_heads_since_bodies` to bypass batching.
+    #[test]
+    fn pipelined_dag_batches_saturated_waves_and_flushes_when_underfilled() {
+        let alloc = blaze_own::testing::heap().alloc();
+        const MEMBERS: usize = 20;
+        let mut scope_names = std::vec::Vec::with_capacity(MEMBERS);
+        let mut impl_names = std::vec::Vec::with_capacity(MEMBERS);
+        let mut closures: std::vec::Vec<std::vec::Vec<u32>> = std::vec::Vec::with_capacity(MEMBERS);
+        for m in 0..MEMBERS {
+            let id = (m + 1) as u32;
+            scope_names.push(test_name_u32(Kind::CrateScope, id));
+            impl_names.push(test_name_u32(Kind::ImplBucket, id));
+            closures.push(std::vec![m as u32]);
+        }
+        let crate_defs: std::vec::Vec<(Name, Name, bool, bool, &[u32])> = (0..MEMBERS)
+            .map(|m| (scope_names[m], impl_names[m], true, true, closures[m].as_slice()))
+            .collect();
+        let mut dag = PipelinedDag::for_test(&crate_defs, &[], &[], &[], alloc);
+
+        // 1. Saturated upstream (16 runnable >= 16 / 2): crates 1..=15 must NOT flush `Heads`!
+        let mut saturated_flushes = 0u32;
+        for m in 0..16usize {
+            dag.note_stage_finished(Stage::Names, &[test_task(scope_names[m], scope_names[m], Stage::Names)]);
+            if dag.should_try_heads(16, 16) {
+                saturated_flushes += 1;
+                assert_eq!(m, 15, "saturated Heads flush must wait until member #16 (not #{})", m + 1);
+                dag.mark_heads_tried();
+            }
+        }
+        assert_eq!(saturated_flushes, 1, "16 member Names crates while saturated must trigger 1 batched Heads wave (not 16)");
+
+        // 2. Underfilled upstream (7 runnable < 16 / 2): 1 member crate flushes immediately!
+        dag.note_stage_finished(Stage::Names, &[test_task(scope_names[16], scope_names[16], Stage::Names)]);
+        assert!(!dag.should_try_heads(8, 16), "runnable_upstream == workers/2 stays batched");
+        assert!(dag.should_try_heads(7, 16), "runnable_upstream < workers/2 must flush immediately");
+        dag.mark_heads_tried();
+
+        // 3. One member crate finishing 1 `ImplBucket` + 25 `Signature`s counts as 1 member crate,
+        //    NOT 26, so it stays batched while saturated and flushes immediately when underfilled.
+        let mut single_member_heads = std::vec::Vec::with_capacity(26);
+        single_member_heads.push(test_task(impl_names[0], impl_names[0], Stage::Heads));
+        for s in 0..25u32 {
+            let sig = test_name_u32(Kind::Signature, 1000 + s);
+            single_member_heads.push(test_task(sig, sig, Stage::Heads));
+        }
+        dag.note_stage_finished(Stage::Heads, &single_member_heads);
+        assert!(!dag.should_try_bodies(false, 16, 16), "1 member crate with 25 signatures must NOT bypass Bodies batch while saturated");
+        assert!(dag.should_try_bodies(false, 7, 16), "1 member crate must flush Bodies when upstream is underfilled");
+
+        // 4. Settling 15 more member `ImplBucket`s hits `MEMBER_BATCH` (16) and flushes while saturated.
+        for m in 1..15usize {
+            dag.note_stage_finished(Stage::Heads, &[test_task(impl_names[m], impl_names[m], Stage::Heads)]);
+            assert!(!dag.should_try_bodies(false, 16, 16), "member #{} must still batch while saturated", m + 1);
+        }
+        dag.note_stage_finished(Stage::Heads, &[test_task(impl_names[15], impl_names[15], Stage::Heads)]);
+        assert!(dag.should_try_bodies(false, 16, 16), "member #16 must flush Bodies even while saturated");
+    }
+
     #[test]
     fn offline_flag_is_accepted_on_check_build_run_test_and_warm_toolchain() {
         let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
@@ -17328,5 +17485,88 @@ mod pipelined_dag_tests {
             failed.as_str(),
             "warm-toolchain 67eac2c26e4a751e (x86_64-unknown-linux-gnu) failed (exit 1): 252 of 252 task(s) entered, 281 record(s) put"
         );
+    }
+
+    /// Rule 23 causal test: `toolchain_base_root` keys by requested `TargetTriple::as_str()`
+    /// (never hardcoding host `TRIPLE`), producing distinct roots across `aarch64-unknown-linux-gnu`,
+    /// `x86_64-unknown-linux-gnu`, and `aarch64-apple-darwin`, and `blaze warm-toolchain --target`
+    /// parses both `--target <triple>` and `--target=<triple>` cleanly (plus CLI spec parity).
+    #[test]
+    fn toolchain_base_root_and_warm_toolchain_target_parsing_are_target_keyed() {
+        use crate::graph::TargetTriple;
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let heap = blaze_own::testing::heap();
+        let producers = blaze_ids::producer::Producers::for_tests(b"cross-tool-base");
+        let base_tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
+        let tc = blaze_toolchain::PINNED;
+
+        let targets = [
+            TargetTriple::Aarch64UnknownLinuxGnu,
+            TargetTriple::X86_64UnknownLinuxGnu,
+            TargetTriple::Aarch64AppleDarwin,
+        ];
+        // Even under identical `base_tools`, each target produces a distinct target-embedded root.
+        let mut same_tool_roots = std::vec::Vec::new();
+        let mut policy_roots = std::vec::Vec::new();
+        for target in targets {
+            let r_same = crate::engine_answer::toolchain_base_root(tc, target, &base_tools, &frame);
+            assert!(
+                r_same.as_str().contains(&std::format!(".{}.", target.as_str())),
+                "toolchain_base_root must embed requested target triple `{}`: `{}`",
+                target.as_str(),
+                r_same.as_str(),
+            );
+            same_tool_roots.push(std::string::String::from(r_same.as_str()));
+
+            let policy_tools = super::tools_with_request_policy(base_tools, crate::names::UnsafePolicy::Allow, None, target);
+            let r_policy = crate::engine_answer::toolchain_base_root(tc, target, &policy_tools, &frame);
+            assert!(r_policy.as_str().contains(&std::format!(".{}.", target.as_str())));
+            policy_roots.push(std::string::String::from(r_policy.as_str()));
+        }
+        for i in 0..targets.len() {
+            for j in (i + 1)..targets.len() {
+                assert_ne!(same_tool_roots[i], same_tool_roots[j], "distinct targets must have distinct tool-base roots");
+                assert_ne!(policy_roots[i], policy_roots[j], "distinct policy targets must have distinct tool-base roots");
+            }
+        }
+
+        // `parse_warm_toolchain_args` parses `--target <TRIPLE>` and `--target=<TRIPLE>` cleanly.
+        let parse = |argv: &[&str]| -> Result<(bool, &'static str), crate::CliError> {
+            let list = bstd::args::ArgList::from_slices_in(argv, heap.shared());
+            let args = bstd::args::Args::from_list(list);
+            match super::parse_warm_toolchain_args(&args)? {
+                super::WarmToolchainParsed::Run { fresh, target, .. } => Ok((fresh, target.as_str())),
+                super::WarmToolchainParsed::Help => panic!("unexpected help"),
+            }
+        };
+        assert_eq!(
+            parse(&["blaze", "warm-toolchain", "--target", "x86_64-unknown-linux-gnu"]).expect("space target"),
+            (false, "x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            parse(&["blaze", "warm-toolchain", "--target=aarch64-unknown-linux-gnu", "--fresh", "--offline"]).expect("eq target"),
+            (true, "aarch64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            parse(&["blaze", "warm-toolchain", "--target=aarch64-apple-darwin"]).expect("darwin target"),
+            (false, "aarch64-apple-darwin")
+        );
+        assert!(parse(&["blaze", "warm-toolchain", "--target"]).is_err(), "missing --target value must fail");
+        assert!(parse(&["blaze", "warm-toolchain", "--target=bogus-triple"]).is_err(), "unknown target triple must fail");
+
+        // CLI spec (`BLAZE_APP`) also accepts `warm-toolchain --target <triple>`.
+        let erased = blaze_own::Erased::new(&frame);
+        let parsed = bstd::cli::parse_in(
+            &blaze_cli_spec::blaze_app::BLAZE_APP,
+            &["warm-toolchain", "--target", "x86_64-unknown-linux-gnu"],
+            erased.handle(),
+        )
+        .expect("BLAZE_APP must parse warm-toolchain --target");
+        match parsed {
+            bstd::cli::ParseOutcome::Matched(m) => {
+                assert_eq!(m.opt("target"), Some("x86_64-unknown-linux-gnu"));
+            }
+            other => panic!("expected Matched, got {other:?}"),
+        }
     }
 }
