@@ -5,7 +5,7 @@
 //! WHY: a test that calls `Toolchain::open` + `Inputs::new` + `inputs.resolve` solves every
 //! toolchain crate (core, alloc, std, bstd and the ~60 crates under them) from source,
 //! serially: `Inputs::resolve` (src/crates.rs) is `resolve_crates(.., &Serial, ..)`
-//! (blaze-scope resolve.rs `resolve_crates_with`), whose `for wave in graph.waves()` loop runs
+//! (blaze-scope resolve.rs `resolve_crates`), whose `for wave in graph.waves()` loop runs
 //! `resolve_one` over each crate, which parses and solves every file of it. That is the ~15 s
 //! every test binary paid, per `#[test]` (each one solves again; threads hide it in one binary).
 //!
