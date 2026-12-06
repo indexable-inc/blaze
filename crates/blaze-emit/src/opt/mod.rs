@@ -34,6 +34,7 @@
 
 pub mod abi;
 pub mod bolt;
+pub mod direct_isel;
 mod enc_x64;
 pub mod facile;
 mod layout;

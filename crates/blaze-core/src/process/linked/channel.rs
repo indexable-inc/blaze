@@ -336,7 +336,9 @@ impl Channel {
                     continue;
                 }
                 Err(Errno::Intr) => continue,
-                Err(Errno::Pipe | Errno::ConnReset) => return Err(ChannelError::Hangup),
+                // On macOS XNU (`uipc_send`), a `socketpair(AF_UNIX, SOCK_STREAM)` whose peer exits
+                // can clear `SS_ISCONNECTED` and return `ENOTCONN` in addition to `EPIPE`/`ECONNRESET`.
+                Err(Errno::Pipe | Errno::ConnReset | Errno::NotConn) => return Err(ChannelError::Hangup),
                 Err(Errno::Again) => {}
                 Err(errno) => return Err(sys(ChannelOp::Write, errno)),
             }

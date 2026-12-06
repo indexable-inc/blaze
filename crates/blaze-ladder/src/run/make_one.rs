@@ -60,7 +60,7 @@ use crate::body_ids::{Grant, Make, WalkError};
 use crate::code_records::reads::{self, Answers, ReadKind, ReadLog, ReadPlant, ReadsError, Recorded, Verdict};
 #[cfg(any(test, feature = "testing"))]
 use crate::code_records::CodeStore;
-use crate::code_records::{Builder, Callee, CodeRecordError, Declared, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables};
+use crate::code_records::{Builder, Callee, CodeRecordError, Declared, DirectIselCounters, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables_tracked};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::LazyRefusal;
@@ -693,6 +693,8 @@ struct Work {
     last_entry_prefix_len: Option<usize>,
     /// Session-wide polymorphization canonicalization counters.
     poly_stats: PolyCanonStats,
+    /// Session-wide live [`blaze_emit::opt::direct_isel::DirectFastIselSink`] cold AArch64 hit/unsupported counters.
+    direct_isel_stats: DirectIselCounters,
     /// Whether full depth-4 BFS callee-side interprocedural polymorphization (`compute_poly_summary`
     /// with speculative `try_ensure`) is permitted when `interproc_poly_mode_for` also allows it.
     /// Disabled by default on production makers (`Maker::of_roots` / `Maker::of_start`), which run
@@ -986,6 +988,7 @@ impl MakerState {
             read_plant: ReadPlant::None,
             last_entry_prefix_len: None,
             poly_stats: PolyCanonStats::default(),
+            direct_isel_stats: DirectIselCounters::default(),
             interproc_poly: true,
         };
         let core = MakerCore {
@@ -1049,6 +1052,11 @@ impl MakerState {
     /// Polymorphization canonicalization counters recorded by this worker state.
     pub fn poly_stats(&self) -> PolyCanonStats {
         self.core.work.poly_stats
+    }
+
+    /// Cold AArch64 [`blaze_emit::opt::direct_isel::DirectFastIselSink`] hit/unsupported counters.
+    pub fn direct_isel_stats(&self) -> DirectIselCounters {
+        self.core.work.direct_isel_stats
     }
 
     #[cfg(test)]
@@ -4355,8 +4363,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
             }
             let emitted_from = work.clock.map(|c| c.now());
-            let made = make_entry_with_vtables(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
+            let (made, direct_attempt) = make_entry_with_vtables_tracked(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
                 .map_err(|error| RunError::CodeRecord { function: name(), error })?;
+            if work.isa.arch == blaze_emit::Arch::Arm64 {
+                work.direct_isel_stats.record(direct_attempt);
+            }
             if let (Some(c), Some(from)) = (work.clock, emitted_from) {
                 work.times.emit += c.now().saturating_sub(from);
                 work.times.last = Some(MadeSizes::of(name(), built, &made));
@@ -7697,6 +7708,12 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         self.made.as_ref().map_or_else(PolyCanonStats::default, |(_, state)| state.poly_stats())
     }
 
+    /// Cold AArch64 [`blaze_emit::opt::direct_isel::DirectFastIselSink`] hit/unsupported counters
+    /// recorded during this maker session (Rule 23).
+    pub fn direct_isel_stats(&self) -> DirectIselCounters {
+        self.made.as_ref().map_or_else(DirectIselCounters::default, |(_, state)| state.direct_isel_stats())
+    }
+
     /// The lazy program's lowering counts, with the typing's counts of where each body's
     /// columns came from (the run's closing line).
     pub fn lowering_counts(&self) -> LoweringCounts {
@@ -10897,5 +10914,278 @@ pub extern "C" fn main() -> i32 {
         let exit = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
             .unwrap_or_else(|e| panic!("run walk_impl_parent_canon: {e}"));
         bstd::test::assert_eq!(exit, 33);
+    }
+
+    #[test]
+    fn direct_isel_live_cold_jit_causal_hits_and_native_arm64_equivalence() {
+        use super::{
+            BuildSink, BuiltLir, CheckCount, MakerState, SecondCheck, make_instance,
+            run_instance_loop,
+        };
+        use crate::body_ids::Walk;
+        use crate::code_records::{EntryView, InstanceNames, try_emit_direct_fast_isel_a64};
+        use crate::crates::{Inputs, Toolchain};
+        use crate::front2::keys::checker_of;
+        use crate::front2::program::lazy::LazyProgram;
+        use crate::refusal::SourceFile;
+        use crate::run::{NewFront, OverflowChecks, run};
+        use crate::symbols::encode_instance;
+        use blaze_emit::{Isa, Os};
+        use blaze_own::Alloc;
+        use blaze_scope::names::{self, Written};
+        use blaze_surface::{Namespace, PathKind};
+        use blaze_typeck::{ItemKey, List, PTys};
+
+        const SRC: &str = r#"#![feature(no_core, lang_items, rustc_attrs)]
+#![no_core]
+#![no_main]
+
+#[lang = "pointee_sized"]
+trait PointeeSized {}
+
+#[lang = "meta_sized"]
+trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+trait Sized: MetaSized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[lang = "panic_cannot_unwind"]
+fn panic_cannot_unwind() -> ! {
+    loop {}
+}
+
+struct Pair {
+    a: i64,
+    b: i32,
+    c: i64,
+}
+
+#[inline(never)]
+fn arith_mix(a: i64, b: i64, c: i64) -> i64 {
+    let p = a * 7 + b;
+    let q = p ^ (a >> 3);
+    let d = c | 1;
+    if b > c { q - d } else { q + d }
+}
+
+#[inline(never)]
+fn struct_fold(a: i64, b: i32, c: i64) -> i64 {
+    let p = Pair { a, b: b + 5, c };
+    p.a + (p.b as i64) + p.c
+}
+
+#[inline(never)]
+fn float_blend(x: f64, y: f64, z: f64) -> f64 {
+    let p = x * y + z;
+    if p > z { p - y } else { p + x }
+}
+
+#[inline(never)]
+fn wide_i128(a: u64, b: u64) -> u64 {
+    let w = (a as u128) * (b as u128);
+    ((w >> 64) ^ w) as u64
+}
+
+#[inline(never)]
+fn sum_loop(n: i64) -> i64 {
+    let mut i = 1i64;
+    let mut acc = 0i64;
+    while i <= n {
+        acc = acc + i;
+        i = i + 1;
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let a = arith_mix(13, 99, 5);
+    let b = struct_fold(10, 20, 30);
+    let f = float_blend(2.5, 4.0, 1.0);
+    let w = wide_i128(0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321);
+    let s = sum_loop(10);
+    let ok = a == 186 && b == 65 && f == 7.0 && w != 0 && s == 55;
+    if ok { 42 } else { 1 }
+}
+"#;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: "src/main.rs", text: SRC }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Abort)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let value_key = |name: &'static str| {
+            let segments: &[&str] = &[name];
+            let written = Written { kind: PathKind::Plain, segments };
+            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
+                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
+            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
+        };
+        let main_key = value_key("main");
+        let arith_key = value_key("arith_mix");
+        let struct_key = value_key("struct_fold");
+        let float_key = value_key("float_blend");
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc)
+            .unwrap_or_else(|e| panic!("lazy: {e}"));
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
+        let mut state = MakerState::new(
+            &lazy,
+            main_key,
+            isa,
+            OverflowChecks::Off,
+            blaze_build::UbChecks::Off,
+            blaze_build::Panic::Abort,
+            alloc,
+        )
+        .unwrap_or_else(|e| panic!("maker state: {e}"));
+        let mut typing = SecondCheck;
+        let mut checks = CheckCount::default();
+
+        // 1. Live cold JIT Walk: compile every reachable function via `make_instance` (`BuildSink::Entry`).
+        let mut walk = Walk::new_in(alloc);
+        let mut main_name = blaze_own::Vec::new_in(alloc);
+        encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
+        walk.root::<&str>((main_key, main_name.as_slice()), 64).expect("root main");
+
+        let mut row = 0usize;
+        while row < walk.len() {
+            let tabled = walk.tabled(row);
+            let mut name_copy = blaze_own::Vec::new_in(alloc);
+            name_copy.extend_from_slice(walk.name(row));
+            let mut entry = blaze_own::Vec::new_in(alloc);
+            make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
+                .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
+            let view = EntryView::read(entry.as_slice()).unwrap_or_else(|e| panic!("EntryView row {row}: {e:?}"));
+            let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
+            view.each_declared(
+                |d| {
+                    let mut bytes = blaze_own::Vec::new_in(alloc);
+                    bytes.extend_from_slice(d.name);
+                    declared.push((d.tabled, bytes));
+                    Ok(())
+                },
+                |e| e,
+            )
+            .unwrap_or_else(|e| panic!("each_declared row {row}: {e:?}"));
+            for (decl_tabled, decl_name) in declared.iter() {
+                let _ = walk
+                    .root::<&str>((*decl_tabled, decl_name.as_slice()), 64)
+                    .unwrap_or_else(|e| panic!("walk.root: {e}"));
+            }
+            row += 1;
+        }
+
+        // Rule 23 causal assertions: live cold JIT builds MUST hit DirectFastIselSink for loop-free
+        // cold scalar functions AND cleanly fall through for `i128` + JIT back-edge loops!
+        let stats = state.direct_isel_stats();
+        assert!(
+            stats.hits >= 4,
+            "expected >= 4 live cold JIT DirectFastIselSink hits (arith_mix, struct_fold, float_blend, main), got {stats:?}"
+        );
+        assert!(
+            stats.unsupported >= 2,
+            "expected >= 2 clean fallthroughs (wide_i128 + sum_loop JIT back-edge), got {stats:?}"
+        );
+
+        // 2. Native Apple Silicon bit-identical execution vs FuncSink/misel_fast on real Rust MIR->LIR!
+        let mut build_fn_lir = |key: ItemKey| {
+            let mut fn_name = blaze_own::Vec::new_in(alloc);
+            encode_instance(key, List::EMPTY, PTys::EMPTY, alloc, &mut fn_name).expect("encode fn");
+            let mut out: Option<BuiltLir<Alloc<'static>>> = None;
+            let mut sink = BuildSink::Lir { alloc, out: &mut out, declared: None };
+            run_instance_loop(&mut lazy, &mut typing, &mut state.core, alloc, &mut checks, key, fn_name.as_slice(), &mut sink)
+                .unwrap_or_else(|e| panic!("build_lir: {e}"));
+            out.expect("BuiltLir produced")
+        };
+
+        let lir_arith = build_fn_lir(arith_key);
+        let lir_struct = build_fn_lir(struct_key);
+        let lir_float = build_fn_lir(float_key);
+        let empty_names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let machine = blaze_tier::Machine {
+            arch: blaze_tier::Arch::Arm64,
+            os: blaze_tier::Os::MacOs,
+            features: blaze_tier::Machine::LSE | blaze_tier::Machine::DOTPROD | blaze_tier::Machine::CRC32,
+        };
+
+        let vf_arith = blaze_lir::VerifiedFunc::new(lir_arith.func).expect("verify arith");
+        let (dir_arith, _, _) = try_emit_direct_fast_isel_a64(
+            vf_arith.verified(), &empty_names, &lir_arith.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+        )
+        .expect("direct arith ok")
+        .expect("arith_mix must hit DirectFastIselSink");
+        let (ref_arith, _, _) = blaze_emit::emit_opt_record_measured(
+            vf_arith.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_arith.traps, alloc,
+        )
+        .expect("ref arith ok");
+
+        let vf_struct = blaze_lir::VerifiedFunc::new(lir_struct.func).expect("verify struct");
+        let (dir_struct, _, _) = try_emit_direct_fast_isel_a64(
+            vf_struct.verified(), &empty_names, &lir_struct.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+        )
+        .expect("direct struct ok")
+        .expect("struct_fold must hit DirectFastIselSink");
+        let (ref_struct, _, _) = blaze_emit::emit_opt_record_measured(
+            vf_struct.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_struct.traps, alloc,
+        )
+        .expect("ref struct ok");
+
+        let vf_float = blaze_lir::VerifiedFunc::new(lir_float.func).expect("verify float");
+        let (dir_float, _, _) = try_emit_direct_fast_isel_a64(
+            vf_float.verified(), &empty_names, &lir_float.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+        )
+        .expect("direct float ok")
+        .expect("float_blend must hit DirectFastIselSink");
+        let (ref_float, _, _) = blaze_emit::emit_opt_record_measured(
+            vf_float.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_float.traps, alloc,
+        )
+        .expect("ref float ok");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 JIT equivalence check between DirectFastIselSink and FuncSink/misel_fast")]
+        unsafe {
+            let e_dir_a = blaze_launch_rt::exec::Executable::new(&dir_arith.code, 0).expect("map dir arith");
+            let e_ref_a = blaze_launch_rt::exec::Executable::new(&ref_arith.code, 0).expect("map ref arith");
+            let f_dir_a: extern "C" fn(i64, i64, i64) -> i64 = e_dir_a.as_fn();
+            let f_ref_a: extern "C" fn(i64, i64, i64) -> i64 = e_ref_a.as_fn();
+            for &(a, b, c) in &[(0, 0, 0), (13, 99, 5), (-77, 12, 999), (1234567, -89, 3)] {
+                assert_eq!(f_dir_a(a, b, c), f_ref_a(a, b, c), "arith_mix mismatch for ({a}, {b}, {c})");
+            }
+
+            let e_dir_s = blaze_launch_rt::exec::Executable::new(&dir_struct.code, 0).expect("map dir struct");
+            let e_ref_s = blaze_launch_rt::exec::Executable::new(&ref_struct.code, 0).expect("map ref struct");
+            let f_dir_s: extern "C" fn(i64, i32, i64) -> i64 = e_dir_s.as_fn();
+            let f_ref_s: extern "C" fn(i64, i32, i64) -> i64 = e_ref_s.as_fn();
+            for &(a, b, c) in &[(10, 20, 30), (-5, i32::MAX, 100), (0, -1, 0)] {
+                assert_eq!(f_dir_s(a, b, c), f_ref_s(a, b, c), "struct_fold mismatch for ({a}, {b}, {c})");
+            }
+
+            let e_dir_f = blaze_launch_rt::exec::Executable::new(&dir_float.code, 0).expect("map dir float");
+            let e_ref_f = blaze_launch_rt::exec::Executable::new(&ref_float.code, 0).expect("map ref float");
+            let f_dir_f: extern "C" fn(f64, f64, f64) -> f64 = e_dir_f.as_fn();
+            let f_ref_f: extern "C" fn(f64, f64, f64) -> f64 = e_ref_f.as_fn();
+            for &(x, y, z) in &[(2.5, 4.0, 1.0), (-3.0, 2.0, 10.0), (0.0, 5.5, -1.25)] {
+                assert_eq!(
+                    f_dir_f(x, y, z).to_bits(),
+                    f_ref_f(x, y, z).to_bits(),
+                    "float_blend mismatch for ({x}, {y}, {z})"
+                );
+            }
+        }
+
+        // 3. Full end-to-end live JIT run of the program on Apple Silicon!
+        let exit = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
+            .unwrap_or_else(|e| panic!("live JIT run failed: {e}"));
+        assert_eq!(exit, 42);
     }
 }
