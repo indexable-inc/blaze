@@ -357,8 +357,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     ///   `f.base` a drop flag so sibling match/`if` arms do not see `self.init[f.base] == false`.
     /// - A by-value capture of a place below its binding whose type needs drop gives `f.base`
     ///   partial-move field flags.
-    pub(in crate::walk) fn scan_env_moves(&mut self, decl: &[u32]) -> Result<(), BuildError> {
+    pub(in crate::walk) fn scan_env_moves(&mut self, decl: &[u32], in_region: Option<&[u8]>) -> Result<(), BuildError> {
         for i in 0..self.body.exprs.len() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             let e = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?);
             if !matches!(self.expr(e)?, Expr::Closure { .. } | Expr::AsyncBlock { .. }) {
                 continue;

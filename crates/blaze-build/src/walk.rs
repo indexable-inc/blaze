@@ -845,7 +845,6 @@ pub(crate) fn build<A: Allocator + Copy>(
                 w.run_closure(closure, which)?;
             }
             Kind::MonoOutline(region_index) => {
-                w.scan_flags()?;
                 w.run_mono_outline(sig, region_index)?;
             }
         }
@@ -3532,6 +3531,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// index's base, a compound assignment's left side, an autoref'd receiver); a context not
     /// known to be a place's counts, so the scan errs toward a flag, never away from one.
     fn scan_flags(&mut self) -> Result<(), BuildError> {
+        self.scan_flags_in(None)
+    }
+
+    fn scan_flags_in(&mut self, region: Option<(&[u8], Option<(ExprId, usize)>)>) -> Result<(), BuildError> {
+        let in_region = region.map(|(mask, _)| mask);
+        let block_split = region.and_then(|(_, split)| split);
         let body = self.body;
         // Per expression: reset parent links and conditional-edge flags in `expr_state`.
         self.expr_state.parents_mut().fill(NO_EXPR);
@@ -3544,6 +3549,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         let mut pats: Vec<PatId, A> = Vec::new_in(self.alloc);
         let list = |l: List| body.expr_lists.get(l.range()).ok_or(malformed("a list past `expr_lists`"));
         for (i, x) in body.exprs.iter().enumerate() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             kids.clear();
             pats.clear();
             match *x {
@@ -3551,7 +3559,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 Expr::Paren(c) | Expr::Loop { body: c } => kids.push((c, matches!(x, Expr::Loop { .. }))),
                 Expr::Block { stmts, tail, .. } => {
                     let ss = body.stmt_lists.get(stmts.range()).ok_or(malformed("a block's statements past `stmt_lists`"))?;
-                    for &s in ss {
+                    let start = match block_split {
+                        Some((b, s)) if b.ix() == i => s.min(ss.len()),
+                        _ => 0,
+                    };
+                    for &s in &ss[start..] {
                         match body.stmts.get(s.ix()).copied().ok_or(malformed("a statement past `stmts`"))? {
                             Stmt::Let { pat, init, else_, .. } => {
                                 kids.extend(init.map(|c| (c, false)));
@@ -3696,6 +3708,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         self.expr_parent_scanned = true;
         for (i, x) in body.exprs.iter().enumerate() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             let Expr::Local(p) = *x else { continue };
             // Mark any local reachable on the LHS of an assignment so loop headers conservatively
             // clear `definitely_uninit[p]` for bindings a back-edge can re-initialize, while
@@ -3751,13 +3766,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         }
         // A part moved out by a place expression (a field, a box's contents) gives its local
         // field flags (walk/moves/boxes.rs).
-        self.scan_part_moves()?;
+        self.scan_part_moves(in_region)?;
         // A binding or part moved out by a closure's / async block's by-value capture gives its
         // local a drop flag (whole binding under a branch/loop) or field flags (partial place)
         // (walk/moves/env_places.rs).
-        self.scan_env_moves(&decl)?;
+        self.scan_env_moves(&decl, in_region)?;
         // A field taken out of a struct update's base likewise (walk/moves/struct_update.rs).
-        self.scan_update_moves()?;
+        self.scan_update_moves(in_region)?;
         self.scan_temp_scopes()
     }
 
@@ -4173,6 +4188,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             .ok_or(malformed("a generic count past u32"))?;
         let opts = blaze_body::OutlineOpts::for_generic(generics);
         let plan = mono_outline::plan_mono_outlines(self.body, self.checked, sig, &opts, self.alloc);
+        let region_kind = plan
+            .regions
+            .get(region_index as usize)
+            .ok_or(malformed("a monomorphic outlined region index past the plan"))?
+            .kind;
+        let region_mask = mono_outline::region_expr_mask(self.body, region_kind, self.alloc);
+        let block_split = match region_kind {
+            mono_outline::MonoRegionKind::BlockSuffix { block, split_stmt } => Some((block, split_stmt)),
+            mono_outline::MonoRegionKind::ColdExpr { .. } => None,
+        };
+        self.scan_flags_in(Some((region_mask.as_slice(), block_split)))?;
         let Some(region) = plan.regions.get(region_index as usize) else {
             return Err(malformed("a monomorphic outlined region index past the plan"));
         };
