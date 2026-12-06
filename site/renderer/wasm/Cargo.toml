@@ -1,18 +1,14 @@
 [package]
 name = "site-wasm"
-workspace = "../../../apps"
 description = "The renderer as a wasm module with a small C ABI (README.md, \"Wasm ABI\"): no imports, no JS glue."
-publish = false
-
 version.workspace = true
-authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
-# Not the root's rust-version (1.101): build.py builds this with Rust 1.99.0 (rust-toolchain.toml), still cargo.
+publish.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 site-render.workspace = true
+serde_json.workspace = true

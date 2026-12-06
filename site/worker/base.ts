@@ -20,7 +20,8 @@ const HOST = ORIGIN ? new URL(ORIGIN).host : '';
 /** A site path (`/rfcs/x`, `/`) as the browser sees it (`/blaze/rfcs/x`, `/blaze/`). */
 export const outer = (sitePath: string): string => BASE + sitePath;
 
-const isLocal = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+/** `wrangler dev`. */
+export const isLocal = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
 
 /**
  * The request with the base taken off its path, or the response to send instead: a redirect from an old host or from

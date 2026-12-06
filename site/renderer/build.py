@@ -20,7 +20,6 @@ AR_wasm32_unknown_unknown to an unwrapped clang and llvm-ar when the default `cl
 import argparse
 import asyncio
 import gzip
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -28,9 +27,6 @@ from pathlib import Path
 RENDERER = Path(__file__).resolve().parent
 TARGET = RENDERER / "target"
 WASM_TARGET = "wasm32-unknown-unknown"
-# Stock rustc builds the site's wasm32 crates; pass `--cfg no_async_drops` (browser has no threads)
-# and `--cfg blaze_stage0_rustc` so Blaze-only syntax (`using alloc: Alloc<'_>`) is gated out.
-WASM_RUSTFLAGS_REQUIRED = (("--cfg", "no_async_drops"), ("--cfg", "blaze_stage0_rustc"))
 # The features rustc's wasm32 target emits by default; V8 (Workers) and JavaScriptCore (Bun) have them all.
 FEATURES = [
     "--enable-bulk-memory",
@@ -46,25 +42,10 @@ class StepError(Exception):
     pass
 
 
-def cargo_wasm_env() -> dict[str, str]:
-    env = os.environ.copy()
-    key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS"
-    existing = env.get(key, "").split()
-    tokens = list(existing)
-    for flag, val in WASM_RUSTFLAGS_REQUIRED:
-        if f"{flag}={val}" not in tokens and not any(
-            tokens[i] == flag and i + 1 < len(tokens) and tokens[i + 1] == val
-            for i in range(len(tokens))
-        ):
-            tokens.extend((flag, val))
-    env[key] = " ".join(tokens)
-    return env
-
-
-async def run(step: str, *cmd: str, bound: float = 1800, env: dict[str, str] | None = None) -> None:
+async def run(step: str, *cmd: str, bound: float = 1800) -> None:
     """Runs `cmd` in renderer/, its stderr shown as it comes; on failure names the step, the command, its exit code
     and the stderr tail."""
-    proc = await asyncio.create_subprocess_exec(*cmd, cwd=RENDERER, env=env, stderr=asyncio.subprocess.PIPE)
+    proc = await asyncio.create_subprocess_exec(*cmd, cwd=RENDERER, stderr=asyncio.subprocess.PIPE)
     assert proc.stderr is not None
     tail: list[str] = []
     try:
@@ -86,8 +67,8 @@ async def module(package: str, out: Path) -> None:
     # Its own cargo invocation: in one, site-render's features would unify and the worker's module would get Flecs.
     # --target-dir: the module is read back from TARGET below, so cargo writes there whatever
     # CARGO_TARGET_DIR says (the ix runner image sets it to a shared cache directory).
-    await run(package, "cargo", "build", "--manifest-path", "../../apps/Cargo.toml", "--locked", "--profile", "wasm",
-              "-p", package, "--target", WASM_TARGET, "--target-dir", str(TARGET), env=cargo_wasm_env())
+    await run(package, "cargo", "build", "--locked", "--profile", "wasm", "-p", package, "--target", WASM_TARGET,
+              "--target-dir", str(TARGET))
     raw = TARGET / WASM_TARGET / "wasm" / f"{package.replace('-', '_')}.wasm"
     if wasm_opt := shutil.which("wasm-opt"):
         await run(f"wasm-opt {package}", wasm_opt, "-Oz", *FEATURES, "--strip-debug", "--strip-producers", str(raw), "-o", str(out))
@@ -106,7 +87,6 @@ async def main() -> None:
     # One after the other: both share target/, and cargo's lock would serialise them anyway.
     await module("site-wasm", a.out / "site.wasm")
     await module("site-snapshot", a.out / "site-snapshot.wasm")
-    await module("blaze-explore-wasm", a.out / "explore_core.wasm")
 
 
 if __name__ == "__main__":

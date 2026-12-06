@@ -1,0 +1,481 @@
+/**
+ * The proof that the robot and the fox of "First fire" never walk through anything: the behaviour simulation
+ * (client/lib/hero/behave.ts) run headless (no GPU, no page) for many simulated minutes over several seeds, at the
+ * simulation's own step (1/60 s), with presses, pokes, ground clicks, a wandering pointer and the visit's weather
+ * thrown at it. Every step, for each of the two, it asserts:
+ *
+ *   overlap    its body circle is clear of every footprint (world.ts `SOLIDS`, the exact distance, nav.ts `solidDist`)
+ *   apart      the two body circles do not overlap
+ *   bounds     it is inside the walkable ground (`WALK`)
+ *   teleport   it moved no further than its top speed allows
+ *   slide      a foot that is down stays where it was put down (the soles' places come from the same skeleton
+ *              functions the picture uses, rig.ts): no more than `SLIDE` metres of drift while planted
+ *   snap       no part jumps: the body's, head's and hands' bones move no more than `SNAP` metres in a step,
+ *              over and above what the whole walker moved
+ *   pierce     no part of its body is more than `PIERCE` (5 mm) into anything: the balls of its real skeleton as
+ *              posed and solved that step (body.ts `foxParts`, `robotParts`: nose, muzzle, skull, chest, hips, every
+ *              part of the tail, paws; barrel, head, upper arms, forearms, hands, shoes) against every solid at its
+ *              height, the ground, and the other one's parts
+ *   feet       a planted foot's sole is within `PIERCE` of the ground under it (slab tops, the path, pool floors)
+ *   stuck      the fire story, once asked for, is not abandoned (both reach their marks)
+ *   gave up    no more than `GIVE_UP` walk in half an hour is given up for want of a way
+ * and it fails (exit 1) if any seed breaks any of them, printing for each kind of breach how many steps broke it and
+ * where and when the first was.
+ *
+ *   bun scripts/hero-nav-check.ts                          30 minutes each of seeds 1..4
+ *   bun scripts/hero-nav-check.ts --minutes 5 --seeds 7,8
+ *   bun scripts/hero-nav-check.ts --plant desk             leave one footprint out of what the walkers know: must FAIL
+ *   bun scripts/hero-nav-check.ts --plant narrow           routes, goals and standing places planned for a circle, as
+ *                                                          they once were: must FAIL on every seed (the whole-body plan
+ *                                                          is what keeps the muzzle and the tail out of things)
+ *   bun scripts/hero-nav-check.ts --plant tail             the tail made to ignore solids: must FAIL
+ *   bun scripts/hero-nav-check.ts --weather storm          that weather the whole run (the fire story every minute)
+ *   bun scripts/hero-nav-check.ts --why                    with each breach, what the two were doing; and where the
+ *                                                          steps inside something and the feet off the ground went
+ *   bun scripts/hero-nav-check.ts --trace 2:290:290.5:1    one seed between two seconds, for looking into a moment:
+ *                                                          the fox's state every n-th step (the last number; 6 if
+ *                                                          left out), and with 1 the tail's solver, 2 / 3 the robot's
+ *                                                          left / right arm, 4 the fox's head, 5 its feet (7: every
+ *                                                          step), 6 who refuses whom when the two stand in each
+ *                                                          other's way
+ *   bun scripts/hero-nav-check.ts --map /tmp/nav.png       also draw the top-down picture: the grid (shut cells for
+ *                                                          the robot dark, for the fox lighter), the footprints, the
+ *                                                          puddles, the named spots with their facings, and the first
+ *                                                          minutes of both walkers' tracks (needs ImageMagick)
+ *   --fair   no weather;  --quiet   one line a seed
+ */
+// (engine.ts first: world.ts and shaders.wgsl.ts import each other through it, and entered at world.ts the shader
+// module runs before `POOLS` exists.)
+import '../client/lib/hero/engine';
+import { DT, type Fox, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, groundAt, hidesFire } from '../client/lib/hero/behave';
+import { type M4, type V3, rng } from '../client/lib/hero/math';
+import { CELL, Grid, nearest, pathLength } from '../client/lib/hero/nav';
+import { ABONE, FX, RB, foxBones, robotBones } from '../client/lib/hero/rig';
+import { DAY, type Spell, weatherAt } from '../client/lib/hero/sky';
+import { BARREL_R, FOX_FEET, FOX_TRUNK, bodySolids, foxParts, foxRoom as spineRoom, robotParts, solidDist3 } from '../client/lib/hero/body';
+import { layWorld } from '../client/lib/hero/scene';
+import { fillOf } from '../client/lib/hero/water';
+import { POOLS, SOLIDS, WALK } from '../client/lib/hero/world';
+
+const arg = (name: string): string | undefined => {
+	const i = process.argv.indexOf(`--${name}`);
+	return i < 0 ? undefined : (process.argv[i + 1] ?? '');
+};
+const has = (name: string) => process.argv.includes(`--${name}`);
+const MINUTES = Number(arg('minutes') ?? 30);
+const SEEDS = (arg('seeds') ?? '1,2,3,4').split(',').map(Number);
+const PLANT = arg('plant');
+const MAP = arg('map');
+const FAIR = has('fair');
+const TRACE = arg('trace')?.split(':').map(Number);
+/** No part of either body may be further than this into a solid, the ground or the other one, in any step; and a planted foot no further than this off the ground under it. */
+const PIERCE = 0.005;
+/** --weather storm (or rain, fog...): that weather the whole run. */
+const FORCE = arg('weather') as Spell['force'];
+const QUIET = has('quiet');
+
+/** A planted foot may drift this far from where it was put down (the leg's reach pulling it), and no further. */
+/** Walks either may give up in half an hour (no way, or stopped four times on the way) before the check fails. */
+const GIVE_UP = 1;
+const WHY = process.argv.includes('--why');
+const SLIDE = 0.012;
+/** No bone of the body, the head or a hand may move further than this in one step, beyond its walker's own step (3.6 m/s: a leap leaves the ground at 2); the ends of the long levers (the tail's tip, the hands) twice that. */
+const SNAP = 0.06;
+const EPS = 1e-6;
+
+// The clearing as the page lays it (the crowns give the shelter the two look for in rain).
+layWorld();
+
+type Fail = { seed: number; time: number; who: string; what: string; detail: string; steps: number };
+type Track = { robot: [number, number][]; fox: [number, number][] };
+
+function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<string, number | string> } {
+	const FAULT = PLANT === 'tail' || PLANT === 'narrow' ? PLANT : null;
+	const known = PLANT && !FAULT ? SOLIDS.filter((s) => s.name !== PLANT) : SOLIDS;
+	if (PLANT && !FAULT && known.length === SOLIDS.length) throw new Error(`no footprint is named ${PLANT}: ${[...new Set(SOLIDS.map((s) => s.name))].join(', ')}`);
+	const sim = new Sim(seed, known);
+	if (FAULT) sim.fault(FAULT);
+	const solids3 = bodySolids();
+	const walls3 = solids3.filter((s) => s.h > 0.2);
+	const lows3 = solids3.filter((s) => s.h <= 0.2);
+	const pierce = new Map<string, { depth: number; text: string }>();
+	const insideFor = new Map<string, number>();
+	let foxRoom = { d: Infinity, at: '' };
+	const where = new Map<string, number>();
+	const counted = new Set<string>();
+	let partClear = Infinity;
+	let partClearAt = '';
+	let offGround = 0;
+	const feetOff = new Map<string, { n: number; worst: number; at: string }>();
+	const r = rng(seed * 31 + 5);
+	const input: SimInput = { pointer: [0, -50, 0], push: 0, pressed: -1e9, poked: [-1e9, -1e9] };
+	let nextPress = 50 + 90 * r();
+	let nextPoke = 20 + 60 * r();
+	let nextCopy = 45 + 100 * r();
+	let nextSend = 15 + 40 * r();
+	let ptrUntil = 0;
+	let ptrFrom = 10;
+	const ptr: V3 = [0, 0.1, 2];
+	const steps = Math.round((MINUTES * 60) / DT);
+	const who = [
+		{ name: 'robot', w: sim.robot as Robot | Fox, r: RB.radius, top: sim.robot.cfg.top },
+		{ name: 'fox', w: sim.fox as Robot | Fox, r: FX.radius, top: sim.fox.cfg.top },
+	];
+	const last = who.map((a) => [a.w.mover.x, a.w.mover.z]);
+	const inMirror = [0, 0];
+	const bones: M4[] = [];
+	let prevBones: M4[] = [];
+	const ROBOT_BONES: number[] = [ABONE.robotBody, ABONE.robotHead, ABONE.robotForeL, ABONE.robotForeR];
+	const ENDS: number[] = [ABONE.foxTail3, ABONE.robotForeL, ABONE.robotForeR];
+	const WATCH = ROBOT_BONES.concat([ABONE.foxChest, ABONE.foxHips, ABONE.foxHead, ABONE.foxTail3]);
+	// Where each foot was put down, to measure its drift: robot 2, fox 4.
+	const down: ([number, number, number] | null)[] = [null, null, null, null, null, null];
+	const st = { clearAt: '', clear: Infinity, apart: Infinity, speedR: 0, speedF: 0, slide: 0, snap: 0, whip: 0, walkedR: 0, walkedF: 0, movingR: 0, movingF: 0, stories: 0, abandoned: 0, storyAtStill: -1, reach: 0 };
+	const fails = new Map<string, Fail>();
+	const bad = (who: string, what: string, detail: string) => {
+		const f = fails.get(`${who} ${what}`);
+		if (f) f.steps++;
+		else fails.set(`${who} ${what}`, { seed, time: sim.time, who, what, detail, steps: 1 });
+	};
+	let phase = sim.story.phase;
+	for (let k = 0; k < steps; k++) {
+		const t = (k + 1) * DT;
+		// ---- what a visitor might do ----
+		if (!FAIR) input.weather = weatherAt(t, { seed, origin: 0, force: FORCE });
+		if (t > nextPress) {
+			input.pressed = t;
+			nextPress = t + 60 + 140 * r();
+		}
+		if (t > nextCopy) {
+			input.copied = t;
+			nextCopy = t + 70 + 160 * r();
+		}
+		if (t > nextPoke) {
+			input.poked = r() < 0.5 ? [t, input.poked[1]] : [input.poked[0], t];
+			nextPoke = t + 25 + 90 * r();
+		}
+		if (t > nextSend) {
+			input.sent = [WALK.x0 + 1 + r() * (WALK.x1 - WALK.x0 - 2), WALK.z0 + 0.5 + r() * (WALK.z1 - WALK.z0 - 1), t];
+			nextSend = t + 20 + 70 * r();
+		}
+		if (t > ptrFrom && t > ptrUntil) {
+			ptrUntil = t + 3 + 8 * r();
+			ptrFrom = ptrUntil + 5 + 25 * r();
+		}
+		const on = t < ptrUntil;
+		ptr[0] = -1 + 3 * Math.sin(t * 0.7 + seed) + Math.sin(t * 2.1);
+		ptr[2] = 1.5 + 2 * Math.cos(t * 0.5) + 0.5 * Math.sin(t * 1.7);
+		input.pointer = on ? ptr : [0, -50, 0];
+		input.push = on ? 0.6 : 0;
+		if (TRACE && seed === TRACE[0]) sim.fox.tail.log = t >= TRACE[1] && t <= TRACE[2] && TRACE[3] === 1 ? (line) => console.log(line) : null;
+		// (`:4`: the fox's head's solver.)
+		if (TRACE && seed === TRACE[0] && TRACE[3] === 4) sim.fox.head.log = t >= TRACE[1] && t <= TRACE[2] ? (line) => console.log(line.slice(0, 220)) : null;
+		// (`:2`: the robot's left arm's solver, and where its hand is; `:3`: its right.)
+		if (TRACE && seed === TRACE[0] && (TRACE[3] === 2 || TRACE[3] === 3)) {
+			const arm = sim.robot.armGives[TRACE[3] - 2];
+			const on = t >= TRACE[1] && t <= TRACE[2];
+			arm.log = on ? (line) => console.log(line.slice(0, 220)) : null;
+			if (on && arm.pts) console.log(`  ${t.toFixed(2)} robot at (${sim.robot.mover.x.toFixed(2)}, ${sim.robot.mover.z.toFixed(2)}) heading ${sim.robot.mover.h.toFixed(2)} "${sim.robot.act}" hand at ${arm.pts[2].map((v) => v.toFixed(3)).join(' ')}; left ${(arm.deep * 1000).toFixed(1)} mm in`);
+		}
+		sim.step(input);
+
+		// ---- the asserts ----
+		// While the fire burns over standing water, neither may stand where it would hide the fire's mirror image.
+		// (Stopped there for more than three seconds: one that finds itself there when the fire or the water comes up
+		// moves out within that.)
+		const mirror = (sim.story.phase === 'run' ? sim.story.s > S.catch + 1 : sim.fireLit && sim.story.phase === 'none') && sim.wx.pool > 0.3;
+		[sim.robot, sim.fox].forEach((w, i) => {
+			const m = w.mover;
+			inMirror[i] = mirror && m.still && hidesFire(m.x, m.z, i ? FX.radius : RB.radius, i ? 0.6 : 1.05) ? inMirror[i] + DT : 0;
+			if (inMirror[i] > 3) bad(i ? 'fox' : 'robot', 'mirror', `stands in the way of the fire's mirror image at (${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
+		});
+		const stepOf: [number, number][] = [];
+		who.forEach((a, i) => {
+			const m = a.w.mover;
+			stepOf.push([m.x - last[i][0], m.z - last[i][1]]);
+			if (!Number.isFinite(m.x) || !Number.isFinite(m.z) || !Number.isFinite(m.h)) return bad(a.name, 'nan', `${m.x}, ${m.z}, ${m.h}`);
+			const n = nearest(m.x, m.z);
+			// (The fox on its way somewhere, outside the fire story whose marks are set: a route planned for its
+			// whole length keeps off things; one planned for a circle brushes them.)
+			if (a.name === 'fox' && !m.still && m.left > 0.5 && sim.story.phase === 'none' && n.d - a.r < foxRoom.d) foxRoom = { d: n.d - a.r, at: `(${m.x.toFixed(2)}, ${m.z.toFixed(2)}), ${sim.time.toFixed(1)} s, by ${n.s?.name}` };
+			if (n.d - a.r < st.clear) {
+				st.clear = n.d - a.r;
+				st.clearAt = `${a.name} at (${m.x.toFixed(2)}, ${m.z.toFixed(2)}), ${sim.time.toFixed(1)} s, by ${n.s?.name}`;
+			}
+			// (The robot's body is its circle. The fox's is its length at its heading, body.ts `FOX_SPINE`: side on to a
+			// wall its middle is nearer the wall than a circle round it would let it be, and that is as it should be.
+			// Its whole length keeps out of what stands as high as its body; its feet, under its chest and hips, off the
+			// footprints of the low things its head and tail pass over.)
+			if (a.name === 'fox') {
+				const room = Math.min(spineRoom(m.x, m.z, m.h, walls3, [], []), spineRoom(m.x, m.z, m.h, lows3, [], [], FOX_FEET));
+				if (room < -EPS) {
+					const which = solids3.find((s) => spineRoom(m.x, m.z, m.h, [s], [], [], s.h > 0.2 ? undefined : FOX_FEET) < -EPS);
+					bad(a.name, 'overlap', `its body's line is ${(-room).toFixed(3)} m inside the footprint of ${which?.name}, at (${m.x.toFixed(2)}, ${m.z.toFixed(2)}) heading ${m.h.toFixed(2)}; ${sim.fox.posture} "${sim.fox.act}"; ${sim.fox.walkState}`);
+				}
+			} else if (n.d < a.r - EPS) bad(a.name, 'overlap', `inside ${n.s?.name} by ${(a.r - n.d).toFixed(3)} m at (${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
+			const edge = a.name === 'fox' ? 0.12 : a.r;
+			if (m.x < WALK.x0 + edge - EPS || m.x > WALK.x1 - edge + EPS || m.z < WALK.z0 + edge - EPS || m.z > WALK.z1 - edge + EPS) bad(a.name, 'bounds', `(${m.x.toFixed(2)}, ${m.z.toFixed(2)})`);
+			const moved = Math.hypot(m.x - last[i][0], m.z - last[i][1]);
+			const v = moved / DT;
+			if (i === 0) st.speedR = Math.max(st.speedR, v);
+			else st.speedF = Math.max(st.speedF, v);
+			if (v > a.top + 1e-3) bad(a.name, 'teleport', `${v.toFixed(2)} m/s, its top speed is ${a.top}`);
+			if (i === 0) {
+				st.walkedR += moved;
+				if (v > 0.05) st.movingR += DT;
+			} else {
+				st.walkedF += moved;
+				if (v > 0.05) st.movingF += DT;
+			}
+			last[i] = [m.x, m.z];
+		});
+		const rm = sim.robot.mover;
+		const fm = sim.fox.mover;
+		// (The robot's barrel and the fox's trunk, neck to rump: its head it turns and ducks, and is held to account
+		// for as a part, below.)
+		const gap = spineRoom(fm.x, fm.z, fm.h, [], [{ x: rm.x, z: rm.z, r: BARREL_R, top: 2 }], [], FOX_TRUNK);
+		st.apart = Math.min(st.apart, gap);
+		if (gap < -EPS) bad('both', 'apart', `the two overlap by ${(-gap).toFixed(3)} m at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)})`);
+		// Feet, from the skeletons the picture uses.
+		const rb = robotBones(sim.robot.pose, bones);
+		const fb = foxBones(sim.fox.pose, bones);
+		const soles = rb.soles.concat(fb.soles);
+		// ---- bodies: every part against every solid, with its height, and against the other's parts ----
+		// (Meant contacts are left out: the robot's hands on the kettle and the gauges, the tail on the terminal in the story.)
+		const parts = [robotParts(bones, rb), foxParts(bones, fb)];
+		counted.clear();
+		// (`--trace seed:from:to`: what the fox and its tail were doing, ten times a second, for looking into one moment.)
+		if (TRACE && seed === TRACE[0] && sim.time >= TRACE[1] && sim.time <= TRACE[2] && Math.round(sim.time / DT) % (TRACE[3] === 7 ? 1 : (TRACE[3] ?? 6)) === 0) {
+			console.log(`  ${sim.time.toFixed(2)} fox ${sim.fox.posture} "${sim.fox.act}" at (${sim.fox.mover.x.toFixed(2)}, ${sim.fox.mover.z.toFixed(2)}) heading ${sim.fox.mover.h.toFixed(2)} turning ${sim.fox.mover.omega.toFixed(1)}, ${sim.fox.tailState}; robot "${sim.robot.act}" at (${sim.robot.mover.x.toFixed(2)}, ${sim.robot.mover.z.toFixed(2)}); story ${sim.story.phase}\n         fox's walk: ${sim.fox.walkState}\n         tail parts ${parts[1].filter((q) => q.name.startsWith('tail')).map((q) => q.p.map((v) => v.toFixed(2)).join(' ')).join(' | ')}`);
+			// (`:6`: the two of them in each other's way: who is refused, and whether the fox would step aside.)
+			if (TRACE?.[3] === 6) {
+				const fx = sim.fox as unknown as { yields: boolean; movedOver: number; doing: string };
+				const side = sim.aside(sim.fox, rm);
+				console.log(`         robot ${rm.path ? `on a path, ${rm.left.toFixed(2)} m left` : 'on no path'}, refused ${rm.blocked.toFixed(2)} s, "${sim.robot.act}"; fox ${fm.still ? 'still' : 'moving'}, refused ${fm.blocked.toFixed(2)} s, yields ${fx.yields}, last moved over ${(sim.time - fx.movedOver).toFixed(1)} s ago; a place aside: ${side ? `(${side[0].toFixed(2)}, ${side[1].toFixed(2)})` : 'none'}; the fox's room from the barrel ${spineRoom(fm.x, fm.z, fm.h, [], [{ x: rm.x, z: rm.z, r: BARREL_R, top: 1.4 }], []).toFixed(3)}, from its arms ${spineRoom(fm.x, fm.z, fm.h, [], [], sim.robot.limbs).toFixed(3)}, its head's from walls and the robot ${(sim.fox as unknown as { headRoom(x: number, z: number, h: number): number[] }).headRoom(fm.x, fm.z, fm.h).map((v) => v.toFixed(3)).join(' ')}; hands at ${sim.robot.limbs.filter((_, i) => i % 3 === 2).map((b) => b.p.map((v) => v.toFixed(2)).join(' ')).join(' | ')}; the robot's room from the fox's trunk ${sim.fox.balls.reduce((least, b, i) => Math.min(least, Math.hypot(rm.x - b.p[0], rm.z - b.p[2]) - b.r - (i >= 3 ? 0.47 : BARREL_R)), Infinity).toFixed(3)}`);
+			}
+			// (`:5`: its feet: where each is, planted or how far through its swing, and how far its sole is off the ground.)
+			// (`:7`: the same, every step.)
+			if (TRACE?.[3] === 5 || TRACE?.[3] === 7) console.log(`         feet ${sim.fox.pose.feet.map((f, i) => `(${f.x.toFixed(2)}, ${f.z.toFixed(2)}) ${f.planted ? 'down' : `swing ${f.swing.toFixed(2)}`} to (${f.tx.toFixed(2)}, ${f.tz.toFixed(2)}) ground there ${(groundAt(f.tx, f.tz) * 1000).toFixed(0)} here ${(groundAt(f.x, f.z) * 1000).toFixed(0)}, sole ${((fb.soles[i][1] - groundAt(fb.soles[i][0], fb.soles[i][2])) * 1000).toFixed(0)} mm`).join(' | ')}; speed ${Math.hypot(sim.fox.mover.vx, sim.fox.mover.vz).toFixed(2)}`);
+		}
+		const hit = (who: string, part: string, depth: number, into: string, p: V3) => {
+			const key = `${who} ${part}`;
+			const was = pierce.get(key);
+			if (!was || depth > was.depth) pierce.set(key, { depth, text: `${(depth * 1000).toFixed(0)} mm into ${into} at (${p[0].toFixed(2)}, ${p[1].toFixed(2)}, ${p[2].toFixed(2)}), ${sim.time.toFixed(1)} s${WHY ? ` [fox ${sim.fox.posture} "${sim.fox.act}" ${sim.fox.mover.still ? 'still' : 'walking'} at (${sim.fox.mover.x.toFixed(2)}, ${sim.fox.mover.z.toFixed(2)}) heading ${sim.fox.mover.h.toFixed(2)}, ${sim.fox.tailState}; robot "${sim.robot.act}" ${sim.robot.mover.still ? 'still' : 'walking'} at (${sim.robot.mover.x.toFixed(2)}, ${sim.robot.mover.z.toFixed(2)}); story ${sim.story.phase}]` : ''}` });
+			const inside = (insideFor.get(key) ?? 0) + (depth > PIERCE && !counted.has(key) ? 1 : 0);
+			if (depth > PIERCE) counted.add(key);
+			if (WHY && depth > PIERCE) {
+				// (Where the steps spent inside something go: by part, thing and what the two were doing.)
+				const w = who === 'fox' ? sim.fox : sim.robot;
+				const k = `${who} ${part.replace(/ [0-9LR]$| tip$/, '')} in ${into}, ${who === 'fox' ? sim.fox.posture + ' ' : ''}"${w.act}" ${w.mover.still ? 'still' : 'walking'}, story ${sim.story.phase}`;
+				where.set(k, (where.get(k) ?? 0) + 1);
+			}
+			insideFor.set(key, inside);
+			if (depth > PIERCE) bad(who, `pierce ${part}`, `${(depth * 1000).toFixed(0)} mm into ${into} at (${p[0].toFixed(2)}, ${p[1].toFixed(2)}, ${p[2].toFixed(2)})`);
+		};
+		parts.forEach((ps, w) => {
+			const who = w ? 'fox' : 'robot';
+			const walking = !(w ? sim.fox : sim.robot).mover.still;
+			for (const p of ps)
+				for (const s of solids3) {
+					const far = s.hx + s.hz + 0.6;
+					if (Math.abs(p.p[0] - s.x) > far || Math.abs(p.p[2] - s.z) > far) continue;
+					if (!w && (p.name.startsWith('hand') || p.name.startsWith('elbow') || p.name.startsWith('forearm')) && (s.name === 'stove' || s.name === 'machine')) continue;
+					const d = solidDist3(s, p.p) - p.r;
+					if (d < 0) hit(who, p.name, -d, s.name, p.p);
+					if (walking && d < partClear) {
+						partClear = d;
+						partClearAt = `${who} ${p.name} by ${s.name} at (${p.p[0].toFixed(2)}, ${p.p[2].toFixed(2)}), ${sim.time.toFixed(1)} s`;
+					}
+				}
+		});
+		for (const a of parts[0])
+			for (const b of parts[1]) {
+				const d = Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1], a.p[2] - b.p[2]) - a.r - b.r;
+				if (d < 0) hit('fox', b.name, -d, `the robot's ${a.name}`, b.p);
+			}
+		// Planted feet rest on the ground under them.
+		soles.forEach((p, i) => {
+			if (!(i < 2 ? sim.robot.pose.feet[i].planted : fb.planted[i - 2])) return;
+			const off = Math.abs(p[1] - groundAt(p[0], p[2]));
+			offGround = Math.max(offGround, off);
+			if (off > PIERCE) {
+				const k = `${i < 2 ? 'robot' : `fox ${sim.fox.posture}`} "${(i < 2 ? sim.robot : sim.fox).act}" ${(i < 2 ? rm : fm).still ? 'still' : 'walking'}`;
+				const w = feetOff.get(k) ?? { n: 0, worst: 0, at: '' };
+				w.n++;
+				if (off > w.worst) {
+					w.worst = off;
+					w.at = `foot ${i < 2 ? i : i - 2} ${(off * 1000).toFixed(0)} mm ${p[1] > groundAt(p[0], p[2]) ? 'above' : 'in'} at (${p[0].toFixed(2)}, ${p[2].toFixed(2)}), ${sim.time.toFixed(1)} s`;
+				}
+				feetOff.set(k, w);
+			}
+			if (off > PIERCE) bad(i < 2 ? 'robot' : 'fox', `foot ${i < 2 ? i : i - 2} off the ground`, `${(off * 1000).toFixed(0)} mm ${p[1] > groundAt(p[0], p[2]) ? 'above' : 'in'} the ground at (${p[0].toFixed(2)}, ${p[2].toFixed(2)}); ${i < 2 ? '' : `fox ${sim.fox.posture} "${sim.fox.act}"`}`);
+		});
+		const planted = sim.robot.pose.feet.map((f) => f.planted).concat(fb.planted);
+		soles.forEach((p, i) => {
+			if (!planted[i]) {
+				down[i] = null;
+				return;
+			}
+			const d0 = down[i];
+			if (!d0) {
+				down[i] = [p[0], p[1], p[2]];
+				return;
+			}
+			const drift = Math.hypot(p[0] - d0[0], p[2] - d0[2]);
+			st.slide = Math.max(st.slide, drift);
+			if (drift > SLIDE) bad(i < 2 ? 'robot' : 'fox', 'slide', `foot ${i < 2 ? i : i - 2} drifted ${(drift * 1000).toFixed(1)} mm while planted (${sim.fox.posture}, act "${(i < 2 ? sim.robot : sim.fox).act}")`);
+		});
+		// The robot's feet stay under it.
+		for (const f of sim.robot.pose.feet) st.reach = Math.max(st.reach, Math.hypot(f.x - rm.x, f.z - rm.z));
+		if (prevBones.length)
+			for (const b of WATCH) {
+				const a = bones[b];
+				const q = prevBones[b];
+				const mine = stepOf[ROBOT_BONES.includes(b) ? 0 : 1];
+				const jump = Math.hypot(a[12] - q[12] - mine[0], a[13] - q[13], a[14] - q[14] - mine[1]);
+				if (!ENDS.includes(b)) st.snap = Math.max(st.snap, jump);
+				else st.whip = Math.max(st.whip, jump);
+				if (jump > (ENDS.includes(b) ? 2 * SNAP : SNAP)) bad(ROBOT_BONES.includes(b) ? 'robot' : 'fox', 'snap', `bone ${b} jumped ${(jump * 100).toFixed(1)} cm in one step, ${((a[12] - q[12] - mine[0]) * 100).toFixed(1)} / ${((a[13] - q[13]) * 100).toFixed(1)} / ${((a[14] - q[14] - mine[1]) * 100).toFixed(1)} cm in x / y / z (acts "${sim.robot.act}", "${sim.fox.act}", fox ${sim.fox.posture}; fox at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)}), the ground under its feet ${sim.fox.pose.ground.map((v) => (v * 100).toFixed(1)).join(' ')} cm, head ${sim.fox.head.ang ? `solved, ${(sim.fox.head.deep * 1000).toFixed(0)} mm in` : 'as posed'})`);
+			}
+		prevBones = bones.slice();
+		// The story.
+		if (sim.story.phase !== phase) {
+			if (phase === 'gather' && sim.story.phase === 'none') {
+				st.abandoned++;
+				bad('both', 'stuck', `the fire story was abandoned: robot ready ${sim.robot.ready} at (${rm.x.toFixed(2)}, ${rm.z.toFixed(2)}), fox ready ${sim.fox.ready} at (${fm.x.toFixed(2)}, ${fm.z.toFixed(2)})`);
+			}
+			if (phase === 'run') st.stories++;
+			phase = sim.story.phase;
+		}
+		if (Math.abs(t - (STORY_AT + 6.9)) < DT / 2) st.storyAtStill = sim.story.phase === 'run' ? sim.story.s : -1;
+		if (track && k % 6 === 0 && t < 4 * DAY) {
+			track.robot.push([rm.x, rm.z]);
+			track.fox.push([fm.x, fm.z]);
+		}
+	}
+	const did = (w: Robot | Fox) =>
+		Object.entries(w.done)
+			.map(([k, v]) => `${k} ${v}`)
+			.join(', ');
+	// A walk given up is not a breach (the walker stops and thinks again), but many of them is a behaviour that does
+	// not know its own ground: more than `GIVE_UP` in half an hour fails.
+	for (const [who, w] of [['robot', sim.robot], ['fox', sim.fox]] as const) {
+		if (WHY) for (const g of w.gaveUp) console.log(`       seed ${seed} ${who} gave up a walk at ${g}`);
+		if (w.failed > Math.ceil((GIVE_UP * MINUTES) / 30)) {
+			sim.time = 0;
+			bad(who, 'gave up', `${w.failed} walks given up (more than ${Math.ceil((GIVE_UP * MINUTES) / 30)}); the first at ${w.gaveUp[0]}`);
+		}
+	}
+	return {
+		fails: [...fails.values()],
+		stats: {
+			'least clearance to a footprint (m)': `${st.clear.toFixed(3)} (${st.clearAt})`,
+			'least room round the fox on its way somewhere (m)': `${foxRoom.d.toFixed(3)} (${foxRoom.at})`,
+			'least gap between the two (m)': st.apart.toFixed(3),
+			'top speed seen, robot / fox (m/s)': `${st.speedR.toFixed(2)} / ${st.speedF.toFixed(2)}`,
+			'walked, robot / fox (m)': `${st.walkedR.toFixed(0)} / ${st.walkedF.toFixed(0)}`,
+			'time on the move, robot / fox (%)': `${((100 * st.movingR) / (steps * DT)).toFixed(0)} / ${((100 * st.movingF) / (steps * DT)).toFixed(0)}`,
+			'worst drift of a planted foot (mm)': (st.slide * 1000).toFixed(1),
+			'worst a planted foot stood off the ground (mm)': (offGround * 1000).toFixed(1),
+			...(WHY ? { 'planted feet off the ground, by what was going on (foot-steps, worst)': [...feetOff.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, 8).map(([k, w]) => `${w.n}: ${k} (${w.at})`).join(' | ') } : {}),
+			'least room of any body part while walking (m)': `${partClear.toFixed(3)} (${partClearAt})`,
+			...(WHY ? { 'steps inside something, by what was going on (part-steps)': [...where].sort((a, b) => b[1] - a[1]).slice(0, 14).map(([k, n]) => `${n}: ${k}`).join(' | ') } : {}),
+			'body parts that went into something (worst each; share of the run more than 5 mm in)': [...pierce].sort((a, b) => b[1].depth - a[1].depth).slice(0, 10).map(([k, v]) => `${k}: ${v.text}, ${((100 * (insideFor.get(k) ?? 0)) / steps).toFixed(2)}%`).join('; ') || 'none',
+			'worst jump in a step of a body or head bone / of a hand or the tail tip (cm)': `${(st.snap * 100).toFixed(1)} / ${(st.whip * 100).toFixed(1)}`,
+			"robot's feet, furthest from its middle (m)": st.reach.toFixed(2),
+			'fire stories played / abandoned': `${st.stories} / ${st.abandoned}`,
+			"the story's clock at the still's second": st.storyAtStill.toFixed(2),
+			'walks given up (no way), robot / fox': `${sim.robot.failed} / ${sim.fox.failed}`,
+			'robot did': did(sim.robot),
+			'fox did': did(sim.fox),
+		},
+	};
+}
+
+/** The top-down picture: the grid, the footprints, the spots, the tracks. */
+async function draw(path: string, track: Track) {
+	const K = 90;
+	const pad = 30;
+	const X = (x: number) => pad + (x - WALK.x0) * K;
+	const Z = (z: number) => pad + (z - WALK.z0) * K;
+	const W = Math.round((WALK.x1 - WALK.x0) * K + pad * 2);
+	const H = Math.round((WALK.z1 - WALK.z0) * K + pad * 2 + 40);
+	const out: string[] = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Menlo, monospace" font-size="12">`, `<rect width="${W}" height="${H}" fill="#f4efe2"/>`];
+	const gr = new Grid(RB.radius);
+	const gf = new Grid(FX.radius);
+	for (let j = 0; j < gr.nz; j++)
+		for (let i = 0; i < gr.nx; i++) {
+			const [x, z] = gr.centre(i, j);
+			const shutR = gr.blocked[j * gr.nx + i];
+			const shutF = gf.blocked[j * gf.nx + i];
+			if (shutR || shutF) out.push(`<rect x="${X(x - CELL / 2).toFixed(1)}" y="${Z(z - CELL / 2).toFixed(1)}" width="${(CELL * K).toFixed(1)}" height="${(CELL * K).toFixed(1)}" fill="${shutF ? '#cfc6b2' : '#e3dccb'}"/>`);
+		}
+	// The hollows (world.ts `POOLS`): brim-full as a dashed outline, and the water that stands in fair weather.
+	for (const h of POOLS) {
+		const turn = `transform="rotate(${(-h.yaw * 180) / Math.PI} ${X(h.x)} ${Z(h.z)})"`;
+		out.push(`<ellipse cx="${X(h.x)}" cy="${Z(h.z)}" rx="${h.rx * K}" ry="${h.rz * K}" ${turn} fill="#9fc3cf" fill-opacity="0.18" stroke="#5f93a3" stroke-dasharray="5 4"/>`);
+		const f = Math.sqrt(fillOf(h, 0));
+		if (f > 0) out.push(`<ellipse cx="${X(h.x)}" cy="${Z(h.z)}" rx="${h.rx * f * K}" ry="${h.rz * f * K}" ${turn} fill="#9fc3cf" fill-opacity="0.6" stroke="#5f93a3"/>`);
+	}
+	for (const s of SOLIDS) {
+		if (s.x < WALK.x0 - 1 || s.x > WALK.x1 + 1 || s.z < WALK.z0 - 4 || s.z > WALK.z1 + 1) continue;
+		if (s.r !== undefined) out.push(`<circle cx="${X(s.x)}" cy="${Z(s.z)}" r="${s.r * K}" fill="#8a6f52" fill-opacity="0.55" stroke="#3b3531"/>`);
+		else out.push(`<rect x="${-s.hx * K}" y="${-s.hz * K}" width="${2 * s.hx * K}" height="${2 * s.hz * K}" transform="translate(${X(s.x)} ${Z(s.z)}) rotate(${(-s.yaw * 180) / Math.PI})" fill="#8a6f52" fill-opacity="0.55" stroke="#3b3531"/>`);
+	}
+	const line = (pts: [number, number][], col: string) => out.push(`<polyline points="${pts.map(([x, z]) => `${X(x).toFixed(1)},${Z(z).toFixed(1)}`).join(' ')}" fill="none" stroke="${col}" stroke-width="1.2" stroke-opacity="0.75"/>`);
+	line(track.fox, '#d5401c');
+	line(track.robot, '#1f5f8a');
+	for (const [name, s] of Object.entries(SPOTS)) {
+		const fox = ['beside', 'mark', 'warm', 'watch', 'nest', 'dry', 'pool'].includes(name);
+		const r = (fox ? FX.radius : RB.radius) * K;
+		const col = fox ? '#d5401c' : '#1f5f8a';
+		out.push(`<circle cx="${X(s.x)}" cy="${Z(s.z)}" r="${r}" fill="none" stroke="${col}" stroke-width="1.5" stroke-dasharray="4 3"/>`);
+		out.push(`<line x1="${X(s.x)}" y1="${Z(s.z)}" x2="${X(s.x + Math.cos(s.face) * 0.5)}" y2="${Z(s.z - Math.sin(s.face) * 0.5)}" stroke="${col}" stroke-width="2"/>`);
+		out.push(`<text x="${X(s.x) + 4}" y="${Z(s.z) - r - 3}" fill="${col}">${name}</text>`);
+	}
+	out.push(`<text x="${pad}" y="${H - 16}" fill="#3b3531">top-down, +x right, +z down (toward the camera); blue the robot (r ${RB.radius}), red the fox (r ${FX.radius}); dark cells shut to both, pale to the robot only; dashed circles the named spots with their facings; lines the first ${Math.min(MINUTES, (4 * DAY) / 60).toFixed(1)} minutes walked</text>`);
+	out.push('</svg>');
+	const svg = path.replace(/\.png$/, '.svg');
+	await Bun.write(svg, out.join('\n'));
+	const p = Bun.spawnSync(['magick', svg, path]);
+	if (p.exitCode !== 0) throw new Error(`magick could not draw ${path}: ${p.stderr.toString()}`);
+	console.log(`map: ${path}`);
+}
+
+const t0 = performance.now();
+let failed = false;
+// Before anything walks: every named spot can be stood on, and every one of a walker's spots can be reached from every other.
+{
+	const FOXES = ['beside', 'mark', 'warm', 'watch', 'nest', 'hearth', 'hearthDry', 'pool'];
+	const grids = { robot: new Grid(RB.radius), fox: new Grid(FX.radius) };
+	const names = Object.keys(SPOTS) as (keyof typeof SPOTS)[];
+	let longest = 0;
+	for (const a of names) {
+		const fa = FOXES.includes(a);
+		const ra = fa ? FX.radius : RB.radius;
+		if (nearest(SPOTS[a].x, SPOTS[a].z).d < ra) {
+			failed = true;
+			console.log(`FAIL spot ${a} (${SPOTS[a].x.toFixed(2)}, ${SPOTS[a].z.toFixed(2)}) is inside ${nearest(SPOTS[a].x, SPOTS[a].z).s?.name}`);
+		}
+		for (const b of names) {
+			if (a >= b || FOXES.includes(b) !== fa) continue;
+			const p = (fa ? grids.fox : grids.robot).path([SPOTS[a].x, SPOTS[a].z], [SPOTS[b].x, SPOTS[b].z]);
+			if (!p) {
+				failed = true;
+				console.log(`FAIL no way from ${a} to ${b}`);
+			} else if (!fa) longest = Math.max(longest, pathLength(p));
+		}
+	}
+	console.log(`spots: ${names.length} named, all ${failed ? 'NOT ' : ''}clear and reachable; the robot's longest way between two of its own is ${longest.toFixed(1)} m`);
+}
+const track: Track = { robot: [], fox: [] };
+for (const [i, seed] of SEEDS.entries()) {
+	const { fails, stats } = run(seed, MAP && i === 0 ? track : null);
+	if (fails.length) failed = true;
+	else console.log(`ok   seed ${seed}: ${MINUTES} simulated minutes, ${Math.round((MINUTES * 60) / DT)} steps`);
+	for (const f of fails) console.log(`FAIL seed ${seed}: ${f.who}: ${f.what} in ${f.steps} step(s), first at ${f.time.toFixed(2)} s (${(f.time / 60).toFixed(1)} min): ${f.detail}`);
+	if (!QUIET) for (const [k, v] of Object.entries(stats)) console.log(`       ${k}: ${v}`);
+}
+if (MAP) await draw(MAP, track);
+console.log(`${failed ? 'FAIL' : 'PASS'}: ${SEEDS.length} seed(s) x ${MINUTES} min in ${((performance.now() - t0) / 1000).toFixed(1)} s${PLANT === 'tail' ? ' (the tail made to ignore solids: a FAIL is the right answer)' : PLANT === 'narrow' ? ' (routes and facings planned for a circle only: a FAIL is the right answer)' : PLANT ? ` (footprint "${PLANT}" left out of what the walkers know: a FAIL is the right answer)` : ''}`);
+process.exit(failed ? 1 : 0);
