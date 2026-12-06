@@ -24,7 +24,8 @@ export function layWorld() {
 	return { mb, r, crowns, ivy };
 }
 
-export function buildModel(phone: boolean): Model {
+/** `shift`: the cards' layout shift (plants.ts `buildCards`; 0 on the page, others for hero-wind-check --shift). */
+export function buildModel(phone: boolean, shift = 0): Model {
 	const { mb, r, crowns, ivy } = layWorld();
 	buildActors(mb, PLACES.perches);
 	const { vertices, indices } = mb.finish();
@@ -50,7 +51,7 @@ export function buildModel(phone: boolean): Model {
 		plantVerts: plants.verts,
 		plantInst: plants.inst,
 		plantDraws: plants.draws,
-		cards: buildCards(r, crowns, plants.drippers),
+		cards: buildCards(r, crowns, plants.drippers, shift),
 		atlas: paintAtlas(),
 		centre: [1.5, 2, -1.5],
 		radius: 16,

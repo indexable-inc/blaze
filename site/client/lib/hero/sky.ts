@@ -14,6 +14,7 @@
  */
 import { type Frame, SUN } from './engine';
 import { type V3, about, clamp, lerp, lerp3, norm, rotZ, smooth } from './math';
+import { birdBones } from './birds';
 import { flicker, reelsAt } from './motion';
 import { ANSWER, WIND_TURN, gustWide } from './wind';
 import { DAY_DIAL, PLACES, WORLD_BONE } from './world';
@@ -63,6 +64,11 @@ export type Weather = {
 	rain: number;
 	/** How wet the ground and the leaves are: 0 dry, 1 soaked. Rises in rain, dries over a minute or two after. */
 	wet: number;
+	/**
+	 * `wet` at any second of the same weather, for what is decided by how wet it was at another moment than this one
+	 * (birds.ts: whether a worm is up when the robin sets off for it). One function for each spell, so it can be memoised.
+	 */
+	wetAt: (t: number) => number;
 	/** How full the hollows of the flagstones and the path are: 0 dry, 1 brim-full. Slower than `wet` both ways. */
 	pool: number;
 	/** Wind strength (1 is the usual breeze) and the way it blows: a unit vector in world x, z. */
@@ -102,6 +108,10 @@ export type Weather = {
 	pour: number;
 	/** Seconds since `strike` began, or a large number (worked out from `strike`). */
 	sinceFlash: number;
+	/** The splice on the live cable fizzing in the wet (`fizzesAt`): the last one, while it is under 3 s old; else null. */
+	fizz: Fizz | null;
+	/** Seconds since `fizz` began, or a large number. */
+	sinceFizz: number;
 	/** How many of the petals and leaves the rain knocks down have fallen so far this visit, 0..1. It never goes down: they lie where they fell. */
 	petals: number;
 };
@@ -130,6 +140,24 @@ export type Strike = {
 };
 export type Stroke = { at: number; k: number; hold: number };
 /**
+ * The splice fizzing: the taped joint on the live cable at the cabinets' foot (world.ts `PLACES.splice`), at the rim of the
+ * water before the firebox door, shorts in the wet now and then while it rains hard: a crack and a spray of blue-white
+ * sparks that fall and are gone in well under a second, the water catching the blue for a frame or two, a puff of
+ * steam off the wet spot, a sharp sizzling crackle from there (story.ts, ear.ts, sound.ts). An event with data, like a
+ * stroke, laid out ahead of time (`fizzesAt`), so a still, the timeline (`hero-timeline.ts --sparks`) and the sound all
+ * agree. Never within `FIZZ_CLEAR` s of a stroke of lightning: it is its own small thing, not the storm's echo.
+ */
+export type Fizz = {
+	/** When the first crack is: the clock's second. */
+	at: number;
+	/** How big, 0.6..1. */
+	k: number;
+	/** Its cracks, s after `at`: one, or now and then two (the second smaller, 0.15 to 0.35 s on). */
+	pops: number[];
+	/** Whether its light shows: 0 under reduced motion (the sparks and the blue are left out; the steam and the sound stay). */
+	glow: number;
+};
+/**
  * One visit's weather: `seed` picks what comes, and it all starts fair at second `origin` of the clock. `calm`
  * (prefers-reduced-motion) keeps every stroke and its thunder but shows no flash and no bolt: the scene darkens a
  * little instead (`Weather.hush`).
@@ -150,7 +178,7 @@ export const BOLT_FAR = 2600;
 
 const WIND0 = WIND_TURN.base;
 const dirOf = (a: number): [number, number] => [Math.cos(a), Math.sin(a)];
-export const CLEAR: Weather = { kind: 'clear', cloud: 0, rain: 0, wet: 0, pool: 0, wind: 1, windDir: dirOf(WIND0), fog: 0, mist: 0, gloom: 0, strike: null, flash: 0, bolt: 0, hush: 0, pour: 0, sinceFlash: 1e6, petals: 0 };
+export const CLEAR: Weather = { kind: 'clear', cloud: 0, rain: 0, wet: 0, wetAt: () => 0, pool: 0, wind: 1, windDir: dirOf(WIND0), fog: 0, mist: 0, gloom: 0, strike: null, flash: 0, bolt: 0, hush: 0, pour: 0, sinceFlash: 1e6, fizz: null, sinceFizz: 1e6, petals: 0 };
 /** A pattern of weather lasts this long, start to end; each begins and ends fair. */
 export const SPELL = 140;
 const hash = (a: number, b: number) => {
@@ -176,6 +204,50 @@ const RAIN1 = 0.72;
 
 /** The weather at second `time` of the clock. A function of the time and the spell alone. */
 export function weatherAt(time: number, spell: Spell): Weather {
+	const fizz = fizzesAt(time, spell).findLast((f) => f.at <= time && time - f.at < 3) ?? null;
+	return { ...skyAt(time, spell), wetAt: wetOf(spell), fizz, sinceFizz: fizz ? time - fizz.at : 1e6 };
+}
+const wets = new WeakMap<Spell, (t: number) => number>();
+/** The spell's `Weather.wetAt`: the same function for every second of it. */
+function wetOf(spell: Spell): (t: number) => number {
+	let f = wets.get(spell);
+	if (!f) {
+		f = (t: number) => skyAt(t, spell).wet;
+		wets.set(spell, f);
+	}
+	return f;
+}
+/** How often the splice may fizz: one chance in each `FIZZ_CELL` s, taken with `FIZZ_ODDS` (about one in 22 s of a shower, 50 s of a storm). */
+const FIZZ_CELL = 9;
+const FIZZ_ODDS = 0.42;
+/** No fizz this near a stroke of lightning, s, before or after. */
+const FIZZ_CLEAR = 4;
+/**
+ * The splice's fizzes round second `time` (the chance before `time`'s and its own), in order: only where it rains hard
+ * (0.6 or more: a shower or a storm, never drizzle), on ground that has been wet a while (0.7), and never within
+ * `FIZZ_CLEAR` s of a stroke.
+ */
+export function fizzesAt(time: number, spell: Spell): Fizz[] {
+	const out: Fizz[] = [];
+	const n = Math.floor(time / FIZZ_CELL);
+	for (const c of [n - 1, n]) {
+		if (hash(spell.seed + 61, c) >= FIZZ_ODDS) continue;
+		// Up to four places in the cell, the first clear of every stroke by `FIZZ_CLEAR` (a storm's strokes come about
+		// every 12 s: one place alone would almost never be clear).
+		const clear = (at: number) => {
+			const w = skyAt(at, spell);
+			if (w.rain < 0.6 || w.wet < 0.7) return false;
+			return ![at - FIZZ_CLEAR, at, at + FIZZ_CLEAR].flatMap((t) => strikesAt(t, spell)).some((s) => Math.abs(s.at - at) < FIZZ_CLEAR);
+		};
+		const at = [0, 1, 2, 3].map((j) => c * FIZZ_CELL + 0.5 + (FIZZ_CELL - 1) * hash(spell.seed + 67 + 1000 * j, c)).find(clear);
+		if (at === undefined) continue;
+		const two = hash(spell.seed + 71, c) < 0.25;
+		out.push({ at, k: 0.6 + 0.4 * hash(spell.seed + 73, c), pops: two ? [0, 0.15 + 0.2 * hash(spell.seed + 79, c)] : [0], glow: spell.calm ? 0 : 1 });
+	}
+	return out;
+}
+/** The sky's weather alone (`weatherAt` without the splice). */
+function skyAt(time: number, spell: Spell): Omit<Weather, 'fizz' | 'sinceFizz' | 'wetAt'> {
 	const windTurn = spell.seed * 6.3;
 	const windDir = dirOf(WIND0 + WIND_TURN.swing * Math.sin(time * WIND_TURN.rate + windTurn));
 	if (spell.force === 'clear') return CLEAR;
@@ -426,6 +498,8 @@ export function ambient(frame: Frame, time: number, weather: Weather) {
 	frame.bones[WORLD_BONE.shade] = about(PLACES.shadePivot, rotZ(swing));
 	// The tape unit's reels, on the smooth clock: the shader draws them turning (motion.ts).
 	frame.spin = reelsAt(wrap(time), DAY).map((r) => [r.angle, r.speed, r.pack] as [number, number, number]);
+	// The birds fly on the smooth clock: a wingbeat is a key a sixtieth of a second (birds.ts).
+	birdBones(frame.bones, time, weather.wetAt, frame.birdMoves);
 	// The firebox burns on the smooth clock too: its level is the story's step's, its flicker this moment's. (Once per
 	// frame drawn, after mount.ts `calm.ease` has set the lights from what the step asked for: the door's light is
 	// scaled here, from that, each frame; its strength stays under 1.4 as story.ts made it.)

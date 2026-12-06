@@ -12,16 +12,20 @@ import { buildModel } from './scene';
 import { type Spell, type Weather, envAt, weatherAt } from './sky';
 import { PLACES } from './world';
 
-let made: Engine | null = null;
-/** One engine for the page's whole frame, on a canvas nobody sees. `patch` (a planted bug) changes the probes' copy of the scene's shader only. */
-async function engine(): Promise<Engine> {
-	if (made) return made;
+const made = new Map<number, Engine>();
+/**
+ * One engine for the page's whole frame, on a canvas nobody sees, for each cards' layout shift (scene.ts
+ * `buildModel`; 0 is the page's). `patch` (a planted bug) changes the probes' copy of the scene's shader only.
+ */
+async function engine(shift = 0): Promise<Engine> {
+	const had = made.get(shift);
+	if (had) return had;
 	const canvas = document.createElement('canvas');
 	canvas.width = 64;
 	canvas.height = 64;
-	const e = await Engine.create(canvas, buildModel(false));
+	const e = await Engine.create(canvas, buildModel(false, shift));
 	if (typeof e === 'string') throw new Error(e);
-	made = e;
+	made.set(shift, e);
 	return e;
 }
 
@@ -368,7 +372,7 @@ export async function airProbe(run: AirRun): Promise<AirResult> {
  * check must fail with it.
  */
 function plantAir(scene: string): string {
-	const heads = ['fn carrySince(p0: vec3f, dist: f32, tm: f32) -> vec3f {', 'fn keepOut(p0: vec3f) -> vec4f {', 'fn insideAir(p: vec3f, gap: f32) -> bool {'];
+	const heads = ['fn carrySince(p0: vec3f, dist: f32, tm: f32, held: bool) -> vec3f {', 'fn keepOutAt(p0: vec3f, hy: f32) -> vec4f {', 'fn insideAir(p: vec3f, gap: f32) -> bool {'];
 	const blind = ['if (true) { return p0 + vec3f(g.wind.x, 0.0, g.wind.y) * dist; }', 'if (true) { return vec4f(p0, 1.0); }', 'if (true) { return false; }'];
 	let s = scene;
 	heads.forEach((h, i) => {
@@ -441,7 +445,7 @@ export type WindStat = {
 	speed: number;
 	/** Shake: the RMS of what is left after a 0.25 s moving mean is taken away (art pixels): motion faster than 4 a second. */
 	shake: [number, number, number];
-	/** Turns a second: the thing going back more than `TURN_PX` art pixels from where it had got to, on either axis. */
+	/** Turns a second: the thing going back the way it came (`TURN_PX`, `TURN_S`, `TURN_COS`). */
 	turns: [number, number, number];
 	/** Pops: a frame whose second difference is more than `POP_PX` art pixels (a jump, or a sudden start or stop). All things, and per second seen. */
 	pops: number;
@@ -450,7 +454,7 @@ export type WindStat = {
 };
 /** `tries`: edits to the probe's copy of the scene's shader ([find, replace], each found once): to take a suspected cause out and watch its effect. */
 /** raw: every thing's place on the picture at every frame too (x, y art px, interleaved): to compare frame rates. */
-export type WindRun = { name?: string; sky: Sky; from: number; seconds: number; fps: number; per?: number; plant?: string; classes?: WindClass[]; tries?: [string, string][]; trace?: WindClass; raw?: boolean };
+export type WindRun = { name?: string; sky: Sky; from: number; seconds: number; fps: number; per?: number; plant?: string; classes?: WindClass[]; tries?: [string, string][]; trace?: WindClass; raw?: boolean; shift?: number };
 /** lying: frames of fallen leaves lying (settled, drawn); hover: the most any was over the ground (`groundHeight`, metres) and where. */
 export type WindResult = { frames: number; fps: number; artPx: number; stats: Partial<Record<WindClass, WindStat>>; lying: number; hover?: number; hoverAt?: [number, number, number]; tracks?: Record<string, number[][]>; raw?: number[][]; ivy?: IvyStat };
 /**
@@ -461,7 +465,16 @@ export type WindResult = { frames: number; fps: number; artPx: number; stats: Pa
  * again hanging still during the run's frames (a clock jump: none should).
  */
 export type IvyStat = { petiole: number; petioleAt?: [string, number, number, number]; deepest: number; deepestAt?: [number, number, number]; missed: number; drift: number; starts: number; strands: number };
+/**
+ * A turn: a step of `TURN_PX` art pixels of travel heading more than 120 degrees (`TURN_COS`) off one of the steps of
+ * the last `TURN_S` seconds; the steps before it are then forgotten, so one reversal counts once. A bend slower than
+ * that is a curve, not a turn. (A turn was the thing going back `TURN_PX` on screen x or y, each on its own: a wind
+ * line running near level along x, its y wandering 1 px over a second (144.05 to 145.07) as it rose over a drum, was
+ * counted 3.3 turns a second with no pop and a shake of 0.39. On one axis it went back; on the picture it never did.)
+ */
 export const TURN_PX = 0.5;
+export const TURN_S = 0.25;
+export const TURN_COS = -0.5;
 export const POP_PX = 0.75;
 
 /** The things of each class, up to `per` of each (spread through the class), as kernel input: three vec4s and what to ask. */
@@ -506,7 +519,7 @@ function windThings(model: ReturnType<Engine['modelOf']>, want: readonly WindCla
 
 /** Asks where each thing the wind moves is, at `fps` over `seconds` of `sky` from `from`, and how smoothly it went. */
 export async function windProbe(run: WindRun): Promise<WindResult> {
-	const e = await engine();
+	const e = await engine(run.shift ?? 0);
 	const want = run.classes ?? WIND_CLASSES;
 	// The page's own picture: the wide frame at its own size, 3 device pixels to the art pixel.
 	const view = frameView('wide', 2400, 1350);
@@ -635,28 +648,22 @@ export async function windProbe(run: WindRun): Promise<WindResult> {
 			const lo = i + 1, hi = j - 1;
 			if (hi - lo >= 2) {
 				seen += (hi - lo) / run.fps;
-				for (const s of [xs[k], ys[k]]) {
-					// (Going up it keeps its highest, going down its lowest, and both until it has gone one way.)
-					let top = s[lo], low = s[lo], dir = 0;
+				{
+					// (Each step from where the last ended; the steps of the last TURN_S seconds as frame and heading.)
+					let fx = xs[k][lo], fy = ys[k][lo];
+					const steps: [number, number, number][] = [];
 					for (let f = lo + 1; f <= hi; f++) {
-						const v = s[f];
-						if (dir >= 0) {
-							top = Math.max(top, v);
-							if (v < top - TURN_PX) {
-								if (dir > 0) turns++;
-								dir = -1;
-								low = v;
-								continue;
-							}
+						const dx = xs[k][f] - fx, dy = ys[k][f] - fy, d = Math.hypot(dx, dy);
+						if (d < TURN_PX) continue;
+						const ux = dx / d, uy = dy / d;
+						while (steps.length && steps[0][0] < f - TURN_S * run.fps) steps.shift();
+						if (steps.some(([, sx, sy]) => sx * ux + sy * uy < TURN_COS)) {
+							turns++;
+							steps.length = 0;
 						}
-						if (dir <= 0) {
-							low = Math.min(low, v);
-							if (v > low + TURN_PX) {
-								if (dir < 0) turns++;
-								dir = 1;
-								top = v;
-							}
-						}
+						steps.push([f, ux, uy]);
+						fx = xs[k][f];
+						fy = ys[k][f];
 					}
 				}
 				for (let f = lo + 1; f <= hi; f++) path += Math.hypot(xs[k][f] - xs[k][f - 1], ys[k][f] - ys[k][f - 1]);
@@ -733,10 +740,12 @@ const PLANTED: Record<Exclude<(typeof WIND_PLANTS)[number], (typeof IVY_PLANTS)[
 	carry: ['  let h = max(0.2, dist / 48.0);\n  let n = min(floor(dist / h), 47.0);', '  let h = dist / clamp(ceil(dist / 0.4), 1.0, 16.0);\n  let n = clamp(ceil(dist / 0.4), 1.0, 16.0) - 1.0;'],
 	// keepout: what the air carries put out of a tall thing as it was, the shorter way, up onto the top read from B's
 	// texel or to the first open place of a ring of tries: the place jumped from try to try (seeds round the posts; the
-	// butterflies no longer meet one, plants.ts loopRoom).
+	// butterflies no longer meet one, plants.ts loopRoom). And as then, nothing rides over a tall thing (overTall): what
+	// does is over it before the put-out, and the jumps were too few to fail.
 	keepout: [
-		'  let tf = tallFoot(p.xz);\n',
-		`  if (true) {
+		'  p.y = max(low, p0.y + overTall(p0, hy, vec2f(0.0), true).y);\n  let tf = tallFoot(p.xz);\n',
+		`  p.y = low;
+  if (true) {
     let top = standsAt(p.xz) + AIR_GAP;
     var to = p;
     if (p.y < top) {
