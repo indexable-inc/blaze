@@ -43,12 +43,12 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 - **Before work & responses:** **Sync `origin/main` first** (fetch+ff/branch; no stale HEAD).
   **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts --bin tasks`. **Subagents:**
   read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`,
-  `docs/philosophy.md`); `docs/README.md`, `.agents/skills/`. **>2m pre-mortem**
-  (CI/release/build/deploy/bench): audit callers, wire/auth/flags, pins, cache/timeouts.
-  **Responses:** answer first; plain English (rounded `~10m`/`~300k`; no raw run/worker IDs, SHAs,
-  PR lists, or `594.8s` unless asked); tag observed 100% facts `🦬` ONLY, estimates with `%` +
-  intervals (`80%`, `95% within X–Y`); teach conversationally (model->jargon; "not X, Y";
-  example->why->rule; 1 idea/turn, 1-2 line updates, offer depth); HTML via `generative_ui`
+  `docs/philosophy.md`); `docs/README.md`. **Fail-fast by cost (`88`) & >2m pre-mortem:**
+  cheapest-first (µs/ms -> ms -> s -> min; never gate cheap checks on slow stages); audit
+  callers/wire/auth/flags/pins/timeouts. **Responses:** answer first; plain English (rounded
+  `~10m`/`~300k`; no raw IDs/SHAs/PR lists/`594.8s` unless asked); tag observed facts `🦬` ONLY,
+  estimates `%` + intervals (`80%`, `95% within X–Y`); teach conversationally (model->jargon; "not
+  X, Y"; example->why->rule; 1 idea/turn, 1-2 line updates, offer depth); HTML via `generative_ui`
   (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
@@ -82,7 +82,7 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: Tightest loop first (ms > s > min; no_std/single-crate before full/AOT); rearchitect slow loops.
+- **88. sharpen-your-tools**: Fail-fast by cost (µs/ms graph/schema -> ms sigs -> s check -> min build); never hide cheap checks.
 - **100. pipeline-dont-barrier**: Min barriers (Max, not Sum): 0-RTT streams, Bloom deltas, racing, Kahn wake, LPT heaviest-first.
 
 ### Evidence and debugging (skill `debugging`)
