@@ -3324,7 +3324,7 @@ fn save<'m, D: Driver, S: Sharing>(
         let count = u32::try_from(indexes.len()).unwrap_or(u32::MAX);
         if !(rekeyed.whole.is_none()
             && rekeyed.pages == 0
-            && lent.renew_root(reach_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
+            && lent.rely_root(reach_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
         {
             root_through_reach(lent, reach_name.as_str(), &indexes, Some(&indexed_beside), last_root)?;
         }
@@ -3650,7 +3650,7 @@ fn keep_base<'m, D: Driver, S: Sharing>(
                     dst_name.clear();
                     let _ = write!(dst_name, "{}.{REACH_ROOT}.{shard:02x}", prefix.as_str());
                     if held_root_bytes(lent, dst_name.as_str())? == Some(bytes)
-                        && lent.renew_root(dst_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                        && lent.rely_root(dst_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
                     {
                         continue;
                     }
@@ -3665,7 +3665,7 @@ fn keep_base<'m, D: Driver, S: Sharing>(
                 if copied_shards {
                     let dst_delta = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}.{REACH_DELTA_SUFFIX}", prefix.as_str());
                     if !(held_root_bytes(lent, dst_delta.as_str())?.is_some_and(|b| b.is_empty())
-                        && lent.renew_root(dst_delta.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
+                        && lent.rely_root(dst_delta.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
                     {
                         lent.root_through(dst_delta.as_str(), &[], blaze_cas::plain::ROOT_LIFE_NS)
                             .map_err(crate::store::PlaceError::from)?;
@@ -3696,7 +3696,7 @@ fn keep_base<'m, D: Driver, S: Sharing>(
     match base_aux.members {
         Some(key) => {
             if read_single_key(store, base_members.as_str())? != Some(key)
-                || !lent.renew_root(base_members.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                || !lent.rely_root(base_members.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
             {
                 store.pin(base_members.as_str(), &[key])?;
             }
@@ -3711,7 +3711,7 @@ fn keep_base<'m, D: Driver, S: Sharing>(
     match base_aux.grains {
         Some(key) => {
             if read_single_key(store, base_grains.as_str())? != Some(key)
-                || !lent.renew_root(base_grains.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                || !lent.rely_root(base_grains.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
             {
                 store.pin(base_grains.as_str(), &[key])?;
             }
@@ -5071,7 +5071,7 @@ fn publish_reach_shards_from<D: Driver>(
                     for shard in 0..num_shards {
                         shard_name.clear();
                         let _ = write!(shard_name, "{name}.{REACH_ROOT}.{shard:02x}");
-                        if !lent.renew_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
+                        if !lent.rely_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                             all_shards_live = false;
                             missing_root = true;
                             break;
@@ -5079,7 +5079,7 @@ fn publish_reach_shards_from<D: Driver>(
                     }
                     if all_shards_live {
                         let delta_unchanged = keys_equal_bytes(&next_delta, carried_delta);
-                        if delta_unchanged && lent.renew_root(delta_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
+                        if delta_unchanged && lent.rely_root(delta_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                             return Ok((total_live, Rekeyed { pages: moved, whole: None }));
                         }
                         if !replaced.is_empty() {
@@ -5131,7 +5131,7 @@ fn publish_reach_shards_from<D: Driver>(
         if proof.is_ok() {
             if let Some(existing) = held_root_bytes(lent, shard_name.as_str())? {
                 if keys_equal_bytes(&scratch, existing)
-                    && lent.renew_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                    && lent.rely_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
                 {
                     continue;
                 }

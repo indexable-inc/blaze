@@ -1381,6 +1381,14 @@ pub(crate) enum Plant {
     /// group, leaving sibling heads pointing to missing reach shards after power-cut recovery
     /// (`enospc_gc_tests` DST control).
     HoledRootsSplitFate,
+    /// Planted bug: pure lease renewals (`renew_root`, `must_match_key = false`) behave as
+    /// `must_match_key = true`, clobbering a concurrent writer's newer live root back to this
+    /// process's stale open-time key (`enospc_gc_tests` DST control).
+    RenewClobbersNewerRoot,
+    /// Planted bug: commit flip skips probing newly landed merged segments in `m.segments` for
+    /// missing touched keys before entering `carry()`, reproducing spurious `SweptUnder` when a
+    /// concurrent tier merge moves a live `ReservedTag::Pointer` record (`enospc_gc_tests` DST).
+    SkipCarryProbe,
 }
 
 /// What one slice of the background pass did ([`Plain::scrub_next`]).
@@ -1597,22 +1605,39 @@ enum RootEdit {
     /// `name` names `key`, for `life_ns` from the flip ([`NEVER`]: until unset). When
     /// `renew_only` is true, extends an already-live root still naming `key` at the flip without
     /// rewriting its record or scanning its held keys (and restores+carries it atomically if
-    /// concurrent GC evicted it while this commit publishes dependent roots). When `union` is
+    /// concurrent GC evicted it while this commit publishes dependent roots; when
+    /// `must_match_key` is also true, restores `key` even if a concurrent writer replaced `name`
+    /// with another key, because this commit's `Set` roots depend on `key`). When `union` is
     /// `Some`, a concurrent flip that updated `name` triggers a bounded refresh + union-merge
     /// before flipping so no index is silently dropped.
-    Set { name: String, key: Key, life_ns: u64, renew_only: bool, union: Option<PendingUnion> },
-    /// A root that `renew_root` (`Renewed::Fresh`) or `set_root`/`root_through_union` (`fresh`)
-    /// observed as already live and fresh in this process's open-time manifest: does NOT trigger a
-    /// commit on its own, but rides along on any commit flip so if concurrent GC evicted it (or it
-    /// expired) before the flip lock, the commit restores+carries it instead of publishing a
-    /// half-rooted fate group.
-    EnsureFresh { name: String, key: Key, life_ns: u64 },
+    Set { name: String, key: Key, life_ns: u64, renew_only: bool, must_match_key: bool, union: Option<PendingUnion> },
+    /// A root that `renew_root`/`rely_root` (`Renewed::Fresh`) or `set_root`/`root_through_union`
+    /// (`fresh`) observed as already live and fresh in this process's open-time manifest: does NOT
+    /// trigger a commit on its own, but rides along on any commit flip so if concurrent GC evicted
+    /// it (or — when `must_match_key` is true — a concurrent writer replaced it with another key),
+    /// the commit restores+carries it instead of publishing a half-rooted fate group.
+    EnsureFresh { name: String, key: Key, life_ns: u64, must_match_key: bool },
     Unset(String),
     /// This process's lease set or renewed: segments of generation `since` on are kept whole
     /// until [`LEASE_NS`] from the flip.
     Lease { since: u64, opened_ns: u64 },
     /// This process's lease let go of: its records are rooted by now.
     Release,
+}
+
+/// Whether a relied/renewed root edit (`renew_only: true` or `EnsureFresh`) needs restoration
+/// against the current on-disk manifest `m` at `now_ns`:
+/// - `must_match_key == true` (`rely_root` / `set_root` fresh shortcut): restore on any mismatch
+///   (GC eviction OR concurrent writer replacing `name` with another key) so this commit's
+///   dependent roots remain self-consistent.
+/// - `must_match_key == false` (pure lease renewal via `renew_root`): restore ONLY when `name` is
+///   absent/expired (GC eviction); NEVER roll back a concurrent writer's newer live key.
+fn relied_needs_restore(name: &str, key: Key, must_match_key: bool, m: &Manifest, now_ns: u64) -> bool {
+    if must_match_key {
+        !m.roots.iter().any(|cur| cur.name == name && cur.key == key.0 && cur.expires_ns > now_ns)
+    } else {
+        !m.roots.iter().any(|cur| cur.name == name && cur.expires_ns > now_ns)
+    }
 }
 
 /// One root scheduled for LRU eviction under the byte budget, with the generation and expiry
@@ -2321,6 +2346,11 @@ struct Flip<A: Allocator + Clone> {
     /// The commit found a record its roots reuse swept since: not flipped; unlock, write
     /// what `carrying` lists into a segment of the commit's own, and flip again.
     carry: bool,
+    /// A touched segment was replaced in `m.segments` (e.g. by a concurrent tier merge) and `m`
+    /// names local segments this process has not mapped yet: unlock, map those newly landed
+    /// segments without touching `self.manifest`, and retry the flip before entering `carry()`
+    /// so live merged records (including `ReservedTag::Pointer`) never spuriously `SweptUnder`.
+    carry_probe_retry: Option<Vec<Segment, A>>,
     /// A concurrent budget eviction removed a segment this lazy commit had not yet mapped:
     /// unlock, map all remaining segments of `self.manifest`, and retry the flip so
     /// [`Plain::recheck_roots_against_manifest`] sees and carries every swept record.
@@ -2419,6 +2449,10 @@ enum Then {
     /// Whole map triggered after a lazy commit saw concurrent eviction under the flip lock:
     /// sets `eager = true` and immediately retries [`Plain::retry_commit`].
     RetryCommit,
+    /// Delta map of newly landed segments from `m.segments` triggered when a commit's touched
+    /// segment was retired (e.g. concurrent tier merge): probes whether the keys already live in
+    /// the new segments before falling back to `carry()`.
+    RetryCarryProbe,
     /// Refresh + map triggered after an indexed-root union commit saw a concurrent root update
     /// under the flip lock: reads the newer on-disk root, unions indexes, and retries the flip.
     RetryUnion,
@@ -2617,6 +2651,11 @@ pub struct Plain<A: Allocator + Clone> {
     carried_in_commit: Option<blaze_own::Vec<ContentId, A>>,
     /// The rounds the commit in flight carried records forward: at most [`CARRY_ROUNDS`].
     carry_rounds: u32,
+    /// The rounds the commit in flight mapped newly landed segments from `m.segments` to verify
+    /// whether missing touched keys survived a concurrent compaction merge: at most [`CARRY_ROUNDS`].
+    carry_probe_rounds: u32,
+    /// Newly landed segments from `m.segments` currently being mapped by [`Then::RetryCarryProbe`].
+    carry_probe_segs: Vec<Segment, A>,
     /// The rounds the commit in flight refreshed and union-merged an indexed root: at most
     /// [`UNION_ROUNDS`].
     union_rounds: u32,
@@ -3045,6 +3084,8 @@ impl<A: Allocator + Clone> Plain<A> {
             carrying: Vec::new_in(a()),
             carried_in_commit: None,
             carry_rounds: 0,
+            carry_probe_rounds: 0,
+            carry_probe_segs: Vec::new_in(a()),
             union_rounds: 0,
             materialize_rounds: 0,
             carried: 0,
@@ -4435,10 +4476,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 added: merged_added,
                 expected_base,
             };
-            if let Some(RootEdit::Set { key: prev_key, life_ns: prev_life, renew_only, union: prev_union, .. }) = prev_pos.and_then(|pos| self.roots_pending.get_mut(pos)) {
+            if let Some(RootEdit::Set { key: prev_key, life_ns: prev_life, renew_only, must_match_key, union: prev_union, .. }) = prev_pos.and_then(|pos| self.roots_pending.get_mut(pos)) {
                 *prev_key = key;
                 *prev_life = life_ns;
                 *renew_only = false;
+                *must_match_key = false;
                 *prev_union = Some(pending_union);
             } else {
                 self.roots_pending.push(RootEdit::Set {
@@ -4446,11 +4488,12 @@ impl<A: Allocator + Clone> Plain<A> {
                     key,
                     life_ns,
                     renew_only: false,
+                    must_match_key: false,
                     union: Some(pending_union),
                 });
             }
         } else if self.plant() != Plant::RenewDropsEvictedRoot {
-            self.record_relied_root(name, key, life_ns);
+            self.record_relied_root(name, key, life_ns, true);
         }
         self.named.roots += 1;
         for index in bytes.chunks_exact(32) {
@@ -4463,9 +4506,9 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// Queues a root set or lease-only renewal for the next commit.
-    fn push_root_set(&mut self, name: &str, key: Key, life_ns: u64, renew_only: bool) {
+    fn push_root_set(&mut self, name: &str, key: Key, life_ns: u64, renew_only: bool, must_match_key: bool) {
         self.clear_relied_root(name);
-        self.roots_pending.push(RootEdit::Set { name: name.to_owned(), key, life_ns, renew_only, union: None });
+        self.roots_pending.push(RootEdit::Set { name: name.to_owned(), key, life_ns, renew_only, must_match_key, union: None });
     }
 
     /// Test-only helper simulating another blaze version writing a manifest root pointing directly
@@ -4473,25 +4516,27 @@ impl<A: Allocator + Clone> Plain<A> {
     #[cfg(test)]
     pub(crate) fn set_foreign_root_for_test(&mut self, name: &str, key: Key, life_ns: u64) {
         self.mark_touched_root(name);
-        self.push_root_set(name, key, life_ns, false);
+        self.push_root_set(name, key, life_ns, false, false);
     }
 
     /// Records a fresh-shortcut root (`EnsureFresh`) relied on by this process without triggering
     /// a commit on its own (`needs_commit`). Rides along on any real commit flip so concurrent GC
-    /// eviction of this root is detected and restored atomically under the flip lock.
-    fn record_relied_root(&mut self, name: &str, key: Key, life_ns: u64) {
+    /// eviction (and, when `must_match_key` is true, concurrent replacement with another key) is
+    /// detected and restored atomically under the flip lock.
+    fn record_relied_root(&mut self, name: &str, key: Key, life_ns: u64, must_match_key: bool) {
         for edit in self.roots_relied.iter_mut() {
-            if let RootEdit::EnsureFresh { name: n, key: k, life_ns: l } = edit
+            if let RootEdit::EnsureFresh { name: n, key: k, life_ns: l, must_match_key: m } = edit
                 && n == name
             {
                 *k = key;
+                *m |= must_match_key;
                 if life_ns == NEVER || (*l != NEVER && life_ns > *l) {
                     *l = life_ns;
                 }
                 return;
             }
         }
-        self.roots_relied.push(RootEdit::EnsureFresh { name: name.to_owned(), key, life_ns });
+        self.roots_relied.push(RootEdit::EnsureFresh { name: name.to_owned(), key, life_ns, must_match_key });
     }
 
     /// Removes any prior fresh-shortcut record for `name` once an explicit `Set`/`Unset` is queued.
@@ -4518,28 +4563,48 @@ impl<A: Allocator + Clone> Plain<A> {
             && self.manifest.roots.iter().any(|it| it.name == name && it.key == key.0 && it.expires_ns != NEVER && it.expires_ns >= self.now_ns.saturating_add(life_ns.saturating_sub(TOUCH_NS)));
         if fresh {
             // Named so already, long enough: nothing to write (its record is committed),
-            // but track as a relied root so a real commit flip restores it if concurrent GC evicted it.
+            // but track as a relied root so a real commit flip restores it if concurrent GC evicted
+            // it or another writer replaced it with another key.
             if self.plant() != Plant::RenewDropsEvictedRoot {
-                self.record_relied_root(name, key, life_ns);
+                self.record_relied_root(name, key, life_ns, true);
             }
             return Ok(key);
         }
         self.put(key, Namespace::LOCAL, tag, bytes).map_err(|it| it.into_store(tag))?;
-        self.push_root_set(name, key, life_ns, false);
+        self.push_root_set(name, key, life_ns, false, false);
         Ok(key)
     }
 
-    /// O(1) lease renewal for an already-live root `name` at `now_ns`: checks the manifest's root
-    /// entry without reading, probing, sorting, or hashing the keys it holds. Returns
+    /// O(1) pure lease renewal for an already-live root `name` at `now_ns`: checks the manifest's
+    /// root entry without reading, probing, sorting, or hashing the keys it holds. Returns
     /// [`Renewed::Fresh`] when the root still has at least `life_ns - TOUCH_NS` remaining (no flip
     /// owed), [`Renewed::Extended`] when a metadata-only lease extension is queued for the next
     /// commit, and [`Renewed::Missing`] when `name` is absent, expired, or pending unset.
+    ///
+    /// If concurrent GC evicted `name` before this process's commit flips, `name` is restored
+    /// atomically; if a concurrent writer updated `name` to a newer live key, the newer live key
+    /// is preserved (never rolled back).
     pub fn renew_root(&mut self, name: &str, life_ns: u64, now_ns: u64) -> Renewed {
+        let must_match_key = self.plant() == Plant::RenewClobbersNewerRoot;
+        self.renew_root_inner(name, life_ns, now_ns, must_match_key)
+    }
+
+    /// O(1) lease renewal AND exact-key reliance for an already-live sibling root `name` that this
+    /// commit's `Set` roots depend on (e.g. an unchanged base reach shard relied on by a new
+    /// `.reach.delta` + `.answer` commit): restores this process's open-time key atomically under
+    /// the flip lock if concurrent GC evicted it OR if a concurrent writer replaced `name` with
+    /// another key.
+    pub fn rely_root(&mut self, name: &str, life_ns: u64, now_ns: u64) -> Renewed {
+        self.renew_root_inner(name, life_ns, now_ns, true)
+    }
+
+    fn renew_root_inner(&mut self, name: &str, life_ns: u64, now_ns: u64, must_match_key: bool) -> Renewed {
         for edit in self.roots_pending.iter_mut().rev() {
             match edit {
                 RootEdit::Unset(n) if n == name => return Renewed::Missing,
-                RootEdit::Set { name: n, key, life_ns: existing, .. } if n == name => {
+                RootEdit::Set { name: n, key, life_ns: existing, must_match_key: existing_match, .. } if n == name => {
                     let key = *key;
+                    *existing_match |= must_match_key;
                     self.named.roots += 1;
                     let needs_longer = (life_ns == NEVER && *existing != NEVER)
                         || (life_ns != NEVER && *existing != NEVER && life_ns > *existing);
@@ -4565,11 +4630,11 @@ impl<A: Allocator + Clone> Plain<A> {
             || (life_ns != NEVER && root_expires != NEVER && root_expires >= now_ns.saturating_add(life_ns.saturating_sub(TOUCH_NS)));
         if fresh {
             if self.plant() != Plant::RenewDropsEvictedRoot {
-                self.record_relied_root(name, key, life_ns);
+                self.record_relied_root(name, key, life_ns, must_match_key);
             }
             return Renewed::Fresh(key);
         }
-        self.push_root_set(name, key, life_ns, true);
+        self.push_root_set(name, key, life_ns, true, must_match_key);
         Renewed::Extended(key)
     }
 
@@ -5428,6 +5493,8 @@ impl<A: Allocator + Clone> Plain<A> {
             carried.clear();
         }
         self.carry_rounds = 0;
+        self.carry_probe_rounds = 0;
+        self.carry_probe_segs.clear();
         self.union_rounds = 0;
         self.materialize_rounds = 0;
         self.reused_now_ns = self.root_map_now_ns.take().map_or(now_ns, |t| t.min(now_ns));
@@ -8075,10 +8142,9 @@ impl<A: Allocator + Clone> Plain<A> {
         for edit in edits {
             let (root, is_relied) = match edit {
                 RootEdit::Set { key, renew_only: false, .. } => (*key, false),
-                RootEdit::Set { name, key, renew_only: true, .. } | RootEdit::EnsureFresh { name, key, .. } => {
-                    if !restore_relied
-                        || m.roots.iter().any(|cur| cur.name == *name && cur.key == key.0 && cur.expires_ns > now_ns)
-                    {
+                RootEdit::Set { name, key, renew_only: true, must_match_key, .. }
+                | RootEdit::EnsureFresh { name, key, must_match_key, .. } => {
+                    if !restore_relied || !relied_needs_restore(name.as_str(), *key, *must_match_key, m, now_ns) {
                         continue;
                     }
                     (*key, true)
@@ -8395,6 +8461,7 @@ impl<A: Allocator + Clone> Plain<A> {
             refused: None,
             aborted: false,
             carry: false,
+            carry_probe_retry: None,
             map_all_retry: false,
             union_retry: false,
             materialize: false,
@@ -8473,6 +8540,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut refused = None;
         let mut aborted = false;
         let mut carry = false;
+        let mut carry_probe_retry: Option<Vec<Segment, A>> = None;
         let mut map_all_retry = false;
         let mut union_retry = false;
         let mut materialize = false;
@@ -8591,8 +8659,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 let renew_drops_plant = self.plant() == Plant::RenewDropsEvictedRoot;
                 let missing_relied = !renew_drops_plant
                     && roots.iter().any(|edit| match edit {
-                        RootEdit::Set { name, key, renew_only: true, .. } | RootEdit::EnsureFresh { name, key, .. } => {
-                            !m.roots.iter().any(|cur| cur.name == *name && cur.key == key.0 && cur.expires_ns > now_ns)
+                        RootEdit::Set { name, key, renew_only: true, must_match_key, .. }
+                        | RootEdit::EnsureFresh { name, key, must_match_key, .. } => {
+                            relied_needs_restore(name.as_str(), *key, *must_match_key, &m, now_ns)
                         }
                         _ => false,
                     });
@@ -8628,7 +8697,7 @@ impl<A: Allocator + Clone> Plain<A> {
                             && !self.dropped.contains(&s.id)
                             && (!stale_reused_plant || !m.segments.iter().any(|cur| cur.id == s.id))
                     });
-                let (extra_touches, extra_carry) = if unmapped_under {
+                let (mut extra_touches, extra_carry) = if unmapped_under {
                     map_all_retry = true;
                     (self.own_vec(), self.own_vec())
                 } else if roots_changed_under {
@@ -8748,6 +8817,38 @@ impl<A: Allocator + Clone> Plain<A> {
                             && !m.segments.iter().any(|it| it.id == item.seg.id && it.local)
                             && !m.retired.iter().any(|it| it.id == item.seg.id && !it.log)
                     });
+                let mut still_missing = self.own_vec();
+                if self.plant() != Plant::CarrySkipped {
+                    still_missing.extend(self.touches.iter().filter(|(id, _)| touch_missing(id)).copied());
+                    still_missing.extend(extra_carry);
+                    still_missing.sort_unstable();
+                    still_missing.dedup();
+                    // Before carrying (or refusing a `ReservedTag::Pointer` record with
+                    // `SweptUnder`), check whether another process's compaction slice already
+                    // copied the key into a live segment in `m.segments` that we have mapped.
+                    if !still_missing.is_empty() && self.plant() != Plant::SkipCarryProbe {
+                        let reads = &self.cfg.reads;
+                        let mut mapped_present: Vec<(u64, usize), &A> = Vec::new_in(&self.alloc);
+                        for seg in m.segments.iter().rev() {
+                            if seg.local
+                                && reads.contains(&seg.namespace)
+                                && let Some(&at) = self.by_id.get(&seg.id)
+                            {
+                                mapped_present.push((seg.id, at));
+                            }
+                        }
+                        if !mapped_present.is_empty() {
+                            still_missing.retain(|&(_, key)| {
+                                if let Some(&(live_id, _)) = mapped_present.iter().find(|&&(_, at)| self.probe(at, &Key(key)).is_some()) {
+                                    extra_touches.push(live_id);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                    }
+                }
                 if refused.is_some() || map_all_retry {
                 } else if commit_too_slow {
                     // A concurrent compaction may have retired and unlinked one of this commit's
@@ -8765,26 +8866,32 @@ impl<A: Allocator + Clone> Plain<A> {
                     } else {
                         materialize = true;
                     }
-                } else if let Some(&(segment, key)) = self.touches.iter().find(|(id, _)| touch_missing(id)).or_else(|| extra_carry.first())
-                    && self.plant() != Plant::CarrySkipped
-                {
-                    // A record this commit's roots name, dead in its view (or whose protecting
-                    // root was concurrently LRU-evicted), was in a segment a slice replaced
-                    // since: the slice may have let it go. The command still holds its bytes
-                    // (its mapping of the retired file stays valid: the unlink rule below keeps
-                    // the file while this process's lease, opened before the retirement, lives,
-                    // and a mapping outlives an unlink anyway), so the commit carries it
-                    // forward: not flipped now; the records are written into a segment of the
-                    // commit's own, outside the lock, and it flips again ([`Plain::carry`]).
-                    // After [`CARRY_ROUNDS`] the refusal is the stop.
-                    if self.carry_rounds >= CARRY_ROUNDS || !self.cfg.writes.contains(&Namespace::LOCAL) {
+                } else if let Some(&(segment, key)) = still_missing.first() {
+                    // Check if `m.segments` contains newly landed local segments (e.g. a merged
+                    // tier segment written by a concurrent compaction slice) that we haven't
+                    // mapped yet: map them outside the lock and re-probe before entering `carry()`,
+                    // so live records moved by a tier merge (especially `ReservedTag::Pointer`,
+                    // which `carry()` must never duplicate) never spuriously fail `SweptUnder`.
+                    let mut unmapped_present: Vec<Segment, A> = Vec::new_in(self.alloc.clone());
+                    if self.plant() != Plant::SkipCarryProbe && self.carry_probe_rounds < CARRY_ROUNDS {
+                        for seg in m.segments.iter() {
+                            if seg.local
+                                && self.cfg.reads.contains(&seg.namespace)
+                                && !self.by_id.contains_key(&seg.id)
+                                && !self.dropped.contains(&seg.id)
+                                && !self.unchecked.contains_key(&seg.id)
+                            {
+                                unmapped_present.push(*seg);
+                            }
+                        }
+                    }
+                    if !unmapped_present.is_empty() {
+                        carry_probe_retry = Some(unmapped_present);
+                    } else if self.carry_rounds >= CARRY_ROUNDS || !self.cfg.writes.contains(&Namespace::LOCAL) {
                         refused = Some(StoreError::SweptUnder { key, segment });
                     } else {
                         self.carrying.clear();
-                        self.carrying.extend(self.touches.iter().filter(|(id, _)| touch_missing(id)).copied());
-                        self.carrying.extend(extra_carry);
-                        self.carrying.sort_unstable();
-                        self.carrying.dedup();
+                        self.carrying.extend(still_missing);
                         carry = true;
                     }
                 } else if union_conflict {
@@ -8849,21 +8956,19 @@ impl<A: Allocator + Clone> Plain<A> {
                                 let expires_ns = if *life_ns == NEVER { NEVER } else { now_ns.saturating_add(*life_ns).min(NEVER - 1) };
                                 m.roots.push(Root { name: name.clone(), key: key.0, generation, expires_ns });
                             }
-                            RootEdit::Set { name, key, life_ns, renew_only: true, .. } => {
+                            RootEdit::Set { name, key, life_ns, renew_only: true, must_match_key, .. } => {
                                 if let Some(root) = m.roots.iter_mut().find(|it| it.name == *name && it.key == key.0 && it.expires_ns > now_ns) {
                                     let expires_ns = if *life_ns == NEVER { NEVER } else { now_ns.saturating_add(*life_ns).min(NEVER - 1) };
                                     root.expires_ns = root.expires_ns.max(expires_ns);
                                     root.generation = generation;
-                                } else if should_restore_relied {
+                                } else if should_restore_relied && relied_needs_restore(name.as_str(), *key, *must_match_key, &m, now_ns) {
                                     m.roots.retain(|it| it.name != *name);
                                     let expires_ns = if *life_ns == NEVER { NEVER } else { now_ns.saturating_add(*life_ns).min(NEVER - 1) };
                                     m.roots.push(Root { name: name.clone(), key: key.0, generation, expires_ns });
                                 }
                             }
-                            RootEdit::EnsureFresh { name, key, life_ns } => {
-                                if !m.roots.iter().any(|it| it.name == *name && it.key == key.0 && it.expires_ns > now_ns)
-                                    && should_restore_relied
-                                {
+                            RootEdit::EnsureFresh { name, key, life_ns, must_match_key } => {
+                                if should_restore_relied && relied_needs_restore(name.as_str(), *key, *must_match_key, &m, now_ns) {
                                     m.roots.retain(|it| it.name != *name);
                                     let expires_ns = if *life_ns == NEVER { NEVER } else { now_ns.saturating_add(*life_ns).min(NEVER - 1) };
                                     m.roots.push(Root { name: name.clone(), key: key.0, generation, expires_ns });
@@ -8959,14 +9064,15 @@ impl<A: Allocator + Clone> Plain<A> {
             let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
             m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
         }
-        if refused.is_some() || carry || map_all_retry || union_retry || materialize {
+        if refused.is_some() || carry || carry_probe_retry.is_some() || map_all_retry || union_retry || materialize {
             // Not flipped: the slice waits for the next commit (or the carry's flip), unchanged.
             self.folding = folded.take();
         }
-        if refused.is_some() || aborted || carry || map_all_retry || union_retry || materialize {
+        if refused.is_some() || aborted || carry || carry_probe_retry.is_some() || map_all_retry || union_retry || materialize {
             flip.refused = refused;
             flip.aborted = aborted;
             flip.carry = carry;
+            flip.carry_probe_retry = carry_probe_retry;
             flip.map_all_retry = map_all_retry;
             flip.union_retry = union_retry;
             flip.materialize = materialize;
@@ -9216,6 +9322,43 @@ impl<A: Allocator + Clone> Plain<A> {
             self.carry(segs, started_ns, roots, effects);
             return;
         }
+        if let Some(segs_to_probe) = flip.carry_probe_retry {
+            self.carry_probe_rounds = self.carry_probe_rounds.saturating_add(1);
+            self.retry_commit = Some(flip.change);
+            self.carry_probe_segs = segs_to_probe;
+            let mut to_map = 0usize;
+            let mut sealed_to_map = 0usize;
+            for seg in &self.carry_probe_segs {
+                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
+                    continue;
+                }
+                to_map = to_map.saturating_add(1);
+                if seg.boot != self.cfg.boot && seg.sealed {
+                    sealed_to_map = sealed_to_map.saturating_add(1);
+                }
+            }
+            if to_map == 0 {
+                self.mapped(Then::RetryCarryProbe, effects);
+                return;
+            }
+            self.reserve_maps(to_map, sealed_to_map, effects);
+            let mut left = 0u32;
+            let len = self.carry_probe_segs.len();
+            for row in 0..len {
+                let Some(seg) = self.carry_probe_segs.get(row).copied() else { continue };
+                if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
+                    continue;
+                }
+                self.queue_map(row, seg.id, effects);
+                left = left.saturating_add(1);
+            }
+            if left == 0 {
+                self.mapped(Then::RetryCarryProbe, effects);
+            } else {
+                self.phase = Phase::Mapping { left, then: Then::RetryCarryProbe };
+            }
+            return;
+        }
         if flip.union_retry {
             self.union_rounds = self.union_rounds.saturating_add(1);
             if let Some((slot, manifest)) = flip.refreshed {
@@ -9437,8 +9580,14 @@ impl<A: Allocator + Clone> Plain<A> {
         let carrying = core::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
         let mut out = Batch::new(Namespace::LOCAL);
         for &(segment, key) in carrying.iter() {
-            // Each key once: `reused` lists it with the one segment its lookup found.
-            let Some((at, entry)) = self.find_in(&[Namespace::LOCAL], &Key(key)) else {
+            // Each key once: look up directly in `by_id` first (still mapped even if retired),
+            // falling back to `find_in`.
+            let Some((at, entry)) = self
+                .by_id
+                .get(&segment)
+                .and_then(|&at| self.probe(at, &Key(key)))
+                .or_else(|| self.find_in(&[Namespace::LOCAL], &Key(key)))
+            else {
                 // Not mapped here any more: nothing to carry from. The typed stop.
                 return self.commit_refused(StoreError::SweptUnder { key, segment }, roots);
             };
@@ -9658,7 +9807,8 @@ impl<A: Allocator + Clone> Plain<A> {
     /// [`Verified::check_par`], when it is of another boot and not sealed); no page of it is touched.
     fn on_map_par<P: Par>(&mut self, index: u32, done: Done, par: &P) -> Result<(), StoreError> {
         let row = index.widen_to::<usize>();
-        let seg = self.manifest.segments[row];
+        let is_carry_probe = matches!(self.phase, Phase::Mapping { then: Then::RetryCarryProbe, .. });
+        let seg = if is_carry_probe { self.carry_probe_segs[row] } else { self.manifest.segments[row] };
         let file = self
             .pending_map_files
             .get_mut(row)
@@ -9669,6 +9819,11 @@ impl<A: Allocator + Clone> Plain<A> {
         let map = match done {
             Done::Mapped(map) => map,
             done => {
+                if is_carry_probe {
+                    // A newly landed segment in `m.segments` was rotated again before we mapped it;
+                    // the retried flip will re-read `m` and observe its successor.
+                    return Ok(());
+                }
                 // A segment this boot's generation names that cannot be mapped: something
                 // outside blaze removed it.
                 let why = io(MAPPING, &file, &done).unwrap_or(StoreError::Unasked { op: MAP, index, phase: "mapping a segment" });
@@ -9994,6 +10149,13 @@ impl<A: Allocator + Clone> Plain<A> {
             Then::RetryCommit => {
                 self.all_mapped_par(par);
                 self.request_deferred_bloom(effects);
+                if let Some(change) = self.retry_commit.take() {
+                    self.start_flip(change, effects);
+                    return;
+                }
+            }
+            Then::RetryCarryProbe => {
+                self.carry_probe_segs.clear();
                 if let Some(change) = self.retry_commit.take() {
                     self.start_flip(change, effects);
                     return;
