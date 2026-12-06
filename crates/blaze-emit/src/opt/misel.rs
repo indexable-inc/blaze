@@ -14200,6 +14200,16 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
         }
 
+        // 5b. For `Op::Invoke` / `Op::InvokeIndirect`, emit any OSR cell store BEFORE the
+        // terminator branch `b normal_mblk` (emitting after `b` breaks terminator placement).
+        if invoke.is_some() {
+            let cell_off = at(&self.osr_cell_off, inst, NONE_U32);
+            if cell_off != NONE_U32 {
+                let sr = self.get_val(Value(u32_of(inst).unwrap_or(0)), !is_scalar_fp(res_ty));
+                self.emit_store_osr_cell(cell_off, sr, res_ty);
+            }
+        }
+
         // 6. Terminate `Op::Invoke` / `Op::InvokeIndirect` with branch to its normal successor.
         if let Some((normal_blk, _)) = invoke {
             let normal_mblk = at(self.block_sel.mblocks(), normal_blk.index(), MBlock(0));
@@ -16335,19 +16345,24 @@ fn select_mfunc_ssa<'a>(
         )
     };
 
-    // Un-skip any non-constant instruction (e.g. folded `Op::SlotAddr`) whose value must be
-    // materialized into an OSR cell so `val_vreg[inst]` is always defined before storing.
+    // Un-skip any non-constant instruction (e.g. folded `Op::SlotAddr` or `CMP_ALL_FUSED`
+    // `Op::Icmp`/`Op::Fcmp`) whose value must be materialized into an OSR cell so
+    // `val_vreg[inst]` is always defined before storing.
     if !osr_headers.is_empty() {
         let (_, const_u64, _, flags, _) = inst_sel.columns_mut();
         let const_fp = inst_lower.const_fp_bits();
         for inst in 0..n_insts {
-            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32
-                && flag_at(flags, inst, SelInstFlags::SKIP, false)
-                && at(const_u64, inst, None).is_none()
-                && at(const_fp, inst, None).is_none()
-                && view.op(inst) != Op::Uninit
-            {
-                clear_flag(flags, inst, SelInstFlags::SKIP);
+            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32 {
+                if flag_at(flags, inst, SelInstFlags::SKIP, false)
+                    && at(const_u64, inst, None).is_none()
+                    && at(const_fp, inst, None).is_none()
+                    && view.op(inst) != Op::Uninit
+                {
+                    clear_flag(flags, inst, SelInstFlags::SKIP);
+                }
+                if flag_at(flags, inst, SelInstFlags::CMP_ALL_FUSED, false) {
+                    clear_flag(flags, inst, SelInstFlags::CMP_ALL_FUSED);
+                }
             }
         }
     }
@@ -16576,7 +16591,9 @@ fn select_mfunc_ssa<'a>(
         for inst in start_inst..range.end {
             sel.origin.mark(sel.mfunc.ops.len(), u32_of(inst).unwrap_or(NONE_U32));
             sel.lower_inst(inst, next_lir, &mut scratch_pairs)?;
-            if !osr_headers.is_empty() {
+            if !osr_headers.is_empty()
+                && !matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect)
+            {
                 let cell_off = at(&sel.osr_cell_off, inst, NONE_U32);
                 if cell_off != NONE_U32 {
                     let ty = ty_at(view, inst);
