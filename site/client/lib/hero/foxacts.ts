@@ -81,7 +81,7 @@ export const THORN = {
 	lick: { dur: 2.2, at: 0.45, long: 1.3, hz: 11 },
 	ask: { whimper: 0.45, long: 1.1 },
 	take: { dur: 1.3, at: 0.85 },
-	pull: { dur: 2.3, tug: 1.15, flick: 1.5, fly: 0.38, relax: 1.0 },
+	pull: { dur: 2.8, tug: 1.15, show: 1.7, flick: 2.0, fly: 0.45, arc: 0.22, relax: 1.0 },
 	wrap: { dur: 2.5, at: 0.3, long: 1.9 },
 	test: { dur: 1.3, at: 0.4 },
 	thanks: { dur: 1.5, at: [0.45, 0.9] },
