@@ -753,12 +753,13 @@ mod vyukov_tests {
         const CONSUMERS: usize = 4;
         const PER_PRODUCER: u32 = 400;
 
-        let running = flat(8);
+        // `Scope::must_overlap` reserves 1 worker budget slot for the spawner (4 producers + 4 consumers + spawner = 9).
+        let running = flat(9);
         let io = native();
         let cx = root_on(&io, running.pool());
-        all_parked(running.pool());
 
         for cap in [1usize, 2, 3, 7, 16, 64] {
+            all_parked(running.pool());
             let chan = bounded::<Tagged, TestHeap>(
                 "test.vyukov.mpmc",
                 NonZeroUsize::new(cap).expect("nonzero"),
@@ -872,12 +873,13 @@ mod vyukov_tests {
             }
         }
 
-        let running = flat(7);
+        // `Scope::must_overlap` reserves 1 worker budget slot for the spawner (4 producers + 2 consumers + 1 closer + spawner = 8).
+        let running = flat(8);
         let io = native();
         let cx = root_on(&io, running.pool());
-        all_parked(running.pool());
 
         for cap in [1usize, 3, 8] {
+            all_parked(running.pool());
             let drops = CoreAtomicUsize::new(0);
             let chan = owned::<DropTrack<'_>, TestHeap>(
                 "test.vyukov.close_race",
