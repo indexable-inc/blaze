@@ -244,7 +244,8 @@ jobs:
           tc="$(tr -d '[:space:]' < pins/toolchain)"
           run_bounded 600 rustup toolchain install "$tc" --profile minimal --no-self-update
           run_bounded 3600 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release --target-dir target/stage0 \
-            -p blaze-cli --bin blaze --bin blaze-fact-shim \
+            -p blaze-cli --bin blaze \
+            -p blaze-fact-shim --bin blaze-fact-shim \
             -p blaze-launcher --bin blaze-launcher
           bin="$HOME/.blaze/bin"
           mkdir -p "$bin" "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
@@ -289,7 +290,7 @@ jobs:
           # Build `blaze-fact-shim` FIRST with `blaze` so `target/release/blaze-fact-shim` sits
           # beside `target/release/blaze` before invoking `./target/release/blaze` below (native
           # build scripts for `ring`/`libc`/`blaze-std` look for `blaze-fact-shim` beside `blaze`).
-          run_bounded 3600 blaze build --aot-experimental -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 3600 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o target/release/blaze-fact-shim
           chmod 755 target/release/blaze target/release/blaze-fact-shim
           # Stage the freshly cut toolchain shelf and build `blaze-launcher` with the newly built
           # `target/release/blaze` so `blaze-launcher` immediately inherits this release's own

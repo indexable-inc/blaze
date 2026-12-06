@@ -824,7 +824,7 @@ impl From<PlaceError> for CliError {
 ///   (matching `docs/plan/design/caches.md` and `site/install.sh`).
 /// - [`HomeRoot::UserHome`]: user `$HOME` (`%USERPROFILE%` / `%LOCALAPPDATA%` on Windows),
 ///   opening `<home>/.blaze`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HomeRoot<'a> {
     BlazeHome(&'a str),
     UserHome(&'a str),
@@ -854,7 +854,7 @@ impl<'a> HomeRoot<'a> {
         match self {
             HomeRoot::UserHome(home) => Ok((home, HOME_FOLDER)),
             HomeRoot::BlazeHome(raw) => {
-                let refused = |why| bstd::fs::HomeError { home: std::string::String::from(raw), why };
+                let refused = |why| bstd::fs::HomeError { home: raw.into(), why };
                 if blaze_paths::strip_absolute_prefix(raw).is_none() {
                     return Err(refused(bstd::fs::HomeWhy::NotAbsolute));
                 }
@@ -893,15 +893,6 @@ impl<'a> HomeRoot<'a> {
         }
     }
 
-    /// Returns the host-filesystem path to the `.blaze` root directory.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by macOS backup exclusion and host shelf helpers"))]
-    pub(crate) fn host_blaze_dir(self) -> std::path::PathBuf {
-        match self {
-            HomeRoot::BlazeHome(bh) => std::path::PathBuf::from(bh.trim_end_matches(['/', '\\'])),
-            HomeRoot::UserHome(uh) => std::path::Path::new(uh).join(HOME_FOLDER),
-        }
-    }
-
     /// Returns the user `$HOME` path when rooted under `$HOME/.blaze`, or `None` for `$BLAZE_HOME`.
     pub(crate) fn user_home_dir(self) -> Option<&'a str> {
         match self {
@@ -932,7 +923,10 @@ impl Home {
                 dir,
                 bg_gc: crate::gc::BgGc::None,
                 #[cfg(target_os = "macos")]
-                host_store_root: (!cx.is_simulated()).then(|| root.host_blaze_dir().join(blaze_paths::home::names::STORE)),
+                host_store_root: (!cx.is_simulated()).then(|| {
+                    let base = root.format_subpath(blaze_paths::home::names::STORE, cx.frame());
+                    std::path::PathBuf::from(base.as_str())
+                }),
             }),
             Err(error) => Err(CliError::Store(StoreFailure::Home(error))),
         }
@@ -2854,7 +2848,7 @@ mod after_answer_commit_tests {
         );
         let env_override = bstd::env::Env::from_vars(vars_override);
         let resolved = HomeRoot::from_env(Some(&env_override)).expect("resolve env");
-        assert_eq!(resolved, Some(HomeRoot::BlazeHome("/isolated/custom-blaze/")));
+        assert!(resolved == Some(HomeRoot::BlazeHome("/isolated/custom-blaze/")));
         let blaze_home = Home::of_env(&cx, &fs, Some(&env_override)).expect("open BLAZE_HOME");
         let lent = blaze_home
             .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9701 }, heap.alloc())
@@ -2871,19 +2865,19 @@ mod after_answer_commit_tests {
 
         // Store lives directly at `<BLAZE_HOME>/<STORE_DIR>` (NOT `<BLAZE_HOME>/.blaze/...`),
         // and `$HOME/.blaze` was never created.
-        let direct_head = std::format!("isolated/custom-blaze/{}/head", plain_place::STORE_DIR);
-        let nested_head = std::format!("isolated/custom-blaze/.blaze/{}/head", plain_place::STORE_DIR);
-        let fallback_head = std::format!("user-home/.blaze/{}/head", plain_place::STORE_DIR);
+        let direct_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/{}/head", plain_place::STORE_DIR);
+        let nested_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/.blaze/{}/head", plain_place::STORE_DIR);
+        let fallback_head = bstd::mem::format_in!(cx.frame(), "user-home/.blaze/{}/head", plain_place::STORE_DIR);
         assert!(
-            fs.root().stat(&cx, &Path::new(&direct_head).expect("direct path")).expect("stat").is_some(),
-            "store head must be written directly under BLAZE_HOME ({direct_head})"
+            fs.root().stat(&cx, &Path::new(direct_head.as_str()).expect("direct path")).expect("stat").is_some(),
+            "store head must be written directly under BLAZE_HOME ({})", direct_head.as_str()
         );
         assert!(
-            fs.root().stat(&cx, &Path::new(&nested_head).expect("nested path")).expect("stat").is_none(),
+            fs.root().stat(&cx, &Path::new(nested_head.as_str()).expect("nested path")).expect("stat").is_none(),
             "BLAZE_HOME must NOT nest an extra `.blaze/` directory"
         );
         assert!(
-            fs.root().stat(&cx, &Path::new(&fallback_head).expect("fallback path")).expect("stat").is_none(),
+            fs.root().stat(&cx, &Path::new(fallback_head.as_str()).expect("fallback path")).expect("stat").is_none(),
             "$HOME/.blaze must remain untouched when BLAZE_HOME is set"
         );
 
@@ -2901,10 +2895,10 @@ mod after_answer_commit_tests {
             )
             .expect("put top");
         after_answer_printed(&cx, top_lent, &top_home, false, &clock, &err).expect("commit top");
-        let top_head = std::format!("top-blaze/{}/head", plain_place::STORE_DIR);
+        let top_head = bstd::mem::format_in!(cx.frame(), "top-blaze/{}/head", plain_place::STORE_DIR);
         assert!(
-            fs.root().stat(&cx, &Path::new(&top_head).expect("top path")).expect("stat").is_some(),
-            "top-level BLAZE_HOME store head must exist at {top_head}"
+            fs.root().stat(&cx, &Path::new(top_head.as_str()).expect("top path")).expect("stat").is_some(),
+            "top-level BLAZE_HOME store head must exist at {}", top_head.as_str()
         );
 
         // 2. Empty `BLAZE_HOME=""` or unset `BLAZE_HOME` falls back cleanly to `$HOME/.blaze`.
@@ -2914,7 +2908,7 @@ mod after_answer_commit_tests {
         ] {
             let vars = bstd::env::Vars::from_pairs_in(pairs, heap.shared());
             let env = bstd::env::Env::from_vars(vars);
-            assert_eq!(HomeRoot::from_env(Some(&env)).expect("resolve"), Some(HomeRoot::UserHome("/user-home")));
+            assert!(HomeRoot::from_env(Some(&env)).expect("resolve") == Some(HomeRoot::UserHome("/user-home")));
         }
         let vars_empty_bh = bstd::env::Vars::from_pairs_in(
             &[("HOME", "/user-home"), ("BLAZE_HOME", "")],
@@ -2935,8 +2929,8 @@ mod after_answer_commit_tests {
             .expect("put fallback");
         after_answer_printed(&cx, fb_lent, &fallback_home, false, &clock, &err).expect("commit fallback");
         assert!(
-            fs.root().stat(&cx, &Path::new(&fallback_head).expect("fallback path")).expect("stat").is_some(),
-            "fallback store head must be written under $HOME/.blaze ({fallback_head})"
+            fs.root().stat(&cx, &Path::new(fallback_head.as_str()).expect("fallback path")).expect("stat").is_some(),
+            "fallback store head must be written under $HOME/.blaze ({})", fallback_head.as_str()
         );
 
         // 3. Invalid `BLAZE_HOME` (relative, root `/`, dotted) is refused loudly (rule 3).
