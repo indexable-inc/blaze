@@ -79,7 +79,7 @@ jobs:
             exit 1
           fi
 
-          # 2. Validate .github/blaze-cli-version, pins/toolchain, and build.sh stopgap tripwire.
+          # 2. Validate .github/blaze-cli-version and pins/toolchain.
           [ -s .github/blaze-cli-version ] || { echo "::error::missing or empty .github/blaze-cli-version" >&2; exit 1; }
           cli_ver="$(tr -d '[:space:]' < .github/blaze-cli-version)"
           cli_ver="${cli_ver#v}"
@@ -92,11 +92,6 @@ jobs:
           eff_ver="$cli_ver"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BLAZE_VERSION:-}" ]; then
             eff_ver="${INPUT_BLAZE_VERSION#v}"
-          fi
-          stopgap_ver="$(sed -nE 's/^AOT_STOPGAP_VERSION="([^"]+)"$/\1/p' .github/actions/script/build.sh | head -n 1)"
-          if [ -n "$stopgap_ver" ] && [ "$eff_ver" != "$stopgap_ver" ]; then
-            echo "::error::effective blaze version '$eff_ver' disagrees with build.sh AOT_STOPGAP_VERSION='$stopgap_ver'; remove or update the stopgap before releasing" >&2
-            exit 1
           fi
 
           # 3. Validate shell scripts syntax and release script list (zero Python).
@@ -367,22 +362,16 @@ jobs:
         id: blaze-setup
         uses: ./.github/actions/blaze
         with:
-          # One-time Stage-0 bootstrap hop until v0.20261205.0 publishes and `.github/blaze-cli-version`
-          # is bumped (removed immediately in the post-release bump PR).
-          install-pinned: "false"
           version: ${{ needs.prepare.outputs.blaze_version }}
           warm-toolchain: "false"
           need-clang: "true"
           cache-store: "false"
           save-store: "false"
-      - name: ensure rustup (one-time bootstrap hop)
-        uses: ./.github/actions/rustup
-      - name: Build Stage-0 blaze via pinned nightly (one-time bootstrap hop)
+      - name: Stage pinned toolchain shelf and warm cross-target stores (pure Blaze, zero rustc)
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
           run_bounded() {
             local secs=$1; shift
             if command -v timeout >/dev/null 2>&1; then
@@ -394,26 +383,11 @@ jobs:
             fi
           }
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          tc="$(tr -d '[:space:]' < pins/toolchain)"
-          run_bounded 600 rustup toolchain install "$tc" --profile minimal --no-self-update
-          run_bounded 3600 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release --target-dir target/stage0 \
-            -p blaze-cli --bin blaze \
-            -p blaze-fact-shim --bin blaze-fact-shim \
-            -p blaze-launcher --bin blaze-launcher
-          bin="$HOME/.blaze/bin"
-          mkdir -p "$bin" "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
-          for name in blaze blaze-fact-shim blaze-launcher; do
-            cp "target/stage0/release/$name" "$bin/$name.stage0"
-            chmod 755 "$bin/$name.stage0"
-            mv -f "$bin/$name.stage0" "$bin/$name"
-          done
+          mkdir -p "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
           cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
           if [ ! -e "$HOME/.blaze/v2/toolchain" ]; then
             ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
           fi
-          rm -rf target/stage0
-          export PATH="$bin:$PATH"
-          echo "$bin" >> "$GITHUB_PATH"
           blaze_ver_line="$(blaze --version)"
           echo "$blaze_ver_line"
           # Persistent ABI-versioned NVMe store keyed by compiler producer ABI (from `blaze --version`)
@@ -426,9 +400,15 @@ jobs:
           abi_key="$(printf '%s\n%s\n' "$abi_tag" "$pinned" | sha256sum | cut -c1-16)"
           release_stores_root="$HOME/.blaze/ci-release-stores"
           release_home="$release_stores_root/$abi_key"
-          mkdir -p "$release_stores_root" "$release_home"
+          mkdir -p "$release_stores_root" "$release_home" "$release_home/v2"
           chmod 700 "$release_stores_root" "$release_home"
           touch "$release_home"
+          if [ ! -e "$release_home/toolchain" ]; then
+            ln -s "$HOME/.blaze/toolchain" "$release_home/toolchain"
+          fi
+          if [ ! -e "$release_home/v2/toolchain" ]; then
+            ln -s "$HOME/.blaze/toolchain" "$release_home/v2/toolchain"
+          fi
           old_idx=0
           while IFS= read -r dir; do
             [ -d "$dir" ] || continue

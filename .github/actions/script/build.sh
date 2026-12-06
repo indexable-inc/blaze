@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# `build.sh DIR KEY JOB`: builds the job-scoped Rust scripts (`bins.sh JOB`) as standalone AOT
-# binaries with the pinned v2 `blaze` on PATH (.github/blaze-cli-version; zero cargo, zero rustc)
-# and places them at DIR/<name> with DIR/KEY holding KEY.
+# `build.sh DIR KEY JOB`: builds the job-scoped Rust scripts (`bins.sh JOB`) via fast default JIT
+# with the pinned v2 `blaze` on PATH (.github/blaze-cli-version; zero cargo, zero rustc) and places
+# them at DIR/<name> with DIR/KEY holding KEY.
 #
 # For `job=scripts` (28 gate scripts in package `scripts`), builds ONE multicall binary
 # `blaze-scripts` and symlinks every script name to `blaze-scripts` (~20x faster cold builds and
@@ -30,23 +30,6 @@ run_bounded() {
   fi
 }
 
-# Mechanical tripwire for the one-release `0.20261203.1` `--aot-experimental` stopgap:
-# On Linux ARM64 `0.20261203.1`, slot-JIT binaries hit `thread_locals.rs:219` (`TlsRoot` bit-63),
-# fixed in PR #3078. Gate `--aot-experimental` strictly to `0.20261203.1` so bumping the pin
-# forces immediate deletion and a switch to fast default JIT (`blaze build` / `blaze run`).
-AOT_STOPGAP_VERSION="0.20261203.1"
-if [ -n "${BLAZE_CLI_VERSION_OVERRIDE:-}" ]; then
-  pinned_blaze_ver="${BLAZE_CLI_VERSION_OVERRIDE#v}"
-elif [ -f .github/blaze-cli-version ]; then
-  pinned_blaze_ver=$(tr -d '[:space:]' < .github/blaze-cli-version)
-  pinned_blaze_ver="${pinned_blaze_ver#v}"
-else
-  die "missing .github/blaze-cli-version (and BLAZE_CLI_VERSION_OVERRIDE unset)"
-fi
-if [ "$pinned_blaze_ver" != "$AOT_STOPGAP_VERSION" ]; then
-  die "pinned blaze version is '$pinned_blaze_ver' (stopgap gated strictly to '$AOT_STOPGAP_VERSION'): delete the 0.20261203.1 --aot-experimental stopgap in .github/actions/script/build.sh (TlsRoot fixed in PR #3078) and switch to fast default JIT (blaze build / blaze run)"
-fi
-
 pkg=$("$here/bins.sh" --package "$job")
 bins_arr=()
 while IFS= read -r name; do
@@ -68,8 +51,8 @@ build_one() {
   local out_path=$2
   local t0 t1
   t0=$(date +%s)
-  if ! HOME="$real_home" BLAZE_HOME="$base_home" run_bounded 1800 blaze build --aot-experimental -p "$pkg" --bin "$bin_name" -o "$out_path"; then
-    echo "build.sh: blaze build --aot-experimental -p $pkg --bin $bin_name failed" >&2
+  if ! HOME="$real_home" BLAZE_HOME="$base_home" run_bounded 1800 blaze build -p "$pkg" --bin "$bin_name" -o "$out_path"; then
+    echo "build.sh: blaze build -p $pkg --bin $bin_name failed" >&2
     return 1
   fi
   if [ ! -x "$out_path" ]; then
@@ -84,14 +67,14 @@ total_start=$(date +%s)
 
 if [ "$pkg" = "scripts" ] && [ "${#bins_arr[@]}" -gt 1 ]; then
   # Single multicall binary + relative symlinks for all requested gate scripts.
-  build_one "blaze-scripts" "$fresh/blaze-scripts" || die "blaze build --aot-experimental -p scripts --bin blaze-scripts failed"
+  build_one "blaze-scripts" "$fresh/blaze-scripts" || die "blaze build -p scripts --bin blaze-scripts failed"
   for name in "${bins_arr[@]}"; do
     ln -sf blaze-scripts "$fresh/$name"
     [ -x "$fresh/$name" ] || die "symlink $fresh/$name -> blaze-scripts is not executable"
   done
 else
   for name in "${bins_arr[@]}"; do
-    build_one "$name" "$fresh/$name" || die "blaze build --aot-experimental -p $pkg --bin $name failed"
+    build_one "$name" "$fresh/$name" || die "blaze build -p $pkg --bin $name failed"
   done
 fi
 
