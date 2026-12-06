@@ -26,7 +26,7 @@ blaze-consteval	47
 blaze-core	108
 blaze-data	82
 blaze-deflate	5
-blaze-drive	18
+blaze-drive	11
 blaze-emit	13
 blaze-engine	3
 blaze-expand	30

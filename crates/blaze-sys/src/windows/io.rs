@@ -564,3 +564,64 @@ pub fn create_pipe(buffer_size: u32) -> Result<(Handle, Handle), WinError> {
     })?;
     Ok((read, write))
 }
+
+/// Creates an anonymous byte pipe (`CreatePipe`) with explicit per-end child inheritability
+/// controlled via `SetHandleInformation(HANDLE_FLAG_INHERIT)`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn create_pipe_pair(
+    buffer_size: u32,
+    read_inheritable: bool,
+    write_inheritable: bool,
+) -> Result<(super::OwnedHandle, super::OwnedHandle), WinError> {
+    let sa_len = match u32::try_from(size_of::<SECURITY_ATTRIBUTES>()) {
+        Ok(n) => n,
+        Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+    };
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: sa_len,
+        lpSecurityDescriptor: core::ptr::null_mut(),
+        bInheritHandle: Bool::from(read_inheritable || write_inheritable),
+    };
+    let mut read_raw = Handle::NULL;
+    let mut write_raw = Handle::NULL;
+    // SAFETY: `read_raw`, `write_raw`, and `sa` are live stack values valid for the call.
+    super::foundation::check_bool(unsafe {
+        CreatePipe(&raw mut read_raw, &raw mut write_raw, &raw const sa, buffer_size)
+    })?;
+    // SAFETY: `CreatePipe` just created two fresh kernel handles uniquely owned here.
+    let read = unsafe { super::OwnedHandle::from_raw(read_raw) };
+    // SAFETY: as above.
+    let write = unsafe { super::OwnedHandle::from_raw(write_raw) };
+    if sa.bInheritHandle.is_true() {
+        if !read_inheritable {
+            super::foundation::set_handle_inherit(read.handle(), false)?;
+        }
+        if !write_inheritable {
+            super::foundation::set_handle_inherit(write.handle(), false)?;
+        }
+    }
+    Ok((read, write))
+}
+
+/// `PeekNamedPipe`: returns the number of unread bytes currently buffered in `pipe` without
+/// consuming them or blocking. Returns `Err(WinError(ERROR_BROKEN_PIPE))` once the write end is
+/// closed and all buffered bytes have been drained.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn peek_pipe_available(pipe: Handle) -> Result<u32, WinError> {
+    let mut avail = 0u32;
+    // SAFETY: `avail` is a live `u32` output; null pointers for the other outputs are documented
+    // as optional by `PeekNamedPipe`.
+    super::foundation::check_bool(unsafe {
+        PeekNamedPipe(
+            pipe,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            &raw mut avail,
+            core::ptr::null_mut(),
+        )
+    })?;
+    Ok(avail)
+}

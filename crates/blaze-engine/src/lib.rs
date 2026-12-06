@@ -84,4 +84,4 @@ pub use crate::last_mem::{Ask, MemDefines, MemReads, MemSeen, StoredPages};
 pub use crate::overlay::{CellDelta, Fold, Generations, ModBloom, Overlay, RowFacts, Taken, Work};
 pub use crate::readers::{Edits, EditsIter, FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderEdits, ReaderEditsIter, ReaderIndex};
 pub use crate::runs::{Runs, RunsCost};
-pub use crate::task_table::{TASK_CHUNK_MAGIC, TASK_CHUNK_SIZE, TaskChunk, TaskId, TaskTable, TaskTablePlant};
+pub use crate::task_table::{CELL_CHUNK_SIZE, CellNo, TASK_CHUNK_MAGIC, TASK_CHUNK_SIZE, TaskChunk, TaskId, TaskTable, TaskTablePlant};

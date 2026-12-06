@@ -53,6 +53,14 @@ pub type JOBOBJECTINFOCLASS = i32;
 ///
 /// replaces windows_sys::Win32::System::Threading::CREATE_SUSPENDED
 pub const CREATE_SUSPENDED: PROCESS_CREATION_FLAGS = 4u32;
+/// `DETACHED_PROCESS` (`0x8`): the child does not inherit the parent's console.
+///
+/// replaces windows_sys::Win32::System::Threading::DETACHED_PROCESS
+pub const DETACHED_PROCESS: PROCESS_CREATION_FLAGS = 8u32;
+/// `CREATE_NEW_PROCESS_GROUP` (`0x200`): the child is the root of a new console process group.
+///
+/// replaces windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+pub const CREATE_NEW_PROCESS_GROUP: PROCESS_CREATION_FLAGS = 512u32;
 /// `CREATE_UNICODE_ENVIRONMENT` (`0x400`): the environment block is UTF-16.
 ///
 /// replaces windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT
@@ -702,6 +710,189 @@ pub fn process_exit_code(process: Handle) -> Result<Option<u32>, WinError> {
     // SAFETY: `code` is a live `u32` written by `GetExitCodeProcess`.
     unsafe { GetExitCodeProcess(process, &raw mut code) }.ok()?;
     if code == STILL_ACTIVE { Ok(None) } else { Ok(Some(code)) }
+}
+
+/// `TerminateProcess`: forcibly ends `process` with `exit_code`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn terminate_process(process: Handle, exit_code: u32) -> Result<(), WinError> {
+    // SAFETY: `TerminateProcess` takes only a process handle and an integer exit code.
+    super::foundation::check_bool(unsafe { TerminateProcess(process, exit_code) })
+}
+
+/// `ResumeThread`: decrements `thread`'s suspend count and returns the previous count.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn resume_thread(thread: Handle) -> Result<u32, WinError> {
+    // SAFETY: `ResumeThread` takes only a thread handle; `u32::MAX` signals failure.
+    let prev = unsafe { ResumeThread(thread) };
+    if prev == u32::MAX { Err(WinError::last()) } else { Ok(prev) }
+}
+
+/// Parameters for [`spawn_with_stdio`]: `CreateProcessW` with explicit standard handles,
+/// optional `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` inheritance allowlist, Unicode environment block,
+/// and working directory.
+pub struct SpawnStdio<'a> {
+    pub application: Option<super::fs::WideCStr<'a>>,
+    /// Mutable NUL-terminated UTF-16 command line (`CreateProcessW` may edit it in place).
+    pub command_line: &'a mut [u16],
+    /// Optional Unicode environment block terminated by two NUL code units.
+    pub environment: Option<&'a [u16]>,
+    pub current_dir: Option<super::fs::WideCStr<'a>>,
+    pub flags: PROCESS_CREATION_FLAGS,
+    /// Explicit `(stdin, stdout, stderr)` handles when `STARTF_USESTDHANDLES` is desired.
+    pub std_handles: Option<[Handle; 3]>,
+    /// Exact handles the child may inherit (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). When empty,
+    /// `bInheritHandles` is `FALSE`.
+    pub inherit_handles: &'a [Handle],
+}
+
+/// Stack guard that always runs `DeleteProcThreadAttributeList` once initialized.
+struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttrListGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList` in
+        // `spawn_with_stdio` and has not been deleted yet.
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+/// Safe, zero-allocation `CreateProcessW` wrapper with explicit standard handles and an optional
+/// stack-allocated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so no unrelated parent handles leak.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, WinError> {
+    if spec.command_line.last() != Some(&0) {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    }
+    let env_ptr: *const c_void = match spec.environment {
+        Some(block) => {
+            if !matches!(block.last_chunk::<2>(), Some(&[0, 0])) {
+                return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+            }
+            block.as_ptr().cast()
+        }
+        None => core::ptr::null(),
+    };
+    let app_ptr = match spec.application {
+        Some(p) => p.as_ptr(),
+        None => core::ptr::null(),
+    };
+    let dir_ptr = match spec.current_dir {
+        Some(p) => p.as_ptr(),
+        None => core::ptr::null(),
+    };
+
+    let mut flags = spec.flags;
+    if spec.environment.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
+    let (std_flags, h_in, h_out, h_err) = match spec.std_handles {
+        Some([stdin, stdout, stderr]) => (STARTF_USESTDHANDLES, stdin, stdout, stderr),
+        None => (0, Handle::NULL, Handle::NULL, Handle::NULL),
+    };
+
+    // Stack-allocated attribute list storage for 1 attribute (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`:
+    // 48 bytes on 64-bit Windows; 128 bytes leaves generous headroom with zero heap allocation).
+    let mut attr_buf = [0usize; 16];
+    let mut _attr_guard: Option<AttrListGuard> = None;
+    let use_inherit = !spec.inherit_handles.is_empty();
+    let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = if use_inherit {
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+        let mut needed = 0usize;
+        // SAFETY: size query with null list writes only `needed`.
+        unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &raw mut needed) };
+        if needed == 0 || needed > size_of_val(&attr_buf) {
+            return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
+        }
+        let list_ptr: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr().cast();
+        // SAFETY: `attr_buf` is 8-byte aligned and at least `needed` bytes long.
+        super::foundation::check_bool(unsafe {
+            InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut needed)
+        })?;
+        _attr_guard = Some(AttrListGuard(list_ptr));
+        // SAFETY: `list_ptr` is initialized with 1 attribute slot and `spec.inherit_handles`
+        // outlives the `CreateProcessW` call below.
+        super::foundation::check_bool(unsafe {
+            UpdateProcThreadAttribute(
+                list_ptr,
+                0,
+                super::u32_to_usize(PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
+                spec.inherit_handles.as_ptr().cast(),
+                size_of_val(spec.inherit_handles),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        })?;
+        list_ptr
+    } else {
+        core::ptr::null_mut()
+    };
+
+    let cb = if use_inherit {
+        match u32::try_from(size_of::<STARTUPINFOEXW>()) {
+            Ok(n) => n,
+            Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+        }
+    } else {
+        match u32::try_from(size_of::<STARTUPINFOW>()) {
+            Ok(n) => n,
+            Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+        }
+    };
+    let startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb,
+            lpReserved: core::ptr::null_mut(),
+            lpDesktop: core::ptr::null_mut(),
+            lpTitle: core::ptr::null_mut(),
+            dwX: 0,
+            dwY: 0,
+            dwXSize: 0,
+            dwYSize: 0,
+            dwXCountChars: 0,
+            dwYCountChars: 0,
+            dwFillAttribute: 0,
+            dwFlags: std_flags,
+            wShowWindow: 0,
+            cbReserved2: 0,
+            lpReserved2: core::ptr::null_mut(),
+            hStdInput: h_in,
+            hStdOutput: h_out,
+            hStdError: h_err,
+        },
+        lpAttributeList: attr_list,
+    };
+    let mut pi = PROCESS_INFORMATION {
+        hProcess: Handle::NULL,
+        hThread: Handle::NULL,
+        dwProcessId: 0,
+        dwThreadId: 0,
+    };
+    // SAFETY: `app_ptr` and `dir_ptr` are valid `WideCStr` or null; `command_line` is mutable and
+    // NUL-terminated; `env_ptr` is double-NUL-terminated UTF-16 or null; `startup` matches
+    // `EXTENDED_STARTUPINFO_PRESENT` iff `use_inherit`; `pi` is a live output record.
+    super::foundation::check_bool(unsafe {
+        CreateProcessW(
+            app_ptr,
+            spec.command_line.as_mut_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            Bool::from(use_inherit),
+            flags,
+            env_ptr,
+            dir_ptr,
+            core::ptr::from_ref(&startup).cast::<STARTUPINFOW>(),
+            &raw mut pi,
+        )
+    })?;
+    // SAFETY: `CreateProcessW` succeeded and returned newly created process and thread handles.
+    let process = unsafe { super::OwnedHandle::from_raw(pi.hProcess) };
+    // SAFETY: as above.
+    let thread = unsafe { super::OwnedHandle::from_raw(pi.hThread) };
+    Ok(super::SpawnedProcess { process, thread, pid: pi.dwProcessId, tid: pi.dwThreadId })
 }
 
 /// Probes whether a Windows process with `pid` is currently alive via

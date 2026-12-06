@@ -397,13 +397,17 @@ pub(crate) fn render_planted(
     match caps.form {
         Form::Lines => {
             for &at in order.iter() {
-                lines_into(out, input, &input.findings[at as usize]);
+                let finding = &input.findings[at as usize];
+                lines_into(out, input, finding);
                 // The id where a fix can be applied by it (D70), on its own line.
                 if input.fixes == Fixes::Command
-                    && !input.findings[at as usize].fix.is_empty()
+                    && !finding.fix.is_empty()
                     && let Some(id) = input.ids.get(at as usize).filter(|id| !id.is_empty())
                 {
                     out.str("  fix: blaze check --fix ").str(id).str("\n");
+                }
+                if let Some(callout) = lint_fix_box(finding.rule) {
+                    fix_box(out, &callout, Caps::LINES);
                 }
             }
             return Ok(());
@@ -764,6 +768,40 @@ pub struct FixBox<'a> {
     pub title: &'a str,
     /// Ordered actionable remedies to render inside the box.
     pub options: &'a [FixOption<'a>],
+}
+
+/// Returns the canonical actionable [`FixBox`] callout for a Blaze lint rule name, when that rule
+/// ships a structured guidance box (rendered below its diagnostic frame in human views and as
+/// escape-free plain `fix:` lines in `Form::Lines`).
+pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
+    const SHARED_LOCK_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Replace with share-nothing concurrency",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "actor Inbox<M> (bstd::actors), per-worker local buffer merged at end,",
+                "immutable snapshot + atomic swap, or SPSC/MPSC ring",
+            ],
+        },
+        FixOption {
+            label: "Silence genuinely cold OS/init seam",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::shared_lock, reason = \"cold OS/init seam\")]"],
+        },
+    ];
+    const PREFER_EXPECT_OPTIONS: [FixOption<'static>; 1] = [FixOption {
+        label: "Replace with documented #[expect] (self-deletes once lint stops firing)",
+        file_hint: "",
+        command: "",
+        code_lines: &["#[expect(<lint>, reason = \"why this suppression is needed\")]"],
+    }];
+    match rule.as_bytes() {
+        b"shared-lock" => Some(FixBox { title: "fix", options: &SHARED_LOCK_OPTIONS }),
+        b"prefer-expect-over-allow" => Some(FixBox { title: "fix", options: &PREFER_EXPECT_OPTIONS }),
+        _ => None,
+    }
 }
 
 /// Draws a prominent rounded green/teal-accented `fix` callout box (`╭─ fix ───...─╮`) in
