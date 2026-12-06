@@ -55,10 +55,15 @@ measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
-Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target:
-**ms > seconds > minutes**. If verifying a single change takes minutes (e.g. a full AOT
-self-rebuild, cache-busting recompiles, or an end-to-end suite that fails only at the very end),
-STOP immediately and build a faster loop first — an isolated unit/DST repro (ms), targeted crate
+**Tightest loop first (minimum reproducer before full-scale run; ms > seconds > minutes):** Never
+pay for a huge loop (compiling all of `std`, checking the full workspace, or building a standalone
+AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test, or filtered
+unit/DST/E2E check) proves the exact seam in milliseconds or seconds. Only escalate to the large
+loop (full `std`, full-workspace check, standalone AOT/release build, or real-project smoke) *after*
+the tight loop is green. Always optimize the edit-verify feedback loop before iterating on a bug,
+feature, or perf target: if verifying a single change takes minutes (e.g. a full AOT self-rebuild,
+cache-busting recompiles, or an end-to-end suite that fails only at the very end), STOP immediately
+and build a faster loop first — an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate
 test or `--jit` execution (seconds), fail-fast stage diagnostics, or fixing the
 cache-busting/architectural bottleneck — **even when doing so requires a substantial rearchitecture
 up front**. Never accept multi-minute blind loops when a smaller interval or rearchitecture can make
