@@ -67,10 +67,6 @@ pub trait LirSink<A: Allocator + Clone> {
     /// Output produced by [`LirSink::finish`].
     type Out;
 
-    /// Whether [`Builder`] enforces full block/terminator structure (`Makes::Code`) or only
-    /// gathers reference requests (`Makes::Requests`).
-    const MAKES: Makes = Makes::Code;
-
     /// Declares a new basic block of `kind`, returning its creation-order [`Block`].
     fn create_block(&mut self, kind: BlockKind) -> Block;
 
@@ -146,9 +142,11 @@ pub trait LirSink<A: Allocator + Clone> {
     fn finish(self, tables: LirTables<A>, places: &[u32]) -> Result<Self::Out, BuildError>;
 }
 
-/// What a [`Builder`] writes: maps a sink marker ([`Full`], [`RequestsOnly`]) or any stateful
-/// [`LirSink<A>`] directly to the concrete state owned inside [`Builder`].
+/// What a [`Builder`] writes: maps a sink marker ([`Full`], [`RequestsOnly`]) or a stateful
+/// [`LirSink<A>`] to the concrete state owned inside [`Builder`].
 pub trait Sink<A: Allocator + Clone> {
+    /// Whether [`Builder`] enforces full block/terminator structure (`Makes::Code`) or only
+    /// gathers reference requests (`Makes::Requests`).
     const MAKES: Makes = Makes::Code;
     type State: LirSink<A>;
 }
@@ -221,9 +219,12 @@ impl<A: Allocator + Clone> FuncSink<A> {
     }
 }
 
+impl<A: Allocator + Clone> Sink<A> for FuncSink<A> {
+    type State = Self;
+}
+
 impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
     type Out = Func<A>;
-    const MAKES: Makes = Makes::Code;
 
     fn create_block(&mut self, kind: BlockKind) -> Block {
         let block = Block(self.kinds_by_create.len() as u32);
@@ -355,9 +356,13 @@ impl<A: Allocator + Clone> RequestsSink<A> {
     }
 }
 
+impl<A: Allocator + Clone> Sink<A> for RequestsSink<A> {
+    const MAKES: Makes = Makes::Requests;
+    type State = Self;
+}
+
 impl<A: Allocator + Clone> LirSink<A> for RequestsSink<A> {
     type Out = Requests<A>;
-    const MAKES: Makes = Makes::Requests;
 
     fn create_block(&mut self, _kind: BlockKind) -> Block {
         let b = Block(self.next_block);
@@ -410,16 +415,6 @@ impl<A: Allocator + Clone> LirSink<A> for RequestsSink<A> {
             Vec::new_in(alloc),
         )))
     }
-}
-
-impl<A: Allocator + Clone> Sink<A> for FuncSink<A> {
-    const MAKES: Makes = Makes::Code;
-    type State = Self;
-}
-
-impl<A: Allocator + Clone> Sink<A> for RequestsSink<A> {
-    const MAKES: Makes = Makes::Requests;
-    type State = Self;
 }
 
 impl<A: Allocator + Clone> Sink<A> for Full {
@@ -698,7 +693,7 @@ impl<A: Allocator + Clone, S: DefaultSink<A>> Builder<A, S> {
     }
 }
 
-impl<A: Allocator + Clone, S: LirSink<A> + Sink<A, State = S>> Builder<A, S> {
+impl<A: Allocator + Clone, S: Sink<A, State = S>> Builder<A, S> {
     /// A builder backed by an explicit stateful [`LirSink`] (`S` inferred directly from `sink`).
     pub fn with_sink(ptr_bits: u32, alloc: A, sink: S) -> Builder<A, S> {
         Builder::from_state(ptr_bits, alloc, sink)
@@ -2140,7 +2135,7 @@ mod ptr_width_tests {
 
     #[test]
     fn custom_lir_sink_streams_ops_without_materializing_func_columns() {
-        use super::{LirSink, LirTables, Makes, Param};
+        use super::{LirSink, LirTables, Param, Sink};
         use crate::{
             flags::Flags,
             func::{Block, BlockKind, Conv, SlotId, SlotKind, SlotRec, Value},
@@ -2157,14 +2152,12 @@ mod ptr_width_tests {
             tys: Vec<Ty>,
         }
 
-        impl<A: core::alloc::Allocator + Clone> super::Sink<A> for CountingSink {
-            const MAKES: Makes = Makes::Code;
+        impl<A: core::alloc::Allocator + Clone> Sink<A> for CountingSink {
             type State = Self;
         }
 
         impl<A: core::alloc::Allocator + Clone> LirSink<A> for CountingSink {
             type Out = (u32, u32, u32, u32, usize);
-            const MAKES: Makes = Makes::Code;
 
             fn create_block(&mut self, _kind: BlockKind) -> Block {
                 let b = Block(self.blocks);

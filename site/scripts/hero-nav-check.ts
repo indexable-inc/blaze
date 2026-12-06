@@ -48,6 +48,8 @@
  *   bun scripts/hero-nav-check.ts --plant tail             the tail made to ignore solids: must FAIL
  *   bun scripts/hero-nav-check.ts --plant self             the robot's arms not kept out of its own body, and its
  *                                                          stretch straight up over its head: the sweep must FAIL
+ *   bun scripts/hero-nav-check.ts --scene thorn@200 --minutes 5 --seeds 1
+ *                                                          those scenes asked for, as hero-timeline.ts `--scene` asks
  *   bun scripts/hero-nav-check.ts --weather storm          that weather the whole run (the fire story every minute)
  *   bun scripts/hero-nav-check.ts --spans explore,atFind  each outing (or any Fox run named) printed as it ends, to
  *                                                          place a failure's second in what the fox was doing
@@ -71,7 +73,7 @@
 // module runs before `POOLS` exists.)
 import '../client/lib/hero/engine';
 import { cameraAxes } from '../client/lib/hero/engine';
-import { DT, Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, arcY, groundAt, hidesFire, seenTurned } from '../client/lib/hero/behave';
+import { DT, Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, arcY, askedScenes, groundAt, hidesFire, seenTurned } from '../client/lib/hero/behave';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { CELL, Grid, nearest, pathLength, within } from '../client/lib/hero/nav';
 import { ABONE, FX, RB, foxBones, robotBones } from '../client/lib/hero/rig';
@@ -80,6 +82,10 @@ import { BARREL_R, FOX_FEET, FOX_TRUNK, bodySolids, foxParts, foxRoom as spineRo
 import { layWorld } from '../client/lib/hero/scene';
 import { fillOf } from '../client/lib/hero/water';
 import { FINDS, type FindName, type Level, POOLS, SOLIDS, SURFACES, TOP_DEPTH, WALK, topAt } from '../client/lib/hero/world';
+import { heavyProcess } from './heavy';
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('hero-nav-check');
 
 const arg = (name: string): string | undefined => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -171,6 +177,8 @@ function run(seed: number, track: Track | null, send: Target | null = null): { f
 	if (PLANT && !FAULT && known.length === SOLIDS.length) throw new Error(`no footprint is named ${PLANT}: ${[...new Set(SOLIDS.map((s) => s.name))].join(', ')}`);
 	const sim = new Sim(seed, known);
 	if (FAULT) sim.fault(FAULT);
+	// (A scene asked for in the seeds' runs; not in a send's, which it would cut across.)
+	if (arg('scene') && !send) sim.asked = askedScenes(arg('scene') ?? '');
 	const solids3 = bodySolids();
 	const walls3 = solids3.filter((s) => s.h > 0.2);
 	const lows3 = solids3.filter((s) => s.h <= 0.2);

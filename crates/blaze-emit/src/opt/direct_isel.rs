@@ -23,7 +23,6 @@ use blaze_code::record::{Held, Space, TrapKind};
 use blaze_lir::{
     Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables, LirTablesView,
     Op, Sink, Ty, Value,
-    builder::Makes,
     func::{Conv, DataId, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, SlotRec},
 };
 use blaze_own::{Alloc, Vec};
@@ -1203,14 +1202,12 @@ impl<'a> DirectFastIselSink<'a> {
     }
 }
 
-impl<'a, A: Allocator + Clone> Sink<A> for DirectFastIselSink<'a> {
-    const MAKES: Makes = Makes::Code;
+impl<A: Allocator + Clone> Sink<A> for DirectFastIselSink<'_> {
     type State = Self;
 }
 
 impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
     type Out = Result<DirectIselOut<'a>, DirectIselError>;
-    const MAKES: Makes = Makes::Code;
 
     fn create_block(&mut self, kind: BlockKind) -> Block {
         let id = u32_of(self.block_mblocks.len()).unwrap_or(u32::MAX);
@@ -2613,7 +2610,7 @@ mod tests {
         func::{Conv, RefKind, SlotKind},
     };
     use blaze_own::{Alloc, testing::heap};
-    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside};
+    use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 
     use super::{DirectFastIselSink, DirectIselError, DirectIselOpts, DirectIselOut};
     use crate::opt::CallMode;
@@ -2628,8 +2625,8 @@ mod tests {
             }
         }
 
-        fn routines(&self) -> blaze_tier::RoutinePlaces {
-            blaze_tier::RoutinePlaces::NONE
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
         }
     }
 

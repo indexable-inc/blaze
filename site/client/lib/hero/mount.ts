@@ -18,10 +18,10 @@ import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
 import { BIRD_NAMES, type BirdName, birdEye } from './birds';
 import { WHO, type Who } from './mesh';
-import { modelOff } from './modelwork';
-import { buildModel, layWorld } from './scene';
+import type { ModelOff } from './modelstart';
+import { buildModel, layWorld, withPage } from './scene';
 import { type Env, type Spell, CLOUD_PACE, FLASH_CAP, ambient, envAt, weatherAt } from './sky';
-import { type Input, CLICKS, FPS, REST, STILL_TIME, at, canStart, holdFire, walk } from './story';
+import { type Input, CLICKS, FPS, OPENING, REST, STILL_TIME, at, canStart, holdFire, restore, walk } from './story';
 import { inWater, leafDump } from './water';
 import { WIND_TURN } from './wind';
 import { BONE, DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT, WORLD_BONE } from './world';
@@ -189,13 +189,26 @@ function calmer() {
 	};
 }
 
-export function mount(figure: HTMLElement): Handle {
+/** The opening's record (`data-hero-state`: static/brand/first-fire.sim, gzipped), or why there is none. */
+async function openingRecord(url: string | undefined): Promise<Uint8Array | string> {
+	if (!url) return 'the figure names none (data-hero-state)';
+	try {
+		const res = await fetch(url);
+		if (!res.ok || !res.body) return `${url}: ${res.status}`;
+		return new Uint8Array(await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+	} catch (e) {
+		return `${url}: ${String(e)}`;
+	}
+}
+
+/** `off` is the model's worker, started by the page's script for the frame of the still it shows (modelstart.ts). */
+export function mount(figure: HTMLElement, off: ModelOff): Handle {
 	const canvas = figure.querySelector<HTMLCanvasElement>('canvas.print-live');
 	const img = figure.querySelector<HTMLImageElement>('.print-still img, img');
 	let stopped = false;
 	let cleanup = () => {};
-	if (!canvas) return { stop() {} };
-	const phone = img?.currentSrc ? /phone/.test(img.currentSrc) : matchMedia('(max-width: 700px)').matches;
+	if (!canvas) return (off.stop(), { stop() {} });
+	const phone = off.phone;
 	const name: FrameName = phone ? 'phone' : 'wide';
 
 	void (async () => {
@@ -213,10 +226,10 @@ export function mount(figure: HTMLElement): Handle {
 		// model, a few hundred thousand vertices made in script, in a worker (modelwork.ts); the GPU's adapter, device
 		// and pipelines, which wait for the model only at the end (Engine.create); and here the story walked to the
 		// still's second, in slices, so the other two and the page go on between them. The first frame then only draws.
-		const off = modelOff(src, phone);
 		cleanup = off.stop;
 		let failed = false;
-		const made = Engine.create(canvas, off.model.then((m) => (performance.mark('hero:model'), m)), false, hdr).then((e) => ((failed = typeof e === 'string'), e));
+		const model = off.model.then((m) => (performance.mark('hero:model'), { ...withPage(m.data), air: m.air }));
+		const made = Engine.create(canvas, model, false, hdr).then((e) => ((failed = typeof e === 'string'), e));
 		// (The world laid here too: the story's shelter from rain reads its crowns, water.ts `setCanopy`.)
 		layWorld();
 		// The live picture starts at the moment the still shows, so nothing changes when it takes over.
@@ -246,13 +259,35 @@ export function mount(figure: HTMLElement): Handle {
 		// (The first frame's step and weather, as `tick` will ask for them.)
 		const first = Math.round(clock * FPS) / FPS;
 		Object.assign(input, { weather: weatherAt(first, spell) });
+		// At the opening (not at another `?hero-t`, nor in a held weather) the story is not walked from the start: the
+		// page restores its simulation from the record made with the still (story.ts `opening`, `data-hero-state`,
+		// preloaded with the still) and walks only the rest, on the still's input, so the first frame is the still's.
+		const opening = clock === STILL_TIME && !held;
+		const record = opening ? openingRecord(figure.dataset.heroState) : null;
 		// (Not before the worker runs: its start needs this thread now and then, modelwork.ts.)
 		await off.started;
 		performance.mark('hero:worker');
-		while (!stopped && !failed && !walk(first, input, performance.now() + SLICE_MS)) await nextTask();
+		let lost = '';
+		if (record) {
+			const rec = await record;
+			if (typeof rec === 'string') lost = rec;
+			else
+				try {
+					restore(rec, first);
+				} catch (e) {
+					lost = String(e);
+				}
+			performance.mark('hero:restored');
+		}
+		while (!stopped && !failed && !lost && !walk(first, opening ? OPENING : input, performance.now() + SLICE_MS)) await nextTask();
 		performance.mark('hero:story');
 		const engine = await made;
 		performance.mark('hero:engine');
+		if (lost) {
+			console.warn("hero: the opening picture stays a still: its simulation's record:", lost);
+			if (typeof engine !== 'string') engine.destroy();
+			return;
+		}
 		if (typeof engine === 'string') console.warn('hero: the opening picture stays a still:', engine);
 		if (typeof engine !== 'string' && engine.hdr === 'on' && wants !== '1') {
 			// (The window moved to a screen without the range, or back: there the lift would only clip the fire's colour.)

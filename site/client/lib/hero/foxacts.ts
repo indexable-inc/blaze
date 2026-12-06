@@ -57,6 +57,38 @@ export const SNUGGLE = { long: 2 } as const;
  * `sorry` after it is out, sheepish (`fox_sheepish`, `sheepish` seconds).
  */
 export const TAIL_FIRE = { sweep: 3.4, grow: 0.9, growDur: 3.5, jump: 0.5, sorry: 0.8, sheepish: 3 } as const;
+/**
+ * The thorn (behave.ts scene `thorn`), its acts and moments, the robot's part too (the fox flinches to its tug):
+ *   yelp    trotting through the long grass it steps on one: a soft yelp at `at` (`thorn_yelp`, `long`), a hop
+ *           (highest at `hop`), and the paw held up and shaken from `shake` (`paw_shake`, `shakeDur`, at `shakeHz`
+ *           radians a second)
+ *   limp    three legs at `speed`: the sore paw `lift` up and tucked; the head nods `dip` as the sound fore paw lands,
+ *           the chest leant `lean` over it; the stride's feet down `duty` of it
+ *   lick    sat, the paw up to the muzzle, licked at the pad from `at` (`paw_lick`, `long`, a lick each `hz` radians)
+ *   ask     sat holding the paw out to the robot, ears back, looking up: a whimper at `whimper` (`fox_whimper`, `long`)
+ *   take    the robot's hand under the paw (`paw_take` at `at`)
+ *   pull    the other hand's tips to the pad; the tug at `tug` (`thorn_pull`); the flick at `flick`, the thorn's flight
+ *           `fly` long (`thorn_tink` where it lands); the fox flinches at the tug and has relaxed `relax` after it
+ *   wrap    the strip wound on from `at` (`bandage_wrap`, `long`)
+ *   test    stood, the paw set down by itself at `at` (`paw_test`); a tentative step after
+ *   thanks  the robot's hand licked twice (`hand_lick` at each of `at`)
+ *   wear    the bandage worn for `wear` seconds and up to `more` more; then pulled off (`off`): the teeth on it at
+ *           `bite`, pulled at `pull` (`bandage_pull`), dropped at `drop`; on the ground till the next dawn
+ */
+export const THORN = {
+	yelp: { dur: 1.4, at: 0.04, long: 0.35, hop: 0.16, shake: 0.45, shakeDur: 0.6, shakeHz: 30 },
+	limp: { speed: 0.4, lift: 0.075, dip: 0.07, lean: 0.11, duty: 0.8 },
+	lick: { dur: 2.2, at: 0.45, long: 1.3, hz: 11 },
+	ask: { whimper: 0.45, long: 1.1 },
+	take: { dur: 1.3, at: 0.85 },
+	pull: { dur: 2.3, tug: 1.15, flick: 1.5, fly: 0.38, relax: 1.0 },
+	wrap: { dur: 2.5, at: 0.3, long: 1.9 },
+	test: { dur: 1.3, at: 0.4 },
+	thanks: { dur: 1.5, at: [0.45, 0.9] },
+	wear: 24,
+	more: 20,
+	off: { dur: 2.9, bite: 0.8, pull: 1.35, drop: 2.15 },
+} as const;
 
 // ---- a bird out of reach (behave.ts `Fox.birdPart`): its acts and its moments (`FoxAct`) ----
 /** At the sight of a bird perched up high: stock still, ears up, the tail high and going at `wagHz` radians a second (`excited`, `dur` long). */

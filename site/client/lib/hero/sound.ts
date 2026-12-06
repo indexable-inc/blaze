@@ -59,7 +59,7 @@
  * OfflineAudioContext. Buffers are made in slices with yields between (`ready`), so a click never blocks a frame.
  */
 import { mulberry32 } from '../film-voices';
-import type { FoxAct } from './behave';
+import type { Beat, FoxAct } from './behave';
 import { BARK, GROWL, HAPPY, JUMP, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
 import type { V3 } from './math';
 import type { Strike, Weather } from './sky';
@@ -138,6 +138,10 @@ export type SoundFrame = {
  * glass. `lamp`: a machine lamp switched (strength 1 on, small off). `relay`: a panel lamp flips. `lid`: the kettle's
  * lid drops back. `takeoff`, `land`: a bird leaves or comes back; `to` is the far end of its flight.
  * `drip`: a drop into the puddle. Some are heard as nothing at all (`poke-fox`, `poke-robot`, `relay`).
+ * The thorn scene's moments (behave.ts `Beat`, on the beat's clock): `thorn-yelp` and `thorn-whimper`, the fox's
+ * yelp as the thorn goes in and its whimper as it asks for help, both recorded (static/sound/thorn.wav,
+ * `THORN_BANK`); `lick`, its tongue on its paw or the robot's hand; `thorn-tink`, the thorn landing on the ground;
+ * `bandage-wrap`, the cloth wound round the paw; `bandage-pull`, the fox tugging it off.
  */
 /** The page's menu, in the scene's world (`HeroSound.ui`): a choice taken, the cursor moved. */
 export type UiKind = 'select' | 'tick';
@@ -165,7 +169,13 @@ export type SoundKind =
 	| 'takeoff'
 	| 'land'
 	| 'drip'
-	| 'fizz';
+	| 'fizz'
+	| 'thorn-yelp'
+	| 'thorn-whimper'
+	| 'lick'
+	| 'thorn-tink'
+	| 'bandage-wrap'
+	| 'bandage-pull';
 
 const FAMILY_OF: Record<SoundKind, Family> = {
 	'step-stone': 'life',
@@ -211,6 +221,26 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	land: 'wild',
 	drip: 'wild',
 	fizz: 'weather',
+	'thorn-yelp': 'life',
+	'thorn-whimper': 'life',
+	lick: 'life',
+	'thorn-tink': 'life',
+	'bandage-wrap': 'life',
+	'bandage-pull': 'life',
+};
+
+/**
+ * The thorn scene's beats that are heard (ear.ts plays them as these cues); the others are silent: the paw shaken,
+ * taken, tested and the thorn drawn are too small to hear over the place.
+ */
+export const THORN_HEARD: Partial<Record<Beat, SoundKind>> = {
+	thorn_yelp: 'thorn-yelp',
+	fox_whimper: 'thorn-whimper',
+	paw_lick: 'lick',
+	hand_lick: 'lick',
+	thorn_tink: 'thorn-tink',
+	bandage_wrap: 'bandage-wrap',
+	bandage_pull: 'bandage-pull',
 };
 
 /** What is sounding: each running voice's gain now, and how many one-shots of each kind have played. */
@@ -265,6 +295,11 @@ export type SoundOpts = {
 	 */
 	igniter?: Promise<ArrayBuffer>;
 	/**
+	 * The bytes of static/sound/thorn.wav (`THORN_BANK`), fetched by the caller as `igniter` is. `ready` waits for them;
+	 * without them a `thorn-yelp` or `thorn-whimper` cue throws.
+	 */
+	thorn?: Promise<ArrayBuffer>;
+	/**
 	 * The planted control of scripts/hero-sound-render.ts: the splice's cracks scheduled where they fell, past or not
 	 * (c2917fd47e's bug: a render begun just after a fizz scheduled one before its zero, and the render stalled).
 	 */
@@ -282,6 +317,13 @@ const KEYS_LEVEL = 0.07;
 /** The firebox's igniter (the gas, the ticks, the catch), its peak before its place: as quiet as the fox's voice. */
 const IGNITER_LEVEL = 0.05;
 const FOX_LEVEL = { growl: 0.035, bark: 0.13, yawn: 0.042, sniff: 0.045, breath: 0.018, shake: 0.055, shiver: 0.018, huff: 0.039, yip: 0.045, chirp: 0.037, happy: 0.034, sleepy: 0.025, whimper: 0.022 } as const;
+/**
+ * The thorn scene's sounds before their places: the fox's recorded yelp and whimper, peaks set so neither is louder
+ * than its own voice (a recording is denser than the synthesised calls: at 0.04, under its yip's 0.045, the yelp's
+ * loudest 400 ms stood 2.5 dB over the fox's loudest moment; scripts/hero-sound-render.ts holds them under it); the
+ * thorn's tink a peak, the licks and the bandage `hit` gains, all barely there, as its paws are.
+ */
+const THORN_LEVEL = { yelp: 0.024, whimper: 0.02, lick: 0.004, tink: 0.006, wrap: 0.003, pull: 0.005 } as const;
 /** How far ahead of the audio clock frame-driven events are scheduled, seconds. */
 const LEAD = 0.012;
 /** The page's menu (`ui`), peaks before the master's level: the choice's relay, the cursor's tick, the air under the glide. */
@@ -1092,6 +1134,41 @@ function igniterOf(sr: number, r: Rand, bank: IgniterBank, ticks: readonly numbe
 	return fadeOut(out, sr);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The thorn scene: the fox's yelp and whimper are recorded (static/sound/thorn.wav); the thorn landing, the bandage
+// and the licks are made here.
+
+/**
+ * The layout of static/sound/thorn.wav (cut by scripts/thorn-bank.ts from two CC0 recordings of red foxes, named in
+ * static/sound/thorn-LICENSE.txt): mono; the yelp from `yelp.at` for `yelp.len` seconds, the whimper likewise, each
+ * from just before its onset, faded out at its end.
+ */
+export const THORN_BANK = { yelp: { at: 0, len: 0.5 }, whimper: { at: 0.5, len: 1.3 } } as const;
+type ThornBank = { yelp: Float32Array; whimper: Float32Array };
+
+async function thornBankOf(ctx: BaseAudioContext, bytes: ArrayBuffer): Promise<ThornBank> {
+	const b = await ctx.decodeAudioData(bytes);
+	const B = THORN_BANK;
+	if (b.duration < B.whimper.at + B.whimper.len - 0.005) throw new Error(`static/sound/thorn.wav: ${b.duration.toFixed(3)} s, shorter than THORN_BANK's ${B.whimper.at + B.whimper.len} s`);
+	const x = b.getChannelData(0);
+	const cut = (c: { at: number; len: number }) => x.slice(Math.round(c.at * b.sampleRate), Math.round((c.at + c.len) * b.sampleRate));
+	return { yelp: cut(B.yelp), whimper: cut(B.whimper) };
+}
+
+/** The thorn landing: a tiny bright tink (two partials of a stiff splinter, rung a few milliseconds), then a fainter bounce. */
+function tinkOf(sr: number, r: Rand): Float32Array {
+	const x = new Float32Array(Math.round(0.08 * sr));
+	const f = [4600 + 700 * r(), 6900 + 900 * r()];
+	for (const [at, g] of [[0, 1], [0.035 + 0.015 * r(), 0.3]]) {
+		const o = Math.round(at * sr);
+		for (let i = 0; o + i < x.length; i++) {
+			const u = i / sr;
+			x[o + i] += g * Math.exp(-u / 0.005) * (Math.sin(TAU * f[0] * u) + 0.5 * Math.sin(TAU * f[1] * u));
+		}
+	}
+	return x;
+}
+
 /** A key's sounds: presses (soft and hard) and releases, variants of each. */
 type KeySet ={ press: AudioBuffer[]; hard: AudioBuffer[]; release: AudioBuffer[] };
 type Board = { letters: KeySet[]; space: KeySet; enter: KeySet; back: KeySet; bumps: AudioBuffer[] };
@@ -1414,6 +1491,8 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const fizzRand = mulberry32(((o.seed ?? 0x5eed) ^ 0xf122) >>> 0);
 	// The igniter's own stream, likewise.
 	const fireRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x1917) >>> 0);
+	// The thorn scene's own, likewise (the fox's stream, too, stays as it would be without the scene).
+	const thornRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x7402) >>> 0);
 	/** The last lighting's catch on the audio clock: the `ignite` that follows it is its crackles alone. */
 	let igniterCatch = -1e9;
 	const on = (f: Family) => !o.only || o.only.includes(f);
@@ -1798,10 +1877,14 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 
 	/** The igniter's recorded snaps and catch (`SoundOpts.igniter`). */
 	let igniterBank: IgniterBank | null = null;
+	/** The thorn scene's recorded yelp and whimper (`SoundOpts.thorn`). */
+	let thornBank: ThornBank | null = null;
 	const ready = (async () => {
 		const bank = o.igniter?.then((bytes) => bankOf(ctx, bytes));
+		const thorn = o.thorn?.then((bytes) => thornBankOf(ctx, bytes));
 		bufs = await makeBufs(ctx, rand, yieldNow);
 		if (bank) igniterBank = await bank;
+		if (thorn) thornBank = await thorn;
 		v = build(bufs);
 	})();
 
@@ -2284,6 +2367,45 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			}
 			case 'drip':
 				plop(placeAt(here, t), t, k);
+				break;
+			case 'thorn-yelp':
+			case 'thorn-whimper': {
+				// The fox hurt: its recorded yelp as the thorn goes in, its whimper as it holds the paw out (softer the
+				// second time, by `strength`), from the fox, on the beat's clock.
+				if (!thornBank) throw new Error(`sound.ts: a ${kind} cue, but no thorn bank (SoundOpts.thorn: the bytes of static/sound/thorn.wav)`);
+				const yelp = kind === 'thorn-yelp';
+				const x = yelp ? thornBank.yelp : thornBank.whimper;
+				actAt(toPeak(x, yelp ? THORN_LEVEL.yelp : THORN_LEVEL.whimper), P.fox.input, t0, Math.min(1, k) * (0.9 + 0.2 * thornRand()));
+				break;
+			}
+			case 'lick': {
+				// A few soft wet laps of the tongue, one every quarter second or so over the beat (two at least).
+				const n = Math.max(2, Math.round(dur / 0.27));
+				for (let i = 0; i < n; i++) {
+					const at = t0 + (i + 0.3 * thornRand()) * Math.max(0.2, dur / n);
+					if (at > t - 0.02) hit(P.fox.input, Math.max(at, t), { dur: 0.02, attack: 0.006, hp: 1300, lp: 4500, lpTo: 2500, gain: THORN_LEVEL.lick * k * (0.6 + 0.4 * thornRand()) }, thornRand);
+				}
+				break;
+			}
+			case 'thorn-tink':
+				// The thorn flicked away lands where it falls.
+				actAt(toPeak(tinkOf(sr, thornRand), THORN_LEVEL.tink), placeAt(here, t), t, Math.min(1, k));
+				break;
+			case 'bandage-wrap': {
+				// The cloth wound round the paw: a soft rustle at each turn, the last drawn snug.
+				const turns = Math.max(2, Math.round(dur / 0.45));
+				const p = placeAt(here, t);
+				for (let i = 0; i < turns; i++) {
+					const at = t0 + ((i + 0.2 * thornRand()) * dur) / turns;
+					const last = i === turns - 1;
+					if (at > t - 0.02) hit(p, Math.max(at, t), { dur: last ? 0.06 : 0.12, attack: last ? 0.01 : 0.05, hp: 1500, lp: 5000, gain: THORN_LEVEL.wrap * k * (last ? 1.2 : 0.7 + 0.3 * thornRand()) }, thornRand);
+				}
+				break;
+			}
+			case 'bandage-pull':
+				// The fox tugs the bandage off with its teeth: a short cloth tug, then the slip of it coming free.
+				hit(P.fox.input, t, { dur: 0.04, attack: 0.008, hp: 900, lp: 4000, gain: THORN_LEVEL.pull * k }, thornRand);
+				hit(P.fox.input, t + 0.08 + 0.04 * thornRand(), { dur: 0.1, attack: 0.03, hp: 1800, lp: 5500, gain: 0.5 * THORN_LEVEL.pull * k }, thornRand);
 				break;
 			// Heard as nothing: the fox answers a press in its own voice (`chirp`, from the simulation); the robot's
 			// response and the panel's relays have none.

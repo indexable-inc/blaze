@@ -135,17 +135,21 @@ export function ortho(centre: V3, right: V3, up: V3, fwd: V3, halfW: number, hal
 	return m;
 }
 
-/** mulberry32: a small seeded generator; `r()` is in [0, 1). */
+/**
+ * mulberry32: a small seeded generator; `r()` is in [0, 1). Its state is an own key (`st`), not a closed-over
+ * variable, so a record of the simulation holds it (state.ts).
+ */
 export function rng(seed: number) {
-	let a = seed >>> 0;
+	const st = { a: seed >>> 0 };
 	const r = () => {
-		a = (a + 0x6d2b79f5) >>> 0;
-		let t = a;
+		st.a = (st.a + 0x6d2b79f5) >>> 0;
+		let t = st.a;
 		t = Math.imul(t ^ (t >>> 15), t | 1);
 		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
 		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 	};
 	return Object.assign(r, {
+		st,
 		/** In [a, b). */
 		in: (lo: number, hi: number) => lo + (hi - lo) * r(),
 		/** One of `xs`. */

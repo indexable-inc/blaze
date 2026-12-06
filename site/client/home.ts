@@ -11,6 +11,7 @@
  * - The marquee's drift, the GitHub line's live numbers, analytics, and the film's entry
  */
 import type { FilmOpts, FilmPreview, FilmScript } from './lib/film-player';
+import { modelOff, phoneOf } from './lib/hero/modelstart';
 import { startTracking, track } from './lib/track';
 
 const pop = document.getElementById('tip-pop');
@@ -289,9 +290,12 @@ if (heroFigure?.dataset.hero && 'gpu' in navigator && 'IntersectionObserver' in 
 	const near = new IntersectionObserver((entries) => {
 		if (!entries.some((e) => e.isIntersecting)) return;
 		near.disconnect();
-		(import(src) as Promise<{ default(figure: HTMLElement): { stop(): void } }>)
-			.then((m) => m.default(heroFigure))
-			.catch((e: unknown) => console.warn('blaze: the opening picture stays a still:', e));
+		// The model's worker first (it runs the same script, and makes the model there): its start then waits for
+		// nothing the page does, not this import nor the mount (lib/hero/modelstart.ts).
+		const off = modelOff(src, phoneOf(heroFigure));
+		(import(src) as Promise<{ default(figure: HTMLElement, off: ReturnType<typeof modelOff>): { stop(): void } }>)
+			.then((m) => m.default(heroFigure, off))
+			.catch((e: unknown) => (off.stop(), console.warn('blaze: the opening picture stays a still:', e)));
 	});
 	near.observe(heroFigure);
 	// The scene's sound switched on or off (client/lib/hero/ear.ts): by the button, a click on the scene, or a later

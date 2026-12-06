@@ -5,7 +5,7 @@
  *
  *   pair    every capsule of the robot against every capsule of the fox (arms, hands, legs, shoes, barrel, head,
  *           aerial against chest, belly, legs, head, ears, every link of the tail): how far one is into the other
- *   world   every capsule of each against every solid of the world at its height (body.ts `bodySolids`: the desk's
+ *   world   every capsule of each against every solid of the world at its height (body.ts `drawnSolids`: the desk's
  *           crate and terminal, the cabinets, drums, crates, stove, post, logs, rocks...), the broadphase a tree of
  *           boxes over the solids
  *   ground  every capsule but the soles' (the robot's shoes and legs, the fox's lower legs: hero-nav-check holds a
@@ -60,17 +60,21 @@
  *   --why  with each breach, what the two were doing;  --top 12  how many breaches to print a run
  */
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
+import { writeFileSync } from 'node:fs';
 import '../client/lib/hero/engine';
 import { type RouteWalker, routeLegs, walkRoutes } from '../client/lib/hero/routes';
 import { CRUMB, DT, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
-import { bodySolids } from '../client/lib/hero/body';
 import { Hull, WHO_HULL } from '../client/lib/hero/hull';
-import { type Give } from '../client/lib/hero/body';
+import { type Give, drawnSolids } from '../client/lib/hero/body';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { ABONE, foxBones, robotBones } from '../client/lib/hero/rig';
 import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
 import { FLOOR, SURFACES, WALK, heightAt, slabAt } from '../client/lib/hero/world';
+import { heavyProcess } from './heavy';
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('hero-collide-check');
 
 const arg = (name: string): string | undefined => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -96,6 +100,13 @@ const JOBS = 6;
 /** How many legs of the routes a part of the rehearsal walks. */
 const LEGS_A_PART = 6;
 const WHY = has('why');
+/**
+ * `--part n --dump file@t1,t2,...`: the bones of both bodies as posed at those seconds of the part, and the kettle's
+ * when the robot carries it, written to file as JSON ({t, bones, kettle}[], each bone 16 numbers), for a picture of the
+ * moment (scratch strip tools draw them).
+ */
+const DUMP = arg('dump')?.match(/^(.+)@([\d.,]+)$/) ?? null;
+const dumped: { t: number; bones: number[][]; kettle: number[] | null }[] = [];
 const TOP = Number(arg('top') ?? 8);
 /** `--trace head|tail|armL|armR|lean@from-to`: that solver (the fox's head or tail, the robot's arms or lean), step by step, between two times (seconds). */
 const TRACE = arg('trace')?.match(/^(head|tail|armL|armR|lean)@([\d.]+)-([\d.]+)$/) ?? null;
@@ -129,7 +140,9 @@ const merge = (a: Breach | undefined, b: Breach): Breach => {
 };
 
 layWorld();
-const solids = bodySolids();
+// (The world as drawn, with the kettle on its stove and without: the robot carries it off in the tail fire.)
+const solids = drawnSolids(true);
+const solidsBare = drawnSolids(false);
 const hull = new Hull().setWorld(solids);
 const caps = hull.caps;
 /**
@@ -379,6 +392,8 @@ function run(sim: Sim, drive: Drive) {
 	const hist = SMOOTH.map(() => [] as [V3, V3][]);
 	const turns = SMOOTH.map(() => [] as number[]);
 	const contacts: ReturnType<Hull['pairs']> = [];
+	let kettleOn = true;
+	hull.setWorld(solids);
 	let k = 0;
 	for (; k < steps && !drive.done?.(); k++) {
 		const t = (k + 1) * DT;
@@ -388,7 +403,9 @@ function run(sim: Sim, drive: Drive) {
 
 		robotBones(sim.robot.pose, bones);
 		foxBones(sim.fox.pose, bones);
+		if (DUMP) for (const w of DUMP[2].split(',').map(Number)) if (Math.abs(t - w) < DT / 2) dumped.push({ t, bones: bones.map((m) => (m ? [...m] : [])), kettle: sim.robot.kettle ? [...sim.robot.kettle] : null });
 		const c0 = performance.now();
+		if (!sim.robot.kettle !== kettleOn) hull.setWorld((kettleOn = !sim.robot.kettle) ? solids : solidsBare);
 		hull.pose(bones, [WHO_HULL.robot, WHO_HULL.fox]);
 		contacts.length = 0;
 		hull.pairs(0.02, contacts);
@@ -444,6 +461,7 @@ function run(sim: Sim, drive: Drive) {
 			if (turns[n].length > TURNS) breach({ kind: 'shake', who: WHO[w.who], part: w.name, into: '', worst: turns[n].length }, actOf(sim, w.who), `the second to ${when()}`);
 		});
 	}
+	if (DUMP) writeFileSync(DUMP[1], JSON.stringify(dumped));
 	return { worst, cost: cost / k, costMax, near: near / k, steps: k };
 }
 

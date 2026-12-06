@@ -84,17 +84,21 @@ const SLOW4G = { latency: 150, downloadThroughput: (1638.4 * 1024) / 8, uploadTh
 const CPU_SLOWDOWN = 4;
 
 /**
- * Budgets in ms from navigation start, by profile and cache: the medians measured on 2026-12-06 after the still-first
- * and parallel start-up (README "Opening scene", start-up), with about a quarter's margin (desktop cold: live 1037,
- * moving 1054; warm 1004, 1021; phone cold 6511, 6523, the still 2364; warm 3745, 3760; before, the serial start-up:
- * desktop cold 1812, 1829; phone cold 8246, 8268). `STILL_LAG`: how long after the first contentful paint the still
- * may be painted (not the phone cold, whose throttled bandwidth is shared: see above).
+ * Budgets in ms from navigation start, by profile and cache: the medians measured on 2026-12-06 after the opening's
+ * simulation was restored from its record (story.ts `opening`), its files named by their bytes and the model's
+ * worker started by the page's script, with about a quarter's margin (desktop cold: live 814, moving 830; warm 739,
+ * 755; phone cold 5395, 5406, the still 2336; warm 2903, 2916; before the record: desktop cold 998, 1015; warm 1011,
+ * 1027; phone cold 6521, 6533; warm 3983, 3993; the serial start-up: desktop cold 1812, 1829; phone cold 8246, 8268).
+ * The desktop's are wider: its time is the model's worker and the walk, all CPU, and with the Mac at a load of 40 to
+ * 60 (other lanes' builds) the same commit measured live 1080, moving 1095 cold and 953, 969 warm.
+ * `STILL_LAG`: how long after the first contentful paint the still may be painted (not the phone cold, whose
+ * throttled bandwidth is shared: see above).
  */
 const BUDGET: Record<`${Profile}-${Cache}`, { live: number; moving: number; still?: number }> = {
-	'desktop-cold': { live: 1300, moving: 1350 },
-	'desktop-warm': { live: 1250, moving: 1300 },
-	'phone-cold': { live: 7600, moving: 7700, still: 2900 },
-	'phone-warm': { live: 4500, moving: 4600 },
+	'desktop-cold': { live: 1150, moving: 1175 },
+	'desktop-warm': { live: 1050, moving: 1075 },
+	'phone-cold': { live: 6800, moving: 6900, still: 2900 },
+	'phone-warm': { live: 3650, moving: 3700 },
 };
 const STILL_LAG = 50;
 /**
@@ -186,8 +190,17 @@ async function collect(page: Page, waitMs: number): Promise<Run> {
 			out.html = nav.responseEnd;
 			out.dcl = nav.domContentLoadedEventEnd;
 		}
+		// The opening's files are named by their bytes (gen/build.ts `immutable`): which is which, the page says.
+		const fig = document.querySelector<HTMLElement>('figure[data-hero]');
+		const abs = (u: string | null | undefined) => (u ? new URL(u, location.href).href : '-');
+		const names = new Map([
+			[abs(fig?.dataset.hero), 'heroJs'],
+			[abs(document.querySelector('script[type="module"][src]')?.getAttribute('src')), 'homeJs'],
+			[abs(fig?.querySelector('img')?.getAttribute('src')), 'stillImg'],
+			[abs(fig?.querySelector('source')?.getAttribute('srcset')), 'stillImg'],
+		]);
 		for (const r of performance.getEntriesByType('resource') as PerformanceResourceTiming[]) {
-			const key = /\/js\/hero\.js/.test(r.name) ? 'heroJs' : /\/js\/home\.js/.test(r.name) ? 'homeJs' : /\/brand\/first-fire(-phone)?\.webp/.test(r.name) ? 'stillImg' : /blaze-home\.css/.test(r.name) ? 'css' : '';
+			const key = names.get(r.name) ?? (/blaze-home\.css/.test(r.name) ? 'css' : '');
 			if (key && !(`${key}0` in out)) {
 				out[`${key}0`] = r.startTime;
 				out[`${key}1`] = r.responseEnd;
@@ -204,6 +217,14 @@ function serve(dir: string, plant: string | undefined, heroJs: string | undefine
 	if (!existsSync(join(dist, 'index.html'))) throw new Error(`hero-startup-check: ${dist}/index.html is missing: run \`bun run build\` in ${dir} first`);
 	const http = import(join(dir, 'worker/http.ts')) as Promise<{ assetHeaders(res: Response, path?: string): Response }>;
 	const packed = new Map<string, { body: Uint8Array; br: Uint8Array | null; etag: string; type: string }>();
+	// The scene's script as the page names it (by its bytes, gen/build.ts `immutable`), in dist/: what a plant replaces.
+	const heroRel = Bun.file(join(dist, 'index.html'))
+		.text()
+		.then((html) => {
+			const named = /data-hero="\/blaze\/([^"]+)"/.exec(html)?.[1];
+			if (!named) throw new Error(`hero-startup-check: ${dist}/index.html names no scene script (data-hero) under /blaze/`);
+			return named;
+		});
 	const text = /^(text\/|application\/(javascript|json|wasm)|image\/svg)/;
 	const load = async (rel: string) => {
 		let hit = packed.get(rel);
@@ -213,11 +234,11 @@ function serve(dir: string, plant: string | undefined, heroJs: string | undefine
 		let body: Uint8Array = new Uint8Array(await f.arrayBuffer());
 		if (rel === 'index.html' && plant === 'nopreload') {
 			const html = new TextDecoder().decode(body);
-			const cut = html.replace(/<link rel="modulepreload"[^>]*hero\.js[^>]*>\n?/, '');
+			const cut = html.replace(/<link rel="modulepreload"[^>]*>\n?/, '');
 			if (cut === html) throw new Error('hero-startup-check: --plant nopreload: the page has no modulepreload of hero.js to take out');
 			body = new TextEncoder().encode(cut);
 		}
-		if (rel === 'js/hero.js' && heroJs) body = new TextEncoder().encode(heroJs);
+		if (rel === (await heroRel) && heroJs) body = new TextEncoder().encode(heroJs);
 		const type = f.type.replace(/;.*/, '');
 		hit = { body, br: text.test(type) ? brotliCompressSync(body, { params: { [zlib.BROTLI_PARAM_QUALITY]: 9 } }) : null, etag: `"${createHash('sha256').update(body).digest('hex').slice(0, 20)}"`, type: f.type };
 		packed.set(rel, hit);

@@ -25,14 +25,19 @@
  * their rate and jitter and the gas under them each within the range twenty recordings of real stoves measure
  * (igniter-measure.ts `HELD`, igniter-reference.json `range`), and the planted control caught: the lighting rendered
  * again with the old synthesised ring put back on its clicks (igniter-bank.ts `readBank('ring')`, written as
- * lighting-ring.wav) must fall outside that range.
+ * lighting-ring.wav) must fall outside that range. Last, the thorn scene's sounds (hero-sound-sim.ts `THORN_TOLD`) no
+ * louder than the fox's own voice: the life family rendered with only the thorn's cues (`thorn`), with only the fox's
+ * voice (`fox-voice`: its chirp, sniff, shake, yawn and breaths) and with no cue (`life-bare`); each less the bare one
+ * is what its cues alone add, and each thorn beat's loudest 400 ms in that must be no louder than the fox's voice's
+ * loudest 400 ms, and heard (over -80 LUFS).
  */
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
-import type { Family, SoundKind } from '../client/lib/hero/sound';
-import { LIGHTING, type Scene, type SimOut } from './hero-sound-sim';
+import { type Family, type SoundKind, THORN_HEARD } from '../client/lib/hero/sound';
+import { LIGHTING, type Scene, type SimOut, THORN_TOLD } from './hero-sound-sim';
+import { readThornBank } from './thorn-bank';
 import { readBank } from './igniter-bank';
 import { measure as measureIgniter, outside, readReference, type Summary, summarize } from './igniter-measure';
 import { type Levels, measure, wav16 } from './loudness';
@@ -56,6 +61,9 @@ const built = await Bun.build({ entrypoints: [entry], format: 'iife', target: 'b
 if (!built.success) throw new Error(`bundling hero-sound-sim.ts: ${built.logs.join('\n')}`);
 const bundle = await built.outputs[0]!.text();
 
+/** The thorn scene's cues (sound.ts `THORN_HEARD`), and the fox's voice in the minute (hero-sound-sim.ts `TOLD`). */
+const THORN_KINDS = [...new Set(Object.values(THORN_HEARD))];
+const FOX_VOICE: SoundKind[] = ['chirp', 'sniff', 'shake', 'yawn', 'breath'];
 const RENDERS: [string, Family[] | null, Scene, SoundKind[]?][] = [
 	['mix', null, 'day'],
 	['wind', ['wind'], 'day'],
@@ -71,6 +79,10 @@ const RENDERS: [string, Family[] | null, Scene, SoundKind[]?][] = [
 	['shower', null, 'rain'],
 	// The burner lit alone: the fire family (its bed, from the catch) and of its cues only the igniter's.
 	['lighting', ['fire'], 'day', ['igniter']],
+	// The thorn scene's cues alone, the fox's voice alone, and neither, in the life family (its beds the same in each).
+	['thorn', ['life'], 'day', THORN_KINDS],
+	['fox-voice', ['life'], 'day', FOX_VOICE],
+	['life-bare', ['life'], 'day', []],
 ];
 /**
  * The storm's margins over the shower, each checked at its worst over the storm seeds (each seed draws the thunder's
@@ -87,7 +99,7 @@ const THUNDER = 1.9;
 const STORM = 3.4;
 const stormSeeds = [...new Set([seed, ...(arg('storm-seeds') ?? '3,11').split(',').map(Number)])];
 /** Every cue the simulated minute stages, which the ear must hear. */
-const STAGED = ['press', 'poke-fox', 'spark', 'igniter', 'ignite', 'lamp', 'puff', 'gauge', 'relay', 'key', 'step-stone', 'paw-stone', 'chirp', 'sniff', 'shake', 'yawn', 'breath', 'lid', 'takeoff', 'land'];
+const STAGED = ['press', 'poke-fox', 'spark', 'igniter', 'ignite', 'lamp', 'puff', 'gauge', 'relay', 'key', 'step-stone', 'paw-stone', 'chirp', 'sniff', 'shake', 'yawn', 'breath', 'lid', 'takeoff', 'land', ...THORN_KINDS];
 
 const unpack = (s: string) => {
 	const b = Buffer.from(s, 'base64');
@@ -113,6 +125,7 @@ const within = <T>(p: Promise<T>, s: number, what: string): Promise<T> => {
 };
 /** Every render: the minute and its families for `--seed`, then the storm's three for each other storm seed. */
 const bank = await readBank();
+const thorn = await readThornBank();
 const jobs: [string, Family[] | null, Scene, number, SoundKind[]?][] = [
 	...RENDERS.map(([name, only, scene, kinds]): [string, Family[] | null, Scene, number, SoundKind[]?] => [name, only, scene, seed, kinds]),
 	...stormSeeds
@@ -130,7 +143,7 @@ try {
 		const o = await within(
 			page.evaluate(
 				(a) => (globalThis as unknown as { heroSim: { renderHero(x: typeof a): Promise<SimOut> } }).heroSim.renderHero(a),
-				{ only, seed, seconds, scene, kinds, igniter: bank },
+				{ only, seed, seconds, scene, kinds, igniter: bank, thorn },
 			),
 			RENDER_LIMIT,
 			name,
@@ -152,6 +165,7 @@ try {
 			scene: 'day' as Scene,
 			kinds,
 			igniter,
+			thorn,
 		});
 	const u = await fire([], bank);
 	if (errors.length) throw new Error(`the page threw rendering the unlit fire: ${errors.join('; ')}`);
@@ -260,6 +274,27 @@ const ring = igniterOf(...ringed);
 await Bun.write(join(out, 'lighting-ring.wav'), wav16(cut(ringed[0], w0, w1), cut(ringed[1], w0, w1)));
 const realOut = outside(real, reference.range);
 const ringOut = outside(ring, reference.range);
+/**
+ * The thorn scene against the fox's voice: what each render's cues alone add (it less `life-bare`), each thorn beat's
+ * loudest 400 ms from its told instant to 0.7 s past its end (the ear plays it a step late), the loudest of each cue
+ * kind, and the fox's voice's loudest anywhere.
+ */
+const alone = (name: string) => {
+	const r = results.find((x) => x.name === name)!;
+	const bare = results.find((x) => x.name === 'life-bare')!;
+	return [r.L.map((v, i) => v - bare.L[i]!), r.R.map((v, i) => v - bare.R[i]!)] as const;
+};
+const [thL, thR] = alone('thorn');
+const foxVoice = measure(...alone('fox-voice')).momMax;
+const thornLevels: Partial<Record<SoundKind, number>> = {};
+for (const b of THORN_TOLD) {
+	const kind = THORN_HEARD[b.beat];
+	if (!kind || b.t >= seconds) continue;
+	const [a, z] = [b.t, Math.min(seconds, b.t + b.dur + 0.7)];
+	thornLevels[kind] = Math.max(thornLevels[kind] ?? -99, measure(cut(thL, a, z), cut(thR, a, z)).momMax);
+}
+await Bun.write(join(out, 'thorn-alone.wav'), wav16(thL, thR));
+const thornSaid = Object.entries(thornLevels).map(([k, v]) => `${k} ${v.toFixed(1)}`).join(', ');
 const said = (s: Summary) => `length ${s.lenMs} ms, centroid ${s.centroid} Hz, tonal ${s.tonalDb} dB, ${s.rate} a second, jitter ${s.jitter}, gas ${s.hissUnderDb} dB under`;
 const checks: [string, boolean][] = [
 	[`integrated -30 to -26 LUFS (${mix.m.lufsI.toFixed(1)})`, mix.m.lufsI >= -30 && mix.m.lufsI <= -26],
@@ -276,6 +311,10 @@ const checks: [string, boolean][] = [
 	[`the lighting like a real igniter: ${said(real)}, each within the recordings' range${realOut.length ? ` (outside: ${realOut.join('; ')})` : ''}`, realOut.length === 0],
 	[`the planted ring caught: the lighting with it put back falls outside the recordings' range (${ringOut.join('; ') || said(ring)})`, ringOut.length > 0],
 	[`every staged cue heard${missing.length ? ` (missing: ${missing.join(', ')})` : ''}`, missing.length === 0],
+	[
+		`the thorn scene no louder than the fox's voice: each beat's loudest 400 ms (${thornSaid} LUFS) under the voice's (${foxVoice.toFixed(1)}), each heard (over -80)`,
+		THORN_KINDS.every((k) => (thornLevels[k] ?? -99) <= foxVoice && (thornLevels[k] ?? -99) > -80),
+	],
 	[`a fizz cue 50 ms old at the render's first step renders, its crack trimmed to that step (${earlyFizz[0]})`, earlyFizz[0] === 'rendered, fizz cues 1'],
 	[`the planted untrimmed fizz fails by name, not a hang (${earlyFizz[1]})`, /hero sound: a hit scheduled at -/.test(earlyFizz[1])],
 ];

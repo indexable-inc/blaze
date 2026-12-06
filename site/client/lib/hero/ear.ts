@@ -35,7 +35,7 @@ import { type M4, type V3, clamp, dot, smooth, sub, xform } from './math';
 import { ABONE, RB } from './rig';
 import { CLEAR, DAY, hour } from './sky';
 import type { SimEvent } from './behave';
-import { type ActCue, type HeroSound, type KeyCue, type SoundFrame, type SoundKind, createHeroSound } from './sound';
+import { type ActCue, type HeroSound, type KeyCue, type SoundFrame, type SoundKind, THORN_HEARD, createHeroSound } from './sound';
 import { type Head, type Spot, headOf, occlusion, spotOf } from './space';
 import { type Input, cues as simCues } from './story';
 import { inWater } from './water';
@@ -287,9 +287,10 @@ export class Listener {
 			// instant (`lag`): their spacing kept, never ahead of the picture.
 			const lag = prev && gap > 0 && gap < 0.5 ? gap : 0;
 			for (const e of this.instants(stepT - 0.2, stepT + 1)) {
-				// (A scene's moments, `scene`, have no voice here yet: the sound lane's to give them, by `Beat`. A night visitor's
-				// eyes, `visitor`, are silent: what is heard of it is the fox.)
-				if (e.kind === 'step' || e.kind === 'splash' || e.kind === 'scene' || e.kind === 'visitor') continue;
+				// (A scene's moments, `scene`, are heard only where `THORN_HEARD` gives one a sound: the other scenes' have
+				// no voice here yet, by `Beat`. A night visitor's eyes, `visitor`, are silent: what is heard of it is the fox.)
+				if (e.kind === 'step' || e.kind === 'splash' || e.kind === 'visitor') continue;
+				if (e.kind === 'scene' && (e.scene !== 'thorn' || !THORN_HEARD[e.beat])) continue;
 				if (this.heard.has(e)) continue;
 				this.heard.add(e);
 				if (e.time < stepT - 0.1 - (e.kind === 'key' ? 0 : lag)) continue;
@@ -304,6 +305,16 @@ export class Listener {
 					// The firebox's burner lit: from the door, on the lighting's own clock.
 					const s = at(PLACES.door);
 					cues.push({ kind: 'igniter', at: s, strength: e.strength, act: { delay, dur: e.dur, ticks: e.ticks } });
+					continue;
+				}
+				if (e.kind === 'scene') {
+					// The thorn scene: the fox's voice from its head, its licks and tugs from its muzzle at the paw, the robot's
+					// from where it kneels (the thorn's tink from where it lands), each on the beat's clock.
+					const kind = THORN_HEARD[e.beat];
+					if (!kind) continue;
+					const voiced = kind === 'thorn-yelp' || kind === 'thorn-whimper';
+					const s = at((voiced ? pointOf(b, BONE.foxHead) : null) ?? [e.x, FLOOR + (e.who === 'fox' ? 0.15 : 0.25), e.z]);
+					cues.push({ kind, at: s, strength: e.strength, act: { delay, dur: e.dur } });
 					continue;
 				}
 				if (e.kind !== 'fox') {
@@ -549,7 +560,14 @@ export function heroEar(figure: HTMLElement): Ear {
 				if (!r.ok) throw new Error(`ear.ts: ${bank}: HTTP ${r.status}`);
 				return r.arrayBuffer();
 			});
-			sound = createHeroSound({ igniter });
+			// The thorn scene's recorded yelp and whimper (sound.ts `THORN_BANK`), likewise.
+			const thornAt = figure.dataset.thorn;
+			if (!thornAt) throw new Error('ear.ts: the hero figure has no data-thorn (gen/home.ts: the URL of static/sound/thorn.wav)');
+			const thorn = fetch(thornAt).then((r) => {
+				if (!r.ok) throw new Error(`ear.ts: ${thornAt}: HTTP ${r.status}`);
+				return r.arrayBuffer();
+			});
+			sound = createHeroSound({ igniter, thorn });
 			listener.reset();
 			// `?hero-sound-debug` lets a script ask what is sounding (`heroSound.debug()`).
 			if (new URLSearchParams(location.search).has('hero-sound-debug')) Object.assign(globalThis, { heroSound: sound });

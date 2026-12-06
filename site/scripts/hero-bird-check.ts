@@ -40,8 +40,13 @@
  *   --plant-bout     the bouts after rain looked for in dry weather
  *   --plant-perch    a bird on the robot stood 3 cm lower than the Sim puts it (into what it stands on)
  *
- * And the birds on the robot (behave.ts `Sim.stepTrust`), in quiet spells asked for (`TRUST_RUNS`, Sims in clear
- * weather whose seeds bring one): the robin on its aerial's tip, the grey tit at the crumb on its palm. Every step
+ * And the birds on the robot (behave.ts `Sim.stepTrust`), in quiet spells asked for (`TRUST_ASKS`, Sims in clear
+ * weather): the robin on its aerial's tip, the grey tit at the crumb on its palm. The seeds are not named here: for each
+ * ask, worker threads (`SEARCH_WORKERS`, started before the other sections so the search runs beside them) step Sims
+ * of seeds 1, 2, 3, ... in order, each only till the bird comes onto the robot or the spell asked for is over without
+ * it, and the first seeds that bring it are the runs. None in 1..`SEARCH_SEEDS` (or fewer than the ask's runs) FAILS
+ * as "the visit no longer happens": a bird that never comes is the bug. The `seeds` row and each run's row name the
+ * seed and the second the bird came, for strips (hero-shot `--scene palm@1` on that seed). Every step
  * while one stands on it, its feet are on the robot as drawn (the top of its meshes under the feet, hull.ts
  * `Hull.perch`), between `LIMIT` in and `TOUCH` over; every step of the run its body and wing tips keep out of the
  * robot's and the fox's meshes (`Hull.room`) and out of what stands; the crumb is gone from the palm once the tit has
@@ -76,6 +81,35 @@ import { weatherAt } from '../client/lib/hero/sky';
 import { REST } from '../client/lib/hero/story';
 import { PLACES, type Solid, ivySolids, soilAt } from '../client/lib/hero/world';
 import { ROUND, type WetAt, WORMS, boutWorm, wormOut, wormsNear } from '../client/lib/hero/worms';
+import { heavyProcess } from './heavy';
+import { Worker, isMainThread, parentPort } from 'node:worker_threads';
+
+/**
+ * The second bird `bird` comes onto the robot (a move `on` `robot`) in a Sim of `seed` with `scene` asked, in clear
+ * weather, or null if it has not by `end` s or the spell is over without it (the robot runs stop there too).
+ */
+function visitAt(scene: string, bird: 0 | 1, end: number, seed: number): number | null {
+	const ts = new Sim(seed);
+	ts.asked = askedScenes(scene);
+	let spellSeen = false;
+	while (ts.time < end) {
+		ts.step({ ...REST, weather: weatherAt(ts.time, { seed, origin: 0, force: 'clear' }) });
+		const m = ts.birdMoves.find((x) => x.on === 'robot' && x.bird === bird);
+		if (m) return m.at;
+		spellSeen ||= !!ts.robotSpell;
+		if (spellSeen && !ts.robotSpell) return null;
+	}
+	return null;
+}
+// A search worker (this file as a worker thread): one seed asked at a time, answered with `visitAt`; nothing else runs.
+if (!isMainThread) {
+	layWorld();
+	parentPort?.on('message', (j: { scene: string; bird: 0 | 1; end: number; seed: number }) => parentPort?.postMessage(visitAt(j.scene, j.bird, j.end, j.seed)));
+	await new Promise<never>(() => {});
+}
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('hero-bird-check');
 
 const LIMIT = 0.005;
 const TOUCH = 0.02;
@@ -153,6 +187,80 @@ if (process.argv.includes('--render')) {
 	console.log(`hero-bird-check --render: ${bad ? `${bad} birds off their colours` : 'a flying bird keeps to its own colours'} (${Math.round(performance.now() - t0)} ms; frames in ${tmp})`);
 	process.exit(bad ? 1 : 0);
 }
+
+// ---- the seeds for the birds on the robot, searched for beside the sections before them ----
+/**
+ * Quiet spells asked for, each run till `end` seconds: the robin to the aerial, the tit to the crumb on the palm (held
+ * out only when the tit could come, behave.ts `Robot.palmMay`, so an asked palm may wait minutes). `runs`: one per
+ * seed found, `true` for a run called off with the robin on it.
+ */
+const TRUST_ASKS: { scene: string; bird: 0 | 1; end: number; runs: boolean[] }[] = [
+	{ scene: 'still@1', bird: 0, end: 160, runs: [false, false, false, false, false, true] },
+	{ scene: 'palm@1', bird: 1, end: 600, runs: [false] },
+];
+const SEARCH_SEEDS = 60;
+const SEARCH_WORKERS = 5;
+type Found = { seed: number; at: number };
+const searchT0 = performance.now();
+let searched = 0;
+let searchS = 0;
+const trustFound: Promise<Found[][]> = (() => {
+	type Job = { ask: { scene: string; bird: 0 | 1; end: number }; seed: number; live: () => boolean; done: (at: number | null) => void };
+	const queue: Job[] = [];
+	const workers = Array.from({ length: SEARCH_WORKERS }, () => new Worker(import.meta.path));
+	const idle = [...workers];
+	const pump = () => {
+		while (idle.length && queue.length) {
+			const job = queue.shift() as Job;
+			if (!job.live()) continue;
+			const w = idle.pop() as Worker;
+			w.once('message', (at: number | null) => {
+				searched++;
+				idle.push(w);
+				job.done(at);
+				pump();
+			});
+			w.postMessage({ ...job.ask, seed: job.seed });
+		}
+	};
+	// The first seeds in order that bring the bird, as many as the ask's runs: settled once every seed below the last
+	// of them has answered (or all have).
+	const search = (ask: (typeof TRUST_ASKS)[number]) =>
+		new Promise<Found[]>((resolve) => {
+			const got = new Map<number, number | null>();
+			let settled = false;
+			const settle = () => {
+				const hits: Found[] = [];
+				for (let s = 1; s <= SEARCH_SEEDS; s++) {
+					if (!got.has(s)) return;
+					const at = got.get(s) ?? null;
+					if (at !== null) hits.push({ seed: s, at });
+					if (hits.length === ask.runs.length) break;
+				}
+				settled = true;
+				resolve(hits);
+			};
+			for (let seed = 1; seed <= SEARCH_SEEDS; seed++)
+				queue.push({
+					ask,
+					seed,
+					live: () => !settled,
+					done: (at) => {
+						got.set(seed, at);
+						if (!settled) settle();
+					},
+				});
+		});
+	const all = TRUST_ASKS.map(search);
+	// (Lowest seeds first across the asks, so each goes on at once.)
+	queue.sort((a, b) => a.seed - b.seed);
+	pump();
+	return Promise.all(all).then((found) => {
+		searchS = (performance.now() - searchT0) / 1000;
+		for (const w of workers) w.terminate();
+		return found;
+	});
+})();
 
 const DRY: WetAt = () => 0;
 const WET: WetAt = () => 1;
@@ -458,21 +566,28 @@ while (sim.time < SIM_S) {
 simFlush = sim.birdMoves.filter((m) => m.kind === 'flush').length;
 console.log(`${bodyBad ? 'FAIL' : 'ok  '} fox and robot: ${Math.round(SIM_S / DT)} steps of a Sim in rain, ${bodyBad} bird parts more than ${LIMIT} m into the fox or the robot; nearest ${nearBody.toFixed(3)} m (${worstBody}); ${simFlush} flushes kept`);
 // ---- the birds on the robot ----
-/** Quiet spells asked for, in seeds where a bird comes (the robin to the aerial, the tit to the palm); `off`: called off with the robin on it. */
-const TRUST_RUNS: { scene: string; seed: number; bird: 0 | 1; off: boolean }[] = [
-	{ scene: 'still@1', seed: 11, bird: 0, off: false },
-	{ scene: 'still@1', seed: 16, bird: 0, off: false },
-	{ scene: 'still@1', seed: 17, bird: 0, off: false },
-	{ scene: 'still@1', seed: 21, bird: 0, off: false },
-	{ scene: 'still@1', seed: 25, bird: 0, off: false },
-	{ scene: 'palm@1', seed: 9, bird: 1, off: false },
-	{ scene: 'still@1', seed: 24, bird: 0, off: true },
-];
 /** How soon a bird put up off the robot must be off it (its crouch and first beat), s. */
 const OFF_S = 0.6;
 const ROBOT_BONES = [ABONE.robotBody, ABONE.robotHead, ABONE.robotArmL, ABONE.robotArmR, ABONE.robotKey, ABONE.robotFootL, ABONE.robotFootR, ABONE.robotForeL, ABONE.robotForeR, ABONE.robotAerial, ABONE.robotEyes];
 let trustBad = 0;
 const trustRows: string[] = [];
+// (`TRUST_ASKS`, its seeds searched for since before the other sections: `trustFound`.)
+const found = await trustFound;
+const TRUST_RUNS: { scene: string; seed: number; bird: 0 | 1; off: boolean; end: number; came: number }[] = [];
+TRUST_ASKS.forEach((a, i) => {
+	const name = a.bird ? 'tit' : 'robin';
+	const hits = found[i];
+	a.runs.forEach((off, k) => {
+		if (hits[k]) TRUST_RUNS.push({ scene: a.scene, seed: hits[k].seed, bird: a.bird, off, end: a.end, came: hits[k].at });
+	});
+	if (hits.length < a.runs.length) {
+		trustBad++;
+		const which = hits.length ? `only seeds ${hits.map((h) => h.seed).join(', ')}` : 'no seed';
+		trustRows.push(`FAIL on the robot (${a.scene}, ${name}): the visit no longer happens: ${which} of 1..${SEARCH_SEEDS} brought the ${name} onto the robot within ${a.end} s (${a.runs.length} wanted)`);
+	}
+});
+const seedsRow = TRUST_ASKS.map((a, i) => `${a.scene} ${a.bird ? 'tit' : 'robin'} ${found[i].map((h) => `${h.seed}@${h.at.toFixed(1)}`).join(' ') || 'none'}`).join('; ');
+trustRows.push(`ok   seeds: ${seedsRow} (seed@second the bird came; ${searched} Sims searched in ${searchS.toFixed(1)} s on ${SEARCH_WORKERS} threads)`);
 for (const run of TRUST_RUNS) {
 	const ts = new Sim(run.seed);
 	ts.asked = askedScenes(run.scene);
@@ -489,7 +604,7 @@ for (const run of TRUST_RUNS) {
 	let offAfter = -1;
 	let spellSeen = false;
 	let issue = '';
-	while (ts.time < 160) {
+	while (ts.time < run.end) {
 		ts.step({ ...REST, weather: sky(ts.time) });
 		const spell = ts.robotSpell;
 		spellSeen ||= !!spell;
@@ -546,7 +661,7 @@ for (const run of TRUST_RUNS) {
 	if (into) issue ||= `${into} bird parts more than ${LIMIT} m into the robot or the fox`;
 	if (!okOn || !okOff || !okCrumb) trustBad++;
 	trustBad += into;
-	trustRows.push(`${issue ? 'FAIL' : 'ok  '} on the robot (${run.scene} seed ${run.seed}, ${run.bird ? 'tit' : 'robin'}${run.off ? ', called off' : ''}): ${on} steps stood on it, feet ${lo.toFixed(3)}..${hi.toFixed(3)} m over it; nearest ${near.toFixed(3)} m (${nearWhat})${run.off ? `; off it ${offAfter.toFixed(2)} s after it moved` : ''}${run.bird ? `; crumb ${ts.crumbTaken ? 'taken' : 'not taken'}` : ''}${issue ? `: ${issue}` : ''}`);
+	trustRows.push(`${issue ? 'FAIL' : 'ok  '} on the robot (${run.scene} seed ${run.seed}, ${run.bird ? 'tit' : 'robin'} there at ${run.came.toFixed(1)} s${run.off ? ', called off' : ''}): ${on} steps stood on it, feet ${lo.toFixed(3)}..${hi.toFixed(3)} m over it; nearest ${near.toFixed(3)} m (${nearWhat})${run.off ? `; off it ${offAfter.toFixed(2)} s after it moved` : ''}${run.bird ? `; crumb ${ts.crumbTaken ? 'taken' : 'not taken'}` : ''}${issue ? `: ${issue}` : ''}`);
 }
 for (const row of trustRows) console.log(row);
 console.log(`${feet ? 'FAIL' : 'ok  '} feet: ${still} poses not flying; on the ground ${feetRange.ground.map((v) => v.toFixed(3)).join('..')} m over it, clinging ${feetRange.cling.map((v) => v.toFixed(3)).join('..')} m off the part; ${feet} outside -${LIMIT}..${TOUCH}`);
