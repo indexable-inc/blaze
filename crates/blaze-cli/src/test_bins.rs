@@ -301,12 +301,14 @@ impl fmt::Display for BinStubError {
 
 /// RAII cleanup for the private `/tmp/bzb-<nonce>` socket directory so partial setup failures
 /// and normal drops never leave stale directories or sockets behind.
+#[cfg(unix)]
 struct PrivateSocketDir {
     dir: AString<'static>,
     socket: AString<'static>,
     tables: Alloc<'static>,
 }
 
+#[cfg(unix)]
 impl Drop for PrivateSocketDir {
     fn drop(&mut self) {
         use blaze_sys::posix::proc::Unlink;
@@ -343,6 +345,7 @@ impl bstd::error::Why for Ignore {
 /// Removes `path` (a file or an empty directory, `how`) from a cleanup guard's drop: best effort,
 /// as a drop has no caller to give a failure to. The kernel's refusal is lost the same way: a
 /// stale `/tmp/bzb-<nonce>` entry is named by its nonce and harms no later run.
+#[cfg(unix)]
 fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Alloc<'static>) {
     use blaze_sys::posix::io::CWD;
     use blaze_sys::posix::proc::unlink_at;
@@ -360,6 +363,7 @@ fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Al
 /// strictly `[a-zA-Z0-9/_.-]`, independent of `$HOME`, so unquoted/quoted shell invocations on
 /// macOS never split or interpret spaces/metacharacters from `$HOME`, and Linux mounts it strictly
 /// read-only at `/target/debug/bin` separately from the socket directory).
+#[cfg_attr(not(unix), expect(dead_code, reason = "constructed only by Unix BinServer::prepare_row_stubs"))]
 pub(crate) struct PrivateBinsDir {
     dir: AString<'static>,
     pkg_dirs: AVec<'static, AString<'static>>,
@@ -373,6 +377,7 @@ impl PrivateBinsDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateBinsDir {
     fn drop(&mut self) {
         use blaze_sys::posix::proc::Unlink;
@@ -388,12 +393,14 @@ impl Drop for PrivateBinsDir {
 
 /// RAII cleanup for the private `/tmp/bzb-<nonce>-s` shared signed-stub directory holding at most
 /// ONE patched and Mach-O-signed `blaze-launcher` binary per workspace binary (`bin_id`).
+#[cfg(unix)]
 struct PrivateSharedStubsDir {
     dir: AString<'static>,
     files: AVec<'static, AString<'static>>,
     tables: Alloc<'static>,
 }
 
+#[cfg(unix)]
 impl Drop for PrivateSharedStubsDir {
     fn drop(&mut self) {
         use blaze_sys::posix::proc::Unlink;
@@ -406,6 +413,7 @@ impl Drop for PrivateSharedStubsDir {
 
 /// Lazily materialized pool of ONE shared signed launcher binary per `bin_id`, hardlinked into
 /// each test row directory without copying, patching, or Mach-O re-signing per row.
+#[cfg(unix)]
 struct SharedStubsPool<'a> {
     dir_guard: Option<PrivateSharedStubsDir>,
     dir_handle: Option<Dir<ReadWrite>>,
@@ -413,6 +421,7 @@ struct SharedStubsPool<'a> {
     signed_count: usize,
 }
 
+#[cfg(unix)]
 impl<'a> SharedStubsPool<'a> {
     fn new(bin_count: usize, alloc: Alloc<'a>) -> Self {
         let mut stubs = Vec::with_capacity_in(bin_count, alloc);
@@ -591,6 +600,7 @@ enum ListenerPoll {
 }
 
 /// Sans-I/O interpretation of a non-blocking `poll` result on the listening socket.
+#[cfg(unix)]
 fn interpret_listener_poll(
     res: Result<usize, Errno>,
     found: blaze_sys::posix::io::PollEvents,
@@ -1372,6 +1382,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
 }
 
 /// Active binary stub server owned by `run_dirty` for the duration of one `blaze test` command.
+#[cfg(unix)]
 pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     fs: &'a bstd::fs::Fs,
     records_dir: Dir<ReadWrite>,
@@ -1398,6 +1409,7 @@ pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     alloc: Alloc<'a>,
 }
 
+#[cfg(unix)]
 impl Drop for BinServer<'_, '_, '_, '_, '_, '_> {
     fn drop(&mut self) {
         let bins_ref = self.bins.as_slice();
@@ -1409,6 +1421,7 @@ impl Drop for BinServer<'_, '_, '_, '_, '_, '_> {
     }
 }
 
+#[cfg(unix)]
 impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     /// Creates a short private (`0o700`) `/tmp/bzb-<nonce>` socket dir and binds `<sock_dir>/s`
     /// (`0o600`), then initializes per-binary `SuiteCache`s (and loads any cached `BZBI01`
@@ -2373,6 +2386,93 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
+    never: core::convert::Infallible,
+    _markers: core::marker::PhantomData<(&'a (), &'h (), &'m (), &'p (), &'s (), &'n ())>,
+}
+
+#[cfg(not(unix))]
+fn empty_not_served(never: core::convert::Infallible) -> core::iter::Empty<BinServeError> {
+    match never {}
+}
+
+#[cfg(not(unix))]
+impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
+    /// Refuses loudly on non-Unix targets until native `CARGO_BIN_EXE` binary-server transport
+    /// lands (issue `#1389`).
+    #[expect(clippy::too_many_arguments, reason = "matches Unix BinServer::start signature")]
+    pub(crate) fn start(
+        _cx: &Cx,
+        _fs: &'a bstd::fs::Fs,
+        _home: &str,
+        _sock_nonce: u64,
+        launcher: &str,
+        _store: &str,
+        _bins: &[BinSuite<'a, 'h>],
+        _bin_fronts: &[SuiteFront],
+        _pool: Option<BinPool<'p, 's, 'n>>,
+        _lent: &'m CommandLent,
+        _certificate: &crate::start_list::Certificate,
+        _typed: crate::engine_body_record::TypedFrom<'h>,
+        tables: Alloc<'static>,
+        _make_watch: MakeWatch<'static>,
+        _backing_heads: Option<&blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+        _shared_alloc: blaze_own::SharedAlloc<'static>,
+        _frame: &Frame,
+        _alloc: Alloc<'a>,
+    ) -> Result<BinServer<'a, 'h, 'm, 'p, 's, 'n>, BinStubError> {
+        Err(BinStubError::StubSlot {
+            path: owned_text(launcher, tables),
+            why: "CARGO_BIN_EXE binary server requires Unix AF_UNIX sockets (not yet implemented on this OS, issue #1389)",
+        })
+    }
+
+    pub(crate) fn not_served(&mut self) -> impl Iterator<Item = BinServeError> + '_ {
+        empty_not_served(self.never)
+    }
+
+    pub(crate) fn save_verified(
+        &self,
+        _lent: &CommandLent,
+        _certificate: &crate::start_list::Certificate,
+    ) -> Result<(), DriveError> {
+        match self.never {}
+    }
+
+    pub(crate) fn prepare_row_stubs<'f>(
+        &self,
+        _cx: &Cx,
+        _package: &str,
+        _suite: u32,
+        _row: u32,
+        _frame: &'f Frame,
+    ) -> Result<Option<RowStubs<'f>>, BinStubError> {
+        match self.never {}
+    }
+
+    pub(crate) fn drain_owner_evidence(
+        &mut self,
+        _suite: u32,
+        _row: u32,
+        _entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+        _keep: &mut Result<(), NotKept>,
+        _keep_detail: &mut Option<AString<'static>>,
+    ) -> Result<(), BinServeError> {
+        match self.never {}
+    }
+
+    pub(crate) fn pump(
+        &mut self,
+        _cx: &Cx,
+        _clock: PoolClock<'_>,
+        _ids: &ReadableRunIds<'h>,
+        _watch: &dyn Watch,
+    ) -> Result<bool, BinServeError> {
+        match self.never {}
+    }
+}
+
 /// Sans-IO policy deciding when a helper binary's `SuiteCache` should build (or upgrade) its
 /// `BZBI01` warm-boot slab: build immediately after the first cold peer finishes (`prev_warm == 0`),
 /// and upgrade at most once if `warm_len` later grows by >= `BOOT_IMAGE_UPGRADE_MIN_DELTA` and >= 50%.
@@ -2447,6 +2547,7 @@ fn load_cached_bin_boot_image<'a>(
     )))
 }
 
+#[cfg(unix)]
 fn flush_peer<S>(proto: &mut BinProtocol<'_, S, blaze_sys::posix::io::OwnedFd>, idx: usize) -> bool {
     let mut wrote_any = false;
     loop {
@@ -2475,6 +2576,7 @@ fn flush_peer<S>(proto: &mut BinProtocol<'_, S, blaze_sys::posix::io::OwnedFd>, 
     wrote_any
 }
 
+#[cfg(unix)]
 fn create_private_bins_dir(rel_name: &str, tables: Alloc<'static>) -> Result<PrivateBinsDir, BinStubError> {
     let mut dir = String::new_in(tables);
     let _ = write!(dir, "/tmp/{rel_name}");
@@ -2492,6 +2594,7 @@ fn create_private_bins_dir(rel_name: &str, tables: Alloc<'static>) -> Result<Pri
     Ok(guard)
 }
 
+#[cfg(unix)]
 fn create_private_socket_dir(nonce: u64, tables: Alloc<'static>) -> Result<PrivateSocketDir, BinStubError> {
     let mut dir = String::new_in(tables);
     let _ = write!(dir, "/tmp/bzb-{nonce:016x}");
@@ -2509,6 +2612,7 @@ fn create_private_socket_dir(nonce: u64, tables: Alloc<'static>) -> Result<Priva
     Ok(guard)
 }
 
+#[cfg(unix)]
 fn create_private_shared_stubs_dir(nonce: u64, tables: Alloc<'static>) -> Result<PrivateSharedStubsDir, BinStubError> {
     let mut dir = String::new_in(tables);
     let _ = write!(dir, "/tmp/bzb-{nonce:016x}-s");
@@ -2525,6 +2629,7 @@ fn create_private_shared_stubs_dir(nonce: u64, tables: Alloc<'static>) -> Result
     Ok(guard)
 }
 
+#[cfg(unix)]
 fn ensure_dir_posix(path: &str, tables: Alloc<'static>) -> Result<(), BinStubError> {
     with_cstr(path, tables, |cdir| {
         match blaze_sys::posix::proc::make_dir_mode(blaze_sys::Path::new(cdir), 0o700) {
@@ -2534,6 +2639,7 @@ fn ensure_dir_posix(path: &str, tables: Alloc<'static>) -> Result<(), BinStubErr
     })
 }
 
+#[cfg(unix)]
 fn link_path(from: &str, to: &str, tables: Alloc<'static>) -> Result<(), BinStubError> {
     use blaze_sys::posix::io::CWD;
     use blaze_sys::posix::proc::link_at;
@@ -2546,6 +2652,7 @@ fn link_path(from: &str, to: &str, tables: Alloc<'static>) -> Result<(), BinStub
     })
 }
 
+#[cfg(unix)]
 fn write_small_file_posix(
     path: &str,
     bytes: &[u8],
@@ -2584,6 +2691,7 @@ fn write_small_file_posix(
 /// (creating, patching, and Mach-O signing the shared stub lazily on first use only) plus its
 /// tiny `<bin_name>.blaze-program` per-row sidecar (`owner=<suite>:<row>` and optional
 /// `image_hex`/`image_gen`).
+#[cfg(unix)]
 #[expect(clippy::too_many_arguments, reason = "places one row's hardlinked shared stub and sidecar without copying or re-signing")]
 fn prepare_shared_row_stub_files<'a, 'f>(
     cx: &Cx,
@@ -2681,6 +2789,7 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     Ok(host_path)
 }
 
+#[cfg(unix)]
 fn with_cstr<T>(
     path: &str,
     tables: Alloc<'static>,
@@ -2703,6 +2812,7 @@ fn with_cstr<T>(
     f(cstr)
 }
 
+#[cfg(unix)]
 #[expect(clippy::too_many_arguments, reason = "places one self-describing launcher stub using the command's directory, template cache, and allocators")]
 fn place_self_describing_stub<'a>(
     cx: &Cx,
@@ -2740,6 +2850,7 @@ fn place_self_describing_stub<'a>(
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, BinStubError> {
     read_file_bytes(path, alloc).map_err(|why| match why {
         ReadFileError::InvalidPath => BinStubError::PathInvalid { path: owned_text(path, tables) },
@@ -2747,6 +2858,7 @@ fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> 
     })
 }
 
+#[cfg(unix)]
 fn chmod_path(path: &str, mode: blaze_sys::posix::types::mode_t, tables: Alloc<'static>) -> Result<(), BinStubError> {
     use blaze_sys::posix::io::CWD;
     use blaze_sys::posix::proc::change_mode_at;

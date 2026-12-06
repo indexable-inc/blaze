@@ -243,10 +243,11 @@ impl<'a> Checked<'a> {
     /// The list's identity: each entry's root, path and sight, in canonical order. Two runs
     /// that saw the same things have the same digest whatever order they saw them in.
     pub fn digest(&self) -> Digest {
-        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots 2026-11-20 read list");
+        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots 2026-12-06 read list");
         h.update(&wide(self.list.len()).to_le_bytes());
         for entry in self.entries() {
-            h.update(&[entry.root.0, entry.seen.rank()]);
+            h.update(&entry.root.0.to_le_bytes());
+            h.update(&[entry.seen.rank()]);
             part(&mut h, entry.path.as_str().as_bytes());
             let (digest, len) = seen_bytes(entry.seen);
             h.update(&digest);

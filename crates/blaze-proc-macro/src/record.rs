@@ -36,10 +36,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};
 use blaze_record::{Kind, Store, Tally};
 
-use crate::{
-    module::Exported,
-    sandbox::{Package, answer_now},
-};
+use crate::module::Exported;
 
 /// What a record file ends in: the digest of every byte before it under this domain. A file
 /// whose end is not its body's seal is a crash's torn write (a publish is not synced: records
@@ -535,6 +532,7 @@ impl DirStore {
     /// A build script's C compiler probe's answer record (`c_tasks_probe::encode_answer`):
     /// `c-probe/<64 hex of the canonical ProbeKey>`, bounded at [`crate::probe_clang::MAX_RECORD_BYTES`]
     /// before allocating.
+    #[cfg(feature = "runtime")]
     pub(crate) fn get_c_probe<'a>(&self, key: &ContentId, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, FilesError> {
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
         self.files.read_sealed_bounded(&Self::named(b"c-probe/", key), crate::probe_clang::MAX_RECORD_BYTES, single_read, alloc)
@@ -547,6 +545,7 @@ impl DirStore {
     ///   (rule 21) so nondeterministic answers are never silently overwritten.
     /// - Present and torn/corrupted/oversized (`> MAX_RECORD_BYTES`): rejected before allocating
     ///   and replaced atomically via `publish`, followed by bounded re-verification.
+    #[cfg(feature = "runtime")]
     pub(crate) fn put_c_probe(&self, key: &ContentId, bytes: &[u8]) -> Result<(), FilesError> {
         let name = Self::named(b"c-probe/", key);
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| FilesError::Stopped { name })?;
@@ -571,6 +570,7 @@ impl DirStore {
     /// Repair path taken after `publish_if_absent` saw an existing entry and the initial bounded
     /// read found it invalid (torn/corrupted/oversized): acquires `c-probe/.repair.lock`, re-checks
     /// under the lock so a concurrent valid repair is never overwritten, and atomically publishes.
+    #[cfg(feature = "runtime")]
     fn repair_c_probe_after_invalid(&self, name: &RecordName, bytes: &[u8], alloc: Alloc<'_>) -> Result<(), FilesError> {
         let mut whole = blaze_own::Vec::with_capacity_in(bytes.len() + SEAL_LEN, alloc);
         whole.extend_from_slice(bytes);

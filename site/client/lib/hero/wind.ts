@@ -18,6 +18,11 @@ import { clamp, smooth } from './math';
 
 /** The gust fronts: their speed downwind (m/s), the distance between them (m), how far a front wanders across, and how fast its trailing edge dies. */
 export const GUST = { speed: 2.7, spacing: 19, wander: 0.09, trail: 5.5 } as const;
+/**
+ * The way the wind blows (sky.ts `weatherAt`): at angle `base` (radians, from world x towards z), swinging `swing` either
+ * side over about ten minutes: base + swing * sin(time * rate + phase), the phase the visit's (`Weather.windTurn`).
+ */
+export const WIND_TURN = { base: Math.atan2(-0.6, 0.8), swing: 0.3, rate: 0.011 } as const;
 /** Each thing's lag (s) and the share of the way between fronts over which a front rises at it: the grass answers at once and sharply, the crowns a beat later and softer. */
 export const ANSWER = { grass: [0, 0.07], crown: [0.7, 0.22] } as const;
 
@@ -88,14 +93,20 @@ const n = (v: number) => (Number.isInteger(v) ? `${v}.0` : `${v}`);
  * `g.wind`: x, y the way it blows, z its strength).
  *   gustWide(p, lag, edge), gustAt(p) (the grass's), gustCrown(p) (the crowns'),
  *   frontAt(p): x the seconds since the last front's leading edge passed p, y that front's number.
+ *   windDirAt(tm): the way the wind blew at second tm (`g.wind.w` is `Weather.windTurn`, below 0 when it holds still).
+ *   gustWideDir(p, tm, dir, edge): gustWide at second tm with the wind blowing along dir (what a leaf met as it let go).
  */
 export const WIND_WGSL = /* wgsl */ `
 fn frontS(along: f32, across: f32, t: f32) -> f32 {
   return (along - t * ${n(GUST.speed)}) / ${n(GUST.spacing)} + ${n(GUST.wander)} * sin(across * 0.31 + t * 0.2) + 0.5;
 }
-fn gustWide(p: vec3f, lag: f32, edge: f32) -> f32 {
-  let t = g.sunDir.w - lag;
-  let dir = g.wind.xy;
+fn windDirAt(tm: f32) -> vec2f {
+  if (g.wind.w < 0.0) { return g.wind.xy; }
+  let a = ${n(WIND_TURN.base)} + ${n(WIND_TURN.swing)} * sin(tm * ${n(WIND_TURN.rate)} + g.wind.w);
+  return vec2f(cos(a), sin(a));
+}
+fn gustWide(p: vec3f, lag: f32, edge: f32) -> f32 { return gustWideDir(p, g.sunDir.w - lag, g.wind.xy, edge); }
+fn gustWideDir(p: vec3f, t: f32, dir: vec2f, edge: f32) -> f32 {
   let along = dot(p.xz, dir);
   let across = dot(p.xz, vec2f(-dir.y, dir.x));
   let s = frontS(along, across, t);

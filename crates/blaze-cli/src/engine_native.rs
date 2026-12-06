@@ -829,22 +829,47 @@ fn prepare_crates<'r, 'm: 's, 's>(
     watch: &dyn blaze_screen::Watch,
     scratch: &'s Frame,
 ) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
-    let Some(platform) = native_image::platform() else {
-        return Err(NativeError::Platform { triple: crate::graph::TRIPLE });
+    let target = standing.target;
+    let Some(platform) = native_image::link_platform(target).native_platform() else {
+        return Err(NativeError::Platform { triple: target.as_str() });
     };
     let Some(first) = closure.first() else { return Err(NativeError::NoProgram) };
     // macOS: each library's install name is the SDK's stub's, so resolve the SDK lazily on demand
-    // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir)
-    // instead of eagerly during `Standing` construction.
+    // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir
+    // or resolving `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` / `~/.blaze/sysroots/aarch64-apple-darwin`
+    // when cross-compiling from Linux!) instead of eagerly during `Standing` construction.
+    let use_pinned_darwin = !target.is_host()
+        || standing
+            .place
+            .darwin_sysroot_env
+            .is_some_and(|v| !v.trim_end_matches('/').is_empty());
     let (sdk, target_sdk) = match platform {
         Platform::MacosArm64 => match standing.resolve_sdk(cx) {
-            Ok(sdk) => (Some(sdk), crate::native_runner_c::TargetSdk::Macos(sdk)),
+            Ok(sdk) => {
+                let c_sdk = if use_pinned_darwin {
+                    crate::native_runner_c::TargetSdk::PinnedDarwin(sdk)
+                } else {
+                    crate::native_runner_c::TargetSdk::Macos(sdk)
+                };
+                (Some(sdk), c_sdk)
+            }
             Err(why) => {
                 let ask = &standing.native;
                 return Err(NativeError::Sdk { words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) });
             }
         },
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => (None, crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver())),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
+            if target.is_host() {
+                (None, crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()))
+            } else {
+                (
+                    None,
+                    crate::native_runner_c::TargetSdk::PinnedCross {
+                        env_override: standing.place.target_sysroot_env,
+                    },
+                )
+            }
+        }
     };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);
@@ -852,10 +877,12 @@ fn prepare_crates<'r, 'm: 's, 's>(
     let err = standing.err;
     let checkout_root = standing.place.served.root_text();
     // A crate whose script deferred C requests: run here, before the link (native_runner_c.rs),
-    // on both macOS (Apple SDK) and Linux ARM64 (host `/usr` sysroot + pinned clang shelf).
+    // on macOS (Apple SDK), Linux (host `/usr` sysroot + pinned clang shelf), and cross targets
+    // (`Sysroot::Pinned` via `VerifiedPinnedSysroot`).
     let mut c_tasks = Some(crate::native_runner_c::CTasks::new(
         ask.home,
         checkout_root,
+        target,
         target_sdk,
         &ask.fs,
         standing.workers.get(),
@@ -874,7 +901,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
         return Err(NativeError::NotListed { krate: first.key });
     };
     let _program = match list.root(root).strip_prefix("/0/") {
-        Some(path) if native_image::linked(&list, root) => native_image::program_name(path),
+        Some(path) if native_image::linked(&list, root) => native_image::program_name_for(path, target),
         _ => return Err(NativeError::NotAProgram { package: held(list.name(root), ask) }),
     };
 

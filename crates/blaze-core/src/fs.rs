@@ -1194,8 +1194,10 @@ pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) use crate::iocp::files::{
-    clone, rename, rename_unsynced, seal, set_mode, set_times, write_atomically, write_unsynced,
+    clone, rename, rename_unsynced, seal, set_mode, set_times, write_atomically,
 };
+#[cfg(windows)]
+pub use crate::iocp::files::write_unsynced;
 
 #[cfg(unix)]
 fn sync_dir_of(path: &Path) -> io::Result<()> {

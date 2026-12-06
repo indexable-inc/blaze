@@ -130,7 +130,7 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
         .collect();
     let roots = Roots::new(&root_list).map_err(|e| Broken::Harness(std::format!("{e:?}")))?;
     let reads = tape.vec(0..=8, "reads", |t| {
-        let root = t.int_in(0u8..=3, "root");
+        let root = u16::from(t.int_in(0u8..=3, "root"));
         let path = PATHS[t.index(PATHS.len(), "path")];
         (root, path, seen_of(t))
     });
@@ -143,7 +143,7 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
         }
     }
     // The model: the first inadmissible entry in the order pushed, else a move, else the set.
-    let admits = |root: u8, path: &str, seen: Seen| -> Result<(), &'static str> {
+    let admits = |root: u16, path: &str, seen: Seen| -> Result<(), &'static str> {
         match kinds.get(usize::from(root)) {
             None => Err("unknown root"),
             Some(Kind::Output) => Err("output read"),
@@ -159,7 +159,7 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
         }
     };
     let expected_refusal = reads.iter().find_map(|&(root, path, seen)| admits(root, path, seen).err().map(|why| (String::from(path), why)));
-    let mut set: StdVec<(u8, &str, Seen)> = reads.clone();
+    let mut set: StdVec<(u16, &str, Seen)> = reads.clone();
     set.sort_by(|a, b| (a.0, a.1.as_bytes()).cmp(&(b.0, b.1.as_bytes())));
     // Two sights of one path agree when equal, or when one lists the directory the other saw.
     let agree = |a: Seen, b: Seen| a == b || matches!((a, b), (Seen::Listing { .. }, Seen::Dir) | (Seen::Dir, Seen::Listing { .. }));
@@ -189,11 +189,11 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
         }
         (None, None, Ok(checked)) => {
             // A listing covers a sight of the same directory; then each path once.
-            let listed: StdVec<(u8, &str)> = set.iter().filter(|e| matches!(e.2, Seen::Listing { .. })).map(|e| (e.0, e.1)).collect();
+            let listed: StdVec<(u16, &str)> = set.iter().filter(|e| matches!(e.2, Seen::Listing { .. })).map(|e| (e.0, e.1)).collect();
             set.retain(|e| e.2 != Seen::Dir || !listed.contains(&(e.0, e.1)));
             set.dedup();
-            let entries: StdVec<(u8, String, Seen)> = checked.entries().map(|e| (e.root.0, String::from(e.path.as_str()), e.seen)).collect();
-            let model: StdVec<(u8, String, Seen)> = set.iter().map(|&(r, p, s)| (r, String::from(p), s)).collect();
+            let entries: StdVec<(u16, String, Seen)> = checked.entries().map(|e| (e.root.0, String::from(e.path.as_str()), e.seen)).collect();
+            let model: StdVec<(u16, String, Seen)> = set.iter().map(|&(r, p, s)| (r, String::from(p), s)).collect();
             if entries != model {
                 return Err(Broken::Oracle(RootsBroken::Entries));
             }
@@ -284,4 +284,73 @@ fn globs_match_by_segments() {
         Err(crate::GlobError::Pattern(blaze_glob::path::PathPatternError::UnclosedClass { at: 4 }))
     );
     assert_eq!(Glob::new(""), Err(crate::GlobError::Pattern(blaze_glob::path::PathPatternError::Empty)));
+}
+
+#[test]
+fn roots_and_read_list_handle_more_than_255_roots_and_enforce_cap() {
+    let alloc = heap();
+    let globs = [Glob::new("**").expect("glob")];
+    let mut list = Vec::with_capacity_in(300, alloc);
+    let mut spellings = Vec::with_capacity_in(300, alloc);
+    for idx in 0..298usize {
+        list.push(Root { name: "tree", kind: RootKind::Tree { tree: Digest([u8::try_from(idx & 0xff).unwrap_or(0); 32]) } });
+        let mut s = blaze_own::String::from_str_in("/sysroot/d", alloc);
+        let digits = [
+            b'0' + u8::try_from((idx / 100) % 10).unwrap_or(0),
+            b'0' + u8::try_from((idx / 10) % 10).unwrap_or(0),
+            b'0' + u8::try_from(idx % 10).unwrap_or(0),
+        ];
+        if let Ok(tail) = core::str::from_utf8(&digits) {
+            s.push_str(tail);
+        }
+        spellings.push(s);
+    }
+    list.push(Root { name: "pkg", kind: RootKind::Package { globs: &globs } });
+    spellings.push(blaze_own::String::from_str_in("/pkg", alloc));
+    list.push(Root { name: "out", kind: RootKind::Output });
+    spellings.push(blaze_own::String::from_str_in("/out", alloc));
+
+    let roots = Roots::new(list.as_slice()).expect("300 roots must succeed");
+    assert_eq!(roots.len(), 300);
+    assert_eq!(roots.output(), Some(RootId(299)));
+    assert_eq!(roots.iter().count(), 300);
+    assert_eq!(roots.iter().nth(256).map(|(id, _)| id), Some(RootId(256)));
+    assert_eq!(roots.iter().last().map(|(id, _)| id), Some(RootId(299)));
+
+    // Roots::digest must not clamp root count at 255.
+    let roots_256 = Roots::new(&list.as_slice()[..256]).expect("256 roots");
+    let roots_257 = Roots::new(&list.as_slice()[..257]).expect("257 roots");
+    assert_ne!(roots_256.digest(), roots_257.digest());
+    assert_ne!(roots_257.digest(), roots.digest());
+
+    let mut mount_list = Vec::with_capacity_in(spellings.len(), alloc);
+    for (at, spelling) in spellings.iter().enumerate() {
+        let id = RootId::from_index(at).expect("valid root id");
+        mount_list.push(Mount { spelling: spelling.as_str().as_bytes(), root: id });
+    }
+    let mounts = Mounts::new(mount_list.as_slice(), Some(b"/pkg"), &roots).expect("300 mounts must succeed");
+    let mut rel = Vec::new_in(alloc);
+    assert_eq!(mounts.resolve(b"/sysroot/d256/stdio.h", 4096, &mut rel), Ok(RootId(256)));
+    assert_eq!(rel.as_slice(), b"stdio.h");
+    assert_eq!(mounts.resolve(b"/sysroot/d297/limits.h", 4096, &mut rel), Ok(RootId(297)));
+    assert_eq!(rel.as_slice(), b"limits.h");
+
+    // Checked::digest must distinguish RootId(0) from RootId(256) (no u8 truncation).
+    let file = Seen::File { digest: Digest([9; 32]), len: 42 };
+    let path = RelPath::new("stdio.h", 4096).expect("rel");
+    let mut read_a = ReadList::new(ReadListOpts { limits: Limits::SHIPPED, alloc });
+    read_a.push(RootId(0), path, file).expect("push 0");
+    let checked_a = read_a.under(&roots).expect("under 0");
+    let mut read_b = ReadList::new(ReadListOpts { limits: Limits::SHIPPED, alloc });
+    read_b.push(RootId(256), path, file).expect("push 256");
+    let checked_b = read_b.under(&roots).expect("under 256");
+    assert_ne!(checked_a.digest(), checked_b.digest());
+
+    // Negative control: MOST_ROOTS + 1 must fail cleanly with RootsError::TooMany.
+    assert_eq!(RootId::from_index(crate::MOST_ROOTS), Err(crate::RootsError::TooMany { most: crate::MOST_ROOTS }));
+    let mut over = Vec::with_capacity_in(crate::MOST_ROOTS + 1, alloc);
+    for _ in 0..=crate::MOST_ROOTS {
+        over.push(Root { name: "t", kind: RootKind::Tree { tree: Digest([0; 32]) } });
+    }
+    assert_eq!(Roots::new(over.as_slice()), Err(crate::RootsError::TooMany { most: crate::MOST_ROOTS }));
 }

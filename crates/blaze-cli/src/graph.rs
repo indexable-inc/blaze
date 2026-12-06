@@ -93,69 +93,8 @@ pub(crate) enum TargetTriple {
     X86_64PcWindowsMsvc,
 }
 
-const CFG_AARCH64_APPLE_DARWIN: &[(&str, Option<&str>)] = &[
-    ("target_abi", Some("")),
-    ("target_arch", Some("aarch64")),
-    ("target_endian", Some("little")),
-    ("target_env", Some("")),
-    ("target_family", Some("unix")),
-    ("target_os", Some("macos")),
-    ("target_pointer_width", Some("64")),
-    ("target_vendor", Some("apple")),
-    ("unix", None),
-];
-
-const CFG_AARCH64_UNKNOWN_LINUX_GNU: &[(&str, Option<&str>)] = &[
-    ("target_abi", Some("")),
-    ("target_arch", Some("aarch64")),
-    ("target_endian", Some("little")),
-    ("target_env", Some("gnu")),
-    ("target_family", Some("unix")),
-    ("target_os", Some("linux")),
-    ("target_pointer_width", Some("64")),
-    ("target_vendor", Some("unknown")),
-    ("unix", None),
-];
-
-const CFG_X86_64_UNKNOWN_LINUX_GNU: &[(&str, Option<&str>)] = &[
-    ("target_abi", Some("")),
-    ("target_arch", Some("x86_64")),
-    ("target_endian", Some("little")),
-    ("target_env", Some("gnu")),
-    ("target_family", Some("unix")),
-    ("target_os", Some("linux")),
-    ("target_pointer_width", Some("64")),
-    ("target_vendor", Some("unknown")),
-    ("unix", None),
-];
-
-const CFG_AARCH64_PC_WINDOWS_MSVC: &[(&str, Option<&str>)] = &[
-    ("target_abi", Some("")),
-    ("target_arch", Some("aarch64")),
-    ("target_endian", Some("little")),
-    ("target_env", Some("msvc")),
-    ("target_family", Some("windows")),
-    ("target_os", Some("windows")),
-    ("target_pointer_width", Some("64")),
-    ("target_vendor", Some("pc")),
-    ("windows", None),
-];
-
-const CFG_X86_64_PC_WINDOWS_MSVC: &[(&str, Option<&str>)] = &[
-    ("target_abi", Some("")),
-    ("target_arch", Some("x86_64")),
-    ("target_endian", Some("little")),
-    ("target_env", Some("msvc")),
-    ("target_family", Some("windows")),
-    ("target_os", Some("windows")),
-    ("target_pointer_width", Some("64")),
-    ("target_vendor", Some("pc")),
-    ("windows", None),
-];
-
 impl TargetTriple {
     /// Every supported target triple in canonical order.
-    #[allow(dead_code, reason = "canonical target table asserted in tests and wired for cross-target queries")]
     pub(crate) const ALL: [TargetTriple; 5] = [
         TargetTriple::Aarch64AppleDarwin,
         TargetTriple::Aarch64UnknownLinuxGnu,
@@ -183,14 +122,7 @@ impl TargetTriple {
 
     /// Parses an exact canonical target triple string.
     pub(crate) fn parse(raw: &str) -> Option<TargetTriple> {
-        match raw {
-            "aarch64-apple-darwin" => Some(TargetTriple::Aarch64AppleDarwin),
-            "aarch64-unknown-linux-gnu" => Some(TargetTriple::Aarch64UnknownLinuxGnu),
-            "x86_64-unknown-linux-gnu" => Some(TargetTriple::X86_64UnknownLinuxGnu),
-            "aarch64-pc-windows-msvc" => Some(TargetTriple::Aarch64PcWindowsMsvc),
-            "x86_64-pc-windows-msvc" => Some(TargetTriple::X86_64PcWindowsMsvc),
-            _ => None,
-        }
+        TargetTriple::ALL.into_iter().find(|t| t.as_str() == raw)
     }
 
     /// Resolves an optional `--target <TRIPLE>` flag (`None` or `Some("native")` selects
@@ -224,7 +156,6 @@ impl TargetTriple {
     }
 
     /// `cfg(target_arch = "...")` value for this target.
-    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
     pub(crate) const fn target_arch(self) -> &'static str {
         match self {
             TargetTriple::Aarch64AppleDarwin
@@ -235,7 +166,6 @@ impl TargetTriple {
     }
 
     /// `cfg(target_os = "...")` value for this target.
-    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
     pub(crate) const fn target_os(self) -> &'static str {
         match self {
             TargetTriple::Aarch64AppleDarwin => "macos",
@@ -245,7 +175,6 @@ impl TargetTriple {
     }
 
     /// `cfg(target_env = "...")` value for this target.
-    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
     pub(crate) const fn target_env(self) -> &'static str {
         match self {
             TargetTriple::Aarch64AppleDarwin => "",
@@ -255,7 +184,6 @@ impl TargetTriple {
     }
 
     /// `cfg(target_vendor = "...")` value for this target.
-    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
     pub(crate) const fn target_vendor(self) -> &'static str {
         match self {
             TargetTriple::Aarch64AppleDarwin => "apple",
@@ -265,7 +193,6 @@ impl TargetTriple {
     }
 
     /// `cfg(target_family = "...")` value for this target.
-    #[allow(dead_code, reason = "cross-target cfg query wired incrementally across CLI stages")]
     pub(crate) const fn target_family(self) -> &'static str {
         match self {
             TargetTriple::Aarch64AppleDarwin
@@ -287,7 +214,6 @@ impl TargetTriple {
     }
 
     /// Native object / executable format for this target.
-    #[allow(dead_code, reason = "cross-target format query wired incrementally across CLI stages")]
     pub(crate) const fn object_format(self) -> ObjectFormat {
         match self {
             TargetTriple::Aarch64AppleDarwin => ObjectFormat::MachO,
@@ -342,39 +268,26 @@ impl TargetTriple {
             None => false,
         }
     }
-
-    /// Canonical `cfg(...)` atoms for this target (`target_arch`, `target_os`, `target_env`,
-    /// `target_vendor`, `target_family`, `unix`/`windows`, `target_pointer_width`, `target_endian`),
-    /// independent of the running host's `cfg!`.
-    #[allow(dead_code, reason = "cross-target cfg atoms wired incrementally across CLI stages")]
-    pub(crate) const fn cfg_atoms(self) -> &'static [(&'static str, Option<&'static str>)] {
-        match self {
-            TargetTriple::Aarch64AppleDarwin => CFG_AARCH64_APPLE_DARWIN,
-            TargetTriple::Aarch64UnknownLinuxGnu => CFG_AARCH64_UNKNOWN_LINUX_GNU,
-            TargetTriple::X86_64UnknownLinuxGnu => CFG_X86_64_UNKNOWN_LINUX_GNU,
-            TargetTriple::Aarch64PcWindowsMsvc => CFG_AARCH64_PC_WINDOWS_MSVC,
-            TargetTriple::X86_64PcWindowsMsvc => CFG_X86_64_PC_WINDOWS_MSVC,
-        }
-    }
 }
 
 /// Builds a [`TargetDesc`] purely from a runtime [`TargetTriple`], panic strategy cfg value,
-/// and any extra `--cfg` atoms — independent of the running host's `cfg!`.
-#[allow(dead_code, reason = "cross-target TargetDesc builder wired incrementally across CLI stages")]
+/// and any extra `--cfg` / toolchain atoms — independent of the running host's `cfg!`.
 pub(crate) fn target_desc_for<'a>(
     target: TargetTriple,
     panic_cfg: &str,
     extra_cfg: &[(&str, Option<&str>)],
     alloc: Alloc<'a>,
 ) -> TargetDesc<'a> {
-    let base = target.cfg_atoms();
-    let mut cfg = Vec::with_capacity_in(base.len().saturating_add(extra_cfg.len()).saturating_add(1), alloc);
-    for &(name, value) in base {
-        cfg.push(match value {
-            Some(v) => CfgAtom::pair(name, v, alloc),
-            None => CfgAtom::flag(name, alloc),
-        });
-    }
+    let mut cfg = Vec::with_capacity_in(extra_cfg.len().saturating_add(10), alloc);
+    cfg.push(CfgAtom::pair("target_abi", "", alloc));
+    cfg.push(CfgAtom::pair("target_arch", target.target_arch(), alloc));
+    cfg.push(CfgAtom::pair("target_endian", "little", alloc));
+    cfg.push(CfgAtom::pair("target_env", target.target_env(), alloc));
+    cfg.push(CfgAtom::pair("target_family", target.target_family(), alloc));
+    cfg.push(CfgAtom::pair("target_os", target.target_os(), alloc));
+    cfg.push(CfgAtom::pair("target_pointer_width", "64", alloc));
+    cfg.push(CfgAtom::pair("target_vendor", target.target_vendor(), alloc));
+    cfg.push(CfgAtom::flag(target.target_family(), alloc));
     cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, panic_cfg, alloc));
     for &(name, value) in extra_cfg {
         cfg.push(match value {
@@ -837,24 +750,44 @@ pub(crate) fn target_of_for(
     // Kept for the command (the graph's inputs): on the process's heap.
     let heap = env.heap.alloc();
     let flags = blaze_manifest::rustflags::choose(config, env.rustflags, triple, &listed, unit, heap).map_err(|error| refused(&error))?;
-    let mut cfg = Vec::new_in(heap);
-    for &(name, value) in listed.iter() {
-        if name == blaze_world::panic::CFG_KEY {
-            continue;
+    let panic_cfg = blaze_world::panic::cfg_value(panic);
+    // Use `target_desc_for` as the canonical runtime target cfg builder whenever `--target` is
+    // active or the toolchain manifest's `target_os` agrees with `target` (preserving synthetic
+    // fixture shelves in tests that hardcode `SHELF_CFG` with a different OS on host runs).
+    let manifest_os_matches = !listed.iter().any(|&(name, val)| name == "target_os" && val != Some(target.target_os()));
+    let desc = if target_given || manifest_os_matches {
+        let mut extra: Vec<(&str, Option<&str>), &Frame> = Vec::with_capacity_in(listed.len().saturating_add(flags.cfg.len()), frame);
+        for &(name, value) in listed.iter() {
+            if name == blaze_world::panic::CFG_KEY {
+                continue;
+            }
+            extra.push((name, value));
         }
-        cfg.push(match value {
-            Some(value) => CfgAtom::pair(name, value, heap),
-            None => CfgAtom::flag(name, heap),
-        });
-    }
-    cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, blaze_world::panic::cfg_value(panic), heap));
-    for (name, value) in flags.cfg.iter() {
-        cfg.push(match value {
-            Some(value) => CfgAtom::pair(name.as_str(), value.as_str(), heap),
-            None => CfgAtom::flag(name.as_str(), heap),
-        });
-    }
-    Ok(Targeted { desc: TargetDesc::new(triple, cfg, heap), flags })
+        for (name, value) in flags.cfg.iter() {
+            extra.push((name.as_str(), value.as_deref()));
+        }
+        target_desc_for(target, panic_cfg, extra.as_slice(), heap)
+    } else {
+        let mut cfg = Vec::new_in(heap);
+        for &(name, value) in listed.iter() {
+            if name == blaze_world::panic::CFG_KEY {
+                continue;
+            }
+            cfg.push(match value {
+                Some(value) => CfgAtom::pair(name, value, heap),
+                None => CfgAtom::flag(name, heap),
+            });
+        }
+        cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, panic_cfg, heap));
+        for (name, value) in flags.cfg.iter() {
+            cfg.push(match value {
+                Some(value) => CfgAtom::pair(name.as_str(), value.as_str(), heap),
+                None => CfgAtom::flag(name.as_str(), heap),
+            });
+        }
+        TargetDesc::new(triple, cfg, heap)
+    };
+    Ok(Targeted { desc, flags })
 }
 
 /// The note of the rustflags a unit takes that blaze does not apply ([`RUSTFLAGS_NOT_APPLIED`]),

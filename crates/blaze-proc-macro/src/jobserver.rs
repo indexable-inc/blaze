@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! The command's jobserver: GNU make's protocol in its fifo form, which the `jobserver` crate
 //! (`cc`'s `parallel` feature), cmake and make read from `CARGO_MAKEFLAGS`
 //! (`blaze_build_script::env::makeflags`). It lets a native build script's C compiles use the
@@ -27,10 +28,14 @@
 //! the fifo holds `workers` tokens and an idle blaze lends RocksDB every core.
 
 use core::num::NonZeroU32;
+#[cfg(unix)]
 use std::{
-    fs::{File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    fs::OpenOptions,
     os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+};
+use std::{
+    fs::File,
+    io::{Error as IoError, ErrorKind, Read, Write},
 };
 
 use blaze_build_script::Jobs;
@@ -151,36 +156,47 @@ impl Jobserver {
     /// removed first), opened and filled with `workers - 1` tokens.
     pub fn new(opts: JobserverOpts<'_>) -> Result<Jobserver, JobserverError> {
         let folder = format!("{}/{FOLDER}", opts.work);
-        std::fs::create_dir_all(&folder).map_err(io(&folder, "making the jobservers' folder"))?;
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).map_err(io(&folder, "making the jobservers' folder its owner's alone"))?;
         let fifo = format!("{folder}/{}", opts.id);
-        match std::fs::remove_file(&fifo) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(io(&fifo, "removing a dead command's fifo")(error)),
+        #[cfg(not(unix))]
+        {
+            return Err(JobserverError::Io {
+                path: fifo,
+                what: "POSIX FIFO jobserver is not supported on this OS (Windows named-semaphore jobserver not yet implemented)",
+                error: IoError::new(ErrorKind::Unsupported, "POSIX FIFO jobserver requires Unix"),
+            });
         }
-        let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|_| JobserverError::NotFifo { path: fifo.clone() })?;
-        blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&text), 0o600)
-            .map_err(|errno| io(&fifo, "making the fifo")(std::io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-        // The umask can only take bits away; set exactly 0600 all the same.
-        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).map_err(io(&fifo, "making the fifo its owner's alone"))?;
-        // Read and write: an open of a fifo for one side alone waits for the other.
-        let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-        let file = OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
-        let kind = file.metadata().map_err(io(&fifo, "looking at the opened fifo"))?;
-        if !kind.file_type().is_fifo() {
-            return Err(JobserverError::NotFifo { path: fifo });
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&folder).map_err(io(&folder, "making the jobservers' folder"))?;
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).map_err(io(&folder, "making the jobservers' folder its owner's alone"))?;
+            match std::fs::remove_file(&fifo) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(io(&fifo, "removing a dead command's fifo")(error)),
+            }
+            let text = std::ffi::CString::new(fifo.as_bytes()).map_err(|_| JobserverError::NotFifo { path: fifo.clone() })?;
+            blaze_sys::posix::proc::make_fifo(blaze_sys::Path::new(&text), 0o600)
+                .map_err(|errno| io(&fifo, "making the fifo")(std::io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
+            // The umask can only take bits away; set exactly 0600 all the same.
+            std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).map_err(io(&fifo, "making the fifo its owner's alone"))?;
+            // Read and write: an open of a fifo for one side alone waits for the other.
+            let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
+            let file = OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(&fifo).map_err(io(&fifo, "opening the fifo"))?;
+            let kind = file.metadata().map_err(io(&fifo, "looking at the opened fifo"))?;
+            if !kind.file_type().is_fifo() {
+                return Err(JobserverError::NotFifo { path: fifo });
+            }
+            let tokens = opts.workers.get() - 1;
+            fill(&file, tokens, &fifo)?;
+            Ok(Jobserver {
+                fifo,
+                id: opts.id,
+                run_seq: core::sync::atomic::AtomicU64::new(0),
+                workers: opts.workers,
+                tokens,
+                state: Lock::new("scripts.jobserver", State { file: Some(file), running: 0, restored: 0, broken: None }),
+            })
         }
-        let tokens = opts.workers.get() - 1;
-        fill(&file, tokens, &fifo)?;
-        Ok(Jobserver {
-            fifo,
-            id: opts.id,
-            run_seq: core::sync::atomic::AtomicU64::new(0),
-            workers: opts.workers,
-            tokens,
-            state: Lock::new("scripts.jobserver", State { file: Some(file), running: 0, restored: 0, broken: None }),
-        })
     }
 
     /// Returns a `(command_id, sequence)` pair unique across threads of this command and across

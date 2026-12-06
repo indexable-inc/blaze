@@ -459,6 +459,27 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
     assert!(cfg.as_str().contains("\"--target=x86_64-unknown-linux-gnu\"\n"));
     assert!(cfg.as_str().contains("\"--sysroot=/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu\"\n"));
     assert!(cfg.as_str().contains("\"-ffile-prefix-map=/work/pkg=/pkg\"\n"));
+    assert!(!cfg.as_str().contains("-mmacosx-version-min="));
+
+    // Darwin pinned cross-sysroot adds `-mmacosx-version-min=13.0`.
+    let Ok(darwin_verified) = verify_pinned_sysroot(
+        "aarch64-apple-darwin",
+        "/opt/sysroots/MacOSX.sdk",
+        PinnedSysrootSource::EnvVar,
+        digest,
+        |_| Some(digest),
+    ) else {
+        panic!("matching darwin digest must yield VerifiedPinnedSysroot");
+    };
+    let darwin_cfg = format_pinned_cross_clang_cfg(
+        &darwin_verified,
+        &[("/pkg", "/work/pkg")],
+        Shelf { dir: "/h/shelf", clang_major: "23" },
+        alloc,
+    );
+    assert!(darwin_cfg.as_str().contains("\"--target=aarch64-apple-darwin\"\n"));
+    assert!(darwin_cfg.as_str().contains("\"-mmacosx-version-min=13.0\"\n"));
+    assert!(darwin_cfg.as_str().contains("\"--sysroot=/opt/sysroots/MacOSX.sdk\"\n"));
 
     // Loud refusal on missing sysroot (Rule 3: names target, exact path, ~/.blaze/sysroots/<triple>, and env var).
     let Err(missing_err) = verify_pinned_sysroot(

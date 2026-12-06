@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! Pooled OS-confined proc-macro worker child host + worker entry over an FD-4 Unix `socketpair`
 //! (Rules 3, 9, 18, 20, 21).
 //!
@@ -21,17 +22,20 @@
 //!   and NEVER silently falls back to unconfined in-process execution (Rule 3 & Rule 9).
 
 use core::fmt;
+#[cfg(unix)]
 use std::{
-    ffi::{CStr, CString, OsString, c_void},
+    ffi::{CString, OsString, c_void},
     os::{
         fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
         unix::ffi::OsStrExt as _,
     },
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
+    path::Path,
+    time::Instant,
 };
+use std::{env, path::PathBuf, time::Duration};
 
+#[cfg(unix)]
 use blaze_core::{
     linked::{
         LinkedChild, Waited,
@@ -42,8 +46,10 @@ use blaze_core::{
 };
 use blaze_own::Alloc;
 
+use crate::host::CallContext;
+#[cfg(unix)]
 use crate::{
-    host::{BlazePmHostCallbacks, CallContext, NativeExpandFn, dispatch_from_host, handle_comptime_frame, output_from_host},
+    host::{BlazePmHostCallbacks, NativeExpandFn, dispatch_from_host, handle_comptime_frame, output_from_host},
     vfs::Stop,
 };
 
@@ -67,18 +73,23 @@ pub const WORKER_INIT_DEADLINE: Duration = Duration::from_secs(30);
 pub const WORKER_EXPAND_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Bounded poll slice on the host socketpair FD so deadlines stay responsive (Rule 18).
+#[cfg(unix)]
 const POLL_SLICE: Duration = Duration::from_millis(10);
 
 /// Grace period waiting for an exited/crashed child's real `Exit` status before `SIGKILL` (Rule 18).
+#[cfg(unix)]
 const CRASH_REAP_GRACE: Duration = Duration::from_millis(500);
 
 /// Grace period waiting for a gracefully-shutdown pooled child before `SIGKILL` (Rule 18).
+#[cfg(unix)]
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 /// Maximum raw stderr bytes retained per expansion for crash/sandbox diagnostics (Rule 18).
+#[cfg(unix)]
 const STDERR_CAP: usize = 32 << 10;
 
 /// Maximum non-blocking read iterations per poll tick on raw stdout/stderr pipes (Rule 18).
+#[cfg(unix)]
 const MOST_PIPE_READS: usize = 32;
 
 /// Why OS confinement for a proc-macro worker could not be established (Rules 3 & 9).
@@ -137,6 +148,7 @@ impl fmt::Display for SandboxError {
 impl core::error::Error for SandboxError {}
 
 /// Wire frame tags sent from host to confined worker over FD 4.
+#[cfg(any(unix, test))]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostTag {
@@ -150,6 +162,7 @@ pub(crate) enum HostTag {
     Shutdown = 0x08,
 }
 
+#[cfg(any(unix, test))]
 impl HostTag {
     pub(crate) fn from_byte(b: u8) -> Option<Self> {
         match b {
@@ -167,6 +180,7 @@ impl HostTag {
 }
 
 /// Wire frame tags sent from confined worker to host over FD 4.
+#[cfg(unix)]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerTag {
@@ -181,6 +195,7 @@ pub(crate) enum WorkerTag {
     ExpandDonePanic = 0x89,
 }
 
+#[cfg(unix)]
 impl WorkerTag {
     pub(crate) fn from_byte(b: u8) -> Option<Self> {
         match b {
@@ -199,6 +214,7 @@ impl WorkerTag {
 }
 
 /// Encodes one framed message `[body_len: u32 LE][tag: u8][payload...]` where `body_len = 1 + payload.len()`.
+#[cfg(any(unix, test))]
 pub(crate) fn encode_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
     let body_len = payload
         .len()
@@ -217,6 +233,7 @@ pub(crate) fn encode_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
 ///
 /// Returns `Ok(None)` when more bytes are needed, `Ok(Some((tag, payload, consumed)))` on a
 /// complete frame, or `Err(why)` on a malformed or oversized frame header.
+#[cfg(any(unix, test))]
 pub(crate) fn try_split_frame(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, String> {
     if buf.len() < 4 {
         return Ok(None);
@@ -271,6 +288,7 @@ pub fn check_platform_confinement(module: &str) -> Result<(), SandboxError> {
 }
 
 /// One live OS-confined worker process serving expansions for a single compiled proc-macro module.
+#[cfg(unix)]
 struct ConfinedWorker {
     host_fd: OwnedFd,
     child: Option<LinkedChild>,
@@ -279,6 +297,7 @@ struct ConfinedWorker {
     incoming: Vec<u8>,
 }
 
+#[cfg(unix)]
 impl ConfinedWorker {
     /// Spawns a new OS-confined worker child process, waits for `dlopen`/`dlsym` + `ReadyOk`
     /// within [`WORKER_INIT_DEADLINE`], and fails loudly with [`SandboxError`] on any failure.
@@ -483,6 +502,7 @@ impl ConfinedWorker {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ConfinedWorker {
     fn drop(&mut self) {
         self.shutdown_and_reap();
@@ -492,52 +512,66 @@ impl Drop for ConfinedWorker {
 /// Per-module pool of warm OS-confined proc-macro worker children (Rule 12: `blaze_core::lock::Lock`,
 /// never held across I/O or spawns).
 pub(crate) struct ConfinedWorkerPool {
+    #[cfg(unix)]
     crate_name: String,
+    #[cfg(unix)]
     worker_exe: String,
+    #[cfg(unix)]
     dylib_path: String,
+    #[cfg(unix)]
     decls_sym: String,
+    #[cfg(unix)]
     idle: Lock<Vec<ConfinedWorker>>,
 }
 
 impl ConfinedWorkerPool {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub(crate) fn new(
         crate_name: String,
         worker_exe: PathBuf,
         dylib_path: PathBuf,
         decls_sym: String,
     ) -> Result<Self, SandboxError> {
-        check_platform_confinement(&crate_name)?;
-        let real_exe = std::fs::canonicalize(&worker_exe).map_err(|e| SandboxError::WorkerExe {
-            module: crate_name.clone(),
-            why: format!("{}: {e}", worker_exe.display()),
-        })?;
-        let exe_str = real_exe
-            .to_str()
-            .ok_or_else(|| SandboxError::WorkerExe {
+        #[cfg(not(unix))]
+        {
+            return Err(SandboxError::UnsupportedPlatform { os: env::consts::OS });
+        }
+        #[cfg(unix)]
+        {
+            check_platform_confinement(&crate_name)?;
+            let real_exe = std::fs::canonicalize(&worker_exe).map_err(|e| SandboxError::WorkerExe {
                 module: crate_name.clone(),
-                why: format!("{}: path is not valid UTF-8", real_exe.display()),
-            })?
-            .to_owned();
-        let real_dylib = std::fs::canonicalize(&dylib_path).map_err(|e| SandboxError::ModulePath {
-            module: crate_name.clone(),
-            why: format!("{}: {e}", dylib_path.display()),
-        })?;
-        let dylib_str = real_dylib
-            .to_str()
-            .ok_or_else(|| SandboxError::ModulePath {
+                why: format!("{}: {e}", worker_exe.display()),
+            })?;
+            let exe_str = real_exe
+                .to_str()
+                .ok_or_else(|| SandboxError::WorkerExe {
+                    module: crate_name.clone(),
+                    why: format!("{}: path is not valid UTF-8", real_exe.display()),
+                })?
+                .to_owned();
+            let real_dylib = std::fs::canonicalize(&dylib_path).map_err(|e| SandboxError::ModulePath {
                 module: crate_name.clone(),
-                why: format!("{}: path is not valid UTF-8", real_dylib.display()),
-            })?
-            .to_owned();
-        Ok(Self {
-            crate_name,
-            worker_exe: exe_str,
-            dylib_path: dylib_str,
-            decls_sym,
-            idle: Lock::new("proc_macro.confined_worker_pool", Vec::new()),
-        })
+                why: format!("{}: {e}", dylib_path.display()),
+            })?;
+            let dylib_str = real_dylib
+                .to_str()
+                .ok_or_else(|| SandboxError::ModulePath {
+                    module: crate_name.clone(),
+                    why: format!("{}: path is not valid UTF-8", real_dylib.display()),
+                })?
+                .to_owned();
+            Ok(Self {
+                crate_name,
+                worker_exe: exe_str,
+                dylib_path: dylib_str,
+                decls_sym,
+                idle: Lock::new("proc_macro.confined_worker_pool", Vec::new()),
+            })
+        }
     }
 
+    #[cfg(unix)]
     fn checkout(&self, alloc: Alloc<'_>) -> Result<ConfinedWorker, SandboxError> {
         loop {
             let candidate = {
@@ -560,6 +594,7 @@ impl ConfinedWorkerPool {
         }
     }
 
+    #[cfg(unix)]
     fn checkin(&self, worker: ConfinedWorker) {
         let overflow = {
             let mut guard = self.idle.lock();
@@ -575,6 +610,7 @@ impl ConfinedWorkerPool {
 
     /// Runs one proc-macro expansion inside a pooled OS-confined worker child process, driving
     /// `call_ctx` (`Server` + `Sandbox`) synchronously over FD 4.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub(crate) fn expand(
         &self,
         call_ctx: &mut CallContext,
@@ -583,7 +619,13 @@ impl ConfinedWorkerPool {
         deadline: Duration,
         alloc: Alloc<'_>,
     ) -> Result<Result<u32, Box<dyn std::any::Any + Send>>, SandboxError> {
-        let mut worker = self.checkout(alloc)?;
+        #[cfg(not(unix))]
+        {
+            return Err(SandboxError::UnsupportedPlatform { os: env::consts::OS });
+        }
+        #[cfg(unix)]
+        {
+            let mut worker = self.checkout(alloc)?;
         let started_at = Instant::now();
         let mut stderr_tail = Vec::new();
 
@@ -795,9 +837,11 @@ impl ConfinedWorkerPool {
             drop(worker);
         }
         Ok(call_result)
+        }
     }
 }
 
+#[cfg(unix)]
 fn describe_exit(exit: &blaze_core::linked::Exit) -> String {
     match *exit {
         blaze_core::linked::Exit::Signaled(sig) => {
@@ -823,6 +867,7 @@ fn describe_exit(exit: &blaze_core::linked::Exit) -> String {
     }
 }
 
+#[cfg(unix)]
 fn format_failure(why: &str, exit: Option<&str>, stderr_tail: &[u8]) -> String {
     let mut out = why.to_owned();
     if let Some(status) = exit {
@@ -838,6 +883,7 @@ fn format_failure(why: &str, exit: Option<&str>, stderr_tail: &[u8]) -> String {
     out
 }
 
+#[cfg(unix)]
 fn write_all_nonblocking(fd: blaze_sys::Fd, mut bytes: &[u8], started_at: Instant, deadline: Duration) -> Result<(), String> {
     while !bytes.is_empty() {
         if started_at.elapsed() >= deadline {
@@ -857,6 +903,7 @@ fn write_all_nonblocking(fd: blaze_sys::Fd, mut bytes: &[u8], started_at: Instan
     Ok(())
 }
 
+#[cfg(unix)]
 fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
     let mut buf = [0u8; 4096];
     let raw = blaze_sys::Fd::new(fd.as_raw_fd());
@@ -874,6 +921,7 @@ fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
     }
 }
 
+#[cfg(unix)]
 fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
     tail.extend_from_slice(chunk);
     if tail.len() > STDERR_CAP {
@@ -1064,7 +1112,7 @@ fn spawn_confined_worker_process(
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn spawn_confined_worker_process(
     _module: &str,
     _worker_exe: &str,
@@ -1083,7 +1131,7 @@ fn spawn_confined_worker_process(
 /// Returns `true` when this process was started as an internal confined proc-macro worker
 /// (`argv[1] == "--blaze-proc-macro-worker"`).
 pub fn is_worker_invocation() -> bool {
-    std::env::args_os().nth(1).is_some_and(|arg| arg.as_bytes() == PM_WORKER_FLAG.as_bytes())
+    std::env::args_os().nth(1).is_some_and(|arg| arg == PM_WORKER_FLAG)
 }
 
 /// If this process was invoked as an internal confined proc-macro worker, executes the worker
@@ -1094,41 +1142,7 @@ pub fn maybe_run_worker_and_exit() {
     }
 }
 
-/// Platform `RTLD_LOCAL | RTLD_NOW` flags for `dlopen` inside the confined worker.
-#[cfg(target_os = "macos")]
-const fn worker_dlopen_flags() -> core::ffi::c_int {
-    use blaze_sys::posix::thread::RtldFlags;
-    RtldFlags::LOCAL.with(RtldFlags::NOW).bits()
-}
-
-#[cfg(target_os = "linux")]
-const fn worker_dlopen_flags() -> core::ffi::c_int {
-    blaze_sys::posix::thread::RTLD_LOCAL | blaze_sys::posix::thread::RTLD_NOW
-}
-
-fn worker_last_dlerror() -> String {
-    // SAFETY: `dlerror()` returns null or a valid thread-local NUL-terminated C string.
-    let ptr = unsafe { blaze_sys::posix::thread::dlerror() };
-    if ptr.is_null() {
-        return "unknown dynamic loader error".to_owned();
-    }
-    // SAFETY: Checked non-null above; `dlerror` guarantees NUL termination.
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
-}
-
-struct WorkerLibGuard(*mut c_void);
-
-impl Drop for WorkerLibGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was returned non-null by `dlopen` and is closed once on worker exit.
-            unsafe {
-                blaze_sys::posix::thread::dlclose(self.0);
-            }
-        }
-    }
-}
-
+#[cfg(unix)]
 fn worker_write_all(fd: blaze_sys::Fd, mut bytes: &[u8]) -> Result<(), ()> {
     while !bytes.is_empty() {
         match blaze_sys::posix::io::write(fd, bytes) {
@@ -1141,11 +1155,13 @@ fn worker_write_all(fd: blaze_sys::Fd, mut bytes: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn worker_send_frame(fd: blaze_sys::Fd, tag: WorkerTag, payload: &[u8]) -> Result<(), ()> {
     let frame = encode_frame(tag as u8, payload).map_err(|_| ())?;
     worker_write_all(fd, &frame)
 }
 
+#[cfg(unix)]
 fn worker_read_exact(fd: blaze_sys::Fd, buf: &mut [u8]) -> Result<bool, ()> {
     let mut read_total = 0usize;
     while read_total < buf.len() {
@@ -1161,6 +1177,7 @@ fn worker_read_exact(fd: blaze_sys::Fd, buf: &mut [u8]) -> Result<bool, ()> {
     Ok(true)
 }
 
+#[cfg(unix)]
 fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()> {
     let mut hdr = [0u8; 4];
     if !worker_read_exact(fd, &mut hdr)? {
@@ -1179,6 +1196,7 @@ fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()
     Ok(Some((tag, payload)))
 }
 
+#[cfg(unix)]
 struct WorkerCallCtx {
     fd: blaze_sys::Fd,
     reply_buf: Vec<u8>,
@@ -1190,6 +1208,7 @@ struct WorkerCallCtx {
     aborted: bool,
 }
 
+#[cfg(unix)]
 unsafe fn worker_write_sized(into: *mut u8, capacity: usize, value: &[u8]) -> isize {
     let Ok(n) = isize::try_from(value.len()) else {
         return -2;
@@ -1205,6 +1224,7 @@ unsafe fn worker_write_sized(into: *mut u8, capacity: usize, value: &[u8]) -> is
     n
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn worker_cb_dispatch(ctx_ptr: *mut u8, request: *const u8, len: usize) -> usize {
     if ctx_ptr.is_null() {
         return 0;
@@ -1242,6 +1262,7 @@ unsafe extern "C" fn worker_cb_dispatch(ctx_ptr: *mut u8, request: *const u8, le
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn worker_cb_reply(ctx_ptr: *mut u8, into: *mut u8) {
     if ctx_ptr.is_null() {
         return;
@@ -1256,6 +1277,7 @@ unsafe extern "C" fn worker_cb_reply(ctx_ptr: *mut u8, into: *mut u8) {
     ctx.reply_buf.clear();
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn worker_cb_output(ctx_ptr: *mut u8, bytes: *const u8, len: usize) {
     if ctx_ptr.is_null() {
         return;
@@ -1284,6 +1306,7 @@ unsafe extern "C" fn worker_cb_output(ctx_ptr: *mut u8, bytes: *const u8, len: u
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn worker_cb_env_var(
     ctx_ptr: *mut u8,
     name: *const u8,
@@ -1350,6 +1373,7 @@ unsafe extern "C" fn worker_cb_env_var(
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn worker_cb_current_dir(ctx_ptr: *mut u8, into: *mut u8, capacity: usize) -> isize {
     if ctx_ptr.is_null() {
         return -1;
@@ -1392,6 +1416,7 @@ unsafe extern "C" fn worker_cb_current_dir(ctx_ptr: *mut u8, into: *mut u8, capa
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn worker_cb_comptime_frame(
     ctx_ptr: *mut u8,
     req_ptr: *const u8,
@@ -1436,6 +1461,7 @@ unsafe extern "C" fn worker_cb_comptime_frame(
     }
 }
 
+#[cfg(unix)]
 fn worker_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
@@ -1450,6 +1476,7 @@ fn worker_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// Expects argv: `[<exe>, "--blaze-proc-macro-worker", <dylib_path>, <decls_sym>]` and an open
 /// Unix stream socket on FD [`PM_WORKER_FD`] (4). Returns process exit code.
+#[cfg(unix)]
 pub fn run_worker_main() -> i32 {
     let fd = blaze_sys::Fd::new(PM_WORKER_FD as i32);
     let mut args = std::env::args_os();
@@ -1469,56 +1496,25 @@ pub fn run_worker_main() -> i32 {
         return 1;
     };
 
-    let Ok(c_dylib) = CString::new(dylib_os.as_bytes()) else {
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"dylib path contains interior NUL");
-        return 1;
-    };
-    let Ok(c_expand) = CString::new("blaze_proc_macro_expand") else {
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"invalid expand symbol");
-        return 1;
-    };
     let Ok(c_decls) = CString::new(decls_os.as_bytes()) else {
         let _ = worker_send_frame(fd, WorkerTag::ReadyErr, b"decls symbol contains interior NUL");
         return 1;
     };
-
-    // SAFETY: `c_dylib` is a NUL-terminated path granted `MapExec`/`EXECUTE+READ` by our OS jail.
-    let handle = unsafe {
-        let _ = blaze_sys::posix::thread::dlerror();
-        blaze_sys::posix::thread::dlopen(c_dylib.as_ptr(), worker_dlopen_flags())
-    };
-    if handle.is_null() {
-        let msg = format!("dlopen({}) failed: {}", dylib_os.to_string_lossy(), worker_last_dlerror());
+    let dylib_path = Path::new(&dylib_os);
+    let decls_name = decls_os.to_string_lossy();
+    let send_err = |msg: &str| {
         let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
-        return 1;
-    }
-    let _lib = WorkerLibGuard(handle);
-
-    // SAFETY: `handle` is a live `dlopen` handle and `c_expand` is NUL-terminated.
-    let expand_sym = unsafe {
-        let _ = blaze_sys::posix::thread::dlerror();
-        blaze_sys::posix::thread::dlsym(handle, c_expand.as_ptr())
     };
-    if expand_sym.is_null() {
-        let msg = format!("dlsym(blaze_proc_macro_expand) failed: {}", worker_last_dlerror());
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
+    // SAFETY: `dylib_path` is granted `MapExec`/`EXECUTE+READ` by our OS jail.
+    let Ok(_lib) = (unsafe { crate::host::NativeLib::open(dylib_path, send_err) }) else {
         return 1;
-    }
-
-    // SAFETY: `handle` is a live `dlopen` handle and `c_decls` is NUL-terminated.
-    let decls_sym = unsafe {
-        let _ = blaze_sys::posix::thread::dlerror();
-        blaze_sys::posix::thread::dlsym(handle, c_decls.as_ptr())
     };
-    if decls_sym.is_null() {
-        let msg = format!(
-            "dlsym({}) failed: {}",
-            decls_os.to_string_lossy(),
-            worker_last_dlerror()
-        );
-        let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
+    let Ok(expand_sym) = _lib.require(dylib_path, "blaze_proc_macro_expand", c"blaze_proc_macro_expand", send_err) else {
         return 1;
-    }
+    };
+    let Ok(decls_sym) = _lib.require(dylib_path, &decls_name, &c_decls, send_err) else {
+        return 1;
+    };
 
     // SAFETY: Symbol resolved from the verified proc-macro shared library compiled to `NativeExpandFn`.
     let expand_fn: NativeExpandFn = unsafe { core::mem::transmute::<*mut c_void, NativeExpandFn>(expand_sym) };
@@ -1585,6 +1581,13 @@ pub fn run_worker_main() -> i32 {
             _ => return 1,
         }
     }
+}
+
+/// Refuses confined proc-macro worker execution loudly on non-Unix OSes lacking Seatbelt or
+/// Landlock+seccomp confinement (Rule 3 & Rule 9).
+#[cfg(not(unix))]
+pub fn run_worker_main() -> i32 {
+    1
 }
 
 #[cfg(test)]

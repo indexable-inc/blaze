@@ -132,7 +132,7 @@ blaze-pg	16	2	33	82	57
 blaze-pins	0	0	3	1	0
 blaze-pqc	10	25	30	13	115
 blaze-preview	0	0	13	14	1
-blaze-proc-macro	49	6	171	1283	201
+blaze-proc-macro	49	6	171	1277	201
 blaze-producers	1	0	4	13	4
 blaze-project	1	0	9	3	4
 blaze-project-ruby	0	0	5	0	0

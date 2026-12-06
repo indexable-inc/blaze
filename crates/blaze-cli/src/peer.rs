@@ -2087,6 +2087,9 @@ mod tests {
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: LanPeerConfig { enabled: true, udp_port, unicast_target: Some(udp_addr) },
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+                target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+                target_given: false,
+                target_sysroot_env: None,
                 heap: blaze_own::testing::heap(),
             };
 

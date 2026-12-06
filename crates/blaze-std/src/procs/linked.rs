@@ -16,44 +16,56 @@
 //! What blaze-core refuses is refused here by name ([`blaze_core::linked::LinkOp`]: a sandbox,
 //! a memory limit, input, a bad target), carried as [`Refused::Host`] with its words.
 
+#[cfg(unix)]
 use alloc::{string::String, vec::Vec};
+#[cfg(unix)]
 use core::time::Duration;
 
-pub use blaze_core::linked::{BorrowedFd, Exit, Waited};
+#[cfg(unix)]
+pub use blaze_core::linked::BorrowedFd;
+pub use blaze_core::linked::{Exit, Waited};
+#[cfg(unix)]
 use blaze_core::{
     Command, Sandbox,
     linked::{Link, LinkError, Piped},
     wait::Deadline,
 };
 
+#[cfg(unix)]
 use crate::{
     Stopped,
     cx::Cx,
     hosted::Refused,
-    io::{Io, Missing},
+    io::Io,
     procs::{ProcId, ProcsError, ProcsOp},
 };
+use crate::procs::Spawner;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 /// A program run to its end with its output kept: `Spawner::output`, std's `Command::output`.
+#[cfg(unix)]
 pub mod output;
 /// A child run under a parent that serves it: streams chosen, a channel on descriptor 3, the
 /// `RunChild` seam a driver loop is written against.
 pub mod run;
 /// The simulation's run child: a scripted `RunChild` on a virtual clock.
+#[cfg(unix)]
 pub mod sim_child;
 /// The simulation's answer to SIGTERM: a scripted child that heeds or ignores it (D103).
+#[cfg(unix)]
 pub mod sim_term;
 
 /// The span a linked child's wait is named by in a [`Stopped::Deadline`].
+#[cfg(unix)]
 const WAIT_SPAN: &str = "bstd::procs wait_linked";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its arguments, its
 /// whole environment (nothing of this process's is inherited), its directory, the descriptors
 /// it is given (each `(descriptor, target)`, targets 3 and up, each once) and whether it leads
 /// a process group of its own.
+#[cfg(unix)]
 pub struct LinkedSpec<'a> {
     pub program: &'a str,
     pub args: &'a [&'a str],
@@ -63,15 +75,10 @@ pub struct LinkedSpec<'a> {
     pub own_group: bool,
 }
 
-/// The authority to start child processes: from [`crate::host::Host::spawner`].
-#[derive(Clone)]
-pub struct Spawner {
-    io: Io,
-}
-
 /// A started child, running while this value lives: a wait that sees its end, and its group's
 /// kill, take it. Dropped before that, its group is killed and it is reaped (blaze-core's
 /// `LinkedChild`). Its output and error pipes are held, unread, as long as it is.
+#[cfg(unix)]
 pub struct Linked {
     /// The child and its two pipes (held, not read).
     piped: Piped,
@@ -79,23 +86,18 @@ pub struct Linked {
 }
 
 /// The driver's clock, which a task's deadline is on.
+#[cfg(unix)]
 struct DriverClock<'a>(&'a Io);
 
+#[cfg(unix)]
 impl blaze_core::wait::Clock for DriverClock<'_> {
     fn now(&self) -> Duration {
         self.0.now()
     }
 }
 
+#[cfg(unix)]
 impl Spawner {
-    /// The native world's spawner; the simulation's is missing.
-    pub(crate) fn of(io: &Io) -> Result<Spawner, Missing> {
-        match io.is_sim() {
-            true => Err(Missing { capability: "spawner" }),
-            false => Ok(Spawner { io: io.clone() }),
-        }
-    }
-
     /// `spec` started: its descriptors given, its group its own where asked. Refused before it
     /// starts when the task's deadline has passed.
     pub fn start_linked(&self, cx: &Cx, spec: &LinkedSpec<'_>) -> Result<Linked, ProcsError> {
@@ -123,6 +125,7 @@ impl Spawner {
     }
 }
 
+#[cfg(unix)]
 impl Linked {
     /// Its process id; also its group's where it leads one.
     pub fn id(&self) -> ProcId {
@@ -158,18 +161,14 @@ impl Linked {
 }
 
 /// What blaze-core refused or failed, in its words.
+#[cfg(unix)]
 fn refused(error: &LinkError) -> Refused {
     Refused::Host(error.op.what())
 }
 
+#[cfg(unix)]
 impl core::fmt::Debug for Linked {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Linked({})", self.piped.child.pid())
-    }
-}
-
-impl core::fmt::Debug for Spawner {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("Spawner")
     }
 }

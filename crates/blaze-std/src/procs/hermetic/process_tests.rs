@@ -210,8 +210,8 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     }
     list.push(Root { name: "out", kind: RootKind::Output });
     let roots = Roots::new(&list).unwrap();
-    let mut mounts: StdVec<Mount<'_>> = reads.iter().enumerate().map(|(at, path)| Mount { spelling: path.as_bytes(), root: RootId(at as u8) }).collect();
-    mounts.push(Mount { spelling: out.as_bytes(), root: RootId(reads.len() as u8) });
+    let mut mounts: StdVec<Mount<'_>> = reads.iter().enumerate().map(|(at, path)| Mount { spelling: path.as_bytes(), root: RootId::from_index(at).unwrap() }).collect();
+    mounts.push(Mount { spelling: out.as_bytes(), root: RootId::from_index(reads.len()).unwrap() });
     let io = native_io(&out);
     let spawner = io.need_host().and_then(|host| host.spawner()).expect("a native world's spawner");
     let clock = io.need_clock().expect("a native world's clock");

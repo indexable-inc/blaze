@@ -46,6 +46,7 @@
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
@@ -55,7 +56,10 @@ use blaze_build_script::c_tasks_tree::{self, FIXED_ENV, TREE_LINES, TreeError, T
 use blaze_build_script::host_tools::{self, HostTool};
 use blaze_build_script::key::HostToolKey;
 use blaze_build_script::outputs::{FileLimits, Outputs, OutputsRef, StoredFile};
-use blaze_build_script::toolchain::{LinuxClangLink, Shelf, Sysroot, format_linux_clang_cfg, linux_clang_override_options};
+use blaze_build_script::toolchain::{
+    LinuxClangLink, PinnedSysrootSource, Shelf, Sysroot, format_linux_clang_cfg,
+    format_pinned_cross_clang_cfg, linux_clang_override_options, verify_pinned_sysroot,
+};
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, Heap, SharedAlloc, String, Vec};
@@ -96,8 +100,11 @@ pub struct CTasksSetting<'s> {
     /// store directory, external symlink targets, or on FHS ONLY the individual hashed
     /// `FHS_LIBC_FILES` and loader files — never the unhashed `/usr/lib/<arch>-linux-gnu` dir).
     pub sdk_extra_reads: &'s [&'s str],
-    /// Which sysroot model clang uses (`MacosSdk` vs `LinuxHost`).
+    /// Which sysroot model clang uses (`MacosSdk`, `LinuxHost`, or `Pinned`).
     pub sysroot: Sysroot,
+    /// Target triple for C/C++/asm compilation (`aarch64-apple-darwin`,
+    /// `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, ...).
+    pub target: &'s str,
     /// A folder of the home's, canonical and existing: each worker's task folder is under it.
     pub work: &'s str,
     /// The home's file area (scripts.rs `file_area`), canonical, on `work`'s volume.
@@ -551,6 +558,7 @@ fn worker<'b>(
             sdk: setting.sdk,
             sdk_extra: setting.sdk_extra,
             sysroot: setting.sysroot,
+            target: setting.target,
             sources: sources[job.state as usize],
             roots,
             task_out: &task_out,
@@ -802,8 +810,11 @@ fn lay_tree<'a>(entries: &[(&str, Option<&[u8]>)], folder: &str, alloc: Alloc<'a
                 write_tree_file(&path, bytes, failed)?;
                 let file = std::fs::File::options().write(true).open(&path).map_err(|e| failed(&e))?;
                 file.set_modified(laid_at).map_err(|e| failed(&e))?;
-                let mode = if bytes.starts_with(b"#!") { 0o755 } else { 0o644 };
-                file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| failed(&e))?;
+                #[cfg(unix)]
+                {
+                    let mode = if bytes.starts_with(b"#!") { 0o755 } else { 0o644 };
+                    file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| failed(&e))?;
+                }
             }
         }
     }
@@ -897,16 +908,16 @@ fn build_tree_mounts<'a, 'b>(
     let mut root_list: AVec<'a, Root<'static>> = Vec::with_capacity_in(read_roots.len() + 2, alloc);
     let mut mounts: AVec<'a, Mount<'b>> = Vec::with_capacity_in(read_roots.len() + 2, alloc);
     for (at, (folder, digest)) in read_roots.iter().enumerate() {
-        let at = u8::try_from(at).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?;
+        let id = RootId::from_index(at).map_err(|_| fail(&["too many folders read by a process tree"]))?;
         root_list.push(Root { name: "a folder a process tree reads", kind: RootKind::Tree { tree: Digest(*digest) } });
-        mounts.push(Mount { spelling: folder.as_str().as_bytes(), root: RootId(at) });
+        mounts.push(Mount { spelling: folder.as_str().as_bytes(), root: id });
     }
     if let Some(ext_dir) = external_cfg_dir {
-        let at = u8::try_from(root_list.len()).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?;
+        let id = RootId::from_index(root_list.len()).map_err(|_| fail(&["too many folders read by a process tree"]))?;
         root_list.push(Root { name: "a process tree's staged clang config dir", kind: RootKind::Tree { tree: Digest(key.0) } });
-        mounts.push(Mount { spelling: ext_dir.as_bytes(), root: RootId(at) });
+        mounts.push(Mount { spelling: ext_dir.as_bytes(), root: id });
     }
-    let output = RootId(u8::try_from(root_list.len()).map_err(|_| fail(&["more than 255 folders read by a process tree"]))?);
+    let output = RootId::from_index(root_list.len()).map_err(|_| fail(&["too many folders read by a process tree"]))?;
     root_list.push(Root { name: "a process tree's folder", kind: RootKind::Output });
     mounts.push(Mount { spelling: output_folder.as_bytes(), root: output });
     Ok((root_list, mounts, output))
@@ -984,7 +995,8 @@ impl TreeRunner for ShelfTree<'_> {
         // whitespace (`CCC_OVERRIDE_OPTIONS` splits on ASCII whitespace).
         let mut external_cfg_guard = crate::native_unit::RunWorkGuard::new(setting.work, alloc);
         let mut external_cfg_dir: Option<AString<'a>> = None;
-        let linux_cfg_stage_dir: AString<'a> = if setting.sysroot == Sysroot::LinuxHost
+        let needs_clang_cfg = matches!(setting.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. });
+        let linux_cfg_stage_dir: AString<'a> = if needs_clang_cfg
             && folder.as_str().bytes().any(|b| b.is_ascii_whitespace())
         {
             let work_digest = blaze_sha256::digest(setting.work.as_bytes());
@@ -1008,7 +1020,11 @@ impl TreeRunner for ShelfTree<'_> {
             } else {
                 let shelf_lld = joined(&[shelf, "/bin/lld"], alloc);
                 let staged_ld = joined(&[linux_cfg_stage_dir.as_str(), "/ld.lld"], alloc);
+                #[cfg(unix)]
                 symlink(shelf_lld.as_str(), staged_ld.as_str())
+                    .map_err(|_| fail(&[staged_ld.as_str(), ": could not link ld.lld to shelf lld"]))?;
+                #[cfg(not(unix))]
+                std::fs::hard_link(shelf_lld.as_str(), staged_ld.as_str())
                     .map_err(|_| fail(&[staged_ld.as_str(), ": could not link ld.lld to shelf lld"]))?;
                 held.push(String::from_str_in(staged_ld.as_str(), alloc));
                 Some(staged_ld)
@@ -1016,28 +1032,46 @@ impl TreeRunner for ShelfTree<'_> {
         } else {
             None
         };
-        let linux_clang_cfg: Option<AString<'a>> = if setting.sysroot == Sysroot::LinuxHost {
-            let mut rpath_hosts: AVec<'a, &str> = Vec::with_capacity_in(setting.sdk_rpaths.len(), alloc);
-            for rpath in setting.sdk_rpaths {
-                rpath_hosts.push(rpath.host);
+        let linux_clang_cfg: Option<AString<'a>> = match setting.sysroot {
+            Sysroot::LinuxHost => {
+                let mut rpath_hosts: AVec<'a, &str> = Vec::with_capacity_in(setting.sdk_rpaths.len(), alloc);
+                for rpath in setting.sdk_rpaths {
+                    rpath_hosts.push(rpath.host);
+                }
+                let link = LinuxClangLink {
+                    lib_dir: setting.sdk_lib.map(|l| l.host),
+                    gcc_lib_dir: setting.sdk_gcc_lib.map(|g| g.host),
+                    dynamic_linker: setting.sdk_dynamic_linker,
+                    rpaths: rpath_hosts.as_slice(),
+                    ld_lld: ld_lld_path.as_deref(),
+                    embed_runtime_paths: runs_out_dir,
+                };
+                let cfg_path = joined(&[linux_cfg_stage_dir.as_str(), "/clang.cfg"], alloc);
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let cfg_text = format_linux_clang_cfg(sdk, link, &shown, Shelf { dir: shelf, clang_major }, alloc);
+                write_tree_file(cfg_path.as_str(), cfg_text.as_bytes(), |_| {
+                    fail(&[cfg_path.as_str(), ": could not write process-tree clang config"])
+                })?;
+                Some(cfg_path)
             }
-            let link = LinuxClangLink {
-                lib_dir: setting.sdk_lib.map(|l| l.host),
-                gcc_lib_dir: setting.sdk_gcc_lib.map(|g| g.host),
-                dynamic_linker: setting.sdk_dynamic_linker,
-                rpaths: rpath_hosts.as_slice(),
-                ld_lld: ld_lld_path.as_deref(),
-                embed_runtime_paths: runs_out_dir,
-            };
-            let cfg_path = joined(&[linux_cfg_stage_dir.as_str(), "/clang.cfg"], alloc);
-            let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
-            let cfg_text = format_linux_clang_cfg(sdk, link, &shown, Shelf { dir: shelf, clang_major }, alloc);
-            write_tree_file(cfg_path.as_str(), cfg_text.as_bytes(), |_| {
-                fail(&[cfg_path.as_str(), ": could not write process-tree clang config"])
-            })?;
-            Some(cfg_path)
-        } else {
-            None
+            Sysroot::Pinned { sha256 } => {
+                let cfg_path = joined(&[linux_cfg_stage_dir.as_str(), "/clang.cfg"], alloc);
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let verified = verify_pinned_sysroot(
+                    setting.target,
+                    sdk,
+                    PinnedSysrootSource::EnvVar,
+                    sha256,
+                    |_| Some(sha256),
+                )
+                .map_err(|err| Refused { words: err.format_message(alloc) })?;
+                let cfg_text = format_pinned_cross_clang_cfg(&verified, &shown, Shelf { dir: shelf, clang_major }, alloc);
+                write_tree_file(cfg_path.as_str(), cfg_text.as_bytes(), |_| {
+                    fail(&[cfg_path.as_str(), ": could not write process-tree pinned cross clang config"])
+                })?;
+                Some(cfg_path)
+            }
+            Sysroot::MacosSdk => None,
         };
         if let Some(ext_dir) = external_cfg_dir.as_deref() {
             shown.push(("/cfg", ext_dir));
@@ -1528,6 +1562,7 @@ mod tree_spelling_tests {
             sdk_rpaths: &rpaths,
             sdk_extra_reads: &nix_extra_reads,
             sysroot: Sysroot::LinuxHost,
+            target: "aarch64-unknown-linux-gnu",
             work: "/h/work",
             area: "/h/area",
             deadline: Duration::from_secs(60),
@@ -1607,6 +1642,7 @@ mod tree_spelling_tests {
             sdk_rpaths: &[],
             sdk_extra_reads: &fhs_hashed_files,
             sysroot: Sysroot::LinuxHost,
+            target: "aarch64-unknown-linux-gnu",
             work: "/h/work",
             area: "/h/area",
             deadline: Duration::from_secs(60),
@@ -1645,5 +1681,64 @@ mod tree_spelling_tests {
             .expect("build_tree_mounts");
         let roots = Roots::new(&root_list).expect("valid roots");
         assert!(blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/k"), &roots).is_ok(), "FHS file-level read_roots must pass Mounts::new");
+    }
+
+    #[test]
+    fn build_tree_mounts_handles_more_than_255_folders_and_enforces_cap() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut read_roots: AVec<'_, (AString<'_>, [u8; 32])> = Vec::with_capacity_in(300, alloc);
+        for i in 0..300usize {
+            let mut folder = String::from_str_in("/sysroot/dir-", alloc);
+            let digits = [
+                b'0' + u8::try_from((i / 1000) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 100) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 10) % 10).unwrap_or(0),
+                b'0' + u8::try_from(i % 10).unwrap_or(0),
+            ];
+            if let Ok(tail) = core::str::from_utf8(&digits) {
+                folder.push_str(tail);
+            }
+            read_roots.push((folder, [u8::try_from(i & 0xff).unwrap_or(0); 32]));
+        }
+        let (root_list, mounts, output) = build_tree_mounts(
+            read_roots.as_slice(),
+            Some("/run/user/1000/blaze-cfg"),
+            "/h/work/trees/many",
+            ContentId([0x5a; 32]),
+            alloc,
+        )
+        .expect("300 folders + external cfg + output must succeed");
+        assert!(root_list.len() == 302);
+        assert!(mounts.len() == 302);
+        assert!(output.index() == 301);
+        let roots = Roots::new(&root_list).expect("Roots::new must accept >255 roots");
+        let mounted = blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/many"), &roots)
+            .expect("Mounts::new must accept >255 mounts");
+        let mut rel = Vec::new_in(alloc);
+        let resolved = mounted.resolve(b"/sysroot/dir-0299/header.h", 4096, &mut rel)
+            .expect("resolve 300th folder");
+        assert!(resolved.index() == 299);
+        assert!(rel.as_slice() == b"header.h");
+
+        // Negative control: MOST_ROOTS read roots + output (= MOST_ROOTS + 1) must be refused.
+        let mut over: AVec<'_, (AString<'_>, [u8; 32])> = Vec::with_capacity_in(blaze_roots::MOST_ROOTS, alloc);
+        for i in 0..blaze_roots::MOST_ROOTS {
+            let mut s = String::from_str_in("/r/d", alloc);
+            let digits = [
+                b'0' + u8::try_from((i / 10000) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 1000) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 100) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 10) % 10).unwrap_or(0),
+                b'0' + u8::try_from(i % 10).unwrap_or(0),
+            ];
+            if let Ok(tail) = core::str::from_utf8(&digits) {
+                s.push_str(tail);
+            }
+            over.push((s, [0; 32]));
+        }
+        assert!(
+            build_tree_mounts(over.as_slice(), None, "/h/work/trees/over", ContentId([0; 32]), alloc).is_err(),
+            "MOST_ROOTS read roots + output must exceed cap"
+        );
     }
 }

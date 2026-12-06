@@ -45,7 +45,7 @@ blaze-columns	2
 blaze-comptime-sys	186
 blaze-cond	13
 blaze-consteval	367
-blaze-core	724
+blaze-core	723
 blaze-ctx	27
 blaze-cunit	62
 blaze-data	1
@@ -100,7 +100,7 @@ blaze-own	262
 blaze-pbr	64
 blaze-phf	26
 blaze-preview	2
-blaze-proc-macro	198
+blaze-proc-macro	195
 blaze-producers	3
 blaze-project	6
 blaze-project-ruby	5
@@ -128,7 +128,7 @@ blaze-spawn	2
 blaze-sql	4
 blaze-ssh	8
 blaze-state	3
-blaze-std	743
+blaze-std	741
 blaze-surface	73
 blaze-swiss	13
 blaze-sys	666

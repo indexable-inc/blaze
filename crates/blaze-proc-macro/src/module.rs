@@ -484,6 +484,7 @@ pub const NATIVE_MODULE_FILE: &str = if cfg!(target_os = "macos") {
 
 /// Result of comparing a candidate `wasm_graph` unit's feature set against the requested
 /// `host_graph` feature set (`want_sorted_dedup`, sorted and deduplicated).
+#[cfg(feature = "runtime")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FeatureMatch {
     /// Candidate is missing at least one requested feature.
@@ -495,6 +496,7 @@ pub enum FeatureMatch {
 }
 
 /// Classifies `unit.features` against `want_sorted_dedup` without global heap allocation.
+#[cfg(feature = "runtime")]
 pub fn classify_unit_features<A: core::alloc::Allocator + Copy>(
     unit: &blaze_unit_graph::Unit<'_>,
     want_sorted_dedup: &[&str],
@@ -545,6 +547,7 @@ pub fn classify_unit_features<A: core::alloc::Allocator + Copy>(
 /// [`ClosureError::ProcMacroRootMissing`] when missing or ambiguous, and refuses any reachable
 /// `LockSource::Path` dependency whose digest cannot be supplied ([`ClosureError::Unpinned`],
 /// rule 3).
+#[cfg(feature = "runtime")]
 pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     lock_deps: &str,
     lock: &Lock<'_>,

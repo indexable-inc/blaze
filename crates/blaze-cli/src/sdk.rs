@@ -754,6 +754,7 @@ pub(crate) struct Host {
 }
 
 /// Ns since the epoch of a status's seconds and nanoseconds; 0 before it.
+#[cfg(unix)]
 fn ns_of(secs: i64, nanos: i64) -> u64 {
     u64::try_from(secs).map_or(0, |secs| secs.saturating_mul(1_000_000_000).saturating_add(u64::try_from(nanos).unwrap_or(0)))
 }
@@ -774,19 +775,31 @@ fn not_there(error: &std::io::Error) -> bool {
 // (`Fs::home`); these are fixed absolute paths of the system, read at the command's edge.
 // The records are bstd's ([`Answers`]).
 impl Machine for Host {
-    fn stat(&self, path: &str, follow: bool, _frame: &Frame) -> Result<Option<Stat>, Unseen> {
-        use std::os::unix::fs::MetadataExt as _;
-        let read = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
-        match read {
-            Ok(meta) => Ok(Some(Stat {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                mode: meta.mode(),
-                mtime_ns: ns_of(meta.mtime(), meta.mtime_nsec()),
-                ctime_ns: ns_of(meta.ctime(), meta.ctime_nsec()),
-            })),
-            Err(error) if not_there(&error) => Ok(None),
-            Err(error) => Err(unseen(&error)),
+    fn stat(
+        &self,
+        #[cfg_attr(not(unix), expect(unused_variables, reason = "macOS SDK stat is Unix-only"))] path: &str,
+        #[cfg_attr(not(unix), expect(unused_variables, reason = "macOS SDK stat is Unix-only"))] follow: bool,
+        _frame: &Frame,
+    ) -> Result<Option<Stat>, Unseen> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let read = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
+            match read {
+                Ok(meta) => Ok(Some(Stat {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    mode: meta.mode(),
+                    mtime_ns: ns_of(meta.mtime(), meta.mtime_nsec()),
+                    ctime_ns: ns_of(meta.ctime(), meta.ctime_nsec()),
+                })),
+                Err(error) if not_there(&error) => Ok(None),
+                Err(error) => Err(unseen(&error)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Unseen { errno: blaze_sys::Errno::NoSys.raw() })
         }
     }
 
@@ -919,6 +932,84 @@ fn xcrun<'f>(_cx: &Cx, _env: &XcrunEnv<'_>, _frame: &'f Frame) -> Result<&'f str
 #[cfg(not(target_os = "macos"))]
 fn xcrun_process<'f>(_env: &XcrunEnv<'_>, _frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
     Err(XcrunFailed::NotMacos)
+}
+
+/// Resolves the macOS SDK for an `aarch64-apple-darwin` target:
+/// 1. When `darwin_sysroot_env` (`BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`) is set and non-empty, or
+///    when running on a non-macOS host (cross-compiling to macOS from Linux!), resolves the pinned
+///    Darwin sysroot via `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` / `~/.blaze/sysroots/aarch64-apple-darwin`
+///    and `blaze_build_script::toolchain::cross_sysroot_pin` + `VerifiedPinnedSysroot` (verifying
+///    SHA-256 when pinned in `pins/clang.json`), then validates `SDKSettings.json` +
+///    `SystemVersion.plist` so `.tbd` stubs and headers are ready with ZERO macOS syscalls or `xcrun`.
+/// 2. Only when running natively on macOS (`host_is_macos`) with `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`
+///    unset does this fall back to `SDKROOT` / `xcrun` (`native_fallback`).
+pub(crate) fn resolve_darwin_sdk_on<'f, M: Machine>(
+    host_is_macos: bool,
+    darwin_sysroot_env: Option<&str>,
+    home: Option<&str>,
+    machine: &M,
+    frame: &'f Frame,
+    native_fallback: impl FnOnce() -> (Result<Sdk<'f>, SdkRefused<'f>>, Option<&'static str>),
+) -> (Result<Sdk<'f>, SdkRefused<'f>>, Option<&'static str>) {
+    const DARWIN_TRIPLE: &str = "aarch64-apple-darwin";
+    let has_env_override = darwin_sysroot_env.is_some_and(|v| !v.trim_end_matches('/').is_empty());
+    if host_is_macos && !has_env_override {
+        return native_fallback();
+    }
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+    let (candidate_str, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
+        DARWIN_TRIPLE,
+        darwin_sysroot_env,
+        home,
+        alloc,
+    ) {
+        Ok((real_path, _digest, source)) => (crate::work::held_str(real_path.as_str(), frame), source),
+        Err(err) => {
+            let msg = crate::work::held_str(bstd::mem::format_in!(frame, "{err}").as_str(), frame);
+            return (Err(SdkRefused::Neither { xcrun: XcrunFailed::Failed { why: msg } }), None);
+        }
+    };
+    let sdk = blaze_apple_sdk::resolve(
+        Some(candidate_str),
+        || Err(XcrunFailed::NotMacos),
+        |folder| machine.settings(folder, frame),
+        |folder| machine.system_version(folder, frame),
+    );
+    let sdk = match sdk {
+        Ok(sdk) => Ok(sdk),
+        Err(SdkRefused::SdkRoot { value, why }) => {
+            let detail = bstd::mem::format_in!(
+                frame,
+                "pinned Darwin sysroot for `{DARWIN_TRIPLE}` at `{value}` ({}) is invalid: {why}; set `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` or install a macOS SDK at `~/.blaze/sysroots/{DARWIN_TRIPLE}`",
+                source.as_str(),
+            );
+            Err(SdkRefused::Neither {
+                xcrun: XcrunFailed::Failed { why: crate::work::held_str(detail.as_str(), frame) },
+            })
+        }
+        Err(other) => Err(other),
+    };
+    let phase = Some("open checkout: the macOS SDK (pinned Darwin sysroot, its settings read)");
+    (sdk, phase)
+}
+
+/// Host entry point for [`resolve_darwin_sdk_on`]: uses `cfg!(target_os = "macos")` and `Host`.
+pub(crate) fn resolve_darwin_sdk_for_target<'f>(
+    darwin_sysroot_env: Option<&str>,
+    home: Option<&str>,
+    wall_ns: u64,
+    frame: &'f Frame,
+    native_fallback: impl FnOnce() -> (Result<Sdk<'f>, SdkRefused<'f>>, Option<&'static str>),
+) -> (Result<Sdk<'f>, SdkRefused<'f>>, Option<&'static str>) {
+    resolve_darwin_sdk_on(
+        cfg!(target_os = "macos"),
+        darwin_sysroot_env,
+        home,
+        &Host { wall_ns },
+        frame,
+        native_fallback,
+    )
 }
 
 /// What the edge read of the command's environment for Linux host sysroot resolution (`PATH`,
@@ -2591,6 +2682,7 @@ mod linux_sysroot_tests {
             },
             sdk_extra,
             sysroot: owned.sysroot,
+            target: crate::graph::TRIPLE,
             sources: &sources,
             roots: GuestRoots {
                 package: "/package",
@@ -2918,5 +3010,110 @@ mod async_sdk_tests {
             other => panic!("expected Failed panic error, got {other:?}"),
         }
         assert_eq!(how, SdkHow::Asked { why: Ask::NoRecord, kept: Kept::XcrunFailed });
+    }
+
+    /// Simulates a Linux host (`host_is_macos = false`) cross-compiling for `aarch64-apple-darwin`:
+    /// verifies `resolve_darwin_sdk_on` resolves `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` (and
+    /// `~/.blaze/sysroots/aarch64-apple-darwin`) WITHOUT ever invoking macOS `xcrun`, reads
+    /// `SDKSettings.json` + `SystemVersion.plist`, feeds `.tbd` stubs directly from the sysroot
+    /// folder, refuses missing sysroots loudly, and only falls back to native `SDKROOT`/`xcrun`
+    /// when running natively on macOS with `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` unset.
+    #[test]
+    fn pinned_darwin_sdk_resolves_from_linux_host_and_feeds_tbd_stubs() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let dir = std::env::temp_dir().join(format!("blaze-cross-darwin-sdk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sdk_dir = dir.join("sysroots/aarch64-apple-darwin");
+        std::fs::create_dir_all(sdk_dir.join("System/Library/CoreServices")).expect("sdk core services");
+        std::fs::create_dir_all(sdk_dir.join("usr/lib")).expect("sdk usr/lib");
+        std::fs::write(sdk_dir.join("SDKSettings.json"), br#"{"Version": "15.2"}"#).expect("settings");
+        std::fs::write(
+            sdk_dir.join("System/Library/CoreServices/SystemVersion.plist"),
+            b"<plist><dict><key>ProductBuildVersion</key><string>24C101</string></dict></plist>",
+        )
+        .expect("system version");
+        std::fs::write(
+            sdk_dir.join("usr/lib/libSystem.B.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+        )
+        .expect("libSystem.B.tbd");
+
+        let sdk_s = sdk_dir.to_str().expect("utf8 sdk");
+        let host = Host { wall_ns: 1_000_000 };
+
+        // 1. Linux host + explicit `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`: resolves without `xcrun`.
+        let mut native_called = false;
+        let (res, phase) = resolve_darwin_sdk_on(
+            false,
+            Some(sdk_s),
+            None,
+            &host,
+            &frame,
+            || {
+                native_called = true;
+                (Err(SdkRefused::Neither { xcrun: XcrunFailed::NotMacos }), None)
+            },
+        );
+        assert!(!native_called, "Linux host must NEVER invoke native macOS xcrun fallback");
+        let sdk = res.expect("pinned Darwin SDK must resolve on Linux host");
+        let expected_canon = std::fs::canonicalize(&sdk_dir).expect("canonical sdk dir");
+        assert_eq!(sdk.folder(), expected_canon.to_str().expect("utf8 canon"));
+        assert_eq!(sdk.version_text(), "15.2");
+        assert!(phase.is_some_and(|p| p.contains("pinned Darwin sysroot")));
+
+        // Verify `.tbd` stub is directly readable under `sdk.folder()` (same path `stubs_read` opens).
+        let tbd = std::fs::read_to_string(format!("{}/usr/lib/libSystem.B.tbd", sdk.folder())).expect("read tbd");
+        assert!(tbd.contains("/usr/lib/libSystem.B.dylib"));
+
+        // 2. Linux host + default `~/.blaze/sysroots/aarch64-apple-darwin` when env var unset.
+        let home_root = dir.join("fake-home");
+        let default_sdk = home_root.join(".blaze/sysroots/aarch64-apple-darwin");
+        std::fs::create_dir_all(default_sdk.join("System/Library/CoreServices")).expect("default sdk");
+        std::fs::write(default_sdk.join("SDKSettings.json"), br#"{"Version": "15.1"}"#).expect("settings");
+        std::fs::write(
+            default_sdk.join("System/Library/CoreServices/SystemVersion.plist"),
+            b"<plist><dict><key>ProductBuildVersion</key><string>24B91</string></dict></plist>",
+        )
+        .expect("system version");
+        let (res_home, _) = resolve_darwin_sdk_on(
+            false,
+            None,
+            Some(home_root.to_str().expect("utf8 home")),
+            &host,
+            &frame,
+            || panic!("Linux host must never invoke native fallback"),
+        );
+        let sdk_home = res_home.expect("default ~/.blaze/sysroots/aarch64-apple-darwin must resolve");
+        assert_eq!(sdk_home.version_text(), "15.1");
+
+        // 3. Linux host + missing sysroot: fails loudly naming `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`.
+        let (res_missing, _) = resolve_darwin_sdk_on(
+            false,
+            Some(dir.join("absent-sdk").to_str().expect("utf8")),
+            None,
+            &host,
+            &frame,
+            || panic!("Linux host must never invoke native fallback"),
+        );
+        let err_msg = format!("{}", res_missing.expect_err("missing Darwin sysroot must fail loudly"));
+        assert!(err_msg.contains("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN"), "{err_msg}");
+        assert!(err_msg.contains("~/.blaze/sysroots/aarch64-apple-darwin"), "{err_msg}");
+
+        // 4. Native macOS host + env unset: delegates to `native_fallback` (`SDKROOT`/`xcrun`).
+        let mut fell_back = false;
+        let _ = resolve_darwin_sdk_on(
+            true,
+            None,
+            None,
+            &host,
+            &frame,
+            || {
+                fell_back = true;
+                (Err(SdkRefused::Neither { xcrun: XcrunFailed::NotMacos }), None)
+            },
+        );
+        assert!(fell_back, "native macOS host without BLAZE_SYSROOT_AARCH64_APPLE_DARWIN must use native fallback");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

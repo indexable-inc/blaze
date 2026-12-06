@@ -14,6 +14,7 @@ import { AIR_N, type Air, SOLID_N, TURN, shelterFor, solveAir } from './flow';
 import { type M4, type V3, cross, norm, ortho } from './math';
 import { STRIDE } from './mesh';
 import { COMPOSE, PRESENT, SCENE, SHADOW } from './shaders.wgsl';
+import { PRINTS } from './world';
 import type { Env, Weather } from './sky';
 
 /** A draw of one plant shape over a run of instances. */
@@ -64,6 +65,8 @@ export type Frame = {
 	fire?: number;
 	/** Where something has stepped in standing water, at most six: x, z, when (the smooth clock, seconds), how hard (0..1). Rings spread from each. */
 	rings?: [number, number, number, number][];
+	/** The footprints on the ground, newest first (behave.ts `Sim.print`): `PRINTS` of x, z, when (the smooth clock), code. */
+	prints?: Float32Array;
 	/** The two who walk about, for the shadows they throw in the firebox's light: x, z, half their width, their top (y). At most two. */
 	walkers?: [number, number, number, number][];
 	/** The tape unit's two reels (motion.ts `reelsAt`): for each its angle, its speed (radians a second) and the radius of the tape on it. */
@@ -98,8 +101,10 @@ export type View = {
 	grid?: [number, number];
 };
 
-const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPos: 44, sunDir: 48, sunCol: 52, skyCol: 56, gndCol: 60, wind: 64, ptr: 68, res: 72, misc: 76, shade: 80, hover: 84, hoverR: 88, fire: 92, wx: 96, wx2: 100, lit: 104, lights: 120, rings: 216, walk: 240, bones: 248, roof: 1016, quiet: 1544, spin: 1548, hdr: 1556, mood: 1560 } as const;
-const U_FLOATS = 1564;
+const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPos: 44, sunDir: 48, sunCol: 52, skyCol: 56, gndCol: 60, wind: 64, ptr: 68, res: 72, misc: 76, shade: 80, hover: 84, hoverR: 88, fire: 92, wx: 96, wx2: 100, lit: 104, lights: 120, rings: 216, walk: 240, bones: 248, roof: 1016, quiet: 1544, spin: 1548, hdr: 1556, mood: 1560, prints: 1564 } as const;
+const U_FLOATS = 1564 + PRINTS * 4;
+/** No footprints (a frame without them): all long gone. */
+const NO_PRINTS = new Float32Array(PRINTS * 4).fill(-1e9);
 const MAX_BONES = 48;
 const MAX_LIGHTS = 12;
 const SHADOW_SIZE = 2048;
@@ -369,7 +374,7 @@ export class Engine {
 		u.set([...env.up, 0], U.skyCol);
 		u.set([...env.down, this.model.water], U.gndCol);
 		const w = env.weather;
-		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, 0], U.wind);
+		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, w.windTurn ?? -1], U.wind);
 		// (The lee follows the wind's direction, which drifts slowly: worked out again when it has turned TURN.)
 		if (this.leeTurns(w)) {
 			this.leeDir = Math.atan2(w.windDir[1], w.windDir[0]);
@@ -403,6 +408,7 @@ export class Engine {
 		for (let i = 0; i < 16; i++) u[U.lit + i] = f.lit[i] ?? 0;
 		for (let i = 0; i < 6; i++) u.set(f.rings?.[i] ?? [0, 0, 0, 0], U.rings + i * 4);
 		for (let i = 0; i < 2; i++) u.set(f.walkers?.[i] ?? [0, 0, 0, -100], U.walk + i * 4);
+		u.set(f.prints ?? NO_PRINTS, U.prints);
 		for (let i = 0; i < MAX_LIGHTS; i++) {
 			const L = f.lights[i];
 			const o = U.lights + i * 8;

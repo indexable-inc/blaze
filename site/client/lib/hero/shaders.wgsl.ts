@@ -18,7 +18,7 @@
 import { EYE, REEL } from './motion';
 import { AIR_WGSL } from './flow';
 import { GUST, WIND_WGSL } from './wind';
-import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
 
 /** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
 const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
@@ -59,6 +59,7 @@ struct G {
   spin: array<vec4f, 2>,   // the tape unit's reels (motion.ts): angle, speed (radians a second), the tape's radius on it
   hdr: vec4f,        // x: how far above white the hottest pixel is lifted, times white, less one (0: not at all); y: 1 shows where, 2 the dimmed look; z: the peak; w: a near flash, 0..1
   mood: vec4f,       // the weather felt (engine.ts): x a storm's cold and weight, y the relief of clearing, z fog's hush, w the dark of the hour, 0..1
+  prints: array<vec4f, ${PRINTS}>,  // footprints, newest first (behave.ts Sim.print): x, z, when (the smooth clock), code
 };
 @group(0) @binding(0) var<uniform> g: G;
 
@@ -322,6 +323,58 @@ fn mudDeep(p: vec2f) -> f32 {
   let rim = dot(q, q) * (1.0 + 0.35 * sin(q.x * 4.3 + 1.0) * sin(q.y * 3.7 + 0.4)) + (vnoise(p * 9.0) - 0.5) * 0.28 + (vnoise(p * 2.6 + 7.0) - 0.5) * 0.5;
   return max(${f(MUD.base)}, clamp(g.wx.z * 1.5, 0.0, 1.0)) - rim;
 }
+// The footprints on the ground at p (g.prints: behave.ts Sim.print packs each): how much of a print is there, 0..1,
+// as one clean step (the dither keeps an edge, not a gradient). A shoe is a sole with a pointed toe and a separate
+// heel, mirrored for the right foot; a paw a pad and four toes. Each lasts about eight seconds (fourteen where it is
+// wet, sooner while rain falls on it), fading from its end of the trail; each walker keeps only its newest dozen.
+fn printsAt(p: vec2f) -> f32 {
+  let t = g.sunDir.w;
+  let wet = smoothstep(0.1, 0.7, g.wx.y);
+  let life = (8.0 + 6.0 * wet) / (1.0 + 1.5 * smoothstep(0.02, 0.3, g.wx.x));
+  var dark = 0.0;
+  var seen = vec2f(0.0);
+  for (var k = 0u; k < ${PRINTS}u; k++) {
+    let e = g.prints[k];
+    let age = t - e.z;
+    if (age < 0.0 || age > life) { continue; }
+    let code = u32(e.w);
+    let fox = (code & 1u) == 1u;
+    // (Newest first: the count is how many of this walker's prints are newer.)
+    let n = select(seen.x, seen.y, fox);
+    seen += select(vec2f(1.0, 0.0), vec2f(0.0, 1.0), fox);
+    let d = p - e.xy;
+    if (dot(d, d) > 0.03 || n >= 12.0) { continue; }
+    let take = f32((code >> 1u) & 7u) / 7.0;
+    let yaw = f32((code >> 4u) & 255u) * ${f((2 * Math.PI) / 256)};
+    let side = select(-1.0, 1.0, (code & 4096u) != 0u);
+    let q = vec2f(dot(d, vec2f(cos(yaw), -sin(yaw))), side * dot(d, vec2f(sin(yaw), cos(yaw))));
+    var m = 0.0;
+    if (!fox) {
+      // (q.y > 0 is the inner side: the sole is straighter there and its toe points that way.)
+      let x = q.x - 0.04;
+      let w = 0.05 * clamp(1.0 - max(x - 0.03, 0.0) / 0.07, 0.0, 1.0) * clamp(1.0 + min(x, 0.0) * 4.0, 0.6, 1.0);
+      let y = q.y - 0.012 * clamp(x / 0.08, 0.0, 1.0);
+      let sole = step(abs(x - 0.025), 0.075) * step(abs(y), w);
+      let hv = (q - vec2f(-0.085, 0.004)) / vec2f(0.036, 0.034);
+      m = max(sole, step(dot(hv, hv), 1.0));
+    } else {
+      let pad = (q + vec2f(0.006, 0.0)) / vec2f(0.022, 0.026);
+      m = step(dot(pad, pad), 1.0);
+      for (var j = 0; j < 4; j++) {
+        let toe = q - vec2f(select(0.026, 0.034, j == 1 || j == 2), (f32(j) - 1.5) * 0.017);
+        m = max(m, step(dot(toe, toe), 0.0001));
+      }
+    }
+    // (Fading in steps of a third, so a print goes paler as a whole, never a soft blur.)
+    let fade = min(1.0 - smoothstep(0.4 * life, life, age), clamp((12.0 - n) / 3.0, 0.0, 1.0));
+    dark = max(dark, m * take * ceil(fade * 3.0) / 3.0);
+  }
+  return dark * mix(0.8, 0.95, wet);
+}
+// Ground with a print pressed in (amount from printsAt): its own colour, darker and a little greyer.
+fn printed(c: vec3f, a: f32) -> vec3f {
+  return mix(c, vec3f(dot(c, vec3f(0.3, 0.55, 0.15))), 0.5 * a) * (1.0 - 0.62 * a);
+}
 // Whether a place is under the catwalk's deck, out of the rain (water.ts shelterAt knows the trees and the machine
 // too; the shader needs only this, for the stone).
 fn underDeck(p: vec3f) -> f32 {
@@ -364,17 +417,21 @@ fn leafLoad(key: f32, expo: f32) -> vec4f {
   // One leaf in five is a heavy one (plants.ts lets the drops go from these): it hangs low as it fills, lets go
   // and swings well up past where it started before it settles. The rest do the same, slightly.
   let heavy = mix(0.35, 1.0, step(fract(key * 0.618), 0.2));
-  return vec4f(a * v * v, a * heavy * (0.85 * v * v * v + 0.75 * exp(-s * 2.6) * cos(s * 9.0)), s, a);
+  // (It lets go from where it hung: the swing starts at the sag it had, so the leaf never jumps.)
+  return vec4f(a * v * v, a * heavy * 0.85 * (v * v * v + exp(-s * 2.6) * cos(s * 9.0)), s, a);
 }
 // A raindrop striking a leaf or a blade: a quick dip and recover. The clock of possible strikes is the leaf's own and
-// fixed (one every 0.9 to 2.6 s); how many of them are strikes follows the rain. 0 between strikes.
+// fixed (one every 0.9 to 2.6 s); how many of them are strikes follows the rain. 0 between strikes. The dip starts
+// from rest, is deepest a fifth of a second in and is over in 0.4 s (one that began at full speed, or turned in a
+// few frames, made every blade twitch in rain).
 fn strike(key: f32, expo: f32) -> f32 {
   if (g.wx.x < 0.002) { return 0.0; }
   let every = 0.9 + 1.7 * hash11(key * 3.7);
   let c = g.sunDir.w / every + hash11(key * 5.1);
   let since = fract(c) * every;
   let hit = step(hash11(floor(c) * 1.37 + key * 9.1), g.wx.x * expo * 0.85);
-  return hit * exp(-since * 7.0) * sin(since * 19.0);
+  let k = sin(3.14159 * min(since / 0.4, 1.0));
+  return hit * k * k;
 }
 // Every rate here is fixed and slow, and neighbours share most of their phase (phase, 0..TAU, counts for a fifth):
 // the blades move as a field the eye can follow, and a gust changes how far they lean, never how fast they beat.
@@ -413,8 +470,10 @@ struct PIn {
   @location(3) i2: vec4f,   // colour (sRGB), wind amount
 };
 // sheen: how far the wind has turned it over to show its pale side, 0..1 (the travelling silver of a gust in the
-// grass and the crowns).
-struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32, sheen: f32 };
+// grass and the crowns). col: its colour (sRGB). seen: how much of it is drawn, 0..1 (a falling leaf before it lets
+// go and as it crumbles). rest: a fallen leaf's middle (xyz) and how settled it is (w, 0 in the air to 1 lying):
+// hero-wind-check asks that one lying is on the ground, not over it.
+struct Plant { pos: vec3f, nrm: vec3f, tip: f32, load: f32, sheen: f32, col: vec3f, seen: f32, rest: vec4f };
 // A hung wire (material 14) swings most at its middle: uv.x is the way along it, aux.z its length in decimetres.
 // The gust takes it as it takes the crowns, each stretch as the front reaches it; in the lull it hangs nearly still.
 fn hung(v: SIn) -> vec3f {
@@ -433,15 +492,21 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   var o: Plant;
   o.tip = v.w;
   o.load = 0.0;
+  o.col = i2.rgb;
+  o.seen = 1.0;
   // (The kind's fraction is how open to the sky the thing is, in steps of 0.4: plants.ts lays it there.)
   let expo = clamp(fract(i1.w) * 2.5, 0.0, 1.0);
   if (kind < 0.5) {
-    // A flower head (its number is past 50: plants.ts adds sixteen turns to its stem's) shuts in rain, its petals
-    // drawn in to the stem, and opens again as the rain goes.
+    // A flower head (its number is past 50: plants.ts adds sixteen turns to its stem's): five petals round a centre
+    // of another colour (gold, or brown in a yellow flower). It shuts in rain and as night comes, its petals folding
+    // up into a bud, and opens again as the rain goes or the day comes.
     let bloom = step(50.0, i1.z);
     let key = i1.z - bloom * 100.530965;
-    let shut = bloom * clamp(g.wx.x * 1.8, 0.0, 1.0);
-    let lp = vec3f(v.x * (1.0 - 0.6 * shut), 1.0 + (v.y - 1.0) * (1.0 - 0.4 * shut), v.z * (1.0 - 0.6 * shut)) * i0.w;
+    let shut = bloom * clamp(max(g.wx.x * 1.8, smoothstep(0.45, 0.85, g.mood.w)), 0.0, 1.0);
+    let r = length(v.xz);
+    let lp = vec3f(v.x * (1.0 - 0.6 * shut), 1.0 + (v.y - 1.0) * (1.0 - 0.4 * shut) + shut * 0.8 * r, v.z * (1.0 - 0.6 * shut)) * i0.w;
+    let warm = step(0.8, i2.r) * step(i2.b, 0.4);
+    o.col = mix(i2.rgb, mix(vec3f(0.95, 0.76, 0.23), vec3f(0.45, 0.27, 0.11), warm), bloom * (1.0 - smoothstep(0.0, 0.04, r)));
     // (In the lee of what stands upwind the grass hardly moves.)
     let lee = 1.0 - 0.75 * shelterAt(i0.xyz);
     let w = windAt(i0.xyz, key) * i2.w * (1.0 - 0.7 * quietAt(i0.xyz)) * lee;
@@ -461,23 +526,90 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   var base = i0.xyz;
   var pitch = i1.y;
   var yawc = cy; var yaws = sy;
-  var roll = 0.0;
   var size = i0.w;
+  var wid = 1.0;
+  var len = 1.0;
+  var curl = 0.0;
   if (kind > 1.5) {
-    let drop = i1.y;
-    let u = fract(t * 0.045 * (0.7 + hash11(i1.z)) + hash11(i1.z * 3.7));
-    let fall = smoothstep(0.05, 0.9, u);
-    base.y -= drop * fall;
-    let a = t * 1.3 + i1.z * 6.0;
-    // (Carried as far as the gust was hard when it let go: a gust strips a run of them and throws them far.)
-    let rate = 0.045 * (0.7 + hash11(i1.z));
-    // (Round what stands in its way, and lying on what it lands on: the air's carry and keepOut.)
-    let reach = fall * g.wind.z * (0.7 + 2.2 * gustWide(i0.xyz, 0.7 + u / rate, 0.22));
-    base = carry(base, reach) + vec3f(sin(a) * 0.35 * fall, 0.0, cos(a * 0.8) * 0.3 * fall);
-    base = keepOut(base).xyz;
-    pitch = 1.2 + sin(a * 1.7) * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
-    roll = a * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
-    size *= smoothstep(0.0, 0.04, u) * (1.0 - smoothstep(0.97, 1.0, u));
+    // A leaf of the great tree's. It lets go from its twig, comes down tumbling (carried as far as the gust was hard
+    // when it let go, round what stands), and comes to lie: sunk between the blades of the grass, tilted against
+    // them and darker under their tips, or flat on a slab or a crate. There it browns and curls for the rest of its
+    // life (a minute or two), a strong front now and then lifting it and tumbling it a step downwind, and at the end
+    // it crumbles into the ground; then the next lets go from the same twig. Its spin and flutter die away as it
+    // lands: the spin is the sum of what it has turned so far, so it slows to a stop and never unwinds.
+    let key = i1.z;
+    let life = 70.0 + 50.0 * hash11(key * 1.9);
+    // (ts: seconds since it let go; tLet: the second it let go, worked out from which life it is in so it is the same
+    // number every frame: t - ts wobbles in the last digits, and the count of fronts since it lay down with it.)
+    let lives = t / life + hash11(key * 3.7);
+    let ts = fract(lives) * life;
+    let tLet = (floor(lives) - hash11(key * 3.7)) * life;
+    let fallS = 6.0 + 1.6 * i1.y;
+    let fall = smoothstep(0.0, fallS, ts);
+    let a0 = fallS - 2.5;
+    let land = smoothstep(a0, fallS, ts);
+    let lay = max(ts - fallS, 0.0);
+    let a = t * 1.3 + key * 6.0;
+    // Its kind (the tree it came from): broad, narrow and long, or round.
+    let sp = fract(key * 0.37);
+    wid = select(select(1.3, 0.6, sp < 0.66), 1.0, sp < 0.33);
+    len = select(select(0.85, 1.25, sp < 0.66), 1.0, sp < 0.33);
+    // (Carried downwind as the wind blew when it let go, as far as the gust then was hard: a gust strips a run of them
+    // and throws them far. Nothing it asks changes after, so a lying leaf lies still, whatever the wind does since.)
+    let dLet = windDirAt(tLet);
+    let reach = fall * (0.4 + 0.6 * hash11(key * 4.1)) * (1.0 + 3.0 * gustWideDir(i0.xyz, tLet - 0.7, dLet, 0.22));
+    let side = (hash11(key * 8.3) - 0.5) * 0.8 * fall;
+    var p = vec3f(i0.x + dLet.x * reach - dLet.y * side, 0.0, i0.z + dLet.y * reach + dLet.x * side) + vec3f(sin(a) * 0.35, 0.0, cos(a * 0.8) * 0.3) * fall * (1.0 - land);
+    // A strong front lifts some of the lying leaves and tumbles them a step downwind (each front that has passed since
+    // it came to rest, the last one now). Whether a front lifts this leaf is yes or no, from how strong that front is
+    // across the wind where the leaf lay and the leaf's own number, never from the wind now: a somersault then always
+    // ends a whole turn round, and a hop made long ago is never undone.
+    let dir = g.wind.xy;
+    let along = dot(p.xz, dir);
+    let across = dot(p.xz, vec2f(-dir.y, dir.x));
+    let sNow = frontS(along, across, t);
+    let latest = floor(sNow);
+    // (Which front it lay down under is asked of the wind as it blew then, so the count only changes as fronts pass.)
+    let tLay = tLet + fallS;
+    let dLay = windDirAt(tLay);
+    let sLay = select(frontS(dot(p.xz, dLay), dot(p.xz, vec2f(-dLay.y, dLay.x)), tLay), sNow, lay <= 0.0);
+    let passed = i32(clamp(floor(sLay) - latest, 0.0, 16.0));
+    let prog = smoothstep(0.0, 1.4, frontAt(p).x);
+    var hop = 0.0;
+    var arc = 0.0;
+    var flip = 0.0;
+    var turn = 0.0;
+    for (var k = 0; k < passed; k++) {
+      let m = latest + f32(k);
+      let lift = step(0.55, vnoise(vec2f(dot(p.xz, vec2f(-dLay.y, dLay.x)) * 0.35, m))) * step(hash11(m * 1.37 + key * 7.1), 0.45);
+      let l = lift * (0.25 + 0.45 * hash11(m * 2.1 + key));
+      let sg = sign(hash11(m * 3.3 + key) - 0.5);
+      let f = select(1.0, prog, k == 0);
+      hop += l * f;
+      turn += lift * sg * 3.14159 * f;
+      if (k == 0) {
+        arc = 0.35 * l * sin(3.14159 * prog);
+        flip = lift * sg * 6.28318 * prog;
+      }
+    }
+    p += vec3f(dir.x, 0.0, dir.y) * hop;
+    // (It comes down onto the ground where it is now, in the grass just on the ground among the blades' roots, on a
+    // slab just on it, and is kept out of what stands by leafOut, smoothly.)
+    let end = smoothstep(life - 9.0, life, ts);
+    let out = leafOut(vec3f(p.x, mix(i0.y, groundAt(p.xz).x, fall) + arc, p.z));
+    let gr = groundAt(out.xz);
+    base = vec3f(out.x, mix(i0.y, gr.x + 0.004 + 0.008 * gr.y - 0.05 * end, fall) + arc, out.z);
+    let aging = smoothstep(fallS, life * 0.85, ts);
+    curl = 0.25 * land + 0.75 * aging;
+    o.col = mix(i2.rgb, vec3f(0.44, 0.29, 0.14) * (0.8 + 0.4 * hash11(key * 5.3)), 0.75 * aging) * (1.0 - 0.35 * gr.y * land);
+    o.rest = vec4f(base, land * (1.0 - step(0.001, arc)));
+    // Lying, it is tilted against the blades in the grass, near flat on a slab.
+    let tilt = 1.5708 + (hash11(key * 2.9) - 0.5) * mix(0.15, 0.8, gr.y);
+    pitch = mix(1.2 + sin(a * 1.7) * 0.9, tilt, land) + flip;
+    let x = clamp((ts - a0) / 2.5, 0.0, 1.0);
+    let roll = 1.17 * (min(ts, a0) + 2.5 * (x - x * x * x + 0.5 * x * x * x * x)) + turn;
+    o.seen = smoothstep(0.0, 0.6, ts) * (1.0 - end) * out.w;
+    size *= o.seen;
     let ya = i1.x + roll;
     yawc = cos(ya); yaws = sin(ya);
   } else {
@@ -502,7 +634,8 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
     o.sheen = 0.6 * min(gl * amt, 1.0) * nod * (1.0 - 0.7 * quietAt(i0.xyz));
   }
   let cp = cos(pitch); let sp = sin(pitch);
-  let lp = v.xyz * size;
+  // (A fallen leaf of its own shape, curling as it dries: its sides rise off its middle.)
+  let lp = vec3f(v.x * wid, v.y * len, v.z + curl * abs(v.x) * 0.8) * size;
   // The leaf lies in its local xy plane, stem at the origin: pitch about x, then yaw about y.
   let q = vec3f(lp.x, lp.y * cp - lp.z * sp, lp.y * sp + lp.z * cp);
   o.pos = base + vec3f(q.x * yawc + q.z * yaws, q.y, -q.x * yaws + q.z * yawc);
@@ -681,13 +814,13 @@ fn waterLook(wpos: vec3f, n: vec3f) -> Water {
   return o;
 }
 
-// The fire behind the firebox door's glass is a fire in a box, seen through the glass: logs on a grate in a bed of
-// coals, tongues of flame standing up off the logs at their own depths, and the box's firebrick round it all, lit by
-// the fire. Places are metres from the glass's middle (x right, y up) and s, how far behind the glass; the look
-// through a point d0 of the glass runs d0 + run * s (run: the step across the glass for each metre into the box).
-// All of it is in the palette's flat steps. level is the fire's brightness now (lit 0: story.ts, motion.ts flicker):
-// the flames stand as high as that and the box is lit by it, so its light on the stone, its image in the water and
-// its sound all move with it. rgb: the colour (already encoded), a: 1; heat: how far above white.
+// The fire behind the firebox door's glass is a fire in a box, seen through the glass: two split logs crossed on a
+// grate in a bed of coals, one fire standing up off them, and the box's firebrick round it all, bathed in its light.
+// Places are metres from the glass's middle (x right, y up) and s, how far behind the glass; the look through a
+// point d0 of the glass runs (d0 + run * s, s). All of it is in the palette's flat steps. level is the fire's
+// brightness now (lit 0: story.ts, motion.ts flicker): the fire stands as high as that and the box is lit by it, so
+// its light on the stone, its image in the water and its sound all move with it. rgb: the colour (already
+// encoded), a: 1; heat: how far above white.
 struct Flame { col: vec4f, heat: f32 };
 // How deep the bore through the firebox door's iron is, that the fire is seen through behind the glass (metres).
 const DOOR_BORE = 0.1;
@@ -696,199 +829,195 @@ const DOOR_BORE = 0.1;
 const BOX_BED = -0.72;
 const BOX_BACK = 0.95;
 const BOX_LEFT = -1.15;
-const BOX_CORE = vec3f(-0.5, -0.5, 0.52);
-// The fire's ramp, cut into the palette's steps: temp 0 is nothing, 1 is white hot.
-fn fireStep(temp: f32) -> Flame {
-  var o: Flame;
-  if (temp <= 0.03) { return o; }
-  var c = vec3f(0.4784, 0.1216, 0.102);
-  if (temp > 0.09) { c = vec3f(0.702, 0.1961, 0.1137); }
-  if (temp > 0.17) { c = vec3f(0.8392, 0.251, 0.1098); }
-  if (temp > 0.27) { c = vec3f(0.9333, 0.4784, 0.1686); o.heat = 0.04; }
-  if (temp > 0.38) { c = vec3f(0.9647, 0.6471, 0.2275); o.heat = 0.12; }
-  if (temp > 0.5) { c = vec3f(0.9647, 0.7725, 0.3529); o.heat = 0.28; }
-  if (temp > 0.66) { c = vec3f(0.9843, 0.898, 0.6039); o.heat = 0.52; }
-  if (temp > 0.84) { c = vec3f(1.0, 0.9647, 0.8471); o.heat = 0.85; }
-  o.col = vec4f(c, 1.0);
-  return o;
-}
-// One tongue of flame, p metres from its root on a log: w its half-width there, h its height, ph its own beat. Hot
-// at its foot and middle, cooling up and out; it sways and licks on its own beat, and near its tip it tears, and
-// pieces come away above it. A gust lays it over downwind and presses it down; after the gust it stands taller.
-fn tongue(p: vec2f, w: f32, h: f32, ph: f32) -> f32 {
+const BOX_CORE = vec3f(-0.5, -0.45, 0.5);
+// The fire's four steps: red at its edge, orange, yellow, and a white heart.
+const FIRE_RED = vec3f(0.8392, 0.251, 0.1098);
+const FIRE_ORANGE = vec3f(0.9333, 0.4784, 0.1686);
+const FIRE_YELLOW = vec3f(0.9647, 0.7725, 0.3529);
+const FIRE_WHITE = vec3f(1.0, 0.9647, 0.8471);
+// One fire, drawn as a flat shape on a plane through it (p: metres from the middle of its foot; half: its half-width
+// there; H: its height). One body, wide on the logs, narrowing up into three tips that each stand taller and lower
+// on a slow beat of its own; licks run up it (the shape is pushed sideways by a wave that travels upward, and eaten
+// into by noise that rises), so what the eye follows goes up, and what comes away at a tip rises on and is gone.
+// Returns how far inside it the point is: 0 at its edge, 1 at the middle of its foot (below 0: outside).
+fn fireShape(p: vec2f, half: f32, H: f32, ph: f32) -> f32 {
   let t = g.sunDir.w;
   let dr = draught();
-  let H = max(h * (1.0 - 0.4 * dr.x + 0.3 * dr.y), 0.01);
-  let u = p.y / H;
-  if (u < -0.15 || u > 1.6) { return 0.0; }
-  let uu = max(u, 0.0);
-  let lean = dr.x * 0.55 * g.wind.x * H;
-  let sway = (vnoise(vec2f(ph * 5.0, uu * 1.2 - t * 0.8)) - 0.5) * 1.1 * w * uu;
-  let x = (p.x - lean * uu * uu - sway) / w;
-  // (One speed whatever the level: a speed that followed the level would jump the pattern each time it moved.)
-  let rise = t * 0.95;
-  let n1 = vnoise(vec2f(x * 1.5 + ph * 11.0, uu * 2.3 - rise * 1.6));
-  let n2 = vnoise(vec2f(x * 3.2 + ph * 3.0, uu * 4.8 - rise * 2.8 + n1));
-  let half = pow(max(1.0 - 0.8 * uu, 0.0), 0.7) * (0.8 + 0.35 * n1);
-  let body = max(1.0 - abs(x) / max(half, 0.02), -1.0);
-  let flame = body * max(1.0 - 0.7 * uu, 0.05) + (0.6 * n1 + 0.4 * n2 - 0.5) * (0.18 + 0.85 * uu);
-  let torn = (n2 - 0.68) * 1.6 * (1.0 - smoothstep(0.95, 1.25, uu)) * step(abs(x), 0.7) * step(0.75, uu);
-  return max(flame, torn);
+  let h = max(H * (1.0 - 0.4 * dr.x + 0.3 * dr.y), 0.02);
+  let y = p.y / h;
+  if (y < -0.1 || y > 1.7) { return -1.0; }
+  let yy = max(y, 0.0);
+  let rise = t * 1.6;
+  // (A gust lays it over downwind; the wave that runs up it is what makes it lick.)
+  let lean = dr.x * 0.5 * g.wind.x * h * yy * yy;
+  let wave = (vnoise(vec2f(ph * 3.0, yy * 2.2 - rise)) - 0.5) * 0.5 * half * yy;
+  let x = (p.x - lean - wave) / half;
+  // The tips: three, the middle one tallest.
+  let a = 0.5 + 0.5 * sin(t * 1.7 + ph);
+  let b = 0.5 + 0.5 * sin(t * 2.3 + ph * 2.1 + 1.0);
+  let c = 0.5 + 0.5 * sin(t * 1.9 + ph * 1.3 + 2.0);
+  var top = 0.8 + 0.2 * b;
+  top = max(top * exp(-x * x / 0.18), (0.55 + 0.25 * a) * exp(-(x + 0.5) * (x + 0.5) / 0.06));
+  top = max(top, (0.5 + 0.25 * c) * exp(-(x - 0.48) * (x - 0.48) / 0.05));
+  let foot = sqrt(max(1.0 - x * x, 0.0));
+  let n = vnoise(vec2f(x * 2.0 + ph * 7.0, yy * 3.0 - rise * 1.3));
+  let inside = (top * foot - yy) / max(top * foot, 0.05) - (n - 0.45) * 0.55 * yy;
+  // (Above the body, what came away: a piece where the rising noise is strong, only near a tip.)
+  let torn = (n - 0.72) * 2.0 * step(0.75, yy) * (1.0 - smoothstep(1.0, 1.35, yy - top * foot + 0.75));
+  return max(inside, torn);
 }
-// Where the look through d0 first meets a log lying across the box (its axis at y c.x, s c.y; radius r; from x xs.x
-// to xs.y): (s, 0 on its bark, 1 on the cut end the eye sees, -1 a miss).
-fn logAcross(d0: vec2f, run: vec2f, c: vec2f, r: f32, xs: vec2f) -> vec2f {
-  let oy = d0.y - c.x;
-  let a = run.y * run.y + 1.0;
-  let b = 2.0 * (run.y * oy - c.y);
-  let k = oy * oy + c.y * c.y - r * r;
-  let D = b * b - 4.0 * a * k;
-  if (D < 0.0) { return vec2f(1e9, -1.0); }
-  let s = (-b - sqrt(D)) / (2.0 * a);
-  let x = d0.x + run.x * s;
-  if (x >= xs.x && x <= xs.y) { return vec2f(s, 0.0); }
-  let xe = select(xs.x, xs.y, run.x < 0.0);
-  let se = (xe - d0.x) / run.x;
-  let e = vec2f(d0.y + run.y * se - c.x, se - c.y);
-  if (se > 0.0 && dot(e, e) < r * r) { return vec2f(se, 1.0); }
-  return vec2f(1e9, -1.0);
+// Where the look (from o, along D) first meets a split log lying from c along ax (a unit, flat or tilted) for half
+// metres each way, r thick: a block of five faces round its length (a flat underside, two sides, the split face and
+// the bark), cut square at its ends. (s, its face's normal) or s 1e9.
+fn logHit(o: vec3f, D: vec3f, c: vec3f, ax: vec3f, half: f32, r: f32) -> vec4f {
+  let side = normalize(cross(ax, vec3f(0.0, 1.0, 0.0)));
+  let up = cross(side, ax);
+  var s0 = 0.0;
+  var s1 = 1e9;
+  var nIn = vec3f(0.0);
+  for (var k = 0; k < 7; k++) {
+    var n = ax;
+    var d = half;
+    if (k == 0) { n = -up; d = 0.6 * r; }
+    if (k == 1) { n = -side; d = 0.85 * r; }
+    if (k == 2) { n = side; d = r; }
+    if (k == 3) { n = normalize(-0.6 * side + 0.8 * up); d = 0.7 * r; }
+    if (k == 4) { n = normalize(0.55 * side + 0.84 * up); d = 0.9 * r; }
+    if (k == 6) { n = -ax; }
+    let no = dot(n, o - c);
+    let nd = dot(n, D);
+    if (abs(nd) < 1e-5) { if (no > d) { return vec4f(1e9, 0.0, 0.0, 0.0); } continue; }
+    let sk = (d - no) / nd;
+    if (nd < 0.0) { if (sk > s0) { s0 = sk; nIn = n; } } else { s1 = min(s1, sk); }
+  }
+  if (s0 > s1 || s0 <= 0.0) { return vec4f(1e9, 0.0, 0.0, 0.0); }
+  return vec4f(s0, nIn);
 }
-// The same for a log lying back into the box (its axis at x c.x, y c.y; from s ss.x to ss.y): its near end is cut.
-fn logBack(d0: vec2f, run: vec2f, c: vec2f, r: f32, ss: vec2f) -> vec2f {
-  let o = d0 - c;
-  let a = dot(run, run);
-  let b = 2.0 * dot(o, run);
-  let k = dot(o, o) - r * r;
-  let D = b * b - 4.0 * a * k;
-  if (D < 0.0) { return vec2f(1e9, -1.0); }
-  let s = (-b - sqrt(D)) / (2.0 * a);
-  if (s >= ss.x && s <= ss.y) { return vec2f(s, 0.0); }
-  let e = d0 + run * ss.x - c;
-  if (dot(e, e) < r * r) { return vec2f(ss.x, 1.0); }
-  return vec2f(1e9, -1.0);
-}
+const LOG_A = vec3f(-0.42, BOX_BED + 0.05, 0.32);
+const LOG_A_AX = vec3f(1.0, 0.0, 0.0);
+const LOG_B = vec3f(-0.62, BOX_BED + 0.11, 0.55);
+const LOG_B_AX = vec3f(0.6, 0.15, -0.78);
 fn fireBox(d0: vec2f, run: vec2f, level: f32) -> Flame {
   var o: Flame;
   let lv = clamp(level, 0.0, 1.4);
   let t = g.sunDir.w;
   let mpp = g.camRight.w;
   let dr = draught();
+  let O = vec3f(d0, 0.0);
+  let D = vec3f(run, 1.0);
   // The first solid thing the look meets: the back wall, the left wall or the bed, then a log in front of those.
   var s = BOX_BACK;
   var what = 0;
-  if (run.x < 0.0) { let sl = (BOX_LEFT - d0.x) / run.x; if (sl < s) { s = sl; what = 1; } }
-  if (run.y < 0.0) { let sb = (BOX_BED - d0.y) / run.y; if (sb < s) { s = sb; what = 2; } }
-  var cut = 0.0;
-  // Three split logs: one across the front, one across the back, one laid over both, back into the fire.
-  let l0 = logAcross(d0, run, vec2f(BOX_BED + 0.08, 0.3), 0.1, vec2f(-1.0, 0.1));
-  if (l0.y >= 0.0 && l0.x < s) { s = l0.x; what = 3; cut = l0.y; }
-  let l1 = logAcross(d0, run, vec2f(BOX_BED + 0.09, 0.74), 0.11, vec2f(-1.12, -0.05));
-  if (l1.y >= 0.0 && l1.x < s) { s = l1.x; what = 4; cut = l1.y; }
-  let l2 = logBack(d0, run, vec2f(-0.62, BOX_BED + 0.25), 0.085, vec2f(0.2, 0.86));
-  if (l2.y >= 0.0 && l2.x < s) { s = l2.x; what = 5; cut = l2.y; }
-  // The tongues, front to back: each stands on a plane through its log, so the log hides its foot; the back ones
-  // small and dark red, the front ones bright and white at the foot. (x, y of the root; s; w; h; beat; heat.)
-  let flick = 0.9 + 0.1 * vnoise(vec2f(t * 1.3, 4.0));
-  let tall = 0.55 + 0.6 * lv;
-  let warm = (0.6 + 0.4 * min(lv, 1.0)) * (1.0 + 0.25 * dr.y);
-  for (var j = 0; j < 5; j++) {
-    var T = array<vec4f, 2>(vec4f(-0.4, BOX_BED + 0.12, 0.3, 0.16), vec4f(0.5, 0.9, 0.1, 1.1));
-    if (j == 1) { T = array<vec4f, 2>(vec4f(-0.8, BOX_BED + 0.12, 0.3, 0.11), vec4f(0.36, 2.3, 0.3, 1.0)); }
-    if (j == 2) { T = array<vec4f, 2>(vec4f(-0.62, BOX_BED + 0.3, 0.5, 0.17), vec4f(0.7, 4.1, 0.5, 0.9)); }
-    if (j == 3) { T = array<vec4f, 2>(vec4f(-1.0, BOX_BED + 0.15, 0.74, 0.14), vec4f(0.5, 6.7, 0.7, 0.65)); }
-    if (j == 4) { T = array<vec4f, 2>(vec4f(-0.35, BOX_BED + 0.16, 0.74, 0.15), vec4f(0.6, 8.9, 0.9, 0.6)); }
-    let ts = T[0].z;
-    if (ts >= s) { continue; }
-    let q = d0 + run * ts - T[0].xy;
-    let temp = tongue(q, T[0].w, T[1].x * tall, T[1].y) * T[1].w * warm;
-    let f = fireStep(temp);
-    if (f.col.a > 0.0) { return f; }
+  var N = vec3f(0.0, 0.0, -1.0);
+  if (run.x < 0.0) { let sl = (BOX_LEFT - d0.x) / run.x; if (sl < s) { s = sl; what = 1; N = vec3f(1.0, 0.0, 0.0); } }
+  if (run.y < 0.0) { let sb = (BOX_BED - d0.y) / run.y; if (sb < s) { s = sb; what = 2; N = vec3f(0.0, 1.0, 0.0); } }
+  // Two split logs, crossed: one across the front, one laid over it back into the fire.
+  let la = logHit(O, D, LOG_A, LOG_A_AX, 0.42, 0.085);
+  if (la.x < s) { s = la.x; what = 3; N = la.yzw; }
+  let lb = logHit(O, D, LOG_B, normalize(LOG_B_AX), 0.42, 0.08);
+  if (lb.x < s) { s = lb.x; what = 4; N = lb.yzw; }
+  // The fire: its body on a plane through the logs' crossing, and behind it a second, wider and darker, a little
+  // later on the same clock, so the two read as one fire with depth. Whatever is nearer hides it (the front log
+  // its foot).
+  let tall = (0.45 + 0.55 * min(lv, 1.0)) * (1.0 + 0.25 * dr.y);
+  let heat = clamp(0.55 + 0.45 * lv, 0.0, 1.0);
+  for (var j = 0; j < 2; j++) {
+    let fs = select(0.5, 0.7, j == 1);
+    if (fs >= s) { continue; }
+    let root = select(vec2f(-0.5, BOX_BED + 0.16), vec2f(-0.64, BOX_BED + 0.12), j == 1);
+    let q = d0 + run * fs - root;
+    let half = select(0.34, 0.4, j == 1);
+    let H = select(0.78, 0.84, j == 1) * tall;
+    let ph = select(0.0, 2.6, j == 1);
+    let v = fireShape(q, half, H, ph);
+    if (v <= 0.0) { continue; }
+    // The bands are the same fire again, smaller, on the same foot and the same licks: each a clean shape inside
+    // the last, the hottest low in the middle (fewer in the fire behind, and in a low fire).
+    var band = 0;
+    if (j == 0) {
+      if (fireShape(q, 0.8 * half, 0.8 * H, ph) > 0.0) { band = 1; }
+      if (band == 1 && fireShape(q, 0.55 * half, 0.5 * H, ph) > 0.0) { band = 2; }
+      if (band == 2 && heat > 0.7 && fireShape(q, 0.3 * half, 0.26 * H, ph) > 0.0) { band = 3; }
+    }
+    if (heat < 0.62) { band = min(band, 1); }
+    var c = FIRE_RED;
+    if (j == 1 && v < 0.2) { c = vec3f(0.702, 0.1961, 0.1137); }
+    if (band == 1) { c = FIRE_ORANGE; o.heat = 0.06; }
+    if (band == 2) { c = FIRE_YELLOW; o.heat = 0.3; }
+    if (band == 3) { c = FIRE_WHITE; o.heat = 0.8; }
+    o.col = vec4f(c, 1.0);
+    return o;
   }
-  // Sparks off the bed: each rises in its own column on a plane through the fire, one art pixel, cooling as it goes.
+  // Sparks off the fire: each rises in its own column on its plane, one art pixel, cooling as it goes.
   {
-    let q = d0 + run * 0.5 - BOX_CORE.xy;
+    let q = d0 + run * 0.5 - vec2f(-0.5, BOX_BED + 0.16);
     let cx = floor(q.x * 14.0);
     let h1 = hash11(cx * 7.3 + 1.0);
     let cyc = t * (0.45 + 0.5 * h1) + h1 * 9.0;
     let life = fract(cyc);
     let sx = (cx + 0.5) / 14.0 + 0.02 * sin(life * 9.0 + h1 * 30.0);
-    let sy = 0.25 + life * (0.3 + 0.55 * tall);
-    if (abs(sx + 0.05) < 0.3 && hash11(floor(cyc) * 3.1 + cx) > 0.7 - 0.3 * dr.x && abs(q.x - sx) < 0.75 * mpp && abs(q.y - sy) < 0.62 * mpp) {
-      var f = fireStep(0.7);
-      if (life > 0.35) { f = fireStep(0.45); }
-      if (life > 0.7) { f = fireStep(0.2); }
-      return f;
+    let sy = 0.5 * tall + life * (0.3 + 0.4 * tall);
+    if (abs(sx) < 0.25 && hash11(floor(cyc) * 3.1 + cx) > 0.72 - 0.3 * dr.x && abs(q.x - sx) < 0.75 * mpp && abs(q.y - sy) < 0.62 * mpp) {
+      o.col = vec4f(select(select(FIRE_YELLOW, FIRE_ORANGE, life > 0.35), FIRE_RED, life > 0.7), 1.0);
+      o.heat = select(0.0, 0.3, life < 0.35);
+      return o;
     }
   }
-  // What the look met, lit by the fire: in four flat steps, as the fire is now, darker the farther from its heart
-  // and darker in the box's corners, and softly unsteady with the flames (never a flash).
-  let P = vec3f(d0 + run * s, s);
-  var N = vec3f(0.0, 0.0, -1.0);
-  if (what == 1) { N = vec3f(1.0, 0.0, 0.0); }
-  if (what == 2) { N = vec3f(0.0, 1.0, 0.0); }
-  if (what == 3 || what == 4) { N = select(normalize(vec3f(0.0, P.y - select(BOX_BED + 0.08, BOX_BED + 0.09, what == 4), s - select(0.3, 0.74, what == 4))), vec3f(1.0, 0.0, 0.0), cut > 0.5); }
-  if (what == 5) { N = select(normalize(vec3f(P.x + 0.62, P.y - BOX_BED - 0.25, 0.0)), vec3f(0.0, 0.0, -1.0), cut > 0.5); }
-  let L = BOX_CORE + vec3f(0.0, 0.3, 0.0) - P;
+  // What the look met, in the fire's light: in flat steps, as the fire is now, brightest near it, darker in the
+  // box's corners, and softly unsteady with it (never a flash).
+  let P = O + D * s;
+  let L = BOX_CORE + vec3f(0.0, 0.25, 0.0) - P;
   let dl = length(L);
-  let face = 0.35 + 0.65 * max(dot(N, L / dl), 0.0);
-  // (How near the look's point is to where two of the box's faces meet: the face it is on is left out.)
+  let face = 0.4 + 0.6 * max(dot(N, L / dl), 0.0);
   let e3 = vec3f(P.x - BOX_LEFT, P.y - BOX_BED, BOX_BACK - P.z);
   var edge = min(e3.y, e3.z);
   if (what == 0) { edge = min(e3.x, e3.y); }
   if (what == 2) { edge = min(e3.x, e3.z); }
-  let corner = select(0.35 + 0.65 * smoothstep(0.0, 0.3, edge), 1.0, what > 2);
-  let light = lv * flick * face * corner / (1.0 + 1.8 * dl * dl);
-  let lit = floor(clamp(light * 4.5, 0.0, 1.0) * 4.0) / 4.0;
+  let corner = select(0.4 + 0.6 * smoothstep(0.0, 0.3, edge), 1.0, what > 2);
+  let flick = 0.92 + 0.08 * vnoise(vec2f(t * 1.3, 4.0));
+  let light = clamp(lv * 1.6, 0.0, 1.0) * flick * face * corner / (1.0 + 1.2 * dl * dl);
+  let lit = floor(clamp(light * 2.2, 0.0, 1.0) * 3.0 + 0.5) / 3.0;
   var c = vec3f(0.0);
   if (what < 2) {
-    // Firebrick, sooted black up high and in the corners: courses 7 cm high, bricks 21 cm, the joints a step darker
-    // where they are wide enough to see.
+    // Firebrick, its courses 7 cm high and bricks 21 cm, the joints a step darker where they are wide enough to see:
+    // warm orange near the fire, dark red farther, sooted black in the corners.
     let along = select(P.x, P.z, what == 1);
     let row = floor((P.y - BOX_BED) / 0.07);
     let bx = fract(along / 0.21 + 0.5 * fract(row * 0.5));
     let by = fract((P.y - BOX_BED) / 0.07);
     let joint = (step(bx, 0.06) + step(by, 0.14)) * step(mpp, 0.01);
-    let brick = mix(vec3f(0.14, 0.066, 0.055), vec3f(0.702, 0.1961, 0.1137), lit);
-    c = mix(brick, vec3f(0.8392, 0.251, 0.1098), step(0.99, lit)) * (1.0 - 0.3 * min(joint, 1.0));
+    c = vec3f(0.16, 0.07, 0.06);
+    if (lit > 0.2) { c = vec3f(0.478, 0.1216, 0.102); }
+    if (lit > 0.5) { c = FIRE_RED; }
+    if (lit > 0.8) { c = FIRE_ORANGE; }
+    c *= 1.0 - 0.25 * min(joint, 1.0);
   } else if (what == 2) {
-    // The bed: coals between the grate's bars, hottest under the fire, each lump on its own slow beat (they flare a
-    // little in a gust); grey ash where the bed is cool, the bars dark iron.
+    // The bed: coals between the grate's bars, glowing under the fire (each lump on its own slow beat, flaring a
+    // little in a gust), grey ash where it is cool, the bars dark iron.
     let q = vec2f(P.x, P.z);
-    let lump = vnoise(q * 17.0 + 3.0);
-    let cell = floor(q * 8.0);
-    let beat = 0.5 + 0.5 * sin(t * (0.5 + 0.8 * hash21(cell)) + hash21(cell + 7.0) * 6.28);
-    let near = 1.0 - clamp(length((q - BOX_CORE.xz) * vec2f(1.0, 1.3)) / 0.65, 0.0, 1.0);
-    let coal = lump * near * (0.55 + 0.45 * beat) * (0.4 + 0.6 * min(lv, 1.0)) * (1.0 + 0.5 * dr.x);
-    let bar = step(abs(fract(P.x / 0.13) - 0.5), 0.12) * step(P.z, 0.62);
-    c = mix(vec3f(0.11, 0.075, 0.075), vec3f(0.36, 0.14, 0.09), lit);
-    if (near < 0.35 && vnoise(q * 31.0) > 0.55) { c = mix(vec3f(0.24, 0.22, 0.22), vec3f(0.5, 0.4, 0.34), lit); }
-    let f = fireStep(coal * 1.15);
-    if (coal > 0.12) { c = f.col.rgb; o.heat = f.heat * 0.5; }
-    if (bar > 0.5) { c = mix(vec3f(0.07, 0.05, 0.06), vec3f(0.3, 0.12, 0.08), lit); o.heat = 0.0; }
+    let lump = vnoise(q * 15.0 + 3.0);
+    let cell = floor(q * 7.0);
+    let beat = 0.5 + 0.5 * sin(t * (0.5 + 0.7 * hash21(cell)) + hash21(cell + 7.0) * 6.28);
+    let near = 1.0 - clamp(length((q - BOX_CORE.xz) * vec2f(1.0, 1.3)) / 0.7, 0.0, 1.0);
+    let coal = lump * near * (0.6 + 0.4 * beat) * (0.4 + 0.6 * min(lv, 1.0)) * (1.0 + 0.4 * dr.x);
+    c = select(vec3f(0.11, 0.075, 0.075), vec3f(0.36, 0.14, 0.09), lit > 0.5);
+    if (near < 0.3 && vnoise(q * 31.0) > 0.55) { c = select(vec3f(0.24, 0.22, 0.22), vec3f(0.45, 0.36, 0.31), lit > 0.5); }
+    if (coal > 0.12) { c = FIRE_RED; }
+    if (coal > 0.28) { c = FIRE_ORANGE; o.heat = 0.06; }
+    if (coal > 0.45) { c = FIRE_YELLOW; o.heat = 0.25; }
+    if (step(abs(fract(P.x / 0.13) - 0.5), 0.12) * step(P.z, 0.62) > 0.5) { c = select(vec3f(0.07, 0.05, 0.06), vec3f(0.3, 0.12, 0.08), lit > 0.5); o.heat = 0.0; }
   } else {
-    // The logs: charred black bark lit orange on the side to the fire, its checks glowing where they face the heat
-    // or the coals, each on its own slow beat; the cut ends pale wood ringed with char.
-    var along = P.x;
-    var ang = atan2(P.y - BOX_BED, P.z);
-    if (what == 5) { along = P.z; ang = atan2(P.y - BOX_BED, P.x); }
-    c = mix(vec3f(0.086, 0.063, 0.063), vec3f(0.48, 0.19, 0.1), lit);
-    if (cut > 0.5) {
-      var e = length(vec2f(P.y - select(BOX_BED + 0.08, BOX_BED + 0.09, what == 4), P.z - select(0.3, 0.74, what == 4)));
-      var r = select(0.1, 0.11, what == 4);
-      if (what == 5) { e = length(vec2f(P.x + 0.62, P.y - BOX_BED - 0.25)); r = 0.085; }
-      let ring = e / r;
-      c = mix(vec3f(0.2, 0.12, 0.09), vec3f(0.5, 0.3, 0.17), lit);
-      if (fract(ring * 2.0) < 0.25) { c *= 0.75; }
-      if (ring > 0.8) { c = mix(vec3f(0.086, 0.063, 0.063), vec3f(0.48, 0.19, 0.1), lit); }
-    } else {
-      let ck = vnoise(vec2f(along * 13.0 + f32(what) * 5.0, ang * 2.5));
-      let glow = (0.5 + 0.5 * sin(t * 0.9 + along * 7.0 + f32(what))) * clamp(light * 2.5 + max(-N.y, 0.0) * lv, 0.0, 1.0);
-      if (abs(ck - 0.5) < 0.04) {
-        let f = fireStep(0.15 + 0.4 * glow);
-        c = select(vec3f(0.05, 0.035, 0.04), f.col.rgb, f.col.a > 0.0);
-        o.heat = f.heat * 0.5;
-      }
-    }
+    // The logs: charred black, the faces to the fire dark red; burning orange along their undersides on the coals,
+    // and along the cracks across them on the side to the fire, each crack on its own slow beat.
+    let ax = select(LOG_A_AX, normalize(LOG_B_AX), what == 4);
+    let a = dot(P - select(LOG_A, LOG_B, what == 4), ax);
+    c = vec3f(0.075, 0.055, 0.06);
+    if (lit > 0.8) { c = vec3f(0.26, 0.09, 0.075); }
+    let under = (1.0 - smoothstep(0.03, 0.07, P.y - BOX_BED)) * step(N.y, 0.3);
+    let crack = step(abs(fract(a * 4.5 + f32(what) * 0.37) - 0.5), 0.035) * step(0.25, dot(N, L / dl));
+    let glow = max(under * (0.7 + 0.3 * sin(t * 0.8 + a * 5.0)), crack * (0.5 + 0.5 * sin(t * 0.9 + floor(a * 4.5) * 2.0))) * clamp(lv * 2.0, 0.0, 1.0);
+    if (glow > 0.3) { c = FIRE_RED; }
+    if (glow > 0.65) { c = FIRE_ORANGE; o.heat = 0.06; }
   }
   o.col = vec4f(c, 1.0);
   return o;
@@ -1116,13 +1245,15 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
     alb *= 1.0 - 0.16 * line * (0.4 + 0.6 * vnoise(vec2f(i.uv.x * 5.0, floor(gy)))) - 0.12 * (streak - 0.5);
   } else if (mat == 7u) {
     let s = vnoise(i.wpos.xz * 9.0) * 0.6 + vnoise(i.wpos.xz * 31.0) * 0.4;
-    alb *= 0.9 + 0.2 * s;
+    alb = printed(alb * (0.9 + 0.2 * s), printsAt(i.wpos.xz));
   } else if (mat == 8u) {
     let s = vnoise(i.lpos.xz * 23.0 + i.lpos.y * 17.0);
     let pit = smoothstep(0.72, 0.8, vnoise(i.lpos.xy * 61.0 + i.lpos.z * 43.0));
     alb *= 0.9 + 0.18 * s - 0.14 * pit;
     let moss = smoothstep(0.35, 0.8, n.y) * smoothstep(0.38, 0.62, vnoise(i.wpos.xz * 3.1 + i.wpos.y * 2.0) + f32(i.aux.z) / 255.0 - 0.3);
     alb = mix(alb, toLinear(vec3f(0.42, 0.5, 0.27)) * (0.8 + 0.4 * vnoise(i.wpos.xz * 40.0)), moss * 0.85);
+    // (The slabs' tops take a print in their dust, or a wet one after rain.)
+    if (n.y > 0.8 && abs(i.wpos.y - ${f(FLOOR)}) < 0.06) { alb = printed(alb, printsAt(i.wpos.xz)); }
   } else if (mat == 6u) {
     // The cut side of the slice: turf, dark soil, then rock in uneven bands with a few stones showing.
     let depth = i.uv.y;
@@ -1502,7 +1633,7 @@ struct POut {
   o.nrm = p.nrm;
   // The wind seen in the grass and the crowns: where a gust is, they turn over and show their pale side, a band of
   // light that runs across the clearing with the front (the grass first, the crowns a beat after).
-  o.col = vec4f(i2.rgb * (1.0 + 0.5 * p.sheen) + vec3f(0.11, 0.12, 0.07) * p.sheen, i1.w);
+  o.col = vec4f(p.col * (1.0 + 0.5 * p.sheen) + vec3f(0.11, 0.12, 0.07) * p.sheen, i1.w);
   o.tip = p.tip;
   o.load = p.load;
   o.clip = clipOf(p.pos);
