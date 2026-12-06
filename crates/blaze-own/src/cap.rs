@@ -26,21 +26,33 @@ use core::alloc::{Allocator, Layout};
 use core::{
     any::type_name,
     borrow::{Borrow, BorrowMut},
+    cell::Cell,
     cmp::Ordering,
     hash::{Hash, Hasher},
+    iter::FusedIterator,
     marker::PhantomData,
-    mem::{DropGuard, size_of},
-    ops::{Deref, DerefMut, Index, IndexMut},
+    mem::{self, DropGuard, ManuallyDrop, align_of, size_of},
+    ops::{Deref, DerefMut, Index, IndexMut, RangeBounds},
     ptr::{self, NonNull},
-    slice::SliceIndex,
+    slice::{self, SliceIndex},
     str,
+    sync::atomic::{
+        self, AtomicBool, AtomicPtr, AtomicU32, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
 use crate::{
-    Alloc, Arena, Bump, DropWith, LenIdx,
-    error::{AllocFailure, fail_in},
+    Alloc, Arena, Bump, DropWith, Heap4Plant, LenIdx, Pack,
+    btree::{self, RawBTree},
+    error::{AllocFailure, MOST_COUNT, abort_count_overflow, fail, fail_in},
     frame_vec::{PtrRepr, RawParts},
-    vec::Refused,
+    packed,
+    planted::{NoPlant, Planted},
+    segs,
+    soa::{CloneColumns, ColumnAt, Columns, Iter as SoaIter},
+    unmanaged_soa::RawSoa,
+    vec::{Refused, out_of_bounds},
 };
 
 /// Panic-safe backing-block deallocation guard for parametric element teardown.
@@ -1457,6 +1469,3462 @@ impl<T> DerefMut for Box<T> {
     }
 }
 
+// =================================================================================================
+// RawBuf<T> — zero-stored-allocator uninitialized buffer (16 B on 64-bit)
+// =================================================================================================
+
+#[inline(always)]
+const fn raw_min_non_zero_cap<T>() -> usize {
+    if size_of::<T>() == 1 {
+        8
+    } else if size_of::<T>() <= 1024 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Zero-stored-allocator uninitialized buffer of `T` (`2 * size_of::<usize>()` = 16 B on 64-bit).
+///
+/// Frees the backing block only (drops no `T` values): the owning container tracks initialized
+/// slots. Replaces [`crate::RawBuf<T, A>`].
+#[blaze::linear]
+pub struct RawBuf<T> {
+    ptr: NonNull<T>,
+    cap: usize,
+    _owns: PhantomData<T>,
+}
+
+const _: () = assert!(size_of::<RawBuf<u64>>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Option<RawBuf<u64>>>() == 2 * size_of::<usize>());
+
+// SAFETY: `RawBuf` uniquely owns its backing allocation and stores no allocator handle.
+unsafe impl<T: Send> Send for RawBuf<T> {}
+// SAFETY: `&RawBuf` exposes only raw pointers that owners borrow as `&T`.
+unsafe impl<T: Sync> Sync for RawBuf<T> {}
+
+impl<T> RawBuf<T> {
+    /// Empty buffer with zero allocations (`capacity() == usize::MAX` for ZSTs).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            cap: if size_of::<T>() == 0 { usize::MAX } else { 0 },
+            _owns: PhantomData,
+        }
+    }
+
+    /// Allocates room for at least `capacity` uninitialized `T` values from `using alloc: Alloc<'_>`.
+    #[inline]
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut buf = Self::new();
+        if let Err(err) = buf.try_reserve_exact(0, capacity) {
+            buf.free();
+            return Err(err);
+        }
+        Ok(buf)
+    }
+
+    /// [`Self::try_with_capacity`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_with_capacity(capacity) {
+            Ok(buf) => buf,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    /// Reconstructs a `RawBuf` from raw parts previously returned by [`Self::into_raw_parts`].
+    ///
+    /// # Safety
+    /// `ptr` and `cap` must come from [`Self::into_raw_parts`] (or `cap == 0` with aligned
+    /// dangling `ptr`) under the matching allocator.
+    #[inline]
+    pub const unsafe fn from_raw_parts(ptr: NonNull<T>, cap: usize) -> Self {
+        Self {
+            ptr,
+            cap: if size_of::<T>() == 0 { usize::MAX } else { cap },
+            _owns: PhantomData,
+        }
+    }
+
+    /// Decomposes the buffer into `(ptr, cap)` without freeing.
+    #[inline]
+    #[blaze::consumes]
+    pub fn into_raw_parts(self) -> (NonNull<T>, usize) {
+        let Self { ptr, cap, _owns } = self;
+        (ptr, cap)
+    }
+
+    #[inline(always)]
+    pub const fn ptr(&self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+
+    #[inline(always)]
+    pub const fn non_null(&self) -> NonNull<T> {
+        self.ptr
+    }
+
+    #[inline(always)]
+    pub const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline(always)]
+    pub const fn needs_to_grow(&self, len: usize, additional: usize) -> bool {
+        additional > self.cap.wrapping_sub(len)
+    }
+
+    #[inline]
+    fn current_layout(&self) -> Option<Layout> {
+        if size_of::<T>() == 0 || self.cap == 0 {
+            return None;
+        }
+        // SAFETY: `self.cap` succeeded `Layout::array::<T>` when allocated.
+        Some(unsafe { Layout::array::<T>(self.cap).unwrap_unchecked() })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_to(&mut self, cap: usize, overflow: AllocFailure) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        debug_assert!(size_of::<T>() != 0 && cap > self.cap);
+        let Ok(layout) = Layout::array::<T>(cap) else {
+            return Err(overflow);
+        };
+        let refused = AllocFailure::Refused { what: type_name::<T>(), layout };
+        let block = match self.current_layout() {
+            None => alloc.allocate(layout),
+            // SAFETY: `self.ptr` was allocated in `alloc` with `old`; `layout` is larger with same align.
+            Some(old) => unsafe { alloc.grow(self.ptr.cast(), old, layout) },
+        };
+        let block = block.map_err(|_| refused)?;
+        self.ptr = block.cast();
+        self.cap = cap;
+        Ok(())
+    }
+
+    /// Reserves room for at least `additional` more elements past `len` (amortized doubling).
+    #[inline]
+    pub fn try_reserve(&mut self, len: usize, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        if !self.needs_to_grow(len, additional) {
+            return Ok(());
+        }
+        let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
+        let Some(required) = len.checked_add(additional) else {
+            return Err(overflow);
+        };
+        let target = required.max(self.cap.saturating_mul(2)).max(raw_min_non_zero_cap::<T>());
+        self.grow_to(target, overflow)
+    }
+
+    /// [`Self::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn reserve(&mut self, len: usize, additional: usize) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_reserve(len, additional) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Reserves room for at least `additional` more elements past `len` without doubling.
+    #[inline]
+    pub fn try_reserve_exact(&mut self, len: usize, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        if !self.needs_to_grow(len, additional) {
+            return Ok(());
+        }
+        let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
+        let Some(required) = len.checked_add(additional) else {
+            return Err(overflow);
+        };
+        self.grow_to(required, overflow)
+    }
+
+    /// [`Self::try_reserve_exact`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn reserve_exact(&mut self, len: usize, additional: usize) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_reserve_exact(len, additional) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Shrinks the buffer to `cap` elements (`0` frees the backing block).
+    pub fn try_shrink_to(&mut self, cap: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let Some(old) = self.current_layout() else {
+            return Ok(());
+        };
+        if cap >= self.cap {
+            return Ok(());
+        }
+        if cap == 0 {
+            // SAFETY: `self.ptr` was allocated in `alloc` with `old`.
+            unsafe { alloc.deallocate(self.ptr.cast(), old) };
+            self.ptr = NonNull::dangling();
+            self.cap = 0;
+            return Ok(());
+        }
+        // SAFETY: `cap < self.cap`, whose array layout already succeeded.
+        let layout = unsafe { Layout::array::<T>(cap).unwrap_unchecked() };
+        // SAFETY: `self.ptr` was allocated in `alloc` with `old` and `layout.size() < old.size()`.
+        let block = unsafe { alloc.shrink(self.ptr.cast(), old, layout) }
+            .map_err(|_| AllocFailure::Refused { what: type_name::<T>(), layout })?;
+        self.ptr = block.cast();
+        self.cap = cap;
+        Ok(())
+    }
+
+    /// [`Self::try_shrink_to`], panicking with [`AllocFailure`] on failure.
+    #[inline]
+    #[track_caller]
+    pub fn shrink_to(&mut self, cap: usize) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_shrink_to(cap) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Deallocates the backing block via `using alloc: Alloc<'_>` without dropping any `T`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { ptr, cap, _owns } = self;
+        if size_of::<T>() > 0 && cap > 0 {
+            // SAFETY: `cap` elements were allocated with `Layout::array::<T>(cap)` in `alloc`.
+            let layout = unsafe { Layout::array::<T>(cap).unwrap_unchecked() };
+            // SAFETY: `ptr` was allocated by `alloc` with `layout`, freed once.
+            unsafe { alloc.deallocate(ptr.cast(), layout) };
+        }
+    }
+
+    /// Consumes the buffer without deallocating (0 instructions for O(1) bump arenas).
+    #[inline(always)]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { .. } = self;
+    }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for RawBuf<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { ptr, cap, _owns } = self;
+        if size_of::<T>() > 0 && cap > 0 {
+            // SAFETY: `cap` elements were allocated with `Layout::array::<T>(cap)` in `cx`.
+            let layout = unsafe { Layout::array::<T>(cap).unwrap_unchecked() };
+            // SAFETY: `ptr` was allocated by `cx` with `layout`, freed once.
+            unsafe { cx.deallocate(ptr.cast(), layout) };
+        }
+    }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for RawBuf<T> {
+    #[inline(always)]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { .. } = self;
+    }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for RawBuf<T> {
+    #[inline(always)]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { .. } = self;
+    }
+}
+
+// =================================================================================================
+// Soa<C> — zero-stored-allocator struct-of-arrays vector (16 B on 64-bit)
+// =================================================================================================
+
+/// Zero-stored-allocator capability-threaded struct-of-arrays vector (**16 B** on 64-bit,
+/// `Option<Soa<C>>` = **16 B**).
+///
+/// Delegates 100% of alignment-sorted single-slab layout, growth, and drop math to
+/// [`crate::unmanaged_soa::RawSoa`] (Rule 30: one concept, one home). Replaces `Soa<C, A>`,
+/// `FrameSoa`, and `UnmanagedSoa`.
+#[blaze::linear]
+pub struct Soa<C: Columns> {
+    raw: RawSoa<C>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Soa<(u64, u32, u8)>>() == 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Option<Soa<(u64, u32, u8)>>>() == 16);
+
+// SAFETY: `Soa` uniquely owns its initialized column rows and stores no allocator handle.
+unsafe impl<C: Columns + Send> Send for Soa<C> {}
+// SAFETY: `&Soa` exposes only shared column references.
+unsafe impl<C: Columns + Sync> Sync for Soa<C> {}
+
+impl<C: Columns> Soa<C> {
+    /// Creates an empty `Soa` with zero allocations (requires no `Alloc` capability).
+    #[inline]
+    pub const fn new() -> Self {
+        Self { raw: RawSoa::new() }
+    }
+
+    /// Creates an empty `Soa` with room for at least `capacity` rows in `using alloc: Alloc<'_>`.
+    #[inline]
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut soa = Self::new();
+        if let Err(err) = soa.try_reserve_exact(capacity) {
+            soa.free();
+            return Err(err);
+        }
+        Ok(soa)
+    }
+
+    /// [`Self::try_with_capacity`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_with_capacity(capacity) {
+            Ok(soa) => soa,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    /// Creates an `Soa` holding `len` copies of `row`, filling one contiguous column at a time.
+    pub fn try_from_elem(row: C, len: usize) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        C: Copy,
+    {
+        let mut soa = Self::try_with_capacity(len)?;
+        if len != 0 {
+            let cols = soa.raw.cols();
+            // SAFETY: `try_with_capacity(len)` ensured `cap >= len`; `C: Copy` cannot panic.
+            unsafe { C::fill(row, cols, 0, len) };
+            soa.raw.len = len as u32;
+        }
+        Ok(soa)
+    }
+
+    /// [`Self::try_from_elem`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn from_elem(row: C, len: usize) -> Self
+    using alloc: Alloc<'_>
+    where
+        C: Copy,
+    {
+        match Self::try_from_elem(row, len) {
+            Ok(soa) => soa,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.raw.capacity()
+    }
+
+    /// Reserves room for at least `additional` more rows (amortized doubling).
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        if !self.raw.needs_to_grow(additional) {
+            return Ok(());
+        }
+        // SAFETY: `using alloc` matches `self`'s owning allocator.
+        unsafe { self.raw.try_grow_in(&alloc, additional, false) }
+    }
+
+    /// [`Self::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn reserve(&mut self, additional: usize) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_reserve(additional) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Reserves room for at least `additional` more rows without exponential over-allocation.
+    #[inline]
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        if !self.raw.needs_to_grow(additional) {
+            return Ok(());
+        }
+        // SAFETY: `using alloc` matches `self`'s owning allocator.
+        unsafe { self.raw.try_grow_in(&alloc, additional, true) }
+    }
+
+    /// [`Self::try_reserve_exact`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn reserve_exact(&mut self, additional: usize) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_reserve_exact(additional) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Appends `row`, returning `Err(Refused { value, why })` if growing fails.
+    #[inline]
+    pub fn try_push(&mut self, row: C) -> Result<(), Refused<C>> using alloc: Alloc<'_> {
+        if self.raw.len == self.raw.cap {
+            // SAFETY: `using alloc` matches `self`'s owning allocator.
+            if let Err(why) = unsafe { self.raw.try_grow_in(&alloc, 1, false) } {
+                return Err(Refused { value: row, why });
+            }
+        }
+        // SAFETY: `self.raw.len < self.raw.cap`.
+        unsafe { self.raw.push_unchecked(row) };
+        Ok(())
+    }
+
+    /// Appends `row`, panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn push(&mut self, row: C) using alloc: Alloc<'_> {
+        if let Err(refused) = self.try_push(row) {
+            fail_in(refused.why, &alloc);
+        }
+    }
+
+    /// Inserts `row` at `index`, shifting subsequent rows right by one.
+    #[track_caller]
+    pub fn try_insert_shift(&mut self, index: usize, row: C) -> Result<(), Refused<C>>
+    using alloc: Alloc<'_>
+    {
+        if index > self.raw.len() {
+            out_of_bounds("cap::Soa::insert_shift", index, self.raw.len());
+        }
+        if self.raw.len == self.raw.cap {
+            // SAFETY: `using alloc` matches `self`'s owning allocator.
+            if let Err(why) = unsafe { self.raw.try_grow_in(&alloc, 1, false) } {
+                return Err(Refused { value: row, why });
+            }
+        }
+        // SAFETY: `index <= len < cap`.
+        unsafe { self.raw.insert_shift_unchecked(index, row) };
+        Ok(())
+    }
+
+    /// [`Self::try_insert_shift`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn insert_shift(&mut self, index: usize, row: C) using alloc: Alloc<'_> {
+        if let Err(refused) = self.try_insert_shift(index, row) {
+            fail_in(refused.why, &alloc);
+        }
+    }
+
+    /// Shrinks the slab to at most `max(min_cap, self.len())` rows.
+    #[inline]
+    pub fn try_shrink_to(&mut self, min_cap: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        // SAFETY: `using alloc` matches `self`'s owning allocator.
+        unsafe { self.raw.try_shrink_to_in(&alloc, min_cap) }
+    }
+
+    /// [`Self::try_shrink_to`], panicking on allocation failure.
+    #[inline]
+    #[track_caller]
+    pub fn shrink_to(&mut self, min_cap: usize) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_shrink_to(min_cap) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Shrinks the slab to fit `self.len()`.
+    #[inline]
+    #[track_caller]
+    pub fn shrink_to_fit(&mut self) using alloc: Alloc<'_> {
+        self.shrink_to(0);
+    }
+
+    /// Clones `self` into a fresh `Soa` backed by `using alloc: Alloc<'_>`.
+    pub fn try_clone_in(&self) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        C: CloneColumns,
+    {
+        let mut raw = RawSoa::<C>::new();
+        if raw.needs_to_grow(self.len()) {
+            // SAFETY: `raw` is empty (no prior slab).
+            unsafe { raw.try_grow_in(&alloc, self.len(), true)? };
+        }
+        let mut guard = DropGuard::new(raw, |r| {
+            // SAFETY: `r` was allocated in `alloc` above.
+            unsafe { r.free_in(&alloc) };
+        });
+        // SAFETY: `guard` is empty with `capacity >= self.len()`.
+        unsafe { guard.clone_rows_from(&self.raw) };
+        Ok(Self { raw: DropGuard::dismiss(guard) })
+    }
+
+    /// [`Self::try_clone_in`], panicking with [`AllocFailure`] on failure.
+    #[inline]
+    #[track_caller]
+    pub fn clone_in(&self) -> Self
+    using alloc: Alloc<'_>
+    where
+        C: CloneColumns,
+    {
+        match self.try_clone_in() {
+            Ok(copy) => copy,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<C> {
+        self.raw.pop()
+    }
+
+    #[inline]
+    pub fn get(&self, row: usize) -> Option<C::Ref<'_>> {
+        self.raw.get(row)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, row: usize) -> Option<C::Mut<'_>> {
+        self.raw.get_mut(row)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn replace(&mut self, row: usize, new: C) -> C {
+        self.raw.replace(row, new)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn set(&mut self, row: usize, new: C) {
+        self.raw.set(row, new)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn remove_swap(&mut self, row: usize) -> C {
+        self.raw.remove_swap(row)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn remove_shift(&mut self, row: usize) -> C {
+        self.raw.remove_shift(row)
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        self.raw.truncate(new_len)
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.raw.truncate(0)
+    }
+
+    #[inline]
+    pub fn column<const I: usize>(&self) -> &[<C as ColumnAt<I>>::T]
+    where
+        C: ColumnAt<I>,
+    {
+        self.raw.column::<I>()
+    }
+
+    #[inline]
+    pub fn column_mut<const I: usize>(&mut self) -> &mut [<C as ColumnAt<I>>::T]
+    where
+        C: ColumnAt<I>,
+    {
+        self.raw.column_mut::<I>()
+    }
+
+    #[inline]
+    pub fn columns(&self) -> C::Slices<'_> {
+        self.raw.columns()
+    }
+
+    #[inline]
+    pub fn columns_mut(&mut self) -> C::SlicesMut<'_> {
+        self.raw.columns_mut()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> SoaIter<'_, C> {
+        self.raw.iter()
+    }
+
+    #[inline]
+    pub fn retain_with_flags(&mut self, kept: &[bool]) {
+        self.raw.retain_with_flags(kept)
+    }
+
+    /// Drops all live rows and deallocates the single slab via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { raw } = self;
+        // SAFETY: `raw` was allocated by `alloc` and `self` is consumed once.
+        unsafe { raw.free_in(&alloc) };
+    }
+
+    /// Drops live rows without deallocating the slab (0 instructions when `!needs_drop::<C>()`).
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { mut raw } = self;
+        if mem::needs_drop::<C>() {
+            // SAFETY: rows `0..raw.len` hold initialized values owned by `self`.
+            unsafe { raw.drop_elements() };
+        }
+    }
+}
+
+impl<'a, C: Columns> DropWith<Alloc<'a>> for Soa<C> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { raw } = self;
+        // SAFETY: `raw` was allocated in `cx` and `self` is consumed once.
+        unsafe { raw.free_in(&cx) };
+    }
+}
+
+impl<'a, C: Columns> DropWith<Bump<'a>> for Soa<C> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { mut raw } = self;
+        if mem::needs_drop::<C>() {
+            // SAFETY: rows `0..raw.len` hold initialized values owned by `self`.
+            unsafe { raw.drop_elements() };
+        }
+    }
+}
+
+impl<'a, C: Columns> DropWith<Arena<'a>> for Soa<C> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { mut raw } = self;
+        if mem::needs_drop::<C>() {
+            // SAFETY: rows `0..raw.len` hold initialized values owned by `self`.
+            unsafe { raw.drop_elements() };
+        }
+    }
+}
+
+// =================================================================================================
+// VecDeque<T> — zero-stored-allocator power-of-two ring buffer (24 B on 64-bit)
+// =================================================================================================
+
+const DEQUE_MAX_CAP: u32 = 1 << 31;
+const DEQUE_MIN_CAP: u32 = 4;
+
+/// Zero-stored-allocator capability-threaded ring buffer (**24 B** on 64-bit, `Option<Self>` =
+/// **24 B**). Replaces `VecDeque<T, A>`, `ADeque`, and `FrameDeque`.
+#[blaze::linear]
+pub struct VecDeque<T> {
+    ptr: NonNull<T>,
+    head: u32,
+    len: u32,
+    cap: u32,
+    _owns: PhantomData<T>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<VecDeque<u64>>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Option<VecDeque<u64>>>() == 24);
+
+// SAFETY: `VecDeque` uniquely owns its initialized elements and stores no allocator handle.
+unsafe impl<T: Send> Send for VecDeque<T> {}
+// SAFETY: `&VecDeque` exposes only `&T`.
+unsafe impl<T: Sync> Sync for VecDeque<T> {}
+
+/// Drops `len` elements starting at `head` in a power-of-two ring of `cap` slots.
+///
+/// # Safety
+/// Slots `(head + i) & (cap - 1)` for `i < len` hold initialized `T` values owned by caller.
+#[inline]
+unsafe fn drop_ring_elements<T>(ptr: NonNull<T>, head: u32, len: u32, cap: u32) {
+    if !mem::needs_drop::<T>() || len == 0 {
+        return;
+    }
+    let first_len = (cap - head).min(len) as usize;
+    let second_len = (len as usize) - first_len;
+    let second_guard = DropGuard::new(second_len, |n| {
+        if n > 0 {
+            // SAFETY: slots `0..n` hold initialized tail elements of the wrapped ring.
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), n)) };
+        }
+    });
+    // SAFETY: slots `head..head + first_len` hold initialized front elements of the ring.
+    unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr().add(head as usize), first_len)) };
+    drop(second_guard);
+}
+
+/// Drops all elements and frees the ring's backing block in `alloc` (panic-safe).
+///
+/// # Safety
+/// Same as [`drop_ring_elements`], and when `size_of::<T>() > 0 && cap > 0`, `ptr` was allocated
+/// in `alloc` with `Layout::array::<T>(cap as usize)`.
+#[inline]
+unsafe fn free_ring_parts<T>(ptr: NonNull<T>, head: u32, len: u32, cap: u32, alloc: &Alloc<'_>) {
+    let layout = if size_of::<T>() > 0 && cap > 0 {
+        // SAFETY: `cap` succeeded `Layout::array::<T>` when allocated.
+        Some(unsafe { Layout::array::<T>(cap as usize).unwrap_unchecked() })
+    } else {
+        None
+    };
+    let _dealloc = DropGuard::new(layout, |layout| {
+        if let Some(layout) = layout {
+            // SAFETY: `ptr` was allocated in `alloc` with `layout`, freed once.
+            unsafe { alloc.deallocate(ptr.cast(), layout) };
+        }
+    });
+    // SAFETY: caller's contract.
+    unsafe { drop_ring_elements(ptr, head, len, cap) };
+}
+
+impl<T> VecDeque<T> {
+    /// Creates an empty ring buffer with zero allocations (requires no `Alloc` capability).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            head: 0,
+            len: 0,
+            cap: if size_of::<T>() == 0 { DEQUE_MAX_CAP } else { 0 },
+            _owns: PhantomData,
+        }
+    }
+
+    /// Creates an empty ring with room for at least `capacity` elements in `using alloc: Alloc<'_>`.
+    #[inline]
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut q = Self::new();
+        if let Err(err) = q.try_reserve(capacity) {
+            q.free();
+            return Err(err);
+        }
+        Ok(q)
+    }
+
+    /// [`Self::try_with_capacity`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_with_capacity(capacity) {
+            Ok(q) => q,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub const fn capacity(&self) -> usize {
+        self.cap as usize
+    }
+
+    #[inline(always)]
+    fn slot(&self, i: u32) -> *mut T {
+        let at = self.head.wrapping_add(i) & self.cap.wrapping_sub(1);
+        // SAFETY: `at < cap`, inside the ring's backing buffer (or dangling for ZST).
+        unsafe { self.ptr.as_ptr().add(at as usize) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_grow_to(&mut self, wanted: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let overflow = AllocFailure::CapacityOverflow {
+            what: type_name::<T>(),
+            len: self.len(),
+            additional: wanted.saturating_sub(self.len()),
+        };
+        if wanted > DEQUE_MAX_CAP as usize || size_of::<T>() == 0 {
+            return Err(overflow);
+        }
+        let new_cap = (wanted as u32).max(DEQUE_MIN_CAP).next_power_of_two();
+        let layout = Layout::array::<T>(new_cap as usize).map_err(|_| overflow)?;
+        let refused = AllocFailure::Refused { what: type_name::<T>(), layout };
+        let block = alloc.allocate(layout).map_err(|_| refused)?;
+        let fresh: NonNull<T> = block.cast();
+        let len = self.len as usize;
+        if len > 0 {
+            let first = (self.cap - self.head).min(self.len) as usize;
+            let head = self.head as usize;
+            // SAFETY: front segment `head..head + first` and wrapped segment `0..len - first`
+            // hold all `len` initialized values; `fresh` is disjoint with room for `new_cap >= len`.
+            unsafe {
+                ptr::copy_nonoverlapping(self.ptr.as_ptr().add(head), fresh.as_ptr(), first);
+                ptr::copy_nonoverlapping(self.ptr.as_ptr(), fresh.as_ptr().add(first), len - first);
+            }
+        }
+        let old_ptr = self.ptr;
+        let old_cap = self.cap;
+        self.ptr = fresh;
+        self.head = 0;
+        self.cap = new_cap;
+        if old_cap > 0 {
+            // SAFETY: `old_cap` succeeded `Layout::array::<T>` when `old_ptr` was allocated.
+            let old_layout = unsafe { Layout::array::<T>(old_cap as usize).unwrap_unchecked() };
+            // SAFETY: all elements moved into `fresh`; `old_ptr` was allocated in `alloc`.
+            unsafe { alloc.deallocate(old_ptr.cast(), old_layout) };
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn try_room(&mut self) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        if self.len < self.cap {
+            return Ok(());
+        }
+        self.try_grow_to(self.len() + 1)
+    }
+
+    /// Reserves room for at least `additional` more elements.
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let wanted = self.len().checked_add(additional).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(),
+            len: self.len(),
+            additional,
+        })?;
+        if wanted <= self.capacity() {
+            return Ok(());
+        }
+        self.try_grow_to(wanted)
+    }
+
+    /// [`Self::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn reserve(&mut self, additional: usize) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_reserve(additional) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Appends `value` to the back; returns `Err(Refused { value, why })` on failure.
+    #[inline]
+    pub fn try_push_back(&mut self, value: T) -> Result<(), Refused<T>> using alloc: Alloc<'_> {
+        if let Err(why) = self.try_room() {
+            return Err(Refused { value, why });
+        }
+        // SAFETY: `self.len < self.cap`, so back slot is empty and in bounds.
+        unsafe { self.slot(self.len).write(value) };
+        self.len += 1;
+        Ok(())
+    }
+
+    /// [`Self::try_push_back`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn push_back(&mut self, value: T) using alloc: Alloc<'_> {
+        if let Err(refused) = self.try_push_back(value) {
+            fail_in(refused.why, &alloc);
+        }
+    }
+
+    /// Prepends `value` to the front; returns `Err(Refused { value, why })` on failure.
+    #[inline]
+    pub fn try_push_front(&mut self, value: T) -> Result<(), Refused<T>> using alloc: Alloc<'_> {
+        if let Err(why) = self.try_room() {
+            return Err(Refused { value, why });
+        }
+        self.head = self.head.wrapping_sub(1) & self.cap.wrapping_sub(1);
+        // SAFETY: `self.len < self.cap`, so new front slot is empty and in bounds.
+        unsafe { self.slot(0).write(value) };
+        self.len += 1;
+        Ok(())
+    }
+
+    /// [`Self::try_push_front`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn push_front(&mut self, value: T) using alloc: Alloc<'_> {
+        if let Err(refused) = self.try_push_front(value) {
+            fail_in(refused.why, &alloc);
+        }
+    }
+
+    /// Extends the back with items yielded by `iter`.
+    pub fn try_extend(&mut self, iter: impl IntoIterator<Item = T>) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.try_reserve(lower)?;
+        }
+        for item in iter {
+            self.try_push_back(item).map_err(|r| r.why)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::try_extend`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn extend(&mut self, iter: impl IntoIterator<Item = T>) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_extend(iter) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    /// Removes and returns the front element, or `None` if empty.
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        // SAFETY: slot `0` is initialized and live.
+        let value = unsafe { self.slot(0).read() };
+        self.head = self.head.wrapping_add(1) & self.cap.wrapping_sub(1);
+        self.len -= 1;
+        Some(value)
+    }
+
+    /// Removes and returns the back element, or `None` if empty.
+    #[inline]
+    pub fn pop_back(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: slot `self.len` (old `len - 1`) is initialized and live.
+        Some(unsafe { self.slot(self.len).read() })
+    }
+
+    #[inline]
+    pub fn front(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    #[inline]
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(0)
+    }
+
+    #[inline]
+    pub fn back(&self) -> Option<&T> {
+        if self.len == 0 { None } else { self.get((self.len - 1) as usize) }
+    }
+
+    #[inline]
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        if self.len == 0 { None } else { self.get_mut((self.len - 1) as usize) }
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.len() {
+            return None;
+        }
+        // SAFETY: `index < self.len`, initialized slot borrowed for `&self`.
+        Some(unsafe { &*self.slot(index as u32) })
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index >= self.len() {
+            return None;
+        }
+        // SAFETY: `index < self.len`, initialized slot uniquely borrowed for `&mut self`.
+        Some(unsafe { &mut *self.slot(index as u32) })
+    }
+
+    /// Returns the front and wrapped back contiguous slices of the ring.
+    #[inline]
+    pub fn as_slices(&self) -> (&[T], &[T]) {
+        if self.len == 0 {
+            return (&[], &[]);
+        }
+        let first_len = (self.cap - self.head).min(self.len) as usize;
+        let second_len = self.len() - first_len;
+        // SAFETY: front segment `head..head + first_len` and wrapped `0..second_len` are disjoint
+        // initialized slices inside `self.ptr[..self.cap]`.
+        unsafe {
+            let first = slice::from_raw_parts(self.ptr.as_ptr().add(self.head as usize), first_len);
+            let second = slice::from_raw_parts(self.ptr.as_ptr(), second_len);
+            (first, second)
+        }
+    }
+
+    /// Returns mutable front and wrapped back contiguous slices of the ring.
+    #[inline]
+    pub fn as_mut_slices(&mut self) -> (&mut [T], &mut [T]) {
+        if self.len == 0 {
+            return (&mut [], &mut []);
+        }
+        let first_len = (self.cap - self.head).min(self.len) as usize;
+        let second_len = self.len() - first_len;
+        // SAFETY: `head + first_len <= cap` and `second_len <= head`, so the two slices are
+        // strictly non-overlapping initialized regions of `self.ptr`.
+        unsafe {
+            let first = slice::from_raw_parts_mut(self.ptr.as_ptr().add(self.head as usize), first_len);
+            let second = slice::from_raw_parts_mut(self.ptr.as_ptr(), second_len);
+            (first, second)
+        }
+    }
+
+    /// Drops all elements while retaining the backing allocation.
+    #[inline]
+    pub fn clear(&mut self) {
+        let head = self.head;
+        let len = self.len;
+        let cap = self.cap;
+        self.head = 0;
+        self.len = 0;
+        // SAFETY: `len` slots starting at `head` held initialized values no longer counted.
+        unsafe { drop_ring_elements(self.ptr, head, len, cap) };
+    }
+
+    /// Shortens the ring to at most `new_len` elements from the back.
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        while self.len() > new_len {
+            let _ = self.pop_back();
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> DequeIter<'_, T> {
+        let (front, back) = self.as_slices();
+        DequeIter { front: front.iter(), back: back.iter() }
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> DequeIterMut<'_, T> {
+        let (front, back) = self.as_mut_slices();
+        DequeIterMut { front: front.iter_mut(), back: back.iter_mut() }
+    }
+
+    /// Drops all elements and frees the backing block via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { ptr, head, len, cap, _owns } = self;
+        // SAFETY: `ptr` was allocated in `alloc` with `cap` slots and `len` live entries.
+        unsafe { free_ring_parts(ptr, head, len, cap, &alloc) };
+    }
+
+    /// Drops live elements without freeing the backing block (0 instructions when `!needs_drop::<T>()`).
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { ptr, head, len, cap, _owns } = self;
+        // SAFETY: `len` slots starting at `head` hold initialized values owned by `self`.
+        unsafe { drop_ring_elements(ptr, head, len, cap) };
+    }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for VecDeque<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { ptr, head, len, cap, _owns } = self;
+        // SAFETY: `ptr` was allocated in `cx` with `cap` slots and `len` live entries.
+        unsafe { free_ring_parts(ptr, head, len, cap, &cx) };
+    }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for VecDeque<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { ptr, head, len, cap, _owns } = self;
+        // SAFETY: `len` slots starting at `head` hold initialized values owned by `self`.
+        unsafe { drop_ring_elements(ptr, head, len, cap) };
+    }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for VecDeque<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { ptr, head, len, cap, _owns } = self;
+        // SAFETY: `len` slots starting at `head` hold initialized values owned by `self`.
+        unsafe { drop_ring_elements(ptr, head, len, cap) };
+    }
+}
+
+impl<T> Index<usize> for VecDeque<T> {
+    type Output = T;
+
+    #[inline]
+    #[track_caller]
+    fn index(&self, index: usize) -> &T {
+        match self.get(index) {
+            Some(v) => v,
+            None => out_of_bounds("cap::VecDeque::index", index, self.len()),
+        }
+    }
+}
+
+impl<T> IndexMut<usize> for VecDeque<T> {
+    #[inline]
+    #[track_caller]
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        let len = self.len();
+        match self.get_mut(index) {
+            Some(v) => v,
+            None => out_of_bounds("cap::VecDeque::index_mut", index, len),
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for VecDeque<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl<T: Eq> Eq for VecDeque<T> {}
+
+/// Shared iterator over a [`VecDeque`] from front to back.
+pub struct DequeIter<'a, T> {
+    front: slice::Iter<'a, T>,
+    back: slice::Iter<'a, T>,
+}
+
+impl<'a, T> Iterator for DequeIter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a T> {
+        self.front.next().or_else(|| self.back.next())
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.front.len() + self.back.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for DequeIter<'a, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a T> {
+        self.back.next_back().or_else(|| self.front.next_back())
+    }
+}
+
+impl<T> ExactSizeIterator for DequeIter<'_, T> {}
+impl<T> FusedIterator for DequeIter<'_, T> {}
+
+/// Mutable iterator over a [`VecDeque`] from front to back.
+pub struct DequeIterMut<'a, T> {
+    front: slice::IterMut<'a, T>,
+    back: slice::IterMut<'a, T>,
+}
+
+impl<'a, T> Iterator for DequeIterMut<'a, T> {
+    type Item = &'a mut T;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut T> {
+        self.front.next().or_else(|| self.back.next())
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.front.len() + self.back.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for DequeIterMut<'a, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a mut T> {
+        self.back.next_back().or_else(|| self.front.next_back())
+    }
+}
+
+impl<T> ExactSizeIterator for DequeIterMut<'_, T> {}
+impl<T> FusedIterator for DequeIterMut<'_, T> {}
+
+// =================================================================================================
+// BTreeMap<K, V> & BTreeSet<T> — zero-stored-allocator B-tree (24 B on 64-bit)
+// =================================================================================================
+
+/// Zero-stored-allocator capability-threaded ordered B-tree map (**24 B** on 64-bit).
+///
+/// Delegates 100% of cache-line-aligned `B = 8` node splitting, merging, and balancing to
+/// [`crate::btree::RawBTree`] (Rule 30: one concept, one home). Replaces `BTreeMap<K, V, A>` and
+/// `ABTreeMap`.
+#[blaze::linear]
+pub struct BTreeMap<K, V> {
+    raw: RawBTree<K, V>,
+}
+
+/// Zero-stored-allocator capability-threaded ordered B-tree set (**24 B** on 64-bit): a thin
+/// wrapper over [`BTreeMap<T, ()>`]. Replaces `BTreeSet<T, A>` and `ABTreeSet`.
+#[blaze::linear]
+pub struct BTreeSet<T> {
+    map: BTreeMap<T, ()>,
+}
+
+const _: () = assert!(size_of::<BTreeMap<u64, u64>>() == 3 * size_of::<usize>());
+const _: () = assert!(size_of::<BTreeSet<u64>>() == 3 * size_of::<usize>());
+
+impl<K, V> BTreeMap<K, V> {
+    /// Creates an empty map with zero allocations (requires no `Alloc` capability).
+    #[inline]
+    pub const fn new() -> Self {
+        Self { raw: RawBTree::new() }
+    }
+
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> btree::Iter<'_, K, V> {
+        self.raw.iter()
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> btree::IterMut<'_, K, V> {
+        self.raw.iter_mut()
+    }
+
+    #[inline]
+    pub fn keys(&self) -> btree::Keys<'_, K, V> {
+        self.raw.keys()
+    }
+
+    #[inline]
+    pub fn values(&self) -> btree::Values<'_, K, V> {
+        self.raw.values()
+    }
+
+    #[inline]
+    pub fn values_mut(&mut self) -> btree::ValuesMut<'_, K, V> {
+        self.raw.values_mut()
+    }
+
+    #[inline]
+    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+        self.raw.first_key_value()
+    }
+
+    #[inline]
+    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+        self.raw.last_key_value()
+    }
+
+    /// Removes and returns the minimum `(K, V)` entry, freeing emptied nodes in `using alloc`.
+    #[inline]
+    pub fn pop_first(&mut self) -> Option<(K, V)> using alloc: Alloc<'_> {
+        self.raw.pop_first_in(&alloc)
+    }
+
+    /// Removes and returns the maximum `(K, V)` entry, freeing emptied nodes in `using alloc`.
+    #[inline]
+    pub fn pop_last(&mut self) -> Option<(K, V)> using alloc: Alloc<'_> {
+        self.raw.pop_last_in(&alloc)
+    }
+
+    /// Drops all entries and frees every node via `using alloc: Alloc<'_>`.
+    #[inline]
+    pub fn clear(&mut self) using alloc: Alloc<'_> {
+        self.raw.clear_in(&alloc);
+    }
+
+    /// Deep-clones `self` into `using alloc: Alloc<'_>`.
+    #[inline]
+    pub fn try_clone_in(&self) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        Ok(Self { raw: self.raw.try_clone_in(&alloc)? })
+    }
+
+    /// [`Self::try_clone_in`], panicking with [`AllocFailure`] on OOM.
+    #[inline]
+    #[track_caller]
+    pub fn clone_in(&self) -> Self
+    using alloc: Alloc<'_>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        match self.try_clone_in() {
+            Ok(copy) => copy,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    /// Drops all entries and frees every node via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { raw } = self;
+        // SAFETY: every node in `raw` was allocated in `alloc`.
+        unsafe { raw.free_in(&alloc) };
+    }
+
+    /// Drops live entries without freeing nodes (0 instructions when `!needs_drop::<(K, V)>()`).
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { raw } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    #[inline]
+    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.raw.get(key)
+    }
+
+    #[inline]
+    pub fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        self.raw.get_key_value(key)
+    }
+
+    #[inline]
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        self.raw.get_mut(key)
+    }
+
+    #[inline]
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.raw.contains_key(key)
+    }
+
+    #[inline]
+    pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>>
+    using alloc: Alloc<'_>
+    {
+        self.raw.try_insert_in(&alloc, key, value)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> using alloc: Alloc<'_> {
+        match self.try_insert(key, value) {
+            Ok(old) => old,
+            Err(refused) => fail_in(refused.why, &alloc),
+        }
+    }
+
+    #[inline]
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    using alloc: Alloc<'_>
+    where
+        K: Borrow<Q>,
+    {
+        self.remove_entry(key).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn remove_entry<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
+    using alloc: Alloc<'_>
+    where
+        K: Borrow<Q>,
+    {
+        self.raw.remove_entry_in(&alloc, key)
+    }
+
+    #[inline]
+    pub fn retain(&mut self, keep: impl FnMut(&K, &mut V) -> bool) using alloc: Alloc<'_> {
+        self.raw.retain_in(&alloc, keep);
+    }
+
+    #[inline]
+    pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: R) -> btree::Range<'_, K, V>
+    where
+        K: Borrow<Q>,
+    {
+        self.raw.range(range)
+    }
+}
+
+impl<'a, K, V> DropWith<Alloc<'a>> for BTreeMap<K, V> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { raw } = self;
+        // SAFETY: every node in `raw` was allocated in `cx`.
+        unsafe { raw.free_in(&cx) };
+    }
+}
+
+impl<'a, K, V> DropWith<Bump<'a>> for BTreeMap<K, V> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { raw } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<'a, K, V> DropWith<Arena<'a>> for BTreeMap<K, V> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { raw } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<K: PartialEq, V: PartialEq> PartialEq for BTreeMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl<K: Eq, V: Eq> Eq for BTreeMap<K, V> {}
+
+impl<T> BTreeSet<T> {
+    /// Creates an empty set with zero allocations.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { map: BTreeMap::new() }
+    }
+
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> btree::Keys<'_, T, ()> {
+        self.map.keys()
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<&T> {
+        self.map.first_key_value().map(|(k, _)| k)
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&T> {
+        self.map.last_key_value().map(|(k, _)| k)
+    }
+
+    #[inline]
+    pub fn pop_first(&mut self) -> Option<T> using alloc: Alloc<'_> {
+        self.map.pop_first().map(|(k, ())| k)
+    }
+
+    #[inline]
+    pub fn pop_last(&mut self) -> Option<T> using alloc: Alloc<'_> {
+        self.map.pop_last().map(|(k, ())| k)
+    }
+
+    #[inline]
+    pub fn clear(&mut self) using alloc: Alloc<'_> {
+        self.map.clear();
+    }
+
+    #[inline]
+    pub fn try_clone_in(&self) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        Ok(Self { map: self.map.try_clone_in()? })
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn clone_in(&self) -> Self
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        Self { map: self.map.clone_in() }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { map: BTreeMap { raw } } = self;
+        // SAFETY: every node in `raw` was allocated in `alloc`.
+        unsafe { raw.free_in(&alloc) };
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { map: BTreeMap { raw } } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<T: Ord> BTreeSet<T> {
+    #[inline]
+    pub fn contains<Q: Ord + ?Sized>(&self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.map.contains_key(value)
+    }
+
+    #[inline]
+    pub fn get<Q: Ord + ?Sized>(&self, value: &Q) -> Option<&T>
+    where
+        T: Borrow<Q>,
+    {
+        self.map.get_key_value(value).map(|(k, _)| k)
+    }
+
+    #[inline]
+    pub fn try_insert(&mut self, value: T) -> Result<bool, Refused<T>> using alloc: Alloc<'_> {
+        match self.map.try_insert(value, ()) {
+            Ok(prev) => Ok(prev.is_none()),
+            Err(Refused { value: (v, ()), why }) => Err(Refused { value: v, why }),
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn insert(&mut self, value: T) -> bool using alloc: Alloc<'_> {
+        match self.try_insert(value) {
+            Ok(added) => added,
+            Err(refused) => fail_in(refused.why, &alloc),
+        }
+    }
+
+    #[inline]
+    pub fn remove<Q: Ord + ?Sized>(&mut self, value: &Q) -> bool
+    using alloc: Alloc<'_>
+    where
+        T: Borrow<Q>,
+    {
+        self.map.remove(value).is_some()
+    }
+
+    #[inline]
+    pub fn take<Q: Ord + ?Sized>(&mut self, value: &Q) -> Option<T>
+    using alloc: Alloc<'_>
+    where
+        T: Borrow<Q>,
+    {
+        self.map.remove_entry(value).map(|(k, ())| k)
+    }
+
+    #[inline]
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) using alloc: Alloc<'_> {
+        self.map.retain(|k, ()| keep(k));
+    }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for BTreeSet<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { map: BTreeMap { raw } } = self;
+        // SAFETY: every node in `raw` was allocated in `cx`.
+        unsafe { raw.free_in(&cx) };
+    }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for BTreeSet<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { map: BTreeMap { raw } } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for BTreeSet<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { map: BTreeMap { raw } } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<T: PartialEq> PartialEq for BTreeSet<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl<T: Eq> Eq for BTreeSet<T> {}
+
+// =================================================================================================
+// Arc<T> & Rc<T> — zero-stored-allocator reference-counted pointers (8 B on 64-bit)
+// =================================================================================================
+
+#[repr(C)]
+struct ArcInner<T> {
+    strong: AtomicUsize,
+    value: T,
+}
+
+/// Zero-stored-allocator atomically reference-counted pointer (**8 B** on 64-bit, `Option<Self>`
+/// = **8 B**). Replaces `Arc<T, A>` and `AArc<T>`.
+#[blaze::linear]
+pub struct Arc<T> {
+    ptr: NonNull<ArcInner<T>>,
+    _owns: PhantomData<ArcInner<T>>,
+}
+
+const _: () = assert!(size_of::<Arc<u64>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Option<Arc<u64>>>() == size_of::<usize>());
+
+// SAFETY: `Arc<T>` shares `&T` across threads (`T: Sync`) and the last handle drops `T` (`T: Send`).
+unsafe impl<T: Send + Sync> Send for Arc<T> {}
+// SAFETY: `&Arc<T>` can create a new handle via `share()` on another thread.
+unsafe impl<T: Send + Sync> Sync for Arc<T> {}
+
+impl<T> Arc<T> {
+    /// Allocates a new `Arc<T>` holding `value` from `using alloc: Alloc<'_>`.
+    #[inline]
+    pub fn try_new(value: T) -> Result<Self, Refused<T>> using alloc: Alloc<'_> {
+        let layout = Layout::new::<ArcInner<T>>();
+        let Ok(block) = alloc.allocate(layout) else {
+            return Err(Refused {
+                value,
+                why: AllocFailure::Refused { what: type_name::<T>(), layout },
+            });
+        };
+        let ptr: NonNull<ArcInner<T>> = block.cast();
+        // SAFETY: `ptr` is freshly allocated for `ArcInner<T>`.
+        unsafe { ptr.as_ptr().write(ArcInner { strong: AtomicUsize::new(1), value }) };
+        Ok(Self { ptr, _owns: PhantomData })
+    }
+
+    /// [`Self::try_new`], panicking with [`AllocFailure`] on OOM.
+    #[inline]
+    #[track_caller]
+    pub fn new(value: T) -> Self using alloc: Alloc<'_> {
+        match Self::try_new(value) {
+            Ok(arc) => arc,
+            Err(refused) => fail_in(refused.why, &alloc),
+        }
+    }
+
+    #[inline]
+    fn inner(&self) -> &ArcInner<T> {
+        // SAFETY: `self.ptr` points to a live `ArcInner<T>` whose strong count includes `self`.
+        unsafe { self.ptr.as_ref() }
+    }
+
+    /// Increments the strong count and returns a new owned handle (needs no allocator).
+    #[inline]
+    pub fn share(&self) -> Self {
+        let prev = self.inner().strong.fetch_add(1, Relaxed);
+        if prev > MOST_COUNT {
+            abort_count_overflow("cap::Arc");
+        }
+        Self { ptr: self.ptr, _owns: PhantomData }
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        self.inner().strong.load(Acquire)
+    }
+
+    #[inline]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.ptr == b.ptr
+    }
+
+    /// Returns a mutable reference to the inner `T` iff this is the unique handle.
+    #[inline]
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        if self.inner().strong.load(Acquire) != 1 {
+            return None;
+        }
+        // SAFETY: `strong == 1` with `Acquire` synchronization and `&mut self` guarantees sole access.
+        Some(unsafe { &mut (*self.ptr.as_ptr()).value })
+    }
+
+    /// Returns a mutable reference to the inner `T`, cloning into a fresh allocation if shared.
+    pub fn make_mut(&mut self) -> &mut T
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        if self.inner().strong.load(Acquire) != 1 {
+            let Self { ptr: new_ptr, _owns } = Self::new((**self).clone());
+            let old_ptr = mem::replace(&mut self.ptr, new_ptr);
+            // SAFETY: `old_ptr` was allocated in `alloc` and we owned one strong count.
+            unsafe { release_arc(old_ptr, Some(&alloc)) };
+        }
+        // SAFETY: this handle is now uniquely owned (`strong == 1`).
+        unsafe { &mut (*self.ptr.as_ptr()).value }
+    }
+
+    /// Unwraps the inner `T` and frees the block if this is the only handle; otherwise returns `Err(self)`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn try_unwrap(self) -> Result<T, Self> using alloc: Alloc<'_> {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` points to a live `ArcInner<T>` whose strong count includes this handle.
+        if unsafe { (*ptr.as_ptr()).strong.compare_exchange(1, 0, Relaxed, Relaxed) }.is_err() {
+            return Err(Self { ptr, _owns });
+        }
+        atomic::fence(Acquire);
+        // SAFETY: strong count transitioned 1 -> 0 with Acquire fence; value is uniquely ours.
+        let value = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
+        // SAFETY: `ptr` was allocated in `alloc` with `Layout::new::<ArcInner<T>>()`.
+        unsafe { alloc.deallocate(ptr.cast(), Layout::new::<ArcInner<T>>()) };
+        Ok(value)
+    }
+
+    /// Releases this handle, dropping `T` and freeing the block via `using alloc: Alloc<'_>` if last.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` was allocated in `alloc` and `self` owns one strong count.
+        unsafe { release_arc(ptr, Some(&alloc)) };
+    }
+
+    /// Releases this handle in a bump arena (drops `T` if last and `needs_drop::<T>()`, never calls
+    /// `deallocate`).
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; arena reclaims the block in O(1).
+        unsafe { release_arc(ptr, None) };
+    }
+}
+
+/// Decrements strong count; on last handle drops `T` and optionally frees the block in `alloc`.
+///
+/// # Safety
+/// `ptr` points to a live `ArcInner<T>` whose strong count includes this consumed handle; if
+/// `alloc` is `Some(a)`, `ptr` was allocated in `a` with `Layout::new::<ArcInner<T>>()`.
+#[inline]
+unsafe fn release_arc<T>(ptr: NonNull<ArcInner<T>>, alloc: Option<&Alloc<'_>>) {
+    // SAFETY: `ptr` is live while our strong count is held.
+    if unsafe { (*ptr.as_ptr()).strong.fetch_sub(1, Release) } != 1 {
+        return;
+    }
+    atomic::fence(Acquire);
+    let _dealloc = DropGuard::new(alloc, |alloc| {
+        if let Some(a) = alloc {
+            // SAFETY: last handle; `ptr` was allocated in `a` with `Layout::new::<ArcInner<T>>()`.
+            unsafe { a.deallocate(ptr.cast(), Layout::new::<ArcInner<T>>()) };
+        }
+    });
+    if mem::needs_drop::<T>() {
+        // SAFETY: strong count reached 0 after Acquire fence; `value` is dropped once.
+        unsafe { ptr::drop_in_place(&raw mut (*ptr.as_ptr()).value) };
+    }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for Arc<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` was allocated in `cx` and `self` owns one strong count.
+        unsafe { release_arc(ptr, Some(&cx)) };
+    }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for Arc<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
+        unsafe { release_arc(ptr, None) };
+    }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for Arc<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; arena reclaims the block in O(1).
+        unsafe { release_arc(ptr, None) };
+    }
+}
+
+impl<T> Deref for Arc<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> AsRef<T> for Arc<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> Borrow<T> for Arc<T> {
+    #[inline]
+    fn borrow(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T: PartialEq> PartialEq for Arc<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq> Eq for Arc<T> {}
+
+impl<T: PartialOrd> PartialOrd for Arc<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (**self).partial_cmp(&**other)
+    }
+}
+
+impl<T: Ord> Ord for Arc<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl<T: Hash> Hash for Arc<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+#[repr(C)]
+struct RcInner<T> {
+    strong: Cell<usize>,
+    value: T,
+}
+
+/// Zero-stored-allocator single-threaded reference-counted pointer (**8 B** on 64-bit,
+/// `Option<Self>` = **8 B**). Replaces `Rc<T, A>` and `ARc<T>`.
+#[blaze::linear]
+pub struct Rc<T> {
+    ptr: NonNull<RcInner<T>>,
+    _owns: PhantomData<RcInner<T>>,
+}
+
+const _: () = assert!(size_of::<Rc<u64>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Option<Rc<u64>>>() == size_of::<usize>());
+
+impl<T> Rc<T> {
+    /// Allocates a new `Rc<T>` holding `value` from `using alloc: Alloc<'_>`.
+    #[inline]
+    pub fn try_new(value: T) -> Result<Self, Refused<T>> using alloc: Alloc<'_> {
+        let layout = Layout::new::<RcInner<T>>();
+        let Ok(block) = alloc.allocate(layout) else {
+            return Err(Refused {
+                value,
+                why: AllocFailure::Refused { what: type_name::<T>(), layout },
+            });
+        };
+        let ptr: NonNull<RcInner<T>> = block.cast();
+        // SAFETY: `ptr` is freshly allocated for `RcInner<T>`.
+        unsafe { ptr.as_ptr().write(RcInner { strong: Cell::new(1), value }) };
+        Ok(Self { ptr, _owns: PhantomData })
+    }
+
+    /// [`Self::try_new`], panicking with [`AllocFailure`] on OOM.
+    #[inline]
+    #[track_caller]
+    pub fn new(value: T) -> Self using alloc: Alloc<'_> {
+        match Self::try_new(value) {
+            Ok(rc) => rc,
+            Err(refused) => fail_in(refused.why, &alloc),
+        }
+    }
+
+    #[inline]
+    fn inner(&self) -> &RcInner<T> {
+        // SAFETY: `self.ptr` points to a live `RcInner<T>` whose strong count includes `self`.
+        unsafe { self.ptr.as_ref() }
+    }
+
+    /// Increments the strong count and returns a new owned handle (needs no allocator).
+    #[inline]
+    pub fn share(&self) -> Self {
+        let now = self.inner().strong.get();
+        if now > MOST_COUNT {
+            abort_count_overflow("cap::Rc");
+        }
+        self.inner().strong.set(now + 1);
+        Self { ptr: self.ptr, _owns: PhantomData }
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        self.inner().strong.get()
+    }
+
+    #[inline]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.ptr == b.ptr
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        if self.inner().strong.get() != 1 {
+            return None;
+        }
+        // SAFETY: single-threaded and `strong == 1` with `&mut self` guarantees sole access.
+        Some(unsafe { &mut (*self.ptr.as_ptr()).value })
+    }
+
+    pub fn make_mut(&mut self) -> &mut T
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        if self.inner().strong.get() != 1 {
+            let Self { ptr: new_ptr, _owns } = Self::new((**self).clone());
+            let old_ptr = mem::replace(&mut self.ptr, new_ptr);
+            // SAFETY: `old_ptr` was allocated in `alloc` and we owned one strong count.
+            unsafe { release_rc(old_ptr, Some(&alloc)) };
+        }
+        // SAFETY: this handle is now uniquely owned (`strong == 1`).
+        unsafe { &mut (*self.ptr.as_ptr()).value }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn try_unwrap(self) -> Result<T, Self> using alloc: Alloc<'_> {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` points to a live `RcInner<T>` whose strong count includes this handle.
+        let strong = unsafe { &(*ptr.as_ptr()).strong };
+        if strong.get() != 1 {
+            return Err(Self { ptr, _owns });
+        }
+        strong.set(0);
+        // SAFETY: strong count transitioned 1 -> 0; value is uniquely ours.
+        let value = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
+        // SAFETY: `ptr` was allocated in `alloc` with `Layout::new::<RcInner<T>>()`.
+        unsafe { alloc.deallocate(ptr.cast(), Layout::new::<RcInner<T>>()) };
+        Ok(value)
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` was allocated in `alloc` and `self` owns one strong count.
+        unsafe { release_rc(ptr, Some(&alloc)) };
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
+        unsafe { release_rc(ptr, None) };
+    }
+}
+
+#[inline]
+unsafe fn release_rc<T>(ptr: NonNull<RcInner<T>>, alloc: Option<&Alloc<'_>>) {
+    // SAFETY: `ptr` is live while our strong count is held.
+    let strong = unsafe { &(*ptr.as_ptr()).strong };
+    let prev = strong.get();
+    strong.set(prev - 1);
+    if prev != 1 {
+        return;
+    }
+    let _dealloc = DropGuard::new(alloc, |alloc| {
+        if let Some(a) = alloc {
+            // SAFETY: last handle; `ptr` was allocated in `a` with `Layout::new::<RcInner<T>>()`.
+            unsafe { a.deallocate(ptr.cast(), Layout::new::<RcInner<T>>()) };
+        }
+    });
+    if mem::needs_drop::<T>() {
+        // SAFETY: strong count reached 0; `value` is dropped once.
+        unsafe { ptr::drop_in_place(&raw mut (*ptr.as_ptr()).value) };
+    }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for Rc<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` was allocated in `cx` and `self` owns one strong count.
+        unsafe { release_rc(ptr, Some(&cx)) };
+    }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for Rc<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
+        unsafe { release_rc(ptr, None) };
+    }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for Rc<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; arena reclaims the block in O(1).
+        unsafe { release_rc(ptr, None) };
+    }
+}
+
+impl<T> Deref for Rc<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> AsRef<T> for Rc<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> Borrow<T> for Rc<T> {
+    #[inline]
+    fn borrow(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T: PartialEq> PartialEq for Rc<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq> Eq for Rc<T> {}
+
+impl<T: PartialOrd> PartialOrd for Rc<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (**self).partial_cmp(&**other)
+    }
+}
+
+impl<T: Ord> Ord for Rc<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl<T: Hash> Hash for Rc<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+// =================================================================================================
+// ThinArc<H, T>, ThinArcSlice<T>, ThinStr — zero-stored-allocator 1-word header + inline slice
+// =================================================================================================
+
+const THIN_IMMORTAL_MARK: u32 = 0xC000_0000;
+const THIN_IMMORTAL_COUNT: usize = u32::MAX as usize;
+const THIN_MAX_REFCOUNT: u32 = 0x3FFF_FFFF;
+
+#[inline(always)]
+const fn is_thin_immortal(count: u32) -> bool {
+    (count as i32) < 0
+}
+
+#[repr(C)]
+struct CapThinPrefix {
+    strong: AtomicU32,
+    len: u32,
+}
+
+#[repr(C)]
+struct CapThinHeader<H> {
+    prefix: CapThinPrefix,
+    header: H,
+}
+
+static CAP_EMPTY_THIN_STR: CapThinPrefix = CapThinPrefix {
+    strong: AtomicU32::new(u32::MAX),
+    len: 0,
+};
+
+#[inline(always)]
+const fn thin_data_offset<H, T>() -> usize {
+    size_of::<CapThinHeader<H>>().next_multiple_of(align_of::<T>())
+}
+
+#[inline]
+fn thin_block_layout<H, T>(len: usize) -> Option<(Layout, usize)> {
+    if len > u32::MAX as usize {
+        return None;
+    }
+    let header_layout = Layout::new::<CapThinHeader<H>>();
+    let slice_layout = Layout::array::<T>(len).ok()?;
+    let (combined, offset) = header_layout.extend(slice_layout).ok()?;
+    debug_assert_eq!(offset, thin_data_offset::<H, T>());
+    Some((combined.pad_to_align(), offset))
+}
+
+/// Zero-stored-allocator single-word atomically reference-counted header `H` + inline `[T]` slice
+/// (**8 B** on 64-bit, `Option<Self>` = **8 B**; stores **zero allocator bytes** in either the
+/// handle or the heap header). Replaces `ThinArc<H, T, A>` and `AThinArc<H, T>`.
+#[blaze::linear]
+pub struct ThinArc<H, T> {
+    ptr: NonNull<u8>,
+    _owns: PhantomData<(H, T)>,
+}
+
+/// Zero-stored-allocator single-word atomically reference-counted `[T]` slice.
+/// Replaces `ThinArcSlice<T, A>` and `AThinArcSlice<T>`.
+pub type ThinArcSlice<T> = ThinArc<(), T>;
+
+/// Zero-stored-allocator single-word atomically reference-counted UTF-8 string (**8 B** on 64-bit,
+/// `Option<ThinStr>` = **8 B**; empty strings point to a static immortal sentinel with zero
+/// allocations). Replaces `ThinStr<A>` and `AThinStr`.
+#[blaze::linear]
+pub struct ThinStr {
+    inner: ThinArc<(), u8>,
+}
+
+const _: () = assert!(size_of::<ThinArc<u64, u8>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Option<ThinArc<u64, u8>>>() == size_of::<usize>());
+const _: () = assert!(size_of::<ThinArcSlice<u32>>() == size_of::<usize>());
+const _: () = assert!(size_of::<ThinStr>() == size_of::<usize>());
+const _: () = assert!(size_of::<Option<ThinStr>>() == size_of::<usize>());
+
+// SAFETY: `ThinArc` shares `&H` and `&[T]` across threads (`Sync`) and last handle drops both (`Send`).
+unsafe impl<H: Send + Sync, T: Send + Sync> Send for ThinArc<H, T> {}
+// SAFETY: `&ThinArc` can create a new handle via `share()` on another thread.
+unsafe impl<H: Send + Sync, T: Send + Sync> Sync for ThinArc<H, T> {}
+
+impl<H, T> ThinArc<H, T> {
+    /// Allocates a `ThinArc` holding `header` and the elements yielded by `items`.
+    pub fn try_new<I>(header: H, items: I) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        I: IntoIterator<Item = T>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let mut iter = items.into_iter();
+        let len = iter.len();
+        let Some((layout, offset)) = thin_block_layout::<H, T>(len) else {
+            return Err(AllocFailure::CapacityOverflow {
+                what: type_name::<T>(),
+                len: 0,
+                additional: len,
+            });
+        };
+        let block = alloc
+            .allocate(layout)
+            .map_err(|_| AllocFailure::Refused { what: type_name::<Self>(), layout })?
+            .cast::<u8>();
+        // SAFETY: `offset` lies within `layout` and is aligned to `T`.
+        let data_ptr = unsafe { block.as_ptr().add(offset).cast::<T>() };
+        let mut written = DropGuard::new(0usize, |n| {
+            // SAFETY: `data_ptr[..n]` are initialized; `block` was allocated in `alloc` with `layout`.
+            unsafe {
+                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(data_ptr, n));
+                alloc.deallocate(block, layout);
+            }
+        });
+        for i in 0..len {
+            let Some(item) = iter.next() else {
+                panic!("blaze_own::cap::ThinArc: ExactSizeIterator yielded fewer items than len()");
+            };
+            // SAFETY: `i < len` is within the allocated `[T; len]` tail.
+            unsafe { data_ptr.add(i).write(item) };
+            *written = i + 1;
+        }
+        DropGuard::dismiss(written);
+        // SAFETY: `block` is aligned to `CapThinHeader<H>` and uninitialized in its header prefix.
+        unsafe {
+            block.as_ptr().cast::<CapThinHeader<H>>().write(CapThinHeader {
+                prefix: CapThinPrefix { strong: AtomicU32::new(1), len: len as u32 },
+                header,
+            });
+        }
+        Ok(Self { ptr: block, _owns: PhantomData })
+    }
+
+    /// [`Self::try_new`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn new<I>(header: H, items: I) -> Self
+    using alloc: Alloc<'_>
+    where
+        I: IntoIterator<Item = T>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        match Self::try_new(header, items) {
+            Ok(arc) => arc,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    /// Allocates a `ThinArc` holding `header` and clones of `slice`.
+    pub fn try_from_header_and_slice(header: H, slice: &[T]) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        Self::try_new(header, slice.iter().cloned())
+    }
+
+    /// [`Self::try_from_header_and_slice`], panicking with [`AllocFailure`] on overflow or OOM.
+    #[inline]
+    #[track_caller]
+    pub fn from_header_and_slice(header: H, slice: &[T]) -> Self
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        match Self::try_from_header_and_slice(header, slice) {
+            Ok(arc) => arc,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    #[inline(always)]
+    fn prefix(&self) -> &CapThinPrefix {
+        // SAFETY: offset 0 of every `ThinArc` (and `CAP_EMPTY_THIN_STR`) is `CapThinPrefix`.
+        unsafe { &*self.ptr.as_ptr().cast::<CapThinPrefix>() }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.prefix().len as usize
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.prefix().len == 0
+    }
+
+    #[inline(always)]
+    pub fn header(&self) -> &H {
+        // SAFETY: every non-sentinel `ThinArc` initializes `CapThinHeader<H>` at offset 0.
+        unsafe { &(*self.ptr.as_ptr().cast::<CapThinHeader<H>>()).header }
+    }
+
+    #[inline(always)]
+    pub fn slice(&self) -> &[T] {
+        let len = self.len();
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: `len` initialized `T`s live at `thin_data_offset::<H, T>()` inside the block.
+        unsafe {
+            let data = self.ptr.as_ptr().add(thin_data_offset::<H, T>()).cast::<T>();
+            slice::from_raw_parts(data, len)
+        }
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        let raw = self.prefix().strong.load(Acquire);
+        if is_thin_immortal(raw) { THIN_IMMORTAL_COUNT } else { raw as usize }
+    }
+
+    #[inline]
+    pub fn is_immortal(&self) -> bool {
+        is_thin_immortal(self.prefix().strong.load(Relaxed))
+    }
+
+    /// Marks this allocation immortal so future `share`/`free` calls skip atomic RMWs.
+    #[inline]
+    pub fn make_immortal(&self) {
+        if !self.is_immortal() {
+            self.prefix().strong.store(THIN_IMMORTAL_MARK, Release);
+        }
+    }
+
+    #[inline]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.ptr == b.ptr
+    }
+
+    /// Creates another owned handle to the same allocation (needs no allocator).
+    #[inline]
+    pub fn share(&self) -> Self {
+        let strong = &self.prefix().strong;
+        if !is_thin_immortal(strong.load(Relaxed)) {
+            let prev = strong.fetch_add(1, Relaxed);
+            if !is_thin_immortal(prev) && prev > THIN_MAX_REFCOUNT {
+                abort_count_overflow("cap::ThinArc");
+            }
+        }
+        Self { ptr: self.ptr, _owns: PhantomData }
+    }
+
+    /// Releases this handle, dropping `H` and `[T]` and freeing the block via `using alloc` if last.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` was allocated in `alloc` (or is immortal) and `self` owns one strong count.
+        unsafe { release_thin_arc::<H, T>(ptr, Some(&alloc)) };
+    }
+
+    /// Releases this handle in a bump arena (drops `H` and `[T]` if last and needed, never frees).
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
+        unsafe { release_thin_arc::<H, T>(ptr, None) };
+    }
+}
+
+#[inline]
+unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
+    // SAFETY: offset 0 is always a live `CapThinPrefix`.
+    let prefix = unsafe { &*ptr.as_ptr().cast::<CapThinPrefix>() };
+    if is_thin_immortal(prefix.strong.load(Relaxed)) {
+        return;
+    }
+    let prev = prefix.strong.fetch_sub(1, Release);
+    if prev != 1 {
+        return;
+    }
+    atomic::fence(Acquire);
+    let len = prefix.len as usize;
+    let layout = alloc.and_then(|_| thin_block_layout::<H, T>(len).map(|(l, _)| l));
+    let _dealloc = DropGuard::new((alloc, layout), |(alloc, layout)| {
+        if let (Some(a), Some(layout)) = (alloc, layout) {
+            // SAFETY: `ptr` was allocated in `a` with `layout`, freed once.
+            unsafe { a.deallocate(ptr, layout) };
+        }
+    });
+    if mem::needs_drop::<T>() && len > 0 {
+        // SAFETY: `len` trailing `T` elements are initialized at `thin_data_offset::<H, T>()`.
+        unsafe {
+            let data = ptr.as_ptr().add(thin_data_offset::<H, T>()).cast::<T>();
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(data, len));
+        }
+    }
+    if mem::needs_drop::<H>() {
+        // SAFETY: `header` is initialized in `CapThinHeader<H>`.
+        unsafe { ptr::drop_in_place(&raw mut (*ptr.as_ptr().cast::<CapThinHeader<H>>()).header) };
+    }
+}
+
+impl<'a, H, T> DropWith<Alloc<'a>> for ThinArc<H, T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `ptr` was allocated in `cx` (or is immortal) and `self` owns one strong count.
+        unsafe { release_thin_arc::<H, T>(ptr, Some(&cx)) };
+    }
+}
+
+impl<'a, H, T> DropWith<Bump<'a>> for ThinArc<H, T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; bump arena reclaims the block in O(1).
+        unsafe { release_thin_arc::<H, T>(ptr, None) };
+    }
+}
+
+impl<'a, H, T> DropWith<Arena<'a>> for ThinArc<H, T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { ptr, _owns } = self;
+        // SAFETY: `self` owns one strong count; arena reclaims the block in O(1).
+        unsafe { release_thin_arc::<H, T>(ptr, None) };
+    }
+}
+
+impl<H, T> Deref for ThinArc<H, T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.slice()
+    }
+}
+
+impl<H: PartialEq, T: PartialEq> PartialEq for ThinArc<H, T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.header() == other.header() && self.slice() == other.slice()
+    }
+}
+
+impl<H: Eq, T: Eq> Eq for ThinArc<H, T> {}
+
+impl ThinStr {
+    /// Returns an empty `ThinStr` pointing at the static immortal sentinel (zero allocations).
+    #[inline]
+    pub const fn empty() -> Self {
+        let ptr = (&raw const CAP_EMPTY_THIN_STR).cast::<u8>().cast_mut();
+        // SAFETY: `CAP_EMPTY_THIN_STR` is a static, non-null, immortal `CapThinPrefix` with `len == 0`.
+        Self { inner: ThinArc { ptr: unsafe { NonNull::new_unchecked(ptr) }, _owns: PhantomData } }
+    }
+
+    /// Allocates a `ThinStr` holding a copy of `text` (returns [`Self::empty`] without allocating
+    /// when `text.is_empty()`).
+    #[inline]
+    pub fn try_from_str(text: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        if text.is_empty() {
+            return Ok(Self::empty());
+        }
+        Ok(Self { inner: ThinArc::try_from_header_and_slice((), text.as_bytes())? })
+    }
+
+    /// [`Self::try_from_str`], panicking with [`AllocFailure`] on OOM.
+    #[inline]
+    #[track_caller]
+    pub fn from_str(text: &str) -> Self using alloc: Alloc<'_> {
+        match Self::try_from_str(text) {
+            Ok(s) => s,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.inner.slice()
+    }
+
+    #[inline(always)]
+    pub fn as_str(&self) -> &str {
+        // SAFETY: `ThinStr` is only ever constructed from valid `&str` bytes or empty sentinel.
+        unsafe { str::from_utf8_unchecked(self.inner.slice()) }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        self.inner.strong_count()
+    }
+
+    #[inline]
+    pub fn is_immortal(&self) -> bool {
+        self.inner.is_immortal()
+    }
+
+    #[inline]
+    pub fn make_immortal(&self) {
+        self.inner.make_immortal();
+    }
+
+    #[inline]
+    pub fn share(&self) -> Self {
+        Self { inner: self.inner.share() }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { inner } = self;
+        inner.free();
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { inner } = self;
+        inner.drop_in_bump();
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for ThinStr {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { inner } = self;
+        inner.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Bump<'a>> for ThinStr {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { inner } = self;
+        inner.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Arena<'a>> for ThinStr {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { inner } = self;
+        inner.drop_with(cx);
+    }
+}
+
+impl Deref for ThinStr {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for ThinStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for ThinStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for ThinStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<str> for ThinStr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for ThinStr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl Eq for ThinStr {}
+
+impl PartialOrd for ThinStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ThinStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for ThinStr {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+// =================================================================================================
+// Heap4<T> — zero-stored-allocator 4-ary min-heap (24 B on 64-bit)
+// =================================================================================================
+
+const HEAP4_ARITY: usize = 4;
+
+struct CapHeapHole<'a, T> {
+    data: &'a mut [T],
+    element: ManuallyDrop<T>,
+    at: usize,
+}
+
+impl<'a, T> CapHeapHole<'a, T> {
+    unsafe fn new(data: &'a mut [T], at: usize) -> Self {
+        // SAFETY: `at < data.len()` guaranteed by caller; written back on drop.
+        let element = unsafe { ptr::read(data.get_unchecked(at)) };
+        Self { data, element: ManuallyDrop::new(element), at }
+    }
+
+    #[inline(always)]
+    fn element(&self) -> &T {
+        &self.element
+    }
+
+    #[inline(always)]
+    unsafe fn get(&self, index: usize) -> &T {
+        // SAFETY: `index < data.len() && index != at` guaranteed by caller.
+        unsafe { self.data.get_unchecked(index) }
+    }
+
+    #[inline(always)]
+    unsafe fn move_to(&mut self, index: usize) {
+        // SAFETY: `index < data.len()` and `index != self.at`.
+        unsafe {
+            let base = self.data.as_mut_ptr();
+            ptr::copy_nonoverlapping(base.add(index), base.add(self.at), 1);
+        }
+        self.at = index;
+    }
+}
+
+impl<T> Drop for CapHeapHole<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.at` is the live hole slot; write `element` back once.
+        unsafe {
+            let at = self.at;
+            ptr::copy_nonoverlapping(&raw const *self.element, self.data.get_unchecked_mut(at), 1);
+        }
+    }
+}
+
+/// Zero-stored-allocator 4-ary min-heap over [`Vec<T>`] (**24 B** on 64-bit, `Option<Self>` =
+/// **24 B**). Replaces [`crate::Heap4<T, A>`].
+#[blaze::linear]
+pub struct Heap4<T: Ord> {
+    data: Vec<T>,
+}
+
+const _: () = assert!(size_of::<Heap4<u64>>() == 3 * size_of::<usize>());
+const _: () = assert!(size_of::<Option<Heap4<u64>>>() == 3 * size_of::<usize>());
+
+impl<T: Ord> Heap4<T> {
+    /// Creates an empty min-heap with zero allocations.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { data: Vec::new() }
+    }
+
+    #[inline]
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Ok(Self { data: Vec::try_with_capacity(capacity)? })
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
+        Self { data: Vec::with_capacity(capacity) }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        self.data.try_reserve(additional)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn reserve(&mut self, additional: usize) using alloc: Alloc<'_> {
+        self.data.reserve(additional);
+    }
+
+    #[inline]
+    pub fn peek(&self) -> Option<&T> {
+        self.data.as_slice().first()
+    }
+
+    #[inline]
+    pub fn try_push(&mut self, value: T) -> Result<(), Refused<T>> using alloc: Alloc<'_> {
+        self.data.try_push(value)?;
+        let last = self.data.len() - 1;
+        // SAFETY: `last < self.data.len()`.
+        unsafe { self.sift_up(last) };
+        Ok(())
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn push(&mut self, value: T) using alloc: Alloc<'_> {
+        if let Err(refused) = self.try_push(value) {
+            fail_in(refused.why, &alloc);
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        self.pop_planted(NoPlant)
+    }
+
+    pub fn pop_planted(&mut self, plant: impl Planted<Heap4Plant>) -> Option<T> {
+        let mut last = self.data.pop()?;
+        if !self.data.is_empty() {
+            mem::swap(&mut last, &mut self.data[0]);
+            // SAFETY: heap is non-empty.
+            unsafe { self.sift_down(0, plant) };
+        }
+        Some(last)
+    }
+
+    #[inline]
+    pub fn push_pop(&mut self, value: T) -> T {
+        self.push_pop_planted(value, NoPlant)
+    }
+
+    pub fn push_pop_planted(&mut self, mut value: T, plant: impl Planted<Heap4Plant>) -> T {
+        match self.data.as_mut_slice().first_mut() {
+            Some(top) if *top < value => {
+                mem::swap(top, &mut value);
+                // SAFETY: heap is non-empty.
+                unsafe { self.sift_down(0, plant) };
+                value
+            }
+            _ => value,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.data.clear();
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        self.data.as_slice()
+    }
+
+    #[inline]
+    pub fn drain_unordered(&mut self) -> impl Iterator<Item = T> + '_ {
+        core::iter::from_fn(move || self.data.pop())
+    }
+
+    unsafe fn sift_up(&mut self, at: usize) {
+        // SAFETY: `at < self.data.len()`.
+        let mut hole = unsafe { CapHeapHole::new(self.data.as_mut_slice(), at) };
+        while hole.at > 0 {
+            let parent = (hole.at - 1) / HEAP4_ARITY;
+            // SAFETY: `parent < hole.at < len`.
+            if hole.element() >= unsafe { hole.get(parent) } {
+                break;
+            }
+            // SAFETY: as above.
+            unsafe { hole.move_to(parent) };
+        }
+    }
+
+    unsafe fn sift_down(&mut self, at: usize, plant: impl Planted<Heap4Plant>) {
+        let len = self.data.len();
+        let checked = if plant.has(Heap4Plant::SkipsFourthChild) { HEAP4_ARITY - 1 } else { HEAP4_ARITY };
+        // SAFETY: `at < len`.
+        let mut hole = unsafe { CapHeapHole::new(self.data.as_mut_slice(), at) };
+        loop {
+            let first = hole.at * HEAP4_ARITY + 1;
+            if first >= len {
+                break;
+            }
+            let end = (first + checked).min(len);
+            let mut best = first;
+            for child in (first + 1)..end {
+                // SAFETY: `child` and `best` are in bounds and `> hole.at`.
+                if unsafe { hole.get(child) < hole.get(best) } {
+                    best = child;
+                }
+            }
+            // SAFETY: `best` is in bounds and `> hole.at`.
+            if hole.element() <= unsafe { hole.get(best) } {
+                break;
+            }
+            // SAFETY: as above.
+            unsafe { hole.move_to(best) };
+        }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { data: VecIdx { raw } } = self;
+        // SAFETY: `raw` was allocated in `alloc`.
+        unsafe { raw.free_in(&alloc) };
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { data: VecIdx { raw } } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<'a, T: Ord> DropWith<Alloc<'a>> for Heap4<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { data: VecIdx { raw } } = self;
+        // SAFETY: `raw` was allocated in `cx`.
+        unsafe { raw.free_in(&cx) };
+    }
+}
+
+impl<'a, T: Ord> DropWith<Bump<'a>> for Heap4<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { data: VecIdx { raw } } = self;
+        raw.drop_elements_only();
+    }
+}
+
+impl<'a, T: Ord> DropWith<Arena<'a>> for Heap4<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { data: VecIdx { raw } } = self;
+        raw.drop_elements_only();
+    }
+}
+
+// =================================================================================================
+// Packed<T, K> — zero-stored-allocator variable-width packed byte sequence
+// =================================================================================================
+
+/// Zero-stored-allocator variable-width packed sequence of `T: Pack` with optional seek
+/// checkpoints every `K` values (`K = 0` disables the checkpoint index). Replaces `Packed<T, A, K>`.
+#[blaze::linear]
+pub struct Packed<T: Pack, const K: usize = 0> {
+    bytes: RawParts<u8, usize>,
+    index: RawParts<usize, usize>,
+    len: usize,
+    _values: PhantomData<fn() -> T>,
+}
+
+impl<T: Pack, const K: usize> Packed<T, K> {
+    /// Creates an empty `Packed` sequence with zero allocations.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { bytes: RawParts::new(), index: RawParts::new(), len: 0, _values: PhantomData }
+    }
+
+    /// Creates an empty `Packed` with room for `bytes` payload bytes and `values` checkpoints.
+    pub fn try_with_capacity(bytes: usize, values: usize) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let mut out = Self::new();
+        if out.bytes.needs_to_grow(bytes) {
+            // SAFETY: `out.bytes` is empty (no prior block).
+            if let Err(err) = unsafe { out.bytes.try_grow_in(&alloc, bytes, true) } {
+                out.free();
+                return Err(err);
+            }
+        }
+        if K > 0 {
+            let checkpoints = values.div_ceil(K);
+            if out.index.needs_to_grow(checkpoints) {
+                // SAFETY: `out.index` is empty (no prior block).
+                if let Err(err) = unsafe { out.index.try_grow_in(&alloc, checkpoints, true) } {
+                    out.free();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn with_capacity(bytes: usize, values: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_with_capacity(bytes, values) {
+            Ok(out) => out,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Appends `value` packed end-to-end; on allocation refusal nothing changes.
+    pub fn try_push(&mut self, value: &T) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let size = value.packed_len();
+        let checkpoint = K > 0 && self.len.is_multiple_of(K);
+        if self.bytes.needs_to_grow(size) {
+            // SAFETY: `using alloc` matches `self`'s owning allocator.
+            unsafe { self.bytes.try_grow_in(&alloc, size, false)? };
+        }
+        if checkpoint && self.index.needs_to_grow(1) {
+            // SAFETY: `using alloc` matches `self`'s owning allocator.
+            unsafe { self.index.try_grow_in(&alloc, 1, false)? };
+        }
+        let start = self.bytes.len();
+        if checkpoint {
+            // SAFETY: `self.index` has room for 1 more element.
+            unsafe { self.index.push_unchecked(start) };
+        }
+        // SAFETY: `self.bytes` has room for `size` more bytes.
+        unsafe { self.bytes.extend_elem_unchecked(0u8, size) };
+        value.pack(&mut self.bytes.as_mut_slice()[start..]);
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn push(&mut self, value: &T) using alloc: Alloc<'_> {
+        if let Err(err) = self.try_push(value) {
+            fail_in(err, &alloc);
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bytes.truncate(0);
+        self.index.truncate(0);
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn iter(&self) -> packed::Iter<'_, T> {
+        packed::Iter::new(self.bytes.as_slice(), self.len)
+    }
+
+    pub fn seek(&self, at: usize) -> Option<packed::Iter<'_, T>> {
+        if at > self.len {
+            return None;
+        }
+        let (start, skip) = match K {
+            0 => (0, at),
+            _ => match self.index.as_slice().get(at / K) {
+                Some(&start) => (start, at % K),
+                None => (self.bytes.len(), 0),
+            },
+        };
+        let first = at - skip;
+        let mut iter = packed::Iter::new(&self.bytes.as_slice()[start..], self.len - first);
+        for _ in 0..skip {
+            let _ = iter.next();
+        }
+        Some(iter)
+    }
+
+    pub fn try_clone_in(&self) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut bytes = RawParts::<u8, usize>::new();
+        if bytes.needs_to_grow(self.bytes.len()) {
+            // SAFETY: `bytes` is empty.
+            unsafe { bytes.try_grow_in(&alloc, self.bytes.len(), true)? };
+        }
+        // SAFETY: `bytes` has room for `self.bytes.len()` bytes.
+        unsafe { bytes.extend_from_slice_unchecked(self.bytes.as_slice()) };
+
+        let mut index = RawParts::<usize, usize>::new();
+        if index.needs_to_grow(self.index.len()) {
+            // SAFETY: `index` is empty.
+            if let Err(err) = unsafe { index.try_grow_in(&alloc, self.index.len(), true) } {
+                // SAFETY: `bytes` was allocated in `alloc` above.
+                unsafe { bytes.free_in(&alloc) };
+                return Err(err);
+            }
+        }
+        // SAFETY: `index` has room for `self.index.len()` elements.
+        unsafe { index.extend_from_slice_unchecked(self.index.as_slice()) };
+        Ok(Self { bytes, index, len: self.len, _values: PhantomData })
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        match self.try_clone_in() {
+            Ok(copy) => copy,
+            Err(err) => fail_in(err, &alloc),
+        }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { bytes: raw_b, index: raw_i, .. } = self;
+        // SAFETY: both buffers were allocated in `alloc`.
+        unsafe {
+            raw_b.free_in(&alloc);
+            raw_i.free_in(&alloc);
+        }
+    }
+
+    /// Consumes the packed sequence without freeing (0 instructions — `u8` and `usize` need no drop).
+    #[inline(always)]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { bytes: raw_b, index: raw_i, .. } = self;
+        raw_b.drop_elements_only();
+        raw_i.drop_elements_only();
+    }
+}
+
+impl<'a, T: Pack, const K: usize> DropWith<Alloc<'a>> for Packed<T, K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { bytes: raw_b, index: raw_i, .. } = self;
+        // SAFETY: both buffers were allocated in `cx`.
+        unsafe {
+            raw_b.free_in(&cx);
+            raw_i.free_in(&cx);
+        }
+    }
+}
+
+impl<'a, T: Pack, const K: usize> DropWith<Bump<'a>> for Packed<T, K> {
+    #[inline(always)]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { bytes: raw_b, index: raw_i, .. } = self;
+        raw_b.drop_elements_only();
+        raw_i.drop_elements_only();
+    }
+}
+
+impl<'a, T: Pack, const K: usize> DropWith<Arena<'a>> for Packed<T, K> {
+    #[inline(always)]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { bytes: raw_b, index: raw_i, .. } = self;
+        raw_b.drop_elements_only();
+        raw_i.drop_elements_only();
+    }
+}
+
+// =================================================================================================
+// SharedSegs<T> & Appender<'a, T> — zero-stored-allocator lock-free doubling segmented vector
+// =================================================================================================
+
+/// Zero-stored-allocator append-only vector of doubling segments: one [`Appender`] pushes via
+/// `using alloc: Alloc<'_>` while any thread reads below the published length lock-free.
+/// Replaces [`crate::SharedSegs<T, A>`].
+#[blaze::linear]
+pub struct SharedSegs<T> {
+    segs: [AtomicPtr<T>; segs::SEGMENTS],
+    len: AtomicUsize,
+    appending: AtomicBool,
+    _owns: PhantomData<T>,
+}
+
+// SAFETY: values move in via `Appender` and are read as `&T` on any thread; dropped on consumption.
+unsafe impl<T: Send> Send for SharedSegs<T> {}
+// SAFETY: readers observe `&T` (`T: Sync`), appender inserts from its thread (`T: Send`), and
+// every slot below `len` is written before the `Release` publish of `len`.
+unsafe impl<T: Send + Sync> Sync for SharedSegs<T> {}
+
+impl<T> SharedSegs<T> {
+    /// Creates an empty `SharedSegs` with zero allocations.
+    pub fn new() -> Self {
+        Self {
+            segs: core::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
+            len: AtomicUsize::new(0),
+            appending: AtomicBool::new(false),
+            _owns: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len.load(Acquire)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Acquires the unique [`Appender`] if none is currently live.
+    pub fn appender(&self) -> Option<Appender<'_, T>> {
+        match self.appending.compare_exchange(false, true, Acquire, Relaxed) {
+            Ok(_) => Some(Appender { segs: self, len: self.len.load(Relaxed) }),
+            Err(_) => None,
+        }
+    }
+
+    /// Lock-free read of slot `i` if `i < self.len()`.
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&T> {
+        if i >= self.len.load(Acquire) {
+            return None;
+        }
+        let (s, at) = segs::locate(i);
+        let seg = self.segs[s].load(Relaxed);
+        assert!(!seg.is_null(), "cap::SharedSegs: published index has null segment");
+        // SAFETY: `i < published len`, slot initialized before Release store and never mutated again.
+        Some(unsafe { &*seg.add(at) })
+    }
+
+    /// Drops all published values and resets length to 0, freeing segments `1..` via `using alloc`
+    /// while keeping segment `0` allocated for reuse.
+    pub fn clear_keep_first(&mut self) using alloc: Alloc<'_> {
+        let len = *self.len.get_mut();
+        let mut left = len;
+        for (s, slot) in self.segs.iter_mut().enumerate() {
+            let seg = *slot.get_mut();
+            if seg.is_null() {
+                break;
+            }
+            let here = left.min(segs::segment_len(s));
+            left -= here;
+            if here > 0 {
+                // SAFETY: `&mut self` guarantees exclusive access; `seg[..here]` are initialized.
+                unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
+            }
+            if s > 0 {
+                *slot.get_mut() = ptr::null_mut();
+                if size_of::<T>() != 0
+                    && let Ok(layout) = segs::segment_layout::<T>(s, 0)
+                {
+                    // SAFETY: segment `s` was allocated in `alloc` with `layout`.
+                    unsafe { alloc.deallocate(NonNull::new_unchecked(seg.cast::<u8>()), layout) };
+                }
+            }
+        }
+        *self.len.get_mut() = 0;
+    }
+
+    /// Drops all published values and frees every allocated segment via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { segs: arr, len, .. } = self;
+        let n = len.load(Relaxed);
+        // SAFETY: `self` is consumed exclusively; first `n` slots hold initialized `T`s.
+        unsafe { segs::drop_and_free(arr.iter().map(|p| p.load(Relaxed)), n, &alloc) };
+    }
+
+    /// Drops all published values without freeing segments (0 instructions when `!needs_drop::<T>()`).
+    #[inline]
+    #[blaze::consumes]
+    pub fn drop_in_bump(self) {
+        let Self { segs: arr, len, .. } = self;
+        let n = len.load(Relaxed);
+        // SAFETY: `self` is consumed exclusively; first `n` slots hold initialized `T`s.
+        unsafe { segs::drop_elements_only(arr.iter().map(|p| p.load(Relaxed)), n) };
+    }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for SharedSegs<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { segs: arr, len, .. } = self;
+        let n = len.load(Relaxed);
+        // SAFETY: `self` is consumed exclusively; every segment was allocated in `cx`.
+        unsafe { segs::drop_and_free(arr.iter().map(|p| p.load(Relaxed)), n, &cx) };
+    }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for SharedSegs<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { segs: arr, len, .. } = self;
+        let n = len.load(Relaxed);
+        // SAFETY: `self` is consumed exclusively; bump arena reclaims segments in O(1).
+        unsafe { segs::drop_elements_only(arr.iter().map(|p| p.load(Relaxed)), n) };
+    }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for SharedSegs<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { segs: arr, len, .. } = self;
+        let n = len.load(Relaxed);
+        // SAFETY: `self` is consumed exclusively; arena reclaims segments in O(1).
+        unsafe { segs::drop_elements_only(arr.iter().map(|p| p.load(Relaxed)), n) };
+    }
+}
+
+/// Unique appender handle for [`SharedSegs<T>`]; releases exclusivity on drop.
+pub struct Appender<'a, T> {
+    segs: &'a SharedSegs<T>,
+    len: usize,
+}
+
+impl<T> Appender<'_, T> {
+    /// Appends and publishes `value`, allocating a new doubling segment from `using alloc` as needed.
+    #[inline]
+    pub fn try_push(&mut self, value: T) -> Result<usize, Refused<T>> using alloc: Alloc<'_> {
+        let i = self.len;
+        let (s, at) = segs::locate(i);
+        let mut seg = self.segs.segs[s].load(Relaxed);
+        if seg.is_null() {
+            seg = match segs::allocate_segment::<T, _>(&alloc, s, i) {
+                Ok(ptr) => ptr.as_ptr(),
+                Err(why) => return Err(Refused { value, why }),
+            };
+            self.segs.segs[s].store(seg, Relaxed);
+        }
+        // SAFETY: slot `at` in segment `s` is past the published length and exclusively ours.
+        unsafe { seg.add(at).write(value) };
+        self.len = i + 1;
+        self.segs.len.store(self.len, Release);
+        Ok(i)
+    }
+
+    /// [`Self::try_push`], panicking with [`AllocFailure`] on OOM.
+    #[inline]
+    #[track_caller]
+    pub fn push(&mut self, value: T) -> usize using alloc: Alloc<'_> {
+        match self.try_push(value) {
+            Ok(i) => i,
+            Err(refused) => fail(refused.why),
+        }
+    }
+}
+
+impl<T> Drop for Appender<'_, T> {
+    fn drop(&mut self) {
+        self.segs.appending.store(false, Release);
+    }
+}
+
+// =================================================================================================
+// ByteCursor<'a> — zero-stored-allocator byte append cursor over `&'a mut cap::Vec<u8>`
+// =================================================================================================
+
+/// Safe, zero-pre-zeroing append cursor over a zero-stored-allocator [`Vec<u8>`].
+/// Replaces [`crate::ByteCursor<'a, A>`].
+pub struct ByteCursor<'a> {
+    vec: &'a mut Vec<u8>,
+}
+
+impl<'a> ByteCursor<'a> {
+    /// Opens a [`ByteCursor`] appending at the current end of `vec`.
+    #[inline]
+    pub fn new(vec: &'a mut Vec<u8>) -> Self {
+        Self { vec }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.vec.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.vec.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn cap(&self) -> usize {
+        self.vec.capacity()
+    }
+
+    #[inline(always)]
+    pub fn spare(&self) -> usize {
+        self.vec.capacity() - self.vec.len()
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        self.vec.as_slice()
+    }
+
+    #[inline(always)]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        self.vec.try_reserve(additional)
+    }
+
+    #[inline(always)]
+    #[track_caller]
+    pub fn reserve(&mut self, additional: usize) using alloc: Alloc<'_> {
+        self.vec.reserve(additional);
+    }
+
+    /// Appends a single byte if at least 1 spare byte is available without allocating.
+    #[inline(always)]
+    pub fn push_within_cap(&mut self, byte: u8) -> bool {
+        if self.vec.len() >= self.vec.capacity() {
+            return false;
+        }
+        // SAFETY: `len < capacity` checked above.
+        unsafe { self.vec.raw.push_unchecked(byte) };
+        true
+    }
+
+    /// Appends a single byte, reserving from `using alloc: Alloc<'_>` if needed.
+    #[inline(always)]
+    pub fn try_push(&mut self, byte: u8) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.vec.try_push(byte).map_err(|r| r.why)
+    }
+
+    #[inline(always)]
+    #[track_caller]
+    pub fn push(&mut self, byte: u8) using alloc: Alloc<'_> {
+        self.vec.push(byte);
+    }
+
+    /// Appends `bytes` if enough spare capacity is already reserved without allocating.
+    #[inline(always)]
+    pub fn write_array_within_cap<const N: usize>(&mut self, bytes: [u8; N]) -> bool {
+        if N > self.spare() {
+            return false;
+        }
+        // SAFETY: `N <= spare()` guarantees room for all `N` bytes.
+        unsafe { self.vec.raw.extend_from_slice_unchecked(&bytes) };
+        true
+    }
+
+    /// Appends all bytes of `src`, reserving from `using alloc: Alloc<'_>` if needed.
+    #[inline(always)]
+    pub fn try_write_slice(&mut self, src: &[u8]) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        self.vec.try_extend_from_slice(src)
+    }
+
+    #[inline(always)]
+    #[track_caller]
+    pub fn write_slice(&mut self, src: &[u8]) using alloc: Alloc<'_> {
+        self.vec.extend_from_slice(src);
+    }
+
+    /// Appends `count` copies of `byte`, reserving from `using alloc: Alloc<'_>` if needed.
+    #[inline]
+    pub fn try_fill_bytes(&mut self, byte: u8, count: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        if count == 0 {
+            return Ok(());
+        }
+        self.vec.try_reserve(count)?;
+        let pat = [byte; 64];
+        let mut rem = count;
+        while rem > 0 {
+            let chunk = rem.min(pat.len());
+            // SAFETY: reserved `count` bytes above.
+            unsafe { self.vec.raw.extend_from_slice_unchecked(&pat[..chunk]) };
+            rem -= chunk;
+        }
+        Ok(())
+    }
+
+    /// Copies an LZ77 back-reference of `match_len` bytes from `self.len() - offset` into spare
+    /// capacity without allocating.
+    #[inline]
+    pub fn copy_match_within_cap(&mut self, offset: usize, match_len: usize) -> bool {
+        if offset == 0 || offset > self.vec.len() || match_len > self.spare() {
+            return false;
+        }
+        let mut remaining = match_len;
+        while remaining > 0 {
+            let cur_len = self.vec.len();
+            let src_start = cur_len - offset;
+            let step = remaining.min(offset);
+            let base = self.vec.as_mut_ptr();
+            // SAFETY: `src_start + step <= cur_len` and `cur_len + step <= cap`, disjoint regions.
+            unsafe {
+                ptr::copy_nonoverlapping(base.add(src_start), base.add(cur_len), step);
+                self.vec.raw.len = cur_len + step;
+            }
+            remaining -= step;
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::size_of;
@@ -1919,5 +5387,548 @@ mod tests {
         })
         .expect("every nested allocation failure must leave zero leaks");
         assert!(events >= 4);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Wave 2 complete `cap` container tests (creation, growth, DropWith, BumpAlloc elision)
+    // ---------------------------------------------------------------------------------------------
+
+    struct CountDrop<'a>(&'a core::cell::Cell<u32>);
+
+    impl Drop for CountDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    fn run_raw_buf_roundtrip() -> (usize, usize) using alloc: Alloc<'_> {
+        let mut buf = crate::cap::RawBuf::<u64>::with_capacity(4);
+        let cap0 = buf.capacity();
+        buf.reserve(cap0, 12);
+        let cap1 = buf.capacity();
+        buf.shrink_to(8);
+        let cap2 = buf.capacity();
+        buf.free();
+        (cap0, cap1.min(cap2) + (cap1 - cap2))
+    }
+
+    #[test]
+    fn cap_raw_buf_growth_drop_with_and_bump_elision() {
+        {
+            let counting = Counting::new(heap().alloc());
+            let erased = Erased::new(&counting);
+            let handle = erased.handle();
+            let (cap0, cap1) = with alloc = handle {
+                run_raw_buf_roundtrip()
+            };
+            assert_eq!(cap0, 4);
+            assert!(cap1 >= 16);
+            counting.assert_empty();
+
+            // DropWith<Alloc> frees all bytes.
+            let buf = with alloc = handle {
+                crate::cap::RawBuf::<u32>::with_capacity(16)
+            };
+            assert!(counting.live() > 0);
+            buf.drop_with(handle);
+            counting.assert_empty();
+        }
+
+        // BumpAlloc drop_with performs 0 deallocations.
+        let mut inline = Inline::<512>::new();
+        {
+            let erased_bump = Erased::new(&inline);
+            let bump = erased_bump.bump();
+            let b = with alloc = erased_bump.handle() {
+                crate::cap::RawBuf::<u64>::with_capacity(8)
+            };
+            let used_before = inline.used();
+            assert!(used_before >= 64);
+            b.drop_with(bump);
+            assert_eq!(inline.used(), used_before);
+        }
+        inline.reset();
+        assert_eq!(inline.used(), 0);
+    }
+
+    fn run_soa_roundtrip() -> (usize, u64, u32) using alloc: Alloc<'_> {
+        let mut soa = crate::cap::Soa::<(u64, u32, u8)>::with_capacity(2);
+        for i in 0u64..32 {
+            soa.push((i * 10, i as u32, (i % 7) as u8));
+        }
+        soa.insert_shift(0, (999, 77, 1));
+        let popped = soa.remove_shift(0);
+        assert_eq!(popped, (999, 77, 1));
+        let col0_sum: u64 = soa.column::<0>().iter().copied().sum();
+        let col1_last = *soa.column::<1>().last().unwrap();
+        let cloned = soa.clone_in();
+        assert_eq!(cloned.len(), soa.len());
+        cloned.free();
+        soa.shrink_to_fit();
+        let len = soa.len();
+        soa.free();
+        (len, col0_sum, col1_last)
+    }
+
+    fn build_soa_drops<'a>(drops: &'a core::cell::Cell<u32>, n: u32) -> crate::cap::Soa<(u32, CountDrop<'a>)>
+    using alloc: Alloc<'_>
+    {
+        let mut s = crate::cap::Soa::new();
+        for i in 0..n {
+            s.push((i, CountDrop(drops)));
+        }
+        s
+    }
+
+    #[test]
+    fn cap_soa_growth_drop_with_and_bump_elision() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let (len, sum, last) = with alloc = handle {
+            run_soa_roundtrip()
+        };
+        assert_eq!(len, 32);
+        assert_eq!(sum, (0u64..32).map(|i| i * 10).sum::<u64>());
+        assert_eq!(last, 31);
+        counting.assert_empty();
+
+        // DropWith<Alloc> runs destructors and frees slab.
+        let drops = core::cell::Cell::new(0u32);
+        let soa = with alloc = handle {
+            build_soa_drops(&drops, 10)
+        };
+        assert_eq!(drops.get(), 0);
+        assert!(counting.live() > 0);
+        soa.drop_with(handle);
+        assert_eq!(drops.get(), 10);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_soa_bump_drop_elision() {
+        let mut inline = Inline::<2048>::new();
+        {
+            let erased_bump = Erased::new(&inline);
+            let bump = erased_bump.bump();
+            let copy_soa = with alloc = erased_bump.handle() {
+                crate::cap::Soa::<(u64, u32)>::from_elem((7, 3), 16)
+            };
+            copy_soa.drop_with(bump);
+
+            let drop_count = core::cell::Cell::new(0u32);
+            let drop_soa = with alloc = erased_bump.handle() {
+                build_soa_drops(&drop_count, 5)
+            };
+            drop_soa.drop_with(bump);
+            assert_eq!(drop_count.get(), 5);
+            assert!(inline.used() > 0);
+        }
+        inline.reset();
+        assert_eq!(inline.used(), 0);
+    }
+
+    fn run_deque_roundtrip() -> (usize, i32, i32) using alloc: Alloc<'_> {
+        let mut q = crate::cap::VecDeque::<i32>::with_capacity(2);
+        for i in 0..20 {
+            q.push_back(i);
+            q.push_front(-i - 1);
+        }
+        let first = q.pop_front().unwrap();
+        let last = q.pop_back().unwrap();
+        assert_eq!(q.iter().count(), q.len());
+        let len = q.len();
+        q.free();
+        (len, first, last)
+    }
+
+    fn build_deque_drops<'a>(drops: &'a core::cell::Cell<u32>, pairs: usize) -> crate::cap::VecDeque<CountDrop<'a>>
+    using alloc: Alloc<'_>
+    {
+        let mut d = crate::cap::VecDeque::new();
+        for _ in 0..pairs {
+            d.push_back(CountDrop(drops));
+            d.push_front(CountDrop(drops));
+        }
+        d
+    }
+
+    fn build_deque_u32(n: u32) -> crate::cap::VecDeque<u32> using alloc: Alloc<'_> {
+        let mut d = crate::cap::VecDeque::new();
+        d.extend(0..n);
+        d
+    }
+
+    #[test]
+    fn cap_vec_deque_growth_wrap_drop_with_and_bump_elision() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let (len, first, last) = with alloc = handle {
+            run_deque_roundtrip()
+        };
+        assert_eq!(len, 38);
+        assert_eq!(first, -20);
+        assert_eq!(last, 19);
+        counting.assert_empty();
+
+        // DropWith<Alloc> frees all elements on wrapped ring.
+        let drops = core::cell::Cell::new(0u32);
+        let q = with alloc = handle {
+            build_deque_drops(&drops, 6)
+        };
+        q.drop_with(handle);
+        assert_eq!(drops.get(), 12);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_vec_deque_bump_drop_elision() {
+        let mut inline = Inline::<1024>::new();
+        {
+            let erased_bump = Erased::new(&inline);
+            let bump = erased_bump.bump();
+            let q_copy = with alloc = erased_bump.handle() {
+                build_deque_u32(32)
+            };
+            q_copy.drop_with(bump);
+
+            let bump_drops = core::cell::Cell::new(0u32);
+            let q_drop = with alloc = erased_bump.handle() {
+                build_deque_drops(&bump_drops, 4)
+            };
+            q_drop.drop_with(bump);
+            assert_eq!(bump_drops.get(), 8);
+        }
+        inline.reset();
+    }
+
+    fn run_btree_roundtrip() -> (usize, usize, u32) using alloc: Alloc<'_> {
+        let mut map = crate::cap::BTreeMap::<u32, u32>::new();
+        for i in (0..100u32).rev() {
+            assert_eq!(map.insert(i, i * 10), None);
+        }
+        assert_eq!(map.first_key_value(), Some((&0, &0)));
+        assert_eq!(map.last_key_value(), Some((&99, &990)));
+        assert_eq!(map.get(&42), Some(&420));
+        let removed = map.remove(&42).unwrap();
+        let range_count = map.range(10..20).count();
+        assert_eq!(range_count, 10);
+        let cloned = map.clone_in();
+        assert_eq!(cloned.len(), map.len());
+        cloned.free();
+        let map_len = map.len();
+        map.free();
+
+        let mut set = crate::cap::BTreeSet::<u32>::new();
+        for i in 0..50u32 {
+            assert!(set.insert(i * 2));
+        }
+        assert!(!set.insert(10));
+        assert!(set.contains(&10));
+        assert!(set.remove(&10));
+        let set_len = set.len();
+        set.free();
+        (map_len, set_len, removed)
+    }
+
+    fn build_btree_u64(n: u32) -> crate::cap::BTreeMap<u32, u64> using alloc: Alloc<'_> {
+        let mut m = crate::cap::BTreeMap::new();
+        for i in 0..n {
+            m.insert(i, i as u64);
+        }
+        m
+    }
+
+    fn build_btree_drops<'a>(drops: &'a core::cell::Cell<u32>, n: u32) -> crate::cap::BTreeMap<u32, CountDrop<'a>>
+    using alloc: Alloc<'_>
+    {
+        let mut m = crate::cap::BTreeMap::new();
+        for i in 0..n {
+            m.insert(i, CountDrop(drops));
+        }
+        m
+    }
+
+    #[test]
+    fn cap_btree_map_and_set_growth_drop_with_and_bump_elision() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let (map_len, set_len, removed) = with alloc = handle {
+            run_btree_roundtrip()
+        };
+        assert_eq!(map_len, 99);
+        assert_eq!(set_len, 49);
+        assert_eq!(removed, 420);
+        counting.assert_empty();
+
+        // DropWith<Alloc> frees all nodes and runs value destructors.
+        let drops = core::cell::Cell::new(0u32);
+        let map = with alloc = handle {
+            build_btree_drops(&drops, 40)
+        };
+        assert!(counting.live() > 0);
+        map.drop_with(handle);
+        assert_eq!(drops.get(), 40);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_btree_bump_drop_elision() {
+        let mut inline = Inline::<16384>::new();
+        {
+            let erased_bump = Erased::new(&inline);
+            let bump = erased_bump.bump();
+            let m_copy = with alloc = erased_bump.handle() {
+                build_btree_u64(32)
+            };
+            m_copy.drop_with(bump);
+
+            let bump_drops = core::cell::Cell::new(0u32);
+            let m_drop = with alloc = erased_bump.handle() {
+                build_btree_drops(&bump_drops, 20)
+            };
+            m_drop.drop_with(bump);
+            assert_eq!(bump_drops.get(), 20);
+        }
+        inline.reset();
+    }
+
+    fn run_arc_rc_thin_roundtrip(
+        arc_drops: &core::cell::Cell<u32>,
+        rc_drops: &core::cell::Cell<u32>,
+    ) -> bool using alloc: Alloc<'_> {
+        let mut ok = true;
+        // Arc<T>
+        let mut a = crate::cap::Arc::new(42u64);
+        ok &= a.strong_count() == 1;
+        *a.get_mut().unwrap() = 99;
+        let b = a.share();
+        ok &= a.strong_count() == 2;
+        ok &= a.get_mut().is_none();
+        *a.make_mut() = 123;
+        ok &= *a == 123 && *b == 99;
+        let unwrapped = match a.try_unwrap() {
+            Ok(v) => v,
+            Err(a) => {
+                a.free();
+                0
+            }
+        };
+        ok &= unwrapped == 123;
+        b.free();
+
+        let d1 = crate::cap::Arc::new(CountDrop(arc_drops));
+        let d2 = d1.share();
+        d1.free();
+        ok &= arc_drops.get() == 0;
+        d2.free();
+        ok &= arc_drops.get() == 1;
+
+        // Rc<T>
+        let mut r1 = crate::cap::Rc::new(7u32);
+        let r2 = r1.share();
+        ok &= r1.strong_count() == 2;
+        *r1.make_mut() = 8;
+        ok &= *r1 == 8 && *r2 == 7;
+        r1.free();
+        r2.free();
+
+        let rd = crate::cap::Rc::new(CountDrop(rc_drops));
+        rd.free();
+        ok &= rc_drops.get() == 1;
+
+        // ThinArc<H, T>, ThinArcSlice<T>, ThinStr
+        let ta = crate::cap::ThinArc::from_header_and_slice(11u32, &[1u64, 2, 3, 4]);
+        ok &= *ta.header() == 11 && ta.slice() == [1, 2, 3, 4];
+        let ta2 = ta.share();
+        ok &= ta.strong_count() == 2;
+        ta.free();
+        ok &= ta2.strong_count() == 1;
+        ta2.free();
+
+        let ts: crate::cap::ThinArcSlice<u16> =
+            crate::cap::ThinArcSlice::from_header_and_slice((), &[9, 8, 7]);
+        ok &= ts.slice() == [9, 8, 7];
+        ts.free();
+
+        let empty = crate::cap::ThinStr::empty();
+        ok &= empty.is_empty() && empty.is_immortal();
+        empty.free();
+
+        let s1 = crate::cap::ThinStr::from_str("blaze-cap");
+        ok &= s1.as_str() == "blaze-cap";
+        let s2 = s1.share();
+        s1.free();
+        s2.free();
+        ok
+    }
+
+    #[test]
+    fn cap_arc_rc_thin_arc_and_thin_str_drop_with_and_bump() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let arc_drops = core::cell::Cell::new(0u32);
+        let rc_drops = core::cell::Cell::new(0u32);
+        let ok = with alloc = handle {
+            run_arc_rc_thin_roundtrip(&arc_drops, &rc_drops)
+        };
+        assert!(ok);
+        counting.assert_empty();
+
+        // Explicit DropWith<Alloc> on each handle type.
+        let a = with alloc = handle { crate::cap::Arc::new(10u64) };
+        a.drop_with(handle);
+        let r = with alloc = handle { crate::cap::Rc::new(20u64) };
+        r.drop_with(handle);
+        let t = with alloc = handle { crate::cap::ThinArc::from_header_and_slice(1u8, &[2u8, 3]) };
+        t.drop_with(handle);
+        let s = with alloc = handle { crate::cap::ThinStr::from_str("drop-with") };
+        s.drop_with(handle);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_arc_rc_thin_bump_drop_elision() {
+        let mut inline = Inline::<1024>::new();
+        {
+            let erased_bump = Erased::new(&inline);
+            let bump = erased_bump.bump();
+            let a = with alloc = erased_bump.handle() { crate::cap::Arc::new(5u64) };
+            a.drop_with(bump);
+            let r = with alloc = erased_bump.handle() { crate::cap::Rc::new(6u64) };
+            r.drop_with(bump);
+            let t = with alloc = erased_bump.handle() {
+                crate::cap::ThinArc::from_header_and_slice(1u8, &[2u8, 3, 4])
+            };
+            t.drop_with(bump);
+            let s = with alloc = erased_bump.handle() { crate::cap::ThinStr::from_str("arena-str") };
+            s.drop_with(bump);
+        }
+        inline.reset();
+    }
+
+    fn run_heap4_packed_segs_cursor_roundtrip() using alloc: Alloc<'_> {
+        // Heap4<T>
+        let mut h = crate::cap::Heap4::<u32>::new();
+        for &x in &[40u32, 10, 30, 5, 25, 15, 35, 20] {
+            h.push(x);
+        }
+        assert_eq!(h.peek(), Some(&5));
+        let mut out = Vec::<u32>::new();
+        while let Some(v) = h.pop() {
+            out.push(v);
+        }
+        assert_eq!(out.as_slice(), &[5, 10, 15, 20, 25, 30, 35, 40]);
+        out.free();
+        h.free();
+
+        // Packed<T, K>
+        let mut p = crate::cap::Packed::<u32, 4>::with_capacity(64, 16);
+        for i in 0..16u32 {
+            p.push(&(i * 3));
+        }
+        assert_eq!(p.len(), 16);
+        assert_eq!(p.byte_len(), 64);
+        let from_10: u32 = p.seek(10).unwrap().next().unwrap();
+        assert_eq!(from_10, 30);
+        let copy = p.clone_in();
+        assert_eq!(copy.as_bytes(), p.as_bytes());
+        copy.free();
+        p.free();
+
+        // SharedSegs<T> + Appender
+        let mut segs = crate::cap::SharedSegs::<u32>::new();
+        {
+            let mut app = segs.appender().unwrap();
+            assert!(segs.appender().is_none());
+            for i in 0..40u32 {
+                let idx = app.push(i * 5);
+                assert_eq!(idx, i as usize);
+            }
+        }
+        assert_eq!(segs.len(), 40);
+        for i in 0..40usize {
+            assert_eq!(segs.get(i), Some(&((i as u32) * 5)));
+        }
+        segs.clear_keep_first();
+        assert!(segs.is_empty());
+        segs.free();
+
+        // ByteCursor over cap::Vec<u8>
+        let mut buf = Vec::<u8>::with_capacity(4);
+        {
+            let mut cur = crate::cap::ByteCursor::new(&mut buf);
+            cur.write_slice(b"abc");
+            cur.reserve(16);
+            assert!(cur.push_within_cap(b'd'));
+            assert!(cur.copy_match_within_cap(4, 8));
+            cur.try_fill_bytes(b'!', 3).unwrap();
+        }
+        assert_eq!(buf.as_slice(), b"abcdabcdabcd!!!");
+        buf.free();
+    }
+
+    fn build_heap_sample() -> crate::cap::Heap4<u32> using alloc: Alloc<'_> {
+        let mut h = crate::cap::Heap4::new();
+        h.push(3);
+        h.push(1);
+        h.push(2);
+        h
+    }
+
+    fn build_packed_sample() -> crate::cap::Packed<u16, 2> using alloc: Alloc<'_> {
+        let mut p = crate::cap::Packed::new();
+        p.push(&7);
+        p.push(&9);
+        p
+    }
+
+    fn build_segs_sample() -> crate::cap::SharedSegs<u64> using alloc: Alloc<'_> {
+        let s = crate::cap::SharedSegs::new();
+        if let Some(mut app) = s.appender() {
+            app.push(100);
+            app.push(200);
+        }
+        s
+    }
+
+    #[test]
+    fn cap_heap4_packed_shared_segs_and_byte_cursor() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+
+        with alloc = handle {
+            run_heap4_packed_segs_cursor_roundtrip();
+        };
+        counting.assert_empty();
+
+        // Explicit DropWith<Alloc> on Heap4, Packed, SharedSegs.
+        let h = with alloc = handle { build_heap_sample() };
+        let p = with alloc = handle { build_packed_sample() };
+        let s = with alloc = handle { build_segs_sample() };
+        h.drop_with(handle);
+        p.drop_with(handle);
+        s.drop_with(handle);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_heap4_packed_shared_segs_bump_drop_elision() {
+        let mut inline = Inline::<4096>::new();
+        {
+            let erased_bump = Erased::new(&inline);
+            let bump = erased_bump.bump();
+            let h = with alloc = erased_bump.handle() { build_heap_sample() };
+            h.drop_with(bump);
+            let p = with alloc = erased_bump.handle() { build_packed_sample() };
+            p.drop_with(bump);
+            let s = with alloc = erased_bump.handle() { build_segs_sample() };
+            s.drop_with(bump);
+        }
+        inline.reset();
     }
 }

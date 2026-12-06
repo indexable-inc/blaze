@@ -206,6 +206,14 @@ pub struct Iter<'a, T: Pack> {
     _values: PhantomData<fn() -> T>,
 }
 
+#[cfg(not(blaze_stage0_rustc))]
+impl<'a, T: Pack> Iter<'a, T> {
+    #[inline]
+    pub(crate) const fn new(rest: &'a [u8], left: usize) -> Self {
+        Self { rest, left, _values: PhantomData }
+    }
+}
+
 impl<T: Pack> Clone for Iter<'_, T> {
     fn clone(&self) -> Self {
         Iter { rest: self.rest, left: self.left, _values: PhantomData }
