@@ -4654,3 +4654,150 @@ fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
         "every merged chain run must satisfy 2 <= max_run ({max_run}) <= MAX_CDSORT_CHAIN_LEN ({MAX_CDSORT_CHAIN_LEN})"
     );
 }
+
+/// Causal proof of AArch64 `> 128 MiB` `BL`/`B` range-extension veneers (Wild 0.9.0 fix):
+/// - `caller` (Hot tier) issues BOTH `bl far_callee` and `b far_callee` across a `132 MiB` spacer.
+/// - `far_callee` (Warm tier, `> 128 MiB` away) issues a backward `b caller`.
+/// Proves `lay_out` succeeds with zero `OutOfReach` error, deduplicates `caller`'s two calls onto
+/// ONE 16-byte aligned veneer (`adrp x16; add x16; br x16; nop`) decoding to `far_callee`, emits a
+/// second 16-byte veneer decoding to `caller`, and emits 0 veneers on normal `< 128 MiB` binaries.
+#[test]
+fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers() {
+    use blaze_code::a64::{BR_X16, branch_target};
+
+    const BL_BASE: u32 = 0x9400_0000;
+    const B_BASE: u32 = 0x1400_0000;
+    const SPACER_BYTES: usize = 132 * 1024 * 1024;
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // Control: normal `< 128 MiB` layout emits zero veneers.
+    let (tiny_main, tiny_second) = tiny();
+    let tiny_members = [
+        Member { symbol: sym("main"), record: read_v2(&tiny_main), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: read_v2(&tiny_second), tier: Some(Tier::Fast) },
+    ];
+    let tiny_laid = lay_out(&tiny_members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
+    assert_eq!(tiny_laid.veneers, 0, "binaries <= 128 MiB must emit 0 veneers");
+
+    // 1. `caller`: `bl far_callee` at +8 and `b far_callee` at +12 (two sites -> 1 deduplicated veneer).
+    let caller_bytes = {
+        let mut r = Emitted::new_in(alloc);
+        for inst in [STP, MOV_FP, BL_BASE, B_BASE, LDP, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let target_idx = r.target(func("far_callee"));
+        r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
+        r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
+        declare(&mut r, &TestDeclares).unwrap();
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(r).unwrap(), &mut out);
+        out
+    };
+
+    // 2. `spacer`: 132 MiB of `NOP`s ending in `RET`, forcing `> 128 MiB` separation.
+    let spacer_bytes = {
+        let mut r = Emitted::new_in(alloc);
+        r.code.reserve(SPACER_BYTES);
+        let nop_le = NOP.to_le_bytes();
+        let mut page_nops = [0u8; 4096];
+        for chunk in page_nops.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&nop_le);
+        }
+        for _ in 0..(SPACER_BYTES / page_nops.len()) {
+            r.code.extend_from_slice(&page_nops);
+        }
+        let ret_at = SPACER_BYTES - 4;
+        r.code[ret_at..SPACER_BYTES].copy_from_slice(&RET.to_le_bytes());
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(r).unwrap(), &mut out);
+        out
+    };
+
+    // 3. `far_callee`: `b caller` at +4 (backward `> 128 MiB` branch).
+    let far_bytes = {
+        let mut r = Emitted::new_in(alloc);
+        for inst in [MOV_W0_42, B_BASE, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let target_idx = r.target(func("caller"));
+        r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
+        declare(&mut r, &TestDeclares).unwrap();
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(r).unwrap(), &mut out);
+        out
+    };
+
+    let members = [
+        Member { symbol: sym("caller"), record: read_v2(&caller_bytes), tier: Some(Tier::Fast) },
+        Member { symbol: sym("spacer"), record: read_v2(&spacer_bytes), tier: Some(Tier::Fast) },
+        Member { symbol: sym("far_callee"), record: read_v2(&far_bytes), tier: Some(Tier::Fast) },
+    ];
+    let hot = [sym("caller"), sym("spacer")];
+    let profile = Profile { digest: [0x55; 32], hot: &hot };
+    let laid = lay_out(&members, &[], sym("caller"), Some(profile), macho::plan(), 0, alloc)
+        .expect("lay_out must synthesize AArch64 >128 MiB veneers instead of returning OutOfReach");
+
+    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
+    let caller_at = home("caller");
+    let far_at = home("far_callee");
+    assert!(
+        far_at.abs_diff(caller_at) > (1u64 << 27),
+        "test setup must separate caller ({caller_at:#x}) and far_callee ({far_at:#x}) by > 128 MiB"
+    );
+    assert_eq!(laid.veneers, 2, "expected 1 deduplicated forward veneer + 1 backward veneer");
+
+    let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
+
+    // Both `bl far_callee` (+8) and `b far_callee` (+12) must target the SAME 16-byte veneer.
+    let fwd_veneer_bl = bl_target(at(caller_at + 8), caller_at + 8).expect("patched bl to forward veneer");
+    let fwd_veneer_b = branch_target(at(caller_at + 12), caller_at + 12).expect("patched b to forward veneer");
+    assert_eq!(fwd_veneer_bl, fwd_veneer_b, "identical far targets in one chunk must share one veneer");
+    assert_eq!(fwd_veneer_bl % 16, 0, "veneer must be 16-byte aligned");
+    assert_eq!(
+        adrp_add_target(at(fwd_veneer_bl), at(fwd_veneer_bl + 4), fwd_veneer_bl),
+        Some(far_at),
+        "forward veneer adrp+add must decode to exact far_callee PC"
+    );
+    assert_eq!(at(fwd_veneer_bl + 8), BR_X16, "forward veneer word 2 must be br x16");
+    assert_eq!(at(fwd_veneer_bl + 12), NOP, "forward veneer word 3 must be nop");
+
+    // Backward `b caller` (+4 in `far_callee`) must target a 16-byte veneer decoding to `caller_at`.
+    let bwd_veneer = branch_target(at(far_at + 4), far_at + 4).expect("patched b to backward veneer");
+    assert_eq!(bwd_veneer % 16, 0, "backward veneer must be 16-byte aligned");
+    assert_eq!(
+        adrp_add_target(at(bwd_veneer), at(bwd_veneer + 4), bwd_veneer),
+        Some(caller_at),
+        "backward veneer adrp+add must decode to exact caller PC"
+    );
+    assert_eq!(at(bwd_veneer + 8), BR_X16, "backward veneer word 2 must be br x16");
+    assert_eq!(at(bwd_veneer + 12), NOP, "backward veneer word 3 must be nop");
+}
+
+/// Proves `count_shared_stencils` recognizes identical-stencil generic monomorphizations calling
+/// distinct external symbols (`drop_a` vs `drop_b`) while keeping distinct code bodies separate.
+#[test]
+fn count_shared_stencils_detects_identical_monomorphizations_with_distinct_callees() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mono_a = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "drop_a")]);
+    let mono_b = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "drop_b")]);
+    let distinct = rec(&[MOV_W0_42, RET], &[], &[]);
+
+    let fs = [
+        RecordFunction { symbol: sym("vec_drop_a"), record: read_v2(&mono_a), tier: Tier::Fast },
+        RecordFunction { symbol: sym("vec_drop_b"), record: read_v2(&mono_b), tier: Tier::Fast },
+        RecordFunction { symbol: sym("distinct"), record: read_v2(&distinct), tier: Tier::Fast },
+    ];
+    assert_eq!(
+        crate::export::count_shared_stencils(&fs, alloc),
+        1,
+        "mono_a and mono_b share one stencil despite distinct external callees"
+    );
+
+    let members = [
+        Member { symbol: sym("vec_drop_a"), record: read_v2(&mono_a), tier: Some(Tier::Fast) },
+        Member { symbol: sym("vec_drop_b"), record: read_v2(&mono_b), tier: Some(Tier::Fast) },
+        Member { symbol: sym("distinct"), record: read_v2(&distinct), tier: Some(Tier::Fast) },
+    ];
+    assert_eq!(crate::layout::count_shared_stencils(&members, alloc), 1);
+}

@@ -246,6 +246,15 @@ pub fn note(row: Row) {
 /// 16 KiB `SIGSTKSZ` alternate signal stack: the 4 KiB frame buffer and `Fault` live in
 /// [`SCRATCH`], and the stderr fallback is `#[inline(never)]`.
 extern "C" fn on_signal(sig: c_int, info: *mut SignalInfo, ctx: *mut c_void) {
+    #[cfg(unix)]
+    if !info.is_null() {
+        // SAFETY: the kernel hands an `SA_SIGINFO` handler a live `siginfo_t`.
+        let fault_addr = unsafe { (*info).si_addr() }.addr();
+        if crate::poll::is_poll_page_addr(fault_addr) {
+            crate::signals::handle_osr_poll_fault(ctx);
+            return;
+        }
+    }
     // SAFETY: the kernel hands an SA_SIGINFO handler a live `siginfo_t` and `ucontext_t`.
     let (address, (pc, write)) = unsafe { ((*info).si_addr() as u64, regs(ctx)) };
     // SAFETY: as above: the same live `ucontext_t`.

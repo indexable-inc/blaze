@@ -186,7 +186,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
         if !stopped && !no_more && next == n {
             acts.push(Act::NoMore);
         }
-        if !stopped && stop_after.is_some_and(|after| events >= after) {
+        if !stopped && ended == 0 && stop_after.is_some_and(|after| events >= after) {
             acts.push(Act::Stop);
         }
         for (at, kid) in kids.iter().enumerate() {

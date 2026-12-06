@@ -208,6 +208,7 @@ mod routines;
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
 mod tier;
+pub mod tpde_a64;
 #[cfg(test)]
 pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
 pub use blaze_tier::{Arch, Machine};

@@ -65,13 +65,17 @@ of the last build go to standard error, so the finding needs no rerun
 merge a pull request unless `smoke '{"verify": ...}'` holds the quote to the head's tree, clean,
 with verdict ok; it asks again just before it merges, against the head GitHub has, and refuses when
 main has moved past that head. No flag skips this, and an admin merge needs it as much. A change to
-build scripts, proc macros, C dependencies or the sandbox also runs `harness/v2/real_smoke.py`
-(how-to `real-smoke`; it still copies a `blaze-engine` binary, which no build makes). A step that
-fails or times out blocks the merge: fix it, never run it again hoping it passes (`no-fallback`).
-The merge gate's compile and unit tests do not stand in for this, and neither does a smoke of the
-branch before the merge or of another commit. A change that builds no binary (only docs or these
-rules) is smoked too: an exemption a pull request declares for itself is the kind of stand-in this
-rule removes.
+compiler front-end, monomorphization/poly_canon, LIR/LTO, codegen, or linker crates also runs the
+fast real-`std` AOT canary (`timeout 300 <release blaze> build --aot-experimental -p blaze-fact-shim
+--bin blaze-fact-shim -o <out>` and executes `<out>` expecting exit `127` without
+`BLAZE_FACT_SHIM_RUN`) so real-`std` codegen/LTO/linking regressions fail in seconds before merge
+instead of mid-release (`sharpen-your-tools`). A change to build scripts, proc macros, C
+dependencies or the sandbox also runs `harness/v2/real_smoke.py` (how-to `real-smoke`; it still
+copies a `blaze-engine` binary, which no build makes). A step that fails or times out blocks the
+merge: fix it, never run it again hoping it passes (`no-fallback`). The merge gate's compile and
+unit tests do not stand in for this, and neither does a smoke of the branch before the merge or of
+another commit. A change that builds no binary (only docs or these rules) is smoked too: an
+exemption a pull request declares for itself is the kind of stand-in this rule removes.
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
 
@@ -103,10 +107,13 @@ What `proof-before-merge` asks, step by step:
 3. Run `cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze":
    "<absolute path to release/blaze>", "work": "<an empty directory>"}' > smoke.txt` in the
    same checkout. Each step has a deadline. The harness exits 0 only for `verdict ok`.
-4. On a failure or a timeout, its standard error holds the finding: the step's output tail,
+4. On compiler/backend/codegen/linker PRs, also run the fast real-`std` AOT canary:
+   `timeout 300 <release/blaze> build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o <out>`
+   and verify `<out>` exits `127` when run without `BLAZE_FACT_SHIM_RUN`.
+5. On a failure or a timeout, its standard error holds the finding: the step's output tail,
    `serve.log`'s tail and the slowest spans of the last build. The merge waits for its fix;
    never run it again hoping it passes.
-5. `land.py '{"what": "...", "smoke": "smoke.txt"}'` puts the quote (the block that starts
+6. `land.py '{"what": "...", "smoke": "smoke.txt"}'` puts the quote (the block that starts
    `blaze-smoke 2`: tree, binary hash, host, each step's outcome and time, verdict) in the
    pull request's body, and checks it again before it merges.
 

@@ -477,6 +477,12 @@ pub(super) enum OutputIoWorkerError {
     ReadOutput(bstd::fs::FsError),
     #[cfg(unix)]
     Chmod { path: String<SharedAlloc<'static>>, errno: blaze_sys::Errno },
+    #[cfg(unix)]
+    PreallocWrite {
+        path: String<SharedAlloc<'static>>,
+        what: &'static str,
+        errno: blaze_sys::Errno,
+    },
     Frame,
     TaskStopped(&'static str),
 }
@@ -497,6 +503,13 @@ impl OutputIoWorkerError {
                 path: owned_str(path.as_str(), heap.alloc()),
                 errno,
             },
+            #[cfg(unix)]
+            OutputIoWorkerError::PreallocWrite { path, what, errno } => {
+                use core::fmt::Write as _;
+                let mut shown = String::new_in(heap.alloc());
+                let _ = write!(shown, "`{}`: {errno}", path.as_str()).ok();
+                ExportCliError::Decode { symbol: [0; 32], what, shown }
+            }
             OutputIoWorkerError::Frame => ExportCliError::Frame,
             OutputIoWorkerError::TaskStopped(what) => ExportCliError::Decode {
                 symbol: [0; 32],
@@ -506,6 +519,41 @@ impl OutputIoWorkerError {
         };
         box_err(err, heap)
     }
+}
+
+fn ensure_output_parent_dir_send(
+    cx: &Cx,
+    fs: &Fs,
+    target: OutputTarget<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<(), OutputIoWorkerError> {
+    match target {
+        OutputTarget::Relative(rel) => {
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                let mut cur = String::with_capacity_in(parent.len(), shared);
+                for comp in parent.split('/') {
+                    if comp.is_empty() || comp == "." {
+                        continue;
+                    }
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(comp);
+                    let p = Path::new(cur.as_str()).map_err(OutputIoWorkerError::OutputPath)?;
+                    match fs.root().make_dir(cx, &p, Durable::No) {
+                        Ok(_) => {}
+                        Err(err) if err.kind == FsKind::Exists => {}
+                        Err(err) => return Err(OutputIoWorkerError::WriteOutput(err)),
+                    }
+                }
+            }
+        }
+        OutputTarget::Absolute { parent, dir, .. } => {
+            let dir_path = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
+            let _ = fs.home(cx, parent, &dir_path).map_err(OutputIoWorkerError::OutputHome)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_output_file_send(
@@ -520,6 +568,11 @@ fn write_output_file_send(
         path: String::from_str_in(output_path, shared),
         why,
     })?;
+    #[cfg(unix)]
+    if executable && !cx.is_simulated() {
+        ensure_output_parent_dir_send(cx, fs, target, shared)?;
+        return write_preallocated_file_unix(output_path, bytes, true, shared);
+    }
     match target {
         OutputTarget::Relative(rel) => {
             let path = Path::new(rel).map_err(OutputIoWorkerError::OutputPath)?;
@@ -535,10 +588,6 @@ fn write_output_file_send(
                 .publish(cx, &file_path, Content::bytes(bytes), Durable::No)
                 .map_err(OutputIoWorkerError::WriteOutput)?;
         }
-    }
-    #[cfg(unix)]
-    if executable && !cx.is_simulated() {
-        chmod_executable_send(output_path, shared)?;
     }
     Ok(())
 }
@@ -703,62 +752,16 @@ pub(super) fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap
     let target = parse_output_target(output_path).map_err(|why| {
         box_err(ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why }, heap)
     })?;
-    match target {
-        OutputTarget::Relative(rel) => {
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                let mut cur = blaze_own::String::with_capacity_in(parent.len(), cx.frame());
-                for comp in parent.split('/') {
-                    if comp.is_empty() || comp == "." {
-                        continue;
-                    }
-                    if !cur.is_empty() {
-                        cur.push('/');
-                    }
-                    cur.push_str(comp);
-                    let p = Path::new(cur.as_str()).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-                    match fs.root().make_dir(cx, &p, Durable::No) {
-                        Ok(_) => {}
-                        Err(err) if err.kind == FsKind::Exists => {}
-                        Err(err) => return Err(box_err(ExportCliError::WriteOutput(err), heap)),
-                    }
-                }
-            }
-        }
-        OutputTarget::Absolute { parent, dir, .. } => {
-            let dir_path = Path::new(dir).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-            let _ = fs.home(cx, parent, &dir_path).map_err(|e| box_err(ExportCliError::OutputHome(e), heap))?;
-        }
-    }
-    Ok(())
+    ensure_output_parent_dir_send(cx, fs, target, heap.shared())
+        .map_err(|err| err.into_cli_error(heap))
 }
 
-/// Atomically publishes `bytes` to `output_path` through `bstd::fs`, optionally marking the file
-/// executable (`0o755`) on real Unix hosts.
+/// Atomically publishes `bytes` to `output_path` (preallocating blocks via `F_PREALLOCATE` /
+/// `fallocate` for executables on real Unix hosts, and through `bstd::fs` otherwise), optionally
+/// marking the file executable (`0o755`).
 pub(super) fn write_output_file(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], executable: bool, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
-    let target = parse_output_target(output_path).map_err(|why| {
-        box_err(ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why }, heap)
-    })?;
-    match target {
-        OutputTarget::Relative(rel) => {
-            let path = Path::new(rel).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-            fs.root()
-                .publish(cx, &path, Content::bytes(bytes), Durable::No)
-                .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?;
-        }
-        OutputTarget::Absolute { parent, dir, file } => {
-            let dir_path = Path::new(dir).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-            let file_path = Path::new(file).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-            let out_dir = fs.home(cx, parent, &dir_path).map_err(|e| box_err(ExportCliError::OutputHome(e), heap))?;
-            out_dir
-                .publish(cx, &file_path, Content::bytes(bytes), Durable::No)
-                .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?;
-        }
-    }
-    #[cfg(unix)]
-    if executable && !cx.is_simulated() {
-        chmod_executable(output_path, heap)?;
-    }
-    Ok(())
+    write_output_file_send(cx, fs, output_path, bytes, executable, heap.shared())
+        .map_err(|err| err.into_cli_error(heap))
 }
 
 /// Atomically publishes `bytes` to `output_path` through `bstd::fs` and marks the resulting file
@@ -1079,4 +1082,333 @@ fn chmod_executable_send(output_path: &str, shared: SharedAlloc<'static>) -> Res
 #[cfg(unix)]
 pub(super) fn chmod_executable(output_path: &str, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
     chmod_executable_send(output_path, heap.shared()).map_err(|err| err.into_cli_error(heap))
+}
+
+#[cfg(unix)]
+static PREALLOC_TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+fn copy_path_to_cstr<'b>(path: &str, buf: &'b mut [u8; 4096]) -> Option<&'b core::ffi::CStr> {
+    let bytes = path.as_bytes();
+    if bytes.len() >= buf.len() || bytes.contains(&0) {
+        return None;
+    }
+    buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+    *buf.get_mut(bytes.len())? = 0;
+    core::ffi::CStr::from_bytes_with_nul(buf.get(..=bytes.len())?).ok()
+}
+
+/// Returns `true` iff `errno` means the underlying filesystem does not support block preallocation
+/// (e.g. tmpfs, NFS, FUSE, SMB). Real space/quota/IO errors (`ENOSPC`, `EDQUOT`, `EFBIG`, `EIO`,
+/// `EROFS`) always return `false` and are never hidden.
+#[cfg(unix)]
+#[inline]
+fn is_preallocate_unsupported(errno: blaze_sys::Errno) -> bool {
+    matches!(
+        errno,
+        blaze_sys::Errno::OpNotSupp
+            | blaze_sys::Errno::NotSup
+            | blaze_sys::Errno::NoSys
+            | blaze_sys::Errno::Inval
+            | blaze_sys::Errno::NoDev
+    )
+}
+
+/// Pre-sizes newly created executable descriptor `fd` to `len` bytes using `blaze_sys`
+/// (`F_PREALLOCATE` on macOS with contiguous -> non-contiguous retry; `fallocate` on Linux),
+/// tolerating unsupported filesystems without hiding real `ENOSPC` / quota / I/O errors.
+#[cfg(unix)]
+fn preallocate_fd(fd: blaze_sys::Fd, len: u64) -> Result<(), blaze_sys::Errno> {
+    if len == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use blaze_sys::posix::io::{AllocateFlags, Fstore, PosMode, preallocate};
+
+        let Ok(length) = i64::try_from(len) else {
+            return Err(blaze_sys::Errno::FBig);
+        };
+        let mut contig = Fstore {
+            flags: AllocateFlags::CONTIGUOUS.with(AllocateFlags::ALL),
+            posmode: PosMode::PHYSICAL_END,
+            offset: 0,
+            length,
+            bytes_alloc: 0,
+        };
+        match preallocate(fd, &mut contig) {
+            Ok(()) => Ok(()),
+            // Fragmented volumes may refuse contiguous extent allocation; retry non-contiguous ALL.
+            Err(blaze_sys::Errno::NoSpc | blaze_sys::Errno::Inval) => {
+                let mut non_contig = Fstore {
+                    flags: AllocateFlags::ALL,
+                    posmode: PosMode::PHYSICAL_END,
+                    offset: 0,
+                    length,
+                    bytes_alloc: 0,
+                };
+                match preallocate(fd, &mut non_contig) {
+                    Ok(()) => Ok(()),
+                    Err(err) if is_preallocate_unsupported(err) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) if is_preallocate_unsupported(err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use blaze_sys::posix::io::{FallocateFlags, fallocate};
+
+        match fallocate(fd, FallocateFlags::NONE, 0, len) {
+            Ok(()) => Ok(()),
+            Err(err) if is_preallocate_unsupported(err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (fd, len);
+        Ok(())
+    }
+}
+
+/// Atomically writes `bytes` to `output_path` via a same-directory staging file whose descriptor
+/// is preallocated upfront (`F_PREALLOCATE` / `fallocate`), optionally marked `0o755`, closed with
+/// error checking, and atomically renamed into place (Wild linker output preallocation pattern).
+#[cfg(unix)]
+fn write_preallocated_file_unix(
+    output_path: &str,
+    bytes: &[u8],
+    executable: bool,
+    shared: SharedAlloc<'static>,
+) -> Result<(), OutputIoWorkerError> {
+    use core::fmt::Write as _;
+    use blaze_sys::posix::io::{CWD, OpenFlags, close, openat, write as sys_write};
+    use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
+
+    let mut dst_buf = [0u8; 4096];
+    let Some(dst_cstr) = copy_path_to_cstr(output_path, &mut dst_buf) else {
+        return Err(OutputIoWorkerError::BadOutputPath {
+            path: String::from_str_in(output_path, shared),
+            why: OutputPathIssue::ContainsNulOrTooLong,
+        });
+    };
+    let dst_sys = blaze_sys::Path::new(dst_cstr);
+
+    let pid = std::process::id();
+    let open_flags = OpenFlags::WRITE
+        .with(OpenFlags::CREATE)
+        .with(OpenFlags::EXCLUSIVE)
+        .with(OpenFlags::CLOSE_ON_EXEC);
+    let create_mode = if executable { 0o755 } else { 0o644 };
+
+    let mut tmp_str = String::with_capacity_in(output_path.len().saturating_add(48), shared);
+    let mut tmp_buf = [0u8; 4096];
+    let mut opened = None;
+    let mut tmp_len = 0usize;
+    for _ in 0..64u32 {
+        let seq = PREALLOC_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        tmp_str.clear();
+        let _ = write!(tmp_str, "{output_path}.blaze-tmp.{pid}.{seq}").ok();
+        let Some(tmp_cstr) = copy_path_to_cstr(tmp_str.as_str(), &mut tmp_buf) else {
+            return Err(OutputIoWorkerError::BadOutputPath {
+                path: String::from_str_in(output_path, shared),
+                why: OutputPathIssue::ContainsNulOrTooLong,
+            });
+        };
+        match openat(CWD, blaze_sys::Path::new(tmp_cstr), open_flags, create_mode) {
+            Ok(fd) => {
+                tmp_len = tmp_str.len();
+                opened = Some(fd);
+                break;
+            }
+            Err(blaze_sys::Errno::Exist) => continue,
+            Err(errno) => {
+                return Err(OutputIoWorkerError::PreallocWrite {
+                    path: String::from_str_in(output_path, shared),
+                    what: "output executable openat",
+                    errno,
+                });
+            }
+        }
+    }
+    let Some(fd) = opened else {
+        return Err(OutputIoWorkerError::PreallocWrite {
+            path: String::from_str_in(output_path, shared),
+            what: "output executable temp file creation",
+            errno: blaze_sys::Errno::Exist,
+        });
+    };
+    let Some(tmp_cstr) = tmp_buf
+        .get(..=tmp_len)
+        .and_then(|s| core::ffi::CStr::from_bytes_with_nul(s).ok())
+    else {
+        return Err(OutputIoWorkerError::BadOutputPath {
+            path: String::from_str_in(output_path, shared),
+            why: OutputPathIssue::ContainsNulOrTooLong,
+        });
+    };
+    let tmp_sys = blaze_sys::Path::new(tmp_cstr);
+    let cleanup = || {
+        let _ = unlink_at(CWD, tmp_sys, Unlink::File).ok();
+    };
+
+    let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if let Err(errno) = preallocate_fd(fd.fd(), total_len) {
+        drop(fd);
+        cleanup();
+        return Err(OutputIoWorkerError::PreallocWrite {
+            path: String::from_str_in(output_path, shared),
+            what: "output executable preallocate",
+            errno,
+        });
+    }
+
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let Some(rest) = bytes.get(written..) else {
+            break;
+        };
+        match sys_write(fd.fd(), rest) {
+            Ok(0) => {
+                drop(fd);
+                cleanup();
+                return Err(OutputIoWorkerError::PreallocWrite {
+                    path: String::from_str_in(output_path, shared),
+                    what: "output executable write",
+                    errno: blaze_sys::Errno::Io,
+                });
+            }
+            Ok(n) => written = written.saturating_add(n),
+            Err(blaze_sys::Errno::Intr) => continue,
+            Err(errno) => {
+                drop(fd);
+                cleanup();
+                return Err(OutputIoWorkerError::PreallocWrite {
+                    path: String::from_str_in(output_path, shared),
+                    what: "output executable write",
+                    errno,
+                });
+            }
+        }
+    }
+
+    if executable
+        && let Err(errno) = change_mode(fd.fd(), 0o755)
+    {
+        drop(fd);
+        cleanup();
+        return Err(OutputIoWorkerError::Chmod {
+            path: String::from_str_in(output_path, shared),
+            errno,
+        });
+    }
+
+    if let Err(errno) = close(fd) {
+        cleanup();
+        return Err(OutputIoWorkerError::PreallocWrite {
+            path: String::from_str_in(output_path, shared),
+            what: "output executable close",
+            errno,
+        });
+    }
+
+    if let Err(errno) = rename_at(CWD, tmp_sys, CWD, dst_sys) {
+        cleanup();
+        return Err(OutputIoWorkerError::PreallocWrite {
+            path: String::from_str_in(output_path, shared),
+            what: "output executable rename",
+            errno,
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod prealloc_tests {
+    use core::fmt::Write as _;
+
+    use blaze_own::{String, Vec};
+    use blaze_sys::posix::io::{CWD, OpenFlags, openat, read as sys_read};
+    use blaze_sys::posix::proc::{Unlink, stat_fd, unlink_at};
+
+    use super::{
+        copy_path_to_cstr, is_preallocate_unsupported, write_preallocated_file_unix,
+    };
+
+    fn read_file_and_mode(path: &str, shared: blaze_own::SharedAlloc<'static>) -> (Vec<u8, blaze_own::SharedAlloc<'static>>, u32) {
+        let mut buf = [0u8; 4096];
+        let cstr = copy_path_to_cstr(path, &mut buf).expect("valid path");
+        let fd = openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
+            .expect("open written executable");
+        let st = stat_fd(fd.fd()).expect("stat written executable");
+        let mode = u32::from(st.st_mode) & 0o777;
+        let mut out = Vec::new_in(shared);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = sys_read(fd.fd(), &mut chunk).expect("read written executable");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        (out, mode)
+    }
+
+    #[test]
+    fn preallocating_writer_writes_bit_exact_executable_bytes_and_preserves_enospc() {
+        // Unsupported-FS classification must never swallow real space/quota/IO errors.
+        assert!(is_preallocate_unsupported(blaze_sys::Errno::OpNotSupp));
+        assert!(is_preallocate_unsupported(blaze_sys::Errno::NotSup));
+        assert!(is_preallocate_unsupported(blaze_sys::Errno::NoSys));
+        assert!(is_preallocate_unsupported(blaze_sys::Errno::Inval));
+        assert!(is_preallocate_unsupported(blaze_sys::Errno::NoDev));
+        assert!(!is_preallocate_unsupported(blaze_sys::Errno::NoSpc));
+        assert!(!is_preallocate_unsupported(blaze_sys::Errno::DQuot));
+        assert!(!is_preallocate_unsupported(blaze_sys::Errno::FBig));
+        assert!(!is_preallocate_unsupported(blaze_sys::Errno::Io));
+        assert!(!is_preallocate_unsupported(blaze_sys::Errno::RoFs));
+
+        let shared = blaze_own::testing::heap().shared();
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut path = String::new_in(shared);
+        let dir_str = tmp_dir.to_str().expect("UTF-8 temp_dir");
+        let sep = if dir_str.ends_with('/') { "" } else { "/" };
+        let _ = write!(path, "{dir_str}{sep}blaze-prealloc-link-test-{pid}.bin").ok();
+
+        // Multi-page non-aligned payload (64 KiB + 37 B) verifying full extent preallocation + write.
+        let mut payload = Vec::with_capacity_in(65_536 + 37, shared);
+        for i in 0..(65_536usize + 37) {
+            payload.push(u8::try_from((i.wrapping_mul(131).wrapping_add(17)) & 0xFF).unwrap_or(0));
+        }
+
+        write_preallocated_file_unix(path.as_str(), payload.as_slice(), true, shared)
+            .expect("preallocated executable write must succeed");
+        let (read_back, mode) = read_file_and_mode(path.as_str(), shared);
+        assert_eq!(read_back.as_slice(), payload.as_slice(), "written executable bytes must be bit-exact");
+        assert_eq!(mode, 0o755, "written executable must have 0o755 mode");
+
+        // Atomic replacement with a smaller payload verifies clean overwrite with exact size.
+        let replacement = b"\x7fELF-prealloc-replacement-payload";
+        write_preallocated_file_unix(path.as_str(), replacement, true, shared)
+            .expect("atomic replacement via preallocated writer must succeed");
+        let (read_rep, mode_rep) = read_file_and_mode(path.as_str(), shared);
+        assert_eq!(read_rep.as_slice(), replacement.as_slice());
+        assert_eq!(mode_rep, 0o755);
+
+        // Zero-length payload edge case.
+        write_preallocated_file_unix(path.as_str(), &[], true, shared)
+            .expect("0-byte preallocated write must succeed");
+        let (read_empty, _) = read_file_and_mode(path.as_str(), shared);
+        assert!(read_empty.is_empty());
+
+        let mut cbuf = [0u8; 4096];
+        if let Some(cstr) = copy_path_to_cstr(path.as_str(), &mut cbuf) {
+            let _ = unlink_at(CWD, blaze_sys::Path::new(cstr), Unlink::File).ok();
+        }
+    }
 }

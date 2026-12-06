@@ -106,7 +106,7 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 
 ### Landing (skill `landing`)
 - **37. land-through-pr**: Land finished work at once by PR + smoke (admin-merge when verified) and fast-forward base.
-- **68. proof-before-merge**: The PR quotes a blaze (JIT-first) built from the exact tree running/checking/testing hello-world.
+- **68. proof-before-merge**: PR quotes exact-tree blaze smoke (+ blaze-fact-shim --aot-experimental on compiler/backend PRs).
 
 ### Docs and scripts (skill `docs-and-scripts`)
 - **49. docs-stay-small**: The plan, the decisions, the bounds and one spec per unbuilt design; delete what stops being true.

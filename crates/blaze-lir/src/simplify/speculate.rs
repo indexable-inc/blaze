@@ -8,9 +8,8 @@
 //!   unsigned wraparound non-overlap check `((dst - src) >= bytes) & ((src - dst) >= bytes)` at
 //!   entry, splicing an auto-vectorized 4x-unrolled SIMD fast path on the disjoint arm and the
 //!   exact scalar loop on the overlapping fallback arm.
-//! - **On-Stack Replacement (OSR) Entrypoint Synthesis** ([`synthesize_osr_entry`]): builds a
-//!   standalone callable LIR function rooted at a hot `loop_header`, taking its loop-carried
-//!   parameters plus all outside SSA values live across the loop subgraph as entry arguments.
+//! - **On-Stack Replacement (OSR) Entrypoint Synthesis** lives exclusively in
+//!   [`crate::loop_entry::entry_variant`] (Rule 30: one concept, one home).
 //!
 //! Pure sans-IO, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit allocator only.
 
@@ -20,14 +19,12 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled, for_each_use},
+    dce::{NONE, filled},
     vectorize::auto_vectorize_loops,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, Value, View,
-    func::{Ext, ParamKind, ParamRec, SigId, SigRec},
     op::{Field, Layout},
-    verify,
 };
 
 /// Runtime value specialization hint for an entry parameter.
@@ -46,8 +43,6 @@ pub struct SpeculateStats {
     pub guards_inserted: u32,
     /// Number of runtime alias non-overlap guards inserted.
     pub alias_guards_inserted: u32,
-    /// Number of standalone OSR entrypoints synthesized.
-    pub osr_entries_built: u32,
 }
 
 /// Output of [`specialize_guarded_value`] and [`guard_alias_for_simd`].
@@ -55,19 +50,6 @@ pub struct SpeculateStats {
 pub struct SpeculateOutput<A: Allocator> {
     pub func: Func<A>,
     pub stats: SpeculateStats,
-}
-
-/// Output of [`synthesize_osr_entry`]: a standalone OSR-callable function and its live-in ABI.
-#[derive(Debug)]
-pub struct OsrPlan<A: Allocator> {
-    /// Standalone OSR function whose entry block jumps directly into `osr_header`.
-    pub func: Func<A>,
-    /// Block index of the remapped `loop_header` inside `func` (`1`).
-    pub osr_header: u32,
-    /// Original instruction indices in the source function corresponding 1-to-1 with `func`'s
-    /// entry parameters: `loop_header`'s own `Op::Param`s first, followed by sorted outside
-    /// SSA values read anywhere reachable from `loop_header`.
-    pub live_in_insts: Vec<u32, A>,
 }
 
 #[inline]
@@ -125,21 +107,23 @@ const fn block_kind_byte(k: BlockKind) -> u8 {
     }
 }
 
+#[cfg(test)]
 #[inline]
-const fn ext_byte(e: Ext) -> u8 {
+const fn ext_byte(e: crate::func::Ext) -> u8 {
     match e {
-        Ext::None => 0,
-        Ext::Zext => 1,
-        Ext::Sext => 2,
+        crate::func::Ext::None => 0,
+        crate::func::Ext::Zext => 1,
+        crate::func::Ext::Sext => 2,
     }
 }
 
+#[cfg(test)]
 #[inline]
-const fn param_kind_byte(k: ParamKind) -> u8 {
+const fn param_kind_byte(k: crate::func::ParamKind) -> u8 {
     match k {
-        ParamKind::Value => 0,
-        ParamKind::Sret => 1,
-        ParamKind::Byval => 2,
+        crate::func::ParamKind::Value => 0,
+        crate::func::ParamKind::Sret => 1,
+        crate::func::ParamKind::Byval => 2,
     }
 }
 
@@ -191,16 +175,6 @@ fn push_icmp<A: Allocator>(func: &mut Func<A>, cond: IntCond, a: u32, b: u32) ->
     func.extra.push(a);
     func.extra.push(b);
     push_inst(func, Op::Icmp, Flags::NONE, Ty::I1, idx, 0)
-}
-
-fn push_jump<A: Allocator>(func: &mut Func<A>, target: u32, args: &[u32]) -> u32 {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(target);
-    func.extra.push(to_u32(args.len()));
-    for &a in args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Jump, Flags::NONE, Ty::NONE, idx, 0)
 }
 
 fn push_br<A: Allocator>(
@@ -473,7 +447,6 @@ pub fn specialize_guarded_value<A: Allocator + Copy>(
         stats: SpeculateStats {
             guards_inserted: 1,
             alias_guards_inserted: 0,
-            osr_entries_built: 0,
         },
     })
 }
@@ -613,180 +586,7 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
         stats: SpeculateStats {
             guards_inserted: 0,
             alias_guards_inserted: 1,
-            osr_entries_built: 0,
         },
-    })
-}
-
-/// **On-Stack Replacement (OSR) Entrypoint Synthesis**:
-///
-/// Builds a standalone OSR-callable `Func<A>` that begins execution directly at `loop_header`:
-/// - Entry parameters of the synthesized function are `live_in_insts`:
-///   1. `loop_header`'s own `Op::Param`s in parameter order (loop-carried state at OSR point),
-///   2. all SSA values defined outside the subgraph reachable from `loop_header` that are read
-///      anywhere inside that subgraph (sorted ascending by original instruction index).
-/// - Block `0` jumps straight to `osr_header` (`block 1`) passing `loop_header`'s parameters.
-/// - Every block reachable from `loop_header` is cloned and remapped with outside reads bound
-///   to the OSR entry parameters.
-pub fn synthesize_osr_entry<A: Allocator + Copy>(
-    view: View<'_>,
-    loop_header: Block,
-    alloc: A,
-) -> Result<OsrPlan<A>, SimplifyError> {
-    let blocks = view.blocks();
-    let h = loop_header.index();
-    if h == 0 || h >= blocks || view.block_kind(loop_header).is_landing() {
-        return Err(SimplifyError::Refused {
-            inst: 0,
-            what: "OSR loop header must be a non-entry, non-landing block",
-        });
-    }
-
-    // 1. Collect all blocks reachable from `loop_header`.
-    let mut reached = filled(blocks, false, &alloc);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    set_at(&mut reached, h, true);
-    work.push(to_u32(h));
-    while let Some(b) = work.pop() {
-        let term = view.terminator(Block(b));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if !at(&reached, tb) {
-                    set_at(&mut reached, tb, true);
-                    work.push(edge.block);
-                }
-            }
-        });
-    }
-
-    // Deterministic block order: `loop_header` first (`block 1`), then other reachable blocks ascending.
-    let mut kept_blocks: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    kept_blocks.push(to_u32(h));
-    for b in 0..blocks {
-        if at(&reached, b) && b != h {
-            kept_blocks.push(to_u32(b));
-        }
-    }
-
-    let mut blk_map = filled(blocks, NONE, &alloc);
-    for (idx, &old_b) in kept_blocks.iter().enumerate() {
-        set_at(&mut blk_map, to_idx(old_b), to_u32(idx + 1));
-    }
-
-    // 2. Map every instruction to its defining block.
-    let len = view.len();
-    let mut inst_block = filled(len, 0u32, &alloc);
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-    }
-
-    // 3. Collect all values live at `loop_header` entry:
-    //    `loop_header`'s own `Op::Param`s + all outside SSA values read in `kept_blocks`
-    //    (including target edge arguments!).
-    let h_params = view.params(loop_header);
-    let header_param_count = h_params.len();
-    let mut live_in_insts: Vec<u32, A> = Vec::new_in(alloc);
-    for p in h_params.start..h_params.end {
-        live_in_insts.push(to_u32(p));
-    }
-
-    let mut outside_seen = filled(len, false, &alloc);
-    let mut outside_vals: Vec<u32, A> = Vec::new_in(alloc);
-    for &old_b in &kept_blocks {
-        for inst in view.block(Block(old_b)) {
-            for_each_use(&view, inst, |v| {
-                let vi = to_idx(v);
-                if !at(&reached, to_idx(at(&inst_block, vi))) && !at(&outside_seen, vi) {
-                    set_at(&mut outside_seen, vi, true);
-                    outside_vals.push(v);
-                }
-            });
-        }
-    }
-    outside_vals.sort_unstable();
-    for &ov in &outside_vals {
-        live_in_insts.push(ov);
-    }
-
-    let Ok(params_u16) = u16::try_from(live_in_insts.len()) else {
-        return Err(SimplifyError::Refused {
-            inst: 0,
-            what: "too many OSR live-in values for signature parameter count",
-        });
-    };
-
-    // 4. Construct the standalone OSR function with its new entry signature.
-    let mut func = view.to_func_in(alloc);
-    clear_code_columns(&mut func);
-
-    let orig_sig = view.sig(SigId(view.head.sig));
-    let new_sig_idx = to_u32(func.sigs.len());
-    let sig_first = to_u32(func.sig_params.len());
-    for &lv in &live_in_insts {
-        func.sig_params.push(ParamRec {
-            facts: 0,
-            ty: at(view.tys, to_idx(lv)),
-            ext: ext_byte(Ext::None),
-            kind: param_kind_byte(ParamKind::Value),
-        });
-    }
-    for &ret in orig_sig.rets {
-        func.sig_params.push(ret);
-    }
-    func.sigs.push(SigRec {
-        first: sig_first,
-        params: params_u16,
-        rets: u16::try_from(orig_sig.rets.len()).unwrap_or(0),
-        conv: orig_sig.conv,
-        bits: orig_sig.bits,
-        pad: [0; 2],
-    });
-    func.head.sig = new_sig_idx;
-
-    // Block 0: OSR trampoline entry jumping straight into `osr_header = 1`.
-    let osr_header = 1u32;
-    func.block_starts.push(0);
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-    let mut entry_param_vals: Vec<u32, A> = Vec::with_capacity_in(live_in_insts.len(), alloc);
-    for &lv in &live_in_insts {
-        let p = push_inst(&mut func, Op::Param, Flags::NONE, Ty(at(view.tys, to_idx(lv))), 0, 0);
-        entry_param_vals.push(p);
-    }
-    let header_args = entry_param_vals.get(..header_param_count).unwrap_or(&[]);
-    push_jump(&mut func, osr_header, header_args);
-
-    // Precompute exact value mapping for outside live-ins + all kept instructions.
-    let mut val_map = filled(len, NONE, &alloc);
-    for k in header_param_count..live_in_insts.len() {
-        set_at(&mut val_map, to_idx(at(&live_in_insts, k)), at(&entry_param_vals, k));
-    }
-    let mut cursor = to_u32(func.ops.len());
-    for &old_b in &kept_blocks {
-        for inst in view.block(Block(old_b)) {
-            set_at(&mut val_map, inst, cursor);
-            cursor += 1;
-        }
-    }
-
-    // Emit all reachable blocks starting from `osr_header`.
-    for &old_b in &kept_blocks {
-        func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(at(view.block_kinds, to_idx(old_b)));
-        for inst in view.block(Block(old_b)) {
-            let emitted = copy_inst_remapped(&view, inst, &val_map, &blk_map, &mut func);
-            debug_assert_eq!(emitted, at(&val_map, inst));
-        }
-    }
-
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok(OsrPlan {
-        func,
-        osr_header,
-        live_in_insts,
     })
 }
 
@@ -798,7 +598,8 @@ mod tests {
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
-        func::Conv,
+        func::{Conv, Ext, ParamKind, ParamRec, SigId, SigRec},
+        verify,
     };
 
     const FUEL: u64 = 100_000;
@@ -1071,52 +872,5 @@ mod tests {
         assert_eq!(out.stats.alias_guards_inserted, 0);
         assert_eq!(out.func.view().blocks(), non_vec_fn.view().blocks());
         assert_eq!(out.func.view().len(), non_vec_fn.view().len());
-    }
-
-    #[test]
-    fn synthesize_osr_entry_resumes_sum_loop_midway_with_exact_result() {
-        // `fn sum(n: u64) -> u64 { let mut acc = 0; for i in 0..n { acc += i; } acc }`
-        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
-        b.set_signature(sig);
-        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
-        b.begin(entry);
-        let n = b.param(Ty::I64);
-        let zero = b.iconst(Ty::I64, 0);
-        b.jump((header, &[zero, zero]));
-        b.begin(header);
-        let i = b.param(Ty::I64);
-        let acc = b.param(Ty::I64);
-        let cond = b.icmp(IntCond::Ult, i, n);
-        b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
-        b.begin(body);
-        let acc2 = b.binary(Op::Add, Flags::NONE, acc, i);
-        let one = b.iconst(Ty::I64, 1);
-        let i2 = b.binary(Op::Add, Flags::NONE, i, one);
-        b.jump((header, &[i2, acc2]));
-        b.begin(exit);
-        b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
-
-        let plan = synthesize_osr_entry(func.view(), Block(1), TestHeap).unwrap();
-        assert_eq!(plan.osr_header, 1);
-        assert_eq!(plan.live_in_insts.len(), 3, "expected live-ins [i, acc, n]");
-        assert_eq!(plan.live_in_insts[0], i.0);
-        assert_eq!(plan.live_in_insts[1], acc.0);
-        assert_eq!(plan.live_in_insts[2], n.0);
-
-        // Enter midway at `i = 50, acc = 1225 (sum 0..50), n = 100` -> must return `4950`!
-        let Outcome::Returned(osr_res) =
-            eval::run_in(plan.func.view(), &[Val::Int(50), Val::Int(1225), Val::Int(100)], FUEL, TestHeap).unwrap()
-        else {
-            panic!("OSR eval did not return");
-        };
-        assert_eq!(&osr_res[..], &[Val::Int(4950)]);
-
-        // Also check full run from `i = 0, acc = 0, n = 100` matches original `sum(100)`.
-        let orig = eval::run_in(func.view(), &[Val::Int(100)], FUEL, TestHeap).unwrap();
-        let osr_full =
-            eval::run_in(plan.func.view(), &[Val::Int(0), Val::Int(0), Val::Int(100)], FUEL, TestHeap).unwrap();
-        assert_eq!(orig, osr_full);
     }
 }
