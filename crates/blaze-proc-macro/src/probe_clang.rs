@@ -1485,13 +1485,13 @@ impl HermeticClangProbe {
         roots_vec.push(Root { name: "clang shelf", kind: RootKind::Tree { tree: Digest(self.shelf_digest) } });
         mounts_vec.push(Mount { spelling: self.shelf_dir.as_bytes(), root: RootId(0) });
         if let (Some(sdk_dir), Some(sdk_digest)) = (sdk_str, self.sdk_digest) {
-            let idx = u8::try_from(roots_vec.len()).map_err(|_| own_str("too many roots", alloc))?;
+            let id = RootId::from_index(roots_vec.len()).map_err(|_| own_str("too many roots", alloc))?;
             roots_vec.push(Root { name: "sdk", kind: RootKind::Tree { tree: Digest(sdk_digest) } });
-            mounts_vec.push(Mount { spelling: sdk_dir.as_bytes(), root: RootId(idx) });
+            mounts_vec.push(Mount { spelling: sdk_dir.as_bytes(), root: id });
         }
-        let out_idx = u8::try_from(roots_vec.len()).map_err(|_| own_str("too many roots", alloc))?;
+        let out_id = RootId::from_index(roots_vec.len()).map_err(|_| own_str("too many roots", alloc))?;
         roots_vec.push(Root { name: "c-probe output", kind: RootKind::Output });
-        mounts_vec.push(Mount { spelling: task_real.as_bytes(), root: RootId(out_idx) });
+        mounts_vec.push(Mount { spelling: task_real.as_bytes(), root: out_id });
         let roots = Roots::new(roots_vec.as_slice()).map_err(|_| own_str("c-probe roots refused", alloc))?;
 
         let spawner = self

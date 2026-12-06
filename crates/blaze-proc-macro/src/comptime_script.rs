@@ -119,7 +119,7 @@ pub const TREE_ROOT: RootId = RootId(0);
 pub const OUT_ROOT: RootId = RootId(1);
 
 /// First `RootId` assigned to read-only `links` dependency mounts (`RootId(2 + i)`).
-pub const FIRST_DEP_ROOT: u8 = 2;
+pub const FIRST_DEP_ROOT: u16 = 2;
 
 /// Bounded poll slice while driving the child socketpair so deadline & fuel metering stay
 /// responsive without busy-spinning (Rule 18).
@@ -390,12 +390,10 @@ impl<'g, 'a> TracedGrantSlices<'g, 'a> {
         mounts.push(Mount { spelling: backing.out_mount.as_str().as_bytes(), root: OUT_ROOT });
 
         for (idx, (mount, label)) in backing.dep_mounts.iter().zip(backing.dep_labels.iter()).enumerate() {
-            let root_id = RootId(
-                u8::try_from(usize::from(FIRST_DEP_ROOT) + idx).map_err(|_| ComptimeScriptError::Grants {
-                    package: String::new(),
-                    why: format!("too many dependency mounts ({})", backing.dep_mounts.len()),
-                })?,
-            );
+            let root_id = RootId::from_index(usize::from(FIRST_DEP_ROOT) + idx).map_err(|_| ComptimeScriptError::Grants {
+                package: String::new(),
+                why: format!("too many dependency mounts ({})", backing.dep_mounts.len()),
+            })?;
             roots.push(Root { name: label.as_str(), kind: RootKind::Tree { tree: Digest([0; 32]) } });
             mounts.push(Mount { spelling: mount.as_str().as_bytes(), root: root_id });
         }

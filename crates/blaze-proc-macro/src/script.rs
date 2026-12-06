@@ -626,15 +626,17 @@ fn run_native_build_script(
             spellings.push(extra.as_str());
         }
     }
-    let output_id = RootId(roots.len() as u8);
+    let roots_err = |e: blaze_roots::RootsError| format!("hermetic roots error: {e:?}");
+    let output_id = RootId::from_index(roots.len()).map_err(roots_err)?;
     roots.push(Root { name: "OUT_DIR", kind: RootKind::Output });
     spellings.push(out_str);
 
     let mut mounts: AVec<'_, Mount<'_>> = OVec::new_in(alloc);
     for (idx, spelling) in spellings.iter().enumerate() {
-        mounts.push(Mount { spelling: spelling.as_bytes(), root: RootId(idx as u8) });
+        let id = RootId::from_index(idx).map_err(roots_err)?;
+        mounts.push(Mount { spelling: spelling.as_bytes(), root: id });
     }
-    let roots = Roots::new(&roots).map_err(|e| format!("hermetic roots error: {e:?}"))?;
+    let roots = Roots::new(&roots).map_err(roots_err)?;
 
     let clock_spec = match dedup_env.iter().find(|(name, _)| *name == "SOURCE_DATE_EPOCH") {
         Some((_, value)) => value

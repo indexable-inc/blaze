@@ -1650,9 +1650,8 @@ pub fn drive<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
             Some(Effect::Kill) => port.kill()?,
             Some(Effect::ReadReport) => report::read(machine, spec, files, now, alloc)?,
             Some(Effect::ReadWholeRoots) => {
-                for at in 0..spec.roots().len() {
-                    let root = RootId(at as u8);
-                    if matches!(spec.roots().get(root).map(|r| r.kind), Some(blaze_roots::RootKind::Package { .. })) {
+                for (root, info) in spec.roots().iter() {
+                    if matches!(info.kind, blaze_roots::RootKind::Package { .. }) {
                         files.package_files(root, &mut |path, digest, len| {
                             machine.step(now, Event::Read { root, path, seen: Seen::File { digest, len } })
                         })?;
