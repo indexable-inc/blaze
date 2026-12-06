@@ -94,7 +94,10 @@ routes):
 | `https://ix.dev/blaze/?site=v1` | sets the cookie `bz_site=v1` (30 days) and shows the previous site from then on |
 | `https://ix.dev/blaze/?site=next` | clears the cookie: back to the default, this tree |
 
-`bun run deploy` deploys `blaze-site` only. Check it after a deploy:
+To ship, use `bun scripts/site-ship.ts [--commit <rev>]`: it deploys one commit (never the working tree, so
+unfinished edits cannot go out), checks the live page in Chrome and the curl installer, rolls `blaze-site` back if the
+check fails, then lands the same tree on main by PR and admin merge (`--no-land` to skip, `--smoke-only` to only
+check). `bun run deploy` deploys `blaze-site` from the working tree, unchecked. Check it after a deploy:
 
 ```
 bun scripts/versions-check.ts                                  # the rule, without a worker
@@ -481,7 +484,21 @@ bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png   # motion check: 2 s o
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
 bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
+bun run check:hero   # both checks below, --quick (headless Chrome with WebGPU, the Mac; seconds)
+bun scripts/hero-rain-check.ts [--quick] [--plant]   # no drop ever moves up, at 30/60/120 fps, through onsets, storms and held switches
+bun scripts/hero-air-check.ts [--quick] [--plant]    # nothing the wind carries is drawn inside a solid, a day of fair and of storm
 ```
+
+Both checks ask the page's own shaders (`client/lib/hero/probe.ts` through `Engine.probe`, a compute pass over the
+scene's WGSL; `scripts/hero-chrome.ts` runs them in Chrome), so they assert what is drawn. `--plant` puts the old bug
+back and the check must fail: the rain's speed tied to how hard it rains (drops jump up as it changes), and the wind
+blind to the world (`client/lib/hero/flow.ts`'s `carry`, `keepOut` and `insideAir` reduced to straight downwind).
+The air (flow.ts) is solved once at the engine's start on the CPU: a potential flow round the tall things, a
+height field of what stands (rounded up, so a point above it is outside exactly) and, when the wind turns, the lee.
+Each card reads it in its vertex (`carried` in shaders.wgsl.ts), and the falling leaves and the grass in `plant`. The
+air knows the machine and the trees by their true masses (world.ts `MACHINE_AIR`, `TRUNKS_AIR`), not the walkers'
+step-arounds. Run hero-air-check after changing those, `SOLIDS`, or what a card does; hero-shot's `:visit` weather
+(`--times 53.8:visit`) is a visit's own weather from second 0, for the rain's onsets.
 
 `hero-nav-check` runs the behaviour headless (no browser) with weather, presses and pokes thrown at it, and fails if
 at any step a body overlaps a footprint or the other body, leaves `WALK`, moves faster than its top speed, a planted

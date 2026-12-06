@@ -74,6 +74,11 @@ function viewFor(name: FrameName, cw: number, ch: number, rect: Rect, px: number
 const driftAt = (since: number, px: number, py: number): [number, number] => [px * 5 + 3 * Math.sin(since * 0.11), -py * 3 + 2 * Math.sin(since * 0.07)];
 
 const fullRect = (w: number, h: number): Rect => ({ left: 0, top: 0, width: w, height: h });
+/** The camera of a still of the whole frame `name` at `w` x `h` pixels, at the frame's own art pixel: the checks' probes look through it (probe.ts). */
+export function frameView(name: FrameName, w: number, h: number): Shot {
+	const art = Math.max(1, Math.round((FRAMES[name].art * w) / FRAMES[name].w));
+	return viewFor(name, w, h, fullRect(w, h), art, art, [0, 0]);
+}
 
 /** Where the browser drew the still inside the figure, relative to the canvas: from the image's box and object-fit. */
 function stillRect(img: HTMLImageElement, canvas: HTMLCanvasElement, name: FrameName): Rect {
@@ -414,6 +419,12 @@ export function mount(figure: HTMLElement): Handle {
 	};
 }
 
+/**
+ * The weather a still, a burst or the bench is drawn in: one held (sky.ts `Spell.force`), fair when left out, or
+ * 'visit' for the weather of a visit that began at second 0 (seed 1): its showers come and go, for looking at a change.
+ */
+export type Held = Spell['force'] | 'visit';
+const spellOf = (w: Held): Spell => ({ seed: 1, origin: 0, force: w === 'visit' ? undefined : (w ?? 'clear') });
 export type StillOpts = {
 	phone: boolean;
 	/** The second of the loop; `STILL_TIME` when left out. */
@@ -440,7 +451,7 @@ export type StillOpts = {
 	/** Draw the line round this thing, as when the pointer is over it. */
 	hover?: 'terminal' | 'fox' | 'robot' | 'firebox' | 'dial';
 	/** Hold this weather (sky.ts `Spell.force`); fair when left out. */
-	weather?: Spell['force'];
+	weather?: Held;
 };
 
 /** One frame of the story, drawn into `canvas`. Resolves when it is issued, or with why not. */
@@ -459,7 +470,7 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 		if (o.follow || o.at) {
 			// Where that one is in the whole frame: the story is stepped to the second first, which places it.
 			const t = o.time ?? STILL_TIME;
-			at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }) });
+			at(Math.round(t * FPS) / FPS, { ...REST, weather: weatherAt(t, spellOf(o.weather)) });
 			const art = o.art ?? Math.max(1, Math.round((FRAMES[name].art * o.width) / FRAMES[name].w));
 			const whole = viewFor(name, o.width, o.height, rect, art, art, [0, 0]);
 			const { right, up } = cameraAxes(whole.yaw, whole.pitch);
@@ -477,7 +488,7 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 	const t = o.time ?? STILL_TIME;
 	holdFire(!!o.fire);
 	// (The two who live here are told the weather too: in a still of rain they have gone for shelter.)
-	const weather = weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' });
+	const weather = weatherAt(t, spellOf(o.weather));
 	const f = at(Math.round(t * FPS) / FPS, { ...REST, weather });
 	f.time = t;
 	ambient(f, t, weather);
@@ -551,12 +562,12 @@ export async function burst(
 		const s = Math.floor(t * FPS + 1e-6);
 		if (s !== step || !f) {
 			step = s;
-			f = at(s / FPS, { ...REST, weather: weatherAt(s / FPS, { seed: 1, origin: 0, force: o.weather ?? 'clear' }) });
+			f = at(s / FPS, { ...REST, weather: weatherAt(s / FPS, spellOf(o.weather)) });
 			calm.aim(f);
 		}
 		calm.ease(f, 1 / o.fps);
 		f.time = t;
-		const weather = weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' });
+		const weather = weatherAt(t, spellOf(o.weather));
 		ambient(f, t, weather);
 		wade(f, t, weather.pool);
 		// `pan`: the pointer goes to one corner of the picture, then the far one, then leaves, eased as the page eases
@@ -635,7 +646,7 @@ export async function burst(
 }
 
 /** Draws `frames` frames as the page would (canvas of `width` x `height` device pixels at `dpr`), and gives the GPU time of each in ms. */
-export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; width: number; height: number; dpr: number; frames: number; weather?: Spell['force'] }): Promise<{ gpu: number[]; cpu: number[]; internal: [number, number] } | string> {
+export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; width: number; height: number; dpr: number; frames: number; weather?: Held }): Promise<{ gpu: number[]; cpu: number[]; internal: [number, number] } | string> {
 	canvas.width = o.width;
 	canvas.height = o.height;
 	const engine = await Engine.create(canvas, buildModel(o.phone), true);
@@ -653,7 +664,7 @@ export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; widt
 		const t0 = performance.now();
 		const t = STILL_TIME - 3 + i / 60;
 		const f = at(t, { ...REST, pointer: [0, 0.3, 0], push: 0.3 });
-		const weather = weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' });
+		const weather = weatherAt(t, spellOf(o.weather));
 		ambient(f, t, weather);
 		wade(f, t, weather.pool);
 		engine.render(view, f, envAt(t, weather), view.internal);

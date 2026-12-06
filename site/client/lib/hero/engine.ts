@@ -10,6 +10,7 @@
  * What moves is given per frame as a `Frame` (story.ts makes it): bone matrices, the fires' lights, which fires are
  * lit. The model itself (`Model`, scene.ts) is uploaded once.
  */
+import { AIR_N, type Air, SOLID_N, TURN, shelterFor, solveAir } from './flow';
 import { type M4, type V3, cross, norm, ortho } from './math';
 import { STRIDE } from './mesh';
 import { COMPOSE, PRESENT, SCENE, SHADOW } from './shaders.wgsl';
@@ -144,6 +145,10 @@ export class Engine {
 	private depth: GPUTexture | null = null;
 	private comp: GPUTexture | null = null;
 	private g0: GPUBindGroup;
+	/** The air round the solids (flow.ts): the flow (A), what is solid (B), and the lee for the wind now (C). */
+	private air: Air;
+	private leeTex: GPUTexture;
+	private leeDir = Number.NaN;
 	private gScene: GPUBindGroup;
 	private gCompose: GPUBindGroup | null = null;
 	private gPresent: GPUBindGroup | null = null;
@@ -194,8 +199,29 @@ export class Engine {
 		const ah = model.atlas.height;
 		this.atlasTex = d.createTexture({ size: [aw, ah], format: 'rgba8unorm', usage: T.TEXTURE_BINDING | T.COPY_DST | T.RENDER_ATTACHMENT });
 		d.queue.copyExternalImageToTexture({ source: model.atlas }, { texture: this.atlasTex }, [aw, ah]);
-		this.g0 = d.createBindGroup({ layout: pipes.l0, entries: [{ binding: 0, resource: { buffer: this.uBuf } }] });
-		this.g0M = d.createBindGroup({ layout: pipes.l0, entries: [{ binding: 0, resource: { buffer: this.uBufM } }] });
+		this.air = solveAir();
+		const tex = (n: number, data: Uint8Array) => {
+			const t = d.createTexture({ size: [n, n], format: 'rgba8unorm', usage: T.TEXTURE_BINDING | T.COPY_DST });
+			d.queue.writeTexture({ texture: t }, data, { bytesPerRow: n * 4 }, [n, n]);
+			return t;
+		};
+		const flowTex = tex(AIR_N, this.air.flow);
+		const solidTex = tex(SOLID_N, this.air.solid);
+		this.leeTex = tex(AIR_N, new Uint8Array(AIR_N * AIR_N * 4));
+		const airSamp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+		const g0 = (buffer: GPUBuffer) =>
+			d.createBindGroup({
+				layout: pipes.l0,
+				entries: [
+					{ binding: 0, resource: { buffer } },
+					{ binding: 1, resource: flowTex.createView() },
+					{ binding: 2, resource: solidTex.createView() },
+					{ binding: 3, resource: this.leeTex.createView() },
+					{ binding: 4, resource: airSamp },
+				],
+			});
+		this.g0 = g0(this.uBuf);
+		this.g0M = g0(this.uBufM);
 		this.gScene = d.createBindGroup({
 			layout: pipes.lScene,
 			entries: [
@@ -301,15 +327,9 @@ export class Engine {
 		return ortho(centre, sr, su, sf, radius, radius, radius * 1.6);
 	}
 
-	/**
-	 * Draws one frame into the canvas at its current size. `f` is what the story moves, `env` the hour and weather. `internal`: the size the scene is drawn at before it is
-	 * filtered down (the canvas's own size, or more).
-	 */
-	render(view: View, f: Frame, env: Env, internal: [number, number]) {
-		if (this.lost) return;
-		const d = this.device;
+	/** The uniform block for a frame (`render`'s, and a probe's): into `this.uni`. Says whether the mirror pass is drawn. */
+	private fill(view: View, f: Frame, env: Env, internal: [number, number]): boolean {
 		const [iw, ih] = internal;
-		this.targets(iw, ih);
 		const u = this.uni;
 		const { right, up, fwd } = cameraAxes(view.yaw, view.pitch);
 		const halfW = (view.halfH * iw) / ih;
@@ -326,6 +346,12 @@ export class Engine {
 		u.set([...env.down, this.model.water], U.gndCol);
 		const w = env.weather;
 		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, 0], U.wind);
+		// (The lee follows the wind's direction, which drifts slowly: worked out again when it has turned TURN.)
+		const dir = Math.atan2(w.windDir[1], w.windDir[0]);
+		if (!(Math.abs(dir - this.leeDir) < TURN)) {
+			this.leeDir = dir;
+			this.device.queue.writeTexture({ texture: this.leeTex }, shelterFor(this.air, w.windDir), { bytesPerRow: AIR_N * 4 }, [AIR_N, AIR_N]);
+		}
 		// The weather and the hour as a mood (composeF): how cold and heavy (a storm), how much relief (the light back
 		// after rain, the ground still wet and shining), how hushed (fog), how dark.
 		u.set([w.gloom, Math.min(1, 0.8 * w.mist + 0.6 * w.wet * (1 - w.cloud) * (1 - Math.min(1, 4 * w.rain))), w.fog, env.night], U.mood);
@@ -368,6 +394,21 @@ export class Engine {
 			if (b) u.set(b, U.bones + i * 16);
 			else u.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], U.bones + i * 16);
 		}
+		return mirror;
+	}
+
+	/**
+	 * Draws one frame into the canvas at its current size. `f` is what the story moves, `env` the hour and weather. `internal`: the size the scene is drawn at before it is
+	 * filtered down (the canvas's own size, or more).
+	 */
+	render(view: View, f: Frame, env: Env, internal: [number, number]) {
+		if (this.lost) return;
+		const d = this.device;
+		const [iw, ih] = internal;
+		this.targets(iw, ih);
+		const mirror = this.fill(view, f, env, internal);
+		const u = this.uni;
+		const w = env.weather;
 		d.queue.writeBuffer(this.uBuf, 0, u);
 		if (mirror) {
 			u[U.fire + 3] = 1;
@@ -518,6 +559,78 @@ export class Engine {
 		}
 	}
 
+	private probes = new Map<string, GPUComputePipeline>();
+	/**
+	 * Asks the shader itself where things are: runs `kernel`, a compute entry point `probe` written over the scene's
+	 * own functions (SCENE: COMMON, the wind, the cards' motion), once for each of `frames` with the uniform block
+	 * `render` would set for it and group 0 as the scene sees it. `kernel` writes to
+	 * `out: array<vec4f>` (group 2, declared for it): each frame gets `per` of them (a multiple of 16), from
+	 * `out[0]`, and `groups` workgroups are dispatched. Used by the checks (scripts/hero-rain-check.ts,
+	 * hero-air-check.ts), so what they assert is what the page draws and not a copy of it. `patch` changes the probe's
+	 * copy of the scene's source: a check's planted bug. `input`, if given, is `cards: array<vec4f>` (group 2,
+	 * binding 1, read only): what the kernel is to ask about (instances, three vec4s each).
+	 */
+	async probe(frames: { view: View; f: Frame; env: Env; internal: [number, number] }[], kernel: string, groups: [number, number, number], per: number, patch?: (scene: string) => string, input?: Float32Array): Promise<Float32Array> {
+		const d = this.device;
+		const key = `${patch ? 'planted' : ''}${input ? 'in' : ''}${kernel}`;
+		let pipe = this.probes.get(key);
+		if (!pipe) {
+			const code = `${patch ? patch(SCENE) : SCENE}\n@group(2) @binding(0) var<storage, read_write> out: array<vec4f>;\n${input ? '@group(2) @binding(1) var<storage, read> cards: array<vec4f>;\n' : ''}${kernel}`;
+			const module = d.createShaderModule({ label: 'probe', code });
+			const info = await module.getCompilationInfo();
+			const lines = code.split('\n');
+			const errs = info.messages.filter((m) => m.type === 'error').map((m) => `probe:${m.lineNum}:${m.linePos} ${m.message}\n    ${lines[m.lineNum - 1]?.trim()}`);
+			if (errs.length) throw new Error(errs.join('\n'));
+			const lOut = d.createBindGroupLayout({
+				entries: [
+					{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+					...(input ? [{ binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' as const } }] : []),
+				],
+			});
+			const layout = d.createPipelineLayout({ bindGroupLayouts: [this.pipes.l0, d.createBindGroupLayout({ entries: [] }), lOut] });
+			pipe = await d.createComputePipelineAsync({ layout, compute: { module, entryPoint: 'probe' } });
+			this.probes.set(key, pipe);
+		}
+		const B = GPUBufferUsage;
+		const UB = U_FLOATS * 4;
+		const n = frames.length;
+		const staging = d.createBuffer({ size: UB * n, usage: B.COPY_SRC | B.COPY_DST });
+		const outBuf = d.createBuffer({ size: per * 16 * n, usage: B.STORAGE | B.COPY_SRC });
+		const read = d.createBuffer({ size: per * 16 * n, usage: B.MAP_READ | B.COPY_DST });
+		const empty = d.createBindGroup({ layout: pipe.getBindGroupLayout(1), entries: [] });
+		let inBuf: GPUBuffer | null = null;
+		if (input) {
+			inBuf = d.createBuffer({ size: Math.max(16, input.byteLength), usage: B.STORAGE | B.COPY_DST });
+			d.queue.writeBuffer(inBuf, 0, input.buffer, input.byteOffset, input.byteLength);
+		}
+		const enc = d.createCommandEncoder();
+		for (let i = 0; i < n; i++) {
+			const fr = frames[i];
+			this.fill(fr.view, fr.f, fr.env, fr.internal);
+			d.queue.writeBuffer(staging, i * UB, this.uni);
+			enc.copyBufferToBuffer(staging, i * UB, this.uBuf, 0, UB);
+			const pass = enc.beginComputePass();
+			pass.setPipeline(pipe);
+			pass.setBindGroup(0, this.g0);
+			pass.setBindGroup(1, empty);
+			pass.setBindGroup(2, d.createBindGroup({ layout: pipe.getBindGroupLayout(2), entries: [{ binding: 0, resource: { buffer: outBuf, offset: i * per * 16, size: per * 16 } }, ...(inBuf ? [{ binding: 1, resource: { buffer: inBuf } }] : [])] }));
+			pass.dispatchWorkgroups(...groups);
+			pass.end();
+		}
+		enc.copyBufferToBuffer(outBuf, 0, read, 0, per * 16 * n);
+		d.queue.submit([enc.finish()]);
+		await read.mapAsync(GPUMapMode.READ);
+		const got = new Float32Array(read.getMappedRange().slice(0));
+		read.unmap();
+		for (const b of [staging, outBuf, read, inBuf]) b?.destroy();
+		return got;
+	}
+
+	/** The model drawn (the checks read its cards). */
+	modelOf(): Model {
+		return this.model;
+	}
+
 	/** Resolves when everything submitted so far has been drawn. */
 	async done(): Promise<void> {
 		await this.device.queue.onSubmittedWorkDone();
@@ -533,8 +646,18 @@ export class Engine {
 type Pipes = Awaited<ReturnType<typeof pipelines>>;
 
 async function pipelines(d: GPUDevice, format: GPUTextureFormat) {
-	const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
-	const l0 = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: VF, buffer: { type: 'uniform' } }] });
+	// (Group 0 is seen by compute too: the checks' probes, Engine.probe.)
+	const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE;
+	// (1 to 4: the air, flow.ts; read by the cards' and plants' vertices and the strokes' fragments.)
+	const l0 = d.createBindGroupLayout({
+		entries: [
+			{ binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+			{ binding: 1, visibility: VF, texture: { sampleType: 'float' } },
+			{ binding: 2, visibility: VF, texture: { sampleType: 'float' } },
+			{ binding: 3, visibility: VF, texture: { sampleType: 'float' } },
+			{ binding: 4, visibility: VF, sampler: { type: 'filtering' } },
+		],
+	});
 	const lScene = d.createBindGroupLayout({
 		entries: [
 			{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
