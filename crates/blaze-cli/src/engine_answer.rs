@@ -2000,7 +2000,7 @@ pub(crate) const ANSWER_ROOT: &str = "answer";
 /// shards are folded and `{name}.reach.delta` is reset to empty. Small answers (`<= 512` pages)
 /// keep the single `{name}.reach` root.
 pub(crate) const REACH_SHARD_PAGES: usize = 512;
-pub(crate) const REACH_SHARDS_MOST: usize = (1usize << blaze_drive::answers::MOST_BITS) / REACH_SHARD_PAGES;
+pub(crate) const REACH_SHARDS_MOST: usize = (1usize << blaze_engine::pages::MOST_BITS) / REACH_SHARD_PAGES;
 /// Maximum page indexes accumulated in `{name}.reach.delta` before folding into changed base shards.
 pub(crate) const REACH_DELTA_CAP: usize = 512;
 const REACH_DELTA_SUFFIX: &str = "delta";

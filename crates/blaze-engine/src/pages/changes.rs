@@ -1390,7 +1390,7 @@ fn estimate_added_bytes(kept: &Kept<'_>, work: &Work<'_>, compact: bool) -> u64 
 /// A synthetic [`Name`] whose [`page_of`] at `bits` is `index`.
 fn page_witness(index: usize, bits: u8) -> Name {
     let mut subject = [0u8; 32];
-    let shift = 16u32.saturating_sub(u32::from(bits.min(blaze_drive::answers::MOST_BITS)));
+    let shift = 16u32.saturating_sub(u32::from(bits.min(MOST_BITS)));
     let lead = u16::try_from(index << shift).unwrap_or(0);
     if let Some(head) = subject.get_mut(0..2) {
         head.copy_from_slice(&lead.to_be_bytes());
@@ -3188,8 +3188,8 @@ where
 
     if !compact {
         let added = estimate_added_bytes(kept, work, false);
-        let half_bits = last.bits.saturating_sub(1).min(blaze_drive::answers::MOST_BITS - 1);
-        let page_budget = blaze_drive::answers::PAGE_BYTES << half_bits;
+        let half_bits = last.bits.saturating_sub(1).min(MOST_BITS - 1);
+        let page_budget = PAGE_BYTES << half_bits;
         if added > page_budget / 2
             && bits_kept_partitioned(last.bytes.saturating_add(added), Some(last.bits)) > last.bits
             && let Some(encoded) = try_repage(kept, last, source, work, get_record, &mut run_pages, alloc)?

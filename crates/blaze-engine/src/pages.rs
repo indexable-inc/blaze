@@ -1,7 +1,6 @@
 //! The stored answer (end-state.md D157, the incremental half): the engine's [`Answer`] and why each
-//! of its rows was last entered ([`Kept`]), as content-keyed pages under a root, in the form of
-//! blaze-drive's answer table (answers.rs: pages sized by bytes, [`PAGE_BYTES`] on average, a
-//! name's page its subject's leading bits, [`page_of`]).
+//! of its rows was last entered ([`Kept`]), as content-keyed pages under a root. Pages target
+//! [`PAGE_BYTES`] on average and use the subject's leading bits to place a name ([`page_of`]).
 //!
 //! # The form
 //!
@@ -87,7 +86,6 @@
 
 use core::fmt;
 
-use blaze_drive::answers::{bits_kept, page_of};
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name, content_key};
 use blaze_id::ContentId;
@@ -107,6 +105,46 @@ pub use changes::{PageBuilt, PageJob, encode_changes, encode_changes_compact, en
 pub use view::{
     StoredBloomRuns, StoredBlooms, StoredDefines, StoredGenReads, StoredNames, StoredReads, StoredRow, StoredTaskIds, VerifiedPage,
 };
+
+/// The bytes a page aims to hold; the root's bit count is the fewest that keep every page at or
+/// under it on average. Sized by bytes, not rows: a command reads whole pages to reach the few
+/// rows it needs, and a row's lists (its reads and the reverse index) vary from none to
+/// thousands. At 512 rows a page, tempo's table was 128 pages of about 20 MB each (2.6 GB in
+/// all), and a one-statement edit read all 128: 2.7 GB of footprint and about 3.7 ms of step a
+/// page (check-g044908-body, 2026-11-17). At 16 KiB a page, incremental edits rewrite only
+/// ~20–40 KiB per touched page instead of hundreds of KiB while preserving >=3x BEP6 dictionary sharing.
+pub const PAGE_BYTES: u64 = 32 << 10;
+/// The most bits a root pages by: 65,536 pages (a 2 MiB flat root), 1 GiB at [`PAGE_BYTES`].
+pub const MOST_BITS: u8 = 16;
+
+/// Which page of a root of `bits` holds `name`: its subject's leading bits.
+pub fn page_of(name: Name, bits: u8) -> u32 {
+    let lead = u32::from(name.subject.0[0]) << 8 | u32::from(name.subject.0[1]);
+    match bits {
+        0 => 0,
+        bits => lead >> (16 - u32::from(bits.min(MOST_BITS))),
+    }
+}
+
+/// The bit count for a table of `bytes` of pages.
+pub fn bits_for(bytes: u64) -> u8 {
+    let mut bits = 0;
+    while bits < MOST_BITS && bytes > PAGE_BYTES << bits {
+        bits += 1;
+    }
+    bits
+}
+
+/// The bits a table of about `bytes` is paged by, given the bits it was paged by: kept while
+/// they are within two of what its size asks (each page between a quarter of and
+/// [`PAGE_BYTES`] on average), so a table near a boundary is not paged again whole each command.
+pub fn bits_kept(bytes: u64, old: Option<u8>) -> u8 {
+    let need = bits_for(bytes);
+    match old {
+        Some(old) if old >= need && old <= need.saturating_add(2) => old,
+        _ => need,
+    }
+}
 
 /// A page's form. A page of another form is never read: it is a [`PagesError::Magic`]. `BEP3`
 /// had no start table; `BEP4` kept a cell's readers on its task's page; `BEP5` placed readers by
@@ -162,7 +200,7 @@ pub fn content_page_of(name: Name, bits: u8) -> u32 {
 /// via [`readers_slot`]): always in the upper half `(1 << (bits - 1)) .. (1 << bits)`.
 #[inline]
 pub fn readers_slot_page_of(slot: Name, bits: u8) -> u32 {
-    let half_bits = bits.saturating_sub(1).min(blaze_drive::answers::MOST_BITS - 1);
+    let half_bits = bits.saturating_sub(1).min(MOST_BITS - 1);
     (1u32 << half_bits) + page_of(slot, half_bits)
 }
 
@@ -194,7 +232,7 @@ pub fn page_for_ask(name: Name, ask: crate::Ask, bits: u8) -> u32 {
 #[inline]
 pub fn bits_kept_partitioned(total: u64, old: Option<u8>) -> u8 {
     let old_half = old.map(|b| b.saturating_sub(1));
-    let half = bits_kept(total, old_half).min(blaze_drive::answers::MOST_BITS - 1);
+    let half = bits_kept(total, old_half).min(MOST_BITS - 1);
     half + 1
 }
 
@@ -1438,7 +1476,7 @@ pub fn encode_compact_at_bits<'a>(
         kept,
         tasks,
         None,
-        Some(bits.clamp(1, blaze_drive::answers::MOST_BITS)),
+        Some(bits.clamp(1, MOST_BITS)),
         PagesPlant::None,
         alloc,
     )
@@ -1474,8 +1512,8 @@ fn encode_compact_inner<'a>(
     Ok(encoded)
 }
 
-/// `kept` as pages of about [`PAGE_BYTES`](blaze_drive::answers::PAGE_BYTES), paged as the last
-/// root was while its bits still fit (answers.rs `bits_kept`); `last` is that root, whose pages
+/// `kept` as pages of about [`PAGE_BYTES`], paged as the last
+/// root was while its bits still fit ([`bits_kept`]); `last` is that root, whose pages
 /// are not put again.
 pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'a>) -> Encoded<'a> {
     encode_planted(kept, last, PagesPlant::None, alloc)
@@ -1518,7 +1556,7 @@ pub fn encode_at_bits<'a>(kept: &Kept<'_>, bits: u8, alloc: SharedAlloc<'a>) -> 
     encode_inner(
         kept,
         None,
-        Some(bits.clamp(1, blaze_drive::answers::MOST_BITS)),
+        Some(bits.clamp(1, MOST_BITS)),
         0,
         None,
         SVec::new_in(alloc),
@@ -1584,7 +1622,7 @@ where
         "every non-inline row in Answer.rows must be listed under its `row.file` in Answer.by_file (otherwise Edit.files cannot retire stale rows)"
     );
     let bits = match forced_bits {
-        Some(bits) => bits.clamp(1, blaze_drive::answers::MOST_BITS),
+        Some(bits) => bits.clamp(1, MOST_BITS),
         None => {
             // The estimated BEP7 bytes in all, which size the paging.
             let mut total = 0u64;
@@ -1928,7 +1966,7 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
     let compact = (flags & ROOT_FLAG_COMPACT) != 0;
     let live_pages = r.u32()?;
     let outlines = r.u32()?;
-    if bits == 0 || bits > blaze_drive::answers::MOST_BITS {
+    if bits == 0 || bits > MOST_BITS {
         return Err(PagesError::Count { page: ROOT_PAGE, count: u32::from(bits) });
     }
     let max_pages = 1u32 << bits;
@@ -2151,6 +2189,34 @@ pub(crate) fn decode_page_for_test(bytes: &[u8], page: u32, bits: u8) -> Result<
 #[cfg(test)]
 mod codex_regression_tests {
     use super::*;
+
+    /// Pages are sized by bytes: tempo's table of 2026-11-17 (65,536 rows, 2.6 GB of pages),
+    /// paged by bytes, has pages of at most `PAGE_BYTES` on average (65,536 pages of ~40 KB);
+    /// paged as before by 512 rows it had 128 pages of ~20 MB, of which a one-statement edit
+    /// read all (the control). A table near a boundary keeps its paging (`bits_kept`).
+    #[test]
+    fn pages_are_sized_by_bytes() {
+        assert_eq!((bits_for(0), bits_for(PAGE_BYTES), bits_for(PAGE_BYTES + 1)), (0, 0, 1));
+        let cap: u64 = PAGE_BYTES << MOST_BITS;
+        assert_eq!(bits_for(cap), MOST_BITS);
+        assert!(cap >> MOST_BITS <= PAGE_BYTES, "at cap, pages average {} bytes", cap >> MOST_BITS);
+        let tempo: u64 = 2_600_000_000;
+        let bits = bits_for(tempo);
+        assert_eq!(bits, MOST_BITS);
+        assert!(tempo >> bits <= 64 << 10, "tempo's pages average {} bytes", tempo >> bits);
+        // Control: the old rule (fewest bits keeping 512 rows a page) on its 65,536 rows.
+        let mut by_rows = 0u8;
+        while 65_536u64 > 512u64 << by_rows {
+            by_rows += 1;
+        }
+        assert!(tempo >> by_rows > 100 * PAGE_BYTES, "control: by rows, a page averages {} bytes", tempo >> by_rows);
+        // Kept within two of what the size asks, else paged again.
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(5)), 5);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(6)), 6);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(7)), 4);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(3)), 4);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, None), 4);
+    }
 
     #[test]
     fn decode_root_rejects_unbounded_live_pages() {
