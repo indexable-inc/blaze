@@ -420,8 +420,12 @@ WebGPU (no `prefers-reduced-motion` gate).
   the heading and the foot). `printTake` says how well: the mud and bare earth best, the trodden way as far as it is bare, the
   slabs' dust a little less, never grass, machines or water. The frame carries them (`Frame.prints`, uniform
   `prints`) and the shader presses them into the ground and slab tops (`printsAt`, `printed`: the ground's own
-  colour a little darker and greyer, darker when wet, strong enough to read at home zoom, still never a stain). A shoe is a sole
-  with a pointed toe and a separate heel, mirrored for the right foot (code bit 12); a paw a pad and four toes. Each
+  colour a little darker and greyer, darker when wet, strong enough to read at home zoom, still never a stain). Each maker's trail
+  is its own at a glance: the robot's boot is a machine's stamp, three straight tread bars and a separate square heel
+  block, set `ROBOT_PRINT.out` outward of each foot so the two lines stand wide apart (mirrored for the right foot,
+  code bit 12); the fox's paw is an oval pad and four toes (two ahead of two) with claw nicks, `FOX_PRINT.scale` times
+  life size, laid on its walk line (a fox's hind paw lands in its fore paw's print) at least `FOX_PRINT.gap` apart, so
+  its trail is a neat single-file row (both in `world.ts`). Each
   lasts about 30 s on dry ground and 60 s in mud or after rain (rain falling washes them sooner), whole for the first
   half and then fading smoothly away; each walker's newest two dozen are drawn, the last few paler toward the end. No sound or puff of their own.
 - The two who live there (`nav.ts`, `gait.ts`, `rig.ts`, `behave.ts`, `actors.ts`):

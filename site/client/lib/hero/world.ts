@@ -1054,6 +1054,13 @@ export const grows = (x: number, z: number): boolean => {
 };
 /** How many footprints the ground keeps at once (behave.ts `Sim.print`, the shader's `printsAt`): the oldest goes. */
 export const PRINTS = 64;
+/** The robot's boot print (shaders.wgsl.ts `printsAt`): set `out` m outward of the foot, so the two lines stand clearly apart. */
+export const ROBOT_PRINT = { out: 0.05 };
+/**
+ * The fox's paw print: `scale` times life size, so its single-file line reads at the home view, and at least `gap` m
+ * from the one before, so the line is a neat row of separate prints, not a smear.
+ */
+export const FOX_PRINT = { scale: 2, gap: 0.26 };
 /**
  * How well the ground at (x, z) takes a footprint, 0..1: the mud and the bare earth round it best, the trodden way as
  * far as it is bare, bare ground where nothing grows, the slabs a little (the dust on them); not the grass. Wet or

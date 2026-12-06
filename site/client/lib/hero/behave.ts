@@ -33,7 +33,7 @@ import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
 import { fillOf, inWater, shelterAt } from './water';
 import { ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, armClear, armRoom, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
-import { DESK, DESK_YAW, FLOOR, FOX, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, printTake, slabAt } from './world';
+import { DESK, DESK_YAW, FLOOR, FOX, FOX_PRINT, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, type Solid, heightAt, onDesk, printTake, slabAt } from './world';
 
 export const DT = 1 / 60;
 /** The fire story's beats, in seconds of its own clock. */
@@ -3266,8 +3266,12 @@ export class Fox extends Walker {
 		this.stepper.feet.forEach((f, i) => {
 			if (f.planted && !this.wasDown[i] && (m.v > 0.05 || this.airborne)) {
 				sim.emit({ kind: 'paw', x: f.x, z: f.z, time: sim.time, strength: clamp(0.3 + 0.4 * m.v) });
-				// (A print from the fore paws only: a fox's hind paw comes down in the fore paw's print.)
-				if (i < 2 && !inWater(f.x, f.z, sim.wx.pool)) sim.print(1, f.x, f.z, f.yaw, this.stepper.defs[i].side > 0);
+				// (A print from the fore paws only: a fox's hind paw comes down in the fore paw's print. And a fox walks a
+				// line, each paw set under its middle, so the print goes on the walk line: the trail is single file.)
+				if (i < 2 && !inWater(f.x, f.z, sim.wx.pool)) {
+					const lat = Math.sin(m.h) * (f.x - m.x) + Math.cos(m.h) * (f.z - m.z);
+					sim.print(1, f.x - Math.sin(m.h) * lat, f.z - Math.cos(m.h) * lat, f.yaw, this.stepper.defs[i].side > 0);
+				}
 			}
 			this.wasDown[i] = f.planted;
 		});
@@ -3892,6 +3896,9 @@ export class Sim {
 	print(kind: 0 | 1, x: number, z: number, yaw: number, right: boolean) {
 		const take = printTake(x, z);
 		if (take <= 0) return;
+		// (The fox's quick paws: only one print for each `FOX_PRINT.gap` of its line.)
+		const last = (PRINTS / 2 + ((this.printNext[1] - 1 + PRINTS / 2) % (PRINTS / 2))) * 4;
+		if (kind === 1 && Math.hypot(x - this.prints[last], z - this.prints[last + 1]) < FOX_PRINT.gap) return;
 		const turn = Math.round((((yaw / (2 * Math.PI)) % 1) + 1) % 1 * 256) % 256;
 		const half = PRINTS / 2;
 		this.prints.set([x, z, this.time, kind + 2 * Math.max(1, Math.round(take * 7)) + 16 * turn + (right ? 4096 : 0)], (kind * half + this.printNext[kind]) * 4);
