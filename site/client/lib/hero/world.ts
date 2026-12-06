@@ -588,6 +588,12 @@ export function heightAt(x: number, z: number): number {
  */
 export const groundAt = (x: number, z: number, level: Level = 0) => (level ? topAt(level, x, z) : slabAt(x, z, -0.06) ? FLOOR : Math.max(heightAt(x, z), -0.02));
 /**
+ * The ground under a body as the picture draws it: the slabs' top to their own edge (not past it, as `groundAt` is for
+ * a paw), else the earth. What a body lying, sitting or curled on the ground is kept over (behave.ts `Fox.fitBody`)
+ * and what the collide check measures it against (hero-collide-check.ts).
+ */
+export const drawnGroundAt = (x: number, z: number) => (slabAt(x, z) ? FLOOR : Math.max(heightAt(x, z), -0.02));
+/**
  * The ground as drawn, for small things on it (birds.ts's birds, worms.ts's worms): the slabs' top to within 3 cm of
  * an edge with no slab beyond (between two slabs there is no step), as the shader's `onSlab` draws it, else the earth.
  */
