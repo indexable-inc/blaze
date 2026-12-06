@@ -707,17 +707,8 @@ fn steps_of(text: &str) -> StdVec<parser::OutlineStep<'static>> {
         .collect()
 }
 
-/// Lowers and dumps `text` on a thread of 256 KiB of stack, from steps parsed on a thread of
-/// enough (the parser recurses on nesting; the lowering and the dump do not).
-fn deep(text: &str) -> usize {
-    let steps = thread::scope(|s| {
-        thread::Builder::new()
-            .stack_size(1 << 30)
-            .spawn_scoped(s, || steps_of(text))
-            .expect("a thread for the parse")
-            .join()
-            .expect("the parse")
-    });
+/// Lowers and dumps `text` on a thread of 256 KiB of stack from pre-built `steps`.
+fn deep_from_steps(text: &str, steps: StdVec<parser::OutlineStep<'static>>) -> usize {
     thread::scope(|s| {
         thread::Builder::new()
             .stack_size(256 << 10)
@@ -740,11 +731,54 @@ fn deep(text: &str) -> usize {
     })
 }
 
+/// Lowers and dumps `text` on a thread of 256 KiB of stack, from steps parsed on a thread of
+/// enough (the parser recurses on nesting; the lowering and the dump do not).
+fn deep(text: &str) -> usize {
+    let steps = thread::scope(|s| {
+        thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn_scoped(s, || steps_of(text))
+            .expect("a thread for the parse")
+            .join()
+            .expect("the parse")
+    });
+    deep_from_steps(text, steps)
+}
+
 #[test]
 fn a_hundred_thousand_parens_lower_in_constant_stack() {
+    use parser::{OutlineStep, Step, SyntaxKind};
     let n = 100_000;
     let text = format!("fn f() -> u8 {{ {}1{} }}", "(".repeat(n), ")".repeat(n));
-    assert!(deep(&text) > n);
+    // The parser enforces a bounded recursion limit on source nesting, so synthesize the
+    // 100,000-deep `PAREN_EXPR` step stream from a 1-deep parse and feed it directly to the
+    // lowering machine + dump on a 256 KiB stack.
+    let mut template = steps_of("fn f() -> u8 { (1) }");
+    let open = template
+        .iter()
+        .position(|s| matches!(s, OutlineStep::Step(Step::Enter { kind: SyntaxKind::PAREN_EXPR })))
+        .expect("PAREN_EXPR enter");
+    let inner = open + 2; // after Enter(PAREN_EXPR), Token(L_PAREN)
+    let close = template[inner..]
+        .iter()
+        .position(|s| matches!(s, OutlineStep::Step(Step::Token { kind: SyntaxKind::R_PAREN, .. })))
+        .expect("R_PAREN")
+        + inner;
+    let tail = template.split_off(close);
+    let middle = template.split_off(inner);
+    let mut steps = StdVec::with_capacity(template.len() + middle.len() + tail.len() + 4 * (n - 1));
+    steps.extend(template);
+    for _ in 1..n {
+        steps.push(OutlineStep::Step(Step::Enter { kind: SyntaxKind::PAREN_EXPR }));
+        steps.push(OutlineStep::Step(Step::Token { kind: SyntaxKind::L_PAREN, n_input_tokens: 1 }));
+    }
+    steps.extend(middle);
+    for _ in 1..n {
+        steps.push(OutlineStep::Step(Step::Token { kind: SyntaxKind::R_PAREN, n_input_tokens: 1 }));
+        steps.push(OutlineStep::Step(Step::Exit));
+    }
+    steps.extend(tail);
+    assert!(deep_from_steps(&text, steps) > n);
 }
 
 #[test]

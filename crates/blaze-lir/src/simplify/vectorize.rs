@@ -4002,6 +4002,45 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     }
                     addr
                 };
+                // Provenance-preserving pointer start for two accesses into the SAME stack slot:
+                // avoids `Op::PtrAddr` (which escapes slots and is refused by strict-provenance eval).
+                let emit_start_ptr = |func: &mut Func<A>,
+                                      eff: EmitVal,
+                                      const_off: i32,
+                                      shift: u32,
+                                      add_iv_init: bool,
+                                      iv_cache: &mut [Option<EmitVal>; 4],
+                                      iv0_64_cache: &mut Option<EmitVal>,
+                                      out_fixups: &mut Vec<ValFixup, A>|
+                 -> EmitVal {
+                    let mut ptr = eff;
+                    if const_off != 0 {
+                        let k_off = push_iconst(func, Ty::I64, i64::from(const_off).cast_unsigned());
+                        ptr = EmitVal::New(push_bin_emit(func, Op::PtrAdd, Flags::NONE, Ty::PTR, ptr, EmitVal::New(k_off), out_fixups));
+                    }
+                    if add_iv_init && !iv_starts_zero {
+                        let ivb = get_iv_init_bytes(func, shift, iv_cache, iv0_64_cache, out_fixups);
+                        ptr = EmitVal::New(push_bin_emit(func, Op::PtrAdd, Flags::NONE, Ty::PTR, ptr, ivb, out_fixups));
+                    }
+                    ptr
+                };
+                let slot_root_of = |mut v: u32| -> Option<u32> {
+                    for _ in 0..16 {
+                        let vi = to_idx(v);
+                        match view.op(vi) {
+                            Op::SlotAddr => return Some(at(view.data, vi)),
+                            Op::PtrAdd => {
+                                let pos = to_idx(at(view.data, vi));
+                                v = at(view.extra, pos);
+                            }
+                            Op::Freeze | Op::Bitcast => {
+                                v = at(view.data, vi);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    None
+                };
 
                 // Lazily collect dominating `Op::Assume`s (and any preheader `Br` condition into
                 // the loop header) only when at least one `(store, load)` or `(store, store)` pair
@@ -4042,6 +4081,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 // Guard every `(store, load)` pair that is not identical in-place or provably noalias.
                 for (sidx, st) in plan.stores.iter().enumerate() {
                     let st_eff = pre_store_eff_bases.get(sidx).copied().unwrap_or(EmitVal::New(NONE));
+                    let st_slot = slot_root_of(st.base);
                     for (lidx, ld) in plan.loads.iter().enumerate() {
                         if (ld.base == st.base
                             && ld.row_idx_off == st.row_idx_off
@@ -4054,47 +4094,83 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         }
                         let ld_eff = pre_load_eff_bases.get(lidx).copied().unwrap_or(EmitVal::New(NONE));
                         let same_shift = st.mem_shift == ld.mem_shift;
-                        let st_addr = emit_start_addr(
-                            &mut func,
-                            st_eff,
-                            st.const_off,
-                            st.mem_shift,
-                            !same_shift,
-                            &mut iv_init_bytes_by_shift,
-                            &mut iv_init64_cache,
-                            &mut fixups,
-                        );
-                        let ld_addr = emit_start_addr(
-                            &mut func,
-                            ld_eff,
-                            ld.const_off,
-                            ld.mem_shift,
-                            !same_shift,
-                            &mut iv_init_bytes_by_shift,
-                            &mut iv_init64_cache,
-                            &mut fixups,
-                        );
-                        let d_ls = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, ld_addr, st_addr);
-                        let d_sl = push_inst(&mut func, Op::Neg, Flags::NONE, Ty::I64, d_ls, 0);
-                        let safe = if same_shift {
-                            let blen = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
-                            let dist = push_bin(&mut func, Op::Umin, Flags::NONE, Ty::I64, d_ls, d_sl);
-                            let disj = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(dist), blen, &mut fixups);
-                            if ld.inst < st.inst {
-                                if zero64_cache == NONE {
-                                    zero64_cache = push_iconst(&mut func, Ty::I64, 0);
-                                }
-                                let eq_same = push_icmp(&mut func, IntCond::Eq, d_ls, zero64_cache);
+                        let safe = if st_slot.is_some() && st_slot == slot_root_of(ld.base) {
+                            let st_ptr = emit_start_ptr(
+                                &mut func,
+                                st_eff,
+                                st.const_off,
+                                st.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
+                            let ld_ptr = emit_start_ptr(
+                                &mut func,
+                                ld_eff,
+                                ld.const_off,
+                                ld.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
+                            let st_len = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                            let ld_len = get_byte_len(&mut func, ld.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                            let st_end = push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, st_ptr, st_len, &mut fixups);
+                            let ld_end = push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, ld_ptr, ld_len, &mut fixups);
+                            let ok1 = push_icmp_emit(&mut func, IntCond::Ule, EmitVal::New(st_end), ld_ptr, &mut fixups);
+                            let ok2 = push_icmp_emit(&mut func, IntCond::Ule, EmitVal::New(ld_end), st_ptr, &mut fixups);
+                            let disj = push_bin(&mut func, Op::Or, Flags::NONE, Ty::I1, ok1, ok2);
+                            if same_shift && ld.inst < st.inst {
+                                let eq_same = push_icmp_emit(&mut func, IntCond::Eq, ld_ptr, st_ptr, &mut fixups);
                                 push_bin(&mut func, Op::Or, Flags::NONE, Ty::I1, eq_same, disj)
                             } else {
                                 disj
                             }
                         } else {
-                            let st_len = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
-                            let ld_len = get_byte_len(&mut func, ld.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
-                            let ok1 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_ls), st_len, &mut fixups);
-                            let ok2 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_sl), ld_len, &mut fixups);
-                            push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, ok1, ok2)
+                            let st_addr = emit_start_addr(
+                                &mut func,
+                                st_eff,
+                                st.const_off,
+                                st.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
+                            let ld_addr = emit_start_addr(
+                                &mut func,
+                                ld_eff,
+                                ld.const_off,
+                                ld.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
+                            let d_ls = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, ld_addr, st_addr);
+                            let d_sl = push_inst(&mut func, Op::Neg, Flags::NONE, Ty::I64, d_ls, 0);
+                            if same_shift {
+                                let blen = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                                let dist = push_bin(&mut func, Op::Umin, Flags::NONE, Ty::I64, d_ls, d_sl);
+                                let disj = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(dist), blen, &mut fixups);
+                                if ld.inst < st.inst {
+                                    if zero64_cache == NONE {
+                                        zero64_cache = push_iconst(&mut func, Ty::I64, 0);
+                                    }
+                                    let eq_same = push_icmp(&mut func, IntCond::Eq, d_ls, zero64_cache);
+                                    push_bin(&mut func, Op::Or, Flags::NONE, Ty::I1, eq_same, disj)
+                                } else {
+                                    disj
+                                }
+                            } else {
+                                let st_len = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                                let ld_len = get_byte_len(&mut func, ld.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                                let ok1 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_ls), st_len, &mut fixups);
+                                let ok2 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_sl), ld_len, &mut fixups);
+                                push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, ok1, ok2)
+                            }
                         };
                         go_vec = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, go_vec, safe);
                     }
@@ -4108,38 +4184,68 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         }
                         let st2_eff = pre_store_eff_bases.get(sidx2).copied().unwrap_or(EmitVal::New(NONE));
                         let same_shift = st.mem_shift == st2.mem_shift;
-                        let st_addr = emit_start_addr(
-                            &mut func,
-                            st_eff,
-                            st.const_off,
-                            st.mem_shift,
-                            !same_shift,
-                            &mut iv_init_bytes_by_shift,
-                            &mut iv_init64_cache,
-                            &mut fixups,
-                        );
-                        let st2_addr = emit_start_addr(
-                            &mut func,
-                            st2_eff,
-                            st2.const_off,
-                            st2.mem_shift,
-                            !same_shift,
-                            &mut iv_init_bytes_by_shift,
-                            &mut iv_init64_cache,
-                            &mut fixups,
-                        );
-                        let d_21 = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, st2_addr, st_addr);
-                        let d_12 = push_inst(&mut func, Op::Neg, Flags::NONE, Ty::I64, d_21, 0);
-                        let safe = if same_shift {
-                            let blen = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
-                            let dist = push_bin(&mut func, Op::Umin, Flags::NONE, Ty::I64, d_21, d_12);
-                            push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(dist), blen, &mut fixups)
-                        } else {
+                        let safe = if st_slot.is_some() && st_slot == slot_root_of(st2.base) {
+                            let st_ptr = emit_start_ptr(
+                                &mut func,
+                                st_eff,
+                                st.const_off,
+                                st.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
+                            let st2_ptr = emit_start_ptr(
+                                &mut func,
+                                st2_eff,
+                                st2.const_off,
+                                st2.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
                             let len1 = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
                             let len2 = get_byte_len(&mut func, st2.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
-                            let ok1 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_21), len1, &mut fixups);
-                            let ok2 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_12), len2, &mut fixups);
-                            push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, ok1, ok2)
+                            let st_end = push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, st_ptr, len1, &mut fixups);
+                            let st2_end = push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, st2_ptr, len2, &mut fixups);
+                            let ok1 = push_icmp_emit(&mut func, IntCond::Ule, EmitVal::New(st_end), st2_ptr, &mut fixups);
+                            let ok2 = push_icmp_emit(&mut func, IntCond::Ule, EmitVal::New(st2_end), st_ptr, &mut fixups);
+                            push_bin(&mut func, Op::Or, Flags::NONE, Ty::I1, ok1, ok2)
+                        } else {
+                            let st_addr = emit_start_addr(
+                                &mut func,
+                                st_eff,
+                                st.const_off,
+                                st.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
+                            let st2_addr = emit_start_addr(
+                                &mut func,
+                                st2_eff,
+                                st2.const_off,
+                                st2.mem_shift,
+                                !same_shift,
+                                &mut iv_init_bytes_by_shift,
+                                &mut iv_init64_cache,
+                                &mut fixups,
+                            );
+                            let d_21 = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, st2_addr, st_addr);
+                            let d_12 = push_inst(&mut func, Op::Neg, Flags::NONE, Ty::I64, d_21, 0);
+                            if same_shift {
+                                let blen = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                                let dist = push_bin(&mut func, Op::Umin, Flags::NONE, Ty::I64, d_21, d_12);
+                                push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(dist), blen, &mut fixups)
+                            } else {
+                                let len1 = get_byte_len(&mut func, st.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                                let len2 = get_byte_len(&mut func, st2.mem_shift, &mut byte_len_by_shift, &mut rem64_cache, &mut fixups);
+                                let ok1 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_21), len1, &mut fixups);
+                                let ok2 = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(d_12), len2, &mut fixups);
+                                push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, ok1, ok2)
+                            }
                         };
                         go_vec = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, go_vec, safe);
                     }
@@ -9355,7 +9461,19 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().unwrap();
             let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-            assert_eq!(out.stats.loops_vectorized, 0, "two-store loop must not vectorize");
+            verify(out.func.view()).unwrap();
+            // Multi-store vectorization supports two-store fills: it must keep BOTH vector stores
+            // (never drop one) AND emit a runtime overlap guard for the non-NoAlias `(d0, d1)` pair.
+            assert_eq!(out.stats.loops_vectorized, 1, "two-store fill loop vectorizes via multi-store path");
+            let v = out.func.view();
+            let vec_stores = (0..v.len())
+                .filter(|&k| v.op(k) == Op::Store && Ty(v.tys[to_idx(v.extra[to_idx(v.data[k])])]).is_vector())
+                .count();
+            assert!(vec_stores >= 2, "two-store vectorized loop must preserve both stores, got {vec_stores}");
+            assert!(
+                (0..v.len()).any(|k| v.op(k) == Op::Umin),
+                "two-store vectorized loop with non-NoAlias params must emit a runtime overlap guard"
+            );
         }
 
         // Negative control 2: storing an IV-dependent value must NOT vectorize as a constant fill.

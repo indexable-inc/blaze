@@ -1910,6 +1910,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             for _ in 0..16 {
                 match self.v.expr(eid)? {
                     Expr::Paren(inner) => eid = inner,
+                    Expr::Block { tail: Some(inner), kind: BlockKind::Plain | BlockKind::Unsafe, .. } => eid = inner,
                     _ => break,
                 }
             }

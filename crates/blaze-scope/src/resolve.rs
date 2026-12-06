@@ -4364,10 +4364,12 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
     }
 
     fn call_textual_transparent(&self, call: ItemKey, def: ItemKey) -> bool {
-        // `KEEP_ITEM` (`CallRole::Keep`) re-lowers the already-emitted item itself with its
-        // answered after-derive attributes skipped (and `verify_textual_transparent` still checks
-        // its expansion fragment inductively); `PROC_MACRO_HARNESS` only emits `static _DECLS`.
-        if def == crate::cells::KEEP_ITEM.key || def == crate::cells::PROC_MACRO_HARNESS.key {
+        // `PROC_MACRO_HARNESS` only emits `static _DECLS` (no `macro_rules!`, `#[macro_use] mod`,
+        // or nested calls). `KEEP_ITEM` (`CallRole::Keep`) is intentionally NOT marked
+        // unconditionally transparent: re-lowering the kept item can emit remaining derives,
+        // attributes, or inline modules with `macro_rules!`, which would trip
+        // `verify_textual_transparent`'s inductive `nested_call_not_transparent` check.
+        if def == crate::cells::PROC_MACRO_HARNESS.key {
             return true;
         }
         let src = self

@@ -6512,7 +6512,9 @@ impl<A: Allocator + Clone> Plain<A> {
             // atomically `RenameUnsynced` to canonical `seg-<id>` after every piece (and
             // barrier, when durable) completes, so a crash/SIGKILL or concurrent identical
             // writer can never leave a 0-byte or partial file at canonical `seg-<id>`.
-            let (write_file, rename_to) = if self.plant() == Plant::DirectCanonicalWrite {
+            // Under `Plant::SealBeforeBarrier` (test control only), bypass temp staging so
+            // `Synced::not_durable` does not force a pre-rename barrier before `Plain::seal` runs.
+            let (write_file, rename_to) = if self.plant() == Plant::DirectCanonicalWrite || self.plant() == Plant::SealBeforeBarrier {
                 (file, None)
             } else {
                 let ts = match &why {

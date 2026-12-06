@@ -3454,7 +3454,7 @@ mod copy_tests {
     fn promotes_many_ptr_phis_linearly_across_large_cfg() {
         const STAGES: usize = 64;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut b = Builder::<_, Full>::new_in(256, alloc);
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
 
@@ -3521,7 +3521,8 @@ mod copy_tests {
             }
         }
 
-        // Trailing volatile-loaded ptr phi: must NOT be promoted (keeps its 2 slots intact).
+        // Trailing dynamic-offset-loaded ptr phi: must NOT be promoted (keeps its 2 slots intact)
+        // while remaining evaluable under `eval::run_in` (which refuses `Flags::VOLATILE`).
         let s_el = b.slot(8, 3, SlotKind::Temp);
         let s_er = b.slot(8, 3, SlotKind::Temp);
 
@@ -3539,7 +3540,9 @@ mod copy_tests {
 
         b.begin(esc_merge);
         let p_esc = b.param(Ty::PTR);
-        let v_esc = b.load(Ty::I64, Flags::VOLATILE, p_esc, 0, MemAttrs::aligned(3));
+        let dyn_zero = b.binary(Op::And, Flags::NONE, mask, zero);
+        let p_dyn = b.ptr_add(Flags::NONE, p_esc, dyn_zero);
+        let v_esc = b.load(Ty::I64, Flags::NONE, p_dyn, 0, MemAttrs::aligned(3));
         let total = b.binary(Op::Add, Flags::NONE, acc, v_esc);
         b.ret(&[total]);
 

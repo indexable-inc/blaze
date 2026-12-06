@@ -899,7 +899,7 @@ dep_macro!(FromEditedSub);
     let sub_group = one.groups.iter().find(|grp| grp.members.binary_search(&sub_key).is_ok())
         .unwrap_or_else(|| panic!("missing group for edited `sub`"));
     let scope_bytes = GroupRef::of(sub_group).scope_of(sub_key).unwrap_or_else(|e| panic!("scope_of: {e:?}"));
-    let view = blaze_surface::ScopeView::read(scope_bytes).unwrap_or_else(|e| panic!("ScopeView::read: {e:?}"));
+    let view = blaze_surface::ScopeView::read(aligned(scope_bytes, bump)).unwrap_or_else(|e| panic!("ScopeView::read: {e:?}"));
     assert!(view.errors().next().is_none(), "edited `sub` had unexpected scope errors: {:?}", view.errors().collect::<Vec<_>>());
     assert!(view.get(Namespace::Types, "FromSub").is_some(), "`FromSub` must resolve in one-group solve");
     assert!(view.get(Namespace::Types, "FromEditedSub").is_some(), "`FromEditedSub` must resolve in one-group solve");
@@ -948,7 +948,7 @@ pub mod sub;
     let sub_group = sub_after_remove.groups.iter().find(|grp| grp.members.binary_search(&sub_key).is_ok())
         .unwrap_or_else(|| panic!("missing group for `sub` after root removal"));
     let scope_bytes = GroupRef::of(sub_group).scope_of(sub_key).unwrap_or_else(|e| panic!("scope_of: {e:?}"));
-    let view = blaze_surface::ScopeView::read(scope_bytes).unwrap_or_else(|e| panic!("ScopeView::read: {e:?}"));
+    let view = blaze_surface::ScopeView::read(aligned(scope_bytes, bump)).unwrap_or_else(|e| panic!("ScopeView::read: {e:?}"));
     assert!(
         view.errors().any(|err| matches!(err, blaze_surface::ScopeError::Macro { why: blaze_surface::Unresolved::NotFound, .. })),
         "`dep_macro!` must fail with Unresolved::NotFound after root removes #[macro_use]; got errors {:?}, FromSub={:?}",

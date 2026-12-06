@@ -150,7 +150,10 @@ fn an_async_future_held_in_a_struct_lays_out_and_drops_by_its_identity() {
         Ok(_) => panic!("a coroutine the world does not answer was laid out"),
         Err(error) => format!("{error}"),
     };
-    assert!(refused.contains("did not answer"), "the refusal does not name the missing answer: {refused}");
+    assert!(
+        refused.contains("coroutine #0") && refused.contains("needs owner fn"),
+        "the refusal does not name the missing coroutine owner answer: {refused}"
+    );
 
     // Control 2: the checker's in-body form never enters a ground table.
     let wide = from.intern(PNode::Uint(UintTy::U64)).unwrap();

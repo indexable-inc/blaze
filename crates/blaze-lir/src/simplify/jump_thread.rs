@@ -5626,7 +5626,7 @@ mod tests {
         const PROMO_STAGES: usize = 20;
         const ZERO_PROMO_STAGES: usize = 20;
         let alloc = blaze_own::testing::heap().alloc();
-        let mut b = Builder::<_, Full>::new_in(256, alloc);
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
 

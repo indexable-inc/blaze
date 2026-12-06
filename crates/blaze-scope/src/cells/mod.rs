@@ -4087,6 +4087,15 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     {
                         return Step::Wait(Node::Item(j));
                     }
+                    // Under the planted `R8MacroReplaces` control, wait for root macro calls
+                    // before reading the extern prelude so wave-batched lookups observe the
+                    // planted replacement `extern crate .. as n;`.
+                    if self.plant == CellPlant::R8MacroReplaces
+                        && ns == Namespace::Types
+                        && let Some(j) = self.growing(self.root, me, guess)
+                    {
+                        return Step::Wait(Node::Item(j));
+                    }
                     // A macro lookup taking an outer candidate (from an earlier `#[macro_use]`
                     // crate, built-in attributes, or the standard prelude) waits while an
                     // earlier crate-root call (or any crate-root call for non-root modules) may
@@ -4102,6 +4111,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             && self.growing(m, me, None).is_some()
                         {
                             self.watches.entry((m, ns, name)).or_insert_with(|| AVec::new_in(self.alloc)).push((me, od, AmbiguityKind::MoreExpandedVsOuter));
+                            let g = self.cell(m, ns, name, Layer::Globs);
+                            self.speculated.push((me, g, od, false));
                         }
                         // If a later crate-root call still remains when an outer macro candidate
                         // is taken, revalidate it once crate-root expansion settles.
