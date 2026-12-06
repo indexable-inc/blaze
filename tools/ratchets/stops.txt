@@ -153,7 +153,7 @@ blaze-spin	4
 blaze-sqlite	1
 blaze-ssh	14
 blaze-state	13
-blaze-std	1073
+blaze-std	1072
 blaze-surface	205
 blaze-swiss	38
 blaze-sys	26

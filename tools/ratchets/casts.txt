@@ -139,7 +139,7 @@ blaze-text-size	2
 blaze-tier	114
 blaze-tiling	7
 blaze-toolchain	25
-blaze-trace	52
+blaze-trace	47
 blaze-ty	20
 blaze-typeck	630
 blaze-unit-graph	56
