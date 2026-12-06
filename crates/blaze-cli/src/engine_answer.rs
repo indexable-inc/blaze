@@ -1658,6 +1658,53 @@ impl<'a> Stored<'a> {
             None => Err(*self.refused.get().expect("a refused page records its error before publishing its slot")),
         }
     }
+
+    /// Verifies that every carried (unchanged) `CrateScope` record sharing a dirty content page
+    /// with `dirty_tasks` AND all of its owned expansion/D189 sidecar children are still held in
+    /// `lent` (before printing findings or writing new pages).
+    pub(crate) fn verify_dirty_scope_records<D: Driver>(
+        &self,
+        lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+        dirty_tasks: impl Iterator<Item = Name>,
+        is_changed: impl Fn(Name) -> bool,
+        alloc: SharedAlloc<'_>,
+    ) -> Result<(), CliError> {
+        let tasks = if self.root.is_compact() {
+            self.task_table().map_err(page_error)?
+        } else {
+            None
+        };
+        let mut seen_pages: blaze_own::Vec<usize, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+        let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+        for name in dirty_tasks {
+            let page_idx = pages::content_page_of(name, self.root.bits) as usize;
+            if seen_pages.contains(&page_idx) {
+                continue;
+            }
+            seen_pages.push(page_idx);
+            let Some(page) = self.page_at(page_idx).map_err(page_error)? else { continue };
+            if let Some(tasks) = tasks {
+                for id in page.row_task_ids() {
+                    if let Some(scope_name) = tasks.name_of(id)
+                        && scope_name.kind == blaze_drive::Kind::CrateScope
+                        && !is_changed(scope_name)
+                        && let Some(rec) = page.record_with_tasks(scope_name, tasks)
+                    {
+                        cas_buf.clear();
+                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf).map_err(reach_error)?;
+                    }
+                }
+            } else {
+                for (scope_name, rec) in page.records() {
+                    if scope_name.kind == blaze_drive::Kind::CrateScope && !is_changed(scope_name) {
+                        cas_buf.clear();
+                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf).map_err(reach_error)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl StoredPages for Stored<'_> {
@@ -2701,6 +2748,27 @@ fn put_local_answer_one<'m, D: Driver, S: Sharing>(
     }
 }
 
+/// Enforces strict bottom-up Merkle visibility before writing any answer page, radix shard,
+/// header shard, lines record, or sealed pointer: verifies that every `CrateScope` record listed
+/// on any encoded page AND every expansion and D189 sidecar child record it owns is present in
+/// `lent`.
+fn verify_encoded_scope_records<D: Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    encoded: &pages::Encoded<'_>,
+    alloc: SharedAlloc<'_>,
+) -> Result<(), CliError> {
+    let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+    for (_, rows) in encoded.page_records() {
+        for &(name, record) in rows {
+            if name.kind == blaze_drive::Kind::CrateScope {
+                cas_buf.clear();
+                crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut cas_buf).map_err(reach_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Prepares and publishes CAS reach indexes beside every newly written answer page in parallel:
 /// workers compute `beside_key`, sort & deduplicate non-scope key lists, pack contiguous 32-byte
 /// key slices, and compute `record_crc` while bytes are hot in cache; the main thread publishes
@@ -3085,6 +3153,11 @@ fn save<'m, D: Driver, S: Sharing>(
         }
     };
     drop(encode_cx);
+    // Strict bottom-up Merkle commit order: verify every referenced `CrateScope` record and all
+    // of its owned expansion and D189 sidecar child records are present in `lent` BEFORE putting
+    // any answer page, radix shard, root, header shard, lines record, or sealed pointer (even an
+    // uncommitted put that might flush at `ANSWER_BATCH_COMMIT_BYTES`).
+    verify_encoded_scope_records(lent, &encoded, alloc)?;
     // The encoder's puts are task pages first (`..task_puts`), then radix/directory sub-records,
     // then the top root last (durable order: children before parent).
     let task_puts = usize::try_from(encoded.task_puts).unwrap_or(0);
@@ -4356,6 +4429,24 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     }
     fresh_names.sort_unstable();
     fresh_names.dedup();
+    let mut scope_check_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+    let mut verified_fresh: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::with_capacity_in(fresh_names.len(), frame);
+    for &name in fresh_names.iter() {
+        if name.kind != blaze_drive::Kind::CrateScope {
+            verified_fresh.push(name);
+            continue;
+        }
+        let Some(&record) = kept.records.get(&name) else {
+            continue;
+        };
+        scope_check_buf.clear();
+        match crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut scope_check_buf) {
+            Ok(_) => verified_fresh.push(name),
+            Err(crate::engine_answer_rows::PublishError::ScopeRecord { .. }) => {}
+            Err(error) => return Err(reach_error(error)),
+        }
+    }
+    let fresh_names = verified_fresh;
     if fresh_names.is_empty() {
         return Ok(());
     }
@@ -4368,11 +4459,13 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     // without decoding the entire `tool-base` answer. Only fall through to `pages::decode` +
     // merge when at least one toolchain row is new or changed, reach roots are missing, or a
     // pre-fix `tool-base` lacks `root.files` ownership for its rows.
+    let mut existing_reach_ok = false;
     if let Some((ptr_root, ref ptr_headers)) = existing_ptr
         && let Ok(root) = open_root(cx, store, ptr_root, alloc)?
         && verify_reach_roots(lent, tc_root.as_str(), &root, false, alloc, frame)?.is_ok()
         && !root.files.is_empty()
     {
+        existing_reach_ok = true;
         let snapshot = store.snapshot_in(alloc)?;
         let existing = Stored::new(&root, &snapshot, ptr_headers, pages::Check::Store, alloc);
         let unchanged = fresh_names.iter().all(|name| {
@@ -4404,32 +4497,59 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
             return Ok(());
         }
     }
-    let prev = match existing_ptr {
-        Some((ptr_root, _)) => {
-            let mut store_err: Option<CliError> = None;
-            let decoded = pages::decode(
-                ptr_root,
-                |k| {
-                    if store_err.is_some() {
-                        return None;
-                    }
-                    match store.get(cx, k) {
-                        Ok(Some(held)) => Some(Ok(Sealed::by_store(k, held.bytes, held.proof))),
-                        Ok(None) => None,
-                        Err(error) => {
-                            keep_first(&mut store_err, error);
-                            None
+    // Never decode or carry rows from a `tool-base` whose reach root failed verification or whose
+    // carried `CrateScope` records (or their expansion/D189 children) are no longer held in `lent`:
+    // rebuild `tool-base` cleanly from `fresh_names` instead of aborting the checkout's `save()`.
+    let prev = if existing_reach_ok {
+        match existing_ptr {
+            Some((ptr_root, _)) => {
+                let mut store_err: Option<CliError> = None;
+                let decoded = pages::decode(
+                    ptr_root,
+                    |k| {
+                        if store_err.is_some() {
+                            return None;
                         }
+                        match store.get(cx, k) {
+                            Ok(Some(held)) => Some(Ok(Sealed::by_store(k, held.bytes, held.proof))),
+                            Ok(None) => None,
+                            Err(error) => {
+                                keep_first(&mut store_err, error);
+                                None
+                            }
+                        }
+                    },
+                    alloc,
+                );
+                if let Some(error) = store_err {
+                    return Err(error);
+                }
+                match decoded.ok() {
+                    Some(existing) => {
+                        let mut prev_ok = true;
+                        for (&name, &record) in existing.records.iter() {
+                            if name.kind != blaze_drive::Kind::CrateScope || fresh_names.binary_search(&name).is_ok() {
+                                continue;
+                            }
+                            scope_check_buf.clear();
+                            match crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut scope_check_buf) {
+                                Ok(_) => {}
+                                Err(crate::engine_answer_rows::PublishError::ScopeRecord { .. }) => {
+                                    prev_ok = false;
+                                    break;
+                                }
+                                Err(error) => return Err(reach_error(error)),
+                            }
+                        }
+                        prev_ok.then_some(existing)
                     }
-                },
-                alloc,
-            );
-            if let Some(error) = store_err {
-                return Err(error);
+                    None => None,
+                }
             }
-            decoded.ok()
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
     let mut tc_kept = match prev {
         Some(mut existing) => {
@@ -4507,6 +4627,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         return Err(error);
     }
     let encoded = tc_out.encoded;
+    verify_encoded_scope_records(lent, &encoded, alloc)?;
     let tc_page_crcs = tc_out.page_crcs;
     let tc_batch_par = crate::store::CxPar::new(cx);
     if !encoded.puts.is_empty() {
@@ -5215,12 +5336,18 @@ pub(crate) fn push_reach_shards<'f, D: Driver, S: Sharing>(
     Ok(())
 }
 
-fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
+pub(crate) fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
     use crate::engine_answer_rows::PublishError;
     match error {
         PublishError::Command(error) => error,
         PublishError::Cas(error) => crate::store::PlaceError::from(error).into(),
-        PublishError::ScopeRecord { record, why } => page_error(PagesError::Reach { owner: record, index: record, what: why.says() }),
+        PublishError::ScopeRecord { record, why } => {
+            let index = match &why {
+                crate::engine_answer_rows::ScopeRecordWhy::MissingChild { child } => *child,
+                _ => record,
+            };
+            page_error(PagesError::Reach { owner: record, index, what: why.says() })
+        }
         PublishError::RowsIndex { segment, index } => page_error(PagesError::Reach { owner: segment, index, what: "missing payload index" }),
         PublishError::RowsReach { segment, .. } => page_error(PagesError::Reach {
             owner: segment, index: Key(blaze_cas::plain::beside_key(blaze_cas::Key(segment.0)).0), what: "page payload reach exceeds the CAS index limit",
@@ -6777,5 +6904,263 @@ mod reach_shard_tests {
             distinct_frames.len(),
             jobs.len(),
         );
+    }
+
+    /// Minimal valid `CrateScope` whole drive record listing `expansions` in its expansion
+    /// directory (for bottom-up Merkle and stale `tool-base` DST tests).
+    fn test_scope_record<'a>(krate: Name, expansions: &[Key], alloc: SharedAlloc<'a>) -> blaze_own::Vec<u8, SharedAlloc<'a>> {
+        use blaze_scope::expansion_records::{DIRECTORY_FORM, DIRECTORY_ROW};
+        let count = u32::try_from(expansions.len()).expect("a u32 of calls");
+        let mut dir = blaze_own::Vec::new_in(alloc);
+        dir.extend_from_slice(&count.to_le_bytes());
+        dir.extend_from_slice(&DIRECTORY_FORM.to_le_bytes());
+        dir.extend_from_slice(&count.to_le_bytes());
+        dir.extend_from_slice(&0u32.to_le_bytes());
+        for key in expansions {
+            dir.extend_from_slice(&key.0.0);
+        }
+        for i in 0..count {
+            let mut row = [0u8; DIRECTORY_ROW];
+            row[..32].copy_from_slice(&[u8::try_from(i + 1).expect("a few calls"); 32]);
+            row[32..36].copy_from_slice(&i.to_le_bytes());
+            dir.extend_from_slice(&row);
+        }
+        let empty: &[u8] = &[];
+        let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, dir.as_slice(), empty, empty]);
+        let head = blaze_drive::record::write_plain_head(krate, krate.subject, ContentId::default(), &[], payload.len(), blaze_own::Alloc::from(alloc));
+        let mut record = blaze_own::Vec::with_capacity_in(head.len() + payload.len(), alloc);
+        record.extend_from_slice(&head);
+        record.extend_from_slice(&payload);
+        record
+    }
+
+    /// Strict bottom-up Merkle commit order in `save_edit`: when a `CrateScope` record (Case 1) or
+    /// one of its expansion child records (Case 2) is absent from `lent`, `save_edit` fails with
+    /// `PagesError::Reach` BEFORE putting ANY answer page, header shard, lines, or sealed pointer
+    /// into `lent` (zero orphan puts, zero roots queued).
+    #[test]
+    fn save_edit_enforces_bottom_up_merkle_order_without_orphan_puts() {
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(92, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 92 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("store");
+        let toolchain = blaze_toolchain::ToolchainId([1; 32]);
+        let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let tools = Tools([Tool(ContentId([31; 32])); blaze_drive::key::KINDS]);
+        let rows = Rows::new_in(frame);
+        let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+
+        let file = Name::new(Kind::FileItems, ContentId::of("merkle file", b"f1"));
+        let krate = Name::new(Kind::CrateScope, ContentId::of("merkle scope", b"k1"));
+        let src = ContentId::of("merkle src", b"s1");
+        let missing_scope = Key(ContentId::of("merkle missing scope", b"rec1"));
+
+        let make_kept = |rec: Key| {
+            let mut kept = Kept::new_in(alloc);
+            kept.answer.serial = Gen(1);
+            kept.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(krate);
+            kept.answer.rows.insert(krate, Row {
+                key: tools.key(krate, &src),
+                phase: Phase::new(Stage::Names, 0),
+                file,
+                source: src,
+                out: rec.0,
+                serial: Gen(1),
+                defines: blaze_own::Vec::new_in(alloc),
+                reads: blaze_own::Vec::new_in(alloc),
+                by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            });
+            kept.causes.insert(krate, (Gen(1), Cause::New));
+            kept.records.insert(krate, rec);
+            kept
+        };
+
+        // Case 1: missing CrateScope record itself -> refused BEFORE any page/root/pointer put.
+        let before_bytes = lent.uncommitted_bytes();
+        let err1 = save_edit(
+            &cx, &mut store, &lent, "merkle.missing", toolchain, target, &tools, &make_kept(missing_scope),
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+        ).expect_err("missing CrateScope must fail save_edit");
+        assert_eq!(lent.uncommitted_bytes(), before_bytes, "bottom-up check must write 0 orphan page/pointer bytes on missing CrateScope");
+        assert!(!lent.has_pending_roots(), "no root may be queued on missing CrateScope");
+        match err1 {
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
+                error: blaze_engine::last::LastError::Pages(PagesError::Reach { owner, index, .. }),
+            })) => {
+                assert_eq!(owner, missing_scope);
+                assert_eq!(index, missing_scope);
+            }
+            other => panic!("expected PagesError::Reach for missing CrateScope, got: {other}"),
+        }
+
+        // Case 2: CrateScope record exists, but its expansion child is absent -> refused BEFORE
+        // any answer page/root/pointer put, naming both owner and missing child.
+        let scope_with_missing_exp = Key(ContentId::of("merkle scope with missing exp", b"rec2"));
+        let missing_exp = Key(ContentId::of("merkle missing exp", b"exp2"));
+        let scope_bytes = test_scope_record(krate, &[missing_exp], alloc);
+        store.put(&cx, scope_with_missing_exp, &scope_bytes).expect("put scope");
+        lent.commit().expect("commit scope");
+        let before_case2 = lent.uncommitted_bytes();
+        let err2 = save_edit(
+            &cx, &mut store, &lent, "merkle.missing.child", toolchain, target, &tools, &make_kept(scope_with_missing_exp),
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+        ).expect_err("missing expansion child must fail save_edit");
+        assert_eq!(lent.uncommitted_bytes(), before_case2, "bottom-up check must write 0 orphan bytes on missing child");
+        assert!(!lent.has_pending_roots(), "no root may be queued on missing child");
+        match err2 {
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
+                error: blaze_engine::last::LastError::Pages(PagesError::Reach { owner, index, .. }),
+            })) => {
+                assert_eq!(owner, scope_with_missing_exp);
+                assert_eq!(index, missing_exp);
+            }
+            other => panic!("expected PagesError::Reach naming missing child, got: {other}"),
+        }
+    }
+
+    /// Rule 43 DST: a stale/holed `tool-base` whose `.reach` root was evicted and whose carried
+    /// toolchain `CrateScope` record was swept by compaction MUST NOT poison a subsequent
+    /// `save_edit` via `keep_toolchain_base`: `keep_toolchain_base` discards the holed `prev`,
+    /// rebuilds `tool-base` cleanly from `fresh_names`, and `save_edit` commits intact.
+    #[test]
+    fn keep_toolchain_base_rebuilds_cleanly_when_prev_reach_evicted_and_scope_swept() {
+        use blaze_cas::plain::LEASE_NS;
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let toolchain = blaze_toolchain::ToolchainId([7; 32]);
+        let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let tools = Tools([Tool(ContentId([41; 32])); blaze_drive::key::KINDS]);
+        let tc_old_subject = ContentId::of("tc old scope", b"old");
+        let tc_new_subject = ContentId::of("tc new scope", b"new");
+        let tc_old = Name::new(Kind::CrateScope, tc_old_subject);
+        let tc_new = Name::new(Kind::CrateScope, tc_new_subject);
+        let rec_old = Key(ContentId::of("tc old rec", b"old-bytes"));
+        let rec_new = Key(ContentId::of("tc new rec", b"new-bytes"));
+        let file_old = Name::new(Kind::FileItems, ContentId::of("tc old file", b"f-old"));
+        let file_new = Name::new(Kind::FileItems, ContentId::of("tc new file", b"f-new"));
+        let tc_root = toolchain_base_root(toolchain, target, &tools, frame);
+        let tc_reach = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}", tc_root.as_str());
+
+        // 1. Seed `tool-base` with `tc_old` via a first `save_edit`, then unroot `tc_root.reach`
+        //    and checkout roots while keeping `tc_root` + `tc_root.answer` live and compacting so
+        //    `rec_old` is genuinely swept from the store!
+        {
+            let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 93 }, heap.alloc()).expect("store");
+            let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("store");
+            store.toolchain_crates(&[tc_old_subject, tc_new_subject]);
+            let old_bytes = test_scope_record(tc_old, &[], alloc);
+            store.put(&cx, rec_old, &old_bytes).expect("put old scope");
+            let mut kept1 = Kept::new_in(alloc);
+            kept1.answer.serial = Gen(1);
+            kept1.answer.by_file.entry(file_old).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(tc_old);
+            let src1 = ContentId::of("tc src", b"1");
+            kept1.answer.rows.insert(tc_old, Row {
+                key: tools.key(tc_old, &src1), phase: Phase::new(Stage::Names, 0), file: file_old,
+                source: src1, out: rec_old.0, serial: Gen(1), defines: blaze_own::Vec::new_in(alloc),
+                reads: blaze_own::Vec::new_in(alloc), by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0, inline: false, failed: false,
+            });
+            kept1.causes.insert(tc_old, (Gen(1), Cause::New));
+            kept1.records.insert(tc_old, rec_old);
+            let rows = Rows::new_in(frame);
+            let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+            let lines = crate::engine_lines::Lines::new_in(alloc).record();
+            let _ = save_edit(
+                &cx, &mut store, &lent, "checkout.one", toolchain, target, &tools, &kept1,
+                Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
+                (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+            ).expect("first save_edit populates tool-base");
+            lent.commit().expect("commit first save_edit and tool-base");
+            // Unroot checkout + toolchain reach so ONLY `tc_root` + `tc_root.answer` survive.
+            for (rname, _) in lent.roots() {
+                if rname.starts_with("checkout.one") || rname.starts_with("tool.") || rname.as_str() == tc_reach.as_str() {
+                    lent.unroot(rname.as_str());
+                }
+            }
+            // Pad dead bytes so compaction rewrites the segment and sweeps unpinned `rec_old`.
+            let mut junk = blaze_own::Vec::new_in(alloc);
+            junk.resize(8 << 20, 0x5A);
+            store.put(&cx, Key(ContentId::of("tc junk", b"pad")), &junk).expect("put junk");
+            lent.release_lease();
+            lent.commit().expect("commit unroot");
+        }
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_nanos(LEASE_NS + 1_000_000))).expect("advance past lease");
+        {
+            let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 94 }, heap.alloc()).expect("reopen");
+            let _ = lent.compact_foreground(32).expect("compact");
+            lent.commit().expect("commit compact");
+            assert!(lent.tag_of(&blaze_cas::Key(rec_old.0)).expect("probe").is_none(), "rec_old must be swept by compaction");
+            assert!(lent.has_root(tc_root.as_str()), "stale tool-base pointer root remains live");
+            assert!(!lent.has_root(tc_reach.as_str()), "stale tool-base reach root was unrooted");
+        }
+
+        // 2. Second `save_edit` with `tc_new` MUST succeed (discarding holed `prev` instead of
+        //    crashing with `ScopeRecordWhy::Missing` on swept `rec_old`).
+        {
+            let cx2 = io.cx(BUDGET, TASK_FRAME).expect("cx2");
+            let frame2 = cx2.frame();
+            let erased2 = blaze_own::Erased::new(frame2);
+            let lent2 = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 95 }, heap.alloc()).expect("reopen2");
+            let mut store2 = CommandStore::new(&cx2, &lent2, false, 0, None, clock.clone(), &err, erased2.handle()).expect("store2");
+            store2.toolchain_crates(&[tc_old_subject, tc_new_subject]);
+            let new_bytes = test_scope_record(tc_new, &[], alloc);
+            store2.put(&cx2, rec_new, &new_bytes).expect("put new scope");
+            let mut kept2 = Kept::new_in(alloc);
+            kept2.answer.serial = Gen(2);
+            kept2.answer.by_file.entry(file_new).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(tc_new);
+            let src2 = ContentId::of("tc src", b"2");
+            kept2.answer.rows.insert(tc_new, Row {
+                key: tools.key(tc_new, &src2), phase: Phase::new(Stage::Names, 0), file: file_new,
+                source: src2, out: rec_new.0, serial: Gen(2), defines: blaze_own::Vec::new_in(alloc),
+                reads: blaze_own::Vec::new_in(alloc), by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0, inline: false, failed: false,
+            });
+            kept2.causes.insert(tc_new, (Gen(2), Cause::New));
+            kept2.records.insert(tc_new, rec_new);
+            let rows = Rows::new_in(frame2);
+            let journal = crate::journal_sweep::take(&cx2, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame2).expect("journal");
+            let lines = crate::engine_lines::Lines::new_in(alloc).record();
+            let _ = save_edit(
+                &cx2, &mut store2, &lent2, "checkout.two", toolchain, target, &tools, &kept2,
+                Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
+                (lines.0, &lines.1), None, &rows, &journal, alloc, frame2, &[],
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+            ).expect("save_edit must recover from stale holed tool-base instead of failing with Missing");
+            lent2.commit().expect("commit healed tool-base");
+            let ptr = load_pointer(&cx2, &mut store2, tc_root.as_str()).expect("load").expect("present").expect("valid");
+            let root = open_root(&cx2, &mut store2, ptr.root, alloc).expect("open").expect("valid");
+            assert!(verify_reach_roots(&lent2, tc_root.as_str(), &root, false, alloc, frame2).expect("verify").is_ok(), "rebuilt tool-base reach must be intact");
+        }
     }
 }

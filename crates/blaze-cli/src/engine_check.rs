@@ -5246,6 +5246,9 @@ fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unrea
         CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
             error: blaze_engine::last::LastError::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }),
         })) => Some(crate::engine_answer::Unreadable::Pages(*missing)),
+        CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
+            error: blaze_engine::last::LastError::Pages(reach @ blaze_engine::pages::PagesError::Reach { .. }),
+        })) => Some(crate::engine_answer::Unreadable::Pages(*reach)),
         CliError::EngineCheck(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { key, .. })) => {
             Some(crate::engine_answer::Unreadable::Missing { key: *key })
         }
@@ -7395,8 +7398,14 @@ fn checking<'f, 's: 'f>(
     // Restore the producer marks the current plan can consume. Only a build script needs its
     // old read list, to order this request's checkout reads and script runs. In a frame of its
     // own ([`own_frame`]): its rows' `?` results are not the stages'.
+    // Also verify every standing `CrateScope` record and its owned expansion/D189 children are
+    // held in `opened.lent` BEFORE `Stage::Heads` runs or any findings are printed, so a
+    // stale/evicted names record triggers `StoredRecovery` cleanly instead of failing 381+ heads
+    // with `NoText` and crashing `save()`.
+    let mut restored_scopes: Vec<(Name, blaze_drive::Key), _> = Vec::new_in(heap.alloc());
     if ready_woken.is_none() {
         own_frame(|| -> Result<(), CliError> {
+            let mut scope_check_buf: Vec<blaze_cas::Key, _> = Vec::new_in(heap.alloc());
             for task in planned.iter().filter(|one| matches!(one.phase.stage, Stage::Scripts | Stage::Names)) {
                 let name = task.name;
                 // One header lookup gives both `facts` and `record` when backed by `stored`
@@ -7419,7 +7428,14 @@ fn checking<'f, 's: 'f>(
                 let made = if row.failed || name.kind == Kind::Given {
                     None
                 } else {
-                    Some((record.ok_or(EngineCheckError::MissingRecord { name })?, row.out))
+                    let rec = record.ok_or(EngineCheckError::MissingRecord { name })?;
+                    if name.kind == Kind::CrateScope {
+                        scope_check_buf.clear();
+                        crate::engine_answer_rows::verify_scope_record_owned(&opened.lent, rec, &mut scope_check_buf)
+                            .map_err(crate::engine_answer::reach_error)?;
+                        restored_scopes.push((name, rec));
+                    }
+                    Some((rec, row.out))
                 };
                 if row.phase.stage == Stage::Scripts {
                     if name.kind == Kind::Script {
@@ -7916,6 +7932,27 @@ fn checking<'f, 's: 'f>(
         let files_checked = slots.unwrap_or_else(|| u32::try_from(outlined.len()).unwrap_or(u32::MAX));
         if let Some(live) = live {
             live.see(blaze_screen::Step::Says);
+        }
+        // Re-verify carried `CrateScope` records and their owned children right before printing
+        // (`*printed_out = true`), catching any mid-run concurrent compaction that swept a base
+        // segment after a phase `flush_puts()` adopted a newer manifest so `StoredRecovery` can
+        // still retry cleanly before any output is emitted.
+        if !restored_scopes.is_empty() {
+            let mut scope_check_buf: Vec<blaze_cas::Key, _> = Vec::new_in(heap.alloc());
+            for &(name, rec) in &restored_scopes {
+                if records.changes.contains_key(&name) {
+                    continue;
+                }
+                if finished.answer.row_facts(name).map_err(EngineError::from)?.is_some_and(|row| !row.failed) {
+                    scope_check_buf.clear();
+                    crate::engine_answer_rows::verify_scope_record_owned(&opened.lent, rec, &mut scope_check_buf)
+                        .map_err(crate::engine_answer::reach_error)?;
+                }
+            }
+        } else if let (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) = (chosen, stored.as_ref())
+            && let Some(work) = finished.answer.work()
+        {
+            last.verify_dirty_scope_records(&opened.lent, work.rows.keys().copied(), |name| records.changes.contains_key(&name), alloc)?;
         }
         *printed_out = true;
         let printed = print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?;

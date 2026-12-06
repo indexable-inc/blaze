@@ -168,14 +168,14 @@ pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], 
             }
         };
         let parts = [head, put.payload];
-        ledger.put(stage, put.key, &parts, put.payload.len());
-        store.put_parts(&cx, put.key, &parts)?;
-        // Its extra records and sidecars after it, in key order, each in its owner's namespace
-        // (`parts`), and their keys filed beside their owner (`index_beside`).
+        // Strict bottom-up Merkle commit order: write every child expansion record and D189
+        // sidecar BEFORE writing the parent record and its `beside` index, so an interrupted run
+        // or a mid-loop `COMMIT_BYTES` flush can never commit a parent `CrateScope` record whose
+        // child expansion or sidecar records are absent from the store.
         let extra_count = put.extras.map_or(0, |e| e.records.len());
         let sidecar_count = put.sidecars.len();
+        let mut beside = std::vec::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
         if extra_count > 0 || sidecar_count > 0 || put.extras.is_some_and(|e| e.calls > 0) {
-            let mut beside = std::vec::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
             if let Some(extras) = put.extras {
                 let (mut written, mut skipped) = (0u32, 0u32);
                 for (key, bytes) in extras.records.iter() {
@@ -203,13 +203,15 @@ pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], 
                 }
                 ledger.hold_result(stage, held);
             }
-            // Their keys filed beside their owner: a root naming the owner keeps them (store.rs
-            // `CommandStore::pin_through`).
-            if !beside.is_empty() {
-                beside.sort_unstable();
-                beside.dedup();
-                store.index_beside(&cx, put.key, &beside)?;
-            }
+        }
+        ledger.put(stage, put.key, &parts, put.payload.len());
+        store.put_parts(&cx, put.key, &parts)?;
+        // Their keys filed beside their owner after both children and owner are in the store:
+        // a root naming the owner keeps them (store.rs `CommandStore::pin_through`).
+        if !beside.is_empty() {
+            beside.sort_unstable();
+            beside.dedup();
+            store.index_beside(&cx, put.key, &beside)?;
         }
     }
     Ok(u32::try_from(puts.len()).unwrap_or(u32::MAX))

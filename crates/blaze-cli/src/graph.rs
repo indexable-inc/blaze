@@ -93,6 +93,14 @@ pub(crate) enum TargetTriple {
     X86_64PcWindowsMsvc,
 }
 
+blaze_text::debug_variants!(TargetTriple {
+    Aarch64AppleDarwin,
+    Aarch64UnknownLinuxGnu,
+    X86_64UnknownLinuxGnu,
+    Aarch64PcWindowsMsvc,
+    X86_64PcWindowsMsvc
+});
+
 impl TargetTriple {
     /// Every supported target triple in canonical order.
     pub(crate) const ALL: [TargetTriple; 5] = [

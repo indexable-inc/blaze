@@ -3369,3 +3369,141 @@ pub fn use_pick() -> u32 { pick() }
         "cross-target root must remain under is_checkout_root for blaze clean"
     );
 }
+
+/// Rule 43 end-to-end DST: a poisoned stored answer whose pointer, `.answer`, and `.reach` roots
+/// are all live (`verify_reach_roots` passes) while a standing `CrateScope` record it lists is
+/// missing from the store MUST be detected BEFORE `Stage::Heads` runs or any incomplete output is
+/// printed, cleanly recovered via `StoredRecovery` (`SkipOwn` -> `Fresh`), rebuilt with 0 errors
+/// and 0 unchecked items, and hit a clean warm certificate on the immediate next `blaze check`.
+#[test]
+fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_warm_cert() {
+    use blaze_cas::plain::{ROOT_LIFE_NS, Settings};
+    use blaze_drive::{Key, Kind};
+    use blaze_ids::ContentId;
+    use crate::store::Store as _;
+
+    let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+    three_crates(&io);
+    let (first_ids, first) = engine_from(&io, 2, false);
+    assert!(first.entered > 0, "cold check must enter tasks");
+    assert_eq!(first.status, bstd::entry::Status::OK, "cold check must succeed");
+
+    // Rewrite this checkout's stored answer so its pointer, `.answer`, and `.reach` roots stay
+    // completely live, while one standing `CrateScope` row's record key points to an unheld key
+    // (simulating an interrupted/poisoned stored answer whose `Names` record is absent).
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let fs = io.need_fs().expect("fs");
+    let clock = io.need_clock().expect("clock");
+    let err = io.need_err().expect("err");
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.shared();
+    let answer_root = crate::engine_answer::root_name("ws", frame);
+    let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
+    let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+    let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+    {
+        let facts = crate::store::Facts { boot: Some(1), nonce: 97 };
+        let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("open store");
+        let mut store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("store");
+        let ptr = crate::engine_answer::load_pointer(&cx, &mut store, answer_root.as_str())
+            .expect("load pointer")
+            .expect("pointer exists")
+            .expect("pointer readable");
+        let mut decoded = blaze_engine::pages::decode(
+            ptr.root,
+            |k| match store.get(&cx, k) {
+                Ok(Some(held)) => Some(Ok(blaze_engine::pages::Sealed::by_store(k, held.bytes, held.proof))),
+                Ok(None) => None,
+                Err(why) => panic!("store error decoding page: {why}"),
+            },
+            alloc,
+        )
+        .expect("decode stored answer");
+        let poisoned_scopes: std::vec::Vec<_> = decoded
+            .records
+            .keys()
+            .copied()
+            .filter(|n| n.kind == Kind::CrateScope)
+            .collect();
+        assert!(!poisoned_scopes.is_empty(), "cold check must record at least one CrateScope");
+        let unheld_scope_key = Key(ContentId::of("poisoned missing cratescope", b"absent-record"));
+        for scope in poisoned_scopes {
+            decoded.records.insert(scope, unheld_scope_key);
+        }
+
+        let encoded = blaze_engine::pages::encode(&decoded, None, alloc);
+        for (k, b) in encoded.puts.iter() {
+            store.put_local(&cx, *k, b).expect("put poisoned page");
+        }
+        let mut page_indexes = blaze_own::Vec::new_in(alloc);
+        for (page, _) in encoded.page_records() {
+            let cas_page = blaze_cas::Key(page.0);
+            let beside = lent.index_beside(cas_page, &[cas_page]).expect("index poisoned page");
+            page_indexes.push(beside);
+        }
+        page_indexes.sort_unstable();
+        page_indexes.dedup();
+        let mut direct = blaze_own::Vec::new_in(alloc);
+        direct.push(blaze_cas::Key(encoded.root.0));
+        direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
+        direct.push(blaze_cas::Key(ptr.lines.0));
+        let answer_idx = lent.index(&direct).expect("answer idx");
+
+        // Re-seal pointer pointing at `encoded.root` with `Headers::Absent` so `last.header()`
+        // reads directly from the poisoned page.
+        let mut ptr_bytes: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::new_in(frame);
+        ptr_bytes.extend_from_slice(b"BELA");
+        ptr_bytes.extend_from_slice(&encoded.root.0.0);
+        ptr_bytes.extend_from_slice(&ptr.lines.0.0);
+        ptr_bytes.extend_from_slice(&ptr.facts.files.to_le_bytes());
+        ptr_bytes.push(0x07); // names | bodies_whole | replayable
+        ptr_bytes.extend_from_slice(&ptr.facts.findings.to_le_bytes());
+        ptr_bytes.extend_from_slice(&ptr.facts.owed.to_le_bytes());
+        ptr_bytes.extend_from_slice(&ptr.tools.0);
+        ptr_bytes.push(1); // HEADERS_ABSENT
+        ptr_bytes.extend_from_slice(&decoded.answer.serial.0.to_le_bytes());
+        ptr_bytes.extend_from_slice(&[0u8; 32 * blaze_engine::pages::HeaderPages::COUNT]);
+        ptr_bytes.extend_from_slice(ptr.journal.bytes());
+        let sealed = crate::seal::seal(&ptr_bytes, ptr.leaves_bytes, frame).expect("seal poisoned pointer");
+        let new_ptr_key = Key(ContentId::of("blaze-cli engine answer pointer 1", &sealed));
+        store.put_local(&cx, new_ptr_key, &sealed).expect("put poisoned pointer");
+        lent.root_through(reach_root.as_str(), &page_indexes, ROOT_LIFE_NS).expect("pin poisoned reach");
+        lent.root_through(answer_index_root.as_str(), &[answer_idx], ROOT_LIFE_NS).expect("pin poisoned answer");
+        store.pin(answer_root.as_str(), &[new_ptr_key]).expect("pin poisoned pointer");
+        // Drop workspace bases so `StoredRecovery` exercises full recovery (`SkipOwn` -> `Fresh`).
+        for (name, _) in lent.roots() {
+            if name.starts_with("engine.bases") {
+                lent.unroot(name.as_str());
+            }
+        }
+        lent.commit().expect("commit poisoned answer");
+    }
+
+    // Add a new pub fn so the check enters `Phases` (restoring standing `CrateScope` rows from
+    // the poisoned base, just like a real edit across crates) and verify `StoredRecovery` heals it
+    // cleanly BEFORE `Stage::Heads` or printing.
+    write(&io, "a/src/m.rs", "pub fn k() -> u8 {\n    let _ = 11u8;\n    2\n}\npub fn healed_extra() -> u8 {\n    3\n}\n");
+    let (healed_ids, healed) = engine_from(&io, 2, false);
+    assert_eq!(healed_ids, first_ids, "healed check must produce the exact same findings: {healed_ids:?}");
+    assert_eq!(healed.status, bstd::entry::Status::OK, "healed check must succeed with 0 errors");
+    assert_eq!(healed.failures, 0, "healed check must have 0 task failures");
+    assert!(
+        !healed.from_last,
+        "healed check must recover via StoredRecovery::Fresh from poisoned CrateScope (unreadable={:?}, entered={})",
+        healed.unreadable,
+        healed.entered
+    );
+    assert!(
+        matches!(healed.unreadable, Some(crate::engine_answer::Unreadable::Pages(blaze_engine::pages::PagesError::Reach { .. }))),
+        "healed check must record PagesError::Reach as the recovered unreadable reason, got: {:?}",
+        healed.unreadable
+    );
+
+    // Immediate next check hits the freshly saved clean certificate with 0 tasks entered.
+    let (again_ids, again) = engine_from(&io, 2, false);
+    assert_eq!(again_ids, first_ids, "certified check must preserve exact findings");
+    assert!(again.certified, "immediate next check must hit warm certificate");
+    assert_eq!(again.entered, 0, "certificate hit must enter 0 tasks");
+}
