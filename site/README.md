@@ -74,6 +74,7 @@ bun run check    # tsc over worker/, client/, gen/ and content/
 bun run check:wgsl  # every film shader module and pipeline compiled in headless Chrome (the Mac; about 4 s)
 bun scripts/hero-nav-check.ts   # the home scene's robot and fox: 30 simulated minutes x 4 seeds, about 50 s
 bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...|=target]  # commit only your hunks in a tree other lanes edit (--dry lists; =target needs --on <rev it was made on>)
+git config merge.collide-baseline.driver "bun site/scripts/collide-baseline-merge.ts %O %A %B"  # once per clone: scripts/hero-collide-baseline.json then merges entry by entry (site/.gitattributes) in rebases, merges and commit-hunks
 bun scripts/pictures.ts          # fails naming each picture from the scene that is stale (site-ship re-renders them)
 bun scripts/commit-check.ts --commit <rev> --hero  # build, check, check:hero on an archive of one commit, past other lanes' edits
 bun scripts/igniter-bank.ts      # static/sound/igniter.wav, the scene's gas igniter, cut from two CC0 recordings (static/sound/igniter-LICENSE.txt)
@@ -608,13 +609,18 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
   - The robot's quiet spells (`Robot.spellPart`, chosen by `Sim.direct` like a scene, `Robot.spellWanted`; about
     two an hour, at least ten minutes apart, `SPELL`): `still`, it settles where it stands and holds still, its
     breath and the sway of its weight slower and smaller (`stillK`, its sway's clock held back by `calmLag`, so nothing jumps);
-    `palm`, it holds a crumb out on its open palm for a bird (`CRUMB`; a step back from the desk if it is at it),
-    the head turned to it and tipped, the palm a pale cup rolled in toward it with the crumb in it (world.ts
-    `BONE.crumb`, from `Robot.crumb`). The crumb only when the tit could come (`Robot.palmMay`, the one home for it):
-    the fox asleep, roaming or `CRUMB.fox` past the tit's flight distance at ease, the tit about (birds.ts
-    `birdAbout`: not away on its daily trip) till it could have come; a crumb drawn waits up to `CRUMB.wait` for
-    that, away from the desk it turns to face the tit's perch first, and the tit comes to every one it may. Only by
-    day, dry, free of the story and scenes, with time for the shortest before the gathering, with the fox not after
+    `palm`, it holds a crumb out on its open palm for a bird (`CRUMB`; where it stands, a step back from the desk
+    if it is at it, or if the tit's way down is not clear there the nearest open spot within `CRUMB.near` metres
+    from which it is), the head turned to it and tipped, the palm a pale cup rolled in toward it with the crumb in it (world.ts
+    `BONE.crumb`, from `Robot.crumb`). The crumb only when the tit could come (`Robot.palmAt`, the one home for it):
+    the fox asleep, roaming or `CRUMB.fox` past the tit's flight distance at ease, and at some second once it has
+    walked there (by the way round) and settled with the crumb out, the tit about (birds.ts `birdAbout`: sat, not
+    off on its daily trip, which the visit gives up) and its way down clear (birds.ts `robotVisitFlight`) to about
+    where the crumb will be (`CRUMB.reach`, as measured, with `CRUMB.arm` room for the arm); such moments are few
+    and short (a few an hour), so it is held out in every one past the spells' gap, and held at least till the tit
+    could have come. It turns to face the tit's perch first (the palm out to its side, on the eye's side), and the
+    tit comes to every crumb it may. Only by day, dry, free of the story and scenes, with time for the shortest before the gathering
+    (the spell cut short to fit), with the fox not after
     a bird (`Fox.stalking`) and over `SPELL.clear` metres off; the fox within `SPELL.stay` calls it off, the arm lowered as
     slowly as at its end. Planned whole as it begins (`Sim.robotSpell`): birds read `Sim.robotStill(t)` (settled,
     `{from, to}`) and `Sim.palmOut(t)` (also `perch`, the top of the hand as drawn, hull.ts `Hull.perch`, each
