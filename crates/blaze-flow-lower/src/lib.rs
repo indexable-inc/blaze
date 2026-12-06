@@ -3255,7 +3255,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 alloc: self.alloc,
             },
             root,
-            || self.is_copy_pty(root, e),
+            || match self.is_copy_pty(root, e) {
+                Ok(b) => Ok(b),
+                // `is_copy` is only an early `!needs_drop` shortcut; an `InstCopy::Unknown`
+                // conditional `Copy` proof (e.g. `generic-array`'s `GenericArray<u8, U32>`, #3162)
+                // must not refuse a drop-only body — decline the shortcut and let the drop walk
+                // consult `inst_needs_drop` / `drop_args` (and enforce its own `MOST_POSITIONS`).
+                Err(Refusal { form: Form::Bound, .. }) => Ok(false),
+                Err(err) => Err(err),
+            },
             |t| self.tys.node(t).ok(),
             |l| self.tys.list(l).ok(),
             |err| match err {
@@ -8812,11 +8820,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // In Rust, `Copy` structurally requires every field to be `Copy` (E0204), and
                 // `UnsafeCell<T>` is `!Copy`, so any `Copy` ADT at `'static` is guaranteed
                 // `Freeze` + no-drop.
-                PNode::Adt(..) => {
-                    if !self.ty_is_copy_static(t, e)? {
-                        return Ok(false);
-                    }
-                }
+                PNode::Adt(..) => match self.ty_is_copy_static(t, e) {
+                    Ok(true) => {}
+                    // Declining RFC 3027 `'static` promotion on `InstCopy::Unknown` is strictly
+                    // safer than refusing a body that never relies on promotion.
+                    Ok(false) | Err(Refusal { form: Form::Bound, .. }) => return Ok(false),
+                    Err(err) => return Err(err),
+                },
                 _ => return Ok(false),
             }
         }

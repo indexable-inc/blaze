@@ -946,6 +946,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     /// `lay`) that need drop, in declaration order.
     fn collect_variant_drop_fields(&mut self, ty: PTy, lay: LayoutId, variant: u32) -> Result<Vec<(i32, PTy), A>, BuildError> {
         let mut field_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut closure_env: Option<(i32, LayoutId)> = None;
         match self.node(ty)? {
             PNode::Tuple(l) | PNode::Record(_, l) => {
                 let slice = self.subst.ground.view().list(l).map_err(|_| self.malformed("a tuple's fields past the ground table"))?;
@@ -961,6 +962,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     let slice = self.subst.ground.view().list(el).map_err(|_| self.malformed("a closure env past the ground table"))?;
                     field_tys.extend_from_slice(slice);
                 }
+                let env_off = self
+                    .layouts
+                    .field_offset(lay, 0)
+                    .and_then(|o| i32::try_from(o).ok())
+                    .ok_or(self.malformed("a closure environment offset past i32"))?;
+                let env_lay = self.layout(env)?;
+                closure_env = Some((env_off, env_lay));
             }
             PNode::Adt(key, args) => {
                 let adt = self.adts.adt(key).ok_or(self.malformed("an ADT missing in drop glue"))?;
@@ -982,9 +990,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             }
             _ => {}
         }
-        let vlay = match self.layouts.get(lay).variants {
-            Variants::Multiple { .. } => self.layouts.variant(lay, variant).ok_or(self.malformed("a variant past its layout"))?,
-            Variants::Single { .. } => lay,
+        let (base_off, vlay) = if let Some((env_off, env_lay)) = closure_env {
+            (env_off, env_lay)
+        } else {
+            let vlay = match self.layouts.get(lay).variants {
+                Variants::Multiple { .. } => self.layouts.variant(lay, variant).ok_or(self.malformed("a variant past its layout"))?,
+                Variants::Single { .. } => lay,
+            };
+            (0, vlay)
         };
         let mut out: Vec<(i32, PTy), A> = Vec::new_in(self.alloc);
         for (i, &ft) in field_tys.iter().enumerate() {
@@ -996,6 +1009,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .layouts
                 .field_offset(vlay, idx)
                 .and_then(|o| i32::try_from(o).ok())
+                .and_then(|o| base_off.checked_add(o))
                 .ok_or(self.malformed("a field offset past i32"))?;
             out.push((off, ft));
         }

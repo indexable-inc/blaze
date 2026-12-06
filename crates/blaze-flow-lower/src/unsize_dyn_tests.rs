@@ -1769,3 +1769,223 @@ fn closure_sig_and_owner_proj_bound_seed_param_origins() {
         res.lines,
     );
 }
+
+/// Regression for Rule-90 `crates/blaze-std/src/cx.rs::run`:
+/// `run<R, A>(req: R) -> A where R: for<'s> Request<Answer<'s> = A>` calls
+/// `run_with<R, Out, D>(req: R, deliver: D) -> Out where R: Request, D: for<'s> FnOnce(R::Answer<'s>) -> Out`
+/// with closure `|ans| ans`.
+///
+/// The closure's declared input is `<R as Request>::Answer<'_>` carrying a `Late` GAT binder
+/// slot, while typeck normalized the closure's actual parameter to `A` via `run`'s `for<'s>`
+/// `ExProj` where-clause. `normalize_sig_alias` must normalize the GAT projection through the
+/// owner's universal `ExProj` clause, preserving soundness:
+/// - POSITIVE 1 (`Cx::run` shape): `R: for<'s> Request<Answer<'s> = A>` -> `|ans| ans` passes.
+/// - POSITIVE 2 (GAT lifetime in RHS): `R: for<'s> Request<Answer<'s> = &'s u8>` -> `|ans| *ans` passes.
+/// - NEGATIVE 1 (lifetime escape control): `R: for<'s> Request<Answer<'s> = &'s u8>` with
+///   `run_with` returning `&'static u8` (`|ans| ans`) MUST fail closure borrowck (proving the
+///   `Late` GAT region is substituted into `c_term`, never dropped).
+/// - NEGATIVE 2 (non-HRTB control): `R: Request<Answer<'a> = A>` (`binders = 0`, `Param(0)`)
+///   passed to `for<'_> FnOnce(R::Answer<'_>)` MUST refuse `ClosureSigUnaligned { part: 0, why: BinderHidden }`.
+#[test]
+fn closure_sig_gat_alias_normalized_by_owner_hrtb_ex_proj_and_soundness_controls() {
+    use std::format;
+    use std::string::String;
+    use crate::{ClosureSigWhy, Form};
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        OwnedAnswer,
+        BorrowedAnswerRead,
+        BorrowedAnswerEscape,
+        NonHrtbOwnerClause,
+    }
+
+    let run_case = |case: Case| -> Result<(vec::Vec<String>, Result<vec::Vec<String>, crate::Refusal>), crate::Refusal> {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, vec![], &[]);
+        fx.lang(LangItem::Sized, sized);
+        let copy = fx.tr("Copy", 1, vec![], &[]);
+        fx.lang(LangItem::Copy, copy);
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let p2 = fx.param(2);
+        let fn_once = fx.tr("FnOnce", 2, vec![], &["Output"]);
+        let fn_mut = fx.tr("FnMut", 2, vec![], &[]);
+        let fn_tr = fx.tr("Fn", 2, vec![], &[]);
+        fx.lang(LangItem::FnOnce, fn_once);
+        fx.lang(LangItem::FnMut, fn_mut);
+        fx.lang(LangItem::Fn, fn_tr);
+        let u8_ = fx.u8();
+        let r_u8 = fx.r(Mutbl::Not, u8_);
+        fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], vec![]);
+
+        let request = fx.tr("Request", 1, vec![], &["Answer"]);
+        let alias_r_answer = fx.alias(request, "Answer", &[p0]); // in `run_with`, Param(0) = R, Param(1) = Out, Param(2) = D
+        let args_rw = fx.tuple(&[alias_r_answer]);
+        let b_rw_req = fx.bound(request, &[p0]);
+        let b_rw_fn = fx.bound(fn_once, &[p2, args_rw]);
+        let b_rw_out = fx.proj(fn_once, &[p2, args_rw], "Output", p1);
+        let fn_run_with = fx.func("run_with", 3, &[p0, p2], p1, vec![b_rw_req, b_rw_fn, b_rw_out]);
+
+        let (owner_ret, owner_answer_term) = match case {
+            Case::OwnedAnswer | Case::NonHrtbOwnerClause => (p1, p1),
+            Case::BorrowedAnswerRead => (u8_, r_u8),
+            Case::BorrowedAnswerEscape => (r_u8, r_u8),
+        };
+        let b_caller_req = fx.bound(request, &[p0]);
+        let b_caller_ans = fx.proj(request, &[p0], "Answer", owner_answer_term);
+        let fn_caller = fx.func("run", 2, &[p0], owner_ret, vec![b_caller_req, b_caller_ans]);
+
+        // Subject-first clause types for `decls.clause` created before `fx.finish()`.
+        let rw_req_list = fx.list(&[p0]);
+        let clause_rw_req = fx.ty(PNode::ExTrait(request, rw_req_list));
+        let rw_fn_list = fx.list(&[p2, args_rw]);
+        let clause_rw_fn = fx.ty(PNode::ExTrait(fn_once, rw_fn_list));
+        let clause_rw_out = fx.ty(PNode::ExProj { trait_: fn_once, name: Name::of("Output"), args: rw_fn_list, term: p1 });
+
+        let caller_req_list = fx.list(&[p0]);
+        let clause_caller_req = fx.ty(PNode::ExTrait(request, caller_req_list));
+        let clause_caller_ans =
+            fx.ty(PNode::ExProj { trait_: request, name: Name::of("Answer"), args: caller_req_list, term: owner_answer_term });
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.trait_(request, 0);
+        decls.alias(request, "Answer", 1); // GAT with 1 lifetime parameter `'s`
+        decls.trait_(fn_once, 0);
+        decls.alias(fn_once, "Output", 0);
+
+        let l0 = Region::Late { binder: 0, var: 0 };
+        decls.func(
+            fn_run_with,
+            FnHead {
+                lifetimes: 0,
+                late: &[],
+                outlives: &[],
+                inputs: &[p0, p2],
+                output: p1,
+                slots: &[],
+            },
+        );
+        decls.clause(fn_run_with, 0, 0, clause_rw_req, &[]);
+        decls.clause(fn_run_with, 1, 1, clause_rw_fn, &[l0]);
+        decls.clause(fn_run_with, 2, 1, clause_rw_out, &[l0]);
+
+        match case {
+            Case::OwnedAnswer => {
+                decls.func(fn_caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: p1, slots: &[] });
+                decls.clause(fn_caller, 0, 0, clause_caller_req, &[]);
+                decls.clause(fn_caller, 1, 1, clause_caller_ans, &[l0]);
+            }
+            Case::BorrowedAnswerRead => {
+                decls.func(fn_caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: u8_, slots: &[] });
+                decls.clause(fn_caller, 0, 0, clause_caller_req, &[]);
+                decls.clause(fn_caller, 1, 1, clause_caller_ans, &[l0, l0]);
+            }
+            Case::BorrowedAnswerEscape => {
+                decls.func(
+                    fn_caller,
+                    FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: r_u8, slots: &[Region::Static] },
+                );
+                decls.clause(fn_caller, 0, 0, clause_caller_req, &[]);
+                decls.clause(fn_caller, 1, 1, clause_caller_ans, &[l0, l0]);
+            }
+            Case::NonHrtbOwnerClause => {
+                // `fn run<'a, R, A>(req: R) -> A where R: Request<Answer<'a> = A>` (NOT `for<'s>`!)
+                decls.func(fn_caller, FnHead { lifetimes: 1, late: &[], outlives: &[], inputs: &[p0], output: p1, slots: &[] });
+                decls.clause(fn_caller, 0, 0, clause_caller_req, &[]);
+                decls.clause(fn_caller, 1, 0, clause_caller_ans, &[P0]);
+            }
+        }
+
+        let mut facts = UnsizeFacts::new();
+        facts.closure_bodies_checked = true;
+        facts.traits.push((request, 0));
+        facts.aliases.push((request, Name::of("Answer"), 1));
+        facts.traits.push((fn_once, 0));
+        facts.aliases.push((fn_once, Name::of("Output"), 0));
+        facts.fn_traits = [Some(fn_tr), Some(fn_mut), Some(fn_once)];
+
+        let mut b = Bb::new();
+        let req_p = b.param("req");
+        let ans_p = b.bind("ans");
+        let l_ans = b.local(ans_p);
+        let cl_body = match case {
+            Case::OwnedAnswer | Case::NonHrtbOwnerClause | Case::BorrowedAnswerEscape => l_ans,
+            Case::BorrowedAnswerRead => {
+                let typed_p = b.bind("typed");
+                let s_bind = b.let_(typed_p, Some(r_u8), l_ans);
+                let l_typed = b.local(typed_p);
+                let dr = b.deref_expr(l_typed);
+                b.block(&[s_bind], Some(dr))
+            }
+        };
+        let cl = b.closure(&[ans_p], cl_body);
+        let rw = b.path(&["run_with"]);
+        let l_req = b.local(req_p);
+        let call = b.call(rw, &[l_req, cl]);
+        let root = b.block(&[], Some(call));
+
+        let mut view = b.view(fn_caller, root);
+        view.types = fx.t.view();
+        let mut ck = region_fixture::checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = region_fixture::WithRegions { base: &facts, regions: &regions };
+        let a = blaze_own::testing::heap().alloc();
+
+        // Verify `blaze-typeck` actually recorded `SigFrom::Clause` so the test truly exercises
+        // `lay_sig_typed` -> `normalize_sig_alias` (rule 23: test-the-cause).
+        assert!(
+            matches!(ck.closures.column::<4>().first(), Some(blaze_typeck::SigFrom::Clause { .. })),
+            "expected SigFrom::Clause on closure, got {:?}",
+            ck.closures.column::<4>(),
+        );
+        // Check the closure body directly (as front2/borrows_nested.rs does).
+        let cl_lowered = crate::lower_closure_external(&view, &ck, cl, &with, a)?;
+        let cl_check = blaze_flow::check(&cl_lowered.lowered.flow, a).expect("bounded");
+        let mut cl_lines = vec::Vec::new();
+        for m in cl_check.moves.iter() {
+            cl_lines.push(format!("move {:?} at {:?}", m.kind, m.at));
+        }
+        for f in cl_check.borrows.iter() {
+            cl_lines.push(format!("borrow {f:?}"));
+        }
+        let cl_res = if let Some(coarse) = cl_lowered.lowered.coarse
+            && !cl_check.borrows.is_empty()
+        {
+            Err(coarse)
+        } else {
+            Ok(cl_lines)
+        };
+
+        // Also check the enclosing owner body.
+        let owner_res = region_fixture::lower(&fx, &view, &mut ck, &facts, &decls, Plant::None)?;
+        Ok((owner_res.lines, cl_res))
+    };
+
+    let (owner_ok, cl_ok) = run_case(Case::OwnedAnswer).expect("POSITIVE 1 (Cx::run): must lower without BinderHidden");
+    assert!(owner_ok.is_empty(), "POSITIVE 1 owner must pass borrowck: {owner_ok:?}");
+    assert_eq!(cl_ok.expect("POSITIVE 1 closure checks"), vec::Vec::<String>::new());
+
+    let (owner_rd, cl_rd) = run_case(Case::BorrowedAnswerRead).expect("POSITIVE 2 (GAT &'s u8 read): must lower");
+    assert!(owner_rd.is_empty(), "POSITIVE 2 owner must pass borrowck: {owner_rd:?}");
+    assert_eq!(cl_rd.expect("POSITIVE 2 closure checks"), vec::Vec::<String>::new());
+
+    // NEGATIVE 1: `|ans: &'s u8| -> &'static u8 { ans }` MUST fail closure borrowck (cannot escape `'s` as `'static`!).
+    let (_, cl_esc) = run_case(Case::BorrowedAnswerEscape).expect("NEGATIVE 1 lowers with Late GAT region preserved");
+    let esc_lines = cl_esc.expect("NEGATIVE 1 produces real borrow finding, not coarse refusal");
+    assert!(
+        !esc_lines.is_empty(),
+        "NEGATIVE 1 (soundness control): returning `for<'s> R::Answer<'s> = &'s u8` as `&'static u8` MUST fail borrowck",
+    );
+
+    // NEGATIVE 2: non-HRTB `R: Request<Answer<'a> = A>` MUST refuse `ClosureSigUnaligned { part: 0, why: BinderHidden }`.
+    let non_hrtb = run_case(Case::NonHrtbOwnerClause);
+    assert!(
+        matches!(
+            non_hrtb,
+            Err(crate::Refusal { form: Form::ClosureSigUnaligned { part: 0, why: ClosureSigWhy::BinderHidden }, .. })
+        ),
+        "NEGATIVE 2 (soundness control): non-HRTB owner clause must refuse BinderHidden, got {non_hrtb:?}",
+    );
+}

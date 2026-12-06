@@ -145,6 +145,18 @@ pub enum SigSlot {
     InnerBound(u32, u32),
 }
 
+/// How `PNode::Param(p)` inside a declared head-table type in `lay_sig_typed` / `normalize_sig_alias`
+/// maps into `self.body.owner`'s type table (`self.tys`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigEnv {
+    /// No type-parameter environment available.
+    None,
+    /// Callee or impl generic arguments in `self.tys` (index `p` gives the body type for `Param(p)`).
+    List(blaze_typeck::List),
+    /// Already in `self.body.owner`'s own `Param(p)` numbering (from an owner `ExProj` where-clause).
+    OwnerIdentity,
+}
+
 /// A closure's flow and what each of its placeholders stands for in the owner.
 pub struct ClosureFlow<A: Allocator + Copy> {
     pub lowered: Lowered<A>,
@@ -913,8 +925,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         };
         let (ins, outs): (InPart<'_>, OutPart<'_>) = match from {
             SigFrom::Clause { expr, nth, output, output_trait } => {
-                in_env = self.callee_of(expr).map(|(_, g)| g);
-                let item = self.clause_owner(expr, nth, e)?;
+                let (item, env) = self.clause_owner_and_env(expr, nth, e)?;
+                in_env = env;
                 let clauses = match facts.regions().clauses(item) {
                     Ok(c) => c,
                     Err(u) => return self.refuse(Form::RegionsUnread { item: u.item, why: u.why }, e),
@@ -3967,22 +3979,29 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     }
 
     /// Normalizes a declared GAT/associated-type projection `d` (`PNode::Alias { trait_, name, .. }`)
-    /// carrying `Late` region slots `under` at `call_expr`, using the impl selected by typeck and
-    /// its filed `impl_assoc` region column. Appends the normalized column's substituted regions to
-    /// `slot_buf` and returns `Some((assoc_ty, new_lo, new_hi, impl_args))`.
-    #[expect(clippy::too_many_arguments, reason = "projection node, its slots, call site, env args, slot buffer, heads, and expr")]
+    /// carrying `Late` region slots `under`, using either:
+    /// 1. the impl selected by typeck at `call_expr` and its filed `impl_assoc` region column, or
+    /// 2. a unique matching `ExProj` where-clause of `self.body.owner` (e.g.
+    ///    `R: for<'s> Request<Answer<'s> = A>` in `Cx::run`), verifying that every `Late` slot in
+    ///    `under` binds against the clause's own universal `for<..>` binder (`binder == 0`,
+    ///    `var < cv.binders`) with consistent repeated-binder occurrences.
+    ///
+    /// Appends the normalized column's substituted regions to `slot_buf` and returns
+    /// `Some((assoc_ty, new_lo, new_hi, next_env))`.
+    #[expect(clippy::too_many_arguments, reason = "projection node, its slots, call site, env args, outer binder, slot buffer, heads, and expr")]
     fn normalize_sig_alias(
         &self,
         d: PTy,
         dt: ItemKey,
         dn_name: blaze_typeck::Name,
         under: &[Region],
-        call_expr: ExprId,
-        env_args: Option<blaze_typeck::List>,
+        call_expr: Option<ExprId>,
+        env_args: SigEnv,
+        outer_binder: u32,
         slot_buf: &mut Vec<Region, A>,
         heads: &blaze_borrow::Columns<'_>,
         e: ExprId,
-    ) -> Result<Option<(PTy, usize, usize, blaze_typeck::List)>, Refusal> {
+    ) -> Result<Option<(PTy, usize, usize, SigEnv)>, Refusal> {
         use blaze_borrow::{Kids, RegionTypes};
         let Ok(Kids::List(d_kids)) = heads.kids(d) else { return Ok(None) };
         let Some(&d_self) = d_kids.first() else { return Ok(None) };
@@ -3993,111 +4012,223 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             return Ok(None);
         }
         let Some(gat_lts) = under.get(to_usize(trait_lts)..to_usize(own)) else { return Ok(None) };
-        // Find the selected impl for `(dt, d_self)` at `call_expr` (or body-wide `ck.selected`).
+        // 1. Try the selected impl for `(dt, d_self)` at `call_expr` (or body-wide `ck.selected`).
         let mut selected_impl: Option<(ItemKey, blaze_typeck::List, bool)> = None;
         let mut ambiguous = false;
-        for rows in [self.ck.call_selections(call_expr), self.ck.selected.as_slice()] {
-            for row in rows {
-                if row.trait_ != dt {
-                    continue;
-                }
-                let exact_name = row.name == Some(dn_name);
-                if !exact_name && row.name.is_some() {
-                    continue;
-                }
-                let blaze_typeck::Selected::Impl { imp, args: impl_args } = row.selected else { continue };
-                let Some(&row_self) = self.list(row.args, e)?.first() else { continue };
-                if !self.head_matches_body_erased(d_self, env_args, row_self, heads, e)? {
-                    continue;
-                }
-                match selected_impl {
-                    None => selected_impl = Some((imp, impl_args, exact_name)),
-                    Some((prev_imp, _, prev_exact)) if prev_imp == imp => {
-                        if exact_name && !prev_exact {
-                            selected_impl = Some((imp, impl_args, true));
+        if let Some(call_expr) = call_expr {
+            for rows in [self.ck.call_selections(call_expr), self.ck.selected.as_slice()] {
+                for row in rows {
+                    if row.trait_ != dt {
+                        continue;
+                    }
+                    let exact_name = row.name == Some(dn_name);
+                    if !exact_name && row.name.is_some() {
+                        continue;
+                    }
+                    let blaze_typeck::Selected::Impl { imp, args: impl_args } = row.selected else { continue };
+                    let Some(&row_self) = self.list(row.args, e)?.first() else { continue };
+                    if !self.head_matches_body_erased(d_self, env_args, row_self, heads, e)? {
+                        continue;
+                    }
+                    match selected_impl {
+                        None => selected_impl = Some((imp, impl_args, exact_name)),
+                        Some((prev_imp, _, prev_exact)) if prev_imp == imp => {
+                            if exact_name && !prev_exact {
+                                selected_impl = Some((imp, impl_args, true));
+                            }
                         }
+                        Some((_, _, prev_exact)) if exact_name && !prev_exact => {
+                            selected_impl = Some((imp, impl_args, true));
+                            ambiguous = false;
+                        }
+                        Some((_, _, prev_exact)) if !exact_name && prev_exact => {}
+                        Some(_) => ambiguous = true,
                     }
-                    Some((_, _, prev_exact)) if exact_name && !prev_exact => {
-                        selected_impl = Some((imp, impl_args, true));
-                        ambiguous = false;
-                    }
-                    Some((_, _, prev_exact)) if !exact_name && prev_exact => {}
-                    Some(_) => ambiguous = true,
                 }
-            }
-            if selected_impl.is_some() || ambiguous {
-                break;
+                if selected_impl.is_some() || ambiguous {
+                    break;
+                }
             }
         }
         if ambiguous {
             return Ok(None);
         }
-        let Some((imp, impl_args, _)) = selected_impl else { return Ok(None) };
-        let Ok(assoc_col) = facts.regions().impl_assoc(imp, dn_name) else { return Ok(None) };
-        // Build `Param(p) -> Region` substitution for the impl's own lifetime parameters from
-        // `impl_header(imp)` matched against `under` (in case a `Late` region sits in a trait
-        // lifetime or Self type argument).
-        let mut param_map: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
-        let mut param_conflict = false;
-        if let Ok((self_col, trait_col)) = facts.regions().impl_header(imp) {
-            let self_under = under.get(to_usize(own)..).unwrap_or(&[]);
-            let d_self_cnt = heads.count(d_self).ok().map(|c| c.len()).unwrap_or(0);
-            if let Some(self_slice) = self_under.get(..d_self_cnt)
-                && self_col.as_slice().len() == d_self_cnt
-            {
-                for (&impl_r, &arg_r) in self_col.as_slice().iter().zip(self_slice.iter()) {
-                    if let Region::Param(p) = impl_r {
-                        match param_map.iter().find(|&&(k, _)| k == p) {
-                            Some(&(_, prev)) if prev != arg_r => param_conflict = true,
-                            Some(_) => {}
-                            None => param_map.push((p, arg_r)),
+        if let Some((imp, impl_args, _)) = selected_impl
+            && let Ok(assoc_col) = facts.regions().impl_assoc(imp, dn_name)
+        {
+            // Build `Param(p) -> Region` substitution for the impl's own lifetime parameters from
+            // `impl_header(imp)` matched against `under` (in case a `Late` region sits in a trait
+            // lifetime or Self type argument).
+            let mut param_map: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+            let mut param_conflict = false;
+            if let Ok((self_col, trait_col)) = facts.regions().impl_header(imp) {
+                let self_under = under.get(to_usize(own)..).unwrap_or(&[]);
+                let d_self_cnt = heads.count(d_self).ok().map(|c| c.len()).unwrap_or(0);
+                if let Some(self_slice) = self_under.get(..d_self_cnt)
+                    && self_col.as_slice().len() == d_self_cnt
+                {
+                    for (&impl_r, &arg_r) in self_col.as_slice().iter().zip(self_slice.iter()) {
+                        if let Region::Param(p) = impl_r {
+                            match param_map.iter().find(|&&(k, _)| k == p) {
+                                Some(&(_, prev)) if prev != arg_r => param_conflict = true,
+                                Some(_) => {}
+                                None => param_map.push((p, arg_r)),
+                            }
+                        }
+                    }
+                }
+                if let Some(tcol) = trait_col
+                    && let (Some(tcol_slice), Some(under_slice)) = (tcol.as_slice().get(..to_usize(trait_lts)), under.get(..to_usize(trait_lts)))
+                {
+                    for (&impl_r, &arg_r) in tcol_slice.iter().zip(under_slice.iter()) {
+                        if let Region::Param(p) = impl_r {
+                            match param_map.iter().find(|&&(k, _)| k == p) {
+                                Some(&(_, prev)) if prev != arg_r => param_conflict = true,
+                                Some(_) => {}
+                                None => param_map.push((p, arg_r)),
+                            }
                         }
                     }
                 }
             }
-            if let Some(tcol) = trait_col
-                && let (Some(tcol_slice), Some(under_slice)) = (tcol.as_slice().get(..to_usize(trait_lts)), under.get(..to_usize(trait_lts)))
-            {
-                for (&impl_r, &arg_r) in tcol_slice.iter().zip(under_slice.iter()) {
-                    if let Region::Param(p) = impl_r {
-                        match param_map.iter().find(|&&(k, _)| k == p) {
-                            Some(&(_, prev)) if prev != arg_r => param_conflict = true,
-                            Some(_) => {}
-                            None => param_map.push((p, arg_r)),
-                        }
-                    }
-                }
+            let non_gat_has_late = under.get(..to_usize(trait_lts)).is_some_and(|sl| sl.iter().any(is_late))
+                || under.get(to_usize(own)..).is_some_and(|sl| sl.iter().any(is_late));
+            if non_gat_has_late && param_conflict {
+                return Ok(None);
             }
+            let new_lo = slot_buf.len();
+            for &r in assoc_col.as_slice() {
+                let mapped = match r {
+                    Region::Late { binder: u32::MAX, var } => {
+                        let Some(&sub) = gat_lts.get(to_usize(var)) else {
+                            slot_buf.truncate(new_lo);
+                            return Ok(None);
+                        };
+                        sub
+                    }
+                    Region::Param(p) => match param_map.iter().find(|&&(k, _)| k == p) {
+                        Some(&(_, sub)) => sub,
+                        None if non_gat_has_late => {
+                            slot_buf.truncate(new_lo);
+                            return Ok(None);
+                        }
+                        None => r,
+                    },
+                    other => other,
+                };
+                slot_buf.push(mapped);
+            }
+            let new_hi = slot_buf.len();
+            return Ok(Some((assoc_col.ty(), new_lo, new_hi, SigEnv::List(impl_args))));
         }
-        let non_gat_has_late = under.get(..to_usize(trait_lts)).is_some_and(|sl| sl.iter().any(is_late))
-            || under.get(to_usize(own)..).is_some_and(|sl| sl.iter().any(is_late));
-        if non_gat_has_late && param_conflict {
+
+        // 2. Fallback to the enclosing owner's declared `ExProj` where-clauses
+        //    (e.g. `where R: for<'s> Request<Answer<'s> = A>` in `Cx::run`).
+        let Ok(owner_clauses) = facts.regions().clauses(self.body.owner) else {
             return Ok(None);
-        }
-        let new_lo = slot_buf.len();
-        for &r in assoc_col.as_slice() {
-            let mapped = match r {
-                Region::Late { binder: u32::MAX, var } => {
-                    let Some(&sub) = gat_lts.get(to_usize(var)) else {
-                        slot_buf.truncate(new_lo);
-                        return Ok(None);
-                    };
-                    sub
-                }
-                Region::Param(p) => match param_map.iter().find(|&&(k, _)| k == p) {
-                    Some(&(_, sub)) => sub,
-                    None if non_gat_has_late => {
-                        slot_buf.truncate(new_lo);
-                        return Ok(None);
-                    }
-                    None => r,
-                },
-                other => other,
+        };
+        let mut matched: Option<(PTy, Vec<Region, A>)> = None;
+        for cv in owner_clauses {
+            let Ok(PNode::ExProj { trait_: ct, name: cn, .. }) = heads.node(cv.col.ty()) else {
+                continue;
             };
-            slot_buf.push(mapped);
+            if ct != dt || cn != dn_name {
+                continue;
+            }
+            let Ok(Kids::ListThen(c_args, c_term)) = heads.kids(cv.col.ty()) else {
+                continue;
+            };
+            if c_args.len() != d_kids.len() || cv.col.own().len() != to_usize(own) {
+                continue;
+            }
+            let mut args_match = true;
+            for (&dk, &ck) in d_kids.iter().zip(c_args.iter()) {
+                if !self.head_matches_owner_head(dk, env_args, ck, heads, e)? {
+                    args_match = false;
+                    break;
+                }
+            }
+            if !args_match {
+                continue;
+            }
+            let Some(c_term_slots) = cv.col.child(to_u32(c_args.len())) else {
+                continue;
+            };
+            let cv_all = cv.col.as_slice();
+            let Some(input_len) = cv_all.len().checked_sub(c_term_slots.len()) else {
+                continue;
+            };
+            let Some(cv_input_slots) = cv_all.get(..input_len) else {
+                continue;
+            };
+            if cv_input_slots.len() != under.len() {
+                continue;
+            }
+            // Match the clause's universal `for<..>` binder (`binder == 0`, `var < cv.binders`)
+            // against `under`. Every `Late` slot in `under` MUST be covered by a universal binder
+            // of this clause (never a fixed `'a` or `'static`), and repeated uses of the same
+            // binder var must agree.
+            let mut late_map: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+            let mut binder_ok = true;
+            for (&clause_r, &arg_r) in cv_input_slots.iter().zip(under.iter()) {
+                match clause_r {
+                    Region::Late { binder: 0, var } if var < cv.binders => {
+                        match late_map.iter().find(|&&(k, _)| k == var) {
+                            Some(&(_, prev)) if prev != arg_r => {
+                                binder_ok = false;
+                                break;
+                            }
+                            Some(_) => {}
+                            None => late_map.push((var, arg_r)),
+                        }
+                    }
+                    _ => {
+                        if is_late(&arg_r) {
+                            binder_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !binder_ok {
+                continue;
+            }
+            let mut term_out: Vec<Region, A> = Vec::with_capacity_in(c_term_slots.len(), self.alloc);
+            let mut term_ok = true;
+            for &r in c_term_slots {
+                match r {
+                    Region::Late { binder: 0, var } if var < cv.binders => {
+                        if let Some(&(_, sub)) = late_map.iter().find(|&&(k, _)| k == var) {
+                            term_out.push(sub);
+                        } else {
+                            term_ok = false;
+                            break;
+                        }
+                    }
+                    Region::Late { binder, .. } if binder == outer_binder => {
+                        // Do not conflate an unrelated inner binder in `c_term` with `outer_binder`.
+                        term_ok = false;
+                        break;
+                    }
+                    other => term_out.push(other),
+                }
+            }
+            if !term_ok {
+                continue;
+            }
+            match &matched {
+                None => matched = Some((c_term, term_out)),
+                Some((prev_term, prev_slots)) if *prev_term == c_term && prev_slots.as_slice() == term_out.as_slice() => {}
+                Some(_) => return Ok(None),
+            }
         }
+        let Some((c_term, term_out)) = matched else {
+            return Ok(None);
+        };
+        let new_lo = slot_buf.len();
+        slot_buf.extend_from_slice(term_out.as_slice());
         let new_hi = slot_buf.len();
-        Ok(Some((assoc_col.ty(), new_lo, new_hi, impl_args)))
+        Ok(Some((c_term, new_lo, new_hi, SigEnv::OwnerIdentity)))
     }
 
     /// Whether head-table type `h` (with `PNode::Param(p)` substituted via `env_args` in `self.tys`)
@@ -4105,7 +4236,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     fn head_matches_body_erased(
         &self,
         h: PTy,
-        env_args: Option<blaze_typeck::List>,
+        env_args: SigEnv,
         b: PTy,
         heads: &blaze_borrow::Columns<'_>,
         e: ExprId,
@@ -4128,10 +4259,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 self.node(x, e)?
             };
             if x_in_heads && let PNode::Param(p) = xn {
-                let Some(args) = env_args else { return Ok(false) };
-                let Some(&inst) = self.list(args, e)?.get(to_usize(p)) else { return Ok(false) };
-                stack.push((inst, y, false));
-                continue;
+                match env_args {
+                    SigEnv::List(args) => {
+                        let Some(&inst) = self.list(args, e)?.get(to_usize(p)) else { return Ok(false) };
+                        stack.push((inst, y, false));
+                        continue;
+                    }
+                    SigEnv::OwnerIdentity => {
+                        if !matches!(self.node(y, e)?, PNode::Param(q) if q == p) {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    SigEnv::None => return Ok(false),
+                }
             }
             if !x_in_heads && x == y {
                 continue;
@@ -4196,6 +4337,108 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         Ok(true)
     }
 
+    /// Whether head-table type `d_ty` (with `PNode::Param(p)` substituted via `env_args` into
+    /// `self.body.owner`'s numbering) structurally matches owner-clause head type `c_ty` (in
+    /// `heads`, already in `self.body.owner`'s numbering) with regions erased.
+    fn head_matches_owner_head(
+        &self,
+        d_ty: PTy,
+        env_args: SigEnv,
+        c_ty: PTy,
+        heads: &blaze_borrow::Columns<'_>,
+        e: ExprId,
+    ) -> Result<bool, Refusal> {
+        use blaze_borrow::{Kids, RegionTypes};
+        let mut stack: Vec<(PTy, bool, PTy), A> = Vec::new_in(self.alloc);
+        stack.push((d_ty, true, c_ty));
+        let mut steps = 0u32;
+        while let Some((x, x_in_heads, y)) = stack.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return Ok(false);
+            }
+            let xn = if x_in_heads {
+                match heads.node(x) {
+                    Ok(n) => n,
+                    Err(_) => return Ok(false),
+                }
+            } else {
+                self.node(x, e)?
+            };
+            if x_in_heads && let PNode::Param(p) = xn {
+                match env_args {
+                    SigEnv::List(args) => {
+                        let Some(&inst) = self.list(args, e)?.get(to_usize(p)) else { return Ok(false) };
+                        stack.push((inst, false, y));
+                        continue;
+                    }
+                    SigEnv::OwnerIdentity => {
+                        let Ok(yn) = heads.node(y) else { return Ok(false) };
+                        if !matches!(yn, PNode::Param(q) if q == p) {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    SigEnv::None => return Ok(false),
+                }
+            }
+            let Ok(yn) = heads.node(y) else { return Ok(false) };
+            match (xn, yn) {
+                (PNode::Bool, PNode::Bool)
+                | (PNode::Char, PNode::Char)
+                | (PNode::Str, PNode::Str)
+                | (PNode::Never, PNode::Never) => {}
+                (PNode::Int(a), PNode::Int(b)) if a == b => {}
+                (PNode::Uint(a), PNode::Uint(b)) if a == b => {}
+                (PNode::Float(a), PNode::Float(b)) if a == b => {}
+                (PNode::Param(a), PNode::Param(b)) if !x_in_heads && a == b => {}
+                (PNode::Ref(am, ai), PNode::Ref(bm, bi)) if am == bm => stack.push((ai, x_in_heads, bi)),
+                (PNode::Ptr(am, ai), PNode::Ptr(bm, bi)) if am == bm => stack.push((ai, x_in_heads, bi)),
+                (PNode::Slice(ai), PNode::Slice(bi)) => stack.push((ai, x_in_heads, bi)),
+                (PNode::Array(ai, al), PNode::Array(bi, bl)) if al == bl => stack.push((ai, x_in_heads, bi)),
+                (PNode::Tuple(_), PNode::Tuple(_))
+                | (PNode::Adt(..), PNode::Adt(..))
+                | (PNode::Alias { .. }, PNode::Alias { .. }) => {
+                    let same_head = match (xn, yn) {
+                        (PNode::Tuple(_), PNode::Tuple(_)) => true,
+                        (PNode::Adt(ak, _), PNode::Adt(bk, _)) => ak == bk,
+                        (PNode::Alias { trait_: at, name: an, .. }, PNode::Alias { trait_: bt, name: bn, .. }) => {
+                            at == bt && an == bn
+                        }
+                        _ => false,
+                    };
+                    if !same_head {
+                        return Ok(false);
+                    }
+                    let Ok(Kids::List(ys)) = heads.kids(y) else { return Ok(false) };
+                    if x_in_heads {
+                        let Ok(Kids::List(xs)) = heads.kids(x) else { return Ok(false) };
+                        if xs.len() != ys.len() {
+                            return Ok(false);
+                        }
+                        for (&xk, &yk) in xs.iter().zip(ys.iter()) {
+                            stack.push((xk, true, yk));
+                        }
+                    } else {
+                        let xl = match xn {
+                            PNode::Tuple(l) | PNode::Adt(_, l) | PNode::Alias { args: l, .. } => l,
+                            _ => return Ok(false),
+                        };
+                        let xs = self.list(xl, e)?;
+                        if xs.len() != ys.len() {
+                            return Ok(false);
+                        }
+                        for (&xk, &yk) in xs.iter().zip(ys.iter()) {
+                            stack.push((xk, false, yk));
+                        }
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// A clause part whose slots are not one per position (`Lower::lay_sig_part`): its
     /// declared types `pairs` (the clause's, in `heads`' table) walked beside the closure's
     /// (the body's), both in pre-order (a node's own slots or positions, then its children's,
@@ -4207,10 +4450,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// "Higher-ranked trait bounds": the binder binds lifetimes the bound writes), so every
     /// position under it is the owner's, and its own slots (a projection's trait lifetimes)
     /// must hold no binder region. When a projection carries a binder lifetime (e.g. a GAT
-    /// `Q::Item<'w>` or `T::Of<'a>`), either both sides are the same projection (walked in step)
-    /// or the selected impl's `impl_assoc` normalizes it with the binder lifetime substituted.
-    /// Anything else, or two types that do not walk in step: refused by name
-    /// (`ClosureSigUnaligned`), never guessed.
+    /// `Q::Item<'w>` or `T::Of<'a>`), either both sides are the same projection (walked in step),
+    /// or the selected impl's `impl_assoc` or a matching universal `ExProj` where-clause of the
+    /// enclosing owner normalizes it with the binder lifetime substituted. Anything else, or two
+    /// types that do not walk in step: refused by name (`ClosureSigUnaligned`), never guessed.
     #[expect(clippy::too_many_arguments, reason = "lay_sig_part's parts")]
     fn lay_sig_typed(
         &self,
@@ -4235,8 +4478,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         let first = out.len();
         let mut slot_buf: Vec<Region, A> = Vec::new_in(self.alloc);
         slot_buf.extend_from_slice(s);
+        let root_sig_env = match root_env {
+            Some(list) => SigEnv::List(list),
+            None => SigEnv::None,
+        };
         // Split `s` across top-level `pairs` by `heads.count(d)`.
-        let mut init_frames: Vec<(PTy, PTy, usize, usize, Option<blaze_typeck::List>), A> = Vec::new_in(self.alloc);
+        let mut init_frames: Vec<(PTy, PTy, usize, usize, SigEnv), A> = Vec::new_in(self.alloc);
         let mut cursor = 0usize;
         for &(d, a) in pairs {
             let Ok(c) = heads.count(d) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
@@ -4244,13 +4491,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             if next > s.len() {
                 return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
             }
-            init_frames.push((d, a, cursor, next, root_env));
+            init_frames.push((d, a, cursor, next, root_sig_env));
             cursor = next;
         }
         if cursor != s.len() {
             return self.refuse(unaligned(ClosureSigWhy::CountsDiffer), e);
         }
-        let mut stack: Vec<(PTy, PTy, usize, usize, Option<blaze_typeck::List>), A> = Vec::new_in(self.alloc);
+        let mut stack: Vec<(PTy, PTy, usize, usize, SigEnv), A> = Vec::new_in(self.alloc);
         for &frame in init_frames.iter().rev() {
             stack.push(frame);
         }
@@ -4309,11 +4556,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     if has_late {
                         let mut under_copy: Vec<Region, A> = Vec::new_in(self.alloc);
                         under_copy.extend_from_slice(under_slice);
-                        if let Some(ce) = call_expr
-                            && let Some((norm_d, new_lo, new_hi, impl_args)) =
-                                self.normalize_sig_alias(d, dt, dn_name, &under_copy, ce, env_args, &mut slot_buf, heads, e)?
+                        if let Some((norm_d, new_lo, new_hi, next_env)) =
+                            self.normalize_sig_alias(d, dt, dn_name, &under_copy, call_expr, env_args, outer_binder, &mut slot_buf, heads, e)?
                         {
-                            stack.push((norm_d, a, new_lo, new_hi, Some(impl_args)));
+                            stack.push((norm_d, a, new_lo, new_hi, next_env));
                             continue;
                         }
                         return self.refuse(unaligned(ClosureSigWhy::BinderHidden), e);
@@ -4457,12 +4703,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// The head whose clause `nth` expected a closure's signature, by the use the type check
     /// filed the clause at (`Cause::Clause { expr, .. }`): a method call's own callee row, else
     /// the fn a value path names.
-    fn clause_owner(&self, expr: ExprId, nth: u32, e: ExprId) -> Result<ItemKey, Refusal> {
-        if let Some((k, _)) = self.callee_of(expr) {
-            return Ok(k);
+    fn clause_owner_and_env(&self, expr: ExprId, nth: u32, e: ExprId) -> Result<(ItemKey, Option<blaze_typeck::List>), Refusal> {
+        if let Some((k, g)) = self.callee_of(expr) {
+            return Ok((k, Some(g)));
         }
         match self.expr_def(expr) {
-            Some(blaze_typeck::Def::Fn(k)) => Ok(k),
+            Some(blaze_typeck::Def::Fn(k)) => {
+                let g = match self.expr_ty(expr).ok().and_then(|t| self.node(t, e).ok()) {
+                    Some(PNode::FnDef(_, args)) => Some(args),
+                    _ => None,
+                };
+                Ok((k, g))
+            }
             _ => self.refuse(Form::ClosureClauseUnread { nth }, e),
         }
     }

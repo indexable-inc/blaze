@@ -132,9 +132,12 @@ pub fn elaborate_planted<F: DropFacts, A: Allocator + Copy>(
         blocks: Vec::new_in(alloc),
         projs: Vec::new_in(alloc),
         out_targets: Vec::new_in(alloc),
+        unreachable_stmt: Vec::new_in(alloc),
+        cfg_uninit_drop: Vec::new_in(alloc),
         konst: None,
     };
     e.collect_out_targets();
+    e.compute_cfg_dead_drops();
     e.copy_tables()?;
     e.plan()?;
     e.emit()?;
@@ -335,6 +338,11 @@ struct Elab<'v, 'f, F: DropFacts, A: Allocator + Copy> {
     projs: Vec<Proj, A>,
     /// Per-local `&out` borrow target place (`OUT_NONE` = none, `OUT_AMBIG` = ambiguous).
     out_targets: Vec<u32, A>,
+    /// Per-statement flag: statement sits in a CFG block unreachable from `Block(0)`.
+    unreachable_stmt: Vec<bool, A>,
+    /// Per-statement flag: whole-local `StmtKind::Drop` whose local is provably uninitialized on
+    /// every reaching CFG path (normal and unwind alike) from `Block(0)`.
+    cfg_uninit_drop: Vec<bool, A>,
     /// The flags' `false` and `true`, made when the first flag is.
     konst: Option<(Const, Const)>,
 }
@@ -346,7 +354,7 @@ fn path_order(a: &[Field], b: &[Field]) -> Ordering {
     a.iter().map(|f| f.index).cmp(b.iter().map(|f| f.index))
 }
 
-impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
+impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
     fn collect_out_targets(&mut self) {
         let locals = usize::try_from(self.v.locals()).unwrap_or(0);
         self.out_targets.resize(locals, OUT_NONE);
@@ -573,12 +581,344 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
         self.b.intern_ty(PNode::Bool).map_err(ElabError::Build)
     }
 
+    /// Exact monotone forward CFG reachability and whole-local may-be-initialized analysis over
+    /// both normal and unwind edges. Used to prove dead/unreachable `StmtKind::Drop` rows (such as
+    /// cleanup-block drops after a fallible constructor or after moving a `DropWith<C>` value into
+    /// a consuming call, where `InitsDropFacts` conservatively reports `DropState::Maybe` because
+    /// cleanup blocks are omitted from `blaze-body-flow`) are provably `DropState::Uninit`.
+    fn compute_cfg_dead_drops(&mut self) {
+        let v = self.v;
+        let n_stmts = v.stmts() as usize;
+        self.unreachable_stmt.resize(n_stmts, false);
+        self.cfg_uninit_drop.resize(n_stmts, false);
+        if self.plant != Plant::None {
+            return;
+        }
+        let n_blocks = v.blocks() as usize;
+        if n_blocks == 0 {
+            return;
+        }
+        let n_locals = v.locals() as usize;
+        let words = n_locals.div_ceil(64).max(1);
+
+        let set_bit = |bits: &mut [u64], l: Local| {
+            let i = l.0 as usize;
+            if let Some(w) = bits.get_mut(i / 64) {
+                *w |= 1u64 << (i % 64);
+            }
+        };
+        let mut raw_addr_taken: Vec<u64, A> = Vec::with_capacity_in(words, self.alloc);
+        raw_addr_taken.resize(words, 0);
+        for bi in 0..n_blocks {
+            let blk = v.block(Block(bi as u32));
+            for si in blk.stmts.start..blk.stmts.end {
+                if let StmtKind::Assign { value: Value::RawAddr { place, .. }, .. } = v.stmt(Stmt(si)).kind {
+                    let i = v.place(place).local.0 as usize;
+                    if let Some(w) = raw_addr_taken.get_mut(i / 64) {
+                        *w |= 1u64 << (i % 64);
+                    }
+                }
+            }
+        }
+        let is_raw_addr = |l: Local| -> bool {
+            let i = l.0 as usize;
+            raw_addr_taken.get(i / 64).is_some_and(|&w| (w & (1u64 << (i % 64))) != 0)
+        };
+        let clear_bit = |bits: &mut [u64], l: Local| {
+            let i = l.0 as usize;
+            if let Some(w) = bits.get_mut(i / 64) {
+                *w &= !(1u64 << (i % 64));
+            }
+        };
+        let clear_unless_raw = |bits: &mut [u64], l: Local| {
+            if !is_raw_addr(l) {
+                clear_bit(bits, l);
+            }
+        };
+        let has_bit = |bits: &[u64], l: Local| -> bool {
+            let i = l.0 as usize;
+            bits.get(i / 64).is_some_and(|&w| (w & (1u64 << (i % 64))) != 0)
+        };
+        let apply_move = |bits: &mut [u64], o: Operand| {
+            if let Operand::Move(p) = o {
+                let row = v.place(p);
+                if row.depth == 0 {
+                    clear_unless_raw(bits, row.local);
+                }
+            }
+        };
+        let apply_value = |bits: &mut [u64], value: Value| {
+            match value {
+                Value::Use(o) | Value::Unary { operand: o, .. } | Value::Cast { operand: o, .. } => {
+                    apply_move(bits, o);
+                }
+                Value::Binary { lhs, rhs, .. } | Value::CheckedBinary { lhs, rhs, .. } => {
+                    apply_move(bits, lhs);
+                    apply_move(bits, rhs);
+                }
+                Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
+                    for o in v.ops(operands) {
+                        apply_move(bits, o);
+                    }
+                }
+                Value::Repeat { operand, .. } => apply_move(bits, operand),
+                Value::Borrow { kind: BorrowKind::Mut | BorrowKind::Out, place, .. }
+                | Value::RawAddr { place, .. } => {
+                    // Conservative: mutable/out/raw borrows may write to `place.local` later.
+                    set_bit(bits, v.place(place).local);
+                }
+                Value::Borrow { .. }
+                | Value::Len(_)
+                | Value::Discriminant(_)
+                | Value::SizeOf(_)
+                | Value::AlignOf(_)
+                | Value::ThreadLocalAddr(_)
+                | Value::OffsetOf { .. } => {}
+            }
+        };
+
+        let mut reachable: Vec<bool, A> = Vec::with_capacity_in(n_blocks, self.alloc);
+        reachable.resize(n_blocks, false);
+        let mut in_bits: Vec<u64, A> = Vec::with_capacity_in(n_blocks * words, self.alloc);
+        in_bits.resize(n_blocks * words, 0);
+        let mut cur: Vec<u64, A> = Vec::with_capacity_in(words, self.alloc);
+        cur.resize(words, 0);
+        let mut work: Vec<u32, A> = Vec::new_in(self.alloc);
+
+        reachable[0] = true;
+        for li in 0..v.locals() {
+            let l = Local(li);
+            if matches!(v.local(l).kind, LocalKind::Arg(_)) {
+                set_bit(&mut in_bits[..words], l);
+            }
+        }
+        work.push(0);
+
+        let propagate = |target: Block,
+                         src: &[u64],
+                         reachable: &mut [bool],
+                         in_bits: &mut [u64],
+                         work: &mut Vec<u32, A>| {
+            let ti = target.0 as usize;
+            if ti >= n_blocks {
+                return;
+            }
+            let base = ti * words;
+            let mut changed = !reachable[ti];
+            reachable[ti] = true;
+            for w in 0..words {
+                let prev = in_bits[base + w];
+                let next = prev | src[w];
+                if next != prev {
+                    in_bits[base + w] = next;
+                    changed = true;
+                }
+            }
+            if changed {
+                work.push(target.0);
+            }
+        };
+
+        while let Some(bi) = work.pop() {
+            let base = (bi as usize) * words;
+            cur.as_mut_slice().copy_from_slice(&in_bits[base..base + words]);
+            let blk = v.block(Block(bi));
+            for si in blk.stmts.start..blk.stmts.end {
+                match v.stmt(Stmt(si)).kind {
+                    StmtKind::Assign { dest, value } => {
+                        apply_value(cur.as_mut_slice(), value);
+                        set_bit(cur.as_mut_slice(), v.place(dest).local);
+                    }
+                    StmtKind::SetDiscriminant { place, .. } => {
+                        set_bit(cur.as_mut_slice(), v.place(place).local);
+                    }
+                    StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                        clear_bit(cur.as_mut_slice(), l);
+                    }
+                    StmtKind::Deinit(place) => {
+                        let row = v.place(place);
+                        if row.depth == 0 {
+                            clear_unless_raw(cur.as_mut_slice(), row.local);
+                        }
+                    }
+                    StmtKind::Assume(cond) => {
+                        apply_move(cur.as_mut_slice(), cond);
+                    }
+                    StmtKind::Goto(target) => {
+                        propagate(target, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                    }
+                    StmtKind::Switch { on, cases, otherwise } => {
+                        apply_move(cur.as_mut_slice(), on);
+                        for (_, target) in v.cases(cases) {
+                            propagate(target, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        }
+                        propagate(otherwise, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                    }
+                    StmtKind::Drop { place, target, unwind } => {
+                        let row = v.place(place);
+                        if row.depth == 0 {
+                            clear_unless_raw(cur.as_mut_slice(), row.local);
+                        }
+                        propagate(target, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        if let Unwind::Cleanup(u) = unwind {
+                            propagate(u, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        }
+                    }
+                    StmtKind::Call { callee, args, dest, target, unwind } => {
+                        if let Callee::Value(o) = v.callee(callee) {
+                            apply_move(cur.as_mut_slice(), o);
+                        }
+                        for o in v.ops(args) {
+                            apply_move(cur.as_mut_slice(), o);
+                        }
+                        // Unwind occurs before `dest` is written, after `args` are moved.
+                        if let Unwind::Cleanup(u) = unwind {
+                            propagate(u, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        }
+                        if let Some(d) = dest {
+                            set_bit(cur.as_mut_slice(), v.place(d).local);
+                        }
+                        if let Some(t) = target {
+                            propagate(t, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        }
+                    }
+                    StmtKind::Assert { cond, msg, target, unwind, .. } => {
+                        apply_move(cur.as_mut_slice(), cond);
+                        for o in v.ops(msg) {
+                            apply_move(cur.as_mut_slice(), o);
+                        }
+                        propagate(target, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        if let Unwind::Cleanup(u) = unwind {
+                            propagate(u, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        }
+                    }
+                    StmtKind::Do { operand, dest, resume, cancel } => {
+                        apply_move(cur.as_mut_slice(), operand);
+                        propagate(cancel, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        set_bit(cur.as_mut_slice(), v.place(dest).local);
+                        propagate(resume, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                    }
+                    StmtKind::InlineAsm { asm, operands, target, unwind } => {
+                        for o in v.ops(operands) {
+                            apply_move(cur.as_mut_slice(), o);
+                        }
+                        if let Unwind::Cleanup(u) = unwind {
+                            propagate(u, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        }
+                        let arow = v.asm(asm);
+                        for oi in arow.ops.start..arow.ops.end {
+                            let op = v.asm_op(oi);
+                            if let Some(p) = op.out_place {
+                                set_bit(cur.as_mut_slice(), v.place(p).local);
+                            }
+                            if let Some(lbl) = op.label {
+                                propagate(lbl, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                            }
+                        }
+                        if let Some(t) = target {
+                            propagate(t, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        }
+                    }
+                    StmtKind::Defer(blk) => {
+                        propagate(blk, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                    }
+                    StmtKind::Suspend { resume, cancel } => {
+                        propagate(resume, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                        propagate(cancel, cur.as_slice(), reachable.as_mut_slice(), in_bits.as_mut_slice(), &mut work);
+                    }
+                    StmtKind::Activate(_)
+                    | StmtKind::FakeRead(_)
+                    | StmtKind::Return
+                    | StmtKind::Resume
+                    | StmtKind::Terminate
+                    | StmtKind::Unreachable
+                    | StmtKind::Cancelled
+                    | StmtKind::TailCall { .. } => {}
+                }
+            }
+        }
+
+        // Record unreachable statements and provably-uninit whole-local `StmtKind::Drop` rows.
+        for bi in 0..n_blocks {
+            let blk = v.block(Block(bi as u32));
+            if !reachable[bi] {
+                for si in blk.stmts.start..blk.stmts.end {
+                    if let Some(slot) = self.unreachable_stmt.get_mut(si as usize) {
+                        *slot = true;
+                    }
+                    if let Some(slot) = self.cfg_uninit_drop.get_mut(si as usize) {
+                        *slot = true;
+                    }
+                }
+                continue;
+            }
+            let base = bi * words;
+            cur.as_mut_slice().copy_from_slice(&in_bits[base..base + words]);
+            for si in blk.stmts.start..blk.stmts.end {
+                match v.stmt(Stmt(si)).kind {
+                    StmtKind::Assign { dest, value } => {
+                        apply_value(cur.as_mut_slice(), value);
+                        set_bit(cur.as_mut_slice(), v.place(dest).local);
+                    }
+                    StmtKind::SetDiscriminant { place, .. } => {
+                        set_bit(cur.as_mut_slice(), v.place(place).local);
+                    }
+                    StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                        clear_bit(cur.as_mut_slice(), l);
+                    }
+                    StmtKind::Deinit(place) => {
+                        let row = v.place(place);
+                        if row.depth == 0 {
+                            clear_unless_raw(cur.as_mut_slice(), row.local);
+                        }
+                    }
+                    StmtKind::Assume(cond) => {
+                        apply_move(cur.as_mut_slice(), cond);
+                    }
+                    StmtKind::Drop { place, .. } => {
+                        let row = v.place(place);
+                        if row.depth == 0 && !has_bit(cur.as_slice(), row.local)
+                            && let Some(slot) = self.cfg_uninit_drop.get_mut(si as usize)
+                        {
+                            *slot = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Effective drop state at `stmt`, refining unreachable drops and conservative `DropState::Maybe`
+    /// answers (such as cleanup blocks omitted from `blaze-body-flow`) to `DropState::Uninit` when
+    /// exact CFG reachability / may-init analysis proves the dropped local cannot be initialized.
+    fn effective_at(&self, stmt: Stmt) -> DropState<'f> {
+        let ix = stmt.0 as usize;
+        if self.unreachable_stmt.get(ix).copied().unwrap_or(false) {
+            return DropState::Uninit;
+        }
+        let state = self.facts.at(stmt);
+        if matches!(state, DropState::Maybe) && self.cfg_uninit_drop.get(ix).copied().unwrap_or(false) {
+            return DropState::Uninit;
+        }
+        state
+    }
+
+    /// True iff every remaining live part of a `DropState::Partial` place provably needs no drop.
+    fn partial_needs_no_drop(&self, parts: &[Part<'f>]) -> bool {
+        parts.iter().all(|p| {
+            p.path.last().is_some_and(|f| matches!(self.facts.needs_drop(f.ty), NeedsDrop::No))
+        })
+    }
+
     fn plan_drop(&mut self, stmt: Stmt, place: Place) -> Result<Plan, ElabError> {
+        let state = self.effective_at(stmt);
         match self.facts.drop_with(stmt) {
             DropWithPlan::Normal => {}
             DropWithPlan::MissingContext { required_ty } => {
-                return match self.facts.at(stmt) {
+                return match state {
                     DropState::Uninit => Ok(Plan::Remove),
+                    DropState::Partial(parts) if self.partial_needs_no_drop(parts) => Ok(Plan::Remove),
                     DropState::Init
                     | DropState::Maybe
                     | DropState::Partial(_)
@@ -588,8 +928,9 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 };
             }
             DropWithPlan::AmbiguousContext { first, second } => {
-                return match self.facts.at(stmt) {
+                return match state {
                     DropState::Uninit => Ok(Plan::Remove),
+                    DropState::Partial(parts) if self.partial_needs_no_drop(parts) => Ok(Plan::Remove),
                     DropState::Init
                     | DropState::Maybe
                     | DropState::Partial(_)
@@ -602,7 +943,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 return Ok(Plan::Remove);
             }
             DropWithPlan::Structural { root } => {
-                let flag = match self.facts.at(stmt) {
+                let flag = match state {
                     DropState::Uninit => return Ok(Plan::Remove),
                     DropState::Init => None,
                     DropState::Maybe => Some(self.flag_for(place)?),
@@ -621,7 +962,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 pass,
                 unit_ty,
             } => {
-                let flag = match self.facts.at(stmt) {
+                let flag = match state {
                     DropState::Uninit => return Ok(Plan::Remove),
                     DropState::Init => None,
                     DropState::Maybe => Some(self.flag_for(place)?),
@@ -638,7 +979,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
         if facts.needs_drop(ty) == NeedsDrop::No {
             return Ok(Plan::Remove);
         }
-        match facts.at(stmt) {
+        match state {
             DropState::Uninit => Ok(Plan::Remove),
             DropState::Init => Ok(Plan::Keep),
             DropState::Maybe => Ok(Plan::Flag(self.flag_for(place)?)),
