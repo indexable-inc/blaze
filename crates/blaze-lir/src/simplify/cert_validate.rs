@@ -29,7 +29,7 @@ use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
 use blaze_cert::cic_solver::{ProveOpts, ProveVerdict, prove_refinement};
 use blaze_cert::pcc::{
     EffectManifest, PccEnvelope, VerifiedArtifact, blake3_bytes, seal_bitvec_lrat,
-    verify_pcc_envelope,
+    seal_coinductive_lrat, verify_pcc_envelope,
 };
 use blaze_own::{AString, AVec, Alloc};
 
@@ -1082,6 +1082,9 @@ pub struct BvTranslationCert<'a> {
     pub pass_name: AString<'a>,
     pub before_blake3: [u8; 32],
     pub after_blake3: [u8; 32],
+    /// For canonical single-backedge loop TV (`CertKind::CoinductiveLrat`), holds the base-case
+    /// (preheader entry) LRAT certificate; `None` for acyclic DAG passes (`CertKind::BitVecLrat`).
+    pub init_lrat_cert: Option<LratCert<'a>>,
     pub lrat_cert: LratCert<'a>,
     pub envelope: PccEnvelope<'a>,
     pub verified: VerifiedArtifact<'a>,
@@ -1440,12 +1443,17 @@ fn lower_bv_block<'a, 'b>(
     res
 }
 
-fn lower_bv_block_inner<'a, 'b>(
+struct BlockBodyState {
+    term_inst: usize,
+    trap: Option<PredId>,
+    ub: Option<PredId>,
+}
+
+fn lower_bv_block_prefix<'a, 'b>(
     view: View<'_>,
     block: Block,
-    ret_ty: BvScalarTy,
     ctx: &mut BvLowerCtx<'a, 'b>,
-) -> Result<BvOutcome, CertLowerError> {
+) -> Result<BlockBodyState, CertLowerError> {
     let mut block_trap: Option<PredId> = None;
     let mut block_ub: Option<PredId> = None;
 
@@ -1591,92 +1599,8 @@ fn lower_bv_block_inner<'a, 'b>(
                 let val = ctx.lookup(src_v.index(), inst)?;
                 ctx.bind(inst, val);
             }
-            Op::Return => {
-                let mut ops = view.operands(inst);
-                let vals = ops.values();
-                let val = match (vals.len(), ret_ty) {
-                    (0, BvScalarTy::Unit) => BvVal::Unit,
-                    (1, _) => ctx.lookup(vals.get(0).index(), inst)?,
-                    (count, _) => return Err(CertLowerError::UnsupportedMultiReturn { count }),
-                };
-                let term = BvOutcome { val, trap: None, ub: None };
-                return Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term));
-            }
-            Op::Trap => {
-                let dummy = ctx.dummy_val(ret_ty)?;
-                let t = ctx.bv.pred_const(true);
-                let term = BvOutcome { val: dummy, trap: Some(t), ub: None };
-                return Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term));
-            }
-            Op::Unreachable => {
-                let dummy = ctx.dummy_val(ret_ty)?;
-                let u = ctx.bv.pred_const(true);
-                let term = BvOutcome { val: dummy, trap: None, ub: Some(u) };
-                return Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term));
-            }
-            Op::Jump => {
-                let mut ops = view.operands(inst);
-                let target = ops.target();
-                let term = lower_bv_target(view, target, ret_ty, inst, ctx)?;
-                return Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term));
-            }
-            Op::Br => {
-                ctx.bump_node()?;
-                let mut ops = view.operands(inst);
-                let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
-                    return Err(CertLowerError::MalformedIr {
-                        inst,
-                        reason: "branch condition must have i1 type",
-                    });
-                };
-                let then_target = ops.target();
-                let else_target = ops.target();
-                let then_out = lower_bv_target(view, then_target, ret_ty, inst, ctx)?;
-                let else_out = lower_bv_target(view, else_target, ret_ty, inst, ctx)?;
-                let term = merge_bv_outcomes(ctx.bv, cond, then_out, else_out, inst)?;
-                return Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term));
-            }
-            Op::Switch => {
-                ctx.bump_node()?;
-                let mut ops = view.operands(inst);
-                let scrut_val = ops.value();
-                let scrut_ty = view.ty(scrut_val);
-                let _ = lower_bv_ty(scrut_ty)?;
-                let scrut_width = scrut_ty.bits(view.head.ptr_bits);
-                let scrut = ctx.lookup(scrut_val.index(), inst)?;
-                let default_target = ops.target();
-                let cases = ops.cases(scrut_val);
-                let mut case_list: AVec<'a, (u64, Target<'_>)> = AVec::new_in(ctx.alloc);
-                for (words, tgt) in cases {
-                    let k = u64::try_from(wide_value(words, scrut_width)).unwrap_or(0);
-                    case_list.push((k, tgt));
-                }
-                let mut acc = lower_bv_target(view, default_target, ret_ty, inst, ctx)?;
-                for &(k, tgt) in case_list.iter().rev() {
-                    ctx.bump_node()?;
-                    let arm = lower_bv_target(view, tgt, ret_ty, inst, ctx)?;
-                    let cond = match scrut {
-                        BvVal::Bool(p) => {
-                            if (k & 1) != 0 {
-                                p
-                            } else {
-                                ctx.bv.pred_not(p)
-                            }
-                        }
-                        BvVal::Bv { id, width, .. } => {
-                            let lit = ctx.bv.bv_const(k, width);
-                            ctx.bv.cmp(BvCmp::Eq, id, lit)
-                        }
-                        BvVal::Unit => {
-                            return Err(CertLowerError::MalformedIr {
-                                inst,
-                                reason: "switch scrutinee cannot be unit",
-                            });
-                        }
-                    };
-                    acc = merge_bv_outcomes(ctx.bv, cond, arm, acc, inst)?;
-                }
-                return Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, acc));
+            Op::Return | Op::Trap | Op::Unreachable | Op::Jump | Op::Br | Op::Switch => {
+                return Ok(BlockBodyState { term_inst: inst, trap: block_trap, ub: block_ub });
             }
             _ => return Err(CertLowerError::UnsupportedOp { op, inst }),
         }
@@ -1685,6 +1609,109 @@ fn lower_bv_block_inner<'a, 'b>(
         inst: view.block(block).start,
         reason: "block ended without a terminator",
     })
+}
+
+fn lower_bv_block_inner<'a, 'b>(
+    view: View<'_>,
+    block: Block,
+    ret_ty: BvScalarTy,
+    ctx: &mut BvLowerCtx<'a, 'b>,
+) -> Result<BvOutcome, CertLowerError> {
+    let state = lower_bv_block_prefix(view, block, ctx)?;
+    let inst = state.term_inst;
+    let block_trap = state.trap;
+    let block_ub = state.ub;
+    let op = view.op(inst);
+    match op {
+        Op::Return => {
+            let mut ops = view.operands(inst);
+            let vals = ops.values();
+            let val = match (vals.len(), ret_ty) {
+                (0, BvScalarTy::Unit) => BvVal::Unit,
+                (1, _) => ctx.lookup(vals.get(0).index(), inst)?,
+                (count, _) => return Err(CertLowerError::UnsupportedMultiReturn { count }),
+            };
+            let term = BvOutcome { val, trap: None, ub: None };
+            Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
+        }
+        Op::Trap => {
+            let dummy = ctx.dummy_val(ret_ty)?;
+            let t = ctx.bv.pred_const(true);
+            let term = BvOutcome { val: dummy, trap: Some(t), ub: None };
+            Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
+        }
+        Op::Unreachable => {
+            let dummy = ctx.dummy_val(ret_ty)?;
+            let u = ctx.bv.pred_const(true);
+            let term = BvOutcome { val: dummy, trap: None, ub: Some(u) };
+            Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
+        }
+        Op::Jump => {
+            let mut ops = view.operands(inst);
+            let target = ops.target();
+            let term = lower_bv_target(view, target, ret_ty, inst, ctx)?;
+            Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
+        }
+        Op::Br => {
+            ctx.bump_node()?;
+            let mut ops = view.operands(inst);
+            let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
+                return Err(CertLowerError::MalformedIr {
+                    inst,
+                    reason: "branch condition must have i1 type",
+                });
+            };
+            let then_target = ops.target();
+            let else_target = ops.target();
+            let then_out = lower_bv_target(view, then_target, ret_ty, inst, ctx)?;
+            let else_out = lower_bv_target(view, else_target, ret_ty, inst, ctx)?;
+            let term = merge_bv_outcomes(ctx.bv, cond, then_out, else_out, inst)?;
+            Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
+        }
+        Op::Switch => {
+            ctx.bump_node()?;
+            let mut ops = view.operands(inst);
+            let scrut_val = ops.value();
+            let scrut_ty = view.ty(scrut_val);
+            let _ = lower_bv_ty(scrut_ty)?;
+            let scrut_width = scrut_ty.bits(view.head.ptr_bits);
+            let scrut = ctx.lookup(scrut_val.index(), inst)?;
+            let default_target = ops.target();
+            let cases = ops.cases(scrut_val);
+            let mut case_list: AVec<'a, (u64, Target<'_>)> = AVec::new_in(ctx.alloc);
+            for (words, tgt) in cases {
+                let k = u64::try_from(wide_value(words, scrut_width)).unwrap_or(0);
+                case_list.push((k, tgt));
+            }
+            let mut acc = lower_bv_target(view, default_target, ret_ty, inst, ctx)?;
+            for &(k, tgt) in case_list.iter().rev() {
+                ctx.bump_node()?;
+                let arm = lower_bv_target(view, tgt, ret_ty, inst, ctx)?;
+                let cond = match scrut {
+                    BvVal::Bool(p) => {
+                        if (k & 1) != 0 {
+                            p
+                        } else {
+                            ctx.bv.pred_not(p)
+                        }
+                    }
+                    BvVal::Bv { id, width, .. } => {
+                        let lit = ctx.bv.bv_const(k, width);
+                        ctx.bv.cmp(BvCmp::Eq, id, lit)
+                    }
+                    BvVal::Unit => {
+                        return Err(CertLowerError::MalformedIr {
+                            inst,
+                            reason: "switch scrutinee cannot be unit",
+                        });
+                    }
+                };
+                acc = merge_bv_outcomes(ctx.bv, cond, arm, acc, inst)?;
+            }
+            Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, acc))
+        }
+        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
+    }
 }
 
 fn lower_bv_unary<'a, 'b>(
@@ -2098,15 +2125,909 @@ fn build_bv_refinement_goal(
     Some(goal)
 }
 
+/// Static loop-phi names (`phi0`..`phi15`) for canonical single-backedge loop translation
+/// validation (`validate_canonical_loop_bv_lrat`).
+const PHI_NAMES: [&str; 16] = [
+    "phi0", "phi1", "phi2", "phi3", "phi4", "phi5", "phi6", "phi7",
+    "phi8", "phi9", "phi10", "phi11", "phi12", "phi13", "phi14", "phi15",
+];
+
+#[derive(Clone, Copy, Debug)]
+struct CanonicalLoopInfo {
+    preheader: Block,
+    header: Block,
+    back_is_then: bool,
+    pre_jump_inst: usize,
+    hdr_br_inst: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OsrAuxSpec {
+    iv_idx: usize,
+    iv_is_inc: bool,
+    delta_inst: usize,
+    width: u8,
+}
+
+struct PreheaderLowered<'a> {
+    init_vals: AVec<'a, BvVal>,
+    trap: Option<PredId>,
+    ub: Option<PredId>,
+}
+
+struct LoopStepLowered<'a> {
+    init_vals: AVec<'a, BvVal>,
+    pre_trap: Option<PredId>,
+    pre_ub: Option<PredId>,
+    hdr_trap: Option<PredId>,
+    hdr_ub: Option<PredId>,
+    back_cond: PredId,
+    next_vals: AVec<'a, BvVal>,
+    exit_out: BvOutcome,
+    extra_val: Option<BvVal>,
+}
+
+#[inline]
+fn bv_val_eq(bv: &mut BvBuilder<'_>, a: BvVal, b: BvVal) -> Option<PredId> {
+    match (a, b) {
+        (BvVal::Unit, BvVal::Unit) => Some(bv.pred_const(true)),
+        (BvVal::Bool(pa), BvVal::Bool(pb)) => Some(bv.pred_iff(pa, pb)),
+        (BvVal::Bv { id: ia, width: wa, .. }, BvVal::Bv { id: ib, width: wb, .. }) if wa == wb => {
+            Some(bv.cmp(BvCmp::Eq, ia, ib))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn pred_and_all(bv: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
+    if preds.is_empty() {
+        return bv.pred_const(true);
+    }
+    let mut acc = preds[0];
+    for &p in &preds[1..] {
+        acc = bv.pred_and(acc, p);
+    }
+    acc
+}
+
+fn build_trap_ub_guarded_goal(
+    bv: &mut BvBuilder<'_>,
+    before_trap: Option<PredId>,
+    before_ub: Option<PredId>,
+    after_trap: Option<PredId>,
+    after_ub: Option<PredId>,
+    body_when_no_trap: PredId,
+) -> PredId {
+    if before_ub.is_none()
+        && after_ub.is_none()
+        && before_trap.is_none()
+        && after_trap.is_none()
+    {
+        return body_when_no_trap;
+    }
+    let trap_eq = match (before_trap, after_trap) {
+        (None, None) => None,
+        (Some(bt), None) => Some(bv.pred_not(bt)),
+        (None, Some(at)) => Some(bv.pred_not(at)),
+        (Some(bt), Some(at)) => Some(bv.pred_iff(bt, at)),
+    };
+    let val_cond = match before_trap {
+        None => body_when_no_trap,
+        Some(bt) => {
+            let not_bt = bv.pred_not(bt);
+            bv.pred_implies(not_bt, body_when_no_trap)
+        }
+    };
+    let mut body = match trap_eq {
+        None => val_cond,
+        Some(te) => bv.pred_and(te, val_cond),
+    };
+    if let Some(au) = after_ub {
+        let not_au = bv.pred_not(au);
+        body = bv.pred_and(not_au, body);
+    }
+    match before_ub {
+        None => body,
+        Some(bu) => {
+            let not_bu = bv.pred_not(bu);
+            bv.pred_implies(not_bu, body)
+        }
+    }
+}
+
+fn const_u64_in_view(view: View<'_>, inst: usize) -> Option<u64> {
+    let ty = Ty(view.tys[inst]);
+    let BvScalarTy::Bits(w) = lower_bv_ty(ty).ok()? else {
+        return None;
+    };
+    let width = ty.bits(view.head.ptr_bits);
+    let raw = match view.op(inst) {
+        Op::Iconst => iconst_value(view.data[inst], width),
+        Op::IconstWide => {
+            let mut ops = view.operands(inst);
+            wide_value(ops.constant(), width)
+        }
+        _ => return None,
+    };
+    let v = u64::try_from(raw).ok()?;
+    Some(v & width_mask(u32::from(w)))
+}
+
+/// Recognizes a canonical single-backedge counted loop:
+/// `preheader (Block(0)) --Jump(init_args)--> header (1-block body, >=1 phis) --Br--> {header, exit}`.
+///
+/// Any irreducible, multi-header, multi-block, or nested loop returns `None` (or is caught by
+/// `visiting` during exit-DAG lowering) and is loudly refused with `LoopNotSupported`.
+fn match_canonical_single_backedge_loop(view: View<'_>) -> Option<CanonicalLoopInfo> {
+    if view.blocks() < 3 {
+        return None;
+    }
+    let preheader = Block(0);
+    let pre_range = view.block(preheader);
+    if pre_range.is_empty() {
+        return None;
+    }
+    let pre_jump_inst = pre_range.end - 1;
+    if view.op(pre_jump_inst) != Op::Jump {
+        return None;
+    }
+    let mut pre_ops = view.operands(pre_jump_inst);
+    let jump_tgt = pre_ops.target();
+    let header = jump_tgt.block;
+    if header == preheader || header.index() >= view.blocks() {
+        return None;
+    }
+    let hdr_params = view.params(header);
+    if hdr_params.is_empty() || hdr_params.len() != jump_tgt.args.len() {
+        return None;
+    }
+
+    let hdr_range = view.block(header);
+    if hdr_range.is_empty() {
+        return None;
+    }
+    let hdr_br_inst = hdr_range.end - 1;
+    if view.op(hdr_br_inst) != Op::Br {
+        return None;
+    }
+    let mut hdr_ops = view.operands(hdr_br_inst);
+    let _cond = hdr_ops.value();
+    let then_tgt = hdr_ops.target();
+    let else_tgt = hdr_ops.target();
+    let (back_is_then, back_tgt, exit_tgt) =
+        if then_tgt.block == header && else_tgt.block != header {
+            (true, then_tgt, else_tgt)
+        } else if else_tgt.block == header && then_tgt.block != header {
+            (false, else_tgt, then_tgt)
+        } else {
+            return None;
+        };
+    let exit = exit_tgt.block;
+    if exit == preheader || exit == header || exit.index() >= view.blocks() {
+        return None;
+    }
+    if back_tgt.args.len() != hdr_params.len() || exit_tgt.args.len() != view.params(exit).len() {
+        return None;
+    }
+    Some(CanonicalLoopInfo { preheader, header, back_is_then, pre_jump_inst, hdr_br_inst })
+}
+
+/// Detects an Operator Strength Reduction (OSR) extra derived-IV phi in `after` (`after_phis ==
+/// before_phis + 1`) stepped by `aux + delta` where `delta` is loop-invariant and `before` has a
+/// matching unit-step induction variable (`iv + 1` or `iv - 1`). The candidate affine relation
+/// `aux == init_aux + steps(iv, init_iv) * delta` is completely untrusted and independently proved
+/// for both Base Case and Inductive Step by `bv_lrat` + zero-TCB LRAT.
+fn detect_osr_aux(
+    before: View<'_>,
+    bl: CanonicalLoopInfo,
+    after: View<'_>,
+    al: CanonicalLoopInfo,
+) -> Option<OsrAuxSpec> {
+    let b_params = before.params(bl.header);
+    let a_params = after.params(al.header);
+    let k = b_params.len();
+    if a_params.len() != k + 1 {
+        return None;
+    }
+    let aux_param_inst = a_params.start + k;
+    let BvScalarTy::Bits(aux_w) = lower_bv_ty(Ty(after.tys[aux_param_inst])).ok()? else {
+        return None;
+    };
+
+    let mut a_ops = after.operands(al.hdr_br_inst);
+    let _ = a_ops.value();
+    let a_then = a_ops.target();
+    let a_else = a_ops.target();
+    let a_back = if al.back_is_then { a_then } else { a_else };
+    let aux_next_inst = a_back.args.iter().nth(k)?.index();
+    if after.op(aux_next_inst) != Op::Add {
+        return None;
+    }
+    let mut add_ops = after.operands(aux_next_inst);
+    let add_lhs = add_ops.value().index();
+    let add_rhs = add_ops.value().index();
+    let delta_inst = if add_lhs == aux_param_inst {
+        add_rhs
+    } else if add_rhs == aux_param_inst {
+        add_lhs
+    } else {
+        return None;
+    };
+    let delta_in_pre = after.block(al.preheader).contains(&delta_inst);
+    let delta_is_const = const_u64_in_view(after, delta_inst).is_some();
+    if !delta_in_pre && !delta_is_const {
+        return None;
+    }
+    if lower_bv_ty(Ty(after.tys[delta_inst])).ok()? != BvScalarTy::Bits(aux_w) {
+        return None;
+    }
+
+    let mut b_ops = before.operands(bl.hdr_br_inst);
+    let _ = b_ops.value();
+    let b_then = b_ops.target();
+    let b_else = b_ops.target();
+    let b_back = if bl.back_is_then { b_then } else { b_else };
+
+    for (iv_idx, (iv_param_inst, iv_next_val)) in b_params.zip(b_back.args.iter()).enumerate() {
+        if lower_bv_ty(Ty(before.tys[iv_param_inst])).ok() != Some(BvScalarTy::Bits(aux_w)) {
+            continue;
+        }
+        let iv_next_inst = iv_next_val.index();
+        match before.op(iv_next_inst) {
+            Op::Add => {
+                let mut iv_ops = before.operands(iv_next_inst);
+                let lhs = iv_ops.value().index();
+                let rhs = iv_ops.value().index();
+                let step_inst = if lhs == iv_param_inst {
+                    rhs
+                } else if rhs == iv_param_inst {
+                    lhs
+                } else {
+                    continue;
+                };
+                if const_u64_in_view(before, step_inst) == Some(1) {
+                    return Some(OsrAuxSpec { iv_idx, iv_is_inc: true, delta_inst, width: aux_w });
+                }
+            }
+            Op::Sub => {
+                let mut iv_ops = before.operands(iv_next_inst);
+                let lhs = iv_ops.value().index();
+                let rhs = iv_ops.value().index();
+                if lhs == iv_param_inst && const_u64_in_view(before, rhs) == Some(1) {
+                    return Some(OsrAuxSpec { iv_idx, iv_is_inc: false, delta_inst, width: aux_w });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn bv_sub_opt(bv: &mut BvBuilder<'_>, lhs: BvVal, rhs: BvVal) -> Option<(BvId, u8)> {
+    let (BvVal::Bv { id: a, width: wa, .. }, BvVal::Bv { id: b, width: wb, known_const: kb }) =
+        (lhs, rhs)
+    else {
+        return None;
+    };
+    if wa != wb {
+        return None;
+    }
+    if kb == Some(0) { Some((a, wa)) } else { Some((bv.bv_bin(BvBinOp::Sub, a, b), wa)) }
+}
+
+fn bv_add_opt(bv: &mut BvBuilder<'_>, lhs: BvVal, rhs_id: BvId, rhs_w: u8) -> Option<BvId> {
+    let BvVal::Bv { id: a, width: wa, known_const: ka } = lhs else {
+        return None;
+    };
+    if wa != rhs_w {
+        return None;
+    }
+    if ka == Some(0) { Some(rhs_id) } else { Some(bv.bv_bin(BvBinOp::Add, a, rhs_id)) }
+}
+
+fn build_osr_invariant(
+    bv: &mut BvBuilder<'_>,
+    iv_val: BvVal,
+    init_iv: BvVal,
+    init_aux: BvVal,
+    aux_val: BvVal,
+    delta_val: BvVal,
+    iv_is_inc: bool,
+) -> Option<PredId> {
+    let (steps_id, w) = if iv_is_inc {
+        bv_sub_opt(bv, iv_val, init_iv)?
+    } else {
+        bv_sub_opt(bv, init_iv, iv_val)?
+    };
+    let BvVal::Bv { id: delta_id, width: dw, .. } = delta_val else {
+        return None;
+    };
+    let BvVal::Bv { id: aux_id, width: aw, .. } = aux_val else {
+        return None;
+    };
+    if dw != w || aw != w {
+        return None;
+    }
+    let prod = bv.bv_bin(BvBinOp::Mul, steps_id, delta_id);
+    let expected = bv_add_opt(bv, init_aux, prod, w)?;
+    Some(bv.cmp(BvCmp::Eq, aux_id, expected))
+}
+
+fn lower_canonical_preheader<'a>(
+    view: View<'_>,
+    info: CanonicalLoopInfo,
+    shared_params: &[BvVal],
+    bv: &mut BvBuilder<'a>,
+    alloc: Alloc<'a>,
+) -> Result<PreheaderLowered<'a>, CertLowerError> {
+    let mut val_env: AVec<'a, Option<BvVal>> = AVec::with_capacity_in(view.len(), alloc);
+    for _ in 0..view.len() {
+        val_env.push(None);
+    }
+    for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
+        val_env[p_inst] = Some(param_val);
+    }
+    let mut visiting: AVec<'a, bool> = AVec::with_capacity_in(view.blocks(), alloc);
+    for _ in 0..view.blocks() {
+        visiting.push(false);
+    }
+    let undo: AVec<'a, (usize, Option<BvVal>)> = AVec::new_in(alloc);
+    let mut ctx = BvLowerCtx { bv, val_env, visiting, undo, visits: 0, nodes: 0, alloc };
+    let pre_state = lower_bv_block_prefix(view, info.preheader, &mut ctx)?;
+    if pre_state.term_inst != info.pre_jump_inst || view.op(pre_state.term_inst) != Op::Jump {
+        return Err(CertLowerError::MalformedIr {
+            inst: pre_state.term_inst,
+            reason: "canonical loop preheader must end in Op::Jump",
+        });
+    }
+    let mut ops = view.operands(pre_state.term_inst);
+    let jump_tgt = ops.target();
+    let mut init_vals: AVec<'a, BvVal> = AVec::with_capacity_in(jump_tgt.args.len(), alloc);
+    for arg in jump_tgt.args.iter() {
+        init_vals.push(ctx.lookup(arg.index(), pre_state.term_inst)?);
+    }
+    Ok(PreheaderLowered { init_vals, trap: pre_state.trap, ub: pre_state.ub })
+}
+
+fn lower_canonical_step<'a>(
+    view: View<'_>,
+    info: CanonicalLoopInfo,
+    ret_ty: BvScalarTy,
+    shared_params: &[BvVal],
+    sym_phis: &[BvVal],
+    extra_lookup_inst: Option<usize>,
+    bv: &mut BvBuilder<'a>,
+    alloc: Alloc<'a>,
+) -> Result<LoopStepLowered<'a>, CertLowerError> {
+    let mut val_env: AVec<'a, Option<BvVal>> = AVec::with_capacity_in(view.len(), alloc);
+    for _ in 0..view.len() {
+        val_env.push(None);
+    }
+    for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
+        val_env[p_inst] = Some(param_val);
+    }
+    let mut visiting: AVec<'a, bool> = AVec::with_capacity_in(view.blocks(), alloc);
+    for _ in 0..view.blocks() {
+        visiting.push(false);
+    }
+    let undo: AVec<'a, (usize, Option<BvVal>)> = AVec::new_in(alloc);
+    let mut ctx = BvLowerCtx { bv, val_env, visiting, undo, visits: 0, nodes: 0, alloc };
+
+    // 1. Lower preheader so loop-invariant definitions live in `ctx.val_env`.
+    let pre_state = lower_bv_block_prefix(view, info.preheader, &mut ctx)?;
+    if pre_state.term_inst != info.pre_jump_inst || view.op(pre_state.term_inst) != Op::Jump {
+        return Err(CertLowerError::MalformedIr {
+            inst: pre_state.term_inst,
+            reason: "canonical loop preheader must end in Op::Jump",
+        });
+    }
+    let mut pre_ops = view.operands(pre_state.term_inst);
+    let jump_tgt = pre_ops.target();
+    let mut init_vals: AVec<'a, BvVal> = AVec::with_capacity_in(jump_tgt.args.len(), alloc);
+    for arg in jump_tgt.args.iter() {
+        init_vals.push(ctx.lookup(arg.index(), pre_state.term_inst)?);
+    }
+
+    // 2. Bind loop-header phis to symbolic state vector and lower one iteration of `header`.
+    let hdr_params = view.params(info.header);
+    if hdr_params.len() != sym_phis.len() {
+        return Err(CertLowerError::MalformedIr {
+            inst: info.hdr_br_inst,
+            reason: "symbolic loop phi count mismatch",
+        });
+    }
+    for (p_inst, &phi_val) in hdr_params.zip(sym_phis.iter()) {
+        ctx.bind(p_inst, phi_val);
+    }
+    let hdr_state = lower_bv_block_prefix(view, info.header, &mut ctx)?;
+    if hdr_state.term_inst != info.hdr_br_inst || view.op(hdr_state.term_inst) != Op::Br {
+        return Err(CertLowerError::MalformedIr {
+            inst: hdr_state.term_inst,
+            reason: "canonical loop header must end in Op::Br",
+        });
+    }
+    let mut hdr_ops = view.operands(hdr_state.term_inst);
+    let BvVal::Bool(raw_cond) = ctx.lookup(hdr_ops.value().index(), hdr_state.term_inst)? else {
+        return Err(CertLowerError::MalformedIr {
+            inst: hdr_state.term_inst,
+            reason: "loop branch condition must have i1 type",
+        });
+    };
+    let then_tgt = hdr_ops.target();
+    let else_tgt = hdr_ops.target();
+    let (back_cond, back_tgt, exit_tgt) = if info.back_is_then {
+        (raw_cond, then_tgt, else_tgt)
+    } else {
+        (ctx.bv.pred_not(raw_cond), else_tgt, then_tgt)
+    };
+    let mut next_vals: AVec<'a, BvVal> = AVec::with_capacity_in(back_tgt.args.len(), alloc);
+    for arg in back_tgt.args.iter() {
+        next_vals.push(ctx.lookup(arg.index(), hdr_state.term_inst)?);
+    }
+    let extra_val = match extra_lookup_inst {
+        Some(ei) => Some(ctx.lookup(ei, hdr_state.term_inst)?),
+        None => None,
+    };
+
+    // 3. Lower the exit DAG while marking `preheader` and `header` as `visiting` so any nested
+    //    or unstructured back-edge from the exit path is loudly refused with `LoopNotSupported`.
+    ctx.visiting[info.preheader.index()] = true;
+    ctx.visiting[info.header.index()] = true;
+    let exit_res = lower_bv_target(view, exit_tgt, ret_ty, hdr_state.term_inst, &mut ctx);
+    ctx.visiting[info.header.index()] = false;
+    ctx.visiting[info.preheader.index()] = false;
+    let exit_out = exit_res?;
+
+    Ok(LoopStepLowered {
+        init_vals,
+        pre_trap: pre_state.trap,
+        pre_ub: pre_state.ub,
+        hdr_trap: hdr_state.trap,
+        hdr_ub: hdr_state.ub,
+        back_cond,
+        next_vals,
+        exit_out,
+        extra_val,
+    })
+}
+
+fn init_shared_entry_params<'a>(
+    pass_name: &str,
+    before: View<'_>,
+    after: View<'_>,
+    proofs: &[super::semproof::ParamProof],
+    bv: &mut BvBuilder<'a>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, BvVal>, AString<'a>> {
+    let before_params = before.params(Block(0));
+    let after_params = after.params(Block(0));
+    let mut shared_params: AVec<'a, BvVal> = AVec::with_capacity_in(before_params.len(), alloc);
+    for (idx, (b_inst, a_inst)) in before_params.zip(after_params).enumerate() {
+        let b_ty = match lower_bv_ty(Ty(before.tys[b_inst])) {
+            Ok(t) => t,
+            Err(err) => {
+                let mut reason = AString::new_in(alloc);
+                let _ = write!(&mut reason, "before param {idx}: {err}");
+                return Err(reason);
+            }
+        };
+        let a_ty = match lower_bv_ty(Ty(after.tys[a_inst])) {
+            Ok(t) => t,
+            Err(err) => {
+                let mut reason = AString::new_in(alloc);
+                let _ = write!(&mut reason, "after param {idx}: {err}");
+                return Err(reason);
+            }
+        };
+        if b_ty != a_ty {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                &mut reason,
+                "param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}",
+                b_ty, a_ty
+            );
+            return Err(reason);
+        }
+        let pname = PARAM_NAMES[idx];
+        let pval = match b_ty {
+            BvScalarTy::Bool => BvVal::Bool(bv.add_bool_var(pname)),
+            BvScalarTy::Bits(w) => {
+                let id = bv.add_bv_var(pname, w);
+                BvVal::Bv { id, width: w, known_const: None }
+            }
+            BvScalarTy::Unit => {
+                let mut reason = AString::new_in(alloc);
+                let _ = write!(&mut reason, "param {idx} in pass `{pass_name}` cannot be unit");
+                return Err(reason);
+            }
+        };
+        shared_params.push(pval);
+    }
+
+    for proof in proofs {
+        let Some(&BvVal::Bv { id, width, .. }) = shared_params.as_slice().get(proof.param_idx)
+        else {
+            continue;
+        };
+        if proof.non_zero {
+            let z = bv.bv_const(0, width);
+            let nz = bv.cmp(BvCmp::Ne, id, z);
+            bv.add_assume(nz);
+        }
+        if let Some((lo, hi)) = proof.range
+            && lo <= hi
+        {
+            let lo_c = bv.bv_const(lo, width);
+            let hi_c = bv.bv_const(hi, width);
+            let ge = bv.cmp(BvCmp::Uge, id, lo_c);
+            let le = bv.cmp(BvCmp::Ule, id, hi_c);
+            bv.add_assume(ge);
+            bv.add_assume(le);
+        }
+    }
+    Ok(shared_params)
+}
+
+/// Canonical single-backedge loop-idiom Translation Validation scaffold (Trivet Sep '26):
+/// proves loop-invariant hoisting and strength-reduction transforms via two independent `bv_lrat`
+/// obligations sealed into a `CertKind::CoinductiveLrat` `BLAZE-PCC-V1` envelope:
+///
+/// 1. **Base Case (Preheader Entry):** preheader trap/UB equivalence + identical initial
+///    induction-variable and loop-carried accumulator values on entry to `header`.
+/// 2. **Inductive Step (1 Symbolic Iteration):** for all entry parameters and all symbolic loop
+///    states `S`, one iteration preserves trap/UB behavior, back-edge/exit branch decision,
+///    next-iteration state vector `S'` (and optional OSR derived-IV affine invariant), and exit
+///    return-value refinement.
+fn validate_canonical_loop_bv_lrat<'a>(
+    pass_name: &str,
+    before: View<'_>,
+    after: View<'_>,
+    bl: CanonicalLoopInfo,
+    al: CanonicalLoopInfo,
+    ret_ty: BvScalarTy,
+    proofs: &[super::semproof::ParamProof],
+    opts: BvOpts,
+    alloc: Alloc<'a>,
+) -> BvTranslationVerdict<'a> {
+    let b_hdr_params = before.params(bl.header);
+    let a_hdr_params = after.params(al.header);
+    let k = b_hdr_params.len();
+    if k > PHI_NAMES.len() {
+        let mut reason = AString::new_in(alloc);
+        let _ = write!(
+            &mut reason,
+            "canonical loop `{pass_name}` has {k} header phis (max {})",
+            PHI_NAMES.len()
+        );
+        return BvTranslationVerdict::Refused { reason };
+    }
+
+    let osr_spec = if a_hdr_params.len() == k {
+        None
+    } else if a_hdr_params.len() == k + 1 {
+        match detect_osr_aux(before, bl, after, al) {
+            Some(spec) => Some(spec),
+            None => {
+                let mut reason = AString::new_in(alloc);
+                let _ = write!(
+                    &mut reason,
+                    "canonical loop `{pass_name}` extra header phi does not match linear OSR pattern"
+                );
+                return BvTranslationVerdict::Refused { reason };
+            }
+        }
+    } else {
+        let mut reason = AString::new_in(alloc);
+        let _ = write!(
+            &mut reason,
+            "canonical loop `{pass_name}` phi count mismatch: before {k} vs after {}",
+            a_hdr_params.len()
+        );
+        return BvTranslationVerdict::Refused { reason };
+    };
+
+    let mut phi_tys: AVec<'a, BvScalarTy> = AVec::with_capacity_in(k, alloc);
+    for (idx, (b_pi, a_pi)) in b_hdr_params.zip(a_hdr_params.take(k)).enumerate() {
+        let b_ty = match lower_bv_ty(Ty(before.tys[b_pi])) {
+            Ok(t) => t,
+            Err(err) => {
+                let mut reason = AString::new_in(alloc);
+                let _ = write!(&mut reason, "before loop phi {idx}: {err}");
+                return BvTranslationVerdict::Refused { reason };
+            }
+        };
+        let a_ty = match lower_bv_ty(Ty(after.tys[a_pi])) {
+            Ok(t) => t,
+            Err(err) => {
+                let mut reason = AString::new_in(alloc);
+                let _ = write!(&mut reason, "after loop phi {idx}: {err}");
+                return BvTranslationVerdict::Refused { reason };
+            }
+        };
+        if b_ty != a_ty || b_ty == BvScalarTy::Unit {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                &mut reason,
+                "canonical loop `{pass_name}` phi {idx} type mismatch: before {:?} vs after {:?}",
+                b_ty, a_ty
+            );
+            return BvTranslationVerdict::Refused { reason };
+        }
+        phi_tys.push(b_ty);
+    }
+
+    // -------------------------------------------------------------------------
+    // Obligation 1: Base Case (Preheader Entry State Equivalence)
+    // -------------------------------------------------------------------------
+    let mut base_bv = BvBuilder::new_in(alloc);
+    let base_params =
+        match init_shared_entry_params(pass_name, before, after, proofs, &mut base_bv, alloc) {
+            Ok(p) => p,
+            Err(reason) => return BvTranslationVerdict::Refused { reason },
+        };
+    let b_pre = match lower_canonical_preheader(before, bl, base_params.as_slice(), &mut base_bv, alloc) {
+        Ok(p) => p,
+        Err(err) => {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(&mut reason, "before preheader: {err}");
+            return BvTranslationVerdict::Refused { reason };
+        }
+    };
+    let a_pre = match lower_canonical_preheader(after, al, base_params.as_slice(), &mut base_bv, alloc) {
+        Ok(p) => p,
+        Err(err) => {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(&mut reason, "after preheader: {err}");
+            return BvTranslationVerdict::Refused { reason };
+        }
+    };
+
+    let mut init_eqs: AVec<'a, PredId> = AVec::with_capacity_in(k, alloc);
+    for j in 0..k {
+        let Some(eq) = bv_val_eq(&mut base_bv, b_pre.init_vals[j], a_pre.init_vals[j]) else {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                &mut reason,
+                "canonical loop `{pass_name}` initial phi {j} representation mismatch"
+            );
+            return BvTranslationVerdict::Refused { reason };
+        };
+        init_eqs.push(eq);
+    }
+    let base_body = pred_and_all(&mut base_bv, init_eqs.as_slice());
+    let base_goal = build_trap_ub_guarded_goal(
+        &mut base_bv,
+        b_pre.trap,
+        b_pre.ub,
+        a_pre.trap,
+        a_pre.ub,
+        base_body,
+    );
+    base_bv.set_goal(base_goal);
+
+    let base_cert = match prove_bv(&base_bv, opts, alloc) {
+        BvVerdict::Proved(cert) => cert,
+        BvVerdict::Refuted(ce) => return BvTranslationVerdict::Miscompiled(ce),
+        BvVerdict::BudgetExceeded { conflicts } => {
+            return BvTranslationVerdict::BudgetExceeded { conflicts };
+        }
+        BvVerdict::Refused { reason } => return BvTranslationVerdict::Refused { reason },
+    };
+
+    // -------------------------------------------------------------------------
+    // Obligation 2: Inductive Step (1 Symbolic Iteration Lockstep Equivalence)
+    // -------------------------------------------------------------------------
+    let mut step_bv = BvBuilder::new_in(alloc);
+    let step_params =
+        match init_shared_entry_params(pass_name, before, after, proofs, &mut step_bv, alloc) {
+            Ok(p) => p,
+            Err(reason) => return BvTranslationVerdict::Refused { reason },
+        };
+
+    let mut sym_phis: AVec<'a, BvVal> = AVec::with_capacity_in(k, alloc);
+    for (j, &ty) in phi_tys.as_slice().iter().enumerate() {
+        let pval = match ty {
+            BvScalarTy::Bool => BvVal::Bool(step_bv.add_bool_var(PHI_NAMES[j])),
+            BvScalarTy::Bits(w) => {
+                let id = step_bv.add_bv_var(PHI_NAMES[j], w);
+                BvVal::Bv { id, width: w, known_const: None }
+            }
+            BvScalarTy::Unit => {
+                let mut reason = AString::new_in(alloc);
+                let _ = write!(&mut reason, "canonical loop `{pass_name}` phi {j} cannot be unit");
+                return BvTranslationVerdict::Refused { reason };
+            }
+        };
+        sym_phis.push(pval);
+    }
+
+    let mut after_sym_phis: AVec<'a, BvVal> = AVec::with_capacity_in(k + 1, alloc);
+    for &p in sym_phis.as_slice() {
+        after_sym_phis.push(p);
+    }
+    let aux_sym = if let Some(spec) = osr_spec {
+        let id = step_bv.add_bv_var("aux_phi", spec.width);
+        let val = BvVal::Bv { id, width: spec.width, known_const: None };
+        after_sym_phis.push(val);
+        Some(val)
+    } else {
+        None
+    };
+
+    let b_step = match lower_canonical_step(
+        before,
+        bl,
+        ret_ty,
+        step_params.as_slice(),
+        sym_phis.as_slice(),
+        None,
+        &mut step_bv,
+        alloc,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(&mut reason, "before loop step: {err}");
+            return BvTranslationVerdict::Refused { reason };
+        }
+    };
+    let a_step = match lower_canonical_step(
+        after,
+        al,
+        ret_ty,
+        step_params.as_slice(),
+        after_sym_phis.as_slice(),
+        osr_spec.map(|s| s.delta_inst),
+        &mut step_bv,
+        alloc,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(&mut reason, "after loop step: {err}");
+            return BvTranslationVerdict::Refused { reason };
+        }
+    };
+
+    if let Some(u) = b_step.pre_ub {
+        let not_u = step_bv.pred_not(u);
+        step_bv.add_assume(not_u);
+    }
+    if let Some(t) = b_step.pre_trap {
+        let not_t = step_bv.pred_not(t);
+        step_bv.add_assume(not_t);
+    }
+
+    let mut next_eqs: AVec<'a, PredId> = AVec::with_capacity_in(k + 1, alloc);
+    for j in 0..k {
+        let Some(eq) = bv_val_eq(&mut step_bv, b_step.next_vals[j], a_step.next_vals[j]) else {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                &mut reason,
+                "canonical loop `{pass_name}` next phi {j} representation mismatch"
+            );
+            return BvTranslationVerdict::Refused { reason };
+        };
+        next_eqs.push(eq);
+    }
+
+    if let (Some(spec), Some(aux_cur), Some(delta_val)) = (osr_spec, aux_sym, a_step.extra_val) {
+        let Some(inv_cur) = build_osr_invariant(
+            &mut step_bv,
+            sym_phis[spec.iv_idx],
+            b_step.init_vals[spec.iv_idx],
+            a_step.init_vals[k],
+            aux_cur,
+            delta_val,
+            spec.iv_is_inc,
+        ) else {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                &mut reason,
+                "canonical loop `{pass_name}` OSR invariant width mismatch"
+            );
+            return BvTranslationVerdict::Refused { reason };
+        };
+        step_bv.add_assume(inv_cur);
+
+        let Some(inv_next) = build_osr_invariant(
+            &mut step_bv,
+            b_step.next_vals[spec.iv_idx],
+            b_step.init_vals[spec.iv_idx],
+            a_step.init_vals[k],
+            a_step.next_vals[k],
+            delta_val,
+            spec.iv_is_inc,
+        ) else {
+            let mut reason = AString::new_in(alloc);
+            let _ = write!(
+                &mut reason,
+                "canonical loop `{pass_name}` OSR next-state invariant width mismatch"
+            );
+            return BvTranslationVerdict::Refused { reason };
+        };
+        next_eqs.push(inv_next);
+    }
+
+    let cond_eq = step_bv.pred_iff(b_step.back_cond, a_step.back_cond);
+    let next_all = pred_and_all(&mut step_bv, next_eqs.as_slice());
+    let cont_ok = step_bv.pred_implies(b_step.back_cond, next_all);
+    let Some(exit_refines) = build_bv_refinement_goal(&mut step_bv, b_step.exit_out, a_step.exit_out)
+    else {
+        let mut reason = AString::new_in(alloc);
+        let _ = write!(
+            &mut reason,
+            "canonical loop `{pass_name}` exit return value representation mismatch"
+        );
+        return BvTranslationVerdict::Refused { reason };
+    };
+    let not_back = step_bv.pred_not(b_step.back_cond);
+    let exit_ok = step_bv.pred_implies(not_back, exit_refines);
+    let step_body = pred_and_all(&mut step_bv, &[cond_eq, cont_ok, exit_ok]);
+    let step_goal = build_trap_ub_guarded_goal(
+        &mut step_bv,
+        b_step.hdr_trap,
+        b_step.hdr_ub,
+        a_step.hdr_trap,
+        a_step.hdr_ub,
+        step_body,
+    );
+    step_bv.set_goal(step_goal);
+
+    match prove_bv(&step_bv, opts, alloc) {
+        BvVerdict::Proved(step_cert) => {
+            let mut before_text = AString::new_in(alloc);
+            let _ = crate::print::write(before, &mut before_text);
+            let mut after_text = AString::new_in(alloc);
+            let _ = crate::print::write(after, &mut after_text);
+            let before_blake3 = blake3_bytes(before_text.as_bytes());
+            let after_blake3 = blake3_bytes(after_text.as_bytes());
+            let effects = EffectManifest::pure_total();
+            let envelope = seal_coinductive_lrat(
+                pass_name,
+                effects,
+                before_text.as_bytes(),
+                after_text.as_bytes(),
+                base_cert.cnf_text.as_str(),
+                base_cert.lrat_text.as_str(),
+                step_cert.cnf_text.as_str(),
+                step_cert.lrat_text.as_str(),
+                alloc,
+            );
+            match verify_pcc_envelope(&envelope, &effects, alloc) {
+                Ok(verified) => BvTranslationVerdict::Certified(BvTranslationCert {
+                    pass_name: AString::from_str_in(pass_name, alloc),
+                    before_blake3,
+                    after_blake3,
+                    init_lrat_cert: Some(base_cert),
+                    lrat_cert: step_cert,
+                    envelope,
+                    verified,
+                }),
+                Err(err) => {
+                    let mut reason = AString::new_in(alloc);
+                    let _ = write!(&mut reason, "pcc verification failed for `{pass_name}`: {err}");
+                    BvTranslationVerdict::Refused { reason }
+                }
+            }
+        }
+        BvVerdict::Refuted(ce) => BvTranslationVerdict::Miscompiled(ce),
+        BvVerdict::BudgetExceeded { conflicts } => {
+            BvTranslationVerdict::BudgetExceeded { conflicts }
+        }
+        BvVerdict::Refused { reason } => BvTranslationVerdict::Refused { reason },
+    }
+}
+
 /// Validates exact 2's-complement bitvector equivalence/refinement of `(before, after)` using
 /// Blaze's in-process bit-blaster, CDCL+LRAT SAT solver, independent TCB LRAT checker, and
 /// `BLAZE-PCC-V1` cryptographic envelope sealing ([`VerifiedArtifact`]).
 ///
-/// Lowers both `before` and `after` pure scalar SSA DAG LIR views into a single shared
-/// [`BvBuilder`] with identical parameter variables (exact `i1`/`i8`/`i16`/`i32`/`i64` widths),
-/// proves equivalence across all bit patterns, seals the LRAT proof binding canonical BLAKE3
-/// digests of `before` and `after` with [`EffectManifest::pure_total`], and runs
-/// [`verify_pcc_envelope`] to mint a Rule-74 [`VerifiedArtifact`].
+/// Handles both pure scalar SSA DAG functions (`CertKind::BitVecLrat`) and canonical
+/// single-backedge counted loops (`preheader -> header -> exit`, proved via base case + inductive
+/// step and sealed as `CertKind::CoinductiveLrat`). Unstructured, multi-block, nested, or
+/// irreducible loops are loudly refused with `LoopNotSupported`.
 pub fn validate_pass_bv_lrat<'a>(
     pass_name: &str,
     before: View<'_>,
@@ -2166,70 +3087,29 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
         return BvTranslationVerdict::Refused { reason };
     }
 
-    let mut bv = BvBuilder::new_in(alloc);
-    let mut shared_params: AVec<'a, BvVal> = AVec::with_capacity_in(before_params.len(), alloc);
-    for (idx, (b_inst, a_inst)) in before_params.zip(after_params).enumerate() {
-        let b_ty = match lower_bv_ty(Ty(before.tys[b_inst])) {
-            Ok(t) => t,
-            Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "before param {idx}: {err}");
-                return BvTranslationVerdict::Refused { reason };
-            }
-        };
-        let a_ty = match lower_bv_ty(Ty(after.tys[a_inst])) {
-            Ok(t) => t,
-            Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "after param {idx}: {err}");
-                return BvTranslationVerdict::Refused { reason };
-            }
-        };
-        if b_ty != a_ty {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
-                "param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}",
-                b_ty, a_ty
-            );
-            return BvTranslationVerdict::Refused { reason };
-        }
-        let pname = PARAM_NAMES[idx];
-        let pval = match b_ty {
-            BvScalarTy::Bool => BvVal::Bool(bv.add_bool_var(pname)),
-            BvScalarTy::Bits(w) => {
-                let id = bv.add_bv_var(pname, w);
-                BvVal::Bv { id, width: w, known_const: None }
-            }
-            BvScalarTy::Unit => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "param {idx} in pass `{pass_name}` cannot be unit");
-                return BvTranslationVerdict::Refused { reason };
-            }
-        };
-        shared_params.push(pval);
+    if let (Some(bl), Some(al)) = (
+        match_canonical_single_backedge_loop(before),
+        match_canonical_single_backedge_loop(after),
+    ) {
+        return validate_canonical_loop_bv_lrat(
+            pass_name,
+            before,
+            after,
+            bl,
+            al,
+            before_ret_ty,
+            proofs,
+            opts,
+            alloc,
+        );
     }
 
-    for proof in proofs {
-        let Some(&BvVal::Bv { id, width, .. }) = shared_params.as_slice().get(proof.param_idx) else {
-            continue;
+    let mut bv = BvBuilder::new_in(alloc);
+    let shared_params =
+        match init_shared_entry_params(pass_name, before, after, proofs, &mut bv, alloc) {
+            Ok(p) => p,
+            Err(reason) => return BvTranslationVerdict::Refused { reason },
         };
-        if proof.non_zero {
-            let z = bv.bv_const(0, width);
-            let nz = bv.cmp(BvCmp::Ne, id, z);
-            bv.add_assume(nz);
-        }
-        if let Some((lo, hi)) = proof.range
-            && lo <= hi
-        {
-            let lo_c = bv.bv_const(lo, width);
-            let hi_c = bv.bv_const(hi, width);
-            let ge = bv.cmp(BvCmp::Uge, id, lo_c);
-            let le = bv.cmp(BvCmp::Ule, id, hi_c);
-            bv.add_assume(ge);
-            bv.add_assume(le);
-        }
-    }
 
     let before_out =
         match lower_view_into_bv(before, before_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
@@ -2283,6 +3163,7 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
                     pass_name: AString::from_str_in(pass_name, alloc),
                     before_blake3,
                     after_blake3,
+                    init_lrat_cert: None,
                     lrat_cert,
                     envelope,
                     verified,
@@ -2899,35 +3780,325 @@ mod tests {
             other => panic!("dropping udiv(0, x) trap must be Miscompiled, got {other:?}"),
         }
 
-        // Loop back-edge must be explicitly Refused (Rule 3: no silent fallback).
+        // Irreducible multi-entry loop (`entry -> br(c, h1, h2); h1 <-> h2`) MUST still be
+        // explicitly Refused (Rule 3: no silent fallback on unstructured/irreducible loops).
         let mut lb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let lsig = lb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let lsig = lb.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
         lb.set_signature(lsig);
-        let [l_entry, l_hdr, l_exit] = [(); 3].map(|_| lb.create_block(BlockKind::Normal));
+        let [l_entry, h1, h2, l_exit] = [(); 4].map(|_| lb.create_block(BlockKind::Normal));
         lb.begin(l_entry);
+        let cond = lb.param(Ty::I1);
         let x = lb.param(Ty::I64);
-        lb.jump((l_hdr, &[x]));
-        lb.begin(l_hdr);
-        let i = lb.param(Ty::I64);
-        let z = lb.iconst(Ty::I64, 0);
-        let done = lb.icmp(IntCond::Eq, i, z);
-        let one = lb.iconst(Ty::I64, 1);
-        let next = lb.binary(Op::Sub, Flags::NONE, i, one);
-        lb.br(Flags::NONE, done, (l_exit, &[]), (l_hdr, &[next]));
+        lb.br(Flags::NONE, cond, (h1, &[x]), (h2, &[x]));
+        lb.begin(h1);
+        let a = lb.param(Ty::I64);
+        let z1 = lb.iconst(Ty::I64, 0);
+        let done1 = lb.icmp(IntCond::Eq, a, z1);
+        let one1 = lb.iconst(Ty::I64, 1);
+        let next1 = lb.binary(Op::Sub, Flags::NONE, a, one1);
+        lb.br(Flags::NONE, done1, (l_exit, &[a]), (h2, &[next1]));
+        lb.begin(h2);
+        let b_val = lb.param(Ty::I64);
+        let z2 = lb.iconst(Ty::I64, 0);
+        let done2 = lb.icmp(IntCond::Eq, b_val, z2);
+        let one2 = lb.iconst(Ty::I64, 1);
+        let next2 = lb.binary(Op::Sub, Flags::NONE, b_val, one2);
+        lb.br(Flags::NONE, done2, (l_exit, &[b_val]), (h1, &[next2]));
         lb.begin(l_exit);
-        lb.ret(&[i]);
-        let loop_fn = lb.finish_checked().unwrap();
+        let ret_v = lb.param(Ty::I64);
+        lb.ret(&[ret_v]);
+        let irred_loop_fn = lb.finish_checked().unwrap();
 
         let loop_verdict = validate_pass_bv_lrat(
-            "loop_bv_refuse",
-            loop_fn.view(),
-            loop_fn.view(),
+            "irreducible_loop_bv_refuse",
+            irred_loop_fn.view(),
+            irred_loop_fn.view(),
             BvOpts::default_fast(),
             erased.handle(),
         );
         assert!(
             matches!(loop_verdict, BvTranslationVerdict::Refused { .. }),
-            "loop back-edge must return BvTranslationVerdict::Refused, got {loop_verdict:?}"
+            "irreducible loop must return BvTranslationVerdict::Refused, got {loop_verdict:?}"
         );
+    }
+
+    #[test]
+    fn bv_lrat_certifies_canonical_single_backedge_loop_strength_reduction_and_osr() {
+        let erased = Erased::new(TestHeap);
+        let alloc = erased.handle();
+        let opts = BvOpts::default_fast();
+
+        // 1. Canonical counted single-backedge loop: LICM (`k + k -> k << 1` hoisted to preheader)
+        //    + in-body strength reduction (`i * 4 -> i << 2`).
+        let before = {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let k = b.param(Ty::I64);
+            let z0 = b.iconst(Ty::I64, 0);
+            b.jump((hdr, &[z0, z0]));
+
+            b.begin(hdr);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let done = b.icmp(IntCond::Eq, i, n);
+            let inv = b.binary(Op::Add, Flags::NONE, k, k);
+            let c4 = b.iconst(Ty::I64, 4);
+            let scaled = b.binary(Op::Mul, Flags::NONE, i, c4);
+            let term = b.binary(Op::Add, Flags::NONE, scaled, inv);
+            let acc_next = b.binary(Op::Add, Flags::NONE, acc, term);
+            let one = b.iconst(Ty::I64, 1);
+            let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+            b.br(Flags::NONE, done, (exit, &[acc]), (hdr, &[i_next, acc_next]));
+
+            b.begin(exit);
+            let out = b.param(Ty::I64);
+            b.ret(&[out]);
+            b.finish_checked().expect("valid canonical loop before")
+        };
+
+        let after_sr_licm = {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let k = b.param(Ty::I64);
+            let z0 = b.iconst(Ty::I64, 0);
+            let c1 = b.iconst(Ty::I64, 1);
+            let inv_hoisted = b.binary(Op::Shl, Flags::NONE, k, c1);
+            b.jump((hdr, &[z0, z0]));
+
+            b.begin(hdr);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let done = b.icmp(IntCond::Eq, i, n);
+            let c2 = b.iconst(Ty::I64, 2);
+            let scaled = b.binary(Op::Shl, Flags::NONE, i, c2);
+            let term = b.binary(Op::Add, Flags::NONE, scaled, inv_hoisted);
+            let acc_next = b.binary(Op::Add, Flags::NONE, acc, term);
+            let one = b.iconst(Ty::I64, 1);
+            let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+            b.br(Flags::NONE, done, (exit, &[acc]), (hdr, &[i_next, acc_next]));
+
+            b.begin(exit);
+            let out = b.param(Ty::I64);
+            b.ret(&[out]);
+            b.finish_checked().expect("valid canonical loop after SR+LICM")
+        };
+
+        let v1 = validate_pass_bv_lrat(
+            "loop_sr_licm_i64",
+            before.view(),
+            after_sr_licm.view(),
+            opts,
+            alloc,
+        );
+        match &v1 {
+            BvTranslationVerdict::Certified(cert) => {
+                assert_eq!(cert.verified.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);
+                let init_cert = cert
+                    .init_lrat_cert
+                    .as_ref()
+                    .expect("loop TV must carry base-case LRAT cert");
+                assert!(init_cert.fresh_verified);
+                assert!(cert.lrat_cert.fresh_verified);
+                assert!(cert.verified.checked_steps() >= 2);
+                let wire = blaze_cert::pcc::serialize_envelope(&cert.envelope, alloc);
+                let rt = blaze_cert::pcc::verify_pcc_wire(
+                    wire.as_str(),
+                    &EffectManifest::pure_total(),
+                    alloc,
+                )
+                .expect("CoinductiveLrat loop PCC wire must verify cleanly");
+                assert_eq!(rt.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);
+            }
+            other => panic!("valid loop SR+LICM must certify, got {other:?}"),
+        }
+
+        // 2. Classic Operator Strength Reduction (OSR): replaces `i * 4` with an extra loop-carried
+        //    induction variable `aux = 0; aux += 4`.
+        let after_osr = {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let k = b.param(Ty::I64);
+            let z0 = b.iconst(Ty::I64, 0);
+            let inv = b.binary(Op::Add, Flags::NONE, k, k);
+            b.jump((hdr, &[z0, z0, z0]));
+
+            b.begin(hdr);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let aux = b.param(Ty::I64);
+            let done = b.icmp(IntCond::Eq, i, n);
+            let term = b.binary(Op::Add, Flags::NONE, aux, inv);
+            let acc_next = b.binary(Op::Add, Flags::NONE, acc, term);
+            let one = b.iconst(Ty::I64, 1);
+            let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+            let c4 = b.iconst(Ty::I64, 4);
+            let aux_next = b.binary(Op::Add, Flags::NONE, aux, c4);
+            b.br(Flags::NONE, done, (exit, &[acc]), (hdr, &[i_next, acc_next, aux_next]));
+
+            b.begin(exit);
+            let out = b.param(Ty::I64);
+            b.ret(&[out]);
+            b.finish_checked().expect("valid canonical loop after OSR")
+        };
+
+        let v2 = validate_pass_bv_lrat(
+            "loop_osr_aux_iv_i64",
+            before.view(),
+            after_osr.view(),
+            opts,
+            alloc,
+        );
+        match &v2 {
+            BvTranslationVerdict::Certified(cert) => {
+                assert_eq!(cert.verified.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);
+                assert!(cert.init_lrat_cert.as_ref().is_some_and(|c| c.fresh_verified));
+                assert!(cert.lrat_cert.fresh_verified);
+                assert!(cert.verified.checked_steps() >= 2);
+            }
+            other => panic!("valid OSR loop transform must certify, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bv_lrat_refutes_planted_buggy_loop_transform_with_counterexample() {
+        let erased = Erased::new(TestHeap);
+        let alloc = erased.handle();
+        let opts = BvOpts::default_fast();
+
+        let before = {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I32);
+            let z0 = b.iconst(Ty::I32, 0);
+            b.jump((hdr, &[z0, z0]));
+
+            b.begin(hdr);
+            let i = b.param(Ty::I32);
+            let acc = b.param(Ty::I32);
+            let done = b.icmp(IntCond::Eq, i, n);
+            let c4 = b.iconst(Ty::I32, 4);
+            let scaled = b.binary(Op::Mul, Flags::NONE, i, c4);
+            let acc_next = b.binary(Op::Add, Flags::NONE, acc, scaled);
+            let one = b.iconst(Ty::I32, 1);
+            let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+            b.br(Flags::NONE, done, (exit, &[acc]), (hdr, &[i_next, acc_next]));
+
+            b.begin(exit);
+            let out = b.param(Ty::I32);
+            b.ret(&[out]);
+            b.finish_checked().expect("valid canonical loop before")
+        };
+
+        // Planted Bug 1: wrong shift amount (`i * 4` miscompiled to `i << 1`).
+        let buggy_sr = {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I32);
+            let z0 = b.iconst(Ty::I32, 0);
+            b.jump((hdr, &[z0, z0]));
+
+            b.begin(hdr);
+            let i = b.param(Ty::I32);
+            let acc = b.param(Ty::I32);
+            let done = b.icmp(IntCond::Eq, i, n);
+            let c1 = b.iconst(Ty::I32, 1);
+            let scaled = b.binary(Op::Shl, Flags::NONE, i, c1);
+            let acc_next = b.binary(Op::Add, Flags::NONE, acc, scaled);
+            let one = b.iconst(Ty::I32, 1);
+            let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+            b.br(Flags::NONE, done, (exit, &[acc]), (hdr, &[i_next, acc_next]));
+
+            b.begin(exit);
+            let out = b.param(Ty::I32);
+            b.ret(&[out]);
+            b.finish_checked().expect("valid canonical loop buggy SR")
+        };
+
+        match validate_pass_bv_lrat("planted_buggy_loop_sr", before.view(), buggy_sr.view(), opts, alloc) {
+            BvTranslationVerdict::Miscompiled(ce) => {
+                assert!(
+                    !ce.bv_values.is_empty(),
+                    "planted buggy loop SR must yield a concrete bitvector counterexample"
+                );
+            }
+            other => panic!("planted buggy loop SR must be Miscompiled, got {other:?}"),
+        }
+
+        // Planted Bug 2: wrong OSR stride (`aux += 8` instead of `aux += 4`).
+        let buggy_osr = {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, hdr, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I32);
+            let z0 = b.iconst(Ty::I32, 0);
+            b.jump((hdr, &[z0, z0, z0]));
+
+            b.begin(hdr);
+            let i = b.param(Ty::I32);
+            let acc = b.param(Ty::I32);
+            let aux = b.param(Ty::I32);
+            let done = b.icmp(IntCond::Eq, i, n);
+            let acc_next = b.binary(Op::Add, Flags::NONE, acc, aux);
+            let one = b.iconst(Ty::I32, 1);
+            let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+            let c8 = b.iconst(Ty::I32, 8);
+            let aux_next = b.binary(Op::Add, Flags::NONE, aux, c8);
+            b.br(Flags::NONE, done, (exit, &[acc]), (hdr, &[i_next, acc_next, aux_next]));
+
+            b.begin(exit);
+            let out = b.param(Ty::I32);
+            b.ret(&[out]);
+            b.finish_checked().expect("valid canonical loop buggy OSR")
+        };
+
+        match validate_pass_bv_lrat("planted_buggy_loop_osr", before.view(), buggy_osr.view(), opts, alloc) {
+            BvTranslationVerdict::Miscompiled(ce) => {
+                assert!(
+                    !ce.bv_values.is_empty(),
+                    "planted buggy loop OSR must yield a concrete bitvector counterexample"
+                );
+            }
+            other => panic!("planted buggy loop OSR must be Miscompiled, got {other:?}"),
+        }
     }
 }

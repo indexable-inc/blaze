@@ -71,6 +71,145 @@ impl RegionId {
     }
 }
 
+/// Dense typed handle to a compile-time erased linear async event token in [`EventArray`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct EventId(pub u32);
+
+impl EventId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Asynchronous hardware processor / execution engine participating in a Cypress [`EventArray`] edge.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum ProcKind {
+    /// Tensor Memory Accelerator / bulk async global-to-shared copy engine.
+    TmaCopy = 0,
+    /// Matrix Multiply-Accumulate / tensor core warp-group engine (WGMMA / UMMA / AMX).
+    Mma = 1,
+    /// General SIMT / vector ALU compute lane.
+    Compute = 2,
+    /// Inter-SM / inter-GPU RDMA / NVSHMEM / fabric async put engine.
+    CommPut = 3,
+}
+
+/// Compile-time erased linear async synchronization op in a Cypress [`EventArray`].
+///
+/// Verified linear and deadlock-free by [`crate::verify::verify_module`] so forgotten
+/// `.commit()` / `.wait()` barriers are statically impossible, and erased to zero runtime
+/// metadata overhead during lowering.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EventOp {
+    /// Declares and signals linear async token `event` when `producer_node` completes on `proc_kind`.
+    Signal { event: EventId, producer_node: NodeId, proc_kind: ProcKind },
+    /// Awaits linear async token `event` before `consumer_node` begins executing on `proc_kind`.
+    Wait { event: EventId, consumer_node: NodeId, proc_kind: ProcKind },
+}
+
+/// Compile-time erased linear async dependency table (Cypress PLDI '25 + Mojo `TilePipeline`).
+///
+/// Backed by zero-stored-allocator [`UnmanagedVec`] with explicit [`BrandedAlloc`] growth and
+/// [`DropWith`] teardown.
+#[derive(Debug)]
+pub struct EventArray<'id> {
+    /// Ordered sequence of linear `Signal` and `Wait` event operations.
+    pub ops: UnmanagedVec<'id, EventOp>,
+    /// Next dense [`EventId`] allocated by [`Self::push_signal`].
+    pub next_event: u32,
+}
+
+impl<'id> EventArray<'id> {
+    /// Creates an empty zero-allocation linear event table.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { ops: UnmanagedVec::new(), next_event: 0 }
+    }
+
+    /// Total number of recorded `Signal` and `Wait` event operations.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Returns `true` if no async event operations have been recorded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.len() == 0
+    }
+
+    /// Number of dense [`EventId`] tokens allocated via [`Self::push_signal`].
+    #[inline]
+    pub const fn event_count(&self) -> u32 {
+        self.next_event
+    }
+
+    /// Read-only slice of recorded [`EventOp`]s.
+    #[inline]
+    pub fn as_slice(&self) -> &[EventOp] {
+        self.ops.as_slice()
+    }
+
+    /// Mutable slice of recorded [`EventOp`]s.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [EventOp] {
+        self.ops.as_mut_slice()
+    }
+
+    /// Allocates a fresh linear [`EventId`] and records `EventOp::Signal` for `producer_node`.
+    pub fn push_signal<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        producer_node: NodeId,
+        proc_kind: ProcKind,
+    ) -> EventId {
+        let event = EventId(self.next_event);
+        self.next_event = self.next_event.saturating_add(1);
+        self.ops.push(alloc, EventOp::Signal { event, producer_node, proc_kind });
+        event
+    }
+
+    /// Records `EventOp::Wait` making `consumer_node` await `event` on `proc_kind`.
+    pub fn push_wait<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        event: EventId,
+        consumer_node: NodeId,
+        proc_kind: ProcKind,
+    ) {
+        self.ops.push(alloc, EventOp::Wait { event, consumer_node, proc_kind });
+    }
+
+    /// Appends a raw [`EventOp`] directly without modifying [`Self::next_event`].
+    pub fn push_op<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, op: EventOp) {
+        self.ops.push(alloc, op);
+    }
+
+    /// Frees the underlying event buffer in `alloc`.
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.ops.free(alloc);
+    }
+}
+
+impl<'id> Default for EventArray<'id> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EventArray<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
+        self.free(alloc);
+    }
+}
+
 /// Scalar element types shared across CPU LIR and structured GPU targets.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
@@ -552,6 +691,8 @@ pub struct HlirModule<'id> {
     pub switch_arms: UnmanagedVec<'id, SwitchArm>,
     /// Flat `FusedStage` pool for [`NodeKind::FusedPipeline`].
     pub fused_stages: UnmanagedVec<'id, FusedStage>,
+    /// Compile-time erased Cypress linear async event table (`Signal` / `Wait` edges).
+    pub events: EventArray<'id>,
 }
 
 impl<'id> HlirModule<'id> {
@@ -568,6 +709,7 @@ impl<'id> HlirModule<'id> {
             node_pool: UnmanagedVec::new(),
             switch_arms: UnmanagedVec::new(),
             fused_stages: UnmanagedVec::new(),
+            events: EventArray::new(),
         }
     }
 
@@ -893,6 +1035,125 @@ impl<'id> HlirModule<'id> {
         self.node_outputs(node).first().copied()
     }
 
+    /// Declares and signals a fresh linear async [`EventId`] on [`Self::events`].
+    #[inline]
+    pub fn signal_event<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        producer_node: NodeId,
+        proc_kind: ProcKind,
+    ) -> EventId {
+        self.events.push_signal(alloc, producer_node, proc_kind)
+    }
+
+    /// Records a linear async wait on [`Self::events`] making `consumer_node` await `event`.
+    #[inline]
+    pub fn wait_event<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        event: EventId,
+        consumer_node: NodeId,
+        proc_kind: ProcKind,
+    ) {
+        self.events.push_wait(alloc, event, consumer_node, proc_kind);
+    }
+
+    /// Visits every operand [`ValId`] referenced directly by `kind`.
+    pub fn for_each_node_val(&self, kind: NodeKind, mut f: impl FnMut(ValId)) {
+        match kind {
+            NodeKind::ConstI32(_)
+            | NodeKind::ConstU32(_)
+            | NodeKind::ConstI64(_)
+            | NodeKind::ConstF32(_)
+            | NodeKind::ConstBool(_)
+            | NodeKind::GpuThreadId { .. }
+            | NodeKind::GpuBuiltin { .. } => {}
+            NodeKind::Unary { arg, .. } => f(arg),
+            NodeKind::Binary { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            NodeKind::Select { cond, if_true, if_false } => {
+                f(cond);
+                f(if_true);
+                f(if_false);
+            }
+            NodeKind::Load { buf, idx, state }
+            | NodeKind::SoaField { base: buf, idx, state, .. } => {
+                f(buf);
+                f(idx);
+                f(state);
+            }
+            NodeKind::Store { buf, idx, val, state } => {
+                f(buf);
+                f(idx);
+                f(val);
+                f(state);
+            }
+            NodeKind::Barrier { state } => f(state),
+            NodeKind::If { cond, inputs, .. } => {
+                f(cond);
+                for &v in self.val_slice(inputs) {
+                    f(v);
+                }
+            }
+            NodeKind::Switch { scrutinee, inputs, .. } => {
+                f(scrutinee);
+                for &v in self.val_slice(inputs) {
+                    f(v);
+                }
+            }
+            NodeKind::For { start, end, step, init_vals, .. } => {
+                f(start);
+                f(end);
+                f(step);
+                for &v in self.val_slice(init_vals) {
+                    f(v);
+                }
+            }
+            NodeKind::While { init_vals, .. } => {
+                for &v in self.val_slice(init_vals) {
+                    f(v);
+                }
+            }
+            NodeKind::Source { buf, state, .. } => {
+                f(buf);
+                f(state);
+            }
+            NodeKind::Map { input, .. }
+            | NodeKind::Filter { input, .. }
+            | NodeKind::Tile { input, .. } => f(input),
+            NodeKind::Zip { lhs, rhs } => {
+                f(lhs);
+                f(rhs);
+            }
+            NodeKind::Reduce { input, init, .. } => {
+                f(input);
+                f(init);
+            }
+            NodeKind::Scan { input, init, out_buf, .. } => {
+                f(input);
+                f(init);
+                f(out_buf);
+            }
+            NodeKind::FusedPipeline { source_buf, rhs_buf, state, sink, .. } => {
+                f(source_buf);
+                if let Some(rb) = rhs_buf {
+                    f(rb);
+                }
+                f(state);
+                match sink {
+                    FusedSink::Reduce { init, .. } => f(init),
+                    FusedSink::Scan { init, out_buf, .. } => {
+                        f(init);
+                        f(out_buf);
+                    }
+                    FusedSink::Store { out_buf } => f(out_buf),
+                }
+            }
+        }
+    }
+
     /// Frees every SoA table and side pool owned by this module in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
@@ -905,6 +1166,7 @@ impl<'id> HlirModule<'id> {
         self.node_pool.free(alloc);
         self.switch_arms.free(alloc);
         self.fused_stages.free(alloc);
+        self.events.free(alloc);
     }
 }
 
