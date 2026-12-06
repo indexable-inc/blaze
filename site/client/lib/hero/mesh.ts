@@ -42,6 +42,8 @@ export const MAT = {
 	wire: 14,
 	/** A tape reel's face, drawn turning by the shader (`param` 0 the left reel, 1 the right: `Frame.spin`). */
 	reel: 15,
+	/** Glass over what it covers, lit as its colour: `param` its kind (world.ts `GLASS`). */
+	glass: 16,
 } as const;
 
 export type Opt = { col?: V3; ao?: number; mat?: number; param?: number; thin?: boolean; noline?: boolean; bone?: number };

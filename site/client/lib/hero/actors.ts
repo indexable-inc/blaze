@@ -4,7 +4,7 @@
  * up +y, right +z) on its own bone, to the sizes in rig.ts (`RB`, `FX`), and rig.ts puts the parts in the world each
  * frame. The sparrows are built where they perch.
  */
-import { BONE, C } from './world';
+import { BONE, C, GLASS } from './world';
 import { type V3, TAU, add, chain, hex, rotX, rotY, rotZ, translate } from './math';
 import { MAT, type Mesh } from './mesh';
 import { ABONE, FX, RB, TAIL_LINK, TAIL_THICK } from './rig';
@@ -76,7 +76,7 @@ function robot(mb: Mesh) {
 		// Built looking down -z, as it was first drawn, then turned to look along +x.
 		mb.at(chain(translate(0, 0.22, 0), rotY(-Math.PI / 2)), () => {
 			mb.blob([0.36, 0.3, 0.33], (d) => 1 - 0.06 * Math.max(0, -d[1]), { col: shell, rings: 12, seg: 20 });
-			mb.at(rotY(0.96 * Math.PI), () => mb.lathe([[0.345, -0.1], [0.366, -0.04], [0.366, 0.07], [0.345, 0.13]], 16, { col: dark, arc: Math.PI * 0.92, squash: 0.925 }));
+			mb.at(rotY(0.96 * Math.PI), () => mb.lathe([[0.345, -0.1], [0.366, -0.04], [0.366, 0.07], [0.345, 0.13]], 16, { col: dark, mat: MAT.glass, param: GLASS.visor, arc: Math.PI * 0.92, squash: 0.925 }));
 			for (const s of [-1, 1]) mb.at(chain(translate(s * 0.35, 0, 0), rotZ(-s * Math.PI / 2)), () => mb.lathe([[0.09, 0], [0.09, 0.05], [0.05, 0.08], [0.0, 0.08]], 10, { col: C.verm }));
 			mb.lathe([[0.352, 0.14], [0.356, 0.15], [0.35, 0.16]], 20, { col: hex('#cfc5ac'), noline: true, squash: 0.92 });
 		});

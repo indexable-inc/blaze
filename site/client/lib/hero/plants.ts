@@ -9,7 +9,7 @@
 import { SUN, type PlantDraw } from './engine';
 import { type Rng, type V3, TAU, dot, fbm2, hex, lerp3, noise2, norm, smooth } from './math';
 import { landAt, shelterAt } from './water';
-import { type Crown, type Ivy, C, DRIP_EDGES, FLOOR, KETTLE_SPOUT, PLACES, POOLS, TREE, grows, heightAt, pathAt, pathMid, slabAt, solidAt } from './world';
+import { type Crown, type Ivy, C, DRIP_EDGES, FLOOR, KETTLE_SPOUT, MACHINE_AIR, PLACES, POOLS, TREE, grows, heightAt, pathAt, pathMid, slabAt, solidAt } from './world';
 
 function shapes(): { data: number[]; ranges: Record<string, [number, number]> } {
 	const data: number[] = [];
@@ -313,14 +313,17 @@ export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float3
 			const qx = Math.cos(a) * d * h.rx, qz = Math.sin(a) * d * h.rz;
 			x = h.x + qx * c - qz * sn;
 			z = h.z + qx * sn + qz * c;
-		} else if (!solidAt(x, z, 0.16)) continue;
-		if (!slabAt(x, z, 0.06) || solidAt(x, z, 0.06)) continue;
+		} else if (!solidAt(x, z, 0.34)) continue;
+		// (Where the water stands it floats, circling and drifting up to 0.13 m: it needs that room from what stands.)
+		if (!slabAt(x, z, 0.06) || solidAt(x, z, 0.2)) continue;
 		card([x, FLOOR + 0.008, z], r.in(0.04, 0.055), 9, r(), 19, 0, r.pick(PETALS), 0);
 		laid++;
 	}
 	// And a few petals in the air while it rains hard, torn off and carried on the gusts.
 	for (let i = 0; i < 8; i++) card([-2 + r.s() * 5, r.in(0.5, 1.6), 1.5 + r.s() * 3], r.in(0.045, 0.06), 6, r(), 16, 0, r.pick(PETALS));
-	for (let i = 0; i < 9; i++) card([fx + r.s() * 0.8, fy + 1.05 + r() * 0.25, fz - 0.5 - r() * 0.9], r.in(0.11, 0.18), 2, r(), 18, 0.6, hex('#8793a0'));
+	// (Steam off the firebox's roof where the rain falls on it hot: from the roof, not inside the iron.)
+	const roof = MACHINE_AIR.find((s) => s.name === 'firebox')!.h;
+	for (let i = 0; i < 9; i++) card([fx + r.s() * 0.8, roof + 0.1 + r() * 0.15, fz - 0.5 - r() * 0.9], r.in(0.11, 0.18), 2, r(), 18, 0.6, hex('#8793a0'));
 	for (let i = 0; i < 3; i++) card([PLACES.stackTop[0] + r.s() * 0.2, PLACES.stackTop[1], PLACES.stackTop[2] + r.s() * 0.2], r.in(0.14, 0.2), 2, r(), 18, 0.6, hex('#8793a0'));
 	for (let i = 0; i < 8; i++) card([PLACES.grate[0] + r.s() * 0.45, PLACES.grate[1], PLACES.grate[2] + 0.15], r.in(0.03, 0.05), 3, r(), 0, 0, C.ember);
 	for (let i = 0; i < 22; i++) card([PLACES.stackTop[0] + r.s() * 0.2, PLACES.stackTop[1], PLACES.stackTop[2] + r.s() * 0.2], r.in(0.04, 0.07), 3, r(), 0, 0, r() < 0.5 ? C.ember : C.yellow);

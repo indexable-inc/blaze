@@ -63,6 +63,10 @@ const BOILER = { y: 1.95, z: -3.25, r: 1.45, x0: -2.3, x1: 0.2 };
 /** The great drum behind and above the boiler, its far end run into the bank under the tree. */
 const REAR = { y: 2.55, z: -5.55, r: 1.75, x0: -5.3, x1: 2.3 };
 const STACK: V3 = [-4.2, 3.0, -2.5];
+/** The firebox: a riveted iron block left of the boiler, the door in its front (z1) face. */
+const FIREBOX = { x0: -4.8, x1: -2.3, z0: -4.8, z1: DOOR[2], y0: 0.45, y1: 3.0 };
+/** The steam chest on the firebox's roof: its middle and size (a lid 0.1 wider each way sits on it). */
+const CHEST = { at: [-3.88, 3.33, -4.1] as V3, size: [1.75, 0.66, 1.3] as V3 };
 /** The bank the great drum's far end is buried in: a mound, its middle and radii. */
 const BANK = { at: [REAR.x1 + 0.3, -0.2, REAR.z - 0.1] as V3, r: [2.3, 2.9, 2.6] as V3 };
 const POST: V3 = [-5.2, FLOOR, 2.3];
@@ -88,9 +92,52 @@ export const PLACES = {
 	shadePivot: [POST[0] + 1.02, 3.32, POST[2] - 0.05] as V3,
 	needles: [[-4.25, 2.55, -1.64], [-3.55, 2.55, -1.64], [-2.85, 2.55, -1.64]] as V3[],
 	reels: [[-1.72, 1.42, -1.03], [-1.22, 1.42, -1.03]] as V3[],
+	/** The firebox door's glass: its middle (x, y) and its radius (it stands across x, facing the eye's side). */
+	doorGlass: [DOOR[0], DOOR[1], 0.56] as const,
+	/** The tape unit's window: its middle (x, y) and half its width and height. */
+	tapeWindow: [-1.475, 1.35, 0.475, 0.35] as const,
 	cable: [] as V3[],
 	perches: [] as { at: V3; yaw: number }[],
 };
+
+/**
+ * Glass: one material for every pane and cover in the scene, a level per kind (the shader's `glassAt`). What makes
+ * it read as glass is art, not optics: a highlight that stays put whatever is behind it, a pale rim at the frame,
+ * what is behind it set back (tinted, darker toward the frame, cut by the frame's shadow), what glass collects
+ * (soot, dust, rain in beads and runs that catch the light behind them), and a faint reflection, weighted to grazing
+ * angles, of what the pools mirror: the sky, the ground before it, the lamps, the fire, and the robot or the fox
+ * when one stands close. Never a mirror: at most `reflect` (0.15) of what the glass shows is reflection.
+ * Where each kind is: the firebox door is `MAT.glow` slot 0, the lamps `MAT.glow` slots 2 to 8, the terminal's
+ * screen `MAT.screen`, the tape reels `MAT.reel` (they are behind the window), the rest `MAT.glass` with the kind
+ * as `param`.
+ */
+export const GLASS = { door: 0, gauge: 1, crt: 2, lamp: 3, tape: 4, visor: 5, husk: 6 } as const;
+/**
+ * Each kind's level. tint: what the glass does to what is behind it (at its edge most); reflect: the most of the
+ * reflection, at a grazing look (a quarter of it face on); blur: how soft what it reflects is (0 crisp, 1 frosted);
+ * dome: how far a flat cover is drawn as bulging; grime: soot or dust; depth: how far behind it what it covers
+ * sits (the frame's shadow on it); shape: 0 two streaks across a flat pane, 1 a dot and an arc on a domed cover,
+ * 2 a soft sheen (frosted or dusty), 3 a spot where curved glass turns to the eye.
+ */
+export const GLASS_KINDS: { tint: V3; reflect: number; blur: number; dome: number; grime: number; depth: number; shape: 0 | 1 | 2 | 3 }[] = [
+	// The firebox door: thick old glass, smoky green-brown, sooted at the top where the smoke curls against it, the
+	// fire well back behind it. The strongest highlight in the scene: it is the picture's middle.
+	{ tint: [0.72, 0.8, 0.68], reflect: 0.15, blur: 0.2, dome: 0, grime: 0.85, depth: 1, shape: 0 },
+	// The gauges: small domed covers, clear and clean (someone wipes them to read them). A crisp dot and an arc; the
+	// needle sits a little back under the brass lip.
+	{ tint: [0.96, 0.96, 0.9], reflect: 0.12, blur: 0, dome: 0.9, grime: 0.12, depth: 0.55, shape: 1 },
+	// The terminal's tube: curved, faintly green, dim: its glow is what it shows; the sky and the lamps lie faint
+	// across it.
+	{ tint: [0.84, 0.95, 0.9], reflect: 0.07, blur: 0.45, dome: 0.5, grime: 0.08, depth: 0.25, shape: 1 },
+	// The lamps' glass: frosted, glowing; next to nothing reflected, a soft sheen, beads in rain lit by the lamp.
+	{ tint: [1, 0.97, 0.9], reflect: 0.04, blur: 1, dome: 0, grime: 0.15, depth: 0, shape: 2 },
+	// The tape unit's window: a plain clear pane, a little blue, the reels behind it.
+	{ tint: [0.84, 0.87, 0.95], reflect: 0.1, blur: 0.15, dome: 0, grime: 0.2, depth: 0.35, shape: 0 },
+	// The robot's visor: dark, smooth, polished: a spot where it turns to the eye.
+	{ tint: [1, 1, 1], reflect: 0.14, blur: 0.08, dome: 0, grime: 0, depth: 0, shape: 3 },
+	// The dead hardware in the ferns: dust and moss over it, no clear highlight, a dull sheen.
+	{ tint: [0.8, 0.9, 0.8], reflect: 0.08, blur: 0.6, dome: 0, grime: 0.9, depth: 0, shape: 2 },
+];
 
 /** The pad: flagstones `SLAB` square, `nx` by `nz` of them from (x0, z0). (The shader steps the water's edge by them.) */
 export const SLAB = 1.2;
@@ -261,6 +308,28 @@ export const SOLIDS: Solid[] = [
 	...WOOD.map(([x, z, h]) => round('tree', x, z, trunkOf(h) * 1.6, h)),
 	...ROCKS.map((k) => round(k.lump ? 'lump' : 'rock', k.x, k.z, k.size * 1.1, k.size * 0.55)),
 ];
+/**
+ * The machine as the air knows it (flow.ts): the walker's `machine` and `machine-rear` are one padded block 5 m
+ * high, a step-around; the wind needs its true masses, so the smoke leaves the stack's mouth, steam the firebox's
+ * roof, and a leaf can lie on the boiler. Each stands on the ground to its top, like every `Solid`.
+ */
+export const MACHINE_AIR: Solid[] = [
+	boxed('plinth', (M.x0 + M.x1) / 2, (M.z0 + M.z1) / 2, (M.x1 - M.x0) / 2 + 0.15, (M.z1 - M.z0) / 2 + 0.15, 0, 0.45),
+	boxed('firebox', (FIREBOX.x0 + FIREBOX.x1) / 2, (FIREBOX.z0 + FIREBOX.z1) / 2, (FIREBOX.x1 - FIREBOX.x0) / 2, (FIREBOX.z1 - FIREBOX.z0) / 2, 0, FIREBOX.y1),
+	boxed('steam-chest', CHEST.at[0], CHEST.at[2], CHEST.size[0] / 2 + 0.05, CHEST.size[2] / 2 + 0.05, 0, CHEST.at[1] + CHEST.size[1] / 2 + 0.06),
+	// (Its mouth is open: what leaves it starts at its top.)
+	round('stack', STACK[0], STACK[2], 0.56, STACK[1] + 1.88),
+	boxed('boiler', (BOILER.x0 + BOILER.x1) / 2, BOILER.z, (BOILER.x1 - BOILER.x0) / 2, BOILER.r, 0, BOILER.y + BOILER.r),
+	boxed('great-drum', (REAR.x0 + REAR.x1) / 2, REAR.z, (REAR.x1 - REAR.x0) / 2, REAR.r, 0, REAR.y + REAR.r),
+	round('bank', BANK.at[0], BANK.at[2], BANK.r[0] * 0.8, BANK.at[1] + BANK.r[1] * 0.8),
+];
+/**
+ * The trees as the air knows them (flow.ts): their trunks, to where the boughs leave them (`tree` below: 0.7 of the
+ * height, flared at the foot, leaning a little). The walkers' `tree` is the step-around, a column as wide as the
+ * crown's reach and as tall as the tree; the air goes through a crown, and its leaves are born there. Heights above
+ * the ground, as in `SOLIDS`.
+ */
+export const TRUNKS_AIR: Solid[] = [round('great-tree', TREE[0], TREE[2], 0.95 * 1.2 + 0.3, 8.2 * 0.7), ...WOOD.map(([x, z, h]) => round('tree', x, z, trunkOf(h) * 1.26 + 0.3, h * 1.06 * 0.7))];
 /** The ground a walker may use: the slabs and the grass round them, in front of the machine. */
 export const WALK = { x0: -7.4, x1: 4.6, z0: -1.25, z1: 5.2 };
 /** The solid thing at (x, z), if any, counting a walker `margin` wide and stepping over anything up to `step` high. */
@@ -382,7 +451,7 @@ function machine(mb: Mesh, r: Rng) {
 	// The plinth.
 	mb.box([(M.x0 + M.x1) / 2, 0.2, (M.z0 + M.z1) / 2], [M.x1 - M.x0 + 0.3, 0.5, M.z1 - M.z0 + 0.3], { col: C.concreteDark, mat: MAT.stone, param: 150, shadeLow: 0.6 });
 	// The firebox: a riveted iron block, plates in courses.
-	const fx0 = -4.8, fx1 = -2.3, fz0 = -4.8, fz1 = DOOR[2], fy0 = 0.45, fy1 = 3.0;
+	const { x0: fx0, x1: fx1, z0: fz0, z1: fz1, y0: fy0, y1: fy1 } = FIREBOX;
 	mb.box([(fx0 + fx1) / 2, (fy0 + fy1) / 2, (fz0 + fz1) / 2], [fx1 - fx0, fy1 - fy0, fz1 - fz0], { ...iron, shadeLow: 0.75 });
 	for (const y of [fy0 + 0.06, 1.0, 2.15, fy1 - 0.06]) {
 		mb.box([(fx0 + fx1) / 2, y, fz1 + 0.012], [fx1 - fx0 + 0.04, 0.09, 0.03], { col: C.ironDark, mat: MAT.iron, param: 140, thin: true });
@@ -396,7 +465,7 @@ function machine(mb: Mesh, r: Rng) {
 	// The door: a thick ring of bolts round dark glass, a hinge, a wheel handle.
 	facing(mb, DOOR, () => {
 		mb.lathe([[0.78, 0], [0.78, 0.1], [0.66, 0.16], [0.56, 0.12], [0.56, 0]], 24, { col: C.ironDark, mat: MAT.iron, param: 60 });
-		mb.lathe([[0, 0.05], [0.56, 0.05]], 24, { col: C.glass, mat: MAT.glow, param: 0, noline: true, caps: false });
+		mb.lathe([[0, 0.05], [PLACES.doorGlass[2], 0.05]], 24, { col: C.glass, mat: MAT.glow, param: 0, noline: true, caps: false });
 		for (let i = 0; i < 12; i++) {
 			const a = (i / 12) * TAU;
 			mb.box([Math.cos(a) * 0.7, 0.13, Math.sin(a) * 0.7], [0.07, 0.06, 0.07], { col: C.brass, noline: true });
@@ -415,31 +484,34 @@ function machine(mb: Mesh, r: Rng) {
 	PLACES.needles.forEach((g, i) => {
 		facing(mb, g, () => {
 			mb.lathe([[0.22, -0.04], [0.22, 0.05], [0.17, 0.07], [0.17, 0.03]], 14, { col: C.brass });
-			mb.lathe([[0, 0.03], [0.17, 0.03]], 14, { col: C.cream, noline: true, caps: false });
+			mb.lathe([[0, 0.03], [0.17, 0.03]], 14, { col: C.cream, mat: MAT.glass, param: GLASS.gauge, noline: true, caps: false });
 		});
-		if (i === DAY_DIAL) {
-			// The day dial: no figures. A pale face for the day with a sun at the top, a dark part at the bottom for the
-			// night with a moon (a pale dot: a notched one read as a letter), and a needle (the world's own bone) that goes once round in a day, noon straight up.
-			const half = Math.PI * DIAL_NIGHT;
-			const wedge: [number, number][] = [[0, 0]];
-			for (let k = 0; k <= 8; k++) {
-				const a = -Math.PI / 2 - half + (2 * half * k) / 8;
-				// (In the dial's own frame z runs down the wall.)
-				wedge.push([Math.cos(a) * 0.168, -Math.sin(a) * 0.168]);
+		// (Everything on the face is under the glass cover: the shader draws its highlight over the needle too.)
+		mb.with({ mat: MAT.glass, param: GLASS.gauge }, () => {
+			if (i === DAY_DIAL) {
+				// The day dial: no figures. A pale face for the day with a sun at the top, a dark part at the bottom for the
+				// night with a moon (a pale dot: a notched one read as a letter), and a needle (the world's own bone) that goes once round in a day, noon straight up.
+				const half = Math.PI * DIAL_NIGHT;
+				const wedge: [number, number][] = [[0, 0]];
+				for (let k = 0; k <= 8; k++) {
+					const a = -Math.PI / 2 - half + (2 * half * k) / 8;
+					// (In the dial's own frame z runs down the wall.)
+					wedge.push([Math.cos(a) * 0.168, -Math.sin(a) * 0.168]);
+				}
+				facing(mb, g, () => mb.prism(wedge, 0.03, 0.036, { col: hex('#27324e'), noline: true }));
+				mb.box([g[0], g[1] + 0.115, g[2] + 0.038], [0.05, 0.05, 0.01], { col: C.yellow, noline: true });
+				mb.box([g[0], g[1] - 0.115, g[2] + 0.041], [0.046, 0.046, 0.01], { col: C.cream, noline: true });
+				mb.with({ bone: WORLD_BONE.dial }, () => mb.box([g[0], g[1] + 0.075, g[2] + 0.05], [0.03, 0.15, 0.012], { col: C.verm, noline: true }));
+				mb.box([g[0], g[1], g[2] + 0.055], [0.045, 0.045, 0.02], { col: C.brass, noline: true });
+				return;
 			}
-			facing(mb, g, () => mb.prism(wedge, 0.03, 0.036, { col: hex('#27324e'), noline: true }));
-			mb.box([g[0], g[1] + 0.115, g[2] + 0.038], [0.05, 0.05, 0.01], { col: C.yellow, noline: true });
-			mb.box([g[0], g[1] - 0.115, g[2] + 0.041], [0.046, 0.046, 0.01], { col: C.cream, noline: true });
-			mb.with({ bone: WORLD_BONE.dial }, () => mb.box([g[0], g[1] + 0.075, g[2] + 0.05], [0.03, 0.15, 0.012], { col: C.verm, noline: true }));
-			mb.box([g[0], g[1], g[2] + 0.055], [0.045, 0.045, 0.02], { col: C.brass, noline: true });
-			return;
-		}
-		for (let k = 0; k < 5; k++) {
-			const a = Math.PI * (0.15 + 0.175 * k);
-			mb.box([g[0] + Math.cos(a) * 0.13, g[1] + Math.sin(a) * 0.13, g[2] + 0.035], [0.02, 0.02, 0.01], { col: k === 4 ? C.red : C.sumi, noline: true });
-		}
-		mb.with({ bone: [BONE.needleA, BONE.needleB, BONE.needleC][i] }, () => mb.box([g[0], g[1] + 0.07, g[2] + 0.045], [0.022, 0.15, 0.012], { col: C.red, noline: true }));
-		mb.box([g[0], g[1], g[2] + 0.05], [0.04, 0.04, 0.02], { col: C.sumi, noline: true });
+			for (let k = 0; k < 5; k++) {
+				const a = Math.PI * (0.15 + 0.175 * k);
+				mb.box([g[0] + Math.cos(a) * 0.13, g[1] + Math.sin(a) * 0.13, g[2] + 0.035], [0.02, 0.02, 0.01], { col: k === 4 ? C.red : C.sumi, noline: true });
+			}
+			mb.with({ bone: [BONE.needleA, BONE.needleB, BONE.needleC][i] }, () => mb.box([g[0], g[1] + 0.07, g[2] + 0.045], [0.022, 0.15, 0.012], { col: C.red, noline: true }));
+			mb.box([g[0], g[1], g[2] + 0.05], [0.04, 0.04, 0.02], { col: C.sumi, noline: true });
+		});
 	});
 	// The stack: rings, a flared lip, rungs up its front.
 	mb.at(translate(STACK[0], STACK[1], STACK[2]), () => {
@@ -526,8 +598,8 @@ function rear(mb: Mesh, pipe: (pts: V3[], rad: number, col: V3, n?: number) => v
 	// Its cradles, deep in the ground.
 	for (const x of [R.x0 + 1.0, R.x0 + 3.6]) mb.box([x, 0.5, R.z], [0.8, 1.5, 3.2], { col: C.concreteDark, mat: MAT.stone, param: 190, top: [1, 0.7] });
 	// The steam chest on the firebox's roof: plates, a row of louvres that glow with the fire, a relief valve.
-	const c0: V3 = [-3.88, 3.33, -4.1];
-	mb.box(c0, [1.75, 0.66, 1.3], { col: C.iron, mat: MAT.iron, param: 110, shadeLow: 0.8 });
+	const c0 = CHEST.at;
+	mb.box(c0, CHEST.size, { col: C.iron, mat: MAT.iron, param: 110, shadeLow: 0.8 });
 	mb.box([c0[0], c0[1] + 0.34, c0[2]], [1.85, 0.06, 1.4], { col: C.ironDark, mat: MAT.iron, param: 150, thin: true });
 	rivets(mb, [c0[0] - 0.8, c0[1] + 0.22, c0[2] + 0.665], [c0[0] + 0.8, c0[1] + 0.22, c0[2] + 0.665], 9);
 	for (let k = 0; k < 5; k++) {
@@ -588,12 +660,13 @@ function cabinets(mb: Mesh, r: Rng) {
 	};
 	// The tape unit: two reels behind a dark window, keys below.
 	cab(CABS[0], C.beige, (cx, top) => {
-		mb.box([cx, top - 0.5, z1 + 0.006], [0.95, 0.7, 0.02], { col: C.glass, noline: true });
+		const [wx, wy, ww, wh] = PLACES.tapeWindow;
+		mb.box([wx, wy, z1 + 0.006], [ww * 2, wh * 2, 0.02], { col: C.glass, mat: MAT.glass, param: GLASS.tape, noline: true });
 		PLACES.reels.forEach((p, i) =>
 			// (Each a round flange; its face, with the three openings and the tape behind them, is the shader's: it draws
 			// the reel turning as the eye sees it, MAT.reel. Nothing here is on a bone.)
 			{
-				facing(mb, [p[0], p[1], z1 + 0.02], () => mb.lathe([[0.2, 0], [0.2, 0.03], [0.06, 0.03], [0.06, 0]], 12, { col: C.cream, thin: true }));
+				facing(mb, [p[0], p[1], z1 + 0.02], () => mb.lathe([[0.2, 0], [0.2, 0.03], [0.06, 0.03], [0.06, 0]], 12, { col: C.cream, mat: MAT.glass, param: GLASS.tape, thin: true }));
 				mb.box([p[0], p[1], z1 + 0.053], [0.42, 0.42, 0.006], { col: C.cream, mat: MAT.reel, param: i, noline: true });
 			},
 		);
@@ -723,11 +796,11 @@ function props(mb: Mesh, r: Rng) {
 	mb.at(chain(translate(HUSKS.terminal[0], heightAt(HUSKS.terminal[0], HUSKS.terminal[1]) + 0.2, HUSKS.terminal[1]), rotY(0.5), rotZ(0.28)), () => {
 		mb.box([0, 0.2, 0], [0.7, 0.56, 0.5], { col: C.beigeDark, top: [0.94, 0.8] });
 		mb.box([0, 0.2, 0.26], [0.72, 0.58, 0.04], { col: C.beige });
-		mb.box([0, 0.22, 0.285], [0.52, 0.42, 0.012], { col: hex('#1b3a34'), noline: true });
+		mb.box([0, 0.22, 0.285], [0.52, 0.42, 0.012], { col: hex('#1b3a34'), mat: MAT.glass, param: GLASS.husk, noline: true });
 	});
 	mb.at(chain(translate(HUSKS.cabinet[0], heightAt(HUSKS.cabinet[0], HUSKS.cabinet[1]) - 0.75, HUSKS.cabinet[1]), rotZ(-0.3), rotX(0.16)), () => {
 		mb.box([0, 0.8, 0], [0.9, 1.6, 0.7], { col: hex('#7d6e58'), mat: MAT.iron, param: 40 });
-		mb.box([0, 1.1, 0.36], [0.7, 0.5, 0.02], { col: C.glass, noline: true });
+		mb.box([0, 1.1, 0.36], [0.7, 0.5, 0.02], { col: C.glass, mat: MAT.glass, param: GLASS.husk, noline: true });
 	});
 	// Lengths of pipe in the grass, a tyre.
 	for (const [x, z, yaw, len] of LOGS) {

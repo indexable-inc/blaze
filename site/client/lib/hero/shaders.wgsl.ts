@@ -16,8 +16,9 @@
  * The uniform block `G` is laid out by engine.ts (`U` there names every offset); keep the two in step.
  */
 import { EYE, REEL } from './motion';
+import { AIR_WGSL } from './flow';
 import { GUST, WIND_WGSL } from './wind';
-import { CATWALK, FLOOR, MUD, PAD, PLACES, POOLS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, ROOF, SLAB, SOLIDS, SPILLS } from './world';
 
 /** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
 const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
@@ -90,7 +91,7 @@ fn hot(h: f32) -> f32 { return select(1.0 - 0.8 * clamp(h, 0.0, 1.0), 1.0, g.fir
 fn toLinear(c: vec3f) -> vec3f { return pow(c, vec3f(2.2)); }
 
 // The one wind: the gust fronts that everything the wind moves reads (wind.ts).
-${WIND_WGSL}// The quiet side: the part of the picture the page's words lie over (the right of a wide picture, the top of a tall
+${WIND_WGSL}${AIR_WGSL}// The quiet side: the part of the picture the page's words lie over (the right of a wide picture, the top of a tall
 // one). 0 outside it, 1 well inside. There the wood stands in deep shade: big dark shapes, nothing bright, little
 // motion; its depth is in a few steps of value, not in detail.
 fn quietAt(wpos: vec3f) -> f32 {
@@ -127,7 +128,7 @@ fn roofAt(p: vec2f) -> f32 {
 // splash are one thing.
 const SHEETS = 8;
 const SHEET_GAP = 2.25;
-struct Drops { size: f32, speed: f32, lean: f32, cw: f32, len: f32, dens: f32 };
+struct Drops { size: f32, speed: f32, lean: f32, cw: f32, len: f32, gap: f32, dens: f32 };
 // The wind's push on the rain across the picture, m/s, at a place across it (one front for the whole depth).
 fn rainBlow(u: f32) -> f32 {
   let p = g.camRight.xz * u;
@@ -137,17 +138,43 @@ fn dropsOf(k: i32, u: f32, blow: f32) -> Drops {
   let fk = f32(k);
   let hard = clamp(g.wx.x, 0.0, 1.0);
   var d: Drops;
-  // (Fine drizzle is small and slow and the wind carries it; a storm's drops are heavy and steep.)
-  d.size = mix(0.3, 1.0, hard) * (0.5 + 0.5 * hash11(fk * 3.7 + 1.0));
-  d.speed = 4.0 + 5.5 * d.size;
+  // Each slab has drops of its own, fine to heavy, and how they fall never changes: their speed and their spacing are
+  // the slab's whatever the rain does. (They once followed how hard it rained. But a drop's place in its column is
+  // the clock times its speed over its spacing, so while a shower came on every drop moved by the clock times the
+  // change, up the sky, metres a second at a large clock; and as it eased they raced down past half their spacing,
+  // which the eye also reads as rising. scripts/hero-rain-check.ts.) How hard it rains is how many fall (dens), and
+  // how big they look, how long a streak and how big a splash (size, len): none of which moves a drop.
+  let r = hash11(fk * 3.7 + 1.0);
+  let heavy = 0.3 + 0.7 * r;
+  d.speed = 4.0 + 5.5 * heavy;
+  d.gap = max(d.speed * 0.011 * (0.5 + heavy), g.camRight.w * 1.6);
+  // (Fine drizzle looks small and the wind carries it; a storm's drops are heavy and steep.)
+  d.size = heavy * mix(0.55, 1.0, hard);
   // (Not all parallel: a degree or two between slabs and across the picture.)
   d.lean = blow / d.speed + (hash11(fk * 7.1 + 2.0) - 0.5) * 0.06 + 0.03 * sin(u * 0.21 + fk * 1.9);
   d.cw = g.camRight.w * (10.0 + 2.0 * f32(k % 3));
   // (A streak is as long as its drop falls in a ninetieth of a second: dots and short dashes in drizzle.)
   d.len = max(d.speed * 0.011 * (0.5 + d.size), g.camRight.w * 1.6);
-  d.dens = hard * mix(0.45, 0.85, fk / 7.0);
+  // (In drizzle the slabs of heavy drops are thinner still.)
+  d.dens = hard * mix(0.45, 0.85, fk / 7.0) * (1.0 - 0.6 * (1.0 - hard) * r);
   return d;
 }
+// Where the drops of column col of slab k are, at a height yy above the floor: whose place it is (n: the drops of a
+// column are numbered, one place each, gap apart) and how far above that drop's head (ph). The streaks (compose),
+// what lands (landing) and the check that no drop ever goes up (scripts/hero-rain-check.ts) all ask this one.
+struct Fall { n: f32, ph: f32, gap: f32 };
+fn fallAt(k: i32, col: f32, yy: f32, d: Drops) -> Fall {
+  let fk = f32(k);
+  let h = hash11(col * 1.37 + fk * 11.0);
+  var o: Fall;
+  o.gap = d.gap * (9.0 + 8.0 * h);
+  let fall = (yy + d.speed * g.sunDir.w) / o.gap + h * 17.0;
+  o.n = floor(fall);
+  o.ph = fract(fall) * o.gap;
+  return o;
+}
+// Whether drop n of the column falls at all: how many do is how hard it rains.
+fn dropFalls(k: i32, col: f32, n: f32, d: Drops) -> bool { return hash11(n * 3.1 + col * 0.71 + f32(k)) < d.dens; }
 // What the drops do where they land, seen at a point p of a top. On water (kind 0): the hit, a dimple and a tiny
 // crown thrown up and out, the drop that jumps back up and falls (the Worthington jet), then one or two rings
 // that spread, thin and break up, pushing the mirror image as they pass. On stone and earth (1): a flat burst of
@@ -184,17 +211,16 @@ fn landing(p: vec3f, kind: i32) -> Hit {
       let du = u - (col * d.cw + 0.5 * mpp - fk * 3.17 - (yy - dl * sinP / cosP) * d.lean);
       if (abs(dE) > R || abs(du) > R) { continue; }
       if (roofAt(p.xz - g.camRight.xz * du - eyeH * dE) > p.y + 0.3) { continue; }
-      let h = hash11(col * 1.37 + fk * 11.0);
-      let gap = d.len * (9.0 + 8.0 * h);
-      let fall = (yy + d.speed * t) / gap + h * 17.0;
-      let n0 = floor(fall);
-      let ph = fract(fall) * gap;
+      let fa = fallAt(k, col, yy, d);
+      let gap = fa.gap;
+      let n0 = fa.n;
+      let ph = fa.ph;
       let sx = round(du / mpp);
       let sy = round(-dE * sinP / mpp);
       let rs = max(length(vec2f(du, dE)), 1e-4);
       for (var j = 0; j < J; j++) {
         let id = (n0 - f32(j)) * 3.1 + col * 0.71 + fk;
-        if (hash11(id) >= d.dens) { continue; }
+        if (!dropFalls(k, col, n0 - f32(j), d)) { continue; }
         let a = (ph + f32(j) * gap) / d.speed;
         let big = step(0.38, d.size);
         if (kind == 0) {
@@ -416,7 +442,9 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
     let key = i1.z - bloom * 100.530965;
     let shut = bloom * clamp(g.wx.x * 1.8, 0.0, 1.0);
     let lp = vec3f(v.x * (1.0 - 0.6 * shut), 1.0 + (v.y - 1.0) * (1.0 - 0.4 * shut), v.z * (1.0 - 0.6 * shut)) * i0.w;
-    let w = windAt(i0.xyz, key) * i2.w * (1.0 - 0.7 * quietAt(i0.xyz));
+    // (In the lee of what stands upwind the grass hardly moves.)
+    let lee = 1.0 - 0.75 * shelterAt(i0.xyz);
+    let w = windAt(i0.xyz, key) * i2.w * (1.0 - 0.7 * quietAt(i0.xyz)) * lee;
     // Struck by a drop, a blade dips further the way it leans.
     let lean = i1.y * (1.0 + 0.45 * strike(key, expo));
     let k = v.w * v.w * i0.w * 0.55;
@@ -427,7 +455,7 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
     p = vec3f(p.x + push.x * k, p.y * (1.0 - 0.35 * min(dot(push, push), 1.0) * v.w) * (1.0 - 0.14 * beat * v.w), p.z + push.y * k);
     o.pos = i0.xyz + p;
     o.nrm = normalize(vec3f(sy * 0.35 + push.x * 0.5, 1.0, cy * 0.35 + push.y * 0.5));
-    o.sheen = gustAt(i0.xyz) * v.w * clamp(g.wind.z, 0.0, 1.5) * i2.w * (1.0 - 0.7 * quietAt(i0.xyz));
+    o.sheen = gustAt(i0.xyz) * v.w * clamp(g.wind.z, 0.0, 1.5) * i2.w * (1.0 - 0.7 * quietAt(i0.xyz)) * lee;
     return o;
   }
   var base = i0.xyz;
@@ -443,9 +471,10 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
     let a = t * 1.3 + i1.z * 6.0;
     // (Carried as far as the gust was hard when it let go: a gust strips a run of them and throws them far.)
     let rate = 0.045 * (0.7 + hash11(i1.z));
-    let carry = fall * g.wind.z * (0.7 + 2.2 * gustWide(i0.xyz, 0.7 + u / rate, 0.22));
-    base.x += sin(a) * 0.35 * fall + g.wind.x * carry;
-    base.z += cos(a * 0.8) * 0.3 * fall + g.wind.y * carry;
+    // (Round what stands in its way, and lying on what it lands on: the air's carry and keepOut.)
+    let reach = fall * g.wind.z * (0.7 + 2.2 * gustWide(i0.xyz, 0.7 + u / rate, 0.22));
+    base = carry(base, reach) + vec3f(sin(a) * 0.35 * fall, 0.0, cos(a * 0.8) * 0.3 * fall);
+    base = keepOut(base).xyz;
     pitch = 1.2 + sin(a * 1.7) * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
     roll = a * 0.9 * (1.0 - smoothstep(0.88, 0.92, u));
     size *= smoothstep(0.0, 0.04, u) * (1.0 - smoothstep(0.97, 1.0, u));
@@ -726,6 +755,186 @@ fn smear(d0: f32, h0: f32, arc: f32, period: f32) -> f32 {
     cover += max(0.0, min(dj + h0, a) - max(dj - h0, 0.0));
   }
   return min(cover / a, 1.0);
+}
+
+// Glass: one material for every pane and cover, a level per kind (world.ts GLASS_KINDS, where each is said and why).
+// keep: how much of what is behind it comes through; add: the light the glass itself shows (what it reflects, its
+// highlight, its rim, the rain on it); hl: how much of that is the highlight (lifted a little on an HDR screen).
+struct GlassAt { kind: i32, q: vec2f, edge: f32 };
+struct GlassHit { keep: vec3f, add: vec3f, hl: f32 };
+const NGLASS = ${GLASS_KINDS.length};
+const GLASS_A = array<vec4f, NGLASS>(${GLASS_KINDS.map((k) => `vec4f(${k.tint.map(f).join(', ')}, ${f(k.reflect)})`).join(', ')});
+const GLASS_B = array<vec4f, NGLASS>(${GLASS_KINDS.map((k) => `vec4f(${f(k.blur)}, ${f(k.dome)}, ${f(k.grime)}, ${f(k.depth)})`).join(', ')});
+const GLASS_S = array<f32, NGLASS>(${GLASS_KINDS.map((k) => f(k.shape)).join(', ')});
+// Which glass a surface is (kind -1: none), and where on its pane: q from -1 to 1 across it (x along, y up), edge 0
+// in its middle and 1 at its frame (0 where it has no frame to speak of).
+fn glassHere(mat: u32, param: u32, wpos: vec3f, uv: vec2f) -> GlassAt {
+  var o: GlassAt;
+  o.kind = -1;
+  let tw = vec4f(${PLACES.tapeWindow.map(f).join(', ')});
+  if (mat == 3u && param == 0u) {
+    o.kind = ${GLASS.door};
+    o.q = (wpos.xy - vec2f(${f(PLACES.doorGlass[0])}, ${f(PLACES.doorGlass[1])})) / ${f(PLACES.doorGlass[2])};
+    o.edge = length(o.q);
+  } else if (mat == 3u && param >= 2u && param <= 8u) {
+    o.kind = ${GLASS.lamp};
+  } else if (mat == 2u) {
+    o.kind = ${GLASS.crt};
+    o.q = vec2f(uv.x * 2.0 - 1.0, 1.0 - 2.0 * uv.y);
+    o.edge = max(abs(o.q.x), abs(o.q.y));
+  } else if (mat == 15u || (mat == 16u && param == ${GLASS.tape}u)) {
+    o.kind = ${GLASS.tape};
+    o.q = (wpos.xy - tw.xy) / tw.zw;
+    o.edge = max(abs(o.q.x), abs(o.q.y));
+  } else if (mat == 16u) {
+    o.kind = i32(param);
+    if (param == ${GLASS.gauge}u) {
+      var c = vec2f(${f(PLACES.needles[0][0])}, ${f(PLACES.needles[0][1])});
+${PLACES.needles
+	.slice(1)
+	.map((p) => `      if (abs(wpos.x - ${f(p[0])}) < abs(wpos.x - c.x)) { c = vec2f(${f(p[0])}, ${f(p[1])}); }`)
+	.join('\n')}
+      o.q = (wpos.xy - c) / 0.17;
+      o.edge = length(o.q);
+    }
+  }
+  return o;
+}
+// What a glass shows at a point. n0: the surface's normal; behind: the light behind it (a bead of rain gathers it);
+// runs: whether to draw water running down it (where the rain on upright things does not already).
+fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> GlassHit {
+  var ga = GLASS_A;
+  var gb = GLASS_B;
+  var gs = GLASS_S;
+  let A = ga[at.kind];
+  let B = gb[at.kind];
+  let shape = gs[at.kind];
+  let refl = A.w;
+  let q = at.q;
+  let edge = at.edge;
+  let t = g.sunDir.w;
+  let mpp = g.camRight.w;
+  // The pane's own axes (all the glass here stands upright, or nearly), and a domed cover's normal bulging out.
+  let tx = normalize(select(cross(vec3f(0.0, 1.0, 0.0), n0), g.camRight.xyz, abs(n0.y) > 0.9));
+  let ty = cross(n0, tx);
+  let n = normalize(n0 + (tx * q.x + ty * q.y) * B.y * 0.7);
+  let E = -g.camFwd.xyz;
+  let c = clamp(dot(n, E), 0.0, 1.0);
+  // A quarter of it face on, all of it at a grazing look.
+  let fres = refl * (0.25 + 0.75 * pow(1.0 - c, 3.0));
+  let r = reflect(g.camFwd.xyz, n);
+  // What it reflects, as the pools do: the sky above, the ground before it, the sun, the lamps and the fire in front
+  // of it (not what is behind it: the door's own fire), sharp or soft by the kind.
+  let sharp = mix(40.0, 3.0, B.x);
+  var env = mix(g.gndCol.rgb * 0.55, g.skyCol.rgb * 1.2, smoothstep(-0.35, 0.4, r.y));
+  env += g.sunCol.rgb * pow(max(dot(r, g.sunDir.xyz), 0.0), sharp) * (1.4 - B.x);
+  for (var k = 0u; k < 12u; k++) {
+    let L = g.lights[k];
+    let dl = L.pos.xyz - wpos;
+    if (dot(dl, n0) < 0.3) { continue; }
+    let a = clamp(1.0 - dot(dl, dl) / (L.pos.w * L.pos.w * 2.2), 0.0, 1.0);
+    env += L.col.rgb * a * a * (0.12 + pow(max(dot(r, normalize(dl)), 0.0), sharp));
+  }
+  // The robot or the fox standing close before it, lit by the sky and the fire, as the pools show them.
+  for (var w = 0; w < 2; w++) {
+    let W = g.walk[w];
+    let rr = select(r, vec3f(1e-4), abs(r) < vec3f(1e-4));
+    let lo = (vec3f(W.x - W.z, ${f(FLOOR)}, W.y - W.z) - wpos) / rr;
+    let hi = (vec3f(W.x + W.z, W.w, W.y + W.z) - wpos) / rr;
+    let t0 = max(max(min(lo.x, hi.x), min(lo.y, hi.y)), min(lo.z, hi.z));
+    let t1 = min(min(max(lo.x, hi.x), max(lo.y, hi.y)), max(lo.z, hi.z));
+    if (t1 > max(t0, 0.0) && t0 < 2.4) {
+      let p = wpos + r * max(t0, 0.0);
+      let F = g.lights[0];
+      let d0 = F.pos.xyz - p;
+      let a0 = clamp(1.0 - dot(d0, d0) / (F.pos.w * F.pos.w), 0.0, 1.0);
+      let body = select(toLinear(vec3f(0.8, 0.45, 0.22)), toLinear(vec3f(0.86, 0.84, 0.76)), w == 0);
+      env = mix(env, body * (g.skyCol.rgb * 0.8 + g.sunCol.rgb * 0.45 + F.col.rgb * a0 * a0), 0.85 * (1.0 - smoothstep(1.2, 2.4, t0)));
+    }
+  }
+  // What is behind it is set back: tinted (toward the frame most, where the glass is seen through its thickness),
+  // darker at the frame, and cut by the frame's shadow on the side the eye looks past (up and right).
+  var keep = mix(vec3f(1.0), A.xyz, 0.45 + 0.55 * edge * edge) * (1.0 - 0.3 * smoothstep(0.7, 1.0, edge)) * (1.0 - fres);
+  keep *= 1.0 - 0.75 * B.w * smoothstep(0.8, 0.97, length(q + vec2f(0.09, 0.08)));
+  var add = env * fres;
+  // The highlight: a fixed shape, not a reflection of anything in particular, so it stays put while what is behind
+  // flickers. Brighter at a grazing look.
+  var hl = 0.0;
+  if (shape < 0.5) {
+    // Two streaks across a flat pane, up and to the left of its middle: a broad one and a thin one, steep on the
+    // picture (the pane's x is foreshortened and runs down to the right there).
+    let d = q.x * 0.874 - q.y * 0.486;
+    let along = q.x * 0.486 + q.y * 0.874;
+    hl = (step(abs(d + 0.46), 0.05) * step(abs(along - 0.05), 0.5) + step(abs(d + 0.27), 0.018) * step(abs(along + 0.05), 0.38)) * step(edge, 0.9);
+  } else if (shape < 1.5) {
+    // A domed cover: a crisp dot up and to the left, and an arc low on the right inside the rim.
+    let rho = length(q);
+    let dotS = step(length(q - vec2f(-0.36, 0.4)), 0.13 + 0.08 * B.x);
+    let arc = step(0.66, rho) * step(rho, 0.8) * step(0.5, (q.x * 0.6 - q.y * 0.8) / max(rho, 1e-3));
+    hl = max(dotS, 0.4 * arc);
+  } else if (shape < 2.5) {
+    // Frosted or dusty: a soft sheen where it turns up toward the sky and the eye.
+    hl = 0.35 * smoothstep(0.35, 0.95, dot(n, normalize(E + vec3f(0.0, 1.0, 0.0))));
+  } else {
+    // Curved glass: one spot, where it turns to the eye (a little to the left), on its upper part.
+    let hn = normalize(vec2f(n.x, n.z) + vec2f(1e-5));
+    let he = normalize(vec2f(E.x, E.z) + vec2f(0.25 * E.z, -0.25 * E.x));
+    hl = step(0.985, dot(hn, he)) * step(0.15, n.y);
+  }
+  // What glass collects. In a frame: soot, thickest where the top meets the frame, a brown film (the fire behind it
+  // shows through it dull and brown, the sky lies faint on it). Loose (the dead hardware): fine pale dust all over.
+  // Either dulls what is behind it and what it reflects, and the highlight goes under it.
+  let P = vec2f(dot(wpos, tx), wpos.y);
+  let gn = vnoise(P * 9.0) * 0.65 + vnoise(P * 23.0 + 5.0) * 0.35;
+  let framed = step(0.001, edge);
+  let corner = smoothstep(0.5, 0.95, edge) * smoothstep(-0.15, 0.6, q.y);
+  let soot = framed * B.z * clamp(corner * 2.0, 0.0, 1.0) * smoothstep(0.25, 0.6, gn);
+  let dust = (1.0 - framed) * B.z * (0.35 + 0.4 * smoothstep(0.3, 0.8, vnoise(P * 31.0) * 0.6 + vnoise(P * 70.0 + 3.0) * 0.4));
+  keep *= (1.0 - 0.8 * soot) * (1.0 - 0.35 * dust);
+  add = add * (1.0 - 0.6 * max(soot, dust)) + (g.lights[0].col.rgb * 0.05 + g.skyCol.rgb * 0.08) * soot + (g.skyCol.rgb * 0.12 + g.sunCol.rgb * 0.03) * dust + g.skyCol.rgb * 0.035 * B.z * framed * smoothstep(0.4, 0.8, gn);
+  let soot2 = max(soot, dust);
+  hl *= (1.0 - soot2) * (refl / 0.15) * (0.55 + 0.45 * pow(1.0 - c, 1.5));
+  // (Pale whatever it lies over: the sky's colour, the sun's, and a little of what it reflects.)
+  add += (g.skyCol.rgb * 1.3 + g.sunCol.rgb * 0.35 + env * 0.4 + vec3f(0.04)) * hl * 0.5;
+  // A pale rim where the glass meets its frame, lit by the sky and by what shines through its thickness.
+  if (B.w > 0.0) {
+    let rim = step(0.9, edge) * step(edge, 0.975) * (0.4 + 0.6 * step(0.0, q.y - q.x));
+    add += (env * 0.45 + behind * 0.3 + vec3f(0.02)) * rim * (refl / 0.15);
+  }
+  // Rain: beads on the outside, each dark round its edge with a bright point on its low side (it gathers the light
+  // behind the glass, and the sky); in falling rain some run, a bright head and a trail that catches the light.
+  let wet = g.wx.y;
+  if (wet > 0.01) {
+    // (Scattered, not on a grid: one cell in two or fewer holds one, anywhere in it, most small, a few large.)
+    let cs = 0.045;
+    let cell = floor(P / cs);
+    let hs = hash21(cell + 2.2);
+    let ctr = (cell + 0.15 + 0.7 * vec2f(hash21(cell + 4.1), hash21(cell + 8.7))) * cs;
+    let rb = max(mpp * (0.7 + 1.4 * hs * hs), 0.003 + 0.009 * hs * hs * hs);
+    // (Fewer the smaller they come out on the picture: a bead is never less than a pixel, and a far pane of
+    // one-pixel beads is glitter.)
+    let on = step(hash21(cell + 17.3), 0.5 * wet * clamp(0.007 / mpp, 0.25, 1.0)) * step(length(P - ctr), rb);
+    let low = step(length(P - ctr + vec2f(0.0, rb * 0.4)), rb * 0.55);
+    keep *= 1.0 - 0.3 * on;
+    add += (behind * 0.8 + env * 0.6 + vec3f(0.03)) * on * low;
+    if (runs && g.wx.x > 0.004) {
+      let lane = floor(P.x / 0.04);
+      let hc = hash11(lane * 3.7 + 1.0);
+      let lx = (lane + 0.2 + 0.6 * hc) * 0.04;
+      let gap = 0.8 + 1.4 * hash11(lane * 7.9);
+      let u = fract((P.y + t * (0.15 + 0.35 * hash11(lane * 5.1))) / gap + hc * 7.0);
+      let run = step(hash11(lane * 9.3 + 2.0), 0.6 * wet) * step(abs(P.x - lx), mpp * 0.55);
+      let head = step(u * gap, mpp * 2.0);
+      let trail = 1.0 - smoothstep(0.0, 0.3, u);
+      keep *= 1.0 - 0.3 * run * head;
+      add += (behind * 0.5 + env * 0.4 + vec3f(0.02)) * run * max(head, 0.35 * trail);
+    }
+  }
+  var o: GlassHit;
+  o.keep = keep;
+  o.add = add;
+  o.hl = hl;
+  return o;
 }
 
 @fragment fn solidF(i: SOut, @builtin(front_facing) front: bool) -> FOut {
@@ -1080,6 +1289,16 @@ fn smear(d0: f32, h0: f32, arc: f32, period: f32) -> f32 {
       alb *= mix(0.5, 1.0, smoothstep(0.0, 0.22, -md));
     }
   }
+  // Glass over whatever this is (glassAt): over its lit colour, its glow and what is painted on it alike. (Water runs
+  // down the door and MAT.glass here; the rest already has it from the rain on upright things.)
+  let gat = glassHere(mat, i.aux.z, i.wpos, i.uv);
+  if (gat.kind >= 0) {
+    let gl = glassAt(gat, i.wpos, n, mix(emit, toLinear(paint.rgb), paint.a), mat == 16u || gat.kind == ${GLASS.door});
+    alb *= gl.keep;
+    emit = emit * gl.keep + gl.add;
+    if (paint.a > 0.0) { paint = vec4f(pow(clamp(toLinear(paint.rgb) * gl.keep + gl.add, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2)), paint.a); }
+    heat = max(heat, 0.3 * gl.hl);
+  }
   // Water takes little of the light that falls on it: what it shows is what it mirrors.
   let c = lightOn(alb, n, i.wpos, bake, wrap) + emit;
   var o: FOut;
@@ -1145,157 +1364,233 @@ struct COut {
   @location(0) uv: vec2f,
   @location(1) @interpolate(flat) k: vec4f,
   @location(2) @interpolate(flat) col: vec4f,
+  @location(3) wp: vec3f,
+  @location(4) dep: f32,
 };
-@vertex fn cardV(v: CIn) -> COut {
-  var o: COut;
-  let lit = litCard(u32(v.i1.z));
-  var size = v.i0.w;
-  var pos = v.i0.xyz;
+struct CFOut { @location(0) col: vec4f, @location(1) mark: vec4f, @builtin(frag_depth) depth: f32 };
+// Where a card is and how it is drawn, kind by kind: cardV draws it, and the checks' probes ask it
+// (client/lib/hero/probe.ts), so a check asserts what is drawn.
+struct Carried {
+  pos: vec3f,
+  size: f32,
+  prog: f32,
+  lit: f32,
+  flap: f32,
+  flat: f32,
+  // The card's long axis across the picture, and its width over its length (a wind line lies along the flow).
+  axis: vec2f,
+  thin: f32,
+  // A wind line: the run of it in the world for each unit of its length across the picture.
+  seg: vec3f,
+};
+fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
+  var c: Carried;
+  let lit = litCard(u32(i1.z));
+  var size = i0.w;
+  var pos = i0.xyz;
   let t = g.sunDir.w;
-  var prog = v.i1.y;
-  if (v.i1.x < 0.5) { size *= lit; }
-  if (v.i1.x > 0.5 && v.i1.x < 1.5) {
+  var prog = i1.y;
+  var flap = 1.0;
+  var flat = 0.0;
+  var axis = vec2f(1.0, 0.0);
+  var thin = 1.0;
+  var seg = vec3f(0.0);
+  // What the air carries goes round what stands (carry) and never into it (keepOut). How far keepOut had to move it:
+  // one that began well inside something is not drawn.
+  var moved = 0.0;
+  if (i1.x < 0.5) { size *= lit; }
+  if (i1.x > 0.5 && i1.x < 1.5) {
     // A spark or firefly: wanders, and winks.
-    let a = t * 0.6 + v.i1.y * 40.0;
-    pos += vec3f(sin(a * 1.3), sin(a * 0.9 + 1.0) * 0.6, cos(a * 1.1)) * 0.25 * v.i2.w;
+    let a = t * 0.6 + i1.y * 40.0;
+    pos += vec3f(sin(a * 1.3), sin(a * 0.9 + 1.0) * 0.6, cos(a * 1.1)) * 0.25 * i2.w;
     // (A gust shoves the motes and the fireflies downwind together, and they drift back in the lull.)
-    pos += vec3f(g.wind.x, 0.06, g.wind.y) * 0.5 * gustCrown(pos) * min(g.wind.z, 1.8);
-    size *= (0.55 + 0.45 * sin(t * 2.3 + v.i1.y * 17.0)) * max(lit, v.i1.w);
+    let shove = 0.5 * gustCrown(pos) * min(g.wind.z, 1.8);
+    pos = carry(pos, shove) + vec3f(0.0, 0.06 * shove, 0.0);
+    let ko = keepOut(pos);
+    pos = ko.xyz;
+    moved = ko.w;
+    size *= (0.55 + 0.45 * sin(t * 2.3 + i1.y * 17.0)) * max(lit, i1.w);
   }
-  if (v.i1.x > 1.5 && v.i1.x < 2.5) {
+  if (i1.x > 1.5 && i1.x < 2.5) {
     // Steam: rises and widens over its life, again and again.
     // With i1.w set it is smoke: it climbs that many times higher, leans with the wind, and needs its fire.
     // Each puff goes as hard as the gust was when it left the stack, so a gust tears the column over sideways and
     // the kink climbs it; in the lull the smoke stands up again.
-    let u = fract(t * 0.22 + v.i1.y);
-    let blown = 0.6 + gustWide(v.i0.xyz, u / 0.22, 0.07) * min(g.wind.z, 1.8);
-    let rise = (0.9 + v.i1.w * 0.9) * (1.0 - 0.3 * min(blown - 0.6, 1.0) * step(0.5, v.i1.w));
-    pos += vec3f(sin(u * 5.0 + v.i1.y * 9.0) * 0.08 + g.wind.x * u * (0.3 + u) * v.i1.w * 0.5 * blown, u * rise, g.wind.y * u * (0.3 + u) * v.i1.w * 0.5 * blown);
-    size *= (0.5 + u) * sin(u * 3.14159) * select(1.0, clamp(lit, 0.0, 1.0), v.i1.w > 0.5);
+    let u = fract(t * 0.22 + i1.y);
+    let blown = 0.6 + gustWide(i0.xyz, u / 0.22, 0.07) * min(g.wind.z, 1.8);
+    let rise = (0.9 + i1.w * 0.9) * (1.0 - 0.3 * min(blown - 0.6, 1.0) * step(0.5, i1.w));
+    let half = vec3f(0.0, 0.5 * u * rise, 0.0);
+    pos = carry(pos + half, u * (0.3 + u) * i1.w * 0.5 * blown) + half + vec3f(sin(u * 5.0 + i1.y * 9.0) * 0.08, 0.0, 0.0);
+    let ko = keepOut(pos);
+    pos = ko.xyz;
+    moved = ko.w;
+    size *= (0.5 + u) * sin(u * 3.14159) * select(1.0, clamp(lit, 0.0, 1.0), i1.w > 0.5);
   }
-  if (v.i1.x > 2.5 && v.i1.x < 3.5) {
+  if (i1.x > 2.5 && i1.x < 3.5) {
     // An ember: rises from its fire and dies, only while that fire burns.
     // Thrown up and out, slowed, carried off by the wind, and gone dark before it lands.
-    let life = 1.6 + 1.4 * hash11(v.i1.y * 3.0);
-    let u = fract(t / life + v.i1.y * 7.0);
-    let a = v.i1.y * 50.0 + floor(t / life + v.i1.y * 7.0) * 2.4;
+    let life = 1.6 + 1.4 * hash11(i1.y * 3.0);
+    let u = fract(t / life + i1.y * 7.0);
+    let a = i1.y * 50.0 + floor(t / life + i1.y * 7.0) * 2.4;
     let s = u * life;
     let out = 0.25 + 0.6 * hash11(a);
     // (One thrown out in a gust streams off low and far downwind: how hard the gust was as it left.)
-    let tore = gustWide(v.i0.xyz, s, 0.07) * min(g.wind.z, 1.8);
-    let carry = 0.25 + 0.6 * tore;
-    pos += vec3f(sin(a) * out * s * (1.0 - 0.4 * tore) + g.wind.x * s * (0.6 * tore + 0.6 * s) * carry, ((1.9 + 1.2 * hash11(a + 1.0)) * s - 0.75 * s * s) * (1.0 - 0.45 * min(tore, 1.0)), cos(a) * out * s * (1.0 - 0.4 * tore) + g.wind.y * s * (0.6 * tore + 0.6 * s) * carry);
+    let tore = gustWide(i0.xyz, s, 0.07) * min(g.wind.z, 1.8);
+    let reach = 0.25 + 0.6 * tore;
+    let half = vec3f(0.0, 0.5 * ((1.9 + 1.2 * hash11(a + 1.0)) * s - 0.75 * s * s) * (1.0 - 0.45 * min(tore, 1.0)), 0.0);
+    let thrown = vec3f(sin(a), 0.0, cos(a)) * out * s * (1.0 - 0.4 * tore);
+    pos = carry(pos + thrown + half, s * (0.6 * tore + 0.6 * s) * reach) + half;
+    let ko = keepOut(pos);
+    pos = ko.xyz;
+    moved = ko.w;
     size *= lit * (1.0 - u * u) * step(0.02, u) * (0.8 + 0.2 * sin(t * 7.0 + a));
     // (How far through its life: it cools as it goes, cardF.)
     prog = u;
   }
-  var flap = 1.0;
-  var flat = 0.0;
-  // The card's long axis across the picture (a wind line lies along the wind), and its width over its length.
-  var axis = vec2f(1.0, 0.0);
-  var thin = 1.0;
-  if (v.i1.x > 10.5) {
+  if (i1.x > 10.5) {
     // Dust off the dry path as a front crosses it: a few grains skitter up and downwind, low, and settle; none once
     // the path is wet.
     let fr = frontAt(pos);
-    let sn = fr.x - 0.3 * hash11(v.i1.y * 7.0);
-    let take = step(hash11(fr.y * 1.7 + v.i1.y * 13.0), clamp((g.wind.z - 0.45) * 0.9, 0.0, 0.9));
+    let sn = fr.x - 0.3 * hash11(i1.y * 7.0);
+    let take = step(hash11(fr.y * 1.7 + i1.y * 13.0), clamp((g.wind.z - 0.45) * 0.9, 0.0, 0.9));
     let on = take * step(0.0, sn) * step(sn, 1.4) * (1.0 - smoothstep(0.08, 0.35, g.wx.y));
-    let hop = 0.3 * (0.4 + hash11(v.i1.y * 5.0)) * sin(clamp(sn / 1.4, 0.0, 1.0) * 3.14159);
-    pos += vec3f(g.wind.x, 0.0, g.wind.y) * sn * (1.6 + 0.9 * hash11(v.i1.y * 3.0)) + vec3f(0.12 * sin(sn * 5.0 + v.i1.y * 9.0), hop, 0.12 * cos(sn * 4.0 + v.i1.y * 7.0));
+    let hop = 0.3 * (0.4 + hash11(i1.y * 5.0)) * sin(clamp(sn / 1.4, 0.0, 1.0) * 3.14159);
+    pos = carry(pos, clamp(sn, 0.0, 1.4) * (1.6 + 0.9 * hash11(i1.y * 3.0))) + vec3f(0.12 * sin(sn * 5.0 + i1.y * 9.0), hop, 0.12 * cos(sn * 4.0 + i1.y * 7.0));
+    let ko = keepOut(pos);
+    pos = ko.xyz;
+    moved = ko.w;
     size *= on * (1.0 - sn / 1.4);
-  } else if (v.i1.x > 9.5) {
+  } else if (i1.x > 9.5) {
     // A wind line: the way an illustrator draws wind, a stroke that rides a gust front across the clearing. It draws
     // itself on, curls at its head, and its tail follows it off. A few to a front, more in a harder wind, none in a
-    // calm or in fog; never in the water's mirror (it is a mark on the picture, not a thing in the air).
+    // calm or in fog; never in the water's mirror (it is a mark on the picture, not a thing in the air). It rides the
+    // air round what stands and lies along the flow where it is.
     let fr = frontAt(pos);
-    let take = step(hash11(fr.y * 2.3 + v.i1.y * 17.0), clamp((g.wind.z - 0.62) * 1.1, 0.0, 0.6));
+    let take = step(hash11(fr.y * 2.3 + i1.y * 17.0), clamp((g.wind.z - 0.62) * 1.1, 0.0, 0.6));
     prog = fr.x / 1.8;
-    pos += vec3f(g.wind.x, 0.05, g.wind.y) * fr.x * ${f(GUST.speed)};
+    let run = min(fr.x, 1.8) * ${f(GUST.speed)};
+    pos = carry(pos, run) + vec3f(0.0, 0.05 * run, 0.0);
+    let ko = keepOut(pos);
+    pos = ko.xyz;
+    moved = ko.w;
     size *= take * step(prog, 1.0) * step(g.fire.w, 0.5);
-    let sd = vec2f(dot(vec3f(g.wind.x, 0.0, g.wind.y), g.camRight.xyz), dot(vec3f(g.wind.x, 0.0, g.wind.y), g.camUp.xyz));
+    let fl = airAt(pos) + g.wind.xy * 0.05;
+    let v3 = normalize(vec3f(fl.x, 0.0, fl.y));
+    let sd = vec2f(dot(v3, g.camRight.xyz), dot(v3, g.camUp.xyz));
     axis = normalize(sd + vec2f(0.0001, 0.0));
+    seg = v3 / max(length(sd), 0.35);
     thin = 0.4;
-  } else if (v.i1.x > 8.5) {
+  } else if (i1.x > 8.5) {
     // A petal (or a leaf) knocked down by the rain: it comes down as the fallen count passes its number, then lies
     // where it fell, stuck to the wet stone. On standing water it floats: it drifts with the wind and circles slowly.
-    let mine = hash11(v.i1.y * 4.1);
+    let mine = hash11(i1.y * 4.1);
     let down = clamp((lit - mine) / 0.03, 0.0, 1.0);
     let fl = smoothstep(0.0, 0.03, poolDeep(pos.xz));
-    let a = t * 0.33 + v.i1.y * 40.0;
-    pos += vec3f(cos(a), 0.0, sin(a)) * 0.07 * fl + vec3f(g.wind.x, 0.0, g.wind.y) * 0.06 * sin(t * 0.21 + v.i1.y * 9.0) * fl;
-    pos += vec3f(sin(down * 9.0 + v.i1.y * 20.0) * 0.25, 1.6, cos(down * 7.0 + v.i1.y * 13.0) * 0.25) * (1.0 - down) * (1.0 - down);
+    let a = t * 0.33 + i1.y * 40.0;
+    pos += vec3f(cos(a), 0.0, sin(a)) * 0.07 * fl + vec3f(g.wind.x, 0.0, g.wind.y) * 0.06 * sin(t * 0.21 + i1.y * 9.0) * fl;
+    pos += vec3f(sin(down * 9.0 + i1.y * 20.0) * 0.25, 1.6, cos(down * 7.0 + i1.y * 13.0) * 0.25) * (1.0 - down) * (1.0 - down);
+    // (On its way down it comes to rest on what it meets; where it lies was chosen clear of everything.)
+    if (down < 1.0) { pos = keepOut(pos).xyz; }
     size *= step(0.001, down);
     flat = 1.0;
-    prog = v.i1.y * 40.0 + t * 0.2 * fl;
-  } else if (v.i1.x > 6.5) {
+    prog = i1.y * 40.0 + t * 0.2 * fl;
+  } else if (i1.x > 6.5) {
     // A drip (7) and the splash where it lands (8). A drip hangs, lets go, falls i1.w metres and is gone. One let
     // go by a leaf (i2.w 1 and up: 1 plus how open the leaf is) goes when that leaf dumps its water, on the leaf's
     // own clock; one off an edge gathers and goes on its own.
     var since = 0.0;
     var on = lit;
-    if (v.i2.w > 0.5) {
-      let ld = leafLoad(v.i1.y, v.i2.w - 1.0);
+    if (i2.w > 0.5) {
+      let ld = leafLoad(i1.y, i2.w - 1.0);
       since = ld.z;
       on = ld.w;
     } else {
-      let u = fract(t * (0.35 + 0.3 * hash11(v.i1.y * 5.0)) + v.i1.y * 9.0);
+      let u = fract(t * (0.35 + 0.3 * hash11(i1.y * 5.0)) + i1.y * 9.0);
       since = (u - 0.45) * 1.6;
       on = lit * smoothstep(0.0, 0.4, u);
     }
     let fall = 4.9 * max(since, 0.0) * max(since, 0.0);
-    if (v.i1.x > 7.5) {
-      prog = (since - sqrt(v.i1.w / 4.9)) / 0.32;
+    if (i1.x > 7.5) {
+      prog = (since - sqrt(i1.w / 4.9)) / 0.32;
       size *= on * step(0.0, prog) * step(prog, 1.0);
     } else {
-      pos.y -= min(fall, v.i1.w);
-      size *= on * step(fall, v.i1.w);
+      pos.y -= min(fall, i1.w);
+      size *= on * step(fall, i1.w);
       flap = 0.5;
     }
-  } else if (v.i1.x > 5.5) {
+  } else if (i1.x > 5.5) {
     // A leaf torn loose when a gust front reaches its branch: it rides the wind down and is gone. A seed (i2.w under
     // 1, light) is lifted instead and carried off high. Not every front takes every one: a harder wind takes more.
     let fr = frontAt(pos);
-    let s = fr.x - 1.1 * hash11(v.i1.y * 5.3);
-    let take = step(hash11(fr.y * 1.9 + v.i1.y * 23.0), clamp(g.wind.z * 0.75, 0.0, 1.0));
+    let s = fr.x - 1.1 * hash11(i1.y * 5.3);
+    let take = step(hash11(fr.y * 1.9 + i1.y * 23.0), clamp(g.wind.z * 0.75, 0.0, 1.0));
     let go = step(s, 3.2) * step(0.05, s) * take;
-    let k = clamp(v.i2.w, 0.0, 1.0);
+    let k = clamp(i2.w, 0.0, 1.0);
     let drop = (-0.5 * s * s - 0.3 * s) * k + (0.45 * s - 0.06 * s * s) * (1.0 - k);
-    pos += vec3f(g.wind.x * s * 2.4 + sin(s * 5.0 + v.i1.y * 20.0) * 0.25, drop + 0.2 * sin(s * 7.0 + v.i1.y * 9.0), g.wind.y * s * 2.4 + cos(s * 4.0 + v.i1.y * 13.0) * 0.25);
-    flap = 0.3 + 0.7 * abs(sin(s * 9.0 + v.i1.y * 31.0));
+    let half = vec3f(0.0, 0.5 * drop, 0.0);
+    pos = carry(pos + half, clamp(s, 0.0, 3.2) * 2.4) + half + vec3f(sin(s * 5.0 + i1.y * 20.0) * 0.25, 0.2 * sin(s * 7.0 + i1.y * 9.0), cos(s * 4.0 + i1.y * 13.0) * 0.25);
+    let ko = keepOut(pos);
+    pos = ko.xyz;
+    moved = ko.w;
+    flap = 0.3 + 0.7 * abs(sin(s * 9.0 + i1.y * 31.0));
     size *= go * (1.0 - s / 3.2);
-  } else if (v.i1.x > 4.5) {
-    // A butterfly: loops about its place, wings beating.
-    let a = t * 0.5 + v.i1.y * 40.0;
-    pos += vec3f(sin(a * 1.3) * 1.3 + sin(a * 3.1) * 0.3, sin(a * 2.3) * 0.35 + 0.1 * sin(t * 6.0 + v.i1.y * 9.0), cos(a * 0.9) * 1.1 + cos(a * 2.7) * 0.3) * v.i2.w;
-    flap = 0.25 + 0.75 * abs(sin(t * 11.0 + v.i1.y * 31.0));
-    size *= max(lit, v.i1.w);
+  } else if (i1.x > 4.5) {
+    // A butterfly: loops about its place, wings beating; round what stands, never into it.
+    let a = t * 0.5 + i1.y * 40.0;
+    pos += vec3f(sin(a * 1.3) * 1.3 + sin(a * 3.1) * 0.3, sin(a * 2.3) * 0.35 + 0.1 * sin(t * 6.0 + i1.y * 9.0), cos(a * 0.9) * 1.1 + cos(a * 2.7) * 0.3) * i2.w;
+    pos = keepOut(pos).xyz;
+    flap = 0.25 + 0.75 * abs(sin(t * 11.0 + i1.y * 31.0));
+    size *= max(lit, i1.w);
   }
+  size *= 1.0 - smoothstep(0.15, 0.4, moved);
+  // (Nothing that flies or falls crosses the quiet side.)
+  if (flat < 0.5 && quietAt(pos) > 0.5) { size = 0.0; }
+  c.pos = pos;
+  c.size = size;
+  c.prog = prog;
+  c.lit = lit;
+  c.flap = flap;
+  c.flat = flat;
+  c.axis = axis;
+  c.thin = thin;
+  c.seg = seg;
+  return c;
+}
+@vertex fn cardV(v: CIn) -> COut {
+  var o: COut;
+  let c = carried(v.i0, v.i1, v.i2);
+  let pos = c.pos;
+  let size = c.size;
   // A card faces the eye. In the mirror image the eye is the one under the water looking up: the card faces that
   // one, and so comes out upside down, as a mirrored flame should.
   var upv = g.camUp.xyz;
   var fw = g.camFwd.xyz;
   if (g.fire.w > 0.5) { upv = vec3f(-upv.x, upv.y, -upv.z); fw = vec3f(fw.x, -fw.y, fw.z); }
-  var w = pos + g.camRight.xyz * v.corner.x * size * flap + upv * (v.corner.y + select(0.0, 0.86, v.i1.x < 0.5)) * size;
-  if (thin < 0.99) {
-    // (Laid along the wind across the picture, its curl on the upper side.)
-    let across = select(vec2f(axis.y, -axis.x), vec2f(-axis.y, axis.x), axis.x >= 0.0);
-    let c = axis * v.corner.x + across * v.corner.y * thin;
-    w = pos + (g.camRight.xyz * c.x + upv * c.y) * size;
+  var w = pos + g.camRight.xyz * v.corner.x * size * c.flap + upv * (v.corner.y + select(0.0, 0.86, v.i1.x < 0.5)) * size;
+  // Where the fragment is in the world: the card's own plane, but a wind line's point on its run through the air
+  // (its depth along it; cardF leaves out what is inside a solid).
+  var wp = w;
+  if (c.thin < 0.99) {
+    // (Laid along the flow across the picture, its curl on the upper side.)
+    let across = select(vec2f(c.axis.y, -c.axis.x), vec2f(-c.axis.y, c.axis.x), c.axis.x >= 0.0);
+    let q = c.axis * v.corner.x + across * v.corner.y * c.thin;
+    w = pos + (g.camRight.xyz * q.x + upv * q.y) * size;
+    wp = pos + c.seg * v.corner.x * size;
   }
-  if (flat > 0.5) {
+  if (c.flat > 0.5) {
     // (Lying on the ground, turned its own way.)
-    let ca = cos(prog); let sa = sin(prog);
+    let ca = cos(c.prog); let sa = sin(c.prog);
     w = pos + (vec3f(ca, 0.0, sa) * v.corner.x + vec3f(-sa, 0.0, ca) * v.corner.y * 0.62) * size;
+    wp = w;
   }
   o.clip = clipOf(w - fw * select(0.0, 0.25, v.i1.x < 0.5));
-  // (Nothing that flies or falls crosses the quiet side.)
-  if (flat < 0.5 && quietAt(pos) > 0.5) { o.clip = vec4f(2.0, 2.0, 2.0, 1.0); }
+  o.wp = wp;
+  o.dep = select(o.clip.z / o.clip.w, clipOf(wp).z, c.thin < 0.99);
   o.uv = v.corner;
   // (A splash carries how far through it is, and whether it is on water: slot 20.)
-  o.k = vec4f(v.i1.x, prog, lit, select(select(v.i1.w, f32(u32(v.i1.z) == 20u), v.i1.x > 7.5), v.i1.w + 10.0 * v.i2.w, v.i1.x < 0.5));
+  o.k = vec4f(v.i1.x, c.prog, c.lit, select(select(v.i1.w, f32(u32(v.i1.z) == 20u), v.i1.x > 7.5), v.i1.w + 10.0 * v.i2.w, v.i1.x < 0.5));
   // (A wind line carries its own shape's number and its size, to draw its stroke an art pixel wide.)
-  if (thin < 0.99) { o.k = vec4f(v.i1.x, prog, hash11(v.i1.y * 3.1), size); }
+  if (c.thin < 0.99) { o.k = vec4f(v.i1.x, c.prog, hash11(v.i1.y * 3.1), size); }
   o.col = v.i2;
   return o;
 }
@@ -1348,7 +1643,14 @@ fn flame(uv: vec2f, phase: f32, big: f32) -> f32 {
   return d;
 }
 
-@fragment fn cardF(i: COut) -> FOut {
+// A card drawn at its own depth: a wind line's each point at its place along its run through the air, and nothing of
+// it where that point is inside a solid (so it goes behind what it passes behind, and never shows through).
+@fragment fn cardF(i: COut) -> CFOut {
+  if (i.k.x > 9.5 && i.k.x < 10.5 && insideAir(i.wp, 0.0)) { discard; }
+  let s = cardShade(i);
+  return CFOut(s.col, s.mark, i.dep);
+}
+fn cardShade(i: COut) -> FOut {
   var o: FOut;
   let kind = i.k.x;
   let t = g.sunDir.w;
@@ -1762,10 +2064,8 @@ fn heldBy(wp: vec3f, soft: bool, d: f32) -> bool {
       let yy = yyRef + dl * tanP;
       let pxz = wp.xz + eyeH * de;
       if (roofAt(pxz) > yy + ${f(FLOOR)}) { continue; }
-      let h = hash11(col * 1.37 + fk * 11.0);
-      let gap = d.len * (9.0 + 8.0 * h);
-      let fall = (yy + d.speed * t) / gap + h * 17.0;
-      if (fract(fall) * gap >= d.len || hash11(floor(fall) * 3.1 + col * 0.71 + fk) >= d.dens) { continue; }
+      let fa = fallAt(k, col, yy, d);
+      if (fa.ph >= d.len || !dropFalls(k, col, fa.n, d)) { continue; }
       let here = 0.55 + 0.45 * d.size;
       if (here > a) { a = here; at = vec3f(pxz.x, yy + ${f(FLOOR)}, pxz.y); }
     }
