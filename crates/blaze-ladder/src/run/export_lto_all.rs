@@ -62,7 +62,7 @@ use blaze_tier::record::{
     MAGIC as BZCODE10_MAGIC, RelocKind, declare as declare_bzcode10, encode as encode_bzcode10,
     read as read_bzcode10, seal_x86_64,
 };
-use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet, Tier as TierTrait, TierError};
+use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet, Tier as TierTrait};
 use blaze_typeck::ItemKey;
 
 use super::{
@@ -78,7 +78,8 @@ use super::{
 };
 use crate::body_ids::{Grant, Walk};
 use crate::code_records::{
-    Callee, CodeRecordError, InstanceNames, Routed, emit_code_record_for_machine_with_profile_and_abi,
+    Callee, CodeRecordError, DirectIselAttempt, InstanceNames, Routed,
+    emit_code_record_for_machine_with_profile_and_abi_tracked, tier_err_to_code_record,
 };
 use crate::front2::builtins_shim::{BoundRef, Routines};
 use crate::run::make_one::func_needs_soft_float;
@@ -87,10 +88,9 @@ use crate::symbols::{static_symbol, tls_symbol};
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25).
-/// Bumped to v10 after routing unprofiled loops to `EmitProfile::MidOpt`, dropping loop-free
-/// `#[inline(always)]`/large-stack/1-hop-SCC promotion, skipping `simplify_linear` on slot-free
-/// zero-inline `ColdFast` bodies, and adding pre-emit `BLZLIR02` content-hash dedup.
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 10";
+/// Bumped to v11 after wiring `DirectFastIselSink` (Unlock #3 Phase 2) for cold AArch64
+/// `EmitProfile::Fast` bodies.
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 11";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -432,43 +432,6 @@ impl TierDeclares for ExportLtoDeclares<'_, '_, '_> {
                 Some(TierDeclare { kind: TierDeclaredKind::ThreadLocal, item, name: &[] })
             }
             Space::Outside | Space::WeakOutside => None,
-        }
-    }
-}
-
-fn tier_err_to_code_record(err: TierError) -> CodeRecordError {
-    match err {
-        TierError::NoName { of, .. } => CodeRecordError::Emit(RecordEmitError::NoSymbol { of }),
-        TierError::TooLarge { what, .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what }))
-        }
-        TierError::Refused { what, .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record { why: what }))
-        }
-        TierError::Machine { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "target machine not supported by optimizer tier",
-            }))
-        }
-        TierError::Table { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer tier table error",
-            }))
-        }
-        TierError::Record { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer tier produced invalid bzcode10 record",
-            }))
-        }
-        TierError::Pass { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer mid-end pass failed",
-            }))
-        }
-        TierError::PassBrokeVerify { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer mid-end pass broke LIR verification",
-            }))
         }
     }
 }
@@ -4350,6 +4313,7 @@ struct SurvivingEmitOut {
     symbol: Symbol,
     is_toolchain: bool,
     emit_profile: EmitProfile,
+    direct_isel: Option<DirectIselAttempt>,
     lto_key: Option<[u8; 32]>,
     inlined_bodies: usize,
     heat: BodyHeat,
@@ -4476,7 +4440,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             for &item in ib.tls.iter() {
                 tls_by_sym.entry(tls_symbol(item)).or_insert(item);
             }
-            let (record_tmp, called_declared, clobbers) = if machine.arch == Arch::X86_64 {
+            let (record_tmp, called_declared, clobbers, direct_isel) = if machine.arch == Arch::X86_64 {
                 let tier = match inp.emit_profile {
                     EmitProfile::Opt => Optimizer::for_export(),
                     EmitProfile::MidOpt => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::mid_opt() },
@@ -4522,7 +4486,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                 })?;
                 let mut encoded: AVec<'_, u8> = Vec::new_in(fn_alloc);
                 encode_bzcode10(&sealed, &mut encoded);
-                (encoded, x64_called, CallClobbers::C_ABI_X64)
+                (encoded, x64_called, CallClobbers::C_ABI_X64, None)
             } else {
                 let abi_opts = OptRecordAbiOpts {
                     machine,
@@ -4533,7 +4497,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                     internal_fast: false,
                     internal_fast_callees: &[],
                 };
-                emit_code_record_for_machine_with_profile_and_abi(
+                emit_code_record_for_machine_with_profile_and_abi_tracked(
                     verified,
                     &names,
                     routines,
@@ -4705,6 +4669,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                 symbol: inp.symbol,
                 is_toolchain: inp.is_toolchain,
                 emit_profile: inp.emit_profile,
+                direct_isel,
                 lto_key: inp.lto_key,
                 inlined_bodies: inp.inlined_bodies,
                 heat,
@@ -4747,6 +4712,7 @@ struct EmittedBatchItem {
     is_toolchain: bool,
     force_emitted: bool,
     emit_profile: EmitProfile,
+    direct_isel: Option<DirectIselAttempt>,
     lto_key: Option<[u8; 32]>,
     inlined_bodies: usize,
     clobbers: CallClobbers,
@@ -5454,7 +5420,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 tls_by_sym.entry(tls_symbol(item)).or_insert(item);
             }
 
-            let (record_tmp, called_declared, clobbers) = if machine.arch == Arch::X86_64 {
+            let (record_tmp, called_declared, clobbers, direct_isel) = if machine.arch == Arch::X86_64 {
                 let tier = match emit_profile {
                     EmitProfile::Opt => Optimizer::for_export(),
                     EmitProfile::MidOpt => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::mid_opt() },
@@ -5504,7 +5470,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 })?;
                 let mut encoded: AVec<'_, u8> = Vec::new_in(fn_alloc);
                 encode_bzcode10(&sealed, &mut encoded);
-                (encoded, x64_called, CallClobbers::C_ABI_X64)
+                (encoded, x64_called, CallClobbers::C_ABI_X64, None)
             } else {
                 let abi_opts = OptRecordAbiOpts {
                     machine,
@@ -5515,7 +5481,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                     internal_fast: fn_abi.internal_fast,
                     internal_fast_callees: internal_fast_callees_buf.as_slice(),
                 };
-                emit_code_record_for_machine_with_profile_and_abi(
+                emit_code_record_for_machine_with_profile_and_abi_tracked(
                     verified,
                     &names,
                     routines,
@@ -5752,6 +5718,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 is_toolchain: orig.is_toolchain,
                 force_emitted: orig.force_emitted,
                 emit_profile,
+                direct_isel,
                 lto_key: orig.lto_key,
                 inlined_bodies: inlined_bodies_count,
                 clobbers,
@@ -6482,6 +6449,15 @@ where
                 EmitProfile::Fast => {
                     times.cold_fast_bodies = times.cold_fast_bodies.saturating_add(1);
                 }
+            }
+            match item.direct_isel {
+                Some(DirectIselAttempt::Hit) => {
+                    times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
+                }
+                Some(DirectIselAttempt::Unsupported) => {
+                    times.direct_isel_unsupported = times.direct_isel_unsupported.saturating_add(1);
+                }
+                None => {}
             }
             *optimized_bodies = optimized_bodies.saturating_add(1);
             *total_inlined = total_inlined.saturating_add(item.inlined_bodies);
@@ -8399,6 +8375,16 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
                         EmitProfile::Fast => {
                             times.cold_fast_bodies = times.cold_fast_bodies.saturating_add(1);
                         }
+                    }
+                    match item.direct_isel {
+                        Some(DirectIselAttempt::Hit) => {
+                            times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
+                        }
+                        Some(DirectIselAttempt::Unsupported) => {
+                            times.direct_isel_unsupported =
+                                times.direct_isel_unsupported.saturating_add(1);
+                        }
+                        None => {}
                     }
                     *optimized_bodies = optimized_bodies.saturating_add(1);
                     *total_inlined = total_inlined.saturating_add(item.inlined_bodies);
@@ -10986,6 +10972,8 @@ mod tests {
         assert_eq!(out_pgo.times.hot_pgo_opt_bodies, 1, "strictly BPG1 PGO-hot body enters EmitProfile::Opt");
         assert_eq!(out_pgo.times.mid_opt_bodies, 1, "unprofiled loop body enters EmitProfile::MidOpt");
         assert_eq!(out_pgo.times.cold_fast_bodies, 4, "loop-free cold bodies stay EmitProfile::Fast");
+        assert_eq!(out_pgo.times.direct_isel_hits, 4, "all 4 loop-free AArch64 cold bodies must hit DirectFastIselSink (Rule 23)");
+        assert_eq!(out_pgo.times.direct_isel_unsupported, 0);
         assert_eq!(out_pgo.times.pre_emit_lir_dedup_folded, 0, "PGO-hot body must never fold with unprofiled body");
         assert!(
             row_inlined(out_pgo.rows.as_slice(), r_hot).unwrap_or(0) >= 1,
@@ -11040,6 +11028,8 @@ mod tests {
         assert_eq!(out_no_pgo.times.mid_opt_bodies, 1, "unprofiled loop caller must emit via MidOpt");
         assert_eq!(out_no_pgo.times.pre_emit_lir_dedup_folded, 1, "identical unprofiled hot_caller & cold_med_caller fold via pre-emit dedup");
         assert_eq!(out_no_pgo.times.cold_fast_bodies, 4, "4 unique ColdFast bodies emit after 1 pre-emit dedup fold");
+        assert_eq!(out_no_pgo.times.direct_isel_hits, 4, "all 4 unique AArch64 ColdFast bodies must hit DirectFastIselSink (Rule 23)");
+        assert_eq!(out_no_pgo.times.direct_isel_unsupported, 0);
         assert!(
             row_inlined(out_no_pgo.rows.as_slice(), r_loop).unwrap_or(0) >= 1,
             "zero-PGO default StaticLoopsOnly loop caller must promote and inline medium_leaf"
@@ -13830,5 +13820,177 @@ mod tests {
             "functions differing in constant, FnAttrs, static, or callee MUST NEVER fold"
         );
         bstd::test::assert_eq!(out_diff.times.emit_misses, 6);
+    }
+
+    #[test]
+    fn direct_isel_live_cold_aot_causal_hits_fallback_and_native_arm64_equivalence() {
+        use blaze_lir::builder::{Param, Variadic};
+        use blaze_lir::func::Conv;
+        use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let machine = arm64_machine();
+
+        // 1. Supported cold AArch64 scalar body (must hit DirectFastIselSink).
+        let build_scalar_cold = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let k9 = b.iconst(Ty::I64, 9);
+            let prod = b.binary(Op::Mul, Flags::NONE, x, k9);
+            let sum = b.binary(Op::Add, Flags::NONE, prod, y);
+            let xored = b.binary(Op::Xor, Flags::NONE, sum, x);
+            b.ret(&[xored]);
+            BuiltLir {
+                func: b.finish().expect("scalar cold func"),
+                funcs: Vec::new_in(a),
+                statics: Vec::new_in(a),
+                c_statics: Vec::new_in(a),
+                vtables: Vec::new_in(a),
+                vtable_data: Vec::new_in(a),
+                tls: Vec::new_in(a),
+                traps: Vec::new_in(a),
+                c_text: Vec::new_in(a),
+            }
+        };
+
+        // 2. Unsupported cold AArch64 `i128` body (must record `direct_isel_unsupported == 1`
+        //    and cleanly fall through to `misel_fast` with zero errors).
+        let build_i128_cold = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let xw = b.convert(Op::Zext, Flags::NONE, Ty::I128, x);
+            let yw = b.convert(Op::Zext, Flags::NONE, Ty::I128, y);
+            let prod = b.binary(Op::Mul, Flags::NONE, xw, yw);
+            let lo = b.convert(Op::Trunc, Flags::NONE, Ty::I64, prod);
+            b.ret(&[lo]);
+            BuiltLir {
+                func: b.finish().expect("i128 cold func"),
+                funcs: Vec::new_in(a),
+                statics: Vec::new_in(a),
+                c_statics: Vec::new_in(a),
+                vtables: Vec::new_in(a),
+                vtable_data: Vec::new_in(a),
+                tls: Vec::new_in(a),
+                traps: Vec::new_in(a),
+                c_text: Vec::new_in(a),
+            }
+        };
+
+        let mut walk = Walk::new_in(alloc);
+        let r_scalar = walk.root::<&str>((ItemKey(9901), b"direct_isel_aot_scalar"), 64).expect("root scalar");
+        let r_i128 = walk.root::<&str>((ItemKey(9902), b"direct_isel_aot_i128"), 64).expect("root i128");
+        let rows = [r_scalar, r_i128];
+
+        let mut slab = InMemoryLirSlab::with_rows_in(walk.len(), shared);
+        slab.insert(r_scalar, build_scalar_cold(shared), Vec::new_in(shared));
+        slab.insert(r_i128, build_i128_cold(shared), Vec::new_in(shared));
+
+        struct PanicBuilder;
+        impl ExportLirBuilder for PanicBuilder {
+            fn build_lir_batch(
+                &mut self,
+                _rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<
+                Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>,
+                ExportLtoError,
+            > {
+                panic!("all rows supplied via InMemoryLirSlab")
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> {
+                Ok(None)
+            }
+        }
+        struct EmptyCache;
+        impl ExportLtoCache for EmptyCache {}
+
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa {
+            arch: blaze_emit::Arch::Arm64,
+            lse: true,
+            os: blaze_emit::Os::MacOs,
+        });
+        opts.machine = machine;
+        opts.in_memory_lir = Some(&slab);
+
+        let out = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |_| true,
+            |_| false,
+            |_| true,
+            |_row, _node_by_sym, out| out.clear(),
+            &mut PanicBuilder,
+            opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &EmptyCache,
+        )
+        .expect("cold AOT export with DirectFastIselSink + i128 fallback must succeed");
+
+        bstd::test::assert_eq!(out.times.cold_fast_bodies, 2, "both cold bodies route to EmitProfile::Fast");
+        bstd::test::assert_eq!(out.times.direct_isel_hits, 1, "scalar cold body MUST hit DirectFastIselSink (Rule 23)");
+        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "i128 cold body MUST fall through cleanly");
+
+        // Verify the emitted `bzcode10` record for `r_scalar` decodes and executes bit-identically
+        // to `emit_opt_record_for_machine_with_profile_and_abi` on native Apple Silicon!
+        let scalar_record_bytes = out
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                LtoRowResult::Inline(body) if body.row == r_scalar => Some(body.record.as_slice()),
+                _ => None,
+            })
+            .expect("inline scalar code record");
+        let rec_view = read_bzcode10(scalar_record_bytes).expect("valid bzcode10 from DirectFastIselSink");
+
+        let ref_built = build_scalar_cold(shared);
+        let ref_vf = blaze_lir::VerifiedFunc::new(ref_built.func).expect("verify ref");
+        let empty_names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let (ref_emitted, _, _, _) = blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
+            ref_vf.verified(),
+            &empty_names,
+            &RoutinePlaces::NONE,
+            EmitProfile::Fast,
+            OptRecordAbiOpts::for_machine_fast(machine),
+            &[],
+            alloc,
+        )
+        .expect("ref misel_fast emit");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 AOT equivalence check between DirectFastIselSink and misel_fast")]
+        unsafe {
+            let e_dir = blaze_launch_rt::exec::Executable::new(rec_view.code(), 0).expect("map direct aot");
+            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_emitted.code, 0).expect("map ref aot");
+            let f_dir: extern "C" fn(i64, i64) -> i64 = e_dir.as_fn();
+            let f_ref: extern "C" fn(i64, i64) -> i64 = e_ref.as_fn();
+            for &(x, y) in &[(0, 0), (7, 13), (-42, 999), (0x1234_5678, -1)] {
+                assert_eq!(f_dir(x, y), f_ref(x, y), "AOT DirectFastIselSink mismatch for ({x}, {y})");
+            }
+        }
     }
 }

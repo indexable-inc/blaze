@@ -587,9 +587,10 @@ impl fmt::Display for Phases {
                 let lt = exp.lto_times;
                 let lir_total = lt.lir_hits.saturating_add(lt.lir_misses);
                 let emit_total = lt.emit_hits.saturating_add(lt.emit_misses);
+                let direct_total = lt.direct_isel_hits.saturating_add(lt.direct_isel_unsupported);
                 writeln!(
                     f,
-                    "lto phases   bfs={}ms pgo={}ms inline={}ms prep={}ms emit={}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} lir_dedup={})",
+                    "lto phases   bfs={}ms pgo={}ms inline={}ms prep={}ms emit={}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} direct_isel={}/{direct_total} lir_dedup={})",
                     lt.bfs_ns / 1_000_000,
                     lt.pgo_ns / 1_000_000,
                     lt.inline_ns / 1_000_000,
@@ -600,6 +601,7 @@ impl fmt::Display for Phases {
                     lt.hot_pgo_opt_bodies,
                     lt.mid_opt_bodies,
                     lt.cold_fast_bodies,
+                    lt.direct_isel_hits,
                     lt.pre_emit_lir_dedup_folded,
                 )?;
                 let lk = exp.link_times;

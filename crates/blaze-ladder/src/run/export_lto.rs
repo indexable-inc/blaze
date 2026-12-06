@@ -337,6 +337,12 @@ pub struct ExportLtoTimes {
     pub mid_opt_bodies: usize,
     /// Bodies emitted through `EmitProfile::Fast` (`mra_fast`).
     pub cold_fast_bodies: usize,
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies emitted directly through `DirectFastIselSink`
+    /// (`allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified`, Unlock #3 Phase 2).
+    pub direct_isel_hits: usize,
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies that fell through from `DirectFastIselSink` to
+    /// standard `misel_fast` (`UnsupportedOp`, forward-ref block order, soft-float, or `internal_fast_callees`).
+    pub direct_isel_unsupported: usize,
     /// Singleton SCC duplicates folded before SCC optimization & codegen via canonical BLAKE3
     /// pre-emit LIR content hashing (Unlock #1 Phase 1).
     pub pre_emit_lir_dedup_folded: usize,

@@ -1183,14 +1183,16 @@ fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
     let emit_ms = t.emit_ns / 1_000_000;
     let lir_total = t.lir_hits.saturating_add(t.lir_misses);
     let emit_total = t.emit_hits.saturating_add(t.emit_misses);
+    let direct_total = t.direct_isel_hits.saturating_add(t.direct_isel_unsupported);
     let _ = write!(
         out,
-        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} lir_dedup={})",
+        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} direct_isel={}/{direct_total} lir_dedup={})",
         t.lir_hits,
         t.emit_hits,
         t.hot_pgo_opt_bodies,
         t.mid_opt_bodies,
         t.cold_fast_bodies,
+        t.direct_isel_hits,
         t.pre_emit_lir_dedup_folded,
     );
 }
