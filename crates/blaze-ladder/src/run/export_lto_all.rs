@@ -14,12 +14,13 @@
 //!    `lto_key`)`. Unchanged `core`/`alloc`/`std`/third-party/workspace SCCs hit `BLZOLT01`
 //!    directly with **zero** `BLZLIR02` decode, **zero** `simplify_body`, **zero** inlining,
 //!    **zero** emission, and **zero** heap copy of emitted `CodeRecord`s!
-//! 3. **Bounded streaming wavefront batches + caller-refcounted `InlineBody` frontier**: missed
-//!    SCCs in each wavefront level are processed in bounded batches (`<= 4096` bodies), fetching
-//!    missing `BuiltLir`s in parallel via [`ExportLirBuilder`], moving `Func` without cloning,
-//!    inlining against self-contained lower-SCC `InlineBody`s, emitting with host-ISA opt +
-//!    bottom-up IPRA, writing `BLZOLT01` straight to `Namespace::LOCAL`, and evicting finished
-//!    `InlineBody`s once their callers complete (with a 128 MiB cap and lazy reload from mmap).
+//! 3. **Continuous streaming Kahn forward-wake DAG + LPT critical-path scheduling + direct
+//!    in-memory `BuiltLir` fast-path**: zero batch barriers! Upfront `O(V + E)` critical-path
+//!    priorities (`weight(scc) = body_bytes_est + max(weight(parent))`) launch giant straggler
+//!    SCCs and deep chains first via [`LtoRunner::par_dag`]; as soon as any SCC finishes,
+//!    dependents' `remaining_deps` decrements atomically and newly-ready callers start immediately,
+//!    borrowing lower-SCC `InlineBody`s and `CallClobbers` lock-free from `DagOutputs` and
+//!    consuming in-memory `BuiltLir`s with zero `BLZLIR02` encode/decode round-trip.
 
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{Space, Symbol, Target as CodeTarget};
@@ -38,9 +39,9 @@ use blaze_lir::{
         ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided_with_cache,
     },
     lto::{
-        DagReadyHeap, LtoNodeWatch, LtoRunner, ModuleBody, OptimizedBody, SccOrder,
-        lto_optimize_module_par_with_budget_and_watch, promote_body_heap_to_stack_with_escape,
-        summarize_escape_with_callees, tarjan_sccs,
+        DagOutputs, LtoNodeWatch, LtoRunner, ModuleBody, OptimizedBody, SccOrder,
+        SequentialLtoRunner, lto_optimize_module_par_with_budget_and_watch,
+        promote_body_heap_to_stack_with_escape, summarize_escape_with_callees, tarjan_sccs,
     },
     pgo::{BodyWeight, PgoSiteTable, SiteEntry},
     simplify::{
@@ -67,10 +68,10 @@ use blaze_typeck::ItemKey;
 use super::{
     AotTierPolicy, BodyHeat, BuiltCallee, BuiltForeignStatic, BuiltLir, ByteReader, DeclaredRow,
     ExportLtoCache, ExportLtoError, ExportLtoOpts, ExportLtoSyncReader, ExportLtoTimes, HotCandidate, HotTier,
-    LoopHeat, LtoBodyOut, LtoProgressSink, Maker, NoPgoBehavior, ParLtoErr, RecordsProgram, SymIndexMap, Typing,
-    compute_loop_heat, decode_built_lir, encode_built_lir, find_body_idx,
-    has_normal_return, is_zero_call_leaf, lower_ieee_libm_calls, push_len, push_u32, push_u64,
-    push_u128, push_vtable_datum, put_at, should_expand_non_seed, should_keep_non_seed,
+    InMemoryBuiltLir, InMemoryLirSlab, LoopHeat, LtoBodyOut, LtoProgressSink, Maker, NoPgoBehavior, ParLtoErr,
+    RecordsProgram, SymIndexMap, Typing, built_lir_size_hint, compute_loop_heat, decode_built_lir,
+    encode_built_lir, find_body_idx, has_normal_return, is_zero_call_leaf, lower_ieee_libm_calls, push_len,
+    push_u32, push_u64, push_u128, push_vtable_datum, put_at, should_expand_non_seed, should_keep_non_seed,
     EXPORT_PGO_PROFILE_DOMAIN, HOT_CALLER_HEAT_DIV, HOT_LEAF_THRESHOLD, MAX_IMPORT_HOPS,
     MAX_LOOP_DEPTH_EXP, PGO_DECAY_DEN, PGO_DECAY_NUM, STATIC_STRAIGHT_LINE_WEIGHT,
 };
@@ -180,14 +181,8 @@ fn inline_only_lto_key(lto_key: [u8; 32]) -> [u8; 32] {
     h.finish().0
 }
 
-/// Maximum bodies processed together in one wavefront batch so peak RAM stays flat even on
-/// 780k-function binaries (Rule 18, Rule 50).
-const WAVEFRONT_BATCH_BODIES: usize = 4096;
-/// Maximum in-memory bytes of cached `InlineBody`s held in the active wavefront frontier before
-/// selectively evicting unreferenced and lowest-caller-count persisted entries down to
-/// [`FRONTIER_EVICT_TARGET_BYTES`] (eliminating nuclear `frontier.clear()` reload thrashing).
+/// Maximum in-memory bytes of cached `InlineBody`s held in the Phase-A preloaded frontier.
 const MAX_FRONTIER_INLINE_BYTES: usize = 512 << 20;
-const FRONTIER_EVICT_TARGET_BYTES: usize = 384 << 20;
 
 const HEAT_FLAG_ELIGIBLE: u8 = 1 << 0;
 const HEAT_FLAG_CAN_CALLER_BONUS: u8 = 1 << 1;
@@ -2025,15 +2020,41 @@ impl HasLirView for BatchLtoBody {
     }
 }
 
-/// `Bodies + Sync` overlay combining the current wavefront batch's pre-LTO ref tables with the
+/// Read-only view of finalized lower-SCC `InlineBody`s shared across continuous Kahn DAG workers
+/// with zero locks (implemented for both the Phase-A cached map and `DagFrontierView`).
+trait FrontierView: Sync {
+    fn get_inline_body(&self, sym: &[u8; 32]) -> Option<&InlineBody>;
+    fn may_have_inline_bodies(&self) -> bool;
+}
+
+impl FrontierView for Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>> {
+    #[inline]
+    fn get_inline_body(&self, sym: &[u8; 32]) -> Option<&InlineBody> {
+        self.get(sym)
+    }
+
+    #[inline]
+    fn may_have_inline_bodies(&self) -> bool {
+        !self.is_empty()
+    }
+}
+
+/// Read-only lookup of finalized lower-SCC `CallClobbers` and bottom-up `escape_mask`
+/// for AArch64 IPRA and escape-guided heap-to-stack promotion.
+trait ClobbersLookup: Sync {
+    fn clobbers_of(&self, node_idx: usize) -> Option<CallClobbers>;
+    fn escape_mask_of(&self, node_idx: usize) -> Option<u64>;
+}
+
+/// `Bodies + Sync` overlay combining the current SCC's pre-LTO ref tables with the
 /// already-optimized self-contained lower-SCC `InlineBody` frontier.
 ///
 /// Strictly enforces Rule-21 Merkle isolation (`#3076`):
 /// - intra-batch callees are visible ONLY within the caller's own Tarjan SCC (`node_sccs`), never
-///   across unrelated SCCs that happen to share a Kahn batch;
+///   across unrelated SCCs;
 /// - lower-SCC `frontier` callees are visible ONLY when reachable via `adj` (the exact call-graph
 ///   edges hashed into `compute_scc_lto_keys`).
-struct LtoFrontierBodies<'b> {
+struct LtoFrontierBodies<'b, F: FrontierView + ?Sized> {
     batch_origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
     node_by_sym: &'b SymIndexMap,
@@ -2041,17 +2062,17 @@ struct LtoFrontierBodies<'b> {
     adj_offsets: &'b [u32],
     adj: &'b [u32],
     max_adj_hops: u8,
-    /// `Some(&func)` for cold batch bodies bypassed around `lto_optimize_module_par`, so any
+    /// `Some(&func)` for cold SCC bodies bypassed around `lto_optimize_module_par`, so any
     /// same-SCC hot caller can still read (and inline) them without seeing `empty_func`.
     cold_batch_funcs: &'b [Option<blaze_lir::Func<SharedAlloc<'static>>>],
-    /// When `false` (used by `ColdFast` trivial leaf inlining), intra-batch symbols return `None`
+    /// When `false` (used by `ColdFast` trivial leaf inlining), intra-SCC symbols return `None`
     /// so cold helpers inline strictly from finalized lower-SCC `frontier` `InlineBody`s.
     allow_intra_batch: bool,
-    frontier: &'b Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier: &'b F,
     empty_func: &'b blaze_lir::Func<SharedAlloc<'static>>,
 }
 
-impl Bodies for LtoFrontierBodies<'_> {
+impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, blaze_lir::View<'_>)> {
         if let Some(caller_idx) = find_body_idx(self.batch_by_sym, from.0) {
             let caller = self.batch_origins.get(caller_idx)?;
@@ -2082,10 +2103,10 @@ impl Bodies for LtoFrontierBodies<'_> {
             if !has_adj_edge(self.adj_offsets, self.adj, caller.node_idx, callee_node) {
                 return None;
             }
-            let ib = self.frontier.get(&callee_sym.0)?;
+            let ib = self.frontier.get_inline_body(&callee_sym.0)?;
             return Some((BodyId(callee_sym.0), ib.func.view()));
         }
-        let caller = self.frontier.get(&from.0)?;
+        let caller = self.frontier.get_inline_body(&from.0)?;
         let caller_node = find_body_idx(self.node_by_sym, from.0)?;
         let rec = caller.func.view().refs.get(reference.index())?;
         if RefKind::from_word(rec.kind)? != RefKind::Func {
@@ -2105,7 +2126,7 @@ impl Bodies for LtoFrontierBodies<'_> {
         ) {
             return None;
         }
-        let ib = self.frontier.get(&callee_sym.0)?;
+        let ib = self.frontier.get_inline_body(&callee_sym.0)?;
         Some((BodyId(callee_sym.0), ib.func.view()))
     }
 
@@ -2139,7 +2160,7 @@ impl Bodies for LtoFrontierBodies<'_> {
                 RefKind::Data => None,
             };
         }
-        let caller = self.frontier.get(&from.0)?;
+        let caller = self.frontier.get_inline_body(&from.0)?;
         let rec = caller.func.view().refs.get(reference.index())?;
         let kind = RefKind::from_word(rec.kind)?;
         let place = usize::try_from(rec.place).ok()?;
@@ -2175,7 +2196,7 @@ impl Bodies for LtoFrontierBodies<'_> {
         {
             return Some(cold_func.view());
         }
-        self.frontier.get(&id.0).map(|ib| ib.func.view())
+        self.frontier.get_inline_body(&id.0).map(|ib| ib.func.view())
     }
 }
 
@@ -2204,7 +2225,7 @@ impl ColdFuncSource<'_> {
 /// optimized, or `None` when untouched (`#[cold]`/`#[noreturn]`, keeping the caller's original
 /// `Func` with zero extra copy).
 #[expect(clippy::too_many_arguments, reason = "parallel ColdFast trivial-leaf inline + linear simplify over cold slice, origins, adj graph, frontier, progress sink, alloc, and runner")]
-fn optimize_cold_fast_bodies_par<R: LtoRunner>(
+fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
     cold_indices: &[usize],
     source: ColdFuncSource<'_>,
     batch_origins: &[BatchOrigin],
@@ -2213,7 +2234,7 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner>(
     node_sccs: &[u32],
     adj_offsets: &[u32],
     adj: &[u32],
-    frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier: &F,
     empty_func: &blaze_lir::Func<SharedAlloc<'static>>,
     progress: Option<&dyn super::LtoProgressSink>,
     shared: SharedAlloc<'static>,
@@ -2252,7 +2273,7 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner>(
                 slot: progress.and_then(|s| s.begin_row(orig.row)),
                 completed: false,
             };
-            let has_direct_call = !frontier.is_empty()
+            let has_direct_call = frontier.may_have_inline_bodies()
                 && (0..view.len()).any(|i| matches!(view.op(i), Op::Call | Op::Invoke));
             let (simplified, imported_refs, inlined_bodies) = if has_direct_call {
                 let mut local_sums: Map<BodyId, FnSummary, FixedState, Alloc<'_>> = Map::new(MapOpts {
@@ -2301,13 +2322,13 @@ enum RefOriginSource<'b> {
 
 /// Resolves an `ImportedRef` from a batch body through intra-batch SCC layers to either a batch
 /// origin or a self-contained lower-SCC `InlineBody`.
-fn resolve_batch_or_frontier_ref<'b>(
+fn resolve_batch_or_frontier_ref<'b, F: FrontierView + ?Sized>(
     start_idx: usize,
     start_ref: RefId,
     lto_bodies: &[BatchLtoBody],
     batch_origins: &'b [BatchOrigin],
     batch_by_sym: &SymIndexMap,
-    frontier: &'b Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier: &'b F,
 ) -> Result<RefOriginSource<'b>, ParLtoErr> {
     let start_sym = batch_origins.get(start_idx).map_or([0u8; 32], |o| o.symbol.0);
     let mut cur_batch: Option<usize> = Some(start_idx);
@@ -2336,7 +2357,7 @@ fn resolve_batch_or_frontier_ref<'b>(
                 cur_ref = imp.source_ref;
                 continue;
             }
-            if let Some(ib) = frontier.get(&imp.source_body.0) {
+            if let Some(ib) = frontier.get_inline_body(&imp.source_body.0) {
                 cur_batch = None;
                 cur_frontier = Some(ib);
                 cur_ref = imp.source_ref;
@@ -2568,61 +2589,6 @@ fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
     Ok(())
 }
 
-/// Selectively trims `frontier` when `frontier_bytes > MAX_FRONTIER_INLINE_BYTES`, first removing
-/// dead entries (`remaining_callers == 0`) and then deterministically evicting ONLY persisted
-/// (`node_lto_keys[u].is_some()`) entries with the fewest remaining callers down to
-/// [`FRONTIER_EVICT_TARGET_BYTES`], keeping high-fan-in hot `InlineBody`s resident (Rule 16, Rule 25).
-fn evict_frontier_to_budget(
-    frontier: &mut Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
-    frontier_bytes: &mut usize,
-    node_by_sym: &SymIndexMap,
-    remaining_callers: &[u32],
-    node_lto_keys: &[Option<[u8; 32]>],
-    alloc: Alloc<'_>,
-) {
-    if *frontier_bytes <= MAX_FRONTIER_INLINE_BYTES {
-        return;
-    }
-    let mut dead_keys: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
-    let mut persisted_candidates: AVec<'_, (u32, usize, [u8; 32])> = Vec::new_in(alloc);
-    for (&sym, ib) in frontier.iter() {
-        let node_idx = find_body_idx(node_by_sym, sym);
-        let rc = node_idx
-            .and_then(|u| remaining_callers.get(u).copied())
-            .unwrap_or(0);
-        if rc == 0 {
-            dead_keys.push(sym);
-        } else if node_idx
-            .and_then(|u| node_lto_keys.get(u).copied().flatten())
-            .is_some()
-        {
-            persisted_candidates.push((rc, ib.approx_bytes, sym));
-        }
-    }
-    for sym in dead_keys.iter() {
-        if let Some(evicted) = frontier.remove(sym) {
-            *frontier_bytes = frontier_bytes.saturating_sub(evicted.approx_bytes);
-        }
-    }
-    if *frontier_bytes <= FRONTIER_EVICT_TARGET_BYTES {
-        return;
-    }
-    // Evict lowest remaining caller count first, largest byte footprint second, symbol tie-break.
-    persisted_candidates.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    for &(_, _, sym) in persisted_candidates.iter() {
-        if *frontier_bytes <= FRONTIER_EVICT_TARGET_BYTES {
-            break;
-        }
-        if let Some(evicted) = frontier.remove(&sym) {
-            *frontier_bytes = frontier_bytes.saturating_sub(evicted.approx_bytes);
-        }
-    }
-}
-
 /// Scans a verified post-LTO LIR `view` and its `vtable_data` for every `Space::Func` reference
 /// targeting a node in `node_by_sym` (excluding `self_node`), returning sorted unique node indices.
 fn collect_post_lto_func_deps(
@@ -2797,12 +2763,12 @@ fn ensure_batch_callee_ref(
 /// Looks up a `(ItemKey, name_bytes)` declaration for `sym` strictly from the current SCC's
 /// `batch_origins` or its Merkle-hashed `adj` external callees in `frontier` (Rule 21: never
 /// consults unrelated `walk` rows or unkeyed `frontier` entries).
-fn find_callee_decl<'a>(
+fn find_callee_decl<'a, F: FrontierView + ?Sized>(
     sym: Symbol,
     batch_origins: &'a [BatchOrigin],
     scc_members: &[usize],
     adj_callee_syms: &[Symbol],
-    frontier: &'a Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier: &'a F,
 ) -> Option<(ItemKey, &'a [u8])> {
     for &m in scc_members {
         if let Some(orig) = batch_origins.get(m) {
@@ -2814,7 +2780,7 @@ fn find_callee_decl<'a>(
         }
     }
     if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok()
-        && let Some(ib) = frontier.get(&sym.0)
+        && let Some(ib) = frontier.get_inline_body(&sym.0)
     {
         for (t, n) in ib.declared.iter() {
             if crate::symbols::fn_symbol_of_name(n.as_slice()) == sym {
@@ -2837,7 +2803,7 @@ fn find_callee_decl<'a>(
 ///    guard + cold `CallIndirect` fallback) for dynamic vtable loads and signature-matched
 ///    address-taken candidates.
 #[expect(clippy::too_many_arguments, reason = "SCC-pure devirt over mod_bodies, batch_origins, SCC/adj graph, hot mask, frontier, and allocators")]
-fn devirt_batch_cha_and_vtable<'a>(
+fn devirt_batch_cha_and_vtable<'a, F: FrontierView + ?Sized>(
     mod_bodies: &mut [ModuleBody<SharedAlloc<'static>>],
     batch_origins: &mut [BatchOrigin],
     batch_by_sym: &SymIndexMap,
@@ -2846,7 +2812,7 @@ fn devirt_batch_cha_and_vtable<'a>(
     adj_offsets: &[u32],
     adj: &[u32],
     batch_hot: &[bool],
-    frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier: &F,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<(), ExportLtoError> {
@@ -3000,14 +2966,14 @@ fn devirt_batch_cha_and_vtable<'a>(
             }
             if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok() {
                 return frontier
-                    .get(&sym.0)
+                    .get_inline_body(&sym.0)
                     .and_then(|ib| sig_fingerprint(ib.func.view(), SigId(ib.func.view().head.sig)));
             }
             None
         };
 
         for &csym in adj_callee_syms.iter() {
-            if let Some(ib) = frontier.get(&csym.0) {
+            if let Some(ib) = frontier.get_inline_body(&csym.0) {
                 for (vsym, bytes) in ib.vtable_data.iter() {
                     absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots, &mut dyn_vt_slots);
                 }
@@ -3530,15 +3496,15 @@ fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
 
 /// Lightweight [`Names`] adapter over post-LTO batch bodies for [`can_use_internal_fast_a64`]
 /// eligibility verification prior to parallel emission.
-struct BatchAbiNames<'b> {
+struct BatchAbiNames<'b, F: FrontierView + ?Sized> {
     b_idx: usize,
     lto_slice: &'b [BatchLtoBody],
     origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
-    frontier: &'b Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier: &'b F,
 }
 
-impl<'b> Names for BatchAbiNames<'b> {
+impl<'b, F: FrontierView + ?Sized> Names for BatchAbiNames<'b, F> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         let (want_kind, want_place) = match of {
             Outside::Func(p) => (RefKind::Func, p),
@@ -3632,13 +3598,12 @@ struct BatchFnAbiDecision {
 /// - strictly SCC-closed, `misel`-verified `InternalFast` flags for wide-argument (`> 8` GPR or
 ///   `> 8` FP) helpers whose every caller in the entire program lives in the same SCC and passes
 ///   `can_use_internal_fast_a64(..., Caller)`.
-#[expect(clippy::too_many_arguments, reason = "Zero-ABI module planning over post-LTO batch, walk, external-ref proof, hot mask, frontier, and machine")]
-fn plan_batch_zero_abi<'a>(
-    walk: &Walk<'_>,
+#[expect(clippy::too_many_arguments, reason = "Zero-ABI module planning over post-LTO SCC, external-ref proof, hot mask, frontier, and machine")]
+fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
     lto_slice: &[BatchLtoBody],
     origins_slice: &[BatchOrigin],
     batch_by_sym: &SymIndexMap,
-    frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier: &F,
     node_sccs: &[u32],
     node_flags: &[NodeFlags],
     batch_hot: &[bool],
@@ -3769,7 +3734,7 @@ fn plan_batch_zero_abi<'a>(
         let Some(orig) = origins_slice.get(b_idx) else { break };
         let view = opt.view();
         let is_hot_opt = batch_hot.get(b_idx).copied().unwrap_or(false);
-        let is_root = walk.declarer(orig.row).is_none();
+        let is_root = node_flags.get(orig.node_idx).is_some_and(|f| f.has(NodeFlags::ROOT));
         // Cold bodies stay on standard C/Rust AAPCS64 ABI (`is_exported = true`), zero custom ABI mismatch.
         let is_exported = is_root || orig.force_emitted || !is_hot_opt;
         let is_addr_taken = address_taken.get(b_idx).copied().unwrap_or(false);
@@ -4051,17 +4016,52 @@ fn lpt_sort_missed_sccs<A: core::alloc::Allocator>(
     });
 }
 
-/// Deterministic critical-path-first LPT priority for one SCC in the Kahn ready queue:
-/// - top 32 bits: `top_height` (longest ancestor chain above this SCC, so deep critical chains
-///   advance in parallel with wide shallow subtrees instead of stranding in a 1-worker tail),
-/// - middle 16 bits: clamped total outgoing call degree,
-/// - low 16 bits: clamped SCC member count.
-#[inline]
-fn scc_kahn_priority(top_height: u32, out_deg: usize, comp_len: usize) -> u64 {
-    let h = u64::from(top_height);
-    let d = u64::try_from(out_deg.min(0xFFFF)).unwrap_or(0xFFFF);
-    let c = u64::try_from(comp_len.min(0xFFFF)).unwrap_or(0xFFFF);
-    (h << 32) | (d << 16) | c
+/// Computes deterministic upfront LPT (Longest-Processing-Time-first) critical-path priorities
+/// across every Tarjan SCC in one `O(V + E)` reverse-Tarjan pass:
+///
+/// `weight(scc) = self_weight(scc) + max(weight(parent))`
+///
+/// where `self_weight(scc) = sum_{u in scc} body_bytes_est[u] + out_deg * 32 + comp_len * 64`.
+/// Heavy straggler SCCs and deep critical chains always launch first while tiny leaves fill the
+/// gaps beside them (Rule 100: zero batch barriers, minimal tail latency).
+fn compute_scc_lpt_critical_path_priorities<'a, A: core::alloc::Allocator>(
+    sccs: &SccOrder<A>,
+    adj_offsets: &[u32],
+    scc_callers_offsets: &[usize],
+    scc_callers: &[u32],
+    node_body_bytes_est: &[u64],
+    alloc: Alloc<'a>,
+) -> AVec<'a, u64> {
+    let num_sccs = sccs.len();
+    let mut weights: AVec<'a, u64> = Vec::with_capacity_in(num_sccs, alloc);
+    weights.resize(num_sccs, 0);
+    for scc_idx in (0..num_sccs).rev() {
+        let comp = sccs.component(scc_idx);
+        let (out_deg, comp_len) = scc_lpt_weight(scc_idx, sccs, adj_offsets);
+        let mut body_est = 0u64;
+        for &node_u32 in comp {
+            let u = u32_idx(node_u32);
+            body_est = body_est.saturating_add(node_body_bytes_est.get(u).copied().unwrap_or(0));
+        }
+        let deg_bonus = u64::try_from(out_deg).unwrap_or(u64::MAX).saturating_mul(32);
+        let len_bonus = u64::try_from(comp_len).unwrap_or(u64::MAX).saturating_mul(64);
+        let self_weight = body_est.saturating_add(deg_bonus).saturating_add(len_bonus).max(1);
+
+        let start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
+        let end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(start);
+        let mut max_parent = 0u64;
+        for &caller_u32 in scc_callers.get(start..end).unwrap_or(&[]) {
+            let caller = u32_idx(caller_u32);
+            let pw = weights.get(caller).copied().unwrap_or(0);
+            if pw > max_parent {
+                max_parent = pw;
+            }
+        }
+        if let Some(slot) = weights.get_mut(scc_idx) {
+            *slot = self_weight.saturating_add(max_parent);
+        }
+    }
+    weights
 }
 
 /// Builds a deterministic LPT dispatch permutation of `0..lto_bodies.len()` for parallel opt
@@ -4807,23 +4807,21 @@ enum BatchEmitOutcome {
     Emitted(EmittedBatchItem),
 }
 
-#[expect(clippy::too_many_arguments, reason = "parallel host-ISA emit + target verify + BLZOLT01 encode for a wavefront batch")]
-fn emit_batch_bodies_par<R: LtoRunner>(
-    runner: &R,
-    bn: usize,
-    emit_order_slice: &[usize],
+#[expect(clippy::too_many_arguments, reason = "per-body host-ISA emit + target verify + BLZOLT01 encode inside continuous Kahn DAG worker")]
+fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
+    b_idx: usize,
     origins_slice: &[BatchOrigin],
     lto_slice: &[BatchLtoBody],
     batch_hot_slice: &[bool],
     pre_loop_heats_slice: &[Option<LoopHeat>],
     batch_by_sym_ref: &SymIndexMap,
-    frontier_ref: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    frontier_ref: &F,
     batch_pgo_ref: &PgoSiteTable<SharedAlloc<'static>>,
     node_by_sym_ref: &SymIndexMap,
-    known_clobbers_slice: &[CallClobbers],
-    known_escape_masks_slice: &[u64],
+    clobbers_lookup: &K,
     node_scc_slice: &[u32],
     node_flags_slice: &[NodeFlags],
+    remaining_callers_slice: &[u32],
     scc_offsets_slice: &[u32],
     adj_offsets_slice: &[u32],
     adj_slice: &[u32],
@@ -4838,28 +4836,28 @@ fn emit_batch_bodies_par<R: LtoRunner>(
     tls_getter: Symbol,
     tls_desc: Symbol,
     progress: Option<&dyn LtoProgressSink>,
+    fn_alloc: Alloc<'_>,
     shared: SharedAlloc<'static>,
-) -> Result<Vec<Result<BatchEmitOutcome, ParLtoErr>, SharedAlloc<'static>>, ExportLtoError> {
-    runner
-        .par_map(bn, shared, |dispatch_pos, fn_alloc| -> Result<BatchEmitOutcome, ParLtoErr> {
-            let Some(&b_idx) = emit_order_slice.get(dispatch_pos) else {
-                return Err(ParLtoErr::BadRef {
-                    symbol: [0u8; 32],
-                    what: "LTO LPT dispatch index",
-                    ref_id: u32::try_from(dispatch_pos).unwrap_or(u32::MAX),
-                });
-            };
-            let Some(orig) = origins_slice.get(b_idx) else {
-                return Err(ParLtoErr::BadRef { symbol: [0u8; 32], what: "LTO batch origin index", ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX) });
-            };
-            let mut _progress_guard = LtoRowProgressGuard {
-                sink: progress,
-                slot: progress.and_then(|s| s.begin_row(orig.row)),
-                completed: false,
-            };
-            let Some(opt) = lto_slice.get(b_idx) else {
-                return Err(ParLtoErr::BadRef { symbol: orig.symbol.0, what: "LTO batch body index", ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX) });
-            };
+) -> Result<BatchEmitOutcome, ParLtoErr> {
+    let Some(orig) = origins_slice.get(b_idx) else {
+        return Err(ParLtoErr::BadRef {
+            symbol: [0u8; 32],
+            what: "LTO batch origin index",
+            ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX),
+        });
+    };
+    let mut _progress_guard = LtoRowProgressGuard {
+        sink: progress,
+        slot: progress.and_then(|s| s.begin_row(orig.row)),
+        completed: false,
+    };
+    let Some(opt) = lto_slice.get(b_idx) else {
+        return Err(ParLtoErr::BadRef {
+            symbol: orig.symbol.0,
+            what: "LTO batch body index",
+            ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX),
+        });
+    };
             let my_scc = node_scc_slice.get(orig.node_idx).copied().unwrap_or(u32::MAX);
 
             let mut funcs_owned: Vec<BuiltCallee, SharedAlloc<'static>> =
@@ -5123,7 +5121,7 @@ fn emit_batch_bodies_par<R: LtoRunner>(
                     ) {
                         return None;
                     }
-                    known_escape_masks_slice.get(c_node).copied()
+                    clobbers_lookup.escape_mask_of(c_node)
                 };
             let classify_alloc_ref =
                 |funcs: &[Callee<'_>], view_refs: &[RefRec], ref_id: RefId| -> Option<AllocRole> {
@@ -5263,7 +5261,7 @@ fn emit_batch_bodies_par<R: LtoRunner>(
             });
             let my_flags = node_flags_slice.get(orig.node_idx).copied().unwrap_or(NodeFlags::EMPTY);
             let can_defer_emit = scc_is_single
-                && !my_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE)
+                && !my_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN)
                 && !orig.force_emitted
                 && traps.is_empty()
                 && is_inlineable_post_lto(view, opts);
@@ -5423,7 +5421,7 @@ fn emit_batch_bodies_par<R: LtoRunner>(
                             c_node,
                             max_adj_hops,
                         )
-                        && let Some(&clob) = known_clobbers_slice.get(c_node)
+                        && let Some(clob) = clobbers_lookup.clobbers_of(c_node)
                         && let Ok(place_u32) = u32::try_from(place)
                     {
                         callee_clobbers_buf.push((place_u32, clob));
@@ -5762,6 +5760,13 @@ fn emit_batch_bodies_par<R: LtoRunner>(
             } else {
                 None
             };
+            let keep_inline_body = remaining_callers_slice.get(orig.node_idx).copied().unwrap_or(0) > 0;
+            let stored_inline_body = if keep_inline_body { inline_body } else { None };
+            let (stored_record, stored_vtable_data) = if pre_encoded.is_some() {
+                (Vec::new_in(shared), Vec::new_in(shared))
+            } else {
+                (record, vtable_data)
+            };
             _progress_guard.completed = true;
             Ok(BatchEmitOutcome::Emitted(EmittedBatchItem {
                 node_idx: orig.node_idx,
@@ -5775,8 +5780,8 @@ fn emit_batch_bodies_par<R: LtoRunner>(
                 heat,
                 pgo_body_weight: pgo_w,
                 escape_mask,
-                record,
-                vtable_data,
+                record: stored_record,
+                vtable_data: stored_vtable_data,
                 extra_declared,
                 extra_walk_funcs,
                 extra_walk_statics,
@@ -5784,12 +5789,10 @@ fn emit_batch_bodies_par<R: LtoRunner>(
                 unresolved_targets,
                 live_target_nodes,
                 hot_callees,
-                inline_body,
+                inline_body: stored_inline_body,
                 pre_encoded,
                 decode_err,
             }))
-        })
-        .map_err(ExportLtoError::Optimize)
 }
 
 /// Lightweight coordinator record for a single-node deferred inlineable helper whose machine
@@ -5915,11 +5918,39 @@ impl CachedHitSink<'_, '_, '_, '_, '_> {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "Phase B1 parallel BLZLIR02 snapshot decode + coordinator fallback + batch build")]
-fn load_batch_lir_entries<'a, B, R, C>(
-    batch_nodes: &[usize],
+/// Where a continuous Kahn DAG worker obtains a missed node's pre-LTO [`BuiltLir`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissedLirSource {
+    /// Not a missed node (Phase-A cached SCC).
+    None,
+    /// Direct zero-decode handoff from `opts.in_memory_lir` slab on worker.
+    OptsInMemorySlab,
+    /// Direct zero-decode handoff from `sync_reader.take_in_memory_lir(row)` on worker.
+    SyncInMemory,
+    /// Lazy zero-copy mmap `BLZLIR02` decode from `sync_reader` on worker right when its SCC runs.
+    SyncMmap,
+    /// Pre-loaded into local `fallback_slab` (from `cache.take_in_memory_lir`, coordinator
+    /// `BLZLIR02` / `unkeyed_lir`, or `lir_builder.build_lir_batch`).
+    FallbackSlab,
+}
+
+/// Prepared LIR sources + upfront O(1) per-node body byte estimates for LPT critical-path
+/// priority calculation across all missed SCCs (zero `BLZLIR02` decode for in-memory or
+/// `sync_reader` hits!).
+struct PreparedMissedLir<'a> {
+    sources: AVec<'a, MissedLirSource>,
+    body_bytes_est: AVec<'a, u64>,
+    fallback_slab: InMemoryLirSlab,
+}
+
+#[expect(clippy::too_many_arguments, reason = "upfront zero-decode LIR source routing + LPT size hints + coordinator fallback batch build")]
+fn prepare_missed_lir_sources<'a, B, R, C>(
+    missed_nodes: &[usize],
+    num_nodes: usize,
+    walk_len: usize,
     eligible_rows: &[usize],
     nodes: &NodeTable<'_>,
+    in_memory_lir: Option<&InMemoryLirSlab>,
     sync_reader: Option<&dyn ExportLtoSyncReader>,
     cache: &C,
     lir_builder: &mut B,
@@ -5928,114 +5959,122 @@ fn load_batch_lir_entries<'a, B, R, C>(
     times: &mut ExportLtoTimes,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
-) -> Result<
-    Vec<
-        Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)>,
-        SharedAlloc<'static>,
-    >,
-    ExportLtoError,
->
+) -> Result<PreparedMissedLir<'a>, ExportLtoError>
 where
     B: ExportLirBuilder,
     R: LtoRunner,
     C: ExportLtoCache,
 {
     let t_lir = cache.now_ns();
-    let b_total = batch_nodes.len();
-    let mut fetched: Vec<
-        Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)>,
-        SharedAlloc<'static>,
-    > = Vec::with_capacity_in(b_total, shared);
-    for _ in 0..b_total {
-        fetched.push(None);
+    let mut sources: AVec<'a, MissedLirSource> = Vec::with_capacity_in(num_nodes, alloc);
+    sources.resize(num_nodes, MissedLirSource::None);
+    let mut body_bytes_est: AVec<'a, u64> = Vec::with_capacity_in(num_nodes, alloc);
+    body_bytes_est.resize(num_nodes, 0);
+    let mut fallback_slab = InMemoryLirSlab::with_rows_in(0, shared);
+
+    if missed_nodes.is_empty() {
+        return Ok(PreparedMissedLir { sources, body_bytes_est, fallback_slab });
     }
-    let mut raw_to_decode: Vec<(usize, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::new_in(shared);
-    let mut missing_pos: AVec<'a, usize> = Vec::new_in(alloc);
-    let mut missing_rows: AVec<'a, usize> = Vec::new_in(alloc);
+
+    let mut fallback_nodes: AVec<'a, usize> = Vec::new_in(alloc);
 
     if let Some(reader) = sync_reader {
-        enum ParLirOutcome {
-            Decoded(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>, [u8; 32], bool),
-            Fallback,
-            Corrupt { key: [u8; 32], error: super::BuiltLirDecodeError },
-        }
         let lir_keys_slice = nodes.lir_keys();
-        let node_flags_slice = nodes.flags();
-        let par_lir = runner
-            .par_map(b_total, shared, |pos, _scratch| -> ParLirOutcome {
-                let Some(&u) = batch_nodes.get(pos) else {
-                    return ParLirOutcome::Fallback;
+        let probed = runner
+            .par_map(missed_nodes.len(), shared, |pos, _scratch| -> (MissedLirSource, u64) {
+                let Some(&u) = missed_nodes.get(pos) else {
+                    return (MissedLirSource::None, 0);
                 };
-                let Some(Some(key)) = lir_keys_slice.get(u).copied() else {
-                    return ParLirOutcome::Fallback;
+                let Some(&row) = eligible_rows.get(u) else {
+                    return (MissedLirSource::None, 0);
                 };
-                let is_tc = node_flags_slice.get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                let mut res: Option<Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), super::BuiltLirDecodeError>> = None;
-                let hit = reader.get_slice_with(key, &mut |bytes| {
-                    res = Some(decode_built_lir(bytes, shared));
-                });
-                if !hit {
-                    return ParLirOutcome::Fallback;
+                if let Some(slab) = in_memory_lir
+                    && let Some(sz) = slab.size_hint(row)
+                {
+                    return (MissedLirSource::OptsInMemorySlab, u64::try_from(sz).unwrap_or(u64::MAX));
                 }
-                match res {
-                    Some(Ok((built, declared))) => ParLirOutcome::Decoded(built, declared, key, is_tc),
-                    Some(Err(error)) => ParLirOutcome::Corrupt { key, error },
-                    None => ParLirOutcome::Fallback,
+                if let Some(sz) = reader.lir_size_hint(row) {
+                    return (MissedLirSource::SyncInMemory, u64::try_from(sz).unwrap_or(u64::MAX));
                 }
+                if let Some(Some(key)) = lir_keys_slice.get(u).copied() {
+                    let mut len_opt: Option<usize> = None;
+                    let hit = reader.get_slice_with(key, &mut |bytes| {
+                        len_opt = Some(bytes.len());
+                    });
+                    if hit && let Some(sz) = len_opt {
+                        return (MissedLirSource::SyncMmap, u64::try_from(sz.max(1)).unwrap_or(u64::MAX));
+                    }
+                }
+                (MissedLirSource::FallbackSlab, 0)
             })
             .map_err(ExportLtoError::Optimize)?;
-        for (pos, outcome) in par_lir.into_iter().enumerate() {
-            match outcome {
-                ParLirOutcome::Decoded(built, declared, key, is_tc) => {
-                    cache.touch_with_class(is_tc, key);
-                    times.lir_hits = times.lir_hits.saturating_add(1);
-                    if let Some(slot) = fetched.get_mut(pos) {
-                        *slot = Some((built, declared));
+        for (&u, (src, est)) in missed_nodes.iter().zip(probed.into_iter()) {
+            match src {
+                MissedLirSource::OptsInMemorySlab
+                | MissedLirSource::SyncInMemory
+                | MissedLirSource::SyncMmap => {
+                    if let Some(slot) = sources.get_mut(u) {
+                        *slot = src;
+                    }
+                    if let Some(slot) = body_bytes_est.get_mut(u) {
+                        *slot = est;
                     }
                 }
-                ParLirOutcome::Corrupt { key, error } => {
-                    return Err(ExportLtoError::CorruptBuiltLir { key, error });
+                MissedLirSource::FallbackSlab => {
+                    fallback_nodes.push(u);
                 }
-                ParLirOutcome::Fallback => {
-                    let Some(&u) = batch_nodes.get(pos) else { continue };
-                    let Some(&row) = eligible_rows.get(u) else { continue };
-                    let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                    let lir_key = nodes.lir_keys().get(u).copied().flatten();
-                    let mut copied_raw: Option<([u8; 32], Vec<u8, SharedAlloc<'static>>)> = None;
-                    if let Some(key) = lir_key {
-                        let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
-                            let mut buf = Vec::with_capacity_in(bytes.len(), shared);
-                            buf.extend_from_slice(bytes);
-                            copied_raw = Some((key, buf));
-                        });
-                        if hit {
-                            cache.touch_with_class(is_tc, key);
-                            times.lir_hits = times.lir_hits.saturating_add(1);
-                        }
-                    } else if let Some(bytes) = cache.unkeyed_lir(row) {
-                        let sym_key = nodes.symbols().get(u).map_or([0u8; 32], |s| s.0);
-                        let mut buf = Vec::with_capacity_in(bytes.len(), shared);
-                        buf.extend_from_slice(bytes);
-                        times.lir_hits = times.lir_hits.saturating_add(1);
-                        copied_raw = Some((sym_key, buf));
-                    }
-                    if let Some((key, buf)) = copied_raw {
-                        raw_to_decode.push((pos, key, buf));
-                    } else {
-                        missing_pos.push(pos);
-                        missing_rows.push(row);
-                    }
-                }
+                MissedLirSource::None => {}
             }
         }
     } else {
-        for (pos, &u) in batch_nodes.iter().enumerate() {
+        for &u in missed_nodes.iter() {
+            let Some(&row) = eligible_rows.get(u) else {
+                continue;
+            };
+            if let Some(slab) = in_memory_lir
+                && let Some(sz) = slab.size_hint(row)
+            {
+                if let Some(slot) = sources.get_mut(u) {
+                    *slot = MissedLirSource::OptsInMemorySlab;
+                }
+                if let Some(slot) = body_bytes_est.get_mut(u) {
+                    *slot = u64::try_from(sz).unwrap_or(u64::MAX);
+                }
+            } else {
+                fallback_nodes.push(u);
+            }
+        }
+    }
+
+    if !fallback_nodes.is_empty() {
+        fallback_slab = InMemoryLirSlab::with_rows_in(walk_len, shared);
+        let mut raw_to_decode: Vec<(usize, usize, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
+            Vec::new_in(shared);
+        let mut missing_nodes: AVec<'a, usize> = Vec::new_in(alloc);
+        let mut missing_rows: AVec<'a, usize> = Vec::new_in(alloc);
+
+        for &u in fallback_nodes.iter() {
             let Some(&row) = eligible_rows.get(u) else {
                 continue;
             };
             let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
             let lir_key = nodes.lir_keys().get(u).copied().flatten();
+            // Direct in-memory handoff from `ExportLtoCache` bypasses `BLZLIR02` decode completely.
+            if let Some(im) = cache.take_in_memory_lir(row) {
+                if let Some(key) = lir_key {
+                    cache.touch_with_class(is_tc, key);
+                }
+                times.lir_hits = times.lir_hits.saturating_add(1);
+                let est = u64::try_from(built_lir_size_hint(&im.built)).unwrap_or(u64::MAX);
+                fallback_slab.insert(row, im.built, im.declared);
+                if let Some(slot) = sources.get_mut(u) {
+                    *slot = MissedLirSource::FallbackSlab;
+                }
+                if let Some(slot) = body_bytes_est.get_mut(u) {
+                    *slot = est;
+                }
+                continue;
+            }
             let mut copied_raw: Option<([u8; 32], Vec<u8, SharedAlloc<'static>>)> = None;
             if let Some(key) = lir_key {
                 let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
@@ -6055,80 +6094,92 @@ where
                 copied_raw = Some((sym_key, buf));
             }
             if let Some((key, buf)) = copied_raw {
-                raw_to_decode.push((pos, key, buf));
+                raw_to_decode.push((u, row, key, buf));
             } else {
-                missing_pos.push(pos);
+                missing_nodes.push(u);
                 missing_rows.push(row);
             }
         }
-    }
 
-    if !raw_to_decode.is_empty() {
-        enum ParDecodeErr {
-            BadIndex(u32),
-            Corrupt { key: [u8; 32], error: super::BuiltLirDecodeError },
-        }
-        let raw_slice = raw_to_decode.as_slice();
-        let decoded_vec = runner
-            .par_map(raw_slice.len(), shared, |i, _scratch| -> Result<(usize, BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), ParDecodeErr> {
-                let Some((pos, key, buf)) = raw_slice.get(i) else {
-                    return Err(ParDecodeErr::BadIndex(u32::try_from(i).unwrap_or(u32::MAX)));
+        if !raw_to_decode.is_empty() {
+            enum ParDecodeErr {
+                BadIndex(u32),
+                Corrupt { key: [u8; 32], error: super::BuiltLirDecodeError },
+            }
+            let raw_slice = raw_to_decode.as_slice();
+            let decoded_vec = runner
+                .par_map(raw_slice.len(), shared, |i, _scratch| -> Result<(usize, usize, BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), ParDecodeErr> {
+                    let Some((u, row, key, buf)) = raw_slice.get(i) else {
+                        return Err(ParDecodeErr::BadIndex(u32::try_from(i).unwrap_or(u32::MAX)));
+                    };
+                    let (built, declared) = decode_built_lir(buf.as_slice(), shared)
+                        .map_err(|error| ParDecodeErr::Corrupt { key: *key, error })?;
+                    Ok((*u, *row, built, declared))
+                })
+                .map_err(ExportLtoError::Optimize)?;
+            drop(raw_to_decode);
+            for item in decoded_vec {
+                let (u, row, built, declared) = match item {
+                    Ok(v) => v,
+                    Err(ParDecodeErr::BadIndex(ref_id)) => {
+                        return Err(ExportLtoError::BadRef {
+                            symbol: [0u8; 32],
+                            what: "LIR parallel decode index",
+                            ref_id,
+                        });
+                    }
+                    Err(ParDecodeErr::Corrupt { key, error }) => {
+                        return Err(ExportLtoError::CorruptBuiltLir { key, error });
+                    }
                 };
-                let (built, declared) = decode_built_lir(buf.as_slice(), shared)
-                    .map_err(|error| ParDecodeErr::Corrupt { key: *key, error })?;
-                Ok((*pos, built, declared))
-            })
-            .map_err(ExportLtoError::Optimize)?;
-        drop(raw_to_decode);
-        for item in decoded_vec {
-            let (pos, built, declared) = match item {
-                Ok(v) => v,
-                Err(ParDecodeErr::BadIndex(ref_id)) => {
-                    return Err(ExportLtoError::BadRef {
-                        symbol: [0u8; 32],
-                        what: "LIR parallel decode index",
-                        ref_id,
-                    });
+                let est = u64::try_from(built_lir_size_hint(&built)).unwrap_or(u64::MAX);
+                fallback_slab.insert(row, built, declared);
+                if let Some(slot) = sources.get_mut(u) {
+                    *slot = MissedLirSource::FallbackSlab;
                 }
-                Err(ParDecodeErr::Corrupt { key, error }) => {
-                    return Err(ExportLtoError::CorruptBuiltLir { key, error });
+                if let Some(slot) = body_bytes_est.get_mut(u) {
+                    *slot = est;
                 }
-            };
-            if let Some(slot) = fetched.get_mut(pos) {
-                *slot = Some((built, declared));
+            }
+        }
+
+        if !missing_rows.is_empty() {
+            times.lir_misses = times.lir_misses.saturating_add(missing_rows.len());
+            let built_batch =
+                lir_builder.build_lir_batch(missing_rows.as_slice(), machine, shared, alloc)?;
+            let mut lir_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
+                Vec::with_capacity_in(missing_nodes.len(), shared);
+            for ((&u, &row), (built, declared)) in
+                missing_nodes.iter().zip(missing_rows.iter()).zip(built_batch.into_iter())
+            {
+                if let Some(key) = nodes.lir_keys().get(u).copied().flatten()
+                    && let Some(encoded) = encode_built_lir(&built, declared.as_slice(), shared)
+                {
+                    let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
+                    lir_puts_owned.push((is_tc, key, encoded));
+                }
+                let est = u64::try_from(built_lir_size_hint(&built)).unwrap_or(u64::MAX);
+                fallback_slab.insert(row, built, declared);
+                if let Some(slot) = sources.get_mut(u) {
+                    *slot = MissedLirSource::FallbackSlab;
+                }
+                if let Some(slot) = body_bytes_est.get_mut(u) {
+                    *slot = est;
+                }
+            }
+            if !lir_puts_owned.is_empty() {
+                let mut put_refs: AVec<'a, (bool, [u8; 32], &[u8])> =
+                    Vec::with_capacity_in(lir_puts_owned.len(), alloc);
+                for (is_tc, key, buf) in lir_puts_owned.iter() {
+                    put_refs.push((*is_tc, *key, buf.as_slice()));
+                }
+                cache.put_batch(put_refs.as_slice());
             }
         }
     }
 
-    if !missing_rows.is_empty() {
-        times.lir_misses = times.lir_misses.saturating_add(missing_rows.len());
-        let built_batch =
-            lir_builder.build_lir_batch(missing_rows.as_slice(), machine, shared, alloc)?;
-        let mut lir_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::with_capacity_in(missing_pos.len(), shared);
-        for (&pos, (built, declared)) in missing_pos.iter().zip(built_batch.into_iter()) {
-            if let Some(&u) = batch_nodes.get(pos)
-                && let Some(key) = nodes.lir_keys().get(u).copied().flatten()
-                && let Some(encoded) = encode_built_lir(&built, declared.as_slice(), shared)
-            {
-                let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                lir_puts_owned.push((is_tc, key, encoded));
-            }
-            if let Some(slot) = fetched.get_mut(pos) {
-                *slot = Some((built, declared));
-            }
-        }
-        if !lir_puts_owned.is_empty() {
-            let mut put_refs: AVec<'a, (bool, [u8; 32], &[u8])> =
-                Vec::with_capacity_in(lir_puts_owned.len(), alloc);
-            for (is_tc, key, buf) in lir_puts_owned.iter() {
-                put_refs.push((*is_tc, *key, buf.as_slice()));
-            }
-            cache.put_batch(put_refs.as_slice());
-        }
-    }
     times.bfs_ns = times.bfs_ns.saturating_add(cache.now_ns().saturating_sub(t_lir));
-    Ok(fetched)
+    Ok(PreparedMissedLir { sources, body_bytes_est, fallback_slab })
 }
 
 #[expect(clippy::too_many_arguments, reason = "Phase D transitive liveness, dead-strip skipping, and parallel surviving deferred emit")]
@@ -6455,25 +6506,15 @@ where
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments, reason = "Phase A greedy parallel + serial BLZOLT01 SCC cache-hit cascade")]
-fn drain_ready_probe_wavefront<'w, 'wa, 'a, 'id, R, C>(
-    ready_probe: &mut AVec<'a, usize>,
-    probe_wave: &mut AVec<'a, usize>,
-    ready_missed: &mut DagReadyHeap<Alloc<'a>>,
-    scc_hit_keys: &mut AVec<'a, [u8; 32]>,
+#[expect(clippy::too_many_arguments, reason = "global upfront parallel + serial BLZOLT01 SCC cache-hit probe (zero wavefront barriers)")]
+fn probe_all_sccs_cache_hits<'w, 'wa, 'a, 'id, R, C>(
     sccs: &SccOrder<Alloc<'a>>,
-    scc_priorities: &[u64],
-    scc_callers_offsets: &[usize],
-    scc_callers: &[u32],
-    scc_remaining_callees: &mut [u32],
     node_lto_keys: &[Option<[u8; 32]>],
     eligible_rows: &[usize],
     nodes: &mut NodeTable<'id>,
     node_by_sym: &SymIndexMap,
     adj_offsets: &[u32],
     adj: &[u32],
-    frontier: &mut Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
-    frontier_bytes: &mut usize,
     deferred_cached_nodes: &mut Vec<usize, SharedAlloc<'static>>,
     optimized_bodies: &mut usize,
     total_inlined: &mut usize,
@@ -6488,177 +6529,160 @@ fn drain_ready_probe_wavefront<'w, 'wa, 'a, 'id, R, C>(
     runner: &R,
     cache: &C,
     shared: SharedAlloc<'static>,
-) -> Result<(), ExportLtoError>
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, bool>, ExportLtoError>
 where
     R: LtoRunner,
     C: ExportLtoCache,
 {
-    while !ready_probe.is_empty() {
-        if let Some(reader) = sync_reader
-            && ready_probe.len() >= 16
-        {
-            probe_wave.clear();
-            while let Some(scc_idx) = ready_probe.pop() {
-                probe_wave.push(scc_idx);
-            }
-            let probed = par_probe_ready_wave(
-                runner,
-                reader,
-                probe_wave.as_slice(),
-                sccs.nodes.as_slice(),
-                sccs.offsets.as_slice(),
-                node_lto_keys,
-                eligible_rows,
-                nodes.symbols(),
-                nodes.flags(),
-                node_by_sym,
-                shared,
-            )?;
+    let num_sccs = sccs.len();
+    let mut scc_cached: AVec<'a, bool> = Vec::with_capacity_in(num_sccs, alloc);
+    scc_cached.resize(num_sccs, false);
+    if num_sccs == 0 {
+        return Ok(scc_cached);
+    }
 
-            for (&scc_idx, outcome) in probe_wave.iter().zip(probed.into_iter()) {
-                let scc_prio = scc_priorities.get(scc_idx).copied().unwrap_or(0);
-                let scc_u32 = scc_idx.saturate::<u32>();
-                match outcome {
-                    ParProbeScc::Corrupt(key) => {
-                        return Err(ExportLtoError::CorruptCache { what: "BLZOLT01", key });
+    if let Some(reader) = sync_reader
+        && num_sccs >= 16
+    {
+        let mut all_sccs: AVec<'a, usize> = Vec::with_capacity_in(num_sccs, alloc);
+        for scc_idx in 0..num_sccs {
+            all_sccs.push(scc_idx);
+        }
+        let probed = par_probe_ready_wave(
+            runner,
+            reader,
+            all_sccs.as_slice(),
+            sccs.nodes.as_slice(),
+            sccs.offsets.as_slice(),
+            node_lto_keys,
+            eligible_rows,
+            nodes.symbols(),
+            nodes.flags(),
+            node_by_sym,
+            shared,
+        )?;
+        for (scc_idx, outcome) in probed.into_iter().enumerate() {
+            match outcome {
+                ParProbeScc::Corrupt(key) => {
+                    return Err(ExportLtoError::CorruptCache { what: "BLZOLT01", key });
+                }
+                ParProbeScc::Miss => {
+                    *rebuilt_sccs = rebuilt_sccs.saturating_add(1);
+                }
+                ParProbeScc::Hit(members) => {
+                    let comp_len = members.len();
+                    for m in members {
+                        cache.touch_with_class(m.is_tc, m.chosen_key);
+                        times.emit_hits = times.emit_hits.saturating_add(1);
+                        if let Some(slot) = nodes.clobbers_mut().get_mut(m.u) {
+                            *slot = m.clobbers;
+                        }
+                        if let Some(slot) = nodes.escape_masks_mut().get_mut(m.u) {
+                            *slot = m.escape_mask;
+                        }
+                        if let Some(slot) = nodes.flags_mut().get_mut(m.u) {
+                            slot.set_to(NodeFlags::HAS_INLINE_BODY, m.has_inline_body);
+                        }
+                        match m.status {
+                            CachedLtoStatus::Skipped => {
+                                let start = u32_idx(adj_offsets.get(m.u).copied().unwrap_or(0));
+                                let end = u32_idx(adj_offsets.get(m.u.saturating_add(1)).copied().unwrap_or(0));
+                                let flags = nodes.flags_mut();
+                                for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                                    let v = u32_idx(callee_u32);
+                                    if let Some(slot) = flags.get_mut(v) {
+                                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                                    }
+                                }
+                            }
+                            CachedLtoStatus::InlineOnly => {
+                                if let Some(slot) = nodes.flags_mut().get_mut(m.u) {
+                                    slot.set(NodeFlags::DEFERRED_CACHED);
+                                }
+                                deferred_cached_nodes.push(m.u);
+                            }
+                            CachedLtoStatus::Optimized => {
+                                if let Some(slot) = nodes.flags_mut().get_mut(m.u) {
+                                    slot.set(NodeFlags::EMITTED);
+                                }
+                                for tu in m.live_targets {
+                                    if let Some(slot) = nodes.flags_mut().get_mut(tu) {
+                                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                                    }
+                                }
+                                *optimized_bodies = optimized_bodies.saturating_add(1);
+                                let inlined = u32_idx(m.inlined_bodies);
+                                *total_inlined = total_inlined.saturating_add(inlined);
+                                pgo_log.record_body(m.heat, m.pgo_body_weight);
+                                for csym in m.hot_callees {
+                                    pgo_log.record_hot_edge(m.sym, csym);
+                                }
+                                for (t, n) in m.extra_declared {
+                                    extra_walk.record_func(m.row, t, n.as_slice());
+                                }
+                                for (t, n) in m.target_func_decls {
+                                    extra_walk.record_func(m.row, t, n.as_slice());
+                                }
+                                for item in m.target_statics {
+                                    extra_walk.record_static(item);
+                                }
+                                for item in m.target_tls {
+                                    extra_walk.record_tls(item);
+                                }
+                                out_rows.push(LtoRowResult::Cached {
+                                    row: m.row,
+                                    symbol: m.sym,
+                                    cache_key: m.chosen_key,
+                                    inlined_bodies: inlined,
+                                });
+                            }
+                        }
                     }
-                    ParProbeScc::Miss => {
-                        ready_missed.push(scc_prio, scc_u32);
-                        *rebuilt_sccs = rebuilt_sccs.saturating_add(1);
+                    if let Some(slot) = scc_cached.get_mut(scc_idx) {
+                        *slot = true;
                     }
-                    ParProbeScc::Hit(members) => {
-                        let comp_len = members.len();
-                        for m in members {
-                            cache.touch_with_class(m.is_tc, m.chosen_key);
-                            times.emit_hits = times.emit_hits.saturating_add(1);
-                            if let Some(slot) = nodes.clobbers_mut().get_mut(m.u) {
-                                *slot = m.clobbers;
-                            }
-                            if let Some(slot) = nodes.escape_masks_mut().get_mut(m.u) {
-                                *slot = m.escape_mask;
-                            }
-                            if let Some(slot) = nodes.flags_mut().get_mut(m.u) {
-                                slot.set_to(NodeFlags::HAS_INLINE_BODY, m.has_inline_body);
-                            }
-                            match m.status {
-                                CachedLtoStatus::Skipped => {
-                                    let start = u32_idx(adj_offsets.get(m.u).copied().unwrap_or(0));
-                                    let end = u32_idx(adj_offsets.get(m.u.saturating_add(1)).copied().unwrap_or(0));
-                                    let flags = nodes.flags_mut();
-                                    for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                                        let v = u32_idx(callee_u32);
-                                        if let Some(slot) = flags.get_mut(v) {
-                                            slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                                        }
-                                    }
-                                }
-                                CachedLtoStatus::InlineOnly => {
-                                    if let Some(slot) = nodes.flags_mut().get_mut(m.u) {
-                                        slot.set(NodeFlags::DEFERRED_CACHED);
-                                    }
-                                    deferred_cached_nodes.push(m.u);
-                                }
-                                CachedLtoStatus::Optimized => {
-                                    if let Some(slot) = nodes.flags_mut().get_mut(m.u) {
-                                        slot.set(NodeFlags::EMITTED);
-                                    }
-                                    for tu in m.live_targets {
-                                        if let Some(slot) = nodes.flags_mut().get_mut(tu) {
-                                            slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                                        }
-                                    }
-                                    *optimized_bodies = optimized_bodies.saturating_add(1);
-                                    let inlined = u32_idx(m.inlined_bodies);
-                                    *total_inlined = total_inlined.saturating_add(inlined);
-                                    pgo_log.record_body(m.heat, m.pgo_body_weight);
-                                    for csym in m.hot_callees {
-                                        pgo_log.record_hot_edge(m.sym, csym);
-                                    }
-                                    for (t, n) in m.extra_declared {
-                                        extra_walk.record_func(m.row, t, n.as_slice());
-                                    }
-                                    for (t, n) in m.target_func_decls {
-                                        extra_walk.record_func(m.row, t, n.as_slice());
-                                    }
-                                    for item in m.target_statics {
-                                        extra_walk.record_static(item);
-                                    }
-                                    for item in m.target_tls {
-                                        extra_walk.record_tls(item);
-                                    }
-                                    out_rows.push(LtoRowResult::Cached {
-                                        row: m.row,
-                                        symbol: m.sym,
-                                        cache_key: m.chosen_key,
-                                        inlined_bodies: inlined,
-                                    });
-                                }
-                            }
-                        }
-                        *cached_sccs = cached_sccs.saturating_add(1);
-                        if let Some(sink) = progress {
-                            sink.add_completed(comp_len);
-                        }
-                        let comp = sccs.component(scc_idx);
-                        let (node_symbols, _, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
-                        for &node_u32 in comp {
-                            let u = u32_idx(node_u32);
-                            let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
-                            let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
-                            for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                                let v = u32_idx(callee_u32);
-                                if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx)
-                                    && let Some(rc) = remaining_callers.get_mut(v)
-                                {
-                                    *rc = rc.saturating_sub(1);
-                                    if *rc == 0
-                                        && !frontier.is_empty()
-                                        && let Some(sym) = node_symbols.get(v)
-                                        && let Some(evicted) = frontier.remove(&sym.0)
-                                    {
-                                        *frontier_bytes = frontier_bytes.saturating_sub(evicted.approx_bytes);
-                                    }
-                                }
-                            }
-                        }
-                        let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
-                        let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
-                        for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
-                            let caller = u32_idx(caller_u32);
-                            if let Some(rem) = scc_remaining_callees.get_mut(caller)
-                                && *rem > 0
+                    *cached_sccs = cached_sccs.saturating_add(1);
+                    if let Some(sink) = progress {
+                        sink.add_completed(comp_len);
+                    }
+                    let comp = sccs.component(scc_idx);
+                    let (_, _, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
+                    for &node_u32 in comp {
+                        let u = u32_idx(node_u32);
+                        let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                        let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
+                        for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                            let v = u32_idx(callee_u32);
+                            if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx)
+                                && let Some(rc) = remaining_callers.get_mut(v)
                             {
-                                *rem -= 1;
-                                if *rem == 0 {
-                                    ready_probe.push(caller);
-                                }
+                                *rc = rc.saturating_sub(1);
                             }
                         }
                     }
                 }
             }
-            continue;
         }
+        return Ok(scc_cached);
+    }
 
-        let mut hit_sink = CachedHitSink {
-            nodes,
-            node_by_sym,
-            adj_offsets,
-            adj,
-            optimized_bodies,
-            total_inlined,
-            pgo: pgo_log,
-            extra: extra_walk,
-            out_rows,
-            deferred_cached_nodes,
-        };
+    let mut scc_hit_keys: AVec<'a, [u8; 32]> = Vec::new_in(alloc);
+    let mut hit_sink = CachedHitSink {
+        nodes,
+        node_by_sym,
+        adj_offsets,
+        adj,
+        optimized_bodies,
+        total_inlined,
+        pgo: pgo_log,
+        extra: extra_walk,
+        out_rows,
+        deferred_cached_nodes,
+    };
 
-        let Some(scc_idx) = ready_probe.pop() else {
-            break;
-        };
+    for scc_idx in 0..num_sccs {
         let comp = sccs.component(scc_idx);
-        let scc_prio = scc_priorities.get(scc_idx).copied().unwrap_or(0);
-        let scc_u32 = scc_idx.saturate::<u32>();
         let mut scc_hit = false;
 
         if let [node_u32] = *comp {
@@ -6675,7 +6699,7 @@ where
 
                 let mut hit_key: Option<[u8; 32]> = None;
                 let mut hit_err: Option<ExportLtoError> = None;
-                let primary_hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
+                let _ = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
                     let Some(hdr) = decode_lto_scc_header(bytes) else {
                         hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: lto_key });
                         return;
@@ -6698,7 +6722,6 @@ where
                 if let Some(err) = hit_err {
                     return Err(err);
                 }
-                let _ = primary_hit;
                 if hit_key.is_none() && lir_only {
                     let fk = force_emit_lto_key(lto_key);
                     let _ = cache_get_slice_or_copy(cache, fk, shared, |bytes| {
@@ -6840,7 +6863,10 @@ where
         }
 
         if scc_hit {
-            let (node_symbols, _, _, _, node_sccs, remaining_callers, _) = hit_sink.nodes.columns_mut();
+            if let Some(slot) = scc_cached.get_mut(scc_idx) {
+                *slot = true;
+            }
+            let (_, _, _, _, node_sccs, remaining_callers, _) = hit_sink.nodes.columns_mut();
             for &node_u32 in comp {
                 let u = u32_idx(node_u32);
                 let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
@@ -6851,50 +6877,739 @@ where
                         && let Some(rc) = remaining_callers.get_mut(v)
                     {
                         *rc = rc.saturating_sub(1);
-                        if *rc == 0
-                            && !frontier.is_empty()
-                            && let Some(sym) = node_symbols.get(v)
-                            && let Some(evicted) = frontier.remove(&sym.0)
-                        {
-                            *frontier_bytes = frontier_bytes.saturating_sub(evicted.approx_bytes);
-                        }
-                    }
-                }
-            }
-            let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
-            let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
-            for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
-                let caller = u32_idx(caller_u32);
-                if let Some(rem) = scc_remaining_callees.get_mut(caller)
-                    && *rem > 0
-                {
-                    *rem -= 1;
-                    if *rem == 0 {
-                        ready_probe.push(caller);
                     }
                 }
             }
         } else {
-            ready_missed.push(scc_prio, scc_u32);
             *rebuilt_sccs = rebuilt_sccs.saturating_add(1);
         }
     }
-    Ok(())
+    Ok(scc_cached)
 }
 
-#[expect(clippy::too_many_arguments, reason = "Phase B5 post-emit LPT scatter, SCC clobber union, deferred/emitted absorb, and batched BLZOLT01 persistence")]
-fn absorb_batch_emit_results<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
-    bn: usize,
-    emit_order_slice: &[usize],
-    origins_slice: &[BatchOrigin],
-    emit_results: Vec<Result<BatchEmitOutcome, ParLtoErr>, SharedAlloc<'static>>,
-    batch_sccs: &[usize],
-    sccs: &SccOrder<Alloc<'a>>,
+/// Outcome of one member inside a missed SCC executed by [`execute_missed_scc`].
+enum SccMemberOutcome {
+    Skipped {
+        node_idx: usize,
+        is_toolchain: bool,
+        lto_key: Option<[u8; 32]>,
+        encoded_skipped: Option<Vec<u8, SharedAlloc<'static>>>,
+    },
+    ForceDeadStripped {
+        node_idx: usize,
+        row: usize,
+        symbol: Symbol,
+    },
+    Deferred(DeferredEmitItem),
+    Emitted(EmittedBatchItem),
+}
+
+/// Completed output of one missed SCC published lock-free into [`DagOutputs`] for immediate
+/// consumption by caller SCCs without any batch barrier.
+struct SccCompleted {
+    members: Vec<SccMemberOutcome, SharedAlloc<'static>>,
+    lir_hits: usize,
+    touched_lir_keys: Vec<(bool, [u8; 32]), SharedAlloc<'static>>,
+}
+
+impl SccCompleted {
+    #[inline]
+    fn find_inline_body(&self, sym: &[u8; 32]) -> Option<&InlineBody> {
+        for m in self.members.iter() {
+            match m {
+                SccMemberOutcome::Deferred(d) if d.symbol.0 == *sym => {
+                    return Some(&d.inline_body);
+                }
+                SccMemberOutcome::Emitted(e) if e.symbol.0 == *sym => {
+                    return e.inline_body.as_ref();
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn clobbers_of(&self, node_idx: usize) -> Option<CallClobbers> {
+        for m in self.members.iter() {
+            match m {
+                SccMemberOutcome::Skipped { node_idx: u, .. } if *u == node_idx => {
+                    return Some(CallClobbers::C_ABI_ARM64);
+                }
+                SccMemberOutcome::Deferred(d) if d.node_idx == node_idx => {
+                    return Some(d.clobbers);
+                }
+                SccMemberOutcome::Emitted(e) if e.node_idx == node_idx => {
+                    return Some(e.clobbers);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn escape_mask_of(&self, node_idx: usize) -> Option<u64> {
+        for m in self.members.iter() {
+            match m {
+                SccMemberOutcome::Skipped { node_idx: u, .. } if *u == node_idx => {
+                    return Some(u64::MAX);
+                }
+                SccMemberOutcome::Deferred(d) if d.node_idx == node_idx => {
+                    return Some(d.escape_mask);
+                }
+                SccMemberOutcome::Emitted(e) if e.node_idx == node_idx => {
+                    return Some(e.escape_mask);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// `Send + Sync` error returned by a continuous Kahn DAG worker ([`execute_missed_scc`]).
+/// Covers every error reachable inside worker SCC execution (excluding coordinator-only `BuildLir`).
+enum DagSccErr {
+    Optimize(SimplifyError),
+    Par(ParLtoErr),
+    CorruptBuiltLir { key: [u8; 32], error: super::BuiltLirDecodeError },
+    DecodeRecord { symbol: [u8; 32], what: &'static str },
+    MissingBuiltLir { symbol: [u8; 32] },
+}
+
+impl From<DagSccErr> for ExportLtoError {
+    fn from(err: DagSccErr) -> Self {
+        match err {
+            DagSccErr::Optimize(e) => ExportLtoError::Optimize(e),
+            DagSccErr::Par(e) => ExportLtoError::from(e),
+            DagSccErr::CorruptBuiltLir { key, error } => ExportLtoError::CorruptBuiltLir { key, error },
+            DagSccErr::DecodeRecord { symbol, what } => ExportLtoError::DecodeRecord { symbol, what },
+            DagSccErr::MissingBuiltLir { symbol } => ExportLtoError::MissingBuiltLir { symbol },
+        }
+    }
+}
+
+fn into_dag_scc_err(err: ExportLtoError) -> DagSccErr {
+    match err {
+        ExportLtoError::Optimize(e) => DagSccErr::Optimize(e),
+        ExportLtoError::Verify { symbol, error } => DagSccErr::Par(ParLtoErr::Verify { symbol, error }),
+        ExportLtoError::UnresolvedImport { symbol, source } => {
+            DagSccErr::Par(ParLtoErr::UnresolvedImport { symbol, source })
+        }
+        ExportLtoError::ImportCycle { symbol } => DagSccErr::Par(ParLtoErr::ImportCycle { symbol }),
+        ExportLtoError::BadRef { symbol, what, ref_id } => {
+            DagSccErr::Par(ParLtoErr::BadRef { symbol, what, ref_id })
+        }
+        ExportLtoError::RefKindMismatch { symbol, ref_id } => {
+            DagSccErr::Par(ParLtoErr::RefKindMismatch { symbol, ref_id })
+        }
+        ExportLtoError::Record { symbol, error } => DagSccErr::Par(ParLtoErr::Record { symbol, error }),
+        ExportLtoError::CorruptBuiltLir { key, error } => DagSccErr::CorruptBuiltLir { key, error },
+        ExportLtoError::DecodeRecord { symbol, what } => DagSccErr::DecodeRecord { symbol, what },
+        ExportLtoError::MissingBuiltLir { symbol } => DagSccErr::MissingBuiltLir { symbol },
+        _ => DagSccErr::DecodeRecord {
+            symbol: [0u8; 32],
+            what: "unexpected coordinator-only LTO error in DAG worker",
+        },
+    }
+}
+
+/// Result published by one task in the continuous Kahn DAG (`runner.par_dag`).
+enum SccDagOutput {
+    /// Cached relay SCC (keeps transitive ordering) or short-circuited after an earlier error.
+    Relay,
+    /// Completed missed SCC with its post-LTO records and `InlineBody`s.
+    Ok(SccCompleted),
+    /// First fatal error encountered while processing this SCC.
+    Err(DagSccErr),
+}
+
+/// Zero-lock read-only view combining Phase-A cached `InlineBody`s and Release/Acquire published
+/// lower-SCC `DagOutputs` from earlier tasks in the same continuous Kahn DAG.
+struct DagFrontierView<'a> {
+    cached_frontier: &'a Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
+    dag_outputs: &'a dyn DagOutputs<SccDagOutput>,
+    node_by_sym: &'a SymIndexMap,
+    node_sccs: &'a [u32],
+    node_clobbers: &'a [CallClobbers],
+    node_escape_masks: &'a [u64],
+    scc_to_active: &'a [u32],
+    has_any_lower_callees: bool,
+}
+
+impl FrontierView for DagFrontierView<'_> {
+    #[inline]
+    fn get_inline_body(&self, sym: &[u8; 32]) -> Option<&InlineBody> {
+        if let Some(ib) = self.cached_frontier.get(sym) {
+            return Some(ib);
+        }
+        let u = find_body_idx(self.node_by_sym, *sym)?;
+        let scc_idx = u32_idx(*self.node_sccs.get(u)?);
+        let active_id = *self.scc_to_active.get(scc_idx)?;
+        if active_id == u32::MAX {
+            return None;
+        }
+        match self.dag_outputs.get(u32_idx(active_id))? {
+            SccDagOutput::Ok(done) => done.find_inline_body(sym),
+            SccDagOutput::Relay | SccDagOutput::Err(_) => None,
+        }
+    }
+
+    #[inline]
+    fn may_have_inline_bodies(&self) -> bool {
+        self.has_any_lower_callees || !self.cached_frontier.is_empty()
+    }
+}
+
+impl ClobbersLookup for DagFrontierView<'_> {
+    #[inline]
+    fn clobbers_of(&self, node_idx: usize) -> Option<CallClobbers> {
+        if let Some(&scc_u32) = self.node_sccs.get(node_idx)
+            && let Some(&active_id) = self.scc_to_active.get(u32_idx(scc_u32))
+            && active_id != u32::MAX
+            && let Some(SccDagOutput::Ok(done)) = self.dag_outputs.get(u32_idx(active_id))
+            && let Some(clob) = done.clobbers_of(node_idx)
+        {
+            return Some(clob);
+        }
+        self.node_clobbers.get(node_idx).copied()
+    }
+
+    #[inline]
+    fn escape_mask_of(&self, node_idx: usize) -> Option<u64> {
+        if let Some(&scc_u32) = self.node_sccs.get(node_idx)
+            && let Some(&active_id) = self.scc_to_active.get(u32_idx(scc_u32))
+            && active_id != u32::MAX
+            && let Some(SccDagOutput::Ok(done)) = self.dag_outputs.get(u32_idx(active_id))
+            && let Some(mask) = done.escape_mask_of(node_idx)
+        {
+            return Some(mask);
+        }
+        self.node_escape_masks.get(node_idx).copied()
+    }
+}
+
+/// Executes ONE missed Tarjan SCC end-to-end inside a continuous Kahn DAG worker:
+/// 1. Load pre-LTO `BuiltLir` (direct zero-decode in-memory handoff or lazy mmap `BLZLIR02` decode),
+/// 2. Filter cold/noreturn/oversized bodies,
+/// 3. Classify hot/cold + build SCC PGO + SCC-pure devirt + ThinLTO/ColdFast + Zero-ABI,
+/// 4. Emit every kept member in LPT order + verify targets + encode `BLZOLT01` + SCC clobber union.
+#[expect(clippy::too_many_arguments, reason = "end-to-end single-SCC continuous Kahn worker execution over read-only DAG snapshot")]
+fn execute_missed_scc(
+    scc_idx: usize,
+    comp: &[u32],
+    eligible_rows: &[usize],
+    node_symbols: &[Symbol],
+    node_lir_keys: &[Option<[u8; 32]>],
+    node_sccs: &[u32],
+    node_flags: &[NodeFlags],
+    node_remaining_callers: &[u32],
+    node_lto_keys: &[Option<[u8; 32]>],
+    node_by_sym: &SymIndexMap,
+    scc_offsets: &[u32],
+    adj_offsets: &[u32],
+    adj: &[u32],
+    lir_sources: &[MissedLirSource],
+    in_memory_lir: Option<&InMemoryLirSlab>,
+    fallback_slab: &InMemoryLirSlab,
+    sync_reader: Option<&dyn ExportLtoSyncReader>,
+    dag_frontier: &DagFrontierView<'_>,
+    persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
+    walk_sym_index_ref: &Map<[u8; 32], usize, FixedState, SharedAlloc<'static>>,
+    walk_func_decls_slice: &[(ItemKey, &[u8])],
+    bound_routines: Option<BoundRef<'_>>,
+    empty_func: &blaze_lir::Func<SharedAlloc<'static>>,
+    opts: &ExportLtoOpts<'_>,
+    machine: Machine,
+    is_arm64: bool,
+    tls_getter: Symbol,
+    tls_desc: Symbol,
+    progress: Option<&dyn LtoProgressSink>,
+    scratch: Alloc<'_>,
+    shared: SharedAlloc<'static>,
+) -> Result<SccCompleted, DagSccErr> {
+    let comp_len = comp.len();
+    let is_single_scc = comp_len == 1;
+    let mut members_out: Vec<SccMemberOutcome, SharedAlloc<'static>> =
+        Vec::with_capacity_in(comp_len, shared);
+    let mut touched_lir_keys: Vec<(bool, [u8; 32]), SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut worker_lir_hits = 0usize;
+
+    let mut scc_origins: Vec<BatchOrigin, SharedAlloc<'static>> = Vec::with_capacity_in(comp_len, shared);
+    let mut mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
+        Vec::with_capacity_in(comp_len, shared);
+    let mut scc_by_sym: SymIndexMap =
+        Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(comp_len) });
+
+    for &node_u32 in comp {
+        let u = u32_idx(node_u32);
+        let Some(&row) = eligible_rows.get(u) else { continue };
+        let Some(&sym) = node_symbols.get(u) else { continue };
+        let flags = node_flags.get(u).copied().unwrap_or(NodeFlags::EMPTY);
+        let lir_only = flags.has(NodeFlags::LIR_ONLY);
+        let is_ws = flags.has(NodeFlags::WORKSPACE);
+        let is_tc = flags.has(NodeFlags::TOOLCHAIN);
+        let lto_key = node_lto_keys.get(u).copied().flatten();
+        let src = lir_sources.get(u).copied().unwrap_or(MissedLirSource::None);
+
+        let loaded: Option<InMemoryBuiltLir> = match src {
+            MissedLirSource::OptsInMemorySlab => {
+                let im = in_memory_lir.and_then(|s| s.take(row));
+                if im.is_some() {
+                    worker_lir_hits = worker_lir_hits.saturating_add(1);
+                    if let Some(key) = node_lir_keys.get(u).copied().flatten() {
+                        touched_lir_keys.push((is_tc, key));
+                    }
+                }
+                im
+            }
+            MissedLirSource::SyncInMemory => {
+                let im = sync_reader.and_then(|r| r.take_in_memory_lir(row));
+                if im.is_some() {
+                    worker_lir_hits = worker_lir_hits.saturating_add(1);
+                    if let Some(key) = node_lir_keys.get(u).copied().flatten() {
+                        touched_lir_keys.push((is_tc, key));
+                    }
+                }
+                im
+            }
+            MissedLirSource::FallbackSlab => fallback_slab.take(row),
+            MissedLirSource::SyncMmap => {
+                let Some(reader) = sync_reader else {
+                    return Err(DagSccErr::MissingBuiltLir { symbol: sym.0 });
+                };
+                let Some(key) = node_lir_keys.get(u).copied().flatten() else {
+                    return Err(DagSccErr::MissingBuiltLir { symbol: sym.0 });
+                };
+                let mut res: Option<Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), super::BuiltLirDecodeError>> = None;
+                let hit = reader.get_slice_with(key, &mut |bytes| {
+                    res = Some(decode_built_lir(bytes, shared));
+                });
+                if !hit {
+                    return Err(DagSccErr::MissingBuiltLir { symbol: sym.0 });
+                }
+                match res {
+                    Some(Ok((built, declared))) => {
+                        worker_lir_hits = worker_lir_hits.saturating_add(1);
+                        touched_lir_keys.push((is_tc, key));
+                        Some(InMemoryBuiltLir { built, declared })
+                    }
+                    Some(Err(error)) => {
+                        return Err(DagSccErr::CorruptBuiltLir { key, error });
+                    }
+                    None => return Err(DagSccErr::MissingBuiltLir { symbol: sym.0 }),
+                }
+            }
+            MissedLirSource::None => None,
+        };
+
+        let Some(InMemoryBuiltLir { built, declared }) = loaded else {
+            if lir_only {
+                return Err(DagSccErr::DecodeRecord {
+                    symbol: sym.0,
+                    what: "LIR-only row missing BuiltLir",
+                });
+            }
+            continue;
+        };
+
+        let view = built.func.view();
+        let normal_keep = if is_ws {
+            let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
+            !is_noreturn && view.len() <= opts.max_caller_insts.max(65_536)
+        } else {
+            should_keep_non_seed(view.head.attrs, view.len(), false, 24, opts)
+        };
+        if !normal_keep && !lir_only {
+            let encoded_skipped = lto_key.map(|_| encode_lto_scc_skipped(shared));
+            members_out.push(SccMemberOutcome::Skipped {
+                node_idx: u,
+                is_toolchain: is_tc,
+                lto_key,
+                encoded_skipped,
+            });
+            if let Some(sink) = progress {
+                sink.add_completed(1);
+            }
+            continue;
+        }
+        let force_emitted = !normal_keep && lir_only;
+        if force_emitted
+            && is_single_scc
+            && !flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE)
+            && node_remaining_callers.get(u).copied().unwrap_or(0) == 0
+        {
+            members_out.push(SccMemberOutcome::ForceDeadStripped {
+                node_idx: u,
+                row,
+                symbol: sym,
+            });
+            if let Some(sink) = progress {
+                sink.add_completed(1);
+            }
+            continue;
+        }
+
+        let orig_unreachables = view
+            .ops
+            .iter()
+            .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
+            .count();
+        let mut orig_refs: Vec<RefRec, SharedAlloc<'static>> =
+            Vec::with_capacity_in(built.func.refs.len(), shared);
+        orig_refs.extend_from_slice(built.func.refs.as_slice());
+
+        let b_idx = scc_origins.len();
+        scc_by_sym.insert(sym.0, b_idx);
+        mod_bodies.push(ModuleBody { id: BodyId(sym.0), func: built.func });
+        scc_origins.push(BatchOrigin {
+            node_idx: u,
+            row,
+            symbol: sym,
+            is_workspace: is_ws,
+            is_toolchain: is_tc,
+            force_emitted,
+            lto_key,
+            orig_unreachables,
+            orig_refs,
+            funcs: built.funcs,
+            statics: built.statics,
+            c_statics: built.c_statics,
+            vtables: built.vtables,
+            vtable_data: built.vtable_data,
+            tls: built.tls,
+            traps: built.traps,
+            c_text: built.c_text,
+            declared,
+        });
+    }
+
+    if scc_origins.is_empty() {
+        return Ok(SccCompleted {
+            members: members_out,
+            lir_hits: worker_lir_hits,
+            touched_lir_keys,
+        });
+    }
+
+    let seq_runner = SequentialLtoRunner;
+    let (scc_hot, pre_loop_heats) = classify_batch_hot_opt(
+        mod_bodies.as_slice(),
+        scc_origins.as_slice(),
+        &scc_by_sym,
+        node_sccs,
+        opts.tier_policy,
+        persisted_pgo,
+        shared,
+        scratch,
+        &seq_runner,
+    )
+    .map_err(into_dag_scc_err)?;
+    let bn = scc_origins.len();
+    let hot_count = scc_hot.iter().filter(|&&h| h).count();
+    let scc_pgo = build_batch_pgo_par(mod_bodies.as_slice(), persisted_pgo, shared, &seq_runner)
+        .map_err(into_dag_scc_err)?;
+
+    let lto_bodies: Vec<BatchLtoBody, SharedAlloc<'static>> = if hot_count == 0 {
+        let mut cold_indices: AVec<'_, usize> = Vec::with_capacity_in(bn, scratch);
+        for b_idx in 0..bn {
+            cold_indices.push(b_idx);
+        }
+        let optimized_cold = optimize_cold_fast_bodies_par(
+            cold_indices.as_slice(),
+            ColdFuncSource::All(mod_bodies.as_slice()),
+            scc_origins.as_slice(),
+            &scc_by_sym,
+            node_by_sym,
+            node_sccs,
+            adj_offsets,
+            adj,
+            dag_frontier,
+            empty_func,
+            progress,
+            shared,
+            &seq_runner,
+        )
+        .map_err(into_dag_scc_err)?;
+        let mut out = Vec::with_capacity_in(bn, shared);
+        for (mb, opt_cold) in mod_bodies.into_iter().zip(optimized_cold.into_iter()) {
+            if let Some(body) = opt_cold {
+                out.push(body);
+            } else {
+                out.push(BatchLtoBody::ColdFast {
+                    func: mb.func,
+                    imported_refs: Vec::new_in(shared),
+                    inlined_bodies: 0,
+                });
+            }
+        }
+        out
+    } else {
+        devirt_batch_cha_and_vtable(
+            mod_bodies.as_mut_slice(),
+            scc_origins.as_mut_slice(),
+            &scc_by_sym,
+            node_symbols,
+            node_sccs,
+            adj_offsets,
+            adj,
+            scc_hot.as_slice(),
+            dag_frontier,
+            shared,
+            scratch,
+        )
+        .map_err(into_dag_scc_err)?;
+        let reg_budget = match machine.arch {
+            Arch::X86_64 => RegBudget::X86_64,
+            _ => RegBudget::AARCH64,
+        };
+        if hot_count == bn {
+            let mut hot_rows: AVec<'_, usize> = Vec::with_capacity_in(bn, scratch);
+            for orig in scc_origins.iter() {
+                hot_rows.push(orig.row);
+            }
+            let lto_watch = ProgressLtoNodeWatch {
+                sink: progress,
+                node_rows: hot_rows.as_slice(),
+            };
+            let bodies_overlay = LtoFrontierBodies {
+                batch_origins: scc_origins.as_slice(),
+                batch_by_sym: &scc_by_sym,
+                node_by_sym,
+                node_sccs,
+                adj_offsets,
+                adj,
+                max_adj_hops: opts.policy.max_depth.saturating_add(1),
+                cold_batch_funcs: &[],
+                allow_intra_batch: true,
+                frontier: dag_frontier,
+                empty_func,
+            };
+            let lto = lto_optimize_module_par_with_budget_and_watch(
+                mod_bodies,
+                &bodies_overlay,
+                &scc_pgo,
+                opts.policy,
+                reg_budget,
+                shared,
+                &seq_runner,
+                &lto_watch,
+            )
+            .map_err(DagSccErr::Optimize)?;
+            let mut out = Vec::with_capacity_in(lto.bodies.len(), shared);
+            for opt in lto.bodies {
+                out.push(BatchLtoBody::Hot(opt));
+            }
+            out
+        } else {
+            let mut hot_mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
+                Vec::with_capacity_in(hot_count, shared);
+            let mut hot_rows: AVec<'_, usize> = Vec::with_capacity_in(hot_count, scratch);
+            let mut cold_batch_funcs: Vec<
+                Option<blaze_lir::Func<SharedAlloc<'static>>>,
+                SharedAlloc<'static>,
+            > = Vec::with_capacity_in(bn, shared);
+            let mut cold_indices: AVec<'_, usize> =
+                Vec::with_capacity_in(bn.saturating_sub(hot_count), scratch);
+            for (b_idx, mb) in mod_bodies.into_iter().enumerate() {
+                if scc_hot.get(b_idx).copied().unwrap_or(false) {
+                    hot_mod_bodies.push(mb);
+                    if let Some(orig) = scc_origins.get(b_idx) {
+                        hot_rows.push(orig.row);
+                    }
+                    cold_batch_funcs.push(None);
+                } else {
+                    cold_indices.push(b_idx);
+                    cold_batch_funcs.push(Some(mb.func));
+                }
+            }
+            let lto = {
+                let lto_watch = ProgressLtoNodeWatch {
+                    sink: progress,
+                    node_rows: hot_rows.as_slice(),
+                };
+                let bodies_overlay = LtoFrontierBodies {
+                    batch_origins: scc_origins.as_slice(),
+                    batch_by_sym: &scc_by_sym,
+                    node_by_sym,
+                    node_sccs,
+                    adj_offsets,
+                    adj,
+                    max_adj_hops: opts.policy.max_depth.saturating_add(1),
+                    cold_batch_funcs: cold_batch_funcs.as_slice(),
+                    allow_intra_batch: true,
+                    frontier: dag_frontier,
+                    empty_func,
+                };
+                lto_optimize_module_par_with_budget_and_watch(
+                    hot_mod_bodies,
+                    &bodies_overlay,
+                    &scc_pgo,
+                    opts.policy,
+                    reg_budget,
+                    shared,
+                    &seq_runner,
+                    &lto_watch,
+                )
+                .map_err(DagSccErr::Optimize)?
+            };
+            let optimized_cold = optimize_cold_fast_bodies_par(
+                cold_indices.as_slice(),
+                ColdFuncSource::Filtered(cold_batch_funcs.as_slice()),
+                scc_origins.as_slice(),
+                &scc_by_sym,
+                node_by_sym,
+                node_sccs,
+                adj_offsets,
+                adj,
+                dag_frontier,
+                empty_func,
+                progress,
+                shared,
+                &seq_runner,
+            )
+            .map_err(into_dag_scc_err)?;
+            let mut cold_opt_iter = optimized_cold.into_iter();
+            let mut hot_iter = lto.bodies.into_iter();
+            let mut out = Vec::with_capacity_in(bn, shared);
+            for (b_idx, cold_opt) in cold_batch_funcs.into_iter().enumerate() {
+                if let Some(cold_func) = cold_opt {
+                    if let Some(Some(body)) = cold_opt_iter.next() {
+                        out.push(body);
+                    } else {
+                        out.push(BatchLtoBody::ColdFast {
+                            func: cold_func,
+                            imported_refs: Vec::new_in(shared),
+                            inlined_bodies: 0,
+                        });
+                    }
+                } else if let Some(opt) = hot_iter.next() {
+                    out.push(BatchLtoBody::Hot(opt));
+                } else {
+                    return Err(DagSccErr::Par(ParLtoErr::BadRef {
+                        symbol: scc_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
+                        what: "missing hot LTO body after mixed-SCC merge",
+                        ref_id: b_idx.saturate::<u32>(),
+                    }));
+                }
+            }
+            out
+        }
+    };
+
+    let scc_abi_decisions = plan_batch_zero_abi(
+        lto_bodies.as_slice(),
+        scc_origins.as_slice(),
+        &scc_by_sym,
+        dag_frontier,
+        node_sccs,
+        node_flags,
+        scc_hot.as_slice(),
+        machine,
+        scratch,
+    );
+    let max_adj_hops = opts.policy.max_depth.saturating_add(1);
+    let emit_order = lpt_emit_order(lto_bodies.as_slice(), scc_origins.as_slice(), scratch);
+    let mut emitted_by_bidx: Vec<Option<Result<BatchEmitOutcome, ParLtoErr>>, SharedAlloc<'static>> =
+        Vec::with_capacity_in(bn, shared);
+    for _ in 0..bn {
+        emitted_by_bidx.push(None);
+    }
+    for &b_idx in emit_order.iter() {
+        let res = emit_single_body_item(
+            b_idx,
+            scc_origins.as_slice(),
+            lto_bodies.as_slice(),
+            scc_hot.as_slice(),
+            pre_loop_heats.as_slice(),
+            &scc_by_sym,
+            dag_frontier,
+            &scc_pgo,
+            node_by_sym,
+            dag_frontier,
+            node_sccs,
+            node_flags,
+            node_remaining_callers,
+            scc_offsets,
+            adj_offsets,
+            adj,
+            max_adj_hops,
+            scc_abi_decisions.as_slice(),
+            walk_sym_index_ref,
+            walk_func_decls_slice,
+            bound_routines,
+            opts,
+            machine,
+            is_arm64,
+            tls_getter,
+            tls_desc,
+            progress,
+            scratch,
+            shared,
+        );
+        if let Some(slot) = emitted_by_bidx.get_mut(b_idx) {
+            *slot = Some(res);
+        }
+    }
+
+    let mut emitted_items: Vec<BatchEmitOutcome, SharedAlloc<'static>> = Vec::with_capacity_in(bn, shared);
+    for (b_idx, slot) in emitted_by_bidx.into_iter().enumerate() {
+        let Some(res) = slot else {
+            return Err(DagSccErr::Par(ParLtoErr::BadRef {
+                symbol: scc_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
+                what: "missing LTO SCC emit item",
+                ref_id: b_idx.saturate::<u32>(),
+            }));
+        };
+        emitted_items.push(res.map_err(DagSccErr::Par)?);
+    }
+
+    // Multi-node recursive SCC: compute conservative SCC-union `CallClobbers` and patch
+    // pre-encoded `BLZOLT01` headers right on the worker before publishing to caller SCCs!
+    if comp_len > 1 {
+        let _ = scc_idx;
+        let mut scc_union = CallClobbers::EMPTY;
+        for outcome in emitted_items.iter() {
+            if let BatchEmitOutcome::Emitted(item) = outcome {
+                scc_union.clobbered = scc_union.clobbered.union(item.clobbers.clobbered);
+            }
+        }
+        for outcome in emitted_items.iter_mut() {
+            if let BatchEmitOutcome::Emitted(item) = outcome {
+                item.clobbers = scc_union;
+                if let Some(ref mut encoded) = item.pre_encoded {
+                    patch_lto_scc_clobbers(encoded.as_mut_slice(), scc_union);
+                }
+            }
+        }
+    }
+
+    for outcome in emitted_items {
+        match outcome {
+            BatchEmitOutcome::Deferred(d) => members_out.push(SccMemberOutcome::Deferred(d)),
+            BatchEmitOutcome::Emitted(e) => members_out.push(SccMemberOutcome::Emitted(e)),
+        }
+    }
+
+    Ok(SccCompleted {
+        members: members_out,
+        lir_hits: worker_lir_hits,
+        touched_lir_keys,
+    })
+}
+
+#[expect(clippy::too_many_arguments, reason = "deterministic ascending-SCC absorption of continuous Kahn DAG outputs and batched BLZOLT01 persistence")]
+fn absorb_dag_scc_outputs<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
+    dag_results: Vec<SccDagOutput, SharedAlloc<'static>>,
     nodes: &mut NodeTable<'id>,
+    adj_offsets: &[u32],
+    adj: &[u32],
     frontier: &mut Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     frontier_bytes: &mut usize,
     deferred_meta: &mut Map<usize, DeferredMeta, FixedState, SharedAlloc<'static>>,
     optimized_bodies: &mut usize,
+    skipped_dead_emit: &mut usize,
     total_inlined: &mut usize,
     pgo_log: &mut PgoLog<'a>,
     extra_walk: &mut ExtraWalkSink<'w, 'wa, 'a>,
@@ -6904,240 +7619,177 @@ fn absorb_batch_emit_results<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<(), ExportLtoError> {
-    let mut results_by_bidx: Vec<Option<Result<BatchEmitOutcome, ParLtoErr>>, SharedAlloc<'static>> =
-        Vec::with_capacity_in(bn, shared);
-    for _ in 0..bn {
-        results_by_bidx.push(None);
-    }
-    for (dispatch_pos, res) in emit_results.into_iter().enumerate() {
-        let Some(&b_idx) = emit_order_slice.get(dispatch_pos) else {
-            return Err(ExportLtoError::BadRef {
-                symbol: [0u8; 32],
-                what: "LTO LPT scatter dispatch index",
-                ref_id: dispatch_pos.saturate::<u32>(),
-            });
-        };
-        let Some(slot) = results_by_bidx.get_mut(b_idx) else {
-            return Err(ExportLtoError::BadRef {
-                symbol: origins_slice.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
-                what: "LTO LPT scatter index",
-                ref_id: b_idx.saturate::<u32>(),
-            });
-        };
-        *slot = Some(res);
-    }
-    let mut items: Vec<BatchEmitOutcome, SharedAlloc<'static>> = Vec::with_capacity_in(bn, shared);
-    for (b_idx, slot) in results_by_bidx.into_iter().enumerate() {
-        let Some(res) = slot else {
-            return Err(ExportLtoError::BadRef {
-                symbol: origins_slice.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
-                what: "missing LTO LPT emit item",
-                ref_id: b_idx.saturate::<u32>(),
-            });
-        };
-        items.push(res.map_err(ExportLtoError::from)?);
-    }
-    for &scc_idx in batch_sccs.iter() {
-        let comp = sccs.component(scc_idx);
-        if comp.len() > 1 {
-            let node_sccs = nodes.sccs();
-            let mut scc_union = CallClobbers::EMPTY;
-            for outcome in items.iter() {
-                if let BatchEmitOutcome::Emitted(item) = outcome
-                    && node_sccs.get(item.node_idx).map(|&s| u32_idx(s)) == Some(scc_idx)
-                {
-                    scc_union.clobbered = scc_union.clobbered.union(item.clobbers.clobbered);
-                }
-            }
-            for outcome in items.iter_mut() {
-                if let BatchEmitOutcome::Emitted(item) = outcome
-                    && node_sccs.get(item.node_idx).map(|&s| u32_idx(s)) == Some(scc_idx)
-                {
-                    item.clobbers = scc_union;
-                    if let Some(ref mut encoded) = item.pre_encoded {
-                        patch_lto_scc_clobbers(encoded.as_mut_slice(), scc_union);
-                    }
-                }
-            }
-        }
-    }
-
     let mut batch_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::with_capacity_in(items.len(), shared);
-    for outcome in items {
-        match outcome {
-            BatchEmitOutcome::Deferred(d) => {
-                let u = d.node_idx;
-                if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
-                    *slot = d.clobbers;
-                }
-                if let Some(slot) = nodes.escape_masks_mut().get_mut(u) {
-                    *slot = d.escape_mask;
-                }
-                if let Some(slot) = nodes.flags_mut().get_mut(u) {
-                    slot.set(NodeFlags::DEFERRED | NodeFlags::HAS_INLINE_BODY);
-                }
-                if let (Some(k), Some(encoded)) = (d.lto_key, d.pre_encoded) {
-                    batch_puts_owned.push((d.is_toolchain, inline_only_lto_key(k), encoded));
-                }
-                let has_callers = nodes.remaining_callers().get(u).copied().unwrap_or(0) > 0;
-                let unkeyed_ib = if d.lto_key.is_none() {
-                    if has_callers
-                        && frontier_bytes.saturating_add(d.inline_body.approx_bytes)
-                            <= MAX_FRONTIER_INLINE_BYTES
-                    {
-                        let mut ib_vt: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                            Vec::with_capacity_in(d.inline_body.vtable_data.len(), shared);
-                        for (vsym, bytes) in d.inline_body.vtable_data.iter() {
-                            push_vtable_datum(&mut ib_vt, *vsym, bytes.as_slice(), shared);
-                        }
-                        let mut ib_decls: Vec<DeclaredRow, SharedAlloc<'static>> =
-                            Vec::with_capacity_in(d.inline_body.declared.len(), shared);
-                        for (t, n) in d.inline_body.declared.iter() {
-                            let mut copy = Vec::with_capacity_in(n.len(), shared);
-                            copy.extend_from_slice(n.as_slice());
-                            ib_decls.push((*t, copy));
-                        }
-                        let mut funcs_c = Vec::with_capacity_in(d.inline_body.funcs.len(), shared);
-                        funcs_c.extend_from_slice(d.inline_body.funcs.as_slice());
-                        let mut statics_c = Vec::with_capacity_in(d.inline_body.statics.len(), shared);
-                        statics_c.extend_from_slice(d.inline_body.statics.as_slice());
-                        let mut c_statics_c = Vec::with_capacity_in(d.inline_body.c_statics.len(), shared);
-                        c_statics_c.extend_from_slice(d.inline_body.c_statics.as_slice());
-                        let mut vtables_c = Vec::with_capacity_in(d.inline_body.vtables.len(), shared);
-                        vtables_c.extend_from_slice(d.inline_body.vtables.as_slice());
-                        let mut tls_c = Vec::with_capacity_in(d.inline_body.tls.len(), shared);
-                        tls_c.extend_from_slice(d.inline_body.tls.as_slice());
-                        let mut c_text_c = Vec::with_capacity_in(d.inline_body.c_text.len(), shared);
-                        c_text_c.extend_from_slice(d.inline_body.c_text.as_slice());
-                        let ib_copy = InlineBody {
-                            func: d.inline_body.func.view().to_func_in(shared),
-                            funcs: funcs_c,
-                            statics: statics_c,
-                            c_statics: c_statics_c,
-                            vtables: vtables_c,
-                            vtable_data: ib_vt,
-                            tls: tls_c,
-                            c_text: c_text_c,
-                            declared: ib_decls,
-                            approx_bytes: d.inline_body.approx_bytes,
-                        };
-                        *frontier_bytes = frontier_bytes.saturating_add(ib_copy.approx_bytes);
-                        frontier.insert(d.symbol.0, ib_copy);
-                    }
-                    Some(d.inline_body)
-                } else {
-                    if has_callers
-                        && frontier_bytes.saturating_add(d.inline_body.approx_bytes)
-                            <= MAX_FRONTIER_INLINE_BYTES
-                    {
-                        *frontier_bytes = frontier_bytes.saturating_add(d.inline_body.approx_bytes);
-                        frontier.insert(d.symbol.0, d.inline_body);
-                    }
-                    None
-                };
-                deferred_meta.insert(
-                    u,
-                    DeferredMeta {
-                        is_hot: d.is_hot,
-                        inlined_bodies: d.inlined_bodies,
-                        pgo_body_weight: d.pgo_body_weight,
-                        post_lto_deps: d.post_lto_deps,
-                        unkeyed_ib,
-                    },
-                );
-            }
-            BatchEmitOutcome::Emitted(item) => {
-                if let Some(what) = item.decode_err {
-                    return Err(ExportLtoError::DecodeRecord { symbol: item.symbol.0, what });
-                }
-                for (t, n) in item.extra_declared.iter() {
-                    let fsym = crate::symbols::fn_symbol_of_name(n.as_slice());
-                    extra_walk.record_func_checked(item.row, fsym, *t, n.as_slice());
-                }
-                for (sym, tabled, name_vec) in item.extra_walk_funcs.iter() {
-                    extra_walk.record_func_with_sym(item.row, *sym, *tabled, name_vec.as_slice());
-                }
-                for &(sym, s_item) in item.extra_walk_statics.iter() {
-                    extra_walk.record_static_with_sym(sym, s_item);
-                }
-                for &(sym, t_item) in item.extra_walk_tls.iter() {
-                    extra_walk.record_tls_with_sym(sym, t_item);
-                }
-                for t in item.unresolved_targets.iter().copied() {
-                    let ok = match t.space {
-                        Space::Func => extra_walk.has_instance(&t.symbol),
-                        Space::Static => extra_walk.has_static(&t.symbol),
-                        Space::Tls => extra_walk.has_tls(&t.symbol),
-                        Space::Vtable | Space::Outside | Space::WeakOutside => true,
-                    };
-                    if !ok {
-                        return Err(ExportLtoError::MissingDeclared { from: item.symbol.0, target: t });
-                    }
-                }
+        Vec::new_in(shared);
 
-                let u = item.node_idx;
-                times.emit_misses = times.emit_misses.saturating_add(1);
-                *optimized_bodies = optimized_bodies.saturating_add(1);
-                *total_inlined = total_inlined.saturating_add(item.inlined_bodies);
-                if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
-                    *slot = item.clobbers;
-                }
-                if let Some(slot) = nodes.escape_masks_mut().get_mut(u) {
-                    *slot = item.escape_mask;
-                }
-                let has_ib = item.inline_body.is_some();
-                {
-                    let flags_mut = nodes.flags_mut();
-                    if let Some(slot) = flags_mut.get_mut(u) {
-                        slot.set_to(NodeFlags::HAS_INLINE_BODY, has_ib);
-                        slot.set(NodeFlags::EMITTED);
+    for scc_out in dag_results {
+        let done = match scc_out {
+            SccDagOutput::Relay => continue,
+            SccDagOutput::Err(err) => return Err(err.into()),
+            SccDagOutput::Ok(done) => done,
+        };
+        times.lir_hits = times.lir_hits.saturating_add(done.lir_hits);
+        for (is_tc, key) in done.touched_lir_keys {
+            cache.touch_with_class(is_tc, key);
+        }
+        for member in done.members {
+            match member {
+                SccMemberOutcome::Skipped {
+                    node_idx: u,
+                    is_toolchain,
+                    lto_key,
+                    encoded_skipped,
+                } => {
+                    if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
+                        *slot = CallClobbers::C_ABI_ARM64;
                     }
-                    for tu in item.live_target_nodes {
-                        if let Some(slot) = flags_mut.get_mut(tu) {
+                    if let Some(slot) = nodes.escape_masks_mut().get_mut(u) {
+                        *slot = u64::MAX;
+                    }
+                    if let Some(slot) = nodes.flags_mut().get_mut(u) {
+                        slot.set_to(NodeFlags::HAS_INLINE_BODY, false);
+                    }
+                    let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                    let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
+                    let nflags = nodes.flags_mut();
+                    for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                        let v = u32_idx(callee_u32);
+                        if let Some(slot) = nflags.get_mut(v) {
                             slot.set(NodeFlags::LIVE_AFTER_INLINE);
                         }
                     }
+                    times.emit_misses = times.emit_misses.saturating_add(1);
+                    if let (Some(key), Some(encoded)) = (lto_key, encoded_skipped) {
+                        batch_puts_owned.push((is_toolchain, key, encoded));
+                    }
                 }
-                pgo_log.record_body(item.heat, item.pgo_body_weight);
-                for &csym in item.hot_callees.iter() {
-                    pgo_log.record_hot_edge(item.symbol, csym);
+                SccMemberOutcome::ForceDeadStripped { node_idx: u, row, symbol } => {
+                    if let Some(slot) = nodes.flags_mut().get_mut(u) {
+                        slot.set(NodeFlags::DEAD_STRIPPED);
+                        slot.set_to(NodeFlags::HAS_INLINE_BODY, false);
+                    }
+                    *skipped_dead_emit = skipped_dead_emit.saturating_add(1);
+                    out_rows.push(LtoRowResult::DeadStripped { row, symbol });
                 }
+                SccMemberOutcome::Deferred(d) => {
+                    let u = d.node_idx;
+                    if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
+                        *slot = d.clobbers;
+                    }
+                    if let Some(slot) = nodes.escape_masks_mut().get_mut(u) {
+                        *slot = d.escape_mask;
+                    }
+                    if let Some(slot) = nodes.flags_mut().get_mut(u) {
+                        slot.set(NodeFlags::DEFERRED | NodeFlags::HAS_INLINE_BODY);
+                    }
+                    if let (Some(k), Some(encoded)) = (d.lto_key, d.pre_encoded) {
+                        batch_puts_owned.push((d.is_toolchain, inline_only_lto_key(k), encoded));
+                    }
+                    let unkeyed_ib = if d.lto_key.is_none() {
+                        Some(d.inline_body)
+                    } else {
+                        if frontier_bytes.saturating_add(d.inline_body.approx_bytes)
+                            <= MAX_FRONTIER_INLINE_BYTES
+                        {
+                            *frontier_bytes = frontier_bytes.saturating_add(d.inline_body.approx_bytes);
+                            frontier.insert(d.symbol.0, d.inline_body);
+                        }
+                        None
+                    };
+                    deferred_meta.insert(
+                        u,
+                        DeferredMeta {
+                            is_hot: d.is_hot,
+                            inlined_bodies: d.inlined_bodies,
+                            pgo_body_weight: d.pgo_body_weight,
+                            post_lto_deps: d.post_lto_deps,
+                            unkeyed_ib,
+                        },
+                    );
+                }
+                SccMemberOutcome::Emitted(item) => {
+                    if let Some(what) = item.decode_err {
+                        return Err(ExportLtoError::DecodeRecord { symbol: item.symbol.0, what });
+                    }
+                    for (t, n) in item.extra_declared.iter() {
+                        let fsym = crate::symbols::fn_symbol_of_name(n.as_slice());
+                        extra_walk.record_func_checked(item.row, fsym, *t, n.as_slice());
+                    }
+                    for (sym, tabled, name_vec) in item.extra_walk_funcs.iter() {
+                        extra_walk.record_func_with_sym(item.row, *sym, *tabled, name_vec.as_slice());
+                    }
+                    for &(sym, s_item) in item.extra_walk_statics.iter() {
+                        extra_walk.record_static_with_sym(sym, s_item);
+                    }
+                    for &(sym, t_item) in item.extra_walk_tls.iter() {
+                        extra_walk.record_tls_with_sym(sym, t_item);
+                    }
+                    for t in item.unresolved_targets.iter().copied() {
+                        let ok = match t.space {
+                            Space::Func => extra_walk.has_instance(&t.symbol),
+                            Space::Static => extra_walk.has_static(&t.symbol),
+                            Space::Tls => extra_walk.has_tls(&t.symbol),
+                            Space::Vtable | Space::Outside | Space::WeakOutside => true,
+                        };
+                        if !ok {
+                            return Err(ExportLtoError::MissingDeclared { from: item.symbol.0, target: t });
+                        }
+                    }
 
-                let mut cached_ok = false;
-                let persist_key = item.lto_key.map(|k| if item.force_emitted { force_emit_lto_key(k) } else { k });
-                if let (Some(key), Some(encoded)) = (persist_key, item.pre_encoded) {
-                    batch_puts_owned.push((item.is_toolchain, key, encoded));
-                    out_rows.push(LtoRowResult::Cached {
-                        row: item.row,
-                        symbol: item.symbol,
-                        cache_key: key,
-                        inlined_bodies: item.inlined_bodies,
-                    });
-                    cached_ok = true;
-                }
-                if !cached_ok {
-                    out_rows.push(LtoRowResult::Inline(LtoBodyOut {
-                        row: item.row,
-                        symbol: item.symbol,
-                        record: item.record,
-                        vtable_data: item.vtable_data,
-                        extra_declared: item.extra_declared,
-                        inlined_bodies: item.inlined_bodies,
-                    }));
-                }
-                if let Some(ib) = item.inline_body
-                    && nodes.remaining_callers().get(u).copied().unwrap_or(0) > 0
-                {
-                    let bytes = ib.approx_bytes;
-                    if frontier_bytes.saturating_add(bytes) <= MAX_FRONTIER_INLINE_BYTES {
-                        *frontier_bytes = frontier_bytes.saturating_add(bytes);
-                        frontier.insert(item.symbol.0, ib);
+                    let u = item.node_idx;
+                    times.emit_misses = times.emit_misses.saturating_add(1);
+                    *optimized_bodies = optimized_bodies.saturating_add(1);
+                    *total_inlined = total_inlined.saturating_add(item.inlined_bodies);
+                    if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
+                        *slot = item.clobbers;
+                    }
+                    if let Some(slot) = nodes.escape_masks_mut().get_mut(u) {
+                        *slot = item.escape_mask;
+                    }
+                    let has_ib = item.inline_body.is_some();
+                    {
+                        let flags_mut = nodes.flags_mut();
+                        if let Some(slot) = flags_mut.get_mut(u) {
+                            slot.set_to(NodeFlags::HAS_INLINE_BODY, has_ib);
+                            slot.set(NodeFlags::EMITTED);
+                        }
+                        for tu in item.live_target_nodes {
+                            if let Some(slot) = flags_mut.get_mut(tu) {
+                                slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                            }
+                        }
+                    }
+                    pgo_log.record_body(item.heat, item.pgo_body_weight);
+                    for &csym in item.hot_callees.iter() {
+                        pgo_log.record_hot_edge(item.symbol, csym);
+                    }
+
+                    let persist_key = item
+                        .lto_key
+                        .map(|k| if item.force_emitted { force_emit_lto_key(k) } else { k });
+                    if let (Some(key), Some(encoded)) = (persist_key, item.pre_encoded) {
+                        batch_puts_owned.push((item.is_toolchain, key, encoded));
+                        out_rows.push(LtoRowResult::Cached {
+                            row: item.row,
+                            symbol: item.symbol,
+                            cache_key: key,
+                            inlined_bodies: item.inlined_bodies,
+                        });
+                    } else {
+                        out_rows.push(LtoRowResult::Inline(LtoBodyOut {
+                            row: item.row,
+                            symbol: item.symbol,
+                            record: item.record,
+                            vtable_data: item.vtable_data,
+                            extra_declared: item.extra_declared,
+                            inlined_bodies: item.inlined_bodies,
+                        }));
                     }
                 }
             }
         }
     }
+
     if !batch_puts_owned.is_empty() {
         let mut put_refs: AVec<'a, (bool, [u8; 32], &[u8])> =
             Vec::with_capacity_in(batch_puts_owned.len(), alloc);
@@ -7340,12 +7992,9 @@ where
     }
     drop(row_to_node);
 
-    // Build the SCC dependency DAG (`scc_remaining_callees`, reverse CSR `scc_callers`,
-    // `scc_top_height`, and cross-SCC caller refcounts for frontier eviction) in `O(V + E)` so
-    // streaming execution uses a dynamic Kahn ready-queue with critical-path-first LPT priority
-    // instead of rigid per-level barriers.
-    let mut scc_remaining_callees: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
-    scc_remaining_callees.resize(num_sccs, 0);
+    // Build the SCC dependency DAG (reverse CSR `scc_callers`, and cross-SCC caller refcounts)
+    // in `O(V + E)` so continuous Kahn forward-wake execution dispatches SCCs with zero batch
+    // barriers and upfront LPT critical-path priority.
     let mut scc_caller_deg: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
     scc_caller_deg.resize(num_sccs, 0);
     let mut scc_rev_edges: AVec<'a, (u32, u32)> = Vec::new_in(alloc);
@@ -7370,9 +8019,6 @@ where
                             && *mark != scc_u32
                         {
                             *mark = scc_u32;
-                            if let Some(c) = scc_remaining_callees.get_mut(scc_idx) {
-                                *c = c.saturating_add(1);
-                            }
                             if let Some(d) = scc_caller_deg.get_mut(cs) {
                                 *d = d.saturating_add(1);
                             }
@@ -7411,33 +8057,6 @@ where
     drop(scc_rev_edges);
     drop(scc_caller_deg);
     drop(caller_cursor);
-
-    // Compute critical-path height (`scc_top_height[s]` = longest path from `s` up to any root)
-    // in reverse Tarjan order (`num_sccs - 1 ..= 0`) and precompute deterministic Kahn priorities.
-    let mut scc_top_height: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
-    scc_top_height.resize(num_sccs, 0);
-    for scc_idx in (0..num_sccs).rev() {
-        let start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
-        let end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(start);
-        let mut h = 0u32;
-        for &caller_u32 in scc_callers.get(start..end).unwrap_or(&[]) {
-            let caller = u32_idx(caller_u32);
-            let next = scc_top_height.get(caller).copied().unwrap_or(0).saturating_add(1);
-            if next > h {
-                h = next;
-            }
-        }
-        if let Some(slot) = scc_top_height.get_mut(scc_idx) {
-            *slot = h;
-        }
-    }
-    let mut scc_priorities: AVec<'a, u64> = Vec::with_capacity_in(num_sccs, alloc);
-    for scc_idx in 0..num_sccs {
-        let h = scc_top_height.get(scc_idx).copied().unwrap_or(0);
-        let (out_deg, comp_len) = scc_lpt_weight(scc_idx, &sccs, adj_offsets.as_slice());
-        scc_priorities.push(scc_kahn_priority(h, out_deg, comp_len));
-    }
-    drop(scc_top_height);
 
     // 2. Decode persisted PGO once, prepare soft-float routines once, and compute deterministic
     //    bottom-up Merkle `BLZOLT01` keys for every SCC (zero LIR decoding!).
@@ -7482,8 +8101,12 @@ where
     let walk_sym_index_ref = &walk_sym_index;
     let walk_func_decls_slice = walk_func_decls.as_slice();
 
-    // 3. Wavefront-by-wavefront streaming execution: lock-free parallel `BLZOLT01` cache hits
-    //    first, then bounded parallel batches for cache misses.
+    // 3. Continuous streaming Kahn forward-wake execution (ZERO batch barriers, Rule 100):
+    //    Stage A: global parallel `BLZOLT01` cache probe across all SCCs upfront.
+    //    Stage B: prepare zero-decode in-memory `BuiltLir` / mmap LIR size hints + LPT critical-path
+    //             priorities (`weight(scc) = body_bytes_est + max(weight(parent))`).
+    //    Stage C: execute the induced missed-SCC DAG in ONE continuous `runner.par_dag` pass where
+    //             completing any SCC immediately wakes ready callers with zero batch barrier!
     let mut frontier: Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>> =
         Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(1024) });
     let mut frontier_bytes = 0usize;
@@ -7512,107 +8135,119 @@ where
     );
     let is_arm64 = opts.machine.arch == Arch::Arm64;
     let machine = opts.machine;
-    let mut ready_probe: AVec<'a, usize> = Vec::with_capacity_in(num_sccs, alloc);
-    // Seed initial ready leaves in reverse so `ready_probe.pop()` visits ascending `scc_idx` order.
-    for scc_idx in (0..num_sccs).rev() {
-        if scc_remaining_callees.get(scc_idx).copied().unwrap_or(0) == 0 {
-            ready_probe.push(scc_idx);
-        }
-    }
-    let mut ready_missed: DagReadyHeap<Alloc<'a>> = DagReadyHeap::with_capacity_in(num_sccs, alloc);
-    let mut batch_nodes: AVec<'a, usize> = Vec::new_in(alloc);
-    let mut batch_sccs: AVec<'a, usize> = Vec::new_in(alloc);
-    let mut batch_scc_spans: AVec<'a, (usize, usize, usize)> = Vec::new_in(alloc);
-    let mut scc_hit_keys: AVec<'a, [u8; 32]> = Vec::new_in(alloc);
-    let worker_count = runner.max_workers().max(1);
-    let mut probe_wave: AVec<'a, usize> = Vec::new_in(alloc);
 
-    while !ready_probe.is_empty() || !ready_missed.is_empty() {
-        // Phase A: greedy zero-copy `BLZOLT01` SCC cache-hit cascade across ALL unlocked levels.
-        // When `sync_reader` is available and a wave has >= 16 ready SCCs, probes and header
-        // decodes fan out in parallel across all workers with zero coordinator serialization!
-        drain_ready_probe_wavefront(
-            &mut ready_probe,
-            &mut probe_wave,
-            &mut ready_missed,
-            &mut scc_hit_keys,
-            &sccs,
-            scc_priorities.as_slice(),
-            scc_callers_offsets.as_slice(),
-            scc_callers.as_slice(),
-            scc_remaining_callees.as_mut_slice(),
-            node_lto_keys.as_slice(),
-            eligible_rows,
-            &mut *nodes,
-            &node_by_sym,
-            adj_offsets.as_slice(),
-            adj.as_slice(),
-            &mut frontier,
-            &mut frontier_bytes,
-            &mut deferred_cached_nodes,
-            &mut optimized_bodies,
-            &mut total_inlined,
-            &mut cached_sccs,
-            &mut rebuilt_sccs,
-            &mut pgo_log,
-            &mut extra_walk,
-            &mut out_rows,
-            &mut times,
-            sync_reader,
-            progress,
-            runner,
-            cache,
-            shared,
-        )?;
+    // Stage A: Global upfront `BLZOLT01` SCC cache probe across all `num_sccs` (zero wavefront barriers!).
+    let scc_cached = probe_all_sccs_cache_hits(
+        &sccs,
+        node_lto_keys.as_slice(),
+        eligible_rows,
+        &mut *nodes,
+        &node_by_sym,
+        adj_offsets.as_slice(),
+        adj.as_slice(),
+        &mut deferred_cached_nodes,
+        &mut optimized_bodies,
+        &mut total_inlined,
+        &mut cached_sccs,
+        &mut rebuilt_sccs,
+        &mut pgo_log,
+        &mut extra_walk,
+        &mut out_rows,
+        &mut times,
+        sync_reader,
+        progress,
+        runner,
+        cache,
+        shared,
+        alloc,
+    )?;
 
-        if ready_missed.is_empty() {
-            continue;
-        }
-
-        // Phase B: pop one adaptive critical-path-first batch of ready missed SCCs across ALL
-        // unlocked DAG levels! When SCCs with remaining ancestor chains (`top_height > 0`) are
-        // ready, bound the batch to `(worker_count * 64).clamp(256, WAVEFRONT_BATCH_BODIES)` so
-        // deep critical chains advance in parallel with shallow bulk instead of stranding at 1
-        // worker at the end of the build.
-        let has_ancestors = ready_missed.peek_priority().is_some_and(|p| (p >> 32) > 0);
-        let batch_cap = if has_ancestors {
-            worker_count.saturating_mul(64).clamp(256, WAVEFRONT_BATCH_BODIES)
-        } else {
-            WAVEFRONT_BATCH_BODIES
-        };
-        batch_nodes.clear();
-        batch_sccs.clear();
-        batch_scc_spans.clear();
-        while let Some((prio, scc_u32)) = ready_missed.pop() {
-            let scc_idx = u32_idx(scc_u32);
-            let comp = sccs.component(scc_idx);
-            if !batch_nodes.is_empty()
-                && batch_nodes.len().saturating_add(comp.len()) > batch_cap
-            {
-                ready_missed.push(prio, scc_u32);
-                break;
+    if rebuilt_sccs > 0 {
+        // Stage B1: Collect all missed nodes and build the compact induced active SCC DAG
+        // (missed SCCs + any cached SCC that lies on a path between two missed SCCs as a 0-cost relay).
+        let mut has_missed_descendant: AVec<'a, bool> = Vec::with_capacity_in(num_sccs, alloc);
+        has_missed_descendant.resize(num_sccs, false);
+        for cs in 0..num_sccs {
+            let is_miss = !scc_cached.get(cs).copied().unwrap_or(false);
+            if is_miss || has_missed_descendant.get(cs).copied().unwrap_or(false) {
+                let start = scc_callers_offsets.get(cs).copied().unwrap_or(0);
+                let end = scc_callers_offsets.get(cs.saturating_add(1)).copied().unwrap_or(start);
+                for &caller_u32 in scc_callers.get(start..end).unwrap_or(&[]) {
+                    if let Some(slot) = has_missed_descendant.get_mut(u32_idx(caller_u32)) {
+                        *slot = true;
+                    }
+                }
             }
-            let span_start = batch_nodes.len();
-            batch_sccs.push(scc_idx);
-            for &node_u32 in comp {
-                batch_nodes.push(u32_idx(node_u32));
-            }
-            let span_len = batch_nodes.len().saturating_sub(span_start);
-            batch_scc_spans.push((scc_idx, span_start, span_len));
         }
-        if batch_nodes.is_empty() {
-            continue;
+        let mut has_missed_ancestor: AVec<'a, bool> = Vec::with_capacity_in(num_sccs, alloc);
+        has_missed_ancestor.resize(num_sccs, false);
+        for cs in (0..num_sccs).rev() {
+            let start = scc_callers_offsets.get(cs).copied().unwrap_or(0);
+            let end = scc_callers_offsets.get(cs.saturating_add(1)).copied().unwrap_or(start);
+            let mut any_anc = false;
+            for &caller_u32 in scc_callers.get(start..end).unwrap_or(&[]) {
+                let caller = u32_idx(caller_u32);
+                if !scc_cached.get(caller).copied().unwrap_or(false)
+                    || has_missed_ancestor.get(caller).copied().unwrap_or(false)
+                {
+                    any_anc = true;
+                    break;
+                }
+            }
+            if any_anc && let Some(slot) = has_missed_ancestor.get_mut(cs) {
+                *slot = true;
+            }
         }
 
-        // B1. Fetch & decode `BLZLIR02` hits directly in parallel from `sync_reader` (zero
-        //     intermediate byte copies or coordinator serialization!), falling back to coordinator
-        //     `cache` only for unkeyed rows or records absent from the initial snapshot, then
-        //     batch-build any misses via `lir_builder`.
-        let b_total = batch_nodes.len();
-        let mut fetched = load_batch_lir_entries(
-            batch_nodes.as_slice(),
+        let mut active_to_scc: AVec<'a, usize> = Vec::with_capacity_in(rebuilt_sccs, alloc);
+        let mut scc_to_active: AVec<'a, u32> = Vec::with_capacity_in(num_sccs, alloc);
+        scc_to_active.resize(num_sccs, u32::MAX);
+        let mut missed_nodes: AVec<'a, usize> = Vec::new_in(alloc);
+        let mut cached_callee_seeds: AVec<'a, Symbol> = Vec::new_in(alloc);
+        for scc_idx in 0..num_sccs {
+            let is_cached = scc_cached.get(scc_idx).copied().unwrap_or(false);
+            let is_relay = is_cached
+                && has_missed_descendant.get(scc_idx).copied().unwrap_or(false)
+                && has_missed_ancestor.get(scc_idx).copied().unwrap_or(false);
+            if !is_cached || is_relay {
+                let active_id = active_to_scc.len().saturate::<u32>();
+                active_to_scc.push(scc_idx);
+                if let Some(slot) = scc_to_active.get_mut(scc_idx) {
+                    *slot = active_id;
+                }
+            }
+            if !is_cached {
+                for &node_u32 in sccs.component(scc_idx) {
+                    let u = u32_idx(node_u32);
+                    missed_nodes.push(u);
+                    let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                    let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
+                    for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                        let callee_idx = u32_idx(callee_u32);
+                        let callee_scc = u32_idx(nodes.sccs().get(callee_idx).copied().unwrap_or(0));
+                        if callee_scc != scc_idx
+                            && scc_cached.get(callee_scc).copied().unwrap_or(false)
+                            && nodes.flags().get(callee_idx).is_some_and(|f| f.has(NodeFlags::HAS_INLINE_BODY))
+                            && let Some(&csym) = nodes.symbols().get(callee_idx)
+                        {
+                            cached_callee_seeds.push(csym);
+                        }
+                    }
+                }
+            }
+        }
+        drop(has_missed_descendant);
+        drop(has_missed_ancestor);
+
+        // Stage B2: Route missed LIR sources (direct in-memory `BuiltLir` fast-path -> lazy mmap
+        // `BLZLIR02` -> coordinator fallback) and collect upfront O(1) `body_bytes_est` for LPT!
+        let prepared_lir = prepare_missed_lir_sources(
+            missed_nodes.as_slice(),
+            num_nodes,
+            walk.len(),
             eligible_rows,
             &*nodes,
+            opts.in_memory_lir,
             sync_reader,
             cache,
             lir_builder,
@@ -7622,619 +8257,210 @@ where
             shared,
             alloc,
         )?;
+        drop(missed_nodes);
 
-            // B2. Reorder independent SCCs within this batch in LPT order by exact pre-LTO LIR
-            //     instruction count (preserving intra-SCC node order for multi-node recursive SCCs)
-            //     so `build_batch_pgo_par` and `lto_optimize_module_par` dispatch heaviest functions
-            //     first, filter out cold/noreturn/oversized bodies (writing 38-byte `Skipped`
-            //     tombstones), and move surviving `Func`s directly into `mod_bodies` (ZERO `Func`
-            //     clones!).
-            let mut scc_lpt_spans: AVec<'a, (usize, usize, usize, usize, usize)> =
-                Vec::with_capacity_in(batch_scc_spans.len(), alloc);
-            for &(scc_idx, span_start, span_len) in batch_scc_spans.iter() {
-                let mut total_insts = 0usize;
-                let mut max_insts = 0usize;
-                for pos in span_start..span_start.saturating_add(span_len) {
-                    if let Some(Some((built, _))) = fetched.get(pos) {
-                        let insts = built.func.view().len();
-                        total_insts = total_insts.saturating_add(insts);
-                        if insts > max_insts {
-                            max_insts = insts;
-                        }
-                    }
-                }
-                scc_lpt_spans.push((total_insts, max_insts, scc_idx, span_start, span_len));
-            }
-            scc_lpt_spans.sort_unstable_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-
-            let mut batch_origins: Vec<BatchOrigin, SharedAlloc<'static>> =
-                Vec::with_capacity_in(b_total, shared);
-            let mut mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
-                Vec::with_capacity_in(b_total, shared);
-            let mut batch_by_sym: SymIndexMap =
-                Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(b_total) });
-
-            let mut skipped_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                Vec::new_in(shared);
-            for &(_, _, scc_idx, span_start, span_len) in scc_lpt_spans.iter() {
-                let is_single_scc = sccs.component(scc_idx).len() == 1;
-                for pos in span_start..span_start.saturating_add(span_len) {
-                    let pair_opt = fetched.get_mut(pos).and_then(Option::take);
-                    let Some(&u) = batch_nodes.get(pos) else { continue };
-                    let Some(&row) = eligible_rows.get(u) else { continue };
-                    let Some(&sym) = nodes.symbols().get(u) else { continue };
-                    let flags = nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
-                    let lir_only = flags.has(NodeFlags::LIR_ONLY);
-                    let Some((built, declared)) = pair_opt else {
-                        if lir_only {
-                            return Err(ExportLtoError::DecodeRecord {
-                                symbol: sym.0,
-                                what: "LIR-only row missing BuiltLir",
-                            });
-                        }
-                        continue;
-                    };
-                    let is_ws = flags.has(NodeFlags::WORKSPACE);
-                    let is_tc = flags.has(NodeFlags::TOOLCHAIN);
-                    let lto_key = node_lto_keys.get(u).copied().flatten();
-
-                    let view = built.func.view();
-                    let normal_keep = if is_ws {
-                        // Keep workspace functions unless strictly `#[noreturn]` or mega-sized past opt cap.
-                        let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
-                        !is_noreturn && view.len() <= opts.max_caller_insts.max(65_536)
-                    } else {
-                        should_keep_non_seed(view.head.attrs, view.len(), false, 24, &opts)
-                    };
-                    if !normal_keep && !lir_only {
-                        if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
-                            *slot = CallClobbers::C_ABI_ARM64;
-                        }
-                        if let Some(slot) = nodes.flags_mut().get_mut(u) {
-                            slot.set_to(NodeFlags::HAS_INLINE_BODY, false);
-                        }
-                        // Baseline `HomeCodeStore` record still directly calls its `adj` callees.
-                        let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
-                        let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
-                        let nflags = nodes.flags_mut();
-                        for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                            let v = u32_idx(callee_u32);
-                            if let Some(slot) = nflags.get_mut(v) {
-                                slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                            }
-                        }
-                        times.emit_misses = times.emit_misses.saturating_add(1);
-                        if let Some(key) = lto_key {
-                            skipped_puts_owned.push((is_tc, key, encode_lto_scc_skipped(shared)));
-                        }
-                        if let Some(sink) = progress {
-                            sink.add_completed(1);
-                        }
-                        continue;
-                    }
-                    let force_emitted = !normal_keep && lir_only;
-                    if force_emitted
-                        && is_single_scc
-                        && !flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE)
-                        && nodes.remaining_callers().get(u).copied().unwrap_or(0) == 0
-                    {
-                        if let Some(slot) = nodes.flags_mut().get_mut(u) {
-                            slot.set(NodeFlags::DEAD_STRIPPED);
-                            slot.set_to(NodeFlags::HAS_INLINE_BODY, false);
-                        }
-                        skipped_dead_emit = skipped_dead_emit.saturating_add(1);
-                        out_rows.push(LtoRowResult::DeadStripped { row, symbol: sym });
-                        if let Some(sink) = progress {
-                            sink.add_completed(1);
-                        }
-                        continue;
-                    }
-
-                    let orig_unreachables = view
-                        .ops
-                        .iter()
-                        .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
-                        .count();
-                    let mut orig_refs: Vec<RefRec, SharedAlloc<'static>> =
-                        Vec::with_capacity_in(built.func.refs.len(), shared);
-                    orig_refs.extend_from_slice(built.func.refs.as_slice());
-
-                    let b_idx = batch_origins.len();
-                    batch_by_sym.insert(sym.0, b_idx);
-                    mod_bodies.push(ModuleBody { id: BodyId(sym.0), func: built.func });
-                    batch_origins.push(BatchOrigin {
-                        node_idx: u,
-                        row,
-                        symbol: sym,
-                        is_workspace: is_ws,
-                        is_toolchain: is_tc,
-                        force_emitted,
-                        lto_key,
-                        orig_unreachables,
-                        orig_refs,
-                        funcs: built.funcs,
-                        statics: built.statics,
-                        c_statics: built.c_statics,
-                        vtables: built.vtables,
-                        vtable_data: built.vtable_data,
-                        tls: built.tls,
-                        traps: built.traps,
-                        c_text: built.c_text,
-                        declared,
-                    });
-                }
-            }
-            if !skipped_puts_owned.is_empty() {
-                let mut put_refs: AVec<'a, (bool, [u8; 32], &[u8])> =
-                    Vec::with_capacity_in(skipped_puts_owned.len(), alloc);
-                for (is_tc, key, buf) in skipped_puts_owned.iter() {
-                    put_refs.push((*is_tc, *key, buf.as_slice()));
-                }
-                cache.put_batch(put_refs.as_slice());
-            }
-            drop(skipped_puts_owned);
-            drop(fetched);
-
-            if !batch_origins.is_empty() {
-            // B3. Pre-batch hot classification (`AotTierPolicy`) + batch PGO table, then load
-            //     lower-SCC `InlineBody`s into `frontier` ONLY when at least one SCC in this batch
-            //     is hot (cold ~95% batches skip frontier reloads, devirt, ThinLTO, and Zero-ABI).
-            let t_pgo = cache.now_ns();
-            let (batch_hot, pre_loop_heats) = classify_batch_hot_opt(
-                mod_bodies.as_slice(),
-                batch_origins.as_slice(),
-                &batch_by_sym,
+        // Preload Phase-A cached `InlineBody`s reachable from missed SCCs so `par_dag` workers
+        // read them lock-free without touching non-`Sync` `cache`.
+        if !cached_callee_seeds.is_empty() {
+            ensure_frontier_inline_bodies(
+                cached_callee_seeds.as_slice(),
+                u32::from(opts.policy.max_depth),
+                &node_by_sym,
+                nodes.symbols(),
                 nodes.sccs(),
-                opts.tier_policy,
-                persisted_pgo.as_ref(),
+                adj_offsets.as_slice(),
+                adj.as_slice(),
+                nodes.flags(),
+                node_lto_keys.as_slice(),
+                &mut frontier,
+                &mut frontier_bytes,
+                cache,
+                runner,
                 shared,
                 alloc,
-                runner,
             )?;
-            let bn = batch_origins.len();
-            let hot_count = batch_hot.iter().filter(|&&h| h).count();
-            let batch_pgo = build_batch_pgo_par(mod_bodies.as_slice(), persisted_pgo.as_ref(), shared, runner)?;
-            times.pgo_ns = times.pgo_ns.saturating_add(cache.now_ns().saturating_sub(t_pgo));
+        }
+        drop(cached_callee_seeds);
 
-            if hot_count > 0 {
-                let mut hot_sccs: Set<u32, FixedState, Alloc<'a>> =
-                    Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(hot_count) });
-                for (b_idx, &is_hot) in batch_hot.iter().enumerate() {
-                    if is_hot
-                        && let Some(orig) = batch_origins.get(b_idx)
-                        && let Some(&scc_id) = nodes.sccs().get(orig.node_idx)
-                    {
-                        hot_sccs.insert(scc_id);
+        // Stage B3: Compute upfront O(V+E) LPT critical-path priorities:
+        // `weight(scc) = self_weight(scc) + max(weight(parent))`
+        // and build compact CSR tables for `runner.par_dag`.
+        let scc_priorities = compute_scc_lpt_critical_path_priorities(
+            &sccs,
+            adj_offsets.as_slice(),
+            scc_callers_offsets.as_slice(),
+            scc_callers.as_slice(),
+            prepared_lir.body_bytes_est.as_slice(),
+            alloc,
+        );
+
+        let active_count = active_to_scc.len();
+        let mut dag_deps_count: AVec<'a, u32> = Vec::with_capacity_in(active_count, alloc);
+        dag_deps_count.resize(active_count, 0);
+        let mut dag_dependents_offsets: AVec<'a, u32> =
+            Vec::with_capacity_in(active_count.saturating_add(1), alloc);
+        let mut dag_dependents: AVec<'a, u32> = Vec::new_in(alloc);
+        let mut dag_priorities: AVec<'a, u64> = Vec::with_capacity_in(active_count, alloc);
+        for &scc_idx in active_to_scc.iter() {
+            dag_priorities.push(scc_priorities.get(scc_idx).copied().unwrap_or(1));
+            let off = u32::try_from(dag_dependents.len()).map_err(|_| ExportLtoError::BadRef {
+                symbol: [0u8; 32],
+                what: "LTO Kahn DAG dependents CSR offset",
+                ref_id: 0,
+            })?;
+            dag_dependents_offsets.push(off);
+            let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
+            let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
+            for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
+                let caller_active = scc_to_active.get(u32_idx(caller_u32)).copied().unwrap_or(u32::MAX);
+                if caller_active != u32::MAX {
+                    dag_dependents.push(caller_active);
+                    if let Some(dep_slot) = dag_deps_count.get_mut(u32_idx(caller_active)) {
+                        *dep_slot = dep_slot.saturating_add(1);
                     }
-                }
-                let mut lower_callee_seeds: AVec<'a, Symbol> = Vec::new_in(alloc);
-                for orig in batch_origins.iter() {
-                    if let Some(&my_scc) = nodes.sccs().get(orig.node_idx)
-                        && hot_sccs.contains(&my_scc)
-                    {
-                        let start = u32_idx(adj_offsets.get(orig.node_idx).copied().unwrap_or(0));
-                        let end = u32_idx(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0));
-                        for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                            let callee_idx = u32_idx(callee_u32);
-                            if nodes.sccs().get(callee_idx).copied() != Some(my_scc)
-                                && let Some(&csym) = nodes.symbols().get(callee_idx)
-                            {
-                                lower_callee_seeds.push(csym);
-                            }
-                        }
-                    }
-                }
-                if !lower_callee_seeds.is_empty() {
-                    ensure_frontier_inline_bodies(
-                        lower_callee_seeds.as_slice(),
-                        u32::from(opts.policy.max_depth),
-                        &node_by_sym,
-                        nodes.symbols(),
-                        nodes.sccs(),
-                        adj_offsets.as_slice(),
-                        adj.as_slice(),
-                        nodes.flags(),
-                        node_lto_keys.as_slice(),
-                        &mut frontier,
-                        &mut frontier_bytes,
-                        cache,
-                        runner,
-                        shared,
-                        alloc,
-                    )?;
                 }
             }
-            if hot_count < bn {
-                let mut cold_callee_seeds: AVec<'a, Symbol> = Vec::new_in(alloc);
-                for (b_idx, &is_hot) in batch_hot.iter().enumerate() {
-                    if !is_hot
-                        && let Some(mb) = mod_bodies.get(b_idx)
-                        && (mb.func.view().head.attrs & (FnAttrs::COLD | FnAttrs::NORETURN)) == 0
-                        && let Some(orig) = batch_origins.get(b_idx)
-                        && let Some(&my_scc) = nodes.sccs().get(orig.node_idx)
-                    {
-                        let start = u32_idx(adj_offsets.get(orig.node_idx).copied().unwrap_or(0));
-                        let end = u32_idx(adj_offsets.get(orig.node_idx.saturating_add(1)).copied().unwrap_or(0));
-                        for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                            let callee_idx = u32_idx(callee_u32);
-                            if nodes.sccs().get(callee_idx).copied() != Some(my_scc)
-                                && let Some(&csym) = nodes.symbols().get(callee_idx)
-                            {
-                                cold_callee_seeds.push(csym);
-                            }
-                        }
-                    }
-                }
-                if !cold_callee_seeds.is_empty() {
-                    ensure_frontier_inline_bodies(
-                        cold_callee_seeds.as_slice(),
-                        u32::from(COLD_LEAF_INLINE_POLICY.max_depth),
-                        &node_by_sym,
-                        nodes.symbols(),
-                        nodes.sccs(),
-                        adj_offsets.as_slice(),
-                        adj.as_slice(),
-                        nodes.flags(),
-                        node_lto_keys.as_slice(),
-                        &mut frontier,
-                        &mut frontier_bytes,
-                        cache,
-                        runner,
-                        shared,
-                        alloc,
-                    )?;
-                }
-            }
+        }
+        let final_off = u32::try_from(dag_dependents.len()).map_err(|_| ExportLtoError::BadRef {
+            symbol: [0u8; 32],
+            what: "LTO Kahn DAG dependents CSR end offset",
+            ref_id: 0,
+        })?;
+        dag_dependents_offsets.push(final_off);
 
-            // B4. Run SCC-pure CHA/vtable/PGO devirtualization + parallel bottom-up SCC ThinLTO
-            //     on hot bodies; straight-line `ColdFast` bodies run trivial leaf inlining
-            //     (`<= 16`-inst / tiny `#[inline(always)]` leaves) + linear `simplify_linear`
-            //     so out-of-line leaf calls disappear and `InlineBody`s shrink before callers
-            //     inspect them.
-            let t_inline = cache.now_ns();
-            let lto_bodies: Vec<BatchLtoBody, SharedAlloc<'static>> = if hot_count == 0 {
-                let mut cold_indices: AVec<'a, usize> = Vec::with_capacity_in(bn, alloc);
-                for b_idx in 0..bn {
-                    cold_indices.push(b_idx);
-                }
-                let optimized_cold = optimize_cold_fast_bodies_par(
-                    cold_indices.as_slice(),
-                    ColdFuncSource::All(mod_bodies.as_slice()),
-                    batch_origins.as_slice(),
-                    &batch_by_sym,
-                    &node_by_sym,
-                    nodes.sccs(),
-                    adj_offsets.as_slice(),
-                    adj.as_slice(),
-                    &frontier,
-                    &empty_func,
-                    progress,
-                    shared,
-                    runner,
-                )?;
-                let mut out = Vec::with_capacity_in(bn, shared);
-                for (mb, opt_cold) in mod_bodies.into_iter().zip(optimized_cold.into_iter()) {
-                    if let Some(body) = opt_cold {
-                        out.push(body);
-                    } else {
-                        out.push(BatchLtoBody::ColdFast {
-                            func: mb.func,
-                            imported_refs: Vec::new_in(shared),
-                            inlined_bodies: 0,
-                        });
-                    }
-                }
-                out
-            } else {
-                devirt_batch_cha_and_vtable(
-                    mod_bodies.as_mut_slice(),
-                    batch_origins.as_mut_slice(),
-                    &batch_by_sym,
-                    nodes.symbols(),
-                    nodes.sccs(),
-                    adj_offsets.as_slice(),
-                    adj.as_slice(),
-                    batch_hot.as_slice(),
-                    &frontier,
-                    shared,
-                    alloc,
-                )?;
-                let reg_budget = match machine.arch {
-                    Arch::X86_64 => RegBudget::X86_64,
-                    _ => RegBudget::AARCH64,
-                };
-                if hot_count == bn {
-                    let mut hot_rows: AVec<'a, usize> = Vec::with_capacity_in(bn, alloc);
-                    for orig in batch_origins.iter() {
-                        hot_rows.push(orig.row);
-                    }
-                    let lto_watch = ProgressLtoNodeWatch {
-                        sink: progress,
-                        node_rows: hot_rows.as_slice(),
-                    };
-                    let bodies_overlay = LtoFrontierBodies {
-                        batch_origins: batch_origins.as_slice(),
-                        batch_by_sym: &batch_by_sym,
-                        node_by_sym: &node_by_sym,
-                        node_sccs: nodes.sccs(),
-                        adj_offsets: adj_offsets.as_slice(),
-                        adj: adj.as_slice(),
-                        max_adj_hops: opts.policy.max_depth.saturating_add(1),
-                        cold_batch_funcs: &[],
-                        allow_intra_batch: true,
-                        frontier: &frontier,
-                        empty_func: &empty_func,
-                    };
-                    let lto = lto_optimize_module_par_with_budget_and_watch(
-                        mod_bodies,
-                        &bodies_overlay,
-                        &batch_pgo,
-                        opts.policy,
-                        reg_budget,
-                        shared,
-                        runner,
-                        &lto_watch,
-                    )
-                    .map_err(ExportLtoError::Optimize)?;
-                    let mut out = Vec::with_capacity_in(lto.bodies.len(), shared);
-                    for opt in lto.bodies {
-                        out.push(BatchLtoBody::Hot(opt));
-                    }
-                    out
-                } else {
-                    let mut hot_mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
-                        Vec::with_capacity_in(hot_count, shared);
-                    let mut hot_rows: AVec<'a, usize> = Vec::with_capacity_in(hot_count, alloc);
-                    let mut cold_batch_funcs: Vec<
-                        Option<blaze_lir::Func<SharedAlloc<'static>>>,
-                        SharedAlloc<'static>,
-                    > = Vec::with_capacity_in(bn, shared);
-                    let mut cold_indices: AVec<'a, usize> =
-                        Vec::with_capacity_in(bn.saturating_sub(hot_count), alloc);
-                    for (b_idx, mb) in mod_bodies.into_iter().enumerate() {
-                        if batch_hot.get(b_idx).copied().unwrap_or(false) {
-                            hot_mod_bodies.push(mb);
-                            if let Some(orig) = batch_origins.get(b_idx) {
-                                hot_rows.push(orig.row);
-                            }
-                            cold_batch_funcs.push(None);
-                        } else {
-                            cold_indices.push(b_idx);
-                            cold_batch_funcs.push(Some(mb.func));
-                        }
-                    }
-                    let lto = {
-                        let lto_watch = ProgressLtoNodeWatch {
-                            sink: progress,
-                            node_rows: hot_rows.as_slice(),
-                        };
-                        let bodies_overlay = LtoFrontierBodies {
-                            batch_origins: batch_origins.as_slice(),
-                            batch_by_sym: &batch_by_sym,
-                            node_by_sym: &node_by_sym,
-                            node_sccs: nodes.sccs(),
-                            adj_offsets: adj_offsets.as_slice(),
-                            adj: adj.as_slice(),
-                            max_adj_hops: opts.policy.max_depth.saturating_add(1),
-                            cold_batch_funcs: cold_batch_funcs.as_slice(),
-                            allow_intra_batch: true,
-                            frontier: &frontier,
-                            empty_func: &empty_func,
-                        };
-                        lto_optimize_module_par_with_budget_and_watch(
-                            hot_mod_bodies,
-                            &bodies_overlay,
-                            &batch_pgo,
-                            opts.policy,
-                            reg_budget,
-                            shared,
-                            runner,
-                            &lto_watch,
-                        )
-                        .map_err(ExportLtoError::Optimize)?
-                    };
-                    let optimized_cold = optimize_cold_fast_bodies_par(
-                        cold_indices.as_slice(),
-                        ColdFuncSource::Filtered(cold_batch_funcs.as_slice()),
-                        batch_origins.as_slice(),
-                        &batch_by_sym,
-                        &node_by_sym,
-                        nodes.sccs(),
-                        adj_offsets.as_slice(),
-                        adj.as_slice(),
-                        &frontier,
-                        &empty_func,
-                        progress,
-                        shared,
-                        runner,
-                    )?;
-                    let mut cold_opt_iter = optimized_cold.into_iter();
-                    let mut hot_iter = lto.bodies.into_iter();
-                    let mut out = Vec::with_capacity_in(bn, shared);
-                    for (b_idx, cold_opt) in cold_batch_funcs.into_iter().enumerate() {
-                        if let Some(cold_func) = cold_opt {
-                            if let Some(Some(body)) = cold_opt_iter.next() {
-                                out.push(body);
-                            } else {
-                                out.push(BatchLtoBody::ColdFast {
-                                    func: cold_func,
-                                    imported_refs: Vec::new_in(shared),
-                                    inlined_bodies: 0,
-                                });
-                            }
-                        } else if let Some(opt) = hot_iter.next() {
-                            out.push(BatchLtoBody::Hot(opt));
-                        } else {
-                            return Err(ExportLtoError::BadRef {
-                                symbol: batch_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
-                                what: "missing hot LTO body after mixed-batch merge",
-                                ref_id: b_idx.saturate::<u32>(),
-                            });
-                        }
-                    }
-                    out
-                }
-            };
-            times.inline_ns = times.inline_ns.saturating_add(cache.now_ns().saturating_sub(t_inline));
-
-            // B5. Plan Zero-ABI (`ScratchOrder`, `ColdPreserveAll`, SCC-closed `InternalFast`) via
-            //     `plan_module_abi` for hot bodies (cold bodies stay standard AAPCS64), then
-            //     parallel flatten imports + verify + host-ISA opt/Fast emit with bottom-up IPRA
-            //     + self-contained `InlineBody` & `BLZOLT01` assembly!
-            let t_emit = cache.now_ns();
+        // Stage C: Execute ALL missed SCCs in ONE continuous Kahn forward-wake `runner.par_dag`
+        // pass — ZERO batch barriers! As soon as any SCC finishes, dependents wake immediately
+        // in LPT critical-path priority order and borrow lower-SCC `InlineBody`s, `CallClobbers`,
+        // and `escape_mask`s lock-free from `dag_outputs`.
+        let t_dag = cache.now_ns();
+        let dag_results = {
             let bound_routines = lir_builder
                 .prepare_routines()
                 .map_err(|error| ExportLtoError::Record { symbol: [0u8; 32], error })?;
-            let origins_slice = batch_origins.as_slice();
-            let lto_slice = lto_bodies.as_slice();
-            let batch_hot_slice = batch_hot.as_slice();
-            let pre_loop_heats_slice = pre_loop_heats.as_slice();
-            let batch_by_sym_ref = &batch_by_sym;
-            let frontier_ref = &frontier;
-            let batch_pgo_ref = &batch_pgo;
-            let node_by_sym_ref = &node_by_sym;
-            let known_clobbers_slice = nodes.clobbers();
-            let known_escape_masks_slice = nodes.escape_masks();
-            let node_scc_slice = nodes.sccs();
-            let node_flags_slice = nodes.flags();
+            let any_err = core::sync::atomic::AtomicBool::new(false);
+            let any_err_ref = &any_err;
+            let active_to_scc_slice = active_to_scc.as_slice();
+            let scc_to_active_slice = scc_to_active.as_slice();
+            let scc_cached_slice = scc_cached.as_slice();
+            let dag_deps_slice = dag_deps_count.as_slice();
+            let scc_nodes_slice = sccs.nodes.as_slice();
             let scc_offsets_slice = sccs.offsets.as_slice();
+            let node_symbols_slice = nodes.symbols();
+            let node_lir_keys_slice = nodes.lir_keys();
+            let node_clobbers_slice = nodes.clobbers();
+            let node_escape_masks_slice = nodes.escape_masks();
+            let node_sccs_slice = nodes.sccs();
+            let node_remaining_callers_slice = nodes.remaining_callers();
+            let node_flags_slice = nodes.flags();
+            let node_lto_keys_slice = node_lto_keys.as_slice();
             let adj_offsets_slice = adj_offsets.as_slice();
             let adj_slice = adj.as_slice();
-            let max_adj_hops = opts.policy.max_depth.saturating_add(1);
-            let batch_abi_decisions = plan_batch_zero_abi(
-                walk,
-                lto_slice,
-                origins_slice,
-                batch_by_sym_ref,
-                frontier_ref,
-                node_scc_slice,
-                node_flags_slice,
-                batch_hot_slice,
-                machine,
-                alloc,
-            );
-            let batch_abi_slice = batch_abi_decisions.as_slice();
+            let lir_sources_slice = prepared_lir.sources.as_slice();
+            let fallback_slab_ref = &prepared_lir.fallback_slab;
+            let cached_frontier_ref = &frontier;
+            let persisted_pgo_ref = persisted_pgo.as_ref();
+            let empty_func_ref = &empty_func;
+            let node_by_sym_ref = &node_by_sym;
 
-            // Dispatch post-LTO opt emission in Longest-Processing-Time-first (LPT) order
-            // (descending by post-inline `(insts, blocks)`, tie-breaking by `(node_idx, b_idx)`
-            // ascending) so giant functions start at `t = 0` across workers rather than tailing on
-            // 1-2 cores, then scatter results back into exact `0..bn` order (Rule 25).
-            let emit_order = lpt_emit_order(lto_slice, origins_slice, alloc);
-            let emit_order_slice = emit_order.as_slice();
-            let emit_results = emit_batch_bodies_par(
-                runner,
-                bn,
-                emit_order_slice,
-                origins_slice,
-                lto_slice,
-                batch_hot_slice,
-                pre_loop_heats_slice,
-                batch_by_sym_ref,
-                frontier_ref,
-                batch_pgo_ref,
-                node_by_sym_ref,
-                known_clobbers_slice,
-                known_escape_masks_slice,
-                node_scc_slice,
-                node_flags_slice,
-                scc_offsets_slice,
-                adj_offsets_slice,
-                adj_slice,
-                max_adj_hops,
-                batch_abi_slice,
-                walk_sym_index_ref,
-                walk_func_decls_slice,
-                bound_routines,
-                &opts,
-                machine,
-                is_arm64,
-                tls_getter,
-                tls_desc,
-                progress,
-                shared,
-            )?;
-
-            // Scatter worker results (including errors) from LPT dispatch order back into exact
-            // `0..bn` order before unwrapping, computing conservative SCC-union `CallClobbers`,
-            // and batch-persisting `BLZOLT01` so both outputs and error precedence are 100%
-            // bit-identical regardless of scheduling order (Rule 25).
-            absorb_batch_emit_results(
-                bn,
-                emit_order_slice,
-                origins_slice,
-                emit_results,
-                batch_sccs.as_slice(),
-                &sccs,
-                &mut *nodes,
-                &mut frontier,
-                &mut frontier_bytes,
-                &mut deferred_meta,
-                &mut optimized_bodies,
-                &mut total_inlined,
-                &mut pgo_log,
-                &mut extra_walk,
-                &mut out_rows,
-                &mut times,
-                cache,
-                shared,
-                alloc,
-            )?;
-            times.emit_ns = times.emit_ns.saturating_add(cache.now_ns().saturating_sub(t_emit));
-            }
-
-        // Phase C: decrement callee frontier refcounts and IMMEDIATELY unlock caller SCCs in the
-        // Kahn ready queue so newly ready callers join the next batch across all DAG levels!
-        {
-            let (node_symbols, _, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
-            for &scc_idx in batch_sccs.iter() {
-                for &node_u32 in sccs.component(scc_idx) {
-                    let Ok(u) = usize::try_from(node_u32) else { continue };
-                    let start = usize::try_from(adj_offsets.get(u).copied().unwrap_or(0)).unwrap_or(0);
-                    let end = usize::try_from(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0))
-                        .unwrap_or(start);
-                    for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                        let Ok(v) = usize::try_from(callee_u32) else { continue };
-                        if node_sccs.get(v).and_then(|&s| usize::try_from(s).ok()) != Some(scc_idx)
-                            && let Some(rc) = remaining_callers.get_mut(v)
-                        {
-                            *rc = rc.saturating_sub(1);
-                            if *rc == 0
-                                && !frontier.is_empty()
-                                && let Some(sym) = node_symbols.get(v)
-                                && let Some(evicted) = frontier.remove(&sym.0)
-                            {
-                                frontier_bytes = frontier_bytes.saturating_sub(evicted.approx_bytes);
+            runner
+                .par_dag(
+                    active_count,
+                    dag_deps_slice,
+                    dag_dependents_offsets.as_slice(),
+                    dag_dependents.as_slice(),
+                    dag_priorities.as_slice(),
+                    shared,
+                    |task_idx, dag_outputs, scratch| -> SccDagOutput {
+                        if any_err_ref.load(core::sync::atomic::Ordering::Relaxed) {
+                            return SccDagOutput::Relay;
+                        }
+                        let Some(&scc_idx) = active_to_scc_slice.get(task_idx) else {
+                            return SccDagOutput::Relay;
+                        };
+                        if scc_cached_slice.get(scc_idx).copied().unwrap_or(false) {
+                            return SccDagOutput::Relay;
+                        }
+                        let start_u32 = scc_offsets_slice.get(scc_idx).copied().unwrap_or(0);
+                        let start = u32_idx(start_u32);
+                        let end = u32_idx(scc_offsets_slice.get(scc_idx.saturating_add(1)).copied().unwrap_or(start_u32));
+                        let comp = scc_nodes_slice.get(start..end).unwrap_or(&[]);
+                        let dag_frontier = DagFrontierView {
+                            cached_frontier: cached_frontier_ref,
+                            dag_outputs,
+                            node_by_sym: node_by_sym_ref,
+                            node_sccs: node_sccs_slice,
+                            node_clobbers: node_clobbers_slice,
+                            node_escape_masks: node_escape_masks_slice,
+                            scc_to_active: scc_to_active_slice,
+                            has_any_lower_callees: dag_deps_slice.get(task_idx).copied().unwrap_or(0) > 0,
+                        };
+                        match execute_missed_scc(
+                            scc_idx,
+                            comp,
+                            eligible_rows,
+                            node_symbols_slice,
+                            node_lir_keys_slice,
+                            node_sccs_slice,
+                            node_flags_slice,
+                            node_remaining_callers_slice,
+                            node_lto_keys_slice,
+                            node_by_sym_ref,
+                            scc_offsets_slice,
+                            adj_offsets_slice,
+                            adj_slice,
+                            lir_sources_slice,
+                            opts.in_memory_lir,
+                            fallback_slab_ref,
+                            sync_reader,
+                            &dag_frontier,
+                            persisted_pgo_ref,
+                            walk_sym_index_ref,
+                            walk_func_decls_slice,
+                            bound_routines,
+                            empty_func_ref,
+                            &opts,
+                            machine,
+                            is_arm64,
+                            tls_getter,
+                            tls_desc,
+                            progress,
+                            scratch,
+                            shared,
+                        ) {
+                            Ok(done) => SccDagOutput::Ok(done),
+                            Err(err) => {
+                                any_err_ref.store(true, core::sync::atomic::Ordering::Relaxed);
+                                SccDagOutput::Err(err)
                             }
                         }
-                    }
-                }
-                let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
-                let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
-                for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
-                    let caller = usize::try_from(caller_u32).unwrap_or(0);
-                    if let Some(rem) = scc_remaining_callees.get_mut(caller)
-                        && *rem > 0
-                    {
-                        *rem -= 1;
-                        if *rem == 0 {
-                            ready_probe.push(caller);
-                        }
-                    }
-                }
-            }
-            evict_frontier_to_budget(
-                &mut frontier,
-                &mut frontier_bytes,
-                &node_by_sym,
-                remaining_callers,
-                node_lto_keys.as_slice(),
-                alloc,
-            );
-        }
+                    },
+                )
+                .map_err(ExportLtoError::Optimize)?
+        };
+        drop(prepared_lir);
+
+        // Stage D: Deterministically absorb all completed SCCs in ascending `scc_idx` order and
+        // persist all new `BLZOLT01` records in ONE `put_batch` call (Rule 25).
+        absorb_dag_scc_outputs(
+            dag_results,
+            &mut *nodes,
+            adj_offsets.as_slice(),
+            adj.as_slice(),
+            &mut frontier,
+            &mut frontier_bytes,
+            &mut deferred_meta,
+            &mut optimized_bodies,
+            &mut skipped_dead_emit,
+            &mut total_inlined,
+            &mut pgo_log,
+            &mut extra_walk,
+            &mut out_rows,
+            &mut times,
+            cache,
+            shared,
+            alloc,
+        )?;
+        times.emit_ns = times.emit_ns.saturating_add(cache.now_ns().saturating_sub(t_dag));
     }
 
     // Phase D: Dead-strip unreferenced deferred helpers (ZERO machine-code emission!) and
@@ -10113,14 +10339,57 @@ mod tests {
     #[test]
     fn kahn_priority_ranks_critical_chain_first_and_clobber_patch_round_trips() {
         let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
 
-        // Critical-path height strictly dominates degree/size so deep chains advance alongside
-        // wide shallow leaf bulk instead of tailing on 1 worker.
-        let deep_leaf = scc_kahn_priority(40, 2, 1);
-        let wide_shallow = scc_kahn_priority(1, 500, 100);
-        let same_height_heavier = scc_kahn_priority(40, 12, 1);
-        assert!(deep_leaf > wide_shallow);
-        assert!(same_height_heavier > deep_leaf);
+        // Graph:
+        //   chain: node 2 -> node 1 -> node 0 (each body_bytes_est = 2_000 -> leaf 0 has cp = ~6_256)
+        //   heavy straggler leaf: node 3 (body_bytes_est = 20_000 -> beats chain!)
+        //   tiny leaf: node 4 (body_bytes_est = 100 -> lowest priority!)
+        let adj_offsets = [0u32, 0, 1, 2, 2, 2];
+        let adj = [0u32, 1];
+        let sccs = tarjan_sccs(5, &adj_offsets, &adj, alloc);
+        let mut scc_of = [0usize; 5];
+        for s in 0..sccs.len() {
+            for &n in sccs.component(s) {
+                scc_of[n as usize] = s;
+            }
+        }
+        // Build reverse CSR scc_callers: scc(0) -> [scc(1)], scc(1) -> [scc(2)].
+        let mut rev_offsets = [0usize; 6];
+        let mut rev_edges = [0u32; 2];
+        let mut degs = [0usize; 5];
+        degs[scc_of[0]] = 1;
+        degs[scc_of[1]] = 1;
+        let mut acc = 0usize;
+        for s in 0..5 {
+            rev_offsets[s] = acc;
+            acc += degs[s];
+        }
+        rev_offsets[5] = acc;
+        rev_edges[rev_offsets[scc_of[0]]] = scc_of[1] as u32;
+        rev_edges[rev_offsets[scc_of[1]]] = scc_of[2] as u32;
+
+        let est = [2_000u64, 2_000, 2_000, 20_000, 100];
+        let prios = compute_scc_lpt_critical_path_priorities(
+            &sccs,
+            &adj_offsets,
+            &rev_offsets,
+            &rev_edges,
+            &est,
+            alloc,
+        );
+        assert!(
+            prios[scc_of[3]] > prios[scc_of[0]],
+            "giant straggler leaf (20k) must outrank medium chain (6k)"
+        );
+        assert!(
+            prios[scc_of[0]] > prios[scc_of[1]] && prios[scc_of[1]] > prios[scc_of[2]],
+            "critical-path priority must accumulate parent weights bottom-up"
+        );
+        assert!(
+            prios[scc_of[0]] > prios[scc_of[4]],
+            "deep chain must outrank tiny isolated leaf"
+        );
 
         // Verify `patch_lto_scc_clobbers` patches bytes 9..17 identically to fresh encoding.
         let heat = BodyHeat {
@@ -11321,5 +11590,928 @@ mod tests {
             bad_outside >= 2,
             "escaping bad caller must keep __rust_alloc and __rust_dealloc Outside targets (got {bad_outside})"
         );
+    }
+
+    /// Rule-23 causal proof (1/3 + direct in-memory `BuiltLir` fast-path):
+    /// In a synthetic DAG with 50 tiny SCCs + 1 giant straggler SCC placed at row 37,
+    /// continuous Kahn LPT scheduling dispatches the heavy straggler **first**
+    /// (`first_dispatched == heavy_scc`), while `InMemoryLirSlab` hands every `BuiltLir` directly
+    /// to workers with **zero** `BLZLIR02` decode and **zero** `ExportLirBuilder` calls.
+    #[test]
+    fn sota_kahn_lpt_launches_heavy_straggler_first_with_in_memory_built_lir_zero_decode() {
+        use blaze_lir::lto::DagReadyHeap;
+        use core::cell::RefCell;
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let build_body = |adds: usize| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let mut v = b.param(Ty::I64);
+            let one = b.iconst(Ty::I64, 1);
+            for k in 0..adds {
+                let s = b.binary(Op::Lshr, Flags::NONE, v, one);
+                let c = b.iconst(Ty::I64, u128::try_from(k + 5).unwrap());
+                let m = b.binary(Op::Add, Flags::NONE, s, c);
+                v = b.binary(Op::Xor, Flags::NONE, v, m);
+            }
+            b.ret(&[v]);
+            BuiltLir {
+                func: b.finish_checked().expect("valid synthetic body"),
+                funcs: Vec::new_in(shared),
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+
+        const TOTAL: usize = 51;
+        const HEAVY_ROW_IDX: usize = 37;
+        let mut walk = Walk::new_in(alloc);
+        let mut rows: AVec<'_, usize> = Vec::with_capacity_in(TOTAL, alloc);
+        let mut slab = InMemoryLirSlab::with_rows_in(TOTAL, shared);
+        for i in 0..TOTAL {
+            let name = [
+                b'k',
+                b'a',
+                b'h',
+                b'n',
+                b'_',
+                b'0' + u8::try_from(i / 10).unwrap(),
+                b'0' + u8::try_from(i % 10).unwrap(),
+            ];
+            let r = walk.root::<()>((ItemKey(10_000 + u128::try_from(i).unwrap()), &name), TOTAL).unwrap();
+            rows.push(r);
+            let adds = if i == HEAVY_ROW_IDX { 48 } else { 1 };
+            slab.insert(r, build_body(adds), Vec::new_in(shared));
+        }
+
+        // Strict cache & builder that panic if ANY BLZLIR02 lookup or rebuild ever fires.
+        struct ZeroDecodeCache;
+        impl ExportLtoCache for ZeroDecodeCache {
+            fn get(&self, _key: [u8; 32], _alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
+                panic!("in-memory BuiltLir fast-path must never read BLZLIR02 from cache");
+            }
+            fn get_slice_with(&self, _key: [u8; 32], _on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
+                panic!("in-memory BuiltLir fast-path must never probe BLZLIR02 from cache");
+            }
+            fn unkeyed_lir(&self, _row: usize) -> Option<&[u8]> {
+                panic!("in-memory BuiltLir fast-path must never decode unkeyed BLZLIR02");
+            }
+        }
+        struct UnusedBuilder;
+        impl ExportLirBuilder for UnusedBuilder {
+            fn build_lir_batch(
+                &mut self,
+                _rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>, ExportLtoError> {
+                panic!("in-memory BuiltLir fast-path must never invoke ExportLirBuilder");
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> { Ok(None) }
+        }
+
+        struct RecordingDagRunner {
+            dispatched: RefCell<std::vec::Vec<usize>>,
+        }
+        impl LtoRunner for RecordingDagRunner {
+            fn par_map<T: Send, F>(
+                &self,
+                count: usize,
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<Vec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, Alloc<'_>) -> T + Sync,
+            {
+                SequentialLtoRunner.par_map(count, out_alloc, f)
+            }
+
+            fn par_dag<T: Send + Sync, F>(
+                &self,
+                node_count: usize,
+                deps_count: &[u32],
+                dependents_offsets: &[u32],
+                dependents: &[u32],
+                priorities: &[u64],
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<Vec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, &dyn DagOutputs<T>, Alloc<'_>) -> T + Sync,
+            {
+                struct SliceOutputs<'a, T> {
+                    slots: &'a [Option<T>],
+                }
+                impl<T: Sync> DagOutputs<T> for SliceOutputs<'_, T> {
+                    fn get(&self, task_idx: usize) -> Option<&T> {
+                        self.slots.get(task_idx).and_then(Option::as_ref)
+                    }
+                }
+                let mut rem = Vec::with_capacity_in(node_count, out_alloc);
+                rem.extend_from_slice(deps_count);
+                let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+                for (u, &deg) in deps_count.iter().enumerate() {
+                    if deg == 0 {
+                        ready.push(priorities[u], u32::try_from(u).unwrap());
+                    }
+                }
+                let mut slots: Vec<Option<T>, SharedAlloc<'static>> = Vec::with_capacity_in(node_count, out_alloc);
+                for _ in 0..node_count {
+                    slots.push(None);
+                }
+                let scratch = out_alloc.local();
+                while let Some((_, u_u32)) = ready.pop() {
+                    let u = usize::try_from(u_u32).unwrap();
+                    self.dispatched.borrow_mut().push(u);
+                    let val = {
+                        let view = SliceOutputs { slots: slots.as_slice() };
+                        f(u, &view, scratch)
+                    };
+                    slots[u] = Some(val);
+                    let s = usize::try_from(dependents_offsets[u]).unwrap();
+                    let e = usize::try_from(dependents_offsets[u + 1]).unwrap();
+                    for &v_u32 in &dependents[s..e] {
+                        let v = usize::try_from(v_u32).unwrap();
+                        rem[v] -= 1;
+                        if rem[v] == 0 {
+                            ready.push(priorities[v], v_u32);
+                        }
+                    }
+                }
+                let mut out = Vec::with_capacity_in(node_count, out_alloc);
+                for s in slots {
+                    out.push(s.expect("slot filled"));
+                }
+                Ok(out)
+            }
+        }
+
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
+        opts.machine = arm64_machine();
+        opts.tier_policy = AotTierPolicy::OptAll;
+        opts.in_memory_lir = Some(&slab);
+
+        let runner = RecordingDagRunner { dispatched: RefCell::new(std::vec::Vec::new()) };
+        let mut builder = UnusedBuilder;
+        let out = optimize_export_all_par_with_calls(
+            &walk,
+            rows.as_slice(),
+            |_| true,
+            |_| false,
+            |_| true,
+            |_, _, calls| calls.clear(),
+            &mut builder,
+            opts,
+            shared,
+            alloc,
+            &runner,
+            &ZeroDecodeCache,
+        )
+        .expect("LPT in-memory Kahn DAG must succeed");
+
+        let dispatched = runner.dispatched.borrow();
+        bstd::test::assert_eq!(dispatched.len(), TOTAL, "all 51 SCCs must run in one continuous par_dag");
+        bstd::test::assert_eq!(
+            dispatched[0],
+            HEAVY_ROW_IDX,
+            "LPT critical-path scheduler MUST dispatch heavy straggler SCC FIRST ahead of all 50 tiny SCCs"
+        );
+        bstd::test::assert_eq!(
+            slab.hits(),
+            TOTAL,
+            "every single BuiltLir must flow through zero-decode InMemoryLirSlab handoff"
+        );
+        bstd::test::assert_eq!(out.optimized_bodies, TOTAL);
+        bstd::test::assert_eq!(out.times.lir_hits, TOTAL);
+        bstd::test::assert_eq!(out.times.lir_misses, 0);
+    }
+
+    /// Rule-23 causal proof (2/3 — ZERO batch barrier):
+    /// In a DAG with `caller_a -> leaf_a` and an unrelated `sibling_b`:
+    /// On a real 2-thread atomic-Kahn (`fetch_sub(1) == 1`) `par_dag` runner, `sibling_b` blocks
+    /// until `caller_a` has ALREADY started; `caller_a` wakes immediately when `leaf_a` finishes
+    /// WITHOUT waiting for `sibling_b`, proving zero batch barrier exists!
+    #[test]
+    fn sota_kahn_zero_batch_barrier_wakes_dependent_caller_immediately_while_sibling_in_flight() {
+        use blaze_lir::lto::DagReadyHeap;
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let mut walk = Walk::new_in(alloc);
+        let r_leaf_a = walk.root::<()>((ItemKey(11_001), b"kahn_nobarrier_leaf_a"), 16).unwrap();
+        let r_caller_a = walk.root::<()>((ItemKey(11_002), b"kahn_nobarrier_caller_a"), 16).unwrap();
+        let r_sibling_b = walk.root::<()>((ItemKey(11_003), b"kahn_nobarrier_sibling_b"), 16).unwrap();
+        let rows = [r_leaf_a, r_caller_a, r_sibling_b];
+        let sym_leaf_a = walk.symbol(r_leaf_a);
+
+        let build_leaf = |k: u128| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let c = b.iconst(Ty::I64, k);
+            let y = b.binary(Op::Add, Flags::NONE, x, c);
+            b.ret(&[y]);
+            BuiltLir {
+                func: b.finish_checked().expect("leaf"),
+                funcs: Vec::new_in(shared),
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+        let build_caller = || -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let ref_leaf = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.call(Flags::NONE, ref_leaf, sig, &[x]);
+            b.ret(&[y]);
+            let mut funcs = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(sym_leaf_a));
+            BuiltLir {
+                func: b.finish_checked().expect("caller"),
+                funcs,
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+
+        let mut slab = InMemoryLirSlab::with_rows_in(3, shared);
+        slab.insert(r_leaf_a, build_leaf(11), Vec::new_in(shared));
+        slab.insert(r_caller_a, build_caller(), Vec::new_in(shared));
+        slab.insert(r_sibling_b, build_leaf(22), Vec::new_in(shared));
+
+        struct NoCache;
+        impl ExportLtoCache for NoCache {}
+        struct UnusedBuilder;
+        impl ExportLirBuilder for UnusedBuilder {
+            fn build_lir_batch(
+                &mut self,
+                _rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>, ExportLtoError> {
+                panic!("in-memory slab serves all rows");
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> { Ok(None) }
+        }
+
+        // Real 2-thread atomic Kahn `par_dag` runner:
+        // - `sibling_b` (task_idx == 2) spins waiting for `caller_a` (task_idx == 1) to start!
+        // - If ANY batch barrier existed between `leaf_a` and `caller_a`, `caller_a` would NEVER
+        //   start while `sibling_b` is in flight, causing `caller_started_before_sibling_done` to stay false!
+        struct AtomicTwoThreadBarrierProbeRunner {
+            caller_started: AtomicBool,
+            caller_started_before_sibling_done: AtomicBool,
+            atomic_wakes: AtomicUsize,
+        }
+        impl LtoRunner for AtomicTwoThreadBarrierProbeRunner {
+            fn max_workers(&self) -> usize { 2 }
+            fn par_map<T: Send, F>(
+                &self,
+                count: usize,
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<Vec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, Alloc<'_>) -> T + Sync,
+            {
+                SequentialLtoRunner.par_map(count, out_alloc, f)
+            }
+            fn par_dag<T: Send + Sync, F>(
+                &self,
+                node_count: usize,
+                deps_count: &[u32],
+                dependents_offsets: &[u32],
+                dependents: &[u32],
+                priorities: &[u64],
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<Vec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, &dyn DagOutputs<T>, Alloc<'_>) -> T + Sync,
+            {
+                struct PubOutputs<'a, T> {
+                    slots: &'a [bstd::sync::PublishOnce<T>],
+                }
+                impl<T: Send + Sync> DagOutputs<T> for PubOutputs<'_, T> {
+                    fn get(&self, task_idx: usize) -> Option<&T> {
+                        self.slots.get(task_idx).and_then(bstd::sync::PublishOnce::get)
+                    }
+                }
+                let mut rem: Vec<AtomicU32, SharedAlloc<'static>> = Vec::with_capacity_in(node_count, out_alloc);
+                let mut ready_heap = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+                for (u, &deg) in deps_count.iter().enumerate() {
+                    rem.push(AtomicU32::new(deg));
+                    if deg == 0 {
+                        ready_heap.push(priorities[u], u32::try_from(u).unwrap());
+                    }
+                }
+                let mut slots: Vec<bstd::sync::PublishOnce<T>, SharedAlloc<'static>> =
+                    Vec::with_capacity_in(node_count, out_alloc);
+                for _ in 0..node_count {
+                    slots.push(bstd::sync::PublishOnce::new());
+                }
+                let queue = bstd::sync::Lock::new("test: kahn ready", ready_heap);
+                let done_count = AtomicUsize::new(0);
+                let rem_ref = rem.as_slice();
+                let slots_ref = slots.as_slice();
+                let queue_ref = &queue;
+                let done_ref = &done_count;
+                let f_ref = &f;
+
+                std::thread::scope(|scope| {
+                    for _ in 0..2 {
+                        scope.spawn(move || {
+                            let view = PubOutputs { slots: slots_ref };
+                            let scratch = out_alloc.local();
+                            while done_ref.load(Ordering::Acquire) < node_count {
+                                let popped = queue_ref.try_lock().and_then(|mut q| q.pop());
+                                let Some((_, u_u32)) = popped else {
+                                    std::thread::yield_now();
+                                    continue;
+                                };
+                                let u = usize::try_from(u_u32).unwrap();
+                                // Task 1 is `caller_a` (deps=1); task 2 is unrelated `sibling_b` (deps=0).
+                                if deps_count[u] == 1 {
+                                    self.caller_started.store(true, Ordering::Release);
+                                } else if dependents_offsets[u] == dependents_offsets[u + 1] {
+                                    // Unrelated leaf `sibling_b`: wait up to 30s for `caller_a` to start
+                                    // (generous bound so first-call JIT of `leaf_a` under load never races;
+                                    // if any batch barrier existed, `caller_a` could NEVER start here).
+                                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                                    while !self.caller_started.load(Ordering::Acquire)
+                                        && std::time::Instant::now() < deadline
+                                    {
+                                        std::thread::sleep(std::time::Duration::from_millis(1));
+                                    }
+                                    if self.caller_started.load(Ordering::Acquire) {
+                                        self.caller_started_before_sibling_done.store(true, Ordering::Release);
+                                    }
+                                }
+                                let val = f_ref(u, &view, scratch);
+                                let _ = slots_ref[u].set(val);
+                                // Atomic Kahn forward-wake: `fetch_sub(1) == 1` immediately pushes caller!
+                                let s = usize::try_from(dependents_offsets[u]).unwrap();
+                                let e = usize::try_from(dependents_offsets[u + 1]).unwrap();
+                                for &v_u32 in &dependents[s..e] {
+                                    let v = usize::try_from(v_u32).unwrap();
+                                    if rem_ref[v].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        self.atomic_wakes.fetch_add(1, Ordering::Relaxed);
+                                        loop {
+                                            if let Some(mut q) = queue_ref.try_lock() {
+                                                q.push(priorities[v], v_u32);
+                                                break;
+                                            }
+                                            std::thread::yield_now();
+                                        }
+                                    }
+                                }
+                                done_ref.fetch_add(1, Ordering::Release);
+                            }
+                        });
+                    }
+                });
+
+                let mut out = Vec::with_capacity_in(node_count, out_alloc);
+                for slot in slots {
+                    out.push(slot.into_inner().expect("slot published"));
+                }
+                Ok(out)
+            }
+        }
+
+        let probe_runner = AtomicTwoThreadBarrierProbeRunner {
+            caller_started: AtomicBool::new(false),
+            caller_started_before_sibling_done: AtomicBool::new(false),
+            atomic_wakes: AtomicUsize::new(0),
+        };
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
+        opts.machine = arm64_machine();
+        opts.tier_policy = AotTierPolicy::OptAll;
+        opts.in_memory_lir = Some(&slab);
+
+        let mut builder = UnusedBuilder;
+        let out = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |_| true,
+            |_| false,
+            |_| true,
+            |row, node_by_sym, calls| {
+                calls.clear();
+                if row == r_caller_a
+                    && let Some(&u) = node_by_sym.get(&sym_leaf_a.0)
+                {
+                    calls.push(u32::try_from(u).unwrap());
+                }
+            },
+            &mut builder,
+            opts,
+            shared,
+            alloc,
+            &probe_runner,
+            &NoCache,
+        )
+        .expect("zero-barrier 2-thread Kahn DAG must succeed");
+
+        assert!(
+            probe_runner.caller_started_before_sibling_done.load(Ordering::Acquire),
+            "dependent caller_a MUST wake and start IMMEDIATELY when leaf_a finishes without waiting for unrelated sibling_b!"
+        );
+        bstd::test::assert_eq!(
+            probe_runner.atomic_wakes.load(Ordering::Relaxed),
+            1,
+            "leaf_a completion must atomically wake caller_a via fetch_sub(1) == 1"
+        );
+        let caller_inlined = out
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                LtoRowResult::Inline(b) if b.row == r_caller_a => Some(b.inlined_bodies),
+                LtoRowResult::Cached { row, inlined_bodies, .. } if *row == r_caller_a => Some(*inlined_bodies),
+                _ => None,
+            })
+            .expect("caller_a row");
+        bstd::test::assert_eq!(caller_inlined, 1, "caller_a must inline leaf_a directly from DagOutputs");
+    }
+
+    /// Rule-23 causal proof (3/3 — bit-for-bit determinism `par == seq` AND `in_memory == BLZLIR02`):
+    /// Across a multi-SCC DAG containing a 3-level chain, a 2-node mutually recursive SCC, a
+    /// deferred dead-stripped helper, and unrelated leaves, parallel atomic Kahn `par_dag` (both
+    /// via `BLZLIR02` decode and via `InMemoryLirSlab` direct handoff) produces 100% bit-for-bit
+    /// identical `BLZOLT01` records, `rows`, `hot_symbols`, and `profile_digest` to sequential execution.
+    #[test]
+    fn sota_kahn_par_dag_bit_identical_to_sequential_and_in_memory_matches_blzlir02() {
+        use blaze_lir::lto::DagReadyHeap;
+        use core::cell::RefCell;
+        use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let mut walk = Walk::new_in(alloc);
+        let r_root = walk.root::<()>((ItemKey(12_000), b"det_root"), 16).unwrap();
+        let r_mid = walk.root::<()>((ItemKey(12_001), b"det_mid"), 16).unwrap();
+        let r_leaf = walk.root::<()>((ItemKey(12_002), b"det_leaf"), 16).unwrap();
+        let r_helper = walk.root_from::<()>(r_root, (ItemKey(12_003), b"det_dead_helper"), 16).unwrap();
+        let r_rec_a = walk.root::<()>((ItemKey(12_004), b"det_rec_a"), 16).unwrap();
+        let r_rec_b = walk.root::<()>((ItemKey(12_005), b"det_rec_b"), 16).unwrap();
+        let rows = [r_root, r_mid, r_leaf, r_helper, r_rec_a, r_rec_b];
+
+        let sym_mid = walk.symbol(r_mid);
+        let sym_leaf = walk.symbol(r_leaf);
+        let sym_helper = walk.symbol(r_helper);
+        let sym_rec_a = walk.symbol(r_rec_a);
+        let sym_rec_b = walk.symbol(r_rec_b);
+
+        let build_leaf = |k: u128| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let c = b.iconst(Ty::I64, k);
+            let y = b.binary(Op::Add, Flags::NONE, x, c);
+            b.ret(&[y]);
+            BuiltLir {
+                func: b.finish_checked().expect("leaf"),
+                funcs: Vec::new_in(shared),
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+        let build_single_call = |target: Symbol, addend: u128| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let r = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let c = b.iconst(Ty::I64, addend);
+            let x2 = b.binary(Op::Add, Flags::NONE, x, c);
+            let y = b.call(Flags::NONE, r, sig, &[x2]);
+            b.ret(&[y]);
+            let mut funcs = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(target));
+            BuiltLir {
+                func: b.finish_checked().expect("single_call"),
+                funcs,
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+        let build_root = || -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let r_m = b.reference(RefKind::Func, 0);
+            let r_h = b.reference(RefKind::Func, 1);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let a = b.call(Flags::NONE, r_m, sig, &[x]);
+            let y = b.call(Flags::NONE, r_h, sig, &[a]);
+            b.ret(&[y]);
+            let mut funcs = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(sym_mid));
+            funcs.push(BuiltCallee::Symbol(sym_helper));
+            BuiltLir {
+                func: b.finish_checked().expect("root"),
+                funcs,
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+        let build_rec_member = |peer: Symbol, k: u128| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            b.set_attrs(FnAttrs(0).with_inline(Inline::Never));
+            let r_p = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            let recurse = b.create_block(BlockKind::Normal);
+            let base = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let cond = b.icmp(blaze_lir::IntCond::Eq, x, zero);
+            b.br(Flags::NONE, cond, (base, &[]), (recurse, &[]));
+            b.begin(base);
+            let ck = b.iconst(Ty::I64, k);
+            b.ret(&[ck]);
+            b.begin(recurse);
+            let one = b.iconst(Ty::I64, 1);
+            let next = b.binary(Op::Sub, Flags::NONE, x, one);
+            let res = b.call(Flags::NONE, r_p, sig, &[next]);
+            b.ret(&[res]);
+            let mut funcs = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(peer));
+            BuiltLir {
+                func: b.finish_checked().expect("rec_member"),
+                funcs,
+                statics: Vec::new_in(shared),
+                c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared),
+                vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared),
+                traps: Vec::new_in(shared),
+                c_text: Vec::new_in(shared),
+            }
+        };
+
+        let make_all_built = || -> [BuiltLir<SharedAlloc<'static>>; 6] {
+            [
+                build_root(),
+                build_single_call(sym_leaf, 3),
+                build_leaf(7),
+                build_leaf(13),
+                build_rec_member(sym_rec_b, 17),
+                build_rec_member(sym_rec_a, 19),
+            ]
+        };
+        let lir_keys = [[0xE0; 32], [0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32], [0xE5; 32]];
+
+        struct DetCache {
+            lir_keys: [[u8; 32]; 6],
+            lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+            lir_reads: AtomicUsize,
+            puts: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            shared: SharedAlloc<'static>,
+        }
+        impl ExportLtoCache for DetCache {
+            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0xAB; 32]) }
+            fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.get(row).copied() }
+            fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
+                if let Some(v) = self.puts.borrow().get(&key) {
+                    on_hit(v.as_slice());
+                    return Some(true);
+                }
+                for (lk, bytes) in self.lir_keys.iter().zip(self.lir_bytes.iter()) {
+                    if *lk == key {
+                        self.lir_reads.fetch_add(1, Ordering::Relaxed);
+                        on_hit(bytes.as_slice());
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            fn put(&self, key: [u8; 32], bytes: &[u8]) {
+                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
+                v.extend_from_slice(bytes);
+                self.puts.borrow_mut().insert(key, v);
+            }
+        }
+
+        struct ParKahnRunner;
+        impl LtoRunner for ParKahnRunner {
+            fn max_workers(&self) -> usize { 2 }
+            fn par_map<T: Send, F>(
+                &self,
+                count: usize,
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<Vec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, Alloc<'_>) -> T + Sync,
+            {
+                SequentialLtoRunner.par_map(count, out_alloc, f)
+            }
+            fn par_dag<T: Send + Sync, F>(
+                &self,
+                node_count: usize,
+                deps_count: &[u32],
+                dependents_offsets: &[u32],
+                dependents: &[u32],
+                priorities: &[u64],
+                out_alloc: SharedAlloc<'static>,
+                f: F,
+            ) -> Result<Vec<T, SharedAlloc<'static>>, SimplifyError>
+            where
+                F: Fn(usize, &dyn DagOutputs<T>, Alloc<'_>) -> T + Sync,
+            {
+                struct PubOutputs<'a, T> {
+                    slots: &'a [bstd::sync::PublishOnce<T>],
+                }
+                impl<T: Send + Sync> DagOutputs<T> for PubOutputs<'_, T> {
+                    fn get(&self, task_idx: usize) -> Option<&T> {
+                        self.slots.get(task_idx).and_then(bstd::sync::PublishOnce::get)
+                    }
+                }
+                let mut rem: Vec<AtomicU32, SharedAlloc<'static>> = Vec::with_capacity_in(node_count, out_alloc);
+                let mut ready_heap = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+                for (u, &deg) in deps_count.iter().enumerate() {
+                    rem.push(AtomicU32::new(deg));
+                    if deg == 0 {
+                        ready_heap.push(priorities[u], u32::try_from(u).unwrap());
+                    }
+                }
+                let mut slots: Vec<bstd::sync::PublishOnce<T>, SharedAlloc<'static>> =
+                    Vec::with_capacity_in(node_count, out_alloc);
+                for _ in 0..node_count {
+                    slots.push(bstd::sync::PublishOnce::new());
+                }
+                let queue = bstd::sync::Lock::new("test: par kahn ready", ready_heap);
+                let done_count = AtomicUsize::new(0);
+                let rem_ref = rem.as_slice();
+                let slots_ref = slots.as_slice();
+                let queue_ref = &queue;
+                let done_ref = &done_count;
+                let f_ref = &f;
+
+                std::thread::scope(|scope| {
+                    for _ in 0..2 {
+                        scope.spawn(move || {
+                            let view = PubOutputs { slots: slots_ref };
+                            let scratch = out_alloc.local();
+                            while done_ref.load(Ordering::Acquire) < node_count {
+                                let popped = queue_ref.try_lock().and_then(|mut q| q.pop());
+                                let Some((_, u_u32)) = popped else {
+                                    std::thread::yield_now();
+                                    continue;
+                                };
+                                let u = usize::try_from(u_u32).unwrap();
+                                let val = f_ref(u, &view, scratch);
+                                let _ = slots_ref[u].set(val);
+                                let s = usize::try_from(dependents_offsets[u]).unwrap();
+                                let e = usize::try_from(dependents_offsets[u + 1]).unwrap();
+                                for &v_u32 in &dependents[s..e] {
+                                    let v = usize::try_from(v_u32).unwrap();
+                                    if rem_ref[v].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        loop {
+                                            if let Some(mut q) = queue_ref.try_lock() {
+                                                q.push(priorities[v], v_u32);
+                                                break;
+                                            }
+                                            std::thread::yield_now();
+                                        }
+                                    }
+                                }
+                                done_ref.fetch_add(1, Ordering::Release);
+                            }
+                        });
+                    }
+                });
+                let mut out = Vec::with_capacity_in(node_count, out_alloc);
+                for slot in slots {
+                    out.push(slot.into_inner().expect("slot published"));
+                }
+                Ok(out)
+            }
+        }
+
+        struct UnusedBuilder;
+        impl ExportLirBuilder for UnusedBuilder {
+            fn build_lir_batch(
+                &mut self,
+                _rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>, ExportLtoError> {
+                panic!("all LIRs provided by cache or slab");
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> { Ok(None) }
+        }
+
+        let encode_all = || -> Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>> {
+            let built = make_all_built();
+            let mut v = Vec::with_capacity_in(6, shared);
+            for b in built.iter() {
+                v.push(encode_built_lir(b, &[], shared).expect("encode BLZLIR02"));
+            }
+            v
+        };
+
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, calls: &mut AVec<'_, u32>| {
+            calls.clear();
+            let targets: &[Symbol] = if row == r_root {
+                &[sym_mid, sym_helper]
+            } else if row == r_mid {
+                &[sym_leaf]
+            } else if row == r_rec_a {
+                &[sym_rec_b]
+            } else if row == r_rec_b {
+                &[sym_rec_a]
+            } else {
+                &[]
+            };
+            for sym in targets {
+                if let Some(&u) = node_by_sym.get(&sym.0) {
+                    calls.push(u32::try_from(u).unwrap());
+                }
+            }
+        };
+
+        let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
+        base_opts.machine = arm64_machine();
+        base_opts.tier_policy = AotTierPolicy::OptAll;
+
+        // Run 1: Sequential + BLZLIR02 decode.
+        let cache_seq = DetCache {
+            lir_keys,
+            lir_bytes: encode_all(),
+            lir_reads: AtomicUsize::new(0),
+            puts: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(16) })),
+            shared,
+        };
+        let mut builder = UnusedBuilder;
+        let out_seq = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |r| r == r_root,
+            |_| false,
+            |_| true,
+            direct_calls,
+            &mut builder,
+            base_opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &cache_seq,
+        )
+        .expect("seq run");
+
+        // Run 2: 2-thread atomic Kahn par_dag + BLZLIR02 decode.
+        let cache_par = DetCache {
+            lir_keys,
+            lir_bytes: encode_all(),
+            lir_reads: AtomicUsize::new(0),
+            puts: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(16) })),
+            shared,
+        };
+        let out_par = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |r| r == r_root,
+            |_| false,
+            |_| true,
+            direct_calls,
+            &mut builder,
+            base_opts,
+            shared,
+            alloc,
+            &ParKahnRunner,
+            &cache_par,
+        )
+        .expect("par run");
+
+        // Run 3: 2-thread atomic Kahn par_dag + InMemoryLirSlab (ZERO BLZLIR02 reads!).
+        let mut slab = InMemoryLirSlab::with_rows_in(6, shared);
+        for (row, built) in rows.iter().zip(make_all_built().into_iter()) {
+            slab.insert(*row, built, Vec::new_in(shared));
+        }
+        let cache_mem = DetCache {
+            lir_keys,
+            lir_bytes: Vec::new_in(shared),
+            lir_reads: AtomicUsize::new(0),
+            puts: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(16) })),
+            shared,
+        };
+        let mut mem_opts = base_opts;
+        mem_opts.in_memory_lir = Some(&slab);
+        let out_mem = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |r| r == r_root,
+            |_| false,
+            |_| true,
+            direct_calls,
+            &mut builder,
+            mem_opts,
+            shared,
+            alloc,
+            &ParKahnRunner,
+            &cache_mem,
+        )
+        .expect("in-memory par run");
+
+        bstd::test::assert_eq!(slab.hits(), 6, "in-memory slab must serve all 6 bodies");
+        bstd::test::assert_eq!(cache_mem.lir_reads.load(Ordering::Relaxed), 0, "in-memory run must decode 0 BLZLIR02 records");
+        bstd::test::assert_eq!(out_seq.skipped_dead_emit, 1, "r_helper must be dead-stripped");
+
+        let summarize_rows = |rows: &[LtoRowResult]| -> std::vec::Vec<(usize, [u8; 32], Option<[u8; 32]>, usize, bool)> {
+            rows.iter()
+                .map(|r| match r {
+                    LtoRowResult::Cached { row, symbol, cache_key, inlined_bodies } => {
+                        (*row, symbol.0, Some(*cache_key), *inlined_bodies, false)
+                    }
+                    LtoRowResult::DeadStripped { row, symbol } => (*row, symbol.0, None, 0, true),
+                    LtoRowResult::Inline(b) => (b.row, b.symbol.0, None, b.inlined_bodies, false),
+                })
+                .collect()
+        };
+
+        for (label, other, other_puts) in [
+            ("par_dag_blzlir02", &out_par, cache_par.puts.borrow()),
+            ("par_dag_in_memory", &out_mem, cache_mem.puts.borrow()),
+        ] {
+            bstd::test::assert_eq!(other.optimized_bodies, out_seq.optimized_bodies, "{label}: optimized_bodies");
+            bstd::test::assert_eq!(other.skipped_dead_emit, out_seq.skipped_dead_emit, "{label}: skipped_dead_emit");
+            bstd::test::assert_eq!(other.total_inlined, out_seq.total_inlined, "{label}: total_inlined");
+            bstd::test::assert_eq!(other.hot_symbols.as_slice(), out_seq.hot_symbols.as_slice(), "{label}: hot_symbols");
+            bstd::test::assert_eq!(other.profile_digest, out_seq.profile_digest, "{label}: profile_digest");
+            bstd::test::assert_eq!(
+                summarize_rows(other.rows.as_slice()),
+                summarize_rows(out_seq.rows.as_slice()),
+                "{label}: row summaries must match sequential bit-for-bit"
+            );
+            let seq_puts = cache_seq.puts.borrow();
+            bstd::test::assert_eq!(other_puts.len(), seq_puts.len(), "{label}: BLZOLT01 put count");
+            for (k, v) in seq_puts.iter() {
+                let ov = other_puts.get(k).expect("same BLZOLT01 key present");
+                assert_eq!(
+                    ov.as_slice(),
+                    v.as_slice(),
+                    "{label}: BLZOLT01 record bytes MUST be bit-for-bit identical to sequential"
+                );
+            }
+        }
     }
 }

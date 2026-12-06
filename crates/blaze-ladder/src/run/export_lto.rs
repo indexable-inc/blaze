@@ -166,6 +166,10 @@ pub struct ExportLtoOpts<'b> {
     /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
     /// `EmitProfile::Opt` per body (default: [`AotTierPolicy::pgo_gated_default`]).
     pub tier_policy: AotTierPolicy,
+    /// Optional direct in-memory [`BuiltLir`] slab handed off from an in-process lowering pass so
+    /// continuous Kahn LTO workers consume pre-lowered LIR directly with zero `BLZLIR02`
+    /// serialization/decode round-trip. Transport-only: never hashed into `BLZOLT01` keys.
+    pub in_memory_lir: Option<&'b InMemoryLirSlab>,
 }
 
 impl ExportLtoOpts<'static> {
@@ -191,6 +195,7 @@ impl ExportLtoOpts<'static> {
             },
             pgo_bytes: None,
             tier_policy: AotTierPolicy::pgo_gated_default(),
+            in_memory_lir: None,
         }
     }
 }
@@ -342,6 +347,117 @@ pub trait LtoProgressSink: Sync {
     fn end_row(&self, _slot: Option<usize>, _completed: bool) {}
 }
 
+/// Pre-lowered in-memory [`BuiltLir`] + walk declarations handed directly into export LTO without
+/// serializing to or decoding from `BLZLIR02` bytes.
+pub struct InMemoryBuiltLir {
+    pub built: BuiltLir<SharedAlloc<'static>>,
+    pub declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+}
+
+/// Deterministic approximate byte-weight estimate for one [`BuiltLir`] body used to rank
+/// heaviest straggler SCCs first in upfront LPT critical-path scheduling.
+#[inline]
+pub fn built_lir_size_hint(built: &BuiltLir<SharedAlloc<'static>>) -> usize {
+    let v = built.func.view();
+    v.len()
+        .saturating_mul(16)
+        .saturating_add(v.blocks().saturating_mul(32))
+        .max(1)
+}
+
+/// Uncontended per-row `Sync` slab of pre-lowered [`InMemoryBuiltLir`] bodies for direct
+/// zero-decode handoff into continuous Kahn LTO workers (Rule 16, Rule 100).
+///
+/// Each walk row owns an independent [`bstd::sync::Lock`] slot so parallel SCC workers consume
+/// their assigned rows via non-blocking `try_lock().take()` with zero contention and zero `unsafe`,
+/// while `size_hints` exposes O(1) lock-free pre-LTO body size estimates for LPT priority ordering.
+pub struct InMemoryLirSlab {
+    slots: Vec<bstd::sync::Lock<Option<InMemoryBuiltLir>>, SharedAlloc<'static>>,
+    size_hints: Vec<u32, SharedAlloc<'static>>,
+    hits: core::sync::atomic::AtomicUsize,
+}
+
+impl fmt::Debug for InMemoryLirSlab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryLirSlab")
+            .field("rows", &self.slots.len())
+            .field("hits", &self.hits.load(core::sync::atomic::Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl InMemoryLirSlab {
+    /// Allocates an empty slab sized for `row_count` walk rows.
+    pub fn with_rows_in(row_count: usize, shared: SharedAlloc<'static>) -> Self {
+        let mut slots = Vec::with_capacity_in(row_count, shared);
+        for _ in 0..row_count {
+            slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+        }
+        let mut size_hints = Vec::with_capacity_in(row_count, shared);
+        size_hints.resize(row_count, 0);
+        Self {
+            slots,
+            size_hints,
+            hits: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Inserts a pre-lowered [`BuiltLir`] and its declarations at walk `row`, recording its O(1)
+    /// LPT size hint.
+    pub fn insert(
+        &mut self,
+        row: usize,
+        built: BuiltLir<SharedAlloc<'static>>,
+        declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+    ) {
+        if row >= self.slots.len() {
+            let needed = row.saturating_add(1);
+            while self.slots.len() < needed {
+                self.slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+                self.size_hints.push(0);
+            }
+        }
+        let hint = u32::try_from(built_lir_size_hint(&built)).unwrap_or(u32::MAX).max(1);
+        if let Some(h) = self.size_hints.get_mut(row) {
+            *h = hint;
+        }
+        if let Some(slot) = self.slots.get_mut(row) {
+            *slot.get_mut() = Some(InMemoryBuiltLir { built, declared });
+        }
+    }
+
+    /// Returns `true` iff walk `row` was populated in this slab (O(1), lock-free).
+    #[inline]
+    pub fn has_row(&self, row: usize) -> bool {
+        self.size_hints.get(row).copied().unwrap_or(0) > 0
+    }
+
+    /// Returns the O(1) lock-free approximate byte-size hint for walk `row`, if populated.
+    #[inline]
+    pub fn size_hint(&self, row: usize) -> Option<usize> {
+        let h = self.size_hints.get(row).copied().unwrap_or(0);
+        (h > 0).then(|| usize::try_from(h).unwrap_or(usize::MAX))
+    }
+
+    /// Consumes the in-memory [`InMemoryBuiltLir`] for walk `row` without cloning or decoding
+    /// `BLZLIR02` bytes. Safe to call concurrently from distinct SCC workers.
+    pub fn take(&self, row: usize) -> Option<InMemoryBuiltLir> {
+        if !self.has_row(row) {
+            return None;
+        }
+        let slot = self.slots.get(row)?;
+        let item = slot.try_lock()?.take()?;
+        self.hits.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(item)
+    }
+
+    /// Number of direct zero-decode in-memory handoffs served by this slab (Rule 23 telemetry).
+    #[inline]
+    pub fn hits(&self) -> usize {
+        self.hits.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Lock-free `Sync` read-only cache view for parallel LTO workers (`BLZOLT01` SCC hit probing,
 /// `BLZLIR02` zero-copy parallel decode, and `InlineBody` parallel frontier reloads; Rule 16,
 /// Rule 51).
@@ -354,6 +470,16 @@ pub trait ExportLtoSyncReader: Sync {
     /// Probes `key` in parallel; if found, invokes `on_hit(bytes)` with the borrowed record bytes
     /// and returns `true`, else returns `false`.
     fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool;
+    /// Optional `Sync` direct in-memory [`BuiltLir`] handoff for walk `row`, bypassing `BLZLIR02`
+    /// decode when the caller already lowered LIR in this process.
+    fn take_in_memory_lir(&self, _row: usize) -> Option<InMemoryBuiltLir> {
+        None
+    }
+    /// Optional `Sync` O(1) pre-LTO LIR size hint (in bytes) for walk `row` used for upfront LPT
+    /// critical-path priority computation before decoding `BLZLIR02`.
+    fn lir_size_hint(&self, _row: usize) -> Option<usize> {
+        None
+    }
 }
 
 /// Content-addressed local cache and monotonic clock seam for whole-program export LTO
@@ -372,6 +498,16 @@ pub trait ExportLtoCache {
     /// Returns walk-captured `BLZLIR02` bytes for an unkeyed row (`lir_key(...) == None`),
     /// avoiding any fallback re-lowering during export LTO (Rule 3).
     fn unkeyed_lir(&self, _row: usize) -> Option<&[u8]> {
+        None
+    }
+    /// Optional direct in-memory [`BuiltLir`] handoff for walk `row` when the caller just lowered
+    /// LIR in the same run, bypassing `BLZLIR02` serialization and decoding.
+    fn take_in_memory_lir(&self, _row: usize) -> Option<InMemoryBuiltLir> {
+        None
+    }
+    /// Optional O(1) pre-LTO LIR size hint (in bytes) for walk `row` for LPT critical-path
+    /// scheduling.
+    fn lir_size_hint(&self, _row: usize) -> Option<usize> {
         None
     }
     /// Producer identity digest hashed into every post-LTO emit cache key so compiler/emitter
