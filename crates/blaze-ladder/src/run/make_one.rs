@@ -768,9 +768,9 @@ pub(super) struct QueryCache {
     resolve: blaze_hash::HashMap<(ItemKey, List), (ItemKey, List), Alloc<'static>>,
     track_caller: blaze_hash::HashMap<ItemKey, bool, Alloc<'static>>,
     poly_body_text: blaze_hash::HashMap<ItemKey, Option<ContentId>, Alloc<'static>>,
-    poly_witness_free: blaze_hash::HashMap<
+    poly_walk_plan: blaze_hash::HashMap<
         ItemKey,
-        (AVec<'static, crate::front2::poly_canon::ParamUse>, bool),
+        crate::front2::poly_canon::WitnessFreePlan<'static>,
         Alloc<'static>,
     >,
 }
@@ -785,7 +785,7 @@ impl QueryCache {
             resolve: blaze_hash::HashMap::new_in(alloc),
             track_caller: blaze_hash::HashMap::new_in(alloc),
             poly_body_text: blaze_hash::HashMap::new_in(alloc),
-            poly_witness_free: blaze_hash::HashMap::new_in(alloc),
+            poly_walk_plan: blaze_hash::HashMap::new_in(alloc),
         }
     }
 }
@@ -4731,49 +4731,57 @@ fn interproc_poly_mode_for<A: core::alloc::Allocator>(
     }
 }
 
-/// Memoizes witness-free (`Unused` / `OpaquePtr` only) polymorphization summaries per callee
-/// `ItemKey` across worker-local `QueryCache` and command-scoped `SharedLazyFront::poly_witness_free`
-/// using ONLY immutable head/signature/item-text (zero `check_one`, zero `try_ensure`, Rule 25).
-fn cached_witness_free_poly_usage<'f, P: FrontEnd>(
+/// Memoizes worker-order-independent [`WitnessFreePlan`]s per callee `ItemKey` across
+/// worker-local `QueryCache::poly_walk_plan` and command-scoped `SharedLazyFront::poly_witness_free`
+/// (for pure `Unused`/`OpaquePtr` plans) using ONLY immutable head/signature/item-text (zero
+/// `check_one`, zero `try_ensure`, Rule 25).
+fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
     program: &P,
     cache: &core::cell::RefCell<QueryCache>,
     callee_key: ItemKey,
     callee_row: usize,
     alloc: Alloc<'f>,
     name: &dyn Fn() -> Named,
-) -> Result<(AVec<'f, crate::front2::poly_canon::ParamUse>, bool), RunError> {
-    use crate::front2::poly_canon::{CanonLevel, ParamUse, analyze_witness_free_text};
+) -> Result<crate::front2::poly_canon::WitnessFreePlan<'f>, RunError> {
+    use crate::front2::poly_canon::{WitnessFreePlan, analyze_witness_free_plan};
 
-    if let Some((cached_usage, can_canon)) = cache.borrow().poly_witness_free.get(&callee_key) {
-        let mut out: AVec<'f, ParamUse> = AVec::with_capacity_in(cached_usage.len(), alloc);
-        out.extend_from_slice(cached_usage.as_slice());
-        return Ok((out, *can_canon));
+    if let Some(plan) = cache.borrow().poly_walk_plan.get(&callee_key) {
+        return Ok(plan.clone_in(alloc));
     }
 
     if let Some(shared) = program.shared_front()
         && let Some(entry) = shared.get_poly_witness_free(callee_key)
     {
-        let mut out: AVec<'f, ParamUse> = AVec::with_capacity_in(entry.usage.len(), alloc);
+        let mut out: AVec<'f, crate::front2::poly_canon::ParamUse> =
+            AVec::with_capacity_in(entry.usage.len(), alloc);
         out.extend_from_slice(entry.usage.as_slice());
+        let plan_out = WitnessFreePlan::Usage {
+            usage: out,
+            can_canon: entry.can_canon,
+            shared_witness_eligible: true,
+        };
         let mut c = cache.borrow_mut();
-        let mut owned: AVec<'static, ParamUse> = AVec::with_capacity_in(entry.usage.len(), c.alloc);
-        owned.extend_from_slice(entry.usage.as_slice());
-        c.poly_witness_free.insert(callee_key, (owned, entry.can_canon));
-        return Ok((out, entry.can_canon));
+        let owned = plan_out.clone_in(c.alloc);
+        c.poly_walk_plan.insert(callee_key, owned);
+        return Ok(plan_out);
     }
 
     let f = program.function(callee_row);
     let sig = program.sig(callee_row);
-    let (usage_vec, can_canon) = if program.ctor_of(callee_key).is_some()
+    let plan = if program.ctor_of(callee_key).is_some()
         || program.intrinsic(callee_key).is_some()
         || Some(callee_key) == program.fn_lang(FnLang::DropInPlace)
         || !matches!(f.kind, FnKind::Free | FnKind::Impl(_))
         || sig.parent_count.saturating_add(sig.own_count) == 0
     {
-        (AVec::new_in(alloc), false)
+        WitnessFreePlan::Usage {
+            usage: AVec::new_in(alloc),
+            can_canon: false,
+            shared_witness_eligible: true,
+        }
     } else if let Some(text) = program.item_text(callee_row) {
         let phantom_data = program.lang_item(LangItem::PhantomData).map_err(RunError::Lang)?;
-        let u = analyze_witness_free_text(
+        analyze_witness_free_plan(
             &sig,
             f.abi,
             matches!(f.kind, FnKind::Impl(_)),
@@ -4782,27 +4790,29 @@ fn cached_witness_free_poly_usage<'f, P: FrontEnd>(
             alloc,
             alloc,
         )
-        .map_err(|error| RunError::Poly { function: name(), error })?;
-        let can = u.iter().any(|p| matches!(p.level(), CanonLevel::Unused | CanonLevel::OpaquePtr));
-        (u, can)
+        .map_err(|error| RunError::Poly { function: name(), error })?
     } else {
-        (AVec::new_in(alloc), false)
+        WitnessFreePlan::Usage {
+            usage: AVec::new_in(alloc),
+            can_canon: false,
+            shared_witness_eligible: true,
+        }
     };
 
-    if let Some(shared) = program.shared_front()
+    if let WitnessFreePlan::Usage { ref usage, can_canon, shared_witness_eligible: true } = plan
+        && let Some(shared) = program.shared_front()
         && let Some(root_origin) = program.key_origin(callee_key, shared.alloc())
     {
-        shared.put_poly_witness_free(callee_key, &root_origin, usage_vec.as_slice(), can_canon);
+        shared.put_poly_witness_free(callee_key, &root_origin, usage.as_slice(), can_canon);
     }
 
     {
         let mut c = cache.borrow_mut();
-        let mut owned: AVec<'static, ParamUse> = AVec::with_capacity_in(usage_vec.len(), c.alloc);
-        owned.extend_from_slice(usage_vec.as_slice());
-        c.poly_witness_free.insert(callee_key, (owned, can_canon));
+        let owned = plan.clone_in(c.alloc);
+        c.poly_walk_plan.insert(callee_key, owned);
     }
 
-    Ok((usage_vec, can_canon))
+    Ok(plan)
 }
 
 /// Returns `true` iff `poly_canon::analyze_checked_body` is mathematically guaranteed to mark
@@ -5894,6 +5904,201 @@ fn poly_arg_info<'f, P: FrontEnd>(
     Ok(ArgInfo::from_layout(ty, &layout, needs_drop, ground.view()))
 }
 
+/// Returns `true` iff ground type `ty` is statically known to satisfy `!needs_drop::<ty>()`,
+/// recording every queried `Adt` / `DropImpl` fact in `world`'s `ReadLog` (Rule 21).
+///
+/// One canonical home (Rule 30) shared by [`vtable_rows`] (mapping all `!needs_drop` vtable
+/// drop slots to ONE canonical `drop_glue::<()>` symbol) and [`canonicalize_callee`] (collapsing
+/// `drop_glue` / `drop_in_place` calls).
+fn is_noop_drop_ty<'f, P: FrontEnd>(
+    ty: PTy,
+    program: &P,
+    world: &Recorded<'_, '_>,
+    ground: &mut PortableTys<'static>,
+    alloc: Alloc<'f>,
+    name: &dyn Fn() -> Named,
+) -> Result<bool, RunError> {
+    use blaze_build::drop_facts::NeedsDropError;
+    use blaze_build::layout::LayoutFacts;
+
+    let malformed = |what| RunError::Build { function: name(), error: BuildError::Malformed { what }, range: None };
+    let refused_sig = |what| RunError::Build { function: name(), error: BuildError::UnsupportedSig { what }, range: None };
+    match ground.view().node(ty).map_err(|_| malformed("a type past its ground table (make_one.rs `is_noop_drop_ty`)"))? {
+        PNode::Bool
+        | PNode::Char
+        | PNode::Int(_)
+        | PNode::Uint(_)
+        | PNode::Float(_)
+        | PNode::Str
+        | PNode::Never
+        | PNode::Ref(..)
+        | PNode::OutRef(_)
+        | PNode::Ptr(..)
+        | PNode::FnDef(..)
+        | PNode::FnPtr(..)
+        | PNode::Foreign(_) => return Ok(true),
+        PNode::Tuple(l) if l == List::EMPTY => return Ok(true),
+        PNode::Dynamic(_) | PNode::Coroutine { .. } => return Ok(false),
+        _ => {}
+    }
+    let manually_drop = program.lang_item(LangItem::ManuallyDrop).map_err(RunError::Lang)?;
+    match blaze_build::drop_facts::needs_drop(
+        ty,
+        ground,
+        world as &dyn LayoutFacts,
+        manually_drop,
+        &mut |adt_ty, g| world.drop_impl(adt_ty, g),
+        alloc,
+    ) {
+        Ok(needs) => Ok(!needs),
+        Err(NeedsDropError::NoAdt { adt }) => {
+            Err(RunError::NoAdt { function: name(), adt, path: program.item_named(adt) })
+        }
+        Err(NeedsDropError::Ask(e)) | Err(NeedsDropError::Ground(e)) => {
+            Err(RunError::Build { function: name(), error: e, range: None })
+        }
+        Err(NeedsDropError::NoClosure { owner, ordinal }) => Err(RunError::Build {
+            function: name(),
+            error: BuildError::ClosureOwnerUnchecked { owner, ordinal },
+            range: None,
+        }),
+        Err(NeedsDropError::NotGround { what, .. }) => Err(malformed(what)),
+        Err(NeedsDropError::ArrayLength { .. }) => {
+            Err(malformed("an array length in a drop check that is no ground `usize` value"))
+        }
+        Err(NeedsDropError::Malformed { what }) => Err(malformed(what)),
+        Err(NeedsDropError::TooManyTypes { .. }) => Err(refused_sig(
+            "a type whose drop facts walk more distinct types than the bound (drop_facts `SEEN_CAP`)",
+        )),
+    }
+}
+
+/// Maps a ground type `ty` whose drop is a no-op (`!needs_drop::<ty>()`) to its canonical
+/// single-representative drop pointee:
+/// - thin pointee (`Tail::Sized` or `PNode::Foreign`) -> `()` (`(ptr) -> ()`)
+/// - slice `[U]` or `str` -> `[u8]` (`(ptr, usize) -> ()`)
+/// - `dyn Trait` / DST struct / `needs_drop` -> `None` (stay concrete).
+#[allow(clippy::too_many_arguments)]
+fn canonical_noop_drop_ty<'f, P: FrontEnd>(
+    ty: PTy,
+    program: &P,
+    world: &Recorded<'_, '_>,
+    ground: &mut PortableTys<'static>,
+    layouts: &mut Layouts<Alloc<'f>>,
+    alloc: Alloc<'f>,
+    name: &dyn Fn() -> Named,
+) -> Result<Option<PTy>, RunError> {
+    use crate::front2::poly_canon::{CanonLevel, ParamKind};
+
+    let malformed = |what| RunError::Build { function: name(), error: BuildError::Malformed { what }, range: None };
+    let node = ground.view().node(ty).map_err(|_| malformed("a drop type past its ground table"))?;
+    if matches!(node, PNode::Slice(_) | PNode::Str) {
+        if is_noop_drop_ty(ty, program, world, ground, alloc, name)? {
+            let u8_ty = ground
+                .intern(PNode::Uint(blaze_typeck::UintTy::U8))
+                .map_err(|_| malformed("the ground table is full"))?;
+            let slice_u8 = ground.intern(PNode::Slice(u8_ty)).map_err(|_| malformed("the ground table is full"))?;
+            return Ok(Some(slice_u8));
+        }
+        return Ok(None);
+    }
+    let trivial_thin_noop = matches!(
+        node,
+        PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Never
+            | PNode::Ref(..)
+            | PNode::Ptr(..)
+            | PNode::FnDef(..)
+            | PNode::FnPtr(..)
+            | PNode::Foreign(_)
+    ) || matches!(node, PNode::Tuple(l) if l == List::EMPTY);
+    let thin_noop = if trivial_thin_noop {
+        true
+    } else {
+        let arg = poly_arg_info(ty, CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
+        arg.kind == ParamKind::Type && arg.thin_pointee && is_noop_drop_ty(ty, program, world, ground, alloc, name)?
+    };
+    if thin_noop {
+        let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| malformed("the ground table is full"))?;
+        Ok(Some(unit))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Maps a ground pointee type `ty` for pointer-metadata operations (`ptr::metadata`,
+/// `ptr::from_raw_parts(_mut)`) to its canonical metadata-equivalent representative (valid even
+/// when `ty: Drop`, because only raw pointer metadata is inspected):
+/// - thin pointee (`Tail::Sized` or `PNode::Foreign`) -> `()` (metadata `()`)
+/// - slice `[U]` or `str` -> `[u8]` (metadata `usize`)
+/// - `dyn Trait` / DST struct -> `None` (stay concrete).
+#[allow(clippy::too_many_arguments)]
+fn canonical_ptr_meta_ty<'f, P: FrontEnd>(
+    ty: PTy,
+    program: &P,
+    world: &Recorded<'_, '_>,
+    ground: &mut PortableTys<'static>,
+    layouts: &mut Layouts<Alloc<'f>>,
+    alloc: Alloc<'f>,
+    name: &dyn Fn() -> Named,
+) -> Result<Option<PTy>, RunError> {
+    use crate::front2::poly_canon::{CanonLevel, ParamKind};
+
+    let malformed = |what| RunError::Build { function: name(), error: BuildError::Malformed { what }, range: None };
+    let node = ground.view().node(ty).map_err(|_| malformed("a pointee type past its ground table"))?;
+    if matches!(node, PNode::Slice(_) | PNode::Str) {
+        let u8_ty = ground
+            .intern(PNode::Uint(blaze_typeck::UintTy::U8))
+            .map_err(|_| malformed("the ground table is full"))?;
+        let slice_u8 = ground.intern(PNode::Slice(u8_ty)).map_err(|_| malformed("the ground table is full"))?;
+        return Ok(Some(slice_u8));
+    }
+    if matches!(node, PNode::Dynamic(_) | PNode::Coroutine { .. }) {
+        return Ok(None);
+    }
+    let arg = poly_arg_info(ty, CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
+    if arg.kind == ParamKind::Type && arg.thin_pointee {
+        let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| malformed("the ground table is full"))?;
+        Ok(Some(unit))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Canonical `(size, align)` carrier type for `core::slice::from_raw_parts(_mut)` when
+/// `UbChecks::On` (`size_of::<T>()` and `align_of::<T>()` are checked at runtime).
+fn canonical_size_align_carrier_ty(
+    size: u64,
+    align: u64,
+    ground: &mut PortableTys<'static>,
+) -> Option<PTy> {
+    if size == 0 && align == 1 {
+        return ground.intern(PNode::Tuple(List::EMPTY)).ok();
+    }
+    if !matches!(align, 1 | 2 | 4 | 8 | 16) || size % align != 0 {
+        return None;
+    }
+    let elem_node = match align {
+        1 => PNode::Uint(blaze_typeck::UintTy::U8),
+        2 => PNode::Uint(blaze_typeck::UintTy::U16),
+        4 => PNode::Uint(blaze_typeck::UintTy::U32),
+        8 => PNode::Uint(blaze_typeck::UintTy::U64),
+        16 => PNode::Uint(blaze_typeck::UintTy::U128),
+        _ => return None,
+    };
+    let elem = ground.intern(elem_node).ok()?;
+    if size == align {
+        return Some(elem);
+    }
+    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).ok()?;
+    let count = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(size / align) }).ok()?;
+    ground.intern(PNode::Array(elem, count)).ok()
+}
+
 /// Attempts to canonicalize a resolved direct generic call `callee` to its canonical ground
 /// representative instance before symbol encoding and `Walk` declaration.
 ///
@@ -5922,46 +6127,25 @@ fn canonicalize_callee<'f, P: FrontEnd>(
 ) -> Result<PolyCalleeStep, RunError> {
     use blaze_build::layout::LayoutFacts;
     use crate::front2::poly_canon::{
-        ArgInfo, CanonLevel, ParamKind, canonicalize_instance_to_ground,
+        ArgInfo, CanonLevel, OPAQUE_THIN_FOREIGN_KEY, ParamKind, WitnessFreePlan,
+        canonicalize_instance_key, canonicalize_instance_to_ground,
     };
 
     if callee.args == List::EMPTY || is_ctor {
         return Ok(PolyCalleeStep::Use(callee));
     }
 
-    // Special case: `core::ptr::drop_in_place::<T>` has no ordinary body (`build_drop_glue`).
-    // Any thin-pointer `!needs_drop` type compiles to a pure no-op `ret`, canonicalized to `()`.
+    // Special case: `core::ptr::drop_glue::<T>` (`FnLang::DropInPlace`) has no ordinary body
+    // (`build_drop_glue`). Any thin `!needs_drop` type compiles to `ret` -> canonicalize to `()`;
+    // any slice/`str` `!needs_drop` type compiles to `ret` -> canonicalize to `[u8]`.
     let malformed = |what| RunError::Build { function: name(), error: BuildError::Malformed { what }, range: None };
     if Some(callee.item) == program.fn_lang(FnLang::DropInPlace) {
         let &[ty] = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))? else {
             return Err(malformed("a call of `drop_in_place` whose arguments are not one type (make_one.rs `canonicalize_callee`)"));
         };
         poly_stats.generic_calls += 1;
-        let trivial_noop_drop = match ground.view().node(ty) {
-            Ok(
-                PNode::Bool
-                | PNode::Char
-                | PNode::Int(_)
-                | PNode::Uint(_)
-                | PNode::Float(_)
-                | PNode::Never
-                | PNode::Ref(..)
-                | PNode::Ptr(..)
-                | PNode::FnDef(..)
-                | PNode::FnPtr(..),
-            ) => true,
-            Ok(PNode::Tuple(l)) if l == List::EMPTY => true,
-            _ => false,
-        };
-        let noop_drop = if trivial_noop_drop {
-            true
-        } else {
-            let arg = poly_arg_info(ty, CanonLevel::LayoutOnly, program, world, ground, layouts, alloc, name)?;
-            arg.kind == ParamKind::Type && arg.thin_pointee && !arg.needs_drop
-        };
-        if noop_drop {
-            let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| malformed("the ground table is full"))?;
-            let rep_list = ground.intern_list(&[unit]).map_err(|_| malformed("the ground table is full"))?;
+        if let Some(rep_ty) = canonical_noop_drop_ty(ty, program, world, ground, layouts, alloc, name)? {
+            let rep_list = ground.intern_list(&[rep_ty]).map_err(|_| malformed("the ground table is full"))?;
             if rep_list != callee.args {
                 poly_stats.canonicalized_calls += 1;
                 return Ok(PolyCalleeStep::Use(Instance { item: callee.item, args: rep_list }));
@@ -5974,15 +6158,134 @@ fn canonicalize_callee<'f, P: FrontEnd>(
         return Ok(PolyCalleeStep::Use(callee));
     }
 
+    let plan = cached_witness_free_poly_plan(
+        program,
+        asking.front.cache,
+        callee.item,
+        callee_row,
+        alloc,
+        name,
+    )?;
+
+    // Helper to finalize a witness-free canonical rewrite with exact `ReadKind::PolyBodyText` (Rule 21).
+    let record_wf_rewrite = |rep_list: List, poly_stats: &mut PolyCanonStats| -> Result<PolyCalleeStep, RunError> {
+        if rep_list == callee.args {
+            return Ok(PolyCalleeStep::Use(callee));
+        }
+        let digest = cached_poly_body_text_digest(program, asking.front.cache, callee.item, callee_row, alloc)
+            .map_err(|error| RunError::Poly { function: name(), error })?;
+        asking.log.ask_poly_body_text(callee.item, digest);
+        poly_stats.canonicalized_calls += 1;
+        Ok(PolyCalleeStep::Use(Instance { item: callee.item, args: rep_list }))
+    };
+
+    // High-impact structural wrappers apply in BOTH `WitnessFree` AND `Full` modes (zero `NeedPoly`,
+    // zero speculative `check_one`, 100% deterministic across workers, Rule 25).
+    match &plan {
+        WitnessFreePlan::DropInPlaceWrapper => {
+            poly_stats.generic_calls += 1;
+            let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
+            if let &[ty] = list
+                && let Some(rep_ty) = canonical_noop_drop_ty(ty, program, world, ground, layouts, alloc, name)?
+            {
+                let rep_list = ground.intern_list(&[rep_ty]).map_err(|_| malformed("the ground table is full"))?;
+                return record_wf_rewrite(rep_list, poly_stats);
+            }
+            return Ok(PolyCalleeStep::Use(callee));
+        }
+        WitnessFreePlan::PtrMetadata => {
+            poly_stats.generic_calls += 1;
+            let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
+            if let &[ty] = list
+                && let Some(rep_ty) = canonical_ptr_meta_ty(ty, program, world, ground, layouts, alloc, name)?
+            {
+                let rep_list = ground.intern_list(&[rep_ty]).map_err(|_| malformed("the ground table is full"))?;
+                return record_wf_rewrite(rep_list, poly_stats);
+            }
+            return Ok(PolyCalleeStep::Use(callee));
+        }
+        WitnessFreePlan::PtrFromRawParts { t_param, u_param } => {
+            poly_stats.generic_calls += 1;
+            let mut raw_args: AVec<'f, PTy> = AVec::new_in(alloc);
+            let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
+            raw_args.extend_from_slice(list);
+            if *t_param < raw_args.len() {
+                let mut changed = false;
+                if let Some(rep_t) = canonical_ptr_meta_ty(raw_args[*t_param], program, world, ground, layouts, alloc, name)?
+                    && rep_t != raw_args[*t_param]
+                {
+                    raw_args[*t_param] = rep_t;
+                    changed = true;
+                }
+                if let Some(up) = *u_param
+                    && up < raw_args.len()
+                {
+                    let arg_u = poly_arg_info(raw_args[up], CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
+                    if arg_u.kind == ParamKind::Type && arg_u.thin_pointee {
+                        let opaque = ground
+                            .intern(PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY))
+                            .map_err(|_| malformed("the ground table is full"))?;
+                        if opaque != raw_args[up] {
+                            raw_args[up] = opaque;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let rep_list = ground.intern_list(raw_args.as_slice()).map_err(|_| malformed("the ground table is full"))?;
+                    return record_wf_rewrite(rep_list, poly_stats);
+                }
+            }
+            return Ok(PolyCalleeStep::Use(callee));
+        }
+        WitnessFreePlan::PtrSliceFromRawParts => {
+            poly_stats.generic_calls += 1;
+            let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
+            if let &[ty] = list {
+                let arg = poly_arg_info(ty, CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
+                if arg.kind == ParamKind::Type && arg.thin_pointee {
+                    let u8_ty = ground
+                        .intern(PNode::Uint(blaze_typeck::UintTy::U8))
+                        .map_err(|_| malformed("the ground table is full"))?;
+                    let rep_list = ground.intern_list(&[u8_ty]).map_err(|_| malformed("the ground table is full"))?;
+                    return record_wf_rewrite(rep_list, poly_stats);
+                }
+            }
+            return Ok(PolyCalleeStep::Use(callee));
+        }
+        WitnessFreePlan::SliceFromRawParts => {
+            poly_stats.generic_calls += 1;
+            let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
+            if let &[ty] = list {
+                if blaze_build::Adts::ub_checks(world) == blaze_build::UbChecks::Off {
+                    let arg = poly_arg_info(ty, CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
+                    if arg.kind == ParamKind::Type && arg.thin_pointee {
+                        let u8_ty = ground
+                            .intern(PNode::Uint(blaze_typeck::UintTy::U8))
+                            .map_err(|_| malformed("the ground table is full"))?;
+                        let rep_list = ground.intern_list(&[u8_ty]).map_err(|_| malformed("the ground table is full"))?;
+                        return record_wf_rewrite(rep_list, poly_stats);
+                    }
+                } else {
+                    let arg = poly_arg_info(ty, CanonLevel::LayoutOnly, program, world, ground, layouts, alloc, name)?;
+                    if arg.kind == ParamKind::Type
+                        && let Some(shape) = arg.layout
+                        && let Some(carrier) = canonical_size_align_carrier_ty(shape.size, shape.align, ground)
+                    {
+                        let rep_list = ground.intern_list(&[carrier]).map_err(|_| malformed("the ground table is full"))?;
+                        return record_wf_rewrite(rep_list, poly_stats);
+                    }
+                }
+            }
+            return Ok(PolyCalleeStep::Use(callee));
+        }
+        WitnessFreePlan::Usage { .. } => {}
+    }
+
     if interproc_poly == InterprocPolyMode::WitnessFree {
-        let (usage, can_canon) = cached_witness_free_poly_usage(
-            program,
-            asking.front.cache,
-            callee.item,
-            callee_row,
-            alloc,
-            name,
-        )?;
+        let WitnessFreePlan::Usage { usage, can_canon, .. } = plan else {
+            return Ok(PolyCalleeStep::Use(callee));
+        };
         poly_stats.generic_calls += 1;
         if !can_canon {
             return Ok(PolyCalleeStep::Use(callee));
@@ -6021,15 +6324,22 @@ fn canonicalize_callee<'f, P: FrontEnd>(
             }
         }
 
-        return match canonicalize_instance_to_ground(usage.as_slice(), arg_infos.as_slice(), ground, alloc, alloc) {
-            Ok(Some((_canon, rep_list))) => {
-                let digest = cached_poly_body_text_digest(program, asking.front.cache, callee.item, callee_row, alloc)
-                    .map_err(|error| RunError::Poly { function: name(), error })?;
-                asking.log.ask_poly_body_text(callee.item, digest);
-                poly_stats.canonicalized_calls += 1;
-                Ok(PolyCalleeStep::Use(Instance { item: callee.item, args: rep_list }))
+        return match canonicalize_instance_key(
+            callee.item,
+            usage.as_slice(),
+            arg_infos.as_slice(),
+            ground,
+            alloc,
+            alloc,
+        ) {
+            Ok(canon_inst)
+                if canon_inst.is_canonicalized
+                    && canon_inst.lir_signature_invariant
+                    && canon_inst.rep_changed =>
+            {
+                record_wf_rewrite(canon_inst.rep_list, poly_stats)
             }
-            Ok(None) => Ok(PolyCalleeStep::Use(callee)),
+            Ok(_) => Ok(PolyCalleeStep::Use(callee)),
             Err(error) => Err(RunError::Poly { function: name(), error }),
         };
     }
@@ -6171,8 +6481,20 @@ fn vtable_rows<'f, P: FrontEnd>(
             layouts.of(t.concrete, &mut cx).map_err(|e| fail(VtableFail::Layout(e)))?
         };
         let (size, align) = (layouts.get(id).size, layouts.get(id).align_bytes());
+        let is_thin = layouts.get(id).tail == blaze_build::layout::Tail::Sized;
         let glue = match program.fn_lang(FnLang::DropInPlace) {
-            Some(item) => Some(Instance { item, args: ground.intern_list(&[t.concrete]).map_err(|_| full())? }),
+            Some(item) => {
+                // Every sized `!needs_drop` vtable drop slot points to ONE shared canonical
+                // `drop_glue::<()>` (`ret`) instead of instantiating per-type `drop_glue::<T>`.
+                let glue_ty = if is_thin
+                    && is_noop_drop_ty(t.concrete, program, &world, &mut *ground, alloc, &name)?
+                {
+                    ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| full())?
+                } else {
+                    t.concrete
+                };
+                Some(Instance { item, args: ground.intern_list(&[glue_ty]).map_err(|_| full())? })
+            }
             None => match program.lang_item(LangItem::Drop).map_err(RunError::Lang)? {
                 None => None,
                 Some(_) => return Err(fail(VtableFail::NoDropGlue)),
@@ -8990,5 +9312,499 @@ fn main() -> i32 {
             entry_b.as_slice(),
             "worker B hitting SharedLazyFront caches must produce byte-identical code entry (Rule 25)"
         );
+    }
+
+    #[test]
+    fn drop_glue_elided_and_vtables_share_one_canonical_noop_drop_glue() {
+        use super::{CheckCount, MakerState, SecondCheck, make_instance};
+        use crate::body_ids::Walk;
+        use crate::code_records::EntryView;
+        use crate::crates::{Inputs, Toolchain};
+        use crate::front2::keys::checker_of;
+        use crate::front2::program::lazy::LazyProgram;
+        use crate::refusal::SourceFile;
+        use crate::run::{NewFront, OverflowChecks, run};
+        use crate::front_words::FnLang;
+        use crate::seam::FrontEnd;
+        use crate::symbols::encode_instance;
+        use blaze_emit::{Isa, Os};
+        use blaze_scope::names::{self, Written};
+        use blaze_surface::{Namespace, PathKind};
+        use blaze_typeck::{List, PTys};
+
+        // Case A: Direct `drop_glue` calls on multiple `!needs_drop` types (NO vtables) ->
+        // ZERO `drop_glue` Walk rows!
+        const SRC_DIRECT: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "pointee_sized"]
+trait PointeeSized {}
+
+#[lang = "meta_sized"]
+trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+trait Sized: MetaSized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for u32 {}
+impl Copy for u64 {}
+impl Copy for bool {}
+impl Copy for i32 {}
+
+#[lang = "drop"]
+trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "drop_glue"]
+pub unsafe fn drop_glue<T: PointeeSized>(_: *mut T) {}
+
+#[lang = "panic_cannot_unwind"]
+fn panic_cannot_unwind() -> ! {
+    loop {}
+}
+
+struct NoDropA(u32);
+struct NoDropB(u64, u64);
+struct NoDropC(bool);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let mut a = NoDropA(1);
+    let mut b = NoDropB(2, 3);
+    let mut c = NoDropC(true);
+    let mut n: u64 = 4;
+    unsafe {
+        drop_glue(&mut a as *mut NoDropA);
+        drop_glue(&mut b as *mut NoDropB);
+        drop_glue(&mut c as *mut NoDropC);
+        drop_glue(&mut n as *mut u64);
+    }
+    (a.0 as i32) + (b.0 as i32) + (b.1 as i32) + (n as i32)
+}
+"#;
+
+        // Case B: 4 distinct `!needs_drop` types + 1 `Drop` type ALL coerced to `&dyn Speak`
+        // (creating 5 vtables) + direct `drop_glue` calls ->
+        // ALL 4 `!needs_drop` vtables share ONE canonical `drop_glue::<()>` row (0 per-type
+        // `drop_glue::<NoDrop*>` rows!), while `TrackedDrop` gets its own `drop_glue::<TrackedDrop>`.
+        const SRC_VTABLE: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "pointee_sized"]
+trait PointeeSized {}
+
+#[lang = "meta_sized"]
+trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+trait Sized: MetaSized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for u32 {}
+impl Copy for u64 {}
+impl Copy for bool {}
+impl Copy for i32 {}
+
+#[lang = "unsize"]
+trait Unsize<T: PointeeSized> {}
+
+#[lang = "coerce_unsized"]
+trait CoerceUnsized<T> {}
+
+#[lang = "drop"]
+trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "drop_glue"]
+pub unsafe fn drop_glue<T: PointeeSized>(_: *mut T) {}
+
+#[lang = "panic_cannot_unwind"]
+fn panic_cannot_unwind() -> ! {
+    loop {}
+}
+
+trait Speak {
+    fn score(&self) -> i32;
+}
+
+struct NoDropA(i32);
+struct NoDropB(i32, i32);
+struct NoDropC(bool);
+struct NoDropD(u64);
+
+impl Speak for NoDropA { fn score(&self) -> i32 { self.0 } }
+impl Speak for NoDropB { fn score(&self) -> i32 { self.0 + self.1 } }
+impl Speak for NoDropC { fn score(&self) -> i32 { if self.0 { 3 } else { 0 } } }
+impl Speak for NoDropD { fn score(&self) -> i32 { self.0 as i32 } }
+
+static mut DROPPED: i32 = 0;
+
+struct TrackedDrop(i32);
+
+impl Drop for TrackedDrop {
+    fn drop(&mut self) {
+        unsafe { DROPPED = DROPPED + self.0; }
+    }
+}
+
+impl Speak for TrackedDrop {
+    fn score(&self) -> i32 { self.0 }
+}
+
+#[inline(never)]
+fn call_dyn(x: &dyn Speak) -> i32 {
+    x.score()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let mut total = 0;
+    {
+        let mut a = NoDropA(1);
+        let mut b = NoDropB(2, 4);
+        let mut c = NoDropC(true);
+        let mut d = NoDropD(5);
+        let t = TrackedDrop(10);
+        unsafe {
+            drop_glue(&mut a as *mut NoDropA);
+            drop_glue(&mut b as *mut NoDropB);
+            drop_glue(&mut c as *mut NoDropC);
+            drop_glue(&mut d as *mut NoDropD);
+        }
+        total = total + call_dyn(&a as &dyn Speak);
+        total = total + call_dyn(&b as &dyn Speak);
+        total = total + call_dyn(&c as &dyn Speak);
+        total = total + call_dyn(&d as &dyn Speak);
+        total = total + call_dyn(&t as &dyn Speak);
+    }
+    total + unsafe { DROPPED }
+}
+"#;
+
+        let walk_drop_rows = |src: &'static str, pkg: &'static str| -> (usize, u8) {
+            let alloc = blaze_own::testing::heap().alloc();
+            let files = [SourceFile { path: "src/main.rs", text: src }];
+            let tc = Toolchain::none(alloc);
+            let new = NewFront { package: pkg, edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+            let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind)
+                .unwrap_or_else(|e| panic!("texts: {e}"));
+            let user = texts.user();
+            let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+            let crates = inputs.crates();
+            let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+            let segments: &[&str] = &["main"];
+            let written = Written { kind: PathKind::Plain, segments };
+            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
+                .unwrap_or_else(|e| panic!("main: {e:?}"));
+            let main_key = checker_of(found.whole(1).expect("main whole").key);
+
+            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
+            let drop_glue_key = lazy.fn_lang(FnLang::DropInPlace).expect("drop_glue lang item");
+            let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
+            let mut state = MakerState::new(
+                &lazy,
+                main_key,
+                isa,
+                OverflowChecks::Off,
+                blaze_build::UbChecks::Off,
+                blaze_build::Panic::Unwind,
+                alloc,
+            )
+            .expect("state");
+            let mut typing = SecondCheck;
+            let mut checks = CheckCount::default();
+
+            let mut walk = Walk::new_in(alloc);
+            let mut main_name = blaze_own::Vec::new_in(alloc);
+            encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
+            walk.root::<&str>((main_key, main_name.as_slice()), 128).expect("root main");
+
+            let mut row = 0usize;
+            let mut drop_rows = 0usize;
+            while row < walk.len() {
+                let tabled = walk.tabled(row);
+                if tabled == drop_glue_key {
+                    drop_rows += 1;
+                }
+                let mut name_copy = blaze_own::Vec::new_in(alloc);
+                name_copy.extend_from_slice(walk.name(row));
+                let mut entry = blaze_own::Vec::new_in(alloc);
+                make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
+                    .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
+                let view = EntryView::read(entry.as_slice()).expect("EntryView");
+                let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
+                view.each_declared(
+                    |d| {
+                        let mut bytes = blaze_own::Vec::new_in(alloc);
+                        bytes.extend_from_slice(d.name);
+                        declared.push((d.tabled, bytes));
+                        Ok(())
+                    },
+                    |e| e,
+                )
+                .expect("each_declared");
+                for (decl_tabled, decl_name) in declared.iter() {
+                    walk.root::<&str>((*decl_tabled, decl_name.as_slice()), 128).expect("walk.root");
+                }
+                row += 1;
+            }
+            let exit = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
+                .unwrap_or_else(|e| panic!("run {pkg}: {e}"));
+            (drop_rows, exit)
+        };
+
+        let (direct_drops, direct_exit) = walk_drop_rows(SRC_DIRECT, "drop_direct_elide");
+        assert_eq!(
+            direct_drops, 0,
+            "direct drop_glue calls on 4 !needs_drop types must produce ZERO drop_glue Walk rows"
+        );
+        assert_eq!(direct_exit, 10);
+
+        let (vtable_drops, vtable_exit) = walk_drop_rows(SRC_VTABLE, "drop_vtable_shared");
+        assert_eq!(
+            vtable_drops, 2,
+            "4 !needs_drop vtables + 1 Drop vtable must produce EXACTLY 2 drop_glue Walk rows (1 shared noop_drop_glue<()> + 1 TrackedDrop), not 5!"
+        );
+        // 1 + (2+4) + 3 + 5 + 10 + 10 (from TrackedDrop::drop) = 35
+        assert_eq!(vtable_exit, 35);
+    }
+
+    #[test]
+    fn walk_insertion_deduplicates_layout_identical_generics_and_ptr_metadata_while_preserving_type_identity() {
+        use super::{CheckCount, MakerState, SecondCheck, make_instance};
+        use crate::body_ids::Walk;
+        use crate::code_records::EntryView;
+        use crate::crates::{Inputs, Toolchain};
+        use crate::front2::keys::checker_of;
+        use crate::front2::program::lazy::{LazyProgram, SharedLazyFront, SharedLazyFrontHandle};
+        use crate::refusal::SourceFile;
+        use crate::run::{NewFront, OverflowChecks, run};
+        use crate::symbols::encode_instance;
+        use blaze_emit::{Isa, Os};
+        use blaze_scope::names::{self, Written};
+        use blaze_surface::{Namespace, PathKind};
+        use blaze_typeck::{List, PTys};
+
+        const SRC: &str = r#"#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
+#![no_core]
+#![no_main]
+
+#[lang = "pointee_sized"]
+trait PointeeSized {}
+
+#[lang = "meta_sized"]
+trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+trait Sized: MetaSized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[lang = "unsize"]
+trait Unsize<T: PointeeSized> {}
+
+#[lang = "coerce_unsized"]
+trait CoerceUnsized<T> {}
+
+impl Copy for u8 {}
+impl Copy for u32 {}
+impl Copy for u64 {}
+impl Copy for i32 {}
+impl Copy for i64 {}
+impl Copy for usize {}
+impl Copy for f64 {}
+impl Copy for bool {}
+impl Copy for () {}
+impl<T: PointeeSized> Copy for *const T {}
+impl<T: PointeeSized> Copy for *mut T {}
+impl<T: PointeeSized> Copy for &T {}
+
+#[lang = "pointee_trait"]
+trait Pointee: PointeeSized {
+    #[lang = "metadata_type"]
+    type Metadata: Copy;
+}
+
+#[rustc_intrinsic]
+const fn ptr_metadata<P: PointeeSized, M>(ptr: *const P) -> M;
+
+#[rustc_intrinsic]
+const fn type_name<T: PointeeSized>() -> &'static str;
+
+#[lang = "panic_cannot_unwind"]
+fn panic_cannot_unwind() -> ! {
+    loop {}
+}
+
+struct TagA(u32);
+struct TagB(u64);
+
+#[inline(never)]
+fn id<T>(x: T) -> T {
+    x
+}
+
+#[inline(never)]
+pub const fn metadata<T: PointeeSized>(ptr: *const T) -> <T as Pointee>::Metadata {
+    ptr_metadata(ptr)
+}
+
+#[inline(never)]
+fn type_name_len<T>() -> usize {
+    let s: &'static str = const { type_name::<T>() };
+    ptr_metadata::<str, usize>(s as *const str)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let a = TagA(1);
+    let b = TagB(2);
+    let u = id::<u64>(10);
+    let i = id::<i64>(20);
+    let z = id::<usize>(30);
+    let pa = id::<*const TagA>(&a as *const TagA);
+    let pb = id::<*const TagB>(&b as *const TagB);
+    let f = id::<f64>(4.0);
+    let _ = metadata::<TagA>(pa);
+    let _ = metadata::<TagB>(pb);
+    let _ = metadata::<u32>(&a.0 as *const u32);
+    let s1: &[u32] = &[1, 2, 3];
+    let s2: &[u64] = &[10, 20];
+    let s3: &str = "abcd";
+    let m1 = metadata::<[u32]>(s1 as *const [u32]);
+    let m2 = metadata::<[u64]>(s2 as *const [u64]);
+    let m3 = metadata::<str>(s3 as *const str);
+    let n_u64 = type_name_len::<u64>();
+    let n_tag_a = type_name_len::<TagA>();
+    let diff = if n_u64 != n_tag_a { 1 } else { 0 };
+    (u as i32) + (i as i32) + (z as i32) + (f as i32) + (m1 as i32) + (m2 as i32) + (m3 as i32) + diff
+}
+"#;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let shared_alloc = blaze_own::testing::heap().shared();
+        let files = [SourceFile { path: "src/main.rs", text: SRC }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront { package: "walk_poly_dedup", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let value_key = |name: &'static str| {
+            let segments: &[&str] = &[name];
+            let written = Written { kind: PathKind::Plain, segments };
+            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
+                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
+            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
+        };
+        let main_key = value_key("main");
+        let id_key = value_key("id");
+        let meta_key = value_key("metadata");
+        let tname_key = value_key("type_name_len");
+
+        let shared: SharedLazyFrontHandle =
+            std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
+        lazy.attach_shared(&shared);
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
+        let mut state = MakerState::new(
+            &lazy,
+            main_key,
+            isa,
+            OverflowChecks::Off,
+            blaze_build::UbChecks::Off,
+            blaze_build::Panic::Unwind,
+            alloc,
+        )
+        .expect("state");
+        let mut typing = SecondCheck;
+        let mut checks = CheckCount::default();
+
+        let mut walk = Walk::new_in(alloc);
+        let mut main_name = blaze_own::Vec::new_in(alloc);
+        encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
+        walk.root::<&str>((main_key, main_name.as_slice()), 128).expect("root main");
+
+        let mut id_rows = 0usize;
+        let mut meta_rows = 0usize;
+        let mut tname_rows = 0usize;
+        let mut row = 0usize;
+        while row < walk.len() {
+            let tabled = walk.tabled(row);
+            if tabled == id_key {
+                id_rows += 1;
+            } else if tabled == meta_key {
+                meta_rows += 1;
+            } else if tabled == tname_key {
+                tname_rows += 1;
+            }
+            let mut name_copy = blaze_own::Vec::new_in(alloc);
+            name_copy.extend_from_slice(walk.name(row));
+            let mut entry = blaze_own::Vec::new_in(alloc);
+            make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
+                .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
+            let view = EntryView::read(entry.as_slice()).expect("EntryView");
+            let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
+            view.each_declared(
+                |d| {
+                    let mut bytes = blaze_own::Vec::new_in(alloc);
+                    bytes.extend_from_slice(d.name);
+                    declared.push((d.tabled, bytes));
+                    Ok(())
+                },
+                |e| e,
+            )
+            .expect("each_declared");
+            for (decl_tabled, decl_name) in declared.iter() {
+                walk.root::<&str>((*decl_tabled, decl_name.as_slice()), 128).expect("walk.root");
+            }
+            row += 1;
+        }
+
+        // Rule 23 causal assertions:
+        // - `id::<u64>`, `id::<i64>`, `id::<usize>` merge -> 1 Walk row (`u64`)
+        // - `id::<*const TagA>`, `id::<*const TagB>` merge -> 1 Walk row (`*const ()`)
+        // - `id::<f64>` stays distinct -> 1 Walk row (`f64`)
+        // Total `id` Walk rows = 3 (down from 6 concrete instantiations!).
+        assert_eq!(
+            id_rows, 3,
+            "id::<u64/i64/usize> + id::<*const A/B> + id::<f64> must collapse from 6 -> 3 Walk rows"
+        );
+        // - `metadata::<TagA/TagB/u32>` merge -> 1 Walk row (`()`)
+        // - `metadata::<[u32]/[u64]/str>` merge -> 1 Walk row (`[u8]`)
+        // Total `metadata` Walk rows = 2 (down from 6 concrete instantiations!).
+        assert_eq!(
+            meta_rows, 2,
+            "ptr::metadata across 3 thin + 3 slice/str types must collapse from 6 -> 2 Walk rows"
+        );
+        // - `type_name_len::<u64>` vs `type_name_len::<TagA>` MUST stay 2 distinct Walk rows!
+        assert_eq!(
+            tname_rows, 2,
+            "type_name::<T>() reflection functions MUST NOT merge across distinct types"
+        );
+        assert!(
+            state.poly_stats().canonicalized_calls >= 7,
+            "expected >= 7 Walk-insertion canonicalized calls, got {}",
+            state.poly_stats().canonicalized_calls
+        );
+
+        // End-to-end execution check: 10 + 20 + 30 + 4 + 3 + 2 + 4 + 1 = 74.
+        let exit = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
+            .unwrap_or_else(|e| panic!("run walk_poly_dedup: {e}"));
+        assert_eq!(exit, 74);
     }
 }
