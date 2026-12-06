@@ -282,8 +282,10 @@ export function solidAt(x: number, z: number, margin = 0, step = 0): Solid | und
 
 // ---- the ground ----
 /** The trodden way in from the bottom of the picture: 0..1. */
+/** The middle of the worn path across the meadow at z (it runs from z 3.2 toward the picture's bottom). */
+export const pathMid = (z: number): number => -2.2 + 0.9 * Math.sin(z * 0.45) + (z - 3.4) * 0.12;
 export function pathAt(x: number, z: number): number {
-	const cx = -2.2 + 0.9 * Math.sin(z * 0.45) + (z - 3.4) * 0.12;
+	const cx = pathMid(z);
 	return z > 3.2 ? 1 - smooth(0.25, 0.75, Math.abs(x - cx)) : 0;
 }
 export function heightAt(x: number, z: number): number {
@@ -588,13 +590,12 @@ function cabinets(mb: Mesh, r: Rng) {
 	cab(CABS[0], C.beige, (cx, top) => {
 		mb.box([cx, top - 0.5, z1 + 0.006], [0.95, 0.7, 0.02], { col: C.glass, noline: true });
 		PLACES.reels.forEach((p, i) =>
-			mb.with({ bone: i === 0 ? BONE.reelA : BONE.reelB }, () => {
+			// (Each a round flange; its face, with the three openings and the tape behind them, is the shader's: it draws
+			// the reel turning as the eye sees it, MAT.reel. Nothing here is on a bone.)
+			{
 				facing(mb, [p[0], p[1], z1 + 0.02], () => mb.lathe([[0.2, 0], [0.2, 0.03], [0.06, 0.03], [0.06, 0]], 12, { col: C.cream, thin: true }));
-				for (let k = 0; k < 3; k++) {
-					const a = (k / 3) * TAU;
-					mb.box([p[0] + Math.cos(a) * 0.12, p[1] + Math.sin(a) * 0.12, z1 + 0.055], [0.06, 0.06, 0.01], { col: C.sumi, noline: true });
-				}
-			}),
+				mb.box([p[0], p[1], z1 + 0.053], [0.42, 0.42, 0.006], { col: C.cream, mat: MAT.reel, param: i, noline: true });
+			},
 		);
 		mb.box([cx, top - 1.02, z1 + 0.01], [0.95, 0.16, 0.03], { col: C.beigeDark, mat: MAT.panel, param: (0 << 4) | 8, noline: true });
 		for (let k = 0; k < 6; k++) mb.box([cx - 0.36 + k * 0.145, top - 1.25, z1 + 0.03], [0.1, 0.07, 0.05], { col: k === 5 ? C.verm : C.cream, thin: true });

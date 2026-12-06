@@ -22,6 +22,10 @@
  * pad's top is y 0.1), e.g. `--at -1.7,0.1,0.15 --zoom 0,0,5` is the water before the firebox door.
  * --mirror draws the water's mirror image in a --phone still too (the phone's live scene has none).
  * --fire keeps the firebox lit in a still at any hour (the page's `?hero-fire=1`).
+ * --rehearse "6=stretch:2.2@gauge;wave:2@edge" puts the robot through acts of its own from second 0, for a still of
+ * one the day does not bring to a known second (behave.ts `rehearsal`: `[second=]act:seconds[@spot[:facing]]`, `;` between).
+ * --hdr map|sim shows what goes above white on a screen with the range: `map` marks it magenta (brighter, more), `sim`
+ * dims the rest so that white is the brightest lift (the page's `?hero-hdr=map|sim`). A capture cannot show the range itself.
  * --no-walkers leaves the robot and the fox out of a still; --art n sets a still's art pixel too (the page at
  * 1440x900 is `--size 1440x900 --art 2`).
  * --where grass|fern|stem|flower|crown|ivy|falling|dripper|ivy-dripper [--near x,y,z] [--time t] prints the six
@@ -239,10 +243,12 @@ try {
 		const type = s.out.endsWith('.webp') ? 'image/webp' : 'image/png';
 		const t0 = performance.now();
 		const data = await page.evaluate(
-			async ([o, type, quality]) => {
+			async ([o, type, quality, rehearse]) => {
 				const m = await import('/hero.js' as string);
 				const canvas = document.getElementById('c') as HTMLCanvasElement;
 				const t0 = performance.now();
+				// (--rehearse: the robot is put through acts of its own from second 0; story.ts reads this.)
+				(globalThis as { __heroRehearse?: string }).__heroRehearse = rehearse;
 				const err = await m.still(canvas, o);
 				if (err) return { err: err as string };
 				// The canvas holds the frame only until it is presented: read it now.
@@ -254,7 +260,7 @@ try {
 				for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
 				return { b64: btoa(bin), ms: performance.now() - t0 };
 			},
-			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: has('fire'), mirror: has('mirror'), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather }, type, s.quality] as const,
+			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: has('fire'), mirror: has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather }, type, s.quality, arg('rehearse') ?? ''] as const,
 		);
 		await ctx.close();
 		if ('err' in data) throw new Error(`${s.out}: ${data.err}; ${errors.join('; ')}`);

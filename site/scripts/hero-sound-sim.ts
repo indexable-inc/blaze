@@ -20,6 +20,7 @@
 // The engine first, as the page loads it: world.ts and shaders.wgsl.ts import each other through it.
 import { type Frame, cameraAxes } from '../client/lib/hero/engine';
 import { RIG } from '../client/lib/hero/actors';
+import type { SimEvent } from '../client/lib/hero/behave';
 import { type Cue, Listener, type ViewNow } from '../client/lib/hero/ear';
 import { type M4, type V3, add, chain, clamp, ident, lerp3, mulS, rotZ, smooth, translate } from '../client/lib/hero/math';
 import { ABONE, RB } from '../client/lib/hero/rig';
@@ -186,7 +187,23 @@ export async function renderHero(a: { only: Family[] | null; seed: number; secon
 	const sound = createHeroSound({ ctx, only: a.only ?? undefined, seed: a.seed });
 	await sound.ready;
 	await sound.start();
-	const ear = new Listener();
+	// The keys as the simulation tells them (behave.ts): the posed hands' presses above, each a step ahead.
+	const told = new Map<number, SimEvent>();
+	const keyAt = (k: number): SimEvent | null => {
+		const u = k / FPS;
+		if (!(k % 6 === 2 || k % 6 === 5) || u <= 2 || (u > 12 && u < 16) || smooth(30, 34, u) * (1 - smooth(34.5, 38.5, u)) >= 0.01) return null;
+		const e = told.get(k) ?? { kind: 'key' as const, x: SCREEN[0], z: SCREEN[2], time: u + DAY_FROM, strength: 0.8, hand: k % 6 === 2 ? (0 as const) : (1 as const) };
+		told.set(k, e);
+		return e;
+	};
+	const ear = new Listener((from, to) => {
+		const out: SimEvent[] = [];
+		for (let k = Math.ceil((from - DAY_FROM) * FPS); k <= Math.min(to - DAY_FROM, lastT + 0.1) * FPS; k++) {
+			const e = keyAt(k);
+			if (e && e.time > from) out.push(e);
+		}
+		return out;
+	});
 	const view = wideView();
 	// The perches (actors.ts fills them when it builds the birds; their bones move them from there).
 	RIG.birds = PERCH.map((p) => ({ at: p, yaw: 0 }));
@@ -194,7 +211,7 @@ export async function renderHero(a: { only: Family[] | null; seed: number; secon
 	const count: Record<string, number> = {};
 	const send = (c: Cue) => {
 		count[c.kind] = (count[c.kind] ?? 0) + 1;
-		sound.event(c.kind, c.x, c.depth, c.strength, c.to);
+		sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key);
 	};
 	const presses: [number, SoundKind, V3][] = [
 		[12, 'press', SCREEN],

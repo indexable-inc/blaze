@@ -55,10 +55,18 @@ export type Frame = {
 	lights: LightSpec[];
 	/** Up to 16 fires and lamps, 0 dark to 1 burning. */
 	lit: number[];
+	/**
+	 * The firebox's level as the story steps it (story.ts), before its flicker: sky.ts `ambient` makes `lit[0]` and
+	 * the door's light (`lights[0]`) from it on the smooth clock (motion.ts `flicker`), so the flame does not jump in
+	 * the story's twelve steps a second.
+	 */
+	fire?: number;
 	/** Where something has stepped in standing water, at most six: x, z, when (the smooth clock, seconds), how hard (0..1). Rings spread from each. */
 	rings?: [number, number, number, number][];
 	/** The two who walk about, for the shadows they throw in the firebox's light: x, z, half their width, their top (y). At most two. */
 	walkers?: [number, number, number, number][];
+	/** The tape unit's two reels (motion.ts `reelsAt`): for each its angle, its speed (radians a second) and the radius of the tape on it. */
+	spin?: [number, number, number][];
 	/** The terminal: lines scrolled so far, and how much of the last line is typed (0..1). */
 	scroll: number;
 	typed: number;
@@ -89,8 +97,8 @@ export type View = {
 	grid?: [number, number];
 };
 
-const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPos: 44, sunDir: 48, sunCol: 52, skyCol: 56, gndCol: 60, wind: 64, ptr: 68, res: 72, misc: 76, shade: 80, hover: 84, hoverR: 88, fire: 92, wx: 96, wx2: 100, lit: 104, lights: 120, rings: 216, walk: 240, bones: 248, roof: 1016, quiet: 1544 } as const;
-const U_FLOATS = 1548;
+const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPos: 44, sunDir: 48, sunCol: 52, skyCol: 56, gndCol: 60, wind: 64, ptr: 68, res: 72, misc: 76, shade: 80, hover: 84, hoverR: 88, fire: 92, wx: 96, wx2: 100, lit: 104, lights: 120, rings: 216, walk: 240, bones: 248, roof: 1016, quiet: 1544, spin: 1548, hdr: 1556, mood: 1560 } as const;
+const U_FLOATS = 1564;
 const MAX_BONES = 48;
 const MAX_LIGHTS = 12;
 const SHADOW_SIZE = 2048;
@@ -107,6 +115,10 @@ export function cameraAxes(yaw: number, pitch: number): { right: V3; up: V3; fwd
 	const up = cross(right, fwd);
 	return { right, up, fwd };
 }
+
+export type Hdr = 'off' | 'on' | 'map' | 'sim';
+/** The brightest a pixel is lifted above white on a screen that can show it, times white's light (the fire's core). */
+export const HDR_PEAK = 4;
 
 export class Engine {
 	private uni = new Float32Array(U_FLOATS);
@@ -144,6 +156,12 @@ export class Engine {
 	private reading = false;
 	/** GPU milliseconds of the last frames measured (only where the browser gives timestamps). */
 	gpuMs: number[] = [];
+	/**
+	 * Whether the picture goes above white: 'on' when the canvas took the extended range (`create`). 'map' shows where
+	 * it would, in magenta; 'sim' shows the whole picture dimmed so that white is the brightest lift (both for screens
+	 * and captures that cannot show it). Set it to 'off' when the window moves to a screen without the range.
+	 */
+	hdr: Hdr = 'off';
 	lost = false;
 
 	private constructor(
@@ -199,7 +217,7 @@ export class Engine {
 	}
 
 	/** A renderer on `canvas` for `model`, or the reason there is none. */
-	static async create(canvas: HTMLCanvasElement, model: Model, timing = false): Promise<Engine | string> {
+	static async create(canvas: HTMLCanvasElement, model: Model, timing = false, hdr: Hdr = 'off'): Promise<Engine | string> {
 		if (!('gpu' in navigator) || !navigator.gpu) return 'no WebGPU';
 		const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
 		if (!adapter) return 'no WebGPU adapter';
@@ -208,11 +226,28 @@ export class Engine {
 		if (!device) return 'no WebGPU device';
 		const ctx = canvas.getContext('webgpu');
 		if (!ctx) return 'no WebGPU canvas';
-		const format = navigator.gpu.getPreferredCanvasFormat();
-		ctx.configure({ device, format, alphaMode: 'premultiplied' });
+		// A screen with headroom above white gets a float canvas that is not clamped to it (`toneMapping: { mode:
+		// 'extended' }`, WebGPU spec GPUCanvasToneMappingMode: Chrome 129 and later; Safari behind its WebGPU HDR
+		// setting). It is used only when `getConfiguration()` (Chrome 131) says the mode was kept: a browser that drops
+		// it, or has no way to say, gets the plain canvas, where a lift would only clip the fire's colour to white.
+		// Everything up to white is the same numbers either way, sRGB-encoded (the canvas's 'srgb' is extended sRGB
+		// above 1): only what `presentF` lifts goes above.
+		let format = navigator.gpu.getPreferredCanvasFormat();
+		let bright = false;
+		if (hdr === 'on') {
+			try {
+				ctx.configure({ device, format: 'rgba16float', alphaMode: 'premultiplied', colorSpace: 'srgb', toneMapping: { mode: 'extended' } });
+				bright = ctx.getConfiguration?.()?.toneMapping?.mode === 'extended';
+			} catch {
+				bright = false;
+			}
+		}
+		if (bright) format = 'rgba16float';
+		else ctx.configure({ device, format, alphaMode: 'premultiplied' });
 		device.pushErrorScope('validation');
 		const pipes = await pipelines(device, format);
 		const engine = new Engine(device, ctx, model, pipes, timing);
+		engine.hdr = hdr === 'on' ? (bright ? 'on' : 'off') : hdr;
 		const err = await device.popErrorScope();
 		if (err) {
 			console.error('hero: pipeline error', err.message);
@@ -290,7 +325,10 @@ export class Engine {
 		u.set([...env.up, 0], U.skyCol);
 		u.set([...env.down, this.model.water], U.gndCol);
 		const w = env.weather;
-		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, env.sway], U.wind);
+		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, 0], U.wind);
+		// The weather and the hour as a mood (composeF): how cold and heavy (a storm), how much relief (the light back
+		// after rain, the ground still wet and shining), how hushed (fog), how dark.
+		u.set([w.gloom, Math.min(1, 0.8 * w.mist + 0.6 * w.wet * (1 - w.cloud) * (1 - Math.min(1, 4 * w.rain))), w.fog, env.night], U.mood);
 		u.set([w.rain, w.wet, w.pool, Math.min(1, w.fog + 0.5 * w.mist)], U.wx);
 		// (Two of the pad's hollows never dry, so there is always water to mirror in.)
 		// The mirror image costs a second pass: it is drawn only while the stone is wet, and eased in (wx2.w) from the
@@ -302,6 +340,11 @@ export class Engine {
 		u.set([f.pointer[0], f.pointer[1], f.pointer[2], f.push], U.ptr);
 		u.set([iw, ih, 1 / iw, 1 / ih], U.res);
 		u.set(view.quiet ?? [0, 0, 1, 2], U.quiet);
+		for (let i = 0; i < 2; i++) u.set([...(f.spin?.[i] ?? [0, 0, 0.1]), 0], U.spin + i * 4);
+		// (w: a near stroke's light now, for the little that a flash is lifted above white.)
+		const st = env.weather.strike;
+		const near = st ? env.weather.flash * (1 - Math.min(1, Math.max(0, (st.distance - 700) / 2500))) : 0;
+		u.set([this.hdr === 'on' ? HDR_PEAK - 1 : 0, this.hdr === 'map' ? 1 : this.hdr === 'sim' ? 2 : 0, HDR_PEAK, near], U.hdr);
 		u.set([f.scroll, f.typed, (2 * this.model.radius) / SHADOW_SIZE, 0.5], U.misc);
 		u.set([view.shadow[0], env.shafts, view.shadow[1], view.shadow[2]], U.shade);
 		const h = env.hover;

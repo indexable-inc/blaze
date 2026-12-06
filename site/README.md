@@ -325,6 +325,21 @@ WebGPU (no `prefers-reduced-motion` gate).
   Wet stone and the pools are in `solidF`; the pools mirror the scene (`compose`, off on phones).
   `?hero-weather=rain|drizzle|storm|clearing|fog|clear`, `?hero-seed=n`, `?hero-t=seconds` and `?hero-fire=1`
   (the firebox lit from the start) hold a state on the page; `hero-shot.ts --fire` does the last for a still.
+- Above white (HDR): on a screen that matches `(dynamic-range: high)` the canvas is configured `rgba16float` with
+  `toneMapping: { mode: 'extended' }` (Chrome 129+; used only when `getConfiguration()` says the mode was kept), and
+  `presentF` lifts what the scene marks hot (colour target alpha: the fire's core and coals, sparks and embers, a
+  lamp's glass, the screen's letters, and a near flash's palest pixels a little) up to `HDR_PEAK` (4) times white.
+  Below white the numbers are the SDR picture's, so a screen without the range shows the same frame clipped at white.
+  `?hero-hdr=1` forces it on (if the browser keeps the mode), `?hero-hdr=0` off, `?hero-hdr=map` marks the lift in
+  magenta and `?hero-hdr=sim` dims the rest so white stands for the peak (for screens and captures without the
+  range); `hero-shot.ts --hdr map|sim` does the same for a still. The figure says which it got in `data-hdr`.
+- What turns and flickers is drawn as an eye sees it, not as a camera samples it (client/lib/hero/motion.ts): every
+  phase is a closed-form function of the scene's clock (identical at 30, 60 and 120 fps); the tape reels are drawn by
+  the shader (`MAT.reel`, `Frame.spin`) smeared along their arc over `EYE` (1/15 s), so fast they are an even ring
+  with a slow drift, never a wagon-wheel beat; anything the story steps 12 times a second stays under `STEP_HZ`
+  (4 Hz), and the fire's brightness is one signal, `flicker`, for its flame, its light, its image and its sound.
+- `bun run check:wgsl` compiles the film's and the hero's WGSL in headless Chrome (scripts/hero-wgsl-check.ts for
+  the four hero modules: each error with its module, line and the line of shaders.wgsl.ts it came from).
 - Judging it on the page (a built site served somewhere, `HERO_PAGE=<its home url>`): `bun scripts/hero-page-shots.ts
   <outdir> <name> '<query>' <click x,y or -> <seconds...>` screenshots the page at 1440x900 at those seconds after the
   scene went live (with the walkers, optionally after a click); `bun scripts/hero-page-burst.ts <outdir> <name>
@@ -348,7 +363,7 @@ WebGPU (no `prefers-reduced-motion` gate).
   lower and darker with a bead at its tip, dumps and springs back; `strike`: a quick dip when a drop hits). Card kinds
   7, 8, 9 are a drop, its splash (a ring on water, a crown on stone) and a petal (it falls as `Weather.petals` rises,
   lies on the stone, floats in the hollows). Upright faces get running drops (`solidF`), flagstones a sparkle of
-  bursting drops, the joints glints running to the nearest hollow (`runTo`). `gustWide` in `sky.ts` is the CPU twin
+  bursting drops, the joints glints running to the nearest hollow (`runTo`). `gustWide` in `wind.ts` is the CPU twin
   of the shader's gust.
 - Finding things to look at: `scripts/hero-shot.ts --where flower --near x,y,z` prints the nearest plants of a kind
   (grass, fern, stem, flower, crown, ivy, falling, dripper, ivy-dripper).
@@ -364,6 +379,17 @@ WebGPU (no `prefers-reduced-motion` gate).
 - Wind (shaders): every rate is fixed and slow and neighbours share their phase; a gust (`gustWide`, a front crossing
   the clearing) changes how far things lean, never how fast they beat. A rate that follows the gust makes phases
   race: that was the leaves "shaking like crazy". `ear.ts` keeps a TypeScript twin of the gust for the sound.
+- One wind (`client/lib/hero/wind.ts`): the gust field is a function of place, scene time and the weather's wind
+  (fronts at 2.7 m/s every 19 m, near-calm lulls between). The CPU twin (`gustWide`, `windHere(x, z, t, wind, dir)` for
+  a character: direction, gust, push, seconds since the front) and the WGSL (`WIND_WGSL`: `gustAt`, `gustCrown`,
+  `frontAt`) are generated from one table. Everything that moves in the wind reads it, each at its own lag: grass and
+  leaves turn pale under a front (`Plant.sheen`), the lamp shade and wire swing, falling leaves, motes, embers and
+  smoke take the gust they were born in (so nothing drifts back upwind in a lull), the flame leans, flattens and
+  gutters then stands up in the lull (`draught`/`gutter`, also the door's light). Card kinds 10 (a drawn wind line
+  with a curl that rides a front; none in fog or the mirror) and 11 (dust off the dry path) and seeds (kind 6, strength
+  under 1) make the wind visible. `composeF` grades the mood (`g.mood`: gloom, relief, fog hush, night): colour drains
+  and cools away from the fire, the fire's surroundings stay warm, a storm flattens what is far, clearing comes back
+  warmer and richer, fog is hushed.
 - `story.ts`: the frame (every bone, light and card) at a second, `at(t, input)`: a thin shell over the simulation in
   `behave.ts`, which it steps to that second (60 steps a second; a clock that goes backwards starts it again, so a
   still is the same on every machine). Two clocks: the day (`DAY`, 72 s) and the fire story (`S`, 16 s: the robot's
@@ -397,7 +423,19 @@ WebGPU (no `prefers-reduced-motion` gate).
     the world's `shelterAt` for the best-sheltered stone it can reach that is not in a hollow and does not hide the
     fire's mirror image (`hidesFire`: from this camera a reflection lies straight below its source, so a body in the
     door's column covers it). Under heavy cloud the post's lamp comes on as at dusk (`Sim.gloom`, on above 0.66 cover,
-    off below 0.5). Wind leans ears, tail and aerial. The pointer draws their eyes; a press
+    off below 0.5). Wind leans ears, tail and aerial, each by the wind where it stands (`Sim.windOn`, wind.ts
+    `windHere`: the grass's own fronts): the aerial bobs on in a gust and the robot leans into it; in a hard gust the
+    fox squints, lays its ears flat, tucks its tail and its tail's fur ruffles. The robot's arms: a two-bone solve
+    with the elbow out and a little back (`body.ts` `elbowAt`, `armClear`), held out of its own head and barrel by
+    their places after every give, so a raised arm goes up and out, never through the head. An act of the hands is
+    done toward the eye: the barrel turns on its feet up to 40 degrees (the shorter way with both hands, the way that
+    brings the acting hand round with one), and with both hands up it turns its feet first, to no more than 43 degrees
+    from the eye. The typing is a typist's (`typedKey`): words at six to eight keys a second, a pause at each space,
+    a longer one after each line's Enter, the odd hesitation; the hands' taps and the key sounds read the same
+    schedule. The fox's eyes are warm brown with an amber lower rim and one pale catchlight; it blinks every 3 to 7
+    s (a slow blink when settled), shuts them asleep, half shuts them in rain and in a hard gust, and softens them
+    sitting by the robot. It does not sit, lie or curl where a paw would rest on a lump (`pawsRest`), nor bow its
+    chest onto one. The pointer draws their eyes; a press
     on either gets a reaction; a press on open ground sends the fox to look.
   - The desk: the keyboard lies squarely before the screen and the whole desk is turned (`DESK_YAW` in `world.ts`,
     points given in its frame by `onDesk`), so the robot types with its back part turned to the eye, both hands on
@@ -433,8 +471,9 @@ bun scripts/hero-shot.ts --out shot.png [--phone] [--time 37.9] [--size 2400x135
 bun scripts/hero-shot.ts --out f.png --times 2,10,21,29   # f-00.png ...: one frame per second named, to judge motion
 bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2]   # GPU ms per drawn frame
 bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png   # motion check: 2 s of frames at 60 a second from second 20
-bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow] [--trace seed:from:to[:n]]   # the two never walk through anything
-bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r]   # when each does what: the seconds to give --times
+bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
+bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
+bun scripts/hero-timeline.ts [--from 40] [--to 62] [--who fox] [--only trot] [--weather rain] [--near x,z,r] [--rehearse "..."]   # when each does what: the seconds to give --times (and hero-shot's --rehearse)
 ```
 
 `hero-nav-check` runs the behaviour headless (no browser) with weather, presses and pokes thrown at it, and fails if
@@ -472,12 +511,17 @@ may pass over a low thing, not through a tall one). What keeps the parts out, in
   (`rig.ts` `foxBones`).
 - A body going one way at speed pulls up before it goes another (`Mover.step`), and steps backward or sideways at no
   more than a careful pace: nobody runs backward.
-- The robot carries a hanging arm forward where it would be pinched between its barrel and a crate (`CARRY`), and
+- The robot carries a hanging arm forward where it would be pinched between its barrel and a crate or a fox pressed
+  in against its side (`CARRY`), and
   waits for a fox's squeezed tail rather than walk onto it.
 
 The simulation costs 77 us a step with all of it (13 us with the tail's collision off). `--plant desk` leaves a
 footprint out of what the walkers know, `--plant tail` makes the tail ignore solids and `--plant narrow` plans routes,
-goals and standing places for a circle as they once were: each must fail, the last on every seed. `--weather storm`
+goals and standing places for a circle as they once were: each must fail, the last on every seed. `--plant self`
+lets the robot's arms into its own body and raises its stretch over its head, and must fail the first part of every
+run, `self`: each of its acts after each other one (the blends between, sampled) with every part of each arm held 5 mm
+out of its head, aerial, barrel and other arm, and every acting hand at eight facings seen from the eye (an act of
+the hands must show its hand: its share hidden behind the head or barrel is printed, least first). `--weather storm`
 runs it in a storm, `--fair` in no weather. `--why` adds what each was doing at a breach; `--trace seed:from:to[:n]`
 prints one stretch of one seed for looking into a moment (the script's header lists what each `n` shows: the tail's
 solver, an arm's, the head's, the feet, or who refuses whom when the two stand in each other's way).

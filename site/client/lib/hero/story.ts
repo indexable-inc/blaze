@@ -21,9 +21,10 @@
  * 14 sparks adrift, 15 power in the cabinets.
  */
 import { BIRD_PIVOT, RIG } from './actors';
-import { BURNS, DT, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, groundAt } from './behave';
+import { BURNS, DT, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
 import { type M4, type V3, about, add, clamp, ident, mul, rotY, rotZ, smooth, translate } from './math';
+import { flicker, reelsAt } from './motion';
 import { foxBones, robotBones } from './rig';
 import { DAY, type Weather, hour } from './sky';
 import { BONE, C, FLOOR, PLACES, SCREEN, STOVE, onDesk } from './world';
@@ -84,11 +85,19 @@ const SEED = 1;
 /** Asked for a second further ahead than this many steps, the simulation starts afresh a day before it instead of walking there. */
 const FAR = Math.round((3 * DAY) / DT);
 let sim = new Sim(SEED);
+/** The rehearsal the simulation was begun with (behave.ts `rehearsal`'s text; none: ''). scripts/hero-shot.ts `--rehearse` sets `globalThis.__heroRehearse` for a still of an act of the robot's that the day would not bring to that second. */
+let rehearsed = '';
 /** The simulation at second `time`: stepped on from where it was, or begun again when `time` is behind it or far ahead. */
 function simAt(time: number, input: Input): Sim {
 	const target = Math.max(0, Math.round(time / DT));
-	if (target < sim.tick || target - sim.tick > FAR) {
+	const asked = (globalThis as { __heroRehearse?: string }).__heroRehearse ?? '';
+	if (asked !== rehearsed) {
+		rehearsed = asked;
 		sim = new Sim(SEED);
+		if (asked) sim.rehearse(rehearsal(asked));
+	} else if (target < sim.tick || target - sim.tick > FAR) {
+		sim = new Sim(SEED);
+		if (asked) sim.rehearse(rehearsal(asked));
 		// A whole number of days in, so the hour is right; the day before the one asked for, so the two are in their routine.
 		sim.tick = Math.max(0, Math.floor(time / DAY) - 1) * Math.round(DAY / DT);
 	}
@@ -119,7 +128,10 @@ export function at(time: number, input: Input): Frame {
 	const low = LOW * kept * (0.86 + 0.14 * Math.sin(time * 0.9) * Math.sin(time * 0.37 + 1));
 	// (A Copy while it burns stirs it: it flickers up for a moment.)
 	const fire = Math.max(inStory ? flare(s - S.catch) * (1 - out) : 0, low) * (1 + 0.8 * bump(w.time - w.stoked, 0.3, 0.3));
-	lit[0] = fire * (0.92 + 0.08 * Math.sin(time * 17));
+	// How bright it burns this moment is `fire` times motion.ts `flicker`, on the smooth clock (sky.ts `ambient`): the
+	// flame's height, its light, its image in the water and its sound are that one number. This step's value is the
+	// same, for whoever reads a frame that `ambient` has not seen.
+	lit[0] = fire * flicker(time);
 	lit[1] = 0.16 + 0.84 * clamp(fire) + 0.05 * Math.sin(time * 2.1);
 	for (let i = 0; i < 6; i++) lit[2 + i] = inStory ? flare((s - (S.run + i * 0.2)) * 1.8) * (1 - smooth(S.settle + (5 - i) * 0.3, S.settle + (5 - i) * 0.3 + 0.4, s)) : 0;
 	// The post's lamp comes on with the dusk; it is old, and dips now and then.
@@ -128,7 +140,7 @@ export function at(time: number, input: Input): Frame {
 	lit[10] = 0.8 + 0.15 * Math.sin(time * 9);
 	const touch = inStory ? bump(s, S.touch, 0.14) : 0;
 	// The tail's flame: a flare as it touches the terminal; small and spitting in the rain.
-	const flame = w.fox.flame * (1 + 0.12 * w.rainy * Math.sin(time * 37) * Math.sin(time * 5.3));
+	const flame = w.fox.flame * (1 + 0.12 * w.rainy * Math.sin(time * 21) * Math.sin(time * 5.3));
 	lit[11] = (1 + 0.9 * touch + 0.08 * Math.sin(time * 15)) * flame;
 	lit[12] = w.robot.eyes;
 	lit[13] = smooth(0.5, 1, night) * (1 - 0.6 * clamp(fire));
@@ -152,10 +164,12 @@ export function at(time: number, input: Input): Frame {
 		const a = 0.95 - (1.5 + 0.2 * i) * power * (1 - 0.25 * Math.exp(-(inStory ? Math.max(0, s - S.catch) : 99) * 0.8) * Math.cos((s - S.catch) * 9 + i)) + 0.04 * Math.sin(time * 3 + i * 2) - kick;
 		bones[[BONE.needleA, BONE.needleB, BONE.needleC][i]] = about(p, rotZ(a));
 	});
-	bones[BONE.reelA] = about(PLACES.reels[0], rotZ(-time * (1.4 + 2.5 * power)));
-	bones[BONE.reelB] = about(PLACES.reels[1], rotZ(-time * (1.0 + 2.0 * power)));
+	// (The reels are drawn by the shader from `Frame.spin`, on the smooth clock: sky.ts `ambient`. These two bones only say the same angles to whoever reads them.)
+	const reels = reelsAt(d, DAY);
+	bones[BONE.reelA] = about(PLACES.reels[0], rotZ(reels[0].angle));
+	bones[BONE.reelB] = about(PLACES.reels[1], rotZ(reels[1].angle));
 	// The kettle's lid rattles on its steam now and then; it jumps when the robot comes to look.
-	bones[BONE.lid] = translate(0, 0.02 * Math.max(0, Math.sin(time * 19)) * smooth(0.0, 0.5, Math.sin(time * 0.8)) + 0.05 * w.lid * Math.abs(Math.sin(time * 23)), 0);
+	bones[BONE.lid] = translate(0, 0.02 * Math.max(0, Math.sin(time * 19)) * smooth(0.0, 0.5, Math.sin(time * 0.8)) + 0.05 * w.lid * Math.abs(Math.sin(time * 11.5)), 0);
 	RIG.birds.forEach((b, i) => {
 		const beat = time * 0.9 + i * 0.37;
 		const k = Math.floor(beat);
@@ -227,5 +241,5 @@ export function at(time: number, input: Input): Frame {
 		lights.push({ pos: add(p, [0, 0.25, 0]), radius: 1.8, col: [2.6, 1.4, 0.4] });
 	}
 	if (touch > 0.3) card(TERMINAL_FRONT, 0.2 * touch, 4, 0, 12, 0, C.yellow, 0);
-	return { time, bones, lights, lit, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
+	return { time, bones, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
 }

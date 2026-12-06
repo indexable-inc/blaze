@@ -34,7 +34,8 @@ export const RB = {
 	/** The feet's resting places: [forward, right] of the middle. */
 	feet: [[0.0, -0.15], [0.0, 0.15]] as [number, number][],
 	neck: 0.66,
-	shoulder: [0.03, 0.47, 0.315] as V3,
+	/** (Out on a short peg: an arm hanging from it is clear of the barrel's widest, the sash, by a finger.) */
+	shoulder: [0.03, 0.47, 0.4] as V3,
 	upper: 0.2,
 	fore: 0.24,
 	eyes: [0.343, 0.24, 0] as V3,
@@ -70,6 +71,114 @@ export type RobotPose = {
 	key: number;
 };
 export type RobotPoints = { soles: V3[]; head: V3; handR: V3; handL: V3; top: V3 };
+
+/**
+ * An arm as places in the body's frame: where its hand is and where its elbow is. Poses are written for the right
+ * arm (`Reach`); the left arm's are their mirror image (z turned over). What an act asks for and what is blended
+ * and sprung is this, never the joints' angles: so a hand goes from one place to the next by the short way, the
+ * elbow folding as it must, and the body's own parts can be kept out of its way (body.ts `armClear`).
+ */
+export type Reach = { hand: V3; elbow: V3 };
+/** A right arm's places for its joints' angles. */
+export function armPlaces(arm: Arm): Reach {
+	const a = robotArm(IDENT, 1, arm);
+	return { hand: a.hand, elbow: [a.fore[12], a.fore[13], a.fore[14]] };
+}
+const IDENT = translate(0, 0, 0);
+/** Where an elbow points when nothing says otherwise: out from the body, a little back and down. (For the right arm.) */
+export const POLE: V3 = [-0.35, -0.45, 1];
+/**
+ * The two-bone solve: the elbow for a hand place, on the circle the arm's two lengths leave it, on the side of the
+ * line from shoulder to hand that `pole` points to. A hand further off than the arm is long is brought in along that
+ * line (and one nearer than the two lengths can fold to is put out). `side`: -1 left, 1 right; all in the body's frame.
+ */
+export function elbowAt(side: number, hand: V3, pole: V3): Reach {
+	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
+	let nx = hand[0] - s[0];
+	let ny = hand[1] - s[1];
+	let nz = hand[2] - s[2];
+	const far = Math.hypot(nx, ny, nz) || 1e-6;
+	nx /= far;
+	ny /= far;
+	nz /= far;
+	const d = clamp(far, Math.abs(RB.upper - RB.fore) + 0.02, RB.upper + RB.fore - 0.002);
+	const a = (RB.upper * RB.upper - RB.fore * RB.fore + d * d) / (2 * d);
+	const h = Math.sqrt(Math.max(0, RB.upper * RB.upper - a * a));
+	// (The pole, less its part along the line.)
+	const along = pole[0] * nx + pole[1] * ny + pole[2] * nz;
+	let px = pole[0] - along * nx;
+	let py = pole[1] - along * ny;
+	let pz = pole[2] - along * nz;
+	let pl = Math.hypot(px, py, pz);
+	if (pl < 1e-5) {
+		// (A pole along the arm says nothing: out to the side, then.)
+		px = -nz * nx;
+		py = -nz * ny;
+		pz = side - nz * nz * side;
+		pl = Math.hypot(px, py, pz) || 1;
+	}
+	return {
+		hand: [s[0] + nx * d, s[1] + ny * d, s[2] + nz * d],
+		elbow: [s[0] + nx * a + (px / pl) * h, s[1] + ny * a + (py / pl) * h, s[2] + nz * a + (pz / pl) * h],
+	};
+}
+/**
+ * The joints' angles that put that side's elbow and hand at those places (which must be the arm's lengths apart:
+ * `elbowAt` gives such). Any one pose can be written with more than one set of angles: `like` picks the set nearest
+ * it, so angles that are followed from step to step do not jump.
+ */
+export function armAngles(side: number, r: Reach, like: Arm): Arm {
+	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
+	const ux = (r.elbow[0] - s[0]) / RB.upper;
+	const uy = (r.elbow[1] - s[1]) / RB.upper;
+	const uz = (r.elbow[2] - s[2]) / RB.upper;
+	const fx = (r.hand[0] - r.elbow[0]) / RB.fore;
+	const fy = (r.hand[1] - r.elbow[1]) / RB.fore;
+	const fz = (r.hand[2] - r.elbow[2]) / RB.fore;
+	const c = clamp(fx * ux + fy * uy + fz * uz, -1, 1);
+	const bend = Math.acos(c);
+	// The upper arm's frame: its -y runs down the arm, its x is the way the forearm folds.
+	let xx = fx - c * ux;
+	let xy = fy - c * uy;
+	let xz = fz - c * uz;
+	let xl = Math.hypot(xx, xy, xz);
+	if (xl < 1e-4) {
+		// (A straight arm folds no way in particular: as the angles it is to be like would have it.)
+		const was = robotArm(IDENT, side, like).upper;
+		const k = was[0] * ux + was[1] * uy + was[2] * uz;
+		xx = was[0] - k * ux;
+		xy = was[1] - k * uy;
+		xz = was[2] - k * uz;
+		xl = Math.hypot(xx, xy, xz);
+		if (xl < 1e-4) {
+			xx = 1 - ux * ux;
+			xy = -ux * uy;
+			xz = -ux * uz;
+			xl = Math.hypot(xx, xy, xz) || 1;
+		}
+	}
+	xx /= xl;
+	xy /= xl;
+	xz /= xl;
+	// z = x cross y, with y = -u.
+	const zx = xy * -uz - xz * -uy;
+	const zy = xz * -ux - xx * -uz;
+	const zz = xx * -uy - xy * -ux;
+	const beta = Math.asin(clamp(-zy, -1, 1));
+	const flat = Math.abs(zy) > 0.9999999;
+	const gamma = flat ? like.pitch : Math.atan2(xy, -uy);
+	// (Flat, the spread a quarter turn: the twist and the pitch turn about one line, and only their sum (spread
+	// forward) or their difference (back) is fixed; the pitch is kept as it was.)
+	const alpha = flat ? Math.atan2(-xz, xx) + (zy < 0 ? gamma : -gamma) : Math.atan2(zx, zz);
+	const near = (v: number, to: number) => to + Math.atan2(Math.sin(v - to), Math.cos(v - to));
+	// One way of the two that write every pose (the other: pitch on by a half turn, spread the half turn less, twist on
+	// by a half turn), always: the spread within a quarter turn either way, the pitch within a half turn of a little
+	// forward of hanging. Followed from step to step by nearness alone the angles wander over to the other way and
+	// round the clock through every arm straight up, and anything that eases an arm by its angles (behave.ts `Give`)
+	// then swings it the long way round through the barrel.
+	const pitch = near(gamma, like.pitch);
+	return { pitch: pitch - 2 * Math.PI * Math.round((pitch - 0.8) / (2 * Math.PI)), spread: -side * beta, bend, twist: near(-side * alpha, like.twist) };
+}
 
 /** One arm on a body: its two bones and where its hand is. `side`: -1 left, 1 right. (behave.ts solves an arm out of things with this.) */
 export function robotArm(body: M4, side: number, arm: Arm): { upper: M4; fore: M4; hand: V3 } {

@@ -153,8 +153,18 @@ function fox(mb: Mesh) {
 	mb.with({ bone: ABONE.foxJaw }, () => {
 		alongX(mb, [0.0, -0.012, 0], () => mb.lathe([[0.058, 0], [0.046, 0.08], [0.024, 0.15], [0.0, 0.165]], 8, { col: C.cream, squash: 0.95, thin: true }));
 	});
+	// The eyes: a warm dark brown (black ones read as holes), amber along the lower lid, and one speck of pale glass in
+	// the upper corner on the muzzle's side, which the light on the face makes a catchlight: bright in sun or firelight,
+	// a dull speck in the dark. On their own bone, so a blink (or a lid half down) shuts all of it. In each eye's frame
+	// x is out of the head, and the muzzle's side is -s along z. (The speck cannot yet move to the key light's side: that
+	// wants a bone of its own, and the engine's 48 are all taken.)
 	mb.with({ bone: ABONE.foxEyes }, () => {
-		for (const s of [-1, 1]) mb.at(chain(translate(0.008, 0, s * 0.083), rotY(-s * 0.72)), () => mb.box([0, 0, 0], [0.016, 0.036, 0.046], { col: C.sumi, noline: true }));
+		for (const s of [-1, 1])
+			mb.at(chain(translate(0.008, 0, s * 0.083), rotY(-s * 0.72)), () => {
+				mb.box([0, 0, 0], [0.016, 0.036, 0.046], { col: hex('#2b1810'), noline: true });
+				mb.box([0.0005, -0.0115, 0], [0.016, 0.013, 0.04], { col: hex('#8a4a1a'), noline: true });
+				mb.at(chain(translate(0.0085, 0.007, -s * 0.01), rotZ(0.35)), () => mb.box([0, 0, 0], [0.003, 0.01, 0.01], { col: hex('#f4e2bc'), noline: true }));
+			});
 	});
 	for (const [bone, s] of [[ABONE.foxEarL, -1], [ABONE.foxEarR, 1]] as const) {
 		mb.with({ bone }, () => {

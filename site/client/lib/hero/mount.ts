@@ -13,7 +13,7 @@
  *
  * `still` and `bench` are for scripts/hero-shot.ts: one frame at a given time and size, and the frame time.
  */
-import { type Frame, type View, cameraAxes, Engine } from './engine';
+import { type Frame, type Hdr, type View, cameraAxes, Engine } from './engine';
 import { type V3, add, clamp, mulS } from './math';
 import { heroEar } from './ear';
 import { buildModel } from './scene';
@@ -183,7 +183,19 @@ export function mount(figure: HTMLElement): Handle {
 		await new Promise((r) => setTimeout(r, 0));
 		if (stopped) return;
 		const model = buildModel(phone);
-		const engine = await Engine.create(canvas, model);
+		// Above white, on a screen that has the range (engine.ts `Engine.hdr`): the fire's core, sparks, a lamp's glass,
+		// the screen's letters, the brightest of a flash. `?hero-hdr=0` never, `?hero-hdr=1` whatever the screen says of
+		// itself, `?hero-hdr=map` shows in magenta where the lift is and `?hero-hdr=sim` the look with everything else
+		// dimmed (both for a screen without the range).
+		const wants = new URLSearchParams(location.search).get('hero-hdr');
+		const range = matchMedia('(dynamic-range: high)');
+		const hdr: Hdr = wants === 'map' || wants === 'sim' ? wants : wants === '0' ? 'off' : wants === '1' || range.matches ? 'on' : 'off';
+		const engine = await Engine.create(canvas, model, false, hdr);
+		if (typeof engine !== 'string' && engine.hdr === 'on' && wants !== '1') {
+			// (The window moved to a screen without the range, or back: there the lift would only clip the fire's colour.)
+			range.addEventListener('change', () => (engine.hdr = range.matches ? 'on' : 'off'));
+		}
+		if (typeof engine !== 'string') figure.setAttribute('data-hdr', engine.hdr);
 		if (typeof engine === 'string' || stopped) {
 			if (typeof engine !== 'string') engine.destroy();
 			return;
@@ -354,8 +366,8 @@ export function mount(figure: HTMLElement): Handle {
 			}
 			calm.ease(frame, dt);
 			frame.time = clock;
-			ambient(frame, clock);
 			const weather = weatherAt(clock, spell);
+			ambient(frame, clock, weather);
 			wade(frame, clock, weather.pool);
 			frame.weather = weather;
 			const env: Env = envAt(clock, weather);
@@ -421,6 +433,8 @@ export type StillOpts = {
 	noWalkers?: boolean;
 	/** Keep the firebox lit at this second whatever the hour (story.ts `holdFire`). */
 	fire?: boolean;
+	/** Show where the picture goes above white ('map'), or its look with the rest dimmed ('sim'): engine.ts `Engine.hdr`. */
+	hdr?: Hdr;
 	/** The side of an art pixel in the picture's pixels; the frame's own when left out. */
 	art?: number;
 	/** Draw the line round this thing, as when the pointer is over it. */
@@ -436,7 +450,7 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 	// (A still may ask for the mirror image even in the phone's frame: it is drawn once, so its cost is nothing.)
 	const model = buildModel(o.phone);
 	if (o.mirror) model.mirror = true;
-	const engine = await Engine.create(canvas, model);
+	const engine = await Engine.create(canvas, model, false, o.hdr ?? 'off');
 	if (typeof engine === 'string') return engine;
 	const name: FrameName = o.phone ? 'phone' : 'wide';
 	let rect = fullRect(o.width, o.height);
@@ -466,8 +480,8 @@ export async function still(canvas: HTMLCanvasElement, o: StillOpts): Promise<st
 	const weather = weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' });
 	const f = at(Math.round(t * FPS) / FPS, { ...REST, weather });
 	f.time = t;
-	ambient(f, t);
-	wade(f, t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }).pool);
+	ambient(f, t, weather);
+	wade(f, t, weather.pool);
 	if (o.noWalkers) {
 		// (The animator's bones: 1..11 and 26..47. The world's own are 24 and 25.)
 		for (let i = 1; i < f.bones.length; i++) if (i <= 11 || i >= 26) f.bones[i] = f.bones[i].map(() => 0) as typeof f.bones[number];
@@ -542,8 +556,9 @@ export async function burst(
 		}
 		calm.ease(f, 1 / o.fps);
 		f.time = t;
-		ambient(f, t);
-		wade(f, t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }).pool);
+		const weather = weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' });
+		ambient(f, t, weather);
+		wade(f, t, weather.pool);
 		// `pan`: the pointer goes to one corner of the picture, then the far one, then leaves, eased as the page eases
 		// it. `resize`: halfway, the canvas gets smaller, as when the window does (that one frame the picture is laid
 		// out anew: `resizedAt` names its pair, which is not a glide and not counted as one).
@@ -559,7 +574,7 @@ export async function burst(
 			resizedAt = moved.length;
 		}
 		if (o.drift || o.resize) view = viewFor(name, size[0], size[1], fullRect(size[0], size[1]), art, art, o.drift ? driftAt(since * o.drift, lean[0], lean[1]) : [0, 0]);
-		engine.render(view, f, envAt(t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' })), view.internal);
+		engine.render(view, f, envAt(t, weather), view.internal);
 		// The canvas holds the frame only until it is presented: copy it now.
 		c2.drawImage(gl, 0, 0);
 		const cur = new Uint32Array(c2.getImageData(0, 0, o.width, o.height).data.buffer);
@@ -638,9 +653,10 @@ export async function bench(canvas: HTMLCanvasElement, o: { phone: boolean; widt
 		const t0 = performance.now();
 		const t = STILL_TIME - 3 + i / 60;
 		const f = at(t, { ...REST, pointer: [0, 0.3, 0], push: 0.3 });
-		ambient(f, t);
-		wade(f, t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' }).pool);
-		engine.render(view, f, envAt(t, weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' })), view.internal);
+		const weather = weatherAt(t, { seed: 1, origin: 0, force: o.weather ?? 'clear' });
+		ambient(f, t, weather);
+		wade(f, t, weather.pool);
+		engine.render(view, f, envAt(t, weather), view.internal);
 		cpu.push(performance.now() - t0);
 		await engine.done();
 		await new Promise((r) => requestAnimationFrame(r));
