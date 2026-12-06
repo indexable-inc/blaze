@@ -6385,9 +6385,12 @@ mod tests {
 
     #[test]
     fn vectorize_iv_div_loops_16wide_uadalp_matches_evaluator() {
+        use blaze_own::Erased;
+
         use crate::{
-            egraph::{RegBudget, opt_optimize_fixpoint},
+            aegraph::{AegraphOpts, aegraph_optimize},
             eval::{self, Outcome, Val},
+            licm::hoist_loop_invariants,
         };
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
@@ -6418,7 +6421,10 @@ mod tests {
         b.ret(&[acc]);
         let func = b.finish_checked().unwrap();
 
-        let opt = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
+        let erased = Erased::new(TestHeap);
+        let ae1 = aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()).unwrap();
+        let (hoisted, _) = hoist_loop_invariants(ae1.func.view(), TestHeap).unwrap();
+        let opt = aegraph_optimize(hoisted.view(), AegraphOpts::new(true), erased.handle()).unwrap();
         let vec = vectorize_iv_div_loops(opt.func.view(), TestHeap).unwrap();
         assert_eq!(vec.stats.loops_vectorized, 1);
         let v = vec.func.view();
@@ -6440,7 +6446,9 @@ mod tests {
 
     #[test]
     fn auto_vectorizes_fma_dot_f32_4x_unrolled_and_verifies() {
-        use crate::egraph::{RegBudget, opt_optimize_fixpoint};
+        use blaze_own::Erased;
+
+        use crate::aegraph::{AegraphOpts, aegraph_optimize};
 
         // 1. Contracted `fadd(acc, fmul(a, b))` -> `Op::Fma` via egraph -> 4x-unrolled vector FMA reduction.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -6484,7 +6492,8 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_checked().unwrap();
 
-        let opt = opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
+        let erased = Erased::new(TestHeap);
+        let opt = aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()).unwrap();
         assert!(
             (0..opt.func.view().len()).any(|idx| opt.func.view().op(idx) == Op::Fma),
             "expected egraph to contract fadd(fmul) into Op::Fma"
@@ -6503,7 +6512,9 @@ mod tests {
 
     #[test]
     fn auto_vectorizes_fma_saxpy_f32_and_matmul_inner_loop_and_verifies() {
-        use crate::egraph::{RegBudget, opt_optimize_fixpoint};
+        use blaze_own::Erased;
+
+        use crate::aegraph::{AegraphOpts, aegraph_optimize};
 
         // 1. SAXPY: `y[i] = fma(alpha, x[i], y[i])` (in-place read-modify-write + invariant scalar).
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -6626,7 +6637,8 @@ mod tests {
         m.ret(&[]);
         let matmul = m.finish_checked().unwrap();
 
-        let mat_opt = opt_optimize_fixpoint(matmul.view(), RegBudget::AARCH64, 4, |_| 1, TestHeap).unwrap();
+        let erased = Erased::new(TestHeap);
+        let mat_opt = aegraph_optimize(matmul.view(), AegraphOpts::new(true), erased.handle()).unwrap();
         let mat_out = auto_vectorize_loops(mat_opt.func.view(), TestHeap).unwrap();
         verify(mat_out.func.view()).unwrap();
         assert_eq!(mat_out.stats.loops_vectorized, 1);

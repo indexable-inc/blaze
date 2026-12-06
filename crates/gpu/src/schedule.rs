@@ -7,9 +7,9 @@
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
 use crate::layout::{
-    AccessAxis, BankConfig, BankConflict, CuteLayout, Layout, LayoutAlgebraError,
-    LayoutConstraintKind, LayoutEdgeKind, LayoutGraph, LayoutInferError, LayoutNode,
-    LayoutSolution, SpaceKind, Swizzle, TvLayout, check_bank_conflicts, infer_tile_layouts,
+    BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind,
+    LayoutGraph, LayoutInferError, LayoutNode, LayoutSolution, SpaceKind, Swizzle, TvLayout,
+    infer_tile_layouts,
 };
 
 /// Hardware vendor family for a compute target.
@@ -220,28 +220,18 @@ impl VerifiedSchedule {
         self.total_threads
     }
 
-    /// Verified shared-memory layout for the `M × K` operand tile `A`.
+    /// Verified shared-memory CuTe layout for the `M × K` operand tile `A`.
     #[inline]
-    pub const fn tile_a_layout(&self) -> Layout {
-        Layout::row_major(self.schedule.tile_m, self.schedule.tile_k).with_swizzle(self.schedule.swizzle)
+    pub const fn tile_a_layout(&self) -> CuteLayout {
+        CuteLayout::row_major(self.schedule.tile_m, self.schedule.tile_k)
+            .with_swizzle(self.schedule.swizzle)
     }
 
-    /// Verified shared-memory layout for the K-major `N × K` operand tile `B`.
+    /// Verified shared-memory CuTe layout for the K-major `N × K` operand tile `B`.
     #[inline]
-    pub const fn tile_b_layout(&self) -> Layout {
-        Layout::row_major(self.schedule.tile_n, self.schedule.tile_k).with_swizzle(self.schedule.swizzle)
-    }
-
-    /// Hierarchical CuTe layout for the `M × K` operand tile `A`.
-    #[inline]
-    pub const fn tile_a_cute(&self) -> CuteLayout {
-        self.tile_a_layout().to_cute()
-    }
-
-    /// Hierarchical CuTe layout for the `N × K` operand tile `B`.
-    #[inline]
-    pub const fn tile_b_cute(&self) -> CuteLayout {
-        self.tile_b_layout().to_cute()
+    pub const fn tile_b_layout(&self) -> CuteLayout {
+        CuteLayout::row_major(self.schedule.tile_n, self.schedule.tile_k)
+            .with_swizzle(self.schedule.swizzle)
     }
 
     /// Computes a conflict-free 2D Thread-Value ([`TvLayout`]) partition of this schedule's
@@ -261,14 +251,14 @@ impl VerifiedSchedule {
             cols: self.schedule.tile_k,
             elem_bytes: self.schedule.elem_bytes,
             space: SpaceKind::Shared,
-            constraint: LayoutConstraintKind::Strict(self.tile_a_cute()),
+            constraint: LayoutConstraintKind::Strict(self.tile_a_layout()),
         })?;
         let node_b = graph.add_node(LayoutNode {
             rows: self.schedule.tile_n,
             cols: self.schedule.tile_k,
             elem_bytes: self.schedule.elem_bytes,
             space: SpaceKind::Shared,
-            constraint: LayoutConstraintKind::Strict(self.tile_b_cute()),
+            constraint: LayoutConstraintKind::Strict(self.tile_b_layout()),
         })?;
         let node_c = graph.add_node(LayoutNode {
             rows: self.schedule.tile_m,
@@ -378,18 +368,12 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
 
     if target.banks > 0 && (!s.swizzle.is_none() || required > 0) {
         let bank_cfg = target.bank_config();
-        let tile_a = Layout::row_major(s.tile_m, s.tile_k).with_swizzle(s.swizzle);
-        if let Err(conflict) = check_bank_conflicts(tile_a, s.elem_bytes, AccessAxis::Row, bank_cfg) {
+        let tile_a = CuteLayout::row_major(s.tile_m, s.tile_k).with_swizzle(s.swizzle);
+        if let Err(conflict) = tile_a.check_bank_conflicts(s.elem_bytes, bank_cfg) {
             return Err(ScheduleError::BankConflict(conflict));
         }
-        if let Err(conflict) = check_bank_conflicts(tile_a, s.elem_bytes, AccessAxis::Col, bank_cfg) {
-            return Err(ScheduleError::BankConflict(conflict));
-        }
-        let tile_b = Layout::row_major(s.tile_n, s.tile_k).with_swizzle(s.swizzle);
-        if let Err(conflict) = check_bank_conflicts(tile_b, s.elem_bytes, AccessAxis::Row, bank_cfg) {
-            return Err(ScheduleError::BankConflict(conflict));
-        }
-        if let Err(conflict) = check_bank_conflicts(tile_b, s.elem_bytes, AccessAxis::Col, bank_cfg) {
+        let tile_b = CuteLayout::row_major(s.tile_n, s.tile_k).with_swizzle(s.swizzle);
+        if let Err(conflict) = tile_b.check_bank_conflicts(s.elem_bytes, bank_cfg) {
             return Err(ScheduleError::BankConflict(conflict));
         }
     }
@@ -832,15 +816,11 @@ fn synthesize_ab_swizzle(
     if cfg.banks <= 1 || elem_bytes == 0 {
         return Some(Swizzle::NONE);
     }
-    let tile_a = Layout::row_major(tile_m, tile_k);
-    let tile_b = Layout::row_major(tile_n, tile_k);
+    let tile_a = CuteLayout::row_major(tile_m, tile_k);
+    let tile_b = CuteLayout::row_major(tile_n, tile_k);
     let is_clean = |sw: Swizzle| -> bool {
-        let la = tile_a.with_swizzle(sw);
-        let lb = tile_b.with_swizzle(sw);
-        check_bank_conflicts(la, elem_bytes, AccessAxis::Row, cfg).is_ok()
-            && check_bank_conflicts(la, elem_bytes, AccessAxis::Col, cfg).is_ok()
-            && check_bank_conflicts(lb, elem_bytes, AccessAxis::Row, cfg).is_ok()
-            && check_bank_conflicts(lb, elem_bytes, AccessAxis::Col, cfg).is_ok()
+        tile_a.with_swizzle(sw).check_bank_conflicts(elem_bytes, cfg).is_ok()
+            && tile_b.with_swizzle(sw).check_bank_conflicts(elem_bytes, cfg).is_ok()
     };
 
     if is_clean(Swizzle::NONE) {
@@ -1194,8 +1174,8 @@ pub fn bind_config(
         }
     }
 
-    let tile_a = verified.tile_a_cute();
-    let tile_b = verified.tile_b_cute();
+    let tile_a = verified.tile_a_layout();
+    let tile_b = verified.tile_b_layout();
     let tv = verified.tv_layout().map_err(|_| ScheduleError::UnalignedToWarp)?;
 
     Ok(BoundKernel {

@@ -3649,8 +3649,12 @@ mod tests {
             let sum = b.binary(Op::Add, Flags::NONE, p[0], z);
             b.ret(&[sum]);
         });
-        let add_zero_opt = crate::simplify::aegraph_optimize(add_zero_before.view(), TestHeap)
-            .expect("aegraph_optimize must succeed on x + 0");
+        let add_zero_opt = crate::simplify::aegraph_optimize(
+            add_zero_before.view(),
+            crate::simplify::AegraphOpts::new(true),
+            alloc,
+        )
+        .expect("aegraph_optimize must succeed on x + 0");
         let v3 = validate_pass_bv_lrat(
             "aegraph_add_zero_i64",
             add_zero_before.view(),
@@ -3665,8 +3669,12 @@ mod tests {
             let r = b.binary(Op::Xor, Flags::NONE, p[0], p[0]);
             b.ret(&[r]);
         });
-        let xor_self_opt = crate::simplify::aegraph_optimize(xor_self_before.view(), TestHeap)
-            .expect("aegraph_optimize must succeed on x ^ x");
+        let xor_self_opt = crate::simplify::aegraph_optimize(
+            xor_self_before.view(),
+            crate::simplify::AegraphOpts::new(true),
+            alloc,
+        )
+        .expect("aegraph_optimize must succeed on x ^ x");
         let v4 = validate_pass_bv_lrat(
             "aegraph_xor_self_i64",
             xor_self_before.view(),

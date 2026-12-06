@@ -135,7 +135,7 @@ pub const DEFAULT_MAX_STATIC_ITERS: u64 = 1_048_576;
 pub const DEFAULT_GPU_LOOP_FUEL: u32 = 65_536;
 
 /// Typed error returned when [`verify_module`] rejects an [`HlirModule`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HlirVerifyError {
     /// Module contains zero functions.
     EmptyModule,
@@ -226,6 +226,13 @@ impl HlirVerifyError {
                 "HLIR combined dataflow + EventArray graph has an async deadlock cycle"
             }
         }
+    }
+}
+
+impl core::fmt::Display for HlirVerifyError {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
     }
 }
 
@@ -1735,7 +1742,7 @@ impl Default for GpuSafetyPolicy {
 }
 
 /// Deterministic BLAKE3-digested GPU safety certificate for one HLIR function.
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct HlirGpuSafetyCert {
     pub digest: [u8; 32],
     pub uniform_barriers: u32,

@@ -22,8 +22,6 @@ pub struct FastKeyIn {
     pub tier: TierName,
     /// The producer's code identity (D87).
     pub producer: [u8; 32],
-    /// The template table's digest (`TableHead::digest`); zero for the Reference tier.
-    pub table: [u8; 32],
 }
 
 /// The inputs of an Optimized record's key: a fast key's, and the pipeline and the offer set.

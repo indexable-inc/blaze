@@ -21,11 +21,11 @@
 //!   write-once Destination-Passing Style ([`DpsOut`]), dispatch verification ([`Grid`],
 //!   [`LaunchProof`], [`check_launch`]), and phased workgroup shared memory ([`SharedMem`],
 //!   [`SharedWrite`] → `.barrier()` → [`SharedRead`]).
-//! - [`mod@layout`]: CuTe-style 2D and hierarchical N-D tile layouts ([`Layout`], [`CuteLayout`],
+//! - [`mod@layout`]: unified CuTe-style 2D and hierarchical N-D tile layouts ([`CuteLayout`],
 //!   [`TvLayout`], [`Swizzle`]), TileLang 3-stage layout inference ([`infer_tile_layouts`]),
 //!   sealed address-space markers ([`Global`], [`Shared`], [`TensorMem`], [`Reg`]), static
-//!   bank-conflict proofs ([`check_bank_conflicts`] → [`ConflictFreeProof`]), typed [`TileView`]s,
-//!   and linear async DMA tokens ([`AsyncCopyToken`] → `.wait()` → `TileView<Shared>`).
+//!   bank-conflict proofs ([`CuteLayout::check_bank_conflicts`] → [`ConflictFreeProof`]), typed
+//!   [`TileView`]s, and linear async DMA tokens ([`AsyncCopyToken`] → `.wait()` → `TileView<Shared>`).
 //! - [`schedule`]: multi-vendor accelerator capability models ([`TargetModel`]), declarative
 //!   [`Schedule`] IR, static verification ([`verify_schedule`] → [`VerifiedSchedule`]), Exo 2
 //!   schedule rewrites ([`LoopNest`], [`LoopCursor`]), Helion late config binding ([`LateConfig`],
@@ -113,10 +113,10 @@ pub use entry::{
 pub use gpu_macros::{Pod, ShaderStruct, Varyings, fragment, helper, kernel, vertex};
 pub use layout::{
     AccessAxis, AsyncCopyToken, BankConfig, BankConflict, ConflictFreeProof, CuteLayout, Global,
-    Layout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdge, LayoutEdgeKind, LayoutGraph,
+    LayoutAlgebraError, LayoutConstraintKind, LayoutEdge, LayoutEdgeKind, LayoutGraph,
     LayoutInferError, LayoutNode, LayoutSolution, MAX_EDGES, MAX_MODES, MAX_NODES, MemorySpace,
-    Mode, Reg, Shared, SpaceKind, Swizzle, TensorMem, TileView, TvLayout, check_bank_conflicts,
-    infer_tile_layouts, make_tv_layout, start_async_copy,
+    Mode, Reg, Shared, SpaceKind, Swizzle, TensorMem, TileView, TvLayout, infer_tile_layouts,
+    make_tv_layout, start_async_copy,
 };
 pub use mat::{Mat2, Mat3, Mat4};
 pub use ray::{Candidate, Hit, HostTlas, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle};
@@ -144,7 +144,7 @@ pub mod prelude {
     };
     pub use crate::intrinsic::{discard, dpdx, dpdy, fwidth};
     pub use crate::layout::{
-        AccessAxis, AsyncCopyToken, BankConfig, CuteLayout, Global, Layout, LayoutConstraintKind,
+        AccessAxis, AsyncCopyToken, BankConfig, CuteLayout, Global, LayoutConstraintKind,
         LayoutEdgeKind, LayoutGraph, LayoutNode, MemorySpace, Mode, Reg, Shared, SpaceKind,
         Swizzle, TensorMem, TileView, TvLayout, infer_tile_layouts,
     };

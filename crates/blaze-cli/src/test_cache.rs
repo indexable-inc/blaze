@@ -1108,8 +1108,7 @@ fn hash_builder(h: &mut Hasher, builder: &Builder) {
     let tier: u8 = match builder.tier {
         TierName::Reference => 0,
         TierName::Fast => 1,
-        TierName::Optimized => 2,
-        TierName::Optimizer => 3,
+        TierName::Optimizer => 2,
     };
     h.part(triple(builder.isa).as_bytes())
         .part(&[u8::from(builder.isa.lse), tier, u8::from(builder.settings.overflow_checks.on()), u8::from(builder.settings.debug_assertions), panic])
