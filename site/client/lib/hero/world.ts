@@ -706,9 +706,65 @@ function cabinets(mb: Mesh, r: Rng) {
 	for (let k = 0; k < 9; k++) mb.rod([x1 + 0.06, FLOOR + 0.25 + k * 0.26, za + 0.15], [x1 + 0.06, FLOOR + 0.25 + k * 0.26, zb - 0.1], 0.02, 0.02, 4, { col: C.rust, thin: true });
 }
 
-/** The terminal on its crate: a deep beige box with a rounded screen, a keyboard on a lead, a mug. */
+/** Cross sections of the monitor casting, from the rubber glass seal back to the neck of the tube. */
+function monitor(mb: Mesh, salvaged: boolean) {
+	const section = (cx: number, cy: number, w: number, h: number, cut: number, z: number): V3[] => [
+		[cx - w + cut, cy - h, z], [cx + w - cut, cy - h, z], [cx + w, cy - h + cut, z], [cx + w, cy + h - cut, z],
+		[cx + w - cut, cy + h, z], [cx - w + cut, cy + h, z], [cx - w, cy + h - cut, z], [cx - w, cy - h + cut, z],
+	];
+	const housing = salvaged ? C.rope : C.beige;
+	const lip = salvaged ? C.beigeDark : C.beigePale;
+	const screen = section(-0.027, 0.428, 0.247, 0.197, 0.02, 0.113);
+	let prev = screen;
+	mb.group(() => {
+		const band = (ring: V3[], col: V3) => {
+			mb.with({ col }, () => {
+				for (let i = 0; i < ring.length; i++) {
+					const j = (i + 1) % ring.length;
+					mb.quad(prev[i], ring[i], ring[j], prev[j]);
+				}
+			});
+			prev = ring;
+		};
+		band(section(-0.027, 0.428, 0.27, 0.22, 0.034, 0.137), C.sumi);
+		band(section(-0.027, 0.428, 0.283, 0.238, 0.04, 0.15), housing);
+		band(section(0, 0.404, 0.342, 0.277, 0.049, 0.15), lip);
+		band(section(0, 0.404, 0.36, 0.295, 0.055, 0.119), lip);
+		band(section(0, 0.404, 0.36, 0.295, 0.055, 0.044), housing);
+		band(section(0, 0.402, 0.334, 0.27, 0.047, 0.036), C.woodDark);
+		band(section(0, 0.402, 0.334, 0.27, 0.047, -0.164), housing);
+		band(section(0, 0.37, 0.246, 0.194, 0.042, -0.382), housing);
+		mb.with({ col: salvaged ? C.ironDark : C.beigeDark }, () => {
+			for (let i = 1; i < prev.length - 1; i++) mb.tri(prev[0], prev[i + 1], prev[i]);
+		});
+	});
+	// The bezel masks the four corners of the glass. Keep the live phosphor on its original UVs.
+	mb.with({ col: salvaged ? hex('#1b3a34') : C.sumi, mat: salvaged ? MAT.glass : MAT.screen, param: salvaged ? GLASS.husk : 0, noline: true }, () =>
+		mb.quad([-0.28, 0.226, 0.112], [0.226, 0.226, 0.112], [0.226, 0.63, 0.112], [-0.28, 0.63, 0.112], [0, 1, 1, 1, 1, 0, 0, 0]));
+	// Stamped louvers on the broad side of the shell. The stripped set has an empty bay and two card edges.
+	mb.box([0.334, 0.444, -0.067], [0.004, 0.238, 0.15], { col: salvaged ? C.sumi : C.beigeDark, noline: true });
+	for (let i = 0; i < (salvaged ? 2 : 4); i++) {
+		mb.at(chain(translate(0.339, 0.359 + i * 0.056, -0.067), rotZ(-0.25)), () =>
+			mb.box([0, 0, 0], [0.015, 0.023, 0.14], { col: salvaged ? C.rust : lip, noline: true }));
+	}
+	if (!salvaged) {
+		mb.box([0.15, 0.166, 0.153], [0.135, 0.03, 0.016], { col: C.ironDark, noline: true });
+		mb.box([0.191, 0.166, 0.164], [0.037, 0.019, 0.011], { col: C.verm, noline: true });
+	}
+}
+
+/** The terminal on its packing crate, with a separate keyboard, a mug and cards. */
 function terminal(mb: Mesh, r: Rng) {
 	crate(mb, r, DESK_CRATE.x, DESK_CRATE.z, DESK_CRATE.w, DESK_CRATE.h, DESK_CRATE.d, DESK_CRATE.yaw);
+	// A shallow parts drawer let into the end of the keeper's crate. Its folded pull sits inside the corner stiles.
+	mb.at(chain(translate(DESK_CRATE.x, DESK[1] + 0.192, DESK_CRATE.z), rotY(DESK_CRATE.yaw), translate(DESK_CRATE.w / 2 - 0.041, 0, 0)), () => {
+		mb.box([0, 0, 0], [0.012, 0.197, 0.56], { col: C.woodDark, thin: true });
+		mb.box([0.01, 0, 0], [0.018, 0.169, 0.526], { col: C.rope, mat: MAT.iron, param: 50, thin: true });
+		mb.box([0.025, 0.018, 0], [0.014, 0.057, 0.158], { col: C.sumi, noline: true });
+		mb.at(chain(translate(0.03, 0.039, 0), rotZ(-0.4)), () =>
+			mb.box([0, 0, 0], [0.021, 0.042, 0.183], { col: C.beigeDark, thin: true }));
+		for (const side of [-1, 1]) mb.box([0.022, 0.05, side * 0.23], [0.009, 0.019, 0.019], { col: C.ironDark, noline: true });
+	});
 	const top = DESK[1] + 0.4;
 	// In the desk's own frame (`onDesk`): the screen faces +z, the keyboard lies before it.
 	mb.at(chain(translate(DESK[0], 0, DESK[2]), rotY(DESK_YAW)), () => {
@@ -716,21 +772,25 @@ function terminal(mb: Mesh, r: Rng) {
 		const z = 0;
 		// (The box, its screen and the keyboard are what the pointer presses: WHO.terminal; not the mug or the cards.)
 		mb.with({ who: WHO.terminal }, () => {
-			mb.group(() => {
-				mb.box([x, top + 0.06, z - 0.12], [0.6, 0.12, 0.5], { col: C.beigeDark });
-				mb.box([x, top + 0.4, z - 0.14], [0.7, 0.58, 0.48], { col: C.beige, top: [0.94, 0.8] });
-			});
-			mb.box([x, top + 0.4, z + 0.085], [0.72, 0.6, 0.04], { col: C.beigePale });
-			mb.box([x - 0.03, top + 0.43, z + 0.105], [0.56, 0.46, 0.012], { col: C.sumi, noline: true });
-			const s: V3 = [x - 0.03, top + 0.43, z + 0.113];
-			mb.with({ mat: MAT.screen, noline: true, col: C.sumi }, () => mb.quad([s[0] - 0.25, s[1] - 0.2, s[2]], [s[0] + 0.25, s[1] - 0.2, s[2]], [s[0] + 0.25, s[1] + 0.2, s[2]], [s[0] - 0.25, s[1] + 0.2, s[2]], [0, 1, 1, 1, 1, 0, 0, 0]));
-			mb.box([x + 0.3, top + 0.2, z + 0.107], [0.05, 0.05, 0.012], { col: C.verm, noline: true });
-			mb.box([x + 0.3, top + 0.3, z + 0.107], [0.05, 0.02, 0.012], { col: C.sumi, noline: true });
-			for (let k = 0; k < 5; k++) mb.box([x, top + 0.72, z - 0.3 + k * 0.08], [0.5, 0.012, 0.04], { col: C.beigeDark, noline: true });
+			mb.box([0, top + 0.046, -0.106], [0.55, 0.092, 0.426], { col: C.beigeDark, top: [0.9, 0.86] });
+			mb.box([0, top + 0.113, -0.105], [0.39, 0.06, 0.28], { col: C.ironDark, thin: true });
+			mb.at(translate(0, top, 0), () => monitor(mb, false));
 			// The keyboard, squarely before the screen: a wedge with rows of keys, its lead into the terminal's front.
 			mb.at(translate(0, top, 0.33), () => {
-				mb.box([0, 0.035, 0], [0.62, 0.07, 0.24], { col: C.beigePale, top: [1, 0.9] });
-				for (let row = 0; row < 3; row++) for (let k = 0; k < 9; k++) mb.box([-0.26 + k * 0.065, 0.08, -0.07 + row * 0.065], [0.048, 0.03, 0.048], { col: row === 2 && k > 6 ? C.verm : C.cream, noline: true });
+				mb.box([0, 0.023, 0], [0.606, 0.045, 0.23], { col: C.beigeDark });
+				mb.at(chain(translate(0, 0.05, 0), rotX(0.12)), () => {
+					mb.box([0, 0, 0], [0.62, 0.034, 0.24], { col: C.beige, top: [0.97, 0.93], thin: true });
+					mb.box([0, 0.018, 0], [0.568, 0.006, 0.176], { col: C.ironDark, noline: true });
+					const cap = (x: number, z: number, w: number, col: V3) =>
+						mb.box([x, 0.031, z], [w, 0.025, 0.047], { col, top: [0.9, 0.88], noline: true });
+					for (let row = 0; row < 2; row++) {
+						for (let k = 0; k < 7; k++) cap(-0.248 + k * 0.064 + row * 0.011, -0.058 + row * 0.058, 0.055, C.cream);
+						cap(0.223, -0.058 + row * 0.058, 0.098, row ? C.verm : C.beigeDark);
+					}
+					cap(-0.225, 0.058, 0.084, C.beigePale);
+					cap(-0.016, 0.058, 0.308, C.cream);
+					cap(0.211, 0.058, 0.122, C.beigePale);
+				});
 				mb.tube([[-0.2, 0.04, -0.12], [-0.25, 0.016, -0.155], [-0.2, 0.05, -0.2]], 0.014, 4, { col: C.sumi, noline: true });
 			});
 		});
@@ -742,12 +802,49 @@ function terminal(mb: Mesh, r: Rng) {
 
 function crate(mb: Mesh, r: Rng, x: number, z: number, w: number, h: number, d: number, yaw: number, y0 = FLOOR) {
 	mb.at(chain(translate(x, y0, z), rotY(yaw)), () => {
+		const n = Math.max(2, Math.round(h / 0.14));
+		const rise = (h - 0.035) / n;
+		const lid = lerp3(C.wood, C.beigeDark, 0.42);
 		mb.group(() => {
-			const n = Math.max(2, Math.round(h / 0.14));
-			for (let k = 0; k < n; k++) mb.box([0, (k + 0.5) * (h / n), 0], [w - 0.03, h / n - 0.012, d - 0.03], { col: lerp3(C.wood, C.woodDark, r() * 0.7), mat: MAT.wood });
+			for (let k = 0; k < n; k++) {
+				const timber = { col: lerp3(C.wood, C.woodDark, r() * 0.7), mat: MAT.wood };
+				const y = (k + 0.5) * rise;
+				if (k < n - 1) {
+					mb.box([0, y, 0], [w - 0.09, rise - 0.01, d - 0.09], timber);
+				} else {
+					// The end plank is cut away below the lid for a hand. Leave real depth behind the opening.
+					const grip = d * 0.37;
+					const end = (d - 0.09 - grip) / 2;
+					for (const side of [-1, 1]) mb.box([0, y, side * (grip + end) / 2], [w - 0.09, rise - 0.01, end], timber);
+					mb.box([0, y + rise * 0.30, 0], [w - 0.09, rise * 0.33, grip], timber);
+					mb.box([0, y - rise * 0.08, 0], [w - 0.19, rise * 0.8, grip], { col: C.woodDark, mat: MAT.wood });
+				}
+			}
 		});
-		for (const sx of [-1, 1]) for (const sz of [-1, 1]) mb.box([sx * (w / 2 - 0.035), h / 2, sz * (d / 2 - 0.035)], [0.08, h + 0.02, 0.08], { col: C.woodDark, mat: MAT.wood, thin: true });
-		mb.box([0, h + 0.012, 0], [w, 0.03, d], { col: lerp3(C.wood, hex('#b08a58'), 0.5), mat: MAT.wood, thin: true });
+		const foot = y0 > FLOOR ? 0.025 : 0;
+		for (const sx of [-1, 1]) for (const sz of [-1, 1])
+			mb.box([sx * (w / 2 - 0.044), (h * 0.96 - foot) / 2, sz * (d / 2 - 0.045)], [0.088, h * 0.96 + foot, 0.09], { col: C.woodDark, mat: MAT.wood, thin: true });
+		// A flush diagonal plank fits between the stiles, with vertical saw cuts at both ends.
+		if (y0 === FLOOR) {
+			const span = w - 2 * 0.088, low = 0.012, high = h - 0.04;
+			const boardHeight = 0.103, thickness = 0.032, midY = (low + high) / 2;
+			const matrix = translate(0, midY, d / 2 - 0.045 + thickness / 2);
+			matrix[1] = (high - low - boardHeight) / span;
+			mb.at(matrix, () => {
+				mb.box([0, 0, 0], [span, boardHeight, thickness], { col: C.woodDark, mat: MAT.wood });
+				for (const s of [-1, 1]) mb.box([s * (span / 2 - 0.045), 0, thickness / 2 + 0.002], [0.029, 0.029, 0.004], { col: C.ironDark, noline: true });
+			});
+		}
+		for (let i = 0; i < 3; i++)
+			mb.box([0, h - 0.015, (i - 1) * d / 3], [w - 0.012, 0.04, d / 3 - 0.008], { col: i === 1 ? C.wood : lid, mat: MAT.wood, thin: true });
+		for (const s of [-1, 1]) {
+			const x = s * (w / 2 - 0.09);
+			const strap = { col: C.ironDark, mat: MAT.iron, param: 92, thin: true };
+			mb.group(() => {
+				mb.box([x, h + 0.009, 0], [0.051, 0.009, d], strap);
+				mb.box([x, h - 0.027, d / 2], [0.051, 0.08, 0.012], strap);
+			});
+		}
 	});
 }
 
@@ -778,31 +875,61 @@ function props(mb: Mesh, r: Rng) {
 	PLACES.perches = [{ at: add(wire[7], [0, 0.012, 0]), yaw: 0.9 }, { at: [0.5, 2.45 + 1.03, -0.92], yaw: -0.4 }];
 	// Crates by the post, one open, straw in it; a drum; a coil of cable.
 	for (const c of CRATES) crate(mb, r, c.x, c.z, c.w, c.h, c.d, c.yaw, FLOOR + c.up);
-	const drum = (x: number, z: number, col: V3, tilt = 0) =>
-		mb.at(chain(translate(x, heightAt(x, z) + 0.02, z), rotZ(tilt)), () => {
-			mb.lathe([[0.3, 0], [0.31, 0.02], [0.31, 0.3], [0.325, 0.32], [0.31, 0.34], [0.31, 0.6], [0.325, 0.62], [0.31, 0.64], [0.31, 0.9], [0.28, 0.92], [0, 0.9]], 12, { col, mat: MAT.iron, param: 180 });
+	for (const { x, z, col, tilt } of DRUMS) {
+		const paint = hex(col);
+		const steel = { col: lerp3(paint, C.ironDark, 0.67), mat: MAT.iron, param: 90 };
+		// The horizontal drum beds into the verge on its rolling hoops.
+		mb.at(chain(translate(x, heightAt(x, z) + (tilt > 1 ? 0.245 : 0.02), z), rotZ(tilt)), () => {
+			mb.lathe([[0.297, 0.015], [0.294, 0.12], [0.307, 0.25], [0.307, 0.68], [0.294, 0.81], [0.297, 0.9]], 12, { col: paint, mat: MAT.iron, param: 168 });
+			for (const y of [0.26, 0.65])
+				mb.lathe([[0.305, y - 0.035], [0.325, y - 0.014], [0.325, y + 0.012], [0.305, y + 0.033]], 12, { ...steel, thin: true });
+			for (const top of [false, true]) {
+				mb.at(chain(translate(0, top ? 0.888 : 0.025, 0), rotX(top ? 0 : Math.PI)), () => {
+					mb.lathe([[0.295, -0.02], [0.31, 0], [0.31, 0.027], [0.286, 0.029], [0.272, 0.006]], 12, steel);
+					mb.lathe([[0.272, 0.006], [0.238, 0.006], [0.213, -0.009], [0, -0.009]], 12, { col: lerp3(paint, C.beigeDark, 0.42), thin: true });
+					if (top) {
+						for (const [bx, bz, rad] of [[0.115, 0.09, 0.055], [-0.12, -0.09, 0.034]]) {
+							mb.at(translate(bx, 0, bz), () =>
+								mb.lathe([[rad, -0.009], [rad, 0.015], [rad * 0.75, 0.022]], 6, { col: C.brass, caps: true, thin: true }));
+						}
+						mb.box([0.115, 0.023, 0.09], [0.049, 0.005, 0.009], { col: C.woodDark, noline: true });
+					}
+				});
+			}
 		});
-	for (const d of DRUMS) drum(d.x, d.z, hex(d.col), d.tilt);
+	}
 	// The camp stove, and the kettle on it.
 	mb.at(translate(STOVE[0], STOVE[1], STOVE[2]), () => {
 		for (let k = 0; k < 3; k++) {
 			const a = (k / 3) * TAU + 0.4;
-			mb.rod([Math.cos(a) * 0.2, 0, Math.sin(a) * 0.2], [Math.cos(a) * 0.12, 0.28, Math.sin(a) * 0.12], 0.016, 0.016, 4, { col: C.ironDark, thin: true });
+			const dx = Math.cos(a), dz = Math.sin(a);
+			mb.tube([[dx * 0.20, 0.009, dz * 0.20], [dx * 0.16, 0.027, dz * 0.16], [dx * 0.112, 0.27, dz * 0.112], [dx * 0.137, 0.325, dz * 0.137]], 0.015, 5, { col: C.ironDark, thin: true });
 		}
 		mb.lathe([[0.14, 0.2], [0.16, 0.28], [0.1, 0.3]], 10, { col: hex('#4f7fa3'), thin: true });
 		mb.lathe([[0, 0.29], [0.1, 0.29]], 8, { col: C.ember, mat: MAT.glow, param: 10, noline: true, caps: false });
-		mb.group(() => {
-			mb.lathe([[0.13, 0.32], [0.17, 0.36], [0.17, 0.5], [0.1, 0.56]], 10, { col: C.ironPale });
-			mb.tube([[0.14, 0.42, 0], [0.22, 0.47, 0], [0.24, 0.54, 0]], 0.025, 5, { col: C.ironPale });
+		mb.lathe([[0.112, 0.321], [0.151, 0.332], [0.17, 0.365]], 12, { col: C.ironDark, thin: true });
+		mb.lathe([[0.17, 0.365], [0.184, 0.404], [0.174, 0.474], [0.139, 0.519], [0.102, 0.546], [0.105, 0.559]], 12, { col: C.beigePale });
+		// A pressed spout, broad at its soldered root, flares around a dark open mouth at the steam source.
+		const mouth: V3 = [0.229, 0.603, -0.035];
+		mb.tube([[0.13, 0.436, 0.035], [0.181, 0.462, 0.027], [0.196, 0.518, 0.012], [0.206, 0.57, -0.014], mouth],
+			(t) => t < 0.75 ? lerp(0.062, 0.025, t / 0.75) : lerp(0.025, 0.036, (t - 0.75) * 4), 8, { col: C.beige });
+		mb.rod([0.222, 0.593, -0.029], [0.225, 0.597, -0.031], 0.029, 0.028, 8, { col: C.sumi, noline: true });
+		// The bail swings on two iron lugs. Its bent wire clears the lid and carries a separate wood grip.
+		mb.at(rotY(0.21), () => {
+			for (const side of [-1, 1]) {
+				mb.rod([side * 0.147, 0.48, 0], [side * 0.173, 0.48, 0], 0.035, 0.032, 8, { col: C.ironDark });
+				mb.tube([[side * 0.17, 0.48, 0], [side * 0.183, 0.566, 0.015], [side * 0.16, 0.638, 0.033], [side * 0.084, 0.692, 0.046]], 0.012, 5, { col: C.ironDark });
+			}
+			mb.rod([-0.091, 0.692, 0.046], [0.091, 0.692, 0.046], 0.022, 0.022, 8, { col: C.woodDark });
 		});
-		mb.tube([[-0.1, 0.55, 0], [-0.08, 0.68, 0], [0.08, 0.68, 0], [0.1, 0.55, 0]], 0.014, 4, { col: C.sumi, noline: true });
-		mb.with({ bone: BONE.lid }, () => mb.lathe([[0.1, 0.56], [0.07, 0.59], [0.02, 0.6], [0.02, 0.63], [0, 0.63]], 8, { col: C.ironDark, thin: true }));
+		mb.with({ bone: BONE.lid }, () => {
+			mb.lathe([[0.1, 0.553], [0.113, 0.558], [0.11, 0.569], [0.082, 0.576], [0.047, 0.587], [0.018, 0.589]], 12, { col: C.ironPale, thin: true });
+			mb.lathe([[0.016, 0.585], [0.016, 0.602], [0.03, 0.607], [0.029, 0.625]], 8, { col: C.woodDark, caps: true });
+		});
 	});
 	// A dead terminal, tipped over in the ferns on the quiet side, and a cabinet half sunk.
 	mb.at(chain(translate(HUSKS.terminal[0], heightAt(HUSKS.terminal[0], HUSKS.terminal[1]) + 0.2, HUSKS.terminal[1]), rotY(0.5), rotZ(0.28)), () => {
-		mb.box([0, 0.2, 0], [0.7, 0.56, 0.5], { col: C.beigeDark, top: [0.94, 0.8] });
-		mb.box([0, 0.2, 0.26], [0.72, 0.58, 0.04], { col: C.beige });
-		mb.box([0, 0.22, 0.285], [0.52, 0.42, 0.012], { col: hex('#1b3a34'), mat: MAT.glass, param: GLASS.husk, noline: true });
+		mb.at(translate(0, -0.204, 0.136), () => monitor(mb, true));
 	});
 	mb.at(chain(translate(HUSKS.cabinet[0], heightAt(HUSKS.cabinet[0], HUSKS.cabinet[1]) - 0.75, HUSKS.cabinet[1]), rotZ(-0.3), rotX(0.16)), () => {
 		mb.box([0, 0.8, 0], [0.9, 1.6, 0.7], { col: hex('#7d6e58'), mat: MAT.iron, param: 40 });
