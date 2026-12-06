@@ -91,10 +91,105 @@ jobs:
           # 3. Docs & frozen Python allowlist (`docs check` enforces zero new `.py` files)
           start_check "docs_check" "docs & python allowlist" "$BLAZE_SCRIPTS/docs" check
 
+          # 4. Scaffolding inertia audit (Subtraction-First / Single-Runner Cross-Compile guard)
+          scaffolding_log="$out_dir/scaffolding_audit.log"
+          scaffolding_summary_file="$out_dir/scaffolding_audit.summary"
+          scaffolding_rc_file="$out_dir/scaffolding_audit.rc"
+          (
+            set -euo pipefail
+            issues=0
+            summary_parts=()
+
+            # 4a. Slow OS-specific GitHub runners (`runs-on:` matching `macos-` or `windows-`, excluding comments)
+            slow_runners=$(grep -rnE '^[[:space:]]*runs-on:.*(macos-|windows-)' .github/workflows/*.yaml 2>/dev/null || true)
+            if [ -n "$slow_runners" ]; then
+              slow_count=$(printf '%s\n' "$slow_runners" | wc -l | tr -d ' ')
+              printf '[slow-os-runners] %s slow OS runner(s) in .github/workflows/*.yaml (prefer --target + Sysroot::Pinned on ix-cpu-32):\n%s\n\n' "$slow_count" "$slow_runners"
+              summary_parts+=("${slow_count} slow OS runner(s)")
+              issues=$((issues + 1))
+            fi
+
+            # 4b. External task/build wrappers (`justfile`, `Makefile`, `Makefile.*`) outside vendored trees
+            wrappers=$(find . -maxdepth 4 -not -path './.git/*' -not -path './target/*' -not -path './vendor/*' -not -path './library/vendor/*' \( -iname 'justfile' -o -name 'Makefile' -o -name 'Makefile.*' \) 2>/dev/null | sort || true)
+            if [ -n "$wrappers" ]; then
+              wrap_count=$(printf '%s\n' "$wrappers" | wc -l | tr -d ' ')
+              printf '[external-wrappers] %s external task/build wrapper(s) found (prefer native blaze commands):\n%s\n\n' "$wrap_count" "$wrappers"
+              summary_parts+=("${wrap_count} external wrapper(s)")
+              issues=$((issues + 1))
+            fi
+
+            # 4c. Runtime CLI flag probes (`--help.*grep`) in `.github/`
+            help_probes=$(grep -rnE -- '--help.*grep' .github/ 2>/dev/null | grep -v 'dedup-audit\.yaml:' || true)
+            if [ -n "$help_probes" ]; then
+              probe_count=$(printf '%s\n' "$help_probes" | wc -l | tr -d ' ')
+              printf '[cli-flag-probes] %s runtime --help | grep probe(s) in .github/:\n%s\n\n' "$probe_count" "$help_probes"
+              summary_parts+=("${probe_count} --help probe(s)")
+              issues=$((issues + 1))
+            fi
+
+            # 4d. Unconditional `actions/cache` usage on `self-hosted` jobs (handles `if:` before or after `uses:`)
+            uncond_cache=$(awk '
+              function flush_step() {
+                if (in_self_hosted && step_has_cache && !step_guards_self_hosted) {
+                  printf "%s:%d:%s\n", step_file, step_line, step_uses
+                }
+                step_has_cache = 0
+                step_guards_self_hosted = 0
+                step_file = ""
+                step_line = 0
+                step_uses = ""
+              }
+              FNR == 1 { flush_step(); in_self_hosted = 0 }
+              /^[[:space:]]*#/ { next }
+              /^[[:space:]]*runs-on:/ { flush_step(); in_self_hosted = ($0 ~ /self-hosted/); next }
+              /^[[:space:]]*-[[:space:]]+/ { flush_step() }
+              /^[[:space:]]*(if:|-[[:space:]]+if:)/ {
+                if ($0 ~ /runner\.environment[[:space:]]*!=[[:space:]]*'\''self-hosted'\''/) {
+                  step_guards_self_hosted = 1
+                }
+              }
+              /uses:[[:space:]]*actions\/cache/ {
+                step_has_cache = 1
+                step_file = FILENAME
+                step_line = FNR
+                step_uses = $0
+              }
+              END { flush_step() }
+            ' .github/workflows/*.yaml 2>/dev/null || true)
+            if [ -n "$uncond_cache" ]; then
+              cache_count=$(printf '%s\n' "$uncond_cache" | wc -l | tr -d ' ')
+              printf '[unconditional-actions-cache] %s actions/cache step(s) on self-hosted jobs without runner.environment != '\''self-hosted'\'':\n%s\n\n' "$cache_count" "$uncond_cache"
+              summary_parts+=("${cache_count} unguarded self-hosted actions/cache")
+              issues=$((issues + 1))
+            fi
+
+            # 4e. Active `tools/switches.txt` dual-pipeline count (tracks burn-down toward 0)
+            switches_active=$(grep -cvE '^[[:space:]]*(#|$)' tools/switches.txt 2>/dev/null || true)
+            switches_active="${switches_active:-0}"
+            printf '[dual-pipelines] active tools/switches.txt rows: %s (target: 0)\n' "$switches_active"
+            if [ "$switches_active" -gt 0 ]; then
+              summary_parts+=("${switches_active} active dual-pipeline switch(es)")
+              issues=$((issues + 1))
+            fi
+
+            if [ "$issues" -gt 0 ]; then
+              joined="${summary_parts[0]}"
+              for part in "${summary_parts[@]:1}"; do
+                joined="${joined}, ${part}"
+              done
+              printf '%s\n' "$joined" > "$scaffolding_summary_file"
+              printf '1\n' > "$scaffolding_rc_file"
+            else
+              printf '0\n' > "$scaffolding_rc_file"
+            fi
+          ) >"$scaffolding_log" 2>&1 &
+          scaffolding_pid=$!
+
           for pid in "${check_pids[@]}"; do
             wait "$pid" || true
           done
           wait "$dups_summary_pid" || true
+          wait "$scaffolding_pid" || true
 
           emit_check() {
             local idx="$1"
@@ -130,6 +225,19 @@ jobs:
           for idx in 2 3 4 5 6; do
             emit_check "$idx"
           done
+
+          if [ "$(cat "$scaffolding_rc_file" 2>/dev/null || echo 1)" -ne 0 ]; then
+            findings=$((findings + 1))
+            scaffolding_summary=$(cat "$scaffolding_summary_file" 2>/dev/null | tr '|' '/' || echo "see details")
+            printf '| `scaffolding-audit` | FAIL | %s |\n' "$scaffolding_summary" >> "$table"
+            {
+              printf '<details>\n<summary><code>scaffolding-audit</code> (%s)</summary>\n\n```text\n' "$scaffolding_summary"
+              cat "$scaffolding_log"
+              printf '\n```\n</details>\n\n'
+            } >> "$details"
+          else
+            printf '| `scaffolding-audit` | PASS | 0 slow OS runners, 0 wrappers, 0 --help probes, 0 unguarded self-hosted caches, 0 dual-pipeline switches |\n' >> "$table"
+          fi
 
           # 4. Version pin uniqueness & deleted legacy surface guard
           legacy_log="$out_dir/legacy_guard.log"
