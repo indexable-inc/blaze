@@ -1969,6 +1969,8 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
 
     pub(crate) fn running_len(&self) -> usize { self.running.len() }
 
+    pub(crate) fn active_names(&self) -> usize { self.waiting.len() + self.running.len() }
+
     pub(crate) fn queued_len(&self) -> usize { self.order.len().max(self.waiting.len()) }
 
     pub(crate) fn has_completion(&self) -> bool {

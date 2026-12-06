@@ -70,6 +70,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         driver: Some(crate::engine_ready_edit::Driver::Phases),
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: crate::engine_check::CheckScope::Whole,
+        skip_lints: false,
     }
 }
 

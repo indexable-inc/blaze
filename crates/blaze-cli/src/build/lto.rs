@@ -1482,11 +1482,13 @@ impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
 }
 
 /// Resolves the effective [`AotTierPolicy`] for standalone AOT export (Rule 3, Rule 16):
-/// - `--opt-all` always optimizes every non-`#[cold]`, non-`#[noreturn]` function.
-/// - Without `--opt-all` and WITH a persisted `BPG1` PGO profile, uses `PgoGated` tiering.
+/// - `--opt-all` always optimizes every non-`#[cold]`, non-`#[noreturn]` function with `EmitProfile::Opt`.
+/// - Without `--opt-all` and WITH a persisted `BPG1` PGO profile, uses `PgoGated` tiering
+///   (`EmitProfile::Opt` strictly on PGO-hot functions, `EmitProfile::MidOpt` on unprofiled loops,
+///   `EmitProfile::Fast` on loop-free/cold bodies).
 /// - Without `--opt-all` and WITHOUT a PGO profile (`has_pgo == false`), resolves to
-///   `NoPgoBehavior::StaticLoopsOnly` so loop-bearing and `#[inline(always)]` functions get full
-///   ThinLTO + `EmitProfile::Opt` while loop-free cold functions take `EmitProfile::Fast`.
+///   `NoPgoBehavior::StaticLoopsOnly` so loop-bearing functions route to `EmitProfile::MidOpt`
+///   while loop-free cold functions take `EmitProfile::Fast`.
 pub(super) const fn select_export_tier_policy(
     opt_all: bool,
     has_pgo: bool,

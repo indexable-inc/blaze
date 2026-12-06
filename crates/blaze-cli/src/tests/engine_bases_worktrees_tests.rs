@@ -135,7 +135,7 @@ fn toolchain_base_populates_cells_and_merges_from_work_rows() {
     let mut rng = io.need_rng().expect("rng");
     let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), None, &root, A1.dir, &clock, &err, opts.heap).expect("open store");
     let mut store = crate::store::CommandStore::new(&cx, &opened.lent, false, opened.open_ns, None, clock.clone(), &err, alloc.handle()).expect("store");
-    let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, &opts.tools, &frame)
+    let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, opts.place.target, &opts.tools, &frame)
         .expect("load tool-base")
         .expect("tool-base exists")
         .expect("tool-base readable");
@@ -197,7 +197,7 @@ fn incremental_edit_and_second_cold_repo_do_not_rewrite_toolchain_base() {
         let mut rng = io.need_rng().expect("rng");
         let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), None, &root, A1.dir, &clock, &err, opts.heap).expect("open store");
         let mut store = crate::store::CommandStore::new(&cx, &opened.lent, false, opened.open_ns, None, clock.clone(), &err, alloc.handle()).expect("store");
-        let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, &opts.tools, &frame)
+        let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, opts.place.target, &opts.tools, &frame)
             .expect("load tool-base")
             .expect("tool-base exists")
             .expect("tool-base readable");
@@ -387,7 +387,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         let mut rng = io.need_rng().expect("rng");
         let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), None, &root, A1.dir, &clock, &err, opts.heap).expect("open store");
         let mut store = crate::store::CommandStore::new(&cx, &opened.lent, false, opened.open_ns, None, clock.clone(), &err, alloc.handle()).expect("store");
-        let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, &opts.tools, &frame)
+        let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, opts.place.target, &opts.tools, &frame)
             .expect("load tool-base")
             .expect("tool-base exists")
             .expect("tool-base readable");
@@ -512,7 +512,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(empty_lines_key.0));
         let ans_idx = opened.lent.index(&direct).expect("answer index");
-        let tc_root = crate::engine_answer::toolchain_base_root(shelf, &opts.tools, &frame);
+        let tc_root = crate::engine_answer::toolchain_base_root(shelf, opts.place.target, &opts.tools, &frame);
         let reach_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT);
         let answer_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT);
         let life = crate::store::roots::TOOLCHAIN_LIFE_NS;
@@ -545,7 +545,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         let mut rng = io.need_rng().expect("rng");
         let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), None, &root, A1.dir, &clock, &err, opts.heap).expect("open store");
         let mut store = crate::store::CommandStore::new(&cx, &opened.lent, false, opened.open_ns, None, clock.clone(), &err, alloc.handle()).expect("store");
-        let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, &opts.tools, &frame)
+        let ptr = crate::engine_answer::load_toolchain_base(&cx, &mut store, shelf, opts.place.target, &opts.tools, &frame)
             .expect("load tool-base")
             .expect("tool-base exists")
             .expect("tool-base readable");
@@ -601,7 +601,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(empty_lines_key.0));
         let ans_idx = opened.lent.index(&direct).expect("answer index");
-        let tc_root = crate::engine_answer::toolchain_base_root(shelf, &opts.tools, &frame);
+        let tc_root = crate::engine_answer::toolchain_base_root(shelf, opts.place.target, &opts.tools, &frame);
         let reach_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT);
         let answer_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT);
         let life = crate::store::roots::TOOLCHAIN_LIFE_NS;
@@ -611,7 +611,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         opened.lent.commit().expect("commit legacy tool-base");
 
         // `open_toolchain_base` must reject the legacy empty-files `tool-base`!
-        let opened_tc = crate::engine_answer::open_toolchain_base(&cx, &mut store, &opened.lent, shelf, &opts.tools, opts.heap.shared(), &frame)
+        let opened_tc = crate::engine_answer::open_toolchain_base(&cx, &mut store, &opened.lent, shelf, opts.place.target, &opts.tools, opts.heap.shared(), &frame)
             .expect("open_toolchain_base");
         assert!(opened_tc.is_none(), "pre-fix tool-base with empty root.files must be rejected");
     }

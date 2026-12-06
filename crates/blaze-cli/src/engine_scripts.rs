@@ -2557,6 +2557,14 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         }
     }
 
+    /// Number of currently runnable (`waiting` + `running`) `Scripts` and `Names` tasks in flight.
+    /// Used by `PipelinedDag` to batch downstream `Heads`/`Bodies` flushes while upstream waves
+    /// saturate the worker pool, while flushing immediately when upstream parallelism drops below
+    /// `workers / 2`.
+    pub(crate) fn runnable_upstream(&self) -> usize {
+        self.scripts.active_scripts().saturating_add(self.names.active_names())
+    }
+
     /// Highest-priority ALREADY-FINISHED task across Scripts and Names.
     fn first_ready(&self, names: &NamesStage<'_>) -> Option<EngineTask> {
         let script = self.scripts.first_ready();

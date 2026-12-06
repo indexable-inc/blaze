@@ -406,7 +406,7 @@ pub(super) fn commit(last: &AnswerView<'_>, counts: Counts, plant: Plant, tree: 
     }
     assert!(next.moved().count() <= puts.len(), "a request moves at most the cells its rows define");
     let counts = next.counts();
-    let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: counts.findings, owed: 0 };
+    let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, findings: counts.findings, owed: 0 };
     let effects = next.finish(tree, &summary(&facts), &LinesKey([0; 32])).expect("the commit");
     let mut sink = Recording::default();
     match write_effects(&mut sink, names, &effects, alloc) {
@@ -519,7 +519,7 @@ fn a_delta_pins_its_result_and_the_carried_payloads() {
     let names_record = Key(digest(1, 0));
     let expansion = Key(digest(2, 0));
     let lines = Key(digest(3, 0));
-    let facts = Facts { files: 0, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: 0, owed: 1 };
+    let facts = Facts { files: 0, printed: Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, findings: 0, owed: 1 };
     let old_owed = with_store(&io, |cx, store, opts, lent| {
         let alloc = opts.heap.alloc();
         let scope = scope_record(krate, &[expansion], alloc);
