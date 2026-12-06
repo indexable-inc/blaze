@@ -617,8 +617,10 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     walked there (by the way round) and settled with the crumb out, the tit about (birds.ts `birdAbout`: sat, not
     off on its daily trip, which the visit gives up) and its way down clear (birds.ts `robotVisitFlight`) to about
     where the crumb will be (`CRUMB.reach`, as measured, with `CRUMB.arm` room for the arm); such moments are few
-    and short (a few an hour), so it is held out in every one past the spells' gap, and held at least till the tit
-    could have come. It turns to face the tit's perch first (the palm out to its side, on the eye's side), and the
+    and short (a few an hour), so it is held out in every one from `CRUMB.first` seconds in and `SPELL.gap` past
+    the last crumb held out (a still spell does not put it off; a walk to it cut short waits `CRUMB.retry`), and
+    held at least till the tit could have come. Nothing else starts while it walks and turns to it
+    (`Robot.spellComing`). It turns to face the tit's perch first (the palm out to its side, on the eye's side), and the
     tit comes to every crumb it may. Only by day, dry, free of the story and scenes, with time for the shortest before the gathering
     (the spell cut short to fit), with the fox not after
     a bird (`Fox.stalking`) and over `SPELL.clear` metres off; the fox within `SPELL.stay` calls it off, the arm lowered as

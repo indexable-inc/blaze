@@ -752,7 +752,7 @@ export function armRoom(side: number, r: Reach, head: M4, others: readonly Ball[
 	}
 	return least;
 }
-export function armClear(side: number, want: Reach, head: M4, others: readonly Ball[]): { reach: Reach; moved: number } {
+export function armClear(side: number, want: Reach, head: M4, others: readonly Ball[], swivel = true): { reach: Reach; moved: number } {
 	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
 	let hand: V3 = [want.hand[0], want.hand[1], want.hand[2]];
 	let pole: V3 = [want.elbow[0] - s[0], want.elbow[1] - s[1], want.elbow[2] - s[2]];
@@ -796,5 +796,67 @@ export function armClear(side: number, want: Reach, head: M4, others: readonly B
 		pole = [r.elbow[0] + ex * ke * 2 - s[0], r.elbow[1] + ey * ke * 2 - s[1], r.elbow[2] + ez * ke * 2 - s[2]];
 		r = elbowAt(side, hand, pole);
 	}
+	if (swivel && armRoom(side, r, head, others) < 0) r = armSwivel(side, r, head, others);
 	return { reach: r, moved: Math.hypot(r.hand[0] - want.hand[0], r.hand[1] - want.hand[1], r.hand[2] - want.hand[2]) };
 }
+/**
+ * An arm the pushes leave in itself (a hand before its chest at its shoulders' height, the body bowed: its parts push
+ * the elbow and the hand opposite ways, and neither gets out) is put clear another way: the hand kept, the elbow turned
+ * round the line from shoulder to hand, the least way that frees it (`SWIVEL`, either way, nearest first: the arm
+ * moves on from where it was, not over to some other pose). Where no turn frees it, the hand is
+ * carried out to its own side by as little as lets one (at most `SWIVEL_OUT`).
+ */
+function armSwivel(side: number, r: Reach, head: M4, others: readonly Ball[]): Reach {
+	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
+	const turned = (hand: V3, by: number): Reach => {
+		const el = elbowAt(side, hand, [r.elbow[0] - s[0], r.elbow[1] - s[1], r.elbow[2] - s[2]]);
+		// (Rodrigues: the elbow's offset from the shoulder, turned `by` about the unit line to the hand.)
+		let nx = el.hand[0] - s[0];
+		let ny = el.hand[1] - s[1];
+		let nz = el.hand[2] - s[2];
+		const l = Math.hypot(nx, ny, nz) || 1;
+		nx /= l;
+		ny /= l;
+		nz /= l;
+		const vx = el.elbow[0] - s[0];
+		const vy = el.elbow[1] - s[1];
+		const vz = el.elbow[2] - s[2];
+		const c = Math.cos(by);
+		const sn = Math.sin(by);
+		const d = (nx * vx + ny * vy + nz * vz) * (1 - c);
+		return {
+			hand: el.hand,
+			elbow: [s[0] + vx * c + (ny * vz - nz * vy) * sn + nx * d, s[1] + vy * c + (nz * vx - nx * vz) * sn + ny * d, s[2] + vz * c + (nx * vy - ny * vx) * sn + nz * d],
+		};
+	};
+	// (The least turn that frees it with the hand carried `out`, or null.)
+	const freed = (out: number): Reach | null => {
+		const hand: V3 = [r.hand[0], r.hand[1], r.hand[2] + side * out];
+		for (const by of SWIVEL) {
+			const t = turned(hand, by);
+			if (armRoom(side, t, head, others) >= 0) return t;
+		}
+		return null;
+	};
+	const here = freed(0);
+	if (here) return here;
+	// (Carried out by as little as frees it, to a millimetre: found by halving, so that as the hand's want moves the
+	// carry does smoothly, not by steps.)
+	let lo = 0;
+	let hi = SWIVEL_OUT;
+	let got = freed(hi);
+	if (!got) return r;
+	while (hi - lo > 0.001) {
+		const mid = (lo + hi) / 2;
+		const t = freed(mid);
+		if (t) {
+			hi = mid;
+			got = t;
+		} else lo = mid;
+	}
+	return got;
+}
+/** How far out to its side `armSwivel` may carry a hand (metres). */
+const SWIVEL_OUT = 0.3;
+/** The turns `armSwivel` tries an elbow at, nearest first (radians). */
+const SWIVEL: readonly number[] = [0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.45, -0.45, 0.6, -0.6, 0.8, -0.8, 1.0, -1.0, 1.3, -1.3, 1.6, -1.6];
