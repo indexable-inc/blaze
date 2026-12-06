@@ -19,7 +19,7 @@
 //! span opened by `blaze_core::lock::io_wait`.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 
 use blaze_core::{
@@ -101,6 +101,62 @@ impl Clone for SharedLinuxRoot {
     }
 }
 
+/// Cross-thread handoff state beside a native world's `Lock<World>`: when one thread holds the
+/// world lock inside a blocking `driver.poll(..., until)`, another thread that needs the lock
+/// to `submit` / `take` / `forget` (or to poll with an earlier deadline) signals the driver's
+/// waker instead of waiting behind the poller's timeout, preventing multi-thread futex-barging
+/// convoys on shared native `Io` handles.
+pub(super) struct PollWake {
+    waker: Option<blaze_core::Waker>,
+    /// Non-polling threads (`submit`, `take`, `forget`, `fresh`) waiting on `world`.
+    pub(super) urgent_waiters: AtomicU32,
+    /// Polling threads waiting on `world`.
+    pub(super) poll_waiters: AtomicU32,
+    /// Whether a thread is currently inside `driver.poll`.
+    pub(super) polling: AtomicBool,
+    /// Current poller's deadline in nanoseconds (`u64::MAX` for `Deadline::NEVER`).
+    pub(super) poll_until_ns: AtomicU64,
+    /// Earliest deadline (nanos) of any waiting poller, reset when a poller enters `driver.poll`.
+    pub(super) min_waiter_ns: AtomicU64,
+    /// Monotonic counter bumped on every world-lock acquisition so a poller yielding to waiting
+    /// threads does not immediately barge back into `try_lock()` before a woken waiter runs.
+    pub(super) acquires: AtomicU64,
+    /// Pollers currently parked in `handoff_to_waiters` waiting for a woken waiter to acquire
+    /// `world` (`0` on the uncontended fast path so `note_acquire` makes zero syscalls).
+    pub(super) handoff_waiters: AtomicU32,
+}
+
+impl PollWake {
+    fn new(waker: Option<blaze_core::Waker>) -> PollWake {
+        PollWake {
+            waker,
+            urgent_waiters: AtomicU32::new(0),
+            poll_waiters: AtomicU32::new(0),
+            polling: AtomicBool::new(false),
+            poll_until_ns: AtomicU64::new(u64::MAX),
+            min_waiter_ns: AtomicU64::new(u64::MAX),
+            acquires: AtomicU64::new(0),
+            handoff_waiters: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_acquire(&self) {
+        self.acquires.fetch_add(1, Ordering::Release);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.handoff_waiters.load(Ordering::Acquire) > 0 {
+            blaze_core::wait::wake_shared(&self.acquires);
+        }
+    }
+
+    #[inline]
+    pub(super) fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
+}
+
 /// What a shared world keeps beside its lock: what is read or done with none.
 #[derive(Clone)]
 pub(super) struct Beside {
@@ -112,6 +168,9 @@ pub(super) struct Beside {
     /// `openat(O_PATH)` + `statx` on the calling worker thread.
     #[cfg(target_os = "linux")]
     linux_root: Option<SharedLinuxRoot>,
+    /// Cross-thread wakeup state for native worlds (`None` for `Sim` and `Guest` so DST stays
+    /// deterministic and lock-free of real wakers).
+    pub(super) poll_wake: Option<Arc<PollWake>>,
     /// Whether this world has a simulated disk ledger (`false` on native worlds so
     /// `waited_for_device` / `names_synced` take no lock).
     pub(super) has_disk: bool,
@@ -150,11 +209,17 @@ impl Beside {
         trace_most: usize,
         #[cfg(target_os = "linux")] linux_root: Option<blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>>,
     ) -> Beside {
-        let (time, files, has_disk) = match driver {
+        let (time, files, poll_wake, has_disk) = match driver {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Backend::Native(native) => (Time::Native(native.clock()), native.inline_files(), false),
-            Backend::Sim(_) => (Time::Locked, None, true),
-            Backend::Guest(_) => (Time::Locked, None, false),
+            Backend::Native(native) => (
+                Time::Native(native.clock()),
+                native.inline_files(),
+                // alloc: once per native world, cross-thread poll handoff state.
+                Some(Arc::new(PollWake::new(native.waker()))),
+                false,
+            ),
+            Backend::Sim(_) => (Time::Locked, None, None, true),
+            Backend::Guest(_) => (Time::Locked, None, None, false),
         };
         #[cfg(target_os = "linux")]
         let linux_root = match driver {
@@ -166,6 +231,7 @@ impl Beside {
             files,
             #[cfg(target_os = "linux")]
             linux_root,
+            poll_wake,
             has_disk,
             // alloc: once per world, the lock-free trace gate.
             trace: Arc::new(TraceGate::new(trace_most)),
@@ -357,7 +423,7 @@ impl Io {
                 Ok(done)
             }
             other => {
-                let mut world = self.world().lock();
+                let mut world = self.lock_urgent();
                 let stamped = stamp(&mut world, |tag| {
                     let mut e = other;
                     *e.tag_mut() = tag;
@@ -391,7 +457,7 @@ impl Io {
                         Ok(done)
                     }
                     Now::Queue(mut queued) => {
-                        let mut world = self.world().lock();
+                        let mut world = self.lock_urgent();
                         let tag = Tag(world.next);
                         world.next += 1;
                         *queued.tag_mut() = tag;
@@ -400,7 +466,7 @@ impl Io {
                     }
                 };
             }
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             let stamped = stamp(&mut world, |tag| {
                 let mut e = built;
                 *e.tag_mut() = tag;
@@ -420,12 +486,12 @@ impl Io {
                 }
                 Now::Queue(queued) => {
                     let tag = queued.tag();
-                    self.hand_over(self.world().lock(), queued);
+                    self.hand_over(self.lock_urgent(), queued);
                     cx.wait(self, tag, Ends::Once)
                 }
             };
         }
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         let effect = stamp(&mut world, effect);
         if inline_op(&effect).is_none() {
             let tag = effect.tag();
@@ -441,7 +507,7 @@ impl Io {
             }
             Now::Queue(effect) => {
                 let tag = effect.tag();
-                self.hand_over(self.world().lock(), effect);
+                self.hand_over(self.lock_urgent(), effect);
                 cx.wait(self, tag, Ends::Once)
             }
         }
@@ -501,7 +567,7 @@ impl Io {
             return cx.wait(self, tag, Ends::Once);
         };
         {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             // The effect this write stands for, for the generation and a test's record: its
             // bytes are copied only while a test records what was asked.
             // alloc: none unless a test records (an empty `Vec`, the `Default`, allocates nothing).
@@ -543,7 +609,7 @@ impl Io {
             return Some(Err(stopped));
         }
         let kind = if self.is_recording() {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             let named = file.share();
             stamp(&mut world, |tag| Effect::Read { file: named, at, len, tag }).metered()
         } else {
@@ -581,7 +647,7 @@ impl Io {
             return Some(Err(stopped));
         }
         let kind = if self.is_recording() {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             let asked = name.share();
             stamp(&mut world, |tag| Effect::Entries { dir: asked, tag }).metered()
         } else {
@@ -635,7 +701,7 @@ impl Io {
             return Some(Err(stopped));
         }
         let kind = if self.is_recording() {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             // clone: the effect's name, a refcount.
             let named = file.clone();
             stamp(&mut world, |tag| Effect::ReadAll { file: named, tag }).metered()

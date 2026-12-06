@@ -40,11 +40,15 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{fmt, time::Duration};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 use blaze_core::{
     Completion, Done, Driver, Effect, FileName, Tag,
-    lock::Lock,
+    lock::{Lock, LockGuard},
     sim::{Faults, Sim},
     wait::Deadline,
 };
@@ -1825,7 +1829,7 @@ impl Io {
 
     /// `effect` of a fresh tag, handed to the driver now.
     pub(crate) fn submit(&self, effect: impl FnOnce(Tag) -> Effect) -> Tag {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         let effect = fast::stamp(&mut world, effect);
         let tag = effect.tag();
         self.hand_over(world, effect);
@@ -1837,13 +1841,13 @@ impl Io {
     /// removed). Changes by another process are not seen: blaze-core's `Meta` carries no
     /// inode or change time to compare (std.md, "still implicit").
     pub(crate) fn generation(&self, name: &FileName) -> u64 {
-        self.world().lock().changed.get(name).copied().unwrap_or(0)
+        self.lock_urgent().changed.get(name).copied().unwrap_or(0)
     }
 
     /// A number no other call of this world was given: a tag's, taken for a name made beside
     /// another (a publish's temporary file).
     pub(crate) fn fresh(&self) -> u64 {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         if let Some(slot) = self.peer_temp
             && let Some(entry) = world.peer_temps.get_mut(slot)
         {
@@ -2019,21 +2023,191 @@ impl Io {
         Ok(())
     }
 
+    fn poll_wake(&self) -> Option<&fast::PollWake> {
+        match &self.reach {
+            Reach::Shared { beside, .. } => beside.poll_wake.as_deref(),
+            Reach::Hosted => None,
+        }
+    }
+
+    /// Acquires the world lock for a short non-polling operation (`submit`, `take`, `forget`,
+    /// `fresh`, inline-fallthrough effects): if another thread is blocked inside `driver.poll`,
+    /// wakes it via the driver's waker so submitters are never starved behind a poller's timeout.
+    pub(super) fn lock_urgent(&self) -> LockGuard<'_, World> {
+        let lock = self.world();
+        if let Some(guard) = lock.try_lock() {
+            if let Some(pw) = self.poll_wake() {
+                pw.note_acquire();
+            }
+            return guard;
+        }
+        let Some(pw) = self.poll_wake() else {
+            return lock.lock();
+        };
+        pw.urgent_waiters.fetch_add(1, Ordering::SeqCst);
+        let _dec = DecWaiter(&pw.urgent_waiters);
+        if pw.polling.load(Ordering::SeqCst) {
+            pw.wake();
+        }
+        let guard = lock.lock();
+        pw.note_acquire();
+        guard
+    }
+
+    /// Acquires the world lock for a poll up to `until`: if another thread is already blocked
+    /// inside `driver.poll` with a later deadline, wakes it so the shorter deadline is honoured.
+    fn lock_for_poll(&self, until: Deadline) -> LockGuard<'_, World> {
+        let lock = self.world();
+        if let Some(guard) = lock.try_lock() {
+            if let Some(pw) = self.poll_wake() {
+                pw.note_acquire();
+            }
+            return guard;
+        }
+        let Some(pw) = self.poll_wake() else {
+            return lock.lock();
+        };
+        let my_ns = deadline_ns(until);
+        pw.poll_waiters.fetch_add(1, Ordering::SeqCst);
+        let _dec = DecWaiter(&pw.poll_waiters);
+        pw.min_waiter_ns.fetch_min(my_ns, Ordering::SeqCst);
+        if pw.polling.load(Ordering::SeqCst) && my_ns < pw.poll_until_ns.load(Ordering::Acquire) {
+            pw.wake();
+        }
+        let guard = lock.lock();
+        pw.note_acquire();
+        guard
+    }
+
+    fn handoff_to_waiters(&self, pw: &fast::PollWake, until: Deadline, include_pollers: bool) {
+        let before = pw.acquires.load(Ordering::Acquire);
+        let waiting = pw.urgent_waiters.load(Ordering::Acquire) > 0
+            || (include_pollers && pw.poll_waiters.load(Ordering::Acquire) > 0);
+        if !waiting {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Reach::Shared { beside: fast::Beside { time: fast::Time::Native(clock), .. }, .. } = &self.reach {
+            pw.handoff_waiters.fetch_add(1, Ordering::SeqCst);
+            let _dec = DecWaiter(&pw.handoff_waiters);
+            let still_waiting = pw.urgent_waiters.load(Ordering::SeqCst) > 0
+                || (include_pollers && pw.poll_waiters.load(Ordering::SeqCst) > 0);
+            if still_waiting && pw.acquires.load(Ordering::SeqCst) == before {
+                let cap = Deadline::after(blaze_core::wait::Clock::now(clock), Duration::from_millis(2)).min(until);
+                let low = u32::try_from(before & u64::from(u32::MAX)).unwrap_or(0);
+                if blaze_core::wait::wait_shared("bstd.io.world.handoff", &pw.acquires, low, cap, clock).is_err() {
+                    yield_thread();
+                }
+            }
+            return;
+        }
+        yield_thread();
+    }
+
+    fn poll_matching<T>(
+        &self,
+        until: Deadline,
+        mut find: impl FnMut(&mut Vec<Completion>) -> Option<T>,
+    ) -> Result<T, usize> {
+        let mut got_yields = 0u32;
+        loop {
+            let mut world = self.lock_for_poll(until);
+            if let Some(found) = find(&mut world.got) {
+                return Ok(found);
+            }
+            if let Some(pw) = self.poll_wake() {
+                let yield_for_urgent = pw.urgent_waiters.load(Ordering::Acquire) > 0;
+                let yield_for_got = !world.got.is_empty()
+                    && pw.poll_waiters.load(Ordering::Acquire) > 0
+                    && got_yields < 4;
+                if yield_for_urgent || yield_for_got {
+                    if !yield_for_urgent {
+                        got_yields += 1;
+                    }
+                    drop(world);
+                    self.handoff_to_waiters(pw, until, yield_for_got);
+                    if until.passed(self.now()) {
+                        return Err(0);
+                    }
+                    continue;
+                }
+                // `Beside::of` requested a waker from the native driver (`waker_given = true`),
+                // so preserve the `in_flight == 0` non-blocking contract here.
+                if world.driver.in_flight() == 0 {
+                    return Err(0);
+                }
+                let waiter_cap = pw.min_waiter_ns.swap(u64::MAX, Ordering::AcqRel);
+                let poll_until = if waiter_cap < deadline_ns(until) {
+                    Deadline::at(Duration::from_nanos(waiter_cap))
+                } else {
+                    until
+                };
+                pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::Release);
+                pw.polling.store(true, Ordering::SeqCst);
+                if pw.urgent_waiters.load(Ordering::SeqCst) > 0 {
+                    pw.polling.store(false, Ordering::Release);
+                    drop(world);
+                    self.handoff_to_waiters(pw, until, false);
+                    if until.passed(self.now()) {
+                        return Err(0);
+                    }
+                    continue;
+                }
+                let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
+                let moved = driver.poll(polled, poll_until);
+                pw.polling.store(false, Ordering::Release);
+                for completion in polled.drain(..) {
+                    if let Some(disk) = disk.as_deref_mut() {
+                        disk.completed(&completion);
+                    }
+                    keep(got, abandoned, completion);
+                }
+                let found = find(&mut world.got);
+                let wake_others = moved > 0 || !world.got.is_empty();
+                drop(world);
+                if pw.urgent_waiters.load(Ordering::Acquire) > 0
+                    || (wake_others && pw.poll_waiters.load(Ordering::Acquire) > 0)
+                {
+                    self.handoff_to_waiters(pw, until, wake_others);
+                }
+                return match found {
+                    Some(hit) => Ok(hit),
+                    None => Err(moved),
+                };
+            }
+            let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
+            let moved = driver.poll(polled, until);
+            for completion in polled.drain(..) {
+                if let Some(disk) = disk.as_deref_mut() {
+                    disk.completed(&completion);
+                }
+                keep(got, abandoned, completion);
+            }
+            if moved == 0 {
+                driver.idle_until(until);
+            }
+            return match find(&mut world.got) {
+                Some(hit) => Ok(hit),
+                None => Err(moved),
+            };
+        }
+    }
+
     /// The tag's waiter is gone: its completions are dropped as they arrive.
     pub(crate) fn forget(&self, tag: Tag, ends: Ends) {
-        self.world().lock().abandoned.push((tag, ends));
+        self.lock_urgent().abandoned.push((tag, ends));
     }
 
     /// The next completion of `tag`, if one was polled: taken for its waiter.
     pub(crate) fn take(&self, tag: Tag) -> Option<Done> {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         let at = world.got.iter().position(|it| it.tag == tag)?;
         Some(world.got.remove(at).done)
     }
 
     /// The first already-polled completion matching any tag in `tags`, returning `(index, done)`.
     pub(crate) fn take_any(&self, tags: &[Tag]) -> Option<(usize, Done)> {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         for (pos, item) in world.got.iter().enumerate() {
             if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
                 let done = world.got.remove(pos).done;
@@ -2047,25 +2221,24 @@ impl Io {
     /// poll of the driver under the same world lock — preventing a multi-thread lost-wakeup where
     /// another task reaps `tag` between `take` and `poll`.
     pub(crate) fn take_or_poll(&self, tag: Tag, until: Deadline) -> Result<Done, usize> {
-        let mut world = self.world().lock();
-        if let Some(at) = world.got.iter().position(|it| it.tag == tag) {
-            return Ok(world.got.remove(at).done);
-        }
-        let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
-        let moved = driver.poll(polled, until);
-        for completion in polled.drain(..) {
-            if let Some(disk) = disk.as_deref_mut() {
-                disk.completed(&completion);
+        self.poll_matching(until, |got| {
+            let at = got.iter().position(|it| it.tag == tag)?;
+            Some(got.remove(at).done)
+        })
+    }
+
+    /// Checks for an already-polled completion matching any tag in `tags` and, only if none is
+    /// waiting, runs one poll of the driver under the same world lock.
+    pub(crate) fn take_any_or_poll(&self, tags: &[Tag], until: Deadline) -> Result<(usize, Done), usize> {
+        self.poll_matching(until, |got| {
+            for (pos, item) in got.iter().enumerate() {
+                if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
+                    let done = got.remove(pos).done;
+                    return Some((idx, done));
+                }
             }
-            keep(got, abandoned, completion);
-        }
-        if moved == 0 {
-            driver.idle_until(until);
-        }
-        if let Some(at) = world.got.iter().position(|it| it.tag == tag) {
-            return Ok(world.got.remove(at).done);
-        }
-        Err(moved)
+            None
+        })
     }
 
     /// One poll of the driver, waiting at most until `until`: what it brought kept for each
@@ -2073,20 +2246,38 @@ impl Io {
     /// moved nothing moves the simulation's clock to `until`, as a real wait sleeps to it. The
     /// step of [`Cx::wait`], the one wait.
     pub(crate) fn poll(&self, until: Deadline) -> usize {
-        let mut world = self.world().lock();
-        let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
-        let moved = driver.poll(polled, until);
-        for completion in polled.drain(..) {
-            if let Some(disk) = disk.as_deref_mut() {
-                disk.completed(&completion);
-            }
-            keep(got, abandoned, completion);
+        match self.poll_matching::<()>(until, |_| None) {
+            Ok(()) => 0,
+            Err(moved) => moved,
         }
-        if moved == 0 {
-            driver.idle_until(until);
-        }
-        moved
     }
+}
+
+struct DecWaiter<'a>(&'a AtomicU32);
+
+impl Drop for DecWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn yield_thread() {
+    #[cfg(unix)]
+    if blaze_sys::posix::proc::sched_yield().is_err() {
+        core::hint::spin_loop();
+    }
+    #[cfg(windows)]
+    blaze_sys::windows::threading::switch_to_thread();
+    #[cfg(not(any(unix, windows)))]
+    core::hint::spin_loop();
+}
+
+#[inline]
+fn deadline_ns(until: Deadline) -> u64 {
+    until
+        .finite()
+        .map_or(u64::MAX, |d| u64::try_from(d.get().as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// `completion` kept for its waiter, or dropped when its waiter stopped.

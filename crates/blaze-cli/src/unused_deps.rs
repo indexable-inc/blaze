@@ -849,7 +849,9 @@ fn dep_is_link_or_runtime_provider(
                 .and_then(|h| h.record)
         });
     let Some(record_key) = record_key else {
-        return Ok(false);
+        // If the dependency's own `CrateScope` did not succeed (e.g. failed proc-macro),
+        // never falsely claim it is unused.
+        return Ok(true);
     };
     let Some(held_scope) = store.get(cx, record_key)? else {
         return Ok(false);
@@ -1175,10 +1177,10 @@ pub(crate) fn collect(
         (None, None) => return Ok(false),
     };
     let Some(names) = names else {
-        return Ok(true);
+        return Ok(false);
     };
     let Some(world) = names.names.as_ref() else {
-        return Ok(true);
+        return Ok(false);
     };
     if members.is_empty() || !members.iter().any(|m| !m.deps.is_empty()) {
         return Ok(true);
@@ -1191,10 +1193,89 @@ pub(crate) fn collect(
     let crate_count = blaze_world::crate_list::CrateGraph::len(list);
     let mut attr_scratch: Option<Frame> = None;
 
+    // On standing-layout incremental edits (`laid.is_none()`) where only leaf tasks
+    // (`FileItems`/`Lint`/`BodyCheck`/`Signature`/`ImplBucket`) entered, restrict evaluation to
+    // the members whose files actually changed so a 1-file Ready edit stays O(1) in workspace
+    // size instead of querying every standing member's `CrateScope`/`Signature`/`BodyCheck` rows.
+    let leaf_only_incremental = laid.is_none()
+        && !finished.entered.iter().any(|name| {
+            matches!(
+                name.kind,
+                Kind::Units | Kind::UnitGraph | Kind::CrateScope | Kind::Script | Kind::MacroModule
+            )
+        });
+    let mut dirty_members: Option<Vec<usize, &Frame>> = None;
+    if leaf_only_incremental {
+        let mut dirty: Vec<usize, &Frame> = Vec::new_in(frame);
+        for &name in finished.entered.iter() {
+            if name.kind != Kind::FileItems {
+                continue;
+            }
+            if let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&name))
+                && let Some(one) = outlined.get(at)
+                && let Ok(path) = core::str::from_utf8(&one.path)
+                && let Some(idx) = owner_member(path, members)
+                && !dirty.contains(&idx)
+            {
+                dirty.push(idx);
+            }
+        }
+        if dirty.is_empty() {
+            return Ok(false);
+        }
+        dirty_members = Some(dirty);
+    }
+
     for (member_idx, member) in members.iter().enumerate() {
+        if let Some(dirty) = &dirty_members
+            && !dirty.contains(&member_idx)
+        {
+            continue;
+        }
         if member.deps.is_empty() {
             continue;
         }
+
+        // Fast early skip when the manifest explicitly allows `unused_dependency` (and crate roots
+        // do not re-enable it), avoiding any `finished.answer` row queries for allowed members.
+        let mut code_level_cache: Option<UnusedDepLevel> = None;
+        let mut build_level_cache: Option<UnusedDepLevel> = None;
+        if member.manifest_lint_level == Some(UnusedDepLevel::Allow) {
+            let has_code_deps = member
+                .deps
+                .iter()
+                .any(|d| matches!(d.kind, layout::DepKind::Normal | layout::DepKind::Dev));
+            let has_build_deps = member.deps.iter().any(|d| d.kind == layout::DepKind::Build);
+            let code_allowed = if has_code_deps {
+                let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                if let Some(lib) = member.lib_root {
+                    roots.push(lib);
+                }
+                for &bin in member.bin_roots.iter() {
+                    roots.push(bin);
+                }
+                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                code_level_cache = Some(resolved);
+                resolved == UnusedDepLevel::Allow
+            } else {
+                true
+            };
+            let build_allowed = if has_build_deps {
+                let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                if let Some(bp) = member.build_script_path {
+                    roots.push(bp);
+                }
+                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                build_level_cache = Some(resolved);
+                resolved == UnusedDepLevel::Allow
+            } else {
+                true
+            };
+            if code_allowed && build_allowed {
+                continue;
+            }
+        }
+
         if !member_checked_completely(member_idx, members, names, finished, outlined, skipped_roots) {
             continue;
         }
@@ -1223,16 +1304,16 @@ pub(crate) fn collect(
             continue;
         }
 
-        // Map each declared dependency to its exact target crate prefix(es) in `CrateList` via
-        // `list.deps_named(r)` (resolving `[lib] name` aliases like `blaze-std` -> `bstd` and
-        // `package = "..."` renames with 100% accuracy).
+        // Map each declared dependency to its exact target crate prefix(es) and crate-list rows
+        // via `list.deps_named(r)` (deferring `dep_is_link_or_runtime_provider` to Step 3 so used
+        // dependencies never trigger extra `CrateScope` header probes).
         let mut dep_prefixes: Vec<Vec<[u8; 8], &Frame>, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
-        let mut dep_exempt: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
+        let mut dep_rows: Vec<Vec<usize, &Frame>, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
         let mut dep_unmapped: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
 
         for (dep_idx, dep) in member.deps.iter().enumerate() {
             let mut prefixes: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
-            let mut exempt = false;
+            let mut rows: Vec<usize, &Frame> = Vec::new_in(frame);
 
             // Collect renamed keys for the same package so an unrenamed dep doesn't accidentally
             // claim an edge that exclusively belongs to a sibling renamed dep.
@@ -1263,8 +1344,8 @@ pub(crate) fn collect(
                     if !edge_matches {
                         continue;
                     }
-                    if !exempt && dep_is_link_or_runtime_provider(cx, store, names, finished, dep_row, frame)? {
-                        exempt = true;
+                    if !rows.contains(&dep_row) {
+                        rows.push(dep_row);
                     }
                     let prefix = list.key(dep_row).prefix();
                     if !prefixes.contains(&prefix) {
@@ -1287,7 +1368,7 @@ pub(crate) fn collect(
             };
 
             dep_prefixes.push(prefixes);
-            dep_exempt.push(exempt);
+            dep_rows.push(rows);
             dep_unmapped.push(unmapped);
         }
 
@@ -1295,7 +1376,7 @@ pub(crate) fn collect(
         let mut code_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
         let mut build_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
         for (i, dep) in member.deps.iter().enumerate() {
-            if dep_exempt[i] || dep_unmapped[i] {
+            if dep_unmapped[i] {
                 continue;
             }
             for &prefix in dep_prefixes[i].iter() {
@@ -1319,9 +1400,12 @@ pub(crate) fn collect(
         let mut build_used: Vec<bool, &Frame> = Vec::with_capacity_in(build_targets.len(), frame);
         build_used.extend(build_targets.iter().map(|_| false));
 
-        // 1. Check `CrateScope` `BSD1` semantic records for every crate unit of this member.
+        // 1. Check `CrateScope` `BSD1` semantic records for every crate unit of this member,
+        //    and record the member's `CrateScope` record keys so Step 2 can enumerate ALL files
+        //    of standing crates even when `outlined` holds only newly-edited files.
         let mut code_complete = true;
         let mut build_complete = true;
+        let mut member_scope_keys: Vec<(usize, MemberUnitKind, Key), &Frame> = Vec::with_capacity_in(member_units.len(), frame);
         for &(r, unit_kind) in member_units.iter() {
             let (targets, used, complete) = match unit_kind {
                 MemberUnitKind::Normal | MemberUnitKind::Dev => {
@@ -1349,6 +1433,7 @@ pub(crate) fn collect(
                 *complete = false;
                 continue;
             };
+            member_scope_keys.push((r, unit_kind, scope_record_key));
             if !check_bdr4_part_semantic_deps(cx, store, scope_name, scope_record_key, targets, used, kept_keys)? {
                 *complete = false;
             }
@@ -1356,15 +1441,66 @@ pub(crate) fn collect(
 
         // 2. If any candidate dep is STILL unmarked after `CrateScope`, check `Kind::Signature`
         //    (Heads) and `Kind::BodyCheck` (Bodies) `BSD1` records for every file owned by this
-        //    member. Stops early as soon as all candidate deps are marked used.
+        //    member. Enumerate files from each unit's `CrateScope` `ItemsRecord` (plus `outlined`)
+        //    so standing unchanged crates on incremental edits are NEVER skipped.
         let need_code_tasks = !code_targets.is_empty() && !all_used(&code_used);
         let need_build_tasks = !build_targets.is_empty() && !all_used(&build_used);
         if need_code_tasks || need_build_tasks {
             let erased = blaze_own::Erased::new(frame);
-            for one in outlined.iter() {
-                if all_used(&code_used) && all_used(&build_used) {
-                    break;
+            let mut member_files: Vec<(Name, bool), &Frame> = Vec::new_in(frame);
+            for &(r, unit_kind, scope_record_key) in member_scope_keys.iter() {
+                let is_build_unit = unit_kind == MemberUnitKind::Build;
+                if is_build_unit {
+                    if build_targets.is_empty() || all_used(&build_used) {
+                        continue;
+                    }
+                } else if code_targets.is_empty() || all_used(&code_used) {
+                    continue;
                 }
+                let complete = if is_build_unit { &mut build_complete } else { &mut code_complete };
+                let Some(held_scope) = store.get(cx, scope_record_key)? else {
+                    *complete = false;
+                    continue;
+                };
+                let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held_scope.bytes) else {
+                    *complete = false;
+                    continue;
+                };
+                let Ok(parts) = crate::names::sections::sections(view.payload) else {
+                    *complete = false;
+                    continue;
+                };
+                if parts.items.is_empty() {
+                    *complete = false;
+                    continue;
+                }
+                let Ok(items) = blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle()) else {
+                    *complete = false;
+                    continue;
+                };
+                let shown_from = list.shown_from(r);
+                for file_idx in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
+                    let Ok(Some(row)) = items.file_surface(file_idx) else {
+                        *complete = false;
+                        continue;
+                    };
+                    let Some(full_path) = row.path.in_package(shown_from, erased.handle()) else {
+                        continue;
+                    };
+                    let Some(rel_path) = full_path.strip_prefix("/0/") else {
+                        continue;
+                    };
+                    if !rel_path.ends_with(".rs") {
+                        continue;
+                    }
+                    let is_build_file = is_build_unit || member.build_script_path == Some(rel_path);
+                    let entry = (Name::file(rel_path.as_bytes()), is_build_file);
+                    if !member_files.contains(&entry) {
+                        member_files.push(entry);
+                    }
+                }
+            }
+            for one in outlined.iter() {
                 let Ok(path) = core::str::from_utf8(&one.path) else {
                     continue;
                 };
@@ -1372,6 +1508,15 @@ pub(crate) fn collect(
                     continue;
                 }
                 let is_build_file = member.build_script_path == Some(path);
+                let entry = (one.name, is_build_file);
+                if !member_files.contains(&entry) {
+                    member_files.push(entry);
+                }
+            }
+            for &(file_name, is_build_file) in member_files.iter() {
+                if all_used(&code_used) && all_used(&build_used) {
+                    break;
+                }
                 let (targets, used, complete) = if is_build_file {
                     if build_targets.is_empty() || all_used(&build_used) {
                         continue;
@@ -1383,7 +1528,7 @@ pub(crate) fn collect(
                     }
                     (code_targets.as_slice(), code_used.as_mut_slice(), &mut code_complete)
                 };
-                let Ok(tasks) = finished.answer.file_tasks(one.name, erased.handle()) else {
+                let Ok(tasks) = finished.answer.file_tasks(file_name, erased.handle()) else {
                     *complete = false;
                     continue;
                 };
@@ -1394,7 +1539,7 @@ pub(crate) fn collect(
                     match task_name.kind {
                         Kind::Signature => {
                             let row_out = match finished.answer.row_facts(task_name) {
-                                Ok(Some(row)) => row.out,
+                                Ok(Some(row)) if !row.failed => row.out,
                                 _ => {
                                     *complete = false;
                                     continue;
@@ -1412,6 +1557,13 @@ pub(crate) fn collect(
                             }
                         }
                         Kind::BodyCheck => {
+                            match finished.answer.row_facts(task_name) {
+                                Ok(Some(row)) if !row.failed => {}
+                                _ => {
+                                    *complete = false;
+                                    continue;
+                                }
+                            }
                             let Some(facts_record_key) = records.get(task_name)? else {
                                 *complete = false;
                                 continue;
@@ -1428,11 +1580,8 @@ pub(crate) fn collect(
 
         // 3. Emit findings for unused dependencies in deterministic manifest order, respecting
         //    `[workspace.lints]`, member `[lints]`, and crate-root `#![allow|warn|deny|forbid(...)]`.
-        let mut code_level_cache: Option<UnusedDepLevel> = None;
-        let mut build_level_cache: Option<UnusedDepLevel> = None;
-
         for (i, dep) in member.deps.iter().enumerate() {
-            if dep_exempt[i] || dep_unmapped[i] {
+            if dep_unmapped[i] {
                 continue;
             }
             let (is_used, complete) = match dep.kind {
@@ -1460,6 +1609,17 @@ pub(crate) fn collect(
                 }
             };
             if is_used || !complete {
+                continue;
+            }
+
+            let mut exempt = false;
+            for &dep_row in dep_rows[i].iter() {
+                if dep_is_link_or_runtime_provider(cx, store, names, finished, dep_row, frame)? {
+                    exempt = true;
+                    break;
+                }
+            }
+            if exempt {
                 continue;
             }
 

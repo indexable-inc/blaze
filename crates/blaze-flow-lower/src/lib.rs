@@ -9228,10 +9228,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let (bi, ri) = (self.info(btp), self.info(rp));
         let (ob, or) = (self.origs[bi.start as usize], self.origs[ri.start as usize]);
         self.b.subset(ob, or);
-        let idx_len = match idx.at {
-            At::Place(ip) => self.info(ip).len,
-            At::Const => 0,
+        let idx_info = match idx.at {
+            At::Place(ip) => Some(self.info(ip)),
+            At::Const => None,
         };
+        let idx_len = idx_info.map_or(0, |ii| ii.len);
+        if let Some(ii) = idx_info
+            && bi.len > 1
+            && ii.len > 0
+        {
+            self.relate_index_impl_regions(e, base.ty.ty, idx.ty.ty, bi.start, bi.len, ii.start, ii.len, m)?;
+        }
         let mapped_index = if ri.len > 1
             && bi.len > 1
             && let Some(slots) = self.map_index_output_slots(e, base.ty.ty, idx.ty.ty, idx_len > 0, bi.len - 1, ri.len - 1)?

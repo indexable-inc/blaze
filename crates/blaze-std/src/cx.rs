@@ -912,9 +912,13 @@ impl Cx {
             if idle == io.limits().poll_fuel {
                 return Err(Stopped::Stalled { span: self.span, polls: idle });
             }
-            match io.poll(deadline) {
-                0 => idle += 1,
-                _ => idle = 0,
+            match io.take_any_or_poll(tags, deadline) {
+                Ok(found) => {
+                    self.resumed();
+                    return Ok(found);
+                }
+                Err(0) => idle += 1,
+                Err(_) => idle = 0,
             }
             self.resumed();
         }
