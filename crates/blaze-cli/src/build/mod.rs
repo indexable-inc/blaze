@@ -1173,7 +1173,8 @@ fn format_build_phases_line(
     }
 }
 
-/// Formats fine-grained LTO sub-phase wall times and cache hit counters for `--stats`.
+/// Formats fine-grained LTO sub-phase wall times, cache hit counters, tier counts, and pre-emit
+/// LIR dedup counts for `--stats`.
 fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
     let bfs_ms = t.bfs_ns / 1_000_000;
     let pgo_ms = t.pgo_ns / 1_000_000;
@@ -1184,8 +1185,13 @@ fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
     let emit_total = t.emit_hits.saturating_add(t.emit_misses);
     let _ = write!(
         out,
-        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total})",
-        t.lir_hits, t.emit_hits
+        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} lir_dedup={})",
+        t.lir_hits,
+        t.emit_hits,
+        t.hot_pgo_opt_bodies,
+        t.mid_opt_bodies,
+        t.cold_fast_bodies,
+        t.pre_emit_lir_dedup_folded,
     );
 }
 
