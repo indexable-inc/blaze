@@ -1,12 +1,12 @@
-//! blaze-scripts: single multicall binary dispatching all 27 gate scripts (`tools/gate.txt`).
+//! blaze-scripts: single multicall binary dispatching all 20 gate scripts (`tools/gate.txt`).
 //!
-//! Why: building 27 standalone AOT binaries in CI recompiled the shared `scripts` dependency graph
-//! 27 times (~65 min cold). Compiling one multicall binary and symlinking each script name to
+//! Why: building 20 standalone AOT binaries in CI recompiled the shared `scripts` dependency graph
+//! 20 times (~65 min cold). Compiling one multicall binary and symlinking each script name to
 //! `blaze-scripts` cuts cold CI builds by ~20x while preserving `blaze run -p scripts --bin <name>`
 //! and `$BLAZE_SCRIPTS/<name>` transparently with zero code duplication.
 //!
 //! Invocation:
-//! - Via symlink whose basename matches one of the 27 scripts (e.g. `$BLAZE_SCRIPTS/docs check`):
+//! - Via symlink whose basename matches one of the 20 scripts (e.g. `$BLAZE_SCRIPTS/docs check`):
 //!   dispatches directly to that script with `argv[1..]`.
 //! - Directly as `blaze-scripts <name> [args...]`: dispatches to `<name>` with `argv[2..]`.
 //! - Any unknown name exits 1 listing all supported scripts (no silent fallback).
@@ -15,20 +15,14 @@
 mod allocs;
 #[path = "ambient.rs"]
 mod ambient;
-#[path = "casts.rs"]
-mod casts;
 #[path = "changed.rs"]
 mod changed;
-#[path = "clones.rs"]
-mod clones;
 #[path = "docs.rs"]
 mod docs;
 #[path = "domains.rs"]
 mod domains;
 #[path = "dups.rs"]
 mod dups;
-#[path = "fmts.rs"]
-mod fmts;
 #[path = "gate.rs"]
 mod gate;
 #[path = "homes.rs"]
@@ -45,20 +39,12 @@ mod lean_gate;
 mod lint_ratchet;
 #[path = "lint_table.rs"]
 mod lint_table;
-#[path = "magic.rs"]
-mod magic;
 #[path = "reality.rs"]
 mod reality;
-#[path = "recursion.rs"]
-mod recursion;
 #[path = "rules.rs"]
 mod rules;
-#[path = "rustcsites.rs"]
-mod rustcsites;
 #[path = "shaders.rs"]
 mod shaders;
-#[path = "stops.rs"]
-mod stops;
 #[path = "sys_imports.rs"]
 mod sys_imports;
 #[path = "thirdparty.rs"]
@@ -68,17 +54,14 @@ mod untyped;
 
 type Entry = fn(&[String]);
 
-/// All 27 gate scripts in sorted order (mirrors `.github/actions/script/bins.sh scripts`).
+/// All 20 gate scripts in sorted order (mirrors `.github/actions/script/bins.sh scripts`).
 const SCRIPTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),
-    ("casts", casts::run_cli),
     ("changed", changed::run_cli),
-    ("clones", clones::run_cli),
     ("docs", docs::run_cli),
     ("domains", domains::run_cli),
     ("dups", dups::run_cli),
-    ("fmts", fmts::run_cli),
     ("gate", gate::run_cli),
     ("homes", homes::run_cli),
     ("invariants", invariants::run_cli),
@@ -87,13 +70,9 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("lean_gate", lean_gate::run_cli),
     ("lint_ratchet", lint_ratchet::run_cli),
     ("lint_table", lint_table::run_cli),
-    ("magic", magic::run_cli),
     ("reality", reality::run_cli),
-    ("recursion", recursion::run_cli),
     ("rules", rules::run_cli),
-    ("rustcsites", rustcsites::run_cli),
     ("shaders", shaders::run_cli),
-    ("stops", stops::run_cli),
     ("sys_imports", sys_imports::run_cli),
     ("thirdparty", thirdparty::run_cli),
     ("untyped", untyped::run_cli),
@@ -128,7 +107,7 @@ fn main() {
         entry(&all[1..]);
         return;
     }
-    if invoked == "blaze-scripts" || invoked == "blaze_scripts" {
+    if invoked == "blaze-scripts" || invoked == "blaze_scripts" || invoked == "scripts" {
         let Some(sub) = all.get(1) else {
             eprintln!(
                 "usage: blaze-scripts <script> [args...]\n   or: <symlink-named-script> [args...]\n\nsupported scripts ({}): {}",
@@ -171,7 +150,7 @@ mod tests {
 
     #[test]
     fn scripts_table_is_sorted_unique_and_complete() {
-        assert_eq!(SCRIPTS.len(), 27);
+        assert_eq!(SCRIPTS.len(), 20);
         for pair in SCRIPTS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "SCRIPTS must be strictly sorted: {} >= {}", pair[0].0, pair[1].0);
         }

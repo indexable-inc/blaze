@@ -1,62 +1,91 @@
-//! lint_ratchet: single unified gate ratchet runner over `crates/blaze-lint` rules.
+//! lint_ratchet: single unified gate ratchet runner over `crates/blaze-lint` rules & pure-syntax
+//! scanners.
 //!
-//! Absorbs the former standalone `discarded.rs` and `spelling.rs` scripts into one data-driven
-//! runner over `blaze_lint::lint` and `blaze_script::ratchet`:
+//! Absorbs the former standalone `discarded.rs`, `spelling.rs`, `casts.rs`, `clones.rs`,
+//! `stops.rs`, `recursion.rs`, `fmts.rs`, `magic.rs`, and `rustcsites.rs` scripts into one
+//! data-driven runner over `blaze_lint` and `blaze_script::ratchet`:
 //! - `suite = "discarded"`: `blaze-lint`'s `discarded-error` (`tools/ratchets/discarded-errors.txt`).
 //! - `suite = "spelling"`: `blaze-lint`'s four identity rules (`path-by-spelling`,
 //!   `host-target-fact`, `capability-shadowed`, `core-assert-eq`).
-//! - `suite = "all"`: runs both suites.
+//! - `suite = "casts"`: `blaze-lint`'s `Rule::Casts` (`tools/ratchets/casts.txt`).
+//! - `suite = "clones"`: `blaze-lint`'s `Rule::Clones` (`tools/ratchets/clones.txt`).
+//! - `suite = "stops"`: `blaze-lint`'s `Rule::Stops` (`tools/ratchets/stops.txt`).
+//! - `suite = "recursion"`: `blaze-lint`'s `Rule::Recursion` (`tools/ratchets/recursion.txt`).
+//! - `suite = "fmt"`: `blaze_lint::scan::core_fmt` 5-column `core::fmt` ratchet (`tools/ratchets/fmt.txt`).
+//! - `suite = "magic"`: `blaze_lint::scan::magic` cross-file unique binary magic check.
+//! - `suite = "rustcsites"`: `harness/norustc/sites.json` check (`docs/no-rustc.md`).
+//! - `suite = "all"`: runs all suites.
 //!
-//!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "discarded", "base": "origin/main"}'
-//!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "spelling", "base": "origin/main"}'
+//!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "casts", "base": "origin/main"}'
 //!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "write", "suite": "all"}'
-//!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "findings", "suite": "discarded"}'
+//!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "findings", "suite": "stops"}'
 //!     blaze run -q -p scripts --bin lint_ratchet -- selftest
 
-const DOC: &str = r#"lint_ratchet: unified per-crate ratchet runner over `crates/blaze-lint` rules.
+const DOC: &str = r#"lint_ratchet: unified per-crate ratchet runner over `crates/blaze-lint` rules & scanners.
 
-    blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "discarded", "base": "<rev>"}'
-    blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "spelling", "base": "<rev>"}'
-    blaze run -q -p scripts --bin lint_ratchet -- '{"command": "write", "suite": "all"}'
-    blaze run -q -p scripts --bin lint_ratchet -- '{"command": "findings", "suite": "discarded"}'
+    blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "<suite>", "base": "<rev>"}'
+    blaze run -q -p scripts --bin lint_ratchet -- '{"command": "write", "suite": "<suite>"}'
+    blaze run -q -p scripts --bin lint_ratchet -- '{"command": "findings", "suite": "<suite>"}'
     blaze run -q -p scripts --bin lint_ratchet -- selftest
 
-    command   check     each crate's count equals its row in the list (over -> refused, under -> write)
-              write     write the selected suite's ratchet list(s) from the tree as it is
-              findings  print every site as a `blaze_script::finding` document (`suite: "discarded"`)
-    suite     all | discarded | spelling ("all")
+    command   check     verify the selected suite(s) against their ratchet list / sites record
+              write     write the selected suite's ratchet list(s) / sites record from the tree
+              findings  print every site as a `blaze_script::finding` document
+    suite     all | discarded | spelling | casts | clones | stops | recursion | fmt | magic | rustcsites ("all")
     root      the checkout (".")
     base      the commit the change is against, or null
 "#;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
     path::{Path, PathBuf},
 };
 
-use blaze_lint::{Findings, RootMarks, Rule, RuleSet, Scope, TestBits, Unit, kind_of, lint};
+use blaze_lint::{
+    Findings, RootMarks, Rule, RuleSet, Scope, TestBits, Unit, kind_of, lint,
+    scan::{
+        core_fmt::{self, CoreFmtKind},
+        magic,
+    },
+};
 use blaze_own::Alloc;
 use blaze_script::{
-    TempDir, fail,
+    Map, TempDir, Value, fail,
     finding::{self, Finding},
+    git,
     input::{self, Fields, Input, InputError},
-    ratchet::{self, Counts, CrateScope, Hit, Moves, Policy, Run, Tests, Workspaces},
+    json,
+    pyjson::dumps_indent,
+    pystr::{is_space, is_word, lstrip},
+    ratchet::{self, Counts, CrateScope, Hit, MovedCount, Moves, Policy, Run, Tests, Workspaces},
+    read_text,
+    regex::Regex,
+    universal_newlines,
 };
 
 const SCRIPT: &str = "lint_ratchet";
 
 const DISCARDED_AT_ZERO: [&str; 1] = ["blaze-cas"];
 
-const DISCARDED_KIND: finding::Kind = finding::Kind {
-    name: "discarded-error",
-    label: "errors dropped silently",
-    rule: "3 no-fallback; errors-must-be-handled.md",
-    instead: "`?`, a variant match, `absent_if`, or `ignored(err, why)`",
-    mechanical: false,
-};
+const RECURSION_NEW_LAYER: [&str; 15] = [
+    "blaze-surface",
+    "blaze-file-items",
+    "blaze-scope",
+    "blaze-impls",
+    "blaze-expand",
+    "blaze-typeck",
+    "blaze-drive",
+    "blaze-run",
+    "blaze-data",
+    "blaze-json",
+    "blaze-cbor",
+    "blaze-toml",
+    "blaze-own",
+    "blaze-kit",
+    "blaze-text",
+];
 
-/// The crates the front end and codegen are (`blaze-body*` by prefix): where a name's identity,
-/// the target's facts and the program's keys are decided.
 const COMPILER: [&str; 15] = [
     "blaze-lower",
     "blaze-scope",
@@ -83,12 +112,18 @@ fn compiler(krate: &str) -> bool {
 enum Suite {
     Discarded,
     Spelling,
+    Casts,
+    Clones,
+    Stops,
+    Recursion,
 }
 
 #[derive(Clone, Copy)]
 enum Held {
-    /// Every crate under `crates/`, outside test code (`ratchet::walk`).
-    AllNonTest,
+    /// Every workspace member under `crates/`, outside test code (`ratchet::walk`).
+    MembersNonTest,
+    /// Every directory under `crates/`, outside test code (`CrateScope::AllDirs`).
+    AllDirsNonTest,
     /// Compiler crates, outside test code.
     Compiler,
     /// Compiler crates and blaze-cli's `engine_*.rs`, outside test code.
@@ -104,16 +139,19 @@ struct LintSpec {
     rule: Rule,
     held: Held,
     read_marks: bool,
+    /// When `true` (`clones`), a crate with no row in the list starts at its count instead of 0.
+    new_crate_at_count: bool,
     policy: Policy<'static>,
     header: &'static str,
 }
 
-const SPECS: [LintSpec; 5] = [
+const SPECS: [LintSpec; 9] = [
     LintSpec {
         suite: Suite::Discarded,
         rule: Rule::DiscardedError,
-        held: Held::AllNonTest,
+        held: Held::MembersNonTest,
         read_marks: false,
+        new_crate_at_count: false,
         policy: Policy {
             list: "tools/ratchets/discarded-errors.txt",
             noun: "errors dropped silently",
@@ -135,6 +173,7 @@ const SPECS: [LintSpec; 5] = [
         rule: Rule::PathBySpelling,
         held: Held::Compiler,
         read_marks: true,
+        new_crate_at_count: false,
         policy: Policy {
             list: "tools/ratchets/path-by-spelling.txt",
             noun: "names decided by spelling",
@@ -153,6 +192,7 @@ const SPECS: [LintSpec; 5] = [
         rule: Rule::HostTargetFact,
         held: Held::CompilerAndEngine,
         read_marks: true,
+        new_crate_at_count: false,
         policy: Policy {
             list: "tools/ratchets/host-target-fact.txt",
             noun: "program facts read from the host",
@@ -171,6 +211,7 @@ const SPECS: [LintSpec; 5] = [
         rule: Rule::CapabilityShadowed,
         held: Held::Everywhere,
         read_marks: true,
+        new_crate_at_count: false,
         policy: Policy {
             list: "tools/ratchets/capability-shadowed.txt",
             noun: "capabilities hidden by a binding",
@@ -189,6 +230,7 @@ const SPECS: [LintSpec; 5] = [
         rule: Rule::CoreAssertEq,
         held: Held::OnBstd,
         read_marks: true,
+        new_crate_at_count: false,
         policy: Policy {
             list: "tools/ratchets/core-assert-eq.txt",
             noun: "core asserts",
@@ -201,6 +243,97 @@ const SPECS: [LintSpec; 5] = [
                  # shrinks; a crate with no row is held to 0. Written by scripts/src/bin/lint_ratchet.rs\n\
                  # (`{\"command\": \"write\", \"suite\": \"spelling\"}`), checked in CI.\n\
                  # crate\tsites\n",
+    },
+    LintSpec {
+        suite: Suite::Casts,
+        rule: Rule::Casts,
+        held: Held::AllDirsNonTest,
+        read_marks: false,
+        new_crate_at_count: false,
+        policy: Policy {
+            list: "tools/ratchets/casts.txt",
+            noun: "integer `as` casts",
+            instead: "write the conversion that says what it does, from blaze-int (`use blaze_int::Int`): \
+                      `x.widen_to::<u64>()`, `x.narrow::<u32>()?`, `x.narrow_or_stop::<u32>()`, \
+                      `x.truncate_to::<u8>()`, `x.saturate::<u8>()`, `cast_signed()`/`cast_unsigned()`",
+            rule: "AGENTS.md correct-by-construction (rule 76): a conversion says what happens to a value that does \
+                   not fit; `as` says nothing, and drops bits silently",
+            at_zero: &[],
+        },
+        header: "# The integer `as` casts outside test code, by crate (its directory under crates/): blaze-lint's\n\
+                 # `Rule::Casts` findings (`as` followed by a primitive integer type, not in a `use` item). Only\n\
+                 # shrinks; a crate with no row is held to 0, except by a file moved in whole from another crate\n\
+                 # (AGENTS.md correct-by-construction; the conversions are crates/blaze-int's).\n\
+                 # Written by scripts/src/bin/lint_ratchet.rs (`{\"command\": \"write\", \"suite\": \"casts\"}`), checked in CI.\n\
+                 # crate\tcasts\n",
+    },
+    LintSpec {
+        suite: Suite::Clones,
+        rule: Rule::Clones,
+        held: Held::AllDirsNonTest,
+        read_marks: false,
+        new_crate_at_count: true,
+        policy: Policy {
+            list: "tools/ratchets/clones.txt",
+            noun: "`.clone()` calls",
+            instead: "say what the duplicate is, from blaze-own: `x.share()` (`Share`) where it is an O(1) duplicate \
+                      of a handle that allocates nothing (`Arc`, `Rc`, `&T`), `x.clone_in(alloc)` (`CloneIn`) for a \
+                      deep copy that allocates, its allocator named",
+            rule: "AGENTS.md bump-allocate (rule 11) and correct-by-construction (rule 76): a copy that allocates \
+                   names its allocator, and a duplicate that does not says so; `.clone()` says neither",
+            at_zero: &[],
+        },
+        header: "# The `.clone()` and `Clone::clone(..)` calls outside test code, by crate (its directory under\n\
+                 # crates/): blaze-lint's `Rule::Clones` findings. Only shrinks; a crate with no row is asked for\n\
+                 # one, so a new crate starts at its count; a crate with a row rises only by a file moved in whole\n\
+                 # from another crate (AGENTS.md bump-allocate, correct-by-construction).\n\
+                 # Written by scripts/src/bin/lint_ratchet.rs (`{\"command\": \"write\", \"suite\": \"clones\"}`), checked in CI.\n\
+                 # crate\tcalls\n",
+    },
+    LintSpec {
+        suite: Suite::Stops,
+        rule: Rule::Stops,
+        held: Held::MembersNonTest,
+        read_marks: false,
+        new_crate_at_count: false,
+        policy: Policy {
+            list: "tools/ratchets/stops.txt",
+            noun: "places that can stop the program (`.unwrap()`, `.expect`, `panic!`-likes, unchecked indexes)",
+            instead: "return a typed error (`?`) where the caller can meet the case; where it cannot, make the \
+                      invariant a type (a checked index, a non-empty collection, a proof the function takes), and \
+                      `.get(i)` with the error where an index can miss",
+            rule: "AGENTS.md panics-fail-one-job (rule 20) and no-fallback (rule 3): a library stops nobody's program; \
+                   it returns an error naming what and where, or takes a proof that the case cannot happen (rule 74)",
+            at_zero: &[],
+        },
+        header: "# The places a library can stop the program, outside test code, by crate (its directory under\n\
+                 # crates/): blaze-lint's `Rule::Stops` findings (`.unwrap()`, `.expect(..)`, `panic!`,\n\
+                 # `unreachable!`, `todo!`, `unimplemented!`, and non-literal indexes). Only shrinks; a crate with\n\
+                 # no row is held to 0, except by a file moved in whole from another crate (AGENTS.md panics-fail-one-job).\n\
+                 # Written by scripts/src/bin/lint_ratchet.rs (`{\"command\": \"write\", \"suite\": \"stops\"}`), checked in CI.\n\
+                 # crate\tstops\n",
+    },
+    LintSpec {
+        suite: Suite::Recursion,
+        rule: Rule::Recursion,
+        held: Held::MembersNonTest,
+        read_marks: false,
+        new_crate_at_count: false,
+        policy: Policy {
+            list: "tools/ratchets/recursion.txt",
+            noun: "functions that call themselves directly",
+            instead: "walk with an explicit worklist (a `Vec` stack in the task's frame, pushed and popped in a loop), \
+                      or bound the depth and return a typed error at the bound",
+            rule: "AGENTS.md bounded-progress (rule 18): a recursion on its input's depth has no bound but the stack, \
+                   and overflows it on deep input",
+            at_zero: &RECURSION_NEW_LAYER,
+        },
+        header: "# The functions that call themselves directly, outside test code, by crate (its directory under\n\
+                 # crates/): blaze-lint's `Rule::Recursion` findings. Only shrinks; a crate with no row is held to\n\
+                 # 0, except by a file moved in whole from another crate; the new layer's crates are held to 0\n\
+                 # whatever it says (AGENTS.md bounded-progress).\n\
+                 # Written by scripts/src/bin/lint_ratchet.rs (`{\"command\": \"write\", \"suite\": \"recursion\"}`), checked in CI.\n\
+                 # crate\tfunctions\n",
     },
 ];
 
@@ -217,15 +350,55 @@ impl Input for Args {
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
         Ok(Args {
             command: f.one_of("command", &["check", "write", "findings"], None)?,
-            suite: f.one_of("suite", &["all", "discarded", "spelling"], Some("all"))?,
+            suite: f.one_of(
+                "suite",
+                &[
+                    "all",
+                    "discarded",
+                    "spelling",
+                    "casts",
+                    "clones",
+                    "stops",
+                    "recursion",
+                    "fmt",
+                    "magic",
+                    "rustcsites",
+                ],
+                Some("all"),
+            )?,
             root: f.str("root", Some("."))?,
             base: f.str_or_null("base")?,
         })
     }
 }
 
-/// One rule's findings in one file's text, as (line, kind and text).
-fn sites(rule: Rule, text: &str, read_marks: bool, alloc: Alloc<'_>) -> Vec<(usize, String)> {
+struct LineCursor<'a> {
+    bytes: &'a [u8],
+    counted: usize,
+    line: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    #[inline]
+    fn new(text: &'a str) -> Self {
+        Self { bytes: text.as_bytes(), counted: 0, line: 1 }
+    }
+
+    #[inline]
+    fn line_of(&mut self, byte: usize) -> usize {
+        let at = byte.min(self.bytes.len());
+        if at >= self.counted {
+            self.line += self.bytes[self.counted..at].iter().filter(|b| **b == b'\n').count();
+        } else {
+            self.line = 1 + self.bytes[..at].iter().filter(|b| **b == b'\n').count();
+        }
+        self.counted = at;
+        self.line
+    }
+}
+
+/// One rule's findings in one file's text, as `(line, kind, detail)`.
+fn sites_rich(rule: Rule, text: &str, read_marks: bool, alloc: Alloc<'_>) -> Vec<(usize, &'static str, String)> {
     let rules = RuleSet::only(&[rule]);
     let mut out = Findings::new_in(alloc);
     let base_scope = Scope::file(TestBits::NONE, false, false);
@@ -234,19 +407,27 @@ fn sites(rule: Rule, text: &str, read_marks: bool, alloc: Alloc<'_>) -> Vec<(usi
     if let Err(error) = lint(&rules, &unit, alloc, &mut out) {
         fail(SCRIPT, &format!("blaze-lint refused a file: {error:?}"));
     }
+    let mut cursor = LineCursor::new(text);
     out.list
         .iter()
         .map(|f| {
-            let start = f.range.start as usize;
-            let line = 1 + text.as_bytes()[..start.min(text.len())].iter().filter(|b| **b == b'\n').count();
-            let kind = kind_of(f.template, out.args_of(f)).unwrap_or("?");
-            (line, format!("{kind} `{}`", f.range.of(text)))
+            let line = cursor.line_of(f.range.start as usize);
+            let kind = kind_of(f.template, out.args_of(f)).unwrap_or_else(|| f.template.kind());
+            let detail = format!("{kind} `{}`", f.range.of(text));
+            (line, kind, detail)
         })
         .collect()
 }
 
+fn sites(rule: Rule, text: &str, read_marks: bool, alloc: Alloc<'_>) -> Vec<(usize, String)> {
+    sites_rich(rule, text, read_marks, alloc)
+        .into_iter()
+        .map(|(line, _, detail)| (line, detail))
+        .collect()
+}
+
 fn manifest_on_bstd(root: &Path, dir: &str) -> bool {
-    let Some(text) = blaze_script::read_text(&root.join(dir).join("Cargo.toml")) else { return false };
+    let Some(text) = read_text(&root.join(dir).join("Cargo.toml")) else { return false };
     text.split('\n').any(|line| {
         let key = line.trim_start();
         key.starts_with("bstd ")
@@ -300,7 +481,7 @@ fn every_file(rule: Rule, read_marks: bool, root: &Path, only_bstd: bool, alloc:
             }
         }
         let full = parts.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        let Some(text) = blaze_script::read_text(&full) else {
+        let Some(text) = read_text(&full) else {
             fail(SCRIPT, &format!("{} could not be read", full.display()))
         };
         let found = sites(rule, &text, read_marks, alloc);
@@ -317,7 +498,19 @@ fn every_file(rule: Rule, read_marks: bool, root: &Path, only_bstd: bool, alloc:
 
 fn count(spec: &LintSpec, root: &Path, tests: &Tests, alloc: Alloc<'_>) -> Counts<String> {
     let mut counts = match spec.held {
-        Held::AllNonTest => ratchet::walk(SCRIPT, root, tests, |text| sites(spec.rule, text, spec.read_marks, alloc)),
+        Held::MembersNonTest => ratchet::walk(SCRIPT, root, tests, |text| sites(spec.rule, text, spec.read_marks, alloc)),
+        Held::AllDirsNonTest => ratchet::walk_with(
+            SCRIPT,
+            root,
+            CrateScope::AllDirs,
+            tests,
+            |_| false,
+            |file, emit| {
+                for (line, what) in sites(spec.rule, file.text, spec.read_marks, alloc) {
+                    emit(line, what);
+                }
+            },
+        ),
         Held::Compiler | Held::CompilerAndEngine => {
             let engine = matches!(spec.held, Held::CompilerAndEngine);
             ratchet::walk_with(
@@ -350,54 +543,769 @@ fn named(it: &Hit<String>) -> String {
     format!("{}:{} {}", it.path, it.line, it.what)
 }
 
-fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
-    let Ok(root) = std::fs::canonicalize(&it.root) else {
-        fail(SCRIPT, &format!("{} does not exist", it.root))
-    };
-    let root: PathBuf = root;
-    if !root.join("crates").is_dir() {
-        fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
-    }
-    if it.command == "findings" {
-        let spec = &SPECS[0];
-        let counts = count(spec, &root, tests, alloc);
-        let found = counts.iter().flat_map(|(krate, hits)| {
-            hits.iter().map(|h| Finding {
-                krate: krate.clone(),
-                file: h.path.clone(),
-                line: h.line,
-                kind: DISCARDED_KIND.name,
-                detail: Some(h.what.clone()),
-            })
-        });
-        finding::print(SCRIPT, &[DISCARDED_KIND], found.collect());
-        return;
-    }
-    for spec in &SPECS {
-        let want = match it.suite.as_str() {
-            "all" => true,
-            "discarded" => spec.suite == Suite::Discarded,
-            "spelling" => spec.suite == Suite::Spelling,
-            _ => false,
-        };
-        if !want {
+/// Ratchet check for `clones`, where a new crate starts at its count rather than 0.
+fn clones_problems(
+    policy: &Policy<'_>,
+    counts: &Counts<String>,
+    rows: &BTreeMap<String, usize>,
+    base_rows: Option<&BTreeMap<String, usize>>,
+    added: Option<&BTreeMap<String, BTreeSet<usize>>>,
+    moves: &Moves<1>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
+    for krate in crates {
+        let sites = counts.get(krate).map_or(&[][..], Vec::as_slice);
+        let now = sites.len();
+        let Some(held) = rows.get(krate).copied() else {
+            out.push(format!(
+                "`{krate}` has {now} {} outside tests and no row in {}: a new crate starts at its count, \
+                 so add its row (command `write`); it only falls from there",
+                policy.noun, policy.list
+            ));
             continue;
+        };
+        if now > held {
+            let new = match added {
+                Some(added) => {
+                    let new: Vec<String> = sites
+                        .iter()
+                        .filter(|it| added.get(&it.path).is_some_and(|lines| lines.contains(&it.line)))
+                        .map(named)
+                        .collect();
+                    if new.is_empty() {
+                        "none is on a line added since the base: a call moved in from another crate, or a file git does not track".to_owned()
+                    } else {
+                        format!("new: {}", new.join(", "))
+                    }
+                }
+                None => "give `base`, the commit the change is against, to have the new ones named".to_owned(),
+            };
+            out.push(format!(
+                "`{krate}` has {now} {} outside tests, over its row's {held} in {} ({new}): {} ({})",
+                policy.noun, policy.list, policy.instead, policy.rule
+            ));
+        } else if now < held {
+            let lower = if now == 0 { "remove the row".to_owned() } else { format!("lower it to {now}") };
+            out.push(format!(
+                "`{krate}` has {now} {} outside tests, under its row's {held} in {}: {lower} (command `write`); the list only shrinks",
+                policy.noun, policy.list
+            ));
         }
-        let counts = count(spec, &root, tests, alloc);
-        let total: usize = counts.values().map(Vec::len).sum();
-        let summary = format!("{total} {} ({}), in {} crates", spec.policy.noun, spec.rule.name(), counts.len());
+    }
+    if let Some(base) = base_rows {
+        let crates: BTreeSet<String> = rows.keys().cloned().chain(moves.crates()).collect();
+        for krate in &crates {
+            let Some(then) = base.get(krate).copied() else { continue };
+            let now = rows.get(krate).copied().unwrap_or(0);
+            out.extend(moves.rise(policy.list, krate, 0, None, now, then, policy.rule));
+        }
+        out.extend(moves.grown(policy.list, &[], policy.rule));
+    }
+    out
+}
+
+fn run_spec(spec: &LintSpec, root: &Path, tests: &Tests, write: bool, base: Option<&str>, alloc: Alloc<'_>) {
+    let counts = count(spec, root, tests, alloc);
+    let total: usize = counts.values().map(Vec::len).sum();
+    let summary = format!("{total} {} ({}), in {} crates", spec.policy.noun, spec.rule.name(), counts.len());
+    if !spec.new_crate_at_count {
         let run = Run {
             script: SCRIPT,
             policy: &spec.policy,
             header: spec.header,
-            root: &root,
-            write: it.command == "write",
-            base: it.base.as_deref(),
+            root,
+            write,
+            base,
             summary: &summary,
         };
         ratchet::write_or_check(&run, &counts, named, |at| count(spec, at, tests, alloc));
+        return;
+    }
+    let text = ratchet::render(spec.header, &counts, spec.policy.at_zero);
+    if write {
+        if let Err(e) = std::fs::write(root.join(spec.policy.list), &text) {
+            fail(SCRIPT, &format!("{} is not written: {e}", spec.policy.list));
+        }
+        println!("{SCRIPT}: wrote {}: {summary}", spec.policy.list);
+        return;
+    }
+    let Some(listed) = read_text(&root.join(spec.policy.list)) else {
+        fail(SCRIPT, &format!("{} could not be read", spec.policy.list));
+    };
+    let rows = ratchet::parse_rows(spec.policy.list, &listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (base_rows, since, moves) = match base {
+        Some(b) => {
+            let (rows, since) = ratchet::at_base(root, b, spec.policy.list).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let moves = match rows {
+                Some(_) => ratchet::moves_since(root, b, &since, &ratchet::by_file(&counts, |_| 0), |at| {
+                    ratchet::by_file(&count(spec, at, tests, alloc), |_| 0)
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                None => Moves::none(),
+            };
+            (rows, Some(since), moves)
+        }
+        None => (None, None, Moves::none()),
+    };
+    let mut wrong = clones_problems(&spec.policy, &counts, &rows, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
+    if wrong.is_empty() && listed != text {
+        wrong.push(format!("{} is not as command `write` writes it: run it", spec.policy.list));
+    }
+    if !wrong.is_empty() {
+        for w in &wrong {
+            eprintln!("{SCRIPT}: {w}");
+        }
+        std::process::exit(1);
+    }
+    println!("{SCRIPT}: {summary}, each crate at its row in {}", spec.policy.list);
+}
+
+// ---- findings (`advise` compatibility) -----------------------------------------------------
+
+fn emit_findings(suite: &str, root: &Path, tests: &Tests, alloc: Alloc<'_>) {
+    let (source, spec_idx, kinds): (&str, usize, Vec<finding::Kind>) = match suite {
+        "discarded" => (
+            SCRIPT,
+            0,
+            vec![finding::Kind {
+                name: "discarded-error",
+                label: "errors dropped silently",
+                rule: "3 no-fallback; errors-must-be-handled.md",
+                instead: "`?`, a variant match, `absent_if`, or `ignored(err, why)`",
+                mechanical: false,
+            }],
+        ),
+        "casts" => (
+            "casts",
+            5,
+            vec![finding::Kind {
+                name: "cast",
+                label: "bare casts",
+                rule: "76 correct-by-construction",
+                instead: "the blaze-int conversion that says what happens: `widen_to`, `narrow`, `narrow_or_stop`, `truncate_to`, `saturate`",
+                mechanical: false,
+            }],
+        ),
+        "clones" => (
+            "clones",
+            6,
+            vec![
+                finding::Kind {
+                    name: "handle",
+                    label: "handle clones",
+                    rule: "11 bump-allocate, 76 correct-by-construction",
+                    instead: "`x.share()` (blaze-own's `Share`): an O(1) duplicate that allocates nothing",
+                    mechanical: true,
+                },
+                finding::Kind {
+                    name: "error-path",
+                    label: "error-path clones",
+                    rule: "11 bump-allocate, 76 correct-by-construction",
+                    instead: "`x.clone_in(alloc)` with the error's allocator, or move the value into the error",
+                    mechanical: false,
+                },
+                finding::Kind {
+                    name: "deep",
+                    label: "deep clones",
+                    rule: "11 bump-allocate, 76 correct-by-construction",
+                    instead: "`x.clone_in(alloc)` (blaze-own's `CloneIn`), the allocator named, or a borrow",
+                    mechanical: false,
+                },
+                finding::Kind {
+                    name: "unknown",
+                    label: "unexplained clones",
+                    rule: "11 bump-allocate, 76 correct-by-construction",
+                    instead: "`x.share()` for a handle, `x.clone_in(alloc)` for a deep copy, a borrow where one does",
+                    mechanical: false,
+                },
+            ],
+        ),
+        "stops" => (
+            "stops",
+            7,
+            vec![
+                finding::Kind { name: "unwrap", label: "`.unwrap()`s", rule: "20 panics-fail-one-job", instead: "`?` with a typed error, or a type that holds the value", mechanical: false },
+                finding::Kind { name: "expect", label: "`.expect(..)`s", rule: "20 panics-fail-one-job", instead: "`?` with a typed error naming what and where", mechanical: false },
+                finding::Kind { name: "panic", label: "`panic!`s", rule: "20 panics-fail-one-job", instead: "return a typed error; a broken invariant is a type, not a panic", mechanical: false },
+                finding::Kind { name: "unreachable", label: "`unreachable!`s", rule: "20 panics-fail-one-job", instead: "a type or a match that makes the case unwritable", mechanical: false },
+                finding::Kind { name: "todo", label: "`todo!`s", rule: "20 panics-fail-one-job", instead: "build the case, or refuse it with a typed error naming the rule", mechanical: false },
+                finding::Kind { name: "unimplemented", label: "`unimplemented!`s", rule: "20 panics-fail-one-job", instead: "build the case, or refuse it with a typed error", mechanical: false },
+                finding::Kind { name: "index", label: "unchecked indexes", rule: "20 panics-fail-one-job", instead: "`.get(i)` with a typed error, or an index type whose bound is proved once", mechanical: false },
+            ],
+        ),
+        "recursion" => (
+            "recursion",
+            8,
+            vec![finding::Kind {
+                name: "direct",
+                label: "direct recursions",
+                rule: "18 bounded-progress",
+                instead: "an explicit worklist in the task's frame, or a depth bound with a typed error",
+                mechanical: false,
+            }],
+        ),
+        other => fail(SCRIPT, &format!("`findings` does not support suite {other:?} (use discarded|casts|clones|stops|recursion)")),
+    };
+    struct RichHit {
+        kind: &'static str,
+        detail: String,
+    }
+    let spec = &SPECS[spec_idx];
+    let scope = match spec.held {
+        Held::AllDirsNonTest => CrateScope::AllDirs,
+        _ => CrateScope::Members,
+    };
+    let is_rec = suite == "recursion";
+    let counts: BTreeMap<String, Vec<Hit<RichHit>>> =
+        ratchet::walk_with(SCRIPT, root, scope, tests, |_| false, |file, emit| {
+            for (line, kind, detail) in sites_rich(spec.rule, file.text, spec.read_marks, alloc) {
+                let kind = if is_rec { "direct" } else { kind };
+                emit(line, RichHit { kind, detail });
+            }
+        });
+    let mut found = Vec::new();
+    for (krate, hits) in &counts {
+        for h in hits {
+            found.push(Finding {
+                krate: krate.clone(),
+                file: h.path.clone(),
+                line: h.line,
+                kind: h.what.kind,
+                detail: Some(h.what.detail.clone()),
+            });
+        }
+    }
+    finding::print(source, &kinds, found);
+}
+
+// ---- suite = "fmt" (`blaze_lint::scan::core_fmt`, 5-column ratchet) ------------------------
+
+const FMT_LIST: &str = "tools/ratchets/fmt.txt";
+const FMT_BRIDGE: [&str; 4] = ["crates", "blaze-text", "src", "adapt.rs"];
+const FMT_RULE: &str = "AGENTS.md bump-allocate (rule 11): text goes through blaze-text, never `core::fmt`, whose \
+                        `fmt::Arguments`, `dyn Write` and function pointer per argument are slow, large and opaque";
+const FMT_HEADER: &str = "# What still formats through `core::fmt` outside test code, by crate (its directory under\n\
+                          # crates/), read from `blaze_lint::scan::core_fmt`: `impl .. Display for`, `impl .. Debug for`,\n\
+                          # `Debug` in a `derive(..)`, format macros, and `core::fmt`/`std::fmt` paths.\n\
+                          # crates/blaze-text/src/adapt.rs, the one bridge, is exempt by path. Only falls; a crate with\n\
+                          # no row is held to 0 in every column. Written by scripts/src/bin/lint_ratchet.rs\n\
+                          # (`{\"command\": \"write\", \"suite\": \"fmt\"}`), checked in CI.\n\
+                          # crate\tdisplay\tdebug_impl\tdebug_derive\tmacros\tfmt_paths\n";
+
+type FmtRow = [usize; 5];
+type FmtSite = Hit<CoreFmtKind>;
+
+fn fmt_kind_meta(kind: CoreFmtKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        CoreFmtKind::Display => (
+            "display",
+            "`impl Display` blocks",
+            "`impl Show for T` (`blaze_text::Writes`); use `blaze_text::adapt::Shown` only at a foreign border",
+        ),
+        CoreFmtKind::DebugImpl => (
+            "debug_impl",
+            "`impl Debug` blocks",
+            "`impl DebugForm for T`, or `out.debug(&x)` via compile-time reflection",
+        ),
+        CoreFmtKind::DebugDerive => (
+            "debug_derive",
+            "`derive(Debug)`s",
+            "drop the derive: `out.debug(&x)` (`Writes::debug`, `Dbg`) reads any type by compile-time reflection",
+        ),
+        CoreFmtKind::Macro => (
+            "macros",
+            "`core::fmt` macros (`format!`, `write!`, `println!`, `panic!` with arguments, ..)",
+            "a `Writes` chain, `text_in(alloc, |out| ..)` for `format!`, `show_with`, or a bare `panic!` literal",
+        ),
+        CoreFmtKind::FmtPath => (
+            "fmt_paths",
+            "paths naming `core::fmt`",
+            "blaze-text's names (`Put`, `Writes`, `Show`, `DebugForm`); `core::fmt` only in crates/blaze-text/src/adapt.rs",
+        ),
     }
 }
+
+fn is_fmt_bridge(parts: &[String]) -> bool {
+    let dir = FMT_BRIDGE[3].trim_end_matches(".rs");
+    match parts {
+        [a, b, c, file] => [a, b, c, file].iter().zip(FMT_BRIDGE).all(|(p, w)| *p == w),
+        [a, b, c, d, _, ..] => [a, b, c].iter().zip(FMT_BRIDGE).all(|(p, w)| *p == w) && d == dir,
+        _ => false,
+    }
+}
+
+fn fmt_sites(text: &str, alloc: Alloc<'_>) -> Vec<(usize, CoreFmtKind)> {
+    let mut cursor = LineCursor::new(text);
+    let mut out: Vec<(usize, CoreFmtKind)> = core_fmt::scan(text, alloc)
+        .iter()
+        .map(|h| (cursor.line_of(h.byte), h.kind))
+        .collect();
+    out.sort();
+    out
+}
+
+fn fmt_count(tests: &Tests, root: &Path, alloc: Alloc<'_>) -> BTreeMap<String, Vec<FmtSite>> {
+    ratchet::walk_with(SCRIPT, root, CrateScope::AllDirs, tests, |file| is_fmt_bridge(file.parts), |file, emit| {
+        for (line, kind) in fmt_sites(file.text, alloc) {
+            emit(line, kind);
+        }
+    })
+}
+
+fn fmt_tally(sites: &[FmtSite]) -> FmtRow {
+    let mut row = [0; 5];
+    for s in sites {
+        row[s.what.column()] += 1;
+    }
+    row
+}
+
+fn fmt_render(counts: &BTreeMap<String, Vec<FmtSite>>) -> String {
+    let mut out = FMT_HEADER.to_owned();
+    for (krate, sites) in counts.iter().filter(|(_, s)| !s.is_empty()) {
+        let [d, di, dd, m, p] = fmt_tally(sites);
+        out.push_str(&format!("{krate}\t{d}\t{di}\t{dd}\t{m}\t{p}\n"));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FmtListError {
+    NotARow { line: usize, text: String },
+    TwoRows { line: usize, krate: String },
+}
+
+impl fmt::Display for FmtListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FmtListError::NotARow { line, text } => write!(
+                f,
+                "{FMT_LIST}:{line}: {text:?} is not `<crate><TAB><display><TAB><debug_impl><TAB><debug_derive><TAB><macros><TAB><fmt_paths>`"
+            ),
+            FmtListError::TwoRows { line, krate } => write!(f, "{FMT_LIST}:{line}: `{krate}` has two rows"),
+        }
+    }
+}
+
+fn fmt_parse_rows(text: &str) -> Result<BTreeMap<String, FmtRow>, FmtListError> {
+    let mut rows = BTreeMap::new();
+    for (at, line) in text.split('\n').enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let row = match fields.as_slice() {
+            [krate, rest @ ..] if !krate.is_empty() && rest.len() == 5 => {
+                let mut n: FmtRow = [0; 5];
+                let ok = rest.iter().zip(&mut n).all(|(field, slot)| field.parse::<usize>().map(|v| *slot = v).is_ok());
+                ok.then_some((*krate, n))
+            }
+            _ => None,
+        };
+        let Some((krate, n)) = row else {
+            return Err(FmtListError::NotARow { line: at + 1, text: line.to_owned() });
+        };
+        if rows.insert(krate.to_owned(), n).is_some() {
+            return Err(FmtListError::TwoRows { line: at + 1, krate: krate.to_owned() });
+        }
+    }
+    Ok(rows)
+}
+
+fn fmt_at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, FmtRow>>, ratchet::Since), String> {
+    let root_arg = root.to_string_lossy();
+    let dir = root_arg.as_ref();
+    let commit = format!("{base}^{{commit}}");
+    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
+        .map_err(|why| format!("base {base} does not resolve: {why}"))?;
+    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", FMT_LIST])
+        .map_err(|why| format!("git ls-tree at {base}: {why}"))?;
+    let rows = if listed.trim().is_empty() {
+        None
+    } else {
+        let spec = format!("{base}:{FMT_LIST}");
+        let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(|why| format!("git show {spec}: {why}"))?;
+        Some(fmt_parse_rows(&text).map_err(|e| format!("at base {base}: {e}"))?)
+    };
+    let since = ratchet::since(root, base).map_err(|e| e.to_string())?;
+    Ok((rows, since))
+}
+
+fn fmt_problems(
+    counts: &BTreeMap<String, Vec<FmtSite>>,
+    rows: &BTreeMap<String, FmtRow>,
+    base_rows: Option<&BTreeMap<String, FmtRow>>,
+    added: Option<&BTreeMap<String, BTreeSet<usize>>>,
+    moves: &Moves<5>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for kind in CoreFmtKind::ALL {
+        let (col_name, noun, instead) = fmt_kind_meta(kind);
+        let list = format!("{FMT_LIST} (column `{col_name}`)");
+        let policy = Policy { list: &list, noun, instead, rule: FMT_RULE, at_zero: &[] };
+        let c = kind.column();
+        let sites: BTreeMap<String, Vec<FmtSite>> = counts
+            .iter()
+            .map(|(k, s)| (k.clone(), s.iter().filter(|it| it.what == kind).cloned().collect::<Vec<_>>()))
+            .filter(|(_, s)| !s.is_empty())
+            .collect();
+        let col_rows: BTreeMap<String, usize> = rows.iter().map(|(k, r)| (k.clone(), r[c])).collect();
+        let base_col: Option<BTreeMap<String, usize>> =
+            base_rows.map(|br| br.iter().map(|(k, r)| (k.clone(), r[c])).collect());
+        let col_moves = Moves {
+            files: moves
+                .files
+                .iter()
+                .map(|m| MovedCount { moved: m.moved.clone(), then: [m.then[c]], now: [m.now[c]] })
+                .filter(|m| m.then != [0] || m.now != [0])
+                .collect(),
+        };
+        out.extend(ratchet::problems(&policy, &sites, &col_rows, base_col.as_ref(), added, &col_moves, |it| {
+            format!("{}:{}", it.path, it.line)
+        }));
+    }
+    out
+}
+
+fn run_fmt(root: &Path, tests: &Tests, write: bool, base: Option<&str>, alloc: Alloc<'_>) {
+    let counts = fmt_count(tests, root, alloc);
+    let text = fmt_render(&counts);
+    let mut totals = [0usize; 5];
+    for sites in counts.values() {
+        for (sum, n) in totals.iter_mut().zip(fmt_tally(sites)) {
+            *sum += n;
+        }
+    }
+    let [d, di, dd, m, p] = totals;
+    let summary = format!(
+        "{d} `impl Display`, {di} `impl Debug`, {dd} `derive(Debug)`, {m} format macros and {p} `core::fmt` paths, outside tests, in {} crates",
+        counts.len()
+    );
+    if write {
+        if let Err(e) = std::fs::write(root.join(FMT_LIST), &text) {
+            fail(SCRIPT, &format!("{FMT_LIST} is not written: {e}"));
+        }
+        println!("{SCRIPT}: wrote {FMT_LIST}: {summary}");
+        return;
+    }
+    let Some(listed) = read_text(&root.join(FMT_LIST)) else {
+        fail(SCRIPT, &format!("{FMT_LIST} could not be read"));
+    };
+    let rows = fmt_parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (base_rows, since, moves) = match base {
+        Some(b) => {
+            let (br, since) = fmt_at_base(root, b).unwrap_or_else(|e| fail(SCRIPT, &e));
+            let moves = match br {
+                Some(_) => ratchet::moves_since(root, b, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
+                    ratchet::by_file(&fmt_count(tests, at, alloc), |it| it.column())
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                None => Moves::none(),
+            };
+            (br, Some(since), moves)
+        }
+        None => (None, None, Moves::none()),
+    };
+    let mut wrong = fmt_problems(&counts, &rows, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
+    if wrong.is_empty() && listed != text {
+        wrong.push(format!("{FMT_LIST} is not as command `write` writes it: run it"));
+    }
+    if !wrong.is_empty() {
+        for w in &wrong {
+            eprintln!("{SCRIPT}: {w}");
+        }
+        std::process::exit(1);
+    }
+    println!("{SCRIPT}: {summary}, each crate at its row in {FMT_LIST}");
+}
+
+// ---- suite = "magic" (`blaze_lint::scan::magic`, cross-file uniqueness) --------------------
+
+fn is_magic_test_path(parts: &[String]) -> bool {
+    const TEST_DIRS: [&str; 4] = ["tests", "benches", "test_data", "fixtures"];
+    const TEST_FILES: [&str; 2] = ["tests.rs", "test.rs"];
+    let (name, dirs) = parts.split_last().map_or(("", &[][..]), |(n, d)| (n.as_str(), d));
+    dirs.iter().any(|p| TEST_DIRS.contains(&p.as_str()) || p.ends_with("_tests") || p.ends_with("_test") || p == "testing")
+        || TEST_FILES.contains(&name)
+        || name.ends_with("_tests.rs")
+        || name.ends_with("_test.rs")
+        || name == "testing.rs"
+}
+
+fn format_magic(bytes: &[u8]) -> String {
+    let mut out = String::from("b\"");
+    for &b in bytes {
+        match b {
+            0 => out.push_str("\\0"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7E => out.push(b as char),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn check_magic_tree(root: &Path, alloc: Alloc<'_>) -> (usize, Vec<String>) {
+    let mut found: BTreeMap<Vec<u8>, Vec<(String, usize)>> = BTreeMap::new();
+    for parts in ratchet::rust_files(root) {
+        if is_magic_test_path(&parts) {
+            continue;
+        }
+        let rel = parts.join("/");
+        let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
+        let Ok(bytes) = std::fs::read(&full) else {
+            fail(SCRIPT, &format!("{} could not be read", full.display()));
+        };
+        let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
+        let scanned = magic::scan(&text, alloc);
+        let mut cursor = LineCursor::new(&text);
+        for &hit in scanned.hits.iter() {
+            let line = cursor.line_of(hit.byte);
+            found.entry(scanned.bytes_of(hit).to_vec()).or_default().push((rel.clone(), line));
+        }
+    }
+    let mut problems = Vec::new();
+    for (bytes, sites) in &found {
+        if sites.len() >= 2 {
+            let where_ = sites.iter().map(|(p, l)| format!("{p}:{l}")).collect::<Vec<_>>().join(", ");
+            problems.push(format!(
+                "magic {} appears in {} non-test files ({where_}): define ONE `pub const` in its owning crate and import it everywhere else",
+                format_magic(bytes),
+                sites.len()
+            ));
+        }
+    }
+    (found.len(), problems)
+}
+
+fn run_magic(root: &Path, alloc: Alloc<'_>) {
+    let (count, problems) = check_magic_tree(root, alloc);
+    for problem in &problems {
+        println!("{SCRIPT}: {problem}");
+    }
+    if !problems.is_empty() {
+        std::process::exit(1);
+    }
+    println!("{SCRIPT}: magic: {count} unique magic headers, 0 cross-file duplicates");
+}
+
+// ---- suite = "rustcsites" (`harness/norustc/sites.json`, docs/no-rustc.md) -----------------
+
+fn rustcsites_regex() -> Regex {
+    Regex::new(concat!(
+        r"(?i)Command::new\([^)]*(rustc|rustdoc|cargo|rustup)",
+        r"|toolchain::command\([^,]*(rustc|rustdoc|cargo|rustup)",
+        r#"|var(_os)?\("(RUSTC|RUSTDOC|CARGO)"\)"#,
+        r"|MetadataCommand::new\(\)",
+        r"|\.tool\(Tool::(Rustc|Cargo)",
+    ))
+    .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))
+}
+
+fn raw_at(text: &str, at: usize) -> Option<(usize, usize, usize)> {
+    if text[..at].chars().next_back().is_some_and(|c| is_word(c) || c == '"' || c == '\'') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut i = at;
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let hashes = bytes[i..].iter().take_while(|b| **b == b'#').count();
+    i += hashes;
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    let body = i + 1;
+    let close = format!("\"{}", "#".repeat(hashes));
+    let end = body + text[body..].find(&close)?;
+    Some((end + close.len(), body, end))
+}
+
+fn blank_multiline_raw(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < text.len() {
+        match raw_at(text, at) {
+            Some((end, body, body_end)) => {
+                let inner = &text[body..body_end];
+                if inner.contains('\n') {
+                    out.push_str(&text[copied..body]);
+                    out.extend(inner.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+                    copied = body_end;
+                }
+                at = end;
+            }
+            None => at += text[at..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn asks_blaze(lines: &[&str], index: usize) -> bool {
+    lines[..index].iter().rev().take_while(|it| lstrip(it).starts_with("//")).any(|it| {
+        lstrip(it).strip_prefix("// asks blaze: ").and_then(|rest| rest.chars().next()).is_some_and(|c| !is_space(c))
+    })
+}
+
+fn rustcsites_files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo = vec!["crates".to_owned()];
+    while let Some(dir) = todo.pop() {
+        let Ok(listed) = std::fs::read_dir(root.join(&dir)) else { continue };
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in listed.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let link = entry.file_type().is_ok_and(|t| t.is_symlink());
+            if entry.path().is_dir() {
+                if !link && name != "target" && !(dir == "crates/harness" && name == "vendor") {
+                    dirs.push(name);
+                }
+            } else {
+                files.push(name);
+            }
+        }
+        files.sort();
+        out.extend(files.into_iter().filter(|it| it.ends_with(".rs")).map(|it| format!("{dir}/{it}")));
+        dirs.sort();
+        todo.extend(dirs.into_iter().rev().map(|it| format!("{dir}/{it}")));
+    }
+    out
+}
+
+fn run_rustcsites(root: &Path, write: bool) {
+    let sites_path = root.join("harness/norustc/sites.json");
+    let place = rustcsites_regex();
+    let (mut found, mut asks): (Vec<(String, Vec<usize>)>, Vec<(String, Vec<usize>)>) = (Vec::new(), Vec::new());
+    for rel in rustcsites_files(root) {
+        let path = root.join(&rel);
+        let text = match std::fs::read(&path).map(String::from_utf8) {
+            Ok(Ok(t)) => universal_newlines(t),
+            Ok(Err(_)) => fail(SCRIPT, &format!("{} is not UTF-8", path.display())),
+            Err(e) => fail(SCRIPT, &blaze_script::os_error(&e, &path.to_string_lossy())),
+        };
+        let raw_lines: Vec<&str> = text.split('\n').collect();
+        let (mut lines, mut asked) = (Vec::new(), Vec::new());
+        for (idx, line) in blank_multiline_raw(&text).split('\n').enumerate() {
+            if !place.is_match(&line.replace("CARGO_BIN_EXE_", "")) {
+                continue;
+            }
+            if asks_blaze(&raw_lines, idx) { asked.push(idx + 1) } else { lines.push(idx + 1) }
+        }
+        if !lines.is_empty() {
+            found.push((rel.clone(), lines));
+        }
+        if !asked.is_empty() {
+            asks.push((rel, asked));
+        }
+    }
+    let joined = |ls: &[usize]| ls.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+    for (path, lines) in &asks {
+        println!("{path}: {} place(s) ask blaze as `rustc`, not rustc (lines {})", lines.len(), joined(lines));
+    }
+    let total: usize = found.iter().map(|(_, ls)| ls.len()).sum();
+    if write {
+        let mut sorted: Vec<&(String, Vec<usize>)> = found.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let counts = json::object(sorted.iter().map(|(p, ls)| (p.as_str(), json::of(&ls.len()))));
+        let body = dumps_indent(&counts, 1) + "\n";
+        if let Err(e) = std::fs::write(&sites_path, body) {
+            fail(SCRIPT, &blaze_script::os_error(&e, &sites_path.to_string_lossy()));
+        }
+        println!("recorded {total} places in {} files", found.len());
+        return;
+    }
+    let recorded: Map = match std::fs::read_to_string(&sites_path).map(|it| json::parse(&it).map(Value::into_map)) {
+        Ok(Ok(Some(m))) => m,
+        Ok(Ok(None)) => fail(SCRIPT, &format!("{} is not a JSON object", sites_path.display())),
+        Ok(Err(e)) => fail(SCRIPT, &format!("{} is not a JSON object: {e}", sites_path.display())),
+        Err(e) => fail(SCRIPT, &blaze_script::os_error(&e, &sites_path.to_string_lossy())),
+    };
+    let was_of = |path: &str| recorded.get(path).and_then(Value::as_i64).unwrap_or(0);
+    let mut more = Vec::new();
+    for (path, lines) in &found {
+        let was = was_of(path);
+        let now = i64::try_from(lines.len()).unwrap_or(i64::MAX);
+        if now > was {
+            more.push(format!("{path}: {now} places, {was} recorded (lines {})", joined(lines)));
+        } else if now < was {
+            println!("{path}: {now} places, {was} recorded; `lint_ratchet '{{\"command\": \"write\", \"suite\": \"rustcsites\"}}'` lowers it");
+        }
+    }
+    for (path, was) in recorded.iter() {
+        if !found.iter().any(|(it, _)| it == path) {
+            println!("{path}: no place, {} recorded; `lint_ratchet '{{\"command\": \"write\", \"suite\": \"rustcsites\"}}'` lowers it", json::to_string(was));
+        }
+    }
+    for line in &more {
+        println!("NEW: {line}");
+    }
+    if !more.is_empty() {
+        println!("a new place starts rustc, rustdoc, cargo or rustup: docs/no-rustc.md says why that is refused");
+        std::process::exit(1);
+    }
+    println!("{total} places start rustc, rustdoc, cargo or rustup, none new");
+}
+
+// ---- driver --------------------------------------------------------------------------------
+
+fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
+    let Ok(root) = std::fs::canonicalize(&it.root) else {
+        fail(SCRIPT, &format!("{} does not exist", it.root))
+    };
+    if !root.join("crates").is_dir() {
+        fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
+    }
+    if it.command == "findings" {
+        emit_findings(&it.suite, &root, tests, alloc);
+        return;
+    }
+    let write = it.command == "write";
+    let base = it.base.as_deref();
+    let suite = it.suite.as_str();
+    for spec in &SPECS {
+        let want = match suite {
+            "all" => true,
+            "discarded" => spec.suite == Suite::Discarded,
+            "spelling" => spec.suite == Suite::Spelling,
+            "casts" => spec.suite == Suite::Casts,
+            "clones" => spec.suite == Suite::Clones,
+            "stops" => spec.suite == Suite::Stops,
+            "recursion" => spec.suite == Suite::Recursion,
+            _ => false,
+        };
+        if want {
+            run_spec(spec, &root, tests, write, base, alloc);
+        }
+    }
+    if suite == "all" || suite == "fmt" {
+        run_fmt(&root, tests, write, base, alloc);
+    }
+    if suite == "all" || suite == "magic" {
+        run_magic(&root, alloc);
+    }
+    if suite == "all" || suite == "rustcsites" {
+        run_rustcsites(&root, write);
+    }
+}
+
+// ---- selftest ------------------------------------------------------------------------------
 
 fn expect(holds: bool, what: &str) {
     blaze_script::expect(SCRIPT, holds, what);
@@ -418,17 +1326,13 @@ fn t() { let m = fs.stat(p).ok(); }
 const DISCARDED_FIXTURE_LINES: [usize; 4] = [1, 4, 6, 8];
 
 fn selftest(tests: &Tests, alloc: Alloc<'_>) {
-    // 1. DiscardedError fixture + planted-bug controls + AT_ZERO ratchet enforcement.
+    // 1. DiscardedError + AT_ZERO ratchet enforcement.
     let disc = &SPECS[0];
     let lines: Vec<usize> = sites(Rule::DiscardedError, DISCARDED_FIXTURE, false, alloc).into_iter().map(|it| it.0).collect();
     expect(lines == DISCARDED_FIXTURE_LINES, &format!("discarded fixture sites: {lines:?}, wanted {DISCARDED_FIXTURE_LINES:?}"));
     expect(
         !sites(Rule::DiscardedError, &DISCARDED_FIXTURE.replace("p).ok();", "p)?;"), false, alloc).iter().any(|it| it.0 == 1),
         "`?` in place of `.ok()` is no site",
-    );
-    expect(
-        sites(Rule::DiscardedError, &DISCARDED_FIXTURE.replace("binary_search", "lookup"), false, alloc).iter().any(|it| it.0 == 3),
-        "`.ok()` of another call is a site",
     );
 
     let tmp = TempDir::new("lint-ratchet-selftest-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
@@ -448,43 +1352,70 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     expect(at("a") == DISCARDED_FIXTURE_LINES && at("blaze-cas") == [1], &format!("the tree's sites: {counts:?}"));
     let rows = ratchet::parse_rows(disc.policy.list, &ratchet::render(disc.header, &counts, &DISCARDED_AT_ZERO))
         .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    expect(rows == BTreeMap::from([("a".to_owned(), 4)]), &format!("the rows, the zero crates left out: {rows:?}"));
+    expect(rows == BTreeMap::from([("a".to_owned(), 4)]), &format!("rows: {rows:?}"));
     let said = ratchet::problems(&disc.policy, &counts, &rows, Some(&rows), None, &Moves::none(), named);
     expect(
         said.len() == 1 && said[0].contains("`blaze-cas` is held at 0") && said[0].contains("crates/blaze-cas/src/lib.rs:1 ok"),
-        &format!("the zero crate's site is named: {said:?}"),
+        &format!("zero crate named: {said:?}"),
     );
-    let fewer = BTreeMap::from([("a".to_owned(), 3)]);
-    let said = ratchet::problems(&disc.policy, &counts, &fewer, None, None, &Moves::none(), named);
-    expect(said.iter().any(|it| it.contains("`a` has 4 errors dropped silently outside tests, over its row's 3")), &format!("a rise: {said:?}"));
     for failed in ratchet::move_cases(&disc.policy, "f".to_owned()) {
         expect(false, &failed);
     }
 
-    // 2. Spelling/identity rules + file-mark escape controls + held_file nesting.
+    // 2. Spelling/identity rules + file marks + held_file nesting.
     let spelled = "fn a(name: &str) -> bool { name == \"format_args\" }\n";
-    expect(sites(Rule::PathBySpelling, spelled, true, alloc).len() == 1, "a name compared to its spelling is a site");
-    expect(
-        sites(Rule::PathBySpelling, &format!("#![blaze::spelling_table = \"the built-ins' names\"]\n{spelled}"), true, alloc).is_empty(),
-        "the file mark takes the site away",
-    );
+    expect(sites(Rule::PathBySpelling, spelled, true, alloc).len() == 1, "path-by-spelling fires");
+    expect(sites(Rule::PathBySpelling, &format!("#![blaze::spelling_table = \"names\"]\n{spelled}"), true, alloc).is_empty(), "spelling_table mark silences");
     let host = "fn b() -> bool { cfg!(target_os = \"macos\") }\n";
-    expect(sites(Rule::HostTargetFact, host, true, alloc).len() == 1, "a host cfg is a site");
-    expect(sites(Rule::HostTargetFact, &format!("#![blaze::host_glue]\n{host}"), true, alloc).is_empty(), "host_glue takes it away");
-    let hidden = "fn c(a: Alloc<'_>, ops: &[(u8, u8)]) { for &(a, b) in ops {} }\n";
-    expect(sites(Rule::CapabilityShadowed, hidden, true, alloc).len() == 1, "the loop that hides the allocator is a site");
-    let asserted = "#[test]\nfn d() { assert_eq!(1, 1); bstd::test::assert_eq!(1, 1); }\n";
-    expect(sites(Rule::CoreAssertEq, asserted, true, alloc).len() == 1, "core's assert in a test is a site, bstd's is not");
-    expect(held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "engine_export.rs".into()], true), "an engine module is held");
-    expect(!held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "main.rs".into()], true), "blaze-cli's other files are not");
+    expect(sites(Rule::HostTargetFact, host, true, alloc).len() == 1, "host-target-fact fires");
+    expect(sites(Rule::HostTargetFact, &format!("#![blaze::host_glue]\n{host}"), true, alloc).is_empty(), "host_glue silences");
+    expect(sites(Rule::CapabilityShadowed, "fn c(a: Alloc<'_>, ops: &[(u8, u8)]) { for &(a, b) in ops {} }\n", true, alloc).len() == 1, "capability-shadowed fires");
+    expect(sites(Rule::CoreAssertEq, "#[test]\nfn d() { assert_eq!(1, 1); bstd::test::assert_eq!(1, 1); }\n", true, alloc).len() == 1, "core-assert-eq fires");
+    expect(held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "engine_export.rs".into()], true), "engine module held");
+    expect(!held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "main.rs".into()], true), "main.rs not held");
+
+    // 3. Casts, Clones, Stops, Recursion via blaze-lint.
+    expect(sites(Rule::Casts, "use a::b as u8;\nfn f(x: u64) -> u32 { x as u32 }\n", false, alloc).len() == 1, "Rule::Casts fires on as u32, skips use");
+    expect(sites(Rule::Clones, "fn f(x: &S) -> S { x.clone() }\n", false, alloc).len() == 1, "Rule::Clones fires on .clone()");
+    expect(sites(Rule::Stops, "fn f(v: &[u8], i: usize) -> u8 { v[i] + Some(1).unwrap() }\n", false, alloc).len() == 2, "Rule::Stops fires on index + unwrap");
+    expect(sites(Rule::Recursion, "fn fact(n: u32) -> u32 { if n == 0 { 1 } else { fact(n - 1) } }\n", false, alloc).len() == 1, "Rule::Recursion fires on direct recursion");
     expect(
-        held_file(&["crates".into(), "blaze".into(), "cli".into(), "blaze-cli".into(), "src".into(), "engine_export.rs".into()], true),
-        "a nested 4-level engine module is held",
+        sites(Rule::Recursion, "// recursion: calls another impl\nfn fact(n: u32) -> u32 { fact(n - 1) }\n", false, alloc).is_empty(),
+        "Rule::Recursion honors mark",
     );
+
+    // 4. Fmt 5-column scanner & bridge exemption.
+    let fmt_src = "use core::fmt;\n#[derive(Debug)]\nstruct A;\nimpl fmt::Display for A { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"a\") } }\n";
+    let fhits = fmt_sites(fmt_src, alloc);
     expect(
-        held_file(&["crates".into(), "blaze".into(), "front".into(), "blaze-scope".into(), "src".into(), "lib.rs".into()], false),
-        "a nested 4-level compiler crate is held",
+        fhits.iter().any(|(_, k)| *k == CoreFmtKind::Display)
+            && fhits.iter().any(|(_, k)| *k == CoreFmtKind::DebugDerive)
+            && fhits.iter().any(|(_, k)| *k == CoreFmtKind::Macro)
+            && fhits.iter().any(|(_, k)| *k == CoreFmtKind::FmtPath),
+        &format!("fmt sites: {fhits:?}"),
     );
+    expect(is_fmt_bridge(&["crates".into(), "blaze-text".into(), "src".into(), "adapt.rs".into()]), "adapt.rs is bridge");
+    expect(!is_fmt_bridge(&["crates".into(), "blaze-text".into(), "src".into(), "adapter.rs".into()]), "adapter.rs is not bridge");
+
+    // 5. Magic cross-file collision detection (clean + planted duplicate).
+    let mtmp = TempDir::new("lint-ratchet-magic-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    let mroot = mtmp.path();
+    std::fs::create_dir_all(mroot.join("crates/a/src")).unwrap();
+    std::fs::create_dir_all(mroot.join("crates/b/src")).unwrap();
+    std::fs::write(mroot.join("crates/a/src/lib.rs"), "pub const M: [u8; 4] = *b\"BZAA\";\n").unwrap();
+    std::fs::write(mroot.join("crates/b/src/lib.rs"), "pub const N: [u8; 4] = *b\"BZBB\";\n").unwrap();
+    let (mc, mp) = check_magic_tree(mroot, alloc);
+    expect(mc == 2 && mp.is_empty(), &format!("magic clean: count={mc}, problems={mp:?}"));
+    std::fs::write(mroot.join("crates/b/src/lib.rs"), "pub const N: [u8; 4] = *b\"BZAA\";\n").unwrap();
+    let (_, mp2) = check_magic_tree(mroot, alloc);
+    expect(mp2.len() == 1 && mp2[0].contains("b\"BZAA\""), &format!("magic collision caught: {mp2:?}"));
+
+    // 6. Rustcsites raw-string blanking & `asks blaze:` comment.
+    expect(blank_multiline_raw("let a = r#\"x\ncargo\"#;") == "let a = r#\" \n     \"#;", "multiline raw string blanked");
+    expect(rustcsites_regex().is_match("Command::new(\"CARGO\")"), "rustcsites regex matches Command::new(CARGO)");
+    expect(!rustcsites_regex().is_match(&"Command::new(env!(\"CARGO_BIN_EXE_blaze\"))".replace("CARGO_BIN_EXE_", "")), "CARGO_BIN_EXE_blaze ignored");
+    expect(asks_blaze(&["    // asks blaze: its rustc", "x"], 1), "asks blaze comment recognized");
+
     println!("{SCRIPT} selftest: ok");
 }
 

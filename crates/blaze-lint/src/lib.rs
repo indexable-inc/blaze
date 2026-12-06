@@ -64,6 +64,7 @@ mod marks;
 mod message;
 pub mod pgo;
 mod rules;
+pub mod scan;
 mod sequences;
 mod units;
 mod variants;

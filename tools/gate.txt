@@ -20,7 +20,7 @@ kb check | 120 | - | "$BLAZE_SCRIPTS/kb" '{"command": "check", "max_stale": 0, "
 docs selftest | 120 | - | "$BLAZE_SCRIPTS/docs" selftest
 docs | 300 | - | "$BLAZE_SCRIPTS/docs" check
 # No new place in blaze's code starts rustc, rustdoc or cargo (docs/no-rustc.md).
-rustc sites | 300 | - | "$BLAZE_SCRIPTS/rustcsites"
+rustc sites | 300 | - | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "rustcsites"}'
 # Which packages a change touches.
 changed selftest | 120 | - | "$BLAZE_SCRIPTS/changed" selftest
 # Every stated invariant has a control beside it, and docs/plan/invariants.md lists them.
@@ -35,10 +35,9 @@ lint table | 300 | - | "$BLAZE_SCRIPTS/lint_table" '{"command": "check"}'
 # Each hash domain in crates/ is written once outside tests and documented in caches.md.
 hash domains | 300 | - | "$BLAZE_SCRIPTS/domains" '{"root": "."}'
 # Each binary magic header in crates/ is written in at most one non-test file.
-magic selftest | 120 | - | "$BLAZE_SCRIPTS/magic" selftest
-magic check | 300 | - | "$BLAZE_SCRIPTS/magic" '{"command": "check"}'
+magic check | 300 | - | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "magic"}'
 # The ratchets: global heap, untyped errors, third-party packages, manifests, sys imports,
-# std/alloc, sans-io, stops, clones, casts, recursion, dups, layouts.
+# std/alloc, sans-io, stops, clones, casts, fmt, recursion, discarded, spelling, dups, layouts.
 global heap selftest | 120 | - | "$BLAZE_SCRIPTS/allocs" selftest
 global heap | 300 | base | "$BLAZE_SCRIPTS/allocs" '{"command": "check"}'
 untyped errors selftest | 120 | - | "$BLAZE_SCRIPTS/untyped" selftest
@@ -54,18 +53,13 @@ std and alloc in tests | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "tes
 heap from nowhere | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "heap-check"}'
 ambient reach | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "reach-check"}'
 producer strings | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "producers-check"}'
-stops selftest | 120 | - | "$BLAZE_SCRIPTS/stops" selftest
-stops | 300 | base | "$BLAZE_SCRIPTS/stops" '{"command": "check"}'
-clones selftest | 120 | - | "$BLAZE_SCRIPTS/clones" selftest
-clones | 300 | base | "$BLAZE_SCRIPTS/clones" '{"command": "check"}'
-casts selftest | 120 | - | "$BLAZE_SCRIPTS/casts" selftest
-casts | 300 | base | "$BLAZE_SCRIPTS/casts" '{"command": "check"}'
-fmt selftest | 120 | - | "$BLAZE_SCRIPTS/fmts" selftest
-fmt | 300 | base | "$BLAZE_SCRIPTS/fmts" '{"command": "check"}'
-recursion selftest | 120 | - | "$BLAZE_SCRIPTS/recursion" selftest
-recursion | 300 | base | "$BLAZE_SCRIPTS/recursion" '{"command": "check"}'
-# blaze-lint ratchets (discarded-error + identity/spelling lints): one runner over crates/blaze-lint.
+# blaze-lint ratchets (stops, clones, casts, fmt, recursion, discarded-error, identity/spelling, magic, rustcsites): one runner over crates/blaze-lint.
 lint ratchet selftest | 120 | - | "$BLAZE_SCRIPTS/lint_ratchet" selftest
+stops | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "stops"}'
+clones | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "clones"}'
+casts | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "casts"}'
+fmt | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "fmt"}'
+recursion | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "recursion"}'
 discarded | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "discarded"}'
 spelling | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "spelling"}'
 # One concept, one home (rules 24, 30): crates nothing uses, unfinished replacements, each concept's home.
