@@ -9020,15 +9020,14 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             &err,
             heap,
         );
-        assert!(
-            matches!(
-                err_b,
-                Err(CliError::Text {
-                    what: "source file exceeds `blaze prove` single-file size limit"
-                })
+        match bstd::test::expect_err(err_b) {
+            CliError::Text {
+                what: "source file exceeds `blaze prove` single-file size limit",
+            } => {}
+            other => panic!(
+                "explicit --verify on oversized pkg_b must fail loudly, got {other:?}"
             ),
-            "explicit --verify on oversized pkg_b must fail loudly"
-        );
+        }
 
         // 3. Default auto-verify on `-p pkg_b` (without `--verify`) skips the oversized file cleanly.
         let skip_b = run_verify_after_check_with_stats(

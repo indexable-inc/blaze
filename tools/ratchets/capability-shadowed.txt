@@ -27,7 +27,6 @@ blaze-fetch	1
 blaze-flow	2
 blaze-flow-lower	3
 blaze-glob	1
-blaze-gpu-emit	6
 blaze-hash	2
 blaze-ladder	32
 blaze-launch-rt	2

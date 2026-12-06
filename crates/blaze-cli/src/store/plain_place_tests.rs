@@ -298,7 +298,7 @@ fn pending_roots_suppress_mid_transaction_auto_flush_under_enospc() {
     place.put(ptr_v2, false, &value(4)).expect("put ptr v2");
     place.pin("engine.ws", &[ptr_v2]).expect("stage head v2");
     drop(place);
-    assert!(after_answer(&test_cx(), &lent, 0).is_err(), "closing commit must fail on ENOSPC");
+    bstd::test::assert_err(after_answer(&test_cx(), &lent, 0));
 
     // Free space and reopen: V1's head AND V1's reach root must BOTH still match V1 atomically!
     let mut sim = back(lent);

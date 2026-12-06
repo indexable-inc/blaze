@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-300 invariants, 51 refinements, 13 reference models.
-By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
+299 invariants, 51 refinements, 13 reference models.
+By level: 241 tested, 92 simulated, 1 model-checked, 16 proved.
 
 ## Invariants
 
@@ -40,11 +40,11 @@ By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
 - **`concurrent_writers_compaction_and_crashes_keep_every_rooted_record`** *simulated* (`crates/blaze-cas/src/plain/concurrent_compact_tests.rs`): under concurrent multi-writer indexed-root updates, stale openers, concurrent compaction slices, clock-boundary fate rescues, brand-new tier-0 merges, monotonic root unions, and crashes, EVERY key transitively reachable from EVERY unexpired root in the active manifest reads back byte-for-byte intact from an active non-retired segment (0 dangling pointers ever), brand-new `< WINDOW` segments are never pruned by under-budget tier merges, and concurrent `root_through_union` writers never silently drop each other's indexes.
   Controls: `every_concurrent_compact_plant`.
 - **`enospc_mid_commit_and_crashes_never_leave_dangling_answer_roots`** *simulated* (`crates/blaze-cas/src/plain/enospc_gc_tests.rs`): ENOSPC (`Sim::fill`) and power cuts at any commit step never leave a dangling answer root, dangling index, missing record, or split fate group after recovery.
-  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`.
+  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`, `renew_clobbering_newer_root`, `spurious_pointer_swept_under`.
 - **`concurrent_and_cross_version_gc_never_leaves_dangling_answer_roots`** *simulated* (`crates/blaze-cas/src/plain/enospc_gc_tests.rs`): concurrent over-budget GC evicting a fate group while a lazy/eager writer renews unchanged shards via `renew_root` / `set_root`, and cross-version GC encountering foreign-tagged roots, NEVER leaves a dangling answer root, split fate group, or deleted foreign record.
-  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`.
+  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`, `renew_clobbering_newer_root`, `spurious_pointer_swept_under`.
 - **`power_cut_holed_roots_drops_entire_fate_group`** *simulated* (`crates/blaze-cas/src/plain/enospc_gc_tests.rs`): when a power cut tears a segment reached by a child shard of a fate group (`engine.power.reach.01`), reboot recovery drops the ENTIRE fate group atomically so no sibling head (`engine.power`) survives with missing reach shards.
-  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`.
+  Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`, `renew_clobbering_newer_root`, `spurious_pointer_swept_under`.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
 - **`already_named_never_resurrects_unlinked_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): an `already_named` commit (`start_write_par`, including `carry()` and `Pointer` re-commits) or compaction copy (`named_copy`) NEVER resurrects a segment whose file was retired and unlinked on disk — even when `now_ns - started_ns == 0`. Every fresh reader opens cleanly and reads every committed record byte-for-byte.

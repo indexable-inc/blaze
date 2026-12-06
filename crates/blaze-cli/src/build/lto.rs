@@ -180,8 +180,17 @@ pub(super) fn collect_lto_worker_parts<T>(
 /// `Cx::scope`-backed parallel executor for `optimize_export_all_par_cached`: dynamically steals
 /// work across `workers` with one reusable bump [`Frame`] per worker and returns results in exact
 /// ascending index order (Rule 25).
+struct LtoWaitClock<'a>(&'a bstd::clock::Clock);
+
+impl blaze_core::wait::Clock for LtoWaitClock<'_> {
+    fn now(&self) -> core::time::Duration {
+        self.0.now().since_start()
+    }
+}
+
 pub(super) struct CliLtoRunner<'c> {
     pub(super) cx: &'c Cx,
+    pub(super) clock: &'c bstd::clock::Clock,
     pub(super) workers: core::num::NonZeroU32,
 }
 
@@ -382,7 +391,7 @@ impl ParDagState {
         }
     }
 
-    fn wait_for_work(&self, worker_idx: usize) {
+    fn wait_for_work(&self, worker_idx: usize, clock: &bstd::clock::Clock) {
         use core::sync::atomic::Ordering;
         let mut spin = bstd::sync::SpinWait::new();
         for _ in 0..8 {
@@ -403,12 +412,12 @@ impl ParDagState {
             }
             return;
         }
-        let clock = blaze_core::wait::Monotonic::new();
+        let wait_clock = LtoWaitClock(clock);
         let deadline = blaze_core::wait::Deadline::after(
-            blaze_core::wait::Clock::now(&clock),
+            blaze_core::wait::Clock::now(&wait_clock),
             core::time::Duration::from_millis(2),
         );
-        let _ = parker.park("export: LTO DAG worker idle", Some(deadline), &clock);
+        let _ = parker.park("export: LTO DAG worker idle", Some(deadline), &wait_clock);
         if flag.swap(false, Ordering::AcqRel) {
             self.parked_count.fetch_sub(1, Ordering::AcqRel);
         }
@@ -454,6 +463,7 @@ where
 fn run_lto_par_dag_worker<T: Send + Sync, F>(
     worker_idx: usize,
     worker_cx: &Cx,
+    clock: &bstd::clock::Clock,
     state: &ParDagState,
     outputs: &[bstd::sync::PublishOnce<T>],
     dependents_offsets: &[u32],
@@ -521,7 +531,7 @@ where
         } else if state.is_stopped() {
             break;
         } else {
-            state.wait_for_work(worker_idx);
+            state.wait_for_work(worker_idx, clock);
             continue;
         };
 
@@ -777,6 +787,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
         let helpers = worker_count.saturating_sub(1);
         let mut handles = Vec::with_capacity_in(helpers, out_alloc);
+        let clock_ref = self.clock;
         for helper_idx in 0..helpers {
             let worker_idx = helper_idx + 1;
             handles.push(scope.may_overlap(
@@ -786,6 +797,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
                     Ok(run_lto_par_dag_worker(
                         worker_idx,
                         worker_cx,
+                        clock_ref,
                         state_ref,
                         outputs_ref,
                         dependents_offsets,
@@ -802,6 +814,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         if let Err(what) = run_lto_par_dag_worker(
             0,
             self.cx,
+            clock_ref,
             state_ref,
             outputs_ref,
             dependents_offsets,
@@ -1777,7 +1790,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
     lto_opts.pgo_bytes = prepared_pgo.bpg1.as_ref().map(ResolvedBpg1::as_slice);
-    let lto_runner = CliLtoRunner { cx, workers };
+    let lto_runner = CliLtoRunner { cx, clock, workers };
     let lto_progress = CliLtoProgress::new(
         watch,
         clock,
@@ -2285,11 +2298,15 @@ mod tests {
         // Corrupt BPG1 must fail loudly.
         let mut bad_bpg1 = Vec::new_in(alloc);
         bad_bpg1.extend_from_slice(b"NOPE_CORRUPT");
-        assert!(
-            prepare_export_pgo(&lent, shape, Some(bad_bpg1), &current_ids, &mut rooted, alloc, heap)
-                .is_err(),
-            "corrupt BPG1 must fail loudly"
-        );
+        bstd::test::assert_err(prepare_export_pgo(
+            &lent,
+            shape,
+            Some(bad_bpg1),
+            &current_ids,
+            &mut rooted,
+            alloc,
+            heap,
+        ));
 
         // Corrupt BPG2 sidecar in CAS must fail loudly rather than being silently ignored.
         let corrupt_bpg2 = b"BPG2_CORRUPT_SIDECAR_BYTES_INVALID_DIGEST_0000000000000000";
@@ -2301,10 +2318,15 @@ mod tests {
         let Ok(_) = lent.point(tag, &bpg2_ptr, &corrupt_key) else {
             panic!("point corrupt");
         };
-        assert!(
-            prepare_export_pgo(&lent, shape, None, &current_ids, &mut rooted, alloc, heap).is_err(),
-            "corrupt BPG2 sidecar must fail loudly"
-        );
+        bstd::test::assert_err(prepare_export_pgo(
+            &lent,
+            shape,
+            None,
+            &current_ids,
+            &mut rooted,
+            alloc,
+            heap,
+        ));
     }
 
     #[test]
@@ -2337,9 +2359,10 @@ mod tests {
         // Parallel diamond + fan-in DAG across 4 workers:
         // 0 -> {2, 3}, 1 -> {3, 4}, {2, 3, 4} -> 5
         let io = bstd::test::native("/tmp".as_ref()).expect("native world");
+        let clock = io.need_clock().expect("clock");
         let workers = core::num::NonZeroU32::new(4).expect("four workers");
         io.with_test_workers(workers, |cx| {
-            let runner = CliLtoRunner { cx, workers };
+            let runner = CliLtoRunner { cx, clock: &clock, workers };
             let deps_count = [0u32, 0, 1, 2, 1, 3];
             let offsets = [0u32, 2, 4, 5, 6, 7, 7];
             let dependents = [2u32, 3, 3, 4, 5, 5, 5];
