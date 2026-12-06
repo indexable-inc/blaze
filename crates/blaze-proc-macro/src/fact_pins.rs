@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! The derived facts' pins at the command's edge, and a fact read answered again now (brief P,
 //! port27/tempo-deps NOTES).
 //!
@@ -106,6 +107,7 @@ fn owned_pin<'a>(error: FactPinsError<'_>, alloc: Alloc<'a>) -> CommandPinsError
 }
 
 /// The kernel's release, as `uname -r` prints it.
+#[cfg(unix)]
 fn kernel_release<'a>(alloc: Alloc<'a>) -> Result<AString<'a>, CommandPinsError<'a>> {
     let name = blaze_sys::posix::thread::system_name()
         .map_err(|errno| CommandPinsError::KernelRelease { error: std::io::Error::from_raw_os_error(i32::from(errno.raw())) })?;
@@ -118,8 +120,16 @@ fn kernel_release<'a>(alloc: Alloc<'a>) -> Result<AString<'a>, CommandPinsError<
         bytes.push(byte);
     }
     let text = core::str::from_utf8(&bytes)
-        .map_err(|_| CommandPinsError::KernelRelease { error: std::io::Error::from(std::io::ErrorKind::InvalidData) })?;
+        .map_err(|_| CommandPinsError::KernelRelease { error: std::io::ErrorKind::InvalidData.into() })?;
     Ok(String::from_str_in(text, alloc))
+}
+
+/// The kernel's release: `uname` is Unix-only (used only for Apple userland pins).
+#[cfg(not(unix))]
+fn kernel_release<'a>(_alloc: Alloc<'a>) -> Result<AString<'a>, CommandPinsError<'a>> {
+    Err(CommandPinsError::KernelRelease {
+        error: std::io::ErrorKind::Unsupported.into(),
+    })
 }
 
 /// The host's Apple userland, read once by the command (the edge; rule 75): its

@@ -63,7 +63,7 @@ blaze-own	17	0	0	3
 blaze-pg	0	0	7	38
 blaze-pqc	1	1	0	31
 blaze-preview	0	0	0	1
-blaze-proc-macro	605	1	0	1199
+blaze-proc-macro	605	1	0	1197
 blaze-queue	0	0	3	0
 blaze-radix	1	1	0	22
 blaze-reclaim	1	1	0	8

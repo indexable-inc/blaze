@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! Native build-script runtime: loads and runs compiled native host build-script binaries
 //! confined under `bstd::procs::hermetic` (macOS Seatbelt / Linux Landlock + seccomp) with zero
 //! Wasmtime and zero WASI.
@@ -8,10 +9,11 @@
 //!   requests. A failed run gives a [`ScriptError`] naming the package.
 //! - Nothing is kept here: the only cache of a run is the command's `Script` task record (D115).
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::{
     fs,
     io::Write as _,
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -162,43 +164,56 @@ fn private_dir(package: &str, dir: &Path) -> Result<u32, ScriptError> {
         package: package.to_owned(),
         why: ScriptWhy::Load(format!("{}: {error}", dir.display())),
     })?;
-    if meta.mode() & 0o022 != 0 {
-        return Err(ScriptError {
-            package: package.to_owned(),
-            why: ScriptWhy::OpenStore { dir: dir.to_owned(), mode: meta.mode() & 0o7777 },
-        });
-    }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(unix))]
     {
-        let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| ScriptError {
-            package: package.to_owned(),
-            why: ScriptWhy::Load(format!("{}: path contains NUL", dir.display())),
-        })?;
-        match blaze_sys::macos::has_extended_acl(&cpath) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(ScriptError {
-                    package: package.to_owned(),
-                    why: ScriptWhy::Load(format!(
-                        "{}: has a macOS extended ACL that may grant access beyond 0700 (remove it with `chmod -N {}`)",
-                        dir.display(),
-                        dir.display()
-                    )),
-                });
-            }
-            Err(errno) => {
-                return Err(ScriptError {
-                    package: package.to_owned(),
-                    why: ScriptWhy::Load(format!(
-                        "{}: checking macOS extended ACL failed: {}",
-                        dir.display(),
-                        std::io::Error::from_raw_os_error(i32::from(errno.raw()))
-                    )),
-                });
+        if !meta.is_dir() {
+            return Err(ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::OpenStore { dir: dir.to_owned(), mode: 0 },
+            });
+        }
+        return Ok(0);
+    }
+    #[cfg(unix)]
+    {
+        if meta.mode() & 0o022 != 0 {
+            return Err(ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::OpenStore { dir: dir.to_owned(), mode: meta.mode() & 0o7777 },
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::Load(format!("{}: path contains NUL", dir.display())),
+            })?;
+            match blaze_sys::macos::has_extended_acl(&cpath) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(ScriptError {
+                        package: package.to_owned(),
+                        why: ScriptWhy::Load(format!(
+                            "{}: has a macOS extended ACL that may grant access beyond 0700 (remove it with `chmod -N {}`)",
+                            dir.display(),
+                            dir.display()
+                        )),
+                    });
+                }
+                Err(errno) => {
+                    return Err(ScriptError {
+                        package: package.to_owned(),
+                        why: ScriptWhy::Load(format!(
+                            "{}: checking macOS extended ACL failed: {}",
+                            dir.display(),
+                            std::io::Error::from_raw_os_error(i32::from(errno.raw()))
+                        )),
+                    });
+                }
             }
         }
+        Ok(meta.uid())
     }
-    Ok(meta.uid())
 }
 
 /// Refuses stale WebAssembly modules (`\0asm` magic) cleanly so old Wasm build-script artifacts
@@ -278,7 +293,10 @@ impl ScriptRuntime {
         fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         let dir_owner = private_dir(package, &dir)?;
         if dir_owner != root_owner {
+            #[cfg(unix)]
             let mode = fs::metadata(&dir).map(|m| m.mode() & 0o7777).unwrap_or(0);
+            #[cfg(not(unix))]
+            let mode = 0u32;
             return Err(ScriptError {
                 package: package.to_owned(),
                 why: ScriptWhy::OpenStore { dir, mode },
@@ -292,6 +310,7 @@ impl ScriptRuntime {
             }
         }
         blaze_core::fs::write_unsynced(&program, bytes).map_err(|e| io(&program, e))?;
+        #[cfg(unix)]
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).map_err(|e| io(&program, e))?;
         Ok(LoadedScript { program, sha256, compiled: true })
     }
@@ -607,15 +626,17 @@ fn run_native_build_script(
             spellings.push(extra.as_str());
         }
     }
-    let output_id = RootId(roots.len() as u8);
+    let roots_err = |e: blaze_roots::RootsError| format!("hermetic roots error: {e:?}");
+    let output_id = RootId::from_index(roots.len()).map_err(roots_err)?;
     roots.push(Root { name: "OUT_DIR", kind: RootKind::Output });
     spellings.push(out_str);
 
     let mut mounts: AVec<'_, Mount<'_>> = OVec::new_in(alloc);
     for (idx, spelling) in spellings.iter().enumerate() {
-        mounts.push(Mount { spelling: spelling.as_bytes(), root: RootId(idx as u8) });
+        let id = RootId::from_index(idx).map_err(roots_err)?;
+        mounts.push(Mount { spelling: spelling.as_bytes(), root: id });
     }
-    let roots = Roots::new(&roots).map_err(|e| format!("hermetic roots error: {e:?}"))?;
+    let roots = Roots::new(&roots).map_err(roots_err)?;
 
     let clock_spec = match dedup_env.iter().find(|(name, _)| *name == "SOURCE_DATE_EPOCH") {
         Some((_, value)) => value
@@ -1256,35 +1277,57 @@ pub(crate) fn stage_pinned_rustc_shim_in<'e>(
 
     fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
     let dir_meta = fs::metadata(dir).map_err(|e| io(dir, e))?;
+    #[cfg(unix)]
     if dir_meta.mode() & 0o022 != 0 {
         return Err(PinnedRustcStageError::OpenStore {
             dir: dir.to_owned(),
             mode: dir_meta.mode() & 0o7777,
         });
     }
+    #[cfg(unix)]
     let dir_owner = dir_meta.uid();
+    #[cfg(not(unix))]
+    let _ = dir_meta;
     let dest = dir.join(format!("pinned-rustc-{hash}.sh"));
 
-    if let Ok(meta) = fs::metadata(&dest)
-        && meta.is_file()
-        && meta.uid() == dir_owner
-        && (meta.mode() & 0o022) == 0
-        && (meta.mode() & 0o111) == 0o111
-        && fs::read(&dest).ok().as_deref() == Some(shim_bytes)
-    {
+    #[cfg(unix)]
+    let already_valid = match fs::metadata(&dest) {
+        Ok(meta)
+            if meta.is_file()
+                && meta.uid() == dir_owner
+                && (meta.mode() & 0o022) == 0
+                && (meta.mode() & 0o111) == 0o111 =>
+        {
+            match fs::read(&dest) {
+                Ok(bytes) => bytes.as_slice() == shim_bytes,
+                Err(_err) => false,
+            }
+        }
+        _ => false,
+    };
+    #[cfg(not(unix))]
+    let already_valid = match fs::metadata(&dest) {
+        Ok(meta) if meta.is_file() => match fs::read(&dest) {
+            Ok(bytes) => bytes.as_slice() == shim_bytes,
+            Err(_err) => false,
+        },
+        _ => false,
+    };
+    if already_valid {
         return fs::canonicalize(&dest).map_err(|e| io(&dest, e));
     }
 
     let seq = SHIM_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".pinned-rustc-{hash}.{}-{seq}.tmp", std::process::id()));
     let staged = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o755);
+        let mut file = opts.open(&tmp)?;
         file.write_all(shim_bytes)?;
         drop(file);
+        #[cfg(unix)]
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
         fs::rename(&tmp, &dest)?;
         Ok(())

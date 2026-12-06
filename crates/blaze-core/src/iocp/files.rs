@@ -175,7 +175,7 @@ fn moved_unsynced(from: &Path, to: &Path) -> io::Result<()> {
 /// it written and moved over it, with no flush of the file and no write-through of the move. A
 /// reader sees the old file or the new; a crash may leave either, or the new name over any
 /// part of the bytes.
-pub(crate) fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::fs::make_parent_unsynced(path)?;
     let temporary = crate::fs::temporary_next_to(path);
     let written = (|| {

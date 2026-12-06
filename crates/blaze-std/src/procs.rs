@@ -172,27 +172,110 @@ impl fmt::Debug for Procs {
 }
 
 /// D177: one way to run a program hermetically.
-#[cfg(unix)]
 pub mod hermetic;
 /// Zero-alloc typed linear process requests (`SpawnReq`, `WaitExitReq`, `KillReq`) and inert
 /// generational [`req::ChildHandle`].
 pub mod req;
 
-// Children started linked to this process (test zygote, run parent): a native world's only.
-#[cfg(unix)]
+pub use blaze_core::linked::{Exit, Waited, channel::ChannelError};
+
+/// The authority to start child processes: from [`crate::host::Host::spawner`].
+#[derive(Clone)]
+pub struct Spawner {
+    #[cfg_attr(not(unix), expect(dead_code, reason = "only Unix linked/run spawners read io"))]
+    pub(in crate::procs) io: Io,
+}
+
+impl Spawner {
+    /// The native world's spawner on Unix; the simulation and non-Unix targets refuse it by name.
+    pub(crate) fn of(io: &Io) -> Result<Spawner, crate::io::Missing> {
+        #[cfg(unix)]
+        {
+            match io.is_sim() {
+                true => Err(crate::io::Missing { capability: "spawner" }),
+                false => Ok(Spawner { io: io.clone() }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = io;
+            Err(crate::io::Missing { capability: "spawner" })
+        }
+    }
+}
+
+impl fmt::Debug for Spawner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Spawner")
+    }
+}
+
+/// What a step on a run child was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunStep {
+    Start,
+    Recv,
+    Send,
+    Wait,
+    Kill,
+    /// SIGTERM sent to it (`RunChild::terminate`).
+    Terminate,
+    ReadOutput,
+}
+
+/// How a step on a run child failed.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum RunFault {
+    /// blaze-core refused or failed it, saying `what`, with raw OS errno `os` (0 when none).
+    Host { what: &'static str, os: i32 },
+    /// The channel: torn, too long, hung up, a write past its deadline, a system error.
+    Channel(ChannelError),
+    /// The task's deadline passed first, or the task was cancelled.
+    Stopped(Stopped),
+}
+
+/// A step on a run child that failed: the step, the child (none before it started) and how.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub struct RunError {
+    pub step: RunStep,
+    pub proc: Option<ProcId>,
+    pub fault: RunFault,
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.proc {
+            Some(proc) => write!(f, "bstd::procs run child {proc}, {:?}: ", self.step)?,
+            None => write!(f, "bstd::procs run child, {:?}: ", self.step)?,
+        }
+        match &self.fault {
+            RunFault::Host { what, os: 0 } => write!(f, "the host refused: {what}"),
+            RunFault::Host { what, os } => write!(f, "the host refused: {what}: {}", blaze_core::linked::OsError(*os)),
+            RunFault::Channel(error) => write!(f, "{error}"),
+            RunFault::Stopped(stopped) => write!(f, "{stopped}"),
+        }
+    }
+}
+
+impl core::error::Error for RunError {}
+
+// Children started linked to this process (test zygote, run parent): platform-independent
+// value types and traits are shared across all targets; native spawning is Unix-only until
+// Windows linked/served process support lands (issue #1389).
 mod linked;
 #[cfg(target_os = "linux")]
 pub use self::linked::run::{TestSandbox, UNWOUND_FD, UnwoundChannel};
+pub use self::linked::run::{
+    CHILD_FD, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, PollReady,
+    Read, Reaped, Run, RunChild, RunSpec, RunWaited, Served, ServedEnd, Started, Streams, WakePipe, Write,
+    whole_messages,
+};
 #[cfg(unix)]
 pub use self::linked::{
-    BorrowedFd, Exit, Linked, LinkedSpec, Spawner, Waited,
+    BorrowedFd, Linked, LinkedSpec,
     output::{
         Collect, CollectPlant, Collected, Collector, Got, OutStream, OutputError, OutputFault, OutputOpts, OutputSpec, Part, PartFault,
         SLICE as OUTPUT_SLICE, Step as CollectStep,
-    },
-    run::{
-        CHILD_FD, ChannelError, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, PollReady, Read, Reaped, Run,
-        RunChild, RunError, RunFault, RunSpec, RunStep, RunWaited, Served, ServedEnd, Started, Streams, WakePipe, Write, whole_messages,
     },
     sim_child::{Act, MOST_DELAY, SimChild},
     sim_term::{OnTerminate, SIGTERM, TermChild},

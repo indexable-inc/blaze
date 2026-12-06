@@ -656,12 +656,12 @@ impl CCompiler for ShelfClang<'_> {
         let mut mounts: AVec<'a, Mount<'_>> = Vec::new_in(alloc);
         let mut folders: AVec<'a, &str> = Vec::new_in(alloc);
         for laid in self.laid() {
-            let at = u8::try_from(roots.len()).map_err(|_| refused(alloc, &["more than 255 folders laid"]))?;
+            let id = RootId::from_index(roots.len()).map_err(|_| refused(alloc, &["too many folders laid"]))?;
             roots.push(Root { name: laid.name, kind: RootKind::Tree { tree: Digest(laid.digest) } });
-            mounts.push(Mount { spelling: laid.host.as_bytes(), root: RootId(at) });
+            mounts.push(Mount { spelling: laid.host.as_bytes(), root: id });
             folders.push(laid.host);
         }
-        let output = RootId(u8::try_from(roots.len()).map_err(|_| refused(alloc, &["more than 255 folders laid"]))?);
+        let output = RootId::from_index(roots.len()).map_err(|_| refused(alloc, &["too many folders laid"]))?;
         roots.push(Root { name: "a C task's folder", kind: RootKind::Output });
         mounts.push(Mount { spelling: self.task_out.as_bytes(), root: output });
         let roots = Roots::new(&roots).map_err(|_| refused(alloc, &["the roots of a C task were refused"]))?;

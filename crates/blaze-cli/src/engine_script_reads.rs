@@ -1351,6 +1351,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
 /// whose existing ancestor components under `root_abs` are all non-symlinks (and `path` itself
 /// is not a broken symlink). Such absent paths can only appear via a write in one of their
 /// watched ancestor directories.
+#[cfg(unix)]
 fn absent_direct(root_abs: &str, path: &str) -> bool {
     use blaze_sys::Errno;
     use blaze_sys::posix::io::CWD;
@@ -1416,6 +1417,13 @@ fn absent_direct(root_abs: &str, path: &str) -> bool {
         }
         end = next + 1;
     }
+    false
+}
+
+/// Conservatively skips the absent-path `DIRECT_PATH` optimization off Unix until native reparse-point
+/// ancestor probing lands in `blaze-sys` (issue `#1389`).
+#[cfg(not(unix))]
+fn absent_direct(_root_abs: &str, _path: &str) -> bool {
     false
 }
 

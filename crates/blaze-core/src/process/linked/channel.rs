@@ -34,12 +34,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::wait::{Clock, Deadline, Waited};
 
-/// The descriptor the child's end is given as.
-pub const CHILD_FD: u32 = 3;
-
-/// The length prefix of a message: its body's length, big-endian.
-pub const PREFIX: usize = 4;
-
 /// The most bytes one read asks for.
 const READ_MOST: usize = 64 << 10;
 
@@ -50,101 +44,9 @@ const READ_MOST: usize = 64 << 10;
 /// past `kern.ipc.maxsockbuf`, 8 MiB by default.)
 const SOCKET_BUF: c_int = 256 << 10;
 
-/// What a channel step was, for its error.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChannelOp {
-    /// `socketpair`.
-    Pair,
-    /// Setting close-on-exec, non-blocking or `SO_NOSIGPIPE` on an end.
-    Flags,
-    /// Setting an end's `SO_SNDBUF` or `SO_RCVBUF` to [`SOCKET_BUF`].
-    Buffers,
-    /// Waiting for an end to be readable or writable (`poll`).
-    Wait,
-    Read,
-    Write,
-}
-
-/// Why a channel step failed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChannelError {
-    /// The system refused `op` with this error number.
-    Os { op: ChannelOp, os: i32 },
-    /// The peer closed its end inside a message: `have` of its `want` bytes came.
-    Torn { have: usize, want: usize },
-    /// A message's length is past the `most` its reader takes.
-    TooLong { len: u32, most: u32 },
-    /// The peer's end is closed: what was being written cannot arrive.
-    Hangup,
-    /// The deadline passed with `sent` of `of` bytes written: the peer reads a torn stream from
-    /// here on, so the caller ends the child.
-    WriteDeadline { sent: usize, of: usize },
-    /// Bytes given to [`Channel::send`] that are not whole messages: `at` is where the last
-    /// whole one ends.
-    NotWhole { at: usize, of: usize },
-}
-
-impl core::fmt::Display for ChannelError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            ChannelError::Os { op, os } => write!(f, "the channel's {op:?}: {}", io::Error::from_raw_os_error(os)),
-            ChannelError::Torn { have, want } => {
-                write!(f, "the child closed its channel inside a message ({have} of {want} bytes)")
-            }
-            ChannelError::TooLong { len, most } => {
-                write!(f, "a channel message of {len} bytes, past the {most} its reader takes")
-            }
-            ChannelError::Hangup => f.write_str("the child's end of the channel is closed"),
-            ChannelError::WriteDeadline { sent, of } => {
-                write!(f, "the deadline passed with {sent} of {of} bytes written to the child's channel")
-            }
-            ChannelError::NotWhole { at, of } => {
-                write!(f, "{of} bytes to send are not whole channel messages (the last whole one ends at {at})")
-            }
-        }
-    }
-}
-
-impl core::error::Error for ChannelError {}
-
-/// How a read by deadline went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Read {
-    /// This many bytes came.
-    Bytes(usize),
-    /// The writer's end is closed and nothing is left.
-    Closed,
-    /// The deadline passed with nothing to read.
-    Deadline,
-}
-
-/// How an incremental non-blocking/bounded write went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Write {
-    /// This many bytes were written into the channel.
-    Bytes(usize),
-    /// The deadline passed with the channel's send buffer still full (0 bytes written).
-    Deadline,
-}
-
-/// Which directions of a [`Channel`] became ready in [`Channel::wait_ready`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct ChannelReady {
-    pub readable: bool,
-    pub writable: bool,
-}
-
-/// How [`Channel::recv_message`] went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Message {
-    /// The inbox starts with a whole message of `len` bytes, its prefix counted (more bytes may
-    /// follow it: a read takes what is there).
-    Whole { len: usize },
-    /// The deadline passed first; what came is in the inbox.
-    Deadline,
-    /// The child's end is closed at a message boundary, with nothing left.
-    Closed,
-}
+pub use crate::linked_types::{
+    CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read, Write, whole_messages,
+};
 
 /// The child's end, until the child is started with it: then dropped, so the parent holds the
 /// one end and sees the child's close.
@@ -343,15 +245,6 @@ impl DeadlineFd {
     fn ready(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<bool, ChannelError> {
         Ok(self.poll_events(events, deadline, clock)?.is_some())
     }
-}
-
-/// Readiness outcome of [`Channel::wait_ready_or_wake_fd`] across the channel, an optional
-/// [`WakePipe`], and an optional extra readable descriptor (e.g. a child PTY master fd).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct PollReady {
-    pub channel: ChannelReady,
-    pub woken: bool,
-    pub extra_readable: bool,
 }
 
 impl Channel {
@@ -599,19 +492,6 @@ impl Channel {
         }
         Ok(())
     }
-}
-
-/// Where the last whole message at the front of `bytes` ends (a work list over the prefixes).
-pub fn whole_messages(bytes: &[u8]) -> usize {
-    let mut at = 0;
-    while let Some(prefix) = bytes[at..].first_chunk::<PREFIX>() {
-        let end = at + PREFIX + u32::from_be_bytes(*prefix) as usize;
-        if end > bytes.len() {
-            break;
-        }
-        at = end;
-    }
-    at
 }
 
 fn sys(op: ChannelOp, errno: Errno) -> ChannelError {

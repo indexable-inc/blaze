@@ -132,7 +132,7 @@ blaze-pg	0	7	0	20	0	0	0	0	0	0	0	0	0	1	0	0	0	0	2
 blaze-pins	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
 blaze-pqc	1	0	0	0	0	0	22	0	0	0	0	0	1	1	0	1	0	0	0
 blaze-preview	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	8
-blaze-proc-macro	688	0	35	0	6	4	1609	9	20	26	0	433	1	1	0	1	4	4	0
+blaze-proc-macro	686	0	35	0	6	4	1607	9	20	26	0	433	1	1	0	1	4	4	0
 blaze-producers	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
 blaze-queue	0	3	10	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	4
 blaze-radix	1	1	0	13	0	0	7	1	0	0	0	0	1	1	0	1	0	0	0

@@ -101,9 +101,7 @@ impl<'a> Plan<'a> {
             plan.push(&[channel.as_bytes()], true, Access::Write, Why::Channel)?;
         }
         let roots = spec.roots();
-        for at in 0..roots.len() {
-            let id = RootId(at as u8);
-            let Some(root) = roots.get(id) else { continue };
+        for (id, root) in roots.iter() {
             let Some(mount) = spec.mount_of(id) else {
                 return Err(Fault::Unmounted { root: id });
             };

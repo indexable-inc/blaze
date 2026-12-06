@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! D65/D69: one native build script run end to end, confined: its environment (cargo's, with
 //! the real folders in place of the key's, and the pinned C toolchain's from
 //! [`blaze_build_script::toolchain::c_env`]), the run a hermetic one (bstd `procs::hermetic`,
@@ -216,6 +217,7 @@ impl core::fmt::Display for NativeScriptError {
 impl core::error::Error for NativeScriptError {}
 
 /// The name of `signal` on this host, for a killed script's message.
+#[cfg(unix)]
 fn signal_name(signal: i32) -> &'static str {
     use blaze_sys::posix::signal::{SIGABRT, SIGBUS, SIGILL, SIGKILL, SIGPIPE, SIGSEGV, SIGSYS, SIGTERM, SIGTRAP, SIGXCPU};
     match signal {
@@ -231,6 +233,12 @@ fn signal_name(signal: i32) -> &'static str {
         SIGPIPE => "SIGPIPE",
         _ => "another signal",
     }
+}
+
+/// The name of `signal` on non-Unix hosts.
+#[cfg(not(unix))]
+fn signal_name(_signal: i32) -> &'static str {
+    "signal"
 }
 
 /// The primary sysroot directory granted read-only to the sandbox: on `Sysroot::LinuxHost` this
@@ -993,13 +1001,13 @@ mod stored_tests {
                         spellings.push(dir.as_str());
                     }
                 }
-                let out_id = RootId(root_list.len() as u8);
+                let out_id = RootId::from_index(root_list.len()).expect("output root id");
                 root_list.push(Root { name: "OUT_DIR", kind: RootKind::Output });
                 spellings.push(&out);
                 let mounts: std::vec::Vec<Mount<'_>> = spellings
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| Mount { spelling: s.as_bytes(), root: RootId(i as u8) })
+                    .map(|(i, s)| Mount { spelling: s.as_bytes(), root: RootId::from_index(i).expect("mount root id") })
                     .collect();
                 let roots = Roots::new(&root_list).expect("roots");
 
@@ -1079,6 +1087,111 @@ mod stored_tests {
             let _ = std::fs::remove_dir_all(&root);
         }
     }
+
+    #[test]
+    fn script_roots_and_mounts_handle_more_than_255_folders_and_enforce_cap() {
+        use blaze_ids::ContentId;
+        use blaze_own::AString;
+        let alloc = blaze_own::testing::heap().alloc();
+        let all_glob = [blaze_roots::Glob::new("**").expect("glob")];
+        let mut owned_reads: AVec<'_, AString<'_>> = AVec::with_capacity_in(300, alloc);
+        for i in 0..300usize {
+            let mut s = blaze_own::String::from_str_in("/usr/include/sysroot-", alloc);
+            let digits = [
+                b'0' + u8::try_from((i / 100) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 10) % 10).unwrap_or(0),
+                b'0' + u8::try_from(i % 10).unwrap_or(0),
+            ];
+            if let Ok(tail) = core::str::from_utf8(&digits) {
+                s.push_str(tail);
+            }
+            owned_reads.push(s);
+        }
+        let mut read_refs: AVec<'_, &str> = AVec::with_capacity_in(300, alloc);
+        for s in owned_reads.iter() {
+            read_refs.push(s.as_str());
+        }
+
+        // Unconfined mode with 300 distinct folders + OUT_DIR (301 total roots).
+        let built = super::build_script_roots_and_mounts(
+            read_refs.as_slice(),
+            None,
+            None,
+            &all_glob,
+            "/tmp/out",
+            ContentId([0x11; 32]),
+            alloc,
+        )
+        .ok()
+        .expect("300 read folders + OUT_DIR must succeed");
+        assert!(built.roots.len() == 301);
+        assert!(built.mounts.len() == 301);
+        assert!(built.output == blaze_roots::RootId(300));
+        let roots = blaze_roots::Roots::new(&built.roots).expect("Roots::new must accept 301 roots");
+        let mounts = blaze_roots::Mounts::new(&built.mounts, Some(b"/tmp/out"), &roots)
+            .expect("Mounts::new must accept 301 mounts");
+        let mut rel = AVec::new_in(alloc);
+        assert!(
+            mounts.resolve(b"/usr/include/sysroot-299/bits.h", 4096, &mut rel)
+                == Ok(blaze_roots::RootId(299))
+        );
+        assert!(rel.as_slice() == b"bits.h");
+
+        // Confined mode with 300 distinct folders + confined workspace + OUT_DIR (302 total roots).
+        let confined_files = ["src/lib.rs"];
+        let confined = super::ConfinedFiles { workspace: "/work/pkg", files: &confined_files };
+        let built_confined = super::build_script_roots_and_mounts(
+            read_refs.as_slice(),
+            None,
+            Some(confined),
+            &all_glob,
+            "/tmp/out",
+            ContentId([0x22; 32]),
+            alloc,
+        )
+        .ok()
+        .expect("confined mode with 300 read folders must succeed");
+        assert!(built_confined.roots.len() == 302);
+        assert!(built_confined.package_root.map(|(id, _)| id) == Some(blaze_roots::RootId(300)));
+        assert!(built_confined.output == blaze_roots::RootId(301));
+        let roots_c = blaze_roots::Roots::new(&built_confined.roots).expect("Roots::new confined");
+        assert!(blaze_roots::Mounts::new(&built_confined.mounts, Some(b"/work/pkg"), &roots_c).is_ok());
+
+        // Negative control: MOST_ROOTS read folders + OUT_DIR (= MOST_ROOTS + 1) must fail cleanly.
+        let mut over_owned: AVec<'_, AString<'_>> = AVec::with_capacity_in(blaze_roots::MOST_ROOTS, alloc);
+        for i in 0..blaze_roots::MOST_ROOTS {
+            let mut s = blaze_own::String::from_str_in("/r/d", alloc);
+            let digits = [
+                b'0' + u8::try_from((i / 10000) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 1000) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 100) % 10).unwrap_or(0),
+                b'0' + u8::try_from((i / 10) % 10).unwrap_or(0),
+                b'0' + u8::try_from(i % 10).unwrap_or(0),
+            ];
+            if let Ok(tail) = core::str::from_utf8(&digits) {
+                s.push_str(tail);
+            }
+            over_owned.push(s);
+        }
+        let mut over_refs: AVec<'_, &str> = AVec::with_capacity_in(blaze_roots::MOST_ROOTS, alloc);
+        for s in over_owned.iter() {
+            over_refs.push(s.as_str());
+        }
+        let err = super::build_script_roots_and_mounts(
+            over_refs.as_slice(),
+            None,
+            None,
+            &all_glob,
+            "/tmp/out",
+            ContentId([0x33; 32]),
+            alloc,
+        )
+        .err()
+        .expect("MOST_ROOTS read folders + OUT_DIR must exceed cap");
+        assert!(
+            err == super::ScriptRootsError::Roots(blaze_roots::RootsError::TooMany { most: blaze_roots::MOST_ROOTS })
+        );
+    }
 }
 
 pub(crate) fn remove(folder: &str, name: &str) -> Result<(), NativeScriptError> {
@@ -1087,6 +1200,61 @@ pub(crate) fn remove(folder: &str, name: &str) -> Result<(), NativeScriptError> 
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     let path = bstd::path::Path::new(name).map_err(|_| failed(format!("{name}: not a relative path")))?;
     root.remove(&cx, &path, Durable::No).map_err(|e| failed(format!("{name}: {e}")))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptRootsError {
+    ConfinedOverlap,
+    Roots(blaze_roots::RootsError),
+}
+
+struct ScriptRootsMounts<'a, 's> {
+    roots: AVec<'a, Root<'s>>,
+    mounts: AVec<'a, Mount<'s>>,
+    output: RootId,
+    package_root: Option<(RootId, &'s [&'s str])>,
+}
+
+fn build_script_roots_and_mounts<'a, 's>(
+    reads: &[&'s str],
+    facts_folder: Option<&str>,
+    confined: Option<ConfinedFiles<'s>>,
+    all_glob: &'s [blaze_roots::Glob<'s>],
+    out_dir: &'s str,
+    key: ContentId,
+    alloc: Alloc<'a>,
+) -> Result<ScriptRootsMounts<'a, 's>, ScriptRootsError> {
+    let tree = RootKind::Tree { tree: Digest(key.0) };
+    let mut roots: AVec<'a, Root<'s>> = Vec::new_in(alloc);
+    let mut spellings: AVec<'a, &'s str> = Vec::new_in(alloc);
+    for &folder in reads {
+        // One mount a spelling: a folder named twice (a tool's and the shelf's) is one root.
+        // The fact shim's folder is a channel, not a root (below).
+        if spellings.scan_for(&folder).is_none() && Some(folder) != facts_folder {
+            RootId::from_index(roots.len()).map_err(ScriptRootsError::Roots)?;
+            roots.push(Root { name: "a folder a native build script reads", kind: tree });
+            spellings.push(folder);
+        }
+    }
+    let mut package_root: Option<(RootId, &'s [&'s str])> = None;
+    if let Some(confined) = confined {
+        if spellings.scan_for(&confined.workspace).is_some() || Some(confined.workspace) == facts_folder {
+            return Err(ScriptRootsError::ConfinedOverlap);
+        }
+        let id = RootId::from_index(roots.len()).map_err(ScriptRootsError::Roots)?;
+        roots.push(Root { name: "confined workspace files", kind: RootKind::Package { globs: all_glob } });
+        spellings.push(confined.workspace);
+        package_root = Some((id, confined.files));
+    }
+    let output = RootId::from_index(roots.len()).map_err(ScriptRootsError::Roots)?;
+    roots.push(Root { name: "OUT_DIR", kind: RootKind::Output });
+    spellings.push(out_dir);
+    let mut mounts: AVec<'a, Mount<'s>> = Vec::with_capacity_in(spellings.len(), alloc);
+    for (at, &spelling) in spellings.iter().enumerate() {
+        let id = RootId::from_index(at).map_err(ScriptRootsError::Roots)?;
+        mounts.push(Mount { spelling: spelling.as_bytes(), root: id });
+    }
+    Ok(ScriptRootsMounts { roots, mounts, output, package_root })
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -1516,38 +1684,27 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     // folder channels (neither an input nor an output: tokens, and questions the record keeps
     // by `native_facts::reads`); the granted programs helpers; `OUT_DIR` a helper folder when a
     // tool runs what the script built there (D112).
-    let tree = RootKind::Tree { tree: Digest(script.key.0) };
-    let mut roots: AVec<'_, Root<'_>> = Vec::new_in(alloc);
-    let mut spellings: AVec<'_, &str> = Vec::new_in(alloc);
-    let facts_folder = script.facts.map(|facts| facts.folder.as_str());
-    for folder in reads.iter() {
-        // One mount a spelling: a folder named twice (a tool's and the shelf's) is one root.
-        // The fact shim's folder is a channel, not a root (below).
-        if spellings.scan_for(folder).is_none() && Some(*folder) != facts_folder {
-            roots.push(Root { name: "a folder a native build script reads", kind: tree });
-            spellings.push(folder);
-        }
-    }
     let out_err = |why: &str| NativeScriptError::Output { program: program(), why: why.to_owned() };
+    let roots_err = |e: blaze_roots::RootsError| NativeScriptError::Output { program: program(), why: format!("its roots: {e:?}") };
     let all_glob = [blaze_roots::Glob::new("**").map_err(|_| out_err("invalid confined glob"))?];
-    let mut package_root: Option<(RootId, &[&str])> = None;
-    if let Some(confined) = script.confined {
-        if spellings.scan_for(&confined.workspace).is_some() || Some(confined.workspace) == facts_folder {
-            return Err(out_err("confined workspace overlaps another mount"));
-        }
-        let id = RootId(u8::try_from(roots.len()).map_err(|_| out_err("more than 255 folders read"))?);
-        roots.push(Root { name: "confined workspace files", kind: RootKind::Package { globs: &all_glob } });
-        spellings.push(confined.workspace);
-        package_root = Some((id, confined.files));
-    }
-    roots.push(Root { name: "OUT_DIR", kind: RootKind::Output });
-    spellings.push(c.out_dir);
-    let output = RootId(u8::try_from(roots.len() - 1).map_err(|_| out_err("more than 255 folders read"))?);
-    let mut mounts: AVec<'_, Mount<'_>> = Vec::new_in(alloc);
-    for (at, spelling) in spellings.iter().enumerate() {
-        mounts.push(Mount { spelling: spelling.as_bytes(), root: RootId(at as u8) });
-    }
-    let roots = Roots::new(&roots).map_err(|e| NativeScriptError::Output { program: program(), why: format!("its roots: {e:?}") })?;
+    let facts_folder = script.facts.map(|facts| facts.folder.as_str());
+    let built = build_script_roots_and_mounts(
+        reads.as_slice(),
+        facts_folder,
+        script.confined,
+        &all_glob,
+        c.out_dir,
+        script.key,
+        alloc,
+    )
+    .map_err(|err| match err {
+        ScriptRootsError::ConfinedOverlap => out_err("confined workspace overlaps another mount"),
+        ScriptRootsError::Roots(e) => roots_err(e),
+    })?;
+    let package_root = built.package_root;
+    let output = built.output;
+    let mounts = built.mounts;
+    let roots = Roots::new(&built.roots).map_err(roots_err)?;
     let mut channels: AVec<'_, &str> = Vec::new_in(alloc);
     if let Some(facts) = script.facts {
         channels.push(facts.folder.as_str());

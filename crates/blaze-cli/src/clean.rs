@@ -383,7 +383,6 @@ pub(crate) fn run_with_store<'w>(
     }
     let frame = cx.frame();
     let checkout = crate::checkout::checkout(dir, frame)?;
-    #[cfg(unix)]
     let (root, lead) = match &checkout {
         crate::checkout::Checkout::Under(under) => (fs.open_dir(cx, under)?, bstd::mem::format_in!(frame, "{under}/")),
         crate::checkout::Checkout::Here => (fs.root(), bstd::mem::format_in!(frame, "")),

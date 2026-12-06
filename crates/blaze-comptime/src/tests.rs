@@ -74,18 +74,18 @@ const OUT_PATHS: [&str; 4] = ["/out/gen.rs", "/out/sub/x.rs", "/pkg/src/lib.rs",
 
 /// The package's declared files and directories, by the plain rules of its globs `Cargo.toml`,
 /// `src/**`, `abi/*.json` (the tree root admits everything).
-fn model_file(root: u8, rel: &str) -> bool {
+fn model_file(root: u16, rel: &str) -> bool {
     root == 0
         || rel == "Cargo.toml"
         || rel.starts_with("src/")
         || (rel.starts_with("abi/") && !rel["abi/".len()..].contains('/') && rel.ends_with(".json"))
 }
 
-fn model_dir(root: u8, rel: &str) -> bool {
+fn model_dir(root: u16, rel: &str) -> bool {
     root == 0 || rel.is_empty() || rel == "src" || rel.starts_with("src/") || rel == "abi"
 }
 
-fn admitted(root: u8, rel: &str) -> bool {
+fn admitted(root: u16, rel: &str) -> bool {
     model_file(root, rel) || model_dir(root, rel)
 }
 
@@ -95,7 +95,7 @@ enum Res {
     Escape,
     /// No mount covers it.
     Unmounted,
-    At(u8, String),
+    At(u16, String),
 }
 
 fn model_resolve(path: &str, is_macro: bool) -> Res {
@@ -129,7 +129,7 @@ enum Fs {
 }
 
 /// What is really there.
-fn true_fs(root: u8, rel: &str) -> Fs {
+fn true_fs(root: u16, rel: &str) -> Fs {
     let files: &[(&str, &[u8])] = if root == 0 { &TREE } else { &PKG };
     if let Some((_, bytes)) = files.iter().find(|(path, _)| *path == rel) {
         return Fs::File(bytes);
@@ -146,7 +146,7 @@ fn true_fs(root: u8, rel: &str) -> Fs {
 }
 
 /// What the run may see of it.
-fn seen_fs(root: u8, rel: &str) -> Fs {
+fn seen_fs(root: u16, rel: &str) -> Fs {
     match true_fs(root, rel) {
         Fs::File(bytes) if model_file(root, rel) => Fs::File(bytes),
         Fs::Dir(names) if model_dir(root, rel) => Fs::Dir(
@@ -351,7 +351,7 @@ enum EndSeen {
 struct DoneSeen {
     output: StdVec<u8>,
     exit: Option<i32>,
-    reads: StdVec<(u8, String, Seen)>,
+    reads: StdVec<(u16, String, Seen)>,
     reads_digest: Digest,
     facts_digest: Digest,
     files: StdVec<(StdVec<u8>, StdVec<u8>, bool)>,
@@ -430,7 +430,7 @@ fn harness<E: fmt::Debug>(error: E) -> Broken<CompBroken> {
 /// Runs the host's effects until it has an answer to send (its frame) or nothing more to do.
 fn pump<P: Planted<HostPlant>>(host: &mut Host<'_, '_, P>, now: Nanos) -> Result<Option<StdVec<u8>>, Broken<CompBroken>> {
     enum Next {
-        Look(u8, String),
+        Look(u16, String),
         Bridge,
         Spawn,
     }
@@ -698,7 +698,7 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
 
     // Every answer against the model; the random stream against the seed's.
     let mut xof = blaze_blake3::Hasher::new_keyed(&Seed::of(CallKey(case.key)).0).finalize_xof();
-    let mut expected_reads: StdVec<(u8, String, Seen)> = StdVec::new();
+    let mut expected_reads: StdVec<(u16, String, Seen)> = StdVec::new();
     let mut expected_findings = StdVec::new();
     for (at, answer) in &log.answers {
         let g = case.calls[*at];
@@ -768,7 +768,7 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
 
     // The read list: exactly what was answered.
     if let Some(done) = &log.done {
-        let key = |e: &(u8, String, Seen)| {
+        let key = |e: &(u16, String, Seen)| {
             let (rank, digest) = match e.2 {
                 Seen::File { digest, .. } => (0, digest),
                 Seen::Absent => (1, Digest([0; 32])),
@@ -778,7 +778,7 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             (e.0, e.1.clone(), rank, digest)
         };
         // A listing of a path covers its being seen to exist (blaze-roots list.rs).
-        let listed: StdVec<(u8, String)> =
+        let listed: StdVec<(u16, String)> =
             expected_reads.iter().filter(|e| matches!(e.2, Seen::Listing { .. })).map(|e| (e.0, e.1.clone())).collect();
         expected_reads.retain(|e| e.2 != Seen::Dir || !listed.iter().any(|l| l.0 == e.0 && l.1 == e.1));
         expected_reads.sort_by_key(key);

@@ -731,7 +731,6 @@ whole! {
 /// capability by machine ([`BY_MACHINE`]), made from the host's spawner and the run's clock and
 /// handed on as the narrower authority: it starts a child only under a plan's confinement. A
 /// `main` that may start children only this way names `Hermetic` and never `Host`.
-#[cfg(unix)]
 impl Grant for crate::procs::hermetic::Hermetic {
     const KIND: Kind = Kind::Whole("hermetic");
 

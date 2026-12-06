@@ -6,10 +6,13 @@ use crate::glob::Glob;
 use crate::path::RelPath;
 
 /// The most roots one run is given (a table has a cap: rule 18). A build script has its package,
-/// its `links` dependencies' views and `OUT_DIR`; a C compile its sources, its include paths
-/// and the shelf's headers. Sixty-four is above every case in tempo (inferred from the census
-/// in build-scripts.md: none has more than a handful).
-pub const MOST_ROOTS: usize = 64;
+/// its `links` dependencies' views, `OUT_DIR`, and on Linux hosts every keyed FHS/NixOS sysroot
+/// file or external symlink target granted to Landlock (which routinely exceeds 255 on Debian/NixOS
+/// images). Capped at 16,384 (well below `Plan::MOST_RULES` = 65,536 and `u16::MAX` = 65,535) so
+/// real Linux/NixOS sysroots succeed while hostile inputs stay strictly bounded.
+pub const MOST_ROOTS: usize = 16_384;
+
+const _: () = assert!(MOST_ROOTS <= 65_535);
 
 /// The digest of bytes as the store keys them (BLAKE3, 32 bytes): a file's content, a tree's
 /// root, a listing's names ([`listing_digest`]). The caller supplies it: a digest-keyed tree
@@ -19,11 +22,19 @@ pub struct Digest(pub [u8; 32]);
 
 /// A root by its place in its [`Roots`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct RootId(pub u8);
+pub struct RootId(pub u16);
 
 impl RootId {
     pub fn index(self) -> usize {
         usize::from(self.0)
+    }
+
+    /// Builds a [`RootId`] from a zero-based index, refusing indices at or past [`MOST_ROOTS`].
+    pub fn from_index(at: usize) -> Result<RootId, RootsError> {
+        if at >= MOST_ROOTS {
+            return Err(RootsError::TooMany { most: MOST_ROOTS });
+        }
+        u16::try_from(at).map(RootId).map_err(|_| RootsError::TooMany { most: MOST_ROOTS })
     }
 }
 
@@ -96,7 +107,7 @@ impl<'g> Roots<'g> {
         }
         let mut output = None;
         for (at, root) in roots.iter().enumerate() {
-            let id = RootId(u8::try_from(at).map_err(|_| RootsError::TooMany { most: MOST_ROOTS })?);
+            let id = RootId::from_index(at)?;
             match root.kind {
                 RootKind::Output => match output {
                     Some(first) => return Err(RootsError::TwoOutputs { first, second: id }),
@@ -125,11 +136,20 @@ impl<'g> Roots<'g> {
         self.roots.is_empty()
     }
 
+    /// Every root with its [`RootId`], in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (RootId, &'g Root<'g>)> + '_ {
+        self.roots.iter().enumerate().map(|(at, root)| {
+            // `Roots::new` verified `self.roots.len() <= MOST_ROOTS <= u16::MAX as usize`.
+            let id = RootId(u16::try_from(at).unwrap_or(u16::MAX));
+            (id, root)
+        })
+    }
+
     /// The roots' identity, for a key: each root's place, name, kind, tree digest and globs, in
     /// order. No host path is in it (a mount's spelling is not).
     pub fn digest(&self) -> Digest {
-        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots 2026-11-20 roots");
-        h.update(&[u8::try_from(self.roots.len()).unwrap_or(u8::MAX)]);
+        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots 2026-12-06 roots");
+        h.update(&wide(self.roots.len()).to_le_bytes());
         for root in self.roots {
             part(&mut h, root.name.as_bytes());
             match root.kind {

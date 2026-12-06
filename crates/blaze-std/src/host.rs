@@ -186,16 +186,9 @@ impl Host {
     }
 
     /// The authority to start child processes linked to this one ([`crate::procs::Spawner`]):
-    /// a native world's on Linux and macOS; the simulation has none, refused by name.
-    #[cfg(unix)]
+    /// a native world's on Linux and macOS; the simulation and non-Unix targets refuse it by name.
     pub fn spawner(&self) -> Result<crate::procs::Spawner, Missing> {
         crate::procs::Spawner::of(&self.io)
-    }
-
-    /// No child processes are started on this system: refused by name.
-    #[cfg(not(unix))]
-    pub fn spawner(&self) -> Result<core::convert::Infallible, Missing> {
-        Err(Missing { capability: "spawner" })
     }
 }
 

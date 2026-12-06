@@ -1,3 +1,4 @@
+#![blaze::host_glue]
 //! D112 interim, brief N7 (main's ruling 2026-11-16): a native build script's machine probes
 //! are answered from the command's fact pins by the multi-call fact shim
 //! ([`blaze_build_script::fact_shim`]), the same pins the wasm path answers from
@@ -19,28 +20,44 @@
 //! run in the deterministic sandbox. Plain `std::fs` here, as native_unit's folders: these are
 //! the native runner's own folders on this machine, never a record's bytes.
 
+#[cfg(unix)]
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::io::{self, Read as _, Write as _};
-use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::Path;
-use std::sync::Arc;
+#[cfg(unix)]
+use std::{
+    io::Read as _,
+    os::{
+        fd::AsRawFd as _,
+        unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    },
+};
+use std::{
+    io::{self, Write as _},
+    path::Path,
+    sync::Arc,
+};
 
 use blaze_build_script::{
     fact_shim::{
-        self, BIN_DIR, DOORBELL_QUIT, FOLDER_VAR, LOG_DIR, LOG_FILE, MAX_PROBE_RPCS, MAX_RPC_ENV,
-        MAX_RPC_REQ_BYTES, MAX_RPC_RES_BYTES, PINS_FILE, PROBES_FILE, PROGRAMS, ProbeRpcResponse,
-        REFUSED_CODE, RPC_DIR, RPC_READY_FILE, RPC_REQ_FIFO, RPC_TOKEN_LEN, RUSTC_PROBE_PREFIX,
-        RpcDoorbell, RpcReady, SHIM_NAME,
+        self, BIN_DIR, FOLDER_VAR, LOG_DIR, LOG_FILE, PINS_FILE, PROBES_FILE, PROGRAMS,
+        REFUSED_CODE, RPC_DIR, RPC_READY_FILE, RUSTC_PROBE_PREFIX, SHIM_NAME, RpcReady,
     },
     probe::Table,
     probe_ask::{self, Ask, Snippet},
+};
+#[cfg(unix)]
+use blaze_build_script::{
+    fact_shim::{
+        DOORBELL_QUIT, MAX_PROBE_RPCS, MAX_RPC_ENV, MAX_RPC_REQ_BYTES, MAX_RPC_RES_BYTES,
+        ProbeRpcResponse, RPC_REQ_FIFO, RPC_TOKEN_LEN, RpcDoorbell,
+    },
     probe_check,
 };
+#[cfg(unix)]
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
 use blaze_ids::ContentId;
 use blaze_own::{AString, Alloc, Heap, String, Vec};
+#[cfg(unix)]
 use blaze_sys::{
     Fd,
     posix::{
@@ -50,8 +67,11 @@ use blaze_sys::{
 };
 
 const MAX_PROBE_SNIPPET_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(unix)]
 const MAX_RPC_DOORBELL_BUF: usize = 64 * 1024;
+#[cfg(unix)]
 const RPC_POLL_SLICE: Duration = Duration::from_millis(250);
+#[cfg(unix)]
 const RPC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<blaze_own::AVec<'a, u8>> {
@@ -92,9 +112,11 @@ fn join_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
     out
 }
 
+#[cfg(unix)]
+use crate::script_probes;
 use crate::{
     fact_pins::{FactNow, fact_now},
-    script_probes::{self, ScriptProbes},
+    script_probes::ScriptProbes,
     script_sandbox::{Read, file_answer},
     spawn_route::{FactPins, reply_digest},
 };
@@ -172,7 +194,7 @@ pub fn place_shim(work: &str, from: &str) -> Result<std::string::String, NativeF
     if std::fs::read(Path::new(&path)).ok().as_deref() != Some(&bytes[..]) {
         let side = format!("{path}.new.{:p}", bytes.as_ptr());
         write_file(&side, &bytes).map_err(files(&side))?;
-        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o755)).map_err(files(&side))?;
         std::fs::rename(&side, &path).map_err(files(&path))?;
     }
@@ -252,7 +274,10 @@ pub fn prepare_with_probes(
     std::fs::File::create_new(log.as_str()).map_err(files(log.as_str()))?;
     for program in PROGRAMS {
         let link = format!("{bin}/{program}");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(snapshot.as_str(), &link).map_err(files(&link))?;
+        #[cfg(not(unix))]
+        std::fs::hard_link(snapshot.as_str(), &link).map_err(files(&link))?;
     }
     let mut text = String::new_in(alloc);
     let borrowed = pins.map(FactPins::as_pins);
@@ -294,6 +319,7 @@ pub struct ProbeRpcReport {
 /// and `--print` probes from confined `HermeticNative` `blaze-fact-shim` children via
 /// [`ScriptProbes`] (`BlazeProbeChecker` + `<store>/probes/` CAS) without weakening Seatbelt or
 /// Landlock+seccomp (Rules 3, 9, 18, 21).
+#[cfg(unix)]
 pub struct ProbeRpcServer {
     req_fifo_path: std::string::String,
     req_wake: std::fs::File,
@@ -301,6 +327,12 @@ pub struct ProbeRpcServer {
     handle: Option<std::thread::JoinHandle<Result<ProbeRpcReport, NativeFactsError>>>,
 }
 
+#[cfg(not(unix))]
+pub struct ProbeRpcServer {
+    _private: (),
+}
+
+#[cfg(unix)]
 fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
     let mut h = blaze_ids::Hasher::new("blaze native probe rpc token 1");
     h.part(folder.as_bytes()).id(checker_id);
@@ -310,6 +342,7 @@ fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
     token
 }
 
+#[cfg(unix)]
 fn make_fifo_path(path: &str) -> io::Result<()> {
     let cstr = std::ffi::CString::new(path.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     make_fifo(blaze_sys::Path::new(&cstr), 0o600)
@@ -317,6 +350,7 @@ fn make_fifo_path(path: &str) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+#[cfg(unix)]
 fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
     let nonblock = OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
     std::fs::OpenOptions::new()
@@ -326,6 +360,7 @@ fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+#[cfg(unix)]
 fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Result<blaze_own::AVec<'a, u8>> {
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
@@ -358,6 +393,7 @@ fn format_rustc_subject(args: &[&str]) -> std::string::String {
     subject
 }
 
+#[cfg(unix)]
 fn write_rpc_response_and_wake(rpc_dir: &str, id: &str, resp: &ProbeRpcResponse<'_>, alloc: Alloc<'_>) {
     let mut encoded = Vec::new_in(alloc);
     if fact_shim::encode_probe_rpc_response(resp, &mut encoded).is_err() {
@@ -375,6 +411,7 @@ fn write_rpc_response_and_wake(rpc_dir: &str, id: &str, resp: &ProbeRpcResponse<
     }
 }
 
+#[cfg(unix)]
 fn handle_one_probe_rpc(
     rpc_dir: &str,
     id: &str,
@@ -499,6 +536,7 @@ fn handle_one_probe_rpc(
     }
 }
 
+#[cfg(unix)]
 impl ProbeRpcServer {
     /// Starts the bounded parent↔shim probe RPC server inside `<run.folder>/rpc/` before the
     /// confined child process is launched.
@@ -670,12 +708,34 @@ impl ProbeRpcServer {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ProbeRpcServer {
     fn drop(&mut self) {
         self.signal_shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(not(unix))]
+impl ProbeRpcServer {
+    /// Starts the probe RPC server: POSIX FIFO probe RPC is not yet supported on non-Unix OSes
+    /// (refused loudly per rule 3).
+    pub fn start(
+        run: &ShimRun,
+        _host: &str,
+        _probes: ScriptProbes,
+        _deadline: Duration,
+    ) -> Result<ProbeRpcServer, NativeFactsError> {
+        Err(NativeFactsError::Files {
+            path: run.folder.as_str().to_owned(),
+            why: "native probe RPC server requires POSIX FIFOs (Windows named-pipe probe RPC not yet implemented)".to_owned(),
+        })
+    }
+
+    pub fn finish(self) -> Result<ProbeRpcReport, NativeFactsError> {
+        Ok(ProbeRpcReport::default())
     }
 }
 
@@ -775,6 +835,7 @@ pub fn reads_with_rpc(
     Ok(asked)
 }
 
+#[cfg(unix)]
 fn stdout_is_read() -> bool {
     const S_IFMT: u32 = 0o170000;
     const S_IFCHR: u32 = 0o020000;
@@ -797,6 +858,7 @@ pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, std::string::St
     }
 }
 
+#[cfg(unix)]
 fn collect_probe_env<'a>(
     snippet: &[u8],
     alloc: Alloc<'a>,
@@ -826,6 +888,7 @@ fn collect_probe_env<'a>(
 
 /// Sends one `rustc` probe request from a confined `blaze-fact-shim` child to the parent
 /// [`ProbeRpcServer`] over `<folder>/rpc/` with bounded `blaze_core::wait::readable` waits.
+#[cfg(unix)]
 pub fn rpc_ask_rustc_probe<'a>(
     folder: &Path,
     ready: &RpcReady,
@@ -1010,6 +1073,30 @@ pub fn rpc_ask_rustc_probe<'a>(
         raw_subject
     };
     fact_shim::Reply { code: resp.code, stdout, stderr, answered: resp.answered, subject }
+}
+
+/// Refuses dynamic probe RPC loudly on non-Unix OSes where POSIX FIFOs are unavailable (rule 3).
+#[cfg(not(unix))]
+pub fn rpc_ask_rustc_probe<'a>(
+    _folder: &Path,
+    _ready: &RpcReady,
+    args: &[&str],
+    _snippet: &[u8],
+    alloc: Alloc<'a>,
+) -> fact_shim::Reply<'a> {
+    let raw_subject = String::from_str_in(&format_rustc_subject(args), alloc);
+    let stderr = blaze_own::format_in!(
+        alloc,
+        "{SHIM_NAME}: `{}` probe RPC failed (rule 3): POSIX FIFO probe RPC is not supported on this OS\n",
+        raw_subject.as_str().replace('\n', " ")
+    );
+    fact_shim::Reply {
+        code: REFUSED_CODE,
+        stdout: String::new_in(alloc),
+        stderr,
+        answered: false,
+        subject: raw_subject,
+    }
 }
 
 /// The shim binary's body: answer `argv` from the run's pins file (the folder in
