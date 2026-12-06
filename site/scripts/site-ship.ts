@@ -8,14 +8,23 @@
  *   bun scripts/site-ship.ts --no-land            # deploy and check only
  *   bun scripts/site-ship.ts --smoke-only         # check the live page, change nothing
  *   bun scripts/site-ship.ts --land-only          # land on main only (after a run whose deploy passed and landing failed)
+ *   bun scripts/site-ship.ts --pictures-only      # steps 1 and 2 only: bring the commit's pictures up to date, commit them
  *
  * It ships a commit, never the working tree, so builders' unfinished edits in the tree cannot go out. Steps:
  *   1. `git archive <commit> site` into a scratch folder, mirrored into the preview checkout (SITE_PREVIEW, default
  *      /Volumes/Projects/blaze-site-preview/site), which keeps node_modules and the renderer's wasm (gitignored).
- *   2. There: install, build, `check`, `check:wgsl`, `check:hero`, versions-check.
- *   3. Notes blaze-site's live version, `wrangler deploy`, then the smoke check (below) on the live default. A
+ *   2. The pictures rendered from the scene (scripts/pictures.ts): there, `pictures.ts --json` names the stale ones;
+ *      if any, `pictures.ts --render` re-renders only those from that tree (same inputs, same bytes) and they are
+ *      committed as their own commit whose parent is <commit> (a private index: the lanes' index and files are left
+ *      alone). The branch is moved to it when its tip is still <commit>, or a copy of it is put on the tip when the
+ *      tip changed none of the pictures' inputs since; else the tip's pictures stay stale for the next ship. That
+ *      commit is what ships from here on (archived and mirrored again), so the deploy is a committed tree whose
+ *      pictures are of its own scene. (Re-rendering at deploy time instead, without a commit, would ship a tree that
+ *      is no commit, and main would land stale pictures.) refs/site-ship/shipped keeps it reachable.
+ *   3. There: install, build, `check`, `check:wgsl`, `check:hero` (which fails on a stale picture), versions-check.
+ *   4. Notes blaze-site's live version, `wrangler deploy`, then the smoke check (below) on the live default. A
  *      failed check rolls blaze-site back to the noted version and exits 1.
- *   4. Lands: a branch off origin/main in SITE_LAND (default /Volumes/Projects/blaze-site-land), with this branch's
+ *   5. Lands: a branch off origin/main in SITE_LAND (default /Volumes/Projects/blaze-site-land), with this branch's
  *      changes since the commit main last took (the "Shipped by ... from <rev>" line; --base <rev> names it) applied
  *      three-way, so what others changed in site/ on main stays; install.sh, install.ps1, v0.2 stay main's. Then
  *      commit, push, PR, `gh pr merge --admin`. A conflict stops it, naming the files.
@@ -185,7 +194,7 @@ if (has("smoke-only")) {
   process.exit(0);
 }
 
-const commit = (
+let commit = (
   await run(["git", "rev-parse", "--short=10", arg("commit") ?? "HEAD"], REPO)
 ).trim();
 const subject = (
@@ -195,16 +204,15 @@ say(`shipping ${commit} "${subject}"`);
 
 // 1. The commit's site/, and only it.
 const scratch = await mkdtemp(join(tmpdir(), "site-ship-"));
-try {
+/** Archives a commit's site/ into the scratch folder and mirrors it into the preview checkout; returns the archive. */
+async function mirror(rev: string): Promise<string> {
+  const into = join(scratch, rev);
+  await run(["mkdir", "-p", into], REPO);
   await run(
-    [
-      "bash",
-      "-c",
-      `git -C '${REPO}' archive ${commit} site | tar -x -C '${scratch}'`,
-    ],
+    ["bash", "-c", `git -C '${REPO}' archive ${rev} site | tar -x -C '${into}'`],
     REPO,
   );
-  const tree = join(scratch, "site");
+  const tree = join(into, "site");
   await run(
     [
       "rsync",
@@ -216,18 +224,128 @@ try {
     ],
     REPO,
   );
+  return tree;
+}
 
-  // 2. Build and check where the build outputs live.
-  let now = "(not deployed by this run)";
+type Picture = { name: string; file: string; why: string[] };
+/** Git, through a private index when `index` is given. Missing revs give "" with --verify. */
+const git = (args: string[], index?: string) =>
+  run(["git", ...args], REPO, 120_000, index ? { GIT_INDEX_FILE: index } : {}).then((s) => s.trim());
+const blobAt = (rev: string, rel: string) =>
+  git(["rev-parse", "-q", "--verify", `${rev}:${rel}`]).catch(() => "");
+
+/**
+ * Step 2: re-renders the stale pictures of the tree in the preview checkout (the archive of `c`) and commits them on
+ * `c`. Returns the commit to ship: `c` when none was stale, else the pictures' commit.
+ */
+async function freshenPictures(c: string): Promise<string> {
+  const stale = (await run(["bun", "scripts/pictures.ts", "--json"], PREVIEW, 120_000))
+    .split("\n")
+    .filter((l) => l.startsWith("{"))
+    .map((l) => JSON.parse(l) as Picture);
+  if (!stale.length) {
+    say("pictures: all fresh");
+    return c;
+  }
+  say(`pictures: ${stale.length} stale (${stale.map((s) => s.name).join(", ")}): re-rendering them from ${c}`);
+  const t0 = performance.now();
+  await run(["bun", "scripts/pictures.ts", "--render"], PREVIEW, 900_000);
+  const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  const manifest = (await Bun.file(join(PREVIEW, "scripts/pictures.json")).json()) as Record<
+    string,
+    { file: string; inputs: Record<string, string> }
+  >;
+  const cFull = await git(["rev-parse", c]);
+  const changed: { rel: string; blob: string; from: string }[] = [];
+  for (const p of [...Object.values(manifest).map((e) => e.file), "scripts/pictures.json"]) {
+    const rel = `site/${p}`;
+    const blob = await git(["hash-object", "-w", join(PREVIEW, p)]);
+    if (blob !== (await blobAt(cFull, rel))) changed.push({ rel, blob, from: join(PREVIEW, p) });
+  }
+  const names = stale.map((s) => s.name);
+  const message = [
+    `pictures: ${names.length} re-rendered from ${c}, whose scene they were stale for`,
+    stale.map((s) => `- ${s.file}: ${s.why[0]}${s.why.length > 1 ? ` (+${s.why.length - 1})` : ""}`).join("\n"),
+    `Rendered by site/scripts/site-ship.ts from the archive of ${c} (bun scripts/pictures.ts --render, ${secs} s); scripts/pictures.json records each one's inputs.`,
+  ].join("\n\n");
+  const index = join(scratch, "pictures.index");
+  const commitOn = async (parent: string) => {
+    await rm(index, { force: true });
+    await git(["read-tree", parent], index);
+    for (const ch of changed) await git(["update-index", "--add", "--cacheinfo", `100644,${ch.blob},${ch.rel}`], index);
+    const tree = await git(["write-tree"], index);
+    return git(["commit-tree", tree, "-p", parent, "-m", message]);
+  };
+  const shipped = await commitOn(cFull);
+  await git(["update-ref", "refs/site-ship/shipped", shipped]);
+  say(`pictures: ${names.length} re-rendered in ${secs} s, ${changed.length} files changed: ${shipped.slice(0, 10)} on ${c}`);
+
+  // Onto the branch: what the pictures were made from, and the pictures themselves.
+  const watched = [
+    ...new Set([
+      "site/scripts/pictures.ts",
+      ...changed.map((ch) => ch.rel),
+      ...names.flatMap((n) => Object.keys(manifest[n]?.inputs ?? {}).map((k) => `site/${k.split("#")[0]}`)),
+    ]),
+  ];
+  const ref = await git(["symbolic-ref", "-q", "HEAD"]);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const tip = await git(["rev-parse", "HEAD"]);
+    let onto = shipped;
+    if (tip !== cFull) {
+      const touched = (await git(["diff", "--no-ext-diff", "--name-only", cFull, tip, "--", ...watched])).split("\n").filter(Boolean);
+      if (touched.length) {
+        say(`pictures: ${ref} moved past ${c} and changed their inputs since (${touched.slice(0, 4).join(", ")}): ${shipped.slice(0, 10)} ships but stays off the branch (refs/site-ship/shipped); the next ship renders the tip's`);
+        return shipped.slice(0, 10);
+      }
+      onto = await commitOn(tip);
+    }
+    const moved = await git(["update-ref", "-m", "site-ship: pictures", ref, onto, tip]).then(
+      () => true,
+      () => false,
+    );
+    if (!moved) continue; // a lane committed at that moment: look again
+    // The lanes' index and files follow the new tip for these paths only, and only where nobody changed them.
+    for (const ch of changed) {
+      const before = await blobAt(tip, ch.rel);
+      const staged = (await git(["ls-files", "-s", "--", ch.rel])).split(/\s+/)[1] ?? "";
+      if (staged === before) await git(["update-index", "--add", "--cacheinfo", `100644,${ch.blob},${ch.rel}`]);
+      else say(`pictures: ${ch.rel} is staged by someone else: their entry is left`);
+      const file = join(REPO, ch.rel);
+      const onDisk = (await Bun.file(file).exists()) ? await git(["hash-object", file]) : "";
+      if (onDisk === before) await Bun.write(file, Bun.file(ch.from));
+      else say(`pictures: ${ch.rel} has someone's own change in the working tree: left as it is`);
+    }
+    say(`pictures: ${ref.replace("refs/heads/", "")} is now ${onto.slice(0, 10)}${onto === shipped ? "" : ` (the same pictures on its tip; ${shipped.slice(0, 10)} ships)`}`);
+    return shipped.slice(0, 10);
+  }
+  throw new Error(`pictures: ${ref} kept moving; ${shipped.slice(0, 10)} (refs/site-ship/shipped) has the pictures: ship it with --commit`);
+}
+
+try {
+  let tree = await mirror(commit);
+
+  // 2. The pictures from the scene, fresh for this commit (they ship as their own commit on it).
   if (!has("land-only")) {
     await run(["bun", "install", "--frozen-lockfile"], PREVIEW, 180_000);
+    const fresh = await freshenPictures(commit);
+    if (fresh !== commit) {
+      commit = fresh;
+      tree = await mirror(commit);
+    }
+  }
+
+  // 3. Build and check where the build outputs live.
+  let now = "(not deployed by this run)";
+  if (has("pictures-only")) say(`pictures-only: ${commit} is the commit to ship`);
+  else if (!has("land-only")) {
     for (const script of ["build", "check", "check:wgsl", "check:hero"]) {
       await run(["bun", "run", script], PREVIEW, 600_000);
       say(`${script} passes`);
     }
     await run(["bun", "scripts/versions-check.ts"], PREVIEW, 60_000);
 
-    // 3. Deploy, check live, roll back on failure.
+    // 4. Deploy, check live, roll back on failure.
     const before = await liveVersion();
     const out = await run(["bunx", "wrangler", "deploy"], PREVIEW, 300_000, {
       CI: "1",
@@ -260,8 +378,8 @@ try {
     say("live page well");
   }
 
-  // 4. Land on main.
-  if (!has("no-land")) {
+  // 5. Land on main.
+  if (!has("no-land") && !has("pictures-only")) {
     // Lands this branch's changes since the last ship, applied three-way onto main: never the tree copied over main,
     // which would undo what others changed in site/ on main meanwhile (#3119 undid #3116's edits that way).
     const branch = `site-ship-${commit}`;
