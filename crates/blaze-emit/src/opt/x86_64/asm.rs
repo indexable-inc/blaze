@@ -167,7 +167,7 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
             AsmOperandKind::Sym => {
                 let ref_id = RefId(rec.aux);
                 let ref_rec = view.refs.get(ref_id.index()).ok_or("a `sym` operand past the function's references")?;
-                if RefKind::from_byte(ref_rec.kind) != Some(RefKind::Func) {
+                if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func) {
                     return Err("a non-function `sym` operand of an x86-64 `asm!`");
                 }
                 let sym_idx = block.sym_count;

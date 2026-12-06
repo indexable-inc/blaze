@@ -259,17 +259,17 @@ fn u8_trim(s: &[u8]) -> &[u8] {
 }
 
 /// Assembler state across all statements of one template (for local numeric labels & `sym` sites).
-struct State<'a> {
+struct State<'b, 'a> {
     got_mode: bool,
-    code: &'a mut Vec<u8, Alloc<'a>>,
-    sym_sites: &'a mut Vec<SymSite, Alloc<'a>>,
+    code: &'b mut Vec<u8, Alloc<'a>>,
+    sym_sites: &'b mut Vec<SymSite, Alloc<'a>>,
     /// Defined local numeric labels in order: `(label_num, byte_offset)`.
     defs: Vec<(u32, usize), Alloc<'a>>,
     /// Unresolved forward local numeric label references: `(label_num, disp32_offset)`.
     forward: Vec<(u32, usize), Alloc<'a>>,
 }
 
-impl<'a> State<'a> {
+impl<'b, 'a> State<'b, 'a> {
     fn patch_rel32(&mut self, disp_at: usize, target: usize) -> Result<(), &'static str> {
         let next_ip = disp_at.checked_add(4).ok_or("an x86-64 `asm!` branch offset overflow")?;
         let delta = isize::try_from(target)
@@ -292,7 +292,9 @@ impl<'a> State<'a> {
         while i < self.forward.len() {
             if self.forward[i].0 == num {
                 let disp_at = self.forward[i].1;
-                self.forward.swap_remove(i);
+                let last = self.forward.len() - 1;
+                self.forward.swap(i, last);
+                self.forward.pop();
                 self.patch_rel32(disp_at, here)?;
             } else {
                 i += 1;
@@ -326,11 +328,11 @@ impl<'a> State<'a> {
 
 /// Assembles template `text` (placeholders rendered) onto `code`, recording any `$symN`
 /// call/jump relocation sites into `sym_sites`.
-pub(super) fn assemble<'a>(
+pub(super) fn assemble<'b, 'a>(
     text: &[u8],
     got_mode: bool,
-    code: &'a mut Vec<u8, Alloc<'a>>,
-    sym_sites: &'a mut Vec<SymSite, Alloc<'a>>,
+    code: &'b mut Vec<u8, Alloc<'a>>,
+    sym_sites: &'b mut Vec<SymSite, Alloc<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<(), &'static str> {
     let mut st = State {
@@ -458,7 +460,7 @@ fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
 }
 
 /// One statement, its comments gone.
-fn statement(mut stmt: &[u8], st: &mut State<'_>) -> Result<(), &'static str> {
+fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str> {
     // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
     loop {
         stmt = stmt.trim_ascii();
