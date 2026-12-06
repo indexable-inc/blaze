@@ -1488,8 +1488,11 @@ const fn combine_adt_ctx(outer: WalkCtx, adt_use: AdtParamUse) -> WalkCtx {
         (_, AdtParamUse::Unused) => WalkCtx::Phantom,
         (_, AdtParamUse::Concrete) => WalkCtx::Concrete,
         (_, AdtParamUse::OpaquePtr) => WalkCtx::BehindThinPtr,
-        (WalkCtx::BehindThinPtr, AdtParamUse::ByValue) => WalkCtx::BehindThinPtr,
-        (WalkCtx::ByValue, AdtParamUse::ByValue) => WalkCtx::ByValue,
+        // An ADT that holds `T` by value (e.g. `ReentrantLock<T> { lock, data: T }` inside
+        // `&ReentrantLock<T>`) cannot substitute `T` with `PNode::Foreign` (`OpaquePtr`):
+        // computing the ADT's layout or DST tail for `&Adt<Foreign>` fails with `Refusal::NoSize`
+        // ("an extern type held by value: it has no size") and field offsets depend on `T`'s align.
+        (WalkCtx::BehindThinPtr | WalkCtx::ByValue, AdtParamUse::ByValue) => WalkCtx::ByValue,
     }
 }
 
