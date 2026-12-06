@@ -1364,8 +1364,10 @@ fn x64_naked_asm_and_rdtsc_and_fs_zero_match_hardware() {
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         let out = b.asm(asm_id, pair, &[]);
-        let lo = b.convert(Op::Zext, Flags::NONE, Ty::I64, b.project(out, 0));
-        let hi = b.convert(Op::Zext, Flags::NONE, Ty::I64, b.project(out, 1));
+        let p0 = b.project(out, 0);
+        let p1 = b.project(out, 1);
+        let lo = b.convert(Op::Zext, Flags::NONE, Ty::I64, p0);
+        let hi = b.convert(Op::Zext, Flags::NONE, Ty::I64, p1);
         let sh = b.iconst(Ty::I64, 32);
         let hi_sh = b.binary(Op::Shl, Flags::NONE, hi, sh);
         let ts = b.binary(Op::Or, Flags::NONE, lo, hi_sh);
