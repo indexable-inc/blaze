@@ -12,6 +12,7 @@ import { buildModel, layWorld } from './scene';
 import { ambient, envAt, weatherAt } from './sky';
 import { type Input, REST, at, frameOf } from './story';
 import { HULL_WHO, hullFit } from './hull';
+import { type RouteWalker, routeLegs, walkRoutes } from './routes';
 import { Trample } from './trample';
 import { TRAMPLE_NEST } from './trample.wgsl';
 
@@ -19,8 +20,10 @@ import { TRAMPLE_NEST } from './trample.wgsl';
  * A stretch to measure. `nap`: the page's simulation from `from`, the story held off, the fox told at `from + 1` to
  * nap `nap` seconds in the meadow (behave.ts `SPOTS.watch`): it walks there through the grass, turns, lies down,
  * curls up, sleeps, gets up and goes. `page`: the page's own frames (story.ts `at`), as a visitor sees them.
+ * `routes`: `who` walks the legs `legs` (from, to: a stretch of routes.ts `routeLegs`) of every route between its
+ * places, the other held still, until it is done (`seconds` at most).
  */
-export type TrampleRun = { name: string; kind: 'nap' | 'page'; from: number; seconds: number; nap?: number; seed?: number; plant?: string };
+export type TrampleRun = { name: string; kind: 'nap' | 'page' | 'routes'; from: number; seconds: number; nap?: number; seed?: number; plant?: string; who?: RouteWalker; legs?: [number, number] };
 /** Where something happened: the second, the plant's root (x, y, z, height), the fox's body (x, z, height over 0). */
 export type TrampleAt = { t: number; root: number[]; fox: number[]; why?: Record<string, number | string> };
 export type TrampleResult = {
@@ -47,6 +50,14 @@ export type TrampleResult = {
 	p95: number;
 	nests: number;
 	nestHeld: number;
+	/**
+	 * Where the time went (ms): stepping the simulation and posing the frames; finding the plants a body reaches; the
+	 * frames' inputs for the engine; the engine's frames, the trample pass and the probe on the GPU, read back; reading
+	 * what came back.
+	 */
+	ms: { sim: number; near: number; frame: number; probe: number; read: number };
+	/** In a `routes` run: when each leg was begun (s) and which (from > to). */
+	legs?: [number, string][];
 	/** The longest any was held pressed down (bent a radian or more: s), and where. */
 	dwell: number;
 	dwellAt: TrampleAt | null;
@@ -164,7 +175,16 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 	if (typeof e === 'string') throw new Error(e);
 	const view = frameView('wide', 2400, 1350);
 	const sky = { seed: run.seed ?? 1, origin: 0, force: 'clear' as const };
-	const n = Math.round(run.seconds * 60) + 1;
+	let n = Math.round(run.seconds * 60) + 1;
+	// (Where the run's time goes: `TrampleResult.ms`.)
+	const ms = { sim: 0, near: 0, frame: 0, probe: 0, read: 0 };
+	let lapAt = performance.now();
+	const lap = (k: keyof typeof ms) => {
+		const t = performance.now();
+		ms[k] += t - lapAt;
+		lapAt = t;
+	};
+	const legsAt: [number, string][] = [];
 
 	// The frames: the page's, or a simulation of the check's own, directed.
 	const frames: Frame[] = [];
@@ -177,6 +197,27 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 			ambient(f, t, weather);
 			frames.push(f);
 		}
+	} else if (run.kind === 'routes') {
+		const sim = new Sim(run.seed ?? 1);
+		const legs = routeLegs(run.who ?? 'robot').slice(...(run.legs ?? [0, Infinity]));
+		const w = walkRoutes(sim, run.who ?? 'robot', legs);
+		const input: Input = { ...REST, poked: [-1e9, -1e9] };
+		let leg = -2;
+		for (let i = 0; i < n && !w.done(); i++) {
+			const t = run.from + i / 60;
+			const weather = weatherAt(t, sky);
+			input.weather = weather;
+			while (sim.tick < Math.round(t / DT)) sim.step(input);
+			if (w.leg() !== leg) {
+				leg = w.leg();
+				legsAt.push([+t.toFixed(3), leg < 0 ? `to ${legs[0][0]}` : `${legs[leg][0]} > ${legs[leg][1]}`]);
+			}
+			const f = frameOf(sim, t, input);
+			f.time = t;
+			ambient(f, t, weather);
+			frames.push(f);
+		}
+		n = frames.length;
 	} else {
 		const sim = new Sim(run.seed ?? 1);
 		sim.rehearsing = true;
@@ -198,6 +239,7 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 		}
 	}
 
+	lap('sim');
 	// The plants a body comes within reach of, some time in the stretch (the check's own Trample: the same capsules).
 	const P = model.plantInst;
 	const tr = new Trample();
@@ -208,12 +250,33 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 	const fox = new Float32Array(n * 3);
 	spheres.forEach((s, i) => fox.set([s[1][0], s[1][2], s[1][3] < 0 ? -1 : s[1][1]], i * 3));
 	const draws = model.plantDraws;
-	const cand: number[] = [];
+	// (The rooted plants in a grid of `CELL` squares, each body's sphere asked of the squares it reaches: a long run's
+	// frames against every plant one by one is most of its time.)
+	const CELL = 0.5;
+	const cell = (v: number) => Math.floor(v / CELL);
+	const grid = new Map<string, number[]>();
+	let reachMax = 0;
 	for (let i = 0; i < P.length / 12; i++) {
 		if (P[i * 12 + 7] >= 0.5) continue;
-		const x = P[i * 12], y = P[i * 12 + 1], z = P[i * 12 + 2], H = P[i * 12 + 3];
-		if (spheres.some((s) => s.some((b) => b[3] >= 0 && Math.hypot(x - b[0], y - b[1], z - b[2]) < b[3] + REACH(H)))) cand.push(i);
+		const k = `${cell(P[i * 12])},${cell(P[i * 12 + 2])}`;
+		(grid.get(k) ?? grid.set(k, []).get(k) as number[]).push(i);
+		reachMax = Math.max(reachMax, REACH(P[i * 12 + 3]));
 	}
+	const near = new Uint8Array(P.length / 12);
+	for (const s of spheres)
+		for (const b of s) {
+			if (b[3] < 0) continue;
+			const R = b[3] + reachMax;
+			for (let cx = cell(b[0] - R); cx <= cell(b[0] + R); cx++)
+				for (let cz = cell(b[2] - R); cz <= cell(b[2] + R); cz++)
+					for (const i of grid.get(`${cx},${cz}`) ?? []) {
+						if (near[i]) continue;
+						const x = P[i * 12], y = P[i * 12 + 1], z = P[i * 12 + 2], H = P[i * 12 + 3];
+						if (Math.hypot(x - b[0], y - b[1], z - b[2]) < b[3] + REACH(H)) near[i] = 1;
+					}
+		}
+	const cand: number[] = [];
+	for (let i = 0; i < near.length; i++) if (near[i]) cand.push(i);
 	const nc = cand.length;
 	// Their instances and shapes, then the shapes' vertices.
 	const verts = model.plantVerts;
@@ -227,13 +290,14 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 	});
 	input.set(verts, vb * 4);
 
+	lap('near');
 	const sorted = hullFit().caps.slice().sort((x, y) => x.who - y.who);
 	const capName = (i: number) => (i < 0 ? '-' : `${HULL_WHO[sorted[i].who]} ${sorted[i].part} r ${sorted[i].r.toFixed(3)}`);
 	const per = Math.max(16, Math.ceil((nc * 3) / 16) * 16);
 	const kernel = KERNEL(nc, vb);
 	const roots = cand.map((i) => [P[i * 12], P[i * 12 + 1], P[i * 12 + 2], P[i * 12 + 3]].map((v) => +v.toFixed(3)));
 	const where = (f: number, k: number): TrampleAt => ({ t: +frames[f].time.toFixed(3), root: roots[k], fox: [...fox.subarray(f * 3, f * 3 + 3)].map((v) => +v.toFixed(2)) });
-	const res: TrampleResult = { frames: n, plants: nc, pressed: 0, deepest: -1, deepestAt: null, framesIn: 0, letGo: 0, timed: 0, slowest: 0, slowestAt: null, p95: 0, nests: 0, nestHeld: Infinity, dwell: 0, dwellAt: null, popFree: 0, popFreeAt: null, popHeld: 0 };
+	const res: TrampleResult = { ...(run.kind === 'routes' ? { legs: legsAt } : {}), frames: n, ms, plants: nc, pressed: 0, deepest: -1, deepestAt: null, framesIn: 0, letGo: 0, timed: 0, slowest: 0, slowestAt: null, p95: 0, nests: 0, nestHeld: Infinity, dwell: 0, dwellAt: null, popFree: 0, popFreeAt: null, popHeld: 0 };
 	// Per plant, as the frames go by: its last two bends (as vectors), whether it was held, and an open letting-go.
 	const prev = new Float32Array(nc * 4).fill(Number.NaN);
 	// (The last few frames' bend and how long since it was held, for saying what a pop was.)
@@ -245,7 +309,9 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 	const CHUNK = 240;
 	for (let a = 0; a < n; a += CHUNK) {
 		const part = frames.slice(a, a + CHUNK).map((f) => ({ view, f, env: envAt(f.time, weatherAt(f.time, sky)), internal: view.internal }));
+		lap('frame');
 		const got = await e.probe(part, kernel, [Math.max(1, Math.ceil(nc / 64)), 1, 1], per, planted, input);
+		lap('probe');
 		for (let j = 0; j < part.length; j++) {
 			const f = a + j;
 			let inFrame = false;
@@ -312,6 +378,7 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 			if (inFrame) res.framesIn++;
 			res.pressed = Math.max(res.pressed, pressed);
 		}
+		lap('read');
 	}
 	// Still bent at the end: as long as it has been let go, if that is longer than any that came back.
 	const last = frames[n - 1].time;

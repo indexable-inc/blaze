@@ -161,9 +161,11 @@ export type Fizz = {
 /**
  * One visit's weather: `seed` picks what comes, and it all starts fair at second `origin` of the clock. `calm`
  * (prefers-reduced-motion) keeps every stroke and its thunder but shows no flash and no bolt: the scene darkens a
- * little instead (`Weather.hush`).
+ * little instead (`Weather.hush`). `turn`: the phase of the wind's slow swing (wind.ts `WIND_TURN`), else the seed's;
+ * the page sets it so the swing starts from the still's way (`CLEAR`'s) at the second the still shows, and the plants
+ * do not shift when the live picture takes over (mount.ts).
  */
-export type Spell = { seed: number; origin: number; force?: 'clear' | 'rain' | 'storm' | 'clearing' | 'fog' | 'drizzle'; calm?: boolean };
+export type Spell = { seed: number; origin: number; force?: 'clear' | 'rain' | 'storm' | 'clearing' | 'fog' | 'drizzle'; calm?: boolean; turn?: number };
 /**
  * Photosensitive safety (WCAG 2.3.1, three flashes or below): every return stroke the scene shows is counted as a
  * flash, and no second of the picture holds more than `perSecond` of them, and most strokes show only `mostly`;
@@ -249,7 +251,7 @@ export function fizzesAt(time: number, spell: Spell): Fizz[] {
 }
 /** The sky's weather alone (`weatherAt` without the splice). */
 function skyAt(time: number, spell: Spell): Omit<Weather, 'fizz' | 'sinceFizz' | 'wetAt'> {
-	const windTurn = spell.seed * 6.3;
+	const windTurn = spell.turn ?? spell.seed * 6.3;
 	const windDir = dirOf(WIND0 + WIND_TURN.swing * Math.sin(time * WIND_TURN.rate + windTurn));
 	if (spell.force === 'clear') return CLEAR;
 	if (spell.force === 'rain' || spell.force === 'storm') {
