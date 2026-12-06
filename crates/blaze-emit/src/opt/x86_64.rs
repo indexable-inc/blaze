@@ -11566,7 +11566,10 @@ mod tests {
         b.unreachable();
         let func = b.finish_verified().expect("naked x64 LIR verifies");
 
-        for (mode, want_kind) in [(CallMode::DirectBl, RelocKind::Pc32), (CallMode::GotSlot, RelocKind::GotPc32)] {
+        for (mode, want_kind) in [
+            (CallMode::DirectBl, blaze_tier::RelocKind::Pc32),
+            (CallMode::GotSlot, blaze_tier::RelocKind::GotPc32),
+        ] {
             let em = emit_opt_x64(func.view(), &OneSym, mode, Machine::X64_LEVEL, alloc)
                 .expect("naked x86-64 fn must emit bare instructions without prologue");
             assert!(em.is_x86_64);

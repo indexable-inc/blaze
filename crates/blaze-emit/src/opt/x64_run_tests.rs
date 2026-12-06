@@ -1355,8 +1355,8 @@ fn x64_naked_asm_and_rdtsc_and_fs_zero_match_hardware() {
         let asm_id = b.asm_block(
             &[AsmPiece::Text("rdtsc")],
             &[
-                AsmOperand { kind: AsmOperandKind::Out, reg: "eax", reg_kind: RegKind::Explicit, aux: 0 },
-                AsmOperand { kind: AsmOperandKind::Out, reg: "edx", reg_kind: RegKind::Explicit, aux: 0 },
+                AsmOperand { kind: AsmOperandKind::Out, reg: "eax", reg_kind: RegKind::Reg, aux: 0 },
+                AsmOperand { kind: AsmOperandKind::Out, reg: "edx", reg_kind: RegKind::Reg, aux: 0 },
             ],
             AsmRec::NOMEM | AsmRec::NOSTACK | AsmRec::PRESERVES_FLAGS,
             "",
