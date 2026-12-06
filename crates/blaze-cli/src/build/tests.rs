@@ -126,9 +126,17 @@ fn check_export_flags_rejects_opt_all_without_aot_experimental_and_accepts_with_
 fn select_export_tier_policy_optimizes_all_when_no_pgo_and_gates_when_pgo_present() {
     use blaze_ladder::run::make_one::export_lto::{AotTierPolicy, NoPgoBehavior};
 
-    // Unprofiled `--aot-experimental` (no PGO, no `--opt-all`) MUST resolve to `OptAll` so
-    // straight-line and recursive hot paths never silently emit `EmitProfile::Fast` (Rule 3, Rule 16).
-    assert_eq!(select_export_tier_policy(false, false), AotTierPolicy::OptAll);
+    // Unprofiled `--aot-experimental` (no PGO, no `--opt-all`) defaults to `StaticLoopsOnly`
+    // (heavy `Opt` for loop-bearing / `#[inline(always)]` functions, `EmitProfile::Fast` for
+    // loop-free cold functions); explicit `--opt-all` always resolves to `OptAll`.
+    assert_eq!(
+        select_export_tier_policy(false, false),
+        AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
+        }
+    );
     assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
     assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
 
@@ -138,7 +146,7 @@ fn select_export_tier_policy_optimizes_all_when_no_pgo_and_gates_when_pgo_presen
         AotTierPolicy::PgoGated {
             min_pgo_weight: 100,
             promote_unprofiled_loops: true,
-            without_pgo: NoPgoBehavior::OptAll,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
         }
     );
 }

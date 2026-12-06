@@ -78,12 +78,13 @@ const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 /// loaded (`pgo_bytes.is_none()`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoPgoBehavior {
-    /// Default for `--aot-experimental` without PGO: optimize every non-`#[cold]`,
-    /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt` so
-    /// unprofiled standalone AOT binaries never silently degrade by 3–8× on straight-line and
-    /// recursive hot paths (Rule 3, Rule 16).
+    /// Explicit `--opt-all` behavior without PGO: optimize every non-`#[cold]`,
+    /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt`.
     OptAll,
-    /// Promote only loop-bearing and `#[inline(always)]` functions when unprofiled.
+    /// Default for unprofiled `--aot-experimental`: promote loop-bearing and `#[inline(always)]`
+    /// functions to full ThinLTO + Zero-ABI + `EmitProfile::Opt`, while emitting loop-free cold
+    /// functions with `EmitProfile::Fast` so unprofiled builds avoid running heavy 38-pass
+    /// optimization across hundreds of thousands of cold straight-line bodies (Rule 16).
     StaticLoopsOnly,
     /// Keep all unprofiled functions at `EmitProfile::Fast`.
     FastOnly,
@@ -99,8 +100,9 @@ pub enum AotTierPolicy {
     ///   `promote_unprofiled_loops` is true), emitting genuinely cold functions with
     ///   `EmitProfile::Fast`.
     /// - When NO PGO profile is loaded (`pgo_bytes.is_none()`): governed explicitly by
-    ///   `without_pgo` (default [`NoPgoBehavior::OptAll`], so unprofiled standalone binaries
-    ///   are always fully optimized out of the box).
+    ///   `without_pgo` (default [`NoPgoBehavior::StaticLoopsOnly`], promoting loop-bearing and
+    ///   `#[inline(always)]` bodies to `EmitProfile::Opt` and keeping loop-free cold bodies on
+    ///   `EmitProfile::Fast`; pass `--opt-all` to opt every non-cold body).
     PgoGated {
         /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
         /// to promote to opt when a PGO profile is loaded (default: `100`, matching
@@ -123,7 +125,7 @@ impl AotTierPolicy {
         Self::PgoGated {
             min_pgo_weight: 100,
             promote_unprofiled_loops: true,
-            without_pgo: NoPgoBehavior::OptAll,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
         }
     }
 
@@ -131,8 +133,8 @@ impl AotTierPolicy {
     /// loaded.
     ///
     /// When `!has_pgo` and `without_pgo == NoPgoBehavior::OptAll`, canonicalizes to
-    /// [`Self::OptAll`] so unprofiled `--aot-experimental` and `--aot-experimental --opt-all`
-    /// execute identically and share 100% of `BLZOLT01` SCC cache keys (Rule 21).
+    /// [`Self::OptAll`] so explicit `NoPgoBehavior::OptAll` and `--opt-all` execute identically
+    /// and share 100% of `BLZOLT01` SCC cache keys (Rule 21).
     pub const fn resolve(self, has_pgo: bool) -> Self {
         match self {
             Self::OptAll => Self::OptAll,
@@ -340,12 +342,26 @@ pub trait LtoProgressSink: Sync {
     fn end_row(&self, _slot: Option<usize>, _completed: bool) {}
 }
 
+/// Lock-free `Sync` read-only cache view for parallel LTO workers (`BLZOLT01` SCC hit probing,
+/// `BLZLIR02` zero-copy parallel decode, and `InlineBody` parallel frontier reloads; Rule 16,
+/// Rule 51).
+///
+/// Production implementations (`HomeLtoCache` backed by `blaze_cas::plain::Snapshot`) serve
+/// committed and sealed-arena segments directly from memory-mapped pages with zero locks, zero
+/// copies, and zero syscalls. Records written later in the same LTO run that are absent from the
+/// snapshot return `false` here and fall back to the coordinator's [`ExportLtoCache`].
+pub trait ExportLtoSyncReader: Sync {
+    /// Probes `key` in parallel; if found, invokes `on_hit(bytes)` with the borrowed record bytes
+    /// and returns `true`, else returns `false`.
+    fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool;
+}
+
 /// Content-addressed local cache and monotonic clock seam for whole-program export LTO
 /// (Rule 14, Rule 21, Rule 51, Rule 75).
 ///
-/// All cache lookups and writes occur on the caller's thread (between parallel worker phases),
-/// so implementations can borrow a single-threaded store handle (`Lent`) directly with zero
-/// mutex contention or `unsafe`. Entries live strictly in local host storage (`Namespace::LOCAL`).
+/// Read-only snapshot lookups fan out in parallel across workers via [`ExportLtoCache::sync_reader`]
+/// when available, while mutations and batched persistence ([`ExportLtoCache::put_batch`]) run on
+/// the coordinator seam. Entries live strictly in local host storage (`Namespace::LOCAL`).
 pub trait ExportLtoCache {
     /// Returns the content-addressed key for the pre-LTO lowered `BuiltLir` of walk `row` under
     /// `machine` (covering body inputs, `content_key`, `machine`, `blaze_lir::persist::SCHEMA`,
@@ -361,6 +377,11 @@ pub trait ExportLtoCache {
     /// Producer identity digest hashed into every post-LTO emit cache key so compiler/emitter
     /// changes invalidate cached host-ISA LTO records (Rule 21). `None` disables emit caching.
     fn producer_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Optional lock-free `Sync` read-only snapshot view for parallel worker reads (`BLZOLT01`
+    /// SCC hit probes, zero-copy `BLZLIR02` parallel decode, and `InlineBody` frontier reloads).
+    fn sync_reader(&self) -> Option<&dyn ExportLtoSyncReader> {
         None
     }
     /// Fetches a previously stored LTO cache payload by its 32-byte key.
@@ -379,6 +400,14 @@ pub trait ExportLtoCache {
     /// artifacts into the shared toolchain GC root so all workspaces reuse them).
     fn put_with_class(&self, _is_toolchain: bool, key: [u8; 32], bytes: &[u8]) {
         self.put(key, bytes);
+    }
+    /// Batched persistence hook for a wavefront batch's encoded `BLZOLT01` / `BLZLIR02` payloads
+    /// (`(is_toolchain, key, bytes)`), enabling parallel CRC-32C + parallel `TwoValues` probing
+    /// and coarse commits without coordinator stalls. Defaults to looping [`Self::put_with_class`].
+    fn put_batch(&self, items: &[(bool, [u8; 32], &[u8])]) {
+        for &(is_toolchain, key, bytes) in items {
+            self.put_with_class(is_toolchain, key, bytes);
+        }
     }
     /// Records a cache-hit key under its crate class's GC root (`is_toolchain`).
     fn touch_with_class(&self, _is_toolchain: bool, _key: [u8; 32]) {}
