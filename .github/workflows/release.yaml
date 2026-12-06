@@ -495,6 +495,25 @@ jobs:
         with:
           name: library
           path: out
+      # Before anything is published: no arm64 binary may use an instruction past the portable
+      # baseline (#3167: a macOS `blaze` with FEAT_CSSC `umin` died with SIGILL on every M1-M4).
+      - name: Check arm64 binaries stay on the portable ISA baseline
+        run: |
+          set -euo pipefail
+          isa_dir="$RUNNER_TEMP/isa-floor"
+          rm -rf "$isa_dir"
+          mkdir -p "$isa_dir"
+          files=""
+          for TARGET in aarch64-apple-darwin aarch64-unknown-linux-gnu; do
+            NAME="blaze-v${VERSION}-${TARGET}"
+            [ -f "out/$NAME.tar.xz" ] || { echo "::error::missing out/$NAME.tar.xz" >&2; exit 1; }
+            tar -xJf "out/$NAME.tar.xz" -C "$isa_dir" "$NAME/blaze-${VERSION}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"
+            for bin in "blaze-${VERSION}" blaze-launcher blaze-fact-shim; do
+              files="$files${files:+, }\"$isa_dir/$NAME/$bin\""
+            done
+          done
+          timeout -k 30 300 "$BLAZE_SCRIPTS/isa_floor" "{\"files\": [$files]}"
+          rm -rf "$isa_dir"
       - name: Generate SHA256SUMS and B3SUMS
         run: |
           set -euo pipefail

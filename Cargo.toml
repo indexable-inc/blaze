@@ -3,7 +3,7 @@ members = [
     "crates/*",
     # The repository's scripts, built by the pinned released blaze (docs/plan/design/scripts.md).
     "scripts",
-    # Release-only scripts (`toolchain_cut`, `library_archive`), kept out of gate builds.
+    # Release-only scripts (`toolchain_cut`, `library_archive`, `isa_floor`), kept out of gate builds.
     "scripts-release",
 ]
 exclude = [
