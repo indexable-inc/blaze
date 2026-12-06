@@ -399,6 +399,25 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
         Some(PinError::NoSysroot { target: "riscv64-unknown-linux-gnu" })
     );
 
+    // `aarch64-apple-darwin` pins Blaze's public open-source Darwin sysroot URL + size + SHA-256.
+    let darwin_pin = cross_sysroot_pin(PIN, "aarch64-apple-darwin").expect("darwin cross_sysroots row");
+    assert_eq!(
+        darwin_pin.url,
+        Some("https://blaze-releases.ix.dev/sysroots/blaze-sysroot-aarch64-apple-darwin-15.0.tar.xz")
+    );
+    assert_eq!(darwin_pin.size, Some(627_472));
+    assert_eq!(
+        darwin_pin.sha256.map(|d| hex(&d)).as_deref(),
+        Some("830013cfbdce3ea04b88b49c929b61424e366d42076aa466fc30000f68456d2c")
+    );
+
+    // Non-HTTPS URL in `cross_sysroots` is refused as Malformed("url").
+    let bad_url_table = r#"{"cross_sysroots": {"aarch64-apple-darwin": {"env_var": "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", "rel_dir": ".blaze/sysroots/aarch64-apple-darwin", "format": "mach-o", "marker": "SDKSettings.json", "url": "http://insecure.example/sysroot.tar.xz", "sha256": null}}}"#;
+    assert_eq!(
+        cross_sysroot_pin(bad_url_table, "aarch64-apple-darwin").err(),
+        Some(PinError::Malformed { target: "aarch64-apple-darwin", field: "url" })
+    );
+
     // Pinned table with a 64-hex SHA-256 parses as `Sysroot::Pinned { sha256 }`.
     let digest = [0xABu8; 32];
     let digest_hex = hex(&digest);

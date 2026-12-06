@@ -27,20 +27,24 @@
     "aarch64-unknown-linux-gnu": "linux-host",
     "x86_64-unknown-linux-gnu": "linux-host"
   },
-  "cross_sysroots_comment": "Pinned cross-compilation sysroots per target triple (Rule 74): read by blaze_build_script::toolchain::cross_sysroot_pin. Resolved via BLAZE_SYSROOT_<TRIPLE> or ~/.blaze/sysroots/<triple> and verified once against its SHA-256 (`sha256`: 64-hex digest, or null until a redistributable sysroot archive digest is pinned).",
+  "cross_sysroots_comment": "Pinned cross-compilation sysroots per target triple (Rule 74): read by blaze_build_script::toolchain::cross_sysroot_pin. Resolved via BLAZE_SYSROOT_<TRIPLE> or ~/.blaze/sysroots/<triple>; when `url` and `sha256` are pinned and the sysroot is absent under `~/.blaze/sysroots/<triple>`, blaze auto-fetches over HTTPS, verifies exact byte size and SHA-256 before unpacking, and atomically installs it. aarch64-apple-darwin uses Blaze's public open-source Darwin sysroot (Zig APSL-2.0/BSD/MIT libc headers + clean-room TAPI v4 install-name stubs; zero proprietary Apple Xcode SDK files).",
   "cross_sysroots": {
     "aarch64-apple-darwin": {
       "env_var": "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN",
       "rel_dir": ".blaze/sysroots/aarch64-apple-darwin",
       "format": "mach-o",
       "marker": "SDKSettings.json",
-      "sha256": null
+      "url": "https://blaze-releases.ix.dev/sysroots/blaze-sysroot-aarch64-apple-darwin-15.0.tar.xz",
+      "size": 627472,
+      "sha256": "830013cfbdce3ea04b88b49c929b61424e366d42076aa466fc30000f68456d2c"
     },
     "aarch64-unknown-linux-gnu": {
       "env_var": "BLAZE_SYSROOT_AARCH64_UNKNOWN_LINUX_GNU",
       "rel_dir": ".blaze/sysroots/aarch64-unknown-linux-gnu",
       "format": "elf64",
       "marker": "include/features.h",
+      "url": null,
+      "size": null,
       "sha256": null
     },
     "x86_64-unknown-linux-gnu": {
@@ -48,6 +52,8 @@
       "rel_dir": ".blaze/sysroots/x86_64-unknown-linux-gnu",
       "format": "elf64",
       "marker": "include/features.h",
+      "url": null,
+      "size": null,
       "sha256": null
     },
     "aarch64-pc-windows-msvc": {
@@ -55,6 +61,8 @@
       "rel_dir": ".blaze/sysroots/aarch64-pc-windows-msvc",
       "format": "coff-pe32+",
       "marker": "ucrt/stdio.h",
+      "url": null,
+      "size": null,
       "sha256": null
     },
     "x86_64-pc-windows-msvc": {
@@ -62,6 +70,8 @@
       "rel_dir": ".blaze/sysroots/x86_64-pc-windows-msvc",
       "format": "coff-pe32+",
       "marker": "ucrt/stdio.h",
+      "url": null,
+      "size": null,
       "sha256": null
     }
   },

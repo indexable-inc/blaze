@@ -454,13 +454,18 @@ pub const PINNED_SYSROOT_ENV_PREFIX: &str = "BLAZE_SYSROOT_";
 pub const PINNED_SYSROOT_HOME_SUBDIR: &str = ".blaze/sysroots";
 
 /// One target's cross-compilation sysroot schema entry in `pins/clang.json` (`"cross_sysroots"`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CrossSysrootPin<'t> {
     pub target: &'t str,
     pub env_var: &'t str,
     pub rel_dir: &'t str,
     pub format: &'t str,
     pub marker: &'t str,
+    /// Public HTTPS URL of the redistributable `.tar.xz` sysroot archive, when pinned.
+    pub url: Option<&'t str>,
+    /// Exact byte size of the `.tar.xz` sysroot archive, when pinned.
+    pub size: Option<u64>,
+    /// SHA-256 digest of the pinned sysroot archive, when pinned.
     pub sha256: Option<[u8; 32]>,
 }
 
@@ -476,6 +481,15 @@ pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysr
     let rel_dir = scalar(row, "rel_dir").ok_or(malformed("rel_dir"))?;
     let format = scalar(row, "format").ok_or(malformed("format"))?;
     let marker = scalar(row, "marker").ok_or(malformed("marker"))?;
+    let url = match scalar(row, "url") {
+        None | Some("null") => None,
+        Some(u) if u.starts_with("https://") => Some(u),
+        Some(_) => return Err(malformed("url")),
+    };
+    let size = match scalar(row, "size") {
+        None | Some("null") => None,
+        Some(s) => Some(s.parse::<u64>().map_err(|_| malformed("size"))?),
+    };
     let sha256 = match scalar(row, "sha256") {
         None | Some("null") => None,
         Some(hex) => Some(
@@ -483,7 +497,7 @@ pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysr
                 .map_err(|_| malformed("sha256"))?,
         ),
     };
-    Ok(CrossSysrootPin { target, env_var, rel_dir, format, marker, sha256 })
+    Ok(CrossSysrootPin { target, env_var, rel_dir, format, marker, url, size, sha256 })
 }
 
 /// Computes the canonical environment variable name `BLAZE_SYSROOT_<TRIPLE>` for `target`
