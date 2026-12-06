@@ -1182,6 +1182,8 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         f: impl FnOnce(&[MemberText<'n>]) -> R,
     ) -> R {
         let key = want_cache_key(cell);
+        let tracks_members = matches!(cell, Want::MemberFn(..) | Want::Impl(_) | Want::Members(_))
+            || matches!(cell, Want::Head(lib) if names.kind_of_item(lib) == Some(ItemKind::Trait));
         let hit = self.members.borrow().contains_key(&key);
         if !hit {
             let mut list = members_of(names, cell, self.alloc);
@@ -1190,7 +1192,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
             // `members_of` just queried `names.each_member_matching(cell.key(), ...)` for
             // container cells, which already recorded `NameCell::Members { owner: cell.key() }`.
             if let Some(owner) = owner
-                && matches!(cell, Want::MemberFn(..) | Want::Impl(_) | Want::Members(_))
+                && tracks_members
             {
                 let mut slot = self.owner_member_reads.borrow_mut();
                 match slot.as_mut() {
@@ -1205,7 +1207,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
                 }
             }
         } else if let Some(owner) = owner
-            && matches!(cell, Want::MemberFn(..) | Want::Impl(_) | Want::Members(_))
+            && tracks_members
         {
             self.note_owner_member_read(names, owner, cell.key());
         }
@@ -1319,7 +1321,8 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
             dst.opaques.insert(key, (orig.owner, orig.index));
         }
     }
-    let needs_members = heads.iter().any(|(_, h)| matches!(&**h, Head::Trait { .. } | Head::Impl { .. }));
+    let needs_members = matches!(cell, Want::MemberFn(..))
+        || heads.iter().any(|(_, h)| matches!(&**h, Head::Trait { .. } | Head::Impl { .. }));
     if needs_members {
         cache.0.with_members(names, cell, None, |members| file_keys(cell, members, &heads, dst_keys, scratch))?;
     } else {
@@ -1505,6 +1508,25 @@ fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>
                     let kind = match m.kind {
                         ItemKind::Function => MemberKind::Fn,
                         ItemKind::Const => MemberKind::Const,
+                        _ => return,
+                    };
+                    let Some(name) = m.name else { return };
+                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
+                },
+            );
+        }
+        Want::Head(lib) if names.kind_of_item(lib) == Some(ItemKind::Trait) => {
+            names.each_member_matching(
+                lib,
+                &mut |kind, name| match (kind, name) {
+                    (ItemKind::Function | ItemKind::Const | ItemKind::TypeAlias, Some(_)) => MemberWant::NameOnly,
+                    _ => MemberWant::Skip,
+                },
+                &mut |m| {
+                    let kind = match m.kind {
+                        ItemKind::Function => MemberKind::Fn,
+                        ItemKind::Const => MemberKind::Const,
+                        ItemKind::TypeAlias => MemberKind::Type,
                         _ => return,
                     };
                     let Some(name) = m.name else { return };
@@ -1730,6 +1752,15 @@ fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own
                     };
                     if named {
                         keys.member(container, m.kind, m.name).map_err(clash)?;
+                    }
+                }
+            }
+            Head::Fn { .. } | Head::FnRefused { .. } => {
+                if let (Want::MemberFn(..), HeadAt::Fn(k)) = (cell, *at) {
+                    for m in members.iter() {
+                        if m.kind == MemberKind::Fn && m.key == k {
+                            keys.member(container, m.kind, m.name).map_err(clash)?;
+                        }
                     }
                 }
             }

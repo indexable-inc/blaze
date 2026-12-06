@@ -55,17 +55,18 @@ impl<A: Allocator + Clone> Run<'_, A> {
         }
 
         let crc_spec = match name {
-            b"blaze.a64.crc32b" | b"llvm.aarch64.crc32b" => Some((8u32, CRC32_IEEE_POLY)),
-            b"blaze.a64.crc32h" | b"llvm.aarch64.crc32h" => Some((16u32, CRC32_IEEE_POLY)),
-            b"blaze.a64.crc32w" | b"llvm.aarch64.crc32w" => Some((32u32, CRC32_IEEE_POLY)),
-            b"blaze.a64.crc32x" | b"llvm.aarch64.crc32x" => Some((64u32, CRC32_IEEE_POLY)),
-            b"blaze.a64.crc32cb" | b"llvm.aarch64.crc32cb" => Some((8u32, CRC32_CASTAGNOLI_POLY)),
-            b"blaze.a64.crc32ch" | b"llvm.aarch64.crc32ch" => Some((16u32, CRC32_CASTAGNOLI_POLY)),
-            b"blaze.a64.crc32cw" | b"llvm.aarch64.crc32cw" => Some((32u32, CRC32_CASTAGNOLI_POLY)),
-            b"blaze.a64.crc32cx" | b"llvm.aarch64.crc32cx" => Some((64u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32b" | b"llvm.aarch64.crc32b" => Some((8u32, 32u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32h" | b"llvm.aarch64.crc32h" => Some((16u32, 32u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32w" | b"llvm.aarch64.crc32w" => Some((32u32, 32u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32x" | b"llvm.aarch64.crc32x" => Some((64u32, 32u32, CRC32_IEEE_POLY)),
+            b"blaze.a64.crc32cb" | b"llvm.aarch64.crc32cb" | b"llvm.x86.sse42.crc32.32.8" => Some((8u32, 32u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32ch" | b"llvm.aarch64.crc32ch" | b"llvm.x86.sse42.crc32.32.16" => Some((16u32, 32u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32cw" | b"llvm.aarch64.crc32cw" | b"llvm.x86.sse42.crc32.32.32" => Some((32u32, 32u32, CRC32_CASTAGNOLI_POLY)),
+            b"blaze.a64.crc32cx" | b"llvm.aarch64.crc32cx" => Some((64u32, 32u32, CRC32_CASTAGNOLI_POLY)),
+            b"llvm.x86.sse42.crc32.64.64" => Some((64u32, 64u32, CRC32_CASTAGNOLI_POLY)),
             _ => None,
         };
-        if let Some((bits, poly)) = crc_spec {
+        if let Some((bits, acc_bits, poly)) = crc_spec {
             let mut vals = o.values().iter();
             let (Some(crc_v), Some(data_v), None) = (vals.next(), vals.next(), vals.next()) else {
                 return Err(EvalError::Unsupported {
@@ -82,8 +83,8 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 32 => data_bits == 32,
                 _ => data_bits == 64,
             };
-            let res_ok = self.width(inst)? == 32;
-            if crc_bits != 32 || !data_ok || !res_ok {
+            let res_ok = self.width(inst)? == acc_bits;
+            if crc_bits != acc_bits || !data_ok || !res_ok {
                 return Err(EvalError::Unsupported {
                     inst,
                     op: Op::TargetIntrinsic,
@@ -100,6 +101,35 @@ impl<A: Allocator + Clone> Run<'_, A> {
             let data = u64::try_from(data_raw & data_mask).unwrap_or(0);
             let res = crc32_step(acc, data, bits, poly);
             return Ok(Ok(Some(Val::Int(u128::from(res)))));
+        }
+
+        if name == b"llvm.x86.ssse3.pshuf.b.128" {
+            let mut vals = o.values().iter();
+            let (Some(tbl_v), Some(mask_v), None) = (vals.next(), vals.next(), vals.next()) else {
+                return Err(EvalError::Unsupported {
+                    inst,
+                    op: Op::TargetIntrinsic,
+                    what: "`llvm.x86.ssse3.pshuf.b.128` without exactly 2 vector arguments",
+                });
+            };
+            let (tbl, tbl_ty) = self.vec(inst, Op::TargetIntrinsic, tbl_v)?;
+            let (mask, mask_ty) = self.vec(inst, Op::TargetIntrinsic, mask_v)?;
+            let res_ty = self.view.ty(inst);
+            if tbl_ty.lanes() != 16 || tbl_ty.elem().bits(64) != 8 || mask_ty != tbl_ty || res_ty != tbl_ty {
+                return Err(EvalError::Unsupported {
+                    inst,
+                    op: Op::TargetIntrinsic,
+                    what: "`llvm.x86.ssse3.pshuf.b.128` with non-`<16 x i8>` operand or result",
+                });
+            }
+            let tbl_bytes = tbl.to_le_bytes();
+            let mask_bytes = mask.to_le_bytes();
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                let m = mask_bytes[i];
+                out[i] = if m & 0x80 != 0 { 0 } else { tbl_bytes[usize::from(m & 0x0f)] };
+            }
+            return Ok(Ok(Some(Val::Int(u128::from_le_bytes(out)))));
         }
 
         Err(EvalError::Unsupported {

@@ -1159,15 +1159,19 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                         let at = to_idx(at_u32(view.data, inst));
                         is_vec_mask_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at)))).is_some()
                     }
-                    Op::TargetIntrinsic if vw == VecW::W128 && has_avx2 => {
+                    Op::TargetIntrinsic => {
                         let at = to_idx(at_u32(view.data, inst));
                         let name = view.intrinsic_name(IntrinsicId(at_u32(view.extra, at)));
                         let argc = to_idx(at_u32(view.extra, at + 1));
-                        (name == b"blaze.neon.tbl16" && argc == 2 && !vfp && vsize == 0)
-                            || ((name == b"blaze.neon.sdot" || name == b"blaze.neon.udot")
+                        (vw == VecW::W128 && has_avx2 && name == b"blaze.neon.tbl16" && argc == 2 && !vfp && vsize == 0)
+                            || (vw == VecW::W128
+                                && has_avx2
+                                && (name == b"blaze.neon.sdot" || name == b"blaze.neon.udot")
                                 && argc == 3
                                 && !vfp
                                 && vsize == 2)
+                            || (vw == VecW::W128 && name == b"llvm.x86.ssse3.pshuf.b.128" && argc == 2 && !vfp && vsize == 0)
+                            || (vw == VecW::W256 && has_avx2 && name == b"llvm.x86.avx2.pshuf.b" && argc == 2 && !vfp && vsize == 0)
                     }
                     _ => false,
                 }
@@ -1274,6 +1278,26 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 argc == 0 && ty == Ty::NONE
             } else if name == b"llvm.x86.xgetbv" && argc == 1 && ty == Ty::I64 {
                 ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I32
+            } else if name == b"llvm.x86.sse42.crc32.32.8" && argc == 2 && ty == Ty::I32 {
+                ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I32
+                    && ty_at(view.tys, to_idx(at_u32(view.extra, at + 3))) == Ty::I8
+            } else if name == b"llvm.x86.sse42.crc32.32.16" && argc == 2 && ty == Ty::I32 {
+                ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I32
+                    && ty_at(view.tys, to_idx(at_u32(view.extra, at + 3))) == Ty::I16
+            } else if name == b"llvm.x86.sse42.crc32.32.32" && argc == 2 && ty == Ty::I32 {
+                ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I32
+                    && ty_at(view.tys, to_idx(at_u32(view.extra, at + 3))) == Ty::I32
+            } else if name == b"llvm.x86.sse42.crc32.64.64" && argc == 2 && ty == Ty::I64 {
+                ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I64
+                    && ty_at(view.tys, to_idx(at_u32(view.extra, at + 3))) == Ty::I64
+            } else if name == b"llvm.x86.ssse3.pshuf.b.128" && argc == 2 {
+                is_vec128_ty(ty) == Some((0, false))
+                    && is_vec128_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)))) == Some((0, false))
+                    && is_vec128_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 3)))) == Some((0, false))
+            } else if has_avx2 && name == b"llvm.x86.avx2.pshuf.b" && argc == 2 {
+                is_vec256_ty(ty) == Some((0, false))
+                    && is_vec256_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)))) == Some((0, false))
+                    && is_vec256_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 3)))) == Some((0, false))
             } else if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
@@ -4439,6 +4463,29 @@ fn emit_x64_vec_inst<'a>(
                             x64::vphaddd_xmm(&mut code, XMM14, XMM14, XMM15);
                             let vc = load_vec(&mut code, acc_v, XMM15)?;
                             x64::avx_vec_int_bin_w(&mut code, false, 0xfe, vd, vc, XMM14); // vpaddd
+                        } else if name == b"llvm.x86.ssse3.pshuf.b.128" {
+                            let tbl_v = at_u32(view.extra, at + 2);
+                            let idx_v = at_u32(view.extra, at + 3);
+                            let vt = load_vec(&mut code, tbl_v, XMM14)?;
+                            let vi = load_vec(&mut code, idx_v, XMM15)?;
+                            if has_avx2 {
+                                x64::vpshufb_xmm(&mut code, vd, vt, vi);
+                            } else if vd == vi && vd != vt {
+                                x64::movdqa_rr(&mut code, XMM15, vi);
+                                x64::movdqa_rr(&mut code, vd, vt);
+                                x64::pshufb_xmm(&mut code, vd, XMM15);
+                            } else {
+                                if vd != vt {
+                                    x64::movdqa_rr(&mut code, vd, vt);
+                                }
+                                x64::pshufb_xmm(&mut code, vd, vi);
+                            }
+                        } else if name == b"llvm.x86.avx2.pshuf.b" {
+                            let tbl_v = at_u32(view.extra, at + 2);
+                            let idx_v = at_u32(view.extra, at + 3);
+                            let vt = load_vec(&mut code, tbl_v, XMM14)?;
+                            let vi = load_vec(&mut code, idx_v, XMM15)?;
+                            x64::vpshufb_ymm(&mut code, vd, vt, vi);
                         } else {
                             return Err(TierError::Refused {
                                 tier: TIER,
@@ -9300,6 +9347,28 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         if let Some(s) = sp {
                             x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
                         }
+                    } else if let Some((data_bytes, is64)) = match name {
+                        b"llvm.x86.sse42.crc32.32.8" => Some((1u8, false)),
+                        b"llvm.x86.sse42.crc32.32.16" => Some((2u8, false)),
+                        b"llvm.x86.sse42.crc32.32.32" => Some((4u8, false)),
+                        b"llvm.x86.sse42.crc32.64.64" => Some((8u8, true)),
+                        _ => None,
+                    } {
+                        let (rd, sp) = dst_gpr(inst)?;
+                        let crc_v = at_u32(view.extra, at + 2);
+                        let data_v = at_u32(view.extra, at + 3);
+                        let rcrc = load_gpr(&mut code, crc_v, R10)?;
+                        let rdata = load_gpr(&mut code, data_v, R11)?;
+                        if rcrc != R10 {
+                            x64::mov_rr(&mut code, is64, R10, rcrc);
+                        }
+                        x64::crc32_rr(&mut code, data_bytes, R10, rdata);
+                        if rd != R10 {
+                            x64::mov_rr(&mut code, is64, rd, R10);
+                        }
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
                     } else {
                         return Err(TierError::Refused {
                             tier: TIER,
@@ -9483,6 +9552,59 @@ mod tests {
             "expected xgetbv opcode 0F 01 D0 in {:02x?}",
             emitted.code.as_slice()
         );
+    }
+
+    #[test]
+    fn emits_x86_sse42_crc32_and_avx2_pshufb_target_intrinsics() {
+        let alloc = test_alloc();
+        for (name, crc_ty, data_ty, opc) in [
+            ("llvm.x86.sse42.crc32.32.8", Ty::I32, Ty::I8, 0xf0u8),
+            ("llvm.x86.sse42.crc32.32.16", Ty::I32, Ty::I16, 0xf1u8),
+            ("llvm.x86.sse42.crc32.32.32", Ty::I32, Ty::I32, 0xf1u8),
+            ("llvm.x86.sse42.crc32.64.64", Ty::I64, Ty::I64, 0xf1u8),
+        ] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(crc_ty), Param::of(data_ty)], &[Param::of(crc_ty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(crc_ty);
+            let d = b.param(data_ty);
+            let intr_id = b.intrinsic(name, sig);
+            let val = b.target_intrinsic(intr_id, &[a, d]);
+            b.ret(&[val]);
+            let func = b.finish_checked().expect("crc32 LIR builds");
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                .unwrap_or_else(|e| panic!("{name} emits on x86-64: {e}"));
+            assert!(
+                emitted.code.windows(3).any(|w| w == [0x0f, 0x38, opc]),
+                "{name}: expected crc32 opcode 0F 38 {opc:02x} in {:02x?}",
+                emitted.code.as_slice()
+            );
+        }
+
+        // `llvm.x86.avx2.pshuf.b` emits `vpshufb ymm` (VEX.256.66.0F38 00) + `vzeroupper`.
+        let v32 = Ty::vector(Scalar::I8, 32).expect("v32i8");
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pm = b.param(Ty::PTR);
+        let pout = b.param(Ty::PTR);
+        let va = b.load(v32, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let vm = b.load(v32, Flags::NONE, pm, 0, MemAttrs::aligned(0));
+        let isig = b.sig(Conv::C, Variadic::No, &[Param::of(v32), Param::of(v32)], &[Param::of(v32)]);
+        let iid = b.intrinsic("llvm.x86.avx2.pshuf.b", isig);
+        let vr = b.target_intrinsic(iid, &[va, vm]);
+        b.store(Flags::NONE, vr, pout, 0, MemAttrs::aligned(0));
+        b.ret(&[]);
+        let func = b.finish_checked().expect("avx2 pshufb LIR builds");
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+            .expect("llvm.x86.avx2.pshuf.b emits with AVX2");
+        assert!(has_vex3(&emitted.code, 2, true, false, 0x00), "expected vpshufb ymm in {:02x?}", emitted.code.as_slice());
+        assert!(emitted.code.windows(2).any(|w| w == [0xc5, 0xf8]), "expected vzeroupper in {:02x?}", emitted.code.as_slice());
     }
 
     #[test]

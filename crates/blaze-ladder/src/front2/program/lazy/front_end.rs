@@ -1302,6 +1302,11 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             if is_program_bound(hit) {
                 return false;
             }
+            // A bodiless trait method must never poison the shared resolve cache with an
+            // identity resolution (`hit == item`) when a worker lacked its member origin.
+            if hit == item && self.store.fns.get(&item).is_some_and(|head| !head.has_body) {
+                return false;
+            }
             if hit != item {
                 let is_trait_assoc = matches!(
                     self.front.keys.origin(item),
