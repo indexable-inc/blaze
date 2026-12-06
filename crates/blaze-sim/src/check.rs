@@ -1038,7 +1038,10 @@ fn report_not_a_function(
     first: &Failure,
     again: &Ended,
 ) -> String {
-    let tape = text::print(tape);
+    let mut tape_text = blaze_own::String::new_in(Root::default());
+    #[expect(clippy::let_underscore_must_use, reason = "writing to `blaze_own::String` cannot fail")]
+    let _ = text::write_tape(&mut tape_text, tape);
+    let tape = tape_text.as_str();
     let found = match seed {
         Some(seed) => format!(" {}", as_found(seed)),
         None => String::new(),
@@ -1071,12 +1074,15 @@ fn report_unreached(place: &str, cases: u32, missing: &[&'static str]) -> String
 fn report_failed(failed: &Failed, place: &str) -> String {
     let mut values = blaze_own::Vec::new_in(Root::default());
     failed.least.values_in(&mut values);
-    let tape = text::print(&values);
+    let mut tape_text = blaze_own::String::new_in(Root::default());
+    #[expect(clippy::let_underscore_must_use, reason = "writing to `blaze_own::String` cannot fail")]
+    let _ = text::write_tape(&mut tape_text, &values);
+    let tape = tape_text.as_str();
     let mut out = failed_what(failed, place);
-    failed_tape(&mut out, failed, &tape);
+    failed_tape(&mut out, failed, tape);
     failed_not_calm(&mut out, &failed.least);
     failed_notes(&mut out, &failed.least);
-    failed_replay(&mut out, &tape, failed.seed);
+    failed_replay(&mut out, tape, failed.seed);
     out
 }
 

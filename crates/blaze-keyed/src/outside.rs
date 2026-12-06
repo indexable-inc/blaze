@@ -22,7 +22,7 @@
 #![blaze::sans_io]
 
 use alloc::vec::Vec;
-use core::fmt;
+use core::{alloc::Allocator, fmt};
 
 use blaze_ids::{ContentId, Hasher};
 
@@ -80,14 +80,14 @@ pub fn address<K: Kind>(key: Key<K>, shape: &[u8], answers: &[ContentId]) -> Key
     hasher.finish()
 }
 
-/// The shape record at `slot`.
-pub fn write_shape<K: Kind<Root = Traced>>(slot: &Key<K>, shape: &[u8]) -> Vec<u8> {
-    record::write_traced(slot, &[], &[], shape)
+/// The shape record at `slot`, written into `alloc`.
+pub fn write_shape<K: Kind<Root = Traced>, A: Allocator>(slot: &Key<K>, shape: &[u8], alloc: A) -> Vec<u8, A> {
+    record::write_traced(slot, &[], &[], shape, alloc)
 }
 
-/// The value record at `address`, with its read list (`reads`, for explain) and `payload`.
-pub fn write_value<K: Kind<Root = Traced>>(address: &Key<K>, reads: &[Fact], payload: &[u8]) -> Vec<u8> {
-    record::write_traced(address, reads, &[], payload)
+/// The value record at `address`, with its read list (`reads`, for explain) and `payload`, written into `alloc`.
+pub fn write_value<K: Kind<Root = Traced>, A: Allocator>(address: &Key<K>, reads: &[Fact], payload: &[u8], alloc: A) -> Vec<u8, A> {
+    record::write_traced(address, reads, &[], payload, alloc)
 }
 
 /// The shape bytes of the shape record `record` filed at `slot`.

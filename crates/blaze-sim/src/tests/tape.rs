@@ -413,9 +413,9 @@ fn a_prefix_value_above_most_is_lowered_and_counted() {
     assert_eq!(record.clamped, 3);
     assert_eq!(record.unused, 0);
     assert_eq!(record.choices[0], Choice { value: 2, most: 2, label: "below" });
-    let mut values = vec![9];
-    record.values_into(&mut values);
-    assert_eq!(values, [2, 1, 1, u64::from(u32::MAX)], "trailing zeros are cut");
+    let mut values = blaze_own::Vec::from_slice_in(&[9], crate::Root::default());
+    record.values_in(&mut values);
+    assert_eq!(values.as_slice(), &[2, 1, 1, u64::from(u32::MAX)], "trailing zeros are cut");
 }
 
 #[test]

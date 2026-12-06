@@ -116,8 +116,9 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
     assert!(FnAttrs(pure_fn.view().head.attrs).is_pure());
     let summary = FnSummary::compute(pure_fn.view(), &TestHeap);
     assert!(summary.is_pure, "FnSummary::is_pure must reflect FnAttrs::PURE");
-    let bytes = persist::to_bytes(&pure_fn.view());
-    let rt_view = persist::read(&bytes).expect("persisted FnAttrs::PURE LIR reads cleanly");
+    let bytes = persist::to_bytes_in(&pure_fn.view(), TestHeap);
+    let aligned = blaze_format::AlignedIn::copy_from(&bytes, TestHeap);
+    let rt_view = persist::read(&aligned).expect("persisted FnAttrs::PURE LIR reads cleanly");
     assert!(FnAttrs(rt_view.head.attrs).is_pure());
     let text = print(pure_fn.view());
     let parsed = parse(&text).expect("printed FnAttrs::PURE LIR parses cleanly");

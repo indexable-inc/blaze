@@ -135,8 +135,8 @@ fn replays(seed: u64, mix: fn(&Tape) -> Vec<u64>) -> Result<(), String> {
     let first = mix(&seeded);
     let mut recorded = Record::new();
     seeded.finish(&mut recorded);
-    let mut values = Vec::new();
-    recorded.values_into(&mut values);
+    let mut values = blaze_own::Vec::new_in(crate::Root::default());
+    recorded.values_in(&mut values);
 
     let replay = Tape::replay(&values);
     let again = mix(&replay);
