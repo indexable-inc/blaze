@@ -968,6 +968,8 @@ pub(crate) struct LazySdk<'f> {
     target: crate::graph::TargetTriple,
     darwin_sysroot_env: Option<&'f str>,
     home: Option<&'f str>,
+    shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    tls: blaze_proc_macro::clang_shelf::TlsCertPlaces<'f>,
     async_sdk: crate::sdk::AsyncSdk,
     frame: &'f Frame,
     heap: &'static blaze_own::Heap,
@@ -1027,6 +1029,9 @@ impl<'f> LazySdk<'f> {
                 crate::sdk::resolve_darwin_sdk_for_target(
                     self.darwin_sysroot_env,
                     self.home,
+                    self.shelf_mode,
+                    self.tls,
+                    self.heap,
                     wall_ns,
                     self.frame,
                     wait_native,
@@ -1356,6 +1361,13 @@ fn edge_at<'l, R>(
         nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
         nix_ldflags: var("NIX_LDFLAGS")?,
     };
+    let cert_file = var("SSL_CERT_FILE")?;
+    let cert_dir = var("SSL_CERT_DIR")?;
+    let shelf_mode = if flags.offline || cx.is_simulated() {
+        blaze_proc_macro::clang_shelf::ShelfMode::Offline
+    } else {
+        blaze_proc_macro::clang_shelf::ShelfMode::Online
+    };
     let lazy_sdk = LazySdk {
         fs,
         sdkroot,
@@ -1364,6 +1376,8 @@ fn edge_at<'l, R>(
         target,
         darwin_sysroot_env,
         home: user_home_dir,
+        shelf_mode,
+        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces { cert_file, cert_dir },
         async_sdk,
         frame,
         heap,
@@ -1383,8 +1397,8 @@ fn edge_at<'l, R>(
     let place = Place {
         checkout: served.root_text().unwrap_or(checkout_at),
         served,
-        cert_file: var("SSL_CERT_FILE")?,
-        cert_dir: var("SSL_CERT_DIR")?,
+        cert_file,
+        cert_dir,
         rustflags: blaze_manifest::rustflags::RustflagsEnv {
             encoded: var("CARGO_ENCODED_RUSTFLAGS")?,
             plain: var("RUSTFLAGS")?,
@@ -1400,11 +1414,7 @@ fn edge_at<'l, R>(
         linux_sysroot: Ok(None),
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
-        shelf_mode: if flags.offline || cx.is_simulated() {
-            blaze_proc_macro::clang_shelf::ShelfMode::Offline
-        } else {
-            blaze_proc_macro::clang_shelf::ShelfMode::Online
-        },
+        shelf_mode,
         target,
         target_given,
         target_sysroot_env,
@@ -3305,6 +3315,13 @@ pub(crate) fn open_pinned_standing<R>(
         nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
         nix_ldflags: var("NIX_LDFLAGS")?,
     };
+    let cert_file = var("SSL_CERT_FILE")?;
+    let cert_dir = var("SSL_CERT_DIR")?;
+    let shelf_mode = if cx.is_simulated() {
+        blaze_proc_macro::clang_shelf::ShelfMode::Offline
+    } else {
+        blaze_proc_macro::clang_shelf::ShelfMode::Online
+    };
     let pinned_target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
     let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
     let lazy_sdk = LazySdk {
@@ -3315,6 +3332,8 @@ pub(crate) fn open_pinned_standing<R>(
         target: pinned_target,
         darwin_sysroot_env,
         home: Some(store_home),
+        shelf_mode,
+        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces { cert_file, cert_dir },
         async_sdk,
         frame,
         heap,
@@ -3329,8 +3348,8 @@ pub(crate) fn open_pinned_standing<R>(
     let place = Place {
         checkout: served.root_text().unwrap_or(checkout_abs),
         served,
-        cert_file: var("SSL_CERT_FILE")?,
-        cert_dir: var("SSL_CERT_DIR")?,
+        cert_file,
+        cert_dir,
         rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
         home: Some(store_home),
         blaze_home: None,
@@ -3341,11 +3360,7 @@ pub(crate) fn open_pinned_standing<R>(
         linux_sysroot: Ok(None),
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
-        shelf_mode: if cx.is_simulated() {
-            blaze_proc_macro::clang_shelf::ShelfMode::Offline
-        } else {
-            blaze_proc_macro::clang_shelf::ShelfMode::Online
-        },
+        shelf_mode,
         target: pinned_target,
         target_given: false,
         target_sysroot_env: None,

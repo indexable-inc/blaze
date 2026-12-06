@@ -2085,7 +2085,7 @@ mod tests {
         let lazy_held = lazy_dir.lock_exclusive(&lazy_cx, &lazy_lock_path).expect("lock_exclusive after root created");
         lazy_held.unlock(&lazy_cx).expect("unlock lazy lock");
         let _ = std::fs::remove_dir_all(&empty_home);
-        let mkdir_all = |p: &Path| std::fs::create_dir_all(p);
+        let mkdir_all = |p: &std::path::Path| std::fs::create_dir_all(p);
         mkdir_all(&empty_home).expect("recreate clean empty home");
         #[cfg(target_os = "linux")]
         {

@@ -841,3 +841,122 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
     let ar_fix = ar.split("╭─ fix").nth(1).expect("allow fix box slice");
     assert!(!ar_fix.contains('`'), "colored FixBox must not emit raw backticks:\n{ar_fix}");
 }
+
+#[test]
+fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pure() {
+    use super::plain::{Plain, agent, json};
+    use super::render;
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. `collect-then-iter` FixBox (rich TTY, ASCII fallback, Form::Lines, Agent, JSON).
+    let collect_src = b"fn f(xs: &[u32]) { let tmp: Vec<_> = xs.iter().copied().collect(); for x in tmp { emit(x); } }\n";
+    let collect_sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: collect_src, first_line: 0 }];
+    let collect_msg = "`let tmp: Vec<_> = xs.iter().copied().collect();`: `.collect()` materializes a temporary `Vec` whose only use is linear iteration";
+    let collect_finding = Finding {
+        severity: Severity::Warning,
+        rule: "collect-then-iter",
+        message: collect_msg,
+        file: 0,
+        item: Some(0),
+        primary: Mark { start: 19, end: 66, label: "" },
+        secondary: &[],
+        fix: &[],
+    };
+    let collect_input = Input {
+        findings: core::slice::from_ref(&collect_finding),
+        sources: &collect_sources,
+        link: LINK_FILE,
+        fixes: Fixes::Command,
+        ids: &["c011e"],
+    };
+
+    let mut rich = AString::new_in(alloc);
+    render(&mut rich, &collect_input, Caps { width: 110, ..Caps::RICH }, alloc).expect("collect rich");
+    let r = rich.as_str();
+    assert!(r.contains('\x1b'), "\n{r}");
+    let r_plain = strip(r);
+    assert!(r_plain.contains("╭─ fix ─"), "\n{r_plain}");
+    assert!(r_plain.contains("stream_fusion"), "\n{r_plain}");
+    assert!(r_plain.contains("#[expect(blaze::collect_then_iter, reason = \"borrow release\")]"), "\n{r_plain}");
+    let fix_part = r_plain.split("╭─ fix").nth(1).expect("collect fix box slice");
+    assert!(!fix_part.contains('`'), "colored FixBox must not emit raw backticks:\n{fix_part}");
+
+    let mut ascii = AString::new_in(alloc);
+    render(&mut ascii, &collect_input, Caps { width: 110, unicode: false, ..Caps::FRAMES }, alloc).expect("collect ascii");
+    let a = ascii.as_str();
+    assert!(!a.contains('\x1b') && !a.contains('╭') && !a.contains('│'), "\n{a}");
+    assert!(a.contains("+- fix -"), "\n{a}");
+
+    let mut lines = AString::new_in(alloc);
+    render(&mut lines, &collect_input, Caps::LINES, alloc).expect("collect lines");
+    let l = lines.as_str();
+    assert!(!l.contains('\x1b') && !l.contains('╭') && !l.contains('│'), "\n{l}");
+    assert!(l.contains("warning[collect-then-iter]"), "\n{l}");
+    assert!(l.contains("stream_fusion"), "\n{l}");
+
+    // 2. `alloc-in-loop` FixBox (rich TTY, ASCII fallback, Form::Lines, Agent, JSON).
+    let alloc_src = b"fn f(xs: &[u32]) { for _ in xs { let mut v = Vec::new(); v.push(1); } }\n";
+    let alloc_sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: alloc_src, first_line: 0 }];
+    let alloc_msg = "`Vec::new`: non-escaping heap allocation inside a loop allocates and frees every iteration";
+    let alloc_finding = Finding {
+        severity: Severity::Warning,
+        rule: "alloc-in-loop",
+        message: alloc_msg,
+        file: 0,
+        item: Some(0),
+        primary: Mark { start: 45, end: 53, label: "" },
+        secondary: &[],
+        fix: &[],
+    };
+    let alloc_input = Input {
+        findings: core::slice::from_ref(&alloc_finding),
+        sources: &alloc_sources,
+        link: LINK_FILE,
+        fixes: Fixes::Command,
+        ids: &["a110c"],
+    };
+
+    let mut arich = AString::new_in(alloc);
+    render(&mut arich, &alloc_input, Caps { width: 110, ..Caps::RICH }, alloc).expect("alloc rich");
+    let ar = strip(arich.as_str());
+    assert!(ar.contains("╭─ fix ─"), "\n{ar}");
+    assert!(ar.contains("buf.clear()"), "\n{ar}");
+    assert!(ar.contains("region scratch = Arena::new();"), "\n{ar}");
+    assert!(ar.contains("#[expect(blaze::alloc_in_loop, reason = \"cold path\")]"), "\n{ar}");
+    let afix = ar.split("╭─ fix").nth(1).expect("alloc fix box slice");
+    assert!(!afix.contains('`'), "colored FixBox must not emit raw backticks:\n{afix}");
+
+    let mut alines = AString::new_in(alloc);
+    render(&mut alines, &alloc_input, Caps::LINES, alloc).expect("alloc lines");
+    let al = alines.as_str();
+    assert!(!al.contains('\x1b') && !al.contains('╭') && !al.contains('│'), "\n{al}");
+    assert!(al.contains("warning[alloc-in-loop]"), "\n{al}");
+    assert!(al.contains("buf.clear()"), "\n{al}");
+
+    // 3. Machine views (Agent & JSON) remain 100% pure for both rules.
+    for (code, src, start, end, msg) in [
+        ("collect-then-iter", collect_src.as_slice(), 19u32, 66u32, collect_msg),
+        ("alloc-in-loop", alloc_src.as_slice(), 45u32, 53u32, alloc_msg),
+    ] {
+        let plain = Plain {
+            id: "abcde",
+            severity: Severity::Warning,
+            code,
+            path: "src/lib.rs",
+            text: Some(src),
+            start,
+            end,
+            message: msg,
+            fix: None,
+        };
+        let mut agent_out = AString::new_in(alloc);
+        agent(&mut agent_out, &plain).expect("agent");
+        let mut json_out = AString::new_in(alloc);
+        json(&mut json_out, &plain).expect("json");
+        for s in [agent_out.as_str(), json_out.as_str()] {
+            assert!(!s.contains('\x1b') && !s.contains('╭') && !s.contains('│'), "machine view not pure:\n{s}");
+            assert!(s.contains(code), "\n{s}");
+        }
+    }
+}

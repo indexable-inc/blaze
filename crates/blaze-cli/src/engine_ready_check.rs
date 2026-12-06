@@ -27,6 +27,8 @@
 //! files' heads from their stored `FileItems` rows' cells, the uncovered note a member's own, and
 //! the names world's inputs from the `CrateScope` rows' pages.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use blaze_drive::key::Name;
 use blaze_drive::{Kind, Locate};
 // `Ran` here is the engine's (kinds.rs); engine_bodies.rs `Ran` is a body's row.
@@ -36,6 +38,7 @@ use blaze_ids::ContentId;
 use blaze_own::SharedAlloc;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
+use bstd::sync::{CachePadded, PublishOnce};
 
 use crate::CliError;
 use crate::engine_bodies::{BodyRun, BodyRunner};
@@ -103,12 +106,92 @@ fn unit_of(one: &Outlined<'_>, name: Name) -> Option<ContentId> {
     })
 }
 
-/// What the kinds' runs hand the coordinator beside their rows, behind one named lock (rule
-/// 12): made before the drive, read whole after it by [`Sink::into_sunk`], and DROPPED AT THE
+/// Number of 128-byte cache-line-padded lock-free lanes in [`Sink`].
+const SINK_LANES: usize = 16;
+/// Base geometric chunk shift (`16 << chunk`, 16 chunks => >1M items per lane, >16M total).
+const SINK_CHUNK_SHIFT: u32 = 4;
+const SINK_CHUNKS: usize = 16;
+
+enum SunkItem<'a, 'f> {
+    Lint(Name, UnitKept),
+    Body(BodyRun<'a, 'f>),
+    Failed(Name, KindError),
+}
+
+struct SinkLane<'a, 'f> {
+    len: AtomicUsize,
+    chunks: [PublishOnce<SVec<'a, PublishOnce<SunkItem<'a, 'f>>>>; SINK_CHUNKS],
+}
+
+impl<'a, 'f> SinkLane<'a, 'f> {
+    fn new() -> Self {
+        Self {
+            len: AtomicUsize::new(0),
+            chunks: core::array::from_fn(|_| PublishOnce::new()),
+        }
+    }
+
+    #[inline]
+    fn slot_coords(idx: usize) -> (usize, usize) {
+        let shifted = (idx >> SINK_CHUNK_SHIFT) + 1;
+        let chunk = usize::try_from(usize::BITS - 1 - shifted.leading_zeros()).unwrap_or(0);
+        let base = ((1usize << chunk) - 1) << SINK_CHUNK_SHIFT;
+        (chunk, idx - base)
+    }
+
+    fn push(&self, item: SunkItem<'a, 'f>, alloc: SharedAlloc<'a>) {
+        let idx = self.len.fetch_add(1, Ordering::Relaxed);
+        let (chunk_idx, off) = Self::slot_coords(idx);
+        let Some(chunk_cell) = self.chunks.get(chunk_idx) else {
+            return;
+        };
+        let slots = match chunk_cell.get() {
+            Some(slots) => slots,
+            None => {
+                let cap = 1usize << (SINK_CHUNK_SHIFT + u32::try_from(chunk_idx).unwrap_or(0));
+                let mut vec = SVec::with_capacity_in(cap, alloc);
+                for _ in 0..cap {
+                    vec.push(PublishOnce::new());
+                }
+                let _ = chunk_cell.set(vec);
+                match chunk_cell.get() {
+                    Some(slots) => slots,
+                    None => return,
+                }
+            }
+        };
+        if let Some(slot) = slots.get(off) {
+            let _ = slot.set(item);
+        }
+    }
+
+    fn drain_into(self, out: &mut Sunk<'a, 'f>) {
+        for chunk_cell in self.chunks {
+            let Some(slots) = chunk_cell.into_inner() else {
+                continue;
+            };
+            for slot in slots {
+                let Some(item) = slot.into_inner() else {
+                    continue;
+                };
+                match item {
+                    SunkItem::Lint(name, kept) => out.lints.push((name, kept)),
+                    SunkItem::Body(run) => out.bodies.push(run),
+                    SunkItem::Failed(name, err) => out.failed.push((name, err)),
+                }
+            }
+        }
+    }
+}
+
+/// What the kinds' runs hand the coordinator beside their rows, collected lock-free across
+/// [`SINK_LANES`] cache-line-padded `PublishOnce` lanes (zero locks during parallel check):
+/// made before the drive, merged whole after it by [`Sink::into_sunk`], and DROPPED AT THE
 /// REQUEST'S END. It is a memo within one request, nothing of it is kept or read by the next
 /// (rule 70); a row is the engine's alone, so the next request reuses rows, never this.
 pub(crate) struct Sink<'a, 'f> {
-    sunk: blaze_core::lock::Lock<Sunk<'a, 'f>>,
+    lanes: SVec<'a, CachePadded<SinkLane<'a, 'f>>>,
+    alloc: SharedAlloc<'a>,
     /// The `BodyCheck` rows the bodies' setup decided before any check (engine_bodies.rs
     /// `prepare`: a refusal at the plan, a body no unit holds, a file no member holds), read only:
     /// a run of such a task answers this row, its read list read again through the host (a `Need`
@@ -150,13 +233,29 @@ impl From<KindError> for EngineCheckError {
 impl<'a, 'f> Sink<'a, 'f> {
     /// A request's sink over the body rows `prepare` decided.
     pub(crate) fn new(decided: blaze_engine::Buffer<'a>, alloc: SharedAlloc<'a>) -> Sink<'a, 'f> {
-        Sink {
-            sunk: blaze_core::lock::Lock::new(
-                "engine.ready.sink",
-                Sunk { lints: SVec::new_in(alloc), bodies: SVec::new_in(alloc), failed: SVec::new_in(alloc) },
-            ),
-            decided,
+        let mut lanes = SVec::with_capacity_in(SINK_LANES, alloc);
+        for _ in 0..SINK_LANES {
+            lanes.push(CachePadded::new(SinkLane::new()));
         }
+        Sink { lanes, alloc, decided }
+    }
+
+    #[inline]
+    fn push(&self, name: Name, item: SunkItem<'a, 'f>) {
+        let lane_idx = usize::from(name.subject.0[0]) & (SINK_LANES - 1);
+        if let Some(lane) = self.lanes.get(lane_idx) {
+            lane.push(item, self.alloc);
+        }
+    }
+
+    #[inline]
+    fn push_lint(&self, name: Name, kept: UnitKept) {
+        self.push(name, SunkItem::Lint(name, kept));
+    }
+
+    #[inline]
+    fn push_body(&self, name: Name, run: BodyRun<'a, 'f>) {
+        self.push(name, SunkItem::Body(run));
     }
 
     /// `task`'s row as the bodies' setup decided it, copied into `out`'s allocator with each read
@@ -182,12 +281,20 @@ impl<'a, 'f> Sink<'a, 'f> {
 
     /// `error` kept for `name`, and the refusal that stops the drive naming it.
     fn fail(&self, name: Name, error: KindError) -> Ran<'a> {
-        self.sunk.lock().failed.push((name, error));
+        self.push(name, SunkItem::Failed(name, error));
         Ran::Failed(Refusal::Host { name })
     }
 
     pub(crate) fn into_sunk(self) -> Sunk<'a, 'f> {
-        self.sunk.into_inner()
+        let mut sunk = Sunk {
+            lints: SVec::new_in(self.alloc),
+            bodies: SVec::new_in(self.alloc),
+            failed: SVec::new_in(self.alloc),
+        };
+        for lane in self.lanes {
+            lane.into_inner().drain_into(&mut sunk);
+        }
+        sunk
     }
 }
 
@@ -370,7 +477,7 @@ impl<'a> TaskKind<'a, Cx> for LintKind<'_, '_, 'a, '_> {
         let (done, kept) = self.lints.lint_one(cx, self.root, file, outline, task, out.alloc());
         let ran = ran_of(src, done, Standing::As(Stands::ByKey), out);
         if let Ran::Done(_) = &ran {
-            self.sink.sunk.lock().lints.push((name, kept));
+            self.sink.push_lint(name, kept);
         }
         ran
     }
@@ -471,7 +578,7 @@ impl<'a> TaskKind<'a, Cx> for BodyKind<'_, '_, '_, 'a> {
         };
         let ran = ran_of(src, done, standing, out);
         if let Ran::Done(_) = &ran {
-            self.sink.sunk.lock().bodies.push(run);
+            self.sink.push_body(name, run);
         }
         ran
     }
@@ -628,5 +735,40 @@ impl<'a> blaze_engine::shell::Pool<'a> for Workers<'_> {
                 Ok(())
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sink_lock_free_lanes_collect_across_chunk_rollovers() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let sink: Sink<'_, '_> = Sink::new(blaze_engine::Buffer::new_in(alloc), alloc);
+
+        // Push 400 failures across all 16 lanes (25 per lane => crosses chunk 0..1 rollover).
+        let mut names = SVec::with_capacity_in(400, alloc);
+        for i in 0u32..400 {
+            let mut bytes = [0u8; 32];
+            bytes[0] = (i % 16) as u8;
+            bytes[1..5].copy_from_slice(&i.to_le_bytes());
+            let name = Name::new(Kind::BodyCheck, ContentId(bytes));
+            names.push(name);
+            let ran = sink.fail(name, KindError::Host { task: name, what: "test" });
+            assert!(matches!(ran, Ran::Failed(Refusal::Host { name: n }) if n == name));
+        }
+
+        let mut sunk = sink.into_sunk();
+        assert_eq!(sunk.failed.len(), 400);
+        for name in names {
+            assert_eq!(
+                sunk.failure(name),
+                Some(KindError::Host { task: name, what: "test" }),
+                "every lock-free published failure must be recovered"
+            );
+        }
+        assert!(sunk.failed.is_empty());
     }
 }

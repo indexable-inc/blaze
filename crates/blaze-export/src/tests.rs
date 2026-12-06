@@ -4125,6 +4125,172 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
     check::macho(&plain_bytes).expect("control plain Mach-O validates with ordinal 1");
 }
 
+/// Verifies Mach-O `LC_LOAD_DYLIB` dead-stripping:
+/// 1. When `natives` declares `/usr/lib/libiconv.2.dylib` (from `libc`'s unused `#[link(name = "iconv")]`)
+///    and the binary only imports `_exit` (zero `iconv` symbols), `macho.rs` drops `libiconv.2.dylib`,
+///    emits ONLY `/usr/lib/libSystem.B.dylib`, and binds `_exit` directly to ordinal 1 (`libSystem`).
+/// 2. Control: when the binary actually imports `iconv_open`, `/usr/lib/libiconv.2.dylib` IS kept
+///    alongside `/usr/lib/libSystem.B.dylib` with `FLAT_LOOKUP` binding.
+#[test]
+fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
+    use blaze_native::Platform as NativePlatform;
+    use blaze_native::image::{Image, Placed, Region};
+    use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
+
+    use crate::native_dylib::FLAT_LOOKUP;
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let linked_stub = |kind: LibraryKind, name: &'static str, stub: &'static [u8]| -> Linked<'static> {
+        let Ok(Source::Stub(at)) = source(NativePlatform::MacosArm64, Library { kind, name }) else {
+            panic!("`{name}` must resolve via macOS SDK stub");
+        };
+        at.linked(stub).unwrap_or_else(|e| panic!("parse stub for `{name}`: {e}"))
+    };
+
+    const LIB_SYSTEM_TBD: &[u8] =
+        b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+    const LIB_ICONV_TBD: &[u8] =
+        b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libiconv.2.dylib'\n...\n";
+
+    const START: u64 = 0x4000;
+    const DESC_LEN: u64 = 48;
+    let build_img = || {
+        let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
+        let rows: [(Region, u64, u64, u8); 12] = [
+            (Region::Text, START, 0, 2),
+            (Region::Const, START, 0, 0),
+            (Region::EhFrame, START, 0, 3),
+            (Region::UnwindInfo, START, 0, 2),
+            (Region::Got, START, 0, 3),
+            (Region::Data, START, DESC_LEN, 3),
+            (Region::Words, START + DESC_LEN, 0, 3),
+            (Region::Inits, START + DESC_LEN, 0, 3),
+            (Region::ThreadVars, START + DESC_LEN, 0, 3),
+            (Region::ThreadData, START + DESC_LEN, 0, 0),
+            (Region::ThreadZero, START + DESC_LEN, 0, 0),
+            (Region::Zero, START + DESC_LEN, 0, 3),
+        ];
+        for (region, at, len, align_log2) in rows {
+            regions.push(Placed { region, at, len, align_log2 });
+        }
+        let mut img_bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        img_bytes.resize(usize::try_from(DESC_LEN).unwrap(), 0);
+        let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
+        exports.push((b"___blaze_native_v1", START));
+        let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+        libraries.push(linked_stub(LibraryKind::Dylib, "c", LIB_SYSTEM_TBD));
+        libraries.push(linked_stub(LibraryKind::Dylib, "iconv", LIB_ICONV_TBD));
+        Image {
+            platform: NativePlatform::MacosArm64,
+            regions,
+            bytes: img_bytes,
+            file_start: START,
+            end: START + DESC_LEN,
+            fixups: Vec::new_in(alloc),
+            tls: Vec::new_in(alloc),
+            imports: Vec::new_in(alloc),
+            exports,
+            words: Vec::new_in(alloc),
+            inits: 0,
+            descriptor_at: START,
+            libraries,
+            unwind: Vec::new_in(alloc),
+            frames: Vec::new_in(alloc),
+            eh_pointers: Vec::new_in(alloc),
+        }
+    };
+
+    fn parse_dylibs_and_ordinals<'a>(out: &'a [u8], alloc: Alloc<'a>) -> (AVec<'a, &'a str>, AVec<'a, u16>) {
+        let r32 = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        let r64 = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+        let rcstr = |at: usize| -> &'a str {
+            let len = out[at..].iter().position(|&b| b == 0).expect("NUL");
+            core::str::from_utf8(&out[at..at + len]).expect("utf8")
+        };
+        let ncmds = usize::try_from(r32(16)).unwrap();
+        let mut off = 32usize;
+        let mut dylibs: AVec<'a, &'a str> = Vec::new_in(alloc);
+        let mut fixups_off = None;
+        for _ in 0..ncmds {
+            let cmd = r32(off);
+            let sz = usize::try_from(r32(off + 4)).unwrap();
+            if cmd == macho::LC_LOAD_DYLIB {
+                let name_off = usize::try_from(r32(off + 8)).unwrap();
+                dylibs.push(rcstr(off + name_off));
+            } else if cmd == macho::LC_DYLD_CHAINED_FIXUPS {
+                fixups_off = Some(usize::try_from(r32(off + 8)).unwrap());
+            }
+            off += sz;
+        }
+        let fx = fixups_off.expect("LC_DYLD_CHAINED_FIXUPS");
+        let imports_off = fx + usize::try_from(r32(fx + 8)).unwrap();
+        let imports_count = usize::try_from(r32(fx + 16)).unwrap();
+        let mut ordinals: AVec<'a, u16> = Vec::new_in(alloc);
+        for k in 0..imports_count {
+            let row = r64(imports_off + 16 * k);
+            ordinals.push(u16::try_from(row & 0xFFFF).unwrap());
+        }
+        (dylibs, ordinals)
+    }
+
+    // 1. Unused `libiconv.2.dylib` is stripped; only `/usr/lib/libSystem.B.dylib` remains and `_exit` binds to ordinal 1.
+    let img_unused = build_img();
+    let main_unused = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "exit")]);
+    let fs_unused = [RecordFunction { symbol: sym("main"), record: read_v2(&main_unused), tier: Tier::Fast }];
+    let prog_unused = RecordsProgramIn {
+        name: "dead-strip-unused-iconv",
+        functions: &fs_unused,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: Some(&img_unused),
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut out_unused = Vec::new_in(alloc);
+    export_records(&prog_unused, Platform::MacosArm64, &mut out_unused, alloc).expect("export without iconv use");
+    let (dylibs_unused, ords_unused) = parse_dylibs_and_ordinals(&out_unused, alloc);
+    assert_eq!(dylibs_unused.as_slice(), &["/usr/lib/libSystem.B.dylib"]);
+    assert_eq!(ords_unused.as_slice(), &[1u16]);
+
+    // 2. Control: referencing `iconv_open` keeps `/usr/lib/libiconv.2.dylib` and uses FLAT_LOOKUP.
+    let img_used = build_img();
+    let main_used = rec(
+        &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
+        &[],
+        &[(8, "iconv_open"), (20, "exit")],
+    );
+    let fs_used = [RecordFunction { symbol: sym("main"), record: read_v2(&main_used), tier: Tier::Fast }];
+    let prog_used = RecordsProgramIn {
+        name: "dead-strip-used-iconv",
+        functions: &fs_used,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: Some(&img_used),
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut out_used = Vec::new_in(alloc);
+    export_records(&prog_used, Platform::MacosArm64, &mut out_used, alloc).expect("export with iconv use");
+    let (dylibs_used, ords_used) = parse_dylibs_and_ordinals(&out_used, alloc);
+    assert_eq!(dylibs_used.as_slice(), &["/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib"]);
+    assert_eq!(ords_used.as_slice(), &[FLAT_LOOKUP, FLAT_LOOKUP]);
+}
+
 /// Rule 23 causal proof for bounded Cache-Directed Sort (`CDSort`) in `layout::pack_tier_ext_tsp`:
 /// 1. Multi-caller / bidirectional call-distance graph: CDSort evaluates aggregate multi-level
 ///    (64 B cache-line + 4 KB / 16 KB page) gain across all cross-edges, packing tightly coupled

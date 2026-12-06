@@ -1538,6 +1538,27 @@ fn open_native_run(
                 msg.push_str(err_s.as_str());
                 return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
             }
+            if env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
+                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, host).is_ok()
+                && let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
+                    blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
+                        home,
+                        target: host,
+                        mode: env.shelf_mode,
+                        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                            cert_file: env.cert_file,
+                            cert_dir: env.cert_dir,
+                        },
+                        heap: env.heap,
+                    },
+                    None,
+                )
+            {
+                let mut msg = blaze_own::String::from_str_in("the native runner's pinned sysroot: ", shared);
+                let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
+                msg.push_str(err_s.as_str());
+                return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+            }
             let (sysroot_path, observed_sha256, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 host,
                 env.target_sysroot_env,
