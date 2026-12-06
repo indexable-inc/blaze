@@ -377,14 +377,14 @@ fn an_edit_moves_exactly_its_keys() {
 
 /// The key holds the emitting tier's byte: the walk (which only the Reference emitter makes
 /// entries for, `Builder::emits`) keys its instances under `TierName::Reference`, and the same
-/// parts under `TierName::Optimized` are other keys. A walk naming another tier is refused.
+/// parts under `TierName::Optimizer` are other keys. A walk naming another tier is refused.
 /// Prints `tier: 6 of 6 keys moved; the planted key without the tier: caught (6 of 6 equal across tiers)`.
 #[test]
 fn the_tier_moves_every_key() {
     let (fast, _) = walk_program(PROGRAM, &mut MemoryStore::new_in(Alloc::global()), TierName::Reference);
     let mut store = MemoryStore::new_in(Alloc::global());
-    assert!(RecordRun::new_in(&mut store, builder(TierName::Optimized, PROGRAM_OVERFLOW), blaze_own::testing::heap().alloc()).is_err(), "a walk keyed as Optimized was let make Reference code");
-    let moved = fast.iter().filter(|m| code_key(&m.parts, &builder(TierName::Optimized, PROGRAM_OVERFLOW)) != m.key).count();
+    assert!(RecordRun::new_in(&mut store, builder(TierName::Optimizer, PROGRAM_OVERFLOW), blaze_own::testing::heap().alloc()).is_err(), "a walk keyed as Optimizer was let make Reference code");
+    let moved = fast.iter().filter(|m| code_key(&m.parts, &builder(TierName::Optimizer, PROGRAM_OVERFLOW)) != m.key).count();
     for m in &fast {
         assert_eq!(code_key(&m.parts, &builder(TierName::Reference, PROGRAM_OVERFLOW)), m.key, "`{}`: the walk's key is `code_key` of its parts", m.function);
     }
@@ -393,7 +393,7 @@ fn the_tier_moves_every_key() {
         .iter()
         .filter(|m| {
             code_key_planted(&m.parts, &builder(TierName::Reference, PROGRAM_OVERFLOW), KeyPlant::WithoutTier)
-                == code_key_planted(&m.parts, &builder(TierName::Optimized, PROGRAM_OVERFLOW), KeyPlant::WithoutTier)
+                == code_key_planted(&m.parts, &builder(TierName::Optimizer, PROGRAM_OVERFLOW), KeyPlant::WithoutTier)
         })
         .count();
     let caught = if equal > 0 { "caught" } else { "MISSED" };

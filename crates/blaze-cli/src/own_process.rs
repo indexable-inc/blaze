@@ -3510,18 +3510,13 @@ fn boot_image_needs_opt_rescan<'id, D: Driver>(
 
 /// Deterministic, input-complete CAS key for an opt-tiered `CodeRecord` (Rule 21),
 /// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
-/// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimized`.
+/// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimizer`.
 pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
     let os_byte: u8 = match isa.os {
         Os::MacOs => 1,
         Os::Linux => 2,
     };
-    let tier_byte: u8 = match TierName::Optimized {
-        TierName::Reference => 0,
-        TierName::Fast => 1,
-        TierName::Optimized => 2,
-        TierName::Optimizer => 3,
-    };
+    let tier_byte: u8 = TierName::Optimizer as u8;
     let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
     h.part(OPT_CODE_TAG);
     h.part(&symbol);
@@ -3555,12 +3550,7 @@ pub(crate) fn opt_ptr_key_with_inlined(
         Os::MacOs => 1,
         Os::Linux => 2,
     };
-    let tier_byte: u8 = match TierName::Optimized {
-        TierName::Reference => 0,
-        TierName::Fast => 1,
-        TierName::Optimized => 2,
-        TierName::Optimizer => 3,
-    };
+    let tier_byte: u8 = TierName::Optimizer as u8;
     let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
     h.part(OPT_INLINED_CODE_TAG);
     h.part(&symbol);

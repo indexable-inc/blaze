@@ -1204,8 +1204,8 @@ pub struct ProjectedBranchWeight {
     pub not_taken: u64,
 }
 
-/// Deterministic projected PGO weights ready for `blaze-lir` / `blaze-emit` inlining, tier-up,
-/// and hot/cold page packing (`pack_module_pages`), stored with zero embedded allocators.
+/// Deterministic projected PGO weights ready for `blaze-lir` / `blaze-emit` inlining and tier-up,
+/// stored with zero embedded allocators.
 #[blaze::linear]
 pub struct ProjectedPortableWeights<'id> {
     bodies: UnmanagedVec<'id, ProjectedBodyWeight>,

@@ -378,13 +378,13 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 - Every command has a timeout (`every-command-has-a-timeout`): `timeout --kill-after=10s <s> <cmd>`
   in a shell, the Bash tool's `timeout`, `timeout=` in Python. On expiry take a stack sample
   (`sample <pid>`) before the kill and quote it.
-- The main agent checks each core compiler piece in seconds with our pinned nightly `rustc`
-  (`cargo +$(cat pins/toolchain) check --offline` and targeted `cargo +$(cat pins/toolchain) test --offline -p <crate>`)
-  and checks/tests user projects, demos, Blaze-edition crates, and end-to-end smokes with the
-  release `blaze` binary (rule 2). Errors go back to the lane at once.
-- Rounds on the green head: verify core unit tests & DSTs in seconds via pinned nightly `rustc`,
-  then verify `blaze check` / `blaze test` on real projects and extension crates with the built
-  release `blaze`.
+- The verifier checks and tests every piece in seconds with `blaze` (`blaze check` and targeted
+  `blaze test -p <crate>` — no `cargo`/`rustc`, rule 2), covering the compiler crates, `scripts`,
+  user projects, demos, `bstd`, Blaze-edition crates, and end-to-end smokes. Errors go back to the
+  lane at once.
+- Rounds on the green head: verify unit tests & DSTs in seconds via targeted `blaze test -p <crate>`,
+  then verify `blaze check` / `blaze test` on real projects and extension crates (and standalone
+  `blaze build --aot-experimental -p blaze-cli -p blaze-launcher` before landing).
 - Before a merge: the hello-world smoke of a release blaze built from the exact merge commit
   (`proof-before-merge`, the `landing` skill).
 - **Fail-fast by cost order & tightest loop first (`sharpen-your-tools`):** Order checks strictly

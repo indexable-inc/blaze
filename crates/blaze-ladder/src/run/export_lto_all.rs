@@ -450,11 +450,6 @@ fn tier_err_to_code_record(err: TierError) -> CodeRecordError {
                 why: "target machine not supported by optimizer tier",
             }))
         }
-        TierError::Table { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer tier table error",
-            }))
-        }
         TierError::Record { .. } => {
             CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
                 why: "optimizer tier produced invalid bzcode10 record",

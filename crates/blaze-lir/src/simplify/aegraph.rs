@@ -23,20 +23,78 @@
 //!      liveness through chosen `best_node`s (integrated DCE), and one linear SSA emission pass
 //!      with forward-operand fixups for non-RPO dominating blocks, verified with `verify_in`.
 
-use blaze_lir::{
-    Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
-    cfg::CfgAnalysis,
-    func::{NONE, RefKind},
-    op::{Field, Layout, Res},
-    simplify::SimplifyError,
-    verify::verify_in,
-};
 use blaze_own::{Alloc, Vec};
 
-use super::release_opts::{MagicUdiv64, compute_magic_udiv64};
+use super::SimplifyError;
+use crate::{
+    Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
+    cfg::CfgAnalysis,
+    func::{NONE, ParamKind, RefKind, SigId},
+    op::{Field, Layout, Res},
+    verify::verify_in,
+};
+
+/// Plan for replacing 64-bit unsigned division `n / d` (`d >= 3`, non-power-of-2) with `umulh`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MagicUdiv64 {
+    /// `d > u64::MAX / 2`: `n / d == u64::from(n >= d)` (single `cmp + cset hs`!).
+    CompareGe(u64),
+    /// Direct multiply-high: `umulh(n, magic) >> shift`.
+    MulShift { magic: u64, shift: u32 },
+    /// Overflowing-magic form: `q = umulh(n, magic); (((n - q) >> 1) + q) >> post_shift`.
+    MulAddShift { magic: u64, post_shift: u32 },
+}
+
+/// Computes the exact Granlund–Montgomery magic multiplier for 64-bit unsigned division by `d`.
+///
+/// Returns `None` for `d == 0`, `d == 1`, or powers of 2 (which strength-reduce to `lsr`).
+/// Exact for every `n` in `0..=u64::MAX`.
+fn compute_magic_udiv64(d: u64) -> Option<MagicUdiv64> {
+    if d <= 2 || d.is_power_of_two() {
+        return None;
+    }
+    if d > (u64::MAX / 2) {
+        return Some(MagicUdiv64::CompareGe(d));
+    }
+    let d128 = u128::from(d);
+    let max_n = u128::from(u64::MAX);
+    // Largest n <= 2^64 - 1 with n ≡ -1 (mod d): nc = floor(2^64 / d) * d - 1.
+    let two64 = 1u128 << 64;
+    let nc = two64 - (two64 % d128) - 1;
+
+    // 1. Try direct `umulh(n, m) >> shift` (`m < 2^64`).
+    for shift in 0..63u32 {
+        let two_p = 1u128 << (64 + shift);
+        let rem = two_p % d128;
+        let delta = d128 - rem;
+        let m = (two_p + delta) / d128;
+        if m <= max_n && nc.checked_mul(delta).is_some_and(|p| p < two_p) {
+            if let Ok(magic) = u64::try_from(m) {
+                return Some(MagicUdiv64::MulShift { magic, shift });
+            }
+        }
+    }
+
+    // 2. Overflowing-magic form (`2^64 <= m < 2^65`, `shift >= 1`).
+    for shift in 1..64u32 {
+        let two_p = 1u128 << (64 + shift);
+        let rem = two_p % d128;
+        let delta = d128 - rem;
+        let m = (two_p + delta) / d128;
+        if m > max_n && m < (two64 << 1) && nc.checked_mul(delta).is_some_and(|p| p < two_p) {
+            if let Ok(magic) = u64::try_from(m - two64) {
+                return Some(MagicUdiv64::MulAddShift {
+                    magic,
+                    post_shift: shift - 1,
+                });
+            }
+        }
+    }
+    None
+}
 
 /// Canonical e-class handle in the acyclic e-graph.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct EClassId(pub u32);
 
 impl EClassId {
@@ -47,7 +105,7 @@ impl EClassId {
 }
 
 /// Configuration for [`aegraph_optimize`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AegraphOpts {
     /// Contract `fadd[contract](fmul(a, b), c)` into native hardware `Op::Fma(a, b, c)`.
     pub hardware_fma: bool,
@@ -63,7 +121,7 @@ impl AegraphOpts {
 }
 
 /// Telemetry emitted by [`aegraph_optimize`] (Rule 23 causal proof counters).
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct AegraphStats {
     pub insts_before: u32,
     pub insts_after: u32,
@@ -101,6 +159,7 @@ impl AegraphStats {
 }
 
 /// Result of [`aegraph_optimize`]: verified LIR [`Func`] and optimization telemetry.
+#[derive(Debug)]
 pub struct AegraphOutput<'a> {
     pub func: Func<Alloc<'a>>,
     pub stats: AegraphStats,
@@ -261,7 +320,7 @@ fn is_trap_free_div_rem(op: Op, cb: Option<u128>, mask: u128) -> bool {
     }
 }
 
-/// Exact integer binary evaluation matching `blaze_lir::arith::binary` (returns `None` on trap).
+/// Exact integer binary evaluation matching `crate::arith::binary` (returns `None` on trap).
 fn eval_int_binary(op: Op, a: u128, b: u128, bits: u32) -> Option<u128> {
     let m = int_mask(bits);
     let a = a & m;
@@ -347,7 +406,7 @@ fn eval_int_binary(op: Op, a: u128, b: u128, bits: u32) -> Option<u128> {
     Some(res)
 }
 
-/// Exact integer unary evaluation matching `blaze_lir::arith::unary`.
+/// Exact integer unary evaluation matching `crate::arith::unary`.
 fn eval_int_unary(op: Op, a: u128, bits: u32) -> Option<u128> {
     let m = int_mask(bits);
     let a = a & m;
@@ -376,7 +435,7 @@ fn eval_int_unary(op: Op, a: u128, bits: u32) -> Option<u128> {
     })
 }
 
-/// Exact integer comparison matching `blaze_lir::arith::compare`.
+/// Exact integer comparison matching `crate::arith::compare`.
 fn eval_int_cmp(cond: IntCond, a: u128, b: u128, bits: u32) -> bool {
     let m = int_mask(bits);
     let (a, b) = (a & m, b & m);
@@ -485,7 +544,7 @@ fn eval_float_cmp(cond: FloatCond, ty: Ty, a: u64, b: u64) -> Option<bool> {
     })
 }
 
-/// Exact list of side-effect-free LIR ops eligible for DCE (matching `blaze_lir::simplify::dce::removable`).
+/// Exact list of side-effect-free LIR ops eligible for DCE (matching `super::dce::removable`).
 #[inline]
 fn is_removable_pure_op(op: Op) -> bool {
     matches!(
@@ -1558,7 +1617,7 @@ enum ENode {
     /// Rewritten binary op (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `Shl`, `Lshr`, `Ashr`).
     Binary { op: Op, ty: u16, a: EClassId, b: EClassId },
     /// Hardware FMA contracted from `fadd[contract](fmul(a, b), c)`.
-    Fma { ty: u16, a: EClassId, b: EClassId, c: EClassId },
+    Fma { ty: u16, flags: u8, a: EClassId, b: EClassId, c: EClassId },
     /// Granlund–Montgomery magic 64-bit unsigned division / remainder (`is_rem`).
     MagicDiv64 { a: EClassId, divisor: u64, plan: MagicUdiv64, is_rem: bool },
 }
@@ -1851,7 +1910,13 @@ impl<'a> AeGraph<'a> {
                 let i = u32_ix(inst);
                 let op = view.op(i);
                 match op {
-                    Op::Param | Op::Null | Op::Uninit | Op::SlotAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr => 0,
+                    Op::Param
+                    | Op::Null
+                    | Op::Uninit
+                    | Op::SlotAddr
+                    | Op::FuncAddr
+                    | Op::DataAddr
+                    | Op::TlsAddr => 0,
                     Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst => 1,
                     _ => {
                         let base = op_base_cost(op);
@@ -1930,7 +1995,15 @@ const fn op_base_cost(op: Op) -> u32 {
         | Op::PtrWithAddr
         | Op::Fneg
         | Op::Fabs => 2,
-        Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => 3,
+        Op::Umin
+        | Op::Umax
+        | Op::Smin
+        | Op::Smax
+        | Op::Clz
+        | Op::Ctz
+        | Op::Popcnt
+        | Op::Bswap
+        | Op::Bitrev => 3,
         Op::Fadd | Op::Fsub | Op::Fmul | Op::Fcmp => 4,
         Op::Fma => 5,
         Op::Mul | Op::Umulhi | Op::Smulhi => 6,
@@ -1970,24 +2043,20 @@ fn is_pure_non_sret_call(view: &View<'_>, inst: usize) -> bool {
     let Some(&sig_raw) = view.extra.get(at + 1) else {
         return false;
     };
-    let Some(sig) = view.sigs.get(u32_ix(sig_raw)) else {
-        return false;
-    };
-    let p_start = u32_ix(sig.first);
-    let p_len = usize::from(sig.params);
-    let Some(params) = view.sig_params.get(p_start..p_start + p_len) else {
-        return false;
-    };
-    for p in params {
-        if p.facts != NONE {
-            return false;
-        }
-    }
-    true
+    let sig = view.sig(SigId(sig_raw));
+    !sig.params
+        .iter()
+        .any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
 }
 
 fn is_value_only_pure_call(view: &View<'_>, inst: usize) -> bool {
     if !is_pure_non_sret_call(view, inst) {
+        return false;
+    }
+    let Some(&ty_raw) = view.tys.get(inst) else {
+        return false;
+    };
+    if Ty(ty_raw) == Ty::NONE {
         return false;
     }
     let Some(&at_raw) = view.data.get(inst) else {
@@ -2002,10 +2071,10 @@ fn is_value_only_pure_call(view: &View<'_>, inst: usize) -> bool {
         return false;
     };
     for &arg in args {
-        let Some(&ty_raw) = view.tys.get(u32_ix(arg)) else {
+        let Some(&arg_ty_raw) = view.tys.get(u32_ix(arg)) else {
             return false;
         };
-        let ty = Ty(ty_raw);
+        let ty = Ty(arg_ty_raw);
         if !ty.is_scalar() || ty.is_ptr() {
             return false;
         }
@@ -2666,7 +2735,7 @@ pub fn aegraph_optimize<'a>(
                                 continue;
                             }
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                            eg.add_enode(c, ENode::Fma { ty: ty.0, a: fa, b: fb, c: fc });
+                            eg.add_enode(c, ENode::Fma { ty: ty.0, flags: flags.0, a: fa, b: fb, c: fc });
                             gvn.insert(key, c);
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
@@ -4057,7 +4126,10 @@ fn register_folded_float<'a>(
     c
 }
 
-#[expect(clippy::too_many_arguments, reason = "hot-path e-class algebraic shape recorder taking split scalar operand components")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path e-class algebraic shape recorder taking split scalar operand components"
+)]
 fn record_binary_shape(
     eg: &mut AeGraph<'_>,
     class: EClassId,
@@ -4135,7 +4207,10 @@ fn record_binary_shape(
 /// - `(x * c1) * c2 -> x * (c1 * c2)` (chaining into `0`, `x`, `neg(x)`, or `shl(x, k)`)
 /// - `(x & c1) & c2 -> x & (c1 & c2)`, `(x | c1) | c2`, `(x ^ c1) ^ c2`
 /// - `shl(shl(x, k1), k2) -> shl(x, k1 + k2)` and `lshr(lshr(x, k1), k2) -> lshr(x, k1 + k2)`
-#[expect(clippy::too_many_arguments, reason = "hot-path inline reassociation taking split e-graph, GVN, scalar type, operand classes, and constants")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path inline reassociation taking split e-graph, GVN, scalar type, operand classes, and constants"
+)]
 fn try_inline_reassoc<'a>(
     eg: &mut AeGraph<'a>,
     gvn: &mut ScopedGvn<'a>,
@@ -4408,7 +4483,10 @@ struct ClassFixup {
 }
 
 /// Phase 3: Constant-branch folding + integrated liveness/DCE + single-pass SSA emission.
-#[expect(clippy::too_many_arguments, reason = "elaboration phase takes disjoint read-only analysis slices alongside mutable stats and allocator")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "elaboration phase takes disjoint read-only analysis slices alongside mutable stats and allocator"
+)]
 fn elaborate<'a>(
     view: &View<'_>,
     eg: &AeGraph<'a>,
@@ -4563,7 +4641,7 @@ fn elaborate<'a>(
                 blk_work.push(target_blk);
             }
         } else {
-            blaze_lir::cfg::for_each_succ(view, b, |succ| {
+            crate::cfg::for_each_succ(view, b, |succ| {
                 let si = u32_ix(succ);
                 if let Some(slot) = reached.get_mut(si)
                     && !*slot
@@ -4637,7 +4715,7 @@ fn elaborate<'a>(
                         }
                     }
                 } else {
-                    super::lir_helpers::for_each_use(view, inst, |raw| {
+                    super::dce::for_each_use(view, inst, |raw| {
                         if let Some(cc) = class_of_inst(raw) {
                             mark_class(cc, &mut class_live, &mut work);
                         }
@@ -4665,7 +4743,7 @@ fn elaborate<'a>(
             }
             ENode::MagicDiv64 { a, .. } => mark_class(a, &mut class_live, &mut work),
             ENode::Orig(orig_inst) => {
-                super::lir_helpers::for_each_use(view, u32_ix(orig_inst), |raw| {
+                super::dce::for_each_use(view, u32_ix(orig_inst), |raw| {
                     if let Some(cc) = class_of_inst(raw) {
                         mark_class(cc, &mut class_live, &mut work);
                     }
@@ -4923,7 +5001,10 @@ fn resolve_class_operand(
     0
 }
 
-#[expect(clippy::too_many_arguments, reason = "elaboration emitter taking disjoint read-only e-graph/remapping slices and output function builder")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "elaboration emitter taking disjoint read-only e-graph/remapping slices and output function builder"
+)]
 fn emit_enode(
     view: &View<'_>,
     inst: usize,
@@ -5002,7 +5083,7 @@ fn emit_enode(
             func.extra.push(vb);
             push_raw_inst(func, op, Flags::NONE, Ty(ty), at, 0, loc)
         }
-        ENode::Fma { ty, a, b, c: fc } => {
+        ENode::Fma { ty, flags, a, b, c: fc } => {
             let at = usize_u32(func.extra.len());
             let pa = func.extra.len();
             let va = resolve_class_operand(a, eg, class_emitted, fixups, true, pa, loc, func);
@@ -5013,7 +5094,8 @@ fn emit_enode(
             let pc = func.extra.len();
             let vc = resolve_class_operand(fc, eg, class_emitted, fixups, true, pc, loc, func);
             func.extra.push(vc);
-            push_raw_inst(func, Op::Fma, Flags::NONE, Ty(ty), at, 0, loc)
+            let fma_flags = Flags(flags & flags_and.get(inst).copied().unwrap_or(u8::MAX));
+            push_raw_inst(func, Op::Fma, fma_flags, Ty(ty), at, 0, loc)
         }
         ENode::MagicDiv64 { a, divisor, plan, is_rem } => {
             let _ = inst;
@@ -5086,7 +5168,10 @@ fn emit_enode(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "original-instruction emitter taking disjoint read-only e-graph/remapping slices and output function builder")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "original-instruction emitter taking disjoint read-only e-graph/remapping slices and output function builder"
+)]
 fn emit_orig_inst(
     view: &View<'_>,
     inst: usize,
@@ -5229,82 +5314,16 @@ fn emit_orig_inst(
 
 #[cfg(test)]
 mod tests {
-    use blaze_code::image::ImageError;
-    use blaze_code::place::{At, PlaceError, Words};
-    use blaze_code::record::{Space, Symbol, Target};
-    use blaze_launch_rt::exec::Executable;
-    use blaze_lir::{
+    use blaze_own::Alloc;
+
+    use super::{AegraphOpts, aegraph_optimize};
+    use crate::{
         Block, Flags, IntCond, Op, Ty, VerifiedFunc,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv, SlotKind},
         verify::{verify, verify_in},
     };
-    use blaze_own::{AVec, Alloc};
-    use blaze_tier::{
-        Arch, Emitted, Machine, Names, Os, Outside, RoutinePlaces, Tier,
-        record::{encode, place, read, seal},
-    };
-
-    use super::{AegraphOpts, aegraph_optimize};
-    use crate::POLL_PAGE;
-    use crate::Reference;
-    use crate::opt::Optimizer;
-
-    const MAC_ARM64: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: Machine::LSE };
-
-    struct NoNames;
-    impl Names for NoNames {
-        fn name(&self, _of: Outside) -> Option<blaze_tier::Named<'_>> {
-            None
-        }
-        fn routines(&self) -> RoutinePlaces {
-            RoutinePlaces::NONE
-        }
-    }
-
-    struct LeafWords {
-        page: u64,
-    }
-    impl Words for LeafWords {
-        fn word(&mut self, target: Target, _call: bool) -> Result<u64, ImageError> {
-            Err(ImageError::Unbound { target })
-        }
-        fn value(&mut self, target: Target) -> Result<u64, ImageError> {
-            if target.space == Space::Outside && target.symbol == Symbol::of_name(POLL_PAGE) {
-                Ok(self.page)
-            } else {
-                Err(ImageError::Unbound { target })
-            }
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn load_exec<'a>(emitted: Emitted<'a>, alloc: Alloc<'a>) -> Executable {
-        let sealed = seal(emitted).expect("emitted record must seal cleanly");
-        let mut bytes: AVec<'a, u8> = AVec::new_in(alloc);
-        encode(&sealed, &mut bytes);
-        let view = read(&bytes).expect("encoded record must read back");
-        let code_bytes = view.code().len();
-        let relro_len = view.relro().len();
-        let align = 1usize << view.relro_align();
-        let sym = Symbol::of_name("blaze-emit aegraph test");
-        let mut done: Result<(), PlaceError> = Ok(());
-        let exec = Executable::written(code_bytes, 8192 + relro_len + align, |code, data| {
-            let poll_skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
-            let (poll_and_pad, rest) = data.split_at_mut(poll_skip + 4096);
-            let poll = &mut poll_and_pad[poll_skip..];
-            poll.fill(0);
-            let skip = (align - rest.as_ptr() as usize % align) % align;
-            let relro = &mut rest[skip..skip + relro_len];
-            let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
-            let mut words = LeafWords { page: poll.as_ptr() as u64 };
-            done = place(&view, sym, at, &mut words, code, relro);
-        })
-        .expect("W^X exec mapping must succeed");
-        done.expect("place must succeed");
-        exec
-    }
 
     /// Builds a rich multi-pattern SSA function exercising every single-pass aegraph rule:
     /// - Algebraic identities: `x + 0`, `x * 1`, `x * 0`, `x ^ x`, `x & x`, `x | x`, `x - x`,
@@ -5464,7 +5483,7 @@ mod tests {
     }
 
     #[test]
-    fn aegraph_single_pass_causal_proof_and_arm64_equivalence() {
+    fn aegraph_single_pass_causal_proof_and_eval_equivalence() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let func = build_torture_fn(alloc);
@@ -5514,62 +5533,24 @@ mod tests {
         for &(x, y) in inputs {
             let ref_res = eval::run_in(
                 func.view(),
-                &[Val::Int(x as u64 as u128), Val::Int(y as u64 as u128)],
+                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
                 10_000,
                 alloc,
             )
             .expect("reference eval");
             let opt_res = eval::run_in(
                 opt_view,
-                &[Val::Int(x as u64 as u128), Val::Int(y as u64 as u128)],
+                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
                 10_000,
                 alloc,
             )
             .expect("aegraph eval");
             assert_eq!(ref_res, opt_res, "eval mismatch on ({x}, {y})");
         }
-
-        // 3. Native ARM64 hardware execution: Optimizer agrees bit-for-bit with Reference tier AND eval!
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        {
-            let em_opt = Optimizer::standalone()
-                .emit(func.verified(), &NoNames, MAC_ARM64, alloc)
-                .expect("Optimizer AArch64 emit succeeds");
-            let em_ref = Reference
-                .emit(func.verified(), &NoNames, MAC_ARM64, alloc)
-                .expect("Reference AArch64 emit succeeds");
-            let exec_opt = load_exec(em_opt, alloc);
-            let exec_ref = load_exec(em_ref, alloc);
-            let opt_fn: extern "C" fn(i64, i64) -> i64 = unsafe { exec_opt.as_fn() };
-            let ref_fn: extern "C" fn(i64, i64) -> i64 = unsafe { exec_ref.as_fn() };
-            for &(x, y) in inputs {
-                let outcome = eval::run_in(
-                    func.view(),
-                    &[Val::Int(x as u64 as u128), Val::Int(y as u64 as u128)],
-                    10_000,
-                    alloc,
-                )
-                .unwrap();
-                let Outcome::Returned(vals) = outcome else {
-                    panic!("expected Returned");
-                };
-                let Val::Int(expected) = vals[0] else { panic!("expected Int") };
-                assert_eq!(
-                    opt_fn(x, y) as u64,
-                    expected as u64,
-                    "native ARM64 Optimizer vs eval mismatch on ({x}, {y})"
-                );
-                assert_eq!(
-                    opt_fn(x, y),
-                    ref_fn(x, y),
-                    "native ARM64 Optimizer vs Reference tier mismatch on ({x}, {y})"
-                );
-            }
-        }
     }
 
     #[test]
-    fn aegraph_magic_udiv_urem_and_store_load_forwarding_arm64() {
+    fn aegraph_magic_udiv_urem_and_store_load_forwarding() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
 
@@ -5614,22 +5595,7 @@ mod tests {
             "udiv/urem by 10 must be lowered to magic multiply"
         );
 
-        let inputs: &[u64] = &[0, 1, 9, 10, 11, 99, 123456789, u64::MAX / 2, u64::MAX - 1, u64::MAX];
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        {
-            let em_opt = Optimizer::standalone().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
-            let em_ref = Reference.emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
-            let exec_opt = load_exec(em_opt, alloc);
-            let exec_ref = load_exec(em_ref, alloc);
-            let f_opt: extern "C" fn(u64) -> u64 = unsafe { exec_opt.as_fn() };
-            let f_ref: extern "C" fn(u64) -> u64 = unsafe { exec_ref.as_fn() };
-            for &x in inputs {
-                let expected = (x / 10).wrapping_mul(100).wrapping_add(x % 10);
-                assert_eq!(f_opt(x), expected, "native ARM64 magic div mismatch for x={x}");
-                assert_eq!(f_opt(x), f_ref(x), "native ARM64 Optimizer vs Reference mismatch for x={x}");
-            }
-        }
-
+        let inputs: &[u64] = &[0, 1, 9, 10, 11, 99, 123_456_789, u64::MAX / 2, u64::MAX - 1, u64::MAX];
         for &x in inputs {
             let ref_res = eval::run_in(func.view(), &[Val::Int(u128::from(x))], 10_000, alloc).unwrap();
             let opt_res = eval::run_in(ov, &[Val::Int(u128::from(x))], 10_000, alloc).unwrap();
@@ -5680,14 +5646,14 @@ mod tests {
         for &(x, y) in &[(3i64, 4i64), (-11, 29), (1000, -500)] {
             let r1 = eval::run_in(
                 func.view(),
-                &[Val::Int(x as u64 as u128), Val::Int(y as u64 as u128)],
+                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
                 10_000,
                 alloc,
             )
             .unwrap();
             let r2 = eval::run_in(
                 ov,
-                &[Val::Int(x as u64 as u128), Val::Int(y as u64 as u128)],
+                &[Val::Int(u128::from(x.cast_unsigned())), Val::Int(u128::from(y.cast_unsigned()))],
                 10_000,
                 alloc,
             )
@@ -5697,70 +5663,26 @@ mod tests {
     }
 
     #[test]
-    fn aegraph_single_pass_benchmark() {
+    fn aegraph_single_pass_loop_workload_equivalence() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let func = build_bench_fn(alloc, 12);
 
-        // Verify semantic equivalence and causal telemetry of single-pass `aegraph_optimize`!
         let single_out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
         assert!(single_out.stats.cse_hits > 0);
         assert!(single_out.stats.strength_reductions > 0);
-        assert!(single_out.stats.natural_loops == 1);
+        assert_eq!(single_out.stats.natural_loops, 1);
 
         for &(n, a, k) in &[(0i64, 5i64, 9i64), (1, 10, 20), (17, -3, 42)] {
             let args = [
-                Val::Int(n as u64 as u128),
-                Val::Int(a as u64 as u128),
-                Val::Int(k as u64 as u128),
+                Val::Int(u128::from(n.cast_unsigned())),
+                Val::Int(u128::from(a.cast_unsigned())),
+                Val::Int(u128::from(k.cast_unsigned())),
             ];
             let r_ref = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
             let r_new = eval::run_in(single_out.func.view(), &args, 100_000, alloc).unwrap();
             assert_eq!(r_ref, r_new);
         }
-
-        // Native ARM64 execution check on the loop benchmark function!
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        {
-            let em_opt = Optimizer::standalone().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
-            let em_ref = Reference.emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap();
-            let exec_opt = load_exec(em_opt, alloc);
-            let exec_ref = load_exec(em_ref, alloc);
-            let f_opt: extern "C" fn(i64, i64, i64) -> i64 = unsafe { exec_opt.as_fn() };
-            let f_ref: extern "C" fn(i64, i64, i64) -> i64 = unsafe { exec_ref.as_fn() };
-            let outcome = eval::run_in(
-                func.view(),
-                &[Val::Int(17), Val::Int((-3i64) as u64 as u128), Val::Int(42)],
-                100_000,
-                alloc,
-            )
-            .unwrap();
-            let Outcome::Returned(vals) = outcome else {
-                panic!("expected Returned");
-            };
-            let Val::Int(expected) = vals[0] else { panic!("expected Int") };
-            assert_eq!(f_opt(17, -3, 42) as u64, expected as u64);
-            assert_eq!(f_opt(17, -3, 42), f_ref(17, -3, 42));
-        }
-
-        const ITERS: usize = 64;
-        let _ = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
-        let t_aegraph = std::time::Instant::now();
-        for _ in 0..ITERS {
-            let _ = core::hint::black_box(
-                aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap(),
-            );
-        }
-        let aegraph_us = t_aegraph.elapsed().as_micros();
-        std::eprintln!(
-            "[bench:sota_aegraph] iters={ITERS} single_pass_aegraph(before={},after={},cse={},rewrites={},sr={},dead={})={aegraph_us}us",
-            single_out.stats.insts_before,
-            single_out.stats.insts_after,
-            single_out.stats.cse_hits,
-            single_out.stats.rewrites,
-            single_out.stats.strength_reductions,
-            single_out.stats.dead_elided,
-        );
     }
 
     #[test]

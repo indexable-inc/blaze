@@ -41,7 +41,6 @@ use blaze_own::{AString, AVec, Alloc, Vec, format_in};
 
 use super::{
     SimplifyError,
-    cert_validate::{self, CertValidateOpts, LirCertOutcome},
     dce::{Item, NONE, dead, each, filled},
 };
 use crate::{
@@ -433,40 +432,6 @@ impl<'a> CertifiedParamProof<'a> {
     pub fn pcc_envelope_blake3(&self) -> Option<[u8; 32]> {
         self.pcc_envelope_blake3
     }
-}
-
-/// Output of [`apply_certified_semantic_proofs`], pairing the optimized LIR with its symbolic
-/// translation validation certificate.
-#[derive(Debug)]
-pub struct CertifiedSemProofOutput<'a, A: Allocator> {
-    pub func: Func<A>,
-    pub stats: SemProofStats,
-    pub cert: LirCertOutcome<'a>,
-}
-
-/// Applies kernel-certified parameter proofs via [`apply_semantic_proofs`] and symbolically
-/// certifies the optimized LIR against `view` via [`cert_validate`].
-pub fn apply_certified_semantic_proofs<'a, A: Allocator + Copy>(
-    view: View<'_>,
-    proofs: &[CertifiedParamProof<'a>],
-    opts: CertValidateOpts,
-    lir_alloc: A,
-    cert_alloc: Alloc<'a>,
-) -> Result<CertifiedSemProofOutput<'a, A>, SimplifyError> {
-    let mut raw_proofs: Vec<ParamProof, A> = Vec::with_capacity_in(proofs.len(), lir_alloc);
-    for certified in proofs {
-        raw_proofs.push(certified.param_proof());
-    }
-    let out = apply_semantic_proofs(view, &raw_proofs, |_| false, lir_alloc)?;
-    let cert = cert_validate::certify_lir_equivalence_with_proofs(
-        "semproof",
-        view,
-        out.func.view(),
-        &raw_proofs,
-        opts,
-        cert_alloc,
-    );
-    Ok(CertifiedSemProofOutput { func: out.func, stats: out.stats, cert })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2082,14 +2047,16 @@ mod tests {
         b.ret(&[q]);
         let func = b.finish_checked().unwrap();
 
-        let out = apply_certified_semantic_proofs(
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
             func.view(),
-            &[certified],
-            CertValidateOpts::default_fast(),
-            TestHeap,
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
             cert_alloc,
-        )
-        .unwrap();
+        );
 
         assert_eq!(out.stats.nonzero_guards_elided, 1, "certified NonZero guard must be elided");
         let ov = out.func.view();
@@ -2097,8 +2064,8 @@ mod tests {
             !(0..ov.len()).any(|i| ov.op(i) == Op::Trap),
             "explicit zero-guard Op::Trap must be eliminated"
         );
-        match &out.cert {
-            LirCertOutcome::Certified(cert) => {
+        match &cert {
+            super::super::cert_validate::LirCertOutcome::Certified(cert) => {
                 assert!(cert.round_trip_verified, "fresh-kernel .export round-trip must pass");
                 assert!(!cert.export_text.is_empty());
             }
@@ -2167,14 +2134,16 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_checked().unwrap();
 
-        let out = apply_certified_semantic_proofs(
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
             func.view(),
-            &[certified],
-            CertValidateOpts::default_fast(),
-            TestHeap,
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
             cert_alloc,
-        )
-        .unwrap();
+        );
 
         assert_eq!(out.stats.range_checks_elided, 1, "certified range check must be elided");
         let ov = out.func.view();
@@ -2183,9 +2152,9 @@ mod tests {
             "dead OOB unreachable block must be eliminated"
         );
         assert!(
-            out.cert.is_certified(),
+            cert.is_certified(),
             "certified range optimization must be symbolically verified, got {:?}",
-            out.cert
+            cert
         );
     }
 
@@ -2244,14 +2213,16 @@ mod tests {
         b.ret(&[q]);
         let func = b.finish_checked().unwrap();
 
-        let out = apply_certified_semantic_proofs(
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
             func.view(),
-            &[certified],
-            CertValidateOpts::default_fast(),
-            TestHeap,
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
             cert_alloc,
-        )
-        .unwrap();
+        );
 
         assert_eq!(out.stats.nonzero_guards_elided, 1, "BV-LRAT NonZero guard must be elided");
         let ov = out.func.view();
@@ -2260,9 +2231,9 @@ mod tests {
             "div-by-zero Op::Trap must be deleted using BV-LRAT proof"
         );
         assert!(
-            out.cert.is_certified(),
+            cert.is_certified(),
             "semproof rewrite consuming BV-LRAT NonZero proof must certify, got {:?}",
-            out.cert
+            cert
         );
 
         for &odd_v in &[1u128, 3, 5, 7, 99, 101] {
@@ -2378,7 +2349,7 @@ mod tests {
         assert_eq!(certified.param_proof().range, Some((10, 200)));
         assert_eq!(certified.pcc_envelope_blake3(), Some(verified.envelope_blake3()));
 
-        // Feed the LRAT-minted range token into `apply_certified_semantic_proofs` on `i32` LIR:
+        // Feed the LRAT-minted range token into `apply_semantic_proofs` on `i32` LIR:
         //   if x < 10 { unreachable; }
         //   if x > 200 { unreachable; }
         //   return x + 1;
@@ -2406,14 +2377,16 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_checked().unwrap();
 
-        let out = apply_certified_semantic_proofs(
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
             func.view(),
-            &[certified],
-            CertValidateOpts::default_fast(),
-            TestHeap,
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
             cert_alloc,
-        )
-        .unwrap();
+        );
 
         assert_eq!(out.stats.range_checks_elided, 2, "both lower and upper bounds checks must elide");
         let ov = out.func.view();
@@ -2422,9 +2395,9 @@ mod tests {
             "dead OOB unreachable blocks must be eliminated"
         );
         assert!(
-            out.cert.is_certified(),
+            cert.is_certified(),
             "semproof rewrite consuming BV-LRAT range proof must certify, got {:?}",
-            out.cert
+            cert
         );
 
         for &v in &[10u128, 42, 100, 200] {
