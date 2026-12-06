@@ -981,6 +981,7 @@ fn member_checked_completely(
     finished: &blaze_engine::Finished<'_>,
     outlined: &[Outlined<'_>],
     skipped_roots: &[&str],
+    scoped: Option<&crate::engine_check::ScopedUnits>,
     eager_bodies: Option<&crate::engine_check::ScopedUnits>,
 ) -> bool {
     let Some(member) = members.get(member_idx) else {
@@ -1019,18 +1020,40 @@ fn member_checked_completely(
     let list = world.list();
     let count = blaze_world::crate_list::CrateGraph::len(list);
     let mut saw_member_crate = false;
+    let mut saw_lib_non_test = false;
+    let mut saw_test_unit = false;
+    let mut seen_bins = 0usize;
+    let mut seen_devs = 0usize;
     for r in 0..count {
         if !list.member(r) || list.package(r) != member.package {
             continue;
         }
-        // Under demand-driven dependency body checking (`CheckScope::Bin` via `check_for_start`),
-        // non-target transitive workspace dependencies skip eager `Stage::Bodies` even though
-        // their `CrateScope` succeeded: without body semantic-dep sidecars, unused-dependency
-        // detection would false-positive on every body-only dependency.
-        if eager_bodies.is_some_and(|eb| !eb.allows(r)) {
+        // Under a scoped check (`CheckScope::Test` / `CheckScope::Bin`) or demand-driven dependency
+        // body checking (`eager_bodies`), any member unit outside strict `scoped` / `eager_bodies`
+        // did NOT run `Stage::Heads` / `Stage::Bodies` (even if `preserve_standing_sibling_names`
+        // kept its `CrateScope` row from a prior or cross-worktree whole-workspace answer in the
+        // shared store!). Without every unit's `Heads`/`Bodies` `BSD1` semantic-dep sidecars,
+        // unused-dependency detection would false-positive on body-only dependencies (e.g.
+        // `[dependencies]` or `[dev-dependencies]` used in `#[cfg(test)]` unit tests when running
+        // `blaze test -p <other>` or `blaze test --test <name>`).
+        if scoped.is_some_and(|s| !s.allows(r)) || eager_bodies.is_some_and(|eb| !eb.allows(r)) {
             return false;
         }
         saw_member_crate = true;
+        if list.test(r) {
+            saw_test_unit = true;
+        }
+        if let Some(rel_root) = list.root(r).strip_prefix("/0/") {
+            if !list.test(r) && member.lib_root == Some(rel_root) {
+                saw_lib_non_test = true;
+            }
+            if !list.test(r) && member.bin_roots.iter().any(|&b| b == rel_root) {
+                seen_bins = seen_bins.saturating_add(1);
+            }
+            if member.dev_roots.iter().any(|&d| d == rel_root) {
+                seen_devs = seen_devs.saturating_add(1);
+            }
+        }
         let scope_name = blaze_drive::key::crate_scope_name(&list.key(r));
         match finished.answer.row_facts(scope_name) {
             Ok(Some(row)) if !row.failed => {}
@@ -1049,7 +1072,26 @@ fn member_checked_completely(
             }
         }
     }
-    saw_member_crate
+    if !saw_member_crate {
+        return false;
+    }
+    // Under a scoped check (`blaze test -p <other>`, `blaze test --test <name>`, `blaze build
+    // --bin <name>`), `CheckScope` can prune a workspace dependency's `#[cfg(test)]`, `bin`, or
+    // `tests/*.rs` units out of `CrateList` completely while still compiling its `lib` unit.
+    // Because `[dependencies]` may be referenced exclusively in `#[cfg(test)]` or `tests/*.rs`,
+    // only evaluate members whose full target set (including test units) is present in `CrateList`.
+    if scoped.is_some() {
+        if member.lib_root.is_some() && !saw_lib_non_test {
+            return false;
+        }
+        if seen_bins < member.bin_roots.len() || seen_devs < member.dev_roots.len() {
+            return false;
+        }
+        if (member.lib_root.is_some() || !member.bin_roots.is_empty()) && !saw_test_unit {
+            return false;
+        }
+    }
+    true
 }
 
 /// Checks once across the workspace whether any `Kind::MacroModule` task failed (an unexpanded
@@ -1139,7 +1181,7 @@ enum MemberUnitKind {
 /// standing-layout edits), loads `BMD1` from `store` with zero manifest I/O.
 /// Returns `Ok(true)` if semantic evaluation ran, or `Ok(false)` if `MemberDeps` was unavailable.
 #[expect(clippy::too_many_arguments, reason = "check-end semantic analysis: each argument one engine stage input")]
-pub(crate) fn collect(
+pub(crate) fn collect<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     store: &mut dyn crate::store::Store<'_>,
@@ -1149,8 +1191,10 @@ pub(crate) fn collect(
     records: &crate::engine_check::RecordKeys<'_>,
     outlined: &[Outlined<'_>],
     skipped_roots: &[&str],
+    scoped: Option<&crate::engine_check::ScopedUnits>,
     eager_bodies: Option<&crate::engine_check::ScopedUnits>,
-    lines: &mut Lines<'_>,
+    last_lines: Option<&crate::engine_lines::Last<'a, '_>>,
+    lines: &mut Lines<'a>,
     kept_keys: &mut blaze_engine::SVec<'_, Key>,
     frame: &Frame,
 ) -> Result<bool, CliError> {
@@ -1239,6 +1283,17 @@ pub(crate) fn collect(
         if let Some(dirty) = &dirty_members
             && !dirty.contains(&member_idx)
         {
+            // Preserve standing `unused-dependency` findings for untouched members when
+            // `leaf_only_incremental` skips re-evaluating them (`lines_of` stripped them from
+            // standing `Kind::Units` blocks before calling `collect`).
+            if scoped.is_none()
+                && let Some(last) = last_lines
+                && let Some(block) = last.block(member.manifest_name)
+            {
+                lines
+                    .keep_split_rule(member.manifest_name, block, is_unused_dep_rule, true)
+                    .map_err(crate::engine_check::EngineCheckError::Lines)?;
+            }
             continue;
         }
         if member.deps.is_empty() {
@@ -1284,7 +1339,7 @@ pub(crate) fn collect(
             }
         }
 
-        if !member_checked_completely(member_idx, members, names, finished, outlined, skipped_roots, eager_bodies) {
+        if !member_checked_completely(member_idx, members, names, finished, outlined, skipped_roots, scoped, eager_bodies) {
             continue;
         }
 
