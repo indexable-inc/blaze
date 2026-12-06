@@ -730,6 +730,9 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .path-on { color: #ffd676; }
 .path-on .path-cur { opacity: 1; }
 .path:focus-visible { outline-offset: -3px; }
+/* A section the menu or the rail glided to holds the focus (client/home.ts `glideTo`) so Tab goes on from it; a ring
+   round a whole section says nothing. */
+[data-glided]:focus { outline: none; }
 @keyframes nudge {
   0%, 100% { translate: 0 0; }
   50% { translate: 3px 0; }
