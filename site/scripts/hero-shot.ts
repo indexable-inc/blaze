@@ -20,6 +20,7 @@
  * --follow fox|robot centres --zoom's look on that one at each frame's own second (`--zoom 0,0,8 --follow fox`): a
  * contact sheet of a walk stays on the walker. --at x,y,z centres it on a point of the world instead (metres; the
  * pad's top is y 0.1), e.g. `--at -1.7,0.1,0.15 --zoom 0,0,5` is the water before the firebox door.
+ * --beside <git rev> makes each still twice, at that commit and as the tree is now, joined side by side into --out.
  * --rev <git rev> renders the client as it is at that commit (`--rev HEAD`: the before of an uncommitted change, or
  * past another lane's half-written files); --src <dir> renders <dir>/client instead.
  * --mirror draws the water's mirror image in a --phone still too (the phone's live scene has none).
@@ -61,6 +62,32 @@ function arg(name: string): string | undefined {
 	return i >= 0 ? process.argv[i + 1] : undefined;
 }
 const has = (name: string) => process.argv.includes(`--${name}`);
+
+// --beside <git rev>: each still twice, as at that commit (left) and as the tree is now (right), joined into --out's
+// name (f-00.png ... with --times): a before|after of a change in one call. The two halves are kept beside it as
+// <out>.before* and <out>.after*.
+const beside = arg('beside');
+if (beside) {
+	const out = arg('out');
+	if (!out || has('burst') || has('sheet')) throw new Error('--beside needs --out, and makes stills only (no --burst, no --sheet)');
+	const at = path.resolve(out);
+	const ext = path.extname(at);
+	const stem = at.slice(0, -ext.length);
+	const rest = process.argv.slice(2).filter((_, i, a) => a[i] !== '--beside' && a[i - 1] !== '--beside' && a[i] !== '--out' && a[i - 1] !== '--out');
+	for (const [half, more] of [['before', ['--rev', beside]], ['after', []]] as const) {
+		const p = Bun.spawn(['bun', import.meta.filename, ...rest, ...more, '--out', `${stem}.${half}${ext}`], { stdout: 'inherit', stderr: 'inherit' });
+		if ((await p.exited) !== 0) throw new Error(`hero-shot --beside: the ${half} half failed`);
+	}
+	const dir = path.dirname(at);
+	const base = path.basename(stem);
+	for (const f of (await Array.fromAsync(new Bun.Glob(`${base}.before*${ext}`).scan(dir))).sort()) {
+		const tail = f.slice(`${base}.before`.length);
+		const p = Bun.spawn(['magick', path.join(dir, f), path.join(dir, `${base}.after${tail}`), '+append', '+repage', path.join(dir, `${base}${tail}`)], { stderr: 'pipe' });
+		if ((await p.exited) !== 0) throw new Error(`magick: ${await new Response(p.stderr).text()}`);
+		console.log(JSON.stringify({ beside: path.join(dir, `${base}${tail}`) }));
+	}
+	process.exit(0);
+}
 
 type Shot = { out: string; phone: boolean; time: number; width: number; height: number; zoom?: [number, number, number]; quality: number; weather?: string };
 

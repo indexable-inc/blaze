@@ -271,7 +271,7 @@ export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float3
 	const out: number[] = [];
 	const card = (p: V3, size: number, kind: number, phase: number, lit: number, w: number, col: V3, strength = 1) => out.push(p[0], p[1], p[2], size, kind, phase, lit, w, col[0], col[1], col[2], strength);
 	// Embers through the grate, sparks out of the stack: the fire's sparks leave only by an opening there is. (The
-	// fire behind the door's glass is the glass's own: the shader paints it there, shaders.wgsl.ts `flameAt`, and
+	// fire behind the door's glass is the glass's own: the shader paints it there, shaders.wgsl.ts `fireBox`, and
 	// nothing of the fire is drawn in front of that glass: hero-air-check.)
 	const [fx, , fz] = PLACES.door;
 	// Leaves a gust tears off the crowns as its front goes through.
