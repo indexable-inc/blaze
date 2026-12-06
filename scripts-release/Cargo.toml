@@ -1,6 +1,6 @@
 [package]
 name = "scripts-release"
-description = "Release-only repository scripts (`toolchain_cut`, `library_archive`), split out of `scripts/` so gate checks do not build the fetch/manifest/unit-graph/toolchain closure"
+description = "Release-only repository scripts (`toolchain_cut`, `library_archive`, `isa_floor`), split out of `scripts/` so gate checks do not build the fetch/manifest/unit-graph/toolchain closure"
 publish = false
 
 version.workspace = true

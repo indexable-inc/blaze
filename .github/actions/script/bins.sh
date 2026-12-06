@@ -24,7 +24,7 @@ case "$job" in
     ;;
   release)
     pkg="scripts-release"
-    bins=$(printf '%s\n' library_archive toolchain_cut)
+    bins=$(printf '%s\n' isa_floor library_archive toolchain_cut)
     ;;
   scripts)
     pkg="scripts"
