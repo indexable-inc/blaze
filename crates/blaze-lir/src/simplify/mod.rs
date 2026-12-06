@@ -14,6 +14,7 @@ use core::fmt;
 
 use crate::{BuildError, VerifyError};
 
+pub mod aegraph;
 pub mod alias;
 pub mod amac;
 pub mod bce;
@@ -24,11 +25,11 @@ pub mod coldsplit;
 pub mod coro_opt;
 pub(crate) mod dce;
 pub mod devirt;
-pub mod egraph;
 pub mod escape;
 pub mod gemm;
 pub mod ifconv;
 pub mod jump_thread;
+pub mod licm;
 pub mod loopnest;
 pub mod mach_egraph;
 pub mod memopt;
@@ -36,13 +37,13 @@ pub mod memssa;
 pub mod modulo_sched;
 pub mod prefetch;
 mod prop;
+pub mod reg_budget;
 pub mod rvsdg;
 pub mod sched;
 pub mod semproof;
 pub mod simd_idioms;
 pub mod slp;
 pub mod soa;
-pub mod speculate;
 pub mod sroa;
 mod stage;
 pub mod stream_fusion;
@@ -55,6 +56,7 @@ pub mod validate;
 pub mod value_info;
 pub mod vectorize;
 
+pub use aegraph::{AegraphOpts, AegraphOutput, AegraphStats, EClassId, aegraph_optimize};
 pub use alias::{
     BaseObj, LoopExtent, LoopMemAccess, SlabPtr, base_obj_of, decompose_slab_ptr,
     may_alias_base_objs, provably_noalias_bases, provably_noalias_bases_with_escape,
@@ -67,24 +69,13 @@ pub use cert_validate::{
     BvTranslationCert, BvTranslationVerdict, CertLowerError, CertValidateOpts, LirCertOutcome,
     LirProofCert, certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
 };
-pub use certified_opt::{
-    CertifiedOptResult, CertifiedOptVerdict, RewriteRuleReport, optimize_and_certify,
-    verify_optimizer_rewrite_suite,
-};
+pub use certified_opt::{RewriteRuleReport, verify_optimizer_rewrite_suite};
 pub use coldsplit::{ColdSplitOutput, ColdSplitStats, RpoOrderOutput, partition_cold_blocks, reorder_blocks_rpo};
 pub use coro_opt::{
-    CoroFramePlan, CoroFrameSlot, CoroFrameStats, CoroFuseOutput, CoroFuseStats, fuse_nested_coroutines,
-    pack_coroutine_frame_colored,
+    CoroFramePlan, CoroFrameSlot, CoroFrameStats, pack_coroutine_frame_colored,
 };
 pub use dce::{coalesce_cfg, dead, dead_strip_assumes};
 pub use devirt::{DevirtOutput, DevirtStats, IndirectTarget, speculative_devirt};
-pub use egraph::{
-    AegraphOutput, AegraphStats, LoopSummary, OpportunisticInlineSite, RegBudget, OptFeedbackOutput, SsaRegPlan,
-    aegraph_optimize, hoist_loop_invariants, materialize_strength_reduction, plan_opportunistic_inlining,
-    plan_ssa_regalloc,
-};
-#[cfg(test)]
-pub(crate) use egraph::opt_optimize_fixpoint;
 pub use escape::{AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape};
 pub use gemm::{
     GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
@@ -92,6 +83,7 @@ pub use gemm::{
 };
 pub use ifconv::{IfConvOutput, IfConvStats, if_convert};
 pub use jump_thread::thread_jumps;
+pub use licm::hoist_loop_invariants;
 pub use loopnest::{LoopNestOutput, LoopNestStats, fuse_adjacent_loops, interchange_and_tile_loops};
 pub use mach_egraph::{
     AppleM5PortModel, CacheDecodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
@@ -100,7 +92,7 @@ pub use mach_egraph::{
 pub use memopt::{MemOptOutput, MemOptStats, optimize_memory};
 pub use memssa::{
     AliasAnalysis, MemLoc, MemNodeKind, MemSsaGraph, MemSsaOutput, MemSsaStats, MemVersion,
-    SlotEscape, compact_dead_slots, optimize_memssa,
+    SlotEscape, optimize_memssa,
 };
 pub use modulo_sched::{ModuloSchedOpts, ModuloSchedOutput, ModuloSchedStats, NotPipelined, swing_modulo_schedule};
 pub use prefetch::{
@@ -108,12 +100,15 @@ pub use prefetch::{
     insert_software_prefetch,
 };
 pub use prop::{Plant, propagate, propagate_planted};
-pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions, estimate_function_cost};
+pub use reg_budget::{
+    OpportunisticInlineSite, RegBudget, SsaRegPlan, op_latency_cycles, plan_opportunistic_inlining,
+    plan_ssa_regalloc,
+};
+pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions};
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
 pub use semproof::{
-    CertifiedParamProof, CertifiedSemProofOutput, ParamProof, SemProofOutput, SemProofStats,
-    apply_certified_semantic_proofs, apply_semantic_proofs, apply_semantic_proofs_auto,
-    extract_param_proofs_from_view,
+    CertifiedParamProof, ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs,
+    apply_semantic_proofs_auto, extract_param_proofs_from_view,
 };
 pub use simd_idioms::{
     A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC, A64_CRC32CX_INTRINSIC, A64_CRC32X_INTRINSIC, NEON_SDOT_INTRINSIC,
@@ -122,13 +117,7 @@ pub use simd_idioms::{
     lower_crc32_table_loops, lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks,
 };
 pub use slp::{MemchrOutput, MemchrStats, SlpOutput, SlpStats, slp_vectorize, vectorize_memchr_loops};
-pub use soa::{
-    SoaAnalysis, SoaOutput, SoaStats, StructField, analyze_aos_loop, rewrite_aos_to_soa,
-    rewrite_local_aos_to_soa,
-};
-pub use speculate::{
-    SpeculateOutput, SpeculateStats, ValueSpecHint, guard_alias_for_simd, specialize_guarded_value,
-};
+pub use soa::{SoaOutput, SoaStats, rewrite_local_aos_to_soa};
 pub use sroa::scalar_replace;
 pub use stage::{simplify, simplify_linear};
 pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};

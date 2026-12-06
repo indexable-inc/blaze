@@ -17,7 +17,7 @@ use blaze_lir::{
 };
 use blaze_own::{AVec, Alloc};
 use blaze_tier::{
-    ARM64, Arch, Emitted, Machine, Names, Os, Outside, RoutinePlaces, Table, Tier, TierName, optimizing_tier,
+    Arch, Emitted, Machine, Names, Os, Outside, RoutinePlaces, Tier,
     record::{encode, place, read, seal},
 };
 
@@ -84,22 +84,6 @@ fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     .expect("W^X exec mapping must succeed");
     done.expect("place must succeed");
     (exec, code_bytes)
-}
-
-#[test]
-fn aarch64_routes_optimizing_tier_to_opt_by_default() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
-    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
-    b.set_signature(sig);
-    let entry = b.create_block(BlockKind::Normal);
-    b.begin(entry);
-    let x = b.param(Ty::I64);
-    b.ret(&[x]);
-    let f = b.finish_checked().unwrap();
-
-    assert_eq!(optimizing_tier(f.view(), MAC_ARM64), TierName::Optimizer);
-    let x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
-    assert_eq!(optimizing_tier(f.view(), x64), TierName::Optimizer);
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

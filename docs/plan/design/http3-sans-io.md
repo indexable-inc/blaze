@@ -27,7 +27,7 @@ Built, not wired: `bstd::quic` (which re-exports the core) has no user, and blaz
 - **quinn-proto is the QUIC core.** It is sans-IO: `Endpoint::handle` takes a
   datagram, `Connection::poll_transmit` hands one back, `poll_timeout` is a deadline, and TLS is
   rustls's (`crypto::rustls`, on ring). It is vendored without `tracing`
-  (`vendor/quinn-proto`, `tools/vendor/sync.py`).
+  (`vendor/quinn-proto`).
 - **An HTTP/3 + WebTransport core in blaze-http** (`blaze_http::h3`), on top of quinn-proto:
   - QPACK with the static table only. Both sides advertise `SETTINGS_QPACK_MAX_TABLE_CAPACITY
     = 0` and `SETTINGS_QPACK_BLOCKED_STREAMS = 0`, so no peer may reference a dynamic table. A
@@ -50,7 +50,7 @@ Built, not wired: `bstd::quic` (which re-exports the core) has no user, and blaz
   the simulation. On top of it sits a small async surface (sessions, streams, datagrams) that
   the explorer used, as `Handle::ask -> Answer` is for HTTP/1.
 - **No quinn, quinn-udp, wtransport or wtransport-proto in the graph.** `vendor/quinn-proto` is
-  the one copy, kept by `tools/vendor/sync.py` (with `ra-ap-rustc_pattern_analysis`).
+  the one vendored copy (alongside `ra-ap-rustc_pattern_analysis`).
 
 ### The losing alternatives
 

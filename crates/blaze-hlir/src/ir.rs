@@ -92,7 +92,7 @@ impl RangeU32 {
 }
 
 /// Dense typed handle to a value port in [`HlirModule`]'s value SoA table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct ValId(pub u32);
 
@@ -104,7 +104,7 @@ impl ValId {
 }
 
 /// Dense typed handle to an RVSDG node in [`HlirModule`]'s node SoA table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct NodeId(pub u32);
 
@@ -116,7 +116,7 @@ impl NodeId {
 }
 
 /// Dense typed handle to an RVSDG region in [`HlirModule`]'s region SoA table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct RegionId(pub u32);
 
@@ -128,7 +128,7 @@ impl RegionId {
 }
 
 /// Dense typed handle to a compile-time erased linear async event token in [`EventArray`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct EventId(pub u32);
 
@@ -266,7 +266,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EventArray<'i
 }
 
 /// Scalar element types shared across CPU LIR and structured GPU targets.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ScalarTy {
     Bool = 0,

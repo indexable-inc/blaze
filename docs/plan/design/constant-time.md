@@ -1,7 +1,8 @@
 ---
 status: plan
 phase: partial
-built: [crates/blaze-lint/src/marks.rs, crates/blaze-lint/src/engine.rs, crates/blaze-lir/src/const_time.rs, crates/blaze-emit/src/enc.rs]
+built: [crates/blaze-lint/src/marks.rs, crates/blaze-lint/src/engine.rs, crates/blaze-emit/src/enc.rs]
+unbuilt: [crates/blaze-lir/src/const_time.rs]
 summary: "First-class PL constant-time verification stack across blaze-lint, blaze-lir, and blaze-emit: two-level information-flow control (Secret<T>/Choice + #[blaze::constant_time]), constant-time-preserving compilation (CT-PC) that prevents branch reintroduction, and ARMv8.4 FEAT_DIT hardware timing enforcement on Apple Silicon and ARM64 servers."
 date: 2026-12-03
 ---
@@ -9,7 +10,8 @@ date: 2026-12-03
 
 ## Where it stands
 
-Built: `#![blaze::constant_time]` / `#[blaze::constant_time]` scope tracking and `blaze::constant_time` division lint (`crates/blaze-lint/src/marks.rs`, `crates/blaze-lint/src/engine.rs`), SSA constant-time information-flow verifier (`crates/blaze-lir/src/const_time.rs`), and AArch64 `FEAT_DIT` (`msr DIT, #1` / `msr DIT, #0`) instruction encoders (`crates/blaze-emit/src/enc.rs`). Planned: `bstd::Secret<T>` / `Choice` surface types and CT-PC optimizer preservation flags.
+- Built: `#![blaze::constant_time]` / `#[blaze::constant_time]` scope tracking and `blaze::constant_time` division lint (`crates/blaze-lint/src/marks.rs`, `crates/blaze-lint/src/engine.rs`), and AArch64 `FEAT_DIT` (`msr DIT, #1` / `msr DIT, #0`) instruction encoders (`crates/blaze-emit/src/enc.rs`).
+- Not built: `bstd::Secret<T>` / `Choice` surface types, SSA constant-time information-flow verifier (`crates/blaze-lir/src/const_time.rs`, deferred until `FnAttrs::CONSTANT_TIME` is wired end-to-end), and CT-PC optimizer preservation flags.
 
 Cryptographic code in mainstream Rust relies on fragile conventions (`subtle`, `black_box` barriers) that LLVM is legally allowed to undo during optimization: turning branchless `select` masks back into conditional branches, folding Barrett reductions into variable-latency `udiv`, or spilling secret masks into table lookups. Because blaze owns the entire stack—surface linter (`crates/blaze-lint`), low-level SSA IR (`crates/blaze-lir`), and native codegen (`crates/blaze-emit`)—constant-time execution is enforced as a first-class compiler property rather than a best-effort library idiom.
 

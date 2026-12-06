@@ -212,7 +212,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SpirvModule<'
 }
 
 /// Summary statistics returned by [`validate_spirv`] on a valid SPIR-V 1.6 binary.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpirvStats {
     pub word_count: usize,
     pub function_count: usize,
@@ -222,7 +222,7 @@ pub struct SpirvStats {
 }
 
 /// Typed validation error reported by [`validate_spirv`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpirvValidationError {
     TooShort { words: usize },
     BadMagic { got: u32 },
@@ -276,6 +276,13 @@ impl SpirvValidationError {
             }
             Self::DominanceViolation { .. } => "SPIR-V 1.6 validation failed: dominance violation",
         }
+    }
+}
+
+impl core::fmt::Display for SpirvValidationError {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
     }
 }
 

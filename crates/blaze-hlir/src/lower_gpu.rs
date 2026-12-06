@@ -120,7 +120,7 @@ impl Default for GpuEmitOpts<'_> {
 }
 
 /// Typed error returned by [`emit_msl`] and [`emit_wgsl`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LowerGpuError {
     /// Function index is out of bounds.
     InvalidFuncIndex { index: usize, count: usize },
@@ -147,6 +147,13 @@ impl LowerGpuError {
             Self::UnsupportedType { .. } => "HLIR->GPU: scalar type is unsupported on target",
             Self::UnsupportedMslCoopChain { what } => what,
         }
+    }
+}
+
+impl core::fmt::Display for LowerGpuError {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
     }
 }
 
