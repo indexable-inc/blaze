@@ -42,6 +42,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { exclusiveProcess, heavy, treeLock } from "./heavy";
 
 const SITE = join(import.meta.dir, "..");
 const REPO = join(SITE, "..");
@@ -203,6 +204,9 @@ const subject = (
   await run(["git", "log", "-1", "--format=%s", commit], REPO)
 ).trim();
 say(`shipping ${commit} "${subject}"`);
+// The preview checkout's one writer for the whole run (another ship, or a lane's pictures --render there, waits); the
+// heavy steps below each take one of the Mac's heavy slots too: scripts/heavy.ts.
+await exclusiveProcess(treeLock(PREVIEW), `site-ship ${commit}`);
 
 // 1. The commit's site/, and only it.
 const scratch = await mkdtemp(join(tmpdir(), "site-ship-"));
@@ -341,13 +345,15 @@ try {
   let now = "(not deployed by this run)";
   if (has("pictures-only")) say(`pictures-only: ${commit} is the commit to ship`);
   else if (!has("land-only")) {
-    for (const script of ["build", "check", "check:wgsl", "check:hero"]) {
-      await run(["bun", "run", script], PREVIEW, 600_000);
-      say(`${script} passes`);
-    }
-    await run(["bun", "scripts/versions-check.ts"], PREVIEW, 60_000);
-    await run(["bun", "scripts/preview-check.ts"], PREVIEW, 300_000);
-    say("preview-check passes");
+    await heavy(`site-ship ${commit}: build and checks`, async () => {
+      for (const script of ["build", "check", "check:wgsl", "check:hero"]) {
+        await run(["bun", "run", script], PREVIEW, 600_000);
+        say(`${script} passes`);
+      }
+      await run(["bun", "scripts/versions-check.ts"], PREVIEW, 60_000);
+      await run(["bun", "scripts/preview-check.ts"], PREVIEW, 300_000);
+      say("preview-check passes");
+    });
 
     // 4. Deploy, check live, roll back on failure.
     const before = await liveVersion();

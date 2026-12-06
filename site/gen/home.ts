@@ -607,11 +607,14 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
  * at the end of the head (`modulepreload`), so it loads while the page does rather than after home.js has run.
  * scripts/hero-startup-check.ts measures both and fails without them.
  */
-function stillFirst(href: (p: string) => string): string {
+function stillFirst(opening: (p: string) => string): string {
 	const phone = '(max-width: 700px)';
-	return `<link rel="preload" href="${esc(href('/brand/first-fire-phone.webp'))}" as="image" type="image/webp" media="${phone}" fetchpriority="high" />
-<link rel="preload" href="${esc(href('/brand/first-fire.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />`;
+	return `<link rel="preload" href="${esc(opening('/brand/first-fire-phone.webp'))}" as="image" type="image/webp" media="${phone}" fetchpriority="high" />
+<link rel="preload" href="${esc(opening('/brand/first-fire.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />
+<link rel="preload" href="${esc(opening(OPENING_STATE))}" as="fetch" crossorigin />`;
 }
+/** The record of the opening's simulation (scripts/pictures.ts `first-fire-state`): the scene restores it instead of walking the story to the still's moment. */
+const OPENING_STATE = '/brand/first-fire.sim';
 
 /** What both pages' heads share after their titles: the faces to fetch early (the pixel face sets the logo; `title` adds the home title's face) and the sheet. */
 function headAssets(href: (p: string) => string, title: boolean): string {
@@ -626,8 +629,13 @@ function headAssets(href: (p: string) => string, title: boolean): string {
 <link rel="stylesheet" href="${esc(href('/blaze-home.css'))}" />`;
 }
 
-export function renderHomeHtml(repoRoot: string, base: string, origin: string, film: FilmScript): string {
+/**
+ * The home page. `immutable(p)` names the file at site path `p` by its bytes (gen/build.ts): the opening's files
+ * (the stills, the scene's script, its record, the page's script) are asked for so, and a later visit has them all.
+ */
+export function renderHomeHtml(repoRoot: string, base: string, origin: string, film: FilmScript, immutable: (p: string) => string): string {
 	const href = (p: string) => (p.startsWith('/') && !p.startsWith('//') ? `${base}${p}` : p);
+	const opening = (p: string) => href(immutable(p));
 
 	const ycSvg = loadAssetSvg(repoRoot, 'yc.svg');
 	const signatureSvg = loadAssetSvg(repoRoot, 'signature.svg');
@@ -855,10 +863,10 @@ ${canonical}<meta property="og:type" content="video.other" />
 <meta name="twitter:title" content="${esc(pageTitle)}" />
 <meta name="twitter:description" content="${esc(description)}" />
 <meta name="twitter:image" content="${esc(ogImage)}" />
-${stillFirst(href)}
+${stillFirst(opening)}
 ${headAssets(href, true)}
-<script type="module" src="${esc(href('/js/home.js'))}"></script>
-<link rel="modulepreload" href="${esc(href('/js/hero.js'))}" />
+<script type="module" src="${esc(opening('/js/home.js'))}"></script>
+<link rel="modulepreload" href="${esc(opening('/js/hero.js'))}" />
 </head>
 <body class="home">
 ${renderDefs()}
@@ -867,10 +875,10 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print" data-hero="${esc(href('/js/hero.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}">
+    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-hero-state="${esc(opening(OPENING_STATE))}">
       <picture class="print-still">
-        <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-phone.webp'))}" width="1200" height="1500" />
-        <img src="${esc(href('/brand/first-fire.webp'))}" width="2400" height="1350" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
+        <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone.webp'))}" width="400" height="500" />
+        <img src="${esc(opening('/brand/first-fire.webp'))}" width="1200" height="675" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
       </picture>
       <canvas class="print-live" aria-hidden="true"></canvas>
       <span class="print-shade" aria-hidden="true"></span>
@@ -953,8 +961,8 @@ ${renderDefs()}
   <section class="ending machine" id="install" aria-labelledby="install-heading">
     ${dither('dither-end', 'page')}
     <picture class="ending-still">
-      <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-night-phone.webp'))}" width="1200" height="1500" />
-      <img src="${esc(href('/brand/first-fire-night.webp'))}" width="2400" height="1350" loading="lazy" decoding="async" alt="The same clearing at night, in light rain: the furnace's fire is lit and the lamp is on." />
+      <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-night-phone.webp'))}" width="400" height="500" />
+      <img src="${esc(href('/brand/first-fire-night.webp'))}" width="1200" height="675" loading="lazy" decoding="async" alt="The same clearing at night, in light rain: the furnace's fire is lit and the lamp is on." />
     </picture>
     <span class="ending-shade" aria-hidden="true"></span>
     <div class="ending-words">

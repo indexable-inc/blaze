@@ -66,6 +66,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { PICTURES, record, snapshot, type Snap, type Still } from './pictures';
+import { heavyProcess } from './heavy';
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('hero-shot');
 
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const root = path.join(import.meta.dirname, '..');
@@ -130,15 +134,22 @@ const weather = arg('weather');
 // --brand: the stills the page ships, as scripts/pictures.ts's recipes say, recorded there with their inputs as they
 // were before the bundle (pictures.ts `record` refuses if they moved meanwhile).
 let brand: Record<string, Snap> | undefined;
+// The opening's records to write (pictures.ts `State`): story.ts `opening`, made in Chrome as the page runs it, gzipped.
+const states: { out: string; time: number }[] = [];
 if (has('brand')) {
 	if (arg('rev') || arg('src')) throw new Error('--brand renders the pictures of this tree, from this tree: no --rev or --src');
 	const named = arg('brand');
-	const all = Object.keys(PICTURES).filter((n) => PICTURES[n]!.kind === 'still');
+	const all = Object.keys(PICTURES).filter((n) => PICTURES[n]!.kind === 'still' || PICTURES[n]!.kind === 'state');
 	const names = named && !named.startsWith('--') ? named.split(',') : all;
-	for (const n of names) if (!all.includes(n)) throw new Error(`--brand: "${n}" is not a still (${all.join(', ')})`);
+	for (const n of names) if (!all.includes(n)) throw new Error(`--brand: "${n}" is not a still or the opening's record (${all.join(', ')})`);
 	brand = await snapshot(root, names);
 	for (const n of names) {
-		const r = PICTURES[n] as Still;
+		const r = PICTURES[n]!;
+		if (r.kind === 'state') {
+			states.push({ out: path.join(root, r.file), time: r.time });
+			continue;
+		}
+		if (r.kind !== 'still') continue;
 		shots.push({ out: path.join(root, r.file), phone: r.phone ?? false, time: r.time, width: r.size[0], height: r.size[1], quality: r.quality, weather: r.weather, fire: r.fire ?? false, mirror: r.mirror ?? false });
 	}
 } else if (arg('plan')) {
@@ -380,6 +391,23 @@ try {
 		const bytes = Buffer.from(data.b64, 'base64');
 		await Bun.write(s.out, bytes);
 		console.log(JSON.stringify({ file: s.out, bytes: bytes.length, size: [s.width, s.height], time: s.time, phone: s.phone, ms: Math.round(performance.now() - t0), ...(has('prints') ? { prints: data.prints } : {}), errors: errors.splice(0) }));
+	}
+	for (const s of states) {
+		const { ctx, page } = await open(320, 200, 1);
+		const t0 = performance.now();
+		const got = await page.evaluate(async (time) => {
+			const m = await import('/hero.js' as string);
+			const rec = (await m.opening()) as Uint8Array;
+			let bin = '';
+			for (let i = 0; i < rec.length; i += 0x8000) bin += String.fromCharCode(...rec.subarray(i, i + 0x8000));
+			return { b64: btoa(bin), time };
+		}, s.time);
+		await ctx.close();
+		const raw = Buffer.from(got.b64, 'base64');
+		// (Level 9 and no name or time in the header: the same record gives the same bytes.)
+		const bytes = Bun.gzipSync(raw, { level: 9 });
+		await Bun.write(s.out, bytes);
+		console.log(JSON.stringify({ file: s.out, bytes: bytes.length, raw: raw.length, time: s.time, ms: Math.round(performance.now() - t0), errors: errors.splice(0) }));
 	}
 	if (brand) await record(root, brand);
 	if (has('sheet') && shots.length > 1) {
