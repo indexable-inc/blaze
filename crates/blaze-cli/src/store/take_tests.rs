@@ -823,3 +823,22 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
         other => panic!("tampered wire segment must be refused, got {other:?}"),
     }
 }
+
+#[test]
+fn args_mention_origin_fast_path_matches_origin_flags_and_stops_at_passthrough() {
+    use super::args_mention_origin;
+    let args_of = |words: &[&str]| {
+        let mut world = SimWorld::new(91, Limits::USUAL);
+        world.args = words.iter().map(|s| String::from(*s)).collect();
+        Io::simulated(world).args().expect("args")
+    };
+    assert!(!args_mention_origin(&args_of(&["blaze"])));
+    assert!(!args_mention_origin(&args_of(&["blaze", "check", "-p", "blaze-own", "--offline", "--stats"])));
+    assert!(!args_mention_origin(&args_of(&["blaze", "run", "--", "--origin", "https://example.invalid"])));
+    assert!(!args_mention_origin(&args_of(&["blaze", "run", "--", "--origin-key=deadbeef"])));
+    assert!(!args_mention_origin(&args_of(&["blaze", "check", "--origin-other"])));
+    assert!(args_mention_origin(&args_of(&["blaze", "check", "--origin", "https://example.invalid"])));
+    assert!(args_mention_origin(&args_of(&["blaze", "check", "--origin=https://example.invalid"])));
+    assert!(args_mention_origin(&args_of(&["blaze", "check", "--origin-key", "00"])));
+    assert!(args_mention_origin(&args_of(&["blaze", "check", "--origin-key=00"])));
+}

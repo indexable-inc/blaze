@@ -598,6 +598,26 @@ impl From<TakeError> for CliError {
     }
 }
 
+/// Fast O(argc), zero-allocation pre-scan before running the full CLI flag parser in
+/// [`before_first_phase`]: skips reserving a 2 MiB scratch `Frame` (`crate::flags`) and re-parsing
+/// `BLAZE_APP` on the 99.9% of commands that pass neither `--origin` nor `--origin-key`.
+/// Stops at `--` so passthrough program arguments never trigger flag parsing.
+pub(crate) fn args_mention_origin(args: &bstd::args::Args) -> bool {
+    for arg in args.each().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--origin"
+            || arg == "--origin-key"
+            || arg.starts_with("--origin=")
+            || arg.starts_with("--origin-key=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The engine's one call (engine_check.rs, before the first phase): with `--origin` named, the
 /// set of this blaze's toolchain and target taken into `opened`'s store as the module says, its
 /// line on `err` when records were taken and in the profile (`phases`) always. With no
@@ -616,7 +636,10 @@ pub(crate) fn before_first_phase(
 ) -> Result<(), CliError> {
     // A command given no argument list (a test's check called directly) names no origin.
     let Some(args) = args else { return Ok(()) };
-    let flags = crate::flags(args)?;
+    if !args_mention_origin(args) {
+        return Ok(());
+    }
+    let flags = crate::flags_in(args, cx.frame())?;
     let Some(origin) = flags.origin else {
         if flags.origin_key.is_some() {
             return Err(CliError::Usage("--origin-key names the key of an --origin: name the origin too"));
@@ -3662,12 +3685,103 @@ mod pipeline_tests {
         assert!(forged_lent.get(&fail_key).expect("no fail put").is_none());
     }
 
+    struct BatchRecordingOrigin<'a> {
+        inner: FolderOrigin<'a>,
+        pack_batch_sizes: std::vec::Vec<usize>,
+    }
+
+    impl blaze_remote::read::Origin for BatchRecordingOrigin<'_> {
+        fn read(
+            &mut self,
+            object: &blaze_remote::read::Object,
+            at: u64,
+            into: &mut [u8],
+            deadline_ns: u64,
+        ) -> Result<usize, blaze_remote::read::OriginError> {
+            self.inner.read(object, at, into, deadline_ns)
+        }
+
+        fn read_batch(
+            &mut self,
+            reads: &mut [blaze_remote::read::BatchRead<'_>],
+            clock: &mut dyn FnMut() -> u64,
+            outcomes: &mut [blaze_remote::read::BatchOutcome],
+        ) {
+            let pack_reads = reads
+                .iter()
+                .filter(|r| matches!(r.object, blaze_remote::read::Object::PackIndex(_)))
+                .count();
+            if pack_reads > 0 {
+                self.pack_batch_sizes.push(pack_reads);
+            }
+            self.inner.read_batch(reads, clock, outcomes);
+        }
+    }
+
+    fn take_packs_expect_ok(
+        cx: Option<&bstd::cx::Cx>,
+        origin: &mut dyn blaze_remote::read::Origin,
+        digests: &[blaze_ids::ContentId],
+        lent: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
+        clock: &bstd::clock::Clock,
+        label: &str,
+    ) -> super::PackTaken {
+        match super::take_packs_from(
+            cx,
+            origin,
+            digests,
+            None,
+            blaze_remote::pack::PackFetchLimits::DEFAULT,
+            lent,
+            clock,
+            None,
+            None,
+            super::super::singleflight::SingleflightConfig::USUAL,
+        ) {
+            Ok(v) => v,
+            Err(e) => panic!("{label}: {e:?}"),
+        }
+    }
+
+    fn assert_lent_empty(
+        lent: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
+        public: &[(blaze_ids::ContentId, std::vec::Vec<u8>)],
+        msg: &str,
+    ) {
+        for (key, _) in public {
+            let got = match lent.get(&blaze_cas::Key(*key)) {
+                Ok(v) => v,
+                Err(e) => panic!("get: {e:?}"),
+            };
+            assert!(got.is_none(), "{msg}");
+        }
+    }
+
+    fn assert_lent_matches(
+        lent_seq: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
+        lent_par: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
+        public: &[(blaze_ids::ContentId, std::vec::Vec<u8>)],
+    ) {
+        for (key, expected) in public {
+            let got_seq = match lent_seq.get(&blaze_cas::Key(*key)) {
+                Ok(v) => v.expect("seq present"),
+                Err(e) => panic!("seq get: {e:?}"),
+            };
+            let got_par = match lent_par.get(&blaze_cas::Key(*key)) {
+                Ok(v) => v.expect("par present"),
+                Err(e) => panic!("par get: {e:?}"),
+            };
+            assert_eq!(got_par.bytes, got_seq.bytes);
+            assert_eq!(got_par.bytes, expected.as_slice());
+            assert_eq!(got_par.tag, got_seq.tag);
+        }
+    }
+
     #[test]
     fn parallel_take_packs_from_batches_pack_indices_matches_sequential_and_rejects_tamper_or_missing() {
-        use blaze_cas::Key as CasKey;
         use blaze_ids::ContentId;
         use blaze_remote::pack::PackFetchLimits;
-        use blaze_remote::read::{BatchOutcome, BatchRead, Object, Origin, OriginError, Refused, Unfetched};
+        use blaze_remote::read::{Object, OriginError, Refused, Unfetched};
         use bstd::fs::Content;
         use bstd::io::{Io, Limits, SimWorld};
 
@@ -3677,60 +3791,28 @@ mod pipeline_tests {
         use super::tests::SMALL_SEGMENTS;
         use super::{PACK_INDEX_IN_FLIGHT, TakeError, take_packs_from};
 
-        struct BatchRecordingOrigin<'a> {
-            inner: FolderOrigin<'a>,
-            pack_batch_sizes: std::vec::Vec<usize>,
-        }
-
-        impl Origin for BatchRecordingOrigin<'_> {
-            fn read(&mut self, object: &Object, at: u64, into: &mut [u8], deadline_ns: u64) -> Result<usize, OriginError> {
-                self.inner.read(object, at, into, deadline_ns)
-            }
-
-            fn read_batch(
-                &mut self,
-                reads: &mut [BatchRead<'_>],
-                clock: &mut dyn FnMut() -> u64,
-                outcomes: &mut [BatchOutcome],
-            ) {
-                let pack_reads = reads
-                    .iter()
-                    .filter(|r| matches!(r.object, Object::PackIndex(_)))
-                    .count();
-                if pack_reads > 0 {
-                    self.pack_batch_sizes.push(pack_reads);
-                }
-                self.inner.read_batch(reads, clock, outcomes);
-            }
-        }
-
         let io = Io::simulated(SimWorld::new(103, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let clock = io.need_clock().expect("clock");
         let fs = io.need_fs().expect("fs");
         let heap = blaze_own::testing::heap();
 
-        macro_rules! ok_must {
-            ($expr:expr, $msg:expr) => {
-                match $expr {
-                    Ok(v) => v,
-                    Err(e) => panic!("{}: {:?}", $msg, e),
-                }
-            };
-        }
-
         let records = planted(0..N, 4);
-        let (_a, lent_a) = plant(&io, &cx, "/a", &records, false);
         let root = fs.root().make_dir_synced(&cx, &path("o-packs")).expect("origin root");
-        let mut walked = std::vec::Vec::new_in(*lent_a.alloc());
-        ok_must!(published::walk_toolchain(&lent_a, TOOLCHAIN, &mut walked), "walk_toolchain");
         let hex = TOOLCHAIN.hex();
         let set = set_name(&hex);
-        let dir = ok_must!(folder::set_dir(&cx, &root, &set), "set dir");
-
-        let closure0 = ContentId::of("parallel pack test", &[0u8]);
-        let (plan, pack0) = ok_must!(
-            folder::plan_with_pack(
+        let dir = match folder::set_dir(&cx, &root, &set) {
+            Ok(v) => v,
+            Err(e) => panic!("set dir: {e:?}"),
+        };
+        let (plan, pack0) = {
+            let (_a, lent_a) = plant(&io, &cx, "/a", &records, false);
+            let mut walked = std::vec::Vec::new_in(*lent_a.alloc());
+            if let Err(e) = published::walk_toolchain(&lent_a, TOOLCHAIN, &mut walked) {
+                panic!("walk_toolchain: {e:?}");
+            }
+            let closure0 = ContentId::of("parallel pack test", &[0u8]);
+            match folder::plan_with_pack(
                 &cx,
                 &dir,
                 &set,
@@ -3739,10 +3821,14 @@ mod pipeline_tests {
                 SMALL_SEGMENTS,
                 closure0,
                 heap.alloc(),
-            ),
-            "plan_with_pack"
-        );
-        ok_must!(folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX), "write plan");
+            ) {
+                Ok(v) => v,
+                Err(e) => panic!("plan_with_pack: {e:?}"),
+            }
+        };
+        if let Err(e) = folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX) {
+            panic!("write plan: {e:?}");
+        }
 
         // Emit 20 distinct BZPK v1 pack indices over the sealed segments (16 in batch 0 + 4 in batch 1).
         let total_packs = PACK_INDEX_IN_FLIGHT + 4;
@@ -3758,7 +3844,10 @@ mod pipeline_tests {
         for idx in 1..total_packs {
             let tag_bytes = u64::try_from(idx).unwrap_or(0).to_le_bytes();
             let closure = ContentId::of("parallel pack test", &tag_bytes);
-            let sealed = ok_must!(folder::seal_pack_index(closure, &plan, heap.alloc()), "seal pack");
+            let sealed = match folder::seal_pack_index(closure, &plan, heap.alloc()) {
+                Ok(v) => v,
+                Err(e) => panic!("seal pack: {e:?}"),
+            };
             let Object::PackIndex(id) = sealed.object else {
                 panic!("expected PackIndex object");
             };
@@ -3769,124 +3858,235 @@ mod pipeline_tests {
             pack_objects.push((sealed.object, sealed.bytes.to_vec()));
         }
 
-        // 1. Sequential baseline (1 pack at a time, cx = None).
-        let (_h_seq, lent_seq) = developer_home(&io, &cx, "/dev-seq", 401);
-        let seq = ok_must!(
-            take_packs_from(
+        // 1. Sequential baseline (1 pack at a time, cx = None) vs parallel batched fetch across 20 packs.
+        {
+            let (_h_seq, lent_seq) = developer_home(&io, &cx, "/dev-seq", 401);
+            let seq = take_packs_expect_ok(
                 None,
                 &mut FolderOrigin { cx: &cx, folder: &dir },
                 &[pack0],
-                None,
-                PackFetchLimits::DEFAULT,
                 &lent_seq,
                 &clock,
-                None,
-                None,
-                SingleflightConfig::USUAL,
-            ),
-            "sequential baseline pack fetch"
-        );
-
-        // 2. Parallel batched fetch across all 20 packs with batch-size recording.
-        let (_h_par, lent_par) = developer_home(&io, &cx, "/dev-par", 402);
-        let mut recorder = BatchRecordingOrigin {
-            inner: FolderOrigin { cx: &cx, folder: &dir },
-            pack_batch_sizes: std::vec::Vec::new(),
-        };
-        let par_taken = ok_must!(
-            take_packs_from(
+                "sequential baseline pack fetch",
+            );
+            let (_h_par, lent_par) = developer_home(&io, &cx, "/dev-par", 402);
+            let mut recorder = BatchRecordingOrigin {
+                inner: FolderOrigin { cx: &cx, folder: &dir },
+                pack_batch_sizes: std::vec::Vec::new(),
+            };
+            let par_taken = take_packs_expect_ok(
                 Some(&cx),
                 &mut recorder,
                 &pack_digests,
+                &lent_par,
+                &clock,
+                "parallel batched pack fetch",
+            );
+            assert_eq!(
+                recorder.pack_batch_sizes.as_slice(),
+                &[PACK_INDEX_IN_FLIGHT, 4],
+                "pack indices must be fetched in bounded parallel batches of {PACK_INDEX_IN_FLIGHT} + 4 instead of serially"
+            );
+            assert_eq!(par_taken.records, seq.records);
+            assert_eq!(par_taken.bytes, seq.bytes);
+            assert_eq!(par_taken.plan.unique_segments, seq.plan.unique_segments);
+            assert_eq!(par_taken.plan.unique_records, seq.plan.unique_records);
+            assert_lent_matches(&lent_seq, &lent_par, &records.public);
+        }
+
+        // 3. Tamper control: corrupt 1 byte of pack #17 (middle of batch 2) -> Refused::Digest, 0 puts.
+        {
+            let (tamper_obj, tamper_orig) = &pack_objects[PACK_INDEX_IN_FLIGHT + 1];
+            let mut bad_bytes = tamper_orig.clone();
+            let last = bad_bytes.len().saturating_sub(1);
+            bad_bytes[last] ^= 0x80;
+            let tamper_name = tamper_obj.name();
+            dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(&bad_bytes))
+                .expect("write tampered pack");
+            let (_h_bad, lent_bad) = developer_home(&io, &cx, "/dev-bad", 403);
+            let tampered = take_packs_from(
+                Some(&cx),
+                &mut FolderOrigin { cx: &cx, folder: &dir },
+                &pack_digests,
                 None,
                 PackFetchLimits::DEFAULT,
-                &lent_par,
+                &lent_bad,
                 &clock,
                 None,
                 None,
                 SingleflightConfig::USUAL,
-            ),
-            "parallel batched pack fetch"
-        );
-
-        assert_eq!(
-            recorder.pack_batch_sizes.as_slice(),
-            &[PACK_INDEX_IN_FLIGHT, 4],
-            "pack indices must be fetched in bounded parallel batches of {PACK_INDEX_IN_FLIGHT} + 4 instead of serially"
-        );
-        assert_eq!(par_taken.records, seq.records);
-        assert_eq!(par_taken.bytes, seq.bytes);
-        assert_eq!(par_taken.plan.unique_segments, seq.plan.unique_segments);
-        assert_eq!(par_taken.plan.unique_records, seq.plan.unique_records);
-        for (key, expected) in &records.public {
-            let got_seq = ok_must!(lent_seq.get(&CasKey(*key)), "seq get").expect("seq present");
-            let got_par = ok_must!(lent_par.get(&CasKey(*key)), "par get").expect("par present");
-            assert_eq!(got_par.bytes, got_seq.bytes);
-            assert_eq!(got_par.bytes, expected.as_slice());
-            assert_eq!(got_par.tag, got_seq.tag);
+            );
+            match tampered {
+                Err(TakeError::Read(Unfetched::Refused(Refused::Digest { object }))) if object == *tamper_obj => {}
+                other => panic!(
+                    "tampered pack in batch 2 must fail loudly with Refused::Digest naming that pack, got {other:?}"
+                ),
+            }
+            assert_lent_empty(&lent_bad, &records.public, "tampered pack batch must put 0 records");
+            dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(tamper_orig))
+                .expect("restore pack");
         }
-
-        // 3. Tamper control: corrupt 1 byte of pack #17 (middle of batch 2) -> Refused::Digest, 0 puts.
-        let (tamper_obj, tamper_orig) = &pack_objects[PACK_INDEX_IN_FLIGHT + 1];
-        let mut bad_bytes = tamper_orig.clone();
-        let last = bad_bytes.len().saturating_sub(1);
-        bad_bytes[last] ^= 0x80;
-        let tamper_name = tamper_obj.name();
-        dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(&bad_bytes))
-            .expect("write tampered pack");
-        let (_h_bad, lent_bad) = developer_home(&io, &cx, "/dev-bad", 403);
-        let tampered = take_packs_from(
-            Some(&cx),
-            &mut FolderOrigin { cx: &cx, folder: &dir },
-            &pack_digests,
-            None,
-            PackFetchLimits::DEFAULT,
-            &lent_bad,
-            &clock,
-            None,
-            None,
-            SingleflightConfig::USUAL,
-        );
-        match tampered {
-            Err(TakeError::Read(Unfetched::Refused(Refused::Digest { object }))) if object == *tamper_obj => {}
-            other => panic!(
-                "tampered pack in batch 2 must fail loudly with Refused::Digest naming that pack, got {other:?}"
-            ),
-        }
-        for (key, _) in &records.public {
-            assert!(ok_must!(lent_bad.get(&CasKey(*key)), "get").is_none(), "tampered pack batch must put 0 records");
-        }
-        // Restore pack #17.
-        dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(tamper_orig))
-            .expect("restore pack");
 
         // 4. Missing control: omit pack #5 (middle of batch 1) -> OriginError::Missing, 0 puts.
-        let missing_id = ContentId::of("missing pack index", b"absent");
-        let mut with_missing = pack_digests.clone();
-        with_missing[5] = missing_id;
-        let (_h_miss, lent_miss) = developer_home(&io, &cx, "/dev-miss", 404);
-        let missing = take_packs_from(
-            Some(&cx),
-            &mut FolderOrigin { cx: &cx, folder: &dir },
-            &with_missing,
-            None,
-            PackFetchLimits::DEFAULT,
-            &lent_miss,
-            &clock,
-            None,
-            None,
-            SingleflightConfig::USUAL,
-        );
-        match missing {
-            Err(TakeError::Read(Unfetched::Origin { object, error: OriginError::Missing }))
-                if object == Object::PackIndex(missing_id) => {}
-            other => panic!(
-                "missing pack index must fail loudly with OriginError::Missing, got {other:?}"
-            ),
+        {
+            let missing_id = ContentId::of("missing pack index", b"absent");
+            let mut with_missing = pack_digests.clone();
+            with_missing[5] = missing_id;
+            let (_h_miss, lent_miss) = developer_home(&io, &cx, "/dev-miss", 404);
+            let missing = take_packs_from(
+                Some(&cx),
+                &mut FolderOrigin { cx: &cx, folder: &dir },
+                &with_missing,
+                None,
+                PackFetchLimits::DEFAULT,
+                &lent_miss,
+                &clock,
+                None,
+                None,
+                SingleflightConfig::USUAL,
+            );
+            match missing {
+                Err(TakeError::Read(Unfetched::Origin { object, error: OriginError::Missing }))
+                    if object == Object::PackIndex(missing_id) => {}
+                other => panic!(
+                    "missing pack index must fail loudly with OriginError::Missing, got {other:?}"
+                ),
+            }
+            assert_lent_empty(&lent_miss, &records.public, "missing pack batch must put 0 records");
         }
-        for (key, _) in &records.public {
-            assert!(ok_must!(lent_miss.get(&CasKey(*key)), "get").is_none(), "missing pack batch must put 0 records");
+    }
+
+    struct MemOverlapOrigin<'a> {
+        objects: &'a [(std::string::String, std::vec::Vec<u8>)],
+        probe: Option<&'a super::OverlapProbe>,
+        clock: &'a bstd::clock::Clock,
+        wave_batch_sizes: std::vec::Vec<usize>,
+        wave_calls: usize,
+    }
+
+    impl MemOverlapOrigin<'_> {
+        fn lookup(&self, object: &blaze_remote::read::Object) -> Result<&[u8], blaze_remote::read::OriginError> {
+            let name = object.name();
+            let wanted = name.as_str();
+            self.objects
+                .iter()
+                .find(|(n, _)| n == wanted)
+                .map(|(_, b)| b.as_slice())
+                .ok_or(blaze_remote::read::OriginError::Missing)
         }
+    }
+
+    impl blaze_remote::read::Origin for MemOverlapOrigin<'_> {
+        fn read(
+            &mut self,
+            object: &blaze_remote::read::Object,
+            at: u64,
+            into: &mut [u8],
+            _deadline_ns: u64,
+        ) -> Result<usize, blaze_remote::read::OriginError> {
+            let bytes = self.lookup(object)?;
+            let start = usize::try_from(at).unwrap_or(usize::MAX);
+            if start >= bytes.len() {
+                return Ok(0);
+            }
+            let avail = &bytes[start..];
+            let n = avail.len().min(into.len());
+            into[..n].copy_from_slice(&avail[..n]);
+            Ok(n)
+        }
+
+        fn read_batch(
+            &mut self,
+            reads: &mut [blaze_remote::read::BatchRead<'_>],
+            clock: &mut dyn FnMut() -> u64,
+            outcomes: &mut [blaze_remote::read::BatchOutcome],
+        ) {
+            use core::sync::atomic::Ordering;
+
+            let wave_idx = self.wave_calls;
+            self.wave_calls += 1;
+            self.wave_batch_sizes.push(reads.len());
+
+            // On wave 1 fetch, verify that wave 0's BLAKE3 verification is concurrently active
+            // on a worker thread, then release wave 0's verifier!
+            if wave_idx == 1
+                && let Some(probe) = self.probe
+            {
+                let deadline = super::now_ns(self.clock).saturating_add(2_000_000_000);
+                let mut spins = 0u32;
+                while probe.verify_in_flight.load(Ordering::Acquire) == 0 {
+                    spins = spins.saturating_add(1);
+                    if spins > 2_000_000 || super::now_ns(self.clock) >= deadline {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                if probe.verify_in_flight.load(Ordering::Acquire) > 0 {
+                    probe.overlap_observed.store(true, Ordering::Release);
+                }
+                probe.fetch_wave1_started.store(true, Ordering::Release);
+            }
+
+            for (req, out) in reads.iter_mut().zip(outcomes.iter_mut()) {
+                let result = self.read(&req.object, req.at, req.into, req.deadline_ns);
+                *out = blaze_remote::read::BatchOutcome { result, at_ns: clock() };
+            }
+        }
+    }
+
+    fn forge_wave1_tamper(
+        objects: &[(std::string::String, std::vec::Vec<u8>)],
+        target_val: &[u8],
+    ) -> (std::vec::Vec<(std::string::String, std::vec::Vec<u8>)>, bool) {
+        let (raw_seg_name, raw_seg_bytes) = objects
+            .iter()
+            .find(|(n, b)| n.starts_with("seg-") && super::super::published_e2e_tests::contains(b, target_val))
+            .expect("raw segment holding target record");
+        let mut wire_seg_name = std::string::String::from("segz-");
+        wire_seg_name.push_str(raw_seg_name.strip_prefix("seg-").expect("seg- prefix"));
+        let orig_wire = &objects
+            .iter()
+            .find(|(n, _)| *n == wire_seg_name)
+            .expect("wire segment")
+            .1;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let orig_desc = blaze_cas::plain::check_segment(raw_seg_bytes).expect("check original segment");
+        let entry_off = usize::try_from(orig_desc.index_at).expect("index_at");
+        let entry = blaze_cas::plain::Entry::decode(&raw_seg_bytes[entry_off..entry_off + blaze_cas::plain::ENTRY])
+            .expect("decode entry");
+        let p_start = usize::try_from(entry.at).expect("entry at");
+        let p_len = usize::try_from(entry.len).expect("entry len");
+        let mut flipped_payload = raw_seg_bytes[p_start..p_start + p_len].to_vec();
+        flipped_payload[0] ^= 0x40;
+        let mut forged_raw = std::vec::Vec::new();
+        blaze_cas::plain::seal_segment(
+            orig_desc.namespace,
+            &[(blaze_keyed::exec::RecordRef { key: entry.key, tag: entry.tag }, flipped_payload.as_slice())],
+            &mut forged_raw,
+        )
+        .expect("reseal forged segment");
+        let mut forged_wire: blaze_own::Vec<u8, super::StoreAlloc> = blaze_own::Vec::new_in(alloc);
+        blaze_remote::wire_segment::encode_wire_segment(&forged_raw, &mut forged_wire, alloc)
+            .expect("encode forged wire");
+        forged_wire.as_mut_slice()[32..64].copy_from_slice(&orig_desc.digest.0);
+
+        let exact_forged = forged_wire.len() == orig_wire.len();
+        let forged_vec = if exact_forged {
+            forged_wire.as_slice().to_vec()
+        } else {
+            let mut raw_flip = orig_wire.clone();
+            let last = raw_flip.len().saturating_sub(1);
+            raw_flip[last] ^= 0x40;
+            raw_flip
+        };
+        let mut tampered_objects = objects.to_vec();
+        for (n, b) in &mut tampered_objects {
+            if *n == wire_seg_name {
+                *b = forged_vec.clone();
+            }
+        }
+        (tampered_objects, exact_forged)
     }
 
     #[test]
@@ -3895,82 +4095,11 @@ mod pipeline_tests {
         use core::sync::atomic::Ordering;
 
         use blaze_cas::Key as CasKey;
-        use blaze_remote::read::{BatchOutcome, BatchRead, Object, Origin, OriginError};
         use bstd::io::{Io, Limits, SimWorld};
 
         use super::super::published_e2e_tests::{SEED, TOOLCHAIN, developer_home, plant, planted};
         use super::tests::{named_by_root, publish_sized, rooted, set_id};
-        use super::{How, OverlapProbe, SEGMENT_IN_FLIGHT, SegmentWhy, TakeError, TakePlant, now_ns, take_from_observed};
-
-        struct MemOverlapOrigin<'a> {
-            objects: &'a [(std::string::String, std::vec::Vec<u8>)],
-            probe: Option<&'a OverlapProbe>,
-            clock: &'a bstd::clock::Clock,
-            wave_batch_sizes: std::vec::Vec<usize>,
-            wave_calls: usize,
-        }
-
-        impl MemOverlapOrigin<'_> {
-            fn lookup(&self, object: &Object) -> Result<&[u8], OriginError> {
-                let name = object.name();
-                let wanted = name.as_str();
-                self.objects
-                    .iter()
-                    .find(|(n, _)| n == wanted)
-                    .map(|(_, b)| b.as_slice())
-                    .ok_or(OriginError::Missing)
-            }
-        }
-
-        impl Origin for MemOverlapOrigin<'_> {
-            fn read(&mut self, object: &Object, at: u64, into: &mut [u8], _deadline_ns: u64) -> Result<usize, OriginError> {
-                let bytes = self.lookup(object)?;
-                let start = usize::try_from(at).unwrap_or(usize::MAX);
-                if start >= bytes.len() {
-                    return Ok(0);
-                }
-                let avail = &bytes[start..];
-                let n = avail.len().min(into.len());
-                into[..n].copy_from_slice(&avail[..n]);
-                Ok(n)
-            }
-
-            fn read_batch(
-                &mut self,
-                reads: &mut [BatchRead<'_>],
-                clock: &mut dyn FnMut() -> u64,
-                outcomes: &mut [BatchOutcome],
-            ) {
-                let wave_idx = self.wave_calls;
-                self.wave_calls += 1;
-                self.wave_batch_sizes.push(reads.len());
-
-                // On wave 1 fetch, verify that wave 0's BLAKE3 verification is concurrently active
-                // on a worker thread, then release wave 0's verifier!
-                if wave_idx == 1
-                    && let Some(probe) = self.probe
-                {
-                    let deadline = now_ns(self.clock).saturating_add(2_000_000_000);
-                    let mut spins = 0u32;
-                    while probe.verify_in_flight.load(Ordering::Acquire) == 0 {
-                        spins = spins.saturating_add(1);
-                        if spins > 2_000_000 || now_ns(self.clock) >= deadline {
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                    if probe.verify_in_flight.load(Ordering::Acquire) > 0 {
-                        probe.overlap_observed.store(true, Ordering::Release);
-                    }
-                    probe.fetch_wave1_started.store(true, Ordering::Release);
-                }
-
-                for (req, out) in reads.iter_mut().zip(outcomes.iter_mut()) {
-                    let result = self.read(&req.object, req.at, req.into, req.deadline_ns);
-                    *out = BatchOutcome { result, at_ns: clock() };
-                }
-            }
-        }
+        use super::{How, OverlapProbe, SEGMENT_IN_FLIGHT, SegmentWhy, TakeError, TakePlant, take_from_observed};
 
         // 1. Publish a 3-wave set (40 segments = 16 + 16 + 8) in a simulated world.
         let total_records: u32 = u32::try_from(SEGMENT_IN_FLIGHT * 2 + 8).unwrap_or(40);
@@ -3990,15 +4119,6 @@ mod pipeline_tests {
         let pub_key = Signer::from_seed(&SEED).public();
         let sim_clock = sim_io.need_clock().expect("sim clock");
 
-        macro_rules! ok_must {
-            ($expr:expr, $msg:expr) => {
-                match $expr {
-                    Ok(v) => v,
-                    Err(e) => panic!("{}: {:?}", $msg, e),
-                }
-            };
-        }
-
         // 2. Sequential baseline (`cx = None`).
         let (_h_seq, lent_seq) = developer_home(&sim_io, &sim_cx, "/dev-seq", 501);
         let mut seq_origin = MemOverlapOrigin {
@@ -4008,20 +4128,20 @@ mod pipeline_tests {
             wave_batch_sizes: std::vec::Vec::new(),
             wave_calls: 0,
         };
-        let seq_taken = ok_must!(
-            take_from_observed(
-                None,
-                &mut seq_origin,
-                &[pub_key],
-                set_id(),
-                &lent_seq,
-                TOOLCHAIN,
-                &sim_clock,
-                TakePlant::NONE,
-                None,
-            ),
-            "sequential 3-wave take"
-        );
+        let seq_taken = match take_from_observed(
+            None,
+            &mut seq_origin,
+            &[pub_key],
+            set_id(),
+            &lent_seq,
+            TOOLCHAIN,
+            &sim_clock,
+            TakePlant::NONE,
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => panic!("sequential 3-wave take: {e:?}"),
+        };
         assert_eq!(seq_taken.how, How::Took);
         assert_eq!(seq_taken.records, total_records);
 
@@ -4031,6 +4151,9 @@ mod pipeline_tests {
         let native_io: Io = bstd::test::native(&temp_root).expect("native world for multi-worker pool");
         let native_clock = native_io.need_clock().expect("native clock");
         let workers = NonZeroU32::new(4).expect("four workers");
+        let target_record_idx = SEGMENT_IN_FLIGHT + 2;
+        let (target_key, target_val) = &records.public[target_record_idx];
+        let (tampered_objects, exact_forged) = forge_wave1_tamper(&objects, target_val);
 
         native_io.with_test_workers(workers, |native_cx| {
             let (_h_pipe, lent_pipe) = developer_home(&sim_io, &sim_cx, "/dev-pipe", 502);
@@ -4042,20 +4165,20 @@ mod pipeline_tests {
                 wave_batch_sizes: std::vec::Vec::new(),
                 wave_calls: 0,
             };
-            let pipe_taken = ok_must!(
-                take_from_observed(
-                    Some(native_cx),
-                    &mut pipe_origin,
-                    &[pub_key],
-                    set_id(),
-                    &lent_pipe,
-                    TOOLCHAIN,
-                    &native_clock,
-                    TakePlant::NONE,
-                    Some(&probe),
-                ),
-                "overlapped 3-wave take"
-            );
+            let pipe_taken = match take_from_observed(
+                Some(native_cx),
+                &mut pipe_origin,
+                &[pub_key],
+                set_id(),
+                &lent_pipe,
+                TOOLCHAIN,
+                &native_clock,
+                TakePlant::NONE,
+                Some(&probe),
+            ) {
+                Ok(v) => v,
+                Err(e) => panic!("overlapped 3-wave take: {e:?}"),
+            };
 
             assert!(
                 probe.overlap_observed.load(Ordering::Acquire),
@@ -4078,67 +4201,9 @@ mod pipeline_tests {
                 named_by_root(&lent_pipe, &records),
                 Ok(Some(usize::try_from(total_records).unwrap_or(40)))
             );
-            for (key, expected) in &records.public {
-                let a = ok_must!(lent_seq.get(&CasKey(*key)), "seq get").expect("seq held");
-                let b = ok_must!(lent_pipe.get(&CasKey(*key)), "pipe get").expect("pipe held");
-                assert_eq!((b.bytes, b.tag, b.namespace), (a.bytes, a.tag, a.namespace));
-                assert_eq!(b.bytes, expected.as_slice());
-            }
+            assert_lent_matches(&lent_seq, &lent_pipe, &records.public);
 
-            // 4. Multi-wave BLAKE3 tamper refusal + planted-bug control: forge a syntactically valid
-            //    BZS1 wire segment in wave 1 with a flipped payload byte and original digest header.
-            let target_record_idx = SEGMENT_IN_FLIGHT + 2;
-            let (target_key, target_val) = &records.public[target_record_idx];
-            let (raw_seg_name, raw_seg_bytes) = objects
-                .iter()
-                .find(|(n, b)| n.starts_with("seg-") && super::super::published_e2e_tests::contains(b, target_val))
-                .expect("raw segment holding target record");
-            let mut wire_seg_name = std::string::String::from("segz-");
-            wire_seg_name.push_str(raw_seg_name.strip_prefix("seg-").expect("seg- prefix"));
-            let orig_wire = &objects
-                .iter()
-                .find(|(n, _)| *n == wire_seg_name)
-                .expect("wire segment")
-                .1;
-
-            let alloc = blaze_own::testing::heap().alloc();
-            let orig_desc = blaze_cas::plain::check_segment(raw_seg_bytes).expect("check original segment");
-            let entry_off = usize::try_from(orig_desc.index_at).expect("index_at");
-            let entry = blaze_cas::plain::Entry::decode(&raw_seg_bytes[entry_off..entry_off + blaze_cas::plain::ENTRY])
-                .expect("decode entry");
-            let p_start = usize::try_from(entry.at).expect("entry at");
-            let p_len = usize::try_from(entry.len).expect("entry len");
-            let mut flipped_payload = raw_seg_bytes[p_start..p_start + p_len].to_vec();
-            flipped_payload[0] ^= 0x40;
-            let mut forged_raw = std::vec::Vec::new();
-            blaze_cas::plain::seal_segment(
-                orig_desc.namespace,
-                &[(blaze_keyed::exec::RecordRef { key: entry.key, tag: entry.tag }, flipped_payload.as_slice())],
-                &mut forged_raw,
-            )
-            .expect("reseal forged segment");
-            let mut forged_wire: blaze_own::Vec<u8, super::StoreAlloc> = blaze_own::Vec::new_in(alloc);
-            blaze_remote::wire_segment::encode_wire_segment(&forged_raw, &mut forged_wire, alloc)
-                .expect("encode forged wire");
-            forged_wire.as_mut_slice()[32..64].copy_from_slice(&orig_desc.digest.0);
-
-            let mut tampered_objects = objects.clone();
-            let forged_vec = if forged_wire.len() == orig_wire.len() {
-                forged_wire.as_slice().to_vec()
-            } else {
-                let mut raw_flip = orig_wire.clone();
-                let last = raw_flip.len().saturating_sub(1);
-                raw_flip[last] ^= 0x40;
-                raw_flip
-            };
-            let exact_forged = forged_wire.len() == orig_wire.len();
-            for (n, b) in &mut tampered_objects {
-                if *n == wire_seg_name {
-                    *b = forged_vec.clone();
-                }
-            }
-
-            // Overlapped verified pipeline MUST refuse tampered wave-1 segment, leave NO root, and NEVER
+            // 4. Overlapped verified pipeline MUST refuse tampered wave-1 segment, leave NO root, and NEVER
             // put the tampered record into the store!
             let (_h_tamp, lent_tamp) = developer_home(&sim_io, &sim_cx, "/dev-tamp", 503);
             let mut tamp_origin = MemOverlapOrigin {
@@ -4166,8 +4231,12 @@ mod pipeline_tests {
                 ),
             }
             assert!(!rooted(&lent_tamp), "refused overlapped take must leave no root");
+            let got_tamp = match lent_tamp.get(&CasKey(*target_key)) {
+                Ok(v) => v,
+                Err(e) => panic!("get: {e:?}"),
+            };
             assert!(
-                ok_must!(lent_tamp.get(&CasKey(*target_key)), "get").is_none(),
+                got_tamp.is_none(),
                 "ZERO unverified bytes from tampered segment may ever reach place.put_record"
             );
 
@@ -4182,21 +4251,24 @@ mod pipeline_tests {
                     wave_batch_sizes: std::vec::Vec::new(),
                     wave_calls: 0,
                 };
-                let _ctrl_taken = ok_must!(
-                    take_from_observed(
-                        Some(native_cx),
-                        &mut ctrl_origin,
-                        &[pub_key],
-                        set_id(),
-                        &lent_ctrl,
-                        TOOLCHAIN,
-                        &native_clock,
-                        TakePlant { unverified: true, ..TakePlant::NONE },
-                        None,
-                    ),
-                    "planted unverified control should accept forged payload"
-                );
-                let corrupted = ok_must!(lent_ctrl.get(&CasKey(*target_key)), "get").expect("present");
+                let _ctrl_taken = match take_from_observed(
+                    Some(native_cx),
+                    &mut ctrl_origin,
+                    &[pub_key],
+                    set_id(),
+                    &lent_ctrl,
+                    TOOLCHAIN,
+                    &native_clock,
+                    TakePlant { unverified: true, ..TakePlant::NONE },
+                    None,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => panic!("planted unverified control should accept forged payload: {e:?}"),
+                };
+                let corrupted = match lent_ctrl.get(&CasKey(*target_key)) {
+                    Ok(v) => v.expect("present"),
+                    Err(e) => panic!("get: {e:?}"),
+                };
                 assert_ne!(corrupted.bytes, target_val.as_slice(), "planted unverified control must contain flipped bytes");
             }
         });

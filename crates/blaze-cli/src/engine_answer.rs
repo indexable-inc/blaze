@@ -2082,7 +2082,7 @@ impl LastSaveHint<'_> {
 const BESIDE_DELTA_CAP: usize = 8;
 
 /// Batch size for local page/header puts via `PlainPlace::put_local_batch_with_crc_par`.
-const PUT_LOCAL_BATCH: usize = 512;
+const PUT_LOCAL_BATCH: usize = 2048;
 
 /// Produces encoded `Leaves` bytes for `rows`, reusing or patching `prev` in place when the leaf
 /// set did not change (avoiding O(N log N) string-keyed sorting and path re-copying on incremental
@@ -2353,80 +2353,90 @@ const PAGE_PAR_MIN: usize = 4;
 /// thread-spawn overhead on 1-line incremental edits).
 const HEADER_PAR_MIN: usize = 2;
 
-/// Recursive binary-tree work splitter (`bstd::par::cut` pattern): spawns left halves onto the
-/// pool while recursing on right halves directly into disjoint `&mut [Option<R>]` slices.
+/// Shared immutable dispatch parameters for `O(log W)` binary-tree worker launch.
 ///
-/// Why binary-tree splitting instead of spawning `worker_count` long-lived `loop { fetch_add }`
-/// tasks from `Here::Outside`: `bstd::task::idle::Idle::wake_one_bitmap` wakes at most one
-/// searcher per outside spawn burst, and a worker woken via `Woke::Itself` (`searching == false`)
-/// never calls `notify()` — so monolithic drain loops can starve 16 of 18 cores (observed on cold
-/// ripgrep: main + 1 worker ran 1,073 + 975 = 2,048 pages). Binary splitting wakes all workers in
-/// `O(log W)` hops as each worker spawns its own subtrees, balances skewed page/shard sizes via
-/// bounded leaf chunks, and writes results directly into exact output indices (Rule 25).
-/// Shared immutable dispatch parameters for bounded-depth binary-tree parallel job splitting.
-struct SplitCtx<'a, 's, I, L> {
+/// Why binary-tree worker launch instead of spawning `worker_count` tasks directly from
+/// `Here::Outside`: `bstd::task::idle::Idle::wake_one_bitmap` wakes at most one searcher per
+/// outside spawn burst, and a worker woken via `Woke::Itself` (`searching == false`) never calls
+/// `notify()` — so flat outside spawn loops can starve most cores. Splitting the *worker* count
+/// (not the job count) wakes all `W` workers in `O(log W)` hops with at most `W - 1` tasks total
+/// (<= 127 on 128 cores vs 1,023 under per-page splitting), zero inner scopes at leaves, one
+/// lazily-created reusable scratch `Frame` per worker, and dynamic `CachePadded<AtomicUsize>`
+/// work-stealing across skewed page/shard sizes (Rule 25 deterministic `0..n` output order).
+struct WorkerTreeCtx<'a, 's, W> {
     cx: &'a Cx,
     scope: &'a bstd::task::Scope<'s>,
     workers: core::num::NonZeroU32,
     span: &'static str,
-    grain: usize,
-    init: &'a I,
-    leaf: &'a L,
+    work: &'a W,
 }
 
-type SplitStep<J, R, S, E, I, L> = for<'a, 'b, 's, 'j, 'o, 'st> fn(
-    &'a SplitCtx<'b, 's, I, L>,
-    &'j [J],
-    &'o mut [Option<R>],
-    &'st mut S,
+type WorkerStep<T, E, W> = for<'a, 'b, 's, 'o> fn(
+    &'a WorkerTreeCtx<'b, 's, W>,
+    &'o mut [Option<T>],
 ) -> Result<(), E>;
 
-fn split_one_level<J, R, S, E, I, L>(
-    ctx: &SplitCtx<'_, '_, I, L>,
-    jobs: &[J],
-    out: &mut [Option<R>],
-    state: &mut S,
-    next: SplitStep<J, R, S, E, I, L>,
+fn spawn_workers_step<T, E, W>(
+    ctx: &WorkerTreeCtx<'_, '_, W>,
+    slots: &mut [Option<T>],
+    next: WorkerStep<T, E, W>,
 ) -> Result<(), E>
 where
-    J: Sync,
-    R: Send,
+    T: Send,
     E: From<bstd::task::TaskError> + Send,
-    I: Fn() -> S + Sync,
-    L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync,
+    W: Fn() -> Result<T, E> + Sync,
 {
-    if jobs.len() <= ctx.grain {
-        return (ctx.leaf)(jobs, out, state);
+    if slots.len() <= 1 {
+        if let Some(slot) = slots.first_mut() {
+            *slot = Some((ctx.work)()?);
+        }
+        return Ok(());
     }
     let cx = ctx.cx;
     let scope = ctx.scope;
     let workers = ctx.workers;
     let span = ctx.span;
-    let grain = ctx.grain;
-    let init = ctx.init;
-    let leaf = ctx.leaf;
-    let mid = jobs.len() / 2;
-    let (jobs_l, jobs_r) = jobs.split_at(mid);
-    let (out_l, out_r) = out.split_at_mut(mid);
-    let task = scope.may_overlap(
-        span,
-        SAVE_TASK_FRAME,
-        move |wcx: &Cx| -> Result<Result<(), E>, core::convert::Infallible> {
-            let inner = wcx.scope();
-            inner.narrow_workers(workers, bstd::task::Class::Foreground);
-            let sub_ctx = SplitCtx { cx: wcx, scope: &inner, workers, span, grain, init, leaf };
-            let mut sub_state = init();
-            let res = next(&sub_ctx, jobs_l, out_l, &mut sub_state);
-            drop(sub_state);
-            let join_res = inner.join(wcx).map_err(E::from);
-            Ok(match (res, join_res) {
-                (Err(error), _) => Err(error),
-                (Ok(()), Err(error)) => Err(error),
-                (Ok(()), Ok(())) => Ok(()),
-            })
-        },
-    );
-    let right_res = next(ctx, jobs_r, out_r, state);
+    let work = ctx.work;
+    let mid = slots.len() / 2;
+    let (slots_l, slots_r) = slots.split_at_mut(mid);
+    let task = if slots_l.len() == 1 {
+        // Leaf worker: run the work closure directly with zero nested `wcx.scope()` overhead.
+        scope.may_overlap(
+            span,
+            SAVE_TASK_FRAME,
+            move |_wcx: &Cx| -> Result<Result<(), E>, core::convert::Infallible> {
+                if let Some(slot) = slots_l.first_mut() {
+                    match work() {
+                        Ok(val) => {
+                            *slot = Some(val);
+                            Ok(Ok(()))
+                        }
+                        Err(error) => Ok(Err(error)),
+                    }
+                } else {
+                    Ok(Ok(()))
+                }
+            },
+        )
+    } else {
+        scope.may_overlap(
+            span,
+            SAVE_TASK_FRAME,
+            move |wcx: &Cx| -> Result<Result<(), E>, core::convert::Infallible> {
+                let inner = wcx.scope();
+                inner.narrow_workers(workers, bstd::task::Class::Foreground);
+                let sub_ctx = WorkerTreeCtx { cx: wcx, scope: &inner, workers, span, work };
+                let res = next(&sub_ctx, slots_l);
+                let join_res = inner.join(wcx).map_err(E::from);
+                Ok(match (res, join_res) {
+                    (Err(error), _) => Err(error),
+                    (Ok(()), Err(error)) => Err(error),
+                    (Ok(()), Ok(())) => Ok(()),
+                })
+            },
+        )
+    };
+    let right_res = next(ctx, slots_r);
     let left_res = match task.join(cx) {
         Ok(res) => res,
         Err(error) => Err(E::from(error)),
@@ -2435,54 +2445,26 @@ where
     right_res
 }
 
-fn split_d0<J, R, S, E, I, L>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E>
-where
-    J: Sync,
-    R: Send,
-    E: From<bstd::task::TaskError> + Send,
-    I: Fn() -> S + Sync,
-    L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync,
-{
-    (ctx.leaf)(jobs, out, state)
+fn spawn_workers_d0<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(
+    ctx: &WorkerTreeCtx<'_, '_, W>,
+    slots: &mut [Option<T>],
+) -> Result<(), E> {
+    if let Some(slot) = slots.first_mut() {
+        *slot = Some((ctx.work)()?);
+    }
+    Ok(())
 }
 
-fn split_d1<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d0) }
-fn split_d2<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d1) }
-fn split_d3<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d2) }
-fn split_d4<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d3) }
-fn split_d5<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d4) }
-fn split_d6<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d5) }
-fn split_d7<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d6) }
-fn split_d8<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d7) }
-fn split_d9<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d8) }
-fn split_d10<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d9) }
-
-#[expect(clippy::too_many_arguments, reason = "bounded-depth parallel job splitter: each argument one scheduling/slice handle")]
-fn split_jobs<J, R, F>(
-    cx: &Cx,
-    scope: &bstd::task::Scope<'_>,
-    workers: core::num::NonZeroU32,
-    span: &'static str,
-    jobs: &[J],
-    out: &mut [Option<R>],
-    grain: usize,
-    run: &F,
-) -> Result<(), bstd::task::TaskError>
-where
-    J: Sync,
-    R: Send,
-    F: Fn(&J) -> R + Sync,
-{
-    let init = || ();
-    let leaf = |jobs: &[J], out: &mut [Option<R>], (): &mut ()| -> Result<(), bstd::task::TaskError> {
-        for (job, slot) in jobs.iter().zip(out.iter_mut()) {
-            *slot = Some(run(job));
-        }
-        Ok(())
-    };
-    let ctx = SplitCtx { cx, scope, workers, span, grain, init: &init, leaf: &leaf };
-    split_d10(&ctx, jobs, out, &mut ())
-}
+fn spawn_workers_d1<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d0) }
+fn spawn_workers_d2<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d1) }
+fn spawn_workers_d3<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d2) }
+fn spawn_workers_d4<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d3) }
+fn spawn_workers_d5<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d4) }
+fn spawn_workers_d6<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d5) }
+fn spawn_workers_d7<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d6) }
+fn spawn_workers_d8<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d7) }
+fn spawn_workers_d9<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d8) }
+fn spawn_workers_d10<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d9) }
 
 /// Runs independent encoding jobs in parallel when `jobs.len() >= min_par` and more than one
 /// worker is active, returning results in exact `jobs` index order (Rule 25). Below `min_par` or
@@ -2510,19 +2492,44 @@ where
         return Ok(out);
     }
     let n = jobs.len();
-    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n);
-    let grain = (n / worker_count.saturating_mul(8)).max(1);
-    let mut slots: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        slots.push(None);
+    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n).min(1024);
+    let cursor = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
+    let per_worker_est = n.div_ceil(worker_count);
+    let work = || -> Result<blaze_own::Vec<(usize, R), SharedAlloc<'a>>, bstd::task::TaskError> {
+        let mut local = blaze_own::Vec::with_capacity_in(per_worker_est, alloc);
+        loop {
+            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let Some(job) = jobs.get(idx) else {
+                break;
+            };
+            local.push((idx, run(job)));
+        }
+        Ok(local)
+    };
+    let mut worker_slots: blaze_own::Vec<Option<blaze_own::Vec<(usize, R), SharedAlloc<'a>>>, SharedAlloc<'a>> =
+        blaze_own::Vec::with_capacity_in(worker_count, alloc);
+    for _ in 0..worker_count {
+        worker_slots.push(None);
     }
     let scope = cx.scope();
     scope.narrow_workers(workers, bstd::task::Class::Foreground);
-    let split_res = split_jobs(cx, &scope, workers, span, jobs, slots.as_mut_slice(), grain, &run);
+    let ctx = WorkerTreeCtx { cx, scope: &scope, workers, span, work: &work };
+    let launch_res = spawn_workers_d10(&ctx, worker_slots.as_mut_slice());
     let join_res = scope.join(cx);
-    split_res.map_err(CliError::Pool)?;
+    launch_res.map_err(CliError::Pool)?;
     join_res.map_err(CliError::Pool)?;
-    for slot in slots {
+    let mut ordered: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
+    for _ in 0..n {
+        ordered.push(None);
+    }
+    for local in worker_slots.into_iter().flatten() {
+        for (idx, item) in local {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = Some(item);
+            }
+        }
+    }
+    for slot in ordered {
         if let Some(item) = slot {
             out.push(item);
         }
@@ -2561,52 +2568,10 @@ impl From<FramedJobError> for CliError {
     }
 }
 
-/// Framed twin of [`split_jobs`]: lazily initializes one reusable [`Frame`] per subtree thread
-/// (backed by the thread-local shelf in `blaze-mem`, zero syscalls once warm) and resets/trims it
-/// between leaf jobs.
-#[expect(clippy::too_many_arguments, reason = "bounded-depth framed job splitter: each argument one scheduling/memory handle")]
-fn split_jobs_framed<J, R, F>(
-    cx: &Cx,
-    scope: &bstd::task::Scope<'_>,
-    workers: core::num::NonZeroU32,
-    span: &'static str,
-    jobs: &[J],
-    out: &mut [Option<R>],
-    grain: usize,
-    scratch: &mut Option<Frame>,
-    run: &F,
-) -> Result<(), FramedJobError>
-where
-    J: Sync,
-    R: Send,
-    F: Fn(&J, &Frame) -> R + Sync,
-{
-    let init = || -> Option<Frame> { None };
-    let leaf = |jobs: &[J], out: &mut [Option<R>], scratch: &mut Option<Frame>| -> Result<(), FramedJobError> {
-        let frame = match scratch {
-            Some(frame) => frame,
-            None => {
-                let created = Frame::with_reserve(PAGE_SCRATCH_FRAME, blaze_mem::Tag::Query)
-                    .map_err(FramedJobError::Mem)?;
-                scratch.insert(created)
-            }
-        };
-        for (job, slot) in jobs.iter().zip(out.iter_mut()) {
-            frame.reset();
-            if frame.committed() > PAGE_SCRATCH_TRIM {
-                frame.trim(PAGE_SCRATCH_KEEP);
-            }
-            *slot = Some(run(job, frame));
-        }
-        Ok(())
-    };
-    let ctx = SplitCtx { cx, scope, workers, span, grain, init: &init, leaf: &leaf };
-    split_d10(&ctx, jobs, out, scratch)
-}
-
-/// [`run_jobs_par`] giving each worker subtree its own reusable bump [`Frame`] (reset between jobs
-/// and trimmed above [`PAGE_SCRATCH_TRIM`]) so `BEP6` page dictionary & merge scratch never
-/// contends on `save_mem` or allocates on `Global`.
+/// [`run_jobs_par`] giving each worker at most ONE lazily-initialized reusable bump [`Frame`]
+/// (reset between stolen jobs and trimmed above [`PAGE_SCRATCH_TRIM`]) so `BEP7` page dictionary,
+/// merge, and reach-key sort scratch never contends on `save_mem`, never allocates on `Global`,
+/// and never thrashes `Frame::with_reserve`/`drop` per page.
 ///
 /// When `reuse_frame` is `Some` and the jobs run inline (`jobs.len() < min_par || active_workers
 /// <= 1`), uses the caller's frame directly so small 1-line incremental edits skip reserving a
@@ -2651,23 +2616,59 @@ where
         return Ok(out);
     }
     let n = jobs.len();
-    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n);
-    // Keep leaf chunks small (1..=16 pages) so skewed heavy pages (up to ~3.3 MB) cannot form tail
-    // stragglers while bounding recursive task count on 65k-page monorepos.
-    let grain = (n / worker_count.saturating_mul(16)).clamp(1, 16);
-    let mut slots: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        slots.push(None);
+    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n).min(1024);
+    let cursor = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
+    let per_worker_est = n.div_ceil(worker_count);
+    let work = || -> Result<blaze_own::Vec<(usize, R), SharedAlloc<'a>>, FramedJobError> {
+        let mut local = blaze_own::Vec::with_capacity_in(per_worker_est, alloc);
+        let mut scratch: Option<Frame> = None;
+        loop {
+            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let Some(job) = jobs.get(idx) else {
+                break;
+            };
+            let frame = match scratch.as_mut() {
+                Some(frame) => {
+                    frame.reset();
+                    if frame.committed() > PAGE_SCRATCH_TRIM {
+                        frame.trim(PAGE_SCRATCH_KEEP);
+                    }
+                    frame
+                }
+                None => {
+                    let created = Frame::with_reserve(PAGE_SCRATCH_FRAME, blaze_mem::Tag::Query)
+                        .map_err(FramedJobError::Mem)?;
+                    scratch.insert(created)
+                }
+            };
+            local.push((idx, run(job, frame)));
+        }
+        Ok(local)
+    };
+    let mut worker_slots: blaze_own::Vec<Option<blaze_own::Vec<(usize, R), SharedAlloc<'a>>>, SharedAlloc<'a>> =
+        blaze_own::Vec::with_capacity_in(worker_count, alloc);
+    for _ in 0..worker_count {
+        worker_slots.push(None);
     }
     let scope = cx.scope();
     scope.narrow_workers(workers, bstd::task::Class::Foreground);
-    let mut main_scratch: Option<Frame> = None;
-    let split_res = split_jobs_framed(cx, &scope, workers, span, jobs, slots.as_mut_slice(), grain, &mut main_scratch, &run);
-    drop(main_scratch);
+    let ctx = WorkerTreeCtx { cx, scope: &scope, workers, span, work: &work };
+    let launch_res = spawn_workers_d10(&ctx, worker_slots.as_mut_slice());
     let join_res = scope.join(cx);
-    split_res.map_err(CliError::from)?;
+    launch_res.map_err(CliError::from)?;
     join_res.map_err(CliError::Pool)?;
-    for slot in slots {
+    let mut ordered: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
+    for _ in 0..n {
+        ordered.push(None);
+    }
+    for local in worker_slots.into_iter().flatten() {
+        for (idx, item) in local {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = Some(item);
+            }
+        }
+    }
+    for slot in ordered {
         if let Some(item) = slot {
             out.push(item);
         }
@@ -2740,7 +2741,7 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
         all_recs.push((page, rows));
     }
     let index_tag = blaze_keyed::kind::ReservedTag::Index.tag();
-    let prepared = run_jobs_par(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, |&(page, rows)| {
+    let prepared = run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, None, |&(page, rows), scratch| {
         let cas_page = blaze_cas::Key(page.0);
         let beside = blaze_cas::plain::beside_key(cas_page);
         if rows.is_empty() {
@@ -2754,8 +2755,8 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
                 over_cap: false,
             };
         }
-        let mut keys: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>> =
-            blaze_own::Vec::with_capacity_in(rows.len().saturating_add(1), alloc);
+        let mut keys: blaze_own::Vec<blaze_cas::Key, &Frame> =
+            blaze_own::Vec::with_capacity_in(rows.len().saturating_add(1), scratch);
         let mut scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
         keys.push(cas_page);
         for &(name, record) in rows {
@@ -3012,15 +3013,19 @@ fn save<'m, D: Driver, S: Sharing>(
                 &mut tasks,
                 last.map(|s| s.root),
                 alloc,
-                |part_jobs| match run_jobs_par(&encode_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
-                    Ok(built) => built,
-                    Err(error) => {
-                        keep_first(&mut part_err, error);
-                        blaze_own::Vec::new_in(alloc)
+                |part_jobs| {
+                    let part_cx = encode_cx.span("answer: encode: partition");
+                    match run_jobs_par(&part_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut part_err, error);
+                            blaze_own::Vec::new_in(alloc)
+                        }
                     }
                 },
                 |jobs| {
-                    match run_jobs_par_framed(&encode_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
+                    let pages_cx = encode_cx.span("answer: encode: pages");
+                    match run_jobs_par_framed(&pages_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
                         job.run_in_with_crc(alloc, scratch, Some(drive_crc))
                     }) {
                         Ok(built) => built,
@@ -3047,15 +3052,19 @@ fn save<'m, D: Driver, S: Sharing>(
                 kept,
                 last.map(|s| s.root),
                 alloc,
-                |part_jobs| match run_jobs_par(&encode_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
-                    Ok(built) => built,
-                    Err(error) => {
-                        keep_first(&mut part_err, error);
-                        blaze_own::Vec::new_in(alloc)
+                |part_jobs| {
+                    let part_cx = encode_cx.span("answer: encode: partition");
+                    match run_jobs_par(&part_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut part_err, error);
+                            blaze_own::Vec::new_in(alloc)
+                        }
                     }
                 },
                 |jobs| {
-                    match run_jobs_par_framed(&encode_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
+                    let pages_cx = encode_cx.span("answer: encode: pages");
+                    match run_jobs_par_framed(&pages_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
                         job.run_in_with_crc(alloc, scratch, Some(drive_crc))
                     }) {
                         Ok(built) => built,
@@ -3089,74 +3098,70 @@ fn save<'m, D: Driver, S: Sharing>(
     };
     // Drain `encoded.puts` in bounded chunks through `PlainPlace::put_local_batch_with_crc_par`
     // reusing worker-computed page CRCs (`page_crcs`) — and computing any missing CRCs (e.g.
-    // warm `encode_changes_radix` pages) in parallel across workers — returning encoded page
-    // buffers to `save_mem` as each chunk finishes while skipping redundant mid-loop flushes.
-    // Any `TwoValues` error delegates to `store.put_local` for the full `Clash` diagnostic.
+    // `BEX2` task chunks, radix shards, or warm `encode_changes_radix` pages) in parallel across
+    // workers — returning encoded page buffers to `save_mem` as each chunk finishes with zero
+    // intermediate `chunk_buf` copy. Any `TwoValues` error delegates to `store.put_local` for the
+    // full `Clash` diagnostic.
     let put_cx = cx.span("answer: put_pages");
-    let puts = core::mem::replace(&mut encoded.puts, blaze_own::Vec::new_in(alloc));
+    let mut puts = core::mem::replace(&mut encoded.puts, blaze_own::Vec::new_in(alloc));
     let put_par = crate::store::CxPar::new(&put_cx);
     let mut at = 0usize;
-    let mut drain_iter = puts.into_iter();
-    let mut chunk_buf: blaze_own::Vec<(Key, blaze_own::Vec<u8, SharedAlloc<'_>>), SharedAlloc<'_>> =
-        blaze_own::Vec::with_capacity_in(PUT_LOCAL_BATCH, alloc);
-    loop {
-        chunk_buf.clear();
-        for _ in 0..PUT_LOCAL_BATCH {
-            let Some(item) = drain_iter.next() else { break };
-            chunk_buf.push(item);
-        }
-        if chunk_buf.is_empty() {
-            break;
-        }
-        let known = page_crcs.len().saturating_sub(at).min(chunk_buf.len());
-        let tail_crcs = if chunk_buf.len().saturating_sub(known) >= PAGE_PAR_MIN {
+    for chunk in puts.chunks_mut(PUT_LOCAL_BATCH) {
+        let known = page_crcs.len().saturating_sub(at).min(chunk.len());
+        let tail_crcs = if chunk.len().saturating_sub(known) >= PAGE_PAR_MIN {
             Some(run_jobs_par(
                 &put_cx,
                 workers,
                 PAGE_PAR_MIN,
                 "answer page crc",
-                &chunk_buf[known..],
+                &chunk[known..],
                 alloc,
                 |(key, bytes)| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()),
             )?)
         } else {
             None
         };
-        let mut batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
-            blaze_own::Vec::with_capacity_in(chunk_buf.len(), alloc);
-        for (i, (key, bytes)) in chunk_buf.iter().enumerate() {
-            let crc = if i < known {
-                page_crcs
-                    .get(at + i)
-                    .copied()
-                    .flatten()
-                    .unwrap_or_else(|| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()))
-            } else if let Some(crc) = tail_crcs.as_ref().and_then(|crcs| crcs.get(i - known).copied()) {
-                crc
-            } else {
-                blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice())
-            };
-            batch.push((blaze_cas::Key(key.0), drive_tag, bytes.as_slice(), crc));
-            if at + i < task_puts {
-                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                saved.new_page_bytes += len;
-                saved.largest_new_page = saved.largest_new_page.max(len);
+        let put_res = {
+            let mut batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
+                blaze_own::Vec::with_capacity_in(chunk.len(), alloc);
+            for (i, (key, bytes)) in chunk.iter().enumerate() {
+                let crc = if i < known {
+                    page_crcs
+                        .get(at + i)
+                        .copied()
+                        .flatten()
+                        .unwrap_or_else(|| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()))
+                } else if let Some(crc) = tail_crcs.as_ref().and_then(|crcs| crcs.get(i - known).copied()) {
+                    crc
+                } else {
+                    blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice())
+                };
+                batch.push((blaze_cas::Key(key.0), drive_tag, bytes.as_slice(), crc));
+                if at + i < task_puts {
+                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    saved.new_page_bytes += len;
+                    saved.largest_new_page = saved.largest_new_page.max(len);
+                }
             }
-        }
-        at += chunk_buf.len();
-        match crate::store::PlainPlace::put_local_batch_with_crc_par(lent, batch.as_slice(), &put_par) {
+            crate::store::PlainPlace::put_local_batch_with_crc_par(lent, batch.as_slice(), &put_par)
+        };
+        at += chunk.len();
+        match put_res {
             Ok(written) => {
                 saved.puts += u32::try_from(written).unwrap_or(u32::MAX);
             }
             Err((fail_idx, crate::store::PlaceError::Lent(blaze_cas::plain::LentError::TwoValues { .. }))) => {
-                if let Some((key, bytes)) = chunk_buf.get(fail_idx) {
+                if let Some((key, bytes)) = chunk.get(fail_idx) {
                     store.put_local(&put_cx, *key, bytes.as_slice())?;
                 }
             }
             Err((_, error)) => return Err(error.into()),
         }
+        for (_, bytes) in chunk.iter_mut() {
+            *bytes = blaze_own::Vec::new_in(alloc);
+        }
     }
-    drop(chunk_buf);
+    drop(puts);
     drop(page_crcs);
     drop(put_par);
     drop(put_cx);
@@ -6699,11 +6704,72 @@ mod reach_shard_tests {
             saved_unfiltered.changed.1,
             saved_filtered.changed.1,
         );
+        // Under BEP8 sparse wildcard elision (`non_all_blooms == 0` writes 0 bloom bytes), an
+        // unfiltered re-insertion of unchanged/ALL blooms still dirties, decodes, re-encodes, and
+        // re-hashes the reader pages (`changed.0` and `changed.1` strictly larger) before content
+        // deduplication notices identical page bytes (`new_pages <=`).
         assert!(
-            saved_filtered.new_pages < saved_unfiltered.new_pages,
-            "filtering unchanged/ALL reader blooms must write strictly fewer pages ({} vs control {})",
+            saved_filtered.changed.0 < saved_unfiltered.changed.0,
+            "filtering unchanged/ALL reader blooms must touch strictly fewer entries ({} vs control {})",
+            saved_filtered.changed.0,
+            saved_unfiltered.changed.0,
+        );
+        assert!(
+            saved_filtered.new_pages <= saved_unfiltered.new_pages,
+            "filtering unchanged/ALL reader blooms must never write more pages ({} vs control {})",
             saved_filtered.new_pages,
             saved_unfiltered.new_pages,
+        );
+    }
+
+    #[test]
+    fn run_jobs_par_and_framed_preserve_exact_order_and_reuse_one_frame_per_worker() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(92, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let alloc = blaze_own::testing::heap().shared();
+        let workers = core::num::NonZeroU32::new(4).expect("4 workers");
+
+        // 1. Empty and below-min_par inline paths.
+        let empty: [u32; 0] = [];
+        assert!(run_jobs_par(&cx, workers, 4, "test empty", &empty, alloc, |&x| x).expect("empty").is_empty());
+        assert!(
+            run_jobs_par_framed(&cx, workers, 4, "test empty framed", &empty, alloc, Some(cx.frame()), |&x, _| x)
+                .expect("empty framed")
+                .is_empty()
+        );
+        let small = [10u32, 20, 30];
+        let small_out = run_jobs_par(&cx, workers, 4, "test small", &small, alloc, |&x| x * 2).expect("small");
+        assert_eq!(small_out.as_slice(), &[20, 40, 60]);
+
+        // 2. Multi-worker dynamic stealing preserves exact deterministic 0..N order.
+        let jobs: std::vec::Vec<u32> = (0..128u32).collect();
+        let par_out = run_jobs_par(&cx, workers, 4, "test par order", &jobs, alloc, |&x| x.wrapping_mul(31).wrapping_add(7))
+            .expect("par order");
+        let expected: std::vec::Vec<u32> = jobs.iter().map(|&x| x.wrapping_mul(31).wrapping_add(7)).collect();
+        assert_eq!(par_out.as_slice(), expected.as_slice(), "run_jobs_par must preserve exact 0..N index order");
+
+        // 3. Framed dynamic stealing preserves order AND creates at most `worker_count` frames
+        // (strictly fewer than `jobs.len()`, proving per-worker Frame reuse instead of per-job churn).
+        let framed_out = run_jobs_par_framed(&cx, workers, 4, "test framed reuse", &jobs, alloc, None, |&x, frame| {
+            let mut scratch = blaze_own::Vec::with_capacity_in(64, frame);
+            scratch.extend_from_slice(&x.to_le_bytes());
+            let frame_addr = core::ptr::from_ref(frame).addr();
+            let val = u32::from_le_bytes([scratch[0], scratch[1], scratch[2], scratch[3]]);
+            (val.wrapping_mul(17).wrapping_add(3), frame_addr)
+        })
+        .expect("framed reuse");
+        let mut distinct_frames = std::collections::BTreeSet::new();
+        for (i, &(val, addr)) in framed_out.iter().enumerate() {
+            let want = (i as u32).wrapping_mul(17).wrapping_add(3);
+            assert_eq!(val, want, "run_jobs_par_framed must preserve exact index order at {i}");
+            distinct_frames.insert(addr);
+        }
+        assert!(
+            distinct_frames.len() <= workers.get() as usize,
+            "run_jobs_par_framed must reuse <= {} frames (one per worker), observed {} distinct frames for {} jobs",
+            workers.get(),
+            distinct_frames.len(),
+            jobs.len(),
         );
     }
 }
