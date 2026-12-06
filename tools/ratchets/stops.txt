@@ -190,7 +190,7 @@ harness/harness-chat-library	6
 harness/harness-ghostty-config	8
 harness/harness-learn	17
 harness/harness-mach	2
-harness/harness-native	356
+harness/harness-native	354
 harness/harness-native-api	1
 harness/harness-native-blaze	78
 harness/harness-native-ecs	6

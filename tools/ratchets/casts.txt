@@ -36,7 +36,7 @@ blaze-cc	17
 blaze-cert	14
 blaze-check	105
 blaze-cir	152
-blaze-cli	781
+blaze-cli	780
 blaze-cli-spec	9
 blaze-code	99
 blaze-code-db	109
@@ -107,7 +107,7 @@ blaze-project-ruby	5
 blaze-radix	30
 blaze-record	7
 blaze-remote	313
-blaze-report	133
+blaze-report	130
 blaze-rng	3
 blaze-run	133
 blaze-scope	757
@@ -158,7 +158,7 @@ harness/harness-chat-library	18
 harness/harness-ghostty-config	2
 harness/harness-learn	2
 harness/harness-mach	16
-harness/harness-native	188
+harness/harness-native	185
 harness/harness-native-api	2
 harness/harness-native-blaze	41
 harness/harness-native-ecs	9

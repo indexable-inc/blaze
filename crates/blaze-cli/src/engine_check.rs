@@ -7949,10 +7949,10 @@ fn checking<'f, 's: 'f>(
                         .map_err(crate::engine_answer::reach_error)?;
                 }
             }
-        } else if let (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) = (chosen, stored.as_ref())
+        } else if let (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) = (chosen, stored.as_ref())
             && let Some(work) = finished.answer.work()
         {
-            last.verify_dirty_scope_records(&opened.lent, work.rows.keys().copied(), |name| records.changes.contains_key(&name), alloc)?;
+            prev_stored.verify_dirty_scope_records(&opened.lent, work.rows.keys().copied(), |name| records.changes.contains_key(&name), alloc)?;
         }
         *printed_out = true;
         let printed = print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?;
@@ -8126,7 +8126,7 @@ fn checking<'f, 's: 'f>(
             crate::engine_answer::SaveBase::Skip
         };
         let saved = match (chosen, stored.as_ref()) {
-            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), last, &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base, save_hint),
+            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), prev_stored, &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base, save_hint),
             _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), stored.as_ref(), &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
         }?;
         if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, answer_root.as_str(), &rows, frame)?; sweep_counts.status = Some(sweep.counts()); }
@@ -9609,7 +9609,8 @@ impl PipelinedDag {
                         Kind::Signature => any_sig = true,
                         Kind::ImplBucket => {
                             if let Ok(at) = self.impl_by_name.binary_search_by_key(&task.planned.name, |&(n, _)| n)
-                                && self.is_member.get(self.impl_by_name[at].1 as usize).copied().unwrap_or(false)
+                                && let Ok(member_idx) = usize::try_from(self.impl_by_name[at].1)
+                                && self.is_member.get(member_idx).copied().unwrap_or(false)
                             {
                                 member_impls = member_impls.saturating_add(1);
                             }
@@ -10309,7 +10310,10 @@ where
         let allow_checkout = stage.found().iter().all(|one| one.outlined.is_empty());
         let slow_tail = first_mixed.planned.phase.stage == Stage::Scripts || !stage.feeds_names(first_mixed.planned.name);
         let runnable_upstream = pipeline.runnable_upstream();
-        let workers = rq.workers.get() as usize;
+        let workers = match usize::try_from(rq.workers.get()) {
+            Ok(n) => n,
+            Err(_) => usize::MAX,
+        };
         let mut snap_cache: Option<crate::store::SharedSnapshot> = None;
         if engine.has_pending_stage(Stage::Heads) && dag.should_try_heads(runnable_upstream, workers) {
             dag.mark_heads_tried();

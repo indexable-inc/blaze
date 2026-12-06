@@ -67,6 +67,7 @@ blaze-engine	267
 blaze-env	7
 blaze-expand	59
 blaze-export	202
+blaze-fact-shim	11
 blaze-fetch	106
 blaze-file-items	32
 blaze-flow	81
@@ -169,7 +170,7 @@ harness/harness-chat	1
 harness/harness-chat-library	27
 harness/harness-ghostty-config	8
 harness/harness-learn	1
-harness/harness-native	141
+harness/harness-native	140
 harness/harness-native-ecs	1
 harness/harness-native-flecs	17
 harness/harness-native-flecs-derive	4

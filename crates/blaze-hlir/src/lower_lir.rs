@@ -1035,11 +1035,11 @@ fn lower_simple_node<A: Allocator + Copy>(
         NodeKind::Unary { op, arg } => {
             let av = lookup_val(val_map, arg)?;
             let src_s = module.val_ty(arg).and_then(HlirTy::scalar).unwrap_or(ScalarTy::F32);
-            let f_const = |b: &mut Builder<A, Full>, x64: f64, x32: f32| -> Value {
+            let f_const = |builder: &mut Builder<A, Full>, x64: f64, x32: f32| -> Value {
                 if src_s == ScalarTy::F64 {
-                    b.fconst(Ty::F64, u128::from(x64.to_bits()))
+                    builder.fconst(Ty::F64, u128::from(x64.to_bits()))
                 } else {
-                    b.fconst(Ty::F32, u128::from(x32.to_bits()))
+                    builder.fconst(Ty::F32, u128::from(x32.to_bits()))
                 }
             };
             let res = match op {

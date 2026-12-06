@@ -223,9 +223,13 @@ impl CueRing {
 
     #[inline]
     fn push(&self, cue_idx: usize) {
-        let tag = (cue_idx + 1) as u8;
+        let Ok(tag) = u8::try_from(cue_idx.saturating_add(1)) else {
+            return;
+        };
         let pos = self.write.fetch_add(1, Ordering::AcqRel);
-        self.slots[pos & (CUE_RING_CAP - 1)].store(tag, Ordering::Release);
+        if let Some(slot) = self.slots.get(pos & (CUE_RING_CAP - 1)) {
+            slot.store(tag, Ordering::Release);
+        }
     }
 
     /// Drains queued cues on the single RT audio thread (0 locks, 0 allocations, bounded `<= 64`).
@@ -237,7 +241,10 @@ impl CueRing {
             r = w.wrapping_sub(CUE_RING_CAP);
         }
         while r != w {
-            let tag = self.slots[r & (CUE_RING_CAP - 1)].swap(0, Ordering::AcqRel);
+            let Some(slot) = self.slots.get(r & (CUE_RING_CAP - 1)) else {
+                break;
+            };
+            let tag = slot.swap(0, Ordering::AcqRel);
             if tag == 0 {
                 // Producer reserved `r` and has not stored the tag yet; retry on next callback.
                 break;
@@ -292,11 +299,11 @@ impl Mixer {
         if seq != self.last_scene_seq {
             self.last_scene_seq = seq;
             if self.music > 0.0 {
-                let mood_tag = (packed & 0xFF) as u8;
+                let mood_tag = packed.to_le_bytes()[0];
                 let night = ((packed >> 8) & 1) != 0;
                 self.night = night;
                 let mood = if usize::from(mood_tag) < LADDER.len() {
-                    MOOD_SLOTS.get().and_then(|s| s[usize::from(mood_tag)].as_ref())
+                    MOOD_SLOTS.get().and_then(|s| s.get(usize::from(mood_tag))).and_then(Option::as_ref)
                 } else {
                     None
                 };
@@ -314,7 +321,7 @@ impl Mixer {
     fn render(&mut self, out: &mut [[f32; 2]]) {
         if self.clock >= self.until {
             let rest = if self.music > 0.0 {
-                MOOD_SLOTS.get().and_then(|s| s[LADDER.len()].as_ref())
+                MOOD_SLOTS.get().and_then(|s| s.get(LADDER.len())).and_then(Option::as_ref)
             } else {
                 None
             };
@@ -332,9 +339,11 @@ impl Mixer {
         let mut any_playing = false;
         for slot in &mut self.playing {
             let finished = if let Some(p) = slot.as_mut() {
-                for (o, s) in out.iter_mut().zip(&p.buf[p.at..]) {
-                    o[0] += s[0] * self.level;
-                    o[1] += s[1] * self.level;
+                if let Some(rem) = p.buf.get(p.at..) {
+                    for (o, s) in out.iter_mut().zip(rem) {
+                        o[0] += s[0] * self.level;
+                        o[1] += s[1] * self.level;
+                    }
                 }
                 p.at += out.len();
                 p.at >= p.buf.len()
@@ -352,12 +361,16 @@ impl Mixer {
         for o in out.iter_mut() {
             *o = o.map(f32::tanh);
         }
+        let frames_u64 = match u64::try_from(out.len()) {
+            Ok(v) => v,
+            Err(_) => u64::MAX,
+        };
         self.idle = if !any_playing && !self.band.playing() && !self.rain.playing() {
-            self.idle + out.len() as u64
+            self.idle + frames_u64
         } else {
             0
         };
-        self.clock += out.len() as u64;
+        self.clock += frames_u64;
     }
 }
 
@@ -448,7 +461,7 @@ extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuf
             PAUSED.store(true, Ordering::SeqCst);
             if WAKE_REQ.load(Ordering::SeqCst) {
                 // A non-RT `cue`/`scene` raced with our pause decision: cancel pause!
-                let _ = PAUSED.swap(false, Ordering::SeqCst);
+                PAUSED.store(false, Ordering::SeqCst);
             } else {
                 m.idle = 0;
                 should_pause = true;
@@ -499,19 +512,24 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let mut band = Band::new(seed);
     band.set_songs(songs);
-    let _ = MIXER.set(RtMixerCell(UnsafeCell::new(Mixer {
-        level,
-        music,
-        ambient,
-        rain: Rain::new(rain),
-        playing: [const { None }; MAX_PLAYING],
-        band,
-        night: false,
-        last_scene_seq: 0,
-        until: 0,
-        clock: 0,
-        idle: 0,
-    })));
+    if MIXER
+        .set(RtMixerCell(UnsafeCell::new(Mixer {
+            level,
+            music,
+            ambient,
+            rain: Rain::new(rain),
+            playing: [const { None }; MAX_PLAYING],
+            band,
+            night: false,
+            last_scene_seq: 0,
+            until: 0,
+            clock: 0,
+            idle: 0,
+        })))
+        .is_err()
+    {
+        return Ok(());
+    }
     // 32-bit float, interleaved stereo ('lpcm'; float | packed).
     let format = Format { sample_rate: f64::from(SR), format_id: 0x6C70_636D, format_flags: 1 | 8, bytes_per_packet: 8, frames_per_packet: 1, bytes_per_frame: 8, channels_per_frame: 2, bits_per_channel: 32, reserved: 0 };
     let mut queue = core::ptr::null_mut();
@@ -529,7 +547,9 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
         }
         fill(core::ptr::null_mut(), queue, b);
     }
-    let _ = MOOD_SLOTS.set(slots);
+    if MOOD_SLOTS.set(slots).is_err() {
+        return Ok(());
+    }
     QUEUE.store(queue, Ordering::Release);
     // Paused until something plays; with rain or a rest mood, something always does.
     if (ambient > 0.0 && !rain.is_empty()) || has_rest_mood {
@@ -542,11 +562,17 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
     std::thread::Builder::new()
         .name("harness-sound".to_owned())
         .spawn(move || {
-            for (i, Cue(name, gain, notes)) in cues.into_iter().enumerate() {
-                if let Some(idx) = cue_index(&name) {
-                    let buf = render(&notes, gain, 7 + i as u64);
-                    let _ = CUE_BUFS[idx].set(buf);
+            let mut seed = 7u64;
+            for Cue(name, gain, notes) in cues {
+                if let Some(idx) = cue_index(&name)
+                    && let Some(slot) = CUE_BUFS.get(idx)
+                {
+                    let buf = render(&notes, gain, seed);
+                    if slot.set(buf).is_err() {
+                        continue;
+                    }
                 }
+                seed = seed.saturating_add(1);
             }
         })
         .map_err(|e| format!("the sound thread: {e}"))?;
@@ -573,7 +599,7 @@ pub fn cue(name: &str) {
     let Some(idx) = cue_index(name) else {
         return;
     };
-    if MIXER.get().is_none() || CUE_BUFS[idx].get().is_none() {
+    if MIXER.get().is_none() || CUE_BUFS.get(idx).and_then(OnceLock::get).is_none() {
         return;
     }
     CUE_RING.push(idx);
@@ -625,14 +651,21 @@ pub fn scene(agents: usize, night: bool) {
     if !HAS_MUSIC.load(Ordering::Relaxed) {
         return;
     }
-    let mood_tag = if agents > 0 { rung_of(tier, agents) as u8 } else { u8::MAX };
+    let mood_tag = if agents > 0 {
+        match u8::try_from(rung_of(tier, agents)) {
+            Ok(v) => v,
+            Err(_) => u8::MAX,
+        }
+    } else {
+        u8::MAX
+    };
     let seq = SCENE_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
     let packed = (seq << 16) | (u64::from(night) << 8) | u64::from(mood_tag);
     SCENE_STATE.store(packed, Ordering::Release);
     let has_mood = if usize::from(mood_tag) < LADDER.len() {
-        MOOD_SLOTS.get().is_some_and(|s| s[usize::from(mood_tag)].is_some())
+        MOOD_SLOTS.get().and_then(|s| s.get(usize::from(mood_tag))).is_some_and(Option::is_some)
     } else {
-        MOOD_SLOTS.get().is_some_and(|s| s[LADDER.len()].is_some())
+        MOOD_SLOTS.get().and_then(|s| s.get(LADDER.len())).is_some_and(Option::is_some)
     };
     if has_mood {
         wake_queue();

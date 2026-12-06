@@ -66,7 +66,7 @@ const fn sub_const<const N: usize>(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
         let (d1, b1) = a[i].overflowing_sub(b[i]);
         let (d2, b2) = d1.overflowing_sub(borrow);
         out[i] = d2;
-        borrow = (b1 as u64) | (b2 as u64);
+        borrow = if b1 || b2 { 1 } else { 0 };
         i += 1;
     }
     out

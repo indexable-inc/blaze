@@ -75,10 +75,7 @@ pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
     for part in [stdout, stderr] {
         let len = match u32::try_from(part.len()) {
             Ok(n) => n,
-            Err(err) => {
-                let _ = err;
-                u32::MAX
-            }
+            Err(_) => u32::MAX,
         };
         hash.update(&len.to_le_bytes()).update(part);
     }
@@ -161,7 +158,8 @@ fn read_bounded<'a>(mut reader: impl io::Read, alloc: Alloc<'a>) -> io::Result<A
         if let Some(chunk) = buf.get(..n) {
             out.extend_from_slice(chunk);
         }
-        if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_PROBE_SNIPPET_BYTES {
+        const MAX_PROBE_SNIPPET_LEN: usize = 4 * 1024 * 1024;
+        if out.len() > MAX_PROBE_SNIPPET_LEN {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
     }
@@ -290,6 +288,10 @@ pub fn rpc_ask_rustc_probe<'a>(
         return fail(&format!("encoding request: {e}"));
     }
 
+    let cleanup = |p: &Path| {
+        if std::fs::remove_file(p).is_err() {}
+    };
+
     // Reserve a unique request id via O_CREAT|O_EXCL so concurrent shims never collide.
     let pid = std::process::id();
     let mut chosen_id: Option<std::string::String> = None;
@@ -300,7 +302,7 @@ pub fn rpc_ask_rustc_probe<'a>(
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(req_bytes.as_slice()) {
-                    let _ = std::fs::remove_file(&path);
+                    cleanup(&path);
                     return fail(&format!("writing {}: {e}", path.display()));
                 }
                 req_path = path;
@@ -319,12 +321,12 @@ pub fn rpc_ask_rustc_probe<'a>(
     let reply_fifo_str = match reply_fifo_path.to_str() {
         Some(s) => s,
         None => {
-            let _ = std::fs::remove_file(&req_path);
+            cleanup(&req_path);
             return fail("reply FIFO path is not UTF-8");
         }
     };
     if let Err(e) = make_fifo_path(reply_fifo_str) {
-        let _ = std::fs::remove_file(&req_path);
+        cleanup(&req_path);
         return fail(&format!("creating reply FIFO {reply_fifo_str}: {e}"));
     }
     // Open reply FIFO O_RDWR|O_NONBLOCK BEFORE ringing the parent doorbell so:
@@ -333,16 +335,16 @@ pub fn rpc_ask_rustc_probe<'a>(
     let mut reply_fifo = match open_fifo_rw_nonblock(reply_fifo_str) {
         Ok(f) => f,
         Err(e) => {
-            let _ = std::fs::remove_file(&reply_fifo_path);
-            let _ = std::fs::remove_file(&req_path);
+            cleanup(&reply_fifo_path);
+            cleanup(&req_path);
             return fail(&format!("opening reply FIFO {reply_fifo_str}: {e}"));
         }
     };
 
     let mut doorbell = Vec::new_in(alloc);
     if let Err(e) = fact_shim::encode_rpc_doorbell(&ready.token, &id, &mut doorbell) {
-        let _ = std::fs::remove_file(&reply_fifo_path);
-        let _ = std::fs::remove_file(&req_path);
+        cleanup(&reply_fifo_path);
+        cleanup(&req_path);
         return fail(&format!("encoding doorbell: {e}"));
     }
     let req_fifo_path = rpc_dir.join(RPC_REQ_FIFO);
@@ -355,13 +357,13 @@ pub fn rpc_ask_rustc_probe<'a>(
     match ring {
         Ok(n) if n == doorbell.len() => {}
         Ok(_) => {
-            let _ = std::fs::remove_file(&reply_fifo_path);
-            let _ = std::fs::remove_file(&req_path);
+            cleanup(&reply_fifo_path);
+            cleanup(&req_path);
             return fail("short write to probe RPC doorbell FIFO");
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&reply_fifo_path);
-            let _ = std::fs::remove_file(&req_path);
+            cleanup(&reply_fifo_path);
+            cleanup(&req_path);
             return fail(&format!("ringing {}: {e}", req_fifo_path.display()));
         }
     }
@@ -377,8 +379,8 @@ pub fn rpc_ask_rustc_probe<'a>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                let _ = std::fs::remove_file(&reply_fifo_path);
-                let _ = std::fs::remove_file(&req_path);
+                cleanup(&reply_fifo_path);
+                cleanup(&req_path);
                 return fail(&format!("reading reply FIFO: {e}"));
             }
         }
@@ -386,19 +388,19 @@ pub fn rpc_ask_rustc_probe<'a>(
         match readable("blaze-fact-shim waiting for parent probe RPC reply", &mut fds, Some(deadline), &clock) {
             Ok(Waited::Ready(_)) => continue,
             Ok(Waited::Deadline) => {
-                let _ = std::fs::remove_file(&reply_fifo_path);
-                let _ = std::fs::remove_file(&req_path);
+                cleanup(&reply_fifo_path);
+                cleanup(&req_path);
                 return fail(&format!("timed out after {} ms waiting for parent ProbeChecker", timeout.as_millis()));
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&reply_fifo_path);
-                let _ = std::fs::remove_file(&req_path);
+                cleanup(&reply_fifo_path);
+                cleanup(&req_path);
                 return fail(&format!("waiting on reply FIFO: {e}"));
             }
         }
     }
     drop(reply_fifo);
-    let _ = std::fs::remove_file(&reply_fifo_path);
+    cleanup(&reply_fifo_path);
 
     let res_path = rpc_dir.join(format!("a-{id}.res"));
     let res_bytes = match read_file_capped(&res_path, MAX_RPC_RES_BYTES, alloc) {

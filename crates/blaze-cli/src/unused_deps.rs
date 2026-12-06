@@ -1280,8 +1280,8 @@ pub(crate) fn collect<'a>(
     }
 
     for (member_idx, member) in members.iter().enumerate() {
-        if let Some(dirty) = &dirty_members
-            && !dirty.contains(&member_idx)
+        if let Some(dirty_set) = &dirty_members
+            && !dirty_set.contains(&member_idx)
         {
             // Preserve standing `unused-dependency` findings for untouched members when
             // `leaf_only_incremental` skips re-evaluating them (`lines_of` stripped them from
@@ -1310,25 +1310,25 @@ pub(crate) fn collect<'a>(
                 .any(|d| matches!(d.kind, layout::DepKind::Normal | layout::DepKind::Dev));
             let has_build_deps = member.deps.iter().any(|d| d.kind == layout::DepKind::Build);
             let code_allowed = if has_code_deps {
-                let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                let mut code_roots: Vec<&str, &Frame> = Vec::new_in(frame);
                 if let Some(lib) = member.lib_root {
-                    roots.push(lib);
+                    code_roots.push(lib);
                 }
                 for &bin in member.bin_roots.iter() {
-                    roots.push(bin);
+                    code_roots.push(bin);
                 }
-                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &code_roots, &mut attr_scratch)?;
                 code_level_cache = Some(resolved);
                 resolved == UnusedDepLevel::Allow
             } else {
                 true
             };
             let build_allowed = if has_build_deps {
-                let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                let mut build_roots: Vec<&str, &Frame> = Vec::new_in(frame);
                 if let Some(bp) = member.build_script_path {
-                    roots.push(bp);
+                    build_roots.push(bp);
                 }
-                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &build_roots, &mut attr_scratch)?;
                 build_level_cache = Some(resolved);
                 resolved == UnusedDepLevel::Allow
             } else {
@@ -1644,7 +1644,7 @@ pub(crate) fn collect<'a>(
 
         // 3. Emit findings for unused dependencies in deterministic manifest order, respecting
         //    `[workspace.lints]`, member `[lints]`, and crate-root `#![allow|warn|deny|forbid(...)]`.
-        for ((dep, &unmapped), (prefixes, rows)) in member
+        for ((dep, &unmapped), (prefixes, dep_hit_rows)) in member
             .deps
             .iter()
             .zip(dep_unmapped.iter())
@@ -1682,7 +1682,7 @@ pub(crate) fn collect<'a>(
             }
 
             let mut exempt = false;
-            for &dep_row in rows.iter() {
+            for &dep_row in dep_hit_rows.iter() {
                 if dep_is_link_or_runtime_provider(cx, store, names, finished, dep_row, frame)? {
                     exempt = true;
                     break;

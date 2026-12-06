@@ -74,6 +74,7 @@ blaze-engine	10	1	97	153	41
 blaze-env	0	0	47	0	0
 blaze-expand	27	0	181	171	126
 blaze-export	6	0	64	105	24
+blaze-fact-shim	0	0	0	19	0
 blaze-fetch	14	4	115	116	78
 blaze-file-items	4	1	30	73	16
 blaze-fixed	1	2	3	1	13
