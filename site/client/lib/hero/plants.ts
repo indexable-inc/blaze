@@ -9,7 +9,7 @@
 import { SUN, type PlantDraw } from './engine';
 import { type Rng, type V3, TAU, dot, fbm2, hex, lerp3, noise2, norm, smooth } from './math';
 import { landAt, shelterAt } from './water';
-import { type Crown, type Ivy, C, DRIP_EDGES, FLOOR, KETTLE_SPOUT, PLACES, POOLS, TREE, grows, heightAt, pathAt, slabAt, solidAt } from './world';
+import { type Crown, type Ivy, C, DRIP_EDGES, FLOOR, KETTLE_SPOUT, PLACES, POOLS, TREE, grows, heightAt, pathAt, pathMid, slabAt, solidAt } from './world';
 
 function shapes(): { data: number[]; ranges: Record<string, [number, number]> } {
 	const data: number[] = [];
@@ -270,24 +270,9 @@ export type Dripper = { p: V3; key: number; open: number; ivy?: boolean };
 export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float32Array {
 	const out: number[] = [];
 	const card = (p: V3, size: number, kind: number, phase: number, lit: number, w: number, col: V3, strength = 1) => out.push(p[0], p[1], p[2], size, kind, phase, lit, w, col[0], col[1], col[2], strength);
-	// The fire behind the glass, embers through the grate, sparks out of the stack.
-	// The fire is a row of tall separate tongues, three deep (red behind, orange in front), standing in one low bed of
-	// coals that is the brightest thing in it. It has no body, no line and no bright spots side by side: it must never
-	// read as a creature with a face. (`w` 3 is a tongue, 4 the bed; `strength` its place: 0 behind, 1, 2 in front.)
+	// Embers through the grate, sparks out of the stack. (The fire behind the door's glass is the glass's own: the
+	// shader paints it there, shaders.wgsl.ts `flameAt`.)
 	const [fx, fy, fz] = PLACES.door;
-	// It stands on the glass's lower chord, along the wall, and the shader cuts it to the opening (`hole`).
-	const foot = fy + 0.12 - 0.4;
-	const zg = fz - 0.15 + 0.02;
-	// Uneven on purpose: one tall tongue off the middle, its neighbours at odd heights and gaps. An even row of points
-	// in a round opening would be a jaw.
-	const tongues: [number, number, number, number][] = [
-		// across, half its height, its beat, its place
-		[-0.3, 0.26, 0.61, 0], [0.06, 0.52, 0.17, 0], [0.3, 0.3, 0.89, 0],
-		[-0.16, 0.4, 0.37, 1], [0.2, 0.22, 0.73, 1], [-0.4, 0.13, 0.51, 1],
-		[-0.02, 0.3, 0.29, 2], [0.36, 0.12, 0.95, 2], [-0.27, 0.17, 0.43, 2],
-	];
-	for (const [dx, half, beat, place] of tongues) card([fx + dx, foot, zg + 0.01 * place], half, 0, beat, 0, 3, C.verm, place);
-	for (let i = 0; i < 7; i++) card([fx - 0.42 + 0.14 * i, foot - 0.06, zg + 0.04], 0.09, 0, 0.11 + i * 0.137, 0, 4, C.yellow, 2);
 	// Sparks thrown out through the door's top.
 	for (let i = 0; i < 12; i++) card([fx + r.s() * 0.3, fy + 0.25, fz + 0.05], r.in(0.03, 0.045), 3, r(), 0, 0, r() < 0.5 ? C.ember : C.yellow);
 	// Leaves a gust tears off the crowns as its front goes through.
@@ -347,6 +332,16 @@ export function buildCards(r: Rng, crowns: Crown[], drippers: Dripper[]): Float3
 	for (let i = 0; i < 90; i++) card([-2 + r.s() * 6.5, r.in(0.5, 3.4), 1 + r.s() * 4.5], 0.035, 1, r(), 9, 0, hex('#fbe59a'), 1.5);
 	for (let i = 0; i < 70; i++) card([-1 + r.s() * 9, r.in(0.3, 2.2), 1 + r.s() * 6], 0.045, 1, r(), 13, 0, hex('#d3dc7a'), 2.2);
 	for (let i = 0; i < 40; i++) card([-2.6 + r.s() * 3.5, r.in(0.6, 3.6), 0.2 + r.s() * 2.6], r.in(0.035, 0.06), 1, r(), 14, 0, r() < 0.5 ? C.ember : C.yellow, 1.8);
+	// What the wind carries and how it is drawn (wind.ts, the one wind; the shader moves each on the gust fronts):
+	// wind lines over the clearing, a few to a front (10); grains of dust off the path while it is dry (11); seeds
+	// off the meadow, light, so a front lifts them (6 with a strength under 1).
+	for (let i = 0; i < 16; i++) card([-6 + r() * 8.5, r.in(0.5, 2.4), -0.6 + r() * 6], r.in(0.55, 0.8), 10, r(), 9, 0, hex('#e4ece6'));
+	for (let i = 0; i < 9; i++) {
+		const z = r.in(3.5, 6.5);
+		const x = pathMid(z) + r.s() * 0.35;
+		for (let j = 0; j < 4; j++) card([x + r.s() * 0.15, heightAt(x, z) + 0.04, z + r.s() * 0.15], r.in(0.022, 0.032), 11, r(), 9, 0, r.pick([hex('#c9b48a'), hex('#a8936c')]));
+	}
+	for (let i = 0; i < 14; i++) card([-5.5 + r() * 6, r.in(0.25, 0.6), 1.8 + r() * 3.2], r.in(0.025, 0.035), 6, r(), 9, 0, hex('#f3ecd2'), 0.12);
 	// Butterflies over the flowers, by day.
 	for (const [x, z, col] of [[-3.6, 3.6, '#e9e4f0'], [1.8, 3.4, '#e8d94a'], [-5.5, 0.5, '#8fc0d0'], [0.5, 4.6, '#e9e4f0'], [-1.5, 2.6, '#f6a53a']] as const) card([x, 0.75, z], 0.085, 5, r(), 9, 0, hex(col), 1);
 	// Steam from the kettle.

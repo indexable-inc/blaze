@@ -1,6 +1,6 @@
 /**
  * Lightweight progressive enhancement for the pure-HTML `/` page (gen/home.ts, styles/home.css):
- * - Copy button feedback on the install command
+ * - The install line as its own copy control (click, tap, Enter, Space or C), and its confirmation
  * - Hover/focus tooltip popovers for command segments and footnote¹
  * - The side rail's current entry, and a highlight pulse when jumping to #note-1
  * - The page's small motions: `live` on <html> where motion is allowed, then `in` on each `[data-reveal]` (a plate) the
@@ -15,27 +15,64 @@ import { startTracking, track } from './lib/track';
 
 const pop = document.getElementById('tip-pop');
 
-// Copy buttons (the install command, in the opening and in the ending). The opening's also tells the scene: a
-// `hero-copy` event on the figure (client/lib/hero/mount.ts: the robot types the line and the fire catches).
-for (const btn of document.querySelectorAll<HTMLButtonElement>('button[data-copy]')) {
-	const orig = btn.textContent ?? 'Copy';
-	const scene = btn.closest('.hero')?.querySelector<HTMLElement>('figure.print') ?? null;
+// The install line (`code.cmd[data-copy]`, in the opening and in the ending; gen/home.ts renderInstall). In the HTML
+// it is text; here the whole plate becomes the button: a click or tap, or Enter, Space or C with the focus on it,
+// copies the command. A drag that selects part of it is a selection, not a press. After a copy the plate says so
+// for two seconds (`data-state="copied"`), the status line says it to screen readers, and the opening's also tells
+// the scene: a `hero-copy` event on the figure (client/lib/hero/mount.ts: the robot types the line and the fire
+// catches). Where the clipboard is refused, the command is selected (`data-state="selected"`) to copy with the keys.
+for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]')) {
+	const text = cmd.dataset.copy ?? '';
+	const said = cmd.parentElement?.querySelector<HTMLElement>('[data-cmd-said]') ?? null;
+	const done = cmd.querySelector<HTMLElement>('.cmd-done');
+	const scene = cmd.closest('.hero')?.querySelector<HTMLElement>('figure.print') ?? null;
+	cmd.setAttribute('role', 'button');
+	cmd.tabIndex = 0;
+	cmd.setAttribute('aria-label', `Copy the install command: ${text}`);
+	cmd.setAttribute('aria-keyshortcuts', 'C');
+	cmd.querySelector<HTMLElement>('.cmd-hint')?.removeAttribute('hidden');
+	const label = cmd.querySelector<HTMLElement>('.cmd-label');
+	const labelText = label?.textContent ?? '';
 	let reset: number | undefined;
-	btn.addEventListener('click', async () => {
-		const text = btn.dataset.copy ?? '';
+	const say = (words: string, state: 'copied' | 'selected') => {
+		if (said) said.textContent = words;
+		if (label && state === 'selected') label.textContent = 'Selected';
+		cmd.dataset.state = state;
+		clearTimeout(reset);
+		reset = window.setTimeout(() => {
+			delete cmd.dataset.state;
+			if (said) said.textContent = '';
+			if (label) label.textContent = labelText;
+		}, 2000);
+	};
+	const copy = async () => {
 		try {
 			await navigator.clipboard.writeText(text);
 		} catch {
+			const range = document.createRange();
+			const line = cmd.querySelector('.cmd-text');
+			range.selectNodeContents(line?.lastChild ?? cmd);
+			const sel = getSelection();
+			sel?.removeAllRanges();
+			sel?.addRange(range);
+			say('Selected. Copy it with your keyboard.', 'selected');
 			return;
 		}
+		say(done?.textContent ?? 'Copied.', 'copied');
 		scene?.dispatchEvent(new CustomEvent('hero-copy'));
-		btn.textContent = btn.dataset.copiedLabel ?? 'Copied';
-		btn.classList.add('copied');
-		clearTimeout(reset);
-		reset = window.setTimeout(() => {
-			btn.textContent = orig;
-			btn.classList.remove('copied');
-		}, 1600);
+	};
+	cmd.addEventListener('click', () => {
+		const sel = getSelection();
+		if (sel && !sel.isCollapsed && cmd.contains(sel.anchorNode)) return;
+		void copy();
+	});
+	cmd.addEventListener('keydown', (e) => {
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
+		if (e.key !== 'Enter' && e.key !== ' ' && e.key.toLowerCase() !== 'c') return;
+		e.preventDefault();
+		if (e.repeat) return;
+		track('click', { id: cmd.dataset.track ?? null, href: null });
+		void copy();
 	});
 }
 
@@ -94,7 +131,7 @@ for (const el of document.querySelectorAll<HTMLElement>('[data-tip]')) {
 	el.addEventListener('focus', () => showTip(el));
 	el.addEventListener('mouseleave', hideTip);
 	el.addEventListener('blur', hideTip);
-	if (el.tagName === 'BUTTON' || el.classList.contains('cmd-part')) {
+	if (el.tagName === 'BUTTON') {
 		el.addEventListener('click', (e) => {
 			e.stopPropagation();
 			if (activeTip === el && pop && !pop.hidden) hideTip();
@@ -487,46 +524,20 @@ if (board) {
 	}
 }
 
-// Live GitHub card hydration (relative pushed_at + fresh stars/forks from edge-cached /github.json)
-const ghCards = [...document.querySelectorAll<HTMLElement>('.gh-card[data-gh-endpoint]')];
-const ghCard = ghCards[0];
-if (ghCard) {
-	const relTime = (iso: string): string => {
-		const ms = Date.now() - Date.parse(iso);
-		if (!Number.isFinite(ms) || ms < 0) return '';
-		const mins = Math.floor(ms / 60_000);
-		if (mins < 2) return 'just now';
-		if (mins < 60) return `${mins}m ago`;
-		const hrs = Math.floor(mins / 60);
-		if (hrs < 24) return `${hrs}h ago`;
-		const days = Math.floor(hrs / 24);
-		return `${days}d ago`;
-	};
-	const setUpdated = (iso: string) => {
-		const label = relTime(iso);
-		if (label) for (const el of document.querySelectorAll<HTMLElement>('[data-gh-updated]')) el.textContent = label;
-	};
-	if (ghCard.dataset.ghPushed) setUpdated(ghCard.dataset.ghPushed);
-
-	const endpoint = ghCard.dataset.ghEndpoint;
-	if (endpoint) {
-		fetch(endpoint)
-			.then((r) => (r.ok ? (r.json() as Promise<{ stars?: number; forks?: number; pushed_at?: string }>) : null))
-			.then((d) => {
-				if (!d) return;
-				if (typeof d.stars === 'number' && d.stars > 0) {
-					for (const full of document.querySelectorAll<HTMLElement>('[data-gh-stars]')) full.textContent = d.stars.toLocaleString('en-US');
-				}
-				if (typeof d.forks === 'number' && d.forks > 0) {
-					const el = ghCard.querySelector<HTMLElement>('[data-gh-forks]');
-					if (el) el.textContent = d.forks.toLocaleString('en-US');
-				}
-				if (d.pushed_at) setUpdated(d.pushed_at);
-			})
-			.catch(() => {
-				// Keep static build-time numbers on offline/rate-limit.
-			});
-	}
+// The repository line's stars (`a.repo`, under each install line): the live count from the edge-cached
+// /github.json. Offline or rate-limited, the count the site was built with stays.
+const ghEndpoint = document.querySelector<HTMLElement>('a.repo[data-gh-endpoint]')?.dataset.ghEndpoint;
+if (ghEndpoint) {
+	fetch(ghEndpoint)
+		.then((r) => (r.ok ? (r.json() as Promise<{ stars?: number }>) : null))
+		.then((d) => {
+			if (!d || typeof d.stars !== 'number' || d.stars <= 0) return;
+			const stars = d.stars.toLocaleString('en-US');
+			for (const el of document.querySelectorAll<HTMLElement>('[data-gh-stars]')) el.textContent = stars;
+		})
+		.catch(() => {
+			// The built-in count stays.
+		});
 }
 
 // First-party analytics (client/lib/track.ts): the worker's `/e`, named on <main data-events>.

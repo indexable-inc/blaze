@@ -12,9 +12,11 @@
  *   bun scripts/hero-timeline.ts --to 600 --only kettle  # only the lines that name `kettle` (an act, a gait, a posture)
  *   bun scripts/hero-timeline.ts --weather rain          # under a weather held all day (hero-shot's `12:rain`)
  *   bun scripts/hero-timeline.ts --who fox               # one of them
+ *   bun scripts/hero-timeline.ts --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --who robot --to 40
+ *                                                        # the seconds of hero-shot's `--rehearse` acts, the same text
  */
 import '../client/lib/hero/engine';
-import { DT, Sim } from '../client/lib/hero/behave';
+import { DT, Sim, rehearsal } from '../client/lib/hero/behave';
 import { layWorld } from '../client/lib/hero/scene';
 import { type Spell, weatherAt } from '../client/lib/hero/sky';
 import { REST } from '../client/lib/hero/story';
@@ -33,6 +35,9 @@ const force = arg('weather') as Spell['force'];
 // The clearing as the page lays it: the crowns give the shelter the two look for in rain.
 layWorld();
 const sim = new Sim(1);
+// (As story.ts `simAt` begins one for hero-shot's `--rehearse`.)
+const rehearse = arg('rehearse');
+if (rehearse) sim.rehearse(rehearsal(rehearse));
 const last = ['', ''];
 for (let i = 0; i < to / DT; i++) {
 	// (As the stills are stepped, mount.ts `shot`: the weather held, clear unless another is named.)

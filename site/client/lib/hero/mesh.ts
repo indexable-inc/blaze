@@ -40,6 +40,8 @@ export const MAT = {
 	puddle: 13,
 	/** A hung wire that sways: `param` is its length in decimetres, `uv.x` the way along it. */
 	wire: 14,
+	/** A tape reel's face, drawn turning by the shader (`param` 0 the left reel, 1 the right: `Frame.spin`). */
+	reel: 15,
 } as const;
 
 export type Opt = { col?: V3; ao?: number; mat?: number; param?: number; thin?: boolean; noline?: boolean; bone?: number };

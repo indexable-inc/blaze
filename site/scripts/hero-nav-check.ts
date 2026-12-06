@@ -29,6 +29,8 @@
  *                                                          they once were: must FAIL on every seed (the whole-body plan
  *                                                          is what keeps the muzzle and the tail out of things)
  *   bun scripts/hero-nav-check.ts --plant tail             the tail made to ignore solids: must FAIL
+ *   bun scripts/hero-nav-check.ts --plant self             the robot's arms not kept out of its own body, and its
+ *                                                          stretch straight up over its head: the sweep must FAIL
  *   bun scripts/hero-nav-check.ts --weather storm          that weather the whole run (the fire story every minute)
  *   bun scripts/hero-nav-check.ts --why                    with each breach, what the two were doing; and where the
  *                                                          steps inside something and the feet off the ground went
@@ -47,12 +49,13 @@
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it, and entered at world.ts the shader
 // module runs before `POOLS` exists.)
 import '../client/lib/hero/engine';
-import { DT, type Fox, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, groundAt, hidesFire } from '../client/lib/hero/behave';
+import { cameraAxes } from '../client/lib/hero/engine';
+import { DT, type Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, groundAt, hidesFire } from '../client/lib/hero/behave';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { CELL, Grid, nearest, pathLength } from '../client/lib/hero/nav';
 import { ABONE, FX, RB, foxBones, robotBones } from '../client/lib/hero/rig';
 import { DAY, type Spell, weatherAt } from '../client/lib/hero/sky';
-import { BARREL_R, FOX_FEET, FOX_TRUNK, bodySolids, foxParts, foxRoom as spineRoom, robotParts, solidDist3 } from '../client/lib/hero/body';
+import { BARREL_R, FOX_FEET, FOX_TRUNK, bodySolids, foxParts, foxRoom as spineRoom, handShown, robotParts, robotSelf, solidDist3 } from '../client/lib/hero/body';
 import { layWorld } from '../client/lib/hero/scene';
 import { fillOf } from '../client/lib/hero/water';
 import { POOLS, SOLIDS, WALK } from '../client/lib/hero/world';
@@ -90,7 +93,7 @@ type Fail = { seed: number; time: number; who: string; what: string; detail: str
 type Track = { robot: [number, number][]; fox: [number, number][] };
 
 function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<string, number | string> } {
-	const FAULT = PLANT === 'tail' || PLANT === 'narrow' ? PLANT : null;
+	const FAULT = PLANT === 'tail' || PLANT === 'narrow' || PLANT === 'self' ? PLANT : null;
 	const known = PLANT && !FAULT ? SOLIDS.filter((s) => s.name !== PLANT) : SOLIDS;
 	if (PLANT && !FAULT && known.length === SOLIDS.length) throw new Error(`no footprint is named ${PLANT}: ${[...new Set(SOLIDS.map((s) => s.name))].join(', ')}`);
 	const sim = new Sim(seed, known);
@@ -104,6 +107,8 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 	const where = new Map<string, number>();
 	const counted = new Set<string>();
 	let partClear = Infinity;
+	/** The least room between each part of the robot's arms and each of its own parts, over the run. */
+	const selfRoom = new Map<string, number>();
 	let partClearAt = '';
 	let offGround = 0;
 	const feetOff = new Map<string, { n: number; worst: number; at: string }>();
@@ -293,6 +298,12 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 				const d = Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1], a.p[2] - b.p[2]) - a.r - b.r;
 				if (d < 0) hit('fox', b.name, -d, `the robot's ${a.name}`, b.p);
 			}
+		// ---- the robot against itself: each arm's parts against its own head, aerial, barrel and other arm ----
+		for (const s of robotSelf(bones, RB.aerialLen)) {
+			const key = `${s.part} by ${s.against}`;
+			if (s.room < (selfRoom.get(key) ?? Infinity)) selfRoom.set(key, s.room);
+			if (s.room < 0) hit('robot', `${s.part} in itself`, -s.room, `its own ${s.against}`, [rm.x, sim.robot.pose.ground[0], rm.z]);
+		}
 		// Planted feet rest on the ground under them.
 		soles.forEach((p, i) => {
 			if (!(i < 2 ? sim.robot.pose.feet[i].planted : fb.planted[i - 2])) return;
@@ -381,6 +392,7 @@ function run(seed: number, track: Track | null): { fails: Fail[]; stats: Record<
 			'least room of any body part while walking (m)': `${partClear.toFixed(3)} (${partClearAt})`,
 			...(WHY ? { 'steps inside something, by what was going on (part-steps)': [...where].sort((a, b) => b[1] - a[1]).slice(0, 14).map(([k, n]) => `${n}: ${k}`).join(' | ') } : {}),
 			'body parts that went into something (worst each; share of the run more than 5 mm in)': [...pierce].sort((a, b) => b[1].depth - a[1].depth).slice(0, 10).map(([k, v]) => `${k}: ${v.text}, ${((100 * (insideFor.get(k) ?? 0)) / steps).toFixed(2)}%`).join('; ') || 'none',
+			"the robot's arms against itself: least room, tightest eight (mm)": [...selfRoom].sort((a, b) => a[1] - b[1]).slice(0, 8).map(([k, v]) => `${k} ${(v * 1000).toFixed(0)}`).join('; '),
 			'worst jump in a step of a body or head bone / of a hand or the tail tip (cm)': `${(st.snap * 100).toFixed(1)} / ${(st.whip * 100).toFixed(1)}`,
 			"robot's feet, furthest from its middle (m)": st.reach.toFixed(2),
 			'fire stories played / abandoned': `${st.stories} / ${st.abandoned}`,
@@ -442,8 +454,126 @@ async function draw(path: string, track: Track) {
 	console.log(`map: ${path}`);
 }
 
+/** From anything toward the picture's fixed eye (mount.ts: 45 degrees round, 30 down). */
+const TO_EYE: V3 = (() => {
+	const f = cameraAxes(Math.PI / 4, Math.PI / 6).fwd;
+	return [-f[0], -f[1], -f[2]];
+})();
+/** An acting hand at the height of its act shows at least this much of itself past the robot's head and barrel, on average over the act's middle. */
+const SHOWN = 0.6;
+
+/**
+ * The robot against itself, act by act (behave.ts `ROBOT_ACTS`, played by `Sim.rehearse` in the open at the
+ * clearing's edge, no weather, nobody pressing anything):
+ *   1. every act straight after every other (an Euler circuit of all the ordered pairs), so every blend from one
+ *      pose to the next is stepped through: no part of either arm (upper arm, elbow, forearm, hand) more than `PIERCE`
+ *      into its own head (with its ears), aerial or barrel, or into the other arm;
+ *   2. every act with acting hands at eight facings, turning between (or at its own place, as it faces there, for
+ *      one played only there: the gauge's, the kettle's, the last key's): the same, and the acting hands show from
+ *      the eye (`SHOWN` of the hand, on average over the act's middle, body.ts `handShown`).
+ */
+function selfSweep(): { fails: string[]; stats: Record<string, string> } {
+	const names = Object.keys(ROBOT_ACTS);
+	const outs = names.map((_, i) => names.map((_, j) => j).filter((j) => j !== i));
+	const stack = [0];
+	const circuit: number[] = [];
+	while (stack.length) {
+		const v = stack[stack.length - 1];
+		const next = outs[v].pop();
+		if (next !== undefined) stack.push(next);
+		else circuit.push(stack.pop() as number);
+	}
+	circuit.reverse();
+	const parts: Rehearsed[] = circuit.map((i, n) => ({ act: names[i], dur: ROBOT_ACTS[names[i]].dur, ...(n === 0 ? { spot: SPOTS.edge } : {}) }));
+	const acting = names.filter((n) => ROBOT_ACTS[n].hands !== 'none');
+	const FACES = 8;
+	const second = parts.length;
+	for (let f = 0; f < FACES; f++) for (const a of acting) if (!ROBOT_ACTS[a].spot) parts.push({ act: a, dur: ROBOT_ACTS[a].dur, face: -Math.PI / 4 + (f * 2 * Math.PI) / FACES });
+	for (const a of acting) {
+		const at = ROBOT_ACTS[a].spot;
+		if (at) parts.push({ act: a, dur: ROBOT_ACTS[a].dur, spot: SPOTS[at] });
+	}
+	const sim = new Sim(1);
+	if (PLANT === 'self') sim.fault('self');
+	sim.rehearse(parts);
+	const input: SimInput = { pointer: [0, -50, 0], push: 0, pressed: -1e9, poked: [-1e9, -1e9] };
+	const bones: M4[] = [];
+	const pierce = new Map<string, { depth: number; n: number; at: string }>();
+	const least = new Map<string, number>();
+	const seenPairs = new Set<string>();
+	/** For each act and facing: the hands' share shown, summed over the act's middle, and how many steps. */
+	const shown = new Map<string, { sum: number; n: number }>();
+	let prev = '';
+	let was = '';
+	let played = 0;
+	const limit = Math.round(3600 / DT);
+	for (let k = 0; k < limit && sim.rehearsing; k++) {
+		sim.step(input);
+		const r = sim.robot;
+		if (r.act && r.act !== was) {
+			if (was) prev = was;
+			played++;
+			seenPairs.add(`${prev}>${r.act}`);
+		}
+		if (r.act) was = r.act;
+		robotBones(r.pose, bones);
+		for (const s of robotSelf(bones, RB.aerialLen)) {
+			const key = `${s.part} by ${s.against}`;
+			if (s.room < (least.get(key) ?? Infinity)) least.set(key, s.room);
+			if (-s.room <= PIERCE) continue;
+			const it = `${s.part} into its own ${s.against}`;
+			const w = pierce.get(it);
+			const at = `"${r.act || `after ${was}`}"${prev && r.act ? ` after "${prev}"` : ''} ${r.act ? `${r.actT.toFixed(2)} s in` : ''}, heading ${r.mover.h.toFixed(2)}, ${sim.time.toFixed(2)} s`;
+			if (!w) pierce.set(it, { depth: -s.room, n: 1, at });
+			else {
+				w.n++;
+				if (-s.room > w.depth) Object.assign(w, { depth: -s.room, at });
+			}
+		}
+		// (The second pass: the acting hands, in the middle of the act, from the eye.)
+		const hands = ROBOT_ACTS[r.act]?.hands;
+		if (played > second && hands && hands !== 'none' && r.actT > 0.4 * r.actDur && r.actT < 0.8 * r.actDur) {
+			const sides = hands === 'both' ? [-1, 1] : hands === 'right' ? [1] : [r.leadR ? 1 : -1];
+			// (By the facing it was asked to play the act at: it may turn toward the eye as it plays it.)
+			const asked = parts[played - 1]?.face ?? r.mover.h;
+			const face = Math.round((((asked + Math.PI / 4) / (2 * Math.PI)) * FACES + FACES * 4) % FACES) % FACES;
+			for (const side of sides) {
+				const key = `${r.act} ${side < 0 ? 'L' : 'R'} @${face}`;
+				const v = shown.get(key) ?? { sum: 0, n: 0 };
+				v.sum += handShown(bones, side, TO_EYE);
+				v.n++;
+				shown.set(key, v);
+			}
+		}
+	}
+	const fails: string[] = [];
+	if (sim.rehearsing) fails.push(`the rehearsal of ${parts.length} acts did not finish in an hour (it was at "${sim.robot.act}")`);
+	const missed = circuit.slice(1).map((v, i) => `${names[circuit[i]]}>${names[v]}`).filter((p) => !seenPairs.has(p));
+	if (missed.length) fails.push(`${missed.length} of ${circuit.length - 1} act-after-act blends were not played (the first: ${missed[0]})`);
+	for (const [k, v] of [...pierce].sort((a, b) => b[1].depth - a[1].depth)) fails.push(`${k}: ${(v.depth * 1000).toFixed(0)} mm, ${v.n} step(s), the deepest ${v.at}`);
+	const hidden = [...shown].map(([k, v]) => [k, v.sum / v.n] as const).sort((a, b) => a[1] - b[1]);
+	for (const [k, v] of hidden) if (v < SHOWN) fails.push(`hand hidden from the eye: ${k} (turned ${45 * Number(k.split('@')[1])} degrees from the eye) shows ${(v * 100).toFixed(0)}%, under ${SHOWN * 100}%`);
+	return {
+		fails,
+		stats: {
+			'acts played, blends among them': `${played} acts, ${seenPairs.size} blends (${circuit.length - 1} pairs asked)`,
+			'least room, tightest six (mm)': [...least].sort((a, b) => a[1] - b[1]).slice(0, 6).map(([k, v]) => `${k} ${(v * 1000).toFixed(0)}`).join('; '),
+			'acting hands seen from the eye, least six (share of the hand, act middle)': hidden.slice(0, 6).map(([k, v]) => `${k} ${(v * 100).toFixed(0)}%`).join('; '),
+		},
+	};
+}
+
 const t0 = performance.now();
 let failed = false;
+// The robot's arms against its own body, every act after every other, and the acting hands from the eye.
+if (!PLANT || PLANT === 'self') {
+	const t = performance.now();
+	const { fails, stats } = selfSweep();
+	if (fails.length) failed = true;
+	for (const f of fails) console.log(`FAIL self: ${f}`);
+	console.log(`${fails.length ? 'FAIL' : 'ok  '} self: the robot's arms against its own head, aerial, barrel and other arm, every act after every other, and every acting hand at eight facings, in ${((performance.now() - t) / 1000).toFixed(1)} s`);
+	if (!QUIET) for (const [k, v] of Object.entries(stats)) console.log(`       ${k}: ${v}`);
+}
 // Before anything walks: every named spot can be stood on, and every one of a walker's spots can be reached from every other.
 {
 	const FOXES = ['beside', 'mark', 'warm', 'watch', 'nest', 'hearth', 'hearthDry', 'pool'];

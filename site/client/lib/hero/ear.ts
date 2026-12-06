@@ -6,16 +6,17 @@
  * reads is the picture's own, so the same numbers that move the picture move the sound:
  * - the bones the story posed (the characters' parts are where their bone puts them, rig.ts; the world's things and the
  *   birds are moved by their bone from where they were built): where the robot and the fox are and how fast their parts move, each robot sole and fox
- *   paw (a foot that was swinging and stops is a footfall, on stone or grass by `slabAt`), each robot hand (a hand
- *   in front of the terminal that was going down and stops is a key landing), the fox's jaw (opened wide: a yawn),
+ *   paw (a foot that was swinging and stops is a footfall, on stone or grass by `slabAt`), the fox's jaw (opened wide: a yawn),
  *   the reels' angle, the needles, the kettle's lid, the birds leaving and coming back to their perch;
  * - the `lit` slots: the fire, the machine's lamps one by one, the stove, the tail flame, the post lamp, the sparks
  *   from the stack; and the spark's card on the cable;
  * - the shader's gust field (a twin of `gustWide` in shaders.wgsl.ts) sampled over the grass and the tree's crown,
  *   and its lamp panel's blink (a twin of material 12);
  * - screen x and depth from the view the frame was drawn with.
- * When story.ts gives cues of its own (scratchpad/home/LOG.md, "Sound cues"), those replace the footfall, key and
- * yawn detectors here.
+ * - the simulation's key landings (story.ts `cues`, behave.ts emits them): each told ahead of the instant the hand
+ *   lands (which hand; none for a line's Enter), so each key is played at its own instant, a frame step's sampling
+ *   (1/12 s) never smears the rhythm; placed at the landing hand.
+ * The footfall and yawn detectors here could take the simulation's cues the same way.
  *
  * `heroEar(figure)` is the page's side: the speaker keys (every `button.print-sound` on the page), the first click or
  * tap on the scene that starts the sound, the choice remembered for the visit (sessionStorage `bz.sound`), the tab
@@ -27,11 +28,14 @@ import { type Frame, type View, cameraAxes } from './engine';
 import { type M4, type V3, clamp, dot, smooth, sub, xform } from './math';
 import { ABONE, FX, RB } from './rig';
 import { CLEAR, DAY, type Strike, hour } from './sky';
-import { type HeroSound, type SoundFrame, type SoundKind, type Spot, createHeroSound } from './sound';
-import type { Input } from './story';
-import { BONE, KETTLE_SPOUT, PLACES, PUDDLES, ROBOT, SCREEN, STOVE, TREE, grows, slabAt } from './world';
+import type { SimEvent } from './behave';
+import { type HeroSound, type KeyCue, type SoundFrame, type SoundKind, type Spot, createHeroSound } from './sound';
+import { type Input, cues as simCues } from './story';
+import { BONE, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, STOVE, TREE, grows, slabAt } from './world';
 
-export type Cue = { kind: SoundKind; x: number; depth: number; strength: number; to?: number };
+export type Cue = { kind: SoundKind; x: number; depth: number; strength: number; to?: number; key?: KeyCue };
+/** The simulation's instants between two of its seconds (story.ts `cues`; a script passes its own). */
+export type Instants = (from: number, to: number) => readonly SimEvent[];
 export type ViewNow = View & { internal: [number, number] };
 
 const wrap = (t: number) => ((t % DAY) + DAY) % DAY;
@@ -187,15 +191,22 @@ export class Listener {
 	private foxMove = 0;
 	private readonly soles = SOLES.map(() => new Lander(0.25, 0.04));
 	private readonly paws = PAWS.map(() => new Lander(0.3, 0.05));
-	private readonly hands = HANDS.map(() => new Lander(0.12, 0.03));
 	private yawned = false;
+	/**
+	 * The simulation's key instants already passed on (they are told ahead, and asked for again each step). Never
+	 * cleared by `reset`: a landing already scheduled would play twice; a rebuilt simulation's events are new objects.
+	 */
+	private readonly heard = new WeakSet<SimEvent>();
+
+	/** `instants`: where the key landings come from (the page's simulation by default). */
+	constructor(private readonly instants: Instants = simCues) {}
 
 	/** Forget the past: the next call sets the baseline and reports no instants. */
 	reset() {
 		this.prev = null;
 		this.lastTime = Number.NaN;
 		this.panel = [];
-		for (const l of [...this.soles, ...this.paws, ...this.hands]) l.reset();
+		for (const l of [...this.soles, ...this.paws]) l.reset();
 	}
 
 	/** The world's lightning stroke (`Weather.strike`), with where its bearing sits across the screen (-1 left, 1 right). */
@@ -273,6 +284,16 @@ export class Listener {
 				this.steps(prev, snap, gap, cue);
 			} else this.reset();
 			this.prev = snap;
+			// The keys: the simulation tells each landing ahead (a hand's beat as it starts to rise; the Enter as the
+			// hand goes up), so each is played at its own instant, from the hand that lands it.
+			for (const e of this.instants(stepT - 0.2, stepT + 1)) {
+				if (e.kind !== 'key' || this.heard.has(e)) continue;
+				this.heard.add(e);
+				if (e.time < stepT - 0.1) continue;
+				const hand = e.hand ?? 1;
+				const s = at(pointOf(b, HANDS[hand], [0, -RB.fore, 0]) ?? KEYS);
+				cues.push({ kind: 'key', x: s.x, depth: s.depth, strength: e.strength, key: { hand: e.hand, delay: Math.max(0, e.time - stepT) } });
+			}
 		}
 
 		// ---- the lamp panel blinks on the smooth clock ----
@@ -425,12 +446,6 @@ export class Listener {
 			const hit = this.paws[i].step(p, gap);
 			if (hit > 0 && p) cue('paw', p, clamp(0.25 + hit / 1.5, 0.25, 1));
 		});
-		// The robot's hands: a hand by the keyboard that was going down and stops has pressed a key.
-		HANDS.forEach((bone, i) => {
-			const p = pointOf(B, bone, [0, -RB.fore, 0]);
-			const hit = this.hands[i].step(p, gap);
-			if (hit > 0 && p && Math.hypot(p[0] - SCREEN[0], p[2] - SCREEN[2]) < 0.75 && p[1] < SCREEN[1] + 0.1) cue('key', p, clamp(0.4 + hit, 0.4, 1));
-		});
 		// The fox's jaw opening wide is a yawn; a shake would show as the body rolling fast both ways (not posed yet).
 		if (!this.yawned && b.jaw > 0.45 && a.jaw <= 0.45) {
 			this.yawned = true;
@@ -564,7 +579,7 @@ export function heroEar(figure: HTMLElement): Ear {
 			}
 			const { frame, cues } = listener.hear(f, input, view, stepT);
 			sound.frame(frame);
-			for (const c of pending.concat(cues)) sound.event(c.kind, c.x, c.depth, c.strength, c.to);
+			for (const c of pending.concat(cues)) sound.event(c.kind, c.x, c.depth, c.strength, c.to, c.key);
 			pending = [];
 		},
 		press(who, where) {

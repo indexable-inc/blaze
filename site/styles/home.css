@@ -25,7 +25,7 @@
  *   notched (--box), and it may drop a hard shadow one pixel down and right (--drop) and carry a bevel like moulded
  *   plastic (--bevel). Dividers are an ordered dither (.dither; the pattern is in gen/home.ts renderDefs). Pixel
  *   drawings (.px) are inline SVG with crisp edges. No rounded corners; no blur but the soft shade behind the
- *   opening's words in the narrow frames (--veil); no gradients but the console's glass, the ending's scrim
+ *   opening's words in the narrow frames (--veil); no gradients but the ending's scrim
  *   (.ending-shade) and the scene's foot on a phone (.print-shade).
  * Motion: a cursor blinks, the flame cycles its colours, a rule steps in when client/home.ts has put `live` on
  *   <html> (motion allowed) and `in` on the element as it scrolls into view; the scoreboard replays one row once
@@ -228,7 +228,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 }
 
 /* A HUD label: the pixel face at its own size, capitals, a little apart. */
-.hud, .tag, .chart-head, .copy-btn, .vt-btn, .hud-chip, .ctoc-num, .clause-num {
+.hud, .tag, .chart-head, .vt-btn, .hud-chip, .ctoc-num, .clause-num {
   font-family: var(--pixel);
   font-weight: 400;
   font-variant-ligatures: none;
@@ -377,7 +377,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 /* ---------- The opening: the game's title screen ----------
    The scene edge to edge and the words in it, with no scrim: top left the logo, top right the chips; upper right the
    title card (the headline in the title face, the sentence in the pixel text face); lower right the dock (the install
-   console, a machine like the terminal in the scene, and the three ways in as a menu). The scene's action is in its
+   line, which copies itself when pressed, and the three ways in as a menu). The scene's action is in its
    left 57% and stays clear.
 
    The words are made of the scene's pixels. `--art` is the side of the scene's art pixel in CSS px, as
@@ -449,7 +449,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .ending { --scene-light: 0.86; --scene-warm: 0.7; }
 .hero {
   --bar-h: 96px;
-  /* The column is as wide as the headline's longer line (124 title pixels), and never narrower than the console. */
+  /* The column is as wide as the headline's longer line (124 title pixels), and never narrower than the install line. */
   --col: max(548px, calc(var(--title-px) * 124));
   --foot: clamp(36px, 6.5vh, 64px);
   position: relative;
@@ -501,6 +501,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .hero .by-word { color: var(--crt-dim); }
 .hero .bar-by .lnk:hover { color: var(--flame); }
 .hero .hud-chip:hover { background: var(--flame); color: var(--on-flame); }
+/* On the title screen the chips' words are set as words (the pixel face at its own size, in their own case). */
+.hero .hud-chip { font-size: 11px; letter-spacing: 0.02em; text-transform: none; }
 
 /* The picture (the hero lane's contract, gen/home.ts): a still, and over it the live canvas once it has drawn
    (`data-live`). It fills the opening and is cropped to it, like a window into a larger world. */
@@ -588,135 +590,104 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   pointer-events: none;
 }
 
-/* The console: the same machine as the terminal in the scene, brought forward. A beige plastic bezel in the
-   cabinets' colours; in it the glass (dark, a faint curve of light, scanlines, corners cut in steps; the command in
-   phosphor green with a block cursor) and beside the glass Copy, a key. On the bezel's foot, one link: the power
-   light, the repository's name pressed into the plastic, and a small counter window with its stars. */
-.console {
-  --bezel: #d6cfb8;
-  --bezel-hi: #f1ebd9;
-  --bezel-lo: #a39b82;
-  --bezel-ink: #34322a;
-  --bezel-dim: #514c3b;
-  --glass: #09100c;
-  --phosphor: #8ff5a8;
-  --phosphor-dim: #5cba79;
-  margin: 0 var(--px);
-  padding: 9px 9px 0;
-  background: var(--bezel);
-  box-shadow:
-    inset 0 var(--px) 0 var(--bezel-hi), inset var(--px) 0 0 var(--bezel-hi), inset 0 var(--npx) 0 var(--bezel-lo), inset var(--npx) 0 0 var(--bezel-lo),
-    0 var(--npx) 0 var(--night), 0 var(--px) 0 var(--night), var(--npx) 0 0 var(--night), var(--px) 0 0 var(--night),
-    var(--px) var(--px2) 0 rgba(4, 6, 5, 0.6), var(--px2) var(--px) 0 rgba(4, 6, 5, 0.6);
+/* The install line: the command on a dark plate, nothing else in it but a quiet hint at its end. The plate is only
+   as dark as the scene needs behind small letters (rain is white, a flash lifts everything), with the HUD's pixel
+   edge. The command is in the pixel face at one font pixel per art pixel, the same grid as the sentence and the menu
+   (`--cmd-size`: Departure Mono is 11 of its pixels to the em, each 7 wide with its space; at 1x the desk frame's
+   column is too narrow for 22 px, so it is 16.5 there). The prompt ("$ ", two advances) and the menu's cursor hang
+   in one gutter, so the command, the menu's choices and the repository line start on one left edge (`--hang` from
+   the plate's edge, which stands `--cmd-m` in from the column's).
+   client/home.ts makes the plate a button: the hint (the copy mark and "Copy"; the key C beside it when the
+   keyboard brought the focus) is shown, the plate answers a hover, and after a copy it says so in place. */
+.cmd, .chip, .code-card pre, .clause code, .formal-pre, .tip-code, .cmds code { font-variant-ligatures: none; }
+.hero, .ending {
+  --cmd-size: 16.5px;
+  --cmd-pad: 14px;
+  --cmd-m: var(--px);
+  --hang: calc(var(--cmd-pad) + var(--cmd-size) * 14 / 11);
 }
-.cmd-box {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 9px;
+@media (min-resolution: 1.25dppx), (min-width: 1680px) {
+  .hero, .ending { --cmd-size: calc(var(--art) * 11); }
 }
-.cmd-line, .chip, .code-card pre, .clause code, .formal-pre, .tip-code, .cmds code { font-variant-ligatures: none; }
-.cmd-line {
-  display: block;
-  min-width: 0;
-  box-sizing: border-box;
-  min-height: 50px;
-  padding: 13px 16px 12px;
-  background:
-    repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.26) 0 1px, transparent 1px 3px),
-    radial-gradient(120% 110% at 28% 0%, rgba(150, 255, 185, 0.12), transparent 62%),
-    var(--glass);
-  box-shadow: inset 0 0 0 var(--px) #030604, inset 0 0 26px rgba(0, 0, 0, 0.75);
-  clip-path: polygon(0 6px, 3px 6px, 3px 3px, 6px 3px, 6px 0, calc(100% - 6px) 0, calc(100% - 6px) 3px, calc(100% - 3px) 3px, calc(100% - 3px) 6px, 100% 6px, 100% calc(100% - 6px), calc(100% - 3px) calc(100% - 6px), calc(100% - 3px) calc(100% - 3px), calc(100% - 6px) calc(100% - 3px), calc(100% - 6px) 100%, 6px 100%, 6px calc(100% - 3px), 3px calc(100% - 3px), 3px calc(100% - 6px), 0 calc(100% - 6px));
-  font-family: var(--mono);
-  font-size: 15px;
-  line-height: 1.6;
-  color: var(--phosphor);
-  text-shadow: 0 0 7px rgba(120, 255, 160, 0.4);
-  overflow-wrap: anywhere;
-}
-.cmd-prompt, .cmd-dim { color: var(--phosphor-dim); }
-.cmd-part { display: inline-block; padding: 2px 3px; margin: -2px -3px; cursor: default; white-space: nowrap; }
-.cmd-part:hover, .cmd-part:focus-visible { background: rgba(143, 245, 168, 0.24); outline: none; }
-.cmd-cursor {
-  display: inline-block;
-  width: 9px;
-  height: 18px;
-  margin-left: 8px;
-  vertical-align: -3px;
-  background: var(--phosphor);
-  box-shadow: 0 0 8px rgba(120, 255, 160, 0.5);
-}
-@keyframes blink {
-  0%, 55% { opacity: 1; }
-  56%, 100% { opacity: 0; }
-}
-/* Copy: a key on the bezel, in the fire's yellow, with a front face; pressed, it goes down. */
-.copy-btn {
-  align-self: stretch;
-  min-width: 86px;
-  min-height: 50px;
-  box-sizing: border-box;
-  padding: 0 14px 6px;
-  border: 0;
-  border-radius: 0;
-  background: var(--flame);
-  box-shadow: inset 0 var(--px) 0 #ffe7a6, inset 0 -6px 0 #c58a1e, 0 0 0 var(--px) var(--night);
-  color: #2b1d06;
-  font-size: 11px;
-  line-height: 1;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  cursor: pointer;
-}
-.copy-btn:hover { background: #ffdb85; }
-.copy-btn:active { padding: 3px 14px 3px; box-shadow: inset 0 var(--px) 0 #c58a1e, inset 0 -3px 0 #c58a1e, 0 0 0 var(--px) var(--night); }
-.copy-btn.copied { background: #9cc47a; box-shadow: inset 0 var(--px) 0 #c4e3a8, inset 0 -6px 0 #5f8a44, 0 0 0 var(--px) var(--night); color: #14200d; }
-.console .copy-btn:focus-visible { outline: var(--px) solid var(--night); outline-offset: var(--px2); }
-
-/* The bezel's foot: the power light, the repository, when it last changed, and the star counter's window. */
-.gh-card {
+.install { position: relative; }
+.cmd {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: 42px;
-  padding: 0 3px 1px 5px;
-  font: 400 11px/1 var(--pixel);
-  letter-spacing: 0.04em;
-  color: var(--bezel-dim);
-  text-decoration: none;
-  white-space: nowrap;
-}
-.power {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  background: #7dff9c;
-  box-shadow: 0 0 0 var(--px) #2c3a2c, 0 0 9px 2px rgba(110, 255, 150, 0.7);
-  margin: 0 5px 0 3px;
-}
-.console:has(.copied) .power { background: var(--flame); box-shadow: 0 0 0 var(--px) #3a2c12, 0 0 9px 2px rgba(246, 197, 90, 0.8); }
-.gh-id { display: inline-flex; align-items: center; gap: 8px; min-width: 0; margin-right: auto; color: var(--bezel-ink); }
-.gh-id svg { flex: none; width: 14px; height: 14px; }
-.gh-id > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.gh-stat { display: inline-flex; align-items: center; gap: 6px; }
-.gh-updated { text-transform: uppercase; letter-spacing: 0.08em; }
-/* The counter: a small dark window in the bezel, the star and the numerals lit in the fire's yellow. */
-.gh-stars {
-  gap: 8px;
-  height: 32px;
+  gap: 16px;
   box-sizing: border-box;
-  padding: 2px 9px 0 8px;
-  background: var(--glass);
-  box-shadow: inset 0 0 0 2px #030604, 0 0 0 1px var(--bezel-lo);
-  font: 400 22px/1 var(--pixel);
+  min-height: calc(var(--cmd-size) + 28px);
+  margin: 0 var(--cmd-m);
+  padding: 12px var(--cmd-pad) 11px;
+  background: rgba(10, 13, 11, 0.86);
+  box-shadow: 0 var(--npx) 0 var(--night), 0 var(--px) 0 var(--night), var(--npx) 0 0 var(--night), var(--px) 0 0 var(--night);
+  font: 400 var(--cmd-size) / 1.25 var(--pixel);
   letter-spacing: 0;
-  color: var(--flame);
+  color: var(--hud-ink);
+  -webkit-font-smoothing: none;
 }
-.gh-star { margin-top: -3px; }
-.gh-ext { color: var(--bezel-ink); }
-.gh-card:hover .gh-id { color: #000; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 4px; }
-.gh-card:hover .gh-stars { color: #ffe29a; }
-.console .gh-card:focus-visible { outline: var(--px) solid var(--night); outline-offset: -3px; }
+.cmd-text { min-width: 0; white-space: nowrap; }
+.cmd-prompt { color: var(--flame); user-select: none; -webkit-user-select: none; }
+.cmd-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+  color: #a9ad9c;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.cmd-hint[hidden] { display: none; }
+.cmd-mark { width: calc(var(--art) * 8); height: calc(var(--art) * 9); }
+/* The key prompt: a key cap with C in it, only when the keyboard is how the focus came. */
+.cmd-key {
+  display: none;
+  min-width: 1.4em;
+  box-sizing: border-box;
+  padding: 2px 4px 1px;
+  box-shadow: 0 -2px 0 currentColor, 0 2px 0 currentColor, -2px 0 0 currentColor, 2px 0 0 currentColor;
+  font: inherit;
+  text-align: center;
+  line-height: 1;
+}
+.cmd[role="button"] { cursor: pointer; }
+.cmd[role="button"]:hover { background: rgba(6, 8, 7, 0.92); }
+.cmd[role="button"]:hover .cmd-hint, .cmd:focus-visible .cmd-hint { color: var(--flame); }
+.cmd:focus-visible { outline: var(--px) solid var(--flame); outline-offset: var(--px); }
+.cmd:focus-visible .cmd-key { display: inline-block; }
+.cmd[role="button"]:active { translate: 0 var(--px); }
+/* Copied: the plate says so in place of the command for two seconds (client/home.ts), in the fire's light. */
+.cmd-done {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--cmd-pad) 0 var(--hang);
+  color: #ffd676;
+  visibility: hidden;
+}
+.cmd[data-state="copied"] .cmd-text, .cmd[data-state="copied"] .cmd-hint { visibility: hidden; }
+.cmd[data-state="copied"] .cmd-done { visibility: visible; }
+.cmd[data-state] .cmd-hint { color: #ffd676; }
+
+/* The repository and its stars: one plain link under the plate, starting where the command starts. */
+.repo {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 40px;
+  margin-top: 4px;
+  padding: 0 10px 0 calc(var(--cmd-m) + var(--hang));
+  font: 400 var(--repo-size, 11px) / 1 var(--pixel);
+  color: #cfcbb9;
+  text-decoration: none;
+  text-shadow: 1px 0 0 var(--night), -1px 0 0 var(--night), 0 1px 0 var(--night), 0 -1px 0 var(--night), 1px 1px 0 var(--night);
+  -webkit-font-smoothing: none;
+}
+.repo-stars { display: inline-flex; align-items: center; gap: 7px; color: var(--flame); }
+.repo-star { width: calc(var(--repo-size, 11px) * 9 / 11); height: calc(var(--repo-size, 11px) * 9 / 11); margin-top: -1px; filter: drop-shadow(1px 1px 0 var(--night)); }
+.repo:hover .repo-name { color: #fff6dc; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 4px; }
 
 /* The three ways in: a title screen's menu, in the pixel text face. The cursor stands at one choice (`path-on`):
    the first, until another is pointed at or focused (client/home.ts moves it; Up and Down move it from the keys). */
@@ -724,15 +695,16 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   position: relative;
   display: flex;
   flex-direction: column;
-  margin: 12px 0 0 -8px;
+  margin: 14px 0 0;
 }
+/* The cursor stands under the install line's prompt and the words start where the command does (`--hang`). */
 .path {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: calc(var(--hang) - var(--cmd-pad) - 10px);
   align-self: flex-start;
   min-height: 40px;
-  padding: 0 12px 0 8px;
+  padding: 0 12px 0 max(0px, calc(var(--cmd-m) + var(--cmd-pad)));
   box-sizing: border-box;
   font: 400 var(--text-size) / 1 var(--text-face), var(--pixel);
   letter-spacing: 0.02em;
@@ -1484,7 +1456,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 
 /* ---------- The ending: the same clearing at night, edge to edge, and over it the close ----------
    The fire is lit, the lamp is on, the fox is asleep. In the lower right, as in the opening: "Install blaze", the
-   same console, and the founder's note as a dialog box. A machine: the same in both themes. The paper falls into it
+   same install line, and the founder's note as a dialog box. A machine: the same in both themes. The paper falls into it
    in a dither (light); in the dark theme the page is already the night. */
 .ending {
   --col: 548px;
@@ -1532,7 +1504,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   width: min(var(--col), calc(100% - 2 * var(--gutter)));
   margin: 88px var(--gutter) 88px 0;
 }
-.ending .console { margin-top: 22px; }
+.ending .install { margin-top: 22px; }
 .ending .paths { margin-top: 16px; }
 /* The founder's note: a dialog box, dark glass in a pale pixel border. */
 .sign { margin-top: 30px; scroll-margin-top: 40px; }
@@ -1746,7 +1718,6 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 
 /* ---------- Motion: small loops in steps, and only where it is allowed ---------- */
 @media (prefers-reduced-motion: no-preference) {
-  .cmd-cursor { animation: blink 1.1s steps(1) infinite; }
   .pf-b { animation: burn-b 0.9s steps(1) infinite; }
   .pf-c { animation: burn-c 0.7s steps(1) infinite; }
   .path-on .path-cur { animation: nudge 0.7s steps(1) infinite; }
@@ -1764,7 +1735,6 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   /* The title one art pixel larger to the title pixel. */
   .hero, .ending { --k: 3; --text-face: 'Jersey 10'; --text-size: calc(var(--art) * 56 / 3); --text-o: var(--art); }
   .ending { --col: 640px; }
-  .cmd-line { font-size: 18px; padding-block: 14px; }
   .path { min-height: 46px; }
 }
 @media (min-width: 1680px) and (min-resolution: 1.25dppx) {
@@ -1781,16 +1751,15 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .view-fig { grid-column: 6 / span 7; margin-left: 8px; }
   .view-fig > .art + .plate { margin: -36px 18px 0 15px; }
   .contents { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .hero, .ending { --col: 404px; --bar-h: 84px; }
+  .hero, .ending { --col: 420px; --bar-h: 84px; }
   .hero, .ending { --k: 2; }
   .hero { --veil: 0.68; }
+  /* The install line a step smaller and its hint only the mark, to keep to the narrow column. */
+  .hero, .ending { --cmd-size: calc(44px / 3); --cmd-pad: 12px; }
+  .cmd { gap: 12px; }
+  .cmd-label { display: none; }
   .hero-words, .ending-words { margin-right: 28px; }
   .hero-dock { padding-top: 20px; }
-  .cmd-line { padding-inline: 11px; font-size: 12.5px; }
-  .gh-card { gap: 10px; }
-  .cmd-cursor { display: none; }
-  .copy-btn { min-width: 64px; padding-inline: 10px; }
-  .gh-updated { display: none; }
   .ending-words { margin-top: 64px; margin-bottom: 64px; }
   .ending-shade {
     background:
@@ -1825,14 +1794,18 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .print { position: relative; inset: auto; aspect-ratio: 16 / 10; }
   /* The picture's foot runs into the night the words stand on. */
   .print-shade { display: block; position: absolute; inset: auto 0 0; z-index: 1; height: 72px; pointer-events: none; background: linear-gradient(0deg, var(--night) 0, rgba(18, 23, 19, 0) 100%); }
-  /* The title lies over the scene's top, under the plate; the sentence, the console and the menu on the night below. */
+  /* The title lies over the scene's top, under the plate; the sentence, the install line and the menu on the night below. */
   .hero-words { position: static; display: block; justify-self: auto; width: auto; margin: 0 var(--gutter); padding: 4px 0 52px; }
   .hero .title { position: absolute; z-index: 2; top: calc(var(--bar-h) + 68px); left: var(--gutter); right: var(--gutter); }
   .hero .hero-sub { margin-top: 0; }
   .hero .hero-sub::before, .hero .paths::before { display: none; }
   .hero-dock { padding-top: 22px; }
-  .path { min-height: 44px; }
   .path { min-height: 48px; }
+  /* One column again: the install line at its full size, with its word. */
+  .hero, .ending { --cmd-size: calc(var(--art) * 11); --cmd-pad: 14px; }
+  .cmd { gap: 16px; }
+  .repo { min-height: 44px; }
+  .cmd-label { display: inline; }
   /* The ending: the still, then the words on the night under it. */
   .ending { display: block; min-height: 0; }
   .ending-still { position: relative; inset: auto; z-index: 0; aspect-ratio: 16 / 10; }
@@ -1856,9 +1829,16 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .hero, .ending { --art: 1px; --k: 3; --text-face: 'Jersey 15'; --text-size: 27px; --text-o: 1px; }
   /* (The headline lies on the scene's lit top here: a little more shade behind it, measured at night.) */
   .hero { --veil: 0.8; }
-  .gh-card { gap: 8px; min-height: 44px; }
-  .gh-ext { display: none; }
-  .paths { margin: 10px 0 0 -8px; }
+  /* The install line runs edge to edge, its words inset by the gutter, so the command stays on one line as large as
+     the width allows (38 advances of 7/11 em, the mark and its gap); the hint is the mark alone. */
+  .hero, .ending {
+    --cmd-m: calc(-1 * var(--gutter));
+    --cmd-pad: var(--gutter);
+    --cmd-size: clamp(11px, (100vw - 2 * var(--gutter) - 32px) * 11 / 266, calc(44px / 3));
+  }
+  .cmd { gap: 12px; min-height: 48px; }
+  .cmd-label { display: none; }
+  .cmd-mark { width: 16px; height: 18px; }
   /* The board on a phone: the claim a step smaller; each project two lines (its name and blaze's time, then its bars,
      cargo's time and the multiple); the key over its line. */
   .claim-x { font-size: 66px; }
@@ -1919,7 +1899,6 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .hero .logo-word { padding-bottom: 3px; font-size: 22px; }
 }
 @media (max-width: 400px) {
-  .gh-id svg { display: none; }
   .claim-x { font-size: 55px; }
   .claim-to { font-size: 22px; }
 }

@@ -2,7 +2,8 @@
  * The sound of "First fire": a quiet clearing, made in Web Audio from noise (no samples, no network, no worklet).
  *
  * The rule is restraint. A listener should hear a place, never a synthesizer, and never smile at a sound effect:
- * - Everything is noise. No oscillator, no resonator that rings, no band-pass with a Q that gives a pitch. A one-shot
+ * - Everything is noise but the keyboard (the robot's typing: a solid object close by, struck, so it rings: damped
+ *   modes, made once at load; see "The keyboard"). No oscillator, no other resonator that rings, no band-pass with a Q that gives a pitch. A one-shot
  *   is a fresh slice of a long noise buffer (a random offset each time, so nothing repeats), shaped by a soft
  *   envelope (a few milliseconds of attack at least: nothing starts abruptly) and gentle filters (Q at most 0.7).
  * - What could only be done as a pitched toy is left out: no bird calls, no insects, no crickets, no frogs, no fly,
@@ -196,7 +197,8 @@ export type HeroSound = {
 	/** The clock runs and frames are heard (false while it sleeps: the ear forgets, so no burst of events on return). */
 	readonly awake: boolean;
 	frame(s: SoundFrame): void;
-	event(kind: SoundKind, x: number, depth: number, strength: number, to?: number): void;
+	/** An instant at a place; a key's extras (which hand, how far ahead it lands) in `key`. */
+	event(kind: SoundKind, x: number, depth: number, strength: number, to?: number, key?: KeyCue): void;
 	/** What is sounding (for `?hero-sound-debug` and the render script). */
 	debug(): SoundDebug;
 	/** Stops everything and closes a context it made. */
@@ -212,7 +214,9 @@ export type SoundOpts = {
 };
 
 /** The whole place's level after the limiter: the one knob for how loud the page is. */
-const MASTER = 0.36;
+const MASTER = 0.48;
+/** The keyboard's level (a medium letter's press peaks here before its place): under the fire's breath and the rain. */
+const KEYS_LEVEL = 0.07;
 /** How far ahead of the audio clock frame-driven events are scheduled, seconds. */
 const LEAD = 0.012;
 /** Seconds: the first start's fade in; the speaker button out and in; the tab hidden and back; presence's smoothing. */
@@ -355,9 +359,252 @@ function grains(n: number, sr: number, r: Rand, perSec: number, dur: [number, nu
 	return x;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The keyboard: the one thing here that rings, because it is a solid object an arm's length from the listener and a
+// keyboard that does not ring is a box of noise. The board is the enthusiast's "thock" build: Holy Panda tactile
+// switches (the switch with the cult following: a Halo stem in a Panda housing, a big rounded bump right at the top
+// of the travel), lubed (no spring ping, no scratch), thick PBT caps, a gasket-mounted plate in a solid foamed case,
+// lubed and clipped stabilizers (no rattle). What that sounds like, and what is modelled here:
+// - a press: the stem's legs snapping over the leaf near the top (the tactile bump, a soft dull "tock" some 20 dB
+//   under the rest, 8 to 25 ms before the bottom: the faster the press, the sooner), then the bottom-out: the cap,
+//   driven by a finger, lands on the stem pole; that soft, broad force rings the board's low modes (the case and the
+//   desk around 110 to 230 Hz, the plate 380 to 600, the cap's hollow 650 to 900; each damped within 5 to 25 ms by
+//   the gasket and the foam) and a short hard tick of plastic on nylon rings the housing (1.6 to 2 kHz) and the stem
+//   (3 kHz and up) a little: the muted mid "clack". Bottom-out energy sits mostly under 1.5 kHz.
+// - a release (`hold` after): the spring throws the slider up into the top housing: quieter (about 10 dB), a little
+//   higher and shorter (less of the board, more of the cap and housing), with the Holy Panda's return bump just before.
+// - each key its own: the cap's hollow by its row (the profile's height), the case's and plate's share by its column
+//   (the middle of the plate gives more low end than its ends), a few per cent of random spread in every mode, two
+//   hardnesses (a soft press is a wider, darker pulse). The spacebar is a long bar on three stems (two of them the
+//   stabilizers', landing within a couple of milliseconds): deeper (a bar mode near 150 Hz), longer, a broader onset.
+//   Enter and Backspace are 2u-sized stabilized keys: between the two, heavier than a letter.
+// Each strike at play time: one of its key's variants (never the one just played), a playback rate within a couple
+// of per cent, its own gain and bump timing, so no two strikes in a row are the same sound.
+
+/** Which key is heard: a letter, the spacebar, Enter, Backspace. */
+export type Keycap = 'alpha' | 'space' | 'enter' | 'back';
+/** A key cue's extras: which hand landed it (none: the line's Enter), how many seconds from now it lands, the key if it is known. */
+export type KeyCue = { hand?: 0 | 1; delay?: number; cap?: Keycap };
+/** A mode of the board: frequency (Hz), decay time constant (s), amplitude for a slow push (unit-area force). */
+type Mode = { f: number; tau: number; a: number };
+
+/**
+ * A collision, added into `out` from sample `at`: a raised-cosine force pulse `width` seconds long (with `rough`
+ * relative noise on it, the contact's grain), one per stem `[delay s, weight]`, ringing `modes` (two-pole resonators,
+ * each giving amplitude `a` to a push slower than its period; a pulse shorter than the period excites it less, so a
+ * soft wide pulse is a dark sound and a short hard one a bright one).
+ */
+function collide(out: Float32Array, at: number, sr: number, modes: readonly Mode[], width: number, rough: number, r: Rand, gain: number, stems: readonly (readonly [number, number])[] = [[0, 1]]) {
+	const W = Math.max(2, Math.round(width * sr));
+	const span = W + Math.round(Math.max(...stems.map(([d]) => d)) * sr) + 1;
+	const e = new Float32Array(span);
+	for (const [d, w] of stems) {
+		const o = Math.round(d * sr);
+		for (let i = 0; i < W; i++) e[o + i] += ((w * (0.5 - 0.5 * Math.cos((TAU * (i + 0.5)) / W))) / (W / 2)) * (1 + rough * (r() * 2 - 1));
+	}
+	for (const m of modes) {
+		const R = Math.exp(-1 / (m.tau * sr));
+		const th = (TAU * Math.min(m.f, sr * 0.45)) / sr;
+		const c1 = 2 * R * Math.cos(th);
+		const c2 = -R * R;
+		const b = gain * m.a * Math.sin(th);
+		const len = Math.min(out.length - at, span + Math.ceil(m.tau * sr * 8));
+		let y1 = 0;
+		let y2 = 0;
+		for (let i = 0; i < len; i++) {
+			const y = (i < span ? b * e[i] : 0) + c1 * y1 + c2 * y2;
+			out[at + i] += y;
+			y2 = y1;
+			y1 = y;
+		}
+	}
+}
+/** Grain of a contact: a short burst of band-limited noise (soft 0.3 ms rise, `dur` s decay), added into `out` from `at`. */
+function grit(out: Float32Array, at: number, sr: number, dur: number, hp: number, lp: number, gain: number, r: Rand) {
+	const n = Math.min(out.length - at, Math.ceil(dur * sr * 7));
+	if (n <= 0) return;
+	const x = new Float32Array(n);
+	for (let i = 0; i < n; i++) x[i] = (r() * 2 - 1) * Math.exp(-i / (dur * sr)) * Math.min(1, i / (0.0003 * sr));
+	biquad(biquad(x, 'hp', hp, 0.6, sr), 'lp', lp, 0.6, sr);
+	for (let i = 0; i < n; i++) out[at + i] += gain * x[i];
+}
+
+/** The letters, row by row (top, home, bottom), with each row's stagger in key widths, and how often each is typed (English, per cent). */
+const ROWS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'] as const;
+const STAGGER = [0.25, 0.5, 0.75];
+const FREQ: Record<string, number> = { e: 12.7, t: 9.1, a: 8.2, o: 7.5, i: 7, n: 6.7, s: 6.3, h: 6.1, r: 6, d: 4.3, l: 4, c: 2.8, u: 2.8, m: 2.4, w: 2.4, f: 2.2, g: 2, y: 2, p: 1.9, b: 1.5, v: 1, k: 0.8, j: 0.15, x: 0.15, q: 0.1, z: 0.07 };
+/** Which hand types a letter (touch typing): the left up to t, g, b. */
+const LEFT = new Set('qwertasdfgzxcvb');
+/** The keycap's hollow by row: the profile's caps are tallest on the top row (lower), lowest on the home row (higher). */
+const CAP_HZ = [690, 820, 760];
+type Letter = { ch: string; row: number; u: number; hand: 0 | 1; w: number };
+const LETTERS: Letter[] = ROWS.flatMap((row, ri) => [...row].map((ch, ci) => ({ ch, row: ri, u: (ci + STAGGER[ri] - 5) / 5.5, hand: LEFT.has(ch) ? (0 as const) : (1 as const), w: FREQ[ch] ?? 0.1 })));
+
+/** The board's modes for a key: `j` spreads a value by a fraction at random (each variant its own). */
+function keyModes(cap: Keycap, row: number, u: number, r: Rand): { body: Mode[]; tick: Mode[] } {
+	const j = (x: number, s: number) => x * (1 + s * (r() * 2 - 1));
+	const m = (f: number, tau: number, a: number): Mode => ({ f: j(f, 0.03), tau: j(tau, 0.15), a: j(a, 0.2) });
+	const edge = u * u;
+	switch (cap) {
+		case 'alpha':
+			return {
+				body: [m(112, 0.02, 0.3), m(205 * (1 + 0.06 * edge), 0.012, 1 - 0.3 * edge), m(400 + 25 * row, 0.008, 0.8 * (0.8 + 0.4 * (1 - edge))), m(560, 0.006, 0.6), m(CAP_HZ[row], 0.006, 1), m(1150, 0.004, 0.55)],
+				tick: [m(1750, 0.003, 1.1), m(2600, 0.002, 0.7), m(3600, 0.0013, 0.5), m(5200, 0.0008, 0.3)],
+			};
+		case 'space':
+			// A long bar: its own bending mode low, a long hollow under it, the case and desk answering more.
+			return {
+				body: [m(108, 0.026, 0.45), m(152, 0.022, 0.9), m(212, 0.016, 0.8), m(430, 0.011, 0.75), m(600, 0.007, 0.55), m(1050, 0.004, 0.35)],
+				tick: [m(1500, 0.0035, 1.3), m(2400, 0.0022, 0.8), m(3300, 0.0013, 0.45), m(4800, 0.0008, 0.2)],
+			};
+		case 'enter':
+			return {
+				body: [m(110, 0.022, 0.35), m(186, 0.016, 1), m(370, 0.01, 0.75), m(610, 0.007, 0.9), m(1050, 0.004, 0.45)],
+				tick: [m(1650, 0.003, 1), m(2500, 0.002, 0.6), m(3400, 0.0013, 0.35), m(5000, 0.0008, 0.18)],
+			};
+		case 'back':
+			return {
+				body: [m(112, 0.02, 0.3), m(196, 0.015, 0.9), m(385, 0.009, 0.75), m(650, 0.0065, 0.9), m(1100, 0.004, 0.45)],
+				tick: [m(1700, 0.003, 1), m(2600, 0.002, 0.65), m(3500, 0.0013, 0.4), m(5100, 0.0008, 0.2)],
+			};
+	}
+}
+/** The stems that land for a key: the spacebar's two stabilizers either side, a 2u key's one. */
+function stemsOf(cap: Keycap, r: Rand): [number, number][] {
+	if (cap === 'space') return [[0, 1], [0.0004 + 0.0014 * r(), 0.55], [0.0004 + 0.0014 * r(), 0.55]];
+	if (cap === 'enter' || cap === 'back') return [[0, 1], [0.0003 + 0.0009 * r(), 0.5]];
+	return [[0, 1]];
+}
+/** Seconds of ring kept after a strike's start (each buffer ends faded, under -60 dB of its peak). */
+const RING = { alpha: 0.12, space: 0.2, enter: 0.16, back: 0.15 } as const;
+/**
+ * A press (`hard` 0 soft .. 1 hard): the bottom-out at sample 0. Soft presses push a wider pulse (darker), hard ones
+ * a narrower (a little more clack). The tactile bump is played separately (its lead varies with the press).
+ */
+function pressOf(cap: Keycap, row: number, u: number, hard: number, sr: number, r: Rand): Float32Array {
+	const out = new Float32Array(Math.round(RING[cap] * sr));
+	const { body, tick } = keyModes(cap, row, u, r);
+	const stems = stemsOf(cap, r);
+	const wide = cap === 'space' ? 1.25 : 1;
+	collide(out, 0, sr, body, (0.00075 - 0.00025 * hard) * wide, 0.25, r, 1, stems);
+	// The pole on the nylon floor: a short hard tick, muted (lube, PBT, the foam under the plate).
+	collide(out, 0, sr, tick, 0.00018, 0.4, r, 0.7 + 0.4 * hard, stems);
+	grit(out, 0, sr, 0.0008, 900, 6000, 0.08 + 0.06 * hard, r);
+	return fadeOut(out, sr);
+}
+/** A release: the slider tops out against the housing's top (the return bump a few ms before): quieter, higher, shorter. */
+function releaseOf(cap: Keycap, row: number, u: number, sr: number, r: Rand): Float32Array {
+	const out = new Float32Array(Math.round(RING[cap] * 0.8 * sr));
+	const { body, tick } = keyModes(cap, row, u, r);
+	const up = (ms: Mode[], f: number, a: number, tau: number) => ms.map((m) => ({ f: m.f * f, a: m.a * a, tau: m.tau * tau }));
+	// The return bump: a faint scuff of the legs back over the leaf.
+	const lead = Math.round((0.004 + 0.003 * r()) * sr);
+	grit(out, 0, sr, 0.0015, 600, 2400, 0.006, r);
+	// The board hears less of it (no finger pushing the cap into the plate); the cap and the top housing more.
+	const low = body.map((m, i) => ({ f: m.f * (i < 2 ? 1 : 1.12), a: m.a * (i < 2 ? 0.25 : 0.6), tau: m.tau * 0.7 }));
+	collide(out, lead, sr, low, 0.0005, 0.25, r, 0.3, stemsOf(cap, r));
+	collide(out, lead, sr, up(tick, 1.15, 1, 0.8), 0.0002, 0.4, r, 0.16, stemsOf(cap, r));
+	return fadeOut(out, sr);
+}
+/** The tactile bump on the way down: the stem's legs over the leaf, lubed: a soft, dull, short scuff with a little body. */
+function bumpOf(sr: number, r: Rand): Float32Array {
+	const out = new Float32Array(Math.round(0.03 * sr));
+	grit(out, 0, sr, 0.002, 400, 2600, 0.12, r);
+	collide(out, 0, sr, [{ f: 760 * (0.9 + 0.2 * r()), tau: 0.003, a: 0.5 }, { f: 1600 * (0.9 + 0.2 * r()), tau: 0.0015, a: 0.3 }, { f: 300, tau: 0.004, a: 0.3 }], 0.0006, 0.4, r, 0.35);
+	return fadeOut(out, sr);
+}
+/** Fades the last 3 ms to nothing (a buffer that stops on a sample that is not zero clicks). */
+function fadeOut(x: Float32Array, sr: number): Float32Array {
+	const n = Math.min(x.length, Math.round(0.003 * sr));
+	for (let i = 0; i < n; i++) x[x.length - 1 - i] *= i / n;
+	return x;
+}
+
+/** A key's sounds: presses (soft and hard) and releases, variants of each. */
+type KeySet = { press: AudioBuffer[]; hard: AudioBuffer[]; release: AudioBuffer[] };
+type Board = { letters: KeySet[]; space: KeySet; enter: KeySet; back: KeySet; bumps: AudioBuffer[] };
+
+async function makeBoard(ctx: BaseAudioContext, r: Rand, yieldNow: () => Promise<void>): Promise<Board> {
+	const sr = ctx.sampleRate;
+	// One scale for every buffer (the board's own balance between keys stays as modelled): a medium letter's press peaks near 1.
+	let scale = 0;
+	const mono = (x: Float32Array) => {
+		if (!scale) scale = 0.9 / (peakOf(x) || 1);
+		const b = ctx.createBuffer(1, x.length, sr);
+		b.getChannelData(0).set(scaleTo(x, scale));
+		return b;
+	};
+	const set = (cap: Keycap, row: number, u: number, n: number): KeySet => ({
+		press: Array.from({ length: n }, () => mono(pressOf(cap, row, u, 0.25 * r(), sr, r))),
+		hard: Array.from({ length: n }, () => mono(pressOf(cap, row, u, 0.6 + 0.4 * r(), sr, r))),
+		release: Array.from({ length: n }, () => mono(releaseOf(cap, row, u, sr, r))),
+	});
+	const letters: KeySet[] = [];
+	for (const [i, l] of LETTERS.entries()) {
+		letters.push(set('alpha', l.row, l.u, 2));
+		if (i % 8 === 7) await yieldNow();
+	}
+	const space = set('space', 3, 0, 4);
+	const enter = set('enter', 1, 1.2, 3);
+	await yieldNow();
+	const back = set('back', 0, 1.3, 3);
+	const bumps = Array.from({ length: 8 }, () => mono(bumpOf(sr, r)));
+	return { letters, space, enter, back, bumps };
+}
+
+/**
+ * Which key each landing is: the robot's hands land, the typist (this) says what they hit. Letters by English
+ * frequency on the landing hand's side; a space after the word's few letters, at the first little pause (or after
+ * nine without one); now and then a slip and one or two Backspaces with the right hand; a landing with no hand is
+ * the line's Enter. A new burst after a pause starts a word.
+ */
+class Typist {
+	private last = -1e9;
+	private sinceSpace = 0;
+	private backs = 0;
+	private prev = -1;
+	constructor(private readonly r: Rand) {}
+	next(hand: 0 | 1 | undefined, t: number): { cap: Keycap; letter: number } {
+		const gap = t - this.last;
+		this.last = t;
+		if (hand === undefined) {
+			this.sinceSpace = 0;
+			this.backs = 0;
+			return { cap: 'enter', letter: -1 };
+		}
+		if (gap > 0.6) {
+			this.sinceSpace = 0;
+			this.backs = 0;
+		} else if (this.backs > 0 && hand === 1) {
+			this.backs--;
+			return { cap: 'back', letter: -1 };
+		} else if (this.sinceSpace >= 3 && (gap > 0.11 || this.sinceSpace >= 9)) {
+			this.sinceSpace = 0;
+			return { cap: 'space', letter: -1 };
+		} else if (hand === 1 && this.sinceSpace >= 2 && this.r() < 0.025) {
+			this.backs = this.r() < 0.4 ? 1 : 0;
+			return { cap: 'back', letter: -1 };
+		}
+		this.sinceSpace++;
+		let total = 0;
+		for (const [i, l] of LETTERS.entries()) if (l.hand === hand && i !== this.prev) total += l.w;
+		let pick = this.r() * total;
+		let letter = 0;
+		for (const [i, l] of LETTERS.entries()) {
+			if (l.hand !== hand || i === this.prev) continue;
+			letter = i;
+			pick -= l.w;
+			if (pick <= 0) break;
+		}
+		this.prev = letter;
+		return { cap: 'alpha', letter };
+	}
+}
+
 type Bufs = {
 	/** White noise to cut one-shots from. */
 	noise: AudioBuffer;
+	board: Board;
 	wind: AudioBuffer;
 	rustle: AudioBuffer;
 	grass: AudioBuffer;
@@ -496,7 +743,9 @@ async function makeBufs(ctx: BaseAudioContext, r: Rand, yieldNow: () => Promise<
 		return stereo(scaleTo(L, k), scaleTo(R, k));
 	})();
 
-	return { noise, wind, rustle, grass, breath, hiss, rainFar, rainNear, patter, flutter, roll, room };
+	await yieldNow();
+	const board = await makeBoard(ctx, r, yieldNow);
+	return { noise, board, wind, rustle, grass, breath, hiss, rainFar, rainNear, patter, flutter, roll, room };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -701,6 +950,8 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		tail: place(0.6, 6000),
 		machine: place(1.2, 5000),
 		screen: place(0.8, 7000),
+		keyL: place(0.7, 9000),
+		keyR: place(0.7, 9000),
 		kettle: place(0.8, 6000),
 		robot: place(0.8, 8000),
 		fox: place(0.7, 8000),
@@ -817,10 +1068,57 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		// On wet ground, a small soft splash.
 		if (wet > 0.2) hit(to, t + 0.004, { dur: 0.01, attack: 0.002, hp: 700, lp: 4000, gain: 0.012 * wet * k });
 	};
-	/** A key of the old terminal: a soft click and the key's body bottoming out. */
-	const keyClick = (to: AudioNode, t: number, k: number) => {
-		hit(to, t, { dur: 0.0015, attack: 0.001, hp: 1500, lp: 5000, gain: 0.012 * k });
-		hit(to, t + 0.005 + rand() * 0.004, { dur: 0.008, attack: 0.0015, hp: 150, lp: 700, gain: 0.03 * k });
+	/** Plays a strike's buffer as it is (it starts at zero: no ramp to blur its onset). */
+	const sample = (b: AudioBuffer, to: AudioNode, t: number, gain0: number, rate: number) => {
+		const gain = gain0 * eventsK;
+		if (!(gain > 1e-5)) return;
+		const s = ctx.createBufferSource();
+		s.buffer = b;
+		s.playbackRate.value = rate;
+		const g = ctx.createGain();
+		g.gain.value = gain;
+		s.connect(g).connect(to);
+		s.start(t);
+		s.onended = () => g.disconnect();
+	};
+	const typist = new Typist(rand);
+	/** The variant of each key's buffers played last (never twice in a row). */
+	const lastOf = new Map<AudioBuffer[], number>();
+	const anyBut = (bs: AudioBuffer[]) => {
+		let i = Math.floor(rand() * bs.length);
+		if (bs.length > 1 && i === lastOf.get(bs)) i = (i + 1 + Math.floor(rand() * (bs.length - 1))) % bs.length;
+		lastOf.set(bs, i);
+		return bs[i];
+	};
+	/** A bell-ish random spread, -1..1 (the sum of two uniforms). */
+	const spread = () => rand() + rand() - 1;
+	/**
+	 * A key struck at `t` (its bottom-out) and let go after a hold, `v` how hard (0..1): the tactile bump before,
+	 * the press, the release. Gains are the board's own balance times `KEYS_LEVEL`.
+	 */
+	const strike = (to: AudioNode, t: number, cap: Keycap, letter: number, v: number) => {
+		if (!bufs) return;
+		const B = bufs.board;
+		const set = cap === 'alpha' ? B.letters[letter] : B[cap];
+		// A heavier key is a little louder; a press varies by about 2 dB either way, and with how hard it is.
+		const weight = cap === 'space' ? 1.25 : cap === 'enter' ? 1.2 : cap === 'back' ? 1.05 : 1;
+		const g = KEYS_LEVEL * weight * (0.45 + 0.55 * v) * 10 ** ((1.8 * spread()) / 20);
+		const rate = 1 + 0.012 * spread();
+		const hard = rand() < 0.15 + 0.6 * v * v;
+		sample(anyBut(hard ? set.hard : set.press), to, t, g, rate);
+		// The bump: the faster the press, the shorter the travel's time after it.
+		const lead = 0.009 + 0.012 * (1 - v) + 0.004 * rand();
+		sample(anyBut(B.bumps), to, Math.max(ctx.currentTime, t - lead), g * (0.7 + 0.5 * rand()), 1 + 0.05 * spread());
+		// How long it is held: a typist's letters about 95 ms (65..125: under the same hand's next landing, 137 ms on),
+		// the thumb on the spacebar and the pinky on Enter a little longer.
+		const hold = cap === 'alpha' ? 0.095 + 0.03 * spread() : cap === 'space' ? 0.11 + 0.03 * spread() : 0.13 + 0.04 * spread();
+		sample(anyBut(set.release), to, t + hold, g * (0.8 + 0.4 * rand()), 1 + 0.015 * spread());
+	};
+	/** A key landing from the ear: which key the typist says it is, at its place, a few milliseconds of human spread. */
+	const keyAt = (to: AudioNode, t: number, k: number, cue: KeyCue | undefined) => {
+		const { cap, letter } = cue?.cap ? { cap: cue.cap, letter: Math.floor(rand() * LETTERS.length) } : typist.next(cue?.hand, t);
+		count(`key-${cap}`);
+		strike(to, Math.max(ctx.currentTime + 0.002, t + 0.004 * spread()), cap, letter, clamp(k * (0.75 + 0.25 * rand())));
 	};
 	/** A dull knock on iron or glass: no ring. */
 	const knock = (to: AudioNode, t: number, k: number, body = 600) => {
@@ -1183,10 +1481,10 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		}
 	}
 
-	function event(kind: SoundKind, x: number, depth: number, strength: number, to?: number) {
+	function event(kind: SoundKind, x: number, depth: number, strength: number, to?: number, key?: KeyCue) {
 		if (!live() || !bufs || !on(FAMILY_OF[kind])) return;
 		const B = bufs;
-		const t = ctx.currentTime + LEAD;
+		const t = ctx.currentTime + LEAD + clamp(key?.delay ?? 0, 0, 0.6);
 		const k = clamp(strength, 0, 1.5);
 		const here: Spot = { x, depth };
 		const wetNow = clamp(last.s?.weather.wet ?? 0);
@@ -1206,11 +1504,16 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				footfall(P.fox.input, t, 0.6, 'paw', wetNow);
 				footfall(P.fox.input, t + 0.12 + rand() * 0.06, 0.4, 'paw', wetNow);
 				break;
-			case 'key':
-				keyClick(P.screen.input, t, k);
+			case 'key': {
+				// Each hand its own place (the strike rings on while the next one lands); Enter is the right hand's.
+				const p = key?.hand === 0 ? P.keyL : P.keyR;
+				p.jump(here, t - 0.004);
+				keyAt(p.input, t, k, key);
 				break;
+			}
 			case 'press':
-				keyClick(placeAt(here, t), t, 1.3 * k);
+				// The visitor's one key, firm.
+				keyAt(placeAt(here, t), t, 0.9 * k, { cap: 'enter' });
 				break;
 			case 'spark': {
 				// A few dry crackles where the tail touches the terminal.
