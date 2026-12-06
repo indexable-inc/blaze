@@ -117,7 +117,7 @@ No check refuses a pull request for its formatting: `fmt.yaml` formats main afte
 commits the result as `fmt`. Run `blaze fmt --all` before pushing all the same, so that the
 diff of a pull request is its change.
 
-`scripts/src/bin/rustcsites.rs` fails when blaze's code gains a place that
+`scripts/src/bin/lint_ratchet.rs` (`suite: "rustcsites"`) fails when blaze's code gains a place that
 starts rustc, rustdoc or cargo ([no-rustc.md](no-rustc.md)).
 
 The gate runs no Python (`tools/gate.txt` runs pure Rust binaries from `scripts/src/bin/`). The

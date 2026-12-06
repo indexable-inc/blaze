@@ -448,11 +448,17 @@ fn table(kinds: &BTreeMap<String, KindRow>, ranked: &[Ranked], top: usize) -> St
 /// `source`'s document, run beside this binary.
 fn run_source(source: &str, root: &Path) -> Result<Doc, String> {
     let exe = std::env::current_exe().map_err(|e| format!("advise's own path is unknown: {e}"))?;
-    let bin = exe.with_file_name(source);
+    let lint_suite = matches!(source, "casts" | "clones" | "recursion" | "stops");
+    let bin_name = if lint_suite { "lint_ratchet" } else { source };
+    let bin = exe.with_file_name(bin_name);
     if !bin.is_file() {
-        return Err(format!("{} is not built: build the `scripts` package's binaries (advise runs `{source}` beside itself)", bin.display()));
+        return Err(format!("{} is not built: build the `scripts` package's binaries (advise runs `{bin_name}` beside itself)", bin.display()));
     }
-    let arg = json::to_string(&json!({"command": "findings", "root": root.to_string_lossy().into_owned()}));
+    let arg = if lint_suite {
+        json::to_string(&json!({"command": "findings", "suite": source, "root": root.to_string_lossy().into_owned()}))
+    } else {
+        json::to_string(&json!({"command": "findings", "root": root.to_string_lossy().into_owned()}))
+    };
     let shown = bin.to_string_lossy().into_owned();
     let ran = run_within(&[shown.as_str(), arg.as_str()], root, LIMIT)?
         .ok_or_else(|| format!("`{source}` did not answer in {} s: a hang is a bug (AGENTS.md rule 69)", LIMIT.as_secs()))?;

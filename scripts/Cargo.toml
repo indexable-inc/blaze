@@ -11,7 +11,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 # Every file of src/bin is a script, a binary cargo finds by its name; `selftest` is its test.
-# `blaze-scripts` is the single multicall binary bundling all 27 gate scripts for fast CI builds.
+# `blaze-scripts` is the single multicall binary bundling all 20 gate scripts for fast CI builds.
 [[bin]]
 name = "blaze-scripts"
 path = "src/bin/blaze_scripts.rs"
@@ -19,15 +19,15 @@ path = "src/bin/blaze_scripts.rs"
 [dependencies]
 blaze-cli-spec.workspace = true
 blaze-script.workspace = true
-# `lint_ratchet`: per-crate counts of blaze-lint's discarded-error and identity/spelling findings.
+# `lint_ratchet` & `dups`: unified per-crate ratchets and duplicate/vocab scanning over `blaze-lint`.
 blaze-lint.workspace = true
 # The workspace's one SHA-256, with no dependencies: `smoke` names the binary it ran by its hash.
 blaze-sha256.workspace = true
-# FNV-1a's one home: `lint_table`'s digest of its written file, `dups`'s window hashes.
+# FNV-1a's one home: `lint_table`'s digest of its written file.
 blaze-hash.workspace = true
 # Hex, its one home: digests named in hex, a git source's commit, `%XX` and `\xNN` escapes.
 blaze-hex.workspace = true
-# `Shown` and text writers (`ambient`, `fmts`).
+# `Shown` and text writers (`ambient`).
 blaze-text.workspace = true
 # Allocator handles and collections (`blaze-own`).
 blaze-own = { workspace = true, features = ["std"] }
