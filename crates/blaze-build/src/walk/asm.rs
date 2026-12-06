@@ -172,25 +172,33 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let Expr::Asm { operands, .. } = self.expr(e)? else { return Err(malformed("an `asm!`'s walk on another expression")) };
         let body = self.body;
         let ops = body.asm_operands.get(operands.range()).ok_or(malformed("an `asm!`'s operands past `asm_operands`"))?;
-        self.work.push(Task::Asm(e));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Asm(e));
+        }
         // The work list runs last-pushed first: operands in reverse, each one's tasks in
         // reverse.
         for op in ops.iter().rev() {
             match op.kind {
-                AsmKind::In => self.work.push(Task::Eval(op.expr)),
+                AsmKind::In => with alloc = self.cap_alloc { self.work.0.push(Task::Eval(op.expr)) },
                 AsmKind::Out | AsmKind::LateOut => {
                     if !self.is_underscore(op.expr)? {
-                        self.work.push(Task::Place(op.expr));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Place(op.expr));
+                        }
                     }
                 }
                 AsmKind::InOut | AsmKind::InLateOut => match op.out_expr {
                     // One place, read on entry and written on exit.
-                    None => self.work.push(Task::Place(op.expr)),
+                    None => with alloc = self.cap_alloc { self.work.0.push(Task::Place(op.expr)) },
                     Some(out) => {
                         if !self.is_underscore(out)? {
-                            self.work.push(Task::Place(out));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Place(out));
+                            }
                         }
-                        self.work.push(Task::Eval(op.expr));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Eval(op.expr));
+                        }
                     }
                 },
                 AsmKind::Sym | AsmKind::Const | AsmKind::Label => {}
@@ -226,21 +234,29 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 AsmKind::Sym | AsmKind::Const | AsmKind::Label => 0,
             };
         }
-        let base = self.vals.len().checked_sub(count).ok_or(malformed("an `asm!`'s operands missing from the value stack (a build bug)"))?;
+        let base = self.vals.0.len().checked_sub(count).ok_or(malformed("an `asm!`'s operands missing from the value stack (a build bug)"))?;
 
         // Per operand of the source, its index among the LIR block's operands (`const`s are
         // formatted into the text and have none).
-        let mut lir_index: Vec<u32, A> = Vec::with_capacity_in(ops.len(), self.alloc);
-        let mut lir_ops: Vec<AsmOperand<'_>, A> = Vec::with_capacity_in(ops.len(), self.alloc);
-        let mut inputs: Vec<Value, A> = Vec::new_in(self.alloc);
-        let mut members: Vec<Ty, A> = Vec::new_in(self.alloc);
-        let mut stores: Vec<Store, A> = Vec::new_in(self.alloc);
-        let mut labels: Vec<(Block, ExprId), A> = Vec::new_in(self.alloc);
+        let mut lir_index = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(ops.len()), self.cap_alloc)
+        };
+        let mut lir_ops = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(ops.len()), self.cap_alloc)
+        };
+        let mut inputs = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        let mut members = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        let mut stores = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        let mut labels = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         // Per operand of the source, its value when it is a `const`.
-        let mut consts: Vec<Option<ConstText>, A> = Vec::with_capacity_in(ops.len(), self.alloc);
+        let mut consts = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(ops.len()), self.cap_alloc)
+        };
         let mut next = base;
         for op in ops {
-            lir_index.push(lir_ops.len() as u32);
+            with alloc = self.cap_alloc {
+                lir_index.0.push(lir_ops.0.len() as u32);
+            }
             let (reg, reg_kind) = match op.reg {
                 Some(AsmReg::Class { first, len }) => (asm_str(body, first, len)?, RegKind::Class),
                 Some(AsmReg::Explicit { first, len }) => (asm_str(body, first, len)?, RegKind::Reg),
@@ -248,27 +264,33 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             };
             let (kind, aux) = match op.kind {
                 AsmKind::In => {
-                    let v = self.vals[next];
+                    let v = self.vals.0[next];
                     next += 1;
                     let held = self.asm_held(op.expr, true)?;
                     let x = self.asm_input(v, held, op.expr, true)?;
-                    inputs.push(x);
+                    with alloc = self.cap_alloc {
+                        inputs.0.push(x);
+                    }
                     (AsmOperandKind::In, 0)
                 }
                 AsmKind::Out | AsmKind::LateOut => {
                     let held = match self.is_underscore(op.expr)? {
                         true => discarded(e, arch, reg, reg_kind)?,
                         false => {
-                            let v = self.vals[next];
+                            let v = self.vals.0[next];
                             next += 1;
                             let held = self.asm_held(op.expr, false)?;
                             let repr = self.expr_repr(op.expr)?;
                             let at = self.place(v, repr)?;
-                            stores.push(Store { member: members.len() as u32, at, held, repr });
+                            with alloc = self.cap_alloc {
+                                stores.0.push(Store { member: members.0.len() as u32, at, held, repr });
+                            }
                             held
                         }
                     };
-                    members.push(held.ty());
+                    with alloc = self.cap_alloc {
+                        members.0.push(held.ty());
+                    }
                     let kind = if op.kind == AsmKind::Out { AsmOperandKind::Out } else { AsmOperandKind::LateOut };
                     (kind, 0)
                 }
@@ -276,7 +298,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let held = match op.out_expr {
                         // The one place: read now, written after.
                         None => {
-                            let v = self.vals[next];
+                            let v = self.vals.0[next];
                             next += 1;
                             let held = self.asm_held(op.expr, false)?;
                             let repr = self.expr_repr(op.expr)?;
@@ -288,18 +310,24 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                 },
                                 Held::Vector(ty, align) => self.b.load(ty, Flags::NONE, at.0, at.1, MemAttrs::aligned(align)),
                             };
-                            inputs.push(x);
-                            stores.push(Store { member: members.len() as u32, at, held, repr });
+                            with alloc = self.cap_alloc {
+                                inputs.0.push(x);
+                            }
+                            with alloc = self.cap_alloc {
+                                stores.0.push(Store { member: members.0.len() as u32, at, held, repr });
+                            }
                             held
                         }
                         Some(out) => {
-                            let v = self.vals[next];
+                            let v = self.vals.0[next];
                             next += 1;
                             let held = self.asm_held(op.expr, true)?;
                             let x = self.asm_input(v, held, op.expr, true)?;
-                            inputs.push(x);
+                            with alloc = self.cap_alloc {
+                                inputs.0.push(x);
+                            }
                             if !self.is_underscore(out)? {
-                                let w = self.vals[next];
+                                let w = self.vals.0[next];
                                 next += 1;
                                 let out_held = self.asm_held(out, false)?;
                                 if out_held != held {
@@ -307,43 +335,57 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                 }
                                 let repr = self.expr_repr(out)?;
                                 let at = self.place(w, repr)?;
-                                stores.push(Store { member: members.len() as u32, at, held, repr });
+                                with alloc = self.cap_alloc {
+                                    stores.0.push(Store { member: members.0.len() as u32, at, held, repr });
+                                }
                             }
                             held
                         }
                     };
-                    members.push(held.ty());
+                    with alloc = self.cap_alloc {
+                        members.0.push(held.ty());
+                    }
                     let kind = if op.kind == AsmKind::InOut { AsmOperandKind::InOut } else { AsmOperandKind::InLateOut };
                     (kind, 0)
                 }
                 AsmKind::Sym => (AsmOperandKind::Sym, self.asm_sym(op.expr)?),
                 AsmKind::Label => {
                     let block = self.create();
-                    labels.push((block, op.expr));
-                    (AsmOperandKind::Label, (labels.len() - 1) as u32)
+                    with alloc = self.cap_alloc {
+                        labels.0.push((block, op.expr));
+                    }
+                    (AsmOperandKind::Label, (labels.0.len() - 1) as u32)
                 }
                 // Its value is formatted into the text below, with no LIR operand.
                 AsmKind::Const => {
                     let value = self.asm_const(e, op.expr)?;
-                    consts.push(Some(value));
+                    with alloc = self.cap_alloc {
+                        consts.0.push(Some(value));
+                    }
                     continue;
                 }
             };
-            consts.push(None);
-            lir_ops.push(AsmOperand { kind, reg, reg_kind, aux });
+            with alloc = self.cap_alloc {
+                consts.0.push(None);
+            }
+            with alloc = self.cap_alloc {
+                lir_ops.0.push(AsmOperand { kind, reg, reg_kind, aux });
+            }
         }
-        if next != self.vals.len() {
+        if next != self.vals.0.len() {
             return Err(malformed("an `asm!`'s operands not all taken from the value stack (a build bug)"));
         }
         self.truncate_vals(base);
-        if noreturn && !stores.is_empty() {
+        if noreturn && !stores.0.is_empty() {
             return Err(malformed("an `asm!` with `options(noreturn)` and an output (the lowering's refusal)"));
         }
 
         // The template: text pieces from `asm_text`, `const` values in decimal, register
         // operands by their LIR index; adjacent text merged.
         let mut text: Vec<u8, A> = Vec::new_in(self.alloc);
-        let mut raws: Vec<Raw, A> = Vec::with_capacity_in(tpl.len(), self.alloc);
+        let mut raws = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(tpl.len()), self.cap_alloc)
+        };
         for piece in tpl {
             let start = text.len();
             match *piece {
@@ -351,7 +393,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 // The Reference, "Template string arguments": the strings "concatenated with a
                 // \n between them".
                 TcPiece::Line => text.push(b'\n'),
-                TcPiece::Operand { index, modifier } => match consts.get(index as usize).copied().flatten() {
+                TcPiece::Operand { index, modifier } => match consts.0.get(index as usize).copied().flatten() {
                     // The Reference, "Template modifiers": a modifier applies to a register
                     // operand; rustc refuses one on a `const`.
                     Some(_) if modifier.is_some() => {
@@ -359,15 +401,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     }
                     Some(value) => value.write(&mut text),
                     None => {
-                        let at = *lir_index.get(index as usize).ok_or(malformed("an `asm!` placeholder past its operands"))?;
-                        raws.push(Raw::Operand { index: at, modifier });
+                        let at = *lir_index.0.get(index as usize).ok_or(malformed("an `asm!` placeholder past its operands"))?;
+                        with alloc = self.cap_alloc {
+                            raws.0.push(Raw::Operand { index: at, modifier });
+                        }
                         continue;
                     }
                 },
             }
-            match raws.last_mut() {
+            match raws.0.last_mut() {
                 Some(Raw::Text(_, end)) if *end == start => *end = text.len(),
-                _ => raws.push(Raw::Text(start, text.len())),
+                _ => with alloc = self.cap_alloc { raws.0.push(Raw::Text(start, text.len())) },
             }
         }
         let mut clobbers: Vec<u8, A> = Vec::new_in(self.alloc);
@@ -379,24 +423,28 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         let text = core::str::from_utf8(&text).map_err(|_| malformed("an `asm!` template that is not UTF-8"))?;
         let clobbers = core::str::from_utf8(&clobbers).map_err(|_| malformed("a `clobber_abi` name that is not UTF-8"))?;
-        let mut lir_pieces: Vec<AsmPiece<'_>, A> = Vec::with_capacity_in(raws.len(), self.alloc);
-        for raw in raws.iter() {
-            lir_pieces.push(match *raw {
-                Raw::Text(s, end) => AsmPiece::Text(text.get(s..end).ok_or(malformed("an `asm!` text piece off a character boundary"))?),
-                Raw::Operand { index, modifier } => AsmPiece::Operand { index, modifier },
-            });
+        let mut lir_pieces = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(raws.0.len()), self.cap_alloc)
+        };
+        for raw in raws.0.iter() {
+            with alloc = self.cap_alloc {
+                lir_pieces.0.push(match *raw {
+                    Raw::Text(s, end) => AsmPiece::Text(text.get(s..end).ok_or(malformed("an `asm!` text piece off a character boundary"))?),
+                    Raw::Operand { index, modifier } => AsmPiece::Operand { index, modifier },
+                });
+            }
         }
-        let id = self.b.asm_block(&lir_pieces, &lir_ops, options, clobbers);
+        let id = self.b.asm_block(&lir_pieces.0, &lir_ops.0, options, clobbers);
 
         // The result: none, the one output's type, or a compound in operand order.
-        let ty = match members.as_slice() {
+        let ty = match members.0.as_slice() {
             [] => Ty::NONE,
             &[one] => one,
             many => self.b.compound(many),
         };
-        let single = members.len() == 1;
-        if labels.is_empty() {
-            let v = self.b.asm(id, ty, &inputs);
+        let single = members.0.len() == 1;
+        if labels.0.is_empty() {
+            let v = self.b.asm(id, ty, &inputs.0);
             if noreturn {
                 if options & AsmRec::NAKED != 0 {
                     // A `#[unsafe(naked)]` function's body ends inside the assembly itself
@@ -407,31 +455,39 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
                 self.dead_block();
             } else {
-                self.asm_stores(v, single, &stores)?;
+                self.asm_stores(v, single, &stores.0)?;
             }
             self.push_val(V::None, None);
             return Ok(());
         }
         let fall = self.create();
         let join = self.create();
-        let mut blocks: Vec<Block, A> = Vec::with_capacity_in(labels.len(), self.alloc);
-        blocks.extend(labels.iter().map(|&(b, _)| b));
+        let mut blocks = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(labels.0.len()), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            blocks.0.extend_from_iter(labels.0.iter().map(|&(b, _)| b));
+        }
         self.reach(fall);
-        for &b in blocks.iter() {
+        for &b in blocks.0.iter() {
             self.reach(b);
         }
-        let v = self.b.asm_br(id, ty, fall, &blocks, &inputs);
+        let v = self.b.asm_br(id, ty, fall, &blocks.0, &inputs.0);
         self.begin(fall);
         if noreturn {
             self.unreachable_of(TrapKind::NoreturnAsm, Some(e));
         } else {
-            self.asm_stores(v, single, &stores)?;
+            self.asm_stores(v, single, &stores.0)?;
             self.jump(join, &[]);
         }
         // Label 0 runs first: pushed last.
-        self.work.push(Task::AsmJoin(join));
-        for &(block, body) in labels.iter().rev() {
-            self.work.push(Task::AsmLabel { block, body, join });
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::AsmJoin(join));
+        }
+        for &(block, body) in labels.0.iter().rev() {
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::AsmLabel { block, body, join });
+            }
         }
         Ok(())
     }
@@ -439,8 +495,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Label block `block` of an `asm!`: its body, then a jump to `join`.
     pub(super) fn asm_label(&mut self, block: Block, body: ExprId, join: Block) {
         self.begin(block);
-        self.work.push(Task::AsmLabelEnd(join));
-        self.work.push(Task::Eval(body));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::AsmLabelEnd(join));
+            self.work.0.push(Task::Eval(body));
+        }
     }
 
     /// The end of a label block: its value (`()` or `!`) dropped, a jump to `join`.

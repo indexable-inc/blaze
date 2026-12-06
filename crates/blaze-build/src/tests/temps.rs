@@ -64,7 +64,9 @@ fn borrowed_temporaries_drop_at_their_statements_end_in_reverse() {
     {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(Alloc::global());
@@ -170,9 +172,11 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
     let arm0 = b.int(0, None);
     let wild = b.pat(Pat::Wild);
     let p10 = peek_of(&mut b, 10);
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: pat8, guard: Some(g9), body: arm0 });
-    b.arms.push(Arm { pat: wild, guard: None, body: p10 });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: pat8, guard: Some(g9), body: arm0 });
+        b.arms.0.push(Arm { pat: wild, guard: None, body: p10 });
+    }
     let m_init = b.e(Expr::Match { scrutinee: p8, arms: List { start, len: 2 } });
     // let n = { let a = G { x: 11 }; peek(&G { x: 12 }) };
     let a_init = g_lit(&mut b, 11);
@@ -211,7 +215,9 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
     {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(Alloc::global());

@@ -88,7 +88,9 @@ fn box_world(contents_is_p: bool) -> (TestWorld, PNode) {
     let to = w.ty(T);
     w.generic_strukt(30, "Box", 1, &[("p", PNode::Ptr(Mutbl::Mut, to))]);
     w.owned_box = Some(BOX);
-    w.drops.push((BOX, BOX_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((BOX, BOX_DROP));
+    }
     let lg = w.types.intern_list(&[gt]).expect("intern");
     let lp = w.types.intern_list(&[pt]).expect("intern");
     let (box_g, box_p) = (PNode::Adt(BOX, lg), PNode::Adt(BOX, lp));
@@ -107,7 +109,9 @@ fn box_world(contents_is_p: bool) -> (TestWorld, PNode) {
 fn glue(w: &TestWorld, ground: &mut PortableTys<'static>, t: PTy) -> (List, Built<Global>) {
     let mut gb = BodyBuf::new();
     let p = gb.bind("to_drop");
-    gb.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        gb.params.0.push(p);
+    }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
     let mut cx = InferCtx::new_in(Alloc::global());

@@ -38,10 +38,12 @@ use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{AString, Alloc};
+use blaze_own::cap::String;
 use blaze_scope::resolve::{At, SourceTexts};
 
 use super::heads::CrateCfg;
 use super::source::{FilePaths, NamesSource};
+use crate::guarded::{Guarded, guard};
 
 fn refused(ask: HostAsk) -> HostError {
     HostError { ask, why: HostWhy::Refused }
@@ -250,7 +252,7 @@ pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Pl
     /// [`Placed`], read at the first `line!()`/`column!()` a call asks.
     placed: LazyCell<Option<Placed<'h>>, G>,
     /// `file!()`'s answer, made on the first ask; `None` inside: refused.
-    shown_file: core::cell::OnceCell<Option<AString<'h>>>,
+    shown_file: core::cell::OnceCell<Option<Guarded<'h, String>>>,
     module_path: Option<&'h str>,
     atoms: &'h [(&'h str, Option<&'h str>)],
     cfg_version: bool,
@@ -362,8 +364,12 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
             // D96 (4): the item host's answer, byte-equal (one read, one answer in both layers).
             PlaceOf::File => {
                 let file = (*self.file).ok_or(refused(HostAsk::Place))?;
-                let shown = self.shown_file.get_or_init(|| self.sources.and_then(|s| s.shown_file(self.krate, file.shown, self.alloc)));
-                shown.as_ref().map(|text| Place::Text(text.as_str())).ok_or(refused(HostAsk::Place))
+                let shown = self.shown_file.get_or_init(|| {
+                    let alloc = self.alloc;
+                    let text = self.sources?.shown_file(self.krate, file.shown, alloc)?;
+                    Some(guard(with alloc = alloc { String::from_str(text.as_str()) }, alloc))
+                });
+                shown.as_ref().map(|text| Place::Text(text.0.as_str())).ok_or(refused(HostAsk::Place))
             }
             PlaceOf::ModulePath => self.module_path.map(Place::Text).ok_or(refused(HostAsk::Place)),
             // Not told which call asks: no item-relative position to answer (module doc); the

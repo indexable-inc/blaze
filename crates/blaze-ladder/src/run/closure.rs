@@ -13,12 +13,14 @@
 //!   [`RecordsProgram`] and deduplicates typechecked `Checked` records across parallel workers and
 //!   epoch resets.
 
-use blaze_own::{AVec, Alloc, Vec, VecDeque};
+use blaze_own::Alloc;
+use blaze_own::cap::{Vec, VecDeque};
 use blaze_typeck::{Checked, ItemKey};
 
 use crate::front2::program::lazy::SharedLazyFrontHandle;
 use crate::front2::program::lazy::shared::{SharedLazyFront, SingleflightClaim, TYPED_SINGLEFLIGHT_WAIT};
 use crate::front2::program::lazy::typed::{BodySource, Given, KeptBodies, RunChecked, TypedGap, is_local};
+use crate::guarded::Covariant;
 use crate::run::make_one::{RecordsProgram, Typing, TypingCounts};
 use crate::run::RunError;
 use crate::seam::FrontEnd as _;
@@ -36,8 +38,8 @@ pub struct AffinityScheduler<'a, J> {
     active_workers: usize,
     per_worker_cap: usize,
     steal_low_water: usize,
-    worker_in_flight: AVec<'a, usize>,
-    worker_queues: AVec<'a, VecDeque<(ItemKey, J), Alloc<'a>>>,
+    worker_in_flight: Covariant<'a, Vec<usize>>,
+    worker_queues: Covariant<'a, Vec<Covariant<'a, VecDeque<(ItemKey, J)>>>>,
     in_flight: usize,
     queued: usize,
     steals: u64,
@@ -52,12 +54,16 @@ impl<'a, J> AffinityScheduler<'a, J> {
         let active_workers = active_workers.max(1);
         let per_worker_cap = per_worker_cap.max(1);
         let steal_low_water = steal_low_water.clamp(1, per_worker_cap);
-        let mut worker_in_flight = Vec::with_capacity_in(active_workers, alloc);
-        worker_in_flight.resize(active_workers, 0);
-        let mut worker_queues = Vec::with_capacity_in(active_workers, alloc);
-        for _ in 0..active_workers {
-            worker_queues.push(VecDeque::new_in(alloc));
-        }
+        let worker_in_flight = with alloc = alloc {
+            Covariant::new(Vec::from_elem(0, active_workers), alloc)
+        };
+        let worker_queues = with alloc = alloc {
+            let mut queues = Covariant::new(Vec::with_capacity(active_workers), alloc);
+            for _ in 0..active_workers {
+                queues.push(Covariant::new(VecDeque::new(), alloc));
+            }
+            queues
+        };
         Self {
             active_workers,
             per_worker_cap,
@@ -143,7 +149,10 @@ impl<'a, J> AffinityScheduler<'a, J> {
             self.in_flight += 1;
             return Some((home, job));
         }
-        self.worker_queues[home].push_back((tabled, job));
+        let alloc = self.worker_queues.get().1;
+        with alloc = alloc {
+            self.worker_queues[home].push_back((tabled, job));
+        }
         self.queued += 1;
         if self.allow_steal
             && let Some(thief) = self.least_loaded_below(self.steal_low_water)
@@ -157,7 +166,7 @@ impl<'a, J> AffinityScheduler<'a, J> {
     /// Records completion of one job on `worker`.
     pub fn on_complete(&mut self, worker: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
-        if let Some(slot) = self.worker_in_flight.get_mut(worker) {
+        if let Some(slot) = self.worker_in_flight.as_mut_slice().get_mut(worker) {
             *slot = slot.saturating_sub(1);
         }
     }
@@ -516,13 +525,8 @@ mod tests {
 
         // Next 3 enqueues steal onto the remaining 3 completely idle peers deterministically
         // in ascending worker index order (never starving an idle worker behind a busy home).
-        let mut idle_expected: AVec<'_, usize> = Vec::new_in(alloc);
-        for w in 0..4 {
-            if w != home_a {
-                idle_expected.push(w);
-            }
-        }
-        for (i, &w) in idle_expected.iter().enumerate() {
+        let idle_expected = || (0..4).filter(|&w| w != home_a);
+        for (i, w) in idle_expected().enumerate() {
             let job = 20 + u32::try_from(i).unwrap_or(0);
             assert_eq!(sched.enqueue(key_a, job), Some((w, job)));
         }
@@ -537,7 +541,7 @@ mod tests {
 
         // Enqueue 3 more for `key_a`: home is at target_cap (2), so each queues on home and is
         // immediately stolen onto the least-loaded peer (< steal_low_water = 2) in lowest-worker order.
-        for (i, &w) in idle_expected.iter().enumerate() {
+        for (i, w) in idle_expected().enumerate() {
             let job = 40 + u32::try_from(i).unwrap_or(0);
             assert_eq!(sched.enqueue(key_a, job), Some((w, job)));
         }
@@ -559,7 +563,7 @@ mod tests {
 
         // Another worker drops below steal_low_water (2 -> 1) -> steals FIFO (60, the oldest)
         // from `home_a` (the deepest queue).
-        let peer = idle_expected[0];
+        let peer = idle_expected().next().unwrap();
         sched.on_complete(peer);
         assert_eq!(sched.next_dispatch_for(peer), Some(60));
         assert_eq!(sched.queued(), 1);
@@ -639,7 +643,7 @@ mod tests {
     }
 
     fn empty_checked(alloc: Alloc<'static>) -> Checked<'static> {
-        use blaze_own::Soa;
+        use blaze_own::{Soa, Vec};
         use blaze_typeck::{Needs, PortableTys, ReadList, suggest::Suggests};
         Checked {
             types: PortableTys::new_in(alloc),

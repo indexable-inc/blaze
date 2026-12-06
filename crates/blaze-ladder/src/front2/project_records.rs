@@ -27,7 +27,8 @@
 use blaze_file_items::Outline;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
+use crate::guarded::Covariant;
 use blaze_scope::resolve::{At, Names};
 use blaze_surface::{FileItemsView, Item, ItemIndex, ItemKind};
 
@@ -158,23 +159,23 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, files: Option<
         None => true,
         Some(files) => matches!(names.written_in(key), Some(At::File(file)) if files.contains(&file)),
     };
-    let mut items: AVec<'a, LibKey> = AVec::new_in(alloc);
-    names.each_item(0, &mut |key, _module| items.push(key));
+    let mut items = Covariant::new(Vec::new(), alloc);
+    names.each_item(0, &mut |key, _module| with alloc = alloc { items.push(key) });
     // Each file's text, asked once: a body's start is its text's offset in it.
-    let mut files: AVec<'a, (u32, Option<&'n str>)> = AVec::new_in(alloc);
+    let mut files = Covariant::new(Vec::new(), alloc);
     let mut start_in = |file: u32, text: &str| -> Option<u32> {
         let base = match files.iter().find(|(f, _)| *f == file) {
             Some((_, base)) => *base,
             None => {
                 let base = names.own_file(file);
-                files.push((file, base));
+                with alloc = alloc { files.push((file, base)); }
                 base
             }
         }?;
         super::project::every_body::offset_in(base, text)
     };
     let mut out: AVec<'a, Listed<'n>> = AVec::new_in(alloc);
-    let mut members: AVec<'a, LibKey> = AVec::new_in(alloc);
+    let mut members = Covariant::new(Vec::new(), alloc);
     for &key in items.iter() {
         let Some(kind) = names.kind_of_item(key) else { continue };
         let value = matches!(kind, ItemKind::Const | ItemKind::Static);
@@ -208,7 +209,7 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, listing: Listing, files: Option<
                 });
                 let is_trait = kind == ItemKind::Trait;
                 names.each_member(key, &mut |m| {
-                    members.push(m.key);
+                    with alloc = alloc { members.push(m.key); }
                     let member = match (m.kind, m.name) {
                         (ItemKind::Function, Some(name)) => (MemberKind::Fn, name),
                         (ItemKind::Const, Some(name)) if initializers => (MemberKind::Const, name),
@@ -281,10 +282,18 @@ impl core::fmt::Display for ChainError<'_> {
 pub type ChainOf<'c> = &'c dyn Fn(&Outline<'_>, &Item, &str) -> ContentId;
 
 /// The program's own bodies by (file, chain), sorted: a lookup is one binary search.
-#[derive(Debug)]
 pub struct ByChain<'n> {
-    rows: AVec<'n, (u32, ContentId, BodyRef<'n>)>,
+    rows: Covariant<'n, Vec<(u32, ContentId, BodyRef<'n>)>>,
     unplaced: u32,
+}
+
+impl core::fmt::Debug for ByChain<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ByChain")
+            .field("rows", &self.rows.as_slice())
+            .field("unplaced", &self.unplaced)
+            .finish()
+    }
 }
 
 impl<'n> ByChain<'n> {
@@ -324,16 +333,16 @@ impl<'n> ByChain<'n> {
 /// chain computed by `chain` from the body's entry in its file's outline. Each file is
 /// outlined at most once; the rows and any outline made live in `alloc`.
 pub fn index_by_chain<'n, S: BodySource<'n>>(names: S, listed: &[Listed<'n>], chain: ChainOf<'_>, alloc: Alloc<'n>) -> Result<ByChain<'n>, ChainError<'n>> {
-    let mut placed: AVec<'n, (u32, u32, BodyRef<'n>)> = AVec::new_in(alloc);
+    let mut placed = Covariant::new(Vec::new(), alloc);
     let mut unplaced = 0u32;
     for l in listed {
         match l.entry {
-            Some((file, entry)) => placed.push((file, entry.0, l.body)),
+            Some((file, entry)) => with alloc = alloc { placed.push((file, entry.0, l.body)) },
             None => unplaced += 1,
         }
     }
     placed.sort_unstable();
-    let mut rows: AVec<'n, (u32, ContentId, u32, BodyRef<'n>)> = AVec::new_in(alloc);
+    let mut rows = Covariant::new(Vec::new(), alloc);
     let mut from = 0;
     while from < placed.len() {
         let file = placed[from].0;
@@ -344,7 +353,10 @@ pub fn index_by_chain<'n, S: BodySource<'n>>(names: S, listed: &[Listed<'n>], ch
         let run = &placed[from..to];
         let mut refused: Option<ChainError<'n>> = None;
         let outlined = names.with_outline(file, alloc, &mut |text, outline| {
-            if let Err(error) = chain_rows(file, run.iter().map(|&(_, entry, body)| (entry, body)), text, outline, chain, &mut rows) {
+            let result = with alloc = alloc {
+                chain_rows(file, run.iter().map(|&(_, entry, body)| (entry, body)), text, outline, chain, &mut rows)
+            };
+            if let Err(error) = result {
                 refused = Some(error);
             }
         });
@@ -373,16 +385,18 @@ pub fn index_outlined_by_chain<'n>(
     chain: ChainOf<'_>,
     alloc: Alloc<'n>,
 ) -> Result<ByChain<'n>, ChainError<'n>> {
-    let mut placed: AVec<'n, (u32, BodyRef<'n>)> = AVec::with_capacity_in(listed.len(), alloc);
+    let mut placed = with alloc = alloc { Covariant::new(Vec::with_capacity(listed.len()), alloc) };
     for l in listed {
         match l.entry {
-            Some((at, entry)) if at == file => placed.push((entry.0, l.body)),
+            Some((at, entry)) if at == file => with alloc = alloc { placed.push((entry.0, l.body)) },
             _ => return Err(ChainError::NoEntry { file, entry: u32::MAX, body: l.body }),
         }
     }
     placed.sort_unstable();
-    let mut rows: AVec<'n, (u32, ContentId, u32, BodyRef<'n>)> = AVec::with_capacity_in(placed.len(), alloc);
-    chain_rows(file, placed.iter().copied(), text, outline, chain, &mut rows)?;
+    let mut rows = with alloc = alloc { Covariant::new(Vec::with_capacity(placed.len()), alloc) };
+    with alloc = alloc {
+        chain_rows(file, placed.iter().copied(), text, outline, chain, &mut rows)?;
+    }
     by_chain_of(rows, 0, alloc)
 }
 
@@ -400,16 +414,16 @@ pub fn index_view_by_chain<'n>(
     chain: &dyn Fn(FileItemsView<'_>, ItemIndex) -> ContentId,
     alloc: Alloc<'n>,
 ) -> Result<ByChain<'n>, ChainError<'n>> {
-    let mut placed: AVec<'n, (u32, BodyRef<'n>)> = AVec::with_capacity_in(listed.len(), alloc);
+    let mut placed = with alloc = alloc { Covariant::new(Vec::with_capacity(listed.len()), alloc) };
     for l in listed {
         match l.entry {
-            Some((at, entry)) if at == file => placed.push((entry.0, l.body)),
+            Some((at, entry)) if at == file => with alloc = alloc { placed.push((entry.0, l.body)) },
             _ => return Err(ChainError::NoEntry { file, entry: u32::MAX, body: l.body }),
         }
     }
     placed.sort_unstable();
     let cap = only_entries.map_or(placed.len(), |wanted| wanted.len().min(placed.len()));
-    let mut rows: AVec<'n, (u32, ContentId, u32, BodyRef<'n>)> = AVec::with_capacity_in(cap, alloc);
+    let mut rows = with alloc = alloc { Covariant::new(Vec::with_capacity(cap), alloc) };
     for &(entry, body) in placed.iter() {
         let idx = ItemIndex(entry);
         let Some(found) = view.item(idx) else {
@@ -420,7 +434,8 @@ pub fn index_view_by_chain<'n>(
             return Err(ChainError::NotItsKind { file, entry, found: kind, body });
         }
         if only_entries.is_none_or(|wanted| wanted.binary_search(&entry).is_ok()) {
-            rows.push((file, chain(view, idx), entry, body));
+            let id = chain(view, idx);
+            with alloc = alloc { rows.push((file, id, entry, body)); }
         }
     }
     by_chain_of(rows, 0, alloc)
@@ -443,8 +458,8 @@ fn chain_rows<'n>(
     text: &str,
     outline: &Outline<'_>,
     chain: ChainOf<'_>,
-    rows: &mut AVec<'n, (u32, ContentId, u32, BodyRef<'n>)>,
-) -> Result<(), ChainError<'n>> {
+    rows: &mut Vec<(u32, ContentId, u32, BodyRef<'n>)>,
+) -> Result<(), ChainError<'n>> using alloc: Alloc<'_> {
     for (entry, body) in run {
         let Some(item) = usize::try_from(entry).ok().and_then(|at| outline.items().get(at)) else {
             return Err(ChainError::NoEntry { file, entry, body });
@@ -462,15 +477,17 @@ fn chain_rows<'n>(
 /// are refused with [`ChainError::Collision`]. Multiple distinct `BodyRef`s at the exact same
 /// `(file, chain, entry)` — produced when one physical file is mounted in multiple modules of the
 /// same crate via `#[path = "..."]` — are all preserved in deterministic `BodyRef` order.
-fn by_chain_of<'n>(mut rows: AVec<'n, (u32, ContentId, u32, BodyRef<'n>)>, unplaced: u32, alloc: Alloc<'n>) -> Result<ByChain<'n>, ChainError<'n>> {
+fn by_chain_of<'n>(mut rows: Covariant<'n, Vec<(u32, ContentId, u32, BodyRef<'n>)>>, unplaced: u32, alloc: Alloc<'n>) -> Result<ByChain<'n>, ChainError<'n>> {
     rows.sort_unstable_by(|a, b| (a.0, &a.1.0, a.3, a.2).cmp(&(b.0, &b.1.0, b.3, b.2)));
     for pair in rows.windows(2) {
         if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 && (pair[0].2 != pair[1].2 || pair[0].3 == pair[1].3) {
             return Err(ChainError::Collision { file: pair[0].0, chain: pair[0].1, first: pair[0].3, second: pair[1].3 });
         }
     }
-    let mut kept: AVec<'n, (u32, ContentId, BodyRef<'n>)> = AVec::with_capacity_in(rows.len(), alloc);
-    kept.extend(rows.iter().map(|&(file, chain, _, body)| (file, chain, body)));
+    let mut kept = with alloc = alloc { Covariant::new(Vec::with_capacity(rows.len()), alloc) };
+    with alloc = alloc {
+        kept.extend_from_iter(rows.iter().map(|&(file, chain, _, body)| (file, chain, body)));
+    }
     Ok(ByChain { rows: kept, unplaced })
 }
 
@@ -492,13 +509,16 @@ mod tests {
 
         // Positive: two distinct BodyRefs at the exact same (file, chain, entry) — two mounts of
         // one physical file via `#[path = "..."]` — are both preserved.
-        let mut multi = AVec::new_in(alloc);
-        multi.push((0, chain, 5, body_b));
-        multi.push((0, chain, 5, body_a));
+        let multi = with alloc = alloc {
+            let mut rows = Covariant::new(Vec::new(), alloc);
+            rows.push((0, chain, 5, body_b));
+            rows.push((0, chain, 5, body_a));
+            rows
+        };
         let by = by_chain_of(multi, 0, alloc).expect("multi-mounted same entry must succeed");
-        let got: AVec<'_, BodyRef<'_>> = {
-            let mut out = AVec::new_in(alloc);
-            out.extend(by.all(0, chain));
+        let got = with alloc = alloc {
+            let mut out = Covariant::new(Vec::new(), alloc);
+            out.extend_from_iter(by.all(0, chain));
             out
         };
         assert_eq!(got.as_slice(), &[body_a, body_b]);
@@ -507,22 +527,31 @@ mod tests {
 
         // Positive: singular lookup on unique `(file, chain)` succeeds.
         let unique_chain = ContentId([8u8; 32]);
-        let mut single = AVec::new_in(alloc);
-        single.push((0, unique_chain, 2, body_a));
+        let single = with alloc = alloc {
+            let mut rows = Covariant::new(Vec::new(), alloc);
+            rows.push((0, unique_chain, 2, body_a));
+            rows
+        };
         let by_single = by_chain_of(single, 0, alloc).expect("unique entry must succeed");
         assert_eq!(by_single.get(0, unique_chain), Ok(Some(body_a)));
         assert_eq!(by_single.get(0, chain), Ok(None));
 
         // Negative 1: two DIFFERENT outline entries sharing one (file, chain) must collide.
-        let mut diff_entry = AVec::new_in(alloc);
-        diff_entry.push((0, chain, 4, body_a));
-        diff_entry.push((0, chain, 6, body_b));
+        let diff_entry = with alloc = alloc {
+            let mut rows = Covariant::new(Vec::new(), alloc);
+            rows.push((0, chain, 4, body_a));
+            rows.push((0, chain, 6, body_b));
+            rows
+        };
         assert!(matches!(by_chain_of(diff_entry, 0, alloc), Err(ChainError::Collision { file: 0, .. })));
 
         // Negative 2: duplicate identical (file, chain, entry, body) must collide.
-        let mut dup_body = AVec::new_in(alloc);
-        dup_body.push((0, chain, 5, body_a));
-        dup_body.push((0, chain, 5, body_a));
+        let dup_body = with alloc = alloc {
+            let mut rows = Covariant::new(Vec::new(), alloc);
+            rows.push((0, chain, 5, body_a));
+            rows.push((0, chain, 5, body_a));
+            rows
+        };
         assert!(matches!(by_chain_of(dup_body, 0, alloc), Err(ChainError::Collision { file: 0, .. })));
     }
 }

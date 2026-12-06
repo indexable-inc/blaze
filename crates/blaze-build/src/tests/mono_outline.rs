@@ -128,9 +128,11 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     w.func(WRAP_A_DROP.0, "wrap_a_drop", &[ref_mut_a], UNIT);
     w.func(WRAP_B_DROP.0, "wrap_b_drop", &[ref_mut_b], UNIT);
     w.func(WRAP_C_DROP.0, "wrap_c_drop", &[ref_mut_c], UNIT);
-    w.drops.push((WRAP_A, WRAP_A_DROP));
-    w.drops.push((WRAP_B, WRAP_B_DROP));
-    w.drops.push((WRAP_C, WRAP_C_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((WRAP_A, WRAP_A_DROP));
+        w.drops.0.push((WRAP_B, WRAP_B_DROP));
+        w.drops.0.push((WRAP_C, WRAP_C_DROP));
+    }
 
     // `fn extract<P>(p: &P) -> i32` (generic conversion like `AsRef::as_ref`).
     let param0 = w.ty(PNode::Param(0));
@@ -144,8 +146,10 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     let mut b = BodyBuf::new();
     let p_pat = b.bind("p");
     let base_pat = b.bind("base");
-    b.params.push(p_pat);
-    b.params.push(base_pat);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(p_pat);
+        b.params.0.push(base_pat);
+    }
 
     // stmt 0: `let extracted = extract(&p);`
     let extracted_pat = b.bind("extracted");
@@ -255,8 +259,10 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
         let make_wrap = |mb: &mut BodyBuf, name: &str, v: u128| {
             let path = mb.path(name);
             let val = mb.int(v, None);
-            let start = mb.field_inits.len() as u32;
-            mb.field_inits.push(FieldInit { name: Name::of("v"), expr: val });
+            let start = mb.field_inits.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                mb.field_inits.0.push(FieldInit { name: Name::of("v"), expr: val });
+            }
             mb.e(Expr::Struct { path, fields: List { start, len: 1 }, base: StructBase::None })
         };
         let wa = make_wrap(&mut mb, "WrapA", 1);
@@ -292,7 +298,9 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
         // Build drop glues for G, WrapA, WrapB, WrapC.
         let mut gb = BodyBuf::new();
         let dp = gb.bind("to_drop");
-        gb.params.push(dp);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(dp);
+        }
         let groot = gb.block(&[], None);
         let g_checked = check_body(&w, &gb, DROP_IN_PLACE, groot);
         let dsig = w.sig(DROP_IN_PLACE).unwrap();
@@ -355,9 +363,11 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     let x_pat = b.bind("x");
     let idx_pat = b.bind("idx");
     let len_pat = b.bind("len");
-    b.params.push(x_pat);
-    b.params.push(idx_pat);
-    b.params.push(len_pat);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(x_pat);
+        b.params.0.push(idx_pat);
+        b.params.0.push(len_pat);
+    }
 
     let idx_l1 = b.local(idx_pat);
     let len_l1 = b.local(len_pat);
@@ -446,7 +456,9 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
     {
         let mut b = BodyBuf::new();
         let x = b.bind("x");
-        b.params.push(x);
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.params.0.push(x);
+        }
         let xl = b.local(x);
         let root = b.block(&[], Some(xl));
         let checked = check_body(&w, &b, ItemKey(730), root);
@@ -460,8 +472,10 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let mut b = BodyBuf::new();
         let p = b.bind("p");
         let n = b.bind("n");
-        b.params.push(p);
-        b.params.push(n);
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.params.0.push(p);
+            b.params.0.push(n);
+        }
         let pl = b.local(p);
         let ref_p = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: pl });
         let tid_call = b.call("type_id_of", &[ref_p]);
@@ -482,8 +496,10 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let mut b = BodyBuf::new();
         let p = b.bind("p");
         let n = b.bind("n");
-        b.params.push(p);
-        b.params.push(n);
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.params.0.push(p);
+            b.params.0.push(n);
+        }
 
         let a = b.bind("a");
         let nl1 = b.local(n);

@@ -49,6 +49,9 @@
 //! `BuiltParts` coroutine stash, `Needs`) outlive a single function.
 
 use super::*;
+use blaze_hash::cap::{Map as CapMap, Set as CapSet};
+use blaze_own::cap::{CompactVec, String as CapString, Vec as CapVec};
+use crate::guarded::{Covariant, dedup_sorted, format_into, guard};
 
 #[cfg(any(test, feature = "testing"))]
 use blaze_ids::producer::{CodeBuilder, ProducerId};
@@ -66,6 +69,18 @@ use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::LazyRefusal;
 use super::lay_states::{LaidOnly, Lay, forget_laid_in, lay_and_build_one, lay_only, roots_of_instance, unchecked_owner};
 use crate::symbols::{decode_instance, encode_instance, fn_symbol_of_name, vtable_symbol};
+use blaze_core::wait::Clock as _;
+use crate::front2::poly_canon::{
+    AdtDefInput, AdtParamUse, AnalysisFacts, ArgInfo, CanonLevel, FnAnalysis, NoFacts,
+    OPAQUE_THIN_FOREIGN_KEY, ParamKind, WitnessFreePlan, analyze_adt_graph, analyze_checked_body,
+    analyze_witness_free_plan, canonicalize_instance_key, canonicalize_instance_to_ground,
+    propagate_call_graph,
+};
+use crate::front2::program::lazy::shared::{SharedKeyOrigin, SharedPolyItem};
+
+/// The most closure owners one ensure follows (rule 18).
+const MOST_OWNERS: usize = 4096;
+
 
 /// Whole-program demand-driven cross-function LIR inlining and LTO for `blaze export`.
 #[path = "export_lto.rs"]
@@ -677,10 +692,10 @@ struct Work {
     query_cache: core::cell::RefCell<QueryCache>,
     /// Per-`MakerState` cache of propagated polymorphization [`ParamUse`] summaries per generic
     /// callee, backed by [`SharedLazyFront`] across parallel workers when available.
-    poly_cache: blaze_hash::Map<ItemKey, PolyCached, blaze_hash::FixedState, Alloc<'static>>,
+    poly_cache: Covariant<'static, CapMap<ItemKey, PolyCached>>,
     /// Canonical layout-erased code-entry cache keyed by `(sink_variant, canonical_fn_symbol)` so
     /// identical-layout generic instantiations skip MIR -> LIR lowering and emission.
-    poly_entries: blaze_hash::Map<PolyEntryKey, CachedPolyEntry, blaze_hash::FixedState, Alloc<'static>>,
+    poly_entries: Covariant<'static, CapMap<PolyEntryKey, CachedPolyEntry>>,
     /// Active read-list plant (Rule 23 planted-bug tests); non-`None` bypasses `poly_entries`.
     read_plant: ReadPlant,
     /// Byte offset where the trailing read-list section began in the last emitted entry.
@@ -712,20 +727,20 @@ struct PolyEntryKey {
 /// identical-layout generic instantiations reuse the exact compiled code while merging each
 /// concrete instantiation's own read-list rows (Rules 4, 21, 25).
 struct CachedPolyEntry {
-    prefix: AVec<'static, u8>,
-    reads: AVec<'static, (AVec<'static, u8>, ContentId)>,
+    prefix: Covariant<'static, CapVec<u8>>,
+    reads: Covariant<'static, CapVec<ReadRow<'static>>>,
     lir: Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>>,
 }
 
 /// Cached propagated polymorphization summary for one generic function item.
 struct PolyCached {
-    usage: AVec<'static, crate::front2::poly_canon::ParamUse>,
+    usage: Covariant<'static, CapVec<crate::front2::poly_canon::ParamUse>>,
     /// Sorted, deduped transitive analyzed callees (including self) whose body text + signature
     /// contributed to `usage`. Empty when `!can_canon` (no `PolyBodyText` read needed).
-    deps: AVec<'static, ItemKey>,
+    deps: Covariant<'static, CapVec<ItemKey>>,
     /// Sorted, deduped ADTs whose definitions / drop impls contributed to `usage`. Empty when
     /// `!can_canon`.
-    adt_deps: AVec<'static, ItemKey>,
+    adt_deps: Covariant<'static, CapVec<ItemKey>>,
     /// `true` iff at least one parameter has `level() != CanonLevel::Concrete`.
     can_canon: bool,
     /// `true` iff this item's body was actually analyzed (not merely skipped during callee-side
@@ -735,10 +750,9 @@ struct PolyCached {
 
 /// Compact stack-inline argument list key for [`QueryCache::normalize`] (99%+ of projections have
 /// <= 4 arguments, avoiding heap allocation on every lookup).
-#[derive(PartialEq, Eq, Hash)]
 enum SmallArgs {
     Inline { len: u8, buf: [PTy; 4] },
-    Heap(AVec<'static, PTy>),
+    Heap(Covariant<'static, CompactVec<PTy>>),
 }
 
 impl SmallArgs {
@@ -752,49 +766,78 @@ impl SmallArgs {
             }
             SmallArgs::Inline { len, buf }
         } else {
-            let mut heap = AVec::with_capacity_in(args.len(), alloc);
-            heap.extend_from_slice(args);
-            SmallArgs::Heap(heap)
+            with alloc = alloc {
+                SmallArgs::Heap(Covariant::new(CompactVec::from_slice(args), alloc))
+            }
         }
+    }
+
+    fn as_slice(&self) -> &[PTy] {
+        match self {
+            SmallArgs::Inline { len, buf } => &buf[..usize::from(*len)],
+            SmallArgs::Heap(args) => args.as_slice(),
+        }
+    }
+}
+
+impl PartialEq for SmallArgs {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallArgs {}
+
+impl core::hash::Hash for SmallArgs {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::hash::Hash::hash(self.as_slice(), state);
     }
 }
 
 /// Worker-local cached per-ADT [`AdtParamUse`] summary mirrored from `SharedLazyFront::adt_param_use`.
 struct CachedAdtParamUse {
-    uses: AVec<'static, crate::front2::poly_canon::AdtParamUse>,
+    uses: Covariant<'static, CapVec<crate::front2::poly_canon::AdtParamUse>>,
     has_drop_impl: bool,
-    adt_deps: AVec<'static, ItemKey>,
+    adt_deps: Covariant<'static, CapVec<ItemKey>>,
 }
 
 /// Memoization cache for pure ground-type front-end queries over `Work::ground`.
 pub(super) struct QueryCache {
     alloc: Alloc<'static>,
-    normalize: blaze_hash::HashMap<(ItemKey, blaze_typeck::Name, SmallArgs), PTy, Alloc<'static>>,
-    opaque_hidden: blaze_hash::HashMap<(ItemKey, SmallArgs), PTy, Alloc<'static>>,
-    drop_impl: blaze_hash::HashMap<ItemKey, Option<ItemKey>, Alloc<'static>>,
-    resolve: blaze_hash::HashMap<(ItemKey, List), (ItemKey, List), Alloc<'static>>,
-    track_caller: blaze_hash::HashMap<ItemKey, bool, Alloc<'static>>,
-    poly_body_text: blaze_hash::HashMap<ItemKey, Option<ContentId>, Alloc<'static>>,
-    poly_walk_plan: blaze_hash::HashMap<
-        ItemKey,
-        crate::front2::poly_canon::WitnessFreePlan<'static>,
-        Alloc<'static>,
-    >,
-    adt_param_use: blaze_hash::HashMap<ItemKey, CachedAdtParamUse, Alloc<'static>>,
+    normalize: Covariant<'static, CapMap<(ItemKey, blaze_typeck::Name, SmallArgs), PTy>>,
+    opaque_hidden: Covariant<'static, CapMap<(ItemKey, SmallArgs), PTy>>,
+    drop_impl: Covariant<'static, CapMap<ItemKey, Option<ItemKey>>>,
+    resolve: Covariant<'static, CapMap<(ItemKey, List), (ItemKey, List)>>,
+    track_caller: Covariant<'static, CapMap<ItemKey, bool>>,
+    poly_body_text: Covariant<'static, CapMap<ItemKey, Option<ContentId>>>,
+    poly_walk_plan: Covariant<'static, CapMap<ItemKey, crate::front2::poly_canon::WitnessFreePlan<'static>>>,
+    adt_param_use: Covariant<'static, CapMap<ItemKey, CachedAdtParamUse>>,
 }
 
 impl QueryCache {
     pub(super) fn new_in(alloc: Alloc<'static>) -> Self {
         Self {
             alloc,
-            normalize: blaze_hash::HashMap::new_in(alloc),
-            opaque_hidden: blaze_hash::HashMap::new_in(alloc),
-            drop_impl: blaze_hash::HashMap::new_in(alloc),
-            resolve: blaze_hash::HashMap::new_in(alloc),
-            track_caller: blaze_hash::HashMap::new_in(alloc),
-            poly_body_text: blaze_hash::HashMap::new_in(alloc),
-            poly_walk_plan: blaze_hash::HashMap::new_in(alloc),
-            adt_param_use: blaze_hash::HashMap::new_in(alloc),
+            normalize: Covariant::new(CapMap::new(), alloc),
+            opaque_hidden: Covariant::new(CapMap::new(), alloc),
+            drop_impl: Covariant::new(CapMap::new(), alloc),
+            resolve: Covariant::new(CapMap::new(), alloc),
+            track_caller: Covariant::new(CapMap::new(), alloc),
+            poly_body_text: Covariant::new(CapMap::new(), alloc),
+            poly_walk_plan: Covariant::new(CapMap::new(), alloc),
+            adt_param_use: Covariant::new(CapMap::new(), alloc),
+        }
+    }
+
+    fn remember_drop_impl(&mut self, adt: ItemKey, found: Option<ItemKey>) {
+        with alloc = self.alloc {
+            self.drop_impl.insert(adt, found);
+        }
+    }
+
+    fn remember_resolve(&mut self, key: (ItemKey, List), found: (ItemKey, List)) {
+        with alloc = self.alloc {
+            self.resolve.insert(key, found);
         }
     }
 }
@@ -809,7 +852,7 @@ enum FailedEnsure {
     /// Original refusal already returned to a non-speculative caller; its rendered message and
     /// scope are retained so any further demand on a shared `MakerState` still reports the
     /// original failure without re-invoking `check_one`.
-    Reported(blaze_own::AString<'static>, crate::scope::Scope),
+    Reported(Covariant<'static, CapString>, crate::scope::Scope),
 }
 
 /// Cross-instance state of a [`MakerState`], kept disjoint from [`MakerState::fn_frame`] so
@@ -818,11 +861,11 @@ enum FailedEnsure {
 /// stored in `MakerCore` borrows from `fn_frame`.
 struct MakerCore {
     /// Each fn key asked of `check_one`: the fn's index, `None` when it had no body.
-    asked: blaze_hash::Map<ItemKey, Option<usize>, blaze_hash::FixedState, Alloc<'static>>,
+    asked: Covariant<'static, CapMap<ItemKey, Option<usize>>>,
     /// First refusal of `ensure_one` per failing key, never retried.
-    failed: blaze_hash::Map<ItemKey, FailedEnsure, blaze_hash::FixedState, Alloc<'static>>,
+    failed: Covariant<'static, CapMap<ItemKey, FailedEnsure>>,
     /// Fn `i`'s checked body, `None` until asked (or with none): what [`Bodies`] reads.
-    checked: AVec<'static, Option<Checked<'static>>>,
+    checked: Covariant<'static, CapVec<Option<Checked<'static>>>>,
     tables: Option<Tables>,
     work: Work,
 }
@@ -855,22 +898,22 @@ enum Phase1<'f> {
 /// Missing facts collected in a single Phase 2 sweep across all `built.refs` and `built.vtables`.
 struct RefGaps<'f> {
     first_ask: Option<RunError>,
-    missing_objects: AVec<'f, (ItemKey, RunError)>,
-    untabled: AVec<'f, (ItemKey, RunError)>,
+    missing_objects: Covariant<'f, CapVec<(ItemKey, RunError)>>,
+    untabled: Covariant<'f, CapVec<(ItemKey, RunError)>>,
     /// Unchecked opaque/closure/coroutine owners discovered while resolving Phase 2 refs/vtables.
-    unchecked_owners: AVec<'f, (Option<ItemKey>, ItemKey, RunError)>,
+    unchecked_owners: Covariant<'f, CapVec<(Option<ItemKey>, ItemKey, RunError)>>,
     /// Generic callees needing a propagated polymorphization summary (`compute_poly_summary`).
-    need_poly: AVec<'f, ItemKey>,
+    need_poly: Covariant<'f, CapVec<ItemKey>>,
 }
 
 impl<'f> RefGaps<'f> {
     fn new_in(alloc: Alloc<'f>) -> Self {
         Self {
             first_ask: None,
-            missing_objects: AVec::new_in(alloc),
-            untabled: AVec::new_in(alloc),
-            unchecked_owners: AVec::new_in(alloc),
-            need_poly: AVec::new_in(alloc),
+            missing_objects: Covariant::new(CapVec::new(), alloc),
+            untabled: Covariant::new(CapVec::new(), alloc),
+            unchecked_owners: Covariant::new(CapVec::new(), alloc),
+            need_poly: Covariant::new(CapVec::new(), alloc),
         }
     }
 
@@ -975,17 +1018,17 @@ impl MakerState {
             ref_reads: ReadLog::new(ReadPlant::None, alloc),
             answers: Answers::new_in(alloc),
             query_cache: core::cell::RefCell::new(QueryCache::new_in(alloc)),
-            poly_cache: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
-            poly_entries: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
+            poly_cache: Covariant::new(CapMap::new(), alloc),
+            poly_entries: Covariant::new(CapMap::new(), alloc),
             read_plant: ReadPlant::None,
             last_entry_prefix_len: None,
             poly_stats: PolyCanonStats::default(),
             interproc_poly: true,
         };
         let core = MakerCore {
-            asked: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
-            failed: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
-            checked: blaze_own::Vec::new_in(alloc),
+            asked: Covariant::new(CapMap::new(), alloc),
+            failed: Covariant::new(CapMap::new(), alloc),
+            checked: Covariant::new(CapVec::new(), alloc),
             tables: Some(tables),
             work,
         };
@@ -1112,13 +1155,13 @@ impl MakerCore {
     /// types hold is checked too, before this returns (its closure's facts are in its body):
     /// by a work list, each owner once.
     fn ensure<P: FrontEnd, T: Typing<P>>(&mut self, program: &mut P, typing: &mut T, key: ItemKey, checks: &mut CheckCount, scratch: Alloc<'_>) -> Result<Option<usize>, RunError> {
-        /// The most closure owners one ensure follows (rule 18).
-        const MOST_OWNERS: usize = 4096;
         let first = self.ensure_one(program, typing, key, checks)?;
-        let mut todo: AVec<'_, ItemKey> = blaze_own::Vec::new_in(scratch);
-        self.owners_named(&*program, key, &mut todo, scratch);
+        let mut todo = guard(CapVec::new(), scratch);
+        with alloc = scratch {
+            self.owners_named(&*program, key, &mut todo.0);
+        }
         let mut steps = 0;
-        while let Some(owner) = todo.pop() {
+        while let Some(owner) = todo.0.pop() {
             if self.asked.contains_key(&owner) {
                 continue;
             }
@@ -1127,7 +1170,9 @@ impl MakerCore {
                 return Err(RunError::OneBody { key, why: "more closure owners named than the most one ensure follows" });
             }
             self.ensure_one(program, typing, owner, checks)?;
-            self.owners_named(&*program, owner, &mut todo, scratch);
+            with alloc = scratch {
+                self.owners_named(&*program, owner, &mut todo.0);
+            }
         }
         Ok(first)
     }
@@ -1137,13 +1182,13 @@ impl MakerCore {
     /// body), and an `impl Trait` type's defining fn (the seam's `opaque_of`: its hidden type is
     /// in that fn's check, front2/coroutines.rs `opaque_hidden`), an `async fn`'s future among
     /// them.
-    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, todo: &mut AVec<'_, ItemKey>, scratch: Alloc<'_>) {
-        let Some(&Some(i)) = self.asked.get(&key) else { return };
-        let Some(Some(done)) = self.checked.get(i) else { return };
-        let mut roots: AVec<'_, PTy> = blaze_own::Vec::new_in(scratch);
-        let mut lists: AVec<'_, List> = blaze_own::Vec::new_in(scratch);
-        collect_checked_ty_roots(done, &mut roots, &mut lists);
-        walk_ty_roots(done.types.view(), roots.as_slice(), lists.as_slice(), scratch, |n| {
+    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, todo: &mut CapVec<ItemKey>) using alloc: Alloc<'_> {
+        let Some(&Some(i)) = self.asked.get().0.get(&key) else { return };
+        let Some(Some(done)) = self.checked.as_slice().get(i) else { return };
+        let mut roots = guard(CapVec::new(), alloc);
+        let mut lists = guard(CapVec::new(), alloc);
+        collect_checked_ty_roots(done, &mut roots.0, &mut lists.0);
+        walk_ty_roots(done.types.view(), roots.0.as_slice(), lists.0.as_slice(), alloc, |n| {
             let owner = match n {
                 blaze_typeck::PNode::Closure { owner, .. } | blaze_typeck::PNode::Coroutine { owner, .. } => owner,
                 // The fn that defines it (an alias's is its `#[define_opaque]` fn); an alias
@@ -1156,7 +1201,7 @@ impl MakerCore {
                 _ => return,
             };
             if owner != key {
-                todo.push(owner);
+                with alloc = alloc { todo.push(owner); }
             }
         });
     }
@@ -1166,47 +1211,55 @@ impl MakerCore {
     /// failing key so any subsequent non-speculative [`Self::ensure`] replays that exact refusal
     /// without calling `check_one` a second time.
     fn try_ensure<P: FrontEnd, T: Typing<P>>(&mut self, program: &mut P, typing: &mut T, key: ItemKey, checks: &mut CheckCount, scratch: Alloc<'_>) -> Result<Option<usize>, ()> {
-        /// The most closure owners one ensure follows (rule 18).
-        const MOST_OWNERS: usize = 4096;
         let first = self.try_ensure_one(program, typing, key, checks)?;
-        let mut todo: AVec<'_, ItemKey> = blaze_own::Vec::new_in(scratch);
-        self.owners_named(&*program, key, &mut todo, scratch);
+        let mut todo = guard(CapVec::new(), scratch);
+        with alloc = scratch {
+            self.owners_named(&*program, key, &mut todo.0);
+        }
         let mut steps = 0;
-        while let Some(owner) = todo.pop() {
+        while let Some(owner) = todo.0.pop() {
             if self.asked.contains_key(&owner) {
                 continue;
             }
             steps += 1;
             if steps > MOST_OWNERS {
-                self.failed.insert(
-                    owner,
-                    FailedEnsure::Pending(RunError::OneBody {
-                        key,
-                        why: "more closure owners named than the most one ensure follows",
-                    }),
-                );
+                with alloc = self.work.alloc {
+                    self.failed.insert(
+                        owner,
+                        FailedEnsure::Pending(RunError::OneBody {
+                            key,
+                            why: "more closure owners named than the most one ensure follows",
+                        }),
+                    );
+                }
                 return Err(());
             }
             self.try_ensure_one(program, typing, owner, checks)?;
-            self.owners_named(&*program, owner, &mut todo, scratch);
+            with alloc = scratch {
+                self.owners_named(&*program, owner, &mut todo.0);
+            }
         }
         Ok(first)
     }
 
     fn record_reported_failure(&mut self, key: ItemKey, err: &RunError) {
-        let mut msg = blaze_own::String::new_in(self.work.alloc);
-        let _ = core::fmt::write(&mut msg, format_args!("{err}"));
-        self.failed.insert(key, FailedEnsure::Reported(msg, err.scope()));
+        let mut msg = Covariant::new(CapString::new(), self.work.alloc);
+        with alloc = self.work.alloc {
+            format_into(&mut msg, format_args!("{err}"));
+            self.failed.insert(key, FailedEnsure::Reported(msg, err.scope()));
+        }
     }
 
     fn take_prior_failure(&mut self, key: ItemKey) -> Option<RunError> {
-        let entry = self.failed.get_mut(&key)?;
+        let entry = (&mut *self.failed).get_mut(&key)?;
         match entry {
             FailedEnsure::Pending(_) => {
-                let mut msg = blaze_own::String::new_in(self.work.alloc);
+                let mut msg = Covariant::new(CapString::new(), self.work.alloc);
                 let mut scope = crate::scope::Scope::One;
                 if let FailedEnsure::Pending(err) = entry {
-                    let _ = core::fmt::write(&mut msg, format_args!("{err}"));
+                    with alloc = self.work.alloc {
+                        format_into(&mut msg, format_args!("{err}"));
+                    }
                     scope = err.scope();
                 }
                 match core::mem::replace(entry, FailedEnsure::Reported(msg, scope)) {
@@ -1237,7 +1290,7 @@ impl MakerCore {
             || crate::fn_shim::is_fn_trait_method(program, key)
         {
             let at = program.head_row(key)?;
-            self.asked.insert(key, at);
+            with alloc = self.work.alloc { self.asked.insert(key, at); }
             return Ok(at);
         }
         // Populate head facts first so a tuple/unit struct ctor whose ADT has not yet been
@@ -1245,7 +1298,7 @@ impl MakerCore {
         // `ctor_of` instead of being sent to `check_one` as a body-bearing fn.
         let head_at = program.head_row(key)?;
         if program.ctor_of(key).is_some() {
-            self.asked.insert(key, head_at);
+            with alloc = self.work.alloc { self.asked.insert(key, head_at); }
             return Ok(head_at);
         }
         // The body's checked columns by the typing seam: checked again, or read (`Typing`).
@@ -1261,7 +1314,7 @@ impl MakerCore {
                 Some(i)
             }
         };
-        self.asked.insert(key, at);
+        with alloc = self.work.alloc { self.asked.insert(key, at); }
         Ok(at)
     }
 
@@ -1270,7 +1323,7 @@ impl MakerCore {
     /// Never calls `check_one` twice for the same key: if an earlier speculative `try_ensure`
     /// refused `key`, replays that original refusal directly instead of retrying.
     fn ensure_one<P: FrontEnd, T: Typing<P>>(&mut self, program: &mut P, typing: &mut T, key: ItemKey, checks: &mut CheckCount) -> Result<Option<usize>, RunError> {
-        if let Some(&at) = self.asked.get(&key) {
+        if let Some(&at) = self.asked.get().0.get(&key) {
             return Ok(at);
         }
         if let Some(err) = self.take_prior_failure(key) {
@@ -1288,7 +1341,7 @@ impl MakerCore {
     /// Speculative [`Self::ensure_one`]: records the first refusal in `self.failed` and returns
     /// `Err(())` without propagating it immediately or retrying on subsequent calls.
     fn try_ensure_one<P: FrontEnd, T: Typing<P>>(&mut self, program: &mut P, typing: &mut T, key: ItemKey, checks: &mut CheckCount) -> Result<Option<usize>, ()> {
-        if let Some(&at) = self.asked.get(&key) {
+        if let Some(&at) = self.asked.get().0.get(&key) {
             return Ok(at);
         }
         if self.failed.contains_key(&key) {
@@ -1297,7 +1350,7 @@ impl MakerCore {
         match self.ensure_one_fresh(program, typing, key, checks) {
             Ok(at) => Ok(at),
             Err(err) => {
-                self.failed.insert(key, FailedEnsure::Pending(err));
+                with alloc = self.work.alloc { self.failed.insert(key, FailedEnsure::Pending(err)); }
                 Err(())
             }
         }
@@ -1308,29 +1361,31 @@ impl MakerCore {
     /// `inline for` specialization (`register_specialized`).
     fn register_checked_row<P: FrontEnd>(&mut self, program: &P, key: ItemKey, i: usize, done: Checked<'static>, checks: &mut CheckCount) -> Result<(), RunError> {
         checks.check_one += 1;
-        while self.checked.len() < program.fn_count().max(i + 1) {
-            self.checked.push(None);
+        with alloc = self.work.alloc {
+            while self.checked.len() < program.fn_count().max(i + 1) {
+                self.checked.push(None);
+            }
         }
         let mut refresh = !done.closures.is_empty();
         if !refresh && let Some((body, _)) = program.function(i).body {
             let view = body.view(program.body_types(i));
             refresh = blaze_build::coroutines_in(&view).into_iter().next().is_some();
         }
-        if let Some(slot) = self.checked.get_mut(i) {
+        if let Some(slot) = self.checked.as_mut_slice().get_mut(i) {
             *slot = Some(done);
         }
         if refresh {
             let tables = self.tables.as_mut().ok_or_else(|| tables_gone(key))?;
             // This body's closures, one row each ([`ClosureTable::add`]): the table is
             // never re-made over the bodies checked before.
-            if let (Some((body, _)), Some(done)) = (program.function(i).body, self.checked.get(i).and_then(|d| d.as_ref())) {
+            if let (Some((body, _)), Some(done)) = (program.function(i).body, self.checked.as_slice().get(i).and_then(|d| d.as_ref())) {
                 let sig = program.sig(i);
                 tables.closures.add(&body.view(program.body_types(i)), done, sig.parent_count + sig.own_count, self.work.alloc);
             }
             // This body's async blocks, one row each (front2/coroutines.rs
             // `CoroutineTable::add`): the table is never re-made over the bodies checked
             // before, so each checked body is walked once (counted).
-            if let Some(done) = self.checked.get(i).and_then(|d| d.as_ref()) {
+            if let Some(done) = self.checked.as_slice().get(i).and_then(|d| d.as_ref()) {
                 checks.coroutine_walks += 1;
                 tables.coroutines.table.add(program, i, done, self.work.alloc);
             }
@@ -1355,16 +1410,16 @@ impl MakerCore {
         checks: &mut CheckCount,
         scratch: Alloc<'_>,
     ) -> Result<(), RunError> {
-        /// The most closure owners one ensure follows (rule 18).
-        const MOST_OWNERS: usize = 4096;
         if !self.asked.contains_key(&spec_key) {
-            self.asked.insert(spec_key, Some(spec_i));
+            with alloc = self.work.alloc { self.asked.insert(spec_key, Some(spec_i)); }
         }
         self.register_checked_row(&*program, spec_key, spec_i, done, checks)?;
-        let mut todo: AVec<'_, ItemKey> = blaze_own::Vec::new_in(scratch);
-        self.owners_named(&*program, spec_key, &mut todo, scratch);
+        let mut todo = guard(CapVec::new(), scratch);
+        with alloc = scratch {
+            self.owners_named(&*program, spec_key, &mut todo.0);
+        }
         let mut steps = 0;
-        while let Some(owner) = todo.pop() {
+        while let Some(owner) = todo.0.pop() {
             if self.asked.contains_key(&owner) {
                 continue;
             }
@@ -1373,7 +1428,9 @@ impl MakerCore {
                 return Err(RunError::OneBody { key: spec_key, why: "more closure owners named than the most one ensure follows" });
             }
             self.ensure_one(program, typing, owner, checks)?;
-            self.owners_named(&*program, owner, &mut todo, scratch);
+            with alloc = scratch {
+                self.owners_named(&*program, owner, &mut todo.0);
+            }
         }
         Ok(())
     }
@@ -1549,10 +1606,12 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     let (instance, pending_poly_cache, count_unique_after) = match poly_plan {
         PolyReusePlan::Hit { cache_key, rep_instance, extra_reads } => {
             if let (Some(cached_entry), BuildSink::Entry { entry, lir_capture }) =
-                (core.work.poly_entries.get(&cache_key), &mut *sink)
+                (core.work.poly_entries.get().0.get(&cache_key), &mut *sink)
             {
                 entry.extend_from_slice(cached_entry.prefix.as_slice());
-                write_merged_read_trailer(cached_entry.reads.as_slice(), &extra_reads, fn_alloc, entry)
+                with alloc = fn_alloc {
+                    write_merged_read_trailer(cached_entry.reads.as_slice(), &extra_reads, entry)
+                }
                     .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
                 if let (Some(cap), Some(cached_lir)) = (lir_capture.as_mut(), cached_entry.lir.as_ref()) {
                     let mut copied = blaze_own::Vec::with_capacity_in(cached_lir.len(), cap.shared);
@@ -1623,9 +1682,11 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                 made_slice.and_then(|s| {
                     let prefix_bytes = s.get(..prefix_len)?;
                     let reads_tail = s.get(prefix_len..)?;
-                    let canon_reads = decode_read_rows_static(reads_tail, core.work.alloc)?;
-                    let mut prefix = AVec::with_capacity_in(prefix_bytes.len(), core.work.alloc);
-                    prefix.extend_from_slice(prefix_bytes);
+                    let alloc = core.work.alloc;
+                    let canon_reads = decode_read_rows_in(reads_tail, alloc)?;
+                    let prefix = with alloc = alloc {
+                        Covariant::new(CapVec::from_slice(prefix_bytes), alloc)
+                    };
                     Some((prefix, canon_reads))
                 })
             };
@@ -1638,9 +1699,13 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                     })
                 });
                 entry.truncate(truncate_at);
-                write_merged_read_trailer(canon_reads.as_slice(), &extra_reads, fn_alloc, entry)
+                with alloc = fn_alloc {
+                    write_merged_read_trailer(canon_reads.as_slice(), &extra_reads, entry)
+                }
                     .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
-                core.work.poly_entries.insert(cache_key, CachedPolyEntry { prefix, reads: canon_reads, lir });
+                with alloc = core.work.alloc {
+                    core.work.poly_entries.insert(cache_key, CachedPolyEntry { prefix, reads: canon_reads, lir });
+                }
             }
         } else {
             let canon_reads = {
@@ -1654,7 +1719,9 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                 // At cache cap (Rule 18): still emit the exact same merged read trailer without
                 // allocating `'static` cache storage (Rule 25 determinism).
                 entry.truncate(truncate_at);
-                write_merged_read_trailer(canon_reads.as_slice(), &extra_reads, fn_alloc, entry)
+                with alloc = fn_alloc {
+                    write_merged_read_trailer(canon_reads.as_slice(), &extra_reads, entry)
+                }
                     .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
             }
         }
@@ -1810,10 +1877,9 @@ fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
     // Generic `inline for` functions specialize on demand at concrete ground arguments into a
     // monomorphic unrolled row with 0 generic args of its own (matching `run.rs:2321-2327`).
     let (build_i, build_instance) = if instance.args.len > 0 && instance.item == tabled {
-        let mut ground_args: AVec<'_, PTy> = blaze_own::Vec::new_in(fn_alloc);
         let list = core.work.ground.view().list(instance.args).map_err(|_| RunError::OneBody { key: tabled, why: "an instance's ground arguments refer past their table (make_one.rs `run_instance_loop`)" })?;
-        ground_args.extend_from_slice(list);
-        match program.specialize_inline_for(i, &ground_args, core.work.ground.view())? {
+        let ground_args = with alloc = fn_alloc { guard(CapVec::from_slice(list), fn_alloc) };
+        match program.specialize_inline_for(i, ground_args.0.as_slice(), core.work.ground.view())? {
             Some((spec_i, spec_checked)) => {
                 let spec_key = program.function(spec_i).key;
                 if let Some(done) = spec_checked {
@@ -1934,8 +2000,8 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<(), RunError> {
     let mut ref_asked = AskProgress::new_in(fn_alloc);
-    let mut tried_table: blaze_hash::HashSet<ItemKey, Alloc<'f>> = blaze_hash::HashSet::new_in(fn_alloc);
-    let mut tried_poly: blaze_hash::HashSet<ItemKey, Alloc<'f>> = blaze_hash::HashSet::new_in(fn_alloc);
+    let mut tried_table = guard(CapSet::new(), fn_alloc);
+    let mut tried_poly = guard(CapSet::new(), fn_alloc);
     let mut built_phase = Some(built_phase);
     core.work.last_entry_prefix_len = None;
     loop {
@@ -1956,7 +2022,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
         match phase_step? {
             Phase2::Done => return Ok(()),
-            Phase2::Needs(gaps) => {
+            Phase2::Needs(mut gaps) => {
                 let mut made_any = false;
                 let mut unrecovered: Option<RunError> = None;
                 if let Some(e) = gaps.first_ask {
@@ -1970,45 +2036,47 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
                         unrecovered.get_or_insert(e);
                     }
                 }
-                for (t, e) in gaps.missing_objects {
+                gaps.missing_objects.reverse();
+                while let Some((t, e)) = gaps.missing_objects.pop() {
                     if ref_asked.allow(&e) && program.object_table(t)? {
                         made_any = true;
                     } else {
                         unrecovered.get_or_insert(e);
                     }
                 }
-                if !gaps.untabled.is_empty() {
-                    for (key, refusal) in gaps.untabled {
-                        *owners += 1;
-                        if *owners > MOST_HELD_COROUTINES || !tried_table.insert(key) {
-                            return Err(refusal);
-                        }
-                        if program.head_row(key)?.is_some() {
-                            made_any = true;
-                        } else if core.asked.contains_key(&key) {
-                            return Err(refusal);
-                        } else {
-                            core.ensure(program, typing, key, checks, fn_alloc)?;
-                            made_any = true;
-                        }
+                gaps.untabled.reverse();
+                while let Some((key, refusal)) = gaps.untabled.pop() {
+                    *owners += 1;
+                    if *owners > MOST_HELD_COROUTINES {
+                        return Err(refusal);
                     }
-                }
-                if !gaps.unchecked_owners.is_empty() {
-                    for (opaque, owner, refusal) in gaps.unchecked_owners {
-                        if *owners >= MOST_HELD_COROUTINES || !owner_needs_check(&*program, core, opaque, owner) {
-                            return Err(refusal);
-                        }
-                        *owners += 1;
-                        ensure_unchecked_owner(program, typing, core, checks, build_i, opaque, owner, fn_alloc)?;
+                    let first_attempt = with alloc = fn_alloc { tried_table.0.insert(key) };
+                    if !first_attempt {
+                        return Err(refusal);
+                    }
+                    if program.head_row(key)?.is_some() {
+                        made_any = true;
+                    } else if core.asked.contains_key(&key) {
+                        return Err(refusal);
+                    } else {
+                        core.ensure(program, typing, key, checks, fn_alloc)?;
                         made_any = true;
                     }
                 }
-                if !gaps.need_poly.is_empty() {
-                    for key in gaps.need_poly {
-                        if tried_poly.insert(key) {
-                            compute_poly_summary(program, typing, core, checks, key, fn_alloc)?;
-                            made_any = true;
-                        }
+                gaps.unchecked_owners.reverse();
+                while let Some((opaque, owner, refusal)) = gaps.unchecked_owners.pop() {
+                    if *owners >= MOST_HELD_COROUTINES || !owner_needs_check(&*program, core, opaque, owner) {
+                        return Err(refusal);
+                    }
+                    *owners += 1;
+                    ensure_unchecked_owner(program, typing, core, checks, build_i, opaque, owner, fn_alloc)?;
+                    made_any = true;
+                }
+                for &key in gaps.need_poly.iter() {
+                    let first_attempt = with alloc = fn_alloc { tried_poly.0.insert(key) };
+                    if first_attempt {
+                        compute_poly_summary(program, typing, core, checks, key, fn_alloc)?;
+                        made_any = true;
                     }
                 }
                 if !made_any {
@@ -2079,12 +2147,12 @@ const MOST_ASK_STALLED: u32 = 64;
 struct AskProgress<'a> {
     rounds: u32,
     stalled: u32,
-    seen: blaze_hash::HashSet<AskKey, Alloc<'a>>,
+    seen: Covariant<'a, CapSet<AskKey>>,
 }
 
 impl<'a> AskProgress<'a> {
     fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { rounds: 0, stalled: 0, seen: blaze_hash::HashSet::new_in(alloc) }
+        Self { rounds: 0, stalled: 0, seen: Covariant::new(CapSet::new(), alloc) }
     }
 
     fn allow(&mut self, e: &RunError) -> bool {
@@ -2095,7 +2163,12 @@ impl<'a> AskProgress<'a> {
         if self.rounds >= crate::front2::check::MOST_PROGRESS_ROUNDS {
             return false;
         }
-        let fresh = key.is_some_and(|k| self.seen.insert(k));
+        let fresh = if let Some(key) = key {
+            let alloc = self.seen.get().1;
+            with alloc = alloc { self.seen.insert(key) }
+        } else {
+            false
+        };
         if fresh {
             self.stalled = 0;
         } else {
@@ -2133,6 +2206,8 @@ fn held_owners<'a, P: FrontEnd>(program: &P, ground: blaze_typeck::PTys<'_>, arg
     held_owners_slice(program, ground, slice, Some(tabled), tabled, alloc)
 }
 
+const MOST_NODES: usize = 1 << 20;
+
 fn held_owners_slice<'a, P: FrontEnd>(
     program: &P,
     ground: blaze_typeck::PTys<'_>,
@@ -2142,26 +2217,21 @@ fn held_owners_slice<'a, P: FrontEnd>(
     alloc: Alloc<'a>,
 ) -> Result<Held<'a>, RunError> {
     /// The most distinct type nodes one instance's arguments are walked through (rule 18).
-    const MOST_NODES: usize = 1 << 20;
     let malformed = |_| RunError::OneBody { key: tabled, why: "an instance's ground arguments refer past their table (make_one.rs `held_owners`)" };
-    let mut owners: AVec<'a, ItemKey> = blaze_own::Vec::new_in(alloc);
-    let mut items: AVec<'a, ItemKey> = blaze_own::Vec::new_in(alloc);
-    let mut objects: AVec<'a, ItemKey> = blaze_own::Vec::new_in(alloc);
-    let mut missing_opaques: AVec<'a, ItemKey> = blaze_own::Vec::new_in(alloc);
-    let mut seen: blaze_hash::Set<blaze_typeck::PTy, blaze_hash::FixedState, Alloc<'a>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
-    let mut seen_owners: blaze_hash::Set<ItemKey, blaze_hash::FixedState, Alloc<'a>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
-    let mut seen_items: blaze_hash::Set<ItemKey, blaze_hash::FixedState, Alloc<'a>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
-    let mut seen_objects: blaze_hash::Set<ItemKey, blaze_hash::FixedState, Alloc<'a>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
-    let mut seen_missing_opaques: blaze_hash::Set<ItemKey, blaze_hash::FixedState, Alloc<'a>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
+    let mut owners = Covariant::new(CapVec::new(), alloc);
+    let mut items = Covariant::new(CapVec::new(), alloc);
+    let mut objects = Covariant::new(CapVec::new(), alloc);
+    let mut missing_opaques = Covariant::new(CapVec::new(), alloc);
+    let mut seen = Covariant::new(CapSet::new(), alloc);
+    let mut seen_owners = Covariant::new(CapSet::new(), alloc);
+    let mut seen_items = Covariant::new(CapSet::new(), alloc);
+    let mut seen_objects = Covariant::new(CapSet::new(), alloc);
+    let mut seen_missing_opaques = Covariant::new(CapSet::new(), alloc);
     let mut todo: AVec<'a, blaze_typeck::PTy> = blaze_own::Vec::new_in(alloc);
     todo.extend_from_slice(roots);
     while let Some(t) = todo.pop() {
-        if !seen.insert(t) {
+        let fresh = with alloc = alloc { seen.insert(t) };
+        if !fresh {
             continue;
         }
         if seen.len() > MOST_NODES {
@@ -2169,15 +2239,15 @@ fn held_owners_slice<'a, P: FrontEnd>(
         }
         let node = ground.node(t).map_err(malformed)?;
         if let blaze_typeck::PNode::FnDef(item, _) = node
-            && seen_items.insert(item)
+            && (with alloc = alloc { seen_items.insert(item) })
         {
-            items.push(item);
+            with alloc = alloc { items.push(item); }
         }
         if let blaze_typeck::PNode::Dynamic(bounds) = node
             && let Some(principal) = blaze_typeck::object_principal(ground, bounds)
-            && seen_objects.insert(principal)
+            && (with alloc = alloc { seen_objects.insert(principal) })
         {
-            objects.push(principal);
+            with alloc = alloc { objects.push(principal); }
         }
         let owner = match node {
             blaze_typeck::PNode::Closure { owner, .. } | blaze_typeck::PNode::Coroutine { owner, .. } => Some(owner),
@@ -2187,8 +2257,10 @@ fn held_owners_slice<'a, P: FrontEnd>(
                 Some(Ok(owner)) => Some(owner),
                 Some(Err(_)) => None,
                 None => {
-                    if seen_missing_opaques.insert(opaque) {
-                        missing_opaques.push(opaque);
+                    with alloc = alloc {
+                        if seen_missing_opaques.insert(opaque) {
+                            missing_opaques.push(opaque);
+                        }
                     }
                     None
                 }
@@ -2197,9 +2269,9 @@ fn held_owners_slice<'a, P: FrontEnd>(
         };
         if let Some(owner) = owner
             && skip != Some(owner)
-            && seen_owners.insert(owner)
+            && (with alloc = alloc { seen_owners.insert(owner) })
         {
-            owners.push(owner);
+            with alloc = alloc { owners.push(owner); }
         }
         ground.children_of(node, &mut todo).map_err(malformed)?;
     }
@@ -2210,14 +2282,14 @@ fn held_owners_slice<'a, P: FrontEnd>(
 /// ([`held_owners`]): each asked by name, never left to another body's check.
 struct Held<'a> {
     /// A closure's or a coroutine's owner, an opaque type's defining fn: checked.
-    owners: AVec<'a, ItemKey>,
+    owners: Covariant<'a, CapVec<ItemKey>>,
     /// Each fn item whose type they hold: its row from its head.
-    items: AVec<'a, ItemKey>,
+    items: Covariant<'a, CapVec<ItemKey>>,
     /// Each `dyn` principal: its object table (`FrontEnd::object_table`), so the build's
     /// vtables and dynamic calls at these arguments find it (D194).
-    objects: AVec<'a, ItemKey>,
+    objects: Covariant<'a, CapVec<ItemKey>>,
     /// Each `Opaque` whose head has not been loaded into the front end yet.
-    missing_opaques: AVec<'a, ItemKey>,
+    missing_opaques: Covariant<'a, CapVec<ItemKey>>,
 }
 
 /// Unchecked defining/owning fn reported by a [`BuildError`] (opaque type, closure, or coroutine).
@@ -2253,7 +2325,7 @@ fn unchecked_owner_of(e: &RunError) -> Option<(Option<ItemKey>, ItemKey)> {
 /// Whether checking `owner` (or loading `opaque`'s head when `opaque == Some(owner)`) can make progress.
 fn owner_needs_check<P: FrontEnd>(program: &P, core: &MakerCore, opaque: Option<ItemKey>, owner: ItemKey) -> bool {
     opaque == Some(owner)
-        || match core.asked.get(&owner) {
+        || match core.asked.get().0.get(&owner) {
             None => true,
             Some(entry) => entry.is_none() && program.fn_index(owner).is_none(),
         }
@@ -2285,7 +2357,7 @@ fn ensure_unchecked_owner<P: FrontEnd, T: Typing<P>>(
         let Some(row) = program.head_row(owner)? else {
             return Err(unchecked_owner(&*program, build_i, owner));
         };
-        if let Some(entry) = core.asked.get_mut(&owner) {
+        if let Some(entry) = (&mut *core.asked).get_mut(&owner) {
             *entry = Some(row);
         }
     }
@@ -2325,7 +2397,7 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     {
         return Ok(PullStep::Done);
     }
-    let (Some((body, _)), Some(done)) = (function.body, checked.get(i).and_then(Option::as_ref)) else {
+    let (Some((body, _)), Some(done)) = (function.body, checked.as_slice().get(i).and_then(Option::as_ref)) else {
         return Err(callee_refusal(&*program, function.named(), instance.args, instance, crate::callee_shown::CalleeGap::NoBody, work.ground.view()));
     };
     let malformed = |_| RunError::Build { function: function.named(), error: BuildError::Malformed { what: "an instance's arguments past the ground table" }, range: None };
@@ -2458,11 +2530,13 @@ impl<P: FrontEnd> blaze_build::layout::LayoutFacts for CachedFront<'_, P> {
     fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
         let alloc = self.cache.borrow().alloc;
         let key = (trait_, name, SmallArgs::of(args, alloc));
-        if let Some(&hit) = self.cache.borrow().normalize.get(&key) {
+        if let Some(&hit) = self.cache.borrow().normalize.get().0.get(&key) {
             return Ok(hit);
         }
         let res = self.front.normalize(trait_, name, args, ground)?;
-        self.cache.borrow_mut().normalize.insert(key, res);
+        with alloc = alloc {
+            self.cache.borrow_mut().normalize.insert(key, res);
+        }
         Ok(res)
     }
 
@@ -2481,11 +2555,13 @@ impl<P: FrontEnd> blaze_build::layout::LayoutFacts for CachedFront<'_, P> {
     fn opaque_hidden(&self, opaque: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
         let alloc = self.cache.borrow().alloc;
         let key = (opaque, SmallArgs::of(args, alloc));
-        if let Some(&hit) = self.cache.borrow().opaque_hidden.get(&key) {
+        if let Some(&hit) = self.cache.borrow().opaque_hidden.get().0.get(&key) {
             return Ok(hit);
         }
         let res = crate::front2::coroutines::opaque_hidden(self.front.0, self.front.4.checked, self, opaque, args, ground, self.front.4.alloc)?;
-        self.cache.borrow_mut().opaque_hidden.insert(key, res);
+        with alloc = alloc {
+            self.cache.borrow_mut().opaque_hidden.insert(key, res);
+        }
         Ok(res)
     }
 }
@@ -2518,16 +2594,16 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
         let PNode::Adt(adt, _) = ground.view().node(ty).map_err(|_| BuildError::Malformed { what: "a type past the ground table" })? else {
             return Ok(None);
         };
-        let has_drop = if let Some(&cached) = self.cache.borrow().drop_impl.get(&adt) {
+        let has_drop = if let Some(&cached) = self.cache.borrow().drop_impl.get().0.get(&adt) {
             cached
         } else if let Some(shared) = self.front.0.shared_front()
             && let Some(cached) = shared.get_drop_impl(adt)
         {
-            self.cache.borrow_mut().drop_impl.insert(adt, cached);
+            self.cache.borrow_mut().remember_drop_impl(adt, cached);
             cached
         } else {
             let found = self.front.0.adt_drop_impl(self.front.1, trait_, adt, ground.alloc()).map_err(BuildError::Select)?;
-            self.cache.borrow_mut().drop_impl.insert(adt, found);
+            self.cache.borrow_mut().remember_drop_impl(adt, found);
             if let Some(shared) = self.front.0.shared_front() {
                 let _ = shared.put_drop_impl(adt, found);
             }
@@ -2551,19 +2627,27 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
             super::TrackedBy::Item(item) => item,
             by @ super::TrackedBy::LanguageBody => return Ok(by.answer(self.front.0)),
         };
-        if let Some(&hit) = self.cache.borrow().track_caller.get(&item) {
+        if let Some(&hit) = self.cache.borrow().track_caller.get().0.get(&item) {
             return Ok(Some(hit));
         }
         if let Some(shared) = self.front.0.shared_front()
             && let Some(hit) = shared.get_track_caller(item)
         {
-            self.cache.borrow_mut().track_caller.insert(item, hit);
+            let mut cache = self.cache.borrow_mut();
+            with alloc = cache.alloc {
+                cache.track_caller.insert(item, hit);
+            }
             return Ok(Some(hit));
         }
         let Some(ans) = self.front.0.track_caller(item) else {
             return Ok(None);
         };
-        self.cache.borrow_mut().track_caller.insert(item, ans);
+        {
+            let mut cache = self.cache.borrow_mut();
+            with alloc = cache.alloc {
+                cache.track_caller.insert(item, ans);
+            }
+        }
         if let Some(shared) = self.front.0.shared_front() {
             let _ = shared.put_track_caller(item, ans);
         }
@@ -2651,7 +2735,7 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
     /// fn's world), logged (`ReadKind::Resolve`) with the refusal as given (`ask_resolve`).
     fn resolve(&self, called: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<(ItemKey, List), blaze_typeck::ResolveError> {
         let key = (called.item, called.args);
-        if let Some(&hit) = self.front.cache.borrow().resolve.get(&key) {
+        if let Some(&hit) = self.front.cache.borrow().resolve.get().0.get(&key) {
             self.log.ask_resolve(called, Ok(hit), ground.view(), scratch);
             return Ok(hit);
         }
@@ -2662,7 +2746,7 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
             if let Some(hit) = hit
                 && self.front.front.0.can_share_resolve(called.item, Some(hit.0))
             {
-                self.front.cache.borrow_mut().resolve.insert(key, hit);
+                self.front.cache.borrow_mut().remember_resolve(key, hit);
                 self.log.ask_resolve(called, Ok(hit), ground.view(), scratch);
                 return Ok(hit);
             }
@@ -2672,7 +2756,7 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
         };
         let answer = self.front.front.0.resolve(self.front.front.1, called.item, called.args, ground);
         if let Ok(hit) = answer {
-            self.front.cache.borrow_mut().resolve.insert(key, hit);
+            self.front.cache.borrow_mut().remember_resolve(key, hit);
             if key_encoded
                 && self.front.front.0.can_share_resolve(called.item, Some(hit.0))
                 && let Some(ref shared) = shared
@@ -3095,7 +3179,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
             let Some(row) = unless_gone(program.head_row(owner))?.flatten() else {
                 return Ok(gone);
             };
-            if let Some(entry) = core.asked.get_mut(&owner) {
+            if let Some(entry) = (&mut *core.asked).get_mut(&owner) {
                 *entry = Some(row);
             }
         }
@@ -3929,7 +4013,6 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     //   `core.try_ensure`, 100% worker-order independent, 100% LIR-signature-invariant).
     // Note: O(1) `drop_in_place::<T>` -> `drop_in_place::<()>` canonicalization still runs in all
     // modes without `NeedPoly` or `poly_cache`.
-    use blaze_core::wait::Clock as _;
     let resolve_from = work.clock.map(|c| c.now());
     let interproc_poly = interproc_poly_mode_for(sink, program.shared_front().is_some(), work.interproc_poly);
     for &called in built.refs.iter() {
@@ -3951,12 +4034,12 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             Ok(Named1::C(c_name)) => funcs.push(Callee::C(c_name)),
             Ok(Named1::Untabled(key, refusal)) => {
                 if !gaps.untabled.iter().any(|(k, _)| *k == key) {
-                    gaps.untabled.push((key, refusal));
+                    with alloc = fn_alloc { gaps.untabled.push((key, refusal)); }
                 }
             }
             Ok(Named1::NeedPoly(key)) => {
-                if gaps.need_poly.scan_for(&key).is_none() {
-                    gaps.need_poly.push(key);
+                if !gaps.need_poly.contains(&key) {
+                    with alloc = fn_alloc { gaps.need_poly.push(key); }
                 }
             }
             Err(e) if asks_again(&e) => {
@@ -3964,12 +4047,12 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             }
             Err(e) if let Some(t) = object_missing(&e) => {
                 if !gaps.missing_objects.iter().any(|(k, _)| *k == t) {
-                    gaps.missing_objects.push((t, e));
+                    with alloc = fn_alloc { gaps.missing_objects.push((t, e)); }
                 }
             }
             Err(e) if let Some((opaque, owner)) = unchecked_owner_of(&e) => {
                 if !gaps.unchecked_owners.iter().any(|&(op, ow, _)| op == opaque && ow == owner) {
-                    gaps.unchecked_owners.push((opaque, owner, e));
+                    with alloc = fn_alloc { gaps.unchecked_owners.push((opaque, owner, e)); }
                 }
             }
             Err(e) => return Err(e),
@@ -3989,7 +4072,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             want,
             &mut |k, e| {
                 if !gaps.untabled.iter().any(|(x, _)| *x == k) {
-                    gaps.untabled.push((k, e));
+                    with alloc = fn_alloc { gaps.untabled.push((k, e)); }
                 }
             },
             &mut vtable_data,
@@ -4000,12 +4083,12 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             }
             Err(e) if let Some(t) = object_missing(&e) => {
                 if !gaps.missing_objects.iter().any(|(k, _)| *k == t) {
-                    gaps.missing_objects.push((t, e));
+                    with alloc = fn_alloc { gaps.missing_objects.push((t, e)); }
                 }
             }
             Err(e) if let Some((opaque, owner)) = unchecked_owner_of(&e) => {
                 if !gaps.unchecked_owners.iter().any(|&(op, ow, _)| op == opaque && ow == owner) {
-                    gaps.unchecked_owners.push((opaque, owner, e));
+                    with alloc = fn_alloc { gaps.unchecked_owners.push((opaque, owner, e)); }
                 }
             }
             Err(e) => return Err(e),
@@ -4334,18 +4417,18 @@ fn build_refusal<P: FrontEnd>(program: &P, function: Named, body: Option<&blaze_
 
 /// The instances one made entry declares: (tabled fn, name) rows over one arena, each once.
 struct Reach<'a> {
-    rows: AVec<'a, (ItemKey, u32, u32)>,
-    seen: blaze_hash::HashSet<(ItemKey, [u8; 32]), Alloc<'a>>,
-    text: AVec<'a, u8>,
+    rows: Covariant<'a, CapVec<(ItemKey, u32, u32)>>,
+    seen: Covariant<'a, CapSet<(ItemKey, [u8; 32])>>,
+    text: Covariant<'a, CapVec<u8>>,
     scratch: AVec<'a, u8>,
 }
 
 impl<'a> Reach<'a> {
     fn new_in(alloc: Alloc<'a>) -> Reach<'a> {
         Reach {
-            rows: blaze_own::Vec::new_in(alloc),
-            seen: blaze_hash::HashSet::new_in(alloc),
-            text: blaze_own::Vec::new_in(alloc),
+            rows: Covariant::new(CapVec::new(), alloc),
+            seen: Covariant::new(CapSet::new(), alloc),
+            text: Covariant::new(CapVec::new(), alloc),
             scratch: blaze_own::Vec::new_in(alloc),
         }
     }
@@ -4360,10 +4443,12 @@ impl<'a> Reach<'a> {
         self.scratch.clear();
         encode_instance(callee.item, callee.args, ground.view(), alloc, &mut self.scratch)?;
         let symbol = fn_symbol_of_name(&self.scratch);
-        if self.seen.insert((tabled, symbol.0)) {
-            let at = self.text.len() as u32;
-            self.text.extend_from_slice(&self.scratch);
-            self.rows.push((tabled, at, self.scratch.len() as u32));
+        with alloc = *self.scratch.allocator() {
+            if self.seen.insert((tabled, symbol.0)) {
+                let at = self.text.len() as u32;
+                self.text.extend_from_slice(&self.scratch);
+                self.rows.push((tabled, at, self.scratch.len() as u32));
+            }
         }
         Ok(symbol)
     }
@@ -4392,7 +4477,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     asking: &Asking<'_, P>,
     ground: &mut PortableTys<'static>,
     layouts: &mut Layouts<Alloc<'f>>,
-    poly_cache: &blaze_hash::Map<ItemKey, PolyCached, blaze_hash::FixedState, Alloc<'static>>,
+    poly_cache: &CapMap<ItemKey, PolyCached>,
     poly_stats: &mut PolyCanonStats,
     interproc_poly: InterprocPolyMode,
     alloc: Alloc<'f>,
@@ -4588,6 +4673,8 @@ impl<P: FrontEnd> crate::front2::poly_canon::AnalysisFacts for FrontPolyFacts<'_
     }
 }
 
+const MAX_WALK_NODES: usize = crate::front2::poly_canon::MAX_TYPE_WALK_NODES;
+
 /// Walks every [`PNode`] reachable from `roots` and `lists` inside `tys` using an explicit
 /// worklist stack and an O(1) `visited` set in `alloc` (zero recursion, zero full-arena scan).
 ///
@@ -4600,37 +4687,40 @@ fn walk_ty_roots<'a>(
     alloc: Alloc<'a>,
     mut visit: impl FnMut(PNode),
 ) {
-    const MAX_WALK_NODES: usize = crate::front2::poly_canon::MAX_TYPE_WALK_NODES;
-    let mut stack: AVec<'a, PTy> = blaze_own::Vec::with_capacity_in(roots.len(), alloc);
-    for &list in lists.iter().rev() {
-        if let Ok(items) = tys.list(list) {
-            for &ty in items.iter().rev() {
-                stack.push(ty);
+    let mut stack = guard(CapVec::new(), alloc);
+    with alloc = alloc {
+        stack.0.reserve_exact(roots.len());
+        for &list in lists.iter().rev() {
+            if let Ok(items) = tys.list(list) {
+                for &ty in items.iter().rev() {
+                    stack.0.push(ty);
+                }
             }
         }
+        for &ty in roots.iter().rev() {
+            stack.0.push(ty);
+        }
     }
-    for &ty in roots.iter().rev() {
-        stack.push(ty);
-    }
-    let mut seen: blaze_hash::Set<PTy, blaze_hash::FixedState, Alloc<'a>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
+    let mut seen = guard(CapSet::new(), alloc);
     let mut children: AVec<'a, PTy> = blaze_own::Vec::new_in(alloc);
-    while let Some(ty) = stack.pop() {
-        if !seen.insert(ty) {
-            continue;
-        }
-        if seen.len() > MAX_WALK_NODES {
-            break;
-        }
-        let Ok(node) = tys.node(ty) else {
-            continue;
-        };
-        visit(node);
-        children.clear();
-        if tys.children_of(node, &mut children).is_ok() {
-            for &child in children.iter().rev() {
-                if !seen.contains(&child) {
-                    stack.push(child);
+    with alloc = alloc {
+        while let Some(ty) = stack.0.pop() {
+            if !seen.0.insert(ty) {
+                continue;
+            }
+            if seen.0.len() > MAX_WALK_NODES {
+                break;
+            }
+            let Ok(node) = tys.node(ty) else {
+                continue;
+            };
+            visit(node);
+            children.clear();
+            if tys.children_of(node, &mut children).is_ok() {
+                for &child in children.iter().rev() {
+                    if !seen.0.contains(&child) {
+                        stack.0.push(child);
+                    }
                 }
             }
         }
@@ -4639,11 +4729,11 @@ fn walk_ty_roots<'a>(
 
 /// Collects every `PTy` and `List` root referenced by a checked body `done` so [`walk_ty_roots`]
 /// visits ONLY types belonging to `done` and never unrelated nodes in a shared base `Store.tys`.
-fn collect_checked_ty_roots<'a>(
+fn collect_checked_ty_roots(
     done: &Checked<'_>,
-    roots: &mut AVec<'a, PTy>,
-    lists: &mut AVec<'a, List>,
-) {
+    roots: &mut CapVec<PTy>,
+    lists: &mut CapVec<List>,
+) using alloc: Alloc<'_> {
     roots.clear();
     lists.clear();
     roots.extend_from_slice(done.expr_ty.as_slice());
@@ -4690,16 +4780,18 @@ fn store_poly_concrete<P: FrontEnd>(
     program: &P,
 ) {
     let alloc = core.work.alloc;
-    core.work.poly_cache.insert(
-        root_key,
-        PolyCached {
-            usage: AVec::new_in(alloc),
-            deps: AVec::new_in(alloc),
-            adt_deps: AVec::new_in(alloc),
-            can_canon: false,
-            analyzed,
-        },
-    );
+    with alloc = alloc {
+        core.work.poly_cache.insert(
+            root_key,
+            PolyCached {
+                usage: Covariant::new(CapVec::new(), alloc),
+                deps: Covariant::new(CapVec::new(), alloc),
+                adt_deps: Covariant::new(CapVec::new(), alloc),
+                can_canon: false,
+                analyzed,
+            },
+        );
+    }
     if publish
         && let Some(shared) = program.shared_front()
         && let Some(root_origin) = program.key_origin(root_key, shared.alloc())
@@ -4752,6 +4844,17 @@ fn interproc_poly_mode_for<A: core::alloc::Allocator>(
     }
 }
 
+struct LangFacts {
+    phantom_data: Option<ItemKey>,
+    manually_drop: Option<ItemKey>,
+    own_box: Option<ItemKey>,
+}
+impl AnalysisFacts for LangFacts {
+    fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
+    fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
+    fn own_box(&self) -> Option<ItemKey> { self.own_box }
+}
+
 /// Resolves and memoizes the per-ADT [`AdtParamUse`] summary (via `analyze_adt_graph` over
 /// immutable ADT heads, zero `check_one`) for `root_adt` across worker-local
 /// `QueryCache::adt_param_use` and command-scoped `SharedLazyFront::adt_param_use` (Rule 25).
@@ -4768,8 +4871,6 @@ fn cached_witness_free_adt_summary<P: FrontEnd>(
     scratch: Alloc<'_>,
     name: &dyn Fn() -> Named,
 ) -> Result<(), RunError> {
-    use crate::front2::poly_canon::{AdtDefInput, AnalysisFacts, analyze_adt_graph};
-
     if cache.borrow().adt_param_use.contains_key(&root_adt) {
         return Ok(());
     }
@@ -4778,23 +4879,22 @@ fn cached_witness_free_adt_summary<P: FrontEnd>(
     {
         let mut c = cache.borrow_mut();
         let calloc = c.alloc;
-        let mut uses = AVec::with_capacity_in(entry.uses.len(), calloc);
-        uses.extend_from_slice(entry.uses.as_slice());
-        let mut adt_deps = AVec::with_capacity_in(entry.adt_deps.len(), calloc);
-        adt_deps.extend_from_slice(entry.adt_deps.as_slice());
-        c.adt_param_use.insert(
-            root_adt,
-            CachedAdtParamUse { uses, has_drop_impl: entry.has_drop_impl, adt_deps },
-        );
+        with alloc = calloc {
+            let uses = Covariant::new(CapVec::from_slice(entry.uses.as_slice()), calloc);
+            let adt_deps = Covariant::new(CapVec::from_slice(entry.adt_deps.as_slice()), calloc);
+            c.adt_param_use.insert(
+                root_adt,
+                CachedAdtParamUse { uses, has_drop_impl: entry.has_drop_impl, adt_deps },
+            );
+        }
         return Ok(());
     }
 
     // BFS over transitive generic ADTs reachable from `root_adt`'s fields (capped at `MAX_POLY_ADTS`).
     let mut adt_keys: AVec<'_, ItemKey> = AVec::new_in(scratch);
-    let mut adt_seen: blaze_hash::Set<ItemKey, blaze_hash::FixedState, Alloc<'_>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc: scratch, capacity: None });
+    let mut adt_seen = guard(CapSet::new(), scratch);
     adt_keys.push(root_adt);
-    adt_seen.insert(root_adt);
+    with alloc = scratch { adt_seen.0.insert(root_adt); }
 
     let mut field_roots: AVec<'_, PTy> = AVec::new_in(scratch);
     let mut cursor = 0usize;
@@ -4814,7 +4914,7 @@ fn cached_witness_free_adt_summary<P: FrontEnd>(
                 && args != List::EMPTY
                 && phantom_data != Some(inner)
                 && adt_keys.len() < MAX_POLY_ADTS
-                && adt_seen.insert(inner)
+                && (with alloc = scratch { adt_seen.0.insert(inner) })
             {
                 adt_keys.push(inner);
             }
@@ -4827,17 +4927,17 @@ fn cached_witness_free_adt_summary<P: FrontEnd>(
         let has_drop = match drop_trait {
             None => false,
             Some(tr) => {
-                let local = cache.borrow().drop_impl.get(&k).copied();
+                let local = cache.borrow().drop_impl.get().0.get(&k).copied();
                 let cached = local.or_else(|| {
                     let hit = program.shared_front()?.get_drop_impl(k)?;
-                    cache.borrow_mut().drop_impl.insert(k, hit);
+                    cache.borrow_mut().remember_drop_impl(k, hit);
                     Some(hit)
                 });
                 match cached {
                     Some(opt) => opt.is_some(),
                     None => match program.adt_drop_impl(callee_row, tr, k, scratch) {
                         Ok(opt) => {
-                            cache.borrow_mut().drop_impl.insert(k, opt);
+                            cache.borrow_mut().remember_drop_impl(k, opt);
                             if let Some(shared) = program.shared_front() {
                                 let _ = shared.put_drop_impl(k, opt);
                             }
@@ -4880,16 +4980,6 @@ fn cached_witness_free_adt_summary<P: FrontEnd>(
             });
         }
     }
-    struct LangFacts {
-        phantom_data: Option<ItemKey>,
-        manually_drop: Option<ItemKey>,
-        own_box: Option<ItemKey>,
-    }
-    impl AnalysisFacts for LangFacts {
-        fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
-        fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
-        fn own_box(&self) -> Option<ItemKey> { self.own_box }
-    }
     let lang_facts = LangFacts { phantom_data, manually_drop, own_box };
     let graph = analyze_adt_graph(adt_inputs.as_slice(), &lang_facts, scratch)
         .map_err(|error| RunError::Poly { function: name(), error })?;
@@ -4915,17 +5005,56 @@ fn cached_witness_free_adt_summary<P: FrontEnd>(
         }
         let mut c = cache.borrow_mut();
         let calloc = c.alloc;
-        let mut uses = AVec::with_capacity_in(root_uses.len(), calloc);
-        uses.extend_from_slice(root_uses);
-        let mut deps = AVec::with_capacity_in(adt_keys.len(), calloc);
-        deps.extend_from_slice(adt_keys.as_slice());
-        c.adt_param_use.insert(
-            root_adt,
-            CachedAdtParamUse { uses, has_drop_impl: root_has_drop, adt_deps: deps },
-        );
+        with alloc = calloc {
+            let uses = Covariant::new(CapVec::from_slice(root_uses), calloc);
+            let deps = Covariant::new(CapVec::from_slice(adt_keys.as_slice()), calloc);
+            c.adt_param_use.insert(
+                root_adt,
+                CachedAdtParamUse { uses, has_drop_impl: root_has_drop, adt_deps: deps },
+            );
+        }
     }
     Ok(())
 }
+struct WitnessFreeFacts<'p, 'a, P> {
+    program: &'p P,
+    phantom_data: Option<ItemKey>,
+    manually_drop: Option<ItemKey>,
+    own_box: Option<ItemKey>,
+    adts: &'a [(ItemKey, AVec<'a, AdtParamUse>, bool, AVec<'a, ItemKey>)],
+}
+impl<P: FrontEnd> AnalysisFacts for WitnessFreeFacts<'_, '_, P> {
+    fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
+    fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
+    fn own_box(&self) -> Option<ItemKey> { self.own_box }
+    fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+        self.adts
+            .iter()
+            .find(|(k, _, _, _)| *k == adt)
+            .map(|(_, uses, has_drop, _)| (uses.as_slice(), *has_drop))
+    }
+    fn adt_field_is_primitive(&self, adt: ItemKey, field_name: &str) -> bool {
+        let Some(def) = self.program.adt(adt) else {
+            return false;
+        };
+        if def.kind != blaze_typeck::AdtKind::Struct || def.variants.len() != 1 {
+            return false;
+        }
+        let field_ty = if let Ok(idx) = field_name.parse::<usize>() {
+            def.fields.get(idx).map(|f| f.ty)
+        } else {
+            let target = blaze_typeck::Name::of(field_name);
+            def.fields.iter().find(|f| f.name == target).map(|f| f.ty)
+        };
+        field_ty.is_some_and(|ty| {
+            matches!(
+                def.types.node(ty),
+                Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_))
+            )
+        })
+    }
+}
+
 
 /// Memoizes worker-order-independent [`WitnessFreePlan`]s per callee `ItemKey` across
 /// worker-local `QueryCache::poly_walk_plan` and command-scoped `SharedLazyFront::poly_witness_free`
@@ -4939,9 +5068,7 @@ fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
     alloc: Alloc<'f>,
     name: &dyn Fn() -> Named,
 ) -> Result<crate::front2::poly_canon::WitnessFreePlan<'f>, RunError> {
-    use crate::front2::poly_canon::{AdtParamUse, AnalysisFacts, WitnessFreePlan, analyze_witness_free_plan};
-
-    if let Some(plan) = cache.borrow().poly_walk_plan.get(&callee_key) {
+    if let Some(plan) = cache.borrow().poly_walk_plan.get().0.get(&callee_key) {
         return Ok(plan.clone_in(alloc));
     }
 
@@ -4961,7 +5088,9 @@ fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
         };
         let mut c = cache.borrow_mut();
         let owned = plan_out.clone_in(c.alloc);
-        c.poly_walk_plan.insert(callee_key, owned);
+        with alloc = c.alloc {
+            c.poly_walk_plan.insert(callee_key, owned);
+        }
         return Ok(plan_out);
     }
 
@@ -5030,7 +5159,7 @@ fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
         {
             let c = cache.borrow();
             for &adt_k in sig_adts.iter() {
-                if let Some(entry) = c.adt_param_use.get(&adt_k) {
+                if let Some(entry) = c.adt_param_use.get().0.get(&adt_k) {
                     let mut u = AVec::with_capacity_in(entry.uses.len(), alloc);
                     u.extend_from_slice(entry.uses.as_slice());
                     let mut d = AVec::with_capacity_in(entry.adt_deps.len(), alloc);
@@ -5040,44 +5169,6 @@ fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
             }
         }
 
-        struct WitnessFreeFacts<'p, 'a, P> {
-            program: &'p P,
-            phantom_data: Option<ItemKey>,
-            manually_drop: Option<ItemKey>,
-            own_box: Option<ItemKey>,
-            adts: &'a [(ItemKey, AVec<'a, AdtParamUse>, bool, AVec<'a, ItemKey>)],
-        }
-        impl<P: FrontEnd> AnalysisFacts for WitnessFreeFacts<'_, '_, P> {
-            fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
-            fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
-            fn own_box(&self) -> Option<ItemKey> { self.own_box }
-            fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
-                self.adts
-                    .iter()
-                    .find(|(k, _, _, _)| *k == adt)
-                    .map(|(_, uses, has_drop, _)| (uses.as_slice(), *has_drop))
-            }
-            fn adt_field_is_primitive(&self, adt: ItemKey, field_name: &str) -> bool {
-                let Some(def) = self.program.adt(adt) else {
-                    return false;
-                };
-                if def.kind != blaze_typeck::AdtKind::Struct || def.variants.len() != 1 {
-                    return false;
-                }
-                let field_ty = if let Ok(idx) = field_name.parse::<usize>() {
-                    def.fields.get(idx).map(|f| f.ty)
-                } else {
-                    let target = blaze_typeck::Name::of(field_name);
-                    def.fields.iter().find(|f| f.name == target).map(|f| f.ty)
-                };
-                field_ty.is_some_and(|ty| {
-                    matches!(
-                        def.types.node(ty),
-                        Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_))
-                    )
-                })
-            }
-        }
         let wf_facts = WitnessFreeFacts {
             program,
             phantom_data,
@@ -5143,7 +5234,9 @@ fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
     {
         let mut c = cache.borrow_mut();
         let owned = plan.clone_in(c.alloc);
-        c.poly_walk_plan.insert(callee_key, owned);
+        with alloc = c.alloc {
+            c.poly_walk_plan.insert(callee_key, owned);
+        }
     }
 
     Ok(plan)
@@ -5200,7 +5293,7 @@ fn cached_poly_body_text_digest<P: FrontEnd>(
     dep_c: usize,
     scratch: Alloc<'_>,
 ) -> Result<Option<ContentId>, crate::front2::poly_canon::PolyError> {
-    if let Some(&hit) = cache.borrow().poly_body_text.get(&dep) {
+    if let Some(&hit) = cache.borrow().poly_body_text.get().0.get(&dep) {
         return Ok(hit);
     }
     let dep_f = program.function(dep_c);
@@ -5218,7 +5311,10 @@ fn cached_poly_body_text_digest<P: FrontEnd>(
             )?)
         }
     };
-    cache.borrow_mut().poly_body_text.insert(dep, digest);
+    let mut c = cache.borrow_mut();
+    with alloc = c.alloc {
+        c.poly_body_text.insert(dep, digest);
+    }
     Ok(digest)
 }
 
@@ -5246,20 +5342,17 @@ fn try_load_shared_poly_summary<P: FrontEnd>(
         }
     }
     let alloc = core.work.alloc;
-    let mut usage = AVec::with_capacity_in(entry.usage.len(), alloc);
-    usage.extend_from_slice(&entry.usage);
-    let mut deps = AVec::with_capacity_in(entry.deps.len(), alloc);
-    for item in entry.deps.iter() {
-        deps.push(item.key);
+    with alloc = alloc {
+        let usage = Covariant::new(CapVec::from_slice(&entry.usage), alloc);
+        let mut deps = Covariant::new(CapVec::with_capacity(entry.deps.len()), alloc);
+        deps.extend_from_iter(entry.deps.iter().map(|item| item.key));
+        let mut adt_deps = Covariant::new(CapVec::with_capacity(entry.adt_deps.len()), alloc);
+        adt_deps.extend_from_iter(entry.adt_deps.iter().map(|item| item.key));
+        core.work.poly_cache.insert(
+            root_key,
+            PolyCached { usage, deps, adt_deps, can_canon: entry.can_canon, analyzed: true },
+        );
     }
-    let mut adt_deps = AVec::with_capacity_in(entry.adt_deps.len(), alloc);
-    for item in entry.adt_deps.iter() {
-        adt_deps.push(item.key);
-    }
-    core.work.poly_cache.insert(
-        root_key,
-        PolyCached { usage, deps, adt_deps, can_canon: entry.can_canon, analyzed: true },
-    );
     true
 }
 
@@ -5295,19 +5388,21 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
     // 1. Bounded BFS over direct generic callees within `root_key`'s own crate (never
     //    speculatively crossing into unchecked transitive dep/toolchain crates).
     let root_crate_prefix = root_key.0 >> 64;
-    let mut queue: AVec<'_, (ItemKey, u8)> = AVec::new_in(fn_alloc);
-    let mut visited: blaze_hash::Set<ItemKey, blaze_hash::FixedState, Alloc<'_>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc: fn_alloc, capacity: None });
-    let mut analyzed_rows: AVec<'_, (ItemKey, usize)> = AVec::new_in(fn_alloc);
-    let mut body_roots: AVec<'_, PTy> = AVec::new_in(fn_alloc);
-    let mut body_lists: AVec<'_, List> = AVec::new_in(fn_alloc);
+    let mut queue = guard(CapVec::new(), fn_alloc);
+    let mut visited = guard(CapSet::new(), fn_alloc);
+    let mut analyzed_rows = guard(CapVec::new(), fn_alloc);
+    let mut body_roots = guard(CapVec::new(), fn_alloc);
+    let mut body_lists = guard(CapVec::new(), fn_alloc);
     let mut had_ensure_err = false;
-    queue.push((root_key, 0));
+    with alloc = fn_alloc {
+        queue.0.push((root_key, 0));
+    }
     let mut qhead = 0usize;
-    while qhead < queue.len() && analyzed_rows.len() < MAX_POLY_CALLEES {
-        let (key, depth) = queue[qhead];
+    while qhead < queue.0.len() && analyzed_rows.0.len() < MAX_POLY_CALLEES {
+        let (key, depth) = queue.0[qhead];
         qhead += 1;
-        if !visited.insert(key) {
+        let fresh = with alloc = fn_alloc { visited.0.insert(key) };
+        if !fresh {
             continue;
         }
         if depth > 0 && (key.0 >> 64) != root_crate_prefix {
@@ -5335,27 +5430,33 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
         if sig.parent_count.saturating_add(sig.own_count) == 0 {
             continue;
         }
-        let Some(done) = core.checked.get(row).and_then(Option::as_ref) else {
+        let Some(done) = core.checked.as_slice().get(row).and_then(Option::as_ref) else {
             continue;
         };
         if depth == 0 && is_whole_body_concrete(&*program, row, done) {
             store_poly_concrete(core, root_key, true, false, &*program);
             return Ok(());
         }
-        analyzed_rows.push((key, row));
+        with alloc = fn_alloc {
+            analyzed_rows.0.push((key, row));
+        }
 
         if depth < MAX_POLY_DEPTH {
             let next_depth = depth + 1;
             let view = done.types.view();
-            collect_checked_ty_roots(done, &mut body_roots, &mut body_lists);
-            walk_ty_roots(view, body_roots.as_slice(), body_lists.as_slice(), fn_alloc, |node| {
+            with alloc = fn_alloc {
+                collect_checked_ty_roots(done, &mut body_roots.0, &mut body_lists.0);
+            }
+            walk_ty_roots(view, body_roots.0.as_slice(), body_lists.0.as_slice(), fn_alloc, |node| {
                 if let PNode::FnDef(callee_key, arg_list) = node
                     && arg_list != List::EMPTY
-                    && !visited.contains(&callee_key)
+                    && !visited.0.contains(&callee_key)
                 {
                     let is_trait = program.fn_index(callee_key).is_some_and(|c| matches!(program.function(c).kind, FnKind::Trait(_)));
                     if !is_trait && program.intrinsic(callee_key).is_none() && program.ctor_of(callee_key).is_none() {
-                        queue.push((callee_key, next_depth));
+                        with alloc = fn_alloc {
+                            queue.0.push((callee_key, next_depth));
+                        }
                     }
                 }
             });
@@ -5363,17 +5464,19 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
             let callee_args = done.callees.column::<2>();
             for idx in 0..done.callees.len() {
                 let callee_key = callee_items[idx];
-                if callee_args[idx] != List::EMPTY && !visited.contains(&callee_key) {
+                if callee_args[idx] != List::EMPTY && !visited.0.contains(&callee_key) {
                     let is_trait = program.fn_index(callee_key).is_some_and(|c| matches!(program.function(c).kind, FnKind::Trait(_)));
                     if !is_trait && program.intrinsic(callee_key).is_none() && program.ctor_of(callee_key).is_none() {
-                        queue.push((callee_key, next_depth));
+                        with alloc = fn_alloc {
+                            queue.0.push((callee_key, next_depth));
+                        }
                     }
                 }
             }
         }
     }
 
-    finish_poly_summary(program, core, root_key, analyzed_rows.as_slice(), had_ensure_err, !had_ensure_err, fn_alloc)
+    finish_poly_summary(program, core, root_key, analyzed_rows.0.as_slice(), had_ensure_err, !had_ensure_err, fn_alloc)
 }
 
 /// Analyzes `root_key` locally at depth 0 using its ALREADY-checked body row `root_row` (ZERO
@@ -5390,13 +5493,13 @@ fn compute_poly_summary_checked_local<P: FrontEnd>(
     root_row: usize,
     fn_alloc: Alloc<'_>,
 ) -> Result<(), RunError> {
-    if core.work.poly_cache.get(&root_key).is_some_and(|c| c.analyzed) {
+    if core.work.poly_cache.get().0.get(&root_key).is_some_and(|c| c.analyzed) {
         return Ok(());
     }
     let trivially_concrete = {
         let f = program.function(root_row);
         let sig = program.sig(root_row);
-        match core.checked.get(root_row).and_then(Option::as_ref) {
+        match core.checked.as_slice().get(root_row).and_then(Option::as_ref) {
             None => true,
             Some(done) => {
                 f.body.is_none()
@@ -5429,12 +5532,6 @@ fn finish_poly_summary<P: FrontEnd>(
     publish: bool,
     fn_alloc: Alloc<'_>,
 ) -> Result<(), RunError> {
-    use crate::front2::poly_canon::{
-        AdtDefInput, CanonLevel, FnAnalysis, NoFacts, ParamUse, analyze_adt_graph, analyze_checked_body,
-        propagate_call_graph,
-    };
-    use crate::front2::program::lazy::shared::{SharedKeyOrigin, SharedPolyItem};
-
     let alloc = core.work.alloc;
     let Some(&(_, root_row)) = analyzed_rows.first().filter(|&&(k, _)| k == root_key) else {
         store_poly_concrete(core, root_key, true, publish && !had_ensure_err, &*program);
@@ -5442,6 +5539,7 @@ fn finish_poly_summary<P: FrontEnd>(
     };
     let root_trivially_concrete = core
         .checked
+        .as_slice()
         .get(root_row)
         .and_then(Option::as_ref)
         .is_none_or(|done| is_whole_body_concrete(&*program, root_row, done));
@@ -5461,11 +5559,10 @@ fn finish_poly_summary<P: FrontEnd>(
     let mut adt_keys: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
     let mut adt_fields_walked: AVec<'_, bool> = AVec::new_in(fn_alloc);
     let mut adt_drop_state: AVec<'_, Option<bool>> = AVec::new_in(fn_alloc);
-    let mut adt_seen: blaze_hash::Set<ItemKey, blaze_hash::FixedState, Alloc<'_>> =
-        blaze_hash::Set::new(blaze_hash::SetOpts { hasher: blaze_hash::FixedState, alloc: fn_alloc, capacity: None });
+    let mut adt_seen = guard(CapSet::new(), fn_alloc);
     let mut sig_roots: AVec<'_, PTy> = AVec::new_in(fn_alloc);
-    let mut body_roots: AVec<'_, PTy> = AVec::new_in(fn_alloc);
-    let mut body_lists: AVec<'_, List> = AVec::new_in(fn_alloc);
+    let mut body_roots = guard(CapVec::new(), fn_alloc);
+    let mut body_lists = guard(CapVec::new(), fn_alloc);
     for &(_, row) in analyzed_rows.iter() {
         let sig = program.sig(row);
         sig_roots.clear();
@@ -5477,21 +5574,23 @@ fn finish_poly_summary<P: FrontEnd>(
                 && args != List::EMPTY
                 && phantom_data != Some(k)
                 && adt_keys.len() < MAX_POLY_ADTS
-                && adt_seen.insert(k)
+                && (with alloc = fn_alloc { adt_seen.0.insert(k) })
             {
                 adt_keys.push(k);
                 adt_fields_walked.push(false);
                 adt_drop_state.push(None);
             }
         });
-        if let Some(done) = core.checked.get(row).and_then(Option::as_ref) {
-            collect_checked_ty_roots(done, &mut body_roots, &mut body_lists);
-            walk_ty_roots(done.types.view(), body_roots.as_slice(), body_lists.as_slice(), fn_alloc, |node| {
+        if let Some(done) = core.checked.as_slice().get(row).and_then(Option::as_ref) {
+            with alloc = fn_alloc {
+                collect_checked_ty_roots(done, &mut body_roots.0, &mut body_lists.0);
+            }
+            walk_ty_roots(done.types.view(), body_roots.0.as_slice(), body_lists.0.as_slice(), fn_alloc, |node| {
                 if let PNode::Adt(k, args) = node
                     && args != List::EMPTY
                     && phantom_data != Some(k)
                     && adt_keys.len() < MAX_POLY_ADTS
-                    && adt_seen.insert(k)
+                    && (with alloc = fn_alloc { adt_seen.0.insert(k) })
                 {
                     adt_keys.push(k);
                     adt_fields_walked.push(false);
@@ -5536,7 +5635,7 @@ fn finish_poly_summary<P: FrontEnd>(
                                 && args != List::EMPTY
                                 && phantom_data != Some(inner)
                                 && adt_keys.len() < MAX_POLY_ADTS
-                                && adt_seen.insert(inner)
+                                && (with alloc = fn_alloc { adt_seen.0.insert(inner) })
                             {
                                 adt_keys.push(inner);
                                 adt_fields_walked.push(false);
@@ -5566,17 +5665,17 @@ fn finish_poly_summary<P: FrontEnd>(
                 let resolved = match drop_trait {
                     None => Some(false),
                     Some(tr) => {
-                        let local = core.work.query_cache.borrow().drop_impl.get(&k).copied();
+                        let local = core.work.query_cache.borrow().drop_impl.get().0.get(&k).copied();
                         let cached = local.or_else(|| {
                             let hit = program.shared_front()?.get_drop_impl(k)?;
-                            core.work.query_cache.borrow_mut().drop_impl.insert(k, hit);
+                            core.work.query_cache.borrow_mut().remember_drop_impl(k, hit);
                             Some(hit)
                         });
                         match cached {
                             Some(opt) => Some(opt.is_some()),
                             None => match program.adt_drop_impl(root_row, tr, k, fn_alloc) {
                                 Ok(opt) => {
-                                    core.work.query_cache.borrow_mut().drop_impl.insert(k, opt);
+                                    core.work.query_cache.borrow_mut().remember_drop_impl(k, opt);
                                     if let Some(shared) = program.shared_front() {
                                         let _ = shared.put_drop_impl(k, opt);
                                     }
@@ -5643,17 +5742,7 @@ fn finish_poly_summary<P: FrontEnd>(
             });
         }
     }
-    struct LangOnlyFacts {
-        phantom_data: Option<ItemKey>,
-        manually_drop: Option<ItemKey>,
-        own_box: Option<ItemKey>,
-    }
-    impl crate::front2::poly_canon::AnalysisFacts for LangOnlyFacts {
-        fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
-        fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
-        fn own_box(&self) -> Option<ItemKey> { self.own_box }
-    }
-    let lang_facts = LangOnlyFacts { phantom_data, manually_drop, own_box };
+    let lang_facts = LangFacts { phantom_data, manually_drop, own_box };
     // A refused analysis is the instance's error (rule 3), never a summary over no ADTs or
     // "shares nothing" in its place.
     let poly_refused = |program: &P, row: usize, error| RunError::Poly { function: program.function(row).named(), error };
@@ -5667,7 +5756,7 @@ fn finish_poly_summary<P: FrontEnd>(
     for &(key, row) in analyzed_rows.iter() {
         let f = program.function(row);
         let Some((body, _)) = f.body else { continue };
-        let Some(done) = core.checked.get(row).and_then(Option::as_ref) else { continue };
+        let Some(done) = core.checked.as_slice().get(row).and_then(Option::as_ref) else { continue };
         let sig = program.sig(row);
         let view = body.view(program.body_types(row));
         let has_inline_for = program.has_inline_for(row);
@@ -5692,24 +5781,21 @@ fn finish_poly_summary<P: FrontEnd>(
         return Ok(());
     };
     let can_canon = root_usage.iter().any(|u| u.level() != CanonLevel::Concrete);
-    let mut usage: AVec<'static, ParamUse> = AVec::with_capacity_in(root_usage.len(), alloc);
-    usage.extend_from_slice(root_usage);
-    let mut deps: AVec<'static, ItemKey> = AVec::new_in(alloc);
-    let mut adt_deps: AVec<'static, ItemKey> = AVec::new_in(alloc);
-    if can_canon {
-        deps.reserve(analyses.len());
-        for a in analyses.iter() {
-            deps.push(a.item);
+    let mut deps = Covariant::new(CapVec::new(), alloc);
+    let mut adt_deps = Covariant::new(CapVec::new(), alloc);
+    let usage = with alloc = alloc {
+        if can_canon {
+            deps.reserve(analyses.len());
+            deps.extend_from_iter(analyses.iter().map(|a| a.item));
+            deps.sort_unstable();
+            dedup_sorted(&mut deps);
+            adt_deps.reserve(adt_inputs.len());
+            adt_deps.extend_from_iter(adt_inputs.iter().map(|a| a.key));
+            adt_deps.sort_unstable();
+            dedup_sorted(&mut adt_deps);
         }
-        deps.sort_unstable();
-        deps.dedup();
-        adt_deps.reserve(adt_inputs.len());
-        for a in adt_inputs.iter() {
-            adt_deps.push(a.key);
-        }
-        adt_deps.sort_unstable();
-        adt_deps.dedup();
-    }
+        Covariant::new(CapVec::from_slice(root_usage), alloc)
+    };
     if publish
         && !had_ensure_err
         && !unresolved_adts
@@ -5746,7 +5832,9 @@ fn finish_poly_summary<P: FrontEnd>(
             shared.put_poly_usage(root_key, &root_origin, usage.as_slice(), shared_deps, shared_adts, can_canon);
         }
     }
-    core.work.poly_cache.insert(root_key, PolyCached { usage, deps, adt_deps, can_canon, analyzed: true });
+    with alloc = alloc {
+        core.work.poly_cache.insert(root_key, PolyCached { usage, deps, adt_deps, can_canon, analyzed: true });
+    }
     Ok(())
 }
 
@@ -5802,11 +5890,6 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     poly_sink: PolySink,
     fn_alloc: Alloc<'f>,
 ) -> Result<PolyReusePlan<'f>, RunError> {
-    use blaze_build::layout::LayoutFacts;
-    use crate::front2::poly_canon::{
-        ArgInfo, CanonLevel, ParamKind, ParamUse, canonicalize_instance_key,
-    };
-
     if instance.item != tabled || instance.args == List::EMPTY {
         return Ok(PolyReusePlan::Direct { count_unique: false });
     }
@@ -5830,7 +5913,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     compute_poly_summary_checked_local(program, core, tabled, i, fn_alloc)?;
 
     let (usage, deps, adt_deps) = {
-        let Some(cached) = core.work.poly_cache.get(&tabled) else {
+        let Some(cached) = core.work.poly_cache.get().0.get(&tabled) else {
             return Ok(PolyReusePlan::Direct { count_unique: true });
         };
         if !cached.can_canon {
@@ -5840,20 +5923,19 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         // `canonicalize_instance_key` below computes `lir_signature_invariant` precisely for
         // `Unused`, `OpaquePtr`, AND LIR-`Ty`-preserving `LayoutOnly` shapes (blocking only
         // `AbiClass::Int64` conversions that would cross `LirTy::PTR` <-> `LirTy::I64`).
-        let mut u: AVec<'f, ParamUse> = AVec::with_capacity_in(cached.usage.len(), fn_alloc);
-        u.extend_from_slice(cached.usage.as_slice());
-        let mut d: AVec<'f, ItemKey> = AVec::with_capacity_in(cached.deps.len(), fn_alloc);
-        d.extend_from_slice(cached.deps.as_slice());
-        let mut a: AVec<'f, ItemKey> = AVec::with_capacity_in(cached.adt_deps.len(), fn_alloc);
-        a.extend_from_slice(cached.adt_deps.as_slice());
-        (u, d, a)
+        with alloc = fn_alloc {
+            (
+                Covariant::new(CapVec::from_slice(cached.usage.as_slice()), fn_alloc),
+                Covariant::new(CapVec::from_slice(cached.deps.as_slice()), fn_alloc),
+                Covariant::new(CapVec::from_slice(cached.adt_deps.as_slice()), fn_alloc),
+            )
+        }
     };
 
-    let mut raw_args: AVec<'f, PTy> = AVec::new_in(fn_alloc);
-    match core.work.ground.view().list(instance.args) {
-        Ok(list) => raw_args.extend_from_slice(list),
+    let raw_args = match core.work.ground.view().list(instance.args) {
+        Ok(list) => with alloc = fn_alloc { Covariant::new(CapVec::from_slice(list), fn_alloc) },
         Err(_) => return Ok(PolyReusePlan::Direct { count_unique: true }),
-    }
+    };
     if raw_args.len() != usage.len() {
         return Ok(PolyReusePlan::Direct { count_unique: true });
     }
@@ -5868,7 +5950,9 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     let (canon_inst, extra_reads) = loop {
         core.work.ref_reads.clear();
         let mut layouts: Layouts<Alloc<'f>> = Layouts::new_in(fn_alloc);
-        let mut arg_infos: AVec<'f, ArgInfo> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
+        let mut arg_infos = with alloc = fn_alloc {
+            guard(CapVec::with_capacity(raw_args.len()), fn_alloc)
+        };
         let mut round_err: Option<RunError> = None;
         let mut canon_opt: Option<crate::front2::poly_canon::CanonicalInstance<'f>> = None;
 
@@ -5893,12 +5977,14 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                 for (&ty, &u) in raw_args.iter().zip(usage.iter()) {
                     let level = u.level();
                     if matches!(work.ground.view().node(ty), Ok(PNode::ConstValue { .. } | PNode::ConstParam(_))) {
-                        arg_infos.push(ArgInfo::const_arg(ty));
+                        with alloc = fn_alloc { arg_infos.0.push(ArgInfo::const_arg(ty)); }
                     } else if matches!(level, CanonLevel::Unused | CanonLevel::Concrete) {
-                        arg_infos.push(ArgInfo { ty, kind: ParamKind::Type, thin_pointee: false, needs_drop: true, layout: None, lir_ptr_scalar: false });
+                        with alloc = fn_alloc {
+                            arg_infos.0.push(ArgInfo { ty, kind: ParamKind::Type, thin_pointee: false, needs_drop: true, layout: None, lir_ptr_scalar: false });
+                        }
                     } else {
                         match poly_arg_info(ty, level, &*program, &world, &mut work.ground, &mut layouts, fn_alloc, &fn_name) {
-                            Ok(info) => arg_infos.push(info),
+                            Ok(info) => with alloc = fn_alloc { arg_infos.0.push(info); },
                             Err(e) => {
                                 round_err = Some(e);
                                 break;
@@ -5914,7 +6000,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                     && let Ok(canon_inst) = canonicalize_instance_key(
                         tabled,
                         usage.as_slice(),
-                        arg_infos.as_slice(),
+                        arg_infos.0.as_slice(),
                         &mut work.ground,
                         fn_alloc,
                         fn_alloc,
@@ -6017,15 +6103,17 @@ fn read_list_tail_bytes(reads: &crate::code_records::reads::ReadList<'_>) -> Opt
     Some(total)
 }
 
+type ReadRow<'a> = (Covariant<'a, CapVec<u8>>, ContentId);
+
 /// Decodes an encoded trailing read-list section into `(question, answer)` rows in `alloc`.
 fn decode_read_rows_in<'a>(
     tail: &[u8],
     alloc: Alloc<'a>,
-) -> Option<AVec<'a, (AVec<'a, u8>, ContentId)>> {
+) -> Option<Covariant<'a, CapVec<ReadRow<'a>>>> {
     let count_arr: [u8; 4] = tail.get(0..4)?.try_into().ok()?;
     let count = usize::try_from(u32::from_le_bytes(count_arr)).ok()?;
     let mut at: usize = 4;
-    let mut out = AVec::with_capacity_in(count, alloc);
+    let mut out = with alloc = alloc { Covariant::new(CapVec::with_capacity(count), alloc) };
     for _ in 0..count {
         let len_end = at.checked_add(4)?;
         let len_arr: [u8; 4] = tail.get(at..len_end)?.try_into().ok()?;
@@ -6037,9 +6125,10 @@ fn decode_read_rows_in<'a>(
         let ans_end = at.checked_add(32)?;
         let ans_arr: [u8; 32] = tail.get(at..ans_end)?.try_into().ok()?;
         at = ans_end;
-        let mut q_owned = AVec::with_capacity_in(q_bytes.len(), alloc);
-        q_owned.extend_from_slice(q_bytes);
-        out.push((q_owned, ContentId(ans_arr)));
+        with alloc = alloc {
+            let question = Covariant::new(CapVec::from_slice(q_bytes), alloc);
+            out.push((question, ContentId(ans_arr)));
+        }
     }
     if at != tail.len() {
         return None;
@@ -6047,64 +6136,40 @@ fn decode_read_rows_in<'a>(
     Some(out)
 }
 
-/// Decodes an encoded trailing read-list section into `'static` owned `(question, answer)` rows
-/// for [`CachedPolyEntry`].
-fn decode_read_rows_static(
-    tail: &[u8],
-    alloc: Alloc<'static>,
-) -> Option<AVec<'static, (AVec<'static, u8>, ContentId)>> {
-    decode_read_rows_in(tail, alloc)
-}
-
 /// Appends the strictly ascending, deduplicated O(M + N) merge of `canon_reads` and `extra_reads`
 /// as an encoded `CodeStore` entry read-list trailer onto `out`.
 #[inline(never)]
-fn write_merged_read_trailer<'a, 'f>(
-    canon_reads: &[(AVec<'a, u8>, ContentId)],
+fn write_merged_read_trailer(
+    canon_reads: &[ReadRow<'_>],
     extra_reads: &crate::code_records::reads::ReadList<'_>,
-    fn_alloc: Alloc<'f>,
     out: &mut AVec<'_, u8>,
-) -> Result<(), CodeRecordError> {
-    let mut extra: AVec<'f, (&[u8], ContentId)> = AVec::with_capacity_in(extra_reads.len(), fn_alloc);
-    for row in extra_reads.rows() {
-        extra.push(row);
-    }
-    let mut merged: AVec<'f, (&[u8], ContentId)> =
-        AVec::with_capacity_in(canon_reads.len().saturating_add(extra.len()), fn_alloc);
-    let mut a_idx: usize = 0;
-    let mut b_idx: usize = 0;
-    while a_idx < canon_reads.len() && b_idx < extra.len() {
-        let (qa, aa) = (canon_reads[a_idx].0.as_slice(), canon_reads[a_idx].1);
-        let (qb, ab) = extra[b_idx];
+) -> Result<(), CodeRecordError> using alloc: Alloc<'_> {
+    let mut canon = canon_reads.iter().map(|(question, answer)| (question.as_slice(), *answer)).peekable();
+    let mut extra = extra_reads.rows().peekable();
+    let mut merged = guard(CapVec::with_capacity(canon_reads.len().saturating_add(extra_reads.len())), alloc);
+    while let (Some(&(qa, aa)), Some(&(qb, ab))) = (canon.peek(), extra.peek()) {
         match qa.cmp(qb) {
             core::cmp::Ordering::Less => {
-                merged.push((qa, aa));
-                a_idx += 1;
+                merged.0.push((qa, aa));
+                let _ = canon.next();
             }
             core::cmp::Ordering::Greater => {
-                merged.push((qb, ab));
-                b_idx += 1;
+                merged.0.push((qb, ab));
+                let _ = extra.next();
             }
             core::cmp::Ordering::Equal => {
-                merged.push((qa, aa));
-                a_idx += 1;
-                b_idx += 1;
+                merged.0.push((qa, aa));
+                let _ = canon.next();
+                let _ = extra.next();
             }
         }
     }
-    while a_idx < canon_reads.len() {
-        merged.push((canon_reads[a_idx].0.as_slice(), canon_reads[a_idx].1));
-        a_idx += 1;
-    }
-    while b_idx < extra.len() {
-        merged.push(extra[b_idx]);
-        b_idx += 1;
-    }
-    let count_u32 = u32::try_from(merged.len()).map_err(|_| {
+    merged.0.extend_from_iter(canon.chain(extra));
+    let count_u32 = u32::try_from(merged.0.len()).map_err(|_| {
         CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "merged entry read list" })
     })?;
     out.extend_from_slice(&count_u32.to_le_bytes());
-    for (q, ans) in merged.iter() {
+    for (q, ans) in merged.0.iter() {
         let q_len = u32::try_from(q.len()).map_err(|_| {
             CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "merged read-list question" })
         })?;
@@ -6463,7 +6528,7 @@ fn canonicalize_callee<'f, P: FrontEnd>(
     world: &Recorded<'_, '_>,
     ground: &mut PortableTys<'static>,
     layouts: &mut Layouts<Alloc<'f>>,
-    poly_cache: &blaze_hash::Map<ItemKey, PolyCached, blaze_hash::FixedState, Alloc<'static>>,
+    poly_cache: &CapMap<ItemKey, PolyCached>,
     poly_stats: &mut PolyCanonStats,
     interproc_poly: InterprocPolyMode,
     alloc: Alloc<'f>,
@@ -6474,12 +6539,6 @@ fn canonicalize_callee<'f, P: FrontEnd>(
     target_kind: FnKind,
     is_ctor: bool,
 ) -> Result<PolyCalleeStep, RunError> {
-    use blaze_build::layout::LayoutFacts;
-    use crate::front2::poly_canon::{
-        ArgInfo, CanonLevel, OPAQUE_THIN_FOREIGN_KEY, ParamKind, WitnessFreePlan,
-        canonicalize_instance_key, canonicalize_instance_to_ground,
-    };
-
     if callee.args == List::EMPTY || is_ctor {
         return Ok(PolyCalleeStep::Use(callee));
     }
@@ -6566,20 +6625,19 @@ fn canonicalize_callee<'f, P: FrontEnd>(
         }
         WitnessFreePlan::PtrFromRawParts { t_param, u_param } => {
             poly_stats.generic_calls += 1;
-            let mut raw_args: AVec<'f, PTy> = AVec::new_in(alloc);
             let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
-            raw_args.extend_from_slice(list);
-            if let Some(&t_ty) = raw_args.get(*t_param) {
+            let mut raw_args = with alloc = alloc { Covariant::new(CapVec::from_slice(list), alloc) };
+            if let Some(&t_ty) = raw_args.as_slice().get(*t_param) {
                 let mut changed = false;
                 if let Some(rep_t) = canonical_ptr_meta_ty(t_ty, program, world, ground, layouts, alloc, name)?
                     && rep_t != t_ty
-                    && let Some(slot) = raw_args.get_mut(*t_param)
+                    && let Some(slot) = raw_args.as_mut_slice().get_mut(*t_param)
                 {
                     *slot = rep_t;
                     changed = true;
                 }
                 if let Some(up) = *u_param
-                    && let Some(&u_ty) = raw_args.get(up)
+                    && let Some(&u_ty) = raw_args.as_slice().get(up)
                 {
                     let arg_u = poly_arg_info(u_ty, CanonLevel::OpaquePtr, program, world, ground, layouts, alloc, name)?;
                     if arg_u.kind == ParamKind::Type && arg_u.thin_pointee {
@@ -6587,7 +6645,7 @@ fn canonicalize_callee<'f, P: FrontEnd>(
                             .intern(PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY))
                             .map_err(|_| malformed("the ground table is full"))?;
                         if opaque != u_ty
-                            && let Some(slot) = raw_args.get_mut(up)
+                            && let Some(slot) = raw_args.as_mut_slice().get_mut(up)
                         {
                             *slot = opaque;
                             changed = true;
@@ -6671,9 +6729,8 @@ fn canonicalize_callee<'f, P: FrontEnd>(
             return Ok(PolyCalleeStep::Use(callee));
         }
 
-        let mut raw_args: AVec<'f, PTy> = AVec::new_in(alloc);
         let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
-        raw_args.extend_from_slice(list);
+        let raw_args = with alloc = alloc { Covariant::new(CapVec::from_slice(list), alloc) };
         if raw_args.len() != usage.len() {
             return Err(RunError::Poly {
                 function: name(),
@@ -6684,30 +6741,34 @@ fn canonicalize_callee<'f, P: FrontEnd>(
             });
         }
 
-        let mut arg_infos: AVec<'f, ArgInfo> = AVec::with_capacity_in(raw_args.len(), alloc);
-        for (&ty, &u) in raw_args.iter().zip(usage.iter()) {
-            let level = u.level();
-            let node = ground.view().node(ty).map_err(|_| malformed("a generic argument past its ground table (make_one.rs `canonicalize_callee`)"))?;
-            if matches!(node, PNode::ConstValue { .. } | PNode::ConstParam(_)) {
-                arg_infos.push(ArgInfo::const_arg(ty));
-            } else if matches!(level, CanonLevel::Unused | CanonLevel::Concrete) {
-                arg_infos.push(ArgInfo {
-                    ty,
-                    kind: ParamKind::Type,
-                    thin_pointee: false,
-                    needs_drop: true,
-                    layout: None,
-                    lir_ptr_scalar: false,
-                });
-            } else {
-                arg_infos.push(poly_arg_info(ty, level, program, world, ground, layouts, alloc, name)?);
+        let arg_infos = with alloc = alloc {
+            let mut arg_infos = guard(CapVec::with_capacity(raw_args.len()), alloc);
+            for (&ty, &u) in raw_args.iter().zip(usage.iter()) {
+                let level = u.level();
+                let node = ground.view().node(ty).map_err(|_| malformed("a generic argument past its ground table (make_one.rs `canonicalize_callee`)"))?;
+                let info = if matches!(node, PNode::ConstValue { .. } | PNode::ConstParam(_)) {
+                    ArgInfo::const_arg(ty)
+                } else if matches!(level, CanonLevel::Unused | CanonLevel::Concrete) {
+                    ArgInfo {
+                        ty,
+                        kind: ParamKind::Type,
+                        thin_pointee: false,
+                        needs_drop: true,
+                        layout: None,
+                        lir_ptr_scalar: false,
+                    }
+                } else {
+                    poly_arg_info(ty, level, program, world, ground, layouts, alloc, name)?
+                };
+                arg_infos.0.push(info);
             }
-        }
+            arg_infos
+        };
 
         return match canonicalize_instance_key(
             callee.item,
             usage.as_slice(),
-            arg_infos.as_slice(),
+            arg_infos.0.as_slice(),
             ground,
             alloc,
             alloc,
@@ -6732,29 +6793,32 @@ fn canonicalize_callee<'f, P: FrontEnd>(
         return Ok(PolyCalleeStep::Use(callee));
     }
 
-    let mut raw_args: AVec<'f, PTy> = AVec::new_in(alloc);
     let list = ground.view().list(callee.args).map_err(|_| malformed("a callee's arguments past their ground table (make_one.rs `canonicalize_callee`)"))?;
-    raw_args.extend_from_slice(list);
+    let raw_args = with alloc = alloc { Covariant::new(CapVec::from_slice(list), alloc) };
     // The summary is of the callee's generics: another count is the summary's bug, never a
     // call kept concrete in silence.
     if raw_args.len() != cached.usage.len() {
         return Err(RunError::Poly { function: name(), error: crate::front2::poly_canon::PolyError::ArgCountMismatch { expected: cached.usage.len(), got: raw_args.len() } });
     }
 
-    let mut arg_infos: AVec<'f, ArgInfo> = AVec::with_capacity_in(raw_args.len(), alloc);
-    for (&ty, &u) in raw_args.iter().zip(cached.usage.iter()) {
-        let level = u.level();
-        let node = ground.view().node(ty).map_err(|_| malformed("a generic argument past its ground table (make_one.rs `canonicalize_callee`)"))?;
-        if matches!(node, PNode::ConstValue { .. } | PNode::ConstParam(_)) {
-            arg_infos.push(ArgInfo::const_arg(ty));
-        } else if matches!(level, CanonLevel::Unused | CanonLevel::Concrete) {
-            arg_infos.push(ArgInfo { ty, kind: ParamKind::Type, thin_pointee: false, needs_drop: true, layout: None, lir_ptr_scalar: false });
-        } else {
-            arg_infos.push(poly_arg_info(ty, level, program, world, ground, layouts, alloc, name)?);
+    let arg_infos = with alloc = alloc {
+        let mut arg_infos = guard(CapVec::with_capacity(raw_args.len()), alloc);
+        for (&ty, &u) in raw_args.iter().zip(cached.usage.iter()) {
+            let level = u.level();
+            let node = ground.view().node(ty).map_err(|_| malformed("a generic argument past its ground table (make_one.rs `canonicalize_callee`)"))?;
+            let info = if matches!(node, PNode::ConstValue { .. } | PNode::ConstParam(_)) {
+                ArgInfo::const_arg(ty)
+            } else if matches!(level, CanonLevel::Unused | CanonLevel::Concrete) {
+                ArgInfo { ty, kind: ParamKind::Type, thin_pointee: false, needs_drop: true, layout: None, lir_ptr_scalar: false }
+            } else {
+                poly_arg_info(ty, level, program, world, ground, layouts, alloc, name)?
+            };
+            arg_infos.0.push(info);
         }
-    }
+        arg_infos
+    };
 
-    match canonicalize_instance_to_ground(cached.usage.as_slice(), arg_infos.as_slice(), ground, alloc, alloc) {
+    match canonicalize_instance_to_ground(cached.usage.as_slice(), arg_infos.0.as_slice(), ground, alloc, alloc) {
         Ok(Some((_canon, rep_list))) => {
             // Ensure every transitive analyzed callee has a head row in this worker's `FrontEnd`
             // before recording `ReadKind::PolyBodyText`.
@@ -6847,14 +6911,18 @@ fn vtable_rows<'f, P: FrontEnd>(
         }
         e => sym(e),
     };
-    let mut todo: AVec<'_, VtableRef> = blaze_own::Vec::new_in(alloc);
-    let mut seen: AVec<'_, VtableRef> = blaze_own::Vec::new_in(alloc);
-    todo.push(want);
-    while let Some(t) = todo.pop() {
-        if seen.contains(&t) {
+    let mut todo = guard(CapVec::new(), alloc);
+    let mut seen = guard(CapVec::new(), alloc);
+    with alloc = alloc {
+        todo.0.push(want);
+    }
+    while let Some(t) = todo.0.pop() {
+        if seen.0.contains(&t) {
             continue;
         }
-        seen.push(t);
+        with alloc = alloc {
+            seen.0.push(t);
+        }
         let shape = Shape::of(t.principal, |k| adts.object_trait(k), alloc).map_err(|e| fail(VtableFail::Shape(e)))?;
         let id = {
             let mut cx = LayoutCx { ground: &mut *ground, facts: adts, scratch: alloc };
@@ -6881,9 +6949,9 @@ fn vtable_rows<'f, P: FrontEnd>(
             },
         };
         let glue_item = glue.map(|g| g.item);
-        let mut targs: AVec<'_, PTy> = blaze_own::Vec::new_in(alloc);
-        targs.extend_from_slice(ground.view().list(t.args).map_err(|_| full())?);
-        let table = Vtable::build(&shape, t.concrete, &targs, size, align, glue, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
+        let args = ground.view().list(t.args).map_err(|_| full())?;
+        let targs = with alloc = alloc { guard(CapVec::from_slice(args), alloc) };
+        let table = Vtable::build(&shape, t.concrete, targs.0.as_slice(), size, align, glue, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
         // The table's datum (code_records.rs `VtableDatum`): its bytes as built (the header's
         // size and alignment, every address word 0), each address word a target by symbol.
         let mut datum = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 3, alloc);
@@ -6896,7 +6964,9 @@ fn vtable_rows<'f, P: FrontEnd>(
                 VtableTarget::Fn(f) => (f, false),
                 VtableTarget::ByValueShim(f) => (f, true),
                 VtableTarget::Super(sup) => {
-                    todo.push(sup);
+                    with alloc = alloc {
+                        todo.0.push(sup);
+                    }
                     let symbol = vtable_symbol(sup, ground.view(), alloc).map_err(sym)?;
                     let target = datum.target(blaze_code::record::Target { space: blaze_code::record::Space::Vtable, symbol });
                     datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 });
@@ -7066,7 +7136,7 @@ macro_rules! define_maker_struct {
             /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
             /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
             /// override sysroot defaults in [`RecordsProgram`].
-            export_override_crates: AVec<'static, usize>,
+            export_override_crates: Covariant<'static, CapVec<usize>>,
             /// Whether full depth-4 BFS callee-side interprocedural polymorphization (`compute_poly_summary`)
             /// is permitted for this maker (disabled by default on production `of_roots`/`of_start` makers,
             /// which run zero-`try_ensure` `WitnessFree` by default; enabled on fixture `new`/`typed` makers).
@@ -7225,7 +7295,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             captured_lir: None,
             routines: core::cell::OnceCell::new(),
             shared: None,
-            export_override_crates: AVec::new_in(alloc),
+            export_override_crates: Covariant::new(CapVec::new(), alloc),
             interproc_poly,
         }
     }
@@ -7272,7 +7342,9 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
     /// `getenv` in self-compiled proc-macros).
     pub fn set_export_override_crates(&mut self, crates: &[usize]) {
         self.export_override_crates.clear();
-        self.export_override_crates.extend_from_slice(crates);
+        with alloc = self.alloc {
+            self.export_override_crates.extend_from_slice(crates);
+        }
         if let Some((program, _)) = self.made.as_mut() {
             program.set_export_override_crates(crates);
         }
@@ -7387,7 +7459,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
         let (body, _) = function.body?;
         let MakerState { core, fn_frame } = state;
-        let done = core.checked.get(i)?.as_ref()?;
+        let done = core.checked.as_slice().get(i)?.as_ref()?;
         let fn_guard = ResetOnDrop(fn_frame);
         let fn_erased = blaze_own::Erased::new(&*fn_guard.0);
         let fn_alloc = fn_erased.handle();
@@ -7415,8 +7487,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let verified = blaze_body::verify_ref(bundle.root.view()).ok()?;
         let proj = blaze_body_flow::project(verified, fn_alloc).ok()?;
         let raw_drops = proj.drop_kinds(fn_alloc).ok()?;
-        let mut drop_states: AVec<'_, (blaze_body::Stmt, blaze_body_drops::MoveInitState)> =
-            blaze_own::Vec::with_capacity_in(raw_drops.len(), fn_alloc);
+        let mut drop_states = with alloc = fn_alloc { guard(CapVec::with_capacity(raw_drops.len()), fn_alloc) };
         for &(stmt, kind) in raw_drops.iter() {
             let st = match kind {
                 blaze_flow::DropKind::Static => blaze_body_drops::MoveInitState::Init,
@@ -7426,9 +7497,9 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                 // `BZIR01` persistence rather than approximating them (Rule 4).
                 blaze_flow::DropKind::Open => return None,
             };
-            drop_states.push((stmt, st));
+            with alloc = fn_alloc { drop_states.0.push((stmt, st)); }
         }
-        drop_states.sort_unstable_by_key(|&(s, _)| s.0);
+        drop_states.0.sort_unstable_by_key(|&(s, _)| s.0);
 
         let tys = done.types.view();
         let mut found_bool: Option<blaze_typeck::PTy> = None;
@@ -7480,7 +7551,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
 
         let elaborated = blaze_body_drops::elaborate_with_inits_drop_with(
             verified,
-            drop_states.as_slice(),
+            drop_states.0.as_slice(),
             bool_ty,
             tys,
             |ty| classify_needs_drop_iter(&*program, i, verified, tys, ty, fn_alloc),
@@ -7739,22 +7810,22 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         core.work.last_make = None;
         core.work.last_make_reportable = false;
         let kind = program.make_static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
-        let mut vtable_keys: AVec<'_, blaze_build::vtable::VtableKey> = blaze_own::Vec::new_in(fn_alloc);
-        let mut fn_keys: AVec<'_, blaze_build::InstanceKey> = blaze_own::Vec::new_in(fn_alloc);
-        let mut static_keys: AVec<'_, ItemKey> = blaze_own::Vec::new_in(fn_alloc);
-        {
+        let mut vtable_keys = guard(CapVec::new(), fn_alloc);
+        let mut fn_keys = guard(CapVec::new(), fn_alloc);
+        let mut static_keys = guard(CapVec::new(), fn_alloc);
+        with alloc = fn_alloc {
             let value = program.static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
             for a in value.allocs.iter() {
                 for r in a.relocs.iter() {
                     match r.target {
-                        blaze_build::data::DataTarget::Vtable(key) if vtable_keys.scan_for(&key).is_none() => {
-                            vtable_keys.push(key);
+                        blaze_build::data::DataTarget::Vtable(key) if !vtable_keys.0.contains(&key) => {
+                            vtable_keys.0.push(key);
                         }
-                        blaze_build::data::DataTarget::Fn(key) if fn_keys.scan_for(&key).is_none() => {
-                            fn_keys.push(key);
+                        blaze_build::data::DataTarget::Fn(key) if !fn_keys.0.contains(&key) => {
+                            fn_keys.0.push(key);
                         }
-                        blaze_build::data::DataTarget::Static(key) if static_keys.scan_for(&key).is_none() => {
-                            static_keys.push(key);
+                        blaze_build::data::DataTarget::Static(key) if !static_keys.0.contains(&key) => {
+                            static_keys.0.push(key);
                         }
                         _ => {}
                     }
@@ -7763,7 +7834,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
         // Populate head rows for non-generic function targets in the static so foreign (`extern`)
         // functions are recognized as outside symbols rather than declared as internal Rust bodies.
-        for key in fn_keys {
+        for &key in fn_keys.0.iter() {
             if let Some(instance) = program.const_fn_instance(key, &mut core.work.ground, fn_alloc)
                 && core.work.ground.view().list(instance.args).is_ok_and(|a| a.is_empty())
                 && program.fn_index(instance.item).is_none()
@@ -7773,12 +7844,12 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
         // Ensure foreign (`extern`) static targets referenced by this static's initializer are
         // filed on fresh workers so they emit as outside symbols rather than missing Rust statics.
-        for key in static_keys {
+        for &key in static_keys.0.iter() {
             if program.static_item(key).is_none() {
                 program.ensure_foreign_static(key).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
             }
         }
-        if vtable_keys.is_empty() {
+        if vtable_keys.0.is_empty() {
             let value = program.static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
             let made = match core.static_entry_with_vtables(program, value, kind, template, &[], &[], &[], fn_alloc) {
                 Ok(made) => made,
@@ -7789,19 +7860,25 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
         // Resolve each vtable key the static names and build its datum(s) + declared method rows,
         // retrying missing object traits, lazy impl fills, and untabled method bodies as `make_instance` does.
-        let mut resolved: AVec<'_, (blaze_build::vtable::VtableKey, VtableRef)> = blaze_own::Vec::with_capacity_in(vtable_keys.len(), fn_alloc);
-        for key in vtable_keys {
-            if let Some(vtable) = program.const_vtable_ref(key, &mut core.work.ground, fn_alloc) {
-                program.object_table(vtable.principal)?;
-                resolved.push((key, vtable));
+        let resolved = with alloc = fn_alloc {
+            let mut rows = Covariant::new(CapVec::with_capacity(vtable_keys.0.len()), fn_alloc);
+            for &key in vtable_keys.0.iter() {
+                if let Some(vtable) = program.const_vtable_ref(key, &mut core.work.ground, fn_alloc) {
+                    program.object_table(vtable.principal)?;
+                    rows.push((key, vtable));
+                }
             }
-        }
-        let mut vtable_syms: AVec<'_, (blaze_build::vtable::VtableKey, blaze_code::record::Symbol)> = blaze_own::Vec::with_capacity_in(resolved.len(), fn_alloc);
-        for &(key, vtable) in resolved.iter() {
-            let sym = vtable_symbol(vtable, core.work.ground.view(), fn_alloc)
-                .map_err(|error| RunError::StaticRecord { static_: program.static_shown(item), error: crate::code_records::statics::StaticRecordError::VtableName { alloc: 0, at: 0, error } })?;
-            vtable_syms.push((key, sym));
-        }
+            rows
+        };
+        let vtable_syms = with alloc = fn_alloc {
+            let mut symbols = Covariant::new(CapVec::with_capacity(resolved.len()), fn_alloc);
+            for &(key, vtable) in resolved.iter() {
+                let sym = vtable_symbol(vtable, core.work.ground.view(), fn_alloc)
+                    .map_err(|error| RunError::StaticRecord { static_: program.static_shown(item), error: crate::code_records::statics::StaticRecordError::VtableName { alloc: 0, at: 0, error } })?;
+                symbols.push((key, sym));
+            }
+            symbols
+        };
         let mut reach = Reach::new_in(fn_alloc);
         let mut vtable_data: AVec<'_, (blaze_code::record::Symbol, AVec<'_, u8>)> = blaze_own::Vec::new_in(fn_alloc);
         if !resolved.is_empty() {
@@ -7835,7 +7912,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             loop {
                 reach = Reach::new_in(fn_alloc);
                 vtable_data.clear();
-                let mut untabled: AVec<'_, (ItemKey, RunError)> = blaze_own::Vec::new_in(fn_alloc);
+                let mut untabled = guard(CapVec::new(), fn_alloc);
                 let step = {
                     let MakerCore { checked, tables, work, .. } = &mut *core;
                     let t = tables.take().ok_or_else(|| tables_gone(item))?;
@@ -7856,8 +7933,8 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                             List::EMPTY,
                             want,
                             &mut |k, e| {
-                                if !untabled.iter().any(|(x, _)| *x == k) {
-                                    untabled.push((k, e));
+                                if !untabled.0.iter().any(|(x, _)| *x == k) {
+                                    with alloc = fn_alloc { untabled.0.push((k, e)) };
                                 }
                             },
                             &mut vtable_data,
@@ -7891,8 +7968,9 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                         ensure_unchecked_owner(program, &mut self.typing, core, &mut self.checks, 0, opaque, owner, fn_alloc)?;
                     }
                     Err(e) => return Err(e),
-                    Ok(()) if !untabled.is_empty() => {
-                        for (key, refusal) in untabled {
+                    Ok(()) if !untabled.0.is_empty() => {
+                        untabled.0.reverse();
+                        while let Some((key, refusal)) = untabled.0.pop() {
                             owners += 1;
                             if owners > MOST_HELD_COROUTINES || core.asked.contains_key(&key) {
                                 return Err(refusal);
@@ -7912,17 +7990,18 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                 }
             }
         }
-        let mut extra_declared: AVec<'_, Declared<'_>> = blaze_own::Vec::with_capacity_in(reach.rows.len(), fn_alloc);
-        for n in 0..reach.rows.len() {
-            let (tabled, name_bytes) = reach.row(n);
-            extra_declared.push(Declared { tabled, name: name_bytes });
-        }
-        let mut carried: AVec<'_, VtableDatum<'_>> = blaze_own::Vec::with_capacity_in(vtable_data.len(), fn_alloc);
-        for (symbol, datum) in vtable_data.iter() {
-            carried.push(VtableDatum { symbol: *symbol, datum: datum.as_slice() });
-        }
+        let (extra_declared, carried) = with alloc = fn_alloc {
+            let mut extra_declared = guard(CapVec::with_capacity(reach.rows.len()), fn_alloc);
+            for n in 0..reach.rows.len() {
+                let (tabled, name_bytes) = reach.row(n);
+                extra_declared.0.push(Declared { tabled, name: name_bytes });
+            }
+            let mut carried = guard(CapVec::with_capacity(vtable_data.len()), fn_alloc);
+            carried.0.extend_from_iter(vtable_data.iter().map(|(symbol, datum)| VtableDatum { symbol: *symbol, datum: datum.as_slice() }));
+            (extra_declared, carried)
+        };
         let value = program.static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
-        let made = match core.static_entry_with_vtables(program, value, kind, template, &vtable_syms, &extra_declared, &carried, fn_alloc) {
+        let made = match core.static_entry_with_vtables(program, value, kind, template, &vtable_syms, &extra_declared.0, &carried.0, fn_alloc) {
             Ok(made) => made,
             Err(error) => return Err(RunError::StaticRecord { static_: program.static_shown(item), error }),
         };
@@ -8302,22 +8381,46 @@ pub fn walk_records<M: Make<Error = RunError, Grant = Fixture>>(
     maker: &mut M,
     alloc: Alloc<'static>,
 ) -> Result<(Walk<'static>, Counts), RecordWalkError> {
-    let mut name: AVec<'_, u8> = blaze_own::Vec::new_in(alloc);
+    let mut name = guard(CapVec::new(), alloc);
     let ground = PortableTys::new_in(alloc);
-    encode_instance(entry, List::EMPTY, ground.view(), alloc, &mut name).map_err(RecordWalkError::Entry)?;
+    with alloc = alloc {
+        crate::symbols::encode_instance_into(entry, List::EMPTY, ground.view(), &mut name.0).map_err(RecordWalkError::Entry)?;
+    }
     let mut walk = Walk::new_in(alloc);
-    walk.run((entry, &name), ids, store, builder, producer, maker, &EntryForm, MOST_WALKED).map_err(RecordWalkError::Walk)?;
+    walk.run((entry, &name.0), ids, store, builder, producer, maker, &EntryForm, MOST_WALKED).map_err(RecordWalkError::Walk)?;
     let counts = walk.counts();
     Ok((walk, counts))
 }
 
 #[cfg(test)]
 mod ask_progress_tests {
-    use super::{AskKey, AskProgress, ask_key, build_error_ask_key};
+    use super::{AskKey, AskProgress, CapMap, CapVec, Covariant, ask_key, build_error_ask_key, guard};
     use crate::front2::check::{MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
     use crate::run::{Named, RunError, asks_again, build_error_asks_again};
     use blaze_build::BuildError;
     use blaze_typeck::{ExprId, ItemKey, Question, Shape};
+    use super::{
+        CheckCount, MakerState, PolyCanonStats, PolyEntryKey, SecondCheck, build_reads_only_entry,
+        decode_read_rows_in, extract_lir_direct_calls, make_instance, read_list_tail_bytes,
+        walk_ty_roots, write_merged_read_trailer,
+    };
+    use crate::body_ids::{LirStubView, Walk, make_lir_stub_entry};
+    use crate::code_records::reads::{ReadList, ReadLog, ReadPlant};
+    use crate::code_records::{Callee, EntryView};
+    use crate::crates::{Inputs, Toolchain};
+    use crate::front2::keys::checker_of;
+    use crate::front2::program::lazy::{LazyProgram, SharedLazyFront, SharedLazyFrontHandle};
+    use crate::refusal::SourceFile;
+    use crate::run::{NewFront, OverflowChecks, run};
+    use crate::symbols::encode_instance;
+    use blaze_code::record::Symbol;
+    use blaze_emit::{Isa, Os};
+    use blaze_lir::builder::{Param, Variadic};
+    use blaze_lir::func::{Conv, RefKind};
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+    use blaze_scope::names::{self, Written};
+    use blaze_surface::{Namespace, PathKind};
+    use blaze_typeck::{List, Mutbl, PNode, PTy, PTys, PortableTys};
 
     #[test]
     fn ask_progress_allows_forward_progress_and_caps_stuck_loops() {
@@ -8581,15 +8684,6 @@ fn main() -> i32 {
 
     #[test]
     fn extract_lir_direct_calls_captures_call_invoke_tailcall_and_skips_func_addr_and_c() {
-        use super::{build_reads_only_entry, extract_lir_direct_calls};
-        use crate::body_ids::{LirStubView, make_lir_stub_entry};
-        use crate::code_records::reads::{ReadList, ReadLog, ReadPlant};
-        use crate::code_records::{Callee, EntryView};
-        use blaze_code::record::Symbol;
-        use blaze_lir::builder::{Param, Variadic};
-        use blaze_lir::func::{Conv, RefKind};
-        use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
-
         let alloc = blaze_own::testing::heap().alloc();
         let sym_call = Symbol([0x33; 32]);
         let sym_invoke = Symbol([0x11; 32]);
@@ -8650,23 +8744,18 @@ fn main() -> i32 {
         build_reads_only_entry(&stub, alloc, &mut synth).expect("wrap reads");
         let entry_view = EntryView::read(synth.as_slice()).expect("decode wrapped EntryView");
         assert_eq!(entry_view.reads_count(), stub.reads_count());
-        let mut stub_rows = blaze_own::Vec::new_in(alloc);
-        for r in stub.reads() {
-            stub_rows.push(r.expect("stub read"));
+        let mut stub_rows = guard(CapVec::new(), alloc);
+        let mut wrapped_rows = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            stub_rows.0.extend_from_iter(stub.reads().map(|r| r.expect("stub read")));
+            wrapped_rows.0.extend_from_iter(entry_view.reads().map(|r| r.expect("wrapped read")));
         }
-        let mut wrapped_rows = blaze_own::Vec::new_in(alloc);
-        for r in entry_view.reads() {
-            wrapped_rows.push(r.expect("wrapped read"));
-        }
-        assert_eq!(wrapped_rows.as_slice(), stub_rows.as_slice());
+        assert_eq!(wrapped_rows.0.as_slice(), stub_rows.0.as_slice());
         assert!(ReadList::empty(alloc).is_empty());
     }
 
     #[test]
     fn walk_ty_roots_ignores_unrelated_adts_and_fndefs_in_shared_arena() {
-        use super::walk_ty_roots;
-        use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy, PortableTys};
-
         let alloc = blaze_own::testing::heap().alloc();
         let mut store_tys = PortableTys::new_in(alloc);
 
@@ -8693,45 +8782,38 @@ fn main() -> i32 {
         let view = store_tys.view();
 
         // 1. Signature walk (`sig.inputs`, `sig.output`) must find ONLY `option_adt`.
-        let mut sig_adts: blaze_own::Vec<ItemKey, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+        let mut sig_adts = guard(CapVec::new(), alloc);
         walk_ty_roots(view, &[mut_ref_option, option_t], &[], alloc, |node| {
             if let PNode::Adt(k, _) = node {
-                sig_adts.push(k);
+                with alloc = alloc { sig_adts.0.push(k); }
             }
         });
-        assert_eq!(sig_adts.as_slice(), &[option_adt], "sig walk must ignore unrelated ADTs in Store.tys");
+        assert_eq!(sig_adts.0.as_slice(), &[option_adt], "sig walk must ignore unrelated ADTs in Store.tys");
 
         // 2. ADT field walk (`adt.fields`) must find ONLY `inner_field_adt`.
-        let mut field_adts: blaze_own::Vec<ItemKey, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+        let mut field_adts = guard(CapVec::new(), alloc);
         walk_ty_roots(view, &[ptr_inner], &[], alloc, |node| {
             if let PNode::Adt(k, _) = node {
-                field_adts.push(k);
+                with alloc = alloc { field_adts.0.push(k); }
             }
         });
-        assert_eq!(field_adts.as_slice(), &[inner_field_adt], "field walk must ignore unrelated ADTs in Store.tys");
+        assert_eq!(field_adts.0.as_slice(), &[inner_field_adt], "field walk must ignore unrelated ADTs in Store.tys");
 
         // 3. Body root walk must find ONLY `replace_fn` and `option_adt`, never `foreign_fn` / `foreign_adt_*`.
-        let mut body_fns: blaze_own::Vec<ItemKey, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
-        let mut body_adts: blaze_own::Vec<ItemKey, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+        let mut body_fns = guard(CapVec::new(), alloc);
+        let mut body_adts = guard(CapVec::new(), alloc);
         let body_roots: [PTy; 2] = [replace_fn_ty, mut_ref_option];
         walk_ty_roots(view, &body_roots, &[], alloc, |node| match node {
-            PNode::FnDef(k, _) => body_fns.push(k),
-            PNode::Adt(k, _) => body_adts.push(k),
+            PNode::FnDef(k, _) => with alloc = alloc { body_fns.0.push(k); },
+            PNode::Adt(k, _) => with alloc = alloc { body_adts.0.push(k); },
             _ => {}
         });
-        assert_eq!(body_fns.as_slice(), &[replace_fn], "body walk must ignore unrelated FnDefs in Store.tys");
-        assert_eq!(body_adts.as_slice(), &[option_adt], "body walk must ignore unrelated ADTs in Store.tys");
+        assert_eq!(body_fns.0.as_slice(), &[replace_fn], "body walk must ignore unrelated FnDefs in Store.tys");
+        assert_eq!(body_adts.0.as_slice(), &[option_adt], "body walk must ignore unrelated ADTs in Store.tys");
     }
 
     #[test]
     fn poly_entry_read_list_split_and_merge_round_trips() {
-        use super::{
-            PolyCanonStats, PolyEntryKey, decode_read_rows_static, read_list_tail_bytes, write_merged_read_trailer,
-        };
-        use crate::body_ids::{LirStubView, make_lir_stub_entry};
-        use crate::code_records::EntryView;
-        use crate::code_records::reads::{ReadLog, ReadPlant};
-
         let stats = PolyCanonStats::default();
         assert_eq!(stats.generic_calls, 0);
         assert_eq!(stats.canonicalized_calls, 0);
@@ -8761,13 +8843,14 @@ fn main() -> i32 {
             .expect("encode stub");
         let tail_len = read_list_tail_bytes(&canon_list).expect("tail len");
         let prefix_len = stub_bytes.len().checked_sub(tail_len).expect("prefix len");
-        let decoded = decode_read_rows_static(&stub_bytes[prefix_len..], alloc).expect("decode read tail");
+        let decoded = decode_read_rows_in(&stub_bytes[prefix_len..], alloc).expect("decode read tail");
         assert_eq!(decoded.len(), 2);
 
         let mut merged_stub = blaze_own::Vec::new_in(alloc);
         merged_stub.extend_from_slice(&stub_bytes[..prefix_len]);
-        write_merged_read_trailer(decoded.as_slice(), &extra_list, alloc, &mut merged_stub)
-            .expect("write merged reads");
+        with alloc = alloc {
+            write_merged_read_trailer(decoded.as_slice(), &extra_list, &mut merged_stub)
+        }.expect("write merged reads");
 
         let stub_view = LirStubView::read(merged_stub.as_slice()).expect("merged stub valid");
         assert_eq!(stub_view.reads_count(), 3, "union of {{0x10, 0x30}} and {{0x20, 0x30}} has 3 rows");
@@ -10203,23 +10286,7 @@ pub extern "C" fn main() -> i32 {
         bstd::test::assert_eq!(exit, 74);
     }
 
-    #[test]
-    fn walk_insertion_deduplicates_impl_parent_params_across_unused_opaque_layout_and_preserves_soundness() {
-        use super::{CheckCount, MakerState, SecondCheck, make_instance};
-        use crate::body_ids::Walk;
-        use crate::code_records::EntryView;
-        use crate::crates::{Inputs, Toolchain};
-        use crate::front2::keys::checker_of;
-        use crate::front2::program::lazy::{LazyProgram, SharedLazyFront, SharedLazyFrontHandle};
-        use crate::refusal::SourceFile;
-        use crate::run::{NewFront, OverflowChecks, run};
-        use crate::symbols::encode_instance;
-        use blaze_emit::{Isa, Os};
-        use blaze_scope::names::{self, Written};
-        use blaze_surface::{Namespace, PathKind};
-        use blaze_typeck::{List, PTys};
-
-        const SRC: &str = r#"#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
+    const IMPL_PARENT_CANON_SOURCE: &str = r#"#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
 #![no_core]
 #![no_main]
 
@@ -10399,9 +10466,11 @@ pub extern "C" fn main() -> i32 {
 }
 "#;
 
+    #[test]
+    fn walk_insertion_deduplicates_impl_parent_params_across_unused_opaque_layout_and_preserves_soundness() {
         let alloc = blaze_own::testing::heap().alloc();
         let shared_alloc = blaze_own::testing::heap().shared();
-        let files = [SourceFile { path: "src/main.rs", text: SRC }];
+        let files = [SourceFile { path: "src/main.rs", text: IMPL_PARENT_CANON_SOURCE }];
         let tc = Toolchain::none(alloc);
         let new = NewFront { package: "walk_impl_parent_canon", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
         let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind)
@@ -10444,39 +10513,43 @@ pub extern "C" fn main() -> i32 {
             encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
             walk.root::<&str>((main_key, main_name.as_slice()), 256).expect("root main");
 
-            let mut counts_by_path: blaze_hash::HashMap<std::string::String, usize, _> =
-                blaze_hash::HashMap::new_in(alloc);
-            let mut main_entry_bytes = blaze_own::Vec::new_in(alloc);
+            let mut counts_by_path = Covariant::new(CapMap::<std::string::String, usize>::new(), alloc);
+            let mut main_entry_bytes = Covariant::new(CapVec::new(), alloc);
             let mut row = 0usize;
             while row < walk.len() {
                 let tabled = walk.tabled(row);
-                let mut name_copy = blaze_own::Vec::new_in(alloc);
-                name_copy.extend_from_slice(walk.name(row));
+                let name_copy = with alloc = alloc {
+                    guard(CapVec::from_slice(walk.name(row)), alloc)
+                };
                 let mut entry = blaze_own::Vec::new_in(alloc);
-                make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
+                make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.0.as_slice(), &mut entry)
                     .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
                 if row == 0 {
-                    main_entry_bytes.extend_from_slice(entry.as_slice());
+                    with alloc = alloc {
+                        main_entry_bytes.extend_from_slice(entry.as_slice());
+                    }
                 }
                 if let Some(fi) = crate::seam::FrontEnd::fn_index(&lazy, tabled) {
                     let path = std::string::String::from(crate::seam::FrontEnd::function(&lazy, fi).path);
                     let leaf = path.rsplit("::").next().unwrap_or(path.as_str()).to_owned();
-                    *counts_by_path.entry(leaf).or_insert(0) += 1;
+                    with alloc = alloc {
+                        *counts_by_path.entry(leaf).or_insert(0) += 1;
+                    }
                 }
                 let view = EntryView::read(entry.as_slice()).expect("EntryView");
-                let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
+                let mut declared = guard(CapVec::new(), alloc);
                 view.each_declared(
                     |d| {
-                        let mut bytes = blaze_own::Vec::new_in(alloc);
-                        bytes.extend_from_slice(d.name);
-                        declared.push((d.tabled, bytes));
+                        with alloc = alloc {
+                            declared.0.push((d.tabled, d.name));
+                        }
                         Ok(())
                     },
                     |e| e,
                 )
                 .expect("each_declared");
-                for (decl_tabled, decl_name) in declared.iter() {
-                    walk.root::<&str>((*decl_tabled, decl_name.as_slice()), 256).expect("walk.root");
+                for &(decl_tabled, decl_name) in declared.0.iter() {
+                    walk.root::<&str>((decl_tabled, decl_name), 256).expect("walk.root");
                 }
                 row += 1;
             }
@@ -10498,16 +10571,16 @@ pub extern "C" fn main() -> i32 {
         );
 
         // Rule 23 causal Walk-insertion row-count assertions:
-        bstd::test::assert_eq!(counts_a.get("raw").copied().unwrap_or(0), 1, "Idx<TagA/B/C>::raw must collapse 3 -> 1 Walk row");
-        bstd::test::assert_eq!(counts_a.get("len").copied().unwrap_or(0), 1, "MiniVec<u8/u64/DropA>::len must collapse 3 -> 1 Walk row");
-        bstd::test::assert_eq!(counts_a.get("as_ptr").copied().unwrap_or(0), 1, "MiniVec<u8/u64/DropA>::as_ptr must collapse 3 -> 1 Walk row");
+        bstd::test::assert_eq!(counts_a.get().0.get("raw").copied().unwrap_or(0), 1, "Idx<TagA/B/C>::raw must collapse 3 -> 1 Walk row");
+        bstd::test::assert_eq!(counts_a.get().0.get("len").copied().unwrap_or(0), 1, "MiniVec<u8/u64/DropA>::len must collapse 3 -> 1 Walk row");
+        bstd::test::assert_eq!(counts_a.get().0.get("as_ptr").copied().unwrap_or(0), 1, "MiniVec<u8/u64/DropA>::as_ptr must collapse 3 -> 1 Walk row");
         bstd::test::assert_eq!(
-            counts_a.get("is_some").copied().unwrap_or(0),
+            counts_a.get().0.get("is_some").copied().unwrap_or(0),
             7,
             "MyOpt::is_some across 10 concrete instantiations must collapse to 7 Walk rows (*const () + u32 + u8 + i8 + &() + DropA + DropB)"
         );
         bstd::test::assert_eq!(
-            counts_a.get("name_len").copied().unwrap_or(0),
+            counts_a.get().0.get("name_len").copied().unwrap_or(0),
             2,
             "ReflBox<T>::name_len (type_name::<T>) MUST stay 2 distinct Walk rows"
         );

@@ -22,7 +22,9 @@
 use core::alloc::Allocator;
 
 use blaze_body::{Block, BlockKind, Local, Operand, Place, Span, StmtKind, Unwind, Value};
-use blaze_own::Vec;
+use blaze_own::Alloc;
+
+use crate::guarded::Scratch;
 use blaze_typeck::{ExprId, PTy};
 
 use crate::{BodyFacts, Lower, LowerError};
@@ -78,16 +80,16 @@ pub(crate) struct Binding {
     pub(crate) drops: bool,
 }
 
-impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
+impl<'a, F: BodyFacts, A: Allocator + Copy> Lower<'a, '_, '_, '_, F, A> {
     /// Opens a scope; its mark is the schedule's length.
-    pub(crate) fn open(&mut self) -> usize {
+    pub(crate) fn open(&mut self) -> usize using alloc: Alloc<'a> {
         let m = self.sched.len();
         self.marks.push(m as u32);
         m
     }
 
     /// Drops what the innermost scope holds, on the normal path, and closes it.
-    pub(crate) fn close(&mut self, span: Span) -> Result<(), LowerError> {
+    pub(crate) fn close(&mut self, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let Some(&m) = self.marks.last() else { return self.refuse(crate::Construct::Malformed, self.body.root) };
         self.emit_exit(m as usize, span)?;
         self.pop_scope();
@@ -108,11 +110,11 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// Runs registered `defer { expr }` blocks registered at or above schedule length `to`,
     /// in LIFO order, without removing them from `self.defers` (other exit paths may also run them).
-    pub(crate) fn emit_defers_from(&mut self, to: usize, span: Span) -> Result<(), LowerError> {
+    pub(crate) fn emit_defers_from(&mut self, to: usize, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if self.in_defer || self.defers.is_empty() {
             return Ok(());
         }
-        let mut todo: Vec<ExprId, A> = Vec::new_in(self.alloc);
+        let mut todo: Scratch<'a, ExprId> = Scratch::new();
         for &(at, expr) in self.defers.iter().rev() {
             if at >= to {
                 todo.push(expr);
@@ -144,11 +146,11 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// A new temporary's storage begins and it joins the innermost scope; a temporary of an
     /// extending borrow's operand joins the scope of the `let` being lowered instead (the
     /// Reference, "Temporary lifetime extension"), below that statement's own temporaries.
-    pub(crate) fn declare(&mut self, local: Local, place: Place, drops: bool, e: ExprId, span: Span) {
+    pub(crate) fn declare(&mut self, local: Local, place: Place, drops: bool, e: ExprId, span: Span) using alloc: Alloc<'a> {
         self.b.push(StmtKind::StorageLive(local), span);
         let entry = Entry { local, place, drops, unwind_only: false, storage: true, cleanup: None };
         if let Some(d) = self.ext_mark
-            && self.extended.scan_for(&e).is_some()
+            && self.extended.contains(&e)
             && let Some(&at) = self.marks.get(d)
         {
             let at = at as usize;
@@ -163,7 +165,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Bindings made by a pattern join the innermost scope, in the order the pattern made them.
-    pub(crate) fn schedule(&mut self, out: &[Binding]) {
+    pub(crate) fn schedule(&mut self, out: &[Binding]) using alloc: Alloc<'a> {
         for x in out {
             self.sched.push(Entry { local: x.local, place: x.place, drops: x.drops, unwind_only: false, storage: true, cleanup: None });
         }
@@ -180,7 +182,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// `below..sched.len()` live (the freshly-evaluated callee and arguments of a `become` tail
     /// call). If a drop of entry `i < below` unwinds, its cleanup path drops `below..sched.len()`
     /// in reverse order before chaining into `self.chain(i)`.
-    pub(crate) fn emit_exit_below(&mut self, below: usize, span: Span) -> Result<(), LowerError> {
+    pub(crate) fn emit_exit_below(&mut self, below: usize, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let mut i = below;
         while i > 0 {
             i -= 1;
@@ -223,12 +225,12 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// above `to` run in LIFO order first, then each entry above `to`, last first, is dropped
     /// when its type needs drop (that drop unwinding to the chain below it), then its storage
     /// ended. The schedule is not changed.
-    pub(crate) fn emit_exit(&mut self, to: usize, span: Span) -> Result<(), LowerError> {
+    pub(crate) fn emit_exit(&mut self, to: usize, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.emit_defers_from(to, span)?;
         self.emit_exit_raw(to, span)
     }
 
-    fn emit_exit_raw(&mut self, to: usize, span: Span) -> Result<(), LowerError> {
+    fn emit_exit_raw(&mut self, to: usize, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let mut i = self.sched.len();
         while i > to {
             i -= 1;
@@ -249,7 +251,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// The 2021 tail rule: the entries `sched[from..to]` (the block's own) are dropped and ended
     /// on the normal path, and the ones above `to` (its tail's temporaries) stay live in the
     /// enclosing scope.
-    pub(crate) fn exit_keeping_tail(&mut self, from: usize, to: usize, span: Span) -> Result<(), LowerError> {
+    pub(crate) fn exit_keeping_tail(&mut self, from: usize, to: usize, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.emit_defers_from(from, span)?;
         while self.defers.last().is_some_and(|&(at, _)| at >= from) {
             self.defers.pop();
@@ -276,14 +278,14 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// The unwind edge of a row added now: the chain that drops every droppable live entry.
-    pub(crate) fn unwind_here(&mut self) -> Unwind {
+    pub(crate) fn unwind_here(&mut self) -> Unwind using alloc: Alloc<'a> {
         let top = self.sched.len();
         self.chain(top)
     }
 
     /// The unwind edge that drops every droppable entry below schedule index `top`.
-    pub(crate) fn chain(&mut self, top: usize) -> Unwind {
-        let mut todo: Vec<usize, A> = Vec::new_in(self.alloc);
+    pub(crate) fn chain(&mut self, top: usize) -> Unwind using alloc: Alloc<'a> {
+        let mut todo: Scratch<'a, usize> = Scratch::new();
         let mut below: Option<Block> = None;
         let mut j = top.min(self.sched.len());
         while j > 0 {

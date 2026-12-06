@@ -26,9 +26,11 @@ use blaze_emit::{Isa, Named, Names, Outside, RecordEmitError, RoutinePlaces};
 use blaze_ids::{ContentId, Hasher};
 use blaze_mem::Frame;
 use blaze_own::{AVec, Alloc, Erased, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{Adt, Fetch, ItemKey, List, PTy, PortableTys};
 
 use crate::front2::head_record::FnRowKind;
+use crate::guarded::guard;
 use crate::unified::adts::{UnifiedAdts, UnifiedAdtsConfig};
 use crate::unified::catalog::{CatalogError, UnifiedCatalog};
 
@@ -306,40 +308,42 @@ impl<'m, 'f, C: Allocator> MonoWorker<'m, 'f, C> {
         let mut subst = blaze_build::Subst { args, ground: &mut ground, scratch: frame_alloc };
         let built = blaze_body_build::build_unified(ir, &mut subst, &adts, frame_alloc)?;
 
-        let mut func_syms: AVec<'_, Symbol> = AVec::with_capacity_in(built.refs.len(), frame_alloc);
-        for r in built.refs.iter() {
-            func_syms.push(canonical_item_symbol("blaze-ladder.unified.fn.v1", r.item));
-        }
-        let mut static_syms: AVec<'_, Symbol> = AVec::with_capacity_in(built.statics.len(), frame_alloc);
-        for &s in built.statics.iter() {
-            static_syms.push(canonical_item_symbol("blaze-ladder.unified.static.v1", s));
-        }
-        let mut vtable_syms: AVec<'_, Symbol> = AVec::with_capacity_in(built.vtables.len(), frame_alloc);
-        for v in built.vtables.iter() {
-            vtable_syms.push(canonical_item_symbol("blaze-ladder.unified.vtable.v1", v.principal));
-        }
-        let mut tls_syms: AVec<'_, Symbol> = AVec::with_capacity_in(built.thread_locals.len(), frame_alloc);
-        for &t in built.thread_locals.iter() {
-            tls_syms.push(canonical_item_symbol("blaze-ladder.unified.tls.v1", t));
-        }
+        with alloc = frame_alloc {
+            let mut func_syms = guard(CapVec::with_capacity(built.refs.len()), frame_alloc);
+            for r in built.refs.iter() {
+                func_syms.0.push(canonical_item_symbol("blaze-ladder.unified.fn.v1", r.item));
+            }
+            let mut static_syms = guard(CapVec::with_capacity(built.statics.len()), frame_alloc);
+            for &s in built.statics.iter() {
+                static_syms.0.push(canonical_item_symbol("blaze-ladder.unified.static.v1", s));
+            }
+            let mut vtable_syms = guard(CapVec::with_capacity(built.vtables.len()), frame_alloc);
+            for v in built.vtables.iter() {
+                vtable_syms.0.push(canonical_item_symbol("blaze-ladder.unified.vtable.v1", v.principal));
+            }
+            let mut tls_syms = guard(CapVec::with_capacity(built.thread_locals.len()), frame_alloc);
+            for &t in built.thread_locals.iter() {
+                tls_syms.0.push(canonical_item_symbol("blaze-ladder.unified.tls.v1", t));
+            }
 
-        let names = UnifiedNames {
-            func_syms: func_syms.as_slice(),
-            static_syms: static_syms.as_slice(),
-            vtable_syms: vtable_syms.as_slice(),
-            tls_syms: tls_syms.as_slice(),
-        };
-        let (mut record, _called): (Emitted<'_>, _) =
-            blaze_emit::emit_record(built.func.verified(), &names, &RoutinePlaces::NONE, isa, frame_alloc)
-                .map_err(MonoWorkerError::Emit)?;
-        declare(&mut record, &BasicDeclares).map_err(MonoWorkerError::Record)?;
-        let sealed = seal(record).map_err(MonoWorkerError::Record)?;
-        let mut frame_buf: AVec<'_, u8> = AVec::new_in(frame_alloc);
-        encode(&sealed, &mut frame_buf);
-        let mut encoded = Vec::with_capacity_in(frame_buf.len(), out_alloc);
-        encoded.extend_from_slice(frame_buf.as_slice());
-        self.built_count = self.built_count.saturating_add(1);
-        Ok(encoded)
+            let names = UnifiedNames {
+                func_syms: func_syms.0.as_slice(),
+                static_syms: static_syms.0.as_slice(),
+                vtable_syms: vtable_syms.0.as_slice(),
+                tls_syms: tls_syms.0.as_slice(),
+            };
+            let (mut record, _called): (Emitted<'_>, _) =
+                blaze_emit::emit_record(built.func.verified(), &names, &RoutinePlaces::NONE, isa, frame_alloc)
+                    .map_err(MonoWorkerError::Emit)?;
+            declare(&mut record, &BasicDeclares).map_err(MonoWorkerError::Record)?;
+            let sealed = seal(record).map_err(MonoWorkerError::Record)?;
+            let mut frame_buf: AVec<'_, u8> = AVec::new_in(frame_alloc);
+            encode(&sealed, &mut frame_buf);
+            let mut encoded = Vec::with_capacity_in(frame_buf.len(), out_alloc);
+            encoded.extend_from_slice(frame_buf.as_slice());
+            self.built_count = self.built_count.saturating_add(1);
+            Ok(encoded)
+        }
     }
 
     /// Evaluates constant/static `item` directly from its mmap'd `BZIR01` record via

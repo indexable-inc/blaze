@@ -6,12 +6,14 @@
 
 use std::boxed::Box;
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::View;
 use blaze_lower::form::NameIdx;
 use blaze_own::Alloc;
 use blaze_typeck::Name;
+
+use crate::guarded::Covariant;
 
 use super::source::NamesSource;
 use super::types::Why;
@@ -39,7 +41,7 @@ enum Entries<'b> {
         entries: [(Name, &'b str); INLINE_CAP],
         len: usize,
     },
-    Map(HashMap<Name, &'b str, Alloc<'static>>),
+    Map(Covariant<'static, Map<Name, &'b str>>),
 }
 
 /// Each name of one body by its hash.
@@ -75,7 +77,9 @@ impl<'b> Spelling<'b> {
             }
             return Ok(Spelling { entries: Entries::Inline { entries, len } });
         }
-        let mut by_name = HashMap::with_capacity_in(view.names.len(), alloc);
+        let mut by_name = with alloc = alloc {
+            Covariant::new(Map::with_capacity(view.names.len()), alloc)
+        };
         for i in 0..view.names.len() {
             let Ok(idx) = u32::try_from(i) else { break };
             let n = NameIdx(idx);
@@ -85,7 +89,10 @@ impl<'b> Spelling<'b> {
                 continue;
             }
             let text = text.strip_prefix("r#").unwrap_or(text);
-            by_name.insert(Name(view.name(n)?), text);
+            let name = Name(view.name(n)?);
+            with alloc = alloc {
+                by_name.insert(name, text);
+            }
         }
         Ok(Spelling { entries: Entries::Map(by_name) })
     }
@@ -100,7 +107,7 @@ impl<'b> Spelling<'b> {
     pub fn get(&self, n: Name) -> Result<&'b str, Unspelled> {
         let found = match &self.entries {
             Entries::Inline { entries, len } => entries.get(..*len).unwrap_or(&[]).iter().rev().find(|(k, _)| *k == n).map(|&(_, s)| s),
-            Entries::Map(by_name) => by_name.get(&n).copied(),
+            Entries::Map(by_name) => by_name.get().0.get(&n).copied(),
         };
         if let Some(s) = found {
             return Ok(s);

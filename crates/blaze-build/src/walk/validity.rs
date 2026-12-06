@@ -13,7 +13,7 @@ use blaze_code::record::TrapKind;
 use blaze_lir::builder::{MemAttrs, Param};
 use blaze_lir::func::RefKind;
 use blaze_lir::{Flags, Ty};
-use blaze_own::String;
+use blaze_own::cap::String;
 use blaze_typeck::{ExprId, List, Mutbl, PNode};
 
 use super::{V, Walk, layout_err, malformed};
@@ -47,20 +47,22 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let names = adts.type_names().ok_or(refuse("the name of its type: the front end names no items (`Adts::type_names`)"))?;
         let name = type_name_text(self.ground.view(), t, names, self.alloc).map_err(|error| refuse(error.what()))?;
         let (before, after) = check.message();
-        let mut text = String::new_in(self.alloc);
-        text.push_str(before);
-        text.push_str(name.as_str());
-        text.push_str(after);
+        let mut text = crate::guarded::guard(String::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            text.0.push_str(before);
+            text.0.push_str(name.as_str());
+            text.0.push_str(after);
+        }
         let item = adts.lang_fn(PANIC_NOUNWIND).ok_or(BuildError::NoLangFn { expr: Some(e), name: PANIC_NOUNWIND })?;
         // The `&'static str`: the bytes as data, and the pair of their address and length.
         let str_ = self.ground.intern(PNode::Str).map_err(|_| malformed("the ground table is full"))?;
         let ref_str = self.ground.intern(PNode::Ref(Mutbl::Not, str_)).map_err(|_| malformed("the ground table is full"))?;
         let repr = self.repr(ref_str).map_err(|error| Self::ty_err(e, error))?;
-        let data = self.b.data(text.as_bytes(), 0, &[]);
+        let data = self.b.data(text.0.as_bytes(), 0, &[]);
         let p = self.b.data_addr(data);
         let at = self.temp(repr);
         self.b.store(Flags::NONE, p, at.0, at.1, MemAttrs::aligned(3));
-        let len = self.b.iconst(Ty::I64, text.len() as u128);
+        let len = self.b.iconst(Ty::I64, text.0.len() as u128);
         self.b.store(Flags::NONE, len, at.0, at.1 + 8, MemAttrs::aligned(3));
         let arg = self.address(at);
         // A `#[track_caller]` entry point is passed the location last (walk/track_caller.rs).

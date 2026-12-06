@@ -20,7 +20,9 @@ use blaze_body::{
     AggregateKind, BlockKind, Body, BorrowKind, Callee, LocalDecl, LocalKind, Operand, Place, Proj, Role, StmtKind,
     Value,
 };
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased};
+
+use crate::guarded::Scratch;
 use blaze_typeck::coroutine_id::async_ordinal;
 use blaze_typeck::{BodyView, CaptureKind, Checked, Expr, ExprId, List, Mutbl, PNode, PTy, PTys, Pat};
 
@@ -53,13 +55,18 @@ pub fn lower_coroutine<A: Allocator + Copy, F: BodyFacts>(
     block: ExprId,
     alloc: A,
 ) -> Result<Body<A>, LowerError> {
-    let mut l = Lower::new(body, ck, facts, alloc);
-    let Expr::AsyncBlock { body: inner, .. } = l.expr(block)? else {
-        return l.refuse(Construct::Malformed, block);
-    };
-    l.in_coroutine = true;
-    l.coroutine_frame(block)?;
-    l.finish(inner)
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        let mut l = Lower::new(body, ck, facts, backing);
+        let Expr::AsyncBlock { body: inner, .. } = l.expr(block)? else {
+            return l.refuse(Construct::Malformed, block);
+        };
+        l.in_coroutine = true;
+        l.coroutine_frame(block)?;
+        l.finish(inner)
+    }
 }
 
 /// Highest `Param(i)` / `ConstParam(i)` count referenced anywhere in `tys` (0 if none).
@@ -75,14 +82,14 @@ fn inferred_generics(tys: PTys<'_>) -> u32 {
     count
 }
 
-impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
+impl<'a, F: BodyFacts, A: Allocator + Copy> Lower<'a, '_, '_, '_, F, A> {
     /// The owner item's generic parameter list `[Param(0), .., Param(n - 1)]`, cached once.
-    fn owner_param_list(&mut self, at: At) -> Result<List, LowerError> {
+    fn owner_param_list(&mut self, at: At) -> Result<List, LowerError> using alloc: Alloc<'a> {
         if let Some(list) = self.owner_params {
             return Ok(list);
         }
         let n = self.facts.owner_generics().unwrap_or_else(|| inferred_generics(self.tys));
-        let mut params: Vec<PTy, A> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
+        let mut params: Scratch<'a, PTy> = Scratch::with_capacity(usize::try_from(n).unwrap_or(0));
         for i in 0..n {
             params.push(self.find_ty(PNode::Param(i), at)?);
         }
@@ -93,7 +100,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// Rewrites any body-local `PNode::Future(fe, ..)` reachable from `ty` into canonical
     /// `PNode::Coroutine { owner, ordinal, args }` in the body's type overlay.
-    pub(crate) fn canonical_ty(&mut self, ty: PTy, at: At) -> Result<PTy, LowerError> {
+    pub(crate) fn canonical_ty(&mut self, ty: PTy, at: At) -> Result<PTy, LowerError> using alloc: Alloc<'a> {
         if !self.has_async_blocks {
             return Ok(ty);
         }
@@ -101,17 +108,17 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Rewrites every element of type list `list` via [`Self::canonical_ty`].
-    pub(crate) fn canonical_list(&mut self, list: List, at: At) -> Result<List, LowerError> {
+    pub(crate) fn canonical_list(&mut self, list: List, at: At) -> Result<List, LowerError> using alloc: Alloc<'a> {
         if !self.has_async_blocks || list.len == 0 {
             return Ok(list);
         }
-        let orig: Vec<PTy, A> = {
+        let orig: Scratch<'a, PTy> = {
             let entries = self.list(list, at)?;
-            let mut v = Vec::with_capacity_in(entries.len(), self.alloc);
+            let mut v = Scratch::with_capacity(entries.len());
             v.extend_from_slice(entries);
             v
         };
-        let mut out: Vec<PTy, A> = Vec::with_capacity_in(orig.len(), self.alloc);
+        let mut out: Scratch<'a, PTy> = Scratch::with_capacity(orig.len());
         let mut changed = false;
         for &t in orig.iter() {
             let ct = self.canonical_ty_iter(t, at)?;
@@ -124,13 +131,13 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         self.b.intern_list(&out).map_err(|_| self.error_at(Construct::Malformed, at))
     }
 
-    fn canonical_ty_iter(&mut self, root: PTy, at: At) -> Result<PTy, LowerError> {
+    fn canonical_ty_iter(&mut self, root: PTy, at: At) -> Result<PTy, LowerError> using alloc: Alloc<'a> {
         enum Step {
             Visit(PTy),
             Rebuild { orig: PTy, node: PNode, list_len: usize },
         }
-        let mut work: Vec<Step, A> = Vec::new_in(self.alloc);
-        let mut vals: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut work: Scratch<'a, Step> = Scratch::new();
+        let mut vals: Scratch<'a, PTy> = Scratch::new();
         work.push(Step::Visit(root));
         let mut steps = 0u32;
         while let Some(step) = work.pop() {
@@ -171,9 +178,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                         | PNode::ExTrait(_, l)
                         | PNode::Alias { args: l, .. }
                         | PNode::Opaque(_, l) => {
-                            let entries: Vec<PTy, A> = {
+                            let entries: Scratch<'a, PTy> = {
                                 let s = self.list(l, at)?;
-                                let mut v = Vec::with_capacity_in(s.len(), self.alloc);
+                                let mut v = Scratch::with_capacity(s.len());
                                 v.extend_from_slice(s);
                                 v
                             };
@@ -187,9 +194,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                             }
                         }
                         PNode::Pat(base, l) => {
-                            let entries: Vec<PTy, A> = {
+                            let entries: Scratch<'a, PTy> = {
                                 let s = self.list(l, at)?;
-                                let mut v = Vec::with_capacity_in(s.len(), self.alloc);
+                                let mut v = Scratch::with_capacity(s.len());
                                 v.extend_from_slice(s);
                                 v
                             };
@@ -200,9 +207,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                             work.push(Step::Visit(base));
                         }
                         PNode::ExProj { args: l, term, .. } => {
-                            let entries: Vec<PTy, A> = {
+                            let entries: Scratch<'a, PTy> = {
                                 let s = self.list(l, at)?;
-                                let mut v = Vec::with_capacity_in(s.len(), self.alloc);
+                                let mut v = Scratch::with_capacity(s.len());
                                 v.extend_from_slice(s);
                                 v
                             };
@@ -344,13 +351,13 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// Evaluates `Expr::AsyncBlock` `e` into `dest`: borrows or moves each captured binding or
     /// RFC 2229 place into a `Value::Aggregate { kind: AggregateKind::Coroutine, ty, operands }`
     /// in capture order.
-    pub(crate) fn coroutine_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn coroutine_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let raw_ty = self.expr_ty(e)?;
         let ty = self.canonical_ty(raw_ty, at)?;
         let caps = self.env_fields_of(e);
-        let mut ops: Vec<Operand, A> = Vec::new_in(self.alloc);
+        let mut ops: Scratch<'a, Operand> = Scratch::new();
         for &ef in caps.iter() {
             let (place, vt) = self.project_env_field(ef, e)?;
             let op = match ef.how {
@@ -386,7 +393,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// Sets up the coroutine body frame for async block `block`: `_0` is the block's `Output`
     /// type, and arguments `1..=n` are the block's captures (by value `T`, or `&T` / `&mut T`).
-    fn coroutine_frame(&mut self, block: ExprId) -> Result<(), LowerError> {
+    fn coroutine_frame(&mut self, block: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let at = At::Expr(block);
         let raw_future = self.expr_ty(block)?;
         let PNode::Future(fe, output, _) = self.node(raw_future, at)? else {
@@ -441,7 +448,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Lowers `operand.await` at `e` into `dest` (The Reference, "Await expressions", steps 1–6).
-    pub(crate) fn await_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn await_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if !self.in_coroutine {
             return self.refuse(Construct::Await, e);
         }

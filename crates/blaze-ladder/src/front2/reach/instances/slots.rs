@@ -35,10 +35,13 @@
 //! name where it is made (program.rs `object_tables`, `Front2Refusal::ObjectTrait`), so the
 //! program never holds a table this walk did not fill.
 
-use super::{Box, Coerced, Global, HashMap, ItemKey, Met, PNode, Records, Shape, Vec, supertrait_closure, tc};
+use super::{Coerced, Global, HashMap, ItemKey, Met, PNode, Records, Shape, Vec, supertrait_closure, tc};
+use blaze_hash::cap::Map;
+use blaze_own::{Alloc, cap::{String, Vec as CapVec}};
 use crate::front2::heads::Want;
 use crate::front2::keys::{Origin, checker_of};
 use crate::front2::program::method_dispatch;
+use crate::guarded::{Covariant, dedup_sorted, guard};
 
 /// How a trait fn was met (a bit of `Met::how`, beside `AT_INSTANCE`, `AT_OBJECT` and
 /// `BY_BUILDER`): a slot of a table some coercion makes. Asked at the shapes coerced to a
@@ -51,18 +54,24 @@ pub(super) const IN_TABLE: u8 = 8;
 struct Slot {
     trait_: ItemKey,
     f: ItemKey,
-    name: Box<str>,
+    name: Covariant<'static, String>,
 }
 
 /// The slots of each principal met, read once, and each slot fn's shapes for the round.
-#[derive(Default)]
 pub(super) struct Tables {
     /// Each principal's slot fns, its supertraits' included (in the closure's order; the round
     /// sorts what it asks).
-    slots: HashMap<ItemKey, Vec<Slot, Global>, Global>,
+    slots: Covariant<'static, Map<ItemKey, Covariant<'static, CapVec<Slot>>>>,
     /// Each slot fn's shapes this round: the shapes coerced to a principal whose table holds
     /// it, sorted, each once.
-    shapes: HashMap<ItemKey, Vec<Shape, Global>, Global>,
+    shapes: Covariant<'static, Map<ItemKey, Covariant<'static, CapVec<Shape>>>>,
+}
+
+impl Default for Tables {
+    fn default() -> Self {
+        let alloc = Alloc::global();
+        Self { slots: Covariant::new(Map::new(), alloc), shapes: Covariant::new(Map::new(), alloc) }
+    }
 }
 
 impl Tables {
@@ -77,36 +86,46 @@ impl Tables {
         let open_all = coerced.iter().any(|c| c.open_all);
         // (principal, the shape coerced to it, or `None` for a coercion from a type the site
         // does not know), sorted so each principal's entries are together.
-        let mut made: Vec<(ItemKey, Option<Shape>), Global> = Vec::new_in(Global);
-        for c in coerced {
-            made.extend(c.tables.keys().map(|&(p, s)| (p, Some(s))));
-            made.extend(c.open.iter().map(|&p| (p, None)));
-            if open_all {
-                made.extend(c.named.keys().map(|&p| (p, None)));
+        let alloc = Alloc::global();
+        let mut made = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            for c in coerced {
+                made.0.extend_from_iter(c.tables.iter().map(|&(p, s)| (p, Some(s))));
+                made.0.extend_from_iter(c.open.iter().map(|&p| (p, None)));
+                if open_all {
+                    made.0.extend_from_iter(c.named.keys().map(|&p| (p, None)));
+                }
             }
         }
-        made.sort_unstable();
-        made.dedup();
+        made.0.sort_unstable();
+        dedup_sorted(&mut made.0);
         let mut last: Option<ItemKey> = None;
-        for (p, at) in made {
+        for &(p, at) in made.0.iter() {
             if !self.slots.contains_key(&p) {
-                let list = slots_of(r, p);
-                self.slots.insert(p, list);
+                let list = slots_of(r, p, alloc);
+                with alloc = alloc {
+                    self.slots.insert(p, list);
+                }
             }
-            let Some(list) = self.slots.get(&p) else { continue };
+            let Some(list) = (*self.slots).get(&p) else { continue };
             let first_of_p = last != Some(p);
             last = Some(p);
             for slot in list.iter() {
                 if first_of_p {
-                    fns.push(Met { trait_: slot.trait_, f: slot.f, name: slot.name.clone(), how: IN_TABLE });
+                    with alloc = alloc {
+                        let name = Covariant::new(String::from_str(slot.name.as_str()), alloc);
+                        fns.push(Met { trait_: slot.trait_, f: slot.f, name, how: IN_TABLE });
+                    }
                 }
                 if let Some(s) = at {
-                    match self.shapes.get_mut(&slot.f) {
-                        Some(v) => v.push(s),
-                        None => {
-                            let mut v = Vec::new_in(Global);
-                            v.push(s);
-                            self.shapes.insert(slot.f, v);
+                    with alloc = alloc {
+                        match (*self.shapes).get_mut(&slot.f) {
+                            Some(v) => v.push(s),
+                            None => {
+                                let mut v = Covariant::new(CapVec::new(), alloc);
+                                v.push(s);
+                                self.shapes.insert(slot.f, v);
+                            }
                         }
                     }
                 }
@@ -114,14 +133,14 @@ impl Tables {
         }
         for v in self.shapes.values_mut() {
             v.sort_unstable();
-            v.dedup();
+            dedup_sorted(v);
         }
     }
 
     /// The shapes slot fn `f` is asked at this round (empty for one met only through a
     /// coercion from a type the site does not know: asked as at an instance instead).
     pub(super) fn shapes_of(&self, f: ItemKey) -> &[Shape] {
-        self.shapes.get(&f).map_or(&[], |v| v.as_slice())
+        (*self.shapes).get(&f).map_or(&[], |v| v.as_slice())
     }
 }
 
@@ -141,14 +160,14 @@ pub(super) fn name_principals(t: tc::PTys<'_>, named: &mut HashMap<ItemKey, (), 
 /// The slots of `principal`'s tables: each dispatchable method of the principal and of every
 /// trait its supertrait clauses name, transitively. Order is the closure's; it is a set to its
 /// readers.
-fn slots_of(r: &mut Records<'_, '_>, principal: ItemKey) -> Vec<Slot, Global> {
-    let mut out: Vec<Slot, Global> = Vec::new_in(Global);
-    let mut traits: Vec<ItemKey, Global> = Vec::new_in(Global);
+fn slots_of(r: &mut Records<'_, '_>, principal: ItemKey, alloc: Alloc<'static>) -> Covariant<'static, CapVec<Slot>> {
+    let mut out = Covariant::new(CapVec::new(), alloc);
+    let mut traits = guard(CapVec::new(), alloc);
     // A closure that is not whole stopped at a trait whose head was not made (or past the
     // bound): that trait's table is refused by name where it is made (the module's doc); the
     // traits read before it still give their slots.
-    let _whole = supertrait_closure(r, &[principal], &mut traits);
-    for t in traits {
+    let _whole = with alloc = alloc { supertrait_closure(r, &[principal], &mut traits.0) };
+    for &t in traits.0.iter() {
         // Each `continue` below is a trait or member the table's maker refuses by name
         // (program.rs `object_tables`): "no library key", "its head", "its members", "made, but
         // no head filed", "a member the front end could not read", "a method with no fn filed
@@ -169,7 +188,10 @@ fn slots_of(r: &mut Records<'_, '_>, principal: ItemKey) -> Vec<Slot, Global> {
             // The fn's key was filed as the trait's member when its head was made (keys.rs
             // `member`): its origin holds the name each impl's fn is filed under.
             let Some(Origin::Member { name, .. }) = r.keys.origin(f) else { continue };
-            out.push(Slot { trait_: t, f, name: name.clone() });
+            with alloc = alloc {
+                let name = Covariant::new(String::from_str(name), alloc);
+                out.push(Slot { trait_: t, f, name });
+            }
         }
     }
     out

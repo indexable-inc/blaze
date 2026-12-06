@@ -19,7 +19,8 @@
 
 use super::*;
 
-use blaze_own::AVec;
+use blaze_own::{AVec, cap::Vec as CapVec};
+use crate::guarded::{Covariant, dedup_sorted};
 use blaze_scope::tests_record::{ShouldPanic, TestsRecord, TestsRecordError};
 use blaze_typeck::PTy;
 
@@ -101,10 +102,10 @@ pub struct Suite<'n, 'r, 'a> {
     pub rows: AVec<'a, SuiteRow<'r>>,
     /// Every key of the walk's steps and [`AMBIENT`], sorted, once each: a key's index here is
     /// its bit in a reach's visited set.
-    nodes: AVec<'a, ItemKey>,
+    nodes: Covariant<'a, CapVec<ItemKey>>,
     /// Each tabled fn's code identity, by key, sorted ([`code_identity`]): made when the suite
     /// is, while every tabled body still holds its check.
-    codes: AVec<'a, (ItemKey, ContentId)>,
+    codes: Covariant<'a, CapVec<(ItemKey, ContentId)>>,
 }
 
 /// A fn's code identity at item grain: its item text and the answers its check read (the heads,
@@ -140,13 +141,15 @@ impl<'n> Front2Program<'n> {
         alloc: Alloc<'static>,
     ) -> Result<Suite<'n, 'r, 'a>, SuiteError> {
         // The roots: every `#[test]` row, in the record's (path) order; a bench is not entered.
-        let mut roots: AVec<'a, LibKey> = AVec::new_in(alloc);
-        let mut listed: AVec<'a, (usize, bool)> = AVec::new_in(alloc);
+        let mut roots = Covariant::new(CapVec::new(), alloc);
+        let mut listed = Covariant::new(CapVec::new(), alloc);
         for i in 0..tests.len() {
             let row = tests.row(i).map_err(SuiteError::Record)?.ok_or(SuiteError::Record(TestsRecordError::Row { row: i, what: "a row inside the count" }))?;
-            listed.push((i, row.bench));
-            if !row.bench {
-                roots.push(row.key);
+            with alloc = alloc {
+                listed.push((i, row.bench));
+                if !row.bench {
+                    roots.push(row.key);
+                }
             }
         }
         // A suite of given files: no package and no proc-macro runner, so no body sources.
@@ -175,21 +178,23 @@ impl<'n> Front2Program<'n> {
             };
             rows.push(SuiteRow { path: row.path, test, ignore: row.ignore, should_panic: row.should_panic, entry });
         }
-        let mut nodes: AVec<'a, ItemKey> = AVec::with_capacity_in(program.edges.len() * 2 + 1, alloc);
-        nodes.push(AMBIENT);
-        for &(from, to) in program.edges.iter() {
-            nodes.push(from);
-            nodes.push(to);
-        }
-        for r in rows.iter() {
-            nodes.push(r.test);
-        }
+        let mut nodes = with alloc = alloc {
+            let mut nodes = Covariant::new(CapVec::with_capacity(program.edges.len() * 2 + 1), alloc);
+            nodes.push(AMBIENT);
+            for &(from, to) in program.edges.iter() {
+                nodes.push(from);
+                nodes.push(to);
+            }
+            nodes.extend_from_iter(rows.iter().map(|r| r.test));
+            nodes
+        };
         nodes.sort_unstable();
-        nodes.dedup();
-        let mut codes: AVec<'a, (ItemKey, ContentId)> = AVec::with_capacity_in(program.fns.len(), alloc);
-        for row in program.fns.iter() {
-            codes.push((row.key, code_identity(&program, row)));
-        }
+        dedup_sorted(&mut nodes);
+        let mut codes = with alloc = alloc {
+            let mut codes = Covariant::new(CapVec::with_capacity(program.fns.len()), alloc);
+            codes.extend_from_iter(program.fns.iter().map(|row| (row.key, code_identity(&program, row))));
+            codes
+        };
         codes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(Suite { program, rows, nodes, codes })
     }
@@ -211,14 +216,18 @@ impl<'n, 'r, 'a> Suite<'n, 'r, 'a> {
         let (test, report) = self.roots_of(row)?;
         let edges = &self.program.edges;
         let index = |k: ItemKey| self.nodes.binary_search(&k).ok();
-        let mut seen: AVec<'b, u64> = AVec::with_capacity_in(self.nodes.len().div_ceil(64), alloc);
-        seen.resize(self.nodes.len().div_ceil(64), 0);
-        let mut work: AVec<'b, usize> = AVec::new_in(alloc);
-        let mark = |i: usize, seen: &mut AVec<'b, u64>, work: &mut AVec<'b, usize>| {
+        let mut seen = with alloc = alloc {
+            let words = self.nodes.len().div_ceil(64);
+            let mut seen = Covariant::new(CapVec::with_capacity(words), alloc);
+            seen.resize(words, 0u64);
+            seen
+        };
+        let mut work = Covariant::new(CapVec::new(), alloc);
+        let mark = |i: usize, seen: &mut [u64], work: &mut CapVec<usize>| {
             let (word, bit) = (i / 64, 1u64 << (i % 64));
             if seen[word] & bit == 0 {
                 seen[word] |= bit;
-                work.push(i);
+                with alloc = alloc { work.push(i); }
             }
         };
         for k in [Some(AMBIENT), Some(test), report].into_iter().flatten() {

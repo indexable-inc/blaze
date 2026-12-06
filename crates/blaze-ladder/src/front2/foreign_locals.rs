@@ -226,6 +226,8 @@ fn attr_keeps(attr: &str, kind: AttrKind, edition: Edition, cfg: &mut dyn Cfg, a
     let index = |at: usize| u32::try_from(at).map_err(|_| Refused::CfgForm);
     // The metas to test, as token ranges of `attr`: a `#[cfg(..)]`'s own (inside its
     // brackets), or what a `#[cfg_attr(..)]` leaves under `cfg`.
+    let single;
+    let expanded;
     let metas = match kind {
         AttrKind::Cfg => {
             let is_hash = list.first().is_some_and(|t| matches!(t.kind, TokenKind::Punct { char: '#', .. }));
@@ -234,14 +236,16 @@ fn attr_keeps(attr: &str, kind: AttrKind, edition: Edition, cfg: &mut dyn Cfg, a
             if !(is_hash && is_bracket && tokens.close_of(1) == Some(last)) {
                 return Err(Refused::CfgForm);
             }
-            let mut one = AVec::new_in(alloc);
-            one.push(index(2)?..index(last)?);
-            one
+            single = index(2)?..index(last)?;
+            core::slice::from_ref(&single)
         }
-        AttrKind::CfgAttr => blaze_expand::cfg_attr_metas_with_version(&tokens, cfg_version, alloc, &mut atom).map_err(|e| match e {
-            CfgAttrError::Predicate(p) => predicate(p),
-            CfgAttrError::NotCfgAttr | CfgAttrError::NoPredicate { .. } => Refused::CfgForm,
-        })?,
+        AttrKind::CfgAttr => {
+            expanded = blaze_expand::cfg_attr_metas_with_version(&tokens, cfg_version, alloc, &mut atom).map_err(|e| match e {
+                CfgAttrError::Predicate(p) => predicate(p),
+                CfgAttrError::NotCfgAttr | CfgAttrError::NoPredicate { .. } => Refused::CfgForm,
+            })?;
+            expanded.as_slice()
+        }
         // Only the two kinds above are asked for (`declared`).
         _ => return Err(Refused::CfgForm),
     };

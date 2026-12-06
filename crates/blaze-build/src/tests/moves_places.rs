@@ -8,6 +8,9 @@
 
 use super::*;
 
+const MD: ItemKey = ItemKey(70);
+const INTO_INNER: ItemKey = ItemKey(72);
+
 /// `ref name`.
 fn ref_bind(b: &mut BodyBuf, name: &str) -> PatId {
     b.pat(Pat::Bind { ann: BindAnn { by_ref: Some(Mutbl::Not), mutable: false }, name: Name::of(name), sub: None, ty: None })
@@ -24,9 +27,11 @@ fn tuple_pat(b: &mut BodyBuf, elems: &[PatId]) -> PatId {
 }
 
 fn match_on(b: &mut BodyBuf, scrutinee: ExprId, list: &[(PatId, ExprId)]) -> ExprId {
-    let start = b.arms.len() as u32;
+    let start = b.arms.0.len() as u32;
     for &(pat, body) in list {
-        b.arms.push(Arm { pat, guard: None, body });
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat, guard: None, body });
+        }
     }
     let arms = List { start, len: list.len() as u32 };
     b.e(Expr::Match { scrutinee, arms })
@@ -55,7 +60,9 @@ fn drops_of(
     {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(Alloc::global());
@@ -242,8 +249,10 @@ fn place_scrutinees_through_a_reference_move_nothing() {
         let xy = b.bin(BinOp::Add, x100, y10);
         let sum = b.bin(BinOp::Add, xy, ze);
         let path = b.path("G");
-        let start = b.field_inits.len() as u32;
-        b.field_inits.push(FieldInit { name: Name::of("x"), expr: sum });
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: sum });
+        }
         let k_init = b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
         let k = b.bind("k");
         stmts.push(Stmt::Let { pat: k, ty: None, init: Some(k_init), else_: None });
@@ -302,8 +311,10 @@ fn a_move_out_of_a_place_behind_a_reference_is_refused_by_name() {
 /// `ManuallyDrop { value }` literal expression.
 fn md_lit(b: &mut BodyBuf, value: ExprId) -> ExprId {
     let path = b.path("ManuallyDrop");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("value"), expr: value });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
 }
 
@@ -332,8 +343,6 @@ fn md_lit(b: &mut BodyBuf, value: ExprId) -> ExprId {
 /// field of a temporary not held to its statement's end".
 #[test]
 fn manually_drop_into_inner_and_field_moves_drop_once() {
-    const MD: ItemKey = ItemKey(70);
-    const INTO_INNER: ItemKey = ItemKey(72);
 
     let mut w = TestWorld::new();
     w.func(1, "main", &[], UNIT);
@@ -348,7 +357,9 @@ fn manually_drop_into_inner_and_field_moves_drop_once() {
     // fn into_inner<T>(slot: ManuallyDrop<T>) -> T { slot.value }
     let mut ib = BodyBuf::new();
     let slot = ib.bind("slot");
-    ib.params.push(slot);
+    with alloc = blaze_own::testing::heap().alloc() {
+        ib.params.0.push(slot);
+    }
     let slot_e = ib.local(slot);
     let iroot = ib.field(slot_e, "value");
 
@@ -497,7 +508,6 @@ fn manually_drop_field_move_then_reassign_tracks_field_flags() {
 /// behind a reference (`(&m).value`) is still refused (E0507).
 #[test]
 fn manually_drop_field_scrutinee_and_ref_move_control() {
-    const MD: ItemKey = ItemKey(70);
     let mut w = TestWorld::new();
     w.func(1, "main", &[], UNIT);
     let g = g_world(&mut w);
@@ -539,8 +549,10 @@ fn manually_drop_field_scrutinee_and_ref_move_control() {
     let x10 = b.bin(BinOp::Mul, xe, ten);
     let sum = b.bin(BinOp::Add, x10, ze);
     let g_path = b.path("G");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("x"), expr: sum });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: sum });
+    }
     let k_init = b.e(Expr::Struct { path: g_path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
     let k = b.bind("k");
     let root = b.block(
@@ -612,8 +624,10 @@ fn loop_local_assign_then_partial_move_drops_once_both_inner_and_outer() {
         let kv = b.int(k, None);
         let id = b.bin(BinOp::Add, i10, kv);
         let gp = b.path("G");
-        let start = b.field_inits.len() as u32;
-        b.field_inits.push(FieldInit { name: Name::of("x"), expr: id });
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: id });
+        }
         b.e(Expr::Struct { path: gp, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
     };
     let z0 = b.int(0, None);

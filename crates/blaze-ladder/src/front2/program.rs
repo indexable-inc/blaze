@@ -39,7 +39,9 @@ use super::spell::Spelling;
 use super::types::Why;
 use super::world_items::BodyWorld;
 use crate::front_words::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, string_bytes};
-use blaze_hash::HashMap;
+use blaze_hash::{HashMap, cap::Set};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Covariant, dedup_sorted, format_scratch};
 use blaze_lower::head;
 use std::boxed::Box;
 use std::format;
@@ -643,11 +645,12 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
     tables: &mut HashMap<ItemKey, ObjectTable, M>,
     mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
 ) -> Result<(), Front2Refusal> {
-    let mut refused: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(r.store.work_alloc());
+    let work_alloc = r.store.work_alloc();
+    let mut refused = Covariant::new(Set::new(), work_alloc);
     let mut steps = 0;
     while let Some(&k) = asked.last() {
         steps += 1;
-        if tables.contains_key(&k) || refused.contains_key(&k) {
+        if tables.contains_key(&k) || refused.contains(&k) {
             asked.pop();
             continue;
         }
@@ -657,14 +660,12 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
             }
             let lib = r.keys.library_in(r.names, k).ok_or_else(|| String::from("no library key"))?;
             if let Err(e) = ensure_want(r, super::heads::Want::Head(lib)) {
-                let mut s = blaze_own::String::new_in(r.store.work_alloc());
-                let _ = core::fmt::write(&mut s, format_args!("its head: {e}"));
-                return Err(s.as_str().into());
+                let s = format_scratch(r.store.work_alloc(), format_args!("its head: {e}"));
+                return Err(s.0.as_str().into());
             }
             if let Err(e) = ensure_want(r, super::heads::Want::Members(lib)) {
-                let mut s = blaze_own::String::new_in(r.store.work_alloc());
-                let _ = core::fmt::write(&mut s, format_args!("its members: {e}"));
-                return Err(s.as_str().into());
+                let s = format_scratch(r.store.work_alloc(), format_args!("its members: {e}"));
+                return Err(s.0.as_str().into());
             }
             let head = r.store.maps.traits.get(&lib).ok_or_else(|| String::from("made, but no head filed under its key"))?;
             let supers_written = r.store.maps.supers.get(&lib).ok_or_else(|| String::from("made, but no supertraits filed under its key"))?;
@@ -697,7 +698,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
                 } else {
                     List::EMPTY
                 };
-                if refused.contains_key(&sk) {
+                if refused.contains(&sk) {
                     return Err(err_super(sk, format_args!("has no table")));
                 }
                 if !tables.contains_key(&sk) {
@@ -751,7 +752,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
             }
             Err(why) => {
                 asked.retain(|a| *a != k);
-                refused.insert(k, ());
+                with alloc = work_alloc { refused.insert(k); }
                 let (trait_, why) = (fn_shown(r, k).into_boxed_str(), why.into_boxed_str());
                 match left_out.as_deref_mut() {
                     Some(out) => {
@@ -1010,17 +1011,17 @@ impl<'a, 'n> MakeState<'a, 'n> {
         records: &mut Records<'_, 'n>,
         starts: Starts<'_>,
     ) -> Result<super::reach::Census<'n>, Front2Refusal> {
-        let mut lowered = blaze_own::Vec::with_capacity_in(self.mains.len(), self.alloc);
+        let mut lowered = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
         for m in self.mains.iter() {
-            lowered.push(m.lowered.view());
+            with alloc = self.alloc { lowered.push(m.lowered.view()); }
         }
-        let mut spells = blaze_own::Vec::with_capacity_in(self.mains.len(), self.alloc);
+        let mut spells = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
         for v in lowered.iter() {
-            spells.push(Spelling::of(v).map_err(Front2Refusal::Spell)?);
+            with alloc = self.alloc { spells.push(Spelling::of(v).map_err(Front2Refusal::Spell)?); }
         }
-        let mut scopes = blaze_own::Vec::with_capacity_in(self.mains.len(), self.alloc);
+        let mut scopes = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
         for (m, s) in self.mains.iter().zip(spells.iter()) {
-            scopes.push(m.scope(s));
+            with alloc = self.alloc { scopes.push(m.scope(s)); }
         }
         let mut walk_from = Vec::with_capacity_in(self.mains.len(), Global);
         for ((m, c), scope) in self.mains.iter().zip(self.checked.iter_mut()).zip(scopes.iter()) {
@@ -1096,15 +1097,17 @@ impl<'a, 'n> MakeState<'a, 'n> {
         // A trait's fn called on a concrete type (`?`'s `Try::branch` on a `Result`, a path
         // call `Tr::f(&x)`) is named by the call as the trait's: the back half reads its ABI at
         // the call, then resolves it to the impl's fn the walk reached. Tabled as declared.
-        let mut met: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(self.alloc);
-        met.extend(census.fns.iter().map(|(k, _)| (*k, ())));
+        let mut met = Covariant::new(Set::new(), self.alloc);
+        for &(key, _) in census.fns.iter() {
+            with alloc = self.alloc { met.insert(key); }
+        }
         for m in self.mains.iter() {
-            met.insert(m.owner, ());
+            with alloc = self.alloc { met.insert(m.owner); }
         }
         for c in self.checked.iter().flatten().chain(census.bodies.iter().map(|(_, c)| c)).chain(self.inline_specs.iter().map(|s| &s.checked)) {
             for &item in c.callees.column::<1>() {
                 let of_trait = matches!(records.keys.origin(item), Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) if !records.store.impls.contains_key(container));
-                if of_trait && met.insert(item, ()).is_none() {
+                if of_trait && (with alloc = self.alloc { met.insert(item) }) {
                     self.declared.push((item, super::row_path::row_path_of(records, item)));
                 }
             }
@@ -1112,7 +1115,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
         // If any test of a suite is entered through the report shim, table `Termination::report`
         // as a declared trait fn so whole-program builds can read its signature and ABI.
         if let Some(report_fn) = self.termination_report_fn
-            && met.insert(report_fn, ()).is_none()
+            && (with alloc = self.alloc { met.insert(report_fn) })
         {
             self.declared.push((report_fn, super::row_path::row_path_of(records, report_fn)));
         }
@@ -1130,9 +1133,9 @@ impl<'a, 'n> MakeState<'a, 'n> {
         // body's check needed the row of). Rounds, as a row's fields name more ADTs.
         // In a survey a row that cannot be made is filed in `left_out` and given up on: the
         // builder then refuses each type naming it, by name.
-        let mut given_up: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(self.alloc);
+        let mut given_up = Covariant::new(Set::new(), self.alloc);
         for round in 0.. {
-            let mut missing: blaze_own::Vec<ItemKey, Alloc<'static>> = blaze_own::Vec::new_in(self.alloc);
+            let mut missing = Covariant::new(CapVec::new(), self.alloc);
             let views = core::iter::once(records.store.tys.view())
                 .chain(self.checked.iter().flatten().map(|c| c.types.view()))
                 .chain(census_bodies.iter().map(|(_, c)| c.types.view()))
@@ -1141,25 +1144,25 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 for n in v.nodes() {
                     if let tc::PNode::Adt(k, _) = n
                         && !records.store.adts.contains_key(k)
-                        && !given_up.contains_key(k)
+                        && !given_up.contains(k)
                     {
-                        missing.push(*k);
+                        with alloc = self.alloc { missing.push(*k); }
                     }
                 }
             }
             if let Some(lib) = records.index.lang("panic_location") {
                 let k = super::keys::asked_key(records.names, lib);
-                if !records.store.adts.contains_key(&k) && !given_up.contains_key(&k) {
-                    missing.push(k);
+                if !records.store.adts.contains_key(&k) && !given_up.contains(&k) {
+                    with alloc = self.alloc { missing.push(k); }
                 }
             }
             missing.sort_unstable();
-            missing.dedup();
+            dedup_sorted(&mut missing);
             let Some(&first) = missing.first() else { break };
             if round == super::reach::MOST_FNS {
                 return Err(Front2Refusal::AdtRow { adt: super::item_shown::refused(records, first), why: "rows still missing after the most rounds".into() });
             }
-            for k in missing {
+            for &k in missing.iter() {
                 let why: Option<Box<str>> = match records.keys.library_in(records.names, k) {
                     None => Some("no library key".into()),
                     // A constant a head names (a pattern type's range end, `UsizeNoHighBit`'s
@@ -1190,7 +1193,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
                         let class = format!("ADT row: {cut}").into_boxed_str();
                         self.left.insert(k, (&*class).into());
                         out.push((adt, LeftOut::named(class, Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why })));
-                        given_up.insert(k, ());
+                        with alloc = self.alloc { given_up.insert(k); }
                     }
                     None => return Err(Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why }),
                 }

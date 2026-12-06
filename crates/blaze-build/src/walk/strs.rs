@@ -49,11 +49,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if bytes.contains(&0) {
             return Err(malformed("a C string literal with a nul inside"));
         }
-        let mut with_nul = blaze_own::Vec::new_in(self.alloc);
-        with_nul.extend_from_slice(bytes);
-        with_nul.push(0);
-        let len = with_nul.len() as u128;
-        let data = self.b.data(&with_nul, 0, &[]);
+        let mut with_nul = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            with_nul.0.extend_from_slice(bytes);
+            with_nul.0.push(0);
+        }
+        let len = with_nul.0.len() as u128;
+        let data = self.b.data(&with_nul.0, 0, &[]);
         let p = self.b.data_addr(data);
         let repr = self.expr_repr(e)?;
         let Repr::Agg(_) = repr else {
@@ -83,15 +85,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 Repr::Agg(l) => l,
                 _ => return Err(unsupported(e, "`offset_of!` through a field of a zero-sized or scalar type")),
             };
-            let (first, len) = match self.layouts[l as usize].shape {
+            let (first, len) = match self.layouts.0[l as usize].shape {
                 Shape::Fields { first, len } => (first, len),
                 Shape::Enum { .. } => return Err(unsupported(e, "`offset_of!` through an enum variant (`offset_of_enum`)")),
                 _ => return Err(unsupported(e, "`offset_of!` into an array")),
             };
             let row = (first..first + len)
-                .find(|&i| self.layout_fields[i as usize].0 == name)
+                .find(|&i| self.layout_fields.0[i as usize].0 == name)
                 .ok_or(malformed("an `offset_of!` step naming a field its container lacks"))?;
-            let (_, off, next) = self.layout_fields[row as usize];
+            let (_, off, next) = self.layout_fields.0[row as usize];
             total += u64::from(off);
             repr = next;
         }

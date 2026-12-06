@@ -4,6 +4,8 @@
 
 use super::*;
 
+const READ_METHOD: ItemKey = ItemKey(2);
+
 /// A binding with no annotation.
 fn plain(b: &mut BodyBuf, name: &str) -> PatId {
     b.pat(Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of(name), sub: None, ty: None })
@@ -50,18 +52,22 @@ fn let_struct_and_tuple_patterns_over_a_reference() {
     let s_path = b.path("S");
     let three = u32_lit(&mut b, 3);
     let four = u32_lit(&mut b, 4);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: three });
-    b.field_inits.push(FieldInit { name: Name::of("b"), expr: four });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: three });
+        b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: four });
+    }
     let s_init = b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     stmts.push(let_stmt(s, s_init));
 
     // let S { a, b } = &s;
     let a = plain(&mut b, "a");
     let bb = plain(&mut b, "b");
-    let fstart = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("a"), pat: a });
-    b.field_pats.push(FieldPat { name: Name::of("b"), pat: bb });
+    let fstart = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("a"), pat: a });
+        b.field_pats.0.push(FieldPat { name: Name::of("b"), pat: bb });
+    }
     let sp_path = b.path("S");
     let s_pat = b.pat(Pat::Struct { path: sp_path, fields: List { start: fstart, len: 2 }, rest: false });
     let s_use = b.local(s);
@@ -105,16 +111,20 @@ fn struct_init_s(b: &mut BodyBuf, a_val: u128, b_val: u128) -> ExprId {
     let s_path = b.path("S");
     let a = u32_lit(b, a_val);
     let bv = u32_lit(b, b_val);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: a });
-    b.field_inits.push(FieldInit { name: Name::of("b"), expr: bv });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: a });
+        b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: bv });
+    }
     b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None })
 }
 
 fn struct_pat_s(b: &mut BodyBuf, a_pat: PatId, b_pat: PatId) -> PatId {
-    let fstart = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("a"), pat: a_pat });
-    b.field_pats.push(FieldPat { name: Name::of("b"), pat: b_pat });
+    let fstart = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("a"), pat: a_pat });
+        b.field_pats.0.push(FieldPat { name: Name::of("b"), pat: b_pat });
+    }
     let sp_path = b.path("S");
     b.pat(Pat::Struct { path: sp_path, fields: List { start: fstart, len: 2 }, rest: false })
 }
@@ -152,7 +162,6 @@ fn deref_local(b: &mut BodyBuf, p: PatId) -> ExprId {
 /// Expected: returns 12_121_212 when executed natively.
 #[test]
 fn let_ref_bind_over_reference_param_local_double_ref_and_explicit_ref_pat() {
-    const READ_METHOD: ItemKey = ItemKey(2);
     let mut w = TestWorld::new();
     w.strukt(9, "S", &[("a", U32), ("b", U32)]);
     let s_ty = PNode::Adt(ItemKey(9), List::EMPTY);
@@ -164,7 +173,9 @@ fn let_ref_bind_over_reference_param_local_double_ref_and_explicit_ref_pat() {
     let mut hb = BodyBuf::new();
     hb.edition = Edition::E2021;
     let self_ref = plain(&mut hb, "self_ref");
-    hb.params.push(self_ref);
+    with alloc = blaze_own::testing::heap().alloc() {
+        hb.params.0.push(self_ref);
+    }
     let ha = ref_bind(&mut hb, "a", Mutbl::Not);
     let hb_pat = ref_bind(&mut hb, "b", Mutbl::Not);
     let hpat = struct_pat_s(&mut hb, ha, hb_pat);

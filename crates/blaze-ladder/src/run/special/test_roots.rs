@@ -22,11 +22,10 @@
 use core::fmt;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_typeck::{self as tc, List};
 
 use super::{EntryForm, MakerStart, RootTable, Roots, RootsError};
-use crate::body_ids::DeclaredList;
 use crate::code_records::PanicStrategy;
 use crate::front2::heads::{Store, Want};
 use crate::front2::item_shown::ItemShown;
@@ -115,7 +114,7 @@ pub fn test_roots<'n, 'a, S: NamesSource<'n>>(
     if !matches!(head.header.safety, tc::Safety::Safe) {
         return Err(refused(TestRefusal::Call { test: shown(), what: "is `unsafe`" }));
     }
-    let mut table = RootTable { rows: DeclaredList::new_in(alloc), symbols: Vec::new_in(alloc), name: Vec::new_in(alloc), alloc };
+    let mut table = RootTable::new(alloc);
     let (form, entry) = if returns_value {
         if !has_termination(names, lang_crates) {
             return Err(refused(TestRefusal::Entry { test: shown(), refusal: TestEntryRefusal::NoTermination }));

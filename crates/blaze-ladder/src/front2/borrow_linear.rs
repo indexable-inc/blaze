@@ -36,19 +36,22 @@
 //! **Asked past the gathering.** One the check asks about that has no answer is
 //! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
+use core::fmt::Write as _;
+
 use blaze_flow_lower::linear::{
     Callee, DropWithCandidate, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
     LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
-use super::super::drop_with::{self, CandidateBinding, ImplPattern, MatchedNeed, MultiResolveOutcome};
+use super::super::drop_with::{self, CandidateBinding, ImplPattern, MultiResolveOutcome};
 use super::super::item_shown::ItemShown;
 use super::super::keys::{MemberKind, member_key_of};
 use super::super::reads::{Fact, FactKind};
 use super::{AdtUnmade, Body, BorrowDiagnostic, BorrowFacts, BorrowLangs, BorrowRefused, BorrowVerdict, FactUnread, NamesSource, Origin, Read, Records, Want, Words, checker_of};
+use crate::guarded::{Covariant, dedup_sorted, guard};
 
 /// The `detail` of an ADT's linearity summary read.
 pub const LINEAR_DETAIL: u64 = 18;
@@ -74,17 +77,17 @@ struct Node {
 
 /// The answers the check reads, for one body.
 struct Summaries<'a> {
-    nodes: AVec<'a, Node>,
+    nodes: Covariant<'a, Vec<Node>>,
     /// `(key, node)`, sorted by key.
-    index: AVec<'a, (tc::ItemKey, u32)>,
+    index: Covariant<'a, Vec<(tc::ItemKey, u32)>>,
     /// Per variant, its fields in `fields`.
-    variants: AVec<'a, (u32, u32)>,
+    variants: Covariant<'a, Vec<(u32, u32)>>,
     /// Per field, its type (in the store's table) and what it holds.
-    fields: AVec<'a, (tc::PTy, Holds)>,
-    callees: AVec<'a, (tc::ItemKey, Callee)>,
+    fields: Covariant<'a, Vec<(tc::PTy, Holds)>>,
+    callees: Covariant<'a, Vec<(tc::ItemKey, Callee)>>,
     /// `(shape, start, len)` into `drop_with_patterns`, sorted by `shape`.
-    drop_with_impls: AVec<'a, (tc::Shape, u32, u32)>,
-    drop_with_patterns: AVec<'a, ImplPattern>,
+    drop_with_impls: Covariant<'a, Vec<(tc::Shape, u32, u32)>>,
+    drop_with_patterns: Covariant<'a, Vec<ImplPattern>>,
     consumes: bool,
     linear_params: u64,
     consumes_params: u64,
@@ -93,7 +96,7 @@ struct Summaries<'a> {
 impl Summaries<'_> {
     fn node(&self, k: tc::ItemKey) -> Option<&Node> {
         let i = self.index.binary_search_by_key(&k, |&(x, _)| x).ok()?;
-        self.nodes.get(self.index[i].1 as usize)
+        self.nodes.as_slice().get(self.index[i].1 as usize)
     }
 
     fn variant(&self, k: tc::ItemKey, v: u32) -> Option<(u32, u32)> {
@@ -101,7 +104,7 @@ impl Summaries<'_> {
         if v >= n {
             return None;
         }
-        self.variants.get((start + v) as usize).copied()
+        self.variants.as_slice().get((start + v) as usize).copied()
     }
 
     fn drop_with_for(&self, shape: tc::Shape) -> &[ImplPattern] {
@@ -110,7 +113,7 @@ impl Summaries<'_> {
                 let (_, start, len) = self.drop_with_impls[i];
                 let s = start as usize;
                 let e = s.saturating_add(len as usize);
-                self.drop_with_patterns.get(s..e).unwrap_or(&[])
+                self.drop_with_patterns.as_slice().get(s..e).unwrap_or(&[])
             }
             Err(_) => &[],
         }
@@ -167,23 +170,28 @@ impl<'a> LinearView<'a, '_> {
         work_tys: &mut tc::PortableTys<'a>,
         ty: tc::PTy,
         candidates: &[CandidateBinding],
-        scratch: &mut AVec<'a, tc::drop_with::ScopeBinding>,
+        scratch: &mut Vec<tc::drop_with::ScopeBinding>,
         depth: u32,
     ) -> Option<Result<(), LinearKind>> {
         if depth > 16 {
             return None;
         }
         let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
-        let mut needs: AVec<'a, MatchedNeed> = AVec::new_in(self.alloc);
-        drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs, self.alloc);
-        if !needs.is_empty() {
-            let direct = match drop_with::select_need_for_candidates(
-                needs.as_slice(),
-                candidates,
-                self.store_tys,
-                work_tys.view(),
-                scratch,
-            ) {
+        let mut needs = guard(Vec::new(), self.alloc);
+        with alloc = self.alloc {
+            drop_with::resolve_needs_in(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
+        }
+        if !needs.0.is_empty() {
+            let selected = with alloc = self.alloc {
+                drop_with::select_need_in(
+                    needs.0.as_slice(),
+                    candidates,
+                    self.store_tys,
+                    work_tys.view(),
+                    scratch,
+                )
+            };
+            let direct = match selected {
                 MultiResolveOutcome::Resolved { .. } => Ok(()),
                 MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
                 MultiResolveOutcome::Ambiguous { .. } => Err(LinearKind::DropWithAmbiguous),
@@ -202,11 +210,13 @@ impl<'a> LinearView<'a, '_> {
                 && let Some(n) = self.s.node(adt_k)
                 && (n.adt.holder || n.adt.boxed)
             {
-                let mut elem_args: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+                let mut elem_args = guard(Vec::new(), self.alloc);
                 if let Ok(list) = work_tys.view().list(args) {
-                    elem_args.extend_from_slice(list);
+                    with alloc = self.alloc {
+                        elem_args.0.extend_from_slice(list);
+                    }
                 }
-                for &arg in elem_args.iter() {
+                for &arg in elem_args.0.iter() {
                     if !self.ty_holds_linear(work_tys.view(), arg, 0) {
                         continue;
                     }
@@ -228,10 +238,12 @@ impl<'a> LinearView<'a, '_> {
         let node = work_tys.view().node(ty).ok()?;
         match node {
             tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
-                let mut elems: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
-                elems.extend_from_slice(work_tys.view().list(l).ok()?);
+                let mut elems = guard(Vec::new(), self.alloc);
+                with alloc = self.alloc {
+                    elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
+                }
                 let mut saw_linear = false;
-                for &elem in elems.iter() {
+                for &elem in elems.0.iter() {
                     if !self.ty_holds_linear(work_tys.view(), elem, 0) {
                         continue;
                     }
@@ -259,13 +271,16 @@ impl<'a> LinearView<'a, '_> {
                 if n.adt.holder || n.adt.boxed {
                     return None;
                 }
-                let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
-                subst_args.extend_from_slice(work_tys.view().list(args).ok()?);
+                let mut subst_args = guard(Vec::new(), self.alloc);
+                with alloc = self.alloc {
+                    subst_args.0.extend_from_slice(work_tys.view().list(args).ok()?);
+                }
                 // A directly `#[blaze::linear]` ADT with no `DropWith` impl is genuinely linear,
                 // EXCEPT when it is a parametric wrapper whose instantiated type arguments hold
                 // linear `DropWith` elements and all owned linear fields satisfy `DropWith`.
                 if n.adt.mark == Mark::Linear {
                     let has_linear_arg = subst_args
+                        .0
                         .iter()
                         .any(|&a| self.ty_holds_linear(work_tys.view(), a, 0));
                     if !has_linear_arg {
@@ -285,7 +300,7 @@ impl<'a> LinearView<'a, '_> {
                             None,
                             self.store_tys,
                             raw_fty,
-                            subst_args.as_slice(),
+                            subst_args.0.as_slice(),
                             work_tys,
                             self.alloc,
                             0,
@@ -318,7 +333,7 @@ impl LinearFacts for LinearView<'_, '_> {
         if field >= n {
             return None;
         }
-        self.s.fields.get((start + field) as usize).map(|&(_, h)| h)
+        self.s.fields.as_slice().get((start + field) as usize).map(|&(_, h)| h)
     }
 
     fn field_count(&self, adt: tc::ItemKey, variant: u32) -> Option<u32> {
@@ -359,26 +374,37 @@ impl LinearFacts for LinearView<'_, '_> {
         }
         let mut work_tys = tc::PortableTys::new_in(self.alloc);
         let root_ty = drop_with::copy_ty_into_portable(None, tys, self_ty, &[], &mut work_tys, self.alloc, 0)?;
-        let mut work_cands: AVec<'_, CandidateBinding> = AVec::with_capacity_in(candidates.len(), self.alloc);
+        let mut work_cands = with alloc = self.alloc {
+            guard(Vec::with_capacity(candidates.len()), alloc)
+        };
         for c in candidates {
             if let Some(bt) = drop_with::copy_ty_into_portable(None, tys, c.base_ty, &[], &mut work_tys, self.alloc, 0) {
-                work_cands.push(CandidateBinding {
-                    local: c.local,
-                    base_ty: bt,
-                    form: c.form,
-                    initialized: c.initialized,
-                    borrow: c.borrow,
-                });
+                with alloc = self.alloc {
+                    work_cands.0.push(CandidateBinding {
+                        local: c.local,
+                        base_ty: bt,
+                        form: c.form,
+                        initialized: c.initialized,
+                        borrow: c.borrow,
+                    });
+                }
             }
         }
-        let mut scratch = AVec::new_in(self.alloc);
-        self.resolve_ty_in_work(&mut work_tys, root_ty, work_cands.as_slice(), &mut scratch, 0)
+        let mut scratch = guard(Vec::new(), self.alloc);
+        self.resolve_ty_in_work(&mut work_tys, root_ty, work_cands.0.as_slice(), &mut scratch.0, 0)
     }
 }
 
 /// The ADT keys `t` names in owned positions (`through`: behind references and pointers too),
 /// pushed onto `out` once each.
-fn adts_in(tys: tc::PTys<'_>, t: tc::PTy, through: bool, stack: &mut AVec<'_, tc::PTy>, out: &mut AVec<'_, tc::ItemKey>, steps: &mut usize) -> Result<(), ()> {
+fn adts_in(
+    tys: tc::PTys<'_>,
+    t: tc::PTy,
+    through: bool,
+    stack: &mut Vec<tc::PTy>,
+    out: &mut Vec<tc::ItemKey>,
+    steps: &mut usize,
+) -> Result<(), ()> using alloc: Alloc<'_> {
     stack.clear();
     stack.push(t);
     while let Some(t) = stack.pop() {
@@ -466,27 +492,26 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     done: &tc::Checked<'_>,
     langs: BorrowLangs,
     reads: &mut AVec<'a, Read>,
-    alloc: Alloc<'a>,
-) -> Result<Option<Gather<'a>>, FactUnread> {
+) -> Result<Option<Gather<'a>>, FactUnread> using alloc: Alloc<'a> {
     let owner_head = r.store.fns.get(&body.owner);
     let owner_consumes = owner_head.is_some_and(|f| f.qualifiers.consumes());
     let owner_linear_params = owner_head.map_or(0, |f| f.linear_type_params);
     let owner_consumes_params = owner_head.map_or(0, |f| f.consumes_params);
     let mut g = Gather {
         s: Summaries {
-            nodes: AVec::new_in(alloc),
-            index: AVec::new_in(alloc),
-            variants: AVec::new_in(alloc),
-            fields: AVec::new_in(alloc),
-            callees: AVec::new_in(alloc),
-            drop_with_impls: AVec::new_in(alloc),
-            drop_with_patterns: AVec::new_in(alloc),
+            nodes: Covariant::new(Vec::new(), alloc),
+            index: Covariant::new(Vec::new(), alloc),
+            variants: Covariant::new(Vec::new(), alloc),
+            fields: Covariant::new(Vec::new(), alloc),
+            callees: Covariant::new(Vec::new(), alloc),
+            drop_with_impls: Covariant::new(Vec::new(), alloc),
+            drop_with_patterns: Covariant::new(Vec::new(), alloc),
             consumes: owner_consumes,
             linear_params: owner_linear_params,
             consumes_params: owner_consumes_params,
         },
-        keys: AVec::new_in(alloc),
-        stack: AVec::new_in(alloc),
+        keys: Covariant::new(Vec::new(), alloc),
+        stack: Covariant::new(Vec::new(), alloc),
         steps: 0,
         cursor: 0,
         any_mark: owner_linear_params != 0,
@@ -495,12 +520,12 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         owner: body.owner,
     };
     // Each distinct type once: the walk's step bound counts types, not their uses.
-    let mut seen: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    seen.extend(done.expr_ty.iter().chain(done.pat_ty.iter()).copied());
-    seen.sort_unstable();
-    seen.dedup();
+    let mut seen = guard(Vec::new(), alloc);
+    seen.0.extend_from_iter(done.expr_ty.iter().chain(done.pat_ty.iter()).copied());
+    seen.0.sort_unstable();
+    dedup_sorted(&mut seen.0);
     let tys = done.types.view();
-    for &t in seen.iter() {
+    for &t in seen.0.iter() {
         g.reach(tys, t)?;
     }
     g.make(r, langs)?;
@@ -519,7 +544,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     // behind a reference is not), it refuses nothing (it costs its making and its read row).
     g.soft_from = g.keys.len();
     let mut within = true;
-    for &t in seen.iter() {
+    for &t in seen.0.iter() {
         if g.reach_through(tys, t).is_err() {
             within = false;
             break;
@@ -538,13 +563,13 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     // Gather `DropWith<C>` impl patterns for every reached ADT and 2-tuple so `check_linear` can
     // resolve contextual teardown via `blaze_typeck::rules::drop_with::resolve_drop_with_context`.
     if let Some(dw_tr) = langs.drop_with {
-        let mut shapes: AVec<'a, tc::Shape> = AVec::with_capacity_in(g.s.nodes.len() + 4, alloc);
+        let mut shapes = Covariant::new(Vec::with_capacity(g.s.nodes.len() + 4), alloc);
         for n in g.s.nodes.iter() {
             shapes.push(tc::Shape::Adt(n.key));
         }
         shapes.push(tc::Shape::Tuple(2));
         shapes.push(tc::Shape::Array);
-        for &t in seen.iter() {
+        for &t in seen.0.iter() {
             if let Ok(tc::PNode::Tuple(l)) = tys.node(t)
                 && let Ok(sl) = tys.list(l)
                 && let Ok(arity) = u32::try_from(sl.len())
@@ -553,7 +578,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
             }
         }
         shapes.sort_unstable();
-        shapes.dedup();
+        dedup_sorted(&mut shapes);
         for &shape in shapes.iter() {
             if let Some(impl_keys) = super::answer_impls(r, dw_tr, shape) {
                 let start = g.s.drop_with_patterns.len() as u32;
@@ -585,7 +610,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     }
     file_reads(&g.s, reads);
     let some_variant = r.index.lang("Some").map(checker_of);
-    let mut desugar_containers: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+    let mut desugar_containers = Covariant::new(Vec::new(), alloc);
     for lang in [
         "Try",
         "From",
@@ -619,7 +644,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         if g.s.callees.iter().any(|&(x, _)| x == k) {
             continue;
         }
-        let c = callee_kind(r, langs, some_variant, &desugar_containers, k, alloc)?;
+        let c = callee_kind(r, langs, some_variant, desugar_containers.as_slice(), k, alloc)?;
         if c != Callee::Plain {
             g.s.callees.push((k, c));
         }
@@ -634,8 +659,8 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
 struct Gather<'a> {
     s: Summaries<'a>,
     /// Every ADT reached, in order; `keys[i]` is `s.nodes[i]` once made.
-    keys: AVec<'a, tc::ItemKey>,
-    stack: AVec<'a, tc::PTy>,
+    keys: Covariant<'a, Vec<tc::ItemKey>>,
+    stack: Covariant<'a, Vec<tc::PTy>>,
     steps: usize,
     /// The first key not yet made.
     cursor: usize,
@@ -651,7 +676,7 @@ struct Gather<'a> {
 
 impl<'a> Gather<'a> {
     /// The ADTs in owned positions of `t` (a type of `tys`) reached.
-    fn reach(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), FactUnread> {
+    fn reach(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), FactUnread> using alloc: Alloc<'_> {
         let owner = self.owner;
         adts_in(tys, t, false, &mut self.stack, &mut self.keys, &mut self.steps)
             .map_err(|()| FactUnread::Bound { item: owner, what: "the linearity check's walk of the body's types", most: MOST_STEPS as u32 })
@@ -659,7 +684,7 @@ impl<'a> Gather<'a> {
 
     /// The ADTs anywhere in `t`, behind references and pointers too, reached. `Err`: the walk's
     /// bound (the ADTs it did not reach have no answer).
-    fn reach_through(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), ()> {
+    fn reach_through(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), ()> using alloc: Alloc<'_> {
         adts_in(tys, t, true, &mut self.stack, &mut self.keys, &mut self.steps)
     }
 
@@ -667,8 +692,12 @@ impl<'a> Gather<'a> {
     /// owned one whose head cannot be made is a node with no answer, the first one kept in
     /// `unmade`; one past `soft_from` is a node with no answer and nothing more, and past the
     /// bounds the rest are not made (no answer either).
-    fn make<'n, S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, langs: BorrowLangs) -> Result<(), FactUnread> {
-        while let Some(&key) = self.keys.get(self.cursor) {
+    fn make<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: BorrowLangs,
+    ) -> Result<(), FactUnread> using alloc: Alloc<'_> {
+        while let Some(&key) = self.keys.as_slice().get(self.cursor) {
             let soft = self.cursor >= self.soft_from;
             self.cursor += 1;
             if self.keys.len() > MOST_ADTS {
@@ -748,7 +777,7 @@ impl<'a> Gather<'a> {
     /// holding nothing, and each round adds what its fields hold under the last round's
     /// summaries (a node solved before holds the same: its fields reach only nodes made with
     /// it). `tys`: the store's table, where the fields' types are.
-    fn solve(&mut self, tys: tc::PTys<'_>) -> Result<(), FactUnread> {
+    fn solve(&mut self, tys: tc::PTys<'_>) -> Result<(), FactUnread> using alloc: Alloc<'_> {
         let s = &mut self.s;
         s.index.clear();
         for (i, n) in s.nodes.iter().enumerate() {
@@ -838,8 +867,8 @@ fn held_word(fixed: u8) -> &'static str {
 fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), r: &Records<'_, 'n, S>, s: &Summaries<'_>, alloc: Alloc<'a>) -> core::fmt::Result {
     writeln!(w, "linear marks of the types the body reaches ({} ADTs):", s.nodes.len())?;
     let tys = r.store.tys.view();
-    let mut stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    let mut keys: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+    let mut stack = guard(Vec::new(), alloc);
+    let mut keys = guard(Vec::new(), alloc);
     for n in s.nodes.iter() {
         let Some((vs, vn)) = n.variants else {
             writeln!(w, "  unread {}", ItemShown::of_in(r.names, &*r.keys, &*r.store, n.key))?;
@@ -872,10 +901,13 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
                 if h.args != 0 {
                     write!(w, " args {:#x}", h.args)?;
                 }
-                keys.clear();
+                keys.0.clear();
                 let mut steps = 0usize;
-                if adts_in(tys, t, false, &mut stack, &mut keys, &mut steps).is_ok()
-                    && let Some(&k) = keys.iter().find(|&&k| s.node(k).is_some_and(|m| m.adt.mark != Mark::None || m.adt.holds.fixed != 0))
+                let reached = with alloc = alloc {
+                    adts_in(tys, t, false, &mut stack.0, &mut keys.0, &mut steps)
+                };
+                if reached.is_ok()
+                    && let Some(&k) = keys.0.iter().find(|&&k| s.node(k).is_some_and(|m| m.adt.mark != Mark::None || m.adt.holds.fixed != 0))
                 {
                     write!(w, " ({})", ItemShown::of_in(r.names, &*r.keys, &*r.store, k))?;
                 }
@@ -933,7 +965,12 @@ fn unmarked() -> LinearAdt {
 /// Bitmask of generic parameter indices (`0..64`) appearing in owned or `&mut`/`*mut` positions
 /// within `ty` (stopping at shared references `&T` / `*const T`, `PhantomData`, `ManuallyDrop`,
 /// and `fn` pointers). Bounded by [`MOST_STEPS`] (rule 18).
-fn owned_or_mut_params(tys: tc::PTys<'_>, langs: BorrowLangs, ty: tc::PTy, stack: &mut AVec<'_, tc::PTy>) -> u64 {
+fn owned_or_mut_params(
+    tys: tc::PTys<'_>,
+    langs: BorrowLangs,
+    ty: tc::PTy,
+    stack: &mut Vec<tc::PTy>,
+) -> u64 using alloc: Alloc<'_> {
     stack.clear();
     stack.push(ty);
     let mut mask = 0u64;
@@ -1063,13 +1100,15 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
         return Ok(Callee::Plain);
     }
     let tys = r.store.tys.view();
-    let mut stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+    let mut stack = guard(Vec::new(), alloc);
     let mut used_in_input = 0u64;
     for (inp_idx, &inp_ty) in f.inputs.iter().enumerate() {
         if inp_idx < 64 && (f.consumes_params & (1u64 << inp_idx)) != 0 {
             continue;
         }
-        used_in_input |= owned_or_mut_params(tys, langs, inp_ty, &mut stack);
+        used_in_input |= with alloc = alloc {
+            owned_or_mut_params(tys, langs, inp_ty, &mut stack.0)
+        };
     }
     let unmarked = used_in_input & !f.linear_type_params;
     if unmarked != 0 {
@@ -1149,7 +1188,10 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     if !facts.unknown().is_empty() || facts.unread().is_some() {
         return;
     }
-    let s = match summaries(r, body, done, langs, reads, alloc) {
+    let gathered = with alloc = alloc {
+        summaries(r, body, done, langs, reads)
+    };
+    let s = match gathered {
         Ok(Some(g)) => g.s,
         Ok(None) => return,
         Err(why) => {
@@ -1197,7 +1239,6 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         // (`summaries` refuses an owned one before the check), named by its path and where it
         // was met.
         Err(NotChecked::Fact { adt, at }) => {
-            use core::fmt::Write;
             let mut path = Words::EMPTY;
             let _ = write!(path, "{}", ItemShown::of_in(r.names, &*r.keys, &*r.store, adt));
             Some(BorrowRefused::LinearUngathered { adt, path, at })

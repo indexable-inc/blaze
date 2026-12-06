@@ -9,7 +9,10 @@
 //! row is its terminator; a loan is one borrow statement's borrow; an origin is a set of loans.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith};
+
+use crate::guarded::Owned;
 use core::alloc::Allocator;
 use core::fmt;
 
@@ -643,50 +646,70 @@ pub struct BadRow {
 
 /// One body: every table flat, every id an index into one of them, every row fixed-width.
 pub struct Body<A: Allocator> {
-    pub(crate) locals: Vec<LocalWords, A>,
-    /// Each local's own place (depth 0).
-    pub(crate) local_places: Vec<u32, A>,
-    pub(crate) places: Vec<PlaceWords, A>,
-    pub(crate) consts: Vec<ConstWords, A>,
-    /// The bytes of the string and byte-string constants.
-    pub(crate) data: Vec<u8, A>,
-    pub(crate) callees: Vec<CalleeWords, A>,
-    pub(crate) stmts: Vec<StmtWords, A>,
-    pub(crate) spans: Vec<Span, A>,
-    pub(crate) stmt_block: Vec<u32, A>,
-    pub(crate) blocks: Vec<BlockWords, A>,
-    pub(crate) operands: Vec<OperandWords, A>,
-    pub(crate) cases: Vec<CaseWords, A>,
-    pub(crate) loans: Vec<LoanWords, A>,
-    /// In statement order.
-    pub(crate) subsets: Vec<SubsetWords, A>,
-    /// One byte per origin: 1 for a placeholder (a lifetime of the signature), else 0.
-    pub(crate) placeholder: Vec<u8, A>,
-    /// `(local, origin)`: the local's type mentions the origin. Sorted, each once.
-    pub(crate) local_origins: Vec<PairWords, A>,
-    /// Known `from: into` between placeholders (the signature's bounds).
-    pub(crate) known: Vec<PairWords, A>,
+    pub(crate) columns: Owned<BodyColumns, A>,
     /// The record's type count: the overlay's first type is `PTy(ty_base)`. [`NONE`] when the
     /// body has no overlay, every handle then the record's.
     pub(crate) ty_base: u32,
     /// The record's list-entry count: the overlay's first list entry is at `list_base`.
     /// [`NONE`] with `ty_base`.
     pub(crate) list_base: u32,
-    /// The overlay: types the record's table lacks, each made once, children before parents.
-    pub(crate) tys: Vec<TyWords, A>,
-    /// The overlay's list entries (type handles), the lists its types name.
-    pub(crate) ty_lists: Vec<u32, A>,
-    /// Inline assembly block descriptors, indexed by `StmtKind::InlineAsm::asm`.
-    pub(crate) asms: Vec<AsmWords, A>,
-    /// Template pieces of all `asm!` blocks in the body.
-    pub(crate) asm_pieces: Vec<AsmPieceWords, A>,
-    /// Operand descriptors of all `asm!` blocks in the body.
-    pub(crate) asm_ops: Vec<AsmOpWords, A>,
     /// The record table this body's type handles index, as [`crate::kept::TableId::of`]
     /// names it: set by [`crate::BodyBuilder::new_with_types_in`], `None` for a body built
     /// or parsed without one. Not part of the body record's bytes (record.rs): the kept
     /// record (kept.rs) writes it beside the table, and refuses a body against another.
     pub(crate) table: Option<crate::kept::TableId>,
+}
+
+#[blaze::linear]
+pub(crate) struct BodyColumns {
+    pub(crate) locals: Vec<LocalWords>,
+    /// Each local's own place (depth 0).
+    pub(crate) local_places: Vec<u32>,
+    pub(crate) places: Vec<PlaceWords>,
+    pub(crate) consts: Vec<ConstWords>,
+    /// The bytes of the string and byte-string constants.
+    pub(crate) data: Vec<u8>,
+    pub(crate) callees: Vec<CalleeWords>,
+    pub(crate) stmts: Vec<StmtWords>,
+    pub(crate) spans: Vec<Span>,
+    pub(crate) stmt_block: Vec<u32>,
+    pub(crate) blocks: Vec<BlockWords>,
+    pub(crate) operands: Vec<OperandWords>,
+    pub(crate) cases: Vec<CaseWords>,
+    pub(crate) loans: Vec<LoanWords>,
+    /// In statement order.
+    pub(crate) subsets: Vec<SubsetWords>,
+    /// One byte per origin: 1 for a placeholder (a lifetime of the signature), else 0.
+    pub(crate) placeholder: Vec<u8>,
+    /// `(local, origin)`: the local's type mentions the origin. Sorted, each once.
+    pub(crate) local_origins: Vec<PairWords>,
+    /// Known `from: into` between placeholders (the signature's bounds).
+    pub(crate) known: Vec<PairWords>,
+    /// The overlay: types the record's table lacks, each made once, children before parents.
+    pub(crate) tys: Vec<TyWords>,
+    /// The overlay's list entries (type handles), the lists its types name.
+    pub(crate) ty_lists: Vec<u32>,
+    /// Inline assembly block descriptors, indexed by `StmtKind::InlineAsm::asm`.
+    pub(crate) asms: Vec<AsmWords>,
+    /// Template pieces of all `asm!` blocks in the body.
+    pub(crate) asm_pieces: Vec<AsmPieceWords>,
+    /// Operand descriptors of all `asm!` blocks in the body.
+    pub(crate) asm_ops: Vec<AsmOpWords>,
+}
+
+impl DropWith<Alloc<'_>> for BodyColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self {
+            locals, local_places, places, consts, data, callees, stmts, spans,
+            stmt_block, blocks, operands, cases, loans, subsets, placeholder,
+            local_origins, known, tys, ty_lists, asms, asm_pieces, asm_ops,
+        } = self;
+        (
+            ((((locals, local_places), places), ((consts, data), callees)), (((stmts, spans), stmt_block), (blocks, operands))),
+            ((((cases, loans), subsets), ((placeholder, local_origins), known)), (((tys, ty_lists), asms), (asm_pieces, asm_ops))),
+        ).drop_with(alloc);
+    }
 }
 
 impl<A: Allocator> Body<A> {
@@ -698,31 +721,32 @@ impl<A: Allocator> Body<A> {
 
     /// The body's reader.
     pub fn view(&self) -> BodyRef<'_> {
+        let columns = &*self.columns;
         BodyRef {
-            locals: &self.locals,
-            local_places: &self.local_places,
-            places: &self.places,
-            consts: &self.consts,
-            data: &self.data,
-            callees: &self.callees,
-            stmts: &self.stmts,
-            spans: &self.spans,
-            stmt_block: &self.stmt_block,
-            blocks: &self.blocks,
-            operands: &self.operands,
-            cases: &self.cases,
-            loans: &self.loans,
-            subsets: &self.subsets,
-            placeholder: &self.placeholder,
-            local_origins: &self.local_origins,
-            known: &self.known,
+            locals: &columns.locals,
+            local_places: &columns.local_places,
+            places: &columns.places,
+            consts: &columns.consts,
+            data: &columns.data,
+            callees: &columns.callees,
+            stmts: &columns.stmts,
+            spans: &columns.spans,
+            stmt_block: &columns.stmt_block,
+            blocks: &columns.blocks,
+            operands: &columns.operands,
+            cases: &columns.cases,
+            loans: &columns.loans,
+            subsets: &columns.subsets,
+            placeholder: &columns.placeholder,
+            local_origins: &columns.local_origins,
+            known: &columns.known,
             ty_base: self.ty_base,
             list_base: self.list_base,
-            tys: &self.tys,
-            ty_lists: &self.ty_lists,
-            asms: &self.asms,
-            asm_pieces: &self.asm_pieces,
-            asm_ops: &self.asm_ops,
+            tys: &columns.tys,
+            ty_lists: &columns.ty_lists,
+            asms: &columns.asms,
+            asm_pieces: &columns.asm_pieces,
+            asm_ops: &columns.asm_ops,
         }
     }
 }

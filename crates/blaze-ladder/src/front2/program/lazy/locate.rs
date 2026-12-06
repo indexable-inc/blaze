@@ -176,10 +176,10 @@ fn build_lang_member_index<'n, C: MemberCatalog<'n>>(
     krate: usize,
     alloc: Alloc<'n>,
 ) -> MemberIndex<'n> {
-    let mut containers: AVec<'n, (LibKey, ItemKind)> = AVec::new_in(alloc);
+    let mut containers = Covariant::new(CapVec::new(), alloc);
     catalog.catalog_each_lang(krate, &mut |_name, lib| match catalog.catalog_kind_of_item(lib) {
-        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => containers.push((lib, kind)),
-        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => containers.push((lib, ItemKind::Struct)),
+        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => with alloc = alloc { containers.push((lib, kind)) },
+        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => with alloc = alloc { containers.push((lib, ItemKind::Struct)) },
         _ => {}
     });
     let mut rows = Map::new_in(alloc);
@@ -196,10 +196,10 @@ fn build_crate_member_index<'n, C: MemberCatalog<'n>>(
     krate: usize,
     alloc: Alloc<'n>,
 ) -> Option<MemberIndex<'n>> {
-    let mut containers: AVec<'n, (LibKey, ItemKind)> = AVec::new_in(alloc);
+    let mut containers = Covariant::new(CapVec::new(), alloc);
     let listed = catalog.catalog_each_item_kind(krate, &mut |lib, kind, is_ctor| match kind {
-        ItemKind::Trait | ItemKind::Impl => containers.push((lib, kind)),
-        ItemKind::Struct if is_ctor => containers.push((lib, ItemKind::Struct)),
+        ItemKind::Trait | ItemKind::Impl => with alloc = alloc { containers.push((lib, kind)) },
+        ItemKind::Struct if is_ctor => with alloc = alloc { containers.push((lib, ItemKind::Struct)) },
         _ => {}
     });
     if !listed {
@@ -219,10 +219,10 @@ fn build_shared_lang_member_index<'n, C: MemberCatalog<'n>>(
     scratch: Alloc<'n>,
     shared: blaze_own::SharedAlloc<'static>,
 ) -> super::shared::SharedMemberIndex {
-    let mut containers: AVec<'n, (LibKey, ItemKind)> = AVec::new_in(scratch);
+    let mut containers = Covariant::new(CapVec::new(), scratch);
     catalog.catalog_each_lang(krate, &mut |_name, lib| match catalog.catalog_kind_of_item(lib) {
-        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => containers.push((lib, kind)),
-        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => containers.push((lib, ItemKind::Struct)),
+        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => with alloc = scratch { containers.push((lib, kind)) },
+        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => with alloc = scratch { containers.push((lib, ItemKind::Struct)) },
         _ => {}
     });
     let mut ix = super::shared::SharedMemberIndex::new_in(u32::try_from(containers.len()).unwrap_or(u32::MAX), shared);
@@ -258,10 +258,10 @@ fn build_shared_crate_member_index<'n, C: MemberCatalog<'n>>(
     scratch: Alloc<'n>,
     shared: blaze_own::SharedAlloc<'static>,
 ) -> Option<super::shared::SharedMemberIndex> {
-    let mut containers: AVec<'n, (LibKey, ItemKind)> = AVec::new_in(scratch);
+    let mut containers = Covariant::new(CapVec::new(), scratch);
     let listed = catalog.catalog_each_item_kind(krate, &mut |lib, kind, is_ctor| match kind {
-        ItemKind::Trait | ItemKind::Impl => containers.push((lib, kind)),
-        ItemKind::Struct if is_ctor => containers.push((lib, ItemKind::Struct)),
+        ItemKind::Trait | ItemKind::Impl => with alloc = scratch { containers.push((lib, kind)) },
+        ItemKind::Struct if is_ctor => with alloc = scratch { containers.push((lib, ItemKind::Struct)) },
         _ => {}
     });
     if !listed {
@@ -591,8 +591,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Err(LazyRefusal::Unanswered { question: "crate_key, edition_of, cfg_atoms", item: self.crate_shown(krate) });
         };
         // The crate's fns, consts and statics whose body holds items, free and members, in key order.
-        let mut tops: AVec<'n, Searched<'n>> = AVec::new_in(alloc);
-        let mut containers: AVec<'n, LibKey> = AVec::new_in(alloc);
+        let mut tops = Covariant::new(CapVec::new(), alloc);
+        let mut containers = Covariant::new(CapVec::new(), alloc);
         let mut unread = 0u32;
         let listed = names.each_item(krate, &mut |lib, _module| match names.kind_of_item(lib) {
             Some(ItemKind::Function | ItemKind::Const | ItemKind::Static) => {
@@ -605,18 +605,18 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     )
                 ) {
                     match names.text_of(lib) {
-                        Some(it) => tops.push(Searched { lib, member: None, text: it.text, name: it.name.unwrap_or("_") }),
+                        Some(it) => with alloc = alloc { tops.push(Searched { lib, member: None, text: it.text, name: it.name.unwrap_or("_") }) },
                         None => unread += 1,
                     }
                 }
             }
-            Some(ItemKind::Trait | ItemKind::Impl) => containers.push(lib),
+            Some(ItemKind::Trait | ItemKind::Impl) => with alloc = alloc { containers.push(lib) },
             _ => {}
         });
         if !listed {
             return Err(LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) });
         }
-        let mut matching_names: AVec<'n, (ItemKind, &'n str)> = AVec::new_in(alloc);
+        let mut matching_names = Covariant::new(CapVec::new(), alloc);
         for &container in containers.iter() {
             matching_names.clear();
             names.each_member_matching(
@@ -632,7 +632,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     if m.body_holds_items
                         && let Some(name) = m.name
                     {
-                        matching_names.push((m.kind, name));
+                        with alloc = alloc { matching_names.push((m.kind, name)); }
                     }
                 },
             );
@@ -660,7 +660,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     {
                         let mk = member_key_of(checker_of(container), mkind, name);
                         names.read_member_body(m.key, m.written_by);
-                        tops.push(Searched { lib: m.key, member: Some((container, mk, mkind)), text: m.text, name });
+                        with alloc = alloc { tops.push(Searched { lib: m.key, member: Some((container, mk, mkind)), text: m.text, name }); }
                     }
                 },
             );

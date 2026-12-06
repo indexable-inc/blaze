@@ -21,6 +21,8 @@ use std::vec::Vec as StdVec;
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
 use blaze_typeck::{Abi as TAbi, BinOp, Expr, ExprId, FnPtrHeader, ItemKey, LangItem, Mutbl, PNode, PortableTys, Safety, UnOp};
+#[cfg(target_arch = "aarch64")]
+use blaze_typeck::{InferCtx, List, Needs, Outcome};
 
 use super::super::{Tables, run_native_vt};
 use super::{World, build, dyn_ty, ground_of, world};
@@ -133,7 +135,6 @@ fn a_rust_call_method_of_an_object_takes_its_tuple_spread() {
 #[test]
 #[cfg(target_arch = "aarch64")]
 fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
-    use blaze_typeck::{InferCtx, List, Needs, Outcome};
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut w = world();

@@ -33,6 +33,7 @@ mod closure;
 mod control;
 mod coroutine;
 mod expr;
+pub(crate) mod guarded;
 pub mod hlir;
 mod pat;
 mod scope;
@@ -45,10 +46,12 @@ use core::cell::Cell;
 
 use blaze_body::{Block, BlockKind, Body, BodyBuilder, BuildError, FmtTemplateRow, Local, LocalDecl, LocalKind, Loan, NONE, Place, Proj, Span, StmtKind};
 use blaze_flow_lower::{
-    AdtCopyArgs, ClosureCopy, ClosureDrop, CopyWalk, CopyWalkError, DropWalk, DropWalkError, Facts, index_rows,
+    AdtCopyArgs, ClosureCopy, ClosureDrop, CopyWalk, CopyWalkError, DropWalk, DropWalkError, Facts,
     pty_is_copy, pty_needs_drop,
 };
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, Vec};
+
+use guarded::Scratch;
 use blaze_typeck::env_fields::EnvField;
 use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, Expr, ExprId, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, Pat, PatId, Range,
@@ -279,15 +282,20 @@ pub fn lower<A: Allocator + Copy, F: BodyFacts>(
     facts: &F,
     alloc: A,
 ) -> Result<Body<A>, LowerError> {
-    if body.coroutine.is_some()
-        && !matches!(body.exprs.get(body.root.ix()), Some(Expr::AsyncBlock { .. }))
-    {
-        return Err(LowerError { construct: Construct::Coroutine, at: At::Body, range: range_of(body, body.root) });
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        if body.coroutine.is_some()
+            && !matches!(body.exprs.get(body.root.ix()), Some(Expr::AsyncBlock { .. }))
+        {
+            return Err(LowerError { construct: Construct::Coroutine, at: At::Body, range: range_of(body, body.root) });
+        }
+        let mut l = Lower::new(body, ck, facts, backing);
+        l.fn_frame()?;
+        let root = body.root;
+        l.finish(root)
     }
-    let mut l = Lower::new(body, ck, facts, alloc);
-    l.fn_frame()?;
-    let root = body.root;
-    l.finish(root)
 }
 
 /// Why a checked body was not kept (run.md R4): its lowering refused a construct, or the kept
@@ -324,8 +332,26 @@ fn pat_range_of(body: &BodyView<'_>, p: PatId) -> Range {
     body.pat_ranges.get(p.ix()).copied().unwrap_or(Range { start: 0, end: 0 })
 }
 
+/// Builds the first-match row index for a checked column.
+fn index_rows<'a, T: Copy>(col: &[T], len: usize, ix: impl Fn(T) -> usize) -> Scratch<'a, u32>
+using alloc: Alloc<'a>
+{
+    if col.is_empty() {
+        return Scratch::new();
+    }
+    let mut table = Scratch::from_elem(u32::MAX, len);
+    for (i, &key) in col.iter().enumerate() {
+        if let Some(slot) = table.get_mut(ix(key))
+            && *slot == u32::MAX
+        {
+            *slot = i as u32;
+        }
+    }
+    table
+}
+
 /// The lowering's state over one body.
-pub(crate) struct Lower<'b, 'v, 'c, F, A: Allocator + Copy> {
+pub(crate) struct Lower<'a, 'b, 'v, 'c, F, A: Allocator + Copy> {
     pub(crate) body: &'b BodyView<'v>,
     pub(crate) ck: &'b Checked<'c>,
     pub(crate) tys: PTys<'b>,
@@ -337,35 +363,35 @@ pub(crate) struct Lower<'b, 'v, 'c, F, A: Allocator + Copy> {
     pub(crate) ret_ty: PTy,
     /// Each binding pattern's place (indexed by `PatId`, `Place(NONE)` until bound):
     /// its local's, or a closure's upvar place.
-    pub(crate) pat_place: Vec<Place, A>,
+    pub(crate) pat_place: Scratch<'a, Place>,
     /// Dense O(1) first-match lookup tables into `ck` columns (`u32::MAX` = absent).
-    expr_def_row: Vec<u32, A>,
-    pat_def_row: Vec<u32, A>,
-    callee_row: Vec<u32, A>,
-    field_row: Vec<u32, A>,
+    expr_def_row: Scratch<'a, u32>,
+    pat_def_row: Scratch<'a, u32>,
+    callee_row: Scratch<'a, u32>,
+    field_row: Scratch<'a, u32>,
     /// Per-`PTy` memo tables for `is_copy` and `needs_drop` (0 = unknown, 1 = false, 2 = true).
-    copy_memo: Vec<Cell<u8>, A>,
-    drop_memo: Vec<Cell<u8>, A>,
+    copy_memo: Scratch<'a, Cell<u8>>,
+    drop_memo: Scratch<'a, Cell<u8>>,
     /// The drop schedule: what is live, in declaration order ([`scope`]).
-    pub(crate) sched: Vec<Entry, A>,
+    pub(crate) sched: Scratch<'a, Entry>,
     /// Where each open scope begins in `sched`.
-    pub(crate) marks: Vec<u32, A>,
+    pub(crate) marks: Scratch<'a, u32>,
     /// The enclosing loops and labelled blocks, innermost last.
-    pub(crate) targets: Vec<Target, A>,
+    pub(crate) targets: Scratch<'a, Target>,
     /// Every expression a `break` or `continue` names, sorted.
-    pub(crate) break_targets: Vec<ExprId, A>,
+    pub(crate) break_targets: Scratch<'a, ExprId>,
     /// Cleanup blocks made, filled after the body ([`scope`]).
-    pub(crate) pending: Vec<Pending, A>,
+    pub(crate) pending: Scratch<'a, Pending>,
     /// The one `resume` block, made when first needed.
     pub(crate) resume: Option<Block>,
     /// The operands of extending borrows of the `let` being lowered (the Reference, "Temporary
     /// lifetime extension"), extending blocks (for `super let`), and the index in `marks` of its
     /// statement's scope.
-    pub(crate) extended: Vec<ExprId, A>,
-    pub(crate) extended_blocks: Vec<ExprId, A>,
+    pub(crate) extended: Scratch<'a, ExprId>,
+    pub(crate) extended_blocks: Scratch<'a, ExprId>,
     pub(crate) ext_mark: Option<usize>,
     /// Two-phase loans made for the call being lowered, activated at the call.
-    pub(crate) activate: Vec<Loan, A>,
+    pub(crate) activate: Scratch<'a, Loan>,
     /// Whether this body contains any `Expr::AsyncBlock` (gates `PNode::Future` canonicalization).
     pub(crate) has_async_blocks: bool,
     /// Whether we are currently lowering a coroutine's own body (`.await` is allowed).
@@ -374,22 +400,22 @@ pub(crate) struct Lower<'b, 'v, 'c, F, A: Allocator + Copy> {
     pub(crate) owner_params: Option<List>,
     /// RFC 2229 projected captures in the current closure/coroutine frame, parallel with
     /// `env_places` (deref'd place) and `env_raw_places` (raw field place, for `Cover::RefOf`).
-    pub(crate) env_fields: Vec<EnvField, A>,
-    pub(crate) env_places: Vec<Place, A>,
-    pub(crate) env_raw_places: Vec<Place, A>,
+    pub(crate) env_fields: Scratch<'a, EnvField>,
+    pub(crate) env_places: Scratch<'a, Place>,
+    pub(crate) env_raw_places: Scratch<'a, Place>,
     /// Registered `defer { expr }` cleanups: `(sched_len_at_defer, body_expr)`.
-    pub(crate) defers: Vec<(usize, ExprId), A>,
+    pub(crate) defers: Scratch<'a, (usize, ExprId)>,
     /// Re-entrancy guard while emitting a `defer` body on scope exit.
     pub(crate) in_defer: bool,
-    /// `format_args!` template metadata rows and serialized piece/use payload.
+    /// `format_args!` rows and payload transferred directly to the public bundle.
     pub(crate) fmt_templates: Vec<FmtTemplateRow, A>,
     pub(crate) fmt_data: Vec<u8, A>,
     pub(crate) depth: u32,
 }
 
-impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
-    pub(crate) fn new(body: &'b BodyView<'v>, ck: &'b Checked<'c>, facts: &'b F, alloc: A) -> Self {
-        let mut break_targets = Vec::new_in(alloc);
+impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F, A> {
+    pub(crate) fn new(body: &'b BodyView<'v>, ck: &'b Checked<'c>, facts: &'b F, backing: A) -> Self using alloc: Alloc<'a> {
+        let mut break_targets = Scratch::new();
         for x in body.exprs.iter() {
             match *x {
                 Expr::Break { target, .. } | Expr::Continue { target } => break_targets.push(target),
@@ -397,64 +423,64 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             }
         }
         break_targets.sort_unstable();
-        break_targets.dedup();
+        guarded::dedup_sorted(&mut break_targets);
         let tys = ck.types.view();
         let n_exprs = body.exprs.len();
         let n_pats = body.pats.len();
         let n_tys = tys.len();
-        let expr_def_row = index_rows(ck.expr_defs.column::<0>(), n_exprs, ExprId::ix, alloc);
-        let pat_def_row = index_rows(ck.pat_defs.column::<0>(), n_pats, PatId::ix, alloc);
-        let callee_row = index_rows(ck.callees.column::<0>(), n_exprs, ExprId::ix, alloc);
-        let field_row = index_rows(ck.fields.column::<0>(), n_exprs, ExprId::ix, alloc);
+        let expr_def_row = index_rows(ck.expr_defs.column::<0>(), n_exprs, ExprId::ix);
+        let pat_def_row = index_rows(ck.pat_defs.column::<0>(), n_pats, PatId::ix);
+        let callee_row = index_rows(ck.callees.column::<0>(), n_exprs, ExprId::ix);
+        let field_row = index_rows(ck.fields.column::<0>(), n_exprs, ExprId::ix);
         let has_async_blocks = body.exprs.iter().any(|x| matches!(x, Expr::AsyncBlock { .. }));
         Lower {
             body,
             ck,
             tys,
             facts,
-            b: BodyBuilder::new_with_types_in(tys, alloc),
+            b: BodyBuilder::new_with_types_in(tys, backing),
             ret: Place(0),
             ret_ty: PTy(0),
-            pat_place: Vec::from_elem_in(Place(NONE), n_pats, alloc),
+            pat_place: Scratch::from_elem(Place(NONE), n_pats),
             expr_def_row,
             pat_def_row,
             callee_row,
             field_row,
-            copy_memo: Vec::from_elem_in(Cell::new(0u8), n_tys, alloc),
-            drop_memo: Vec::from_elem_in(Cell::new(0u8), n_tys, alloc),
-            sched: Vec::new_in(alloc),
-            marks: Vec::new_in(alloc),
-            targets: Vec::new_in(alloc),
+            copy_memo: Scratch::from_elem(Cell::new(0u8), n_tys),
+            drop_memo: Scratch::from_elem(Cell::new(0u8), n_tys),
+            sched: Scratch::new(),
+            marks: Scratch::new(),
+            targets: Scratch::new(),
             break_targets,
-            pending: Vec::new_in(alloc),
+            pending: Scratch::new(),
             resume: None,
-            extended: Vec::new_in(alloc),
-            extended_blocks: Vec::new_in(alloc),
+            extended: Scratch::new(),
+            extended_blocks: Scratch::new(),
             ext_mark: None,
-            activate: Vec::new_in(alloc),
+            activate: Scratch::new(),
             has_async_blocks,
             in_coroutine: false,
             owner_params: None,
-            env_fields: Vec::new_in(alloc),
-            env_places: Vec::new_in(alloc),
-            env_raw_places: Vec::new_in(alloc),
-            defers: Vec::new_in(alloc),
+            env_fields: Scratch::new(),
+            env_places: Scratch::new(),
+            env_raw_places: Scratch::new(),
+            defers: Scratch::new(),
             in_defer: false,
-            fmt_templates: Vec::new_in(alloc),
-            fmt_data: Vec::new_in(alloc),
+            fmt_templates: Vec::new_in(backing),
+            fmt_data: Vec::new_in(backing),
             depth: 0,
-            alloc,
+            alloc: backing,
         }
     }
 
     /// The return place and the parameters of a fn body, then the entry block open.
-    fn fn_frame(&mut self) -> Result<(), LowerError> {
+    fn fn_frame(&mut self) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let root = self.body.root;
         let ret_ty = self.adjusted_ty(root)?;
         let ret_ty = self.canonical_ty(ret_ty, At::Expr(root))?;
         self.return_place(ret_ty);
         let params = self.body.params;
-        let mut args: Vec<(PatId, Local, Place, PTy), A> = Vec::new_in(self.alloc);
+        let mut args: Scratch<'a, (PatId, Local, Place, PTy)> = Scratch::new();
         for (i, &p) in params.iter().enumerate() {
             let raw_ty = self.pat_ty(p)?;
             let ty = self.canonical_ty(raw_ty, At::Pat(p))?;
@@ -490,7 +516,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 self.bind(p, place);
                 continue;
             }
-            let mut out = Vec::new_in(self.alloc);
+            let mut out = Scratch::new();
             self.bind_irrefutable(p, place, ty, &mut out)?;
             self.schedule(&out);
         }
@@ -500,7 +526,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Lowers `requires(...)` preconditions at function entry as `StmtKind::Assume` facts so the
     /// LIR optimizer (`bce` / `bce_hoist`) can eliminate dominated bounds checks.
-    pub(crate) fn emit_requires(&mut self) -> Result<(), LowerError> {
+    pub(crate) fn emit_requires(&mut self) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if self.body.requires.is_empty() {
             return Ok(());
         }
@@ -519,7 +545,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Lowers `ensures(...)` postconditions just before a normal return, binding `ensures_ret`
     /// (`-> (r: T)` or synthetic `result`) to the return place `_0`.
-    pub(crate) fn emit_ensures(&mut self, span: Span) -> Result<(), LowerError> {
+    pub(crate) fn emit_ensures(&mut self, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if self.body.ensures.is_empty() {
             return Ok(());
         }
@@ -546,7 +572,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// `_0 = root`, every live value dropped, `return`; the cleanup blocks filled; the body.
-    pub(crate) fn finish(mut self, root: ExprId) -> Result<Body<A>, LowerError> {
+    pub(crate) fn finish(mut self, root: ExprId) -> Result<Body<A>, LowerError> using alloc: Alloc<'a> {
         let ret = self.ret;
         self.lower_into(ret, root)?;
         let span = self.span(root);
@@ -791,7 +817,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Records `place` as the binding place for pattern `p` (latest binding wins).
     #[inline]
-    pub(crate) fn bind(&mut self, p: PatId, place: Place) {
+    pub(crate) fn bind(&mut self, p: PatId, place: Place) using alloc: Alloc<'a> {
         let i = p.ix();
         if i >= self.pat_place.len() {
             self.pat_place.resize(i + 1, Place(NONE));

@@ -28,10 +28,12 @@
 
 use core::fmt;
 
-use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_hash::cap::Set;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::fixed::FixedString;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+
+use crate::guarded::{dedup_sorted, guard};
 
 pub use crate::code_records::PanicStrategy;
 
@@ -257,15 +259,24 @@ pub fn compute_fn_code_id_with_limit<P: CodeGraphProvider>(
     max_nodes: usize,
     alloc: Alloc<'_>,
 ) -> Result<[u8; 32], CodeIdError> {
-    let mut visited: Set<[u8; 32], FixedState, Alloc<'_>> =
-        Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: None })
-            .map_err(|_| CodeIdError::Alloc)?;
-    let mut worklist: AVec<'_, [u8; 32]> = AVec::new_in(alloc);
-    let mut reached: AVec<'_, CodeNode<'_>> = AVec::new_in(alloc);
+    with alloc = alloc {
+        compute_closure_id(provider, env, root_symbol, max_nodes)
+    }
+}
 
-    enqueue_symbol(root_symbol, max_nodes, &mut visited, &mut worklist)?;
+fn compute_closure_id<P: CodeGraphProvider>(
+    provider: &P,
+    env: &BuildEnv<'_>,
+    root_symbol: [u8; 32],
+    max_nodes: usize,
+) -> Result<[u8; 32], CodeIdError> using alloc: Alloc<'_> {
+    let mut visited = guard(Set::new(), alloc);
+    let mut worklist = guard(Vec::new(), alloc);
+    let mut reached = guard(Vec::new(), alloc);
 
-    while let Some(sym) = worklist.pop() {
+    enqueue_symbol(root_symbol, max_nodes, &mut visited.0, &mut worklist.0)?;
+
+    while let Some(sym) = worklist.0.pop() {
         if provider.is_active_const(sym) {
             return Err(CodeIdError::SelfCycle { node: sym });
         }
@@ -283,7 +294,7 @@ pub fn compute_fn_code_id_with_limit<P: CodeGraphProvider>(
                 });
             };
             for &target in targets {
-                enqueue_symbol(target, max_nodes, &mut visited, &mut worklist)?;
+                enqueue_symbol(target, max_nodes, &mut visited.0, &mut worklist.0)?;
             }
         }
         for ffi in node.ffi_calls {
@@ -295,23 +306,26 @@ pub fn compute_fn_code_id_with_limit<P: CodeGraphProvider>(
             }
         }
         for &callee in node.direct_callees {
-            enqueue_symbol(callee, max_nodes, &mut visited, &mut worklist)?;
+            enqueue_symbol(callee, max_nodes, &mut visited.0, &mut worklist.0)?;
         }
-        reached.try_push(node).map_err(|_| CodeIdError::Alloc)?;
+        reached.0.try_push(node).map_err(|_| CodeIdError::Alloc)?;
     }
 
-    reached.sort_unstable_by_key(|node| node.canonical_symbol);
+    reached.0.sort_unstable_by_key(|node| node.canonical_symbol);
 
     let mut h = Hasher::new(CODE_ID_CLOSURE_DOMAIN);
     hash_build_env(&mut h, env);
     h.update(&root_symbol);
-    h.update(&(reached.len() as u64).to_le_bytes());
+    h.update(&(reached.0.len() as u64).to_le_bytes());
 
-    let mut edges: AVec<'_, CodeEdge> = AVec::new_in(alloc);
-    let mut dyn_traits: AVec<'_, [u8; 32]> = AVec::new_in(alloc);
-    let mut ffis: AVec<'_, FfiCall<'_>> = AVec::new_in(alloc);
+    let mut edges = guard(Vec::new(), alloc);
+    let mut dyn_traits = guard(Vec::new(), alloc);
+    let mut ffis = guard(Vec::new(), alloc);
+    let edges = &mut edges.0;
+    let dyn_traits = &mut dyn_traits.0;
+    let ffis = &mut ffis.0;
 
-    for node in reached.iter() {
+    for node in reached.0.iter() {
         h.update(&node.canonical_symbol);
         h.update(&node.local_digest);
 
@@ -335,7 +349,7 @@ pub fn compute_fn_code_id_with_limit<P: CodeGraphProvider>(
             }
         }
         edges.sort_unstable();
-        edges.dedup();
+        dedup_sorted(edges);
         h.update(&(edges.len() as u64).to_le_bytes());
         for &edge in edges.iter() {
             match edge {
@@ -352,7 +366,7 @@ pub fn compute_fn_code_id_with_limit<P: CodeGraphProvider>(
         }
 
         dyn_traits.sort_unstable();
-        dyn_traits.dedup();
+        dedup_sorted(dyn_traits);
         h.update(&(dyn_traits.len() as u64).to_le_bytes());
         for trait_id in dyn_traits.iter() {
             h.update(trait_id);
@@ -363,7 +377,7 @@ pub fn compute_fn_code_id_with_limit<P: CodeGraphProvider>(
             ffis.try_push(ffi).map_err(|_| CodeIdError::Alloc)?;
         }
         ffis.sort_unstable();
-        ffis.dedup();
+        dedup_sorted(ffis);
         h.update(&(ffis.len() as u64).to_le_bytes());
         for ffi in ffis.iter() {
             let Some(c_unit_digest) = ffi.c_unit_digest else {
@@ -385,9 +399,9 @@ pub fn compute_fn_code_id_with_limit<P: CodeGraphProvider>(
 fn enqueue_symbol(
     symbol: [u8; 32],
     max_nodes: usize,
-    visited: &mut Set<[u8; 32], FixedState, Alloc<'_>>,
-    worklist: &mut AVec<'_, [u8; 32]>,
-) -> Result<(), CodeIdError> {
+    visited: &mut Set<[u8; 32]>,
+    worklist: &mut Vec<[u8; 32]>,
+) -> Result<(), CodeIdError> using alloc: Alloc<'_> {
     if visited.contains(&symbol) {
         return Ok(());
     }
@@ -396,7 +410,7 @@ fn enqueue_symbol(
     }
     visited.try_reserve(1).map_err(|_| CodeIdError::Alloc)?;
     worklist.try_push(symbol).map_err(|_| CodeIdError::Alloc)?;
-    visited.insert(symbol);
+    visited.try_insert(symbol).map_err(|_| CodeIdError::Alloc)?;
     Ok(())
 }
 
@@ -434,9 +448,11 @@ fn fixed_symbol_name(name: &str) -> FixedString<96> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
+    use blaze_hash::cap::{Map, Set};
     use blaze_own::fixed::Inline;
     use blaze_own::{Alloc, Erased};
+
+    use crate::guarded::Covariant;
 
     use super::{
         BuildEnv, CodeEdge, CodeGraphProvider, CodeIdError, CodeNode, DynCallSite, FfiCall,
@@ -462,34 +478,40 @@ mod tests {
     }
 
     struct MockGraph<'a> {
-        nodes: Map<[u8; 32], Result<CodeNode<'a>, CodeIdError>, FixedState, Alloc<'a>>,
-        active_consts: Set<[u8; 32], FixedState, Alloc<'a>>,
+        nodes: Covariant<'a, Map<[u8; 32], Result<CodeNode<'a>, CodeIdError>>>,
+        active_consts: Covariant<'a, Set<[u8; 32]>>,
     }
 
     impl<'a> MockGraph<'a> {
         fn new(alloc: Alloc<'a>) -> Self {
             MockGraph {
-                nodes: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-                active_consts: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
+                nodes: Covariant::new(Map::new(), alloc),
+                active_consts: Covariant::new(Set::new(), alloc),
             }
         }
 
         fn insert(&mut self, node: CodeNode<'a>) {
-            self.nodes.insert(node.canonical_symbol, Ok(node));
+            with alloc = self.nodes.get().1 {
+                self.nodes.insert(node.canonical_symbol, Ok(node));
+            }
         }
 
         fn insert_err(&mut self, symbol: [u8; 32], err: CodeIdError) {
-            self.nodes.insert(symbol, Err(err));
+            with alloc = self.nodes.get().1 {
+                self.nodes.insert(symbol, Err(err));
+            }
         }
 
         fn mark_active_const(&mut self, symbol: [u8; 32]) {
-            self.active_consts.insert(symbol);
+            with alloc = self.active_consts.get().1 {
+                self.active_consts.insert(symbol);
+            }
         }
     }
 
     impl CodeGraphProvider for MockGraph<'_> {
         fn node(&self, symbol: [u8; 32]) -> Result<Option<CodeNode<'_>>, CodeIdError> {
-            match self.nodes.get(&symbol) {
+            match (*self.nodes).get(&symbol) {
                 Some(Ok(node)) => Ok(Some(*node)),
                 Some(Err(err)) => Err(*err),
                 None => Ok(None),

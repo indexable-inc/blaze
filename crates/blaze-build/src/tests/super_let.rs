@@ -57,7 +57,7 @@ fn pin_macro_value_lives_past_its_block() {
     // `{ super let v = G { x: 1 }; &v }`
     let v_init = g_lit(&mut b, 1);
     let v_ref = ref_local(&mut b, v);
-    let super_v = StmtId(b.stmts.len() as u32);
+    let super_v = StmtId(b.stmts.0.len() as u32);
     let p_init = b.block(&[Stmt::Let { pat: v, ty: None, init: Some(v_init), else_: None }], Some(v_ref));
     // `mark(p)`
     let p_use = b.local(p);
@@ -65,7 +65,7 @@ fn pin_macro_value_lives_past_its_block() {
     // `mark({ super let w = G { x: 3 }; &w })`
     let w_init = g_lit(&mut b, 3);
     let w_ref = ref_local(&mut b, wb);
-    let super_w = StmtId(b.stmts.len() as u32);
+    let super_w = StmtId(b.stmts.0.len() as u32);
     let w_block = b.block(&[Stmt::Let { pat: wb, ty: None, init: Some(w_init), else_: None }], Some(w_ref));
     let mark_w = b.call("mark", &[w_block]);
     let a_init = g_lit(&mut b, 2);
@@ -100,7 +100,9 @@ fn pin_macro_value_lives_past_its_block() {
     {
         let mut gb = BodyBuf::new();
         let to_drop = gb.bind("to_drop");
-        gb.params.push(to_drop);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(to_drop);
+        }
         let groot = gb.block(&[], None);
         let gview = gb.view(DROP_IN_PLACE, groot);
         let mut gcx = InferCtx::new_in(Alloc::global());

@@ -22,6 +22,8 @@ use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
 
 use blaze_own::String;
+use blaze_own::cap::Vec;
+use crate::guarded::guard;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
 /// The longest name printed: 1 MiB.
@@ -117,44 +119,48 @@ enum Piece {
 /// `ty` (of ground table `tys`) printed as `type_name` prints it, in `alloc`.
 pub fn type_name_text<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, names: &dyn TypeNames, alloc: A) -> Result<String<A>, TypeNameError> {
     let mut out = String::new_in(alloc);
-    let mut stack: Vec<Piece, A> = Vec::new_in(alloc);
-    // One node's pieces in reading order, pushed onto `stack` reversed.
-    let mut seq: Vec<Piece, A> = Vec::new_in(alloc);
-    stack.push(Piece::Ty(ty));
-    while let Some(piece) = stack.pop() {
-        match piece {
-            Piece::Text(t) => out.push_str(t),
-            Piece::Path(item) => {
-                if !names.item_path(item, &mut |p| out.push_str(p)) {
-                    return Err(TypeNameError::NoPath { item });
+    let erased = blaze_own::Erased::new(alloc);
+    let cap_alloc = erased.handle();
+    with alloc = cap_alloc {
+        let mut stack = guard(Vec::new(), cap_alloc);
+        // One node's pieces in reading order, pushed onto `stack` reversed.
+        let mut seq = guard(Vec::new(), cap_alloc);
+        stack.0.push(Piece::Ty(ty));
+        while let Some(piece) = stack.0.pop() {
+            match piece {
+                Piece::Text(t) => out.push_str(t),
+                Piece::Path(item) => {
+                    if !names.item_path(item, &mut |p| out.push_str(p)) {
+                        return Err(TypeNameError::NoPath { item });
+                    }
+                }
+                Piece::AssocName(trait_, name) => {
+                    if !names.assoc_type_name(trait_, name, &mut |p| out.push_str(p)) {
+                        return Err(TypeNameError::NoName { trait_, name });
+                    }
+                }
+                Piece::Ty(t) => {
+                    seq.0.clear();
+                    node(tys, t, &mut out, &mut seq.0)?;
+                    for &p in seq.0.iter().rev() {
+                        stack.0.push(p);
+                    }
                 }
             }
-            Piece::AssocName(trait_, name) => {
-                if !names.assoc_type_name(trait_, name, &mut |p| out.push_str(p)) {
-                    return Err(TypeNameError::NoName { trait_, name });
-                }
-            }
-            Piece::Ty(t) => {
-                seq.clear();
-                node(tys, t, &mut out, &mut seq)?;
-                for &p in seq.iter().rev() {
-                    stack.push(p);
-                }
+            if out.len() > MAX_TEXT {
+                return Err(TypeNameError::TooLong);
             }
         }
-        if out.len() > MAX_TEXT {
-            return Err(TypeNameError::TooLong);
-        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// Writes `t`'s leaves straight into `out`, or puts its pieces in `seq` in reading order.
-fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<Piece, A>) -> Result<(), TypeNameError> {
+fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<Piece>) -> Result<(), TypeNameError> using alloc: blaze_own::Alloc<'_> {
     let past = TypeNameError::PastTable { ty: t };
     let list = |l| tys.list(l).map_err(|_| past);
     let not = |what| Err(TypeNameError::NotGround { ty: t, what });
-    let text = |seq: &mut Vec<Piece, A>, s: &'static str| seq.push(Piece::Text(s));
+    let text = |seq: &mut Vec<Piece>, s: &'static str| seq.push(Piece::Text(s));
     match *tys.get(t).ok_or(past)? {
         PNode::Bool => out.push_str("bool"),
         PNode::Char => out.push_str("char"),
@@ -353,7 +359,7 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
 }
 
 /// `<a, b>` after a path, nothing for no arguments.
-fn args<A: Allocator>(seq: &mut Vec<Piece, A>, list: &[PTy]) {
+fn args(seq: &mut Vec<Piece>, list: &[PTy]) using alloc: blaze_own::Alloc<'_> {
     if list.is_empty() {
         return;
     }

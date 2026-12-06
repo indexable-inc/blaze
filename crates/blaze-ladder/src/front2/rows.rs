@@ -5,7 +5,7 @@
 //! check (`World::fn_sig` hands out `&f.inputs`, `World::adt` the variants, ..). For the check
 //! to make a head it meets on the spot instead of ending the round (a round re-runs the body's
 //! whole inference), a row filed during the check must not move a row an earlier answer still
-//! points into. A `HashMap<K, V>` moves its values when it grows; these tables keep each value
+//! points into. A hash map moves its values when it grows; these tables keep each value
 //! in a [`SharedSegs`] (doubling segments, a new one allocated as it grows, none ever moved)
 //! and the map holds only the row's index.
 //!
@@ -35,11 +35,17 @@ use core::hash::Hash;
 use core::ptr::NonNull;
 use std::alloc::Global;
 
-use blaze_hash::HashMap;
-use blaze_own::SharedSegs;
+use blaze_hash::cap::Map;
+use blaze_own::{DropWith, Erased, LinearGuard, SharedSegs};
 
 /// The most rows one table holds (rule 18): a table past it stops naming it.
 const MOST_ROWS: usize = 1 << 22;
+
+type RowIndex<K, A> = LinearGuard<(Map<K, u32>, A), fn((Map<K, u32>, A))>;
+
+fn release_row_index<K, A: Allocator>(#[blaze::consumes] (index, alloc): (Map<K, u32>, A)) {
+    index.drop_with(Erased::new(&alloc).handle());
+}
 
 /// Keyed rows, filed through `&self`, each at an address that holds until the table drops; in
 /// the allocator `A` the table was made with (the module docs say whose).
@@ -47,14 +53,17 @@ pub struct Rows<K, V, A: Allocator + Copy = Global> {
     /// Every row ever filed, with its key, in segments that never move.
     rows: SharedSegs<(K, V), A>,
     /// Each live key's row.
-    at: RefCell<HashMap<K, u32, A>>,
+    at: RefCell<RowIndex<K, A>>,
 }
 
 impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     /// An empty table in `alloc` (its rows and its index): nothing is allocated until a row is
     /// filed.
     pub fn new_in(alloc: A) -> Rows<K, V, A> {
-        Rows { rows: SharedSegs::new_in(alloc), at: RefCell::new(HashMap::new_in(alloc)) }
+        Rows {
+            rows: SharedSegs::new_in(alloc),
+            at: RefCell::new(LinearGuard::new((Map::new(), alloc), release_row_index::<K, A> as fn((Map<K, u32>, A)))),
+        }
     }
 
     fn row(&self, i: u32) -> Option<&(K, V)> {
@@ -63,12 +72,12 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
 
     /// The live row of `k`.
     pub fn get(&self, k: &K) -> Option<&V> {
-        let i = *self.at.borrow().get(k)?;
+        let i = *self.at.borrow().0.get(k)?;
         self.row(i).map(|(_, v)| v)
     }
 
     pub fn contains_key(&self, k: &K) -> bool {
-        self.at.borrow().contains_key(k)
+        self.at.borrow().0.contains_key(k)
     }
 
     /// Files `v` as `k`'s row: a new row, so every reference to the row it replaces (returned)
@@ -87,7 +96,10 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
         drop(appender);
         // `i` is `filed`, below `MOST_ROWS` (2^22), so it fits.
         let i = i as u32;
-        let old = self.at.borrow_mut().insert(k, i)?;
+        let mut index = self.at.borrow_mut();
+        let (at, storage) = &mut **index;
+        let erased = Erased::new(&*storage);
+        let old = with alloc = erased.handle() { at.insert(k, i) }?;
         self.row(old).map(|(_, v)| v)
     }
 
@@ -103,14 +115,14 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     /// Takes `k` out of the index: its row stays where it is (an answer may hold it), and is
     /// returned.
     pub fn remove(&self, k: &K) -> Option<&V> {
-        let old = self.at.borrow_mut().remove(k)?;
+        let old = self.at.borrow_mut().0.remove(k)?;
         self.row(old).map(|(_, v)| v)
     }
 
     /// Temporarily overrides `k`'s live row with `v`, returning the previous row index so
     /// [`Self::restore_override`] can restore `k` to its original row without copying it.
     pub fn push_override(&self, k: K, v: V) -> Option<u32> {
-        let prev = self.at.borrow().get(&k).copied();
+        let prev = self.at.borrow().0.get(&k).copied();
         let _ = self.insert(k, v);
         prev
     }
@@ -119,16 +131,21 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     pub fn restore_override(&self, k: K, prev: Option<u32>) {
         match prev {
             Some(i) => {
-                let _ = self.at.borrow_mut().insert(k, i);
+                let mut index = self.at.borrow_mut();
+                let (at, storage) = &mut **index;
+                let erased = Erased::new(&*storage);
+                with alloc = erased.handle() {
+                    let _ = at.insert(k, i);
+                }
             }
             None => {
-                let _ = self.at.borrow_mut().remove(&k);
+                let _ = self.at.borrow_mut().0.remove(&k);
             }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.at.borrow().len()
+        self.at.borrow().0.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -138,7 +155,7 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     /// The live rows, in the order filed; rows filed while iterating are not seen.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
         let filed = self.rows.len();
-        (0..filed).filter_map(move |i| self.rows.get(i).map(|row| (i, row))).filter(move |(i, (k, _))| self.at.borrow().get(k) == Some(&(*i as u32))).map(|(_, (k, v))| (k, v))
+        (0..filed).filter_map(move |i| self.rows.get(i).map(|row| (i, row))).filter(move |(i, (k, _))| self.at.borrow().0.get(k) == Some(&(*i as u32))).map(|(_, (k, v))| (k, v))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
@@ -153,10 +170,13 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     /// retaining the first segment and bounded index capacity for reuse.
     pub fn clear(&mut self) {
         self.rows.clear_keep_first();
-        let at = self.at.get_mut();
+        let (at, storage) = &mut **self.at.get_mut();
         at.clear();
         if at.capacity() > 256 {
-            at.shrink_to(64);
+            let erased = Erased::new(&*storage);
+            with alloc = erased.handle() {
+                at.shrink_to(64);
+            }
         }
     }
 }
@@ -346,7 +366,9 @@ pub fn stable_tys(alloc: blaze_own::Alloc<'_>) -> Result<blaze_typeck::PortableT
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
+    use blaze_own::cap::Vec;
+    use blaze_typeck::{CheckError, List, Malformed, OwnTys, PNode, PTy, PTys, PortableTys};
+    use crate::guarded::{Covariant, guard};
 
     use super::*;
 
@@ -356,7 +378,6 @@ mod tests {
     /// `Vec` moves its nodes when it grows.
     #[test]
     fn a_stable_type_table_interns_alike_through_a_shared_borrow() {
-        use blaze_typeck::{CheckError, PNode, PTy, PortableTys};
         let g = blaze_own::testing::heap().alloc();
         let stable = stable_tys(g).expect("the stable table");
         let mut owned = PortableTys::new_in(g);
@@ -392,7 +413,6 @@ mod tests {
     /// late id by type of error (`Malformed::TypeOrder`; a late list: `Malformed::List`).
     #[test]
     fn a_view_taken_before_an_import_reads_it() {
-        use blaze_typeck::{CheckError, List, Malformed, OwnTys, PNode, PTy, PTys, PortableTys};
         let g = blaze_own::testing::heap().alloc();
         let stable = stable_tys(g).expect("the stable table");
         let mut owned = PortableTys::new_in(g);
@@ -403,25 +423,25 @@ mod tests {
         let old_len = old.len();
         let seeded = OwnTys::in_base(g);
         let body_view = seeded.view(&stable).expect("a seeded body's view");
-        let mut made: Vec<(PTy, List), blaze_own::Alloc<'_>> = Vec::new_in(g);
+        let mut made = guard(Vec::new(), g);
         let mut last = first;
         for _ in 0..1_000u32 {
             let list = stable.intern_list_shared(&[last, first]).expect("a list");
             let t = stable.intern_shared(PNode::Tuple(list)).expect("interned");
             assert_eq!(owned.intern_list(&[last, first]).expect("a list"), list);
             assert_eq!(owned.intern(PNode::Tuple(list)).expect("interned"), t);
-            made.push((t, list));
+            with alloc = g { made.0.push((t, list)) };
             last = t;
         }
         // (b) Dense and unique: the k-th type made is `PTy(k + 1)`, after `()`.
-        for (k, &(t, _)) in made.iter().enumerate() {
+        for (k, &(t, _)) in made.0.iter().enumerate() {
             assert_eq!(t.0 as usize, k + 1, "ids dense and unique");
         }
         let fresh = stable.view();
         let owned_view = owned.view();
         assert_eq!(old.len(), old_len, "the old view's snapshot is as it was");
         assert_eq!(old.len_now(), fresh.len(), "the old view's column as it stands");
-        for &(t, list) in made.iter() {
+        for &(t, list) in made.0.iter() {
             assert_eq!(old.node(t).ok(), Some(PNode::Tuple(list)), "(a) read through the old view");
             assert_eq!(old.node(t).ok(), fresh.node(t).ok());
             assert_eq!(body_view.node(t).ok(), fresh.node(t).ok(), "(a) through the seeded body's view");
@@ -435,14 +455,16 @@ mod tests {
             assert_eq!(owned_view.list(list).ok(), fresh.list(list).ok());
         }
         // (d) The control: the old snapshot without the column.
-        let mut nodes = Vec::new_in(g);
-        nodes.extend(old.nodes().copied());
-        let mut lists = Vec::new_in(g);
-        lists.extend(old.lists().copied());
-        let snapshot = PTys::flat(&nodes, &lists);
+        let mut nodes = guard(Vec::new(), g);
+        let mut lists = guard(Vec::new(), g);
+        with alloc = g {
+            nodes.0.extend_from_iter(old.nodes().copied());
+            lists.0.extend_from_iter(old.lists().copied());
+        }
+        let snapshot = PTys::flat(nodes.0.as_slice(), lists.0.as_slice());
         assert_eq!(snapshot.node(first).ok(), Some(unit));
-        assert!(matches!(snapshot.node(made[0].0), Err(CheckError::Malformed(Malformed::TypeOrder { .. }))), "a late id past a snapshot is refused");
-        assert!(matches!(snapshot.list(made[0].1), Err(CheckError::Malformed(Malformed::List { .. }))), "a late list past a snapshot is refused");
+        assert!(matches!(snapshot.node(made.0[0].0), Err(CheckError::Malformed(Malformed::TypeOrder { .. }))), "a late id past a snapshot is refused");
+        assert!(matches!(snapshot.list(made.0[0].1), Err(CheckError::Malformed(Malformed::List { .. }))), "a late list past a snapshot is refused");
     }
 
     /// A row read before many more are filed (past the first commit, and past the index map's
@@ -451,21 +473,21 @@ mod tests {
     #[test]
     fn a_row_never_moves() {
         let g = blaze_own::testing::heap().alloc();
-        let rows: Rows<u64, Vec<u64, blaze_own::Alloc<'_>>, blaze_own::Alloc<'_>> = Rows::new_in(g);
-        let mut first = Vec::new_in(g);
-        first.extend_from_slice(&[7, 8, 9]);
-        rows.insert(1, first);
-        let held: &Vec<u64, blaze_own::Alloc<'_>> = rows.get(&1).expect("filed");
-        let at = held as *const Vec<u64, blaze_own::Alloc<'_>> as usize;
+        let rows = Rows::new_in(g);
+        with alloc = g {
+            rows.insert(1u64, Covariant::new(Vec::from_slice(&[7u64, 8, 9]), alloc));
+        }
+        let held = rows.get(&1).expect("filed");
+        let at = held as *const _ as usize;
         let data = held.as_ptr() as usize;
         for k in 2..100_000u64 {
-            let mut v = Vec::new_in(g);
-            v.push(k);
-            rows.insert(k, v);
+            with alloc = g {
+                rows.insert(k, Covariant::new(Vec::from_slice(&[k]), alloc));
+            }
         }
-        let mut again = Vec::new_in(g);
-        again.push(1);
-        let replaced = rows.insert(1, again).expect("the old row");
+        let replaced = with alloc = g {
+            rows.insert(1, Covariant::new(Vec::from_slice(&[1u64]), alloc))
+        }.expect("the old row");
         assert_eq!(replaced as *const _ as usize, at);
         assert_eq!(rows.get(&1).map(|v| &v[..]), Some(&[1u64][..]));
         assert!(rows.remove(&5).is_some());
@@ -476,15 +498,17 @@ mod tests {
         assert_eq!(&held[..], &[7, 8, 9]);
         assert_eq!(rows.len(), 99_998);
         // Live rows only, in the order filed: the replaced row of 1 and the removed 5 are not.
-        let mut keys = Vec::new_in(g);
-        keys.extend(rows.keys().copied().take(3));
-        assert_eq!(&keys[..], &[2, 3, 4]);
+        let mut keys = guard(Vec::new(), g);
+        with alloc = g { keys.0.extend_from_iter(rows.keys().copied().take(3)) };
+        assert_eq!(&keys.0[..], &[2, 3, 4]);
         assert_eq!(rows.iter().count(), 99_998);
         // Control: a `Vec`'s element moves when it grows.
-        let mut v: Vec<u64, blaze_own::Alloc<'_>> = Vec::with_capacity_in(1, g);
-        v.push(0);
-        let before = v.as_ptr() as usize;
-        v.extend(1..100_000u64);
-        assert_ne!(v.as_ptr() as usize, before);
+        with alloc = g {
+            let mut v = guard(Vec::with_capacity(1), alloc);
+            v.0.push(0u64);
+            let before = v.0.as_ptr() as usize;
+            v.0.extend_from_iter(1..100_000u64);
+            assert_ne!(v.0.as_ptr() as usize, before);
+        }
     }
 }

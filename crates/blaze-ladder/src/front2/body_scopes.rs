@@ -19,15 +19,16 @@
 
 use core::cell::RefCell;
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_scope::body_scope::{BodyScopeRefusal, BodyScopeView, body_scope_scratch};
 use blaze_scope::prepares::Prepares;
 use blaze_scope::resolve::{BodyDeps, CrateInput, HeldBody, Names, ReadTree, SourceTexts, aligned};
 use blaze_scope::task::ScratchHook;
 
 use super::locals::{BodyScopes, NoBodyScope};
+use crate::guarded::Covariant;
 
 /// What the store holds of a body's `BodyScope` record (the driver's side: the engine's
 /// `BodyScope` task writes the records of the surface bodies).
@@ -60,14 +61,14 @@ impl<'n> StoredBodyScopes<'n> for NoSurface {
 struct CrateParts<'n> {
     tree: &'n ReadTree<'n>,
     deps: &'n BodyDeps<'n, 'n>,
-    held: HashMap<LibKey, HeldBody<'n>, Alloc<'n>>,
+    held: Covariant<'n, Map<LibKey, HeldBody<'n>>>,
 }
 
 struct Memo<'n> {
-    views: HashMap<LibKey, Result<&'n BodyScopeView<'n>, NoBodyScope>, Alloc<'n>>,
+    views: Covariant<'n, Map<LibKey, Result<&'n BodyScopeView<'n>, NoBodyScope>>>,
     /// By crate index; `Err` when its tree record did not read.
-    crates: HashMap<usize, Result<CrateParts<'n>, NoBodyScope>, Alloc<'n>>,
-    refusals: AVec<'n, BodyScopeRefusal<'n>>,
+    crates: Covariant<'n, Map<usize, Result<CrateParts<'n>, NoBodyScope>>>,
+    refusals: Covariant<'n, Vec<BodyScopeRefusal<'n>>>,
 }
 
 /// The supplier of one request: its names (each crate's solve under `Bodies`, in the order of
@@ -81,7 +82,7 @@ pub struct Supplied<'n, S, T> {
     /// The driver's scratch for one body's solve, reset after it.
     hook: ScratchHook<'n>,
     bump: blaze_own::Bump<'n>,
-    by_prefix: HashMap<[u8; 8], usize, Alloc<'n>>,
+    by_prefix: Covariant<'n, Map<[u8; 8], usize>>,
     memo: RefCell<Memo<'n>>,
 }
 
@@ -91,11 +92,17 @@ impl<'n, S: SourceTexts<'n>, T: StoredBodyScopes<'n>> Supplied<'n, S, T> {
     /// inside its own use: a body's solve asks the supplier nothing.
     pub fn new(names: &'n Names<'n>, crates: &'n [CrateInput<'n>], sources: &'n S, prepares: &'n Prepares<'n>, stored: &'n T, hook: ScratchHook<'n>, bump: blaze_own::Bump<'n>) -> Supplied<'n, S, T> {
         let alloc = bump.alloc();
-        let mut by_prefix = HashMap::new_in(alloc);
-        for (k, c) in crates.iter().enumerate() {
-            by_prefix.insert(c.key.prefix(), k);
-        }
-        let memo = Memo { views: HashMap::new_in(alloc), crates: HashMap::new_in(alloc), refusals: AVec::new_in(alloc) };
+        let mut by_prefix = Covariant::new(Map::new(), alloc);
+        with alloc = alloc {
+            for (k, c) in crates.iter().enumerate() {
+                by_prefix.insert(c.key.prefix(), k);
+            }
+        };
+        let memo = Memo {
+            views: Covariant::new(Map::new(), alloc),
+            crates: Covariant::new(Map::new(), alloc),
+            refusals: Covariant::new(Vec::new(), alloc),
+        };
         Supplied { names, crates, sources, prepares, stored, hook, bump, by_prefix, memo: RefCell::new(memo) }
     }
 
@@ -122,7 +129,7 @@ impl<'n, S: SourceTexts<'n>, T: StoredBodyScopes<'n>> Supplied<'n, S, T> {
 
     /// Crate `krate`'s tree record, dependencies and held bodies, made once.
     fn parts(&self, krate: usize) -> Result<(), NoBodyScope> {
-        if let Some(known) = self.memo.borrow().crates.get(&krate) {
+        if let Some(known) = self.memo.borrow().crates.get().0.get(&krate) {
             return known.as_ref().map(|_| ()).map_err(|e| *e);
         }
         let alloc = self.bump.alloc();
@@ -131,16 +138,20 @@ impl<'n, S: SourceTexts<'n>, T: StoredBodyScopes<'n>> Supplied<'n, S, T> {
             Ok(tree) => {
                 let tree: &'n ReadTree<'n> = self.bump.alloc_val(tree);
                 let deps: &'n BodyDeps<'n, 'n> = self.bump.alloc_val(BodyDeps::of_names(self.names, krate, alloc));
-                let mut held = HashMap::new_in(alloc);
-                for h in c.bodies.iter() {
-                    held.insert(h.src.key, *h);
-                }
+                let mut held = Covariant::new(Map::new(), alloc);
+                with alloc = alloc {
+                    for h in c.bodies.iter() {
+                        held.insert(h.src.key, *h);
+                    }
+                };
                 Ok(CrateParts { tree, deps, held })
             }
             Err(_) => Err(NoBodyScope::NoTreeRecord),
         };
         let answer = made.as_ref().map(|_| ()).map_err(|e| *e);
-        self.memo.borrow_mut().crates.insert(krate, made);
+        with alloc = alloc {
+            self.memo.borrow_mut().crates.insert(krate, made);
+        };
         answer
     }
 
@@ -152,12 +163,12 @@ impl<'n, S: SourceTexts<'n>, T: StoredBodyScopes<'n>> Supplied<'n, S, T> {
             Stored::Missing => return Err(NoBodyScope::NotStored),
             Stored::NotSurface => {}
         }
-        let krate = *self.by_prefix.get(&body.crate_prefix()).ok_or(NoBodyScope::NotHeld)?;
+        let krate = *self.by_prefix.get().0.get(&body.crate_prefix()).ok_or(NoBodyScope::NotHeld)?;
         self.parts(krate)?;
         let (tree, deps, held) = {
             let memo = self.memo.borrow();
-            let Some(Ok(p)) = memo.crates.get(&krate) else { return Err(NoBodyScope::NotHeld) };
-            (p.tree, p.deps, p.held.get(&body).copied())
+            let Some(Ok(p)) = memo.crates.get().0.get(&krate) else { return Err(NoBodyScope::NotHeld) };
+            (p.tree, p.deps, p.held.get().0.get(&body).copied())
         };
         let held = held.ok_or(NoBodyScope::NotHeld)?;
         let input = self.crates.get(krate).ok_or(NoBodyScope::NotHeld)?;
@@ -168,7 +179,9 @@ impl<'n, S: SourceTexts<'n>, T: StoredBodyScopes<'n>> Supplied<'n, S, T> {
                 BodyScopeView::read(bytes, alloc).map(|v| self.keep(v)).map_err(|_| NoBodyScope::Unreadable)
             }
             Err(refusal) => {
-                self.memo.borrow_mut().refusals.push(refusal);
+                with alloc = alloc {
+                    self.memo.borrow_mut().refusals.push(refusal);
+                };
                 Err(NoBodyScope::Refused)
             }
         }
@@ -179,11 +192,13 @@ impl<'n, S: SourceTexts<'n>, T: StoredBodyScopes<'n>> BodyScopes for Supplied<'n
     fn of(&self, body: LibKey) -> Result<&BodyScopeView<'_>, NoBodyScope> {
         // `&'n BodyScopeView<'n>` is a `&BodyScopeView<'_>` of `&self`'s life: the view is
         // covariant (blaze-scope view.rs `covariant`).
-        if let Some(&known) = self.memo.borrow().views.get(&body) {
+        if let Some(&known) = self.memo.borrow().views.get().0.get(&body) {
             return known;
         }
         let made = self.make(body);
-        self.memo.borrow_mut().views.insert(body, made);
+        with alloc = self.bump.alloc() {
+            self.memo.borrow_mut().views.insert(body, made);
+        };
         made
     }
 }

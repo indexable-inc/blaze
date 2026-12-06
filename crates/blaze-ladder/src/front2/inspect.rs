@@ -12,10 +12,11 @@ use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
 
 use blaze_expand::seen::SeenRoot;
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_lower::scoped::Prepares;
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{At, CrateInput, Names, SourceTexts, resolve_crates};
@@ -36,7 +37,8 @@ use super::heads::{HeadError, Store};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::source::NamesSource;
 use super::spell::Spelling;
-use super::types::Why;
+use super::types::{Why, type_children_into};
+use crate::guarded::guard;
 use crate::refusal::SourceFile;
 
 /// Default Blaze edition (`blaze-2026.11`, Rust 2024 syntax + Blaze extensions).
@@ -195,18 +197,26 @@ impl core::error::Error for InspectError {}
 /// Mapping from `blaze_typeck::Name` hashes back to identifier text collected from the source
 /// file and body lowering tables.
 pub struct NameTable<'s, A: Allocator> {
-    by_name: HashMap<Name, &'s str, A>,
+    by_name: LinearGuard<(Map<Name, &'s str>, A), for<'t> fn((Map<Name, &'t str>, A))>,
+}
+
+fn release_names<A: Allocator>(#[blaze::consumes] (names, alloc): (Map<Name, &str>, A)) {
+    names.drop_with(Erased::new(&alloc).handle());
 }
 
 impl<'s, A: Allocator> NameTable<'s, A> {
     /// Inserts an explicit `(Name, &str)` entry.
     pub fn insert(&mut self, name: Name, text: &'s str) {
-        self.by_name.insert(name, text);
+        let (by_name, storage) = &mut *self.by_name;
+        let erased = Erased::new(&*storage);
+        with alloc = erased.handle() {
+            by_name.insert(name, text);
+        }
     }
 
     /// Looks up the identifier spelling for `name`.
     pub fn get(&self, name: Name) -> Option<&'s str> {
-        self.by_name.get(&name).copied()
+        self.by_name.0.get(&name).copied()
     }
 }
 
@@ -215,7 +225,8 @@ impl<'s, A: Allocator + Copy> NameTable<'s, A> {
     /// field names, struct field names, and generic parameter names resolve even when declared in
     /// another item (type aliases, structs, signatures).
     pub fn from_source(source: &'s str, alloc: A) -> Self {
-        let mut by_name = HashMap::new_in(alloc);
+        let by_name = LinearGuard::new((Map::new(), alloc), release_names::<A> as for<'t> fn((Map<Name, &'t str>, A)));
+        let mut table = Self { by_name };
         let bytes = source.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
@@ -246,18 +257,18 @@ impl<'s, A: Allocator + Copy> NameTable<'s, A> {
                         if j > r_start
                             && let Some(raw_ident) = source.get(r_start..j)
                         {
-                            by_name.insert(Name::of(raw_ident), raw_ident);
+                            table.insert(Name::of(raw_ident), raw_ident);
                             i = j;
                             continue;
                         }
                     }
-                    by_name.insert(Name::of(ident), ident);
+                    table.insert(Name::of(ident), ident);
                 }
             } else {
                 i += 1;
             }
         }
-        Self { by_name }
+        table
     }
 }
 
@@ -354,7 +365,25 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
     A: Allocator,
     B: Allocator + Copy,
 {
-    let mut stack: OwnVec<FmtOp, B> = OwnVec::with_capacity_in(32, scratch);
+    let erased = Erased::new(scratch);
+    with alloc = erased.handle() {
+        format_ty(tys, root, cx, out);
+    }
+}
+
+fn format_ty<'a, 'n, S, A, B>(
+    tys: PTys<'_>,
+    root: PTy,
+    cx: &TypeFmtCx<'a, 'n, S, A>,
+    out: &mut OwnString<B>,
+) using alloc: Alloc<'_>
+where
+    S: NamesSource<'n>,
+    A: Allocator,
+    B: Allocator,
+{
+    let mut stack = guard(Vec::with_capacity(32), alloc);
+    let stack = &mut stack.0;
     stack.push(FmtOp::Ty(root));
     let mut expanded = 0usize;
 
@@ -434,7 +463,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                         } else {
                             out.push('(');
                             stack.push(FmtOp::Static(")"));
-                            push_joined(&mut stack, elems, ", ");
+                            push_joined(stack, elems, ", ");
                         }
                     }
                     PNode::Record(schema, list) => {
@@ -479,7 +508,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                         if members.is_empty() {
                             out.push_str("!");
                         } else {
-                            push_joined(&mut stack, members, " | ");
+                            push_joined(stack, members, " | ");
                         }
                     }
                     PNode::Adt(key, args) => {
@@ -489,7 +518,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                         {
                             out.push('<');
                             stack.push(FmtOp::Static(">"));
-                            push_joined(&mut stack, arg_slice, ", ");
+                            push_joined(stack, arg_slice, ", ");
                         }
                     }
                     PNode::FnDef(key, args) => {
@@ -500,7 +529,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                         {
                             out.push_str("::<");
                             stack.push(FmtOp::Static(">"));
-                            push_joined(&mut stack, arg_slice, ", ");
+                            push_joined(stack, arg_slice, ", ");
                         }
                     }
                     PNode::FnPtr(list, header) => {
@@ -526,7 +555,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                             } else {
                                 stack.push(FmtOp::Static(")"));
                             }
-                            push_joined(&mut stack, inputs, ", ");
+                            push_joined(stack, inputs, ", ");
                         } else {
                             out.push(')');
                         }
@@ -565,7 +594,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                         {
                             out.push('<');
                             stack.push(FmtOp::Static(">"));
-                            push_joined(&mut stack, arg_slice, ", ");
+                            push_joined(stack, arg_slice, ", ");
                         }
                     }
                     PNode::Alias { trait_, name, args } => {
@@ -577,7 +606,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                             stack.push(FmtOp::Static(">::"));
                             if !rest.is_empty() {
                                 stack.push(FmtOp::Static(">"));
-                                push_joined(&mut stack, rest, ", ");
+                                push_joined(stack, rest, ", ");
                                 stack.push(FmtOp::Static("<"));
                             }
                             stack.push(FmtOp::Item(trait_));
@@ -592,7 +621,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                     PNode::Dynamic(list) => {
                         out.push_str("dyn ");
                         if let Ok(preds) = tys.list(list) {
-                            push_joined(&mut stack, preds, " + ");
+                            push_joined(stack, preds, " + ");
                         }
                     }
                     PNode::ExTrait(key, args) => {
@@ -602,7 +631,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                         {
                             out.push('<');
                             stack.push(FmtOp::Static(">"));
-                            push_joined(&mut stack, arg_slice, ", ");
+                            push_joined(stack, arg_slice, ", ");
                         }
                     }
                     PNode::ExProj { name, term, .. } => {
@@ -623,7 +652,7 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
     }
 }
 
-fn push_joined<B: Allocator>(stack: &mut OwnVec<FmtOp, B>, items: &[PTy], sep: &'static str) {
+fn push_joined(stack: &mut Vec<FmtOp>, items: &[PTy], sep: &'static str) using alloc: Alloc<'_> {
     for idx in (0..items.len()).rev() {
         if idx + 1 < items.len() {
             stack.push(FmtOp::Static(sep));
@@ -781,10 +810,15 @@ pub(super) fn clamp_char_boundary(s: &str, offset: usize) -> usize {
 
 /// Iteratively checks whether `root` in `tys` contains any `PNode::Infer` hole.
 fn has_infer_hole<A: Allocator + Copy>(tys: PTys<'_>, root: PTy, alloc: A) -> bool {
-    let mut stack: OwnVec<PTy, A> = OwnVec::with_capacity_in(16, alloc);
-    stack.push(root);
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let mut stack = with alloc = scratch {
+        let mut stack = guard(Vec::with_capacity(16), alloc);
+        stack.0.push(root);
+        stack
+    };
     let mut steps = 0usize;
-    while let Some(ty) = stack.pop() {
+    while let Some(ty) = stack.0.pop() {
         steps += 1;
         if steps > MOST_WALK_STEPS {
             return false;
@@ -793,7 +827,9 @@ fn has_infer_hole<A: Allocator + Copy>(tys: PTys<'_>, root: PTy, alloc: A) -> bo
         if matches!(node, PNode::Infer) {
             return true;
         }
-        let _ = tys.children_of(node, &mut stack);
+        with alloc = scratch {
+            let _ = type_children_into(tys, node, &mut stack.0);
+        }
     }
     false
 }
@@ -992,13 +1028,9 @@ fn ident_matches_tail(text: &str, ident: &str) -> bool {
 }
 
 /// Marks `root_pat` and all of its descendant pattern IDs in `marked` iteratively.
-fn mark_pat_tree<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    root_pat: PatId,
-    marked: &mut [bool],
-    alloc: A,
-) {
-    let mut stack: OwnVec<PatId, A> = OwnVec::with_capacity_in(16, alloc);
+fn mark_pat_tree(body: &BodyView<'_>, root_pat: PatId, marked: &mut [bool]) using alloc: Alloc<'_> {
+    let mut stack = guard(Vec::with_capacity(16), alloc);
+    let stack = &mut stack.0;
     stack.push(root_pat);
     let mut steps = 0usize;
     while let Some(pid) = stack.pop() {
@@ -1115,8 +1147,14 @@ where
 
     // Track synthetic try-desugaring internal expressions so we avoid noisy hints on generated
     // `Try::branch` / `Try::from_residual` / `ControlFlow` nodes.
-    let mut synthetic_expr: OwnVec<bool, A> = OwnVec::with_capacity_in(body_view.exprs.len(), alloc);
-    synthetic_expr.resize(body_view.exprs.len(), false);
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let mut synthetic_expr = with alloc = scratch {
+        let mut flags = guard(Vec::with_capacity(body_view.exprs.len()), alloc);
+        flags.0.resize(body_view.exprs.len(), false);
+        flags
+    };
+    let synthetic_expr = synthetic_expr.0.as_mut_slice();
 
     // 2. Try propagation (`?`) sites: detect `Match { scrutinee: Call(TryTraitBranch, [inner]), arms }`.
     for (idx, expr) in body_view.exprs.iter().enumerate() {
@@ -1140,7 +1178,9 @@ where
         }
         if let Some(arm_slice) = body_view.arms.get(arms.range()) {
             for arm in arm_slice {
-                mark_expr_shallow_synthetic(body_view, arm.body, &mut synthetic_expr, alloc);
+                with alloc = scratch {
+                    mark_expr_shallow_synthetic(body_view, arm.body, synthetic_expr);
+                }
             }
         }
         if !opts.try_sites {
@@ -1172,19 +1212,23 @@ where
 
     // 3. Binding hints: locals, match arms (including narrowed union residuals), if-let, closure params.
     if opts.bindings {
-        let mut skip_pat: OwnVec<bool, A> = OwnVec::with_capacity_in(body_view.pats.len(), alloc);
-        skip_pat.resize(body_view.pats.len(), false);
+        let mut skip_pat = with alloc = scratch {
+            let mut flags = guard(Vec::with_capacity(body_view.pats.len()), alloc);
+            flags.0.resize(body_view.pats.len(), false);
+            flags
+        };
+        let skip_pat = skip_pat.0.as_mut_slice();
 
         // Skip fn parameters (always explicitly typed in Rust signatures).
         for &p in body_view.params {
-            mark_pat_tree(body_view, p, &mut skip_pat, alloc);
+            with alloc = scratch { mark_pat_tree(body_view, p, skip_pat) };
         }
         // Skip `let pat: ConcreteTy = ...` when the annotation has no `_` hole.
         for stmt in body_view.stmts {
             if let Stmt::Let { pat, ty: Some(ann_ty), .. } = *stmt
                 && !has_infer_hole(body_view.types, ann_ty, alloc)
             {
-                mark_pat_tree(body_view, pat, &mut skip_pat, alloc);
+                with alloc = scratch { mark_pat_tree(body_view, pat, skip_pat) };
             }
         }
         // Skip explicitly typed closure parameters.
@@ -1197,7 +1241,7 @@ where
                     if let Some(ann_ty) = opt_ty
                         && !has_infer_hole(body_view.types, ann_ty, alloc)
                     {
-                        mark_pat_tree(body_view, p, &mut skip_pat, alloc);
+                        with alloc = scratch { mark_pat_tree(body_view, p, skip_pat) };
                     }
                 }
             }
@@ -1392,13 +1436,9 @@ where
     hints
 }
 
-fn mark_expr_shallow_synthetic<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    root: ExprId,
-    marked: &mut [bool],
-    alloc: A,
-) {
-    let mut stack: OwnVec<ExprId, A> = OwnVec::with_capacity_in(8, alloc);
+fn mark_expr_shallow_synthetic(body: &BodyView<'_>, root: ExprId, marked: &mut [bool]) using alloc: Alloc<'_> {
+    let mut stack = guard(Vec::with_capacity(8), alloc);
+    let stack = &mut stack.0;
     stack.push(root);
     let mut steps = 0usize;
     while let Some(eid) = stack.pop() {
@@ -1875,7 +1915,9 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
     let line_index = LineIndex::new(source, alloc);
 
     // Collect every function and impl method in crate 0, sorted by source offset.
-    let mut candidates: OwnVec<FnCandidate<'_>, A> = OwnVec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let mut candidates = guard(Vec::new(), scratch);
     for (lib_key, _, _) in names.items(0) {
         let Some(kind) = NamesSource::kind_of_item(&names, lib_key) else { continue };
         match kind {
@@ -1886,12 +1928,14 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                     Some((At::File(0), off)) => usize::try_from(off).unwrap_or(0),
                     _ => source.find(it.text).unwrap_or(0),
                 };
-                candidates.push(FnCandidate::Free {
-                    lib: lib_key,
-                    name,
-                    text: it.text,
-                    byte_start,
-                });
+                with alloc = scratch {
+                    candidates.0.push(FnCandidate::Free {
+                        lib: lib_key,
+                        name,
+                        text: it.text,
+                        byte_start,
+                    });
+                }
             }
             ItemKind::Impl => {
                 let Some(impl_it) = NamesSource::text_of(&names, lib_key) else { continue };
@@ -1914,27 +1958,29 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                         .or_else(|| impl_it.text.find(member.text))
                         .unwrap_or(0);
                     search_from = rel.saturating_add(member.text.len());
-                    candidates.push(FnCandidate::Member {
-                        container_lib: lib_key,
-                        container_name,
-                        member_name: m_name,
-                        text: member.text,
-                        byte_start: container_start.saturating_add(rel),
-                    });
+                    with alloc = scratch {
+                        candidates.0.push(FnCandidate::Member {
+                            container_lib: lib_key,
+                            container_name,
+                            member_name: m_name,
+                            text: member.text,
+                            byte_start: container_start.saturating_add(rel),
+                        });
+                    }
                 });
             }
             _ => {}
         }
     }
 
-    candidates.sort_by_key(FnCandidate::byte_start);
+    candidates.0.as_mut_slice().sort_by_key(FnCandidate::byte_start);
 
     let mut items: OwnVec<InspectedItem<A>, A> = OwnVec::new_in(alloc);
     let mut matched_any = false;
     let mut skipped: u32 = 0;
     let mut first_failure: Option<OwnString<Alloc<'static>>> = None;
 
-    for cand in candidates.iter() {
+    for cand in candidates.0.iter() {
         if !cand.matches_filter(filter_item) {
             continue;
         }

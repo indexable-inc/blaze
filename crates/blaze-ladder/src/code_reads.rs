@@ -68,11 +68,13 @@ use blaze_build::coroutine_state::{LaidState, StateName};
 use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, StateNiche, StateShape, StaticItem};
 use blaze_ids::key::{Field, KeyPart, KeyWriter, PartWriter, Read, Refusal, RefusalTag, Seq, kinds};
 use blaze_ids::{ContentId, Domain, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{Adt, ExprId, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, PTys, PatId, PortableTys, ResolveError};
 
 use crate::code_records::EntryView;
-use crate::symbols::{SymbolError, decode_instance, encode_instance};
+use crate::guarded::{Covariant, guard};
+use crate::symbols::{SymbolError, decode_instance, encode_instance_into};
 
 /// Every answer's digest: the question's kind ([`KIND`]) and the answer ([`VALUE`]), written by
 /// `blaze_ids::key` (docs/plan/design/key-parts.md), so a refusal, "none" and a value are
@@ -276,8 +278,8 @@ struct Asked {
 /// Flat reusable backing buffers for [`ReadLog`]: cleared without freeing capacity between
 /// functions so steady-state logging makes no allocation; both in the log's allocator.
 struct LogBuf<'a> {
-    asked: Vec<Asked, Alloc<'a>>,
-    args: Vec<PTy, Alloc<'a>>,
+    asked: Covariant<'a, CapVec<Asked>>,
+    args: Covariant<'a, CapVec<PTy>>,
 }
 
 /// The questions one build asked ([`Recorded`]), in the order asked. `'a` is its allocator's:
@@ -297,7 +299,10 @@ pub struct ReadLog<'a> {
 impl<'a> ReadLog<'a> {
     pub fn new(plant: ReadPlant, alloc: Alloc<'a>) -> ReadLog<'a> {
         ReadLog {
-            buf: RefCell::new(LogBuf { asked: Vec::new_in(alloc), args: Vec::new_in(alloc) }),
+            buf: RefCell::new(LogBuf {
+                asked: Covariant::new(CapVec::new(), alloc),
+                args: Covariant::new(CapVec::new(), alloc),
+            }),
             stopped: Cell::new(None),
             plant,
             alloc,
@@ -346,8 +351,10 @@ impl<'a> ReadLog<'a> {
             drop(buf);
             return self.stop(ReadsError::TooMany);
         };
-        buf.args.extend_from_slice(args);
-        buf.asked.push(Asked { kind, item, extra, args_start, args_len, answer });
+        with alloc = self.alloc {
+            buf.args.extend_from_slice(args);
+            buf.asked.push(Asked { kind, item, extra, args_start, args_len, answer });
+        }
     }
 
     /// The instance call `called` runs, as the front end's `resolve` answered it, its instance
@@ -364,11 +371,13 @@ impl<'a> ReadLog<'a> {
         };
         let answer = match resolved {
             Ok((item, list)) => {
-                let mut name: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
-                if let Err(why) = encode_instance(item, list, ground, scratch, &mut name) {
-                    return self.stop(ReadsError::Symbol { kind, item, why });
+                let mut name = guard(CapVec::new(), scratch);
+                with alloc = scratch {
+                    if let Err(why) = encode_instance_into(item, list, ground, &mut name.0) {
+                        return self.stop(ReadsError::Symbol { kind, item, why });
+                    }
                 }
-                Ok(resolve_answer(Read::Have(name.as_slice())))
+                Ok(resolve_answer(Read::Have(name.0.as_slice())))
             }
             Err(ResolveError::Missing(_)) => Err(Stop::Unmade(called.item)),
             Err(ResolveError::NoImpl { .. }) => Ok(resolve_answer(Read::Absent)),
@@ -437,29 +446,34 @@ impl<'a> ReadLog<'a> {
             return Err(error);
         }
         let buf = self.buf.borrow();
-        let mut bytes: AVec<'s, u8> = blaze_own::Vec::new_in(scratch);
-        let mut rows: AVec<'s, (u32, u32, ContentId, ReadKind, ItemKey)> = blaze_own::Vec::with_capacity_in(buf.asked.len(), scratch);
-        let mut name: AVec<'s, u8> = blaze_own::Vec::new_in(scratch);
+        let mut bytes = Covariant::new(CapVec::new(), scratch);
+        let mut rows = with alloc = scratch {
+            guard(CapVec::with_capacity(buf.asked.len()), scratch)
+        };
         for a in buf.asked.iter() {
             let start = a.args_start as usize;
             let end = start + a.args_len as usize;
             let list = ground.intern_list(&buf.args[start..end]).map_err(|_| ReadsError::Full { kind: a.kind, item: a.item })?;
-            name.clear();
-            encode_instance(a.item, list, ground.view(), scratch, &mut name).map_err(|why| ReadsError::Symbol { kind: a.kind, item: a.item, why })?;
-            let q_start = u32::try_from(bytes.len()).map_err(|_| ReadsError::TooMany)?;
-            bytes.push(a.kind as u8);
-            bytes.extend_from_slice(&a.extra.to_le_bytes());
-            bytes.extend_from_slice(&name);
-            let q_len = u32::try_from(bytes.len() - q_start as usize).map_err(|_| ReadsError::TooMany)?;
-            rows.push((q_start, q_len, a.answer, a.kind, a.item));
+            let question_start = bytes.len();
+            with alloc = scratch {
+                bytes.push(a.kind as u8);
+                bytes.extend_from_slice(&a.extra.to_le_bytes());
+                encode_instance_into(a.item, list, ground.view(), &mut bytes)
+                    .map_err(|why| ReadsError::Symbol { kind: a.kind, item: a.item, why })?;
+                let q_start = u32::try_from(question_start).map_err(|_| ReadsError::TooMany)?;
+                let q_len = u32::try_from(bytes.len() - question_start).map_err(|_| ReadsError::TooMany)?;
+                rows.0.push((q_start, q_len, a.answer, a.kind, a.item));
+            }
         }
-        rows.sort_unstable_by(|x, y| {
+        rows.0.sort_unstable_by(|x, y| {
             let bx = &bytes[x.0 as usize..x.0 as usize + x.1 as usize];
             let by = &bytes[y.0 as usize..y.0 as usize + y.1 as usize];
             bx.cmp(by)
         });
-        let mut out: AVec<'s, (u32, u32, ContentId)> = blaze_own::Vec::with_capacity_in(rows.len(), scratch);
-        for &(q_start, q_len, answer, kind, item) in rows.iter() {
+        let mut out = with alloc = scratch {
+            Covariant::new(CapVec::with_capacity(rows.0.len()), scratch)
+        };
+        for &(q_start, q_len, answer, kind, item) in rows.0.iter() {
             let q = &bytes[q_start as usize..q_start as usize + q_len as usize];
             match out.last() {
                 Some(&(ls, ll, was)) if &bytes[ls as usize..ls as usize + ll as usize] == q => {
@@ -467,7 +481,11 @@ impl<'a> ReadLog<'a> {
                         return Err(ReadsError::TwoAnswers { kind, item });
                     }
                 }
-                _ => out.push((q_start, q_len, answer)),
+                _ => {
+                    with alloc = scratch {
+                        out.push((q_start, q_len, answer));
+                    }
+                }
             }
         }
         Ok(ReadList { bytes, rows: out })
@@ -476,15 +494,18 @@ impl<'a> ReadLog<'a> {
 
 /// A sealed read list: rows of (question, answer digest), sorted by question, each once.
 pub struct ReadList<'a> {
-    bytes: AVec<'a, u8>,
-    rows: AVec<'a, (u32, u32, ContentId)>,
+    bytes: Covariant<'a, CapVec<u8>>,
+    rows: Covariant<'a, CapVec<(u32, u32, ContentId)>>,
 }
 
 impl<'a> ReadList<'a> {
     /// No row: an entry made from no text (the thread-local getter and ender, a builtins
     /// shim) reads nothing beyond its key.
     pub fn empty(alloc: Alloc<'a>) -> ReadList<'a> {
-        ReadList { bytes: blaze_own::Vec::new_in(alloc), rows: blaze_own::Vec::new_in(alloc) }
+        ReadList {
+            bytes: Covariant::new(CapVec::new(), alloc),
+            rows: Covariant::new(CapVec::new(), alloc),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -562,9 +583,9 @@ impl core::hash::Hasher for Fed<'_> {
 }
 
 /// `list`'s children pushed so the first is popped first; its length.
-fn kids(stack: &mut Vec<PTy, Alloc<'_>>, types: PTys<'_>, list: List) -> Result<u32, Stop> {
+fn kids(stack: &mut CapVec<PTy>, types: PTys<'_>, list: List) -> Result<u32, Stop> using alloc: Alloc<'_> {
     let all = types.list(list).map_err(|_| Stop::Malformed)?;
-    stack.extend(all.iter().rev().copied());
+    stack.extend_from_iter(all.iter().rev().copied());
     Ok(all.len() as u32)
 }
 
@@ -594,7 +615,13 @@ impl TermOut for PartWriter<'_> {
 /// fixes its scalars and its children's count, so the nodes of a type are one self-delimiting
 /// value. `scratch` holds the walk's node stack.
 pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: Alloc<'_>) -> Result<(), Stop> {
-    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    let mut stack = guard(CapVec::new(), scratch);
+    with alloc = scratch {
+        term_nodes(out, t, types, &mut stack.0)
+    }
+}
+
+fn term_nodes(out: &mut impl TermOut, t: PTy, types: PTys<'_>, stack: &mut CapVec<PTy>) -> Result<(), Stop> using alloc: Alloc<'_> {
     stack.push(t);
     let mut seen = 0usize;
     while let Some(t) = stack.pop() {
@@ -612,7 +639,7 @@ pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: All
             PNode::Str => out.node(5u8),
             PNode::Never => out.node(6u8),
             PNode::Tuple(l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((7u8, n));
             }
             PNode::Ref(m, p) => {
@@ -637,24 +664,24 @@ pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: All
                 stack.push(p);
             }
             PNode::Pat(base, ranges) => {
-                let n = kids(&mut stack, types, ranges)?;
+                let n = kids(stack, types, ranges)?;
                 stack.push(base);
                 out.node((12u8, n));
             }
             PNode::Adt(key, l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((13u8, key, n));
             }
             PNode::FnDef(key, l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((14u8, key, n));
             }
             PNode::FnPtr(l, header) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((15u8, header, n));
             }
             PNode::Closure { owner, ordinal, args } => {
-                let n = kids(&mut stack, types, args)?;
+                let n = kids(stack, types, args)?;
                 out.node((16u8, owner, ordinal, n));
             }
             PNode::Future(expr, output, interior) => {
@@ -663,16 +690,16 @@ pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: All
                 stack.push(output);
             }
             PNode::Coroutine { owner, ordinal, args } => {
-                let n = kids(&mut stack, types, args)?;
+                let n = kids(stack, types, args)?;
                 out.node((18u8, owner, ordinal, n));
             }
             PNode::Param(i) => out.node((19u8, i)),
             PNode::Alias { trait_, name, args } => {
-                let n = kids(&mut stack, types, args)?;
+                let n = kids(stack, types, args)?;
                 out.node((20u8, trait_, name, n));
             }
             PNode::Opaque(key, l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((21u8, key, n));
             }
             PNode::Infer => out.node(22u8),
@@ -683,27 +710,27 @@ pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: All
             }
             PNode::ConstParam(i) => out.node((25u8, i)),
             PNode::Dynamic(l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((26u8, n));
             }
             PNode::ExTrait(key, l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((27u8, key, n));
             }
             PNode::ExProj { trait_, name, args, term } => {
                 stack.push(term);
-                let n = kids(&mut stack, types, args)?;
+                let n = kids(stack, types, args)?;
                 out.node((28u8, trait_, name, n));
             }
             PNode::ExAuto(key) => out.node((29u8, key)),
             // An extern type, by its item: a tag no earlier node had.
             PNode::Foreign(key) => out.node((30u8, key)),
             PNode::Record(s, l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((31u8, s.0, n));
             }
             PNode::Union(l) => {
-                let n = kids(&mut stack, types, l)?;
+                let n = kids(stack, types, l)?;
                 out.node((32u8, n));
             }
         }
@@ -1382,21 +1409,39 @@ pub trait Beyond {
     }
 }
 
-/// The answers one run found holding, by question (a row's bytes, which hold no table handle),
-/// sorted: a question many entries ask (one ADT every instance over it lays out) is asked of
-/// the front end once a run, each later row a binary search (the "batch by fact" of the read
-/// list's cost). Only an answer equal to a stored row's is kept: a run's facts do not move
-/// under it, so it is today's for every entry.
+struct AnswerQuestion<'a>(Covariant<'a, CapVec<u8>>);
+
+impl core::borrow::Borrow<[u8]> for AnswerQuestion<'_> {
+    fn borrow(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Hash for AnswerQuestion<'_> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_slice().hash(state);
+    }
+}
+
+impl PartialEq for AnswerQuestion<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice() == other.0.as_slice()
+    }
+}
+
+impl Eq for AnswerQuestion<'_> {}
+
+/// The answers one run found holding, keyed by their question bytes. A question many entries
+/// ask (one ADT every instance over it lays out) is asked of the front end once a run. Only
+/// an answer equal to a stored row's is kept: a run's facts do not move under it.
 pub struct Answers<'a> {
-    rows: blaze_hash::Map<AVec<'a, u8>, ContentId, blaze_hash::FixedState, Alloc<'a>>,
-    alloc: Alloc<'a>,
+    rows: Covariant<'a, blaze_hash::cap::Map<AnswerQuestion<'a>, ContentId>>,
 }
 
 impl<'a> Answers<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Answers<'a> {
         Answers {
-            rows: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
-            alloc,
+            rows: Covariant::new(blaze_hash::cap::Map::new(), alloc),
         }
     }
 
@@ -1409,14 +1454,16 @@ impl<'a> Answers<'a> {
     }
 
     pub fn get(&self, question: &[u8]) -> Option<ContentId> {
-        self.rows.get(question).copied()
+        self.rows.get().0.get(question).copied()
     }
 
     pub fn keep(&mut self, question: &[u8], answer: ContentId) {
         if !self.rows.contains_key(question) {
-            let mut q = blaze_own::Vec::with_capacity_in(question.len(), self.alloc);
-            q.extend_from_slice(question);
-            self.rows.insert(q, answer);
+            let alloc = self.rows.get().1;
+            with alloc = alloc {
+                let key = AnswerQuestion(Covariant::new(CapVec::from_slice(question), alloc));
+                self.rows.insert(key, answer);
+            }
         }
     }
 }
@@ -1479,12 +1526,12 @@ pub fn verify_today(
 ) -> Result<Verified, ReadsError> {
     let log = ReadLog::new(ReadPlant::None, scratch);
     let recorded = Recorded::new(world, &log);
-    let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(scratch);
+    let mut args = Covariant::new(CapVec::new(), scratch);
     let mut out = Verified { verdict: Verdict::Holds, asked: 0, known: 0 };
     // This entry's rows answered the same today: all rows (`held`) and the subset whose kinds
     // never return a default when unmade (`held_safe`, kept even when another row hits `Needs`).
-    let mut held: AVec<'_, (&[u8], ContentId)> = blaze_own::Vec::new_in(scratch);
-    let mut held_safe: AVec<'_, (&[u8], ContentId)> = blaze_own::Vec::new_in(scratch);
+    let mut held = guard(CapVec::new(), scratch);
+    let mut held_safe = guard(CapVec::new(), scratch);
     for row in entry.reads() {
         let (question, answer) = row.map_err(|_| ReadsError::Question)?;
         let (kind, extra, name) = question_head(question)?;
@@ -1507,7 +1554,9 @@ pub fn verify_today(
         }
         let (item, list) = decode_instance(name, ground, scratch).map_err(|why| ReadsError::Symbol { kind, item: ItemKey(0), why })?;
         args.clear();
-        args.extend_from_slice(ground.view().list(list).map_err(|_| ReadsError::Malformed { kind, item })?);
+        with alloc = scratch {
+            args.extend_from_slice(ground.view().list(list).map_err(|_| ReadsError::Malformed { kind, item })?);
+        }
         log.clear();
         out.asked += 1;
         match kind {
@@ -1646,7 +1695,9 @@ pub fn verify_today(
             Err(e) => return Err(e),
         };
         if today == answer {
-            held.push((question, today));
+            with alloc = scratch {
+                held.0.push((question, today));
+            }
             match kind {
                 ReadKind::Adt
                 | ReadKind::Const
@@ -1655,7 +1706,11 @@ pub fn verify_today(
                 | ReadKind::Laid
                 | ReadKind::CoroutineState
                 | ReadKind::CoroutineNiche => {}
-                _ => held_safe.push((question, today)),
+                _ => {
+                    with alloc = scratch {
+                        held_safe.0.push((question, today));
+                    }
+                }
             }
         } else {
             stale(item, &mut out);
@@ -1666,7 +1721,7 @@ pub fn verify_today(
     }
     match out.verdict {
         Verdict::Holds => {
-            for &(question, answer) in held.iter() {
+            for &(question, answer) in held.0.iter() {
                 known.keep(question, answer);
             }
         }
@@ -1675,7 +1730,7 @@ pub fn verify_today(
         // unmade (D194), so subsequent `verify_rows` rounds skip re-solving `TrackCaller`,
         // `Resolve`, `Normalize`, `DropImpl`, etc. in O(1) instead of repeating trait selection.
         Verdict::Needs { .. } => {
-            for &(question, answer) in held_safe.iter() {
+            for &(question, answer) in held_safe.0.iter() {
                 known.keep(question, answer);
             }
         }

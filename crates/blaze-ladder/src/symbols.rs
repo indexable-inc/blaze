@@ -64,8 +64,11 @@ use blaze_build::instance::each_child;
 use blaze_build::vtable::VtableRef;
 use blaze_code::record::Symbol;
 use blaze_ids::ContentId;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_typeck::{FloatTy, FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, PortableTys, UintTy};
+
+use crate::guarded::{Covariant, guard};
 
 // Form 2 (the shared forest): a symbol of form 1 (trees) is never equal to one of form 2, so a
 // record of an old home is never read as a new one's (rule 26: reported and rebuilt).
@@ -157,31 +160,73 @@ pub fn item_identity(item: ItemKey) -> ContentId {
 
 /// Appends the instance name of `item` at `args` (a list of `ground`) to `out`.
 pub fn encode_instance(item: ItemKey, args: List, ground: PTys<'_>, scratch: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
-    out.extend_from_slice(&item.0.to_le_bytes());
+    with alloc = scratch {
+        encode_name(item, args, ground, &mut NameOut::Stored(out))
+    }
+}
+
+pub(crate) fn encode_instance_into(item: ItemKey, args: List, ground: PTys<'_>, out: &mut CapVec<u8>) -> Result<(), SymbolError>
+using alloc: Alloc<'_> {
+    encode_name(item, args, ground, &mut NameOut::Scratch(out))
+}
+
+/// Shared encoding for callers that supply a legacy buffer and for local scratch.
+enum NameOut<'o, 'a> {
+    Stored(&'o mut AVec<'a, u8>),
+    Scratch(&'o mut CapVec<u8>),
+}
+
+impl NameOut<'_, '_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stored(out) => out.as_slice(),
+            Self::Scratch(out) => out.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Stored(out) => out.as_mut_slice(),
+            Self::Scratch(out) => out.as_mut_slice(),
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
+        match self {
+            Self::Stored(out) => out.extend_from_slice(bytes),
+            Self::Scratch(out) => out.extend_from_slice(bytes),
+        }
+    }
+}
+
+fn encode_name(item: ItemKey, args: List, ground: PTys<'_>, out: &mut NameOut<'_, '_>) -> Result<(), SymbolError>
+using alloc: Alloc<'_> {
+    out.append(&item.0.to_le_bytes());
     let top = ground.list(args).map_err(|_| SymbolError::NotGround { what: "an argument list past the ground table" })?;
-    encode_forest(top, ground, scratch, out)
+    encode_forest(top, ground, out)
 }
 
 /// Appends the forest of `top` (the module doc's form): its count, and when it is not empty,
 /// the count of distinct nodes, the nodes, and a reference per type of `top`. Linear in the
 /// distinct nodes `top` reaches; at most [`NAME_MOST_NODES`] of them and [`NAME_MOST_BYTES`].
-fn encode_forest(top: &[PTy], ground: PTys<'_>, scratch: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
-    out.extend_from_slice(&(top.len() as u32).to_le_bytes());
+fn encode_forest(top: &[PTy], ground: PTys<'_>, out: &mut NameOut<'_, '_>) -> Result<(), SymbolError>
+using alloc: Alloc<'_> {
+    out.append(&(top.len() as u32).to_le_bytes());
     if top.is_empty() {
         return Ok(());
     }
-    let count_at = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes());
-    let base = out.len();
-    let mut forest = Forest::new_in(scratch);
-    let mut refs: AVec<'_, u32> = Vec::with_capacity_in(top.len(), scratch);
+    let count_at = out.as_slice().len();
+    out.append(&0u32.to_le_bytes());
+    let base = out.as_slice().len();
+    let mut forest = Forest::new_in(alloc);
+    let mut refs = guard(CapVec::with_capacity(top.len()), alloc);
     for &t in top {
-        refs.push(forest.node_of(t, ground, out, base)?);
+        refs.0.push(forest.node_of(t, ground, out, base)?);
     }
     let count = forest.spans.len() as u32;
-    out[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
-    for r in refs.iter() {
-        out.extend_from_slice(&r.to_le_bytes());
+    out.as_mut_slice()[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    for r in refs.0.iter() {
+        out.append(&r.to_le_bytes());
     }
     Ok(())
 }
@@ -201,18 +246,18 @@ struct Frame {
 /// walk's stacks. Every table is in the caller's scratch allocator, and none outlives the call.
 struct Forest<'s> {
     /// Each node's (start, length), relative to the forest's first node.
-    spans: AVec<'s, (u32, u32)>,
+    spans: Covariant<'s, CapVec<(u32, u32)>>,
     /// Open addressing over `spans` by the hash of a node's bytes: 0 is empty, else the node + 1.
-    by_bytes: AVec<'s, u32>,
+    by_bytes: Covariant<'s, CapVec<u32>>,
     /// (ground type, node) rows: a type met again is its node with no walk.
-    memo: AVec<'s, (PTy, u32)>,
+    memo: Covariant<'s, CapVec<(PTy, u32)>>,
     /// Open addressing over `memo` by the type: 0 is empty, else the row + 1.
-    by_ty: AVec<'s, u32>,
+    by_ty: Covariant<'s, CapVec<u32>>,
     /// The bytes of the node being written, before it is known new.
-    node: AVec<'s, u8>,
-    frames: AVec<'s, Frame>,
+    node: Covariant<'s, CapVec<u8>>,
+    frames: Covariant<'s, CapVec<Frame>>,
     kids: AVec<'s, PTy>,
-    done: AVec<'s, u32>,
+    done: Covariant<'s, CapVec<u32>>,
 }
 
 /// The memo's hash of a ground type's index.
@@ -241,7 +286,7 @@ fn probe(slots: &[u32], hash: u64, mut is: impl FnMut(usize) -> bool) -> Result<
 
 /// `slots` made long enough (16 at first, doubled) for `rows + 1` rows at most half full, every
 /// row filed again by `hash_of` when it grows.
-fn room(slots: &mut AVec<'_, u32>, rows: usize, hash_of: impl Fn(usize) -> u64) {
+fn room(slots: &mut CapVec<u32>, rows: usize, hash_of: impl Fn(usize) -> u64) using alloc: Alloc<'_> {
     if (rows + 1) * 2 <= slots.len() {
         return;
     }
@@ -264,14 +309,14 @@ fn room(slots: &mut AVec<'_, u32>, rows: usize, hash_of: impl Fn(usize) -> u64) 
 impl<'s> Forest<'s> {
     fn new_in(scratch: Alloc<'s>) -> Forest<'s> {
         Forest {
-            spans: Vec::new_in(scratch),
-            by_bytes: Vec::new_in(scratch),
-            memo: Vec::new_in(scratch),
-            by_ty: Vec::new_in(scratch),
-            node: Vec::new_in(scratch),
-            frames: Vec::new_in(scratch),
+            spans: Covariant::new(CapVec::new(), scratch),
+            by_bytes: Covariant::new(CapVec::new(), scratch),
+            memo: Covariant::new(CapVec::new(), scratch),
+            by_ty: Covariant::new(CapVec::new(), scratch),
+            node: Covariant::new(CapVec::new(), scratch),
+            frames: Covariant::new(CapVec::new(), scratch),
             kids: Vec::new_in(scratch),
-            done: Vec::new_in(scratch),
+            done: Covariant::new(CapVec::new(), scratch),
         }
     }
 
@@ -284,7 +329,7 @@ impl<'s> Forest<'s> {
         probe(&self.by_ty, ty_hash(t), |row| memo[row].0 == t).ok().map(|row| memo[row].1)
     }
 
-    fn memo_put(&mut self, t: PTy, node: u32) {
+    fn memo_put(&mut self, t: PTy, node: u32) using alloc: Alloc<'_> {
         let Forest { memo, by_ty, .. } = self;
         room(by_ty, memo.len(), |row| ty_hash(memo[row].0));
         if let Err(at) = probe(by_ty, ty_hash(t), |row| memo[row].0 == t) {
@@ -296,7 +341,8 @@ impl<'s> Forest<'s> {
     /// The node of `t`: written once, after its children (post-order, children in order), or
     /// the node already written for it or for a type equal to it in content. By a stack of
     /// open nodes, never by recursion.
-    fn node_of(&mut self, t: PTy, ground: PTys<'_>, out: &mut AVec<'_, u8>, base: usize) -> Result<u32, SymbolError> {
+    fn node_of(&mut self, t: PTy, ground: PTys<'_>, out: &mut NameOut<'_, '_>, base: usize) -> Result<u32, SymbolError>
+    using alloc: Alloc<'_> {
         if let Some(node) = self.memo_get(t) {
             return Ok(node);
         }
@@ -334,7 +380,7 @@ impl<'s> Forest<'s> {
     }
 
     /// `t` opened: its node read and checked to have a ground form, its children stacked.
-    fn open(&mut self, t: PTy, ground: PTys<'_>) -> Result<(), SymbolError> {
+    fn open(&mut self, t: PTy, ground: PTys<'_>) -> Result<(), SymbolError> using alloc: Alloc<'_> {
         let node = ground.node(t).map_err(|_| SymbolError::NotGround { what: "a type past the ground table" })?;
         // Refused here, before any child is walked, when it has no ground form.
         self.node.clear();
@@ -348,10 +394,10 @@ impl<'s> Forest<'s> {
 
     /// The node whose bytes are `self.node`: the one already written with these bytes, or a
     /// new one appended to `out` (its nodes start at `base`), within the caps.
-    fn write(&mut self, out: &mut AVec<'_, u8>, base: usize) -> Result<u32, SymbolError> {
+    fn write(&mut self, out: &mut NameOut<'_, '_>, base: usize) -> Result<u32, SymbolError> using alloc: Alloc<'_> {
         let Forest { spans, by_bytes, node, .. } = self;
         let found = {
-            let written: &[u8] = &out[base..];
+            let written = &out.as_slice()[base..];
             let rows: &[(u32, u32)] = spans.as_slice();
             let at = move |row: usize| {
                 let (start, len) = rows[row];
@@ -366,11 +412,11 @@ impl<'s> Forest<'s> {
             Ok(row) => Ok(row as u32),
             Err(slot) => {
                 let row = spans.len();
-                let start = out.len() - base;
+                let start = out.as_slice().len() - base;
                 if row as u32 >= NAME_MOST_NODES || start + node.len() > NAME_MOST_BYTES {
                     return Err(SymbolError::TooLarge { nodes: row as u32 + 1, bytes: start + node.len() });
                 }
-                out.extend_from_slice(node.as_slice());
+                out.append(node.as_slice());
                 spans.push((start as u32, node.len() as u32));
                 by_bytes[slot] = row as u32 + 1;
                 Ok(row as u32)
@@ -381,8 +427,7 @@ impl<'s> Forest<'s> {
 
 /// Appends `node`'s tag and payload (the module doc's table), or refuses a type with no ground
 /// form by name.
-fn head(node: PNode, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
-    let key = |out: &mut AVec<'_, u8>, k: ItemKey| out.extend_from_slice(&k.0.to_le_bytes());
+fn head(node: PNode, out: &mut CapVec<u8>) -> Result<(), SymbolError> using alloc: Alloc<'_> {
     match node {
         PNode::Bool => out.push(0),
         PNode::Char => out.push(1),
@@ -404,11 +449,11 @@ fn head(node: PNode, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
         PNode::Slice(_) => out.push(11),
         PNode::Adt(k, _) => {
             out.push(12);
-            key(out, k);
+            out.extend_from_slice(&k.0.to_le_bytes());
         }
         PNode::FnDef(k, _) => {
             out.push(13);
-            key(out, k);
+            out.extend_from_slice(&k.0.to_le_bytes());
         }
         PNode::ConstValue { bits, .. } => {
             out.push(14);
@@ -418,20 +463,20 @@ fn head(node: PNode, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
         PNode::Dynamic(_) => out.push(16),
         PNode::ExTrait(k, _) => {
             out.push(17);
-            key(out, k);
+            out.extend_from_slice(&k.0.to_le_bytes());
         }
         PNode::ExProj { trait_, name, .. } => {
             out.push(18);
-            key(out, trait_);
+            out.extend_from_slice(&trait_.0.to_le_bytes());
             out.extend_from_slice(&name.0.to_le_bytes());
         }
         PNode::ExAuto(k) => {
             out.push(19);
-            key(out, k);
+            out.extend_from_slice(&k.0.to_le_bytes());
         }
         PNode::Closure { owner, ordinal, .. } => {
             out.push(20);
-            key(out, owner);
+            out.extend_from_slice(&owner.0.to_le_bytes());
             out.extend_from_slice(&ordinal.to_le_bytes());
         }
         PNode::FnPtr(_, header) => out.extend_from_slice(&[21, header.bits()]),
@@ -440,14 +485,14 @@ fn head(node: PNode, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
         // ordinal, as a closure's; its children the owner's arguments.
         PNode::Coroutine { owner, ordinal, .. } => {
             out.push(23);
-            key(out, owner);
+            out.extend_from_slice(&owner.0.to_le_bytes());
             out.extend_from_slice(&ordinal.to_le_bytes());
         }
         // An extern type: its item's key, no children (a tag no earlier name held, so no
         // symbol made before it moves).
         PNode::Foreign(k) => {
             out.push(24);
-            key(out, k);
+            out.extend_from_slice(&k.0.to_le_bytes());
         }
         PNode::Param(_) => return Err(SymbolError::NotGround { what: "a generic parameter" }),
         PNode::ConstParam(_) => return Err(SymbolError::NotGround { what: "a const generic parameter" }),
@@ -519,7 +564,7 @@ struct Open {
 pub fn decode_instance(name: &[u8], ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<(ItemKey, List), SymbolError> {
     let mut r = Reader { bytes: name, at: 0 };
     let item = ItemKey(r.u128()?);
-    let list = decode_forest(&mut r, ground, scratch)?;
+    let list = with alloc = scratch { decode_forest(&mut r, ground) }?;
     if r.at != name.len() {
         return Err(SymbolError::Trailing { at: r.at });
     }
@@ -528,14 +573,15 @@ pub fn decode_instance(name: &[u8], ground: &mut PortableTys<'_>, scratch: Alloc
 
 /// One forest (the module doc's form) read at `r` and interned in `ground`: the list of its
 /// arguments.
-fn decode_forest(r: &mut Reader<'_>, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, SymbolError> {
+fn decode_forest(r: &mut Reader<'_>, ground: &mut PortableTys<'_>) -> Result<List, SymbolError>
+using alloc: Alloc<'_> {
     let top = r.count(REF)? as usize;
     if top == 0 {
         return ground.intern_list(&[]).map_err(|_| SymbolError::TableFull);
     }
     let count = r.count(LEAST_NODE)? as usize;
-    let mut nodes: AVec<'_, PTy> = Vec::with_capacity_in(count, scratch);
-    let mut kids: AVec<'_, PTy> = Vec::new_in(scratch);
+    let mut nodes = guard(CapVec::with_capacity(count), alloc);
+    let mut kids = guard(CapVec::new(), alloc);
     for _ in 0..count {
         let at = r.at;
         let tag = r.u8()?;
@@ -556,22 +602,22 @@ fn decode_forest(r: &mut Reader<'_>, ground: &mut PortableTys<'_>, scratch: Allo
             _ => return Err(SymbolError::UnknownTag { tag, at }),
         }
         let want = r.count(REF)?;
-        kids.clear();
+        kids.0.clear();
         for _ in 0..want {
             let ref_at = r.at;
             let k = r.u32()? as usize;
-            kids.push(*nodes.get(k).ok_or(SymbolError::Ref { at: ref_at })?);
+            kids.0.push(*nodes.0.get(k).ok_or(SymbolError::Ref { at: ref_at })?);
         }
-        let t = intern_node(Open { tag, wide, name: name_part, ordinal }, &kids, ground)?;
-        nodes.push(t);
+        let t = intern_node(Open { tag, wide, name: name_part, ordinal }, &kids.0, ground)?;
+        nodes.0.push(t);
     }
-    let mut args: AVec<'_, PTy> = Vec::with_capacity_in(top, scratch);
+    let mut args = guard(CapVec::with_capacity(top), alloc);
     for _ in 0..top {
         let ref_at = r.at;
         let k = r.u32()? as usize;
-        args.push(*nodes.get(k).ok_or(SymbolError::Ref { at: ref_at })?);
+        args.0.push(*nodes.0.get(k).ok_or(SymbolError::Ref { at: ref_at })?);
     }
-    ground.intern_list(&args).map_err(|_| SymbolError::TableFull)
+    ground.intern_list(&args.0).map_err(|_| SymbolError::TableFull)
 }
 
 /// The node `o` with its children `kids`, interned.
@@ -663,9 +709,11 @@ pub fn fn_symbol_of_name(name: &[u8]) -> Symbol {
 
 /// The symbol of the function instance `item` at `args` (a list of `ground`).
 pub fn fn_symbol(item: ItemKey, args: List, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<Symbol, SymbolError> {
-    let mut name: AVec<'_, u8> = Vec::new_in(scratch);
-    encode_instance(item, args, ground, scratch, &mut name)?;
-    Ok(fn_symbol_of_name(&name))
+    let mut name = guard(CapVec::new(), scratch);
+    with alloc = scratch {
+        encode_instance_into(item, args, ground, &mut name.0)?;
+    }
+    Ok(fn_symbol_of_name(&name.0))
 }
 
 /// The symbol of the `static` item `item`.
@@ -681,27 +729,43 @@ pub fn tls_symbol(item: ItemKey) -> Symbol {
 /// The symbol of the vtable `table`: its principal's key, then the trees of its concrete type
 /// and of the trait's arguments after `Self`.
 pub fn vtable_symbol(table: VtableRef, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<Symbol, SymbolError> {
-    let mut trees: AVec<'_, u8> = Vec::new_in(scratch);
-    vtable_trees(table, ground, scratch, &mut trees)?;
-    Ok(vtable_symbol_of_parts(table.principal, &trees, scratch))
+    let mut trees = guard(CapVec::new(), scratch);
+    with alloc = scratch {
+        vtable_trees_into(table, ground, &mut trees.0)?;
+    }
+    Ok(vtable_symbol_of_parts(table.principal, &trees.0, scratch))
 }
 
 /// The forests a vtable's symbol and its declared row hold after the principal: its concrete
 /// type's, then the trait's arguments' after `Self`, appended to `out` (the module doc's form,
 /// each forest on its own; nobody decodes them: they are hashed and stored).
 pub fn vtable_trees(table: VtableRef, ground: PTys<'_>, scratch: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
-    encode_forest(&[table.concrete], ground, scratch, out)?;
+    with alloc = scratch {
+        encode_vtable_trees(table, ground, &mut NameOut::Stored(out))
+    }
+}
+
+pub(crate) fn vtable_trees_into(table: VtableRef, ground: PTys<'_>, out: &mut CapVec<u8>) -> Result<(), SymbolError>
+using alloc: Alloc<'_> {
+    encode_vtable_trees(table, ground, &mut NameOut::Scratch(out))
+}
+
+fn encode_vtable_trees(table: VtableRef, ground: PTys<'_>, out: &mut NameOut<'_, '_>) -> Result<(), SymbolError>
+using alloc: Alloc<'_> {
+    encode_forest(&[table.concrete], ground, out)?;
     let args = ground.list(table.args).map_err(|_| SymbolError::NotGround { what: "a vtable's argument list past the ground table" })?;
-    encode_forest(args, ground, scratch, out)
+    encode_forest(args, ground, out)
 }
 
 /// The symbol of the vtable of `principal` whose trees are `trees` ([`vtable_trees`]): what a
 /// declared `Vtable` row (blaze-tier record/declared.rs) holds, hashed as [`vtable_symbol`] does.
 pub fn vtable_symbol_of_parts(principal: ItemKey, trees: &[u8], scratch: Alloc<'_>) -> Symbol {
-    let mut name: AVec<'_, u8> = Vec::with_capacity_in(16 + trees.len(), scratch);
-    name.extend_from_slice(&principal.0.to_le_bytes());
-    name.extend_from_slice(trees);
-    Symbol(ContentId::of(VTABLE_DOMAIN, &name).0)
+    with alloc = scratch {
+        let mut name = guard(CapVec::with_capacity(16 + trees.len()), scratch);
+        name.0.extend_from_slice(&principal.0.to_le_bytes());
+        name.0.extend_from_slice(trees);
+        Symbol(ContentId::of(VTABLE_DOMAIN, &name.0).0)
+    }
 }
 
 /// The program's thread-local descriptor static: one a program.
@@ -726,14 +790,13 @@ mod tests {
 
     /// The nodes of `t`'s TREE (form 1 wrote each), counted over the DAG with a memo: the
     /// control the forest is measured against.
-    fn tree_nodes(ground: PTys<'_>, t: PTy, memo: &mut std::vec::Vec<Option<u128>>, scratch: Alloc<'_>) -> u128 {
+    fn tree_nodes(ground: PTys<'_>, t: PTy, memo: &mut [Option<u128>], scratch: Alloc<'_>) -> u128 {
         if let Some(n) = memo[t.0 as usize] {
             return n;
         }
         let node = ground.node(t).expect("a ground type");
         let mut kids: AVec<'_, PTy> = Vec::new_in(scratch);
         each_child(ground, node, &mut kids).expect("its children");
-        let kids: std::vec::Vec<PTy> = kids.iter().copied().collect();
         let n = 1 + kids.iter().map(|&k| tree_nodes(ground, k, memo, scratch)).sum::<u128>();
         memo[t.0 as usize] = Some(n);
         n
@@ -773,31 +836,35 @@ mod tests {
         let alloc = erased.handle();
         let mut a = PortableTys::new_in(alloc);
         let mut b = PortableTys::new_in(alloc);
-        let mut lens = std::vec::Vec::new();
-        let mut name_a: AVec<'_, u8> = Vec::new_in(alloc);
-        for depth in [10, 20, 40] {
+        let mut lens = [0; 3];
+        let mut name_a = guard(CapVec::new(), alloc);
+        for (len, depth) in lens.iter_mut().zip([10, 20, 40]) {
             let t = doubling(&mut a, depth, 0);
             let args = a.intern_list(&[t]).expect("args");
-            name_a.clear();
-            encode_instance(F, args, a.view(), alloc, &mut name_a).expect("a linear name");
-            assert_eq!(nodes_of(&name_a), depth + 1, "one node a level and the u8");
-            lens.push(name_a.len());
+            name_a.0.clear();
+            with alloc = alloc {
+                encode_instance_into(F, args, a.view(), &mut name_a.0).expect("a linear name");
+            }
+            assert_eq!(nodes_of(&name_a.0), depth + 1, "one node a level and the u8");
+            *len = name_a.0.len();
         }
         // Linear: each level adds one tuple node of two references (1 + 4 + 8 bytes).
         assert_eq!(lens[2] - lens[1], 20 * 13, "{lens:?}");
         assert_eq!(lens[1] - lens[0], 10 * 13, "{lens:?}");
         let t = doubling(&mut b, 40, 7);
         let args = b.intern_list(&[t]).expect("args");
-        let mut name_b: AVec<'_, u8> = Vec::new_in(alloc);
-        encode_instance(F, args, b.view(), alloc, &mut name_b).expect("a linear name");
-        assert_eq!(name_a.as_slice(), name_b.as_slice(), "canonical: the bytes are the structure's, not the table's ids");
-        assert_eq!(fn_symbol_of_name(&name_a), fn_symbol_of_name(&name_b));
+        let mut name_b = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            encode_instance_into(F, args, b.view(), &mut name_b.0).expect("a linear name");
+        }
+        assert_eq!(name_a.0.as_slice(), name_b.0.as_slice(), "canonical: the bytes are the structure's, not the table's ids");
+        assert_eq!(fn_symbol_of_name(&name_a.0), fn_symbol_of_name(&name_b.0));
         // Control: the tree form of the same type.
-        let mut memo = std::vec![None; b.view().len()];
-        let tree = tree_nodes(b.view(), t, &mut memo, alloc);
+        let mut memo = with alloc = alloc { guard(CapVec::from_elem(None, b.view().len()), alloc) };
+        let tree = tree_nodes(b.view(), t, &mut memo.0, alloc);
         assert_eq!(tree, (1u128 << 41) - 1);
         assert!(tree > u128::from(NAME_MOST_NODES), "control: the tree form is past the cap");
-        std::println!("names: doubling chain at 40 levels: {} bytes, 41 nodes; its tree {tree} nodes", name_a.len());
+        std::println!("names: doubling chain at 40 levels: {} bytes, 41 nodes; its tree {tree} nodes", name_a.0.len());
     }
 
     /// (b) A closure instantiated at three types (`fn call<C: Fn()>(c: C)` at the closure of
@@ -814,20 +881,22 @@ mod tests {
         let u16_ = g.intern(PNode::Uint(UintTy::U16)).expect("u16");
         let pair_l = g.intern_list(&[u8_, u16_]).expect("list");
         let pair = g.intern(PNode::Tuple(pair_l)).expect("tuple");
-        let mut symbols = std::vec::Vec::new();
-        let mut name: AVec<'_, u8> = Vec::new_in(alloc);
-        for (t, distinct) in [(u8_, 2), (u16_, 2), (pair, 4)] {
+        let mut symbols = [Symbol([0; 32]); 3];
+        let mut name = guard(CapVec::new(), alloc);
+        for (symbol, (t, distinct)) in symbols.iter_mut().zip([(u8_, 2), (u16_, 2), (pair, 4)]) {
             let owner_args = g.intern_list(&[t]).expect("owner args");
             let closure = g.intern(PNode::Closure { owner: OWNER, ordinal: 0, args: owner_args }).expect("closure");
             // The call's arguments: the closure, and T again (shared, not copied).
             let args = g.intern_list(&[closure, t]).expect("args");
-            name.clear();
-            encode_instance(F, args, g.view(), alloc, &mut name).expect("a name");
-            assert_eq!(nodes_of(&name), distinct, "T once, the closure once");
-            let mut items = std::vec::Vec::new();
-            crate::body_ids::each_item(&name, |k| items.push(k)).expect("it lists");
-            assert_eq!(items, [F, OWNER], "the fn, then the closure's owner, once");
-            symbols.push(fn_symbol_of_name(&name));
+            name.0.clear();
+            let mut items = guard(CapVec::new(), alloc);
+            with alloc = alloc {
+                encode_instance_into(F, args, g.view(), &mut name.0).expect("a name");
+                crate::body_ids::each_item(&name.0, |k| items.0.push(k)).expect("it lists");
+            }
+            assert_eq!(nodes_of(&name.0), distinct, "T once, the closure once");
+            assert_eq!(items.0.as_slice(), [F, OWNER], "the fn, then the closure's owner, once");
+            *symbol = fn_symbol_of_name(&name.0);
         }
         assert!(symbols[0] != symbols[1] && symbols[1] != symbols[2] && symbols[0] != symbols[2], "three instances, three symbols");
         // Nested: a closure whose owner arguments hold the first closure and T.
@@ -836,9 +905,11 @@ mod tests {
         let outer_args = g.intern_list(&[inner, pair]).expect("outer args");
         let outer = g.intern(PNode::Closure { owner: OWNER, ordinal: 1, args: outer_args }).expect("outer");
         let args = g.intern_list(&[outer, inner, pair]).expect("args");
-        name.clear();
-        encode_instance(F, args, g.view(), alloc, &mut name).expect("a name");
-        assert_eq!(nodes_of(&name), 5, "u8, u16, the pair, inner, outer: each once (and nothing else)");
+        name.0.clear();
+        with alloc = alloc {
+            encode_instance_into(F, args, g.view(), &mut name.0).expect("a name");
+        }
+        assert_eq!(nodes_of(&name.0), 5, "u8, u16, the pair, inner, outer: each once (and nothing else)");
     }
 
     /// (d) A round trip: every name above decodes into a fresh table and encodes back to equal
@@ -862,22 +933,26 @@ mod tests {
         let _ = fresh.intern(PNode::Bool).expect("noise first, so ids differ");
         let (item, back) = decode_instance(&name, &mut fresh, alloc).expect("it decodes");
         assert_eq!(item, F);
-        let mut again: AVec<'_, u8> = Vec::new_in(alloc);
-        encode_instance(item, back, fresh.view(), alloc, &mut again).expect("it encodes again");
-        assert_eq!(name.as_slice(), again.as_slice(), "equal bytes");
-        assert_eq!(fn_symbol_of_name(&name), fn_symbol_of_name(&again));
+        let mut again = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            encode_instance_into(item, back, fresh.view(), &mut again.0).expect("it encodes again");
+        }
+        assert_eq!(name.as_slice(), again.0.as_slice(), "equal bytes");
+        assert_eq!(fn_symbol_of_name(&name), fn_symbol_of_name(&again.0));
         // At no argument: 20 bytes, and back.
-        let mut bare: AVec<'_, u8> = Vec::new_in(alloc);
-        encode_instance(F, List::EMPTY, g.view(), alloc, &mut bare).expect("a bare name");
-        assert_eq!(bare.len(), 20);
-        assert_eq!(decode_instance(&bare, &mut fresh, alloc).map(|(k, _)| k), Ok(F));
+        let mut bare = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            encode_instance_into(F, List::EMPTY, g.view(), &mut bare.0).expect("a bare name");
+        }
+        assert_eq!(bare.0.len(), 20);
+        assert_eq!(decode_instance(&bare.0, &mut fresh, alloc).map(|(k, _)| k), Ok(F));
         // Controls: the last argument's reference past the nodes; a node count past the bytes.
         let last = name.len() - 4;
-        let mut bad: std::vec::Vec<u8> = name.iter().copied().collect();
-        bad[last..].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decode_instance(&bad, &mut fresh, alloc).map(|(k, _)| k), Err(SymbolError::Ref { at: last }));
-        let mut short: std::vec::Vec<u8> = name.iter().copied().collect();
-        short[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decode_instance(&short, &mut fresh, alloc).map(|(k, _)| k), Err(SymbolError::Truncated { at: 20 }));
+        let mut bad = with alloc = alloc { guard(CapVec::from_slice(&name), alloc) };
+        bad.0[last..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_instance(&bad.0, &mut fresh, alloc).map(|(k, _)| k), Err(SymbolError::Ref { at: last }));
+        let mut short = with alloc = alloc { guard(CapVec::from_slice(&name), alloc) };
+        short.0[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_instance(&short.0, &mut fresh, alloc).map(|(k, _)| k), Err(SymbolError::Truncated { at: 20 }));
     }
 }

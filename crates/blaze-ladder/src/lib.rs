@@ -29,6 +29,7 @@ pub mod crates;
 mod fn_shim;
 pub mod front_words;
 pub mod front2;
+pub(crate) mod guarded;
 pub mod hot_meta;
 pub mod library_set;
 mod natives;

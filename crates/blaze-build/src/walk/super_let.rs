@@ -33,7 +33,7 @@ use blaze_typeck::{Expr, ExprId, PatId, Stmt, StmtId};
 use super::{Held, Walk, malformed, unsupported};
 use crate::BuildError;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
+impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, '_, A> {
     /// The `super let` statement whose pattern is `pat` (`BodyView::super_lets`), if any.
     fn super_let_of(&self, pat: PatId) -> Result<Option<StmtId>, BuildError> {
         for &s in self.body.super_lets {
@@ -72,14 +72,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Collects the slots of any non-dropping bindings declared in `pat` (registered in
     /// `scope_slots` by `own_kept` / `track_local_slot`) so `place_super_let` can move them to
     /// the extended scope too.
-    fn super_let_kept_slots(&self, pat: PatId) -> Result<blaze_own::Vec<blaze_lir::func::SlotId, A>, BuildError> {
-        let mut slots = blaze_own::Vec::new_in(self.alloc);
-        if self.co.is_none() || self.scope_slots.is_empty() {
+    fn super_let_kept_slots(&self, pat: PatId) -> Result<super::Guarded<'x, super::CapVec<blaze_lir::func::SlotId>>, BuildError> {
+        let mut slots = super::guard(super::CapVec::new(), self.cap_alloc);
+        if self.co.is_none() || self.scope_slots.0.is_empty() {
             return Ok(slots);
         }
-        let mut todo = blaze_own::Vec::new_in(self.alloc);
-        todo.push(pat);
-        while let Some(p) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(pat);
+        }
+        while let Some(p) = todo.0.pop() {
             match self.pat(p)? {
                 blaze_typeck::Pat::Bind { sub, .. } => {
                     if let Some((home, _)) = self.pat_state.slots().get(p.ix()).copied().flatten() {
@@ -89,26 +91,36 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             super::Home::Indirect(..) => None,
                         };
                         if let Some(s) = s {
-                            slots.push(s);
+                            with alloc = self.cap_alloc {
+                                slots.0.push(s);
+                            }
                         }
                     }
                     if let Some(super::LocalOwn::KeptFlags(s)) = self.pat_state.owned().get(p.ix()).copied() {
-                        slots.push(s);
+                        with alloc = self.cap_alloc {
+                            slots.0.push(s);
+                        }
                     }
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                 }
-                blaze_typeck::Pat::Ref { inner, .. } => todo.push(inner),
+                blaze_typeck::Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 blaze_typeck::Pat::Tuple { elems, .. }
                 | blaze_typeck::Pat::TupleStruct { elems, .. }
                 | blaze_typeck::Pat::Slice { elems, .. }
                 | blaze_typeck::Pat::Or { alts: elems } => {
                     let list = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-                    todo.extend_from_slice(list);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_slice(list);
+                    }
                 }
                 blaze_typeck::Pat::Struct { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                     for fp in fps {
-                        todo.push(fp.pat);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(fp.pat);
+                        }
                     }
                 }
                 _ => {}
@@ -122,12 +134,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// temporary of its block's value would be owned by (the module's rule).
     pub(super) fn place_super_let(&mut self, pat: PatId, from: usize) -> Result<(), BuildError> {
         let Some(s) = self.super_let_of(pat)? else { return Ok(()) };
-        if from > self.scope_pats.len() {
+        if from > self.scope_pats.0.len() {
             return Err(malformed("a `super let`'s bindings start past `scope_pats`"));
         }
-        let n = self.scope_pats.len() - from;
+        let n = self.scope_pats.0.len() - from;
         let kept_slots = self.super_let_kept_slots(pat)?;
-        if n == 0 && kept_slots.is_empty() {
+        if n == 0 && kept_slots.0.is_empty() {
             // No binding of it needs drop or scope-slot tracking: nothing to move.
             return Ok(());
         }
@@ -141,14 +153,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 // Declared just before the `let`'s own bindings, in the drop scope of the block
                 // holding that `let` (as `hold_temp` places an extended temporary).
                 let t = self.temp_scope_index(init).ok_or(malformed("a `super let`'s extending `let` is not open"))?;
-                let depth = self.temp_scopes.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
+                let depth = self.temp_scopes.0.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
                 let mut at = from;
                 for _ in 0..n {
-                    let h = self.scope_pats.remove(at);
+                    let h = self.scope_pats.0.remove_shift(at);
                     if !matches!(h, Held::Pat(_)) {
                         return Err(malformed("a `super let`'s entry that is not a binding"));
                     }
-                    let pos = *self.temp_marks.get(t).ok_or(malformed("a temporary scope past `temp_marks`"))? as usize;
+                    let pos = *self.temp_marks.0.get(t).ok_or(malformed("a temporary scope past `temp_marks`"))? as usize;
                     if pos > at {
                         return Err(malformed("a `super let`'s extending `let` opened after its binding"));
                     }
@@ -157,8 +169,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     self.insert_held(pos, t, depth, h);
                     at += 1;
                 }
-                for (d, slot, _) in self.scope_slots.iter_mut() {
-                    if kept_slots.scan_for(slot).is_some() && *d > depth {
+                for (d, slot, _) in self.scope_slots.0.iter_mut() {
+                    if kept_slots.0.contains(slot) && *d > depth {
                         *d = depth;
                     }
                 }
@@ -169,34 +181,38 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 // bindings named in `super_temps`).
                 let anchor = self.temp_anchor(block)?;
                 let t = self.temp_scope_index(anchor).ok_or(malformed("a `super let`'s temporary scope is not open"))?;
-                let depth = self.temp_scopes.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
+                let depth = self.temp_scopes.0.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
                 let mut at = from;
                 for _ in 0..n {
-                    let h = self.scope_pats.remove(at);
+                    let h = self.scope_pats.0.remove_shift(at);
                     let Held::Pat(p) = h else { return Err(malformed("a `super let`'s entry that is not a binding")) };
                     // The end of scope `t`'s own entries: before the first scope opened inside
                     // it (as `hold_temp` places a temporary).
-                    let mut pos = self.scope_pats.len();
-                    if let Some(&m) = self.scope_marks.get(depth) {
+                    let mut pos = self.scope_pats.0.len();
+                    if let Some(&m) = self.scope_marks.0.get(depth) {
                         pos = pos.min(m as usize);
                     }
-                    if let Some(&m) = self.temp_marks.get(t + 1) {
+                    if let Some(&m) = self.temp_marks.0.get(t + 1) {
                         pos = pos.min(m as usize);
                     }
                     if pos > at {
                         return Err(malformed("a `super let`'s temporary scope opened after its binding"));
                     }
                     self.insert_held(pos, t + 1, depth, h);
-                    self.super_temps.push(p);
+                    with alloc = self.cap_alloc {
+                        self.super_temps.0.push(p);
+                    }
                     at += 1;
                 }
-                if !kept_slots.is_empty() {
-                    let mut j = self.scope_slots.len();
+                if !kept_slots.0.is_empty() {
+                    let mut j = self.scope_slots.0.len();
                     while j > 0 {
                         j -= 1;
-                        if self.scope_slots.get(j).is_some_and(|&(_, s, _)| kept_slots.scan_for(&s).is_some()) {
-                            let (_, slot, expr) = self.scope_slots.remove_swap(j);
-                            self.temp_slots.push((t, slot, expr));
+                        if self.scope_slots.0.get(j).is_some_and(|&(_, s, _)| kept_slots.0.contains(&s)) {
+                            let (_, slot, expr) = self.scope_slots.0.remove_swap(j);
+                            with alloc = self.cap_alloc {
+                                self.temp_slots.0.push((t, slot, expr));
+                            }
                         }
                     }
                 }
@@ -209,8 +225,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// binding owned by this temporary scope; if so it is dropped here (and is no longer owned).
     pub(super) fn super_let_ends_here(&mut self, h: Held) -> Result<bool, BuildError> {
         let Held::Pat(p) = h else { return Ok(false) };
-        let Some(i) = self.super_temps.iter().position(|q| q.0 == p.0) else { return Ok(false) };
-        self.super_temps.remove(i);
+        let Some(i) = self.super_temps.0.iter().position(|q| q.0 == p.0) else { return Ok(false) };
+        self.super_temps.0.remove_shift(i);
         self.drop_held(h, true)?;
         self.pat_state.owned_mut()[p.ix()] = super::LocalOwn::None;
         Ok(true)

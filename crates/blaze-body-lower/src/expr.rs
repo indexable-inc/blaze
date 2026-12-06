@@ -26,7 +26,9 @@ use blaze_body::{
     ConstKind, Local, LocalDecl, LocalKind, Operand, Place, Proj, Role, Span, StmtKind,
     UnOp as BUn, Unwind, Value,
 };
-use blaze_own::Vec;
+use blaze_own::Alloc;
+
+use crate::guarded::Scratch;
 use blaze_typeck::{
     AdjustKind, Arm, AsmArch as TcAsmArch, AsmKind as TcAsmKind, AsmPiece as TcAsmPiece,
     AsmReg as TcAsmReg, BinOp, Def, Expr, ExprId, FieldInit, FieldPat, IntTy, ItemKey, List, Lit,
@@ -53,7 +55,7 @@ fn comparison(op: BinOp) -> bool {
     matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
 }
 
-impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
+impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F, A> {
     // The body's side tables, read with the body's lifetime.
 
     pub(crate) fn exprs_in(&self, l: List, at: ExprId) -> Result<&'v [ExprId], LowerError> {
@@ -114,7 +116,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     // Locals.
 
     /// A new temporary of `ty` made for `e`, its storage begun and scheduled for drop.
-    pub(crate) fn temp_local(&mut self, e: ExprId, ty: PTy, role: Role) -> Result<(Local, Place), LowerError> {
+    pub(crate) fn temp_local(&mut self, e: ExprId, ty: PTy, role: Role) -> Result<(Local, Place), LowerError> using alloc: Alloc<'a> {
         let cty = self.canonical_ty(ty, At::Expr(e))?;
         let local = self.b.new_local(LocalDecl { ty: cty, kind: LocalKind::Temp(e, role), mutbl: Mutbl::Mut });
         let place = self.b.local_place(local);
@@ -124,13 +126,13 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         Ok((local, place))
     }
 
-    pub(crate) fn temp(&mut self, e: ExprId, ty: PTy, role: Role) -> Result<Place, LowerError> {
+    pub(crate) fn temp(&mut self, e: ExprId, ty: PTy, role: Role) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         Ok(self.temp_local(e, ty, role)?.1)
     }
 
     /// A temporary read at once by the row after it (a condition, a length, a checked pair, a
     /// discriminant): no storage rows, not scheduled; its type never needs drop.
-    pub(crate) fn scratch(&mut self, e: ExprId, ty: PTy) -> Place {
+    pub(crate) fn scratch(&mut self, e: ExprId, ty: PTy) -> Place using alloc: Alloc<'a> {
         let cty = self.canonical_ty(ty, At::Expr(e)).unwrap_or(ty);
         let local = self.b.new_local(LocalDecl { ty: cty, kind: LocalKind::Temp(e, Role::Value), mutbl: Mutbl::Mut });
         self.b.local_place(local)
@@ -162,7 +164,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Writes `e`'s adjusted value into `dest`. Not named `into`: a call on a `Lower` taken by
     /// value would resolve to `core::convert::Into::into` before this inherent method.
-    pub(crate) fn lower_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn lower_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.depth += 1;
         if self.depth > MOST_DEPTH {
             return self.refuse(Construct::Depth, e);
@@ -172,7 +174,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         r
     }
 
-    fn into_inner(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> {
+    fn into_inner(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let (lo, hi) = self.adjust_rows(e);
         if hi > lo && matches!(self.adjust(lo), Some((AdjustKind::NeverToAny, _))) {
             // A diverging expression: nothing is written; the code after it is not reached.
@@ -190,18 +192,18 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         self.value_into(dest, e)
     }
 
-    pub(crate) fn operand(&mut self, e: ExprId) -> Result<Operand, LowerError> {
+    pub(crate) fn operand(&mut self, e: ExprId) -> Result<Operand, LowerError> using alloc: Alloc<'a> {
         let v = self.val(e)?;
         self.use_val(v, e)
     }
 
-    pub(crate) fn place(&mut self, e: ExprId) -> Result<Place, LowerError> {
+    pub(crate) fn place(&mut self, e: ExprId) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         let v = self.val(e)?;
         self.to_place(v, e)
     }
 
     /// `e` lowered and adjusted.
-    pub(crate) fn val(&mut self, e: ExprId) -> Result<Val, LowerError> {
+    pub(crate) fn val(&mut self, e: ExprId) -> Result<Val, LowerError> using alloc: Alloc<'a> {
         self.depth += 1;
         if self.depth > MOST_DEPTH {
             return self.refuse(Construct::Depth, e);
@@ -227,7 +229,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     ///   the promoted `'static` constant address (or non-scheduled local inside a const init);
     /// - leading `AdjustKind::Deref { overloaded: Some(Mutbl::Not) }`: calls `Deref::deref` on the
     ///   promoted `'static` constant address (never a dangling frame temporary).
-    fn promoted_leading(&mut self, e: ExprId, lo: usize) -> Result<Option<Val>, LowerError> {
+    fn promoted_leading(&mut self, e: ExprId, lo: usize) -> Result<Option<Val>, LowerError> using alloc: Alloc<'a> {
         if matches!(self.expr(e)?, Expr::Ref { .. } | Expr::Index { .. }) {
             return Ok(None);
         }
@@ -284,7 +286,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Evaluates unadjusted `e` into a non-scheduled local so a promoted borrow inside a
     /// `const`/`static` initializer lives until root return (interned into `Origin::Data`).
-    fn const_promoted_place(&mut self, e: ExprId) -> Result<Place, LowerError> {
+    fn const_promoted_place(&mut self, e: ExprId) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         let ty = self.expr_ty(e)?;
         let span = self.span(e);
         let l = self.b.new_local(LocalDecl { ty, kind: LocalKind::Temp(e, Role::Value), mutbl: Mutbl::Mut });
@@ -303,7 +305,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Calls `Deref::deref` / `DerefMut::deref_mut` on `arg_op` (`&Self` / `&mut Self`) and
     /// returns the dereferenced place `*ret` of type `to`.
-    fn deref_overloaded(&mut self, e: ExprId, self_ty: PTy, to: PTy, mutbl: Mutbl, arg_op: Operand) -> Result<Val, LowerError> {
+    fn deref_overloaded(&mut self, e: ExprId, self_ty: PTy, to: PTy, mutbl: Mutbl, arg_op: Operand) -> Result<Val, LowerError> using alloc: Alloc<'a> {
         let at = At::Expr(e);
         let Some(key) = self.facts.deref_fn(mutbl) else {
             return self.refuse(Construct::OverloadedDeref, e);
@@ -319,7 +321,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         Ok(Val::Place(d, to))
     }
 
-    fn val_inner(&mut self, e: ExprId) -> Result<Val, LowerError> {
+    fn val_inner(&mut self, e: ExprId) -> Result<Val, LowerError> using alloc: Alloc<'a> {
         let (lo, hi) = self.adjust_rows(e);
         // A promoted autoref or overloaded-`Deref` receiver (`Checked::promoted`): the constant's
         // address, never a frame temporary; any coercions after it (e.g. `Unsize`) run from `lo + 1`.
@@ -362,7 +364,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// Lowers `e` applying only adjustments `lo..end` (used by array-to-slice overloaded index).
-    fn val_prefix(&mut self, e: ExprId, lo: usize, end: usize) -> Result<Val, LowerError> {
+    fn val_prefix(&mut self, e: ExprId, lo: usize, end: usize) -> Result<Val, LowerError> using alloc: Alloc<'a> {
         if end > lo
             && let Some(mut v) = self.promoted_leading(e, lo)?
         {
@@ -406,7 +408,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         }
     }
 
-    pub(crate) fn to_place(&mut self, v: Val, e: ExprId) -> Result<Place, LowerError> {
+    pub(crate) fn to_place(&mut self, v: Val, e: ExprId) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         match v {
             Val::Place(p, _) => Ok(p),
             Val::Op(o, ty) => {
@@ -419,7 +421,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// One adjustment applied to `v`, giving a value of type `to`.
-    fn apply(&mut self, v: Val, k: AdjustKind, to: PTy, e: ExprId) -> Result<Val, LowerError> {
+    fn apply(&mut self, v: Val, k: AdjustKind, to: PTy, e: ExprId) -> Result<Val, LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         match k {
             AdjustKind::NeverToAny => {
@@ -552,7 +554,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     return self.refuse(Construct::UnknownField, e);
                 };
                 let dst_tys = self.list(dst_list, at)?;
-                let mut plan: Vec<(u32, PTy), A> = Vec::new_in(self.alloc);
+                let mut plan: Scratch<'a, (u32, PTy)> = Scratch::new();
                 for (di, &nm) in dst_names.iter().enumerate() {
                     let Some(si_usize) = src_names.iter().position(|&sn| sn == nm) else {
                         return self.refuse(Construct::UnknownField, e);
@@ -566,7 +568,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     plan.push((si, fty));
                 }
                 let sp = self.to_place(v, e)?;
-                let mut ops: Vec<Operand, A> = Vec::new_in(self.alloc);
+                let mut ops: Scratch<'a, Operand> = Scratch::new();
                 for &(si, fty) in plan.iter() {
                     let fp = self.b.project(sp, Proj::Field { index: si, ty: fty });
                     let op = if self.is_copy(fty, at)? { Operand::Copy(fp) } else { Operand::Move(fp) };
@@ -592,7 +594,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         e: ExprId,
         span: Span,
         at: At,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if src_ty == dst_ty {
             let op = if self.is_copy(src_ty, at)? { Operand::Copy(src_place) } else { Operand::Move(src_place) };
             self.b.assign(dest, Value::Use(op), span);
@@ -604,11 +606,11 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         let PNode::Union(dst_l) = self.node(dst_ty, at)? else {
             return self.refuse_at(Construct::Malformed, at);
         };
-        let mut src_members: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut src_members: Scratch<'a, PTy> = Scratch::new();
         src_members.extend_from_slice(self.list(src_l, at)?);
-        let mut dst_members: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut dst_members: Scratch<'a, PTy> = Scratch::new();
         dst_members.extend_from_slice(self.list(dst_l, at)?);
-        let mut arms: Vec<(u32, u32, PTy), A> = Vec::new_in(self.alloc);
+        let mut arms: Scratch<'a, (u32, u32, PTy)> = Scratch::new();
         for (i_idx, &sm) in src_members.iter().enumerate() {
             let Some(j_idx) = dst_members.iter().position(|&dm| dm == sm) else { continue };
             let Ok(i) = u32::try_from(i_idx) else { return self.refuse_at(Construct::Malformed, at) };
@@ -633,8 +635,8 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         self.b.assign(discr, Value::Discriminant(src_place), span);
         let join = self.b.new_block(BlockKind::Normal);
         let none = self.b.new_block(BlockKind::Normal);
-        let mut cases_vec: Vec<(u128, blaze_body::Block), A> = Vec::new_in(self.alloc);
-        let mut blocks_vec: Vec<(blaze_body::Block, u32, u32, PTy), A> = Vec::new_in(self.alloc);
+        let mut cases_vec: Scratch<'a, (u128, blaze_body::Block)> = Scratch::new();
+        let mut blocks_vec: Scratch<'a, (blaze_body::Block, u32, u32, PTy)> = Scratch::new();
         for &(i, j, sm) in arms.iter() {
             let blk = self.b.new_block(BlockKind::Normal);
             cases_vec.push((u128::from(i), blk));
@@ -698,7 +700,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// The place place expression `e` names, before `e`'s own adjustments.
-    fn place_unadjusted(&mut self, e: ExprId) -> Result<Place, LowerError> {
+    fn place_unadjusted(&mut self, e: ExprId) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         if !self.env_fields.is_empty()
             && let Ok(Some(path)) = blaze_typeck::env_fields::use_path(self.body, self.ck, e, 0)
         {
@@ -742,7 +744,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// `base.index`, of `e`'s type; a field of a type with a `Drop` impl is marked.
-    fn field_place(&mut self, base: ExprId, index: u32, e: ExprId) -> Result<Place, LowerError> {
+    fn field_place(&mut self, base: ExprId, index: u32, e: ExprId) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         let bt = self.adjusted_ty(base)?;
         let ty = self.expr_ty(e)?;
         let marked = match self.node(bt, At::Expr(base))? {
@@ -755,7 +757,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `base[index]`: builtin array/slice element (`usize` index with bounds check), or
     /// overloaded `*Index::index(&base, index)` / `*IndexMut::index_mut(&mut base, index)`.
-    fn index_place(&mut self, e: ExprId, base: ExprId, index: ExprId) -> Result<Place, LowerError> {
+    fn index_place(&mut self, e: ExprId, base: ExprId, index: ExprId) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let bt = self.adjusted_ty(base)?;
@@ -870,7 +872,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// A static's place: `*(const static)`, the constant its address (`&T`, or `*mut T` for a
     /// `static mut`).
-    fn static_place(&mut self, e: ExprId) -> Result<Place, LowerError> {
+    fn static_place(&mut self, e: ExprId) -> Result<Place, LowerError> using alloc: Alloc<'a> {
         let Some(Def::Static(k, m)) = self.expr_def(e) else { return self.refuse(Construct::Malformed, e) };
         let ty = self.expr_ty(e)?;
         let pty = match m {
@@ -886,7 +888,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `e` as a constant operand, when it is one: a literal, a fn item, a constant, or a promoted
     /// shared borrow.
-    fn const_operand(&mut self, e: ExprId) -> Result<Option<Operand>, LowerError> {
+    fn const_operand(&mut self, e: ExprId) -> Result<Option<Operand>, LowerError> using alloc: Alloc<'a> {
         match self.expr(e)? {
             Expr::Lit(l) => Ok(Some(self.lit(e, l)?)),
             Expr::Path(_) => self.path_const(e),
@@ -903,7 +905,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// A literal's value, as blaze-build's walk reads it (walk.rs `lit`): the facts' answer.
-    fn lit(&mut self, e: ExprId, l: Lit) -> Result<Operand, LowerError> {
+    fn lit(&mut self, e: ExprId, l: Lit) -> Result<Operand, LowerError> using alloc: Alloc<'a> {
         let ty = self.expr_ty(e)?;
         let facts: &'b F = self.facts;
         let bits = match l {
@@ -932,7 +934,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 if bytes.last() == Some(&0) && !bytes.get(..bytes.len().saturating_sub(1)).is_some_and(|h| h.contains(&0)) {
                     return Ok(Operand::Const(self.b.new_c_str(bytes, ty)));
                 }
-                let mut nul = Vec::with_capacity_in(bytes.len() + 1, self.alloc);
+                let mut nul = Scratch::with_capacity(bytes.len() + 1);
                 nul.extend_from_slice(bytes);
                 nul.push(0);
                 return Ok(Operand::Const(self.b.new_c_str(&nul, ty)));
@@ -967,7 +969,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// A value expression's value written into `dest`.
-    fn value_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> {
+    fn value_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         if let Some(c) = self.const_operand(e)? {
             self.b.assign(dest, Value::Use(c), span);
@@ -1039,7 +1041,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     // Calls.
 
     /// The callee of a fn item: a trait's method is resolved per instance.
-    pub(crate) fn item_callee(&mut self, key: ItemKey, args: List, e: ExprId) -> Result<Callee, LowerError> {
+    pub(crate) fn item_callee(&mut self, key: ItemKey, args: List, e: ExprId) -> Result<Callee, LowerError> using alloc: Alloc<'a> {
         let args = self.canonical_list(args, At::Expr(e))?;
         match self.facts.trait_item(key) {
             Some(true) => Ok(Callee::Method { key, args }),
@@ -1048,8 +1050,8 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         }
     }
 
-    fn operands_of(&mut self, ids: &[ExprId]) -> Result<Vec<Operand, A>, LowerError> {
-        let mut ops = Vec::new_in(self.alloc);
+    fn operands_of(&mut self, ids: &[ExprId]) -> Result<Scratch<'a, Operand>, LowerError> using alloc: Alloc<'a> {
+        let mut ops = Scratch::new();
         for &x in ids {
             ops.push(self.operand(x)?);
         }
@@ -1076,7 +1078,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// Packs call argument operands `arg_ops` into a tuple temporary of type `tuple_ty`.
-    fn pack_args_tuple(&mut self, arg_ops: &[Operand], tuple_ty: PTy, e: ExprId) -> Result<Operand, LowerError> {
+    fn pack_args_tuple(&mut self, arg_ops: &[Operand], tuple_ty: PTy, e: ExprId) -> Result<Operand, LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let t = self.temp(e, tuple_ty, Role::Value)?;
         let operands = self.b.operands(arg_ops);
@@ -1092,7 +1094,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// not evaluated); a fn pointer is called through its value, evaluated first; closures and
     /// `Fn`/`FnMut`/`FnOnce`/`dyn Fn` values are called through their `Fn*` trait method with
     /// arguments packed into a tuple (spread by `Abi::RustCall`).
-    fn call_into(&mut self, dest: Place, e: ExprId, callee: ExprId, args: List) -> Result<(), LowerError> {
+    fn call_into(&mut self, dest: Place, e: ExprId, callee: ExprId, args: List) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let ids = self.exprs_in(args, e)?;
         let span = self.span(e);
         if let Some(Def::Ctor { variant, .. }) = self.expr_def(callee) {
@@ -1131,7 +1133,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     blaze_typeck::ClosureKind::FnMut => self.borrowed(callee, Mutbl::Mut)?,
                     blaze_typeck::ClosureKind::FnOnce => self.operand(callee)?,
                 };
-                let mut arg_tys: Vec<PTy, A> = Vec::with_capacity_in(ids.len(), self.alloc);
+                let mut arg_tys: Scratch<'a, PTy> = Scratch::with_capacity(ids.len());
                 for &a in ids {
                     arg_tys.push(self.adjusted_ty(a)?);
                 }
@@ -1155,7 +1157,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 let tuple_ty = match self.list(fn_args, At::Expr(e))?.get(1) {
                     Some(&t) => t,
                     None => {
-                        let mut arg_tys: Vec<PTy, A> = Vec::with_capacity_in(ids.len(), self.alloc);
+                        let mut arg_tys: Scratch<'a, PTy> = Scratch::with_capacity(ids.len());
                         for &a in ids {
                             arg_tys.push(self.adjusted_ty(a)?);
                         }
@@ -1183,7 +1185,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         receiver: ExprId,
         name: blaze_typeck::Name,
         args: List,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let Some((k, l)) = self.callee_of(e) else { return self.refuse(Construct::Malformed, e) };
         let ids = self.exprs_in(args, e)?;
         let recv_ty = self.adjusted_ty(receiver)?;
@@ -1211,7 +1213,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         }
         let c = self.item_callee(k, l, e)?;
         let act = self.activate.len();
-        let mut ops = Vec::new_in(self.alloc);
+        let mut ops = Scratch::new();
         ops.push(self.operand(receiver)?);
         for &a in ids {
             ops.push(self.operand(a)?);
@@ -1222,7 +1224,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Appends any implicit `using` capability arguments resolved by the type checker for call `e`
     /// onto `ops` in trailing ABI order.
-    fn append_using_operands(&mut self, e: ExprId, ops: &mut Vec<Operand, A>) -> Result<(), LowerError> {
+    fn append_using_operands(&mut self, e: ExprId, ops: &mut Scratch<'a, Operand>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         for arg in self.ck.call_using_args_of(e) {
@@ -1307,7 +1309,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// The call row: the two-phase loans made since `act` activated first; its unwind edge the
     /// chain of what is live; a call of type `!` has no return block.
-    pub(crate) fn emit_call(&mut self, c: Callee, ops: &[Operand], dest: Place, e: ExprId, act: usize) -> Result<(), LowerError> {
+    pub(crate) fn emit_call(&mut self, c: Callee, ops: &[Operand], dest: Place, e: ExprId, act: usize) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let ty = self.expr_ty(e)?;
         self.emit_call_ty(c, ops, dest, ty, e, act)
     }
@@ -1322,7 +1324,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         ret_ty: PTy,
         e: ExprId,
         act: usize,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let mut i = act;
         while let Some(&loan) = self.activate.get(i) {
@@ -1346,7 +1348,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// `assert(cond == expected, kind(msg..))`, unwinding to the chain of what is live.
-    pub(crate) fn assert(&mut self, cond: Operand, expected: bool, kind: AssertKind, msg: &[Operand], span: Span) {
+    pub(crate) fn assert(&mut self, cond: Operand, expected: bool, kind: AssertKind, msg: &[Operand], span: Span) using alloc: Alloc<'a> {
         let msg = self.b.operands(msg);
         let target = self.b.new_block(BlockKind::Normal);
         let unwind = self.unwind_here();
@@ -1356,7 +1358,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `&x` (or `&mut x`) of place expression `x`, in a new temporary: an overloaded operator's
     /// operand passed by reference.
-    fn borrowed(&mut self, x: ExprId, m: Mutbl) -> Result<Operand, LowerError> {
+    fn borrowed(&mut self, x: ExprId, m: Mutbl) -> Result<Operand, LowerError> using alloc: Alloc<'a> {
         let ty = self.adjusted_ty(x)?;
         let p = self.place(x)?;
         let rt = self.find_ty(PNode::Ref(m, ty), At::Expr(x))?;
@@ -1436,7 +1438,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// `lhs op rhs`: `&&` and `||` short-circuit; an overloaded operator is a call of the trait
     /// method the check chose (`Checked::callees` on `e`), a comparison taking its operands by
     /// shared reference in place; a builtin one is a row with its checks.
-    fn binary_into(&mut self, dest: Place, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> {
+    fn binary_into(&mut self, dest: Place, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if matches!(op, BinOp::And | BinOp::Or) {
             return self.lazy_bool(dest, e, op, lhs, rhs);
         }
@@ -1459,7 +1461,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `dest = l op r` of builtin operands of type `lt`, the result of type `rt`, with the
     /// checks the module's rule names.
-    fn arith(&mut self, dest: Place, e: ExprId, op: BinOp, l: Operand, r: Operand, lt: PTy, rt: PTy) -> Result<(), LowerError> {
+    fn arith(&mut self, dest: Place, e: ExprId, op: BinOp, l: Operand, r: Operand, lt: PTy, rt: PTy) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let bop = self.bin(op, e)?;
@@ -1504,7 +1506,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// `lhs && rhs` and `lhs || rhs`: `rhs` runs only when `lhs` does not decide.
-    fn lazy_bool(&mut self, dest: Place, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> {
+    fn lazy_bool(&mut self, dest: Place, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let ty = self.expr_ty(e)?;
         let l = self.operand(lhs)?;
@@ -1528,7 +1530,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `!x` and `-x`; an overloaded one is a call. A signed `-x` asserts `x != MIN`
     /// (`OverflowNeg`), except of a literal, which is folded.
-    fn unary_into(&mut self, dest: Place, e: ExprId, op: UnOp, operand: ExprId) -> Result<(), LowerError> {
+    fn unary_into(&mut self, dest: Place, e: ExprId, op: UnOp, operand: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         if op == UnOp::Deref {
             return self.refuse(Construct::Malformed, e);
@@ -1646,9 +1648,9 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Bounded iterative check of whether expression subtree `root` mentions binding `target_pat`.
     /// Conservatively returns `true` if the step budget is exceeded.
-    fn expr_mentions_pat(&self, root: ExprId, target_pat: PatId) -> bool {
+    fn expr_mentions_pat(&self, root: ExprId, target_pat: PatId) -> bool using alloc: Alloc<'a> {
         const MAX_SCAN: usize = 4096;
-        let mut stack: Vec<ExprId, A> = Vec::with_capacity_in(16, self.alloc);
+        let mut stack: Scratch<'a, ExprId> = Scratch::with_capacity(16);
         stack.push(root);
         let mut steps = 0usize;
         while let Some(e) = stack.pop() {
@@ -1771,7 +1773,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         false
     }
 
-    fn assign_expr(&mut self, e: ExprId, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> {
+    fn assign_expr(&mut self, e: ExprId, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         if let Expr::Underscore = self.expr(lhs)? {
             let p = self.place(rhs)?;
@@ -1817,7 +1819,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// Drops `p` (if `ty` needs drop, with unwind-safe write-back) and assigns `v` into `p`.
-    fn write_place_dropping(&mut self, p: Place, ty: PTy, v: Operand, at: At, span: Span) -> Result<(), LowerError> {
+    fn write_place_dropping(&mut self, p: Place, ty: PTy, v: Operand, at: At, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if self.needs_drop(ty, at)? {
             let chain = self.unwind_here();
             let after = self.unwind_block(chain);
@@ -1832,7 +1834,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// Destructuring assignment of value place `src` (of type `src_ty`) into assignee expression `lhs`.
-    fn destructure_assign(&mut self, lhs: ExprId, src: Place, src_ty: PTy, span: Span) -> Result<(), LowerError> {
+    fn destructure_assign(&mut self, lhs: ExprId, src: Place, src_ty: PTy, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.depth += 1;
         if self.depth > MOST_DEPTH {
             return self.refuse(Construct::Depth, lhs);
@@ -1842,7 +1844,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         r
     }
 
-    fn destructure_assign_inner(&mut self, lhs: ExprId, src: Place, src_ty: PTy, span: Span) -> Result<(), LowerError> {
+    fn destructure_assign_inner(&mut self, lhs: ExprId, src: Place, src_ty: PTy, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let at = At::Expr(lhs);
         match self.expr(lhs)? {
             Expr::Underscore => {
@@ -1860,7 +1862,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 let PNode::Tuple(flist) = self.node(src_ty, at)? else {
                     return self.refuse(Construct::DestructuringAssign, lhs);
                 };
-                let mut ftys: Vec<PTy, A> = Vec::new_in(self.alloc);
+                let mut ftys: Scratch<'a, PTy> = Scratch::new();
                 ftys.extend_from_slice(self.list(flist, at)?);
                 let ids = self.exprs_in(elems, lhs)?;
                 for (i, &sub) in ids.iter().enumerate() {
@@ -1924,7 +1926,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 let PNode::Record(schema, flist) = self.node(src_ty, at)? else {
                     return self.refuse(Construct::DestructuringAssign, lhs);
                 };
-                let mut ftys: Vec<PTy, A> = Vec::new_in(self.alloc);
+                let mut ftys: Scratch<'a, PTy> = Scratch::new();
                 ftys.extend_from_slice(self.list(flist, at)?);
                 for fi in self.field_inits_in(fields, lhs)? {
                     let Some(i) = self.tys.record_field_index(schema, fi.name) else {
@@ -1943,7 +1945,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `lhs op= rhs`: of primitives, the value then the place, and the operation's checks; an
     /// overloaded one, `&mut lhs` then the value, then the trait method's call.
-    fn assign_op(&mut self, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> {
+    fn assign_op(&mut self, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if let Some((k, l)) = self.callee_of(e) {
             let c = self.item_callee(k, l, e)?;
             let act = self.activate.len();
@@ -1963,7 +1965,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `&x` / `&mut x`: a loan of `x`'s place; a borrow the check promoted
     /// (`Checked::promoted`) is the promoted constant, and its operand's code does not run here.
-    fn ref_into(&mut self, dest: Place, e: ExprId, mutbl: Mutbl, operand: ExprId) -> Result<(), LowerError> {
+    fn ref_into(&mut self, dest: Place, e: ExprId, mutbl: Mutbl, operand: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         if self.is_const_promoted(e) {
             let oty = self.adjusted_ty(operand)?;
@@ -1995,7 +1997,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// `&out x`: a write-only definite-initialization loan of `x`'s place.
-    fn ref_out_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> {
+    fn ref_out_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let p = self.place(operand)?;
         let o = self.b.origin(false);
@@ -2005,7 +2007,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `x as T`, by the kinds of the two types (the Reference, "Type cast expressions"). A
     /// reference cast to a raw pointer is the raw address of its pointee.
-    fn cast_into(&mut self, dest: Place, e: ExprId, operand: ExprId, _written: PTy) -> Result<(), LowerError> {
+    fn cast_into(&mut self, dest: Place, e: ExprId, operand: ExprId, _written: PTy) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let from = self.adjusted_ty(operand)?;
@@ -2055,7 +2057,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         Ok(())
     }
 
-    fn aggregate_into(&mut self, dest: Place, e: ExprId, kind: AggregateKind, elems: List) -> Result<(), LowerError> {
+    fn aggregate_into(&mut self, dest: Place, e: ExprId, kind: AggregateKind, elems: List) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let ty = self.expr_ty(e)?;
         let ids = self.exprs_in(elems, e)?;
@@ -2068,7 +2070,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// `[x; N]`: the count a constant (its value, or the const parameter it names), read from
     /// the checked array type of `e`; the written `len` is a handle of the view's own type
     /// table, not of `Checked::types`.
-    fn repeat_into(&mut self, dest: Place, e: ExprId, elem: ExprId) -> Result<(), LowerError> {
+    fn repeat_into(&mut self, dest: Place, e: ExprId, elem: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let usize_ty = self.find_ty(PNode::Uint(UintTy::Usize), at)?;
@@ -2135,7 +2137,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// `S { f: x, .. }` with no base (RFC 3681): each unwritten field is its default
     /// (`Checked::default_fields`), the constant item at the struct type's arguments (the
     /// default's generics are the ADT's), as `S { f: x, g: DEFAULT_G }` would be.
-    fn struct_into(&mut self, dest: Place, e: ExprId, fields: List, base: blaze_typeck::StructBase) -> Result<(), LowerError> {
+    fn struct_into(&mut self, dest: Place, e: ExprId, fields: List, base: blaze_typeck::StructBase) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let ty = self.expr_ty(e)?;
@@ -2157,7 +2159,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             return Ok(());
         }
         let Some(n) = self.facts.field_count(adt, variant) else { return self.refuse(Construct::UnknownField, e) };
-        let mut slots: Vec<Option<Operand>, A> = Vec::new_in(self.alloc);
+        let mut slots: Scratch<'a, Option<Operand>> = Scratch::new();
         for _ in 0..n {
             slots.push(None);
         }
@@ -2198,7 +2200,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 }
             }
         }
-        let mut ops: Vec<Operand, A> = Vec::new_in(self.alloc);
+        let mut ops: Scratch<'a, Operand> = Scratch::new();
         for s in slots.iter() {
             match s {
                 Some(o) => ops.push(*o),
@@ -2212,14 +2214,14 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// `{ f: x, .. }`: structural record literal / functional update / defaults, lowered as
     /// `AggregateKind::Tuple` with operands in canonical sorted field order.
-    fn record_into(&mut self, dest: Place, e: ExprId, fields: List, base: blaze_typeck::StructBase) -> Result<(), LowerError> {
+    fn record_into(&mut self, dest: Place, e: ExprId, fields: List, base: blaze_typeck::StructBase) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let ty = self.expr_ty(e)?;
         let PNode::Record(schema, flist) = self.node(ty, at)? else {
             return self.refuse(Construct::Malformed, e);
         };
-        let mut slots: Vec<Option<Operand>, A> = Vec::new_in(self.alloc);
+        let mut slots: Scratch<'a, Option<Operand>> = Scratch::new();
         for _ in 0..flist.len {
             slots.push(None);
         }
@@ -2264,7 +2266,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 }
             }
         }
-        let mut ops: Vec<Operand, A> = Vec::new_in(self.alloc);
+        let mut ops: Scratch<'a, Operand> = Scratch::new();
         for s in slots.iter() {
             match s {
                 Some(o) => ops.push(*o),
@@ -2278,7 +2280,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Evaluates expression `x` into a fresh temporary local (scheduled above `arg_mark`) and
     /// returns an operand reading or moving it, so dropping earlier locals cannot invalidate it.
-    fn materialize_tail_operand(&mut self, x: ExprId) -> Result<Operand, LowerError> {
+    fn materialize_tail_operand(&mut self, x: ExprId) -> Result<Operand, LowerError> using alloc: Alloc<'a> {
         let ty = self.adjusted_ty(x)?;
         let tmp = self.temp(x, ty, Role::Value)?;
         self.lower_into(tmp, x)?;
@@ -2293,7 +2295,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// name ([`Construct::Become`], at `e`), never lowered as `return value`: that would drop
     /// the locals after the call. Whether the ABI lets the callee reuse the frame is
     /// blaze-body-build's `tail_call`'s refusal.
-    fn become_(&mut self, e: ExprId, value: ExprId) -> Result<(), LowerError> {
+    fn become_(&mut self, e: ExprId, value: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         /// Most parentheses `become` looks through for its call.
         const MOST_BECOME_PARENS: u32 = 16;
         if self.in_coroutine {
@@ -2329,7 +2331,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                             let _ = self.operand(callee)?;
                         }
                         let c = self.item_callee(k, l, call_e)?;
-                        let mut ops: Vec<Operand, A> = Vec::with_capacity_in(ids.len(), self.alloc);
+                        let mut ops: Scratch<'a, Operand> = Scratch::with_capacity(ids.len());
                         for &a in ids {
                             ops.push(self.materialize_tail_operand(a)?);
                         }
@@ -2339,7 +2341,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     PNode::FnPtr(_, header) if header.abi != blaze_typeck::Abi::RustCall => {
                         let arg_mark = self.sched.len();
                         let callee_op = self.materialize_tail_operand(callee)?;
-                        let mut ops: Vec<Operand, A> = Vec::with_capacity_in(ids.len(), self.alloc);
+                        let mut ops: Scratch<'a, Operand> = Scratch::with_capacity(ids.len());
                         for &a in ids {
                             ops.push(self.materialize_tail_operand(a)?);
                         }
@@ -2358,7 +2360,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 let act = self.activate.len();
                 let ids = self.exprs_in(args, call_e)?;
                 let arg_mark = self.sched.len();
-                let mut ops: Vec<Operand, A> = Vec::with_capacity_in(ids.len() + 1, self.alloc);
+                let mut ops: Scratch<'a, Operand> = Scratch::with_capacity(ids.len() + 1);
                 ops.push(self.materialize_tail_operand(receiver)?);
                 for &a in ids {
                     ops.push(self.materialize_tail_operand(a)?);
@@ -2377,7 +2379,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         arg_mark: usize,
         act: usize,
         span: Span,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let mut i = act;
         while let Some(&loan) = self.activate.get(i) {
             self.b.push(StmtKind::Activate(loan), span);
@@ -2403,7 +2405,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         operands: List,
         options: u16,
         clobber_abis: List,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         const ASM_NORETURN: u16 = 1 << 4;
         let span = self.span(e);
         let body = self.body;
@@ -2424,9 +2426,9 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             body.asm_text.get(s..end).ok_or_else(make_malformed)
         };
 
-        let mut in_ops: Vec<Operand, A> = Vec::new_in(self.alloc);
-        let mut asm_ops: Vec<AsmOpInput<'v>, A> = Vec::with_capacity_in(ops.len(), self.alloc);
-        let mut labels: Vec<(Block, ExprId), A> = Vec::new_in(self.alloc);
+        let mut in_ops: Scratch<'a, Operand> = Scratch::new();
+        let mut asm_ops: Scratch<'a, AsmOpInput<'v>> = Scratch::with_capacity(ops.len());
+        let mut labels: Scratch<'a, (Block, ExprId)> = Scratch::new();
         for op in ops {
             let (reg_kind, reg) = match op.reg {
                 Some(TcAsmReg::Class { first, len }) => (AsmRegKind::Class, asm_str(first, len)?),
@@ -2554,7 +2556,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             asm_ops.push(desc);
         }
 
-        let mut pieces_in: Vec<AsmPieceInput<'v>, A> = Vec::with_capacity_in(tpl.len(), self.alloc);
+        let mut pieces_in: Scratch<'a, AsmPieceInput<'v>> = Scratch::with_capacity(tpl.len());
         for piece in tpl {
             pieces_in.push(match *piece {
                 TcAsmPiece::Text { first, len } => AsmPieceInput::Text(asm_str(first, len)?),
@@ -2562,7 +2564,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 TcAsmPiece::Operand { index, modifier } => AsmPieceInput::Operand { index, modifier },
             });
         }
-        let mut clobbers_buf: Vec<u8, A> = Vec::new_in(self.alloc);
+        let mut clobbers_buf: Scratch<'a, u8> = Scratch::new();
         for (i, &(first, len)) in abis.iter().enumerate() {
             if i > 0 {
                 clobbers_buf.push(b',');
@@ -2612,13 +2614,13 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// Lowers a standalone `let pat = init` boolean expression into `dest`.
-    fn let_expr_into(&mut self, dest: Place, e: ExprId, pat: PatId, init: ExprId) -> Result<(), LowerError> {
+    fn let_expr_into(&mut self, dest: Place, e: ExprId, pat: PatId, init: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let ty = self.adjusted_ty(init)?;
         let p = self.place(init)?;
         let fail = self.b.new_block(BlockKind::Normal);
         let join = self.b.new_block(BlockKind::Normal);
-        let mut out = Vec::new_in(self.alloc);
+        let mut out = Scratch::new();
         self.match_and_bind(pat, p, ty, fail, e, &mut out)?;
         self.schedule(&out);
         let bty = self.bool_ty(At::Expr(e))?;
@@ -2635,14 +2637,14 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Iteratively imports a `PTy` from `self.body.types` (written syntax type table) into the
     /// lowered body's checked/overlay type table.
-    fn import_body_ty(&mut self, root: PTy, at: At) -> Result<PTy, LowerError> {
+    fn import_body_ty(&mut self, root: PTy, at: At) -> Result<PTy, LowerError> using alloc: Alloc<'a> {
         enum Step {
             Visit(PTy),
             Build { node: PNode, list_len: usize },
         }
         let body_tys = self.body.types;
-        let mut work: Vec<Step, A> = Vec::new_in(self.alloc);
-        let mut vals: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut work: Scratch<'a, Step> = Scratch::new();
+        let mut vals: Scratch<'a, PTy> = Scratch::new();
         work.push(Step::Visit(root));
         let mut steps = 0u32;
         while let Some(step) = work.pop() {
@@ -2785,14 +2787,14 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// Lowers `core::mem::offset_of!(ty, f0.f1...)` into `Value::OffsetOf`.
-    fn offset_of_into(&mut self, dest: Place, e: ExprId, ty: PTy, fields: List) -> Result<(), LowerError> {
+    fn offset_of_into(&mut self, dest: Place, e: ExprId, ty: PTy, fields: List) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if fields.len == 0 {
             return self.refuse(Construct::OffsetOf, e);
         }
         let Some(segs) = self.body.segments.get(fields.range()) else {
             return self.refuse(Construct::Malformed, e);
         };
-        let mut names: Vec<blaze_typeck::Name, A> = Vec::with_capacity_in(segs.len(), self.alloc);
+        let mut names: Scratch<'a, blaze_typeck::Name> = Scratch::with_capacity(segs.len());
         for seg in segs {
             names.push(seg.name);
         }
@@ -2806,13 +2808,13 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Lowers `format_args!(..)` into `Value::FormatArgs { template, args }`, evaluating each
     /// argument left-to-right and borrowing it into the argument operand list.
-    fn format_args_into(&mut self, dest: Place, e: ExprId, args: List, uses: List) -> Result<(), LowerError> {
+    fn format_args_into(&mut self, dest: Place, e: ExprId, args: List, uses: List) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let ids = self.exprs_in(args, e)?;
         let Some(use_rows) = self.body.fmt_uses.get(uses.range()) else {
             return self.refuse(Construct::Malformed, e);
         };
-        let mut arg_ops: Vec<Operand, A> = Vec::with_capacity_in(ids.len(), self.alloc);
+        let mut arg_ops: Scratch<'a, Operand> = Scratch::with_capacity(ids.len());
         for &arg in ids {
             arg_ops.push(self.borrowed(arg, Mutbl::Not)?);
         }
@@ -2848,7 +2850,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// Lowers `operand.do` (one-shot lexical algebraic effect suspension) into `StmtKind::Do`.
-    fn do_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> {
+    fn do_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let op = self.operand(operand)?;
         let resume = self.b.new_block(BlockKind::Normal);
@@ -2863,7 +2865,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Lowers `defer { body_expr }` by registering `body_expr` for LIFO execution when leaving
     /// the enclosing lexical scope.
-    fn defer_into(&mut self, dest: Place, e: ExprId, body_expr: ExprId) -> Result<(), LowerError> {
+    fn defer_into(&mut self, dest: Place, e: ExprId, body_expr: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at_sched = self.marks.last().map_or(0, |&m| m as usize);
         self.defers.push((at_sched, body_expr));

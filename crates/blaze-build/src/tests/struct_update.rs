@@ -16,18 +16,22 @@ fn p_lit(b: &mut BodyBuf, a: u128, n: u128, c: u128) -> ExprId {
     let path = b.path("P");
     let (ga, gc) = (g_lit(b, a), g_lit(b, c));
     let nv = b.int(n, None);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: ga });
-    b.field_inits.push(FieldInit { name: Name::of("n"), expr: nv });
-    b.field_inits.push(FieldInit { name: Name::of("c"), expr: gc });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: ga });
+        b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: nv });
+        b.field_inits.0.push(FieldInit { name: Name::of("c"), expr: gc });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 3 }, base: blaze_typeck::StructBase::None })
 }
 
 /// `G { x: from }`.
 fn g_of(b: &mut BodyBuf, from: ExprId) -> ExprId {
     let path = b.path("G");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("x"), expr: from });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: from });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
 }
 
@@ -43,7 +47,9 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, mb: &BodyBuf, mroot: ExprI
     {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(Alloc::global());
@@ -121,8 +127,10 @@ fn a_struct_update_copies_and_moves_the_fields_it_does_not_name() {
         // let q = P { a: G { x: 4 }, ..base };
         let path = b.path("P");
         let g4 = g_lit(&mut b, 4);
-        let start = b.field_inits.len() as u32;
-        b.field_inits.push(FieldInit { name: Name::of("a"), expr: g4 });
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: g4 });
+        }
         let update = b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::Expr(base) });
         let q = b.bind("q");
         stmts.push(Stmt::Let { pat: q, ty: None, init: Some(update), else_: None });

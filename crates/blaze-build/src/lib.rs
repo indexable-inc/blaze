@@ -216,6 +216,7 @@ pub mod cabi;
 pub mod data;
 pub mod drop_facts;
 mod dyn_tail;
+pub(crate) mod guarded;
 pub mod hot_schema;
 pub mod hot_sig;
 pub mod imports;

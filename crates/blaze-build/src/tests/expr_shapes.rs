@@ -10,11 +10,18 @@
 
 use super::*;
 
+const BYTES: ItemKey = ItemKey(40);
+const BYTES_DEREF: ItemKey = ItemKey(12);
+const VOLATILE_STORE: u128 = 7;
+const VOLATILE_LOAD: u128 = 8;
+
 const F64: PNode = PNode::Float(blaze_typeck::FloatTy::F64);
 
 fn f64_lit(b: &mut BodyBuf, x: f64) -> ExprId {
     let e = b.e(Expr::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F64))));
-    b.lits.push((e, u128::from(x.to_bits())));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.lits.0.push((e, u128::from(x.to_bits())));
+    }
     e
 }
 
@@ -179,13 +186,13 @@ fn a_slice_is_indexed_through_an_explicit_dereference() {
 /// only the address, fails it.
 #[test]
 fn an_overloaded_dereference_of_an_unsized_self_passes_the_wide_pointer() {
-    const BYTES: ItemKey = ItemKey(40);
-    const BYTES_DEREF: ItemKey = ItemKey(12);
     let mut w = TestWorld::new();
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let u8_w = w.ty(U8);
     w.strukt(BYTES.0, "Bytes", &[("b", PNode::Slice(u8_w))]);
     let bytes = PNode::Adt(BYTES, List::EMPTY);
@@ -197,7 +204,9 @@ fn an_overloaded_dereference_of_an_unsized_self_passes_the_wide_pointer() {
     // deref: `transmute(self)`, `&Bytes` to `&[u8]`, the same address and length.
     let mut c = BodyBuf::new();
     let p = c.bind("w");
-    c.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        c.params.0.push(p);
+    }
     let p_e = c.local(p);
     let body = c.call("transmute", &[p_e]);
     let croot = c.block(&[], Some(body));
@@ -268,8 +277,6 @@ fn an_overloaded_dereference_of_an_unsized_self_passes_the_wide_pointer() {
 /// that stored only the first word reads 2 and 3 back.
 #[test]
 fn a_volatile_store_and_load_of_an_aggregate_move_every_byte() {
-    const VOLATILE_STORE: u128 = 7;
-    const VOLATILE_LOAD: u128 = 8;
     let mut w = TestWorld::new();
     w.func(1, "main", &[], PNode::Uint(UintTy::U32));
     w.bounds_fn();
@@ -277,8 +284,10 @@ fn a_volatile_store_and_load_of_an_aggregate_move_every_byte() {
     let unit = PNode::Tuple(List::EMPTY);
     w.generic_func(VOLATILE_STORE, "volatile_store", 1, &[PNode::Ptr(Mutbl::Mut, t), PNode::Param(0)], unit);
     w.generic_func(VOLATILE_LOAD, "volatile_load", 1, &[PNode::Ptr(Mutbl::Not, t)], PNode::Param(0));
-    w.intrinsics.push((ItemKey(VOLATILE_STORE), Intrinsic::Table(crate::intrinsics::Which::VolatileStore)));
-    w.intrinsics.push((ItemKey(VOLATILE_LOAD), Intrinsic::Table(crate::intrinsics::Which::VolatileLoad)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(VOLATILE_STORE), Intrinsic::Table(crate::intrinsics::Which::VolatileStore)));
+        w.intrinsics.0.push((ItemKey(VOLATILE_LOAD), Intrinsic::Table(crate::intrinsics::Which::VolatileLoad)));
+    }
     let mut b = BodyBuf::new();
     let u32_ty = b.types.intern(PNode::Uint(UintTy::U32)).expect("a type interns");
     let three = b.types.usize_value(3).expect("a length interns");
@@ -357,10 +366,12 @@ fn switch_guarded(b: &mut BodyBuf, y: u128) -> ExprId {
     let taken = b.bin(BinOp::Mul, a_e, ten);
     let (zero1, zero2, n) = (b.pat_int(0), b.pat_int(0), plain(b, "n"));
     let (one_, n_e) = (b.int(1, None), b.local(n));
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: zero1, guard: Some(guard), body: taken });
-    b.arms.push(Arm { pat: zero2, guard: None, body: one_ });
-    b.arms.push(Arm { pat: n, guard: None, body: n_e });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: zero1, guard: Some(guard), body: taken });
+        b.arms.0.push(Arm { pat: zero2, guard: None, body: one_ });
+        b.arms.0.push(Arm { pat: n, guard: None, body: n_e });
+    }
     let scrutinee = b.int(0, SU32);
     b.e(Expr::Match { scrutinee, arms: List { start, len: 3 } })
 }
@@ -387,9 +398,11 @@ fn tested_chain(b: &mut BodyBuf, y: u128) -> ExprId {
     let (hundred, d_e) = (b.int(100, None), b.local(d));
     let taken = b.bin(BinOp::Add, hundred, d_e);
     let (wild, two_) = (b.pat(Pat::Wild), b.int(2, None));
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat, guard: Some(chain), body: taken });
-    b.arms.push(Arm { pat: wild, guard: None, body: two_ });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat, guard: Some(chain), body: taken });
+        b.arms.0.push(Arm { pat: wild, guard: None, body: two_ });
+    }
     let (x, y_e) = (b.int(0, SU32), b.int(y, SU32));
     let scrutinee = b.tuple(&[x, y_e]);
     b.e(Expr::Match { scrutinee, arms: List { start, len: 2 } })

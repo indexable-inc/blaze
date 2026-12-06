@@ -169,53 +169,65 @@ struct Assigned {
 }
 
 /// What the moves of a body's matches by tests and field moves keep (one `Walk` field).
-pub(super) struct Moves<A: Allocator> {
-    steps: Vec<Step, A>,
-    parts: Vec<Part, A>,
-    roots: Vec<Root, A>,
-    assigned: Vec<Assigned, A>,
+pub(super) struct Moves<'x> {
+    steps: crate::guarded::Guarded<'x, blaze_own::cap::Vec<Step>>,
+    parts: crate::guarded::Guarded<'x, blaze_own::cap::Vec<Part>>,
+    roots: crate::guarded::Guarded<'x, blaze_own::cap::Vec<Root>>,
+    assigned: crate::guarded::Guarded<'x, blaze_own::cap::Vec<Assigned>>,
     /// For each local field-flags `mask` allocated inside a loop, the innermost `Expr::Loop`
     /// containing its declaration. Any loop at or outside that loop re-declares the local fresh
     /// on each turn, so its back-edge cannot carry a moved-out bit back to an earlier assignment.
-    mask_decl_loop: Vec<(SlotId, ExprId), A>,
+    mask_decl_loop: crate::guarded::Guarded<'x, blaze_own::cap::Vec<(SlotId, ExprId)>>,
     cx: Option<Cx>,
     /// The effects guarded arms hold until their guards pass, innermost last.
-    pending: Vec<Pending, A>,
+    pending: crate::guarded::Guarded<'x, blaze_own::cap::Vec<Pending>>,
     /// Per-expansion `(start, end)` slices into `pending` for guarded arms with or-patterns.
-    alt_ranges: Vec<(u32, u32), A>,
+    alt_ranges: crate::guarded::Guarded<'x, blaze_own::cap::Vec<(u32, u32)>>,
     /// The first bindings an or-pattern's alternatives moved a part into (each alternative
     /// cleared its own bits on its pass), owned once at the arm's pass (walk/matches.rs
     /// `bind_with`).
-    alt_owned: Vec<PatId, A>,
+    alt_owned: crate::guarded::Guarded<'x, blaze_own::cap::Vec<PatId>>,
     /// The last `Box` whose first adjustment `box_deref_builtin` built: its expression and the
     /// pointer to it. A move out of a temporary unsized box's contents (walk/moves/boxes.rs
     /// `move_temp_unsized_box_contents`) finds the box's held entry by this pointer.
     box_self: Option<(ExprId, Value)>,
     /// Temporary expressions spilled by `Task::Spill` whose types need drop: `(expr, at)`,
     /// used by `move_temp_part` to locate the temporary's `Held` entry across `Box` derefs.
-    temp_spills: Vec<(ExprId, (Value, i32)), A>,
+    temp_spills: crate::guarded::Guarded<'x, blaze_own::cap::Vec<(ExprId, (Value, i32))>>,
 }
 
-impl<A: Allocator + Copy> Moves<A> {
-    pub(super) fn new_in(alloc: A) -> Self {
+impl<'x> Moves<'x> {
+    pub(super) fn new_in(alloc: blaze_own::Alloc<'x>) -> Self {
         Moves {
-            steps: Vec::new_in(alloc),
-            parts: Vec::new_in(alloc),
-            roots: Vec::new_in(alloc),
-            assigned: Vec::new_in(alloc),
-            mask_decl_loop: Vec::new_in(alloc),
+            steps: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            parts: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            roots: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            assigned: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            mask_decl_loop: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             cx: None,
-            pending: Vec::new_in(alloc),
-            alt_ranges: Vec::new_in(alloc),
-            alt_owned: Vec::new_in(alloc),
+            pending: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            alt_ranges: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            alt_owned: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             box_self: None,
-            temp_spills: Vec::new_in(alloc),
+            temp_spills: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
         }
+    }
+
+    fn forget_root(&mut self, m: u32) {
+        let mut kept = 0;
+        for read in 0..self.roots.0.len() {
+            let root = self.roots.0[read];
+            if root.m != m {
+                self.roots.0[kept] = root;
+                kept += 1;
+            }
+        }
+        self.roots.0.truncate(kept);
     }
 
     /// Reports every slot still referenced by open move roots or a pending temporary box deref.
     pub(super) fn for_each_live_slot(&self, mut f: impl FnMut(SlotId), value_slot: impl Fn(Value) -> Option<SlotId>) {
-        for r in self.roots.iter() {
+        for r in self.roots.0.iter() {
             if let Some(s) = r.mask {
                 f(s);
             }
@@ -270,7 +282,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// temporaries (`hold_temp`) as `Held::Moved` with a word of its own, all held, and its
     /// place is returned for the arms to test.
     pub(super) fn own_scrutinee(&mut self, m: u32, e: ExprId, scrutinee: ExprId, s: V, srepr: Repr) -> Result<Option<(Value, i32, PTy)>, BuildError> {
-        self.moves.roots.retain(|r| r.m != m);
+        self.moves.forget_root(m);
         let t = self.adjusted_ty(scrutinee)?;
         let g = self.ground_ty(t).map_err(|error| Self::ty_err(scrutinee, error))?;
         if !self.needs_drop(g).map_err(|error| Self::ty_err(scrutinee, error))? {
@@ -280,7 +292,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             && let Some(x) = self.local_of(scrutinee)?
             && self.local_is_owned(x)
         {
-            self.moves.roots.push(Root { m, expr: e, owner: Owner::Local(x), mask: None, g, field: None });
+            with alloc = self.cap_alloc {
+                self.moves.roots.0.push(Root { m, expr: e, owner: Owner::Local(x), mask: None, g, field: None });
+            }
             return Ok(None);
         }
         // A part of an owned local by fields and `Box` contents (`match self.failed`, `self:
@@ -289,7 +303,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // which takes every dereference as behind a pointer: a box's contents are the box
         // owner's ([expr.move.movable-place]).
         if let Some(x) = self.owned_field_scrutinee(scrutinee)? {
-            self.moves.roots.push(Root { m, expr: e, owner: Owner::Local(x), mask: None, g, field: Some(scrutinee) });
+            with alloc = self.cap_alloc {
+                self.moves.roots.0.push(Root { m, expr: e, owner: Owner::Local(x), mask: None, g, field: Some(scrutinee) });
+            }
             return Ok(None);
         }
         // A place behind a pointer, matched in place: either a temporary's `Box` contents (or a
@@ -299,7 +315,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // refused by `move_out`).
         if self.scrutinee_in_place(scrutinee)? {
             if let Some(mask) = self.owned_temp_box_scrutinee(scrutinee)? {
-                self.moves.roots.push(Root { m, expr: e, owner: Owner::Temp, mask, g, field: Some(scrutinee) });
+                with alloc = self.cap_alloc {
+                    self.moves.roots.0.push(Root { m, expr: e, owner: Owner::Temp, mask, g, field: Some(scrutinee) });
+                }
             }
             return Ok(None);
         }
@@ -309,10 +327,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.hold_temp(scrutinee, (p, off), srepr)?;
         let slot = self.new_temp_mask((p, off), scrutinee);
         // `hold_temp`'s entry for it (a whole `Held::Rest` at its place) takes the word.
-        let held = self.scope_pats.iter().rposition(|h| matches!(*h, Held::Rest { at, variant: None, .. } if at == (p, off)));
+        let held = self.scope_pats.0.iter().rposition(|h| matches!(*h, Held::Rest { at, variant: None, .. } if at == (p, off)));
         let held = held.ok_or(malformed("a held temporary scrutinee missing from its scope"))?;
-        self.scope_pats[held] = Held::Moved { at: (p, off), g, mask: slot };
-        self.moves.roots.push(Root { m, expr: e, owner: Owner::Temp, mask: Some(slot), g, field: None });
+        self.scope_pats.0[held] = Held::Moved { at: (p, off), g, mask: slot };
+        with alloc = self.cap_alloc {
+            self.moves.roots.0.push(Root { m, expr: e, owner: Owner::Temp, mask: Some(slot), g, field: None });
+        }
         Ok(Some((p, off, g)))
     }
 
@@ -329,20 +349,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !self.adjust_rows(scrutinee).is_empty() {
             return Ok(None);
         }
-        let mark = self.moves.steps.len();
+        let mark = self.moves.steps.0.len();
         let Some((base, _, _, drops, _, has_box)) = self.temp_path_steps(scrutinee, 0)? else {
             return Ok(None);
         };
-        self.moves.steps.truncate(mark);
+        self.moves.steps.0.truncate(mark);
         if !has_box {
             return Ok(None);
         }
         if drops {
             return Ok(Some(None));
         }
-        let held_at = self.moves.temp_spills.iter().rev().find(|&&(b, _)| b == base).map(|&(_, spilled)| spilled);
+        let held_at = self.moves.temp_spills.0.iter().rev().find(|&&(b, _)| b == base).map(|&(_, spilled)| spilled);
         let found = held_at.and_then(|held_at| {
-            self.scope_pats
+            self.scope_pats.0
                 .iter()
                 .rposition(|h| matches!(*h, Held::Rest { at: a, variant: None, .. } | Held::Moved { at: a, .. } if a == held_at))
                 .map(|i| (i, held_at))
@@ -355,14 +375,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             return Ok(None);
         };
-        let existing = *self.scope_pats.get(i).ok_or(malformed("temporary `Box` scrutinee scope entry past scope_pats"))?;
+        let existing = *self.scope_pats.0.get(i).ok_or(malformed("temporary `Box` scrutinee scope entry past scope_pats"))?;
         let mask = match existing {
             Held::Moved { mask, .. } => mask,
             _ => {
                 let t = self.expr_ty(base)?;
                 let g = self.ground_ty(t).map_err(|error| Self::ty_err(base, error))?;
                 let slot = self.new_temp_mask(held_at, base);
-                let entry = self.scope_pats.get_mut(i).ok_or(malformed("temporary `Box` scrutinee scope entry past scope_pats"))?;
+                let entry = self.scope_pats.0.get_mut(i).ok_or(malformed("temporary `Box` scrutinee scope entry past scope_pats"))?;
                 *entry = Held::Moved { at: held_at, g, mask: slot };
                 slot
             }
@@ -380,7 +400,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
         if drops {
             let keep = usize::try_from(start).map_err(|_| malformed("move step offset past usize"))?;
-            self.moves.steps.truncate(keep);
+            self.moves.steps.0.truncate(keep);
             return Err(BuildError::UnsupportedPat {
                 pat: p,
                 what: "a move out of a field of a type that implements `Drop` (E0509)",
@@ -413,8 +433,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Number of direct field bits reserved for enum layout `l` (the maximum field count of any
     /// variant, since an enum holds at most one active variant at runtime).
     pub(super) fn enum_field_base(&self, l: u32) -> u32 {
-        match self.layouts[l as usize].shape {
-            Shape::Enum { first, len, .. } => (0..len).map(|v| self.layout_variants[(first + v) as usize].1).max().unwrap_or(0),
+        match self.layouts.0[l as usize].shape {
+            Shape::Enum { first, len, .. } => (0..len).map(|v| self.layout_variants.0[(first + v) as usize].1).max().unwrap_or(0),
             _ => 0,
         }
     }
@@ -422,15 +442,21 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Records a temporary aggregate spilled by `Task::Spill` whose type needs drop, so
     /// `move_temp_part` can locate its `Held` entry across `Box` dereferences.
     pub(super) fn note_temp_spill(&mut self, e: ExprId, at: (Value, i32)) {
-        self.moves.temp_spills.push((e, at));
+        with alloc = self.cap_alloc {
+            self.moves.temp_spills.0.push((e, at));
+        }
     }
 
     pub(super) fn own_param(&mut self, m: u32, at: (Value, i32), g: PTy) {
-        self.moves.roots.retain(|r| r.m != m);
+        self.moves.forget_root(m);
         let slot = self.alloc_mask_slot();
         self.store_mask_words(slot, u64::MAX);
-        self.scope_pats.push(Held::Moved { at, g, mask: slot });
-        self.moves.roots.push(Root { m, expr: self.body.root, owner: Owner::Temp, mask: Some(slot), g, field: None });
+        with alloc = self.cap_alloc {
+            self.scope_pats.0.push(Held::Moved { at, g, mask: slot });
+        }
+        with alloc = self.cap_alloc {
+            self.moves.roots.0.push(Root { m, expr: self.body.root, owner: Owner::Temp, mask: Some(slot), g, field: None });
+        }
     }
 
     /// Allocates and initializes a partial-move field-flags bitset (`Held::Moved::mask`)
@@ -459,7 +485,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Arm `pat` of match `m` is about to bind (`guarded`: it has a guard): its moves are of
     /// its match's root, if the match owns its scrutinee.
     pub(super) fn move_arm(&mut self, m: u32, pat: PatId, guarded: bool) {
-        let root = self.moves.roots.iter().rev().find(|r| r.m == m).copied();
+        let root = self.moves.roots.0.iter().rev().find(|r| r.m == m).copied();
         self.moves.cx = root.map(|root| Cx { pat, root, guarded });
     }
 
@@ -471,16 +497,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Or-alternative binding `first` (a name's first binding) took a part by value: owned at
     /// the arm's pass (`take_alt_moved`).
     pub(super) fn alt_moved(&mut self, first: PatId) {
-        if !self.moves.alt_owned.contains(&first) {
-            self.moves.alt_owned.push(first);
+        if !self.moves.alt_owned.0.contains(&first) {
+            with alloc = self.cap_alloc {
+                self.moves.alt_owned.0.push(first);
+            }
         }
     }
 
     /// Whether an alternative moved a part into `first`; forgets it.
     pub(super) fn take_alt_moved(&mut self, first: PatId) -> bool {
-        match self.moves.alt_owned.iter().position(|&q| q == first) {
+        match self.moves.alt_owned.0.iter().position(|&q| q == first) {
             Some(i) => {
-                self.moves.alt_owned.remove_swap(i);
+                self.moves.alt_owned.0.remove_swap(i);
                 true
             }
             None => false,
@@ -513,7 +541,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             Ok(path) => path,
             Err(error) => {
                 if let Some((_, pstart, _)) = prefix {
-                    self.moves.steps.truncate(pstart as usize);
+                    self.moves.steps.0.truncate(pstart as usize);
                 }
                 return Err(error);
             }
@@ -528,12 +556,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             // Dead code or a non-dropping temporary (`ManuallyDrop`): nothing is held to drop.
             (Owner::Temp, Some((None, pstart, _))) => {
                 let keep = usize::try_from(pstart).map_err(|_| malformed("move step offset past usize"))?;
-                self.moves.steps.truncate(keep);
+                self.moves.steps.0.truncate(keep);
                 return Ok(());
             }
             (Owner::Local(x), None) if len == 0 => {
                 // The whole local moves (its flag, set by `scan_flags`).
-                self.moves.steps.truncate(start as usize);
+                self.moves.steps.0.truncate(start as usize);
                 if alt {
                     if !self.has_drop_flag(x) {
                         return Err(malformed("a whole local moved inside an or-pattern without a drop flag (`scan_flags`)"));
@@ -565,14 +593,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
         if len == 1
             && let Some(l) = own_l
-            && let Some(Step::Variant { v, row }) = self.moves.steps.get(start as usize).copied()
-            && let Shape::Enum { first, .. } = self.layouts[l as usize].shape
-            && let (ff, fl) = self.layout_variants[(first + v) as usize]
+            && let Some(Step::Variant { v, row }) = self.moves.steps.0.get(start as usize).copied()
+            && let Shape::Enum { first, .. } = self.layouts.0[l as usize].shape
+            && let (ff, fl) = self.layout_variants.0[(first + v) as usize]
             && row >= ff
             && row < ff + fl
             && let Some(bit) = self.field_bit(l, v, row - ff)?
         {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return self.arm_effect(Pending::Clear { mask, bits: FieldBits::single(bit) }, cx.guarded);
         }
         // A local enum's switch owns its first `field_bit`s (a whole local's only: a local with
@@ -595,23 +623,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Where the effects held for the next guarded arm start: its `Task::ArmMoves`.
     pub(super) fn pending_mark(&self) -> u32 {
-        self.moves.pending.len() as u32
+        self.moves.pending.0.len() as u32
     }
 
     /// Where the per-expansion pending slices for the next guarded or-pattern arm start.
     pub(super) fn alt_ranges_mark(&self) -> u32 {
-        u32::try_from(self.moves.alt_ranges.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.moves.alt_ranges.0.len()).unwrap_or(u32::MAX)
     }
 
     /// Records the `(start, end)` pending move slice for one expansion of a guarded or-pattern.
     pub(super) fn push_alt_range(&mut self, start: u32, end: u32) {
-        self.moves.alt_ranges.push((start, end));
+        with alloc = self.cap_alloc {
+            self.moves.alt_ranges.0.push((start, end));
+        }
     }
 
     /// Applies effect `e` of an arm's bindings now, or with `hold` after its guard passed.
     pub(super) fn arm_effect(&mut self, e: Pending, hold: bool) -> Result<(), BuildError> {
         if hold {
-            self.moves.pending.push(e);
+            with alloc = self.cap_alloc {
+                self.moves.pending.0.push(e);
+            }
             return Ok(());
         }
         match e {
@@ -637,7 +669,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// own guarded arms held theirs after `from` and applied them first (the work list is a stack).
     pub(super) fn arm_moves(&mut self, from: u32, alts: Option<AltMoves>) -> Result<(), BuildError> {
         let from = from as usize;
-        if from > self.moves.pending.len() {
+        if from > self.moves.pending.0.len() {
             return Err(malformed("an arm's held moves past the list"));
         }
         let common_from = if let Some(AltMoves { word, ranges_start, n, common_from }) = alts {
@@ -645,10 +677,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let n_usize = usize::try_from(n).map_err(|_| malformed("alt move range count past `usize`"))?;
             let re = rs.checked_add(n_usize).ok_or(malformed("alt move ranges overflow"))?;
             let cf = usize::try_from(common_from).map_err(|_| malformed("alt move common_from past `usize`"))?;
-            let Some(ranges) = self.moves.alt_ranges.get(rs..re) else {
+            let Some(ranges) = self.moves.alt_ranges.0.get(rs..re) else {
                 return Err(malformed("an arm's alt move ranges past the list"));
             };
-            if cf > self.moves.pending.len() {
+            if cf > self.moves.pending.0.len() {
                 return Err(malformed("an arm's alt move ranges past the list"));
             }
             let any_alt_move = ranges.iter().any(|&(s, e)| s < e);
@@ -658,26 +690,34 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let attrs = self.mem(Repr::Int { ty: Ty::I32, signed: false });
                 let k = self.b.load(Ty::I32, Flags::NONE, a, 0, attrs);
                 let join = self.create();
-                let mut blocks: blaze_own::Vec<blaze_lir::Block, A> = blaze_own::Vec::with_capacity_in(n_usize, self.alloc);
+                let mut blocks = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n_usize), self.cap_alloc)
+                };
                 for _ in 0..n_usize {
-                    blocks.push(self.create());
+                    with alloc = self.cap_alloc {
+                        blocks.0.push(self.create());
+                    }
                 }
-                let mut cases: blaze_own::Vec<(u128, blaze_lir::Block), A> = blaze_own::Vec::with_capacity_in(n_usize - 1, self.alloc);
-                if let Some((&default_blk, rest)) = blocks.split_last() {
+                let mut cases = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n_usize - 1), self.cap_alloc)
+                };
+                if let Some((&default_blk, rest)) = blocks.0.split_last() {
                     for (j, &blk) in rest.iter().enumerate() {
                         let key = u128::try_from(j).map_err(|_| malformed("alt move case key overflow"))?;
-                        cases.push((key, blk));
+                        with alloc = self.cap_alloc {
+                            cases.0.push((key, blk));
+                        }
                     }
-                    self.switch(k, default_blk, &cases);
+                    self.switch(k, default_blk, &cases.0);
                 }
-                for (j, &blk) in blocks.iter().enumerate() {
-                    let &(s, e) = self.moves.alt_ranges.get(rs + j).ok_or(malformed("alt move range missing"))?;
+                for (j, &blk) in blocks.0.iter().enumerate() {
+                    let &(s, e) = self.moves.alt_ranges.0.get(rs + j).ok_or(malformed("alt move range missing"))?;
                     self.begin(blk);
                     self.live = live;
                     let s_usize = usize::try_from(s).map_err(|_| malformed("alt move start past `usize`"))?;
                     let e_usize = usize::try_from(e).map_err(|_| malformed("alt move end past `usize`"))?;
                     for i in s_usize..e_usize {
-                        let eff = *self.moves.pending.get(i).ok_or(malformed("alt move pending missing"))?;
+                        let eff = *self.moves.pending.0.get(i).ok_or(malformed("alt move pending missing"))?;
                         self.arm_effect(eff, false)?;
                     }
                     self.jump(join, &[]);
@@ -685,16 +725,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 self.begin(join);
                 self.live = live;
             }
-            self.moves.alt_ranges.truncate(rs);
+            self.moves.alt_ranges.0.truncate(rs);
             cf
         } else {
             from
         };
-        for i in common_from..self.moves.pending.len() {
-            let e = self.moves.pending[i];
+        for i in common_from..self.moves.pending.0.len() {
+            let e = self.moves.pending.0[i];
             self.arm_effect(e, false)?;
         }
-        self.moves.pending.truncate(from);
+        self.moves.pending.0.truncate(from);
         Ok(())
     }
 
@@ -706,19 +746,19 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// loop, is refused: that assignment, walked first, did not test this part's bit, yet in
     /// the loop's next turn it runs after this move.
     fn part_bit(&mut self, mask: SlotId, start: u32, len: u32, base: u32, moved_by: Option<ExprId>) -> Result<Option<u32>, BuildError> {
-        if let Some(q) = self.moves.parts.iter().find(|q| q.mask == mask && self.same_path(q.start, q.len, start, len)).copied() {
-            self.moves.steps.truncate(start as usize);
+        if let Some(q) = self.moves.parts.0.iter().find(|q| q.mask == mask && self.same_path(q.start, q.len, start, len)).copied() {
+            self.moves.steps.0.truncate(start as usize);
             return Ok(Some(q.bit));
         }
         let Some(by) = moved_by else { return self.new_part(mask, start, len, base) };
-        let decl_loop = self.moves.mask_decl_loop.iter().find(|&&(m, _)| m == mask).map(|&(_, l)| l);
-        for i in 0..self.moves.assigned.len() {
-            let a = self.moves.assigned[i];
+        let decl_loop = self.moves.mask_decl_loop.0.iter().find(|&&(m, _)| m == mask).map(|&(_, l)| l);
+        for i in 0..self.moves.assigned.0.len() {
+            let a = self.moves.assigned.0[i];
             let under = a.mask == mask
                 && a.len <= len
-                && self.moves.steps[a.start as usize..(a.start + a.len) as usize] == self.moves.steps[start as usize..(start + a.len) as usize];
+                && self.moves.steps.0[a.start as usize..(a.start + a.len) as usize] == self.moves.steps.0[start as usize..(start + a.len) as usize];
             if under && self.in_one_loop(a.by, by, decl_loop)? {
-                self.moves.steps.truncate(start as usize);
+                self.moves.steps.0.truncate(start as usize);
                 return Err(unsupported(
                     by,
                     "a move out of a part of a local that an assignment earlier in the same loop writes over (the assignment would not test the part's bit)",
@@ -730,13 +770,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// A new part at path `steps[start..start + len]` of bitset `mask`: its bit, `None` past `REST_BITS`.
     fn new_part(&mut self, mask: SlotId, start: u32, len: u32, base: u32) -> Result<Option<u32>, BuildError> {
-        let used = self.moves.parts.iter().filter(|q| q.mask == mask).count() as u32;
+        let used = self.moves.parts.0.iter().filter(|q| q.mask == mask).count() as u32;
         let bit = base + used;
         if bit >= REST_BITS {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Ok(None);
         }
-        self.moves.parts.push(Part { mask, bit, start, len });
+        with alloc = self.cap_alloc {
+            self.moves.parts.0.push(Part { mask, bit, start, len });
+        }
         Ok(Some(bit))
     }
 
@@ -789,8 +831,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Records the innermost enclosing `loop` (if any) in which a local's field-flags `mask` was
     /// declared, so `in_one_loop` ignores loops that re-declare and reset the local each turn.
     pub(super) fn record_mask_decl_loop(&mut self, mask: SlotId) {
-        if let Some(loop_expr) = self.targets.iter().rev().find(|t| t.header.is_some()).map(|t| t.expr) {
-            self.moves.mask_decl_loop.push((mask, loop_expr));
+        if let Some(loop_expr) = self.targets.0.iter().rev().find(|t| t.header.is_some()).map(|t| t.expr) {
+            with alloc = self.cap_alloc {
+                self.moves.mask_decl_loop.0.push((mask, loop_expr));
+            }
         }
     }
 
@@ -805,9 +849,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     #[must_use = "a refused layout of the local is the build's error"]
     pub(super) fn preregister_local_parts(&mut self, p: PatId, g: PTy, mask: SlotId) -> Result<(), BuildError> {
         let own_l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
-        let own_is_enum = matches!(self.layouts[own_l as usize].shape, Shape::Enum { .. });
+        let own_is_enum = matches!(self.layouts.0[own_l as usize].shape, Shape::Enum { .. });
         let base = self.enum_field_base(own_l);
-        let mut pat_stack: Vec<PatId, A> = Vec::new_in(self.alloc);
+        let mut pat_stack = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         let expr_count = self.body.exprs.len();
         for i in 0..expr_count {
             let eid = ExprId(i as u32);
@@ -840,23 +884,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let eg = self.ground_ty(et).map_err(|error| Self::ty_err(eid, error))?;
                     let moved = self.needs_drop(eg).map_err(|error| Self::ty_err(eid, error))? && {
                         let el = self.layout(eg).map_err(|error| Self::ty_err(eid, error))?;
-                        self.layouts[el as usize].size > 0
+                        self.layouts.0[el as usize].size > 0
                     };
                     if !moved {
                         continue;
                     }
                     // `None` from `field_path`: a base behind a pointer, a union or an unsized
                     // tail ends the path, so no part of `p`'s word is moved (steps as they were).
-                    let mark = self.moves.steps.len();
+                    let mark = self.moves.steps.0.len();
                     let Some((q, _, start, len, drops)) = self.field_path(eid)? else { continue };
                     if q != p || len == 0 || drops {
-                        self.moves.steps.truncate(mark);
+                        self.moves.steps.0.truncate(mark);
                         continue;
                     }
                     // `None`: past the bitset, the steps given back; the move itself is refused
                     // by name when it is built (`move_field`).
                     if self.part_bit(mask, start, len, base, None)?.is_none() {
-                        self.moves.steps.truncate(mark);
+                        self.moves.steps.0.truncate(mark);
                     }
                     continue;
                 }
@@ -885,10 +929,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let arm_list = self.body.arms.get(arms.range()).ok_or(malformed("a match's arms past `arms`"))?;
                     for arm_idx in 0..arm_list.len() {
                         let arm_pat = self.body.arms[arms.start as usize + arm_idx].pat;
-                        pat_stack.clear();
-                        pat_stack.push(arm_pat);
+                        pat_stack.0.clear();
+                        with alloc = self.cap_alloc {
+                            pat_stack.0.push(arm_pat);
+                        }
                         let mut steps = 0usize;
-                        while let Some(q) = pat_stack.pop() {
+                        while let Some(q) = pat_stack.0.pop() {
                             steps += 1;
                             if steps > self.body.pats.len() + 1 {
                                 return Err(malformed("an arm's pattern visits more patterns than the body has (a cycle)"));
@@ -900,37 +946,43 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                         let bg = self.ground_in(self.checked.types.view(), bt).map_err(|error| Self::pat_ty_err(q, error))?;
                                         self.needs_drop(bg).map_err(|error| Self::pat_ty_err(q, error))? && {
                                             let bl = self.layout(bg).map_err(|error| Self::pat_ty_err(q, error))?;
-                                            self.layouts[bl as usize].size > 0
+                                            self.layouts.0[bl as usize].size > 0
                                         }
                                     };
                                     if moved {
                                         // A by-value binding that needs drop, in a match on `p`:
                                         // a move out of `p`, whose path's refusal (behind a
                                         // reference, E0509) is the error `move_out` would give.
-                                        let mark = self.moves.steps.len();
+                                        let mark = self.moves.steps.0.len();
                                         let (start, len) = self.move_path(arm_pat, g, q)?;
                                         let direct_enum_field = len == 1
-                                            && matches!(self.moves.steps.get(start as usize), Some(Step::Variant { .. }))
+                                            && matches!(self.moves.steps.0.get(start as usize), Some(Step::Variant { .. }))
                                             && own_is_enum;
                                         if len == 0 || direct_enum_field {
-                                            self.moves.steps.truncate(mark);
+                                            self.moves.steps.0.truncate(mark);
                                         } else if self.part_bit(mask, start, len, base, None)?.is_none() {
                                             // Past the bitset: refused by name in `move_out`.
-                                            self.moves.steps.truncate(mark);
+                                            self.moves.steps.0.truncate(mark);
                                         }
                                     }
                                     if let Some(sub_p) = sub {
-                                        pat_stack.push(sub_p);
+                                        with alloc = self.cap_alloc {
+                                            pat_stack.0.push(sub_p);
+                                        }
                                     }
                                 }
                                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
                                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-                                    pat_stack.extend_from_slice(subs);
+                                    with alloc = self.cap_alloc {
+                                        pat_stack.0.extend_from_slice(subs);
+                                    }
                                 }
                                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                                     for fp in fps {
-                                        pat_stack.push(fp.pat);
+                                        with alloc = self.cap_alloc {
+                                            pat_stack.0.push(fp.pat);
+                                        }
                                     }
                                 }
                                 // Behind a reference pattern nothing moves out of `p`.
@@ -993,7 +1045,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Whether paths `steps[a..a + al]` and `steps[b..b + bl]` are equal.
     fn same_path(&self, a: u32, al: u32, b: u32, bl: u32) -> bool {
-        al == bl && self.moves.steps[a as usize..(a + al) as usize] == self.moves.steps[b as usize..(b + bl) as usize]
+        al == bl && self.moves.steps.0[a as usize..(a + al) as usize] == self.moves.steps.0[b as usize..(b + bl) as usize]
     }
 
     /// The path from pattern `root` (of type `g`) to binding `target`, appended to `steps`
@@ -1001,30 +1053,42 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// not followed (no move goes through one), so a binding under one is refused by name, and
     /// so is one under a type that implements `Drop`. An or-pattern's alternatives are.
     fn move_path(&mut self, root: PatId, g: PTy, target: PatId) -> Result<(u32, u32), BuildError> {
-        let mut seen: Vec<Seen, A> = Vec::new_in(self.alloc);
-        let mut todo: Vec<(PatId, PTy, u32, Option<Step>), A> = Vec::new_in(self.alloc);
-        todo.push((root, g, u32::MAX, None));
+        let mut seen = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push((root, g, u32::MAX, None));
+        }
         let mut found = None;
-        while let Some((q, g, parent, step)) = todo.pop() {
-            let me = seen.len() as u32;
+        while let Some((q, g, parent, step)) = todo.0.pop() {
+            let me = seen.0.len() as u32;
             if q.ix() == target.ix() {
-                seen.push((q, g, parent, step, false));
+                with alloc = self.cap_alloc {
+                    seen.0.push((q, g, parent, step, false));
+                }
                 found = Some(me);
                 break;
             }
             let pat = self.pat(q)?;
             if let Pat::Bind { sub: Some(s), .. } = pat {
-                seen.push((q, g, parent, step, false));
-                todo.push((s, g, me, None));
+                with alloc = self.cap_alloc {
+                    seen.0.push((q, g, parent, step, false));
+                }
+                with alloc = self.cap_alloc {
+                    todo.0.push((s, g, me, None));
+                }
                 continue;
             }
             // An or-pattern: each alternative is over the same value (no step); the binding is
             // in one of them, moved on that alternative's own pass (walk/matches.rs `bind_with`).
             if let Pat::Or { alts } = pat {
-                seen.push((q, g, parent, step, false));
+                with alloc = self.cap_alloc {
+                    seen.0.push((q, g, parent, step, false));
+                }
                 let subs = self.body.pat_lists.get(alts.range()).ok_or(malformed("an or-pattern's alternatives past `pat_lists`"))?;
                 for &sub in subs {
-                    todo.push((sub, g, me, None));
+                    with alloc = self.cap_alloc {
+                        todo.0.push((sub, g, me, None));
+                    }
                 }
                 continue;
             }
@@ -1036,7 +1100,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 PNode::Ref(..) => continue,
                 PNode::Array(elem, n) => {
                     let Pat::Slice { elems, rest } = pat else { return Err(malformed("an array matched by other than a slice pattern")) };
-                    seen.push((q, g, parent, step, false));
+                    with alloc = self.cap_alloc {
+                        seen.0.push((q, g, parent, step, false));
+                    }
                     let n = self.ground_len(n).map_err(|error| Self::pat_ty_err(q, error))?;
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
                     let count = subs.len() as u64;
@@ -1049,16 +1115,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             _ => j,
                         };
                         let k = u32::try_from(k).map_err(|_| BuildError::UnsupportedPat { pat: q, what: "a move out of an array of 2^32 elements or more" })?;
-                        todo.push((sub, elem, me, Some(Step::Elem(k))));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((sub, elem, me, Some(Step::Elem(k))));
+                        }
                     }
                     continue;
                 }
                 _ => {}
             }
             let l = self.layout(g).map_err(|error| Self::pat_ty_err(q, error))?;
-            let is_enum = matches!(self.layouts[l as usize].shape, Shape::Enum { .. });
-            let drops = self.layouts[l as usize].drop_fn.is_some();
-            seen.push((q, g, parent, step, drops));
+            let is_enum = matches!(self.layouts.0[l as usize].shape, Shape::Enum { .. });
+            let drops = self.layouts.0[l as usize].drop_fn.is_some();
+            with alloc = self.cap_alloc {
+                seen.0.push((q, g, parent, step, drops));
+            }
             let variant = match pat {
                 Pat::TupleStruct { .. } | Pat::Struct { .. } => {
                     Self::def_variant(self.pat_def(q)).ok_or(malformed("a variant pattern the check did not resolve"))?
@@ -1077,16 +1147,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             _ => j,
                         };
                         let row = first + k as u32;
-                        todo.push((sub, self.layout_field_tys[row as usize], me, Some(step_of(row))));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((sub, self.layout_field_tys.0[row as usize], me, Some(step_of(row))));
+                        }
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                     for fp in fps {
                         let row = (first..first + len)
-                            .find(|&i| self.layout_fields[i as usize].0 == fp.name)
+                            .find(|&i| self.layout_fields.0[i as usize].0 == fp.name)
                             .ok_or(malformed("a struct pattern naming a field its variant lacks"))?;
-                        todo.push((fp.pat, self.layout_field_tys[row as usize], me, Some(step_of(row))));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((fp.pat, self.layout_field_tys.0[row as usize], me, Some(step_of(row))));
+                        }
                     }
                 }
                 // A slice pattern over other than an array: no move out of a slice.
@@ -1102,24 +1176,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // Root first: the chain from `found` up, reversed into `steps`.
         // Every pattern above the binding is a container the part leaves: none may implement
         // `Drop`.
-        let start = self.moves.steps.len() as u32;
+        let start = self.moves.steps.0.len() as u32;
         let mut at = found;
         loop {
-            let (_, _, parent, step, _) = seen[at as usize];
+            let (_, _, parent, step, _) = seen.0[at as usize];
             if let Some(s) = step {
-                self.moves.steps.push(s);
+                with alloc = self.cap_alloc {
+                    self.moves.steps.0.push(s);
+                }
             }
             if parent == u32::MAX {
                 break;
             }
-            if seen[parent as usize].4 {
-                self.moves.steps.truncate(start as usize);
+            if seen.0[parent as usize].4 {
+                self.moves.steps.0.truncate(start as usize);
                 return Err(BuildError::UnsupportedPat { pat: target, what: "a move out of a type that implements `Drop` (E0509)" });
             }
             at = parent;
         }
-        let len = self.moves.steps.len() as u32 - start;
-        self.moves.steps[start as usize..].reverse();
+        let len = self.moves.steps.0.len() as u32 - start;
+        self.moves.steps.0[start as usize..].reverse();
         Ok((start, len))
     }
 
@@ -1128,7 +1204,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// flags are an enum's), an enum when a match by tests moved out of it.
     pub(super) fn moves_take(&mut self, g: PTy, slot: SlotId) -> Result<bool, BuildError> {
         let l = self.layout(g).map_err(|_| malformed("a binding with field flags and no layout"))?;
-        Ok(!matches!(self.layouts[l as usize].shape, Shape::Enum { .. }) || self.moves.parts.iter().any(|q| q.mask == slot))
+        Ok(!matches!(self.layouts.0[l as usize].shape, Shape::Enum { .. }) || self.moves.parts.0.iter().any(|q| q.mask == slot))
     }
 
     /// Drops the value of type `g` at `at` minus the parts moved out of it (word `mask`, a bit
@@ -1136,16 +1212,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// enum switch's `field_bit`s. In the Reference's order: fields in declaration order, an
     /// enum's live variant's fields, an array's elements first to last.
     pub(super) fn drop_moved(&mut self, g: PTy, at: (Value, i32), mask: SlotId, switch_bits: bool) -> Result<(), BuildError> {
-        let mut ps: Vec<u32, A> = Vec::new_in(self.alloc);
-        for (i, q) in self.moves.parts.iter().enumerate() {
+        let mut ps = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        for (i, q) in self.moves.parts.0.iter().enumerate() {
             if q.mask == mask {
-                ps.push(i as u32);
+                with alloc = self.cap_alloc {
+                    ps.0.push(i as u32);
+                }
             }
         }
         // The switch's flags are an enum's only (a struct's word holds parts alone).
         let l = self.layout(g).map_err(|_| malformed("a value with a moves word and no layout"))?;
-        let switch_bits = switch_bits && matches!(self.layouts[l as usize].shape, Shape::Enum { .. });
-        self.drop_tree(Node { g, off: 0, base: None, depth: 0, rep: ps.first().copied(), field_bit: None }, at, mask, switch_bits, &ps)
+        let switch_bits = switch_bits && matches!(self.layouts.0[l as usize].shape, Shape::Enum { .. });
+        self.drop_tree(Node { g, off: 0, base: None, depth: 0, rep: ps.0.first().copied(), field_bit: None }, at, mask, switch_bits, &ps.0)
     }
 
     /// Drops node `root` of a value at `at` (word `mask`, parts `ps`), part by part.
@@ -1185,7 +1263,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Whether part `q`'s path starts with path `steps[start..start + len]`.
     fn part_under(&self, q: Part, start: u32, len: u32) -> bool {
-        q.len >= len && self.moves.steps[q.start as usize..(q.start + len) as usize] == self.moves.steps[start as usize..(start + len) as usize]
+        q.len >= len && self.moves.steps.0[q.start as usize..(q.start + len) as usize] == self.moves.steps.0[start as usize..(start + len) as usize]
     }
 
     /// The local and the path (appended to `steps`, root first: its start and length) of
@@ -1216,7 +1294,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return self.move_temp_field(e, at, repr);
         };
         if drops {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Err(unsupported(e, "a move out of a field of a type that implements `Drop` (E0509)"));
         }
         let Some(bit) = self.part_bit(mask, start, len, 0, Some(e))? else {
@@ -1239,11 +1317,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             ));
         };
         if drops {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Err(unsupported(e, "a move out of a field of a type that implements `Drop` (E0509)"));
         }
         let held_at = if has_box {
-            self.moves.temp_spills.iter().rev().find(|&&(b, _)| b == base).map(|&(_, spilled)| spilled)
+            self.moves.temp_spills.0.iter().rev().find(|&&(b, _)| b == base).map(|&(_, spilled)| spilled)
         } else {
             Some((at.0, at.1 - off))
         };
@@ -1264,13 +1342,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         repr: Repr,
     ) -> Result<V, BuildError> {
         let found = held_at.and_then(|held_at| {
-            self.scope_pats
+            self.scope_pats.0
                 .iter()
                 .rposition(|h| matches!(*h, Held::Rest { at: a, variant: None, .. } | Held::Moved { at: a, .. } if a == held_at))
                 .map(|i| (i, held_at))
         });
         let Some((i, held_at)) = found else {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             let t = self.expr_ty(base)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(base, error))?;
             if !self.live || !self.needs_drop(g).map_err(|error| Self::ty_err(base, error))? {
@@ -1283,14 +1361,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             return Err(unsupported(e, "a move out of a field of a temporary not held to its statement's end (an extended temporary)"));
         };
-        let mask = match self.scope_pats[i] {
+        let mask = match self.scope_pats.0[i] {
             // A second part of the same temporary: its bitset is made.
             Held::Moved { mask, .. } => mask,
             _ => {
                 let t = self.expr_ty(base)?;
                 let g = self.ground_ty(t).map_err(|error| Self::ty_err(base, error))?;
                 let slot = self.new_temp_mask(held_at, base);
-                self.scope_pats[i] = Held::Moved { at: held_at, g, mask: slot };
+                self.scope_pats.0[i] = Held::Moved { at: held_at, g, mask: slot };
                 slot
             }
         };
@@ -1311,12 +1389,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// spilled place via `temp_spills`. `None` (`steps` as it was) for anything else: a local's
     /// place, a union's field, or a field behind a non-`Box` dereference.
     pub(super) fn temp_path_steps(&mut self, e: ExprId, derefs: u32) -> Result<Option<(ExprId, u32, u32, bool, i32, bool)>, BuildError> {
-        let start = self.moves.steps.len() as u32;
+        let start = self.moves.steps.0.len() as u32;
         let mut drops = false;
         let mut off = 0i32;
         let mut has_box = derefs > 0;
         for _ in 0..derefs {
-            self.moves.steps.push(Step::Deref);
+            with alloc = self.cap_alloc {
+                self.moves.steps.0.push(Step::Deref);
+            }
         }
         let mut cur = e;
         let mut is_base = false;
@@ -1326,7 +1406,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 if k > 0 {
                     has_box = true;
                     for _ in 0..k {
-                        self.moves.steps.push(Step::Deref);
+                        with alloc = self.cap_alloc {
+                            self.moves.steps.0.push(Step::Deref);
+                        }
                     }
                 }
             }
@@ -1349,18 +1431,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         break None;
                     }
                     let Repr::Agg(l) = self.repr(base_g).map_err(|error| Self::ty_err(base, error))? else { break None };
-                    if self.layouts[l as usize].is_union {
+                    if self.layouts.0[l as usize].is_union {
                         break None;
                     }
-                    let Shape::Fields { first, len } = self.layouts[l as usize].shape else { break None };
+                    let Shape::Fields { first, len } = self.layouts.0[l as usize].shape else { break None };
                     if k >= len {
                         return Err(malformed("a field index past its aggregate's fields"));
                     }
-                    drops |= self.layouts[l as usize].drop_fn.is_some();
+                    drops |= self.layouts.0[l as usize].drop_fn.is_some();
                     if !has_box {
-                        off += self.layout_fields[(first + k) as usize].1 as i32;
+                        off += self.layout_fields.0[(first + k) as usize].1 as i32;
                     }
-                    self.moves.steps.push(Step::Field(first + k));
+                    with alloc = self.cap_alloc {
+                        self.moves.steps.0.push(Step::Field(first + k));
+                    }
                     cur = base;
                 }
                 Expr::Unary { op: UnOp::Deref, operand } if self.deref_on_operand(operand) => cur = operand,
@@ -1370,11 +1454,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
         };
         let Some(base) = base else {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Ok(None);
         };
-        self.moves.steps[start as usize..].reverse();
-        let len = self.moves.steps.len() as u32 - start;
+        self.moves.steps.0[start as usize..].reverse();
+        let len = self.moves.steps.0.len() as u32 - start;
         Ok(Some((base, start, len, drops, off, has_box)))
     }
 
@@ -1447,7 +1531,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // whole: no part there.
         let Some((_, mask, start, len, false)) = path else {
             if let Some((.., start, _, true)) = path {
-                self.moves.steps.truncate(start as usize);
+                self.moves.steps.0.truncate(start as usize);
             }
             self.drop_at(g, at)?;
             return self.store(v, repr, at);
@@ -1456,17 +1540,21 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return Err(unsupported(lhs, "an assignment naming more than 256 parts of one local (its bitset)"));
         };
         // The part `part_bit` found or made (an equal one found gives the steps back).
-        let me = *self.moves.parts.iter().find(|q| q.mask == mask && q.bit == bit).ok_or(malformed("an assigned part missing from its bitset"))?;
-        self.moves.assigned.push(Assigned { mask, start: me.start, len: me.len, by: lhs });
-        let mut ps: Vec<u32, A> = Vec::new_in(self.alloc);
+        let me = *self.moves.parts.0.iter().find(|q| q.mask == mask && q.bit == bit).ok_or(malformed("an assigned part missing from its bitset"))?;
+        with alloc = self.cap_alloc {
+            self.moves.assigned.0.push(Assigned { mask, start: me.start, len: me.len, by: lhs });
+        }
+        let mut ps = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         let mut bits = FieldBits::EMPTY;
-        for (i, q) in self.moves.parts.iter().enumerate() {
+        for (i, q) in self.moves.parts.0.iter().enumerate() {
             if q.mask == mask && self.part_under(*q, me.start, me.len) {
-                ps.push(i as u32);
+                with alloc = self.cap_alloc {
+                    ps.0.push(i as u32);
+                }
                 bits.set(q.bit);
             }
         }
-        self.drop_tree(Node { g, off: 0, base: None, depth: me.len, rep: ps.first().copied(), field_bit: None }, at, mask, false, &ps)?;
+        self.drop_tree(Node { g, off: 0, base: None, depth: me.len, rep: ps.0.first().copied(), field_bit: None }, at, mask, false, &ps.0)?;
         self.store(v, repr, at)?;
         self.set_bits(mask, bits);
         Ok(())
@@ -1478,7 +1566,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     pub(super) fn note_whole_assign(&mut self, e: ExprId, p: PatId) {
         if let Some(mask) = self.field_mask(p) {
             // The empty path: every part is under it.
-            self.moves.assigned.push(Assigned { mask, start: 0, len: 0, by: e });
+            with alloc = self.cap_alloc {
+                self.moves.assigned.0.push(Assigned { mask, start: 0, len: 0, by: e });
+            }
         }
     }
 
@@ -1491,12 +1581,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             if let Some((.., start, _, true)) = path
                 && let Ok(n) = usize::try_from(start)
             {
-                self.moves.steps.truncate(n);
+                self.moves.steps.0.truncate(n);
             }
             return Ok(());
         };
         let mut bits = FieldBits::EMPTY;
-        for q in self.moves.parts.iter() {
+        for q in self.moves.parts.0.iter() {
             if q.mask == mask && self.part_under(*q, start, len) {
                 bits.set(q.bit);
             }
@@ -1504,20 +1594,22 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !bits.is_empty() {
             self.set_bits(mask, bits);
         }
-        self.moves.assigned.push(Assigned { mask, start, len, by: lhs });
+        with alloc = self.cap_alloc {
+            self.moves.assigned.0.push(Assigned { mask, start, len, by: lhs });
+        }
         Ok(())
     }
 
     /// Whether part `q`'s path is at least `depth + 1` long and starts with part `rep`'s first
     /// `depth` steps then `next` (any step when `None`).
     fn under(&self, q: u32, rep: u32, depth: u32, next: Option<Step>) -> bool {
-        let (q, r) = (self.moves.parts[q as usize], self.moves.parts[rep as usize]);
+        let (q, r) = (self.moves.parts.0[q as usize], self.moves.parts.0[rep as usize]);
         if q.len <= depth || r.len < depth {
             return false;
         }
         let (qs, rs) = (q.start as usize, r.start as usize);
         let d = depth as usize;
-        self.moves.steps[qs..qs + d] == self.moves.steps[rs..rs + d] && next.is_none_or(|s| self.moves.steps[qs + d] == s)
+        self.moves.steps.0[qs..qs + d] == self.moves.steps.0[rs..rs + d] && next.is_none_or(|s| self.moves.steps.0[qs + d] == s)
     }
 
     /// Node `n` of the value at `at`: dropped whole, skipped, or descended into (`todo`).
@@ -1531,11 +1623,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
         let exact = n.rep.and_then(|r| {
             ps.iter().copied().find(|&q| {
-                let (qp, rp) = (self.moves.parts[q as usize], self.moves.parts[r as usize]);
-                qp.len == n.depth && rp.len >= n.depth && self.moves.steps[qp.start as usize..(qp.start + n.depth) as usize] == self.moves.steps[rp.start as usize..(rp.start + n.depth) as usize]
+                let (qp, rp) = (self.moves.parts.0[q as usize], self.moves.parts.0[r as usize]);
+                qp.len == n.depth && rp.len >= n.depth && self.moves.steps.0[qp.start as usize..(qp.start + n.depth) as usize] == self.moves.steps.0[rp.start as usize..(rp.start + n.depth) as usize]
             })
         });
-        let exact_bit = exact.map(|q| self.moves.parts[q as usize].bit);
+        let exact_bit = exact.map(|q| self.moves.parts.0[q as usize].bit);
         let deeper = root_switch || n.rep.is_some_and(|r| ps.iter().any(|&q| self.under(q, r, n.depth, None)));
         let skip = if n.field_bit.is_some() || exact_bit.is_some() { Some(self.create()) } else { None };
         if let Some(skip) = skip {
@@ -1568,12 +1660,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let rep = n.rep.and_then(|r| ps.iter().copied().find(|&q| this.under(q, r, n.depth, Some(step))));
             Node { g, off: n.off + off, base: n.base, depth: n.depth + 1, rep, field_bit }
         };
-        match self.layouts[l as usize].shape {
-            Shape::Fields { .. } if self.layouts[l as usize].is_union => return Err(malformed("a move out of a union's field")),
+        match self.layouts.0[l as usize].shape {
+            Shape::Fields { .. } if self.layouts.0[l as usize].is_union => return Err(malformed("a move out of a union's field")),
             Shape::Fields { first, len } => {
                 for row in (first..first + len).rev() {
-                    let off = self.layout_fields[row as usize].1 as i32;
-                    let node = child(&*self,Step::Field(row), self.layout_field_tys[row as usize], off, None);
+                    let off = self.layout_fields.0[row as usize].1 as i32;
+                    let node = child(&*self,Step::Field(row), self.layout_field_tys.0[row as usize], off, None);
                     todo.push(Do::Visit(node));
                 }
             }
@@ -1594,10 +1686,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 // the rest drop whole by the glue, which reads the discriminant again.
                 let join = self.create();
                 let default = self.create();
-                let mut cases = Vec::with_capacity_in(len as usize, self.alloc);
-                let mut bodies = Vec::with_capacity_in(len as usize, self.alloc);
+                let mut cases = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+                };
+                let mut bodies = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+                };
                 for v in 0..len {
-                    let (ff, fl) = self.layout_variants[(first + v) as usize];
+                    let (ff, fl) = self.layout_variants.0[(first + v) as usize];
                     if !self.fields_need_drop(ff, fl) {
                         continue;
                     }
@@ -1607,23 +1703,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         });
                     if moved {
                         let block = self.create();
-                        cases.push((self.discriminant_case(id, v)?, block));
-                        bodies.push((block, v, ff, fl));
+                        with alloc = self.cap_alloc {
+                            cases.0.push((self.discriminant_case(id, v)?, block));
+                        }
+                        with alloc = self.cap_alloc {
+                            bodies.0.push((block, v, ff, fl));
+                        }
                     }
                 }
                 let d = self.read_discriminant(id, place)?;
-                self.switch(d, default, &cases);
+                self.switch(d, default, &cases.0);
                 self.begin(default);
                 self.drop_at(n.g, place)?;
                 self.jump(join, &[]);
                 todo.push(Do::Begin(join));
-                for &(block, v, ff, fl) in bodies.iter().rev() {
+                for &(block, v, ff, fl) in bodies.0.iter().rev() {
                     todo.push(Do::Jump(join));
                     for j in (0..fl).rev() {
                         let row = ff + j;
-                        let off = self.layout_fields[row as usize].1 as i32;
+                        let off = self.layout_fields.0[row as usize].1 as i32;
                         let field_bit = if root_switch { self.field_bit(l, v, j)? } else { None };
-                        let node = child(&*self,Step::Variant { v, row }, self.layout_field_tys[row as usize], off, field_bit);
+                        let node = child(&*self,Step::Variant { v, row }, self.layout_field_tys.0[row as usize], off, field_bit);
                         todo.push(Do::Visit(node));
                     }
                     todo.push(Do::Begin(block));
@@ -1637,19 +1737,25 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// or at the top level of any alternative of a (possibly nested) or-pattern
     /// (`x @ A(_) | x @ B(_)`).
     pub(in crate::walk) fn binds_whole_by_value(&self, p: PatId) -> Result<bool, BuildError> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(p);
-        while let Some(q) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(p);
+        }
+        while let Some(q) = todo.0.pop() {
             match self.pat(q)? {
                 Pat::Bind { ann, sub, .. } => {
                     if ann.by_ref.is_none() {
                         return Ok(true);
                     }
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                 }
                 Pat::Or { alts } => {
                     let subs = self.body.pat_lists.get(alts.range()).ok_or(malformed("an or-pattern past `pat_lists`"))?;
-                    todo.extend_from_slice(subs);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_slice(subs);
+                    }
                 }
                 _ => {}
             }
@@ -1661,30 +1767,40 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `match` on a local with such an arm may move a part out, so the local gets field
     /// flags).
     pub(super) fn moves_deep(&self, p: PatId) -> Result<bool, BuildError> {
-        let mut todo: Vec<(PatId, bool), A> = Vec::new_in(self.alloc);
-        todo.push((p, true));
-        while let Some((q, root)) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push((p, true));
+        }
+        while let Some((q, root)) = todo.0.pop() {
             let pat = self.pat(q)?;
             if let Pat::Bind { ann, sub, .. } = pat {
                 if !root && ann.by_ref.is_none() {
                     return Ok(true);
                 }
-                todo.extend(sub.map(|s| (s, root)));
+                with alloc = self.cap_alloc {
+                    todo.0.extend_from_iter(sub.map(|s| (s, root)));
+                }
                 continue;
             }
             match pat {
-                Pat::Ref { inner, .. } => todo.push((inner, false)),
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push((inner, false)) },
                 Pat::Or { alts } => {
                     let subs = self.body.pat_lists.get(alts.range()).ok_or(malformed("an or-pattern past `pat_lists`"))?;
-                    todo.extend(subs.iter().map(|&s| (s, root)));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(subs.iter().map(|&s| (s, root)));
+                    }
                 }
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-                    todo.extend(subs.iter().map(|&s| (s, false)));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(subs.iter().map(|&s| (s, false)));
+                    }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().map(|fp| (fp.pat, false)));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().map(|fp| (fp.pat, false)));
+                    }
                 }
                 _ => {}
             }

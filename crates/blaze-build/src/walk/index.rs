@@ -78,12 +78,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     pub(super) fn push_index(&mut self, e: ExprId, load: bool) -> Result<(), BuildError> {
         let Expr::Index { base, index } = self.expr(e)? else { return Err(malformed("an index task on another expression")) };
         if load {
-            self.work.push(Task::LoadPlace(e));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::LoadPlace(e));
+            }
         }
         // The array's place, then the index: Rust's order.
         if self.index_builtin(e)? {
-            self.work.push(Task::IndexPlace(e));
-            self.work.push(Task::Eval(index));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::IndexPlace(e));
+                self.work.0.push(Task::Eval(index));
+            }
             if !self.checked.index_is_mut(e) && self.is_promoted(e) {
                 return self.promoted_place(e);
             }
@@ -98,19 +102,25 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         // Run first to last: `&base` (its autoderef steps applied), the index, the call, then
         // the place its reference points to.
-        self.work.push(Task::DerefPlace);
-        self.work.push(Task::IndexCall(e));
-        self.work.push(Task::Eval(index));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::DerefPlace);
+            self.work.0.push(Task::IndexCall(e));
+            self.work.0.push(Task::Eval(index));
+        }
         if !self.checked.index_is_mut(e) && self.is_promoted(e) {
             return self.promoted_ref(e);
         }
-        self.work.push(Task::Ref);
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Ref);
+        }
         if self.array_as_slice(base)? {
             // The steps up to the array: its place, borrowed thin; `index_call` widens it.
             let n = self.adjust_rows(base).len() as u32;
             return self.place_derefs(base, n - 1);
         }
-        self.work.push(Task::Place(base));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Place(base));
+        }
         Ok(())
     }
 
@@ -221,8 +231,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if mutbl == Mutbl::Mut {
             self.refuse_mut_through_overloaded_index(operand)?;
         }
-        self.work.push(Task::Ref);
-        self.work.push(Task::Place(operand));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Ref);
+            self.work.0.push(Task::Place(operand));
+        }
         Ok(())
     }
 }

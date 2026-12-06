@@ -269,14 +269,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if self.names.is_none() {
             return Ok(out);
         }
-        for at in 0..self.vals.len() {
-            let Some(&val) = self.vals.get(at) else { continue };
+        for at in 0..self.vals.0.len() {
+            let Some(&val) = self.vals.0.get(at) else { continue };
             if let V::Place(p, 0) = val
                 && let Some(slot) = self.whole_slot((p, 0))
                 && self.is_temp_slot(slot)
                 && !self.slot_is_named(slot)
                 && !self.slot_held(slot)
-                && self.val_tys.get(at) == Some(&Owns::Nothing)
+                && self.val_tys.0.get(at) == Some(&Owns::Nothing)
                 && self.vals_slot_count(slot) == 1
                 && let Some(kind) = self.remat_const_for(at)?
             {
@@ -338,7 +338,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let p = self.b.slot_addr(slot);
                     let x = self.b.load(ty, Flags::NONE, p, 0, MemAttrs::aligned(align));
                     self.b.slot_dead(slot);
-                    if let Some(dst) = self.vals.get_mut(at) {
+                    if let Some(dst) = self.vals.0.get_mut(at) {
                         *dst = match form {
                             Form::Scalar => V::Scalar(x),
                             Form::Place(off) => V::Place(x, off),
@@ -352,7 +352,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         ReloadBase::State(state) => state,
                     };
                     let x = self.b.load(ty, Flags::NONE, p, off, MemAttrs::aligned(align));
-                    if let Some(dst) = self.vals.get_mut(at) {
+                    if let Some(dst) = self.vals.0.get_mut(at) {
                         *dst = match form {
                             Form::Scalar => V::Scalar(x),
                             Form::Place(poff) => V::Place(x, poff),
@@ -378,7 +378,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         RematConst::StrLit { expr } => self.str_lit(expr)?,
                         RematConst::CStrLit { expr } => self.c_str_lit(expr)?,
                     };
-                    if let Some(dst) = self.vals.get_mut(at) {
+                    if let Some(dst) = self.vals.0.get_mut(at) {
                         *dst = v;
                     }
                 }

@@ -60,10 +60,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !self.adjust_rows(e).is_empty() {
             return Ok(None);
         }
-        let mark = self.moves.steps.len();
+        let mark = self.moves.steps.0.len();
         let root = self.path_steps(e, 0)?;
-        let steps = self.moves.steps.len() - mark;
-        self.moves.steps.truncate(mark);
+        let steps = self.moves.steps.0.len() - mark;
+        self.moves.steps.0.truncate(mark);
         Ok(match root {
             Some((x, _)) if steps > 0 => Some(x),
             _ => None,
@@ -122,7 +122,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             });
         };
         if drops {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Err(BuildError::UnsupportedPat { pat: p, what: "a move out of a field of a type that implements `Drop` (E0509)" });
         }
         Ok((mask, start, len))

@@ -44,7 +44,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// record, then tabled the same way. The record arm never calls `check_body`.
     pub(super) fn check_one_key_by(&mut self, key: ItemKey, typer: Typer<'_>) -> Result<Option<(usize, Checked<'static>)>, LazyRefusal> {
         use blaze_core::wait::Clock as _;
-        if let Some(&i) = self.rows.by_key.get(&key)
+        if let Some(&i) = self.rows.by_key.get().0.get(&key)
             && self.rows.is_checked(i as usize)
         {
             return Err(LazyRefusal::AskedTwice { key });
@@ -234,7 +234,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         self.rows.mark_checked(spec_i);
         self.counts.checked += 1;
         self.table_body_facts(spec_i, orig_key, spec.body, &spec.checked, &function)?;
-        self.inline_for_specs.push(crate::front2::inline_for::SpecRow { orig: orig_key, args: spec.args, row: spec_i });
+        with alloc = self.alloc { self.inline_for_specs.push(crate::front2::inline_for::SpecRow { orig: orig_key, args: spec.args, row: spec_i }); }
         Ok(Some((spec_i, orig_key, spec.checked)))
     }
 
@@ -257,7 +257,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             live: None,
         };
         self.rows.cols.push(row);
-        self.rows.by_key.insert(spec_key, idx);
+        with alloc = self.rows.by_key.get().1 { self.rows.by_key.insert(spec_key, idx); }
         self.counts.rows += 1;
         Ok(i)
     }
@@ -320,7 +320,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// it as a value was found by its record, so nothing of this run made its head and the
     /// build's `Adts::abi` had no answer.
     pub(super) fn head_row_key(&mut self, key: ItemKey) -> Result<usize, LazyRefusal> {
-        if let Some(&i) = self.rows.by_key.get(&key) {
+        if let Some(&i) = self.rows.by_key.get().0.get(&key) {
             return Ok(i as usize);
         }
         self.locate(key)?;
@@ -550,7 +550,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// trait's fn called as declared is read from what is made, not from what a check of the
     /// caller happened to make before. A ctor's head is its ADT's (`adt_rows`, run before).
     fn callee_row(&mut self, callee: ItemKey) -> Result<usize, LazyRefusal> {
-        if let Some(&i) = self.rows.by_key.get(&callee) {
+        if let Some(&i) = self.rows.by_key.get().0.get(&callee) {
             return Ok(i as usize);
         }
         self.locate(callee)?;
@@ -605,7 +605,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// is filed first (lazy/locate.rs), as `target_of` files it: its row path is read from
     /// the key map.
     fn row(&mut self, key: ItemKey, of_trait: bool) -> Result<usize, LazyRefusal> {
-        if let Some(&i) = self.rows.by_key.get(&key) {
+        if let Some(&i) = self.rows.by_key.get().0.get(&key) {
             return Ok(i as usize);
         }
         self.locate(key)?;
@@ -854,7 +854,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             intrinsic,
             live: None,
         });
-        self.rows.by_key.insert(key, i as u32);
+        with alloc = self.rows.by_key.get().1 { self.rows.by_key.insert(key, i as u32); }
         self.counts.rows += 1;
         i
     }
@@ -1029,7 +1029,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// `self.store.tys` so earlier bodies' head types are never rescanned.
     fn adt_rows(&mut self, checked: &Checked<'static>) -> Result<(), LazyRefusal> {
         for round in 0.. {
-            let mut missing: AVec<'_, ItemKey> = AVec::new_in(self.alloc);
+            let mut missing = Covariant::new(CapVec::new(), self.alloc);
             {
                 let store_view = self.store.tys.view();
                 let total = store_view.len();
@@ -1038,7 +1038,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     if let tc::PNode::Adt(k, _) = n
                         && !self.store.adts.contains_key(k)
                     {
-                        missing.push(*k);
+                        with alloc = self.alloc { missing.push(*k); }
                     }
                 }
                 self.adt_scanned_tys = total;
@@ -1048,12 +1048,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     if let tc::PNode::Adt(k, _) = n
                         && !self.store.adts.contains_key(k)
                     {
-                        missing.push(*k);
+                        with alloc = self.alloc { missing.push(*k); }
                     }
                 }
             }
             missing.sort_unstable();
-            missing.dedup();
+            dedup_sorted(&mut missing);
             let Some(&first) = missing.first() else { break };
             if round == super::super::super::reach::MOST_FNS {
                 return Err(LazyRefusal::Adt { adt: self.refused_shown(first), why: Box::from("rows still missing after the most rounds") });
@@ -1277,7 +1277,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             {
                 self.locate_record_statics(&record);
                 if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
-                    self.const_values.insert_shift(at, (k, record));
+                    with alloc = self.alloc { self.const_values.insert_shift(at, (k, record)); }
                 }
                 continue;
             }
@@ -1312,7 +1312,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                         shared.put_pure_const(k, &record);
                     }
                     if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
-                        self.const_values.insert_shift(at, (k, record));
+                        with alloc = self.alloc { self.const_values.insert_shift(at, (k, record)); }
                     }
                 }
                 Err(e) => {
@@ -1764,7 +1764,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let lits = literals(&made, function, self.store.tys.alloc()).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
         let live = Live { row: i as u32, made, lits };
         let slot = if self.counts.live as usize == self.live.len() {
-            self.live.push(Some(live));
+            with alloc = self.alloc { self.live.push(Some(live)); }
             self.live.len() - 1
         } else {
             let free = self.live.iter().position(Option::is_none).expect("a released live slot");

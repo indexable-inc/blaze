@@ -12,7 +12,9 @@
 use core::alloc::Allocator;
 
 use blaze_body::{AggregateKind, Body, BorrowKind, LocalDecl, LocalKind, Operand, Place, Proj, Role, Value};
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased};
+
+use crate::guarded::Scratch;
 use blaze_typeck::env_fields::{CaptureProj, EnvField};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, List, Mutbl, PNode, PTy, PatId};
 
@@ -27,22 +29,27 @@ pub fn lower_closure<A: Allocator + Copy, F: BodyFacts>(
     closure: ExprId,
     alloc: A,
 ) -> Result<Body<A>, LowerError> {
-    let mut l = Lower::new(body, ck, facts, alloc);
-    let Expr::Closure { params, body: cb, is_async, .. } = l.expr(closure)? else {
-        return l.refuse(Construct::Malformed, closure);
-    };
-    if is_async {
-        return l.refuse(Construct::AsyncBlock, closure);
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        let mut l = Lower::new(body, ck, facts, backing);
+        let Expr::Closure { params, body: cb, is_async, .. } = l.expr(closure)? else {
+            return l.refuse(Construct::Malformed, closure);
+        };
+        if is_async {
+            return l.refuse(Construct::AsyncBlock, closure);
+        }
+        l.closure_frame(closure, params, cb)?;
+        l.finish(cb)
     }
-    l.closure_frame(closure, params, cb)?;
-    l.finish(cb)
 }
 
-impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
+impl<'a, F: BodyFacts, A: Allocator + Copy> Lower<'a, '_, '_, '_, F, A> {
     /// The captures of closure or async block `c`, in its environment's field order (RFC 2229
     /// `blaze-typeck::env_fields`, supporting both whole-binding and projected place captures).
-    pub(crate) fn env_fields_of(&self, c: ExprId) -> Vec<EnvField, A> {
-        let mut out = Vec::new_in(self.alloc);
+    pub(crate) fn env_fields_of(&self, c: ExprId) -> Scratch<'a, EnvField> using alloc: Alloc<'a> {
+        let mut out = Scratch::new();
         for f in self.ck.env_fields(c) {
             out.push(f);
         }
@@ -50,7 +57,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Projects captured environment field `f` in the enclosing frame, returning `(place, place_ty)`.
-    pub(crate) fn project_env_field(&mut self, f: EnvField, e: ExprId) -> Result<(Place, PTy), LowerError> {
+    pub(crate) fn project_env_field(&mut self, f: EnvField, e: ExprId) -> Result<(Place, PTy), LowerError> using alloc: Alloc<'a> {
         let at = At::Expr(e);
         let mut place = self.bound(f.base, e)?;
         let mut ty = self.local_ty(f.base)?;
@@ -95,12 +102,12 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// The closure value of closure expression `e` into `dest`: each capture (whole binding or
     /// RFC 2229 projected place) borrowed or moved in, in the record's order, as one aggregate.
-    pub(crate) fn closure_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn closure_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let at = At::Expr(e);
         let ty = self.expr_ty(e)?;
         let caps = self.env_fields_of(e);
-        let mut ops: Vec<Operand, A> = Vec::new_in(self.alloc);
+        let mut ops: Scratch<'a, Operand> = Scratch::new();
         for &f in caps.iter() {
             let (place, vt) = self.project_env_field(f, e)?;
             let op = match f.how {
@@ -136,7 +143,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// The frame of closure `closure`'s body `cb`: `_0`, the environment `_1`, the parameters,
     /// and each capture's place bound (whole binding or RFC 2229 projected capture table).
-    pub(crate) fn closure_frame(&mut self, closure: ExprId, params: List, cb: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn closure_frame(&mut self, closure: ExprId, params: List, cb: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let at = At::Expr(closure);
         let ret_ty = self.adjusted_ty(cb)?;
         self.return_place(ret_ty);
@@ -154,7 +161,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         let env = self.b.new_local(LocalDecl { ty: env_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
         let env_place = self.b.local_place(env);
         let pats = self.exprs_param_pats(params, closure)?;
-        let mut args: Vec<(PatId, blaze_body::Local, Place, PTy), A> = Vec::new_in(self.alloc);
+        let mut args: Scratch<'a, (PatId, blaze_body::Local, Place, PTy)> = Scratch::new();
         for (i, &p) in pats.iter().enumerate() {
             let ty = self.pat_ty(p)?;
             let local = self.b.new_local(LocalDecl { ty, kind: LocalKind::Arg(1 + i as u32), mutbl: Mutbl::Not });
@@ -196,7 +203,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 self.bind(p, place);
                 continue;
             }
-            let mut out = Vec::new_in(self.alloc);
+            let mut out = Scratch::new();
             self.bind_irrefutable(p, place, ty, &mut out)?;
             self.schedule(&out);
         }
@@ -204,8 +211,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// A closure's parameter patterns (its `params` list, of `BodyView::pat_lists`).
-    fn exprs_param_pats(&self, params: List, closure: ExprId) -> Result<Vec<PatId, A>, LowerError> {
-        let mut out = Vec::new_in(self.alloc);
+    fn exprs_param_pats(&self, params: List, closure: ExprId) -> Result<Scratch<'a, PatId>, LowerError> using alloc: Alloc<'a> {
+        let mut out = Scratch::new();
         match self.body.pat_lists.get(params.range()) {
             Some(s) => out.extend_from_slice(s),
             None => return self.refuse(Construct::Malformed, closure),

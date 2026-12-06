@@ -55,6 +55,7 @@ use blaze_emit::{AddressWord, Isa, Named, Names, Os, Outside, RecordEmitError, e
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Verified;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_tier::TierName;
 use blaze_tier::record::{
@@ -68,7 +69,8 @@ use blaze_typeck::ItemKey;
 use crate::front2::body_reads::ReadsDigest;
 use parser::{Edition, LexedStr};
 
-use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol};
+use crate::guarded::{Covariant, dedup_sorted, guard};
+use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees_into};
 
 #[path = "code_reads.rs"]
 pub mod reads;
@@ -635,15 +637,17 @@ pub fn make_entry_with_vtables<'a, 'd>(
     };
     declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
-    let mut code: AVec<'_, u8> = Vec::new_in(alloc);
-    encode(&sealed, &mut code);
     let mut out: AVec<'a, u8> = Vec::new_in(alloc);
     out.extend_from_slice(&ENTRY_MAGIC);
     out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
     out.extend_from_slice(&insts.to_le_bytes());
     let len = |n: usize, what: &'static str| u32::try_from(n).map_err(|_| CodeRecordError::Seal(FormError::TooLarge { what }));
-    out.extend_from_slice(&len(code.len(), "entry's record")?.to_le_bytes());
-    out.extend_from_slice(&code);
+    let record_len_at = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let record_start = out.len();
+    encode(&sealed, &mut out);
+    let record_len = len(out.len() - record_start, "entry's record")?;
+    out[record_len_at..record_start].copy_from_slice(&record_len.to_le_bytes());
     out.extend_from_slice(&len(declared.len(), "entry's declared instances")?.to_le_bytes());
     for d in declared.iter() {
         out.extend_from_slice(&d.tabled.0.to_le_bytes());
@@ -651,9 +655,12 @@ pub fn make_entry_with_vtables<'a, 'd>(
         out.extend_from_slice(d.name);
     }
     // A foreign static has no entry to send (its place is its C symbol): not declared.
-    let mut own: AVec<'_, ItemKey> = Vec::with_capacity_in(names.statics.len(), alloc);
-    own.extend(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
-    put_statics(&own, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
+    let own = with alloc = alloc {
+        let mut own = guard(CapVec::with_capacity(names.statics.len()), alloc);
+        own.0.extend_from_iter(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
+        own
+    };
+    put_statics(&own.0, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     // Form 5: the thread-locals, in the same keys form (each one's template is sent before the
     // record, as a static is).
     put_statics(names.tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
@@ -804,13 +811,12 @@ pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
 /// The declared statics block onto `out`: their count (4), then each item key (16), ascending
 /// and each once (a record may name one static at two places). `Err` names what is too large.
 pub(crate) fn put_statics(statics: &[ItemKey], out: &mut AVec<'_, u8>, alloc: Alloc<'_>) -> Result<(), &'static str> {
-    let mut sorted: AVec<'_, ItemKey> = Vec::with_capacity_in(statics.len(), alloc);
-    sorted.extend_from_slice(statics);
-    sorted.sort_unstable();
-    sorted.dedup();
-    let count = u32::try_from(sorted.len()).map_err(|_| "entry's declared statics")?;
+    let mut sorted = with alloc = alloc { guard(CapVec::from_slice(statics), alloc) };
+    sorted.0.sort_unstable();
+    dedup_sorted(&mut sorted.0);
+    let count = u32::try_from(sorted.0.len()).map_err(|_| "entry's declared statics")?;
     out.extend_from_slice(&count.to_le_bytes());
-    for item in sorted.iter() {
+    for item in sorted.0.iter() {
         out.extend_from_slice(&item.0.to_le_bytes());
     }
     Ok(())
@@ -1173,16 +1179,19 @@ pub fn entry_of(store: &dyn CodeStore, key: CodeKey) -> Result<Option<&[u8]>, St
 
 /// The in-memory [`CodeStore`]: entries and pointers sorted by key in the caller's allocator.
 pub struct MemoryStore<'a> {
-    rows: AVec<'a, (CodeKey, AVec<'a, u8>)>,
-    pointers: AVec<'a, (CodeKey, CodeKey)>,
-    alloc: Alloc<'a>,
+    rows: Covariant<'a, CapVec<(CodeKey, Covariant<'a, CapVec<u8>>)>>,
+    pointers: Covariant<'a, CapVec<(CodeKey, CodeKey)>>,
     /// Writes made (equal rewrites are not counted).
     pub puts: usize,
 }
 
 impl<'a> MemoryStore<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> MemoryStore<'a> {
-        MemoryStore { rows: Vec::new_in(alloc), pointers: Vec::new_in(alloc), alloc, puts: 0 }
+        MemoryStore {
+            rows: Covariant::new(CapVec::new(), alloc),
+            pointers: Covariant::new(CapVec::new(), alloc),
+            puts: 0,
+        }
     }
 
     /// The count of entries.
@@ -1206,9 +1215,11 @@ impl CodeStore for MemoryStore<'_> {
             Ok(at) if self.rows[at].1[..] == *bytes => Ok(()),
             Ok(_) => Err(StoreError::TwoValues { key }),
             Err(at) => {
-                let mut value = Vec::new_in(self.alloc);
-                value.extend_from_slice(bytes);
-                self.rows.insert_shift(at, (key, value));
+                let alloc = self.rows.get().1;
+                with alloc = alloc {
+                    let value = Covariant::new(CapVec::from_slice(bytes), alloc);
+                    self.rows.insert_shift(at, (key, value));
+                }
                 Ok(())
             }
         }
@@ -1226,7 +1237,9 @@ impl CodeStore for MemoryStore<'_> {
                 self.puts += 1;
             }
             Err(at) => {
-                self.pointers.insert_shift(at, (key, content));
+                with alloc = self.pointers.get().1 {
+                    self.pointers.insert_shift(at, (key, content));
+                }
                 self.puts += 1;
             }
         }
@@ -1293,11 +1306,13 @@ pub fn instance_declares(
     for &s in names.statics.iter().filter(|s| !names.c_statics.iter().any(|cs| cs.item == **s)) {
         d.static_item(s).map_err(large)?;
     }
-    let mut trees: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut trees = guard(CapVec::new(), alloc);
     for &table in vtables {
-        trees.clear();
-        crate::symbols::vtable_trees(table, ground, alloc, &mut trees).map_err(CodeRecordError::Symbol)?;
-        d.vtable(table.principal, &trees, alloc).map_err(large)?;
+        trees.0.clear();
+        with alloc = alloc {
+            vtable_trees_into(table, ground, &mut trees.0).map_err(CodeRecordError::Symbol)?;
+        }
+        d.vtable(table.principal, &trees.0, alloc).map_err(large)?;
     }
     for &t in names.tls {
         d.thread_local(t).map_err(large)?;

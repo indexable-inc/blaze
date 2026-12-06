@@ -88,7 +88,9 @@ fn a_field_moved_out_then_assigned_drops_by_its_bit() {
         {
             let mut gb = BodyBuf::new();
             let p = gb.bind("to_drop");
-            gb.params.push(p);
+            with alloc = blaze_own::testing::heap().alloc() {
+                gb.params.0.push(p);
+            }
             let groot = gb.block(&[], None);
             let view = gb.view(DROP_IN_PLACE, groot);
             let mut cx = InferCtx::new_in(Alloc::global());
@@ -180,9 +182,11 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
         let pat_c = variant_pat(&mut b, "C", &[y, wc]);
         let body1 = b.block(&[], None);
 
-        let start = b.arms.len() as u32;
-        b.arms.push(Arm { pat: pat_or, guard: None, body: body0 });
-        b.arms.push(Arm { pat: pat_c, guard: None, body: body1 });
+        let start = b.arms.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat: pat_or, guard: None, body: body0 });
+            b.arms.0.push(Arm { pat: pat_c, guard: None, body: body1 });
+        }
         let arms = List { start, len: 2 };
         let scrut = b.local(item);
         let m = b.e(Expr::Match { scrutinee: scrut, arms });
@@ -199,7 +203,9 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
         {
             let mut gb = BodyBuf::new();
             let p = gb.bind("to_drop");
-            gb.params.push(p);
+            with alloc = blaze_own::testing::heap().alloc() {
+                gb.params.0.push(p);
+            }
             let groot = gb.block(&[], None);
             let view = gb.view(DROP_IN_PLACE, groot);
             let mut cx = InferCtx::new_in(Alloc::global());
@@ -282,9 +288,11 @@ fn whole_local_scrutinee_or_pattern_unwind_verifies_with_flag_guard() {
     let pat_c = variant_pat(&mut b, "C", &[wc]);
     let body1 = b.block(&[], None);
 
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: pat_or, guard: None, body: body0 });
-    b.arms.push(Arm { pat: pat_c, guard: None, body: body1 });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: pat_or, guard: None, body: body0 });
+        b.arms.0.push(Arm { pat: pat_c, guard: None, body: body1 });
+    }
     let arms = List { start, len: 2 };
     let scrut = b.local(item);
     let m = b.e(Expr::Match { scrutinee: scrut, arms });

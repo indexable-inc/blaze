@@ -16,12 +16,15 @@ use blaze_body_drops::{
     StructuralDropTree, StructuralField, StructuralProj,
 };
 use blaze_flow as fl;
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::drop_with::{
     BindingForm, BorrowState, ContextNeed, DropWithResolveError, ScopeBinding, TyId,
     resolve_drop_with_context,
 };
+
+use crate::guarded::{Covariant, Guarded, guard};
 
 /// Maximum number of generic parameters supported on a `DropWith` impl header.
 pub const MAX_IMPL_PARAMS: usize = 16;
@@ -412,29 +415,58 @@ pub fn resolve_all_needs<'a, 'p, F>(
 ) where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
-    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, out, alloc, 0);
-}
-
-fn push_unique_need(out: &mut AVec<'_, MatchedNeed>, store_tys: tc::PTys<'_>, need: MatchedNeed) {
-    let dup = out.iter().any(|prev| {
-        prev.kind == need.kind
-            && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
-            && prev.subst == need.subst
-    });
-    if !dup {
-        out.push(need);
+    with alloc = alloc {
+        resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, NeedSink::Stored(out), 0);
     }
 }
 
-fn resolve_all_needs_depth<'a, 'p, F>(
+pub(super) fn resolve_needs_in<'p, F>(
     lookup_impls: &F,
     store_tys: tc::PTys<'_>,
     body_tys: tc::PTys<'_>,
     self_ty: tc::PTy,
-    out: &mut AVec<'a, MatchedNeed>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<MatchedNeed>,
+) using alloc: Alloc<'_>
+where
+    F: Fn(tc::Shape) -> &'p [ImplPattern],
+{
+    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, NeedSink::Capability(out), 0);
+}
+
+enum NeedSink<'s, 'a> {
+    Stored(&'s mut AVec<'a, MatchedNeed>),
+    Capability(&'s mut Vec<MatchedNeed>),
+}
+
+impl NeedSink<'_, '_> {
+    fn push_unique(&mut self, store_tys: tc::PTys<'_>, need: MatchedNeed) using alloc: Alloc<'_> {
+        let current = match self {
+            Self::Stored(out) => out.as_slice(),
+            Self::Capability(out) => out.as_slice(),
+        };
+        if current.iter().any(|prev| {
+            prev.kind == need.kind
+                && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
+                && prev.subst == need.subst
+        }) {
+            return;
+        }
+        match self {
+            Self::Stored(out) => out.push(need),
+            Self::Capability(out) => out.push(need),
+        }
+    }
+}
+
+fn resolve_all_needs_depth<'p, F>(
+    lookup_impls: &F,
+    store_tys: tc::PTys<'_>,
+    body_tys: tc::PTys<'_>,
+    self_ty: tc::PTy,
+    mut out: NeedSink<'_, '_>,
     depth: u32,
-) where
+) using alloc: Alloc<'_>
+where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
     if depth > MAX_DELEGATE_DEPTH {
@@ -452,7 +484,7 @@ fn resolve_all_needs_depth<'a, 'p, F>(
         // `Option<T>`, `Result<T, E>`, `(T, U)`), resolve through all delegated inner types and
         // intersect their candidate needs.
         if matches!(store_tys.node(pat.ctx_ty), Ok(tc::PNode::Param(_))) {
-            let mut acc: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+            let mut acc = guard(Vec::<MatchedNeed>::new(), alloc);
             let mut first = true;
             let mut ok = false;
             for del_pat in pat.delegates.into_iter().flatten() {
@@ -464,17 +496,16 @@ fn resolve_all_needs_depth<'a, 'p, F>(
                     ok = false;
                     break;
                 };
-                let mut inner_needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+                let mut inner_needs = guard(Vec::new(), alloc);
                 resolve_all_needs_depth(
                     lookup_impls,
                     store_tys,
                     body_tys,
                     inner_ty,
-                    &mut inner_needs,
-                    alloc,
+                    NeedSink::Capability(&mut inner_needs.0),
                     depth + 1,
                 );
-                if inner_needs.is_empty() {
+                if inner_needs.0.is_empty() {
                     ok = false;
                     break;
                 }
@@ -483,25 +514,27 @@ fn resolve_all_needs_depth<'a, 'p, F>(
                     first = false;
                     ok = true;
                 } else {
-                    let mut kept: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
-                    for a in acc.iter().copied() {
-                        if inner_needs.iter().any(|b| {
+                    let mut kept = 0;
+                    for read in 0..acc.0.len() {
+                        let a = acc.0[read];
+                        if inner_needs.0.iter().any(|b| {
                             a.kind == b.kind
                                 && ptys_equal(store_tys, a.base_pat, store_tys, b.base_pat, 0)
                         }) {
-                            kept.push(a);
+                            acc.0[kept] = a;
+                            kept += 1;
                         }
                     }
-                    acc = kept;
-                    if acc.is_empty() {
+                    acc.0.truncate(kept);
+                    if acc.0.is_empty() {
                         ok = false;
                         break;
                     }
                 }
             }
             if ok {
-                for n in acc.iter().copied() {
-                    push_unique_need(out, store_tys, n);
+                for n in acc.0.iter().copied() {
+                    out.push_unique(store_tys, n);
                 }
             }
             continue;
@@ -527,17 +560,16 @@ fn resolve_all_needs_depth<'a, 'p, F>(
                 delegates_ok = false;
                 break;
             };
-            let mut inner_needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+            let mut inner_needs = guard(Vec::new(), alloc);
             resolve_all_needs_depth(
                 lookup_impls,
                 store_tys,
                 body_tys,
                 inner_ty,
-                &mut inner_needs,
-                alloc,
+                NeedSink::Capability(&mut inner_needs.0),
                 depth + 1,
             );
-            let matched_inner = inner_needs.iter().any(|n| {
+            let matched_inner = inner_needs.0.iter().any(|n| {
                 n.kind == kind && ptys_equal(store_tys, n.base_pat, store_tys, base_pat, 0)
             });
             if !matched_inner {
@@ -546,7 +578,7 @@ fn resolve_all_needs_depth<'a, 'p, F>(
             }
         }
         if delegates_ok {
-            push_unique_need(out, store_tys, MatchedNeed { kind, base_pat, subst });
+            out.push_unique(store_tys, MatchedNeed { kind, base_pat, subst });
         }
     }
 }
@@ -560,8 +592,54 @@ pub fn select_need_for_candidates(
     body_tys: tc::PTys<'_>,
     scratch_bindings: &mut AVec<'_, ScopeBinding>,
 ) -> MultiResolveOutcome {
-    const MATCH_TY: TyId = TyId(1);
-    const OTHER_TY: TyId = TyId(0);
+    select_need(needs, |need| {
+        scratch_bindings.clear();
+        scratch_bindings.extend(scope_bindings(candidates, store_tys, body_tys, need));
+        resolve_drop_with_context(scratch_bindings.as_slice(), need.kind.to_context_need(MATCH_TY))
+    })
+}
+
+const MATCH_TY: TyId = TyId(1);
+const OTHER_TY: TyId = TyId(0);
+
+fn scope_bindings<'s>(
+    candidates: &'s [CandidateBinding],
+    store_tys: tc::PTys<'s>,
+    body_tys: tc::PTys<'s>,
+    need: &'s MatchedNeed,
+) -> impl Iterator<Item = ScopeBinding> + 's {
+    candidates.iter().map(move |c| ScopeBinding {
+        local: c.local,
+        ty: if binding_matches(need, store_tys, body_tys, c.base_ty) { MATCH_TY } else { OTHER_TY },
+        form: c.form,
+        initialized: c.initialized,
+        borrow: c.borrow,
+        depth: 0,
+    })
+}
+
+pub(super) fn select_need_in(
+    needs: &[MatchedNeed],
+    candidates: &[CandidateBinding],
+    store_tys: tc::PTys<'_>,
+    body_tys: tc::PTys<'_>,
+    scratch: &mut Vec<ScopeBinding>,
+) -> MultiResolveOutcome using alloc: Alloc<'_> {
+    select_need(needs, |need| {
+        scratch.clear();
+        with alloc = alloc {
+            for binding in scope_bindings(candidates, store_tys, body_tys, need) {
+                scratch.push(binding);
+            }
+        }
+        resolve_drop_with_context(scratch.as_slice(), need.kind.to_context_need(MATCH_TY))
+    })
+}
+
+fn select_need(
+    needs: &[MatchedNeed],
+    mut resolve: impl FnMut(&MatchedNeed) -> Result<tc::drop_with::ResolvedContext, DropWithResolveError>,
+) -> MultiResolveOutcome {
 
     let mut ok_match: Option<(usize, u32)> = None;
     let mut ambig: Option<(u32, u32)> = None;
@@ -569,19 +647,7 @@ pub fn select_need_for_candidates(
     let mut uninit: Option<u32> = None;
 
     for (idx, need) in needs.iter().enumerate() {
-        scratch_bindings.clear();
-        for c in candidates {
-            let matches_ty = binding_matches(need, store_tys, body_tys, c.base_ty);
-            scratch_bindings.push(ScopeBinding {
-                local: c.local,
-                ty: if matches_ty { MATCH_TY } else { OTHER_TY },
-                form: c.form,
-                initialized: c.initialized,
-                borrow: c.borrow,
-                depth: 0,
-            });
-        }
-        match resolve_drop_with_context(scratch_bindings.as_slice(), need.kind.to_context_need(MATCH_TY)) {
+        match resolve(need) {
             Ok(res) => {
                 if let Some((_, prev_local)) = ok_match {
                     return MultiResolveOutcome::Ambiguous { first: prev_local, second: res.local };
@@ -812,22 +878,24 @@ pub(crate) fn copy_ty_into_portable<'a>(
         None => src_tys.node(ty).ok()?,
     };
     let copy_list = |list: tc::List, dst: &mut tc::PortableTys<'a>| -> Option<tc::List> {
-        let mut items: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-        match src_body {
-            Some(b) => {
-                let it = b.body().ty_list(&src_tys, list).ok()?;
-                for t in it.iter() {
-                    items.push(copy_ty_into_portable(src_body, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+        let mut items = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            match src_body {
+                Some(b) => {
+                    let it = b.body().ty_list(&src_tys, list).ok()?;
+                    for t in it.iter() {
+                        items.0.push(copy_ty_into_portable(src_body, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                    }
                 }
-            }
-            None => {
-                let sl = src_tys.list(list).ok()?;
-                for &t in sl {
-                    items.push(copy_ty_into_portable(None, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                None => {
+                    let sl = src_tys.list(list).ok()?;
+                    for &t in sl {
+                        items.0.push(copy_ty_into_portable(None, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                    }
                 }
             }
         }
-        dst.intern_list(items.as_slice()).ok()
+        dst.intern_list(items.0.as_slice()).ok()
     };
     let mapped = match node {
         tc::PNode::Param(i) | tc::PNode::ConstParam(i) => {
@@ -1145,33 +1213,33 @@ fn owned_place_ty(body: bd::Verified<'_>, place: bd::Place) -> Option<tc::PTy> {
 fn local_placeholders_in_flow<'a, A: core::alloc::Allocator + Copy>(
     flow: &fl::Flow<A>,
     local: fl::Local,
-    alloc: Alloc<'a>,
-) -> AVec<'a, fl::Origin> {
-    let mut out = AVec::new_in(alloc);
+) -> Guarded<'a, Vec<fl::Origin>>
+using alloc: Alloc<'a>
+{
+    let mut out = guard(Vec::new(), alloc);
     let o_count = flow.origins as usize;
     if o_count == 0 {
         return out;
     }
-    let mut seen = AVec::with_capacity_in(o_count, alloc);
-    seen.resize(o_count, false);
-    let mut stack = AVec::new_in(alloc);
+    let mut seen = guard(Vec::from_elem(false, o_count), alloc);
+    let mut stack = guard(Vec::new(), alloc);
     for &(l, o) in flow.local_origins.iter() {
-        if l == local && o.index() < o_count && !seen[o.index()] {
-            seen[o.index()] = true;
-            stack.push(o);
+        if l == local && o.index() < o_count && !seen.0[o.index()] {
+            seen.0[o.index()] = true;
+            stack.0.push(o);
         }
     }
-    while let Some(cur) = stack.pop() {
+    while let Some(cur) = stack.0.pop() {
         if flow.placeholder.get(cur.index()).copied().unwrap_or(false) {
-            out.push(cur);
+            out.0.push(cur);
         }
         for &(_, a, b) in flow.subsets.iter() {
-            if a == cur && b.index() < o_count && !seen[b.index()] {
-                seen[b.index()] = true;
-                stack.push(b);
-            } else if b == cur && a.index() < o_count && !seen[a.index()] {
-                seen[a.index()] = true;
-                stack.push(a);
+            if a == cur && b.index() < o_count && !seen.0[b.index()] {
+                seen.0[b.index()] = true;
+                stack.0.push(b);
+            } else if b == cur && a.index() < o_count && !seen.0[a.index()] {
+                seen.0[a.index()] = true;
+                stack.0.push(a);
             }
         }
     }
@@ -1182,17 +1250,16 @@ fn brand_compatible_in_flow<A: core::alloc::Allocator + Copy>(
     flow: &fl::Flow<A>,
     dropped: fl::Local,
     cand: fl::Local,
-    alloc: Alloc<'_>,
-) -> bool {
-    let dp = local_placeholders_in_flow(flow, dropped, alloc);
-    if dp.is_empty() {
+) -> bool using alloc: Alloc<'_> {
+    let dp = local_placeholders_in_flow(flow, dropped);
+    if dp.0.is_empty() {
         return true;
     }
-    let cp = local_placeholders_in_flow(flow, cand, alloc);
-    if cp.is_empty() {
+    let cp = local_placeholders_in_flow(flow, cand);
+    if cp.0.is_empty() {
         return true;
     }
-    dp.iter().any(|o| cp.contains(o))
+    dp.0.iter().any(|o| cp.0.contains(o))
 }
 
 /// Computes per-`StmtKind::Drop` [`DropWithPlan`]s and the flat structural teardown arena for a
@@ -1219,6 +1286,22 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     local_region_owners: &[(tc::PatId, tc::PatId)],
     alloc: Alloc<'a>,
 ) -> Result<BodyDropWithPlans<'a>, tc::ResolveError> {
+    with alloc = alloc {
+        compute_plans(program, fn_index, body, tys, proj, body_params, local_region_owners)
+    }
+}
+
+fn compute_plans<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator + Copy>(
+    program: &P,
+    fn_index: usize,
+    body: bd::Verified<'_>,
+    tys: tc::PTys<'_>,
+    proj: &blaze_body_flow::Projected<A>,
+    body_params: &[tc::PatId],
+    local_region_owners: &[(tc::PatId, tc::PatId)],
+) -> Result<BodyDropWithPlans<'a>, tc::ResolveError>
+using alloc: Alloc<'a>
+{
     let mut out = BodyDropWithPlans::empty_in(alloc);
     let Some((dw_tr, Some(dw_fn))) = program.drop_with_trait() else {
         return Ok(out);
@@ -1247,33 +1330,22 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     let nb = body.blocks() as usize;
     let n_locals = body.locals() as usize;
     let words = n_locals.div_ceil(64);
-    let mut live_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
-    let mut cleanup_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
-    let mut cleanup_maybe_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
-    for _ in 0..nb {
-        let mut r1 = AVec::with_capacity_in(words, alloc);
-        r1.resize(words, 0u64);
-        live_in.push(r1);
-        let mut r2 = AVec::with_capacity_in(words, alloc);
-        r2.resize(words, 0u64);
-        cleanup_init_in.push(r2);
-        let mut r3 = AVec::with_capacity_in(words, alloc);
-        r3.resize(words, 0u64);
-        cleanup_maybe_init_in.push(r3);
-    }
-    let mut reached = AVec::with_capacity_in(nb, alloc);
-    reached.resize(nb, false);
-    let mut cleanup_init_reached = AVec::with_capacity_in(nb, alloc);
-    cleanup_init_reached.resize(nb, false);
+    let rows = nb.checked_mul(words).expect("drop state size overflow");
+    let row = |block: usize| block * words..(block + 1) * words;
+    let mut live_in = Covariant::new(Vec::from_elem(0u64, rows), alloc);
+    let mut cleanup_init_in = Covariant::new(Vec::from_elem(0u64, rows), alloc);
+    let mut cleanup_maybe_init_in = Covariant::new(Vec::from_elem(0u64, rows), alloc);
+    let mut reached = Covariant::new(Vec::from_elem(false, nb), alloc);
+    let mut cleanup_init_reached = Covariant::new(Vec::from_elem(false, nb), alloc);
 
     if nb > 0 {
         let arg_end = (body.args() as usize).min(n_locals.saturating_sub(1));
         for l_idx in 1..=arg_end {
-            live_in[0][l_idx / 64] |= 1u64 << (l_idx % 64);
+            live_in[l_idx / 64] |= 1u64 << (l_idx % 64);
         }
         for l_idx in 0..n_locals {
             if matches!(body.local(bd::Local(l_idx as u32)).kind, bd::LocalKind::Arg(_)) {
-                live_in[0][l_idx / 64] |= 1u64 << (l_idx % 64);
+                live_in[l_idx / 64] |= 1u64 << (l_idx % 64);
             }
         }
         reached[0] = true;
@@ -1281,42 +1353,44 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
 
     // Forward dataflow for `live_in` (all blocks including `Cleanup`) and `cleanup_init_in`
     // (definitely-initialized locals on entry to each `Cleanup` block).
-    let mut work: AVec<'a, usize> = AVec::with_capacity_in(nb, alloc);
+    let mut work = Covariant::new(Vec::with_capacity(nb), alloc);
     if nb > 0 {
         work.push(0);
     }
-    let mut cur_live = AVec::with_capacity_in(words, alloc);
-    cur_live.resize(words, 0u64);
-    let mut cur_init = AVec::with_capacity_in(words, alloc);
-    cur_init.resize(words, 0u64);
-    let mut cur_maybe_init = AVec::with_capacity_in(words, alloc);
-    cur_maybe_init.resize(words, 0u64);
+    let mut cur_live = Covariant::new(Vec::from_elem(0u64, words), alloc);
+    let mut cur_init = Covariant::new(Vec::from_elem(0u64, words), alloc);
+    let mut cur_maybe_init = Covariant::new(Vec::from_elem(0u64, words), alloc);
 
     let max_steps = nb.saturating_mul(n_locals.saturating_add(4)).saturating_add(32);
     let mut steps = 0usize;
     let propagate_live = |sb: usize,
                           src: &[u64],
                           reached: &mut [bool],
-                          live_in: &mut [AVec<'a, u64>],
-                          work: &mut AVec<'a, usize>| {
+                          live_in: &mut [u64],
+                          work: &mut Vec<usize>| {
         if sb >= reached.len() {
             return;
         }
+        let dst = &mut live_in[row(sb)];
         if !reached[sb] {
             reached[sb] = true;
-            live_in[sb].copy_from_slice(src);
-            work.push(sb);
+            dst.copy_from_slice(src);
+            with alloc = alloc {
+                work.push(sb);
+            }
         } else {
             let mut changed = false;
             for w in 0..src.len() {
-                let next = live_in[sb][w] & src[w];
-                if next != live_in[sb][w] {
-                    live_in[sb][w] = next;
+                let next = dst[w] & src[w];
+                if next != dst[w] {
+                    dst[w] = next;
                     changed = true;
                 }
             }
             if changed {
-                work.push(sb);
+                with alloc = alloc {
+                    work.push(sb);
+                }
             }
         }
     };
@@ -1324,33 +1398,39 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                   src_def: &[u64],
                                   src_maybe: &[u64],
                                   init_reached: &mut [bool],
-                                  init_in: &mut [AVec<'a, u64>],
-                                  maybe_in: &mut [AVec<'a, u64>],
-                                  work: &mut AVec<'a, usize>| {
+                                  init_in: &mut [u64],
+                                  maybe_in: &mut [u64],
+                                  work: &mut Vec<usize>| {
         if sb >= init_reached.len() {
             return;
         }
+        let def = &mut init_in[row(sb)];
+        let maybe = &mut maybe_in[row(sb)];
         if !init_reached[sb] {
             init_reached[sb] = true;
-            init_in[sb].copy_from_slice(src_def);
-            maybe_in[sb].copy_from_slice(src_maybe);
-            work.push(sb);
+            def.copy_from_slice(src_def);
+            maybe.copy_from_slice(src_maybe);
+            with alloc = alloc {
+                work.push(sb);
+            }
         } else {
             let mut changed = false;
             for w in 0..src_def.len() {
-                let next_def = init_in[sb][w] & src_def[w];
-                if next_def != init_in[sb][w] {
-                    init_in[sb][w] = next_def;
+                let next_def = def[w] & src_def[w];
+                if next_def != def[w] {
+                    def[w] = next_def;
                     changed = true;
                 }
-                let next_maybe = maybe_in[sb][w] | src_maybe[w];
-                if next_maybe != maybe_in[sb][w] {
-                    maybe_in[sb][w] = next_maybe;
+                let next_maybe = maybe[w] | src_maybe[w];
+                if next_maybe != maybe[w] {
+                    maybe[w] = next_maybe;
                     changed = true;
                 }
             }
             if changed {
-                work.push(sb);
+                with alloc = alloc {
+                    work.push(sb);
+                }
             }
         }
     };
@@ -1361,11 +1441,11 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
             break;
         }
         let blk_row = body.block(bd::Block(b as u32));
-        cur_live.copy_from_slice(live_in[b].as_slice());
+        cur_live.copy_from_slice(&live_in[row(b)]);
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
         if is_cleanup && cleanup_init_reached[b] {
-            cur_init.copy_from_slice(cleanup_init_in[b].as_slice());
-            cur_maybe_init.copy_from_slice(cleanup_maybe_init_in[b].as_slice());
+            cur_init.copy_from_slice(&cleanup_init_in[row(b)]);
+            cur_maybe_init.copy_from_slice(&cleanup_maybe_init_in[row(b)]);
         } else {
             cur_init.fill(0);
             cur_maybe_init.fill(0);
@@ -1591,14 +1671,14 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
 
     // Cache `DropWith` impl patterns per shape (calling `program.drop_with_impls` on demand).
     let store_tys = program.drop_with_types();
-    let mut cached_shapes: AVec<'a, (tc::Shape, u32, u32)> = AVec::new_in(alloc);
-    let mut cached_pats: AVec<'a, ImplPattern> = AVec::new_in(alloc);
+    let mut cached_shapes = Covariant::new(Vec::<(tc::Shape, u32, u32)>::new(), alloc);
+    let mut cached_pats = Covariant::new(Vec::<ImplPattern>::new(), alloc);
 
     // Pre-fetch shapes reachable from dropped linear places — walking BOTH generic type arguments
     // AND owned ADT fields (so composite structs/enums load their field ADTs' `DropWith` impls).
-    let mut shapes_to_load: AVec<'a, tc::Shape> = AVec::new_in(alloc);
-    let mut seen_adts: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-    let mut ty_queue: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+    let mut shapes_to_load = Covariant::new(Vec::<tc::Shape>::new(), alloc);
+    let mut seen_adts = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
+    let mut ty_queue = Covariant::new(Vec::<tc::PTy>::new(), alloc);
     for s_idx in 0..body.stmts() {
         if let bd::StmtKind::Drop { place, .. } = body.stmt(bd::Stmt(s_idx)).kind
             && let Some(pty) = owned_place_ty(body, place)
@@ -1621,7 +1701,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
         if let Ok(node) = tv.node(cur_ty) {
             match node {
                 tc::PNode::Adt(adt_k, args) => {
-                    let mut arg_vec: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+                    let mut arg_vec = Covariant::new(Vec::<tc::PTy>::new(), alloc);
                     if let Ok(list) = tv.list(args) {
                         arg_vec.extend_from_slice(list);
                     }
@@ -1653,7 +1733,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     }
                 }
                 tc::PNode::Tuple(args) | tc::PNode::Record(_, args) => {
-                    let mut arg_vec: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+                    let mut arg_vec = Covariant::new(Vec::<tc::PTy>::new(), alloc);
                     if let Ok(list) = tv.list(args) {
                         arg_vec.extend_from_slice(list);
                     }
@@ -1685,7 +1765,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
             Ok(idx) => {
                 let (_, start, len) = cached_shapes[idx];
                 let s = start as usize;
-                cached_pats.get(s..s + len as usize).unwrap_or(&[])
+                cached_pats.as_slice().get(s..s + len as usize).unwrap_or(&[])
             }
             Err(_) => &[],
         }
@@ -1693,9 +1773,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
 
     // Copy every local's type & peeled base type into `out.tys` once so all pattern matching,
     // substitution, and structural teardown nodes live in one consistent `PTys` table.
-    let mut local_tree_ty: AVec<'a, Option<(tc::PTy, tc::PTy, BindingForm)>> =
-        AVec::with_capacity_in(n_locals, alloc);
-    local_tree_ty.resize(n_locals, None);
+    let mut local_tree_ty = Covariant::new(Vec::from_elem(None, n_locals), alloc);
     for l_idx in 1..n_locals {
         let l = bd::Local(l_idx as u32);
         if matches!(body.local(l).kind, bd::LocalKind::Arg(_) | bd::LocalKind::Binding(_)) {
@@ -1711,8 +1789,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     // explicit region owner `PatId` from `Checked::local_region_owners` so `DropWith<C>`
     // disambiguates both normal drops and unwind cleanup drops of overwrite temporaries when
     // multiple regions of the same type coexist in scope.
-    let mut local_owner: AVec<'a, Option<tc::PatId>> = AVec::with_capacity_in(n_locals, alloc);
-    local_owner.resize(n_locals, None);
+    let mut local_owner = Covariant::new(Vec::from_elem(None, n_locals), alloc);
     for l_idx in 0..n_locals {
         let l = bd::Local(l_idx as u32);
         let pat = match body.local(l).kind {
@@ -1752,9 +1829,9 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     }
 
     // Resolve each `StmtKind::Drop` statement across all blocks (normal + cleanup).
-    let mut candidates: AVec<'a, CandidateBinding> = AVec::new_in(alloc);
-    let mut scratch_bindings: AVec<'a, ScopeBinding> = AVec::new_in(alloc);
-    let mut needs_buf: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+    let mut candidates = Covariant::new(Vec::<CandidateBinding>::new(), alloc);
+    let mut scratch_bindings = Covariant::new(Vec::<ScopeBinding>::new(), alloc);
+    let mut needs_buf = Covariant::new(Vec::<MatchedNeed>::new(), alloc);
 
     for b in 0..nb {
         if !reached[b] {
@@ -1762,7 +1839,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
         }
         let blk_row = body.block(bd::Block(b as u32));
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
-        cur_live.copy_from_slice(live_in[b].as_slice());
+        cur_live.copy_from_slice(&live_in[row(b)]);
         for s_idx in blk_row.stmts.start..blk_row.stmts.end {
             let stmt = bd::Stmt(s_idx);
             match body.stmt(stmt).kind {
@@ -1788,7 +1865,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     let dropped_local = body.place(place).local;
                     if is_cleanup && cleanup_init_reached[b] {
                         let dl = dropped_local.index();
-                        if dl < n_locals && (cleanup_maybe_init_in[b][dl / 64] & (1u64 << (dl % 64))) == 0 {
+                        if dl < n_locals && (cleanup_maybe_init_in[row(b)][dl / 64] & (1u64 << (dl % 64))) == 0 {
                             continue;
                         }
                     }
@@ -1828,7 +1905,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                             _ => None,
                         }
                     };
-                    let pinned_region_pat = local_owner.get(dropped_local.index()).copied().flatten();
+                    let pinned_region_pat = local_owner.as_slice().get(dropped_local.index()).copied().flatten();
 
                     candidates.clear();
                     for l_idx in 1..n_locals {
@@ -1861,7 +1938,6 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                             &proj.flow,
                             proj.flow_local(dropped_local),
                             proj.flow_local(l),
-                            alloc,
                         ) {
                             continue;
                         }
@@ -1877,7 +1953,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                 false
                             }
                         } else if is_cleanup && cleanup_init_reached[b] {
-                            cleanup_init_in[b][l_idx / 64] & (1u64 << (l_idx % 64)) != 0
+                            cleanup_init_in[row(b)][l_idx / 64] & (1u64 << (l_idx % 64)) != 0
                         } else {
                             matches!(body.local(l).kind, bd::LocalKind::Arg(_))
                         };
@@ -1911,9 +1987,9 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     //    `Result<Vec, E>` after `Ok(v)` moved out `v`) decompose structurally.
                     if !is_partial_open {
                         needs_buf.clear();
-                        resolve_all_needs(&lookup, store_tys, out.tys.view(), pty_tree, &mut needs_buf, alloc);
+                        resolve_needs_in(&lookup, store_tys, out.tys.view(), pty_tree, &mut needs_buf);
                         if !needs_buf.is_empty() {
-                            let plan = match select_need_for_candidates(
+                            let plan = match select_need_in(
                                 needs_buf.as_slice(),
                                 candidates.as_slice(),
                                 store_tys,
@@ -1921,11 +1997,12 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                 &mut scratch_bindings,
                             ) {
                                 MultiResolveOutcome::Resolved { need_idx, local } => {
-                                    if let Some(matched) = needs_buf.get(need_idx).copied() {
+                                    if let Some(matched) = needs_buf.as_slice().get(need_idx).copied() {
                                         let ctx_local = bd::Local(local);
                                         let ctx_l_ty = body.local(ctx_local).ty;
                                         let (base_ty, form) = peel_binding_ty(tys, ctx_l_ty);
                                         let ctx_base_tree = local_tree_ty
+                                            .as_slice()
                                             .get(blaze_own::blaze_int::idx(local))
                                             .copied()
                                             .flatten()
@@ -1999,7 +2076,6 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         &mut scratch_bindings,
                         top_flow_info.map(|(fs, fp)| (&proj.flow, &loan_facts.init, fs, fp)),
                         &mut out,
-                        alloc,
                         0,
                     )? {
                         StructuralBuild::NotDropWith => {}
@@ -2143,12 +2219,12 @@ fn build_structural_plan_node<'a, 'p, P, F, A>(
     ty: tc::PTy,
     candidates: &[CandidateBinding],
     local_tree_ty: &[Option<(tc::PTy, tc::PTy, BindingForm)>],
-    scratch_bindings: &mut AVec<'a, ScopeBinding>,
+    scratch_bindings: &mut Vec<ScopeBinding>,
     flow_ctx: Option<(&fl::Flow<A>, &fl::moves::Inits<A>, fl::Stmt, fl::Place)>,
     out: &mut BodyDropWithPlans<'a>,
-    alloc: Alloc<'a>,
     depth: u32,
 ) -> Result<StructuralBuild, tc::ResolveError>
+using alloc: Alloc<'a>
 where
     P: crate::seam::FrontEnd,
     F: Fn(tc::Shape) -> &'p [ImplPattern],
@@ -2166,10 +2242,10 @@ where
     // 1. Direct `DropWith<C>` impl on `ty` (handles leaves and explicit composite impls when whole).
     //    Skip when `node_is_open` so partially-moved sub-composites decompose structurally.
     if !node_is_open {
-        let mut needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
-        resolve_all_needs(lookup, store_tys, out.tys.view(), ty, &mut needs, alloc);
+        let mut needs = Covariant::new(Vec::<MatchedNeed>::new(), alloc);
+        resolve_needs_in(lookup, store_tys, out.tys.view(), ty, &mut needs);
         if !needs.is_empty() {
-            return match select_need_for_candidates(
+            return match select_need_in(
                 needs.as_slice(),
                 candidates,
                 store_tys,
@@ -2177,7 +2253,7 @@ where
                 scratch_bindings,
             ) {
                 MultiResolveOutcome::Resolved { need_idx, local } => {
-                    let Some(matched) = needs.get(need_idx).copied() else {
+                    let Some(matched) = needs.as_slice().get(need_idx).copied() else {
                         return Ok(StructuralBuild::Missing);
                     };
                     let Some((ctx_l_ty, ctx_base_ty, form)) = local_tree_ty.get(local as usize).copied().flatten() else {
@@ -2239,11 +2315,11 @@ where
     };
     match node {
         tc::PNode::Tuple(list) | tc::PNode::Record(_, list) => {
-            let mut elem_tys: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+            let mut elem_tys = Covariant::new(Vec::<tc::PTy>::new(), alloc);
             if let Ok(sl) = out.tys.view().list(list) {
                 elem_tys.extend_from_slice(sl);
             }
-            let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+            let mut field_entries = Covariant::new(Vec::<StructuralField>::new(), alloc);
             for (fi, &fty) in elem_tys.iter().enumerate().rev() {
                 let fidx = fi as u32;
                 let (skip, maybe_flag, child_flow) = match flow_ctx {
@@ -2276,7 +2352,6 @@ where
                     scratch_bindings,
                     child_flow,
                     out,
-                    alloc,
                     depth + 1,
                 )? {
                     StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -2327,7 +2402,6 @@ where
                 scratch_bindings,
                 None,
                 out,
-                alloc,
                 depth + 1,
             )? {
                 StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -2385,7 +2459,7 @@ where
             if is_holds_adt {
                 return Ok(StructuralBuild::NotDropWith);
             }
-            let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+            let mut subst_args = Covariant::new(Vec::<tc::PTy>::new(), alloc);
             if let Ok(sl) = out.tys.view().list(adt_args) {
                 subst_args.extend_from_slice(sl);
             }
@@ -2420,7 +2494,7 @@ where
                 let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
                     return Ok(StructuralBuild::NotDropWith);
                 };
-                let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+                let mut field_entries = Covariant::new(Vec::<StructuralField>::new(), alloc);
                 let mut saw_linear_field = false;
                 for (fi, f) in fields.iter().enumerate().rev() {
                     let fidx = fi as u32;
@@ -2468,7 +2542,6 @@ where
                         scratch_bindings,
                         child_flow,
                         out,
-                        alloc,
                         depth + 1,
                     )? {
                         StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -2535,7 +2608,7 @@ where
                 let Ok(discr_ty) = out.tys.intern(discr_node) else {
                     return Ok(StructuralBuild::NotDropWith);
                 };
-                let mut arm_entries: AVec<'a, StructuralArm> = AVec::new_in(alloc);
+                let mut arm_entries = Covariant::new(Vec::<StructuralArm>::new(), alloc);
                 for (vi, variant) in info.variants.iter().enumerate() {
                     let v_idx = vi as u32;
                     let vflow = flow_ctx.map(|(flow, inits, fs, fp)| {
@@ -2560,7 +2633,7 @@ where
                     let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
                         return Ok(StructuralBuild::NotDropWith);
                     };
-                    let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+                    let mut field_entries = Covariant::new(Vec::<StructuralField>::new(), alloc);
                     for (fi, f) in fields.iter().enumerate().rev() {
                         let fidx = fi as u32;
                         let (skip, maybe_flag, child_flow) = match vflow {
@@ -2609,7 +2682,6 @@ where
                             scratch_bindings,
                             child_flow,
                             out,
-                            alloc,
                             depth + 1,
                         )? {
                             StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -2921,16 +2993,18 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
     let raw_drops = proj
         .drop_kinds(scratch)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "drop_kinds refused DropWith body" })?;
-    let mut drop_states: AVec<'_, (bd::Stmt, blaze_body_drops::MoveInitState)> =
-        AVec::with_capacity_in(raw_drops.len(), scratch);
-    for &(stmt, kind) in raw_drops.iter() {
-        let st = match kind {
-            fl::DropKind::Static => blaze_body_drops::MoveInitState::Init,
-            fl::DropKind::Nothing => blaze_body_drops::MoveInitState::Uninit,
-            fl::DropKind::Flag | fl::DropKind::Open => blaze_body_drops::MoveInitState::Maybe,
-        };
-        drop_states.push((stmt, st));
-    }
+    let mut drop_states = with alloc = scratch {
+        let mut states = Covariant::new(Vec::with_capacity(raw_drops.len()), scratch);
+        for &(stmt, kind) in raw_drops.iter() {
+            let st = match kind {
+                fl::DropKind::Static => blaze_body_drops::MoveInitState::Init,
+                fl::DropKind::Nothing => blaze_body_drops::MoveInitState::Uninit,
+                fl::DropKind::Flag | fl::DropKind::Open => blaze_body_drops::MoveInitState::Maybe,
+            };
+            states.push((stmt, st));
+        }
+        states
+    };
     drop_states.sort_unstable_by_key(|&(s, _)| s.0);
 
     let bool_ty = find_bool_ty(verified, tys);
@@ -3129,16 +3203,18 @@ mod tests {
             }
         };
 
-        let mut needs = AVec::new_in(alloc);
-        resolve_all_needs(&lookup, store.view(), store.view(), vec_buf, &mut needs, alloc);
-        assert_eq!(needs.len(), 1, "Vec<Buf> must resolve DropWith<&Ctx>");
+        let mut needs = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            resolve_needs_in(&lookup, store.view(), store.view(), vec_buf, &mut needs.0);
+            assert_eq!(needs.0.len(), 1, "Vec<Buf> must resolve DropWith<&Ctx>");
 
-        needs.clear();
-        resolve_all_needs(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs, alloc);
-        assert_eq!(needs.len(), 1, "nested Vec<Vec<Buf>> must resolve DropWith<&Ctx>");
+            needs.0.clear();
+            resolve_needs_in(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs.0);
+            assert_eq!(needs.0.len(), 1, "nested Vec<Vec<Buf>> must resolve DropWith<&Ctx>");
 
-        needs.clear();
-        resolve_all_needs(&lookup, store.view(), store.view(), vec_txn, &mut needs, alloc);
-        assert!(needs.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
+            needs.0.clear();
+            resolve_needs_in(&lookup, store.view(), store.view(), vec_txn, &mut needs.0);
+            assert!(needs.0.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
+        }
     }
 }

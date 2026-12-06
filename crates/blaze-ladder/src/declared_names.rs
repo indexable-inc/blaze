@@ -12,10 +12,12 @@
 //! (the same callee named twice) is kept once by the seal.
 
 use blaze_code::record::{Symbol, Target};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_tier::record::{Declare, DeclaredKind, Declares};
 use blaze_typeck::ItemKey;
 
+use crate::guarded::Covariant;
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_symbol_of_parts};
 
 /// One declared row before the seal: its symbol, kind, item and its name's range in the text.
@@ -49,14 +51,14 @@ impl core::error::Error for DeclaredNamesError {}
 
 /// What one built instance names, by symbol (the module doc).
 pub struct DeclaredNames<'a> {
-    rows: AVec<'a, Row>,
-    text: AVec<'a, u8>,
+    rows: Covariant<'a, Vec<Row>>,
+    text: Covariant<'a, Vec<u8>>,
     sorted: bool,
 }
 
 impl<'a> DeclaredNames<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> DeclaredNames<'a> {
-        DeclaredNames { rows: Vec::new_in(alloc), text: Vec::new_in(alloc), sorted: true }
+        DeclaredNames { rows: Covariant::new(Vec::new(), alloc), text: Covariant::new(Vec::new(), alloc), sorted: true }
     }
 
     /// Empties the table for the next instance (a maker reuses one per instance).
@@ -72,8 +74,10 @@ impl<'a> DeclaredNames<'a> {
         let (Ok(at), Ok(len), Ok(_)) = (u32::try_from(at), u32::try_from(name.len()), u32::try_from(end)) else {
             return Err(DeclaredNamesError::TooLarge);
         };
-        self.text.extend_from_slice(name);
-        self.rows.push(Row { symbol, kind, item, at, len });
+        with alloc = self.text.get().1 {
+            self.text.extend_from_slice(name);
+            self.rows.push(Row { symbol, kind, item, at, len });
+        }
         self.sorted = false;
         Ok(symbol)
     }
@@ -124,7 +128,7 @@ impl Declares for DeclaredNames<'_> {
         }
         let first = self.rows.partition_point(|r| r.symbol < target.symbol);
         let row = self.rows[first..].iter().take_while(|r| r.symbol == target.symbol).find(|r| r.kind.space() == target.space)?;
-        let name = self.text.get(row.at as usize..row.at as usize + row.len as usize)?;
+        let name = self.text.as_slice().get(row.at as usize..row.at as usize + row.len as usize)?;
         Some(Declare { kind: row.kind, item: row.item, name })
     }
 }

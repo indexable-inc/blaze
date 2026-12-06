@@ -72,7 +72,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let t = self.temp_scope_index(init).ok_or(malformed("an extended temporary whose `let` is not open"))?;
             let flag = if branch {
                 // Made under an `if` branch or a `match` arm: its address kept, its flag set.
-                let flag = self.ext_flags.iter().find(|&&(b, _)| b == borrow).map(|&(_, s)| s);
+                let flag = self.ext_flags.0.iter().find(|&&(b, _)| b == borrow).map(|&(_, s)| s);
                 let flag = flag.ok_or(malformed("an extended temporary under a branch without its flag"))?;
                 let home = self.b.slot(8, 3, SlotKind::Temp);
                 let p = self.address(at);
@@ -83,20 +83,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             } else {
                 None
             };
-            let pos = *self.temp_marks.get(t).ok_or(malformed("a temporary scope past `temp_marks`"))? as usize;
-            let depth = self.temp_scopes.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
+            let pos = *self.temp_marks.0.get(t).ok_or(malformed("a temporary scope past `temp_marks`"))? as usize;
+            let depth = self.temp_scopes.0.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
             self.insert_held(pos, t, depth, Held::Temp { at, l, flag });
             return Ok(());
         }
         let anchor = self.temp_anchor(e)?;
         let t = self.temp_scope_index(anchor).ok_or(malformed("a temporary's scope is not open"))?;
-        let depth = self.temp_scopes.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
+        let depth = self.temp_scopes.0.get(t).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1 as usize;
         // The end of scope `t`'s own entries: before the first scope opened inside it.
-        let mut pos = self.scope_pats.len();
-        if let Some(&m) = self.scope_marks.get(depth) {
+        let mut pos = self.scope_pats.0.len();
+        if let Some(&m) = self.scope_marks.0.get(depth) {
             pos = pos.min(m as usize);
         }
-        if let Some(&m) = self.temp_marks.get(t + 1) {
+        if let Some(&m) = self.temp_marks.0.get(t + 1) {
             pos = pos.min(m as usize);
         }
         self.insert_held(pos, t + 1, depth, Held::Rest { at, l, variant: None, moved: super::moves::FieldBits::EMPTY });
@@ -107,13 +107,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `temps` on, the drop scopes from `depth` on), which all start at or past `pos`, move up
     /// by one.
     pub(super) fn insert_held(&mut self, pos: usize, temps: usize, depth: usize, h: Held) {
-        self.scope_pats.insert(pos, h);
-        for m in self.temp_marks.iter_mut().skip(temps) {
+        with alloc = self.cap_alloc {
+            self.scope_pats.0.insert_shift(pos, h);
+        }
+        for m in self.temp_marks.0.iter_mut().skip(temps) {
             if *m as usize >= pos {
                 *m += 1;
             }
         }
-        for m in self.scope_marks.iter_mut().skip(depth) {
+        for m in self.scope_marks.0.iter_mut().skip(depth) {
             if *m as usize >= pos {
                 *m += 1;
             }
@@ -122,7 +124,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// The innermost open temporary scope anchored at expression `anchor`.
     pub(super) fn temp_scope_index(&self, anchor: u32) -> Option<usize> {
-        self.temp_scopes.iter().rposition(|&(a, _)| a == anchor)
+        self.temp_scopes.0.iter().rposition(|&(a, _)| a == anchor)
     }
 
     /// The temporary scope of temporary `e`, not extended: the smallest expression up from it
@@ -273,39 +275,57 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return Ok(());
         }
         let body = self.body;
-        let mut todo: Vec<(ExprId, bool), A> = Vec::new_in(self.alloc);
-        todo.push((init, false));
-        while let Some((x, under)) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push((init, false));
+        }
+        while let Some((x, under)) = todo.0.pop() {
             match self.expr(x)? {
                 Expr::Ref { operand, .. } => {
-                    if under && !self.ext_flags.iter().any(|&(b, _)| b == x.0) {
+                    if under && !self.ext_flags.0.iter().any(|&(b, _)| b == x.0) {
                         let slot = self.b.slot(1, 0, SlotKind::Named);
-                        self.ext_flags.push((x.0, slot));
+                        with alloc = self.cap_alloc {
+                            self.ext_flags.0.push((x.0, slot));
+                        }
                         self.store_flag(slot, false);
                     }
-                    todo.push((operand, under));
+                    with alloc = self.cap_alloc {
+                        todo.0.push((operand, under));
+                    }
                 }
-                Expr::Paren(i) | Expr::Cast { operand: i, .. } => todo.push((i, under)),
+                Expr::Paren(i) | Expr::Cast { operand: i, .. } => with alloc = self.cap_alloc { todo.0.push((i, under)) },
                 Expr::Tuple { elems } | Expr::Array { elems } => {
                     let l = body.expr_lists.get(elems.range()).ok_or(malformed("a list past `expr_lists`"))?;
-                    todo.extend(l.iter().map(|&c| (c, under)));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(l.iter().map(|&c| (c, under)));
+                    }
                 }
                 Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                     let inits = body.field_inits.get(fields.range()).ok_or(malformed("a struct literal's fields past `field_inits`"))?;
-                    todo.extend(inits.iter().map(|f| (f.expr, under)));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(inits.iter().map(|f| (f.expr, under)));
+                    }
                 }
                 Expr::Call { callee, args } if matches!(self.expr_def(callee), Some(Def::Ctor { kind: CtorKind::Tuple, .. })) => {
                     let l = body.expr_lists.get(args.range()).ok_or(malformed("a list past `expr_lists`"))?;
-                    todo.extend(l.iter().map(|&c| (c, under)));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(l.iter().map(|&c| (c, under)));
+                    }
                 }
-                Expr::Block { tail: Some(t), .. } => todo.push((t, under)),
+                Expr::Block { tail: Some(t), .. } => with alloc = self.cap_alloc { todo.0.push((t, under)) },
                 Expr::If { then, else_, .. } => {
-                    todo.push((then, true));
-                    todo.extend(else_.map(|x| (x, true)));
+                    with alloc = self.cap_alloc {
+                        todo.0.push((then, true));
+                    }
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(else_.map(|x| (x, true)));
+                    }
                 }
                 Expr::Match { arms, .. } => {
                     let arms = body.arms.get(arms.range()).ok_or(malformed("a match's arms past `arms`"))?;
-                    todo.extend(arms.iter().map(|a| (a.body, true)));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(arms.iter().map(|a| (a.body, true)));
+                    }
                 }
                 _ => {}
             }
@@ -389,14 +409,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         *s = OPENED;
         self.open_temps(e.0);
-        self.work.push(Task::TempScopeEnd { anchor: e, value: e });
-        self.work.push(Task::Eval(e));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::TempScopeEnd { anchor: e, value: e });
+            self.work.0.push(Task::Eval(e));
+        }
         Ok(true)
     }
 
     fn open_temps(&mut self, anchor: u32) {
-        self.temp_marks.push(self.scope_pats.len() as u32);
-        self.temp_scopes.push((anchor, self.scope_marks.len() as u32));
+        with alloc = self.cap_alloc {
+            self.temp_marks.0.push(self.scope_pats.0.len() as u32);
+            self.temp_scopes.0.push((anchor, self.scope_marks.0.len() as u32));
+        }
     }
 
     /// The start of statement `stmt`: its temporary scope (ended by `Task::TempEnd`, after its
@@ -408,7 +432,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             _ => NO_EXPR,
         };
         self.open_temps(anchor);
-        self.work.push(Task::TempEnd);
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::TempEnd);
+        }
         if let Stmt::Let { init: Some(i), else_: None, .. } = stmt {
             self.ext_flags_for(i)?;
         }
@@ -419,11 +445,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `value`'s adjusted value is on top; its temporaries are dropped under it (an aggregate place
     /// copied out first, as it may be in one of them).
     pub(super) fn temp_close(&mut self, anchor: ExprId, value: ExprId) -> Result<(), BuildError> {
-        if self.temp_scopes.last().map(|&(a, _)| a) != Some(anchor.0) {
+        if self.temp_scopes.0.last().map(|&(a, _)| a) != Some(anchor.0) {
             return Err(malformed("a temporary scope's end out of order"));
         }
-        let mark = *self.temp_marks.last().ok_or(malformed("a temporary scope's end out of order"))? as usize;
-        if self.scope_pats.len() > mark {
+        let mark = *self.temp_marks.0.last().ok_or(malformed("a temporary scope's end out of order"))? as usize;
+        if self.scope_pats.0.len() > mark {
             let v = self.pop()?;
             let repr = self.adjusted_repr(value)?;
             let v = self.settle(v, repr, mark)?;
@@ -436,23 +462,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// reverse order of creation; the bindings its `let` made, and extended temporaries
     /// (`Held::Temp`, its block's), stay.
     pub(super) fn temp_end(&mut self) -> Result<(), BuildError> {
-        let depth = self.temp_scopes.len().saturating_sub(1);
-        let mark = self.temp_marks.pop().ok_or(malformed("a statement's temporaries out of order"))? as usize;
-        self.temp_scopes.pop().ok_or(malformed("a statement's temporaries out of order"))?;
-        let mut i = self.scope_pats.len();
+        let depth = self.temp_scopes.0.len().saturating_sub(1);
+        let mark = self.temp_marks.0.pop().ok_or(malformed("a statement's temporaries out of order"))? as usize;
+        self.temp_scopes.0.pop().ok_or(malformed("a statement's temporaries out of order"))?;
+        let mut i = self.scope_pats.0.len();
         while i > mark {
             i -= 1;
-            let h = self.scope_pats[i];
+            let h = self.scope_pats.0[i];
             // `Held::Moved`: a temporary scrutinee a match by tests moves out of (walk/moves.rs).
             if let Held::Rest { at, .. } = h {
                 self.drop_held(h, true)?;
-                self.scope_pats.remove(i);
+                self.scope_pats.0.remove_shift(i);
                 if let Some(slot) = self.whole_slot(at) {
                     self.end_temp_slot(slot);
                 }
             } else if let Held::Moved { at, mask, .. } = h {
                 self.drop_held(h, true)?;
-                self.scope_pats.remove(i);
+                self.scope_pats.0.remove_shift(i);
                 if self.live {
                     self.b.slot_dead(mask);
                     self.release_dead_slot(mask);
@@ -462,16 +488,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
             } else if self.super_let_ends_here(h)? {
                 // A `super let` binding of a block in this scope (walk/super_let.rs).
-                self.scope_pats.remove(i);
+                self.scope_pats.0.remove_shift(i);
             }
         }
         // End non-dropping temporary slots (and non-dropping `super let` binding slots)
         // registered in this temporary scope.
-        let mut j = self.temp_slots.len();
+        let mut j = self.temp_slots.0.len();
         while j > 0 {
             j -= 1;
-            if self.temp_slots.get(j).is_some_and(|&(d, _, _)| d >= depth) {
-                let (_, slot, _) = self.temp_slots.remove_swap(j);
+            if self.temp_slots.0.get(j).is_some_and(|&(d, _, _)| d >= depth) {
+                let (_, slot, _) = self.temp_slots.0.remove_swap(j);
                 if self.is_temp_slot(slot) {
                     self.end_temp_slot(slot);
                 } else if self.live && !self.vals_use_slot(slot) && !self.slot_held(slot) {
@@ -506,17 +532,21 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         if let Some((_, init, _)) = self.extended_by(e)? {
             if let Some(t) = self.temp_scope_index(init)
-                && let Some(&(_, depth)) = self.temp_scopes.get(t)
+                && let Some(&(_, depth)) = self.temp_scopes.0.get(t)
                 && let Ok(d) = usize::try_from(depth)
             {
-                self.scope_slots.push((d, slot, Some(e)));
+                with alloc = self.cap_alloc {
+                    self.scope_slots.0.push((d, slot, Some(e)));
+                }
             }
             return Ok(());
         }
         if let Ok(anchor) = self.temp_anchor(e)
             && let Some(t) = self.temp_scope_index(anchor)
         {
-            self.temp_slots.push((t, slot, Some(e)));
+            with alloc = self.cap_alloc {
+                self.temp_slots.0.push((t, slot, Some(e)));
+            }
         }
         Ok(())
     }
@@ -535,7 +565,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// How many entries currently on the walk's value stack address `slot`.
     pub(super) fn vals_slot_count(&self, slot: SlotId) -> usize {
-        self.vals
+        self.vals.0
             .iter()
             .filter(|&&v| match v {
                 V::Place(p, _) | V::Unsized(p, _) | V::Scalar(p) => self.value_slot(p) == Some(slot),
@@ -546,7 +576,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Whether `slot` is owned by an entry currently in `scope_pats`.
     pub(super) fn slot_held(&self, slot: SlotId) -> bool {
-        self.scope_pats.iter().any(|&h| match h {
+        self.scope_pats.0.iter().any(|&h| match h {
             Held::Rest { at, .. } => self.value_slot(at.0) == Some(slot),
             Held::Moved { at, mask, .. } => mask == slot || self.value_slot(at.0) == Some(slot),
             Held::Temp { at, flag, .. } => {
@@ -597,9 +627,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Marks every `Pat::Bind` declared inside `root` into `decls`.
     fn mark_pat_binds(&self, root: PatId, decls: &mut [bool]) {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(root);
-        while let Some(p) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(root);
+        }
+        while let Some(p) = todo.0.pop() {
             let Some(pat) = self.body.pats.get(p.ix()).copied() else { continue };
             match pat {
                 Pat::Bind { sub, .. } => {
@@ -607,22 +639,28 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         *b = true;
                     }
                     if let Some(s) = sub {
-                        todo.push(s);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(s);
+                        }
                     }
                 }
-                Pat::Ref { inner, .. } => todo.push(inner),
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 Pat::Tuple { elems, .. }
                 | Pat::TupleStruct { elems, .. }
                 | Pat::Slice { elems, .. }
                 | Pat::Or { alts: elems } => {
                     if let Some(list) = self.body.pat_lists.get(elems.range()) {
-                        todo.extend_from_slice(list);
+                        with alloc = self.cap_alloc {
+                            todo.0.extend_from_slice(list);
+                        }
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     if let Some(fps) = self.body.field_pats.get(fields.range()) {
                         for fp in fps {
-                            todo.push(fp.pat);
+                            with alloc = self.cap_alloc {
+                                todo.0.push(fp.pat);
+                            }
                         }
                     }
                 }
@@ -792,18 +830,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let pats = self.body.pats.len();
         let mut used: Vec<bool, A> = Vec::with_capacity_in(pats, self.alloc);
         used.resize(pats, false);
-        let mut fail_blocks: Vec<Block, A> = Vec::new_in(self.alloc);
+        let mut fail_blocks = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         let mut has_guard = false;
-        for task in self.work.iter() {
+        for task in self.work.0.iter() {
             match *task {
-                Task::LetLink { fail, .. } | Task::CondLink(fail) => fail_blocks.push(fail),
+                Task::LetLink { fail, .. } | Task::CondLink(fail) => with alloc = self.cap_alloc { fail_blocks.0.push(fail) },
                 Task::Guard { .. } | Task::GuardAlts { .. } => has_guard = true,
                 _ => {}
             }
         }
         let mut todo_expr: Vec<ExprId, A> = Vec::new_in(self.alloc);
         let mut todo_stmt: Vec<StmtId, A> = Vec::new_in(self.alloc);
-        for task in self.work.iter() {
+        for task in self.work.0.iter() {
             match *task {
                 Task::Eval(e) | Task::Raw(e) | Task::Place(e) | Task::PlaceDerefs(e, _) => todo_expr.push(e),
                 Task::Stmt(s) => todo_stmt.push(s),
@@ -814,7 +852,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     }
                 }
                 Task::IfThen { else_: Some(e), else_block, .. } => {
-                    if fail_blocks.iter().any(|&b| b == else_block) {
+                    if fail_blocks.0.iter().any(|&b| b == else_block) {
                         todo_expr.push(e);
                     }
                 }
@@ -837,7 +875,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     }
                 }
                 Task::Arm { m, i } if has_guard => {
-                    if let Some(st) = usize::try_from(m).ok().and_then(|mx| self.matches.get(mx))
+                    if let Some(st) = usize::try_from(m).ok().and_then(|mx| self.matches.0.get(mx))
                         && let Some(Expr::Match { arms, .. }) = self.body.exprs.get(st.expr.ix()).copied()
                         && let Some(arm) = self
                             .body
@@ -857,7 +895,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
         }
         self.scan_reachable_locals(&mut todo_expr, &mut todo_stmt, &mut used, None);
-        for t in self.targets.iter() {
+        for t in self.targets.0.iter() {
             if t.header.is_none() {
                 continue;
             }
@@ -897,8 +935,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !self.live {
             return;
         }
-        for i in 0..self.scope_pats.len() {
-            let Some(&Held::Pat(p)) = self.scope_pats.get(i) else { continue };
+        for i in 0..self.scope_pats.0.len() {
+            let Some(&Held::Pat(p)) = self.scope_pats.0.get(i) else { continue };
             let Some(LocalOwn::Drop(o)) = self.pat_state.owned().get(p.ix()).copied() else { continue };
             let moved_out = match o.flag {
                 None => !self.pat_flag(p.ix(), super::PAT_INIT).unwrap_or(false),
@@ -965,10 +1003,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             // Live-root sweep over unnamed `SlotKind::Temp` slots: any temp slot not referenced
             // by any live walk state or named in `StateNames` cannot be read after this suspend.
             let num_slots = self.b.func().view().slots.len();
-            let mut keep: Vec<bool, A> = Vec::with_capacity_in(num_slots, self.alloc);
-            keep.resize(num_slots, false);
+            let mut keep = with alloc = self.cap_alloc {
+                crate::guarded::guard(blaze_own::cap::Vec::with_capacity(num_slots), self.cap_alloc)
+            };
+            with alloc = self.cap_alloc {
+                keep.0.resize(num_slots, false);
+            }
             let mut mark = |slot: SlotId| {
-                if let Some(b) = keep.get_mut(slot.index()) {
+                if let Some(b) = keep.0.get_mut(slot.index()) {
                     *b = true;
                 }
             };
@@ -978,14 +1020,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             if let Some(s) = self.co.and_then(|c| c.pin) {
                 mark(s);
             }
-            for &v in self.vals.iter() {
+            for &v in self.vals.0.iter() {
                 if let V::Place(p, _) | V::Unsized(p, _) | V::Scalar(p) = v
                     && let Some(s) = self.value_slot(p)
                 {
                     mark(s);
                 }
             }
-            for held_list in [&self.scope_pats, &self.let_else_held] {
+            for held_list in [&self.scope_pats.0, &self.let_else_held.0] {
                 for &h in held_list.iter() {
                     match h {
                         Held::Rest { at, .. } => {
@@ -1037,25 +1079,25 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     _ => {}
                 }
             }
-            for &(_, s, expr) in self.temp_slots.iter() {
+            for &(_, s, expr) in self.temp_slots.0.iter() {
                 if expr.is_none_or(|e| self.temp_is_saved(e)) {
                     mark(s);
                 }
             }
-            for &(_, s, expr) in self.scope_slots.iter() {
+            for &(_, s, expr) in self.scope_slots.0.iter() {
                 if expr.is_none_or(|e| self.temp_is_saved(e)) {
                     mark(s);
                 }
             }
-            for &(_, s) in self.ext_flags.iter() {
+            for &(_, s) in self.ext_flags.0.iter() {
                 mark(s);
             }
-            for t in self.targets.iter() {
+            for t in self.targets.0.iter() {
                 if let Some(s) = t.res {
                     mark(s);
                 }
             }
-            for m in self.matches.iter() {
+            for m in self.matches.0.iter() {
                 if let Some(s) = m.res {
                     mark(s);
                 }
@@ -1070,7 +1112,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     mark(s);
                 }
             }
-            for task in self.work.iter() {
+            for task in self.work.0.iter() {
                 match *task {
                     Task::IfThen { res: Some(s), .. } | Task::IfElse { res: Some(s), .. } => mark(s),
                     Task::GuardAlts { word, .. } => mark(word),
@@ -1078,7 +1120,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
             }
             self.moves.for_each_live_slot(&mut mark, |v| self.value_slot(v));
-            for (i, &kept) in keep.iter().enumerate() {
+            for (i, &kept) in keep.0.iter().enumerate() {
                 if kept {
                     continue;
                 }
@@ -1102,7 +1144,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Collects the slots owned by `self.scope_pats[mark..]` into `dead`.
     fn collect_held_slots(&self, mark: usize, dead: &mut Vec<SlotId, A>) {
-        let Some(held) = self.scope_pats.get(mark..) else { return };
+        let Some(held) = self.scope_pats.0.get(mark..) else { return };
         for &h in held {
             match h {
                 Held::Pat(p) => {
@@ -1180,15 +1222,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         let mut dead: Vec<SlotId, A> = Vec::new_in(self.alloc);
         self.collect_held_slots(mark, &mut dead);
-        for &(d, slot, _) in self.scope_slots.iter() {
+        for &(d, slot, _) in self.scope_slots.0.iter() {
             if d >= depth {
                 dead.push(slot);
             }
         }
-        for &(td, slot, _) in self.temp_slots.iter() {
+        for &(td, slot, _) in self.temp_slots.0.iter() {
             let inside = match temp_depth {
                 Some(t) => td >= t,
-                None => self.temp_scopes.get(td).is_some_and(|&(_, sd)| usize::try_from(sd).is_ok_and(|d| d >= depth)),
+                None => self.temp_scopes.0.get(td).is_some_and(|&(_, sd)| usize::try_from(sd).is_ok_and(|d| d >= depth)),
             };
             if inside {
                 dead.push(slot);
@@ -1212,11 +1254,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if self.live {
             self.collect_held_slots(mark, &mut dead);
         }
-        let mut j = self.scope_slots.len();
+        let mut j = self.scope_slots.0.len();
         while j > 0 {
             j -= 1;
-            if self.scope_slots.get(j).is_some_and(|&(d, _, _)| d >= depth) {
-                let (_, slot, _) = self.scope_slots.remove_swap(j);
+            if self.scope_slots.0.get(j).is_some_and(|&(d, _, _)| d >= depth) {
+                let (_, slot, _) = self.scope_slots.0.remove_swap(j);
                 if self.live {
                     dead.push(slot);
                 }

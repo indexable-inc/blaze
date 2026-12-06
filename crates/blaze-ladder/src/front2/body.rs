@@ -26,7 +26,7 @@ use blaze_lower::form as lf;
 use blaze_lower::scoped::Prepares;
 use blaze_lower::typeck::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_lower::{Lowered, View};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::crate_roots::TextMarks;
 use blaze_surface::Range;
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
@@ -40,6 +40,7 @@ use super::source::NamesSource;
 use super::spell::Spelling;
 use super::type_miss::TypeMiss;
 use super::types::{Bounds, Builder, ContainerParamBound, Env, HeadsArity, ParamBound, SelfGiven, SelfTy, Why};
+use crate::guarded::Covariant;
 use crate::resolve::Paths;
 
 /// What a body's lowering did not take, by its range in the item's text (or past it, in an
@@ -486,7 +487,7 @@ struct BodyTypes<'b, S> {
     text: &'b str,
     /// Each written type that names nothing (E0412), converted as the error type so the rest of
     /// the body is checked.
-    misses: blaze_own::Vec<TypeMiss, Alloc<'static>>,
+    misses: Covariant<'static, CapVec<TypeMiss>>,
     /// The items declared in bodies, and whose body this is: a path through a type alias is
     /// expanded only where no item of the body takes its first segment
     /// ([`super::world_paths::AliasPaths`]).
@@ -507,14 +508,14 @@ struct BodyTypes<'b, S> {
     /// `BodyTypes::ty` succeed on a seeded `Head::Adt` without loading that head). Ensured by
     /// `lower_at` before accepting the round so `closure_param_regions` never silently drops
     /// shared elided regions.
-    region_needs: blaze_own::Vec<LibKey, Alloc<'static>>,
+    region_needs: Covariant<'static, CapVec<LibKey>>,
     /// A const evaluation (`Why::NeedConst`) requested by [`Self::closure_param_regions`].
     region_need_const: Option<Why>,
     /// Heads requested via `Why::Need` by [`Self::ty`] during a round that can ensure heads
     /// (`batch_needs == true`): collected across the whole body in one pass instead of aborting
     /// at the first missing head (so large generated bodies naming hundreds of distinct types,
     /// like `syntax/tests/view/accessors.rs::check`, convert in ~2 rounds instead of O(N) rounds).
-    head_needs: blaze_own::Vec<LibKey, Alloc<'static>>,
+    head_needs: Covariant<'static, CapVec<LibKey>>,
     /// Whether [`Self::ty`] may record `Why::Need` in `head_needs` and continue scanning the body.
     /// False on `lower_again` (`into.is_some()`), where missing heads cannot be added to the table.
     batch_needs: bool,
@@ -557,7 +558,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             Ok(ty) => Ok(ty),
             Err(Why::Need(k)) if self.batch_needs => {
                 if !self.head_needs.iter().any(|&seen| seen == k) {
-                    self.head_needs.push(k);
+                    with alloc = self.mark_alloc { self.head_needs.push(k); }
                 }
                 tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from)
             }
@@ -591,7 +592,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         TypeMiss::of(names, self.text, *e, *r, tys.alloc())
                     };
                     if let Some(miss) = miss {
-                        self.misses.push(miss);
+                        with alloc = self.mark_alloc { self.misses.push(miss); }
                         return tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from);
                     }
                 }
@@ -941,7 +942,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             Ok(made) => made,
             Err(Why::Need(k)) => {
                 if !self.region_needs.iter().any(|&seen| seen == k) {
-                    self.region_needs.push(k);
+                    with alloc = self.mark_alloc { self.region_needs.push(k); }
                 }
                 return false;
             }
@@ -1434,13 +1435,13 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         }
         let abs = text.starts_with("::");
         let rest = text.strip_prefix("::").unwrap_or(text);
-        let mut segments = blaze_own::AVec::new_in(self.mark_alloc);
+        let mut segments = Covariant::new(CapVec::new(), self.mark_alloc);
         for word in rest.split("::").map(str::trim) {
             let ident = word.strip_prefix("r#").unwrap_or(word);
             if word != "$crate" && (ident.is_empty() || !ident.chars().all(|c| c == '_' || c.is_alphanumeric())) {
                 return Ok(None);
             }
-            segments.push(word);
+            with alloc = self.mark_alloc { segments.push(word); }
         }
         let first = segments[0];
         let offset = blaze_scope::expansion_origins::offset_in(source, first)
@@ -1450,14 +1451,15 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let mut module = site.module;
         let mut dollar = site.dollar_crate;
         let mut absolute = abs;
+        let mut through = None;
         if !abs {
             let (row, hit) = super::scope_table::value_prefix(
                 &self.builder.resolver, self.locals, self.owner, self.env.module, scope.map(|s| s.0), first, false, crate::resolve::Ns::Value, mark, self.mark_alloc,
             ).map_err(|gap| Why::Unsupported(gap.form, range))?;
             if let Some(hit) = hit {
-                let mut through = hit.path;
-                through.extend_from_slice(&segments[1..]);
-                segments = through;
+                let mut path = hit.path;
+                path.extend_from_slice(&segments[1..]);
+                through = Some(path);
                 module = hit.at;
                 absolute = hit.abs;
                 dollar = hit.dollar;
@@ -1466,7 +1468,8 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 module = at;
             }
         }
-        let found = self.builder.resolver.path_with(module, dollar, absolute, &segments, crate::resolve::Ns::Value);
+        let segments = through.as_deref().unwrap_or_else(|| segments.as_slice());
+        let found = self.builder.resolver.path_with(module, dollar, absolute, segments, crate::resolve::Ns::Value);
         Ok(match found {
             Ok(crate::resolve::Target { consumed, kind: crate::resolve::Kind::Variant { adt, index }, .. }) if consumed as usize == segments.len() => Some((adt, index)),
             _ => None,
@@ -1724,6 +1727,10 @@ fn copy_slice<T: Copy>(src: &[T], alloc: Alloc<'static>) -> blaze_own::Vec<T, Al
     out
 }
 
+fn copy_scratch<'a, T: Copy>(src: &[T]) -> Covariant<'a, CapVec<T>> using alloc: Alloc<'a> {
+    Covariant::new(CapVec::from_slice(src), alloc)
+}
+
 /// Lowers `owner`'s body from rewritten item text `text` (produced by `inline for` unrolling),
 /// optionally substituting generic parameter indices with concrete `subst` arguments from `orig`.
 #[allow(clippy::too_many_arguments)]
@@ -1753,10 +1760,10 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
         text,
         marks: None,
         params: copy_slice(&head.params, alloc),
-        consts: copy_slice(&head.consts, alloc),
-        bounds: copy_slice(&head.bounds, alloc),
+        consts: with alloc = alloc { copy_scratch(&head.consts) },
+        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
         self_: head.self_,
-        self_assoc: copy_slice(&head.self_assoc, alloc),
+        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
     };
     let subst_slice = param_subst.map(|(_, args)| args);
     let mut body = lower_at(names, prepared, keys, store, site, into, subst_slice, parser::Extensions::RECORDS)?;
@@ -1822,10 +1829,10 @@ fn lower_fn_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys
         text,
         marks,
         params: copy_slice(&head.params, alloc),
-        consts: copy_slice(&head.consts, alloc),
-        bounds: copy_slice(&head.bounds, alloc),
+        consts: with alloc = alloc { copy_scratch(&head.consts) },
+        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
         self_: head.self_,
-        self_assoc: copy_slice(&head.self_assoc, alloc),
+        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
     };
     lower_at(names, prepared, keys, store, site, into, None, parser::Extensions::NONE)
 }
@@ -1907,10 +1914,10 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
         text: head.text,
         marks,
         params: copy_slice(&head.params, alloc),
-        consts: copy_slice(&head.consts, alloc),
-        bounds: copy_slice(&head.bounds, alloc),
+        consts: with alloc = alloc { copy_scratch(&head.consts) },
+        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
         self_: head.self_,
-        self_assoc: copy_slice(&head.self_assoc, alloc),
+        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
     };
     let container = head.container;
     let mut body = lower_at(names, prepared, keys, store, site, into, None, parser::Extensions::NONE)?;
@@ -1971,10 +1978,10 @@ struct Site<'n> {
     marks: Option<blaze_scope::crate_roots::TextMarks<'n>>,
     params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
     /// The const generic parameters among `params` ([`Env::consts`]).
-    consts: blaze_own::Vec<(u32, PTy), Alloc<'static>>,
-    bounds: blaze_own::Vec<ParamBound, Alloc<'static>>,
+    consts: Covariant<'static, CapVec<(u32, PTy)>>,
+    bounds: Covariant<'static, CapVec<ParamBound>>,
     self_: SelfTy,
-    self_assoc: blaze_own::Vec<(Name, PTy), Alloc<'static>>,
+    self_assoc: Covariant<'static, CapVec<(Name, PTy)>>,
 }
 
 /// The gate of a base-less struct expression `S { a: 1, .. }` (RFC 3681,
@@ -2225,23 +2232,19 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let mut last = item;
     let mut typeck = None;
     let mut given_param_bounds: blaze_own::Vec<ContainerParamBound, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let mut seen_needs: blaze_own::Vec<LibKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let mut seen_needs = Covariant::new(CapVec::new(), alloc);
     for round in 0..MOST_PROGRESS_ROUNDS {
-        let mut given_self: Option<blaze_own::Vec<blaze_typeck::regions::Region, Alloc<'static>>> = None;
-        let mut given_impl_trait: Option<blaze_own::Vec<blaze_typeck::regions::Region, Alloc<'static>>> = None;
+        let mut given_self = None;
+        let mut given_impl_trait = None;
         given_param_bounds.clear();
         if let Some(c) = container {
             if let Some(cr) = store.container_regions.get(&c) {
                 if matches!(self_, SelfTy::Ty(..)) {
                     if let Some(sr) = cr.self_regions.as_deref() {
-                        let mut v = blaze_own::Vec::with_capacity_in(sr.len(), alloc);
-                        v.extend_from_slice(sr);
-                        given_self = Some(v);
+                        given_self = Some(with alloc = alloc { copy_scratch(sr) });
                     }
                     if let Some(tr) = cr.trait_regions.as_deref() {
-                        let mut v = blaze_own::Vec::with_capacity_in(tr.len(), alloc);
-                        v.extend_from_slice(tr);
-                        given_impl_trait = Some(v);
+                        given_impl_trait = Some(with alloc = alloc { copy_scratch(tr) });
                     }
                 }
                 if let Some(filed) = store.regions.made(c) {
@@ -2271,13 +2274,9 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                     && let Some((self_col, trait_col)) = h.impl_header.as_ref()
                     && self_col.ty() == self_ty
                 {
-                    let mut v = blaze_own::Vec::with_capacity_in(self_col.as_slice().len(), alloc);
-                    v.extend_from_slice(self_col.as_slice());
-                    given_self = Some(v);
+                    given_self = Some(with alloc = alloc { copy_scratch(self_col.as_slice()) });
                     if let Some(tc) = trait_col.as_ref() {
-                        let mut tv = blaze_own::Vec::with_capacity_in(tc.as_slice().len(), alloc);
-                        tv.extend_from_slice(tc.as_slice());
-                        given_impl_trait = Some(tv);
+                        given_impl_trait = Some(with alloc = alloc { copy_scratch(tc.as_slice()) });
                     }
                 }
                 let arity = HeadsArity { heads: &store.maps, opaques: &[], names };
@@ -2303,8 +2302,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             );
         }
         let self_given = SelfGiven {
-            self_: given_self.as_deref(),
-            impl_trait: given_impl_trait.as_deref(),
+            self_: given_self.as_ref().map(|regions| regions.as_slice()),
+            impl_trait: given_impl_trait.as_ref().map(|regions| regions.as_slice()),
             param_bounds: &given_param_bounds,
         };
         let mut types = BodyTypes {
@@ -2328,15 +2327,15 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             failed: None,
             expanded_type: None,
             text,
-            misses: blaze_own::Vec::new_in(alloc),
+            misses: Covariant::new(CapVec::new(), alloc),
             locals: &store.locals,
             owner,
             async_ret,
             legacy: &store.fns,
             self_given,
-            region_needs: blaze_own::Vec::new_in(alloc),
+            region_needs: Covariant::new(CapVec::new(), alloc),
             region_need_const: None,
-            head_needs: blaze_own::Vec::new_in(alloc),
+            head_needs: Covariant::new(CapVec::new(), alloc),
             batch_needs: into.is_none(),
         };
         // Each round converts into a fresh overlay of the records' table (read in place, never
@@ -2400,7 +2399,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             for k in extra.into_iter().chain(head_needs.iter().copied()).chain(region_needs.iter().copied()) {
                 *last = k;
                 if !seen_needs.iter().any(|&s| s == k) {
-                    seen_needs.push(k);
+                    with alloc = alloc { seen_needs.push(k); }
                     any_new = true;
                 }
                 let need = want_of(store, k);
@@ -2470,7 +2469,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             },
         }
     }
-    let Some((typeck, tys, type_misses)) = typeck else { return Err(BodyError::Rounds { item, last }) };
+    let Some((typeck, tys, mut misses)) = typeck else { return Err(BodyError::Rounds { item, last }) };
     defaults_gate(names, krate, &typeck).map_err(|why| BodyError::Record { item, owner, why })?;
     let in_scope = names.traits_in_scope(module, alloc).map_err(|error| BodyError::Traits { item, error })?;
     let mut traits = blaze_own::Vec::with_capacity_in(in_scope.len(), alloc);
@@ -2495,6 +2494,11 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     }
 
     drop(view);
+    let mut type_misses = blaze_own::Vec::with_capacity_in(misses.len(), alloc);
+    while let Some(miss) = misses.pop() {
+        type_misses.push(miss);
+    }
+    type_misses.reverse();
     Ok(Body { item, owner, module, lowered, typeck, tys, params, self_, traits, blocks, type_misses, expanded_text: None, param_subst: None })
 }
 
@@ -2840,8 +2844,9 @@ mod closure_param_regions_tests {
     use blaze_typeck::{ClosureParamRegion, WrittenRegion};
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
-    use super::{Store, lower_fn, lower_member};
+    use super::{CapVec, Store, TypeckBody, lower_fn, lower_member};
     use crate::front2::Front2;
+    use crate::guarded::Covariant;
     use crate::refusal::SourceFile;
 
     struct OneFile<'a>(&'a str);
@@ -2851,7 +2856,17 @@ mod closure_param_regions_tests {
         }
     }
 
-    fn lower_regions<'a>(source: &str, fn_name: &str, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(u32, u64, u32, WrittenRegion), blaze_own::Alloc<'a>> {
+    type RegionRow = (u32, u64, u32, WrittenRegion);
+
+    fn region_rows<'a>(body: &TypeckBody<'_>) -> Covariant<'a, CapVec<RegionRow>> using alloc: blaze_own::Alloc<'a> {
+        let mut out = Covariant::new(CapVec::with_capacity(body.closure_param_regions.len()), alloc);
+        for r in body.closure_param_regions.iter() {
+            out.push((r.param, r.path, r.own, r.kind));
+        }
+        out
+    }
+
+    fn lower_regions<'a>(source: &str, fn_name: &str, alloc: blaze_own::Alloc<'a>) -> Covariant<'a, CapVec<RegionRow>> {
         let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -2880,14 +2895,10 @@ mod closure_param_regions_tests {
             .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some(fn_name))
             .expect("target fn");
         let body = lower_fn(&names, &prepared, &mut front.keys, &mut store, item).expect("lower_fn");
-        let mut out = blaze_own::Vec::new_in(alloc);
-        for r in body.typeck.closure_param_regions.iter() {
-            out.push((r.param, r.path, r.own, r.kind));
-        }
-        out
+        with alloc = alloc { region_rows(&body.typeck) }
     }
 
-    fn lower_member_regions<'a>(source: &str, method_name: &str, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(u32, u64, u32, WrittenRegion), blaze_own::Alloc<'a>> {
+    fn lower_member_regions<'a>(source: &str, method_name: &str, alloc: blaze_own::Alloc<'a>) -> Covariant<'a, CapVec<RegionRow>> {
         let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -2923,11 +2934,7 @@ mod closure_param_regions_tests {
         }
         let key = target.expect("target member fn");
         let body = lower_member(&names, &prepared, &mut front.keys, &mut store, key).expect("lower_member");
-        let mut out = blaze_own::Vec::new_in(alloc);
-        for r in body.typeck.closure_param_regions.iter() {
-            out.push((r.param, r.path, r.own, r.kind));
-        }
-        out
+        with alloc = alloc { region_rows(&body.typeck) }
     }
 
     #[test]
@@ -3170,11 +3177,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: Pool<'a>> Machine<'w, 'l, 'g, 't, 'wk, 'a, W> {
             }
             let key = target.expect("target member");
             let body = lower_member(&names, &prepared, &mut front.keys, &mut store, key).expect("lower_member");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            for r in body.typeck.closure_param_regions.iter() {
-                out.push((r.param, r.path, r.own, r.kind));
-            }
-            out
+            with alloc = alloc { region_rows(&body.typeck) }
         };
 
         let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
@@ -3279,10 +3282,7 @@ pub fn make_from() {
 
         let body = lower_fn(&names, &prepared, &mut front.keys, &mut store, fn_key).expect("lower_fn");
         assert!(store.maps.generics.contains_key(&names_key), "lower_at must ensure Names for closure_param_regions");
-        let mut out = blaze_own::Vec::new_in(alloc);
-        for r in body.typeck.closure_param_regions.iter() {
-            out.push((r.param, r.path, r.own, r.kind));
-        }
+        let out = with alloc = alloc { region_rows(&body.typeck) };
 
         let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
         let root = ClosureParamRegion::ROOT;

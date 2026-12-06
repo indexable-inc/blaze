@@ -536,10 +536,12 @@ impl Par for ScratchSerial {
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::cap::Vec;
     use blaze_toolchain::ToolchainView;
     use blaze_toolchain::record::{TargetIn, write};
 
     use super::unit_key;
+    use crate::guarded::{dedup_sorted, guard};
 
     #[test]
     fn unit_key_covers_target_cfg() -> Result<(), &'static str> {
@@ -558,20 +560,22 @@ mod tests {
             .map_err(|_| "open view")?;
 
         let sorted_cfg = |triple: &str| -> Result<_, &'static str> {
-            let mut v = blaze_own::Vec::new_in(alloc);
-            v.extend(view.cfg(triple).ok_or("target cfg")?);
-            v.sort_unstable();
-            v.dedup();
+            let mut v = guard(Vec::new(), alloc);
+            with alloc = alloc {
+                v.0.extend_from_iter(view.cfg(triple).ok_or("target cfg")?);
+            }
+            v.0.sort_unstable();
+            dedup_sorted(&mut v.0);
             Ok(v)
         };
 
         let mac_atoms = sorted_cfg("aarch64-apple-darwin")?;
         let linux_atoms = sorted_cfg("aarch64-unknown-linux-gnu")?;
-        let mac_key = unit_key(&pack, feats.iter().copied(), mac_atoms.iter().copied());
-        let linux_key = unit_key(&pack, feats.iter().copied(), linux_atoms.iter().copied());
+        let mac_key = unit_key(&pack, feats.iter().copied(), mac_atoms.0.iter().copied());
+        let linux_key = unit_key(&pack, feats.iter().copied(), linux_atoms.0.iter().copied());
 
         // Deterministic for identical inputs.
-        assert_eq!(mac_key, unit_key(&pack, feats.iter().copied(), mac_atoms.iter().copied()));
+        assert_eq!(mac_key, unit_key(&pack, feats.iter().copied(), mac_atoms.0.iter().copied()));
         // Negative control: distinct target cfgs produce distinct unit keys.
         assert_ne!(mac_key, linux_key, "target cfg must enter Toolchain unit_key");
         // Flag (`None`) vs empty value (`Some("")`) hash distinctly.

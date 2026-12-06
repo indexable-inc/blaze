@@ -24,6 +24,7 @@
 use core::fmt::{self, Write as _};
 
 use blaze_id::ItemKey as LibKey;
+use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc};
 use blaze_scope::resolve::{At, CrateNames, ExpandNote, Names, NamesNote};
 use blaze_scope::task::item_attrs;
@@ -38,6 +39,7 @@ use crate::front2::keys::checker_of;
 use crate::front2::program::{Front2Refusal, LeftAt, LeftOut};
 use crate::front2::types::Why as TyWhy;
 use crate::front2::world_items::Gap;
+use crate::guarded::{Covariant, dedup_sorted};
 
 /// The most lines a block prints before `... N more`.
 pub const MOST_LINES: usize = 20;
@@ -54,14 +56,17 @@ const LINKS: [&str; 3] = [": a body it needs: ", " an array length names: ", ": 
 
 /// One row's evidence: at most [`MOST_LINES`] lines, and how many more were found.
 pub struct WhyBlock<'a> {
-    lines: AVec<'a, AString<'a>>,
+    lines: Covariant<'a, Vec<AString<'a>>>,
     more: usize,
     alloc: Alloc<'a>,
 }
 
 impl<'a> WhyBlock<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> WhyBlock<'a> {
-        WhyBlock { lines: AVec::with_capacity_in(MOST_LINES, alloc), more: 0, alloc }
+        let lines = with alloc = alloc {
+            Covariant::new(Vec::with_capacity(MOST_LINES), alloc)
+        };
+        WhyBlock { lines, more: 0, alloc }
     }
 
     /// Adds one line (a newline in it written as a space, cut at [`MOST_CHARS`]), or counts it
@@ -71,16 +76,18 @@ impl<'a> WhyBlock<'a> {
             self.more += 1;
             return;
         }
-        let mut said = AString::new_in(self.alloc);
-        if said.write_fmt(args).is_err() {
-            said.truncate(0);
-            said.push_str("(a line of this block did not format)");
+        with alloc = self.alloc {
+            let mut said = Covariant::new(String::new(), alloc);
+            if TextWriter(&mut said, alloc).write_fmt(args).is_err() {
+                said.clear();
+                said.push_str("(a line of this block did not format)");
+            }
+            self.lines.push(flat_cut(said.as_str(), MOST_CHARS, alloc));
         }
-        self.lines.push(flat_cut(said.as_str(), MOST_CHARS, self.alloc));
     }
 
     pub fn lines(&self) -> &[AString<'a>] {
-        &self.lines
+        self.lines.as_slice()
     }
 
     /// The lines found past [`MOST_LINES`].
@@ -96,6 +103,18 @@ impl<'a> WhyBlock<'a> {
         }
         if self.more > 0 {
             writeln!(out, "{indent}  ... {} more", self.more)?;
+        }
+        Ok(())
+    }
+}
+
+// Preserve the formatting result for callers that report or inspect `fmt::Error`.
+struct TextWriter<'s, 'a>(&'s mut String, Alloc<'a>);
+
+impl fmt::Write for TextWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = self.1 {
+            self.0.push_str(text);
         }
         Ok(())
     }
@@ -118,41 +137,47 @@ pub fn flat_cut<'a>(text: &str, most: usize, alloc: Alloc<'a>) -> AString<'a> {
 /// last thing needed leads. A text with no marker is one link.
 pub fn chain_links<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
     let mut links: AVec<'a, &'t str> = AVec::with_capacity_in(4, alloc);
-    let mut rest = text;
-    loop {
-        let next = LINKS.iter().filter_map(|m| rest.find(m).map(|at| (at, m.len()))).min();
-        match next {
-            Some((at, len)) => {
-                links.push(&rest[..at]);
-                rest = &rest[at + len..];
-            }
-            None => {
-                links.push(rest);
-                break;
-            }
-        }
+    for link in chain_parts(text) {
+        links.push(link);
     }
     links.as_mut_slice().reverse();
     links
+}
+
+fn chain_parts(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    core::iter::from_fn(move || {
+        let text = rest.take()?;
+        if let Some((at, len)) = LINKS.iter().filter_map(|m| text.find(m).map(|at| (at, m.len()))).min() {
+            rest = Some(&text[at + len..]);
+            Some(&text[..at])
+        } else {
+            Some(text)
+        }
+    })
 }
 
 /// The line of `text` that holds `start`, the bytes `start..end` (cut at the line's end)
 /// between `[[` and `]]`, and that line's number (1-based); `None` when the range is not in
 /// `text` on character boundaries.
 pub fn marked_line<'a>(text: &str, start: usize, end: usize, alloc: Alloc<'a>) -> Option<(usize, AString<'a>)> {
+    let (number, parts) = marked_parts(text, start, end)?;
+    let mut out = AString::with_capacity_in(parts.iter().map(|part| part.len()).sum(), alloc);
+    for part in parts {
+        out.push_str(part);
+    }
+    Some((number, out))
+}
+
+fn marked_parts(text: &str, start: usize, end: usize) -> Option<(usize, [&str; 5])> {
     if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
         return None;
     }
     let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
     let line_end = text[start..].find('\n').map_or(text.len(), |at| start + at);
     let end = end.min(line_end);
-    let mut out = AString::with_capacity_in(line_end - line_start + 4, alloc);
-    out.push_str(text[line_start..start].trim_start());
-    out.push_str("[[");
-    out.push_str(&text[start..end]);
-    out.push_str("]]");
-    out.push_str(&text[end..line_end]);
-    Some((1 + text[..start].matches('\n').count(), out))
+    let number = 1 + text[..start].matches('\n').count();
+    Some((number, [text[line_start..start].trim_start(), "[[", &text[start..end], "]]", &text[end..line_end]]))
 }
 
 /// The path written in a refused header's why: what follows "the header's path as written: `"
@@ -175,6 +200,11 @@ pub fn failed_segment(why: &str) -> Option<usize> {
 /// The segments of a written path, each without its generic arguments (`a::B<T>` is `a`, `B`).
 pub fn plain_segments<'t, 'a>(written: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
     let mut out: AVec<'a, &'t str> = AVec::with_capacity_in(4, alloc);
+    each_plain_segment(written, |segment| out.push(segment));
+    out
+}
+
+fn each_plain_segment<'t>(written: &'t str, mut each: impl FnMut(&'t str)) {
     let mut depth = 0usize;
     let mut start = 0usize;
     let mut cut: Option<usize> = None;
@@ -192,7 +222,7 @@ pub fn plain_segments<'t, 'a>(written: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'
             b':' if depth == 0 && b.get(i + 1) == Some(&b':') => {
                 let seg = written[start..cut.unwrap_or(i)].trim();
                 if !seg.is_empty() {
-                    out.push(seg);
+                    each(seg);
                 }
                 i += 2;
                 start = i;
@@ -205,26 +235,40 @@ pub fn plain_segments<'t, 'a>(written: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'
     }
     let seg = written[start..cut.unwrap_or(b.len())].trim();
     if !seg.is_empty() {
-        out.push(seg);
+        each(seg);
     }
+}
+
+fn segment_scratch<'t, 'a>(written: &'t str) -> Covariant<'a, Vec<&'t str>> using alloc: Alloc<'a> {
+    let mut out = Covariant::new(Vec::with_capacity(4), alloc);
+    each_plain_segment(written, |segment| {
+        with alloc = alloc {
+            out.push(segment);
+        }
+    });
     out
 }
 
 /// Each `ItemKey(..)` token of `text`, in order, each once.
 pub fn key_tokens<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
     let mut out: AVec<'a, &'t str> = AVec::with_capacity_in(4, alloc);
-    let mut rest = text;
-    let mut base = 0usize;
-    while let Some(at) = rest.find("ItemKey(") {
-        let Some(close) = rest[at..].find(')') else { break };
-        let token = &text[base + at..base + at + close + 1];
+    for token in key_parts(text) {
         if !out.contains(&token) {
             out.push(token);
         }
-        base += at + close + 1;
-        rest = &text[base..];
     }
     out
+}
+
+fn key_parts(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    core::iter::from_fn(move || {
+        let at = rest.find("ItemKey(")?;
+        let end = at + rest[at..].find(')')? + 1;
+        let token = &rest[at..end];
+        rest = &rest[end..];
+        Some(token)
+    })
 }
 
 /// Whether an item text (a derive's or an attribute's input) declares an item named `name`.
@@ -255,40 +299,51 @@ pub fn why_of<'n, 'a>(names: &'n Names<'n>, row: &LeftOut, alloc: Alloc<'a>) -> 
         && let Some(Gap::RefusedImpl { impl_, why, .. }) = gaps.first()
         && why.contains("Resolve(Path(PathError")
     {
-        header_path(names, *impl_, why, &mut block, alloc);
+        with alloc = alloc {
+            header_path(names, *impl_, why, &mut block);
+        }
         return block;
     }
     if let Front2Refusal::Lower(BodyError::Head { item, error: HeadError::Item(_, why) }) = &row.refusal {
         match why {
             TyWhy::Program(said, _) if said.contains("its head was refused") => {
-                member_head(names, *item, said, &mut block, alloc);
+                with alloc = alloc {
+                    member_head(names, *item, said, &mut block);
+                }
                 return block;
             }
             TyWhy::Unsupported(said, r) | TyWhy::UnsupportedIn(said, _, r) => {
                 let text = names.item_text(*item).map(|t| t.text);
                 block.line(format_args!("the item {}: its head was refused: {said}", ItemShown::of_lib(names, *item)));
-                refused_range(names, *item, None, text, r.start as usize, r.end as usize, &mut block, alloc);
+                with alloc = alloc {
+                    refused_range(names, *item, None, text, r.start as usize, r.end as usize, &mut block);
+                }
                 return block;
             }
             _ => {}
         }
     }
     if row.whole.contains("ConstPath(") || row.whole.contains("Nested {") || row.whole.contains(LINKS[0]) {
-        const_chain(names, &row.whole, &mut block, alloc);
+        with alloc = alloc {
+            const_chain(names, &row.whole, &mut block);
+        }
         return block;
     }
-    other(names, row, &mut block, alloc);
+    with alloc = alloc {
+        other(names, row, &mut block);
+    }
     block
 }
 
 /// Case (a): an impl's header path that did not resolve.
-fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut WhyBlock<'_>, alloc: Alloc<'_>) {
+fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut WhyBlock<'_>) using alloc: Alloc<'_> {
     let Some(written) = written_path(why) else {
         block.line(format_args!("not recorded: the header's path as written (the refusal's text has no \"{}\")", crate::front2::header_written::WRITTEN));
         return;
     };
-    let segments = plain_segments(written, alloc);
+    let segments = segment_scratch(written);
     let at = failed_segment(why);
+    let segments = segments.as_slice();
     let name = at.and_then(|i| segments.get(i).copied()).or(segments.last().copied()).unwrap_or(written);
     block.line(format_args!("the impl {} names `{written}`; it stops at segment {} `{name}`", ItemShown::of_lib(names, impl_), at.map_or(-1, |i| i as i64)));
     let Some(krate) = names.crate_of(impl_) else {
@@ -297,25 +352,27 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
     };
     let c = names.krate(krate);
     // The module the path was read in: the PathError's, which the gap holds as text only.
-    let module_token = why.find("PathError { module: ").and_then(|at| key_tokens(&why[at..], alloc).first().copied());
+    let module_token = why.find("PathError { module: ").and_then(|at| key_parts(&why[at..]).next());
     let mut module = None;
     if let Some(token) = module_token {
-        let mut shown = AString::new_in(alloc);
-        let mut found: AVec<'_, LibKey> = AVec::with_capacity_in(1, alloc);
+        let mut shown = Covariant::new(String::new(), alloc);
+        let mut matching = None;
+        let mut found = 0usize;
         for m in names.modules(krate) {
-            shown.truncate(0);
-            if write!(shown, "{:?}", m.key).is_ok() && shown.as_str() == token {
-                found.push(m.key);
+            shown.clear();
+            if write!(TextWriter(&mut shown, alloc), "{:?}", m.key).is_ok() && shown.as_str() == token {
+                matching = Some(m.key);
+                found += 1;
             }
         }
         // An `ItemKey` prints its first 12 hex digits, which are its crate's prefix
         // (`ItemKey::crate_prefix`): every module of the crate prints the same. Census g033201
         // took the smallest of them (a block module of another file) and said the path was read
         // there. Only a token one module alone prints names it.
-        if found.len() == 1 {
-            module = found.first().copied();
-        } else if found.len() > 1 {
-            block.line(format_args!("the module the path was read in prints as `{token}`, as {} modules of the crate do: taken as the impl's own", found.len()));
+        if found == 1 {
+            module = matching;
+        } else if found > 1 {
+            block.line(format_args!("the module the path was read in prints as `{token}`, as {found} modules of the crate do: taken as the impl's own"));
         }
     }
     let module = match module.or_else(|| names.module_of(impl_)) {
@@ -332,7 +389,7 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
         Some(ch) => ch.as_slice(),
         None => core::slice::from_ref(&module),
     };
-    let mut shown_chain = AString::new_in(alloc);
+    let mut shown_chain = Covariant::new(String::new(), alloc);
     for (i, m) in chain.iter().enumerate() {
         if i > 0 {
             shown_chain.push_str(" < ");
@@ -340,10 +397,10 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
         shown_chain.push_str(c.path_of(*m).unwrap_or("?"));
     }
     block.line(format_args!("modules read: {}", shown_chain.as_str()));
-    let notes = expand_notes(c, alloc);
+    let notes = expand_notes(c);
 
     // (i) the calls filed in those modules that were refused or made no text, by place.
-    let mut calls: AVec<'_, (usize, u32, u32, LibKey)> = AVec::with_capacity_in(16, alloc);
+    let mut calls = Covariant::new(Vec::with_capacity(16), alloc);
     for (&key, call) in c.tables.calls.iter() {
         if let Some(depth) = chain.iter().position(|m| *m == call.module) {
             calls.push((depth, call.loc.file, call.loc.offset, key));
@@ -370,15 +427,15 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
                 continue;
             }
         };
-        let mut line = AString::new_in(alloc);
-        let _ = write!(line, "call `{}` ({}) at ", call.name, shape(call.kind));
+        let mut line = Covariant::new(String::new(), alloc);
+        let _ = write!(TextWriter(&mut line, alloc), "call `{}` ({}) at ", call.name, shape(call.kind));
         loc_line(c, call.loc, &mut line);
-        let _ = write!(line, ": {state}");
+        let _ = write!(TextWriter(&mut line, alloc), ": {state}");
         if let Some(r) = c.expansions.get(&key).and_then(|e| e.refused()) {
-            let _ = write!(line, ": {}", r.why.text());
+            let _ = write!(TextWriter(&mut line, alloc), ": {}", r.why.text());
         }
         line.push_str("; its path ");
-        resolved_macro(names, call.module, call.name, &mut line, alloc);
+        resolved_macro(names, call.module, call.name, &mut line);
         block.line(format_args!("{}", line.as_str()));
         for note in notes_of(&notes, key) {
             block.line(format_args!("  note: {note:?}"));
@@ -388,7 +445,7 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
 
     // (ii) every call of the crate whose output declares `name`, and every attribute or derive
     // call on an item of that name (its input declares it).
-    let mut writers: AVec<'_, (u32, u32, LibKey)> = AVec::with_capacity_in(4, alloc);
+    let mut writers = Covariant::new(Vec::with_capacity(4), alloc);
     for (&key, call) in c.tables.calls.iter() {
         let on_item = call.kind != CallShape::FnLike && declares_named(call.input, name);
         let made = c.expansions.get(&key).and_then(|e| e.made).is_some_and(|m| outline_declares(m.text, &m.outline, name));
@@ -402,14 +459,14 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
     }
     for &(_, _, key) in writers.iter() {
         let Some(call) = c.tables.calls.get(&key) else { continue };
-        let mut line = AString::new_in(alloc);
-        let _ = write!(line, "`{}` ({}) in `{}` at ", call.name, shape(call.kind), c.path_of(call.module).unwrap_or("?"));
+        let mut line = Covariant::new(String::new(), alloc);
+        let _ = write!(TextWriter(&mut line, alloc), "`{}` ({}) in `{}` at ", call.name, shape(call.kind), c.path_of(call.module).unwrap_or("?"));
         loc_line(c, call.loc, &mut line);
         match c.expansions.get(&key) {
             None => line.push_str(": never made"),
             Some(e) => match (e.refused(), e.made) {
                 (Some(r), _) => {
-                    let _ = write!(line, ": refused: {}", r.why.text());
+                    let _ = write!(TextWriter(&mut line, alloc), ": refused: {}", r.why.text());
                 }
                 (None, None) => line.push_str(": ran, made no text"),
                 (None, Some(m)) => {
@@ -436,10 +493,10 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
         for e in done.scope.errors.iter() {
             match e {
                 ScopeError::Import { path: p, segment, why, .. } => {
-                    block.line(format_args!("module `{path}`: unresolved use `{}` at segment {segment}: {why:?}", path_text(p.kind, &p.segments, alloc).as_str()));
+                    block.line(format_args!("module `{path}`: unresolved use `{}` at segment {segment}: {why:?}", path_text(p.kind, &p.segments).as_str()));
                 }
                 ScopeError::Macro { path: p, segment, why, .. } => {
-                    block.line(format_args!("module `{path}`: unresolved macro path `{}` at segment {segment}: {why:?}", path_text(p.kind, &p.segments, alloc).as_str()));
+                    block.line(format_args!("module `{path}`: unresolved macro path `{}` at segment {segment}: {why:?}", path_text(p.kind, &p.segments).as_str()));
                 }
                 ScopeError::Refused { name: n, why, .. } => {
                     block.line(format_args!("module `{path}`: refused call `{n}`: {}", why.text()));
@@ -460,7 +517,7 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
             found += 1;
             let attrs = item_attrs(&c.cfg, &f.outline, item, f.text, alloc);
             let line_no = 1 + f.text[..(item.range.start as usize).min(f.text.len())].matches('\n').count();
-            let mut cfgs = AString::new_in(alloc);
+            let mut cfgs = Covariant::new(String::new(), alloc);
             for a in f.outline.attrs(item) {
                 if matches!(a.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
                     cfgs.push(' ');
@@ -477,8 +534,8 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
 }
 
 /// Case (c): a member whose head was refused, from body.rs `refused_head`'s words.
-fn member_head<'n>(names: &'n Names<'n>, container: LibKey, said: &str, block: &mut WhyBlock<'_>, alloc: Alloc<'_>) {
-    let Some(token) = said.find("member ").and_then(|at| key_tokens(&said[at..], alloc).first().copied()) else {
+fn member_head<'n>(names: &'n Names<'n>, container: LibKey, said: &str, block: &mut WhyBlock<'_>) using alloc: Alloc<'_> {
+    let Some(token) = said.find("member ").and_then(|at| key_parts(&said[at..]).next()) else {
         block.line(format_args!("not recorded: the member's key (the refusal reads: {said})"));
         return;
     };
@@ -488,29 +545,30 @@ fn member_head<'n>(names: &'n Names<'n>, container: LibKey, said: &str, block: &
         block.line(format_args!("not recorded: the refused range (no `Range {{ start, end }}` in the refusal)"));
         return;
     };
-    let mut shown = AString::new_in(alloc);
+    let mut shown = Covariant::new(String::new(), alloc);
     let member = names.members(container).and_then(|ms| {
         ms.iter().find(|m| {
-            shown.truncate(0);
-            write!(shown, "{:?}", checker_of(m.key)).is_ok() && shown.as_str() == token
+            shown.clear();
+            write!(TextWriter(&mut shown, alloc), "{:?}", checker_of(m.key)).is_ok() && shown.as_str() == token
         })
     });
     let Some(m) = member else {
         block.line(format_args!("not recorded: the member {token} among {}'s members (Names::members)", ItemShown::of_lib(names, container)));
         return;
     };
-    refused_range(names, container, Some(m.written_by), Some(m.text), range.0, range.1, block, alloc);
+    refused_range(names, container, Some(m.written_by), Some(m.text), range.0, range.1, block);
 }
 
 /// The refused range of a member's (or an item's) text marked, and the mark of its token.
-#[expect(clippy::too_many_arguments, reason = "one call per case; the parts are the refusal's")]
-fn refused_range<'n>(names: &'n Names<'n>, owner: LibKey, written_by: Option<Option<LibKey>>, text: Option<&str>, start: usize, end: usize, block: &mut WhyBlock<'_>, alloc: Alloc<'_>) {
+fn refused_range<'n>(names: &'n Names<'n>, owner: LibKey, written_by: Option<Option<LibKey>>, text: Option<&str>, start: usize, end: usize, block: &mut WhyBlock<'_>) using alloc: Alloc<'_> {
     let Some(text) = text else {
         block.line(format_args!("not recorded: the text of {owner:x}"));
         return;
     };
-    match marked_line(text, start, end, alloc) {
-        Some((n, line)) => block.line(format_args!("line {n} of its text: {}", line.as_str())),
+    match marked_parts(text, start, end) {
+        Some((n, [before, open, marked, close, after])) => {
+            block.line(format_args!("line {n} of its text: {before}{open}{marked}{close}{after}"));
+        }
         None => block.line(format_args!("not recorded: the range {start}..{end} is not in its text ({} bytes)", text.len())),
     }
     let Some(krate) = names.crate_of(owner) else { return };
@@ -523,14 +581,14 @@ fn refused_range<'n>(names: &'n Names<'n>, owner: LibKey, written_by: Option<Opt
         },
     };
     if let Some(call) = by {
-        let mut line = AString::new_in(alloc);
+        let mut line = Covariant::new(String::new(), alloc);
         match c.tables.calls.get(&call) {
             Some(cs) => {
-                let _ = write!(line, "written by `{}` ({}) at ", cs.name, shape(cs.kind));
+                let _ = write!(TextWriter(&mut line, alloc), "written by `{}` ({}) at ", cs.name, shape(cs.kind));
                 loc_line(c, cs.loc, &mut line);
             }
             None => {
-                let _ = write!(line, "written by call {call:x} (not in the crate's call table)");
+                let _ = write!(TextWriter(&mut line, alloc), "written by call {call:x} (not in the crate's call table)");
             }
         }
         block.line(format_args!("{}", line.as_str()));
@@ -554,42 +612,50 @@ fn refused_range<'n>(names: &'n Names<'n>, owner: LibKey, written_by: Option<Opt
 }
 
 /// Case (b): a chain of constants and bodies, innermost first, each key by its path.
-fn const_chain<'n>(names: &'n Names<'n>, whole: &str, block: &mut WhyBlock<'_>, alloc: Alloc<'_>) {
-    let links = chain_links(whole, alloc);
-    for (i, link) in links.iter().enumerate() {
+fn const_chain<'n>(names: &'n Names<'n>, whole: &str, block: &mut WhyBlock<'_>) using alloc: Alloc<'_> {
+    let mut links = Covariant::new(Vec::with_capacity(4), alloc);
+    for link in chain_parts(whole) {
+        links.push(link);
+    }
+    for (i, link) in links.iter().rev().enumerate() {
         let role = if i == 0 { "innermost" } else { "needed by" };
         block.line(format_args!("{}. {role}: {link}", i + 1));
     }
-    let mut tokens = key_tokens(whole, alloc);
-    tokens.truncate(MOST_KEYS);
-    for (token, key) in keys_by_shown(names, &tokens, alloc).iter() {
-        let mut line = AString::new_in(alloc);
-        let _ = write!(line, "{token} is {} at ", ItemShown::of_lib(names, *key));
+    let mut tokens = Covariant::new(Vec::with_capacity(4), alloc);
+    for token in key_parts(whole) {
+        if !tokens.contains(&token) {
+            tokens.push(token);
+            if tokens.len() == MOST_KEYS {
+                break;
+            }
+        }
+    }
+    for (token, key) in keys_by_shown(names, tokens.as_slice()).iter() {
+        let mut line = Covariant::new(String::new(), alloc);
+        let _ = write!(TextWriter(&mut line, alloc), "{token} is {} at ", ItemShown::of_lib(names, *key));
         place_line(names, *key, &mut line);
         block.line(format_args!("{}", line.as_str()));
     }
 }
 
 /// Case (d): the innermost refusal and the item's place.
-fn other<'n>(names: &'n Names<'n>, row: &LeftOut, block: &mut WhyBlock<'_>, alloc: Alloc<'_>) {
-    let links = chain_links(&row.whole, alloc);
-    block.line(format_args!("innermost: {}", links.first().copied().unwrap_or("")));
+fn other<'n>(names: &'n Names<'n>, row: &LeftOut, block: &mut WhyBlock<'_>) using alloc: Alloc<'_> {
+    block.line(format_args!("innermost: {}", chain_parts(&row.whole).last().unwrap_or("")));
     let key = match row.at {
         Some(LeftAt::Lib(k)) => Some(k),
         Some(LeftAt::Item(k) | LeftAt::In { item: k, .. }) => {
-            let mut token = AString::new_in(alloc);
-            let _ = write!(token, "{k:?}");
-            keys_by_shown(names, &[token.as_str()], alloc).first().map(|(_, k)| *k)
+            let token = crate::guarded::format_scratch(alloc, format_args!("{k:?}"));
+            keys_by_shown(names, &[token.0.as_str()]).first().map(|(_, k)| *k)
         }
         None => None,
     };
     match key {
         Some(k) => {
-            let mut line = AString::new_in(alloc);
-            let _ = write!(line, "the item {} at ", ItemShown::of_lib(names, k));
+            let mut line = Covariant::new(String::new(), alloc);
+            let _ = write!(TextWriter(&mut line, alloc), "the item {} at ", ItemShown::of_lib(names, k));
             place_line(names, k, &mut line);
             if let Some(LeftAt::In { range, .. }) = row.at {
-                let _ = write!(line, " (bytes {}..{} of its text)", range.start, range.end);
+                let _ = write!(TextWriter(&mut line, alloc), " (bytes {}..{} of its text)", range.start, range.end);
             }
             block.line(format_args!("{}", line.as_str()));
         }
@@ -622,7 +688,7 @@ fn outline_declares(text: &str, outline: &blaze_file_items::Outline<'_>, name: &
 }
 
 /// The names an expansion declares at its top, at most [`MOST_DECLS`].
-fn decls_of(text: &str, outline: &blaze_file_items::Outline<'_>, out: &mut AString<'_>) {
+fn decls_of(text: &str, outline: &blaze_file_items::Outline<'_>, out: &mut String) using alloc: Alloc<'_> {
     let mut n = 0usize;
     let mut unnamed = 0usize;
     for it in outline.items().iter().filter(|it| it.parent.is_none()) {
@@ -639,28 +705,28 @@ fn decls_of(text: &str, outline: &blaze_file_items::Outline<'_>, out: &mut AStri
         }
     }
     if n > MOST_DECLS {
-        let _ = write!(out, " and {} more", n - MOST_DECLS);
+        let _ = write!(TextWriter(&mut *out, alloc), " and {} more", n - MOST_DECLS);
     }
     if n == 0 {
         out.push_str("no named item");
     }
-    let _ = write!(out, " ({unnamed} unnamed: impls, uses, calls)");
+    let _ = write!(TextWriter(out, alloc), " ({unnamed} unnamed: impls, uses, calls)");
 }
 
 /// `file:line` of a call's place.
-fn loc_line(c: &CrateNames<'_>, loc: blaze_scope::task::Loc, out: &mut AString<'_>) {
+fn loc_line(c: &CrateNames<'_>, loc: blaze_scope::task::Loc, out: &mut String) using alloc: Alloc<'_> {
     match c.line_of(loc) {
         Some((f, line)) => {
-            let _ = write!(out, "{}:{line}", f.shown);
+            let _ = write!(TextWriter(out, alloc), "{}:{line}", f.shown);
         }
         None => {
-            let _ = write!(out, "file {} offset {}", loc.file, loc.offset);
+            let _ = write!(TextWriter(out, alloc), "file {} offset {}", loc.file, loc.offset);
         }
     }
 }
 
 /// `file:line` of a library item, or the call whose expansion holds it.
-fn place_line(names: &Names<'_>, key: LibKey, out: &mut AString<'_>) {
+fn place_line(names: &Names<'_>, key: LibKey, out: &mut String) using alloc: Alloc<'_> {
     let Some(place) = names.place(key) else {
         out.push_str("(no place)");
         return;
@@ -670,26 +736,26 @@ fn place_line(names: &Names<'_>, key: LibKey, out: &mut AString<'_>) {
         At::File(file) => match c.files.get(file as usize) {
             Some(f) => {
                 let start = f.outline.items().get(place.item.at()).map_or(0, |it| it.range.start as usize).min(f.text.len());
-                let _ = write!(out, "{}:{}", f.shown, 1 + f.text[..start].matches('\n').count());
+                let _ = write!(TextWriter(out, alloc), "{}:{}", f.shown, 1 + f.text[..start].matches('\n').count());
             }
             None => {
-                let _ = write!(out, "(file {file} of crate {})", c.name);
+                let _ = write!(TextWriter(out, alloc), "(file {file} of crate {})", c.name);
             }
         },
         At::Expansion(call) => match c.tables.calls.get(&call) {
             Some(cs) => {
-                let _ = write!(out, "the expansion of `{}` at ", cs.name);
+                let _ = write!(TextWriter(&mut *out, alloc), "the expansion of `{}` at ", cs.name);
                 loc_line(c, cs.loc, out);
             }
             None => {
-                let _ = write!(out, "the expansion of call {call:x}");
+                let _ = write!(TextWriter(out, alloc), "the expansion of call {call:x}");
             }
         },
     }
 }
 
 /// What a macro path written in `module` resolves to, or where it stops.
-fn resolved_macro<'n>(names: &'n Names<'n>, module: LibKey, written: &str, out: &mut AString<'_>, alloc: Alloc<'_>) {
+fn resolved_macro<'n>(names: &'n Names<'n>, module: LibKey, written: &str, out: &mut String) using alloc: Alloc<'_> {
     let (kind, rest) = match written.strip_prefix("::") {
         Some(rest) => (PathKind::Abs, rest),
         None => match written.strip_prefix("crate::") {
@@ -697,24 +763,24 @@ fn resolved_macro<'n>(names: &'n Names<'n>, module: LibKey, written: &str, out: 
             None => (PathKind::Plain, written),
         },
     };
-    let segments = plain_segments(rest, alloc);
+    let segments = segment_scratch(rest);
     let got = blaze_scope::names::path(names, module, Namespace::Macros, blaze_scope::names::Written { kind, segments: segments.as_slice() }, alloc);
     match got {
         Ok(r) if r.consumed == segments.len() => {
-            let _ = write!(out, "resolves to {:?}", r.def);
+            let _ = write!(TextWriter(out, alloc), "resolves to {:?}", r.def);
         }
         Ok(r) => {
-            let _ = write!(out, "resolves {} of {} segments, to {:?}", r.consumed, segments.len(), r.def);
+            let _ = write!(TextWriter(out, alloc), "resolves {} of {} segments, to {:?}", r.consumed, segments.len(), r.def);
         }
         Err(e) => {
-            let _ = write!(out, "does not resolve: {e}");
+            let _ = write!(TextWriter(out, alloc), "does not resolve: {e}");
         }
     }
 }
 
 /// `a::b` with its kind's prefix.
-fn path_text<'a>(kind: PathKind, segments: &[&str], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
+fn path_text<'a>(kind: PathKind, segments: &[&str]) -> Covariant<'a, String> using alloc: Alloc<'a> {
+    let mut out = Covariant::new(String::new(), alloc);
     match kind {
         PathKind::Plain => {}
         PathKind::Crate => out.push_str("crate::"),
@@ -726,7 +792,7 @@ fn path_text<'a>(kind: PathKind, segments: &[&str], alloc: Alloc<'a>) -> AString
         }
         PathKind::Abs => out.push_str("::"),
         _ => {
-            let _ = write!(out, "{kind:?}::");
+            let _ = write!(TextWriter(&mut out, alloc), "{kind:?}::");
         }
     }
     for (i, s) in segments.iter().enumerate() {
@@ -739,11 +805,8 @@ fn path_text<'a>(kind: PathKind, segments: &[&str], alloc: Alloc<'a>) -> AString
 }
 
 /// The crate's expansion notes by call key, sorted.
-fn expand_notes<'c, 'a>(c: &'c CrateNames<'_>, alloc: Alloc<'a>) -> AVec<'a, (LibKey, &'c ExpandNote<'c>)>
-where
-    'c: 'a,
-{
-    let mut out: AVec<'a, (LibKey, &'c ExpandNote<'c>)> = AVec::with_capacity_in(16, alloc);
+fn expand_notes<'c, 'a>(c: &'c CrateNames<'_>) -> Covariant<'a, Vec<(LibKey, &'c ExpandNote<'c>)>> using alloc: Alloc<'a> {
+    let mut out = Covariant::new(Vec::with_capacity(16), alloc);
     for n in c.notes.iter() {
         if let NamesNote::Expand { call, note, .. } = n {
             out.push((*call, note));
@@ -761,36 +824,32 @@ fn notes_of<'l, 'c>(notes: &'l [(LibKey, &'c ExpandNote<'c>)], call: LibKey) -> 
 
 /// The library key each token (`ItemKey(..)`, a key's `Debug`, library or checker) names, by
 /// reading every item and module of every crate once; a token two keys show as is listed twice.
-fn keys_by_shown<'t, 'a>(names: &Names<'_>, tokens: &[&'t str], alloc: Alloc<'a>) -> AVec<'a, (&'t str, LibKey)> {
-    let mut out: AVec<'a, (&'t str, LibKey)> = AVec::with_capacity_in(tokens.len(), alloc);
+fn keys_by_shown<'t, 'a>(names: &Names<'_>, tokens: &[&'t str]) -> Covariant<'a, Vec<(&'t str, LibKey)>> using alloc: Alloc<'a> {
+    let mut out = Covariant::new(Vec::with_capacity(tokens.len()), alloc);
     if tokens.is_empty() {
         return out;
     }
-    let mut shown = AString::new_in(alloc);
-    let mut check = |key: LibKey, out: &mut AVec<'a, (&'t str, LibKey)>| {
-        for form in 0..2 {
-            shown.truncate(0);
-            let ok = match form {
-                0 => write!(shown, "{key:?}"),
-                _ => write!(shown, "{:?}", checker_of(key)),
-            };
-            if ok.is_ok()
-                && let Some(t) = tokens.iter().find(|t| **t == shown.as_str())
-            {
-                out.push((*t, key));
-            }
-        }
-    };
+    let mut shown = Covariant::new(String::new(), alloc);
     for krate in 0..names.crates().len() {
-        for (key, _, _) in names.items(krate) {
-            check(key, &mut out);
-        }
-        for m in names.modules(krate) {
-            check(m.key, &mut out);
+        let items = names.items(krate).map(|(key, _, _)| key);
+        let modules = names.modules(krate).map(|m| m.key);
+        for key in items.chain(modules) {
+            for form in 0..2 {
+                shown.clear();
+                let ok = match form {
+                    0 => write!(TextWriter(&mut shown, alloc), "{key:?}"),
+                    _ => write!(TextWriter(&mut shown, alloc), "{:?}", checker_of(key)),
+                };
+                if ok.is_ok()
+                    && let Some(t) = tokens.iter().find(|t| **t == shown.as_str())
+                {
+                    out.push((*t, key));
+                }
+            }
         }
     }
     out.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
-    out.dedup();
+    dedup_sorted(&mut out);
     out
 }
 
@@ -840,8 +899,8 @@ mod tests {
         assert_eq!(block.lines().len(), MOST_LINES);
         assert_eq!(block.more(), 3);
         assert_eq!(block.lines()[0].as_str(), "link 0 second half");
-        let mut out = AString::new_in(alloc);
-        block.write_to(&mut out, "    ").expect("a string takes every line");
+        let mut out = Covariant::new(String::new(), alloc);
+        block.write_to(&mut TextWriter(&mut out, alloc), "    ").expect("a string takes every line");
         assert!(out.as_str().starts_with("    WHY\n      link 0 second half\n"));
         assert!(out.as_str().ends_with("      ... 3 more\n"));
         let long: AString<'_> = flat_cut(&"x".repeat(MOST_CHARS + 10), MOST_CHARS, alloc);

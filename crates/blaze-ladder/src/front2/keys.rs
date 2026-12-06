@@ -7,11 +7,13 @@
 //! checker identity comes from its container, kind and name ([`Keys::member`]).
 //! Its source identity is its member-row key ([`Keys::source_member`]).
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
+
+use crate::guarded::Covariant;
 
 /// What a member of a trait or impl is: what its key is made from beside its name. Ordered (in
 /// the order written) so a body that names one sorts (`project::BodyRef`).
@@ -66,7 +68,7 @@ pub struct Keys {
     /// The kind of each item declared in a body ([`Keys::local`]): the names library keys no
     /// such item and holds no outline entry for it, so what it is is told here, beside its
     /// origin, and never guessed from a missing entry.
-    locals: HashMap<ItemKey, super::locals::LocalKind, Alloc<'static>>,
+    locals: Covariant<'static, Map<ItemKey, super::locals::LocalKind>>,
 }
 
 /// The checker key of a library key: its first 16 bytes.
@@ -89,7 +91,7 @@ impl Keys {
 
     /// Creates a key map whose backing tables live in `alloc` (e.g. a body's resettable scratch).
     pub fn new_in(alloc: Alloc<'static>) -> Keys {
-        Keys { origins: super::rows::Rows::new_in(alloc), locals: HashMap::new_in(alloc) }
+        Keys { origins: super::rows::Rows::new_in(alloc), locals: Covariant::new(Map::new(), alloc) }
     }
 
     /// Resets all filed keys to empty while retaining bounded backing allocations for reuse.
@@ -97,14 +99,16 @@ impl Keys {
         self.origins.clear();
         self.locals.clear();
         if self.locals.capacity() > 256 {
-            self.locals.shrink_to(64);
+            with alloc = self.locals.get().1 {
+                self.locals.shrink_to(64);
+            }
         }
     }
 
     /// Rebinds the per-body `locals` map to `work` (the body's resettable scratch frame) before
     /// checking a body over a stretch-reused [`Keys`].
     pub(super) fn begin_body_reuse(&mut self, work: Alloc<'static>) {
-        self.locals = HashMap::new_in(work);
+        self.locals = Covariant::new(Map::new(), work);
     }
 
     /// Removes every body-local key filed during the body check from `origins` and swaps `locals`
@@ -114,7 +118,7 @@ impl Keys {
         for &ck in self.locals.keys() {
             self.origins.remove(&ck);
         }
-        self.locals = HashMap::new_in(heads_alloc);
+        self.locals = Covariant::new(Map::new(), heads_alloc);
     }
 
     /// Every body-local checker key filed by [`Keys::local`] during the current body check.
@@ -156,14 +160,16 @@ impl Keys {
     /// key is never filed with two kinds.
     pub fn local(&mut self, key: LibKey, kind: super::locals::LocalKind) -> Result<ItemKey, KeyClash> {
         let k = self.item(key)?;
-        self.locals.insert(k, kind);
+        with alloc = self.locals.get().1 {
+            self.locals.insert(k, kind);
+        }
         Ok(k)
     }
 
     /// The kind of the body-local item `key` if [`Keys::local`] filed it; `None` for every
     /// other key.
     pub fn local_kind(&self, key: ItemKey) -> Option<super::locals::LocalKind> {
-        self.locals.get(&key).copied()
+        (*self.locals).get(&key).copied()
     }
 }
 

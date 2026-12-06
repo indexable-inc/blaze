@@ -56,7 +56,7 @@ use std::vec::Vec;
 use blaze_file_items::nested::{NestedEnd, NestedKind, scan};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_lower::{AttrMeta, head};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc, cap::Vec as CapVec};
 use blaze_surface::{Edition, Item, ItemDetail, ItemKind, Range};
 use blaze_typeck::ItemKey;
 
@@ -67,6 +67,7 @@ use super::locals::LocalKind;
 use super::program::Front2Refusal;
 use super::source::NamesSource;
 use crate::front_words::HOSTED_START;
+use crate::guarded::Covariant;
 
 /// The `n`th hex digit of `k`, most significant first.
 fn hex_digit(k: u128, n: usize) -> u8 {
@@ -337,13 +338,13 @@ fn walk_in<'a, 'c>(
 
 impl<'a> Walk<'a> {
     /// The indices of the enclosers from the top to `within`, outermost first.
-    fn line(&self, within: u32, alloc: Alloc<'a>) -> Result<AVec<'a, u32>, NestedRefusal<'a>> {
-        let mut line: AVec<'a, u32> = AVec::new_in(alloc);
+    fn line(&self, within: u32, alloc: Alloc<'a>) -> Result<Covariant<'a, CapVec<u32>>, NestedRefusal<'a>> {
+        let mut line = Covariant::new(CapVec::new(), alloc);
         let mut at = Some(within);
         // A chain is at most as long as the list.
         for _ in 0..self.bodies.len() {
             let Some(here) = at else { break };
-            line.try_push(here).map_err(|_| NestedRefusal::Alloc)?;
+            with alloc = alloc { line.try_push(here) }.map_err(|_| NestedRefusal::Alloc)?;
             at = self.bodies.get(here as usize).and_then(|b| b.parent);
         }
         line.reverse();
@@ -478,16 +479,16 @@ impl<'a, 'c> Walker<'a, 'c> {
         };
         // Row order: by block (the order the blocks' `{` is written: the lowering's scopes),
         // then by text.
-        let mut order: AVec<'a, u32> = AVec::new_in(alloc);
+        let mut order = Covariant::new(CapVec::<u32>::new(), alloc);
         for i in 0..nested.items.len() {
-            order.try_push(i as u32).map_err(|_| NestedRefusal::Alloc)?;
+            with alloc = alloc { order.try_push(i as u32) }.map_err(|_| NestedRefusal::Alloc)?;
         }
         order.sort_unstable_by_key(|&i| {
             let it = nested.items[i as usize];
             (it.block, it.range.start)
         });
         // The live fn, static and const rows so far: (kind, name).
-        let mut rows: AVec<'a, (LocalKind, &'a str)> = AVec::new_in(alloc);
+        let mut rows = Covariant::new(CapVec::<(LocalKind, &'a str)>::new(), alloc);
         for &i in order.iter() {
             let item = nested.items[i as usize];
             let Some(item_text) = cut(b.text, item.range) else { return Err(self.refuse(at, "", Bad::Attr("a block item outside its body"))) };
@@ -509,7 +510,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                         Err(bad) => return Err(self.refuse(at, name, bad)),
                     };
                     let ordinal = rows.iter().filter(|r| r.0 == kind && r.1 == name).count() as u32;
-                    rows.try_push((kind, name)).map_err(|_| NestedRefusal::Alloc)?;
+                    with alloc = alloc { rows.try_push((kind, name)) }.map_err(|_| NestedRefusal::Alloc)?;
                     // A fn, static or const of a block the names library writes as a module is
                     // that module's item too, so its export is found there by the module-level
                     // rule and `walk` passes it over (one export never found twice). Its
@@ -577,7 +578,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                             ForeignKind::Static => LocalKind::Static,
                         };
                         let ordinal = u32::try_from(rows.iter().filter(|r| r.0 == kind && r.1 == d.name).count()).map_err(|_| NestedRefusal::Alloc)?;
-                        rows.try_push((kind, d.name)).map_err(|_| NestedRefusal::Alloc)?;
+                        with alloc = alloc { rows.try_push((kind, d.name)) }.map_err(|_| NestedRefusal::Alloc)?;
                         if self.every {
                             let key = match parent {
                                 Ok(_) if after_call => Err(Unkeyed::AfterCall),

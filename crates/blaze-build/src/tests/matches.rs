@@ -4,6 +4,11 @@
 
 use super::*;
 
+const PACKET: ItemKey = ItemKey(43);
+const WRAPPER: ItemKey = ItemKey(41);
+const OUTER: ItemKey = ItemKey(42);
+const UNWRAP_PAIR: ItemKey = ItemKey(7);
+
 /// A binding with no annotation: the default binding mode applies.
 fn plain(b: &mut BodyBuf, name: &str) -> PatId {
     b.pat(Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of(name), sub: None, ty: None })
@@ -11,7 +16,9 @@ fn plain(b: &mut BodyBuf, name: &str) -> PatId {
 
 fn char_pat(b: &mut BodyBuf, c: char) -> PatId {
     let p = b.pat(Pat::Lit(Lit::Char));
-    b.pat_lits.push((p, u128::from(u32::from(c))));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.pat_lits.0.push((p, u128::from(u32::from(c))));
+    }
     p
 }
 
@@ -40,9 +47,11 @@ fn deref(b: &mut BodyBuf, p: PatId) -> ExprId {
 }
 
 fn arms(b: &mut BodyBuf, list: &[(PatId, Option<ExprId>, ExprId)]) -> List {
-    let start = b.arms.len() as u32;
+    let start = b.arms.0.len() as u32;
     for &(pat, guard, body) in list {
-        b.arms.push(Arm { pat, guard, body });
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat, guard, body });
+        }
     }
     List { start, len: list.len() as u32 }
 }
@@ -94,7 +103,9 @@ fn tuples_refs_chars_ranges_slices_and_ors_match_in_order() {
     let t = b.bind("t");
     let three = b.int(3, Some(IntSuffix::Uint(UintTy::U32)));
     let q = b.e(Expr::Lit(Lit::Char));
-    b.lits.push((q, u128::from(u32::from('q'))));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.lits.0.push((q, u128::from(u32::from('q'))));
+    }
     let t_init = b.tuple(&[three, q]);
     stmts.push(Stmt::Let { pat: t, ty: None, init: Some(t_init), else_: None });
     let (lo, hi) = (b.pat_int(0), b.pat_int(2));
@@ -208,26 +219,34 @@ fn tuples_refs_chars_ranges_slices_and_ors_match_in_order() {
 
 fn f64_expr(b: &mut BodyBuf, x: f64) -> ExprId {
     let e = b.e(Expr::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F64))));
-    b.lits.push((e, u128::from(x.to_bits())));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.lits.0.push((e, u128::from(x.to_bits())));
+    }
     e
 }
 
 /// A float literal pattern of `bits` (tests.rs `float_pat` reads `pat_lits`).
 fn f64_pat(b: &mut BodyBuf, bits: u64) -> PatId {
     let p = b.pat(Pat::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F64))));
-    b.pat_lits.push((p, u128::from(bits)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.pat_lits.0.push((p, u128::from(bits)));
+    }
     p
 }
 
 fn str_pat(b: &mut BodyBuf, text: &'static str) -> PatId {
     let p = b.pat(Pat::Lit(Lit::Str));
-    b.pat_strs.push((p, text));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.pat_strs.0.push((p, text));
+    }
     p
 }
 
 fn str_expr(b: &mut BodyBuf, text: &'static str) -> ExprId {
     let e = b.e(Expr::Lit(Lit::Str));
-    b.strs.push((e, text));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.strs.0.push((e, text));
+    }
     e
 }
 
@@ -451,7 +470,9 @@ fn a_match_by_tests_moves_a_part_out_and_drops_the_rest_once() {
         {
             let mut gb = BodyBuf::new();
             let p = gb.bind("to_drop");
-            gb.params.push(p);
+            with alloc = blaze_own::testing::heap().alloc() {
+                gb.params.0.push(p);
+            }
             let groot = gb.block(&[], None);
             let view = gb.view(DROP_IN_PLACE, groot);
             let mut cx = InferCtx::new_in(Alloc::global());
@@ -509,20 +530,23 @@ fn a_match_by_tests_moves_a_part_out_and_drops_the_rest_once() {
 /// Expected: `5_311_913` and zero `Op::Load` of `Ty::PTR` in `unwrap_pair`.
 #[test]
 fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
-    const WRAPPER: ItemKey = ItemKey(41);
-    const OUTER: ItemKey = ItemKey(42);
-    const UNWRAP_PAIR: ItemKey = ItemKey(7);
 
     let mut w = TestWorld::new();
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let u8_w = w.ty(U8);
     w.strukt(41, "Wrapper", &[("inner", PNode::Slice(u8_w))]);
-    w.reprs.push((WRAPPER, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((WRAPPER, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    }
     w.strukt(42, "Outer", &[("inner", PNode::Adt(WRAPPER, List::EMPTY))]);
-    w.reprs.push((OUTER, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((OUTER, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    }
     let ref_wrapper_w = w.ref_(Mutbl::Not, PNode::Adt(WRAPPER, List::EMPTY));
     let ref_slice_w = w.ref_(Mutbl::Not, PNode::Slice(u8_w));
     let pair_slice_w = w.tuple(&[ref_slice_w, ref_slice_w]);
@@ -532,19 +556,25 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let mut ub = BodyBuf::new();
     let pa = ub.bind("a");
     let pb = ub.bind("b");
-    ub.params.push(pa);
-    ub.params.push(pb);
+    with alloc = blaze_own::testing::heap().alloc() {
+        ub.params.0.push(pa);
+        ub.params.0.push(pb);
+    }
     let a_e = ub.local(pa);
     let b_e = ub.local(pb);
     let scr = ub.tuple(&[a_e, b_e]);
     let x_pat = plain(&mut ub, "x");
-    let f0 = ub.field_pats.len() as u32;
-    ub.field_pats.push(FieldPat { name: Name::of("inner"), pat: x_pat });
+    let f0 = ub.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        ub.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: x_pat });
+    }
     let wp0 = ub.path("Wrapper");
     let wpat0 = ub.pat(Pat::Struct { path: wp0, fields: List { start: f0, len: 1 }, rest: false });
     let y_pat = plain(&mut ub, "y");
-    let f1 = ub.field_pats.len() as u32;
-    ub.field_pats.push(FieldPat { name: Name::of("inner"), pat: y_pat });
+    let f1 = ub.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        ub.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: y_pat });
+    }
     let wp1 = ub.path("Wrapper");
     let wpat1 = ub.pat(Pat::Struct { path: wp1, fields: List { start: f1, len: 1 }, rest: false });
     let arm_pat = tuple_pat(&mut ub, &[wpat0, wpat1]);
@@ -623,13 +653,17 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let sa_e2 = b.local(sa);
     let oa_init = b.call("transmute", &[sa_e2]);
     let inner_pat = plain(&mut b, "inner");
-    let fo = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("inner"), pat: inner_pat });
+    let fo = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: inner_pat });
+    }
     let op = b.path("Outer");
     let opat = b.pat(Pat::Struct { path: op, fields: List { start: fo, len: 1 }, rest: false });
     let s_pat = plain(&mut b, "s");
-    let fw = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("inner"), pat: s_pat });
+    let fw = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: s_pat });
+    }
     let wp = b.path("Wrapper");
     let wpat = b.pat(Pat::Struct { path: wp, fields: List { start: fw, len: 1 }, rest: false });
     let s_e = b.local(s_pat);
@@ -707,16 +741,19 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
 /// Expected: `424_254_234_424_425`.
 #[test]
 fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
-    const PACKET: ItemKey = ItemKey(43);
 
     let mut w = TestWorld::new();
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let u8_w = w.ty(U8);
     w.strukt(43, "Packet", &[("tag", U32), ("tail", PNode::Slice(u8_w))]);
-    w.reprs.push((PACKET, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((PACKET, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    }
 
     let mut b = BodyBuf::new();
     let u8_ty = b.types.intern(U8).expect("a type interns");
@@ -754,9 +791,11 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     // 1. match p { Packet { tag, tail } => { let t: (*const u8, usize) = transmute(tail); *tag as usize * 1000 + t.1 * 100 + tail[0] as usize * 10 + tail[3] as usize } }
     let tag1 = plain(&mut b, "tag");
     let tail1 = plain(&mut b, "tail");
-    let f1 = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("tag"), pat: tag1 });
-    b.field_pats.push(FieldPat { name: Name::of("tail"), pat: tail1 });
+    let f1 = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: tag1 });
+        b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: tail1 });
+    }
     let pp1 = b.path("Packet");
     let pat1 = b.pat(Pat::Struct { path: pp1, fields: List { start: f1, len: 2 }, rest: false });
     let t_loc = b.bind("t");
@@ -797,9 +836,11 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
         sub: None,
         ty: None,
     });
-    let f2 = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("tag"), pat: tag2 });
-    b.field_pats.push(FieldPat { name: Name::of("tail"), pat: tail2 });
+    let f2 = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: tag2 });
+        b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: tail2 });
+    }
     let pp2 = b.path("Packet");
     let pat2 = b.pat(Pat::Struct { path: pp2, fields: List { start: f2, len: 2 }, rest: false });
     let tag2_e = b.local(tag2);
@@ -826,9 +867,11 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     // 3. let Packet { tag: ltag, tail: ltail } = p;
     let ltag = plain(&mut b, "ltag");
     let ltail = plain(&mut b, "ltail");
-    let f3 = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("tag"), pat: ltag });
-    b.field_pats.push(FieldPat { name: Name::of("tail"), pat: ltail });
+    let f3 = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: ltag });
+        b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: ltail });
+    }
     let pp3 = b.path("Packet");
     let pat3 = b.pat(Pat::Struct { path: pp3, fields: List { start: f3, len: 2 }, rest: false });
     let p_e3 = b.local(p);

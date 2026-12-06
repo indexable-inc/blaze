@@ -43,7 +43,6 @@ use core::ops::Range;
 
 use blaze_lir::func::{BlockKind, SigId, SlotId};
 use blaze_lir::{Block, Flags, Ty, Value};
-use blaze_own::Vec;
 use blaze_typeck::{PTy, PatId};
 
 use super::unwind_ladder::DropStep;
@@ -206,33 +205,33 @@ struct ReservedChain {
 }
 
 /// Deterministic, bounded, allocator-explicit suffix-DAG cache for cleanup block sharing.
-pub(super) struct CleanupShare<A: Allocator + Copy> {
-    alloc: A,
+pub(super) struct CleanupShare<'x> {
+    alloc: blaze_own::Alloc<'x>,
     /// Open-addressed hash table mapping `StepKey` -> index in `entries` (or `EMPTY_SLOT`).
-    slots: Vec<u32, A>,
+    slots: crate::guarded::Guarded<'x, blaze_own::cap::Vec<u32>>,
     /// Stored cache entries, bounded by [`MAX_SHARED_PADS`].
-    entries: Vec<CacheEntry, A>,
+    entries: crate::guarded::Guarded<'x, blaze_own::cap::Vec<CacheEntry>>,
     /// Shared `BlockKind::Cold` empty-suffix entry block (`param(Ty::PTR)` -> `resume`).
     resume_entry: Option<Block>,
     /// Shared `BlockKind::Cleanup` empty-suffix landing pad (`param(Ty::PTR)` -> `resume`).
     resume_landing: Option<Block>,
     /// Newly reserved blocks awaiting materialization once the current block is terminated.
-    pending: Vec<PendingBlock, A>,
+    pending: crate::guarded::Guarded<'x, blaze_own::cap::Vec<PendingBlock>>,
     hits: u32,
     misses: u32,
     capped: u32,
 }
 
-impl<A: Allocator + Copy> CleanupShare<A> {
+impl<'x> CleanupShare<'x> {
     /// Creates an empty cleanup-sharing cache in `alloc` (zero upfront table allocation).
-    pub(super) fn new_in(alloc: A) -> Self {
+    pub(super) fn new_in(alloc: blaze_own::Alloc<'x>) -> Self {
         CleanupShare {
             alloc,
-            slots: Vec::new_in(alloc),
-            entries: Vec::new_in(alloc),
+            slots: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            entries: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             resume_entry: None,
             resume_landing: None,
-            pending: Vec::new_in(alloc),
+            pending: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             hits: 0,
             misses: 0,
             capped: 0,
@@ -242,18 +241,18 @@ impl<A: Allocator + Copy> CleanupShare<A> {
     /// Number of cached suffix-DAG step nodes currently stored (at most [`MAX_SHARED_PADS`]).
     #[inline]
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.0.len()
     }
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.0.is_empty()
     }
 
     /// Whether the cache has reached [`MAX_SHARED_PADS`].
     #[inline]
     pub(super) fn is_full(&self) -> bool {
-        self.entries.len() >= MAX_SHARED_PADS
+        self.entries.0.len() >= MAX_SHARED_PADS
     }
 
     #[inline]
@@ -275,12 +274,12 @@ impl<A: Allocator + Copy> CleanupShare<A> {
     /// Whether newly reserved blocks are still awaiting [`Walk::flush_shared_cleanups`].
     #[inline]
     pub(super) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.0.is_empty()
     }
 
     /// Looks up `key` without updating hit/miss telemetry.
     pub(super) fn lookup_readonly(&self, key: StepKey) -> Option<CacheHit> {
-        let len = self.slots.len();
+        let len = self.slots.0.len();
         if len == 0 {
             return None;
         }
@@ -288,12 +287,12 @@ impl<A: Allocator + Copy> CleanupShare<A> {
         let mask = len - 1;
         let mut pos = (hash as usize) & mask;
         for _ in 0..len {
-            let slot = self.slots[pos];
+            let slot = self.slots.0[pos];
             if slot == EMPTY_SLOT {
                 return None;
             }
             let index = slot as usize;
-            let entry = &self.entries[index];
+            let entry = &self.entries.0[index];
             if entry.hash == hash && entry.key == key {
                 return Some(CacheHit { index, pad: entry.pad });
             }
@@ -319,13 +318,13 @@ impl<A: Allocator + Copy> CleanupShare<A> {
     /// Returns the stored [`SharedPad`] at cache index `idx`.
     #[inline]
     pub(super) fn get(&self, idx: usize) -> Option<SharedPad> {
-        self.entries.get(idx).map(|e| e.pad)
+        self.entries.0.get(idx).map(|e| e.pad)
     }
 
     /// Attaches a lazily created `BlockKind::Cleanup` landing pad to cached node `idx`.
     #[inline]
     pub(super) fn set_landing(&mut self, idx: usize, landing: Block) -> bool {
-        if let Some(entry) = self.entries.get_mut(idx) {
+        if let Some(entry) = self.entries.0.get_mut(idx) {
             entry.pad.landing = Some(landing);
             true
         } else {
@@ -339,43 +338,45 @@ impl<A: Allocator + Copy> CleanupShare<A> {
     /// If the cache is already at [`MAX_SHARED_PADS`], increments `capped` and returns `None`.
     pub(super) fn insert(&mut self, key: StepKey, pad: SharedPad) -> Option<usize> {
         if let Some(hit) = self.lookup_readonly(key) {
-            self.entries[hit.index].pad = pad;
+            self.entries.0[hit.index].pad = pad;
             return Some(hit.index);
         }
-        if self.entries.len() >= MAX_SHARED_PADS {
+        if self.entries.0.len() >= MAX_SHARED_PADS {
             self.capped = self.capped.saturating_add(1);
             return None;
         }
-        if self.slots.is_empty() {
+        if self.slots.0.is_empty() {
             self.grow_slots(INITIAL_SLOTS);
-        } else if (self.entries.len() + 1) * 2 > self.slots.len() {
-            self.grow_slots(self.slots.len() * 2);
+        } else if (self.entries.0.len() + 1) * 2 > self.slots.0.len() {
+            self.grow_slots(self.slots.0.len() * 2);
         }
         let hash = step_key_hash(key);
-        let idx = self.entries.len();
-        self.entries.push(CacheEntry { hash, key, pad });
+        let idx = self.entries.0.len();
+        with alloc = self.alloc {
+            self.entries.0.push(CacheEntry { hash, key, pad });
+        }
         self.place_slot(hash, idx as u32);
         Some(idx)
     }
 
     fn grow_slots(&mut self, new_len: usize) {
-        let mut next = Vec::with_capacity_in(new_len, self.alloc);
-        next.resize(new_len, EMPTY_SLOT);
-        self.slots = next;
-        for i in 0..self.entries.len() {
-            let hash = self.entries[i].hash;
+        self.slots = with alloc = self.alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::from_elem(EMPTY_SLOT, new_len), self.alloc)
+        };
+        for i in 0..self.entries.0.len() {
+            let hash = self.entries.0[i].hash;
             self.place_slot(hash, i as u32);
         }
     }
 
     fn place_slot(&mut self, hash: u64, entry_idx: u32) {
-        let len = self.slots.len();
+        let len = self.slots.0.len();
         debug_assert!(len.is_power_of_two());
         let mask = len - 1;
         let mut pos = (hash as usize) & mask;
         for _ in 0..len {
-            if self.slots[pos] == EMPTY_SLOT {
-                self.slots[pos] = entry_idx;
+            if self.slots.0[pos] == EMPTY_SLOT {
+                self.slots.0[pos] = entry_idx;
                 return;
             }
             pos = (pos + 1) & mask;
@@ -525,7 +526,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Allocates a `BlockKind::Cold` cleanup entry block, noted as not yet reached.
     fn create_cold_block(&mut self) -> Block {
         let block = self.b.create_block(BlockKind::Cold);
-        self.reached.push(false);
+        with alloc = self.cap_alloc {
+            self.reached.0.push(false);
+        }
         block
     }
 
@@ -572,7 +575,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             Held::Temp { at, l, flag } => {
                 let ty = self
-                    .layouts
+                    .layouts.0
                     .get(l as usize)
                     .ok_or(malformed("a temporary drop's layout past `layouts`"))?
                     .ty;
@@ -583,7 +586,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             Held::Rest { at, l, variant, moved } => {
                 let ty = self
-                    .layouts
+                    .layouts.0
                     .get(l as usize)
                     .ok_or(malformed("a rest drop's layout past `layouts`"))?
                     .ty;
@@ -613,7 +616,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return block;
         }
         let block = self.create_cold_block();
-        self.cleanup_share.pending.push(PendingBlock::Resume { block });
+        with alloc = self.cap_alloc {
+            self.cleanup_share.pending.0.push(PendingBlock::Resume { block });
+        }
         if self.can_share_cleanup() {
             self.cleanup_share.resume_entry = Some(block);
         }
@@ -628,7 +633,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return block;
         }
         let block = self.landing_block(BlockKind::Cleanup);
-        self.cleanup_share.pending.push(PendingBlock::Resume { block });
+        with alloc = self.cap_alloc {
+            self.cleanup_share.pending.0.push(PendingBlock::Resume { block });
+        }
         if self.can_share_cleanup() {
             self.cleanup_share.resume_landing = Some(block);
         }
@@ -646,21 +653,25 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     return Ok(ReservedChain { entry: Some(hit.pad.entry), cache_idx: Some(hit.index) });
                 }
                 let entry = self.create_cold_block();
-                self.cleanup_share.pending.push(PendingBlock::Step {
-                    block: entry,
-                    held: h,
-                    next: chain.entry,
-                });
+                with alloc = self.cap_alloc {
+                    self.cleanup_share.pending.0.push(PendingBlock::Step {
+                        block: entry,
+                        held: h,
+                        next: chain.entry,
+                    });
+                }
                 let cache_idx = self.cleanup_share.insert(step_key, SharedPad { entry, landing: None });
                 Ok(ReservedChain { entry: Some(entry), cache_idx })
             }
             HeldClass::Shareable(_) | HeldClass::Unshareable => {
                 let entry = self.create_cold_block();
-                self.cleanup_share.pending.push(PendingBlock::Step {
-                    block: entry,
-                    held: h,
-                    next: chain.entry,
-                });
+                with alloc = self.cap_alloc {
+                    self.cleanup_share.pending.0.push(PendingBlock::Step {
+                        block: entry,
+                        held: h,
+                        next: chain.entry,
+                    });
+                }
                 Ok(ReservedChain { entry: Some(entry), cache_idx: None })
             }
         }
@@ -670,25 +681,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// bridge block when waiting owned operands exist on `self.vals`, and any `DropStep::Held`
     /// entries in `self.owed[owed_held]`, in bottom-to-top (outermost-to-innermost) order.
     fn reserve_chain(&mut self, below: usize, drop_waiting: bool, owed_held: Range<usize>) -> Result<ReservedChain, BuildError> {
-        if below > self.scope_pats.len() {
+        if below > self.scope_pats.0.len() {
             return Err(malformed("a shared cleanup chain past the open drop scopes"));
         }
         let mut chain = ReservedChain { entry: None, cache_idx: None };
         for i in 0..below {
-            let h = self.scope_pats[i];
+            let h = self.scope_pats.0[i];
             chain = self.reserve_step(chain, h, true)?;
         }
         if drop_waiting {
             let waiting = self.create_cold_block();
-            self.cleanup_share.pending.push(PendingBlock::Waiting {
-                block: waiting,
-                next: chain.entry,
-            });
+            with alloc = self.cap_alloc {
+                self.cleanup_share.pending.0.push(PendingBlock::Waiting {
+                    block: waiting,
+                    next: chain.entry,
+                });
+            }
             chain = ReservedChain { entry: Some(waiting), cache_idx: None };
         }
         let allow_held_cache = !drop_waiting;
         for i in owed_held {
-            let DropStep::Held(h) = self.owed[i] else {
+            let DropStep::Held(h) = self.owed.0[i] else {
                 return Err(malformed("a non-Held step passed to reserve_chain (a build bug)"));
             };
             chain = self.reserve_step(chain, h, allow_held_cache)?;
@@ -710,11 +723,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             let landing = self.landing_block(BlockKind::Cleanup);
             self.cleanup_share.set_landing(idx, landing);
-            self.cleanup_share.pending.push(PendingBlock::Landing { block: landing, target: entry });
+            with alloc = self.cap_alloc {
+                self.cleanup_share.pending.0.push(PendingBlock::Landing { block: landing, target: entry });
+            }
             return landing;
         }
         let landing = self.landing_block(BlockKind::Cleanup);
-        self.cleanup_share.pending.push(PendingBlock::Landing { block: landing, target: entry });
+        with alloc = self.cap_alloc {
+            self.cleanup_share.pending.0.push(PendingBlock::Landing { block: landing, target: entry });
+        }
         landing
     }
 
@@ -742,11 +759,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Requires the builder's current block to have its terminator (or no block begun yet).
     /// Restores `self.cleanup` and `self.live` and clears the pending queue even on error.
     pub(super) fn flush_shared_cleanups(&mut self) -> Result<(), BuildError> {
-        if self.cleanup_share.pending.is_empty() {
+        if self.cleanup_share.pending.0.is_empty() {
             return Ok(());
         }
         if self.b.current().is_some() && !self.b.is_ended() {
-            self.cleanup_share.pending.clear();
+            self.cleanup_share.pending.0.clear();
             return Err(malformed(
                 "flush_shared_cleanups called while the current block has no terminator (a build bug)",
             ));
@@ -754,17 +771,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let saved_cleanup = self.cleanup;
         let saved_live = self.live;
         self.cleanup = true;
-        let total = self.cleanup_share.pending.len();
+        let total = self.cleanup_share.pending.0.len();
         let mut result = Ok(());
         for i in 0..total {
-            let item = self.cleanup_share.pending[i];
+            let item = self.cleanup_share.pending.0[i];
             let block = match item {
                 PendingBlock::Resume { block }
                 | PendingBlock::Landing { block, .. }
                 | PendingBlock::Step { block, .. }
                 | PendingBlock::Waiting { block, .. } => block,
             };
-            if let Some(slot) = self.reached.get_mut(block.index()) {
+            if let Some(slot) = self.reached.0.get_mut(block.index()) {
                 *slot = true;
             }
             self.begin(block);
@@ -798,7 +815,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
             }
         }
-        self.cleanup_share.pending.clear();
+        self.cleanup_share.pending.0.clear();
         self.cleanup = saved_cleanup;
         self.live = saved_live;
         result
@@ -875,12 +892,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `0..below` suffix whenever waiting owned operands exist on `self.vals`, avoiding $O(D^2)$
     /// inline drops) followed by zero or more `DropStep::Held` steps.
     fn scan_owed_suffix(&self) -> Result<Option<OwedSuffix>, BuildError> {
-        if !self.can_share_cleanup() || self.owed.is_empty() {
+        if !self.can_share_cleanup() || self.owed.0.is_empty() {
             return Ok(None);
         }
-        let (frame_below, drop_waiting, held_start) = match self.owed[0] {
+        let (frame_below, drop_waiting, held_start) = match self.owed.0[0] {
             DropStep::Frame { below } => {
-                if below > self.scope_pats.len() {
+                if below > self.scope_pats.0.len() {
                     return Err(malformed("a frame's owed drops past the open drop scopes"));
                 }
                 (below, self.waiting_owned()?, 1usize)
@@ -889,7 +906,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             _ => return Ok(None),
         };
         let mut consumed = held_start;
-        while consumed < self.owed.len() && matches!(self.owed[consumed], DropStep::Held(_)) {
+        while consumed < self.owed.0.len() && matches!(self.owed.0[consumed], DropStep::Held(_)) {
             consumed += 1;
         }
         Ok(Some(OwedSuffix { frame_below, drop_waiting, held: held_start..consumed, consumed }))
@@ -941,7 +958,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let Some(suffix) = self.scan_owed_suffix()? else {
             return Ok(None);
         };
-        if suffix.consumed != self.owed.len() {
+        if suffix.consumed != self.owed.0.len() {
             return Ok(None);
         }
         let chain = self.reserve_chain(suffix.frame_below, suffix.drop_waiting, suffix.held)?;

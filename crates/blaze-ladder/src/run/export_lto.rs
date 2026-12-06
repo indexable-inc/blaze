@@ -23,7 +23,8 @@ use blaze_lir::{
     simplify::SimplifyError,
     verify,
 };
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, SharedAlloc, Vec};
 use blaze_tier::{Arch, Machine};
 use blaze_typeck::ItemKey;
 
@@ -31,6 +32,7 @@ use blaze_typeck::ItemKey;
 use super::{BuiltCallee, BuiltForeignStatic, BuiltLir, Maker, RecordsProgram, Typing};
 pub use crate::code_records::export_machine;
 use crate::code_records::CodeRecordError;
+use crate::guarded::{dedup_sorted, guard};
 use crate::run::RunError;
 
 #[path = "export_lto_all.rs"]
@@ -759,7 +761,7 @@ pub fn prepare_built_lir_in_place<A: core::alloc::Allocator>(
     machine: Machine,
     scratch: Alloc<'_>,
 ) -> Result<bool, VerifyError> {
-    let lowered = lower_ieee_libm_calls(built, machine, scratch);
+    let lowered = with alloc = scratch { lower_ieee_libm_calls(built, machine) };
     if lowered {
         verify(built.func.view())?;
     }
@@ -1054,9 +1056,8 @@ fn hash_adj_callees_into(
     self_sym: Symbol,
     adj_callee_syms: &[Symbol],
     alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
-    scratch: Alloc<'_>,
-) -> bool {
-    let mut mapped: AVec<'_, [u8; 32]> = Vec::with_capacity_in(adj_callee_syms.len(), scratch);
+) -> bool using alloc: Alloc<'_> {
+    let mut mapped = guard(CapVec::with_capacity(adj_callee_syms.len()), alloc);
     let mut used_alias = false;
     for &csym in adj_callee_syms {
         if csym == self_sym {
@@ -1072,12 +1073,12 @@ fn hash_adj_callees_into(
         } else {
             csym
         };
-        mapped.push(eff.0);
+        mapped.0.push(eff.0);
     }
-    mapped.sort_unstable();
-    mapped.dedup();
-    h.update(&u32::try_from(mapped.len()).unwrap_or(u32::MAX).to_le_bytes());
-    for sym in mapped.iter() {
+    mapped.0.sort_unstable();
+    dedup_sorted(&mut mapped.0);
+    h.update(&u32::try_from(mapped.0.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for sym in mapped.0.iter() {
         h.update(sym);
     }
     used_alias
@@ -1202,7 +1203,10 @@ pub(super) fn hash_built_lir_for_dedup(
         }
     }
 
-    if hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map, scratch) {
+    let adj_used_alias = with alloc = scratch {
+        hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map)
+    };
+    if adj_used_alias {
         used_alias = true;
     }
 
@@ -1357,7 +1361,10 @@ pub(super) fn hash_blzlir02_bytes_for_dedup(
 
     h.update(bytes.get(vtables_to_traps_start..vtables_to_traps_end)?);
 
-    if hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map, scratch) {
+    let adj_used_alias = with alloc = scratch {
+        hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map)
+    };
+    if adj_used_alias {
         used_alias = true;
     }
 
@@ -1579,12 +1586,12 @@ fn remap_val(val_map: &[u32], old: u32) -> Option<u32> {
     val_map.get(idx).copied()
 }
 
-fn copy_remapped_target<'a>(
+fn copy_remapped_target(
     old_extra: &[u32],
     at: &mut usize,
     val_map: &[u32],
-    out_extra: &mut AVec<'a, u32>,
-) -> Option<()> {
+    out_extra: &mut CapVec<u32>,
+) -> Option<()> using alloc: Alloc<'_> {
     let block = *old_extra.get(*at)?;
     *at = at.checked_add(1)?;
     out_extra.push(block);
@@ -1600,15 +1607,15 @@ fn copy_remapped_target<'a>(
     Some(())
 }
 
-fn copy_remapped_extra<'a>(
+fn copy_remapped_extra(
     old_extra: &[u32],
     start: usize,
     fields: &[Field],
     ty: Ty,
     old_tys: &[u16],
     val_map: &[u32],
-    out_extra: &mut AVec<'a, u32>,
-) -> Option<()> {
+    out_extra: &mut CapVec<u32>,
+) -> Option<()> using alloc: Alloc<'_> {
     let mut at = start;
     let mut last_value: Option<u32> = None;
     for &field in fields {
@@ -1698,7 +1705,7 @@ fn copy_remapped_extra<'a>(
 /// / `sqrt` wrappers into tiny unwind-free pure leaves that `lto_optimize_module` inlines directly
 /// into caller loops (exposing `Op::Fma` to `gemm.rs` SME2 `FMOPA.S`/`FMOPA.D`).
 /// Returns `true` iff at least one call/invoke was lowered.
-fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, machine: Machine, alloc: Alloc<'_>) -> bool {
+fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, machine: Machine) -> bool using alloc: Alloc<'_> {
     let n = built.func.ops.len();
     if n == 0 || built.funcs.is_empty() || built.c_text.is_empty() {
         return false;
@@ -1716,9 +1723,8 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
         return false;
     };
 
-    let mut rewrites: AVec<'_, Option<LoweredLibmCall>> = Vec::with_capacity_in(n, alloc);
-    rewrites.resize(n, None);
-    if let Some(slot) = rewrites.get_mut(first_idx) {
+    let mut rewrites = guard(CapVec::from_elem(None, n), alloc);
+    if let Some(slot) = rewrites.0.get_mut(first_idx) {
         *slot = Some(first_hit);
     }
     let mut extra_insts = usize::from(first_hit.invoke_normal.is_some());
@@ -1727,21 +1733,21 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
             if hit.invoke_normal.is_some() {
                 extra_insts = extra_insts.saturating_add(1);
             }
-            if let Some(slot) = rewrites.get_mut(i) {
+            if let Some(slot) = rewrites.0.get_mut(i) {
                 *slot = Some(hit);
             }
         }
     }
 
-    let mut val_map: AVec<'_, u32> = Vec::with_capacity_in(n, alloc);
+    let mut val_map = guard(CapVec::with_capacity(n), alloc);
     let mut next_inst = 0u32;
     for i in 0..n {
-        val_map.push(next_inst);
+        val_map.0.push(next_inst);
         let Some(step1) = next_inst.checked_add(1) else {
             return false;
         };
         next_inst = step1;
-        if matches!(rewrites.get(i), Some(Some(r)) if r.invoke_normal.is_some()) {
+        if matches!(rewrites.0.get(i), Some(Some(r)) if r.invoke_normal.is_some()) {
             let Some(step2) = next_inst.checked_add(1) else {
                 return false;
             };
@@ -1753,13 +1759,13 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
         return false;
     };
     let new_cap = n.saturating_add(extra_insts);
-    let mut new_ops: AVec<'_, u8> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_flags: AVec<'_, u8> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_tys: AVec<'_, u16> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_data: AVec<'_, u32> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_extra: AVec<'_, u32> = Vec::with_capacity_in(built.func.extra.len(), alloc);
-    let mut new_attrs: AVec<'_, u32> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_locs: AVec<'_, u32> = Vec::with_capacity_in(new_cap, alloc);
+    let mut new_ops = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_flags = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_tys = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_data = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_extra = guard(CapVec::with_capacity(built.func.extra.len()), alloc);
+    let mut new_attrs = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_locs = guard(CapVec::with_capacity(new_cap), alloc);
 
     {
         let view = built.func.view();
@@ -1767,50 +1773,50 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
             let Some(&old_loc) = view.locs.get(i) else {
                 return false;
             };
-            if let Some(Some(hit)) = rewrites.get(i).copied() {
+            if let Some(Some(hit)) = rewrites.0.get(i).copied() {
                 let Some(byte) = op_byte(hit.op) else {
                     return false;
                 };
                 let data_word = if hit.arity == 1 {
                     let [a0_old, ..] = hit.args;
-                    let Some(a0) = remap_val(val_map.as_slice(), a0_old) else {
+                    let Some(a0) = remap_val(val_map.0.as_slice(), a0_old) else {
                         return false;
                     };
                     a0
                 } else {
-                    let Ok(pos) = u32::try_from(new_extra.len()) else {
+                    let Ok(pos) = u32::try_from(new_extra.0.len()) else {
                         return false;
                     };
                     for k in 0..usize::from(hit.arity) {
                         let Some(&arg) = hit.args.get(k) else {
                             return false;
                         };
-                        let Some(mapped) = remap_val(val_map.as_slice(), arg) else {
+                        let Some(mapped) = remap_val(val_map.0.as_slice(), arg) else {
                             return false;
                         };
-                        new_extra.push(mapped);
+                        new_extra.0.push(mapped);
                     }
                     pos
                 };
-                new_ops.push(byte);
-                new_flags.push(Flags::NONE.0);
-                new_tys.push(hit.ty.0);
-                new_data.push(data_word);
-                new_attrs.push(0);
-                new_locs.push(old_loc);
+                new_ops.0.push(byte);
+                new_flags.0.push(Flags::NONE.0);
+                new_tys.0.push(hit.ty.0);
+                new_data.0.push(data_word);
+                new_attrs.0.push(0);
+                new_locs.0.push(old_loc);
 
                 if let Some(normal_blk) = hit.invoke_normal {
-                    let Ok(jump_pos) = u32::try_from(new_extra.len()) else {
+                    let Ok(jump_pos) = u32::try_from(new_extra.0.len()) else {
                         return false;
                     };
-                    new_ops.push(jump_byte);
-                    new_flags.push(Flags::NONE.0);
-                    new_tys.push(Ty::NONE.0);
-                    new_data.push(jump_pos);
-                    new_attrs.push(0);
-                    new_locs.push(old_loc);
-                    new_extra.push(normal_blk);
-                    new_extra.push(0);
+                    new_ops.0.push(jump_byte);
+                    new_flags.0.push(Flags::NONE.0);
+                    new_tys.0.push(Ty::NONE.0);
+                    new_data.0.push(jump_pos);
+                    new_attrs.0.push(0);
+                    new_locs.0.push(old_loc);
+                    new_extra.0.push(normal_blk);
+                    new_extra.0.push(0);
                 }
                 continue;
             }
@@ -1837,14 +1843,14 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
             let new_data_word = match old_op.info().layout {
                 Layout::None => 0,
                 Layout::Data(Field::Value) => {
-                    let Some(mapped) = remap_val(val_map.as_slice(), old_data) else {
+                    let Some(mapped) = remap_val(val_map.0.as_slice(), old_data) else {
                         return false;
                     };
                     mapped
                 }
                 Layout::Data(_) => old_data,
                 Layout::Extra(fields) => {
-                    let Ok(pos) = u32::try_from(new_extra.len()) else {
+                    let Ok(pos) = u32::try_from(new_extra.0.len()) else {
                         return false;
                     };
                     let Ok(old_start) = usize::try_from(old_data) else {
@@ -1856,8 +1862,8 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
                         fields,
                         Ty(old_ty_raw),
                         view.tys,
-                        val_map.as_slice(),
-                        &mut new_extra,
+                        val_map.0.as_slice(),
+                        &mut new_extra.0,
                     )
                     .is_none()
                     {
@@ -1867,39 +1873,39 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
                 }
             };
 
-            new_ops.push(old_op_byte);
-            new_flags.push(old_flag);
-            new_tys.push(old_ty_raw);
-            new_data.push(new_data_word);
-            new_attrs.push(old_attr);
-            new_locs.push(old_loc);
+            new_ops.0.push(old_op_byte);
+            new_flags.0.push(old_flag);
+            new_tys.0.push(old_ty_raw);
+            new_data.0.push(new_data_word);
+            new_attrs.0.push(old_attr);
+            new_locs.0.push(old_loc);
         }
     }
 
-    let mut new_block_starts: AVec<'_, u32> = Vec::with_capacity_in(built.func.block_starts.len(), alloc);
+    let mut new_block_starts = guard(CapVec::with_capacity(built.func.block_starts.len()), alloc);
     for &old_start in built.func.block_starts.iter() {
-        let Some(mapped) = remap_val(val_map.as_slice(), old_start) else {
+        let Some(mapped) = remap_val(val_map.0.as_slice(), old_start) else {
             return false;
         };
-        new_block_starts.push(mapped);
+        new_block_starts.0.push(mapped);
     }
 
     built.func.ops.clear();
-    built.func.ops.extend_from_slice(new_ops.as_slice());
+    built.func.ops.extend_from_slice(new_ops.0.as_slice());
     built.func.flags.clear();
-    built.func.flags.extend_from_slice(new_flags.as_slice());
+    built.func.flags.extend_from_slice(new_flags.0.as_slice());
     built.func.tys.clear();
-    built.func.tys.extend_from_slice(new_tys.as_slice());
+    built.func.tys.extend_from_slice(new_tys.0.as_slice());
     built.func.data.clear();
-    built.func.data.extend_from_slice(new_data.as_slice());
+    built.func.data.extend_from_slice(new_data.0.as_slice());
     built.func.extra.clear();
-    built.func.extra.extend_from_slice(new_extra.as_slice());
+    built.func.extra.extend_from_slice(new_extra.0.as_slice());
     built.func.attrs.clear();
-    built.func.attrs.extend_from_slice(new_attrs.as_slice());
+    built.func.attrs.extend_from_slice(new_attrs.0.as_slice());
     built.func.locs.clear();
-    built.func.locs.extend_from_slice(new_locs.as_slice());
+    built.func.locs.extend_from_slice(new_locs.0.as_slice());
     built.func.block_starts.clear();
-    built.func.block_starts.extend_from_slice(new_block_starts.as_slice());
+    built.func.block_starts.extend_from_slice(new_block_starts.0.as_slice());
     true
 }
 
@@ -1997,128 +2003,128 @@ fn is_dfs_descendant(dfs_in: &[u32], dfs_out: &[u32], ancestor: usize, node: usi
 
 /// Computes static loop nesting depth and loop block count over reachable `BlockKind::Normal`
 /// blocks of `view` using iterative DFS back-edge detection and bounded natural-loop reverse BFS.
-fn compute_loop_heat<'s>(view: blaze_lir::View<'_>, scratch: Alloc<'s>) -> LoopHeat {
+fn compute_loop_heat(view: blaze_lir::View<'_>) -> LoopHeat using alloc: Alloc<'_> {
     let blocks = view.blocks();
     if blocks == 0 || view.block_kind(Block(0)) != BlockKind::Normal {
         return LoopHeat { max_depth: 0, loop_blocks: 0 };
     }
 
     // 1. Build deduplicated forward CSR adjacency over normal blocks.
-    let mut succ_head: AVec<'s, usize> = Vec::with_capacity_in(blocks.saturating_add(1), scratch);
-    let mut succ_edges: AVec<'s, usize> = Vec::with_capacity_in(blocks.saturating_mul(2), scratch);
-    succ_head.push(0);
+    let mut succ_head = guard(CapVec::with_capacity(blocks.saturating_add(1)), alloc);
+    let mut succ_edges = guard(CapVec::with_capacity(blocks.saturating_mul(2)), alloc);
+    succ_head.0.push(0);
     for b in 0..blocks {
-        let edge_start = succ_edges.len();
-        for_each_normal_succ(view, b, |to| succ_edges.push(to));
-        if let Some(slice) = succ_edges.get_mut(edge_start..) {
+        let edge_start = succ_edges.0.len();
+        for_each_normal_succ(view, b, |to| succ_edges.0.push(to));
+        if let Some(slice) = succ_edges.0.get_mut(edge_start..) {
             slice.sort_unstable();
         }
         let mut write = edge_start;
-        for read in edge_start..succ_edges.len() {
-            let Some(&edge) = succ_edges.get(read) else {
+        for read in edge_start..succ_edges.0.len() {
+            let Some(&edge) = succ_edges.0.get(read) else {
                 break;
             };
             let is_dup = write > edge_start
-                && write.checked_sub(1).and_then(|prev| succ_edges.get(prev)).copied() == Some(edge);
+                && write.checked_sub(1).and_then(|prev| succ_edges.0.get(prev)).copied() == Some(edge);
             if !is_dup {
-                if let Some(slot) = succ_edges.get_mut(write) {
+                if let Some(slot) = succ_edges.0.get_mut(write) {
                     *slot = edge;
                 }
                 write = write.saturating_add(1);
             }
         }
-        succ_edges.truncate(write);
-        succ_head.push(succ_edges.len());
+        succ_edges.0.truncate(write);
+        succ_head.0.push(succ_edges.0.len());
     }
 
     // 2. Iterative DFS from entry block `0` to compute `(dfs_in, dfs_out)` intervals.
-    let mut dfs_in: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    dfs_in.resize(blocks, u32::MAX);
-    let mut dfs_out: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    dfs_out.resize(blocks, 0);
-    let mut stack: AVec<'s, (usize, usize)> = Vec::with_capacity_in(blocks, scratch);
+    let mut dfs_in = guard(CapVec::with_capacity(blocks), alloc);
+    dfs_in.0.resize(blocks, u32::MAX);
+    let mut dfs_out = guard(CapVec::with_capacity(blocks), alloc);
+    dfs_out.0.resize(blocks, 0);
+    let mut stack = guard(CapVec::with_capacity(blocks), alloc);
     let mut time = 0u32;
-    if let Some(slot) = dfs_in.get_mut(0) {
+    if let Some(slot) = dfs_in.0.get_mut(0) {
         *slot = time;
         time = time.saturating_add(1);
     }
-    stack.push((0usize, succ_head.first().copied().unwrap_or(0)));
-    while let Some((u, edge_idx)) = stack.last().copied() {
-        let end = succ_head.get(u.saturating_add(1)).copied().unwrap_or(0);
+    stack.0.push((0usize, succ_head.0.first().copied().unwrap_or(0)));
+    while let Some((u, edge_idx)) = stack.0.last().copied() {
+        let end = succ_head.0.get(u.saturating_add(1)).copied().unwrap_or(0);
         if edge_idx < end {
-            if let Some(top) = stack.last_mut() {
+            if let Some(top) = stack.0.last_mut() {
                 top.1 = edge_idx.saturating_add(1);
             }
-            if let Some(&v) = succ_edges.get(edge_idx)
-                && dfs_in.get(v).copied() == Some(u32::MAX)
+            if let Some(&v) = succ_edges.0.get(edge_idx)
+                && dfs_in.0.get(v).copied() == Some(u32::MAX)
             {
-                if let Some(slot) = dfs_in.get_mut(v) {
+                if let Some(slot) = dfs_in.0.get_mut(v) {
                     *slot = time;
                     time = time.saturating_add(1);
                 }
-                let v_start = succ_head.get(v).copied().unwrap_or(0);
-                stack.push((v, v_start));
+                let v_start = succ_head.0.get(v).copied().unwrap_or(0);
+                stack.0.push((v, v_start));
             }
         } else {
-            if let Some(slot) = dfs_out.get_mut(u) {
+            if let Some(slot) = dfs_out.0.get_mut(u) {
                 *slot = time;
                 time = time.saturating_add(1);
             }
-            stack.pop();
+            stack.0.pop();
         }
     }
 
     // 3. Gather DFS back-edges `(header, latch)` sorted by header for deterministic merging.
-    let mut back_edges: AVec<'s, (usize, usize)> = Vec::new_in(scratch);
+    let mut back_edges = guard(CapVec::new(), alloc);
     for u in 0..blocks {
-        if dfs_in.get(u).copied().unwrap_or(u32::MAX) == u32::MAX {
+        if dfs_in.0.get(u).copied().unwrap_or(u32::MAX) == u32::MAX {
             continue;
         }
-        let start = succ_head.get(u).copied().unwrap_or(0);
-        let end = succ_head.get(u.saturating_add(1)).copied().unwrap_or(start);
-        if let Some(slice) = succ_edges.get(start..end) {
+        let start = succ_head.0.get(u).copied().unwrap_or(0);
+        let end = succ_head.0.get(u.saturating_add(1)).copied().unwrap_or(start);
+        if let Some(slice) = succ_edges.0.get(start..end) {
             for &h in slice {
-                if is_dfs_descendant(dfs_in.as_slice(), dfs_out.as_slice(), h, u) {
-                    back_edges.push((h, u));
+                if is_dfs_descendant(dfs_in.0.as_slice(), dfs_out.0.as_slice(), h, u) {
+                    back_edges.0.push((h, u));
                 }
             }
         }
     }
-    if back_edges.is_empty() {
+    if back_edges.0.is_empty() {
         return LoopHeat { max_depth: 0, loop_blocks: 0 };
     }
-    back_edges.sort_unstable();
+    back_edges.0.sort_unstable();
 
     // 4. Build reverse CSR predecessor table for bounded natural-loop discovery.
-    let mut pred_count: AVec<'s, usize> = Vec::with_capacity_in(blocks, scratch);
-    pred_count.resize(blocks, 0);
-    for &v in succ_edges.iter() {
-        if let Some(c) = pred_count.get_mut(v) {
-            *c = c.saturating_add(1);
+    let mut pred_count = guard(CapVec::with_capacity(blocks), alloc);
+    pred_count.0.resize(blocks, 0);
+    for &v in succ_edges.0.iter() {
+        if let Some(c) = pred_count.0.get_mut(v) {
+            *c = usize::saturating_add(*c, 1);
         }
     }
-    let mut pred_head: AVec<'s, usize> = Vec::with_capacity_in(blocks.saturating_add(1), scratch);
+    let mut pred_head = guard(CapVec::with_capacity(blocks.saturating_add(1)), alloc);
     let mut running = 0usize;
-    pred_head.push(0);
-    for &c in pred_count.iter() {
+    pred_head.0.push(0);
+    for &c in pred_count.0.iter() {
         running = running.saturating_add(c);
-        pred_head.push(running);
+        pred_head.0.push(running);
     }
-    let mut pred_cursor: AVec<'s, usize> = Vec::with_capacity_in(blocks, scratch);
-    if let Some(starts) = pred_head.get(..blocks) {
-        pred_cursor.extend_from_slice(starts);
+    let mut pred_cursor = guard(CapVec::with_capacity(blocks), alloc);
+    if let Some(starts) = pred_head.0.get(..blocks) {
+        pred_cursor.0.extend_from_slice(starts);
     }
-    let mut pred_edges: AVec<'s, usize> = Vec::with_capacity_in(succ_edges.len(), scratch);
-    pred_edges.resize(succ_edges.len(), 0);
+    let mut pred_edges = guard(CapVec::with_capacity(succ_edges.0.len()), alloc);
+    pred_edges.0.resize(succ_edges.0.len(), 0);
     for u in 0..blocks {
-        let start = succ_head.get(u).copied().unwrap_or(0);
-        let end = succ_head.get(u.saturating_add(1)).copied().unwrap_or(start);
-        if let Some(slice) = succ_edges.get(start..end) {
+        let start = succ_head.0.get(u).copied().unwrap_or(0);
+        let end = succ_head.0.get(u.saturating_add(1)).copied().unwrap_or(start);
+        if let Some(slice) = succ_edges.0.get(start..end) {
             for &v in slice {
-                if let Some(cur) = pred_cursor.get_mut(v) {
+                if let Some(cur) = pred_cursor.0.get_mut(v) {
                     let pos = *cur;
                     *cur = pos.saturating_add(1);
-                    if let Some(slot) = pred_edges.get_mut(pos) {
+                    if let Some(slot) = pred_edges.0.get_mut(pos) {
                         *slot = u;
                     }
                 }
@@ -2127,63 +2133,63 @@ fn compute_loop_heat<'s>(view: blaze_lir::View<'_>, scratch: Alloc<'s>) -> LoopH
     }
 
     // 5. Accumulate per-block natural loop nesting depth across distinct loop headers.
-    let mut depth: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    depth.resize(blocks, 0);
-    let mut seen_stamp: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    seen_stamp.resize(blocks, 0);
-    let mut worklist: AVec<'s, usize> = Vec::with_capacity_in(blocks, scratch);
+    let mut depth = guard(CapVec::with_capacity(blocks), alloc);
+    depth.0.resize(blocks, 0);
+    let mut seen_stamp = guard(CapVec::with_capacity(blocks), alloc);
+    seen_stamp.0.resize(blocks, 0);
+    let mut worklist = guard(CapVec::with_capacity(blocks), alloc);
 
     let mut stamp = 0u32;
     let mut idx = 0usize;
     let mut headers_done = 0usize;
-    while idx < back_edges.len() && headers_done < MAX_LOOP_HEADERS {
-        let Some((h, _)) = back_edges.get(idx).copied() else {
+    while idx < back_edges.0.len() && headers_done < MAX_LOOP_HEADERS {
+        let Some((h, _)) = back_edges.0.get(idx).copied() else {
             break;
         };
         stamp = stamp.saturating_add(1);
         headers_done = headers_done.saturating_add(1);
-        worklist.clear();
+        worklist.0.clear();
 
-        if let Some(s) = seen_stamp.get_mut(h) {
+        if let Some(s) = seen_stamp.0.get_mut(h) {
             *s = stamp;
         }
-        if let Some(d) = depth.get_mut(h) {
-            *d = d.saturating_add(1);
+        if let Some(d) = depth.0.get_mut(h) {
+            *d = u32::saturating_add(*d, 1);
         }
 
-        while let Some((bh, latch)) = back_edges.get(idx).copied() {
+        while let Some((bh, latch)) = back_edges.0.get(idx).copied() {
             if bh != h {
                 break;
             }
             idx = idx.saturating_add(1);
-            if seen_stamp.get(latch).copied() != Some(stamp) {
-                if let Some(s) = seen_stamp.get_mut(latch) {
+            if seen_stamp.0.get(latch).copied() != Some(stamp) {
+                if let Some(s) = seen_stamp.0.get_mut(latch) {
                     *s = stamp;
                 }
-                if let Some(d) = depth.get_mut(latch) {
-                    *d = d.saturating_add(1);
+                if let Some(d) = depth.0.get_mut(latch) {
+                    *d = u32::saturating_add(*d, 1);
                 }
-                worklist.push(latch);
+                worklist.0.push(latch);
             }
         }
 
         let mut wl_head = 0usize;
-        while let Some(cur) = worklist.get(wl_head).copied() {
+        while let Some(cur) = worklist.0.get(wl_head).copied() {
             wl_head = wl_head.saturating_add(1);
-            let p_start = pred_head.get(cur).copied().unwrap_or(0);
-            let p_end = pred_head.get(cur.saturating_add(1)).copied().unwrap_or(p_start);
-            if let Some(preds) = pred_edges.get(p_start..p_end) {
+            let p_start = pred_head.0.get(cur).copied().unwrap_or(0);
+            let p_end = pred_head.0.get(cur.saturating_add(1)).copied().unwrap_or(p_start);
+            if let Some(preds) = pred_edges.0.get(p_start..p_end) {
                 for &p in preds {
-                    if seen_stamp.get(p).copied() != Some(stamp)
-                        && is_dfs_descendant(dfs_in.as_slice(), dfs_out.as_slice(), h, p)
+                    if seen_stamp.0.get(p).copied() != Some(stamp)
+                        && is_dfs_descendant(dfs_in.0.as_slice(), dfs_out.0.as_slice(), h, p)
                     {
-                        if let Some(s) = seen_stamp.get_mut(p) {
+                        if let Some(s) = seen_stamp.0.get_mut(p) {
                             *s = stamp;
                         }
-                        if let Some(d) = depth.get_mut(p) {
-                            *d = d.saturating_add(1);
+                        if let Some(d) = depth.0.get_mut(p) {
+                            *d = u32::saturating_add(*d, 1);
                         }
-                        worklist.push(p);
+                        worklist.0.push(p);
                     }
                 }
             }
@@ -2192,7 +2198,7 @@ fn compute_loop_heat<'s>(view: blaze_lir::View<'_>, scratch: Alloc<'s>) -> LoopH
 
     let mut max_depth = 0u32;
     let mut loop_blocks = 0u64;
-    for &d in depth.iter() {
+    for &d in depth.0.iter() {
         if d > 0 {
             loop_blocks = loop_blocks.saturating_add(1);
             if d > max_depth {
@@ -2316,6 +2322,7 @@ mod tests {
         Builder, Full,
         builder::{Param, Variadic},
     };
+    use blaze_own::AVec;
     use blaze_tier::{CallClobbers, Os as TierOs};
     use crate::code_records::{InstanceNames, emit_code_record_for_machine_with_abi};
 
@@ -2391,7 +2398,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for (name, ty) in [("fmaf", Ty::F32), ("_fmaf", Ty::F32), ("fma", Ty::F64), ("_fma", Ty::F64)] {
             let mut built = build_c_call_fn(name, &[ty, ty, ty], ty, Variadic::No, alloc);
-            assert!(lower_ieee_libm_calls(&mut built, arm64_machine(), alloc), "{name} should lower");
+            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
+            assert!(lowered, "{name} should lower");
             verify(built.func.view()).expect("lowered LIR must verify");
 
             let view = built.func.view();
@@ -2430,7 +2438,8 @@ mod tests {
         ];
         for (name, ty, expected_op) in cases {
             let mut built = build_c_call_fn(name, &[ty], ty, Variadic::No, alloc);
-            assert!(lower_ieee_libm_calls(&mut built, arm64_machine(), alloc), "{name} should lower");
+            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
+            assert!(lowered, "{name} should lower");
             verify(built.func.view()).expect("lowered unary libm LIR must verify");
 
             let view = built.func.view();
@@ -2494,7 +2503,8 @@ mod tests {
         let func = b.finish_checked().expect("valid initial invoke LIR");
         let mut built = make_built_with_c_callees(func, &["fmaf", "sqrtf"], alloc);
 
-        assert!(lower_ieee_libm_calls(&mut built, arm64_machine(), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
+        assert!(lowered);
         verify(built.func.view()).expect("lowered invoke LIR must verify");
 
         let view = built.func.view();
@@ -2535,8 +2545,9 @@ mod tests {
             ("fmaf", &[Ty::F32, Ty::F32, Ty::F32][..], Ty::F32, Variadic::Yes),
         ] {
             let mut built = build_c_call_fn(name, params, ret, variadic, alloc);
+            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
             assert!(
-                !lower_ieee_libm_calls(&mut built, arm64_machine(), alloc),
+                !lowered,
                 "{name} ({params:?} -> {ret:?}, {variadic:?}) must not lower"
             );
             verify(built.func.view()).expect("untouched LIR must verify");
@@ -2548,14 +2559,17 @@ mod tests {
 
         // x86-64 gating: `Op::Fma` requires `Machine::FMA`; `Op::Sqrt` is unsupported on x86-64 opt.
         let mut fma_no_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
-        assert!(!lower_ieee_libm_calls(&mut fma_no_feat, x64_machine(0), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_no_feat, x64_machine(0)) };
+        assert!(!lowered);
 
         let mut fma_with_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
-        assert!(lower_ieee_libm_calls(&mut fma_with_feat, x64_machine(Machine::FMA), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_with_feat, x64_machine(Machine::FMA)) };
+        assert!(lowered);
         verify(fma_with_feat.func.view()).expect("x86-64 FMA lowered LIR must verify");
 
         let mut sqrt_x64 = build_c_call_fn("sqrtf", &[Ty::F32], Ty::F32, Variadic::No, alloc);
-        assert!(!lower_ieee_libm_calls(&mut sqrt_x64, x64_machine(Machine::FMA | Machine::AVX2), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut sqrt_x64, x64_machine(Machine::FMA | Machine::AVX2)) };
+        assert!(!lowered);
     }
 
     fn build_straight_line_fn(is_cold: bool, alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
@@ -2664,9 +2678,12 @@ mod tests {
         let fn_shallow = build_single_loop_leaf(alloc);
         let fn_nested = build_nested_loop_leaf(alloc);
 
-        assert_eq!(compute_loop_heat(fn_init.view(), alloc), LoopHeat { max_depth: 0, loop_blocks: 0 });
-        assert_eq!(compute_loop_heat(fn_shallow.view(), alloc), LoopHeat { max_depth: 1, loop_blocks: 2 });
-        assert_eq!(compute_loop_heat(fn_nested.view(), alloc), LoopHeat { max_depth: 2, loop_blocks: 4 });
+        let heat = with alloc = alloc { compute_loop_heat(fn_init.view()) };
+        assert_eq!(heat, LoopHeat { max_depth: 0, loop_blocks: 0 });
+        let heat = with alloc = alloc { compute_loop_heat(fn_shallow.view()) };
+        assert_eq!(heat, LoopHeat { max_depth: 1, loop_blocks: 2 });
+        let heat = with alloc = alloc { compute_loop_heat(fn_nested.view()) };
+        assert_eq!(heat, LoopHeat { max_depth: 2, loop_blocks: 4 });
     }
     #[test]
     fn emit_code_record_with_abi_narrows_leaf_clobbers_and_supports_hot_and_cold_tiers() {

@@ -53,9 +53,11 @@ fn bump(b: &mut BodyBuf, n: PatId) -> ExprId {
 /// `match <scrutinee> { <pat> if <guard> => <taken>, _ => 0 }`.
 fn guarded(b: &mut BodyBuf, scrutinee: ExprId, pat: PatId, guard: ExprId, taken: ExprId) -> ExprId {
     let (wild, zero) = (b.pat(Pat::Wild), b.int(0, None));
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat, guard: Some(guard), body: taken });
-    b.arms.push(Arm { pat: wild, guard: None, body: zero });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat, guard: Some(guard), body: taken });
+        b.arms.0.push(Arm { pat: wild, guard: None, body: zero });
+    }
     b.e(Expr::Match { scrutinee, arms: List { start, len: 2 } })
 }
 
@@ -227,9 +229,11 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         };
         let path_expr = g_lit(&mut b, 5);
         let err_path = b.path("ErrVal");
-        let fstart = b.field_inits.len() as u32;
-        b.field_inits.push(FieldInit { name: Name::of("path"), expr: path_expr });
-        b.field_inits.push(FieldInit { name: Name::of("kind"), expr: kind_expr });
+        let fstart = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("path"), expr: path_expr });
+            b.field_inits.0.push(FieldInit { name: Name::of("kind"), expr: kind_expr });
+        }
         let err_struct = b.e(Expr::Struct { path: err_path, fields: List { start: fstart, len: 2 }, base: blaze_typeck::StructBase::None });
         let scrut = b.call("Err", &[err_struct]);
 
@@ -243,9 +247,11 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         let inner_wild = b.pat(Pat::Wild);
         let t_lit = b.e(Expr::Lit(Lit::Bool(true)));
         let f_lit = b.e(Expr::Lit(Lit::Bool(false)));
-        let inner_start = b.arms.len() as u32;
-        b.arms.push(Arm { pat: nf_pat, guard: None, body: t_lit });
-        b.arms.push(Arm { pat: inner_wild, guard: None, body: f_lit });
+        let inner_start = b.arms.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat: nf_pat, guard: None, body: t_lit });
+            b.arms.0.push(Arm { pat: inner_wild, guard: None, body: f_lit });
+        }
         let guard = b.e(Expr::Match { scrutinee: e1_kind, arms: List { start: inner_start, len: 2 } });
         let body1 = b.int(10, SU32);
 
@@ -259,10 +265,12 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
         let pat3 = b.pat(Pat::Path(ok_path));
         let body3 = b.int(30, SU32);
 
-        let outer_start = b.arms.len() as u32;
-        b.arms.push(Arm { pat: pat1, guard: Some(guard), body: body1 });
-        b.arms.push(Arm { pat: pat2, guard: None, body: body2 });
-        b.arms.push(Arm { pat: pat3, guard: None, body: body3 });
+        let outer_start = b.arms.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat: pat1, guard: Some(guard), body: body1 });
+            b.arms.0.push(Arm { pat: pat2, guard: None, body: body2 });
+            b.arms.0.push(Arm { pat: pat3, guard: None, body: body3 });
+        }
         let root = b.e(Expr::Match { scrutinee: scrut, arms: List { start: outer_start, len: 3 } });
 
         let mut ground = PortableTys::new_in(Alloc::global());
@@ -274,7 +282,9 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
             let glue = |ground: &mut PortableTys<'static>, ty: PTy| -> (List, Built<Global>) {
                 let mut gb = BodyBuf::new();
                 let gp = gb.bind("to_drop");
-                gb.params.push(gp);
+                with alloc = blaze_own::testing::heap().alloc() {
+                    gb.params.0.push(gp);
+                }
                 let groot = gb.block(&[], None);
                 let view = gb.view(DROP_IN_PLACE, groot);
                 let mut cx = InferCtx::new_in(Alloc::global());

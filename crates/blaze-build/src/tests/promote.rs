@@ -8,6 +8,7 @@
 //! compile-time and the resulting value does not contain interior mutability or destructors".
 
 use super::*;
+use crate::data::{DataReloc, DataTarget};
 
 /// `fn main() -> u32 { *&7 }`: the checker lists `&7` (a literal of `u32`, `Freeze` with no
 /// drop glue); the evaluator's record of it is the four bytes `07 00 00 00`. The built function
@@ -49,7 +50,6 @@ fn a_promoted_vtable_outlives_its_fn() {
 /// Prints: `test tests::promote::a_promoted_constants_fn_pointer_is_a_reference_of_the_function ... ok`
 #[test]
 fn a_promoted_constants_fn_pointer_is_a_reference_of_the_function() {
-    use crate::data::{DataReloc, DataTarget};
     let mut w = TestWorld::new();
     let u32_ = w.ty(U32);
     let io = w.types.intern_list(&[u32_]).expect("a list interns");
@@ -75,13 +75,15 @@ fn a_promoted_constants_fn_pointer_is_a_reference_of_the_function() {
     let root = b.e(Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: r });
     w.promoted.push((r, Some(word())));
     let seven = Instance { item: ItemKey(40), args: List::EMPTY };
-    w.const_fns.push((key, seven));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.const_fns.0.push((key, seven));
+    }
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(built.refs.as_slice(), &[seven], "`seven` is the function's one reference");
     let text = blaze_lir::print(built.func.view());
     assert!(text.contains("data_addr"), "`&F` is the address of its data row:\n{text}");
 
-    w.const_fns.clear();
+    w.const_fns.0.clear();
     let refused = build(&w, &b, root).err().unwrap_or_default();
     assert!(refused.contains("holds a fn pointer to instance"), "{refused}");
 }
@@ -104,18 +106,20 @@ fn a_promoted_autoref_uses_constant_row_not_frame_temporary() {
     let imp_u32 = ItemKey(200);
     let imp_ref = ItemKey(201);
     let u32_ref_ty = w.ty(u32_ref);
-    w.methods.push((
-        blaze_typeck::Shape::Uint(blaze_typeck::UintTy::U32),
-        blaze_typeck::Name::of("read_ref"),
-        blaze_typeck::AssocItem { container: imp_u32, item: ItemKey(20), kind: blaze_typeck::AssocKind::Fn { self_param: true } },
-        u32_t,
-    ));
-    w.methods.push((
-        blaze_typeck::Shape::Ref(Mutbl::Not),
-        blaze_typeck::Name::of("read_ref_ref"),
-        blaze_typeck::AssocItem { container: imp_ref, item: ItemKey(21), kind: blaze_typeck::AssocKind::Fn { self_param: true } },
-        u32_ref_ty,
-    ));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.methods.0.push((
+                blaze_typeck::Shape::Uint(blaze_typeck::UintTy::U32),
+                blaze_typeck::Name::of("read_ref"),
+                blaze_typeck::AssocItem { container: imp_u32, item: ItemKey(20), kind: blaze_typeck::AssocKind::Fn { self_param: true } },
+                u32_t,
+            ));
+        w.methods.0.push((
+                blaze_typeck::Shape::Ref(Mutbl::Not),
+                blaze_typeck::Name::of("read_ref_ref"),
+                blaze_typeck::AssocItem { container: imp_ref, item: ItemKey(21), kind: blaze_typeck::AssocKind::Fn { self_param: true } },
+                u32_ref_ty,
+            ));
+    }
 
     // Case 1: `7u32.read_ref()` -> `7u32` is autoref-promoted to a constant row.
     let mut b = BodyBuf::new();

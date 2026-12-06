@@ -61,8 +61,10 @@ fn run_s(w: &TestWorld, body: impl FnOnce(&mut BodyBuf) -> ExprId) -> Vec<i32, G
 
 /// `P { <field>: <pat>, .. }`.
 fn p_pat(b: &mut BodyBuf, field: &str, pat: PatId) -> PatId {
-    let start = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of(field), pat });
+    let start = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of(field), pat });
+    }
     let path = b.path("P");
     b.pat(Pat::Struct { path, fields: List { start, len: 1 }, rest: true })
 }
@@ -80,13 +82,17 @@ fn match_a(b: &mut BodyBuf, scrutinee: ExprId, by_ref: bool, guard: Option<ExprI
     let pat = p_pat(b, "a", a);
     let a_e = b.local(a);
     let body = b.field(a_e, "x");
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat, guard, body });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat, guard, body });
+    }
     let mut len = 1;
     if guard.is_some() {
         let wild = b.pat(Pat::Wild);
         let zero = b.int(0, None);
-        b.arms.push(Arm { pat: wild, guard: None, body: zero });
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat: wild, guard: None, body: zero });
+        }
         len = 2;
     }
     b.e(Expr::Match { scrutinee, arms: List { start, len } })
@@ -98,8 +104,10 @@ fn g_times_ten(b: &mut BodyBuf, x: PatId) -> ExprId {
     let ten = b.int(10, None);
     let v = b.bin(BinOp::Mul, xe, ten);
     let path = b.path("G");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("x"), expr: v });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: v });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
 }
 
@@ -162,9 +170,11 @@ fn let_s(b: &mut BodyBuf, stmts: &mut Vec<Stmt, Global>) -> PatId {
     let bx = b.call("mk_p", &[five, six]);
     let k = g_lit(b, 7);
     let path = b.path("S");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("bx"), expr: bx });
-    b.field_inits.push(FieldInit { name: Name::of("k"), expr: k });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("bx"), expr: bx });
+        b.field_inits.0.push(FieldInit { name: Name::of("k"), expr: k });
+    }
     let value = b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let s = b.bind("s");
     stmts.push(Stmt::Let { pat: s, ty: None, init: Some(value), else_: None });
@@ -216,8 +226,10 @@ fn an_if_let_on_a_fields_box_contents_moves_by_the_locals_word() {
                 let ten = b.int(10, None);
                 let v = b.bin(BinOp::Mul, ax, ten);
                 let path = b.path("G");
-                let start = b.field_inits.len() as u32;
-                b.field_inits.push(FieldInit { name: Name::of("x"), expr: v });
+                let start = b.field_inits.0.len() as u32;
+                with alloc = blaze_own::testing::heap().alloc() {
+                    b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: v });
+                }
                 let rhs = b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
                 let set = b.e(Expr::Assign { lhs, rhs });
                 then.push(Stmt::Expr { expr: set, semi: true });
@@ -336,7 +348,9 @@ fn temp_box_world() -> TestWorld {
     let r_p = w.ref_(Mutbl::Not, p);
     w.func(55, "mk_ref", &[], r_p);
     w.strukt(56, "D", &[("bx", box_p)]);
-    w.drops.push((D_WRAP, D_WRAP_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((D_WRAP, D_WRAP_DROP));
+    }
 
     let t_param = w.ty(T);
     let lt = w.types.intern_list(&[t_param]).expect("intern");
@@ -399,9 +413,11 @@ fn p_lit(b: &mut BodyBuf, a: u128, c: u128) -> ExprId {
     let ga = g_lit(b, a);
     let gc = g_lit(b, c);
     let path = b.path("P");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: ga });
-    b.field_inits.push(FieldInit { name: Name::of("c"), expr: gc });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: ga });
+        b.field_inits.0.push(FieldInit { name: Name::of("c"), expr: gc });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None })
 }
 
@@ -420,16 +436,20 @@ fn star_box_e(b: &mut BodyBuf, is_a: bool) -> ExprId {
 
 /// `A(<inner>)`.
 fn a_pat(b: &mut BodyBuf, inner: PatId) -> PatId {
-    let start = b.pat_lists.len() as u32;
-    b.pat_lists.push(inner);
+    let start = b.pat_lists.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.pat_lists.0.push(inner);
+    }
     let path = b.path("A");
     b.pat(Pat::TupleStruct { path, elems: List { start, len: 1 }, rest: None })
 }
 
 /// `B(<inner>)`.
 fn b_pat(b: &mut BodyBuf, inner: PatId) -> PatId {
-    let start = b.pat_lists.len() as u32;
-    b.pat_lists.push(inner);
+    let start = b.pat_lists.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.pat_lists.0.push(inner);
+    }
     let path = b.path("B");
     b.pat(Pat::TupleStruct { path, elems: List { start, len: 1 }, rest: None })
 }
@@ -527,10 +547,12 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
             let pat3 = b_pat(b, g);
             let body3 = b.local(g);
 
-            let start = b.arms.len() as u32;
-            b.arms.push(Arm { pat: pat1, guard: Some(guard), body: body1 });
-            b.arms.push(Arm { pat: pat2, guard: None, body: body2 });
-            b.arms.push(Arm { pat: pat3, guard: None, body: body3 });
+            let start = b.arms.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.arms.0.push(Arm { pat: pat1, guard: Some(guard), body: body1 });
+                b.arms.0.push(Arm { pat: pat2, guard: None, body: body2 });
+                b.arms.0.push(Arm { pat: pat3, guard: None, body: body3 });
+            }
             let m = b.e(Expr::Match { scrutinee, arms: List { start, len: 3 } });
             stmts.push(let_(b, "out", m));
             let k = g_lit(b, 10);
@@ -553,8 +575,10 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
         let scrutinee = b.field(paren, "a");
         let g = b.bind("g");
         let body = b.local(g);
-        let start = b.arms.len() as u32;
-        b.arms.push(Arm { pat: g, guard: None, body });
+        let start = b.arms.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat: g, guard: None, body });
+        }
         let m = b.e(Expr::Match { scrutinee, arms: List { start, len: 1 } });
         stmts.push(let_(b, "out", m));
         let k = g_lit(b, 10);
@@ -575,8 +599,10 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
         let a = bind_a(b, false);
         let pat = p_pat(b, "a", a);
         let body = b.local(a);
-        let start = b.arms.len() as u32;
-        b.arms.push(Arm { pat, guard: None, body });
+        let start = b.arms.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat, guard: None, body });
+        }
         let m = b.e(Expr::Match { scrutinee, arms: List { start, len: 1 } });
         stmts.push(let_(b, "out", m));
         let k = g_lit(b, 10);
@@ -593,9 +619,11 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
         let bx = b.call("mk_p", &[five, six]);
         let g7 = g_lit(b, 7);
         let spath = b.path("S");
-        let fstart = b.field_inits.len() as u32;
-        b.field_inits.push(FieldInit { name: Name::of("bx"), expr: bx });
-        b.field_inits.push(FieldInit { name: Name::of("k"), expr: g7 });
+        let fstart = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("bx"), expr: bx });
+            b.field_inits.0.push(FieldInit { name: Name::of("k"), expr: g7 });
+        }
         let s_expr = b.e(Expr::Struct { path: spath, fields: List { start: fstart, len: 2 }, base: blaze_typeck::StructBase::None });
         let s_bx = b.field(s_expr, "bx");
         let paren = b.e(Expr::Paren(s_bx));
@@ -654,8 +682,10 @@ fn a_temporary_box_scrutinee_negative_controls_and_unwind() {
             let six = b.int(6, None);
             let bx = b.call("mk_p", &[five, six]);
             let dpath = b.path("D");
-            let fstart = b.field_inits.len() as u32;
-            b.field_inits.push(FieldInit { name: Name::of("bx"), expr: bx });
+            let fstart = b.field_inits.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.field_inits.0.push(FieldInit { name: Name::of("bx"), expr: bx });
+            }
             let d_expr = b.e(Expr::Struct { path: dpath, fields: List { start: fstart, len: 1 }, base: blaze_typeck::StructBase::None });
             let d_bx = b.field(d_expr, "bx");
             let paren = b.e(Expr::Paren(d_bx));

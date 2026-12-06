@@ -20,7 +20,10 @@
 use core::fmt;
 use core::ptr::NonNull;
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure};
+use blaze_own::cap::Vec;
+
+use crate::guarded::{Covariant, guard};
 
 /// The program's command line: its name, then its arguments, and the same as C's `argc` and
 /// `argv`.
@@ -41,8 +44,8 @@ pub struct Argv<'a> {
     /// `1 + rest.len()`, checked to fit (invariant 4).
     argc: i32,
     /// Held, never read again: the bytes `pointers` point into (invariants 1 and 3).
-    _text: Vec<u8, Alloc<'a>>,
-    pointers: Vec<*const u8, Alloc<'a>>,
+    _text: Covariant<'a, Vec<u8>>,
+    pointers: Covariant<'a, Vec<*const u8>>,
 }
 
 /// C's `argc` and `argv` of an [`Argv`]: two machine words, as an entry is called with them.
@@ -100,25 +103,23 @@ impl<'a> Argv<'a> {
             index += 1;
         }
         // Exactly sized, so neither vector reallocates after this (invariant 3).
-        let mut text: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(bytes, alloc).map_err(ArgvError::Alloc)?;
-        let mut starts: Vec<usize, Alloc<'a>> = Vec::try_with_capacity_in(count, alloc).map_err(ArgvError::Alloc)?;
-        for arg in core::iter::once(name).chain(rest.iter().copied()) {
-            starts.push(text.len());
-            text.extend_from_slice(arg.as_bytes());
-            text.push(0u8);
+        with alloc = alloc {
+            let mut text = Covariant::new(Vec::try_with_capacity(bytes).map_err(ArgvError::Alloc)?, alloc);
+            let mut starts = guard(Vec::try_with_capacity(count).map_err(ArgvError::Alloc)?, alloc);
+            for arg in core::iter::once(name).chain(rest.iter().copied()) {
+                starts.0.push(text.len());
+                text.extend_from_slice(arg.as_bytes());
+                text.push(0u8);
+            }
+            let mut pointers = Covariant::new(Vec::try_with_capacity(count + 1).map_err(ArgvError::Alloc)?, alloc);
+            // C permits writes to its argument strings. Rust reads the borrowed originals.
+            let base = text.as_mut_ptr();
+            for &start in starts.0.iter() {
+                pointers.push(base.wrapping_add(start).cast_const());
+            }
+            pointers.push(core::ptr::null());
+            Ok(Argv { name, rest, argc, _text: text, pointers })
         }
-        let mut pointers: Vec<*const u8, Alloc<'a>> = Vec::try_with_capacity_in(count + 1, alloc).map_err(ArgvError::Alloc)?;
-        // From the mutable base: C lets a program write its argument strings (C17 5.1.2.2.1:
-        // "the strings pointed to by the argv array shall be modifiable by the program"), and
-        // nothing in Rust reads `text` again while a program runs ([`Argv::strings`] reads the
-        // borrowed originals).
-        let base = text.as_mut_ptr();
-        for &start in starts.iter() {
-            // In bounds: `start < text.len()` (each start is followed by at least its NUL).
-            pointers.push(base.wrapping_add(start).cast_const());
-        }
-        pointers.push(core::ptr::null());
-        Ok(Argv { name, rest, argc, _text: text, pointers })
     }
 
     /// The count of arguments, the program's name included.
@@ -169,7 +170,8 @@ mod tests {
         let mut argv = Argv::new_in("ladder", &rest, erased.handle()).unwrap_or_else(|e| panic!("ARGV: {e}"));
         let c = argv.c();
         assert_eq!(c.argc, 4);
-        let mut seen: Vec<&str, Alloc<'_>> = Vec::new_in(erased.handle());
+        let expected = ["ladder", "one", "", "three"];
+        assert!(argv.strings().eq(expected));
         for i in 0..=4usize {
             // SAFETY: `argv` holds `argc + 1` pointers (invariant 2), alive while `argv` is.
             let p = unsafe { *c.argv.as_ptr().add(i) };
@@ -180,11 +182,8 @@ mod tests {
             // SAFETY: each non-null pointer is to a NUL-ended string in `text` (invariant 1),
             // alive while `argv` is, and nothing writes it here.
             let s = unsafe { core::ffi::CStr::from_ptr(p.cast()) };
-            seen.push(s.to_str().unwrap_or_else(|e| panic!("ARGV: {e}")));
+            assert_eq!(s.to_str().unwrap_or_else(|e| panic!("ARGV: {e}")), expected[i]);
         }
-        let strings: Vec<&str, Alloc<'_>> = Vec::from_iter_in(argv.strings(), erased.handle());
-        assert_eq!(seen.as_slice(), strings.as_slice());
-        assert_eq!(strings.as_slice(), &["ladder", "one", "", "three"]);
         println!("ARGV: argc 4, the C strings equal the hosted ones, argv[4] null");
     }
 

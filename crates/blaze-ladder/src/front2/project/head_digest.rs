@@ -24,7 +24,8 @@
 
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
+use crate::guarded::Covariant;
 use blaze_scope::resolve::At;
 use blaze_surface::{ItemIndex, ItemKind};
 use blaze_typeck::ItemKey;
@@ -269,13 +270,16 @@ pub fn want_digest_in<'n, N: crate::front2::source::NamesSource<'n>>(names: N, k
     let heads = want_heads(store, want, alloc);
     store.make_lives(names, keys, &heads);
     let store: &crate::front2::heads::Store<'n> = store;
-    let mut digests: AVec<'_, ContentId> = AVec::new_in(alloc);
+    let mut digests = Covariant::new(Vec::new(), alloc);
     for at in heads.iter().copied() {
         let head = head_record::from_store(store, at).map_err(|error| HeadDigestError::Record { want, at, error })?;
         // What the head means, not how it is spelled: a reformat moves no reader.
         let origin = |key| opaque_origin(names, keys, store, key);
-        digests.push(head_record::reader_digest_with_origins(head, store.tys.view(), alloc, &origin)
-            .map_err(|error| HeadDigestError::Record { want, at, error })?);
+        let digest = head_record::reader_digest_with_origins(head, store.tys.view(), alloc, &origin)
+            .map_err(|error| HeadDigestError::Record { want, at, error })?;
+        with alloc = alloc {
+            digests.push(digest);
+        }
     }
     Ok(digest_of_heads(digests.len(), digests.iter().copied()))
 }
@@ -382,7 +386,7 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
 ) -> Result<AVec<'a, (HeadAt, blaze_own::Box<Head<'n>, Alloc<'static>>)>, FreezeError> {
     let want = frozen.want();
     let mut heads = AVec::new_in(out);
-    let mut origins = AVec::new_in(out);
+    let mut origins = Covariant::new(Vec::new(), out);
     for entry in frozen.heads() {
         let rec = |error| FreezeError::Record { want, at: entry.at, error };
         let text = match entry.at { HeadAt::Fn(_) => text_of(entry.at), _ => None };
@@ -394,7 +398,9 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
             &mut |s| store.locals.keep_text(s),
             verify_text,
             &mut |key, origin| {
-                origins.push((key, origin, false));
+                with alloc = out {
+                    origins.push((key, origin, false));
+                }
                 Ok(())
             },
         ).map_err(rec)?;
@@ -405,7 +411,9 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
                 if preds.is_none() {
                     return Err(rec(HeadRecordError::MissingOpaqueRow { key: *key, origin }));
                 }
-                origins.push((*key, origin, true));
+                with alloc = out {
+                    origins.push((*key, origin, true));
+                }
             }
             (HeadAt::Opaque(_), _) | (_, Head::Opaque { .. }) =>
                 return Err(rec(HeadRecordError::Shape { what: "the opaque row disagrees with its frozen directory entry" })),
@@ -423,7 +431,7 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
     keys: &Keys,
     store: &Store<'n>,
     want: Want,
-    origins: &mut AVec<'_, (ItemKey, OpaqueOrigin, bool)>,
+    origins: &mut [(ItemKey, OpaqueOrigin, bool)],
 ) -> Result<(), FreezeError> {
     origins.sort_unstable_by_key(|&(key, _, _)| key);
     // A damaged producer might omit both the row and every use in its own type.
@@ -472,8 +480,8 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
             register_owner(names, keys, key, origin)?;
         }
     }
-    origins.dedup_by_key(|row| row.0);
-    for &(key, origin, _) in origins.iter() {
+    for group in origins.chunk_by(|a, b| a.0 == b.0) {
+        let (key, origin, _) = group[0];
         if !store.opaques.contains_key(&key) {
             store.opaques.insert(key, (origin.owner, origin.index));
         }

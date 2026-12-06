@@ -15,15 +15,18 @@
 use blaze_expand::AttrLiteralError;
 use blaze_file_items::Outline;
 use blaze_file_items::nested::{NestedEnd, NestedItem, NestedKind};
+use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_lower::{AttrMeta, Lowered, head};
 use blaze_native::resolve::VERBATIM;
-use blaze_own::{AVec, Alloc, BVec, Bump, Erased};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AVec, Alloc, Arena, Bump, Erased};
 use blaze_scope::attr_values::{RowRefusal, RowValue, ValueRow, is_call, row};
 use blaze_scope::resolve::{At, CrateNames, ExpansionText};
 use blaze_surface::{CallShape, Edition, Item, ItemDetail, ItemIndex, Range};
 
 use super::heads::CrateCfg;
+use crate::guarded::Covariant;
 
 /// The kind of a `#[link]` library (Reference, items.extern.attributes.link: `dylib` is the
 /// default when `kind` is not given).
@@ -209,13 +212,13 @@ fn spot(at: At, item: ItemIndex) -> Spot {
 
 /// The entries of the crate's texts an attribute macro takes as its input (blaze-scope
 /// lower.rs `item`: a `CallSrc` of shape `Attr` whose place is the entry), sorted.
-fn taken_inputs<'a>(c: &CrateNames<'a>, alloc: Alloc<'a>) -> Result<AVec<'a, Spot>, LinksError<'a>> {
-    let mut out: AVec<'a, Spot> = AVec::new_in(alloc);
+fn taken_inputs<'a>(c: &CrateNames<'a>, alloc: Alloc<'a>) -> Result<Covariant<'a, Vec<Spot>>, LinksError<'a>> {
+    let mut out = Covariant::new(Vec::new(), alloc);
     for src in c.tables.calls.values() {
         let Some(place) = src.place.as_ref() else { continue };
         let Some(at) = place.text else { continue };
         if matches!(src.kind, CallShape::Attr) {
-            out.try_push(spot(at, place.item)).map_err(|_| LinksError::Alloc)?;
+            with alloc = alloc { out.try_push(spot(at, place.item)) }.map_err(|_| LinksError::Alloc)?;
         }
     }
     out.sort_unstable();
@@ -280,19 +283,20 @@ where
     let alloc = bump.alloc();
     // When `c.tables.by_place` was skipped during record-only solve (saving ~15-20 MB on `core`'s
     // crate frame), build the reverse map once in the ephemeral scratch `alloc` (freed on return).
-    let local_by_place: Option<blaze_hash::HashMap<(At, ItemIndex), ItemKey, Alloc<'b>>> =
-        if c.tables.by_place.is_empty() && !c.tables.texts.is_empty() {
-            let mut m = blaze_hash::HashMap::with_capacity_in(c.tables.texts.len(), alloc);
+    let local_by_place = if c.tables.by_place.is_empty() && !c.tables.texts.is_empty() {
+        let mut map = Covariant::new(with alloc = alloc { Map::with_capacity(c.tables.texts.len()) }, alloc);
+        with alloc = alloc {
             for (k, (t, at)) in c.tables.texts.iter() {
-                m.insert((*at, t.item), *k);
+                map.insert((*at, t.item), *k);
             }
-            Some(m)
-        } else {
-            None
         };
+        Some(map)
+    } else {
+        None
+    };
     let by_place = |at: At, item: ItemIndex| -> Option<ItemKey> {
         match &local_by_place {
-            Some(m) => m.get(&(at, item)).copied(),
+            Some(m) => m.get().0.get(&(at, item)).copied(),
             None => c.tables.by_place.get(&(at, item)).copied(),
         }
     };
@@ -301,12 +305,12 @@ where
     gather.crate_key = Some(c.key);
     let inputs = taken_inputs(c, alloc)?;
     // The calls whose expansion was walked, sorted: each is walked once.
-    let mut walked: AVec<'b, ItemKey> = AVec::new_in(alloc);
+    let mut walked = Covariant::new(Vec::new(), alloc);
     for (n, file) in c.files.iter().enumerate() {
         let at = At::File(n as u32);
         gather.text(TextOf::File(file.shown), file.text, &file.outline, &|item| entry_of(c, &by_place, &inputs, at, &file.outline, item))?;
         gather.met.reverse();
-        expand_met(c, &by_place, &inputs, &mut gather, &mut walked)?;
+        with alloc = alloc { expand_met(c, &by_place, &inputs, &mut gather, &mut walked) }?;
     }
     // An extern block written by an item macro (ring's `prefixed_extern!`) declares roots too,
     // wherever the call is. Only the expansions no walked text holds as an entry start a walk
@@ -316,19 +320,19 @@ where
     // `prefixed_item!` call inside ring's `extern "C" { .. }` (in the block module of
     // `limbs_less_than_limbs`) had its `#[link_name = ..] fn` read as a module's fn, not as
     // the block's entry: no root, and the extern block's later walk passed the walked call by.
-    let mut rest: AVec<'b, (ItemKey, &'b ExpansionText<'n>)> = AVec::new_in(alloc);
+    let mut rest: Covariant<'b, Vec<(ItemKey, &'b ExpansionText<'n>)>> = Covariant::new(Vec::new(), alloc);
     for (call, expansion) in c.expansions.iter() {
         let Some(m) = expansion.made else { continue };
         let entry = c.tables.calls.get(call).and_then(|src| src.place.as_ref()).and_then(|p| Some((p.text?, p.item)));
         if entry.is_some_and(|(at, item)| by_place(at, item) == Some(*call)) {
             continue;
         }
-        rest.try_push((*call, m)).map_err(|_| LinksError::Alloc)?;
+        with alloc = alloc { rest.try_push((*call, m)) }.map_err(|_| LinksError::Alloc)?;
     }
     rest.sort_unstable_by_key(|it| it.0);
     for &(call, m) in rest.iter() {
         let Err(slot) = walked.binary_search(&call) else { continue };
-        walked.try_insert_slice_shift(slot, &[call]).map_err(|_| LinksError::Alloc)?;
+        with alloc = alloc { walked.try_insert_shift(slot, call) }.map_err(|_| LinksError::Alloc)?;
         let at = At::Expansion(call);
         gather.top_foreign = blaze_scope::items_record::call_foreign_abi(c, call)
             .ok()
@@ -338,7 +342,7 @@ where
         gather.top_foreign = false;
         walk?;
         gather.met.reverse();
-        expand_met(c, &by_place, &inputs, &mut gather, &mut walked)?;
+        with alloc = alloc { expand_met(c, &by_place, &inputs, &mut gather, &mut walked) }?;
     }
     gather.finish()
 }
@@ -349,7 +353,8 @@ where
 /// read as that block's entries (the Reference, items.extern: an extern block's items may be
 /// macro invocations; ring's `prefixed_extern!` writes `extern "C" { prefixed_item! { .. } }`,
 /// each `prefixed_item!` one `#[link_name = ..] fn`), never as the module's items.
-fn expand_met<'n, 'b>(c: &CrateNames<'n>, by_place: &dyn Fn(At, ItemIndex) -> Option<ItemKey>, inputs: &[Spot], gather: &mut Gather<'b, '_>, walked: &mut AVec<'b, ItemKey>) -> Result<(), LinksError<'b>>
+fn expand_met<'n, 'b>(c: &CrateNames<'n>, by_place: &dyn Fn(At, ItemIndex) -> Option<ItemKey>, inputs: &[Spot], gather: &mut Gather<'b, '_>, walked: &mut Vec<ItemKey>) -> Result<(), LinksError<'b>>
+using alloc: Alloc<'_>
 where
     'n: 'b,
 {
@@ -360,7 +365,7 @@ where
         }
         let Some(m) = expansion.made else { continue };
         let Err(slot) = walked.binary_search(&call) else { continue };
-        walked.try_insert_slice_shift(slot, &[call]).map_err(|_| LinksError::Alloc)?;
+        walked.try_insert_shift(slot, call).map_err(|_| LinksError::Alloc)?;
         let base = gather.met.len();
         let at = At::Expansion(call);
         gather.top_foreign = foreign;
@@ -421,7 +426,7 @@ struct Gather<'a, 'c> {
     top_foreign: bool,
     /// The macro calls met in the texts walked and not yet expanded, by key, with whether each
     /// is inside an extern block: [`expand_met`]'s work list.
-    met: AVec<'a, (ItemKey, bool)>,
+    met: Covariant<'a, Vec<(ItemKey, bool)>>,
     /// The crate's key, under which the modules of a body's written blocks are keyed
     /// ([`Gather::body_blocks`] asks which blocks are written); `None` reading one text alone
     /// ([`text_links`]): a body that writes a block and declares an extern block is then
@@ -645,7 +650,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             body_scratch: core::cell::RefCell::new(None),
             place: TextOf::File(""),
             top_foreign: false,
-            met: AVec::new_in(alloc),
+            met: Covariant::new(Vec::new(), alloc),
             crate_key: None,
             body_of: None,
             whole: "",
@@ -696,26 +701,28 @@ impl<'a, 'c> Gather<'a, 'c> {
     /// parent chain ends at the text's top (an outline's parent precedes its child), so the
     /// walk is bounded by `at`.
     fn item_path(&self, text: &'a str, outline: &Outline<'_>, at: ItemIndex) -> Result<&'a str, LinksError<'a>> {
-        let mut names: AVec<'a, &'a str> = AVec::new_in(self.bump.alloc());
+        let alloc = self.bump.alloc();
+        let mut names = Covariant::new(Vec::new(), alloc);
         let mut next = Some(at);
         while let Some(i) = next {
             let item = outline.item(i);
             let name = cut(text, item.range).and_then(|t| item.name.and_then(|r| cut(t, r)));
             let block = matches!(item.detail, ItemDetail::Mod { .. }) && name.is_some_and(blaze_scope::blocks::is_block_module);
             if let Some(name) = name.filter(|_| !block) {
-                names.try_push(name).map_err(|_| LinksError::Alloc)?;
+                with alloc = alloc { names.try_push(name) }.map_err(|_| LinksError::Alloc)?;
             }
             next = item.parent.filter(|p| p.0 < i.0);
         }
-        let mut path: BVec<'a, u8> = BVec::new_in(self.bump);
-        for (n, name) in names.iter().rev().enumerate() {
-            if n > 0 {
-                path.try_extend_from_slice(b"::").map_err(|_| LinksError::Alloc)?;
+        let mut path = Covariant::new(String::new(), alloc);
+        with alloc = alloc {
+            for (n, name) in names.iter().rev().enumerate() {
+                if n > 0 {
+                    path.try_push_str("::").map_err(|_| LinksError::Alloc)?;
+                }
+                path.try_push_str(name).map_err(|_| LinksError::Alloc)?;
             }
-            path.try_extend_from_slice(name.as_bytes()).map_err(|_| LinksError::Alloc)?;
-        }
-        let path: &'a [u8] = path.into_bump_slice();
-        core::str::from_utf8(path).map_err(|_| LinksError::Alloc)
+        };
+        Arena::of(self.bump).try_put_str(path.as_str()).map_err(|_| LinksError::Alloc)
     }
 
     /// The symbol `w` (a `link_name` or `export_name` row of entry `at`) names, or its refusal
@@ -870,8 +877,8 @@ impl<'a, 'c> Gather<'a, 'c> {
         let res = frame.scope(|body_frame| {
             let body_erased = Erased::new(body_frame);
             let alloc = body_erased.handle();
-            let mut work: AVec<'_, (&'a str, bool)> = AVec::new_in(alloc);
-            work.try_push((item_text, true)).map_err(|_| LinksError::Alloc)?;
+            let mut work = Covariant::new(Vec::new(), alloc);
+            with alloc = alloc { work.try_push((item_text, true)) }.map_err(|_| LinksError::Alloc)?;
             while let Some((body, top)) = work.pop() {
                 let nested = blaze_file_items::nested::scan(body, alloc);
                 if nested.end != NestedEnd::Whole {
@@ -909,7 +916,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                     if walk_in {
                         // Its own `cfg` removes it with its body.
                         if !(t.contains("cfg") && self.is_cfg_out(t, at)?) {
-                            work.try_push((t, false)).map_err(|_| LinksError::Alloc)?;
+                            with alloc = alloc { work.try_push((t, false)) }.map_err(|_| LinksError::Alloc)?;
                         }
                         continue;
                     }
@@ -954,11 +961,12 @@ impl<'a, 'c> Gather<'a, 'c> {
                     scratch.scope(|frame| {
                         let erased = Erased::new(frame);
                         let alloc = erased.handle();
-                        let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
-                        bytes.try_extend_from_slice(attrs.as_bytes()).map_err(|_| LinksError::Alloc)?;
-                        bytes.try_extend_from_slice(b"\nmod __blaze_block {}").map_err(|_| LinksError::Alloc)?;
-                        let item = core::str::from_utf8(&bytes).map_err(|_| LinksError::Alloc)?;
-                        let low = blaze_lower::lower_signature(item, self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
+                        let mut item = Covariant::new(String::new(), alloc);
+                        with alloc = alloc {
+                            item.try_push_str(attrs).map_err(|_| LinksError::Alloc)?;
+                            item.try_push_str("\nmod __blaze_block {}").map_err(|_| LinksError::Alloc)?;
+                        };
+                        let low = blaze_lower::lower_signature(item.as_str(), self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
                             .map_err(|_| LinksError::Cfg { krate: self.krate, at: self.at(at) })?;
                         Ok(low.view().cfg_out())
                     })?
@@ -974,15 +982,15 @@ impl<'a, 'c> Gather<'a, 'c> {
 
     /// The attribute rows of a lowered item, their texts cut from `item_text` (so they live as
     /// long as the crate's text, not the lowering).
-    fn written<'s>(&self, low: &Lowered<'_, '_>, item_text: &'a str, at: ItemIndex, alloc: Alloc<'s>) -> Result<AVec<'s, Written<'a>>, LinksError<'a>> {
+    fn written<'s>(&self, low: &Lowered<'_, '_>, item_text: &'a str, at: ItemIndex, alloc: Alloc<'s>) -> Result<Covariant<'s, Vec<Written<'a>>>, LinksError<'a>> {
         let v = low.view();
         let bad = self.attr_err(at, "an attribute row the signature's lowering does not hold");
-        let mut out: AVec<'s, Written<'a>> = AVec::new_in(alloc);
+        let mut out = Covariant::new(Vec::new(), alloc);
         for &n in v.rows(v.list(head::ATTRS)).map_err(|_| bad)? {
             let a = v.attr(n).map_err(|_| bad)?;
             let path = v.item_relative(a.path).and_then(|r| cut(item_text, r)).ok_or(bad)?;
             let args = v.item_relative(a.args).and_then(|r| cut(item_text, r)).ok_or(bad)?;
-            out.try_push(Written { path: path.trim(), args: args.trim(), meta: a.meta }).map_err(|_| LinksError::Alloc)?;
+            with alloc = alloc { out.try_push(Written { path: path.trim(), args: args.trim(), meta: a.meta }) }.map_err(|_| LinksError::Alloc)?;
         }
         Ok(out)
     }
@@ -990,7 +998,8 @@ impl<'a, 'c> Gather<'a, 'c> {
     /// An extern block: off by its `cfg`, or each of its `#[link]`s that holds pushed as a
     /// decl. Gives whether it is off.
     fn extern_block(&mut self, item_text: &'a str, at: ItemIndex) -> Result<bool, LinksError<'a>> {
-        let mut decls: AVec<'a, LinkDecl<'a>> = AVec::new_in(self.bump.alloc());
+        let out_alloc = self.bump.alloc();
+        let mut decls = Covariant::new(Vec::new(), out_alloc);
         let off = self.with_lower(item_text, at, |low, alloc| {
             if low.view().cfg_out() {
                 return Ok(true);
@@ -1001,7 +1010,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                     continue;
                 }
                 if let Some(decl) = self.link_attr(*w, at, alloc)? {
-                    decls.try_push(decl).map_err(|_| LinksError::Alloc)?;
+                    with alloc = out_alloc { decls.try_push(decl) }.map_err(|_| LinksError::Alloc)?;
                 }
             }
             Ok(false)
@@ -1098,8 +1107,8 @@ impl<'a, 'c> Gather<'a, 'c> {
 
     /// The top-level comma-separated entries of a `#[link(..)]` list, each trimmed, empty ones
     /// (a trailing comma) dropped. Strings and nested groups are passed over whole.
-    fn split_list<'s>(&self, inner: &'a str, at: ItemIndex, alloc: Alloc<'s>) -> Result<AVec<'s, &'a str>, LinksError<'a>> {
-        let mut out: AVec<'s, &'a str> = AVec::new_in(alloc);
+    fn split_list<'s>(&self, inner: &'a str, at: ItemIndex, alloc: Alloc<'s>) -> Result<Covariant<'s, Vec<&'a str>>, LinksError<'a>> {
+        let mut out = Covariant::new(Vec::new(), alloc);
         let mut depth = 0u32;
         let mut in_str = false;
         let mut escaped = false;
@@ -1132,7 +1141,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                     }
                     let entry = inner[start..i].trim();
                     if !entry.is_empty() {
-                        out.try_push(entry).map_err(|_| LinksError::Alloc)?;
+                        with alloc = alloc { out.try_push(entry) }.map_err(|_| LinksError::Alloc)?;
                     }
                     start = i + 1;
                 }
@@ -1197,7 +1206,7 @@ impl<'a, 'c> Gather<'a, 'c> {
     /// has no expansion to walk.
     fn call(&mut self, text: &'a str, outline: &Outline<'_>, item: &Item, at: ItemIndex, foreign: bool, entry: Entry) -> Result<bool, LinksError<'a>> {
         match entry {
-            Entry::Keyed(key) => self.met.try_push((key, foreign)).map_err(|_| LinksError::Alloc)?,
+            Entry::Keyed(key) => with alloc = self.bump.alloc() { self.met.try_push((key, foreign)) }.map_err(|_| LinksError::Alloc)?,
             Entry::Unkeyed if foreign => {
                 let ItemDetail::MacroCall { path: Some(path), .. } = item.detail else {
                     return Err(self.attr_err(at, "a macro call with no path in its outline"));
@@ -1375,6 +1384,7 @@ mod exports_tests;
 mod tests {
     use super::*;
     use super::exports_tests::index_key;
+    use crate::guarded::format_into;
 
     /// The facts of one file `text` as the only text of crate `t`, under `atoms`.
     fn links_of<'a>(text: &'a str, atoms: &[(&str, Option<&str>)], bump: Bump<'a>) -> Result<CrateLinks<'a>, LinksError<'a>> {
@@ -1771,13 +1781,15 @@ mod tests {
     /// `lower_signature` ASTs into the caller's bump frame (`core` previously leaked 176 MB).
     #[test]
     fn cfg_items_do_not_leak_lower_scratch_into_bump() {
-        use core::fmt::Write as _;
         let src_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("src frame");
         let src_erased = Erased::new(&src_frame);
-        let mut text = blaze_own::AString::new_in(src_erased.handle());
-        for i in 0..400 {
-            writeln!(text, "#[cfg(unix)] pub fn f_{i}(x: u64, y: u64) -> u64 {{ x + y }}").expect("fmt");
-        }
+        let alloc = src_erased.handle();
+        let mut text = Covariant::new(String::new(), alloc);
+        with alloc = alloc {
+            for i in 0..400 {
+                format_into(&mut text, format_args!("#[cfg(unix)] pub fn f_{i}(x: u64, y: u64) -> u64 {{ x + y }}\n"));
+            }
+        };
         let outline = blaze_file_items::outline(text.as_str(), Edition::E2021, src_erased.handle());
 
         let out_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("out frame");

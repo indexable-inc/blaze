@@ -6,14 +6,16 @@
 //! list. A call is walked to the body it runs ([`callee_target`]): a trait's method on a concrete
 //! receiver to the selected impl's method; on a parameter or `dyn`, nothing at the site.
 
+use core::fmt::Write as _;
 use std::alloc::Global;
 use std::boxed::Box;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Set;
 use blaze_lower::scoped::Prepares;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_typeck::{Checked, ItemKey};
 
 use super::body::{Body, BodyError};
@@ -30,6 +32,7 @@ use super::types::Why;
 use crate::class_chain::class_chain;
 use super::spell::Spelling;
 use crate::front_words::FnLang;
+use crate::guarded::guard;
 use super::back_needs::BackNeeds;
 
 mod initializers;
@@ -111,11 +114,15 @@ pub(crate) fn key_crate(r: &Records<'_, '_>, k: ItemKey) -> Option<usize> {
 
 /// The fns of `fns` by crate (`usize::MAX`: no crate known), most first, then by crate.
 pub(crate) fn by_crate(r: &Records<'_, '_>, fns: &[(ItemKey, Reached)]) -> Vec<(usize, usize), Global> {
-    let mut crates: Vec<usize, Global> = Vec::with_capacity_in(fns.len(), Global);
-    crates.extend(fns.iter().map(|(k, _)| key_crate(r, *k).unwrap_or(usize::MAX)));
-    crates.sort_unstable();
+    let alloc = Alloc::global();
+    let mut crates = with alloc = alloc {
+        let mut crates = guard(CapVec::with_capacity(fns.len()), alloc);
+        crates.0.extend_from_iter(fns.iter().map(|(k, _)| key_crate(r, *k).unwrap_or(usize::MAX)));
+        crates
+    };
+    crates.0.sort_unstable();
     let mut out: Vec<(usize, usize), Global> = Vec::new_in(Global);
-    for c in crates {
+    for &c in crates.0.iter() {
         match out.last_mut() {
             Some((last, n)) if *last == c => *n += 1,
             _ => out.push((c, 1)),
@@ -137,22 +144,29 @@ fn crate_shown(r: &Records<'_, '_>, c: usize) -> String {
 /// [`MOST_REPEATS`] keys tabled more than once, and [`MOST_WAITING`] of the fns still queued by
 /// path: enough to tell a big program from an instance that repeats.
 pub(crate) fn capped_report(r: &Records<'_, '_>, census: &Census<'_>) -> String {
-    use core::fmt::Write as _;
     let mut out = String::new();
     let crates = by_crate(r, &census.fns);
     let _ = writeln!(out, "REACHED BY CRATE ({} fns tabled in {} crates; the {} with the most)", census.fns.len(), crates.len(), crates.len().min(MOST_CRATES));
     for &(c, n) in crates.iter().take(MOST_CRATES) {
         let _ = writeln!(out, "  {n} {}", crate_shown(r, c));
     }
-    let mut keys: Vec<ItemKey, Global> = Vec::with_capacity_in(census.fns.len(), Global);
-    keys.extend(census.fns.iter().map(|(k, _)| *k));
+    let alloc = Alloc::global();
+    let mut keys = with alloc = alloc {
+        let mut keys = guard(CapVec::with_capacity(census.fns.len()), alloc);
+        keys.0.extend_from_iter(census.fns.iter().map(|(k, _)| *k));
+        keys
+    };
+    let keys = &mut keys.0;
     keys.sort_unstable();
-    let mut repeats: Vec<(usize, ItemKey), Global> = Vec::new_in(Global);
+    let mut repeats = guard(CapVec::new(), alloc);
+    let repeats = &mut repeats.0;
     let mut i = 0;
     while i < keys.len() {
         let j = keys[i..].iter().position(|k| *k != keys[i]).map_or(keys.len(), |n| i + n);
         if j - i > 1 {
-            repeats.push((j - i, keys[i]));
+            with alloc = alloc {
+                repeats.push((j - i, keys[i]));
+            }
         }
         i = j;
     }
@@ -273,8 +287,11 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
     // made between rounds, so no view of `r.store.tys` is held across them). A type read
     // through this view would be refused as past an empty table, never answered wrong.
     let view = body.typeck.view(tc::PTys::EMPTY);
-    let mut found: Vec<ItemKey, Global> = Vec::new_in(Global);
-    let mut names: Vec<tc::Name, Global> = Vec::new_in(Global);
+    let alloc = Alloc::global();
+    let mut found = guard(CapVec::new(), alloc);
+    let mut names = guard(CapVec::new(), alloc);
+    let found = &mut found.0;
+    let names = &mut names.0;
     let mut by_type = 0;
     for _ in 0..MOST_ROUNDS {
         found.clear();
@@ -299,8 +316,10 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
                     names.clear();
                     let (start, len) = (bp.segments.start as usize, bp.segments.len as usize);
                     let Some(segs) = view.segments.get(start..start + len) else { continue };
-                    names.extend(segs.iter().map(|s| s.name));
-                    match world.path(bp.scope, tc::PathIdx(at as u32), &names) {
+                    with alloc = alloc {
+                        names.extend_from_iter(segs.iter().map(|s| s.name));
+                    }
+                    match world.path(bp.scope, tc::PathIdx(at as u32), names.as_slice()) {
                         Ok(Ok(p)) if p.consumed as usize == names.len() => Some(p.def),
                         // `Type::f`: the fn is found on the type's impls, by its type.
                         Ok(Ok(_)) => {
@@ -312,7 +331,9 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
                 }
             };
             if let Some(tc::Def::Fn(k)) = def {
-                found.push(k);
+                with alloc = alloc {
+                    found.push(k);
+                }
             }
         }
         let fills = world.fills.into_inner();
@@ -321,7 +342,7 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
             break;
         }
     }
-    for k in found {
+    for &k in found.iter() {
         let of_trait = matches!(r.keys.origin(k), Some(Origin::Member { container, kind: MemberKind::Fn, .. }) if !r.store.impls.contains_key(container));
         if of_trait {
             by_type += 1;
@@ -547,10 +568,13 @@ pub fn reach<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, owner: ItemKe
 pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: Vec<Start<'_, '_, '_, '_>, Global>, also: &[ItemKey], within: Within<'_>) -> Census<'n> {
     let items = items_held(r.names);
     let cap = within.most_fns.unwrap_or_else(|| cap_of(items));
-    let mut seen: HashMap<ItemKey, (), Global> = HashMap::new_in(Global);
+    let alloc = Alloc::global();
+    let mut seen = guard(Set::new(), alloc);
     // Each entry is walked already: a call back to one is no new fn.
     for s in starts.iter() {
-        seen.insert(s.owner, ());
+        with alloc = alloc {
+            seen.0.insert(s.owner);
+        }
     }
     let mut queue: Vec<(ItemKey, Option<Reached>), Global> = Vec::new_in(Global);
     for l in FnLang::ALL {
@@ -567,19 +591,19 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
     let mut needs = BackNeeds::new();
     // The statics and constants reached bodies name: their initializers read once each.
     let mut inits = initializers::Initializers::new();
-    let mut firsts: Vec<&Checked<'_>, Global> = Vec::with_capacity_in(starts.len(), Global);
+    let mut firsts = with alloc = alloc { guard(CapVec::<&Checked<'_>>::with_capacity(starts.len()), alloc) };
     for s in starts {
         let (queue_mark, fns_mark) = (queue.len(), census.fns.len());
         match s.first {
             First::Checked(c) => {
                 queue_targets(r, s.scope, s.owner, c, &mut queue);
                 needs.read(r, s.owner, None, c, &mut queue, &mut census.fns);
-                firsts.push(c);
+                with alloc = alloc { firsts.0.push(&*c); }
             }
             First::CheckedBody(body, c) => {
                 queue_targets(r, s.scope, s.owner, c, &mut queue);
                 needs.read(r, s.owner, Some(body), c, &mut queue, &mut census.fns);
-                firsts.push(c);
+                with alloc = alloc { firsts.0.push(&*c); }
             }
             First::Unchecked(body) => {
                 queue_by_name(r, body, s.scope, &mut queue, &mut census.not_followed);
@@ -609,8 +633,11 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         let provided = decided.is_none() && instances.declared.remove(&k).is_some();
         if provided {
             census.fns.retain(|(f, _)| *f != k);
-        } else if seen.insert(k, ()).is_some() {
-            continue;
+        } else {
+            let first_visit = with alloc = alloc { seen.0.insert(k) };
+            if !first_visit {
+                continue;
+            }
         }
         // From here every fn queued and outcome filed until the next pop is `k`'s reading.
         reading = Some((k, queue.len(), census.fns.len()));
@@ -744,10 +771,10 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
     // (reach/initializers.rs): its fns are walked before the instances' round.
     // An initializer that writes a closure is added to the census's bodies as its closures'
     // owner, a body like a fn's (reach/initializers.rs, the body-owner rule).
-    if !census.capped && inits.round(r, prepared, &firsts, &mut census.bodies, &mut needs, &mut queue, &mut census.fns, &mut census.edges) {
+    if !census.capped && inits.round(r, prepared, firsts.0.as_slice(), &mut census.bodies, &mut needs, &mut queue, &mut census.fns, &mut census.edges) {
         continue;
     }
-    if census.capped || !instances.round(r, &firsts, &mut census, &needs, &inits.coerced, &mut queue) {
+    if census.capped || !instances.round(r, firsts.0.as_slice(), &mut census, &needs, &inits.coerced, &mut queue) {
         break;
     }
     }

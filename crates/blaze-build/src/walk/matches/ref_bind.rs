@@ -35,7 +35,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 use blaze_typeck::{ExprId, Pat, PatId};
 
 use super::super::{Held, Repr, V, Walk, malformed};
@@ -46,24 +45,32 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether `pat` contains an explicit `ref` or `ref mut` binding anywhere in its irrefutable
     /// structure.
     pub(in crate::walk) fn pat_has_ref_bind(&self, pat: PatId) -> Result<bool, BuildError> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(pat);
-        while let Some(p) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(pat);
+        }
+        while let Some(p) = todo.0.pop() {
             match self.pat(p)? {
                 Pat::Bind { ann, sub, .. } => {
                     if ann.by_ref.is_some() {
                         return Ok(true);
                     }
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                 }
-                Pat::Ref { inner, .. } => todo.push(inner),
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().map(|fp| fp.pat));
+                    }
                 }
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-                    todo.extend(subs.iter().copied());
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(subs.iter().copied());
+                    }
                 }
                 _ => {}
             }
@@ -86,9 +93,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// initializer by `ref`. (A `ref` binding's own `local_ty` is `&T`/`&mut T`, which never
     /// needs drop.)
     fn refuse_drop_by_value_in_ref_let(&mut self, pat: PatId) -> Result<(), BuildError> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(pat);
-        while let Some(p) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(pat);
+        }
+        while let Some(p) = todo.0.pop() {
             match self.pat(p)? {
                 Pat::Bind { sub, .. } => {
                     let t = *self.checked.local_ty.get(p.ix()).ok_or(malformed("a binding without a type in the record"))?;
@@ -99,16 +108,22 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             what: "a by-value binding of a part that needs drop in a `let` that borrows its initializer's place by `ref` (a move out of the place)",
                         });
                     }
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                 }
-                Pat::Ref { inner, .. } => todo.push(inner),
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().map(|fp| fp.pat));
+                    }
                 }
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-                    todo.extend(subs.iter().copied());
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(subs.iter().copied());
+                    }
                 }
                 _ => {}
             }
@@ -165,9 +180,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             };
             self.name_temp_at(at, init);
             let scope = self.temp_scope_index(init.0).ok_or(malformed("an extended temporary whose `let` is not open"))?;
-            let pos = usize::try_from(*self.temp_marks.get(scope).ok_or(malformed("a temporary scope past `temp_marks`"))?)
+            let pos = usize::try_from(*self.temp_marks.0.get(scope).ok_or(malformed("a temporary scope past `temp_marks`"))?)
                 .map_err(|_| malformed("a temporary mark past `usize`"))?;
-            let depth = usize::try_from(self.temp_scopes.get(scope).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1)
+            let depth = usize::try_from(self.temp_scopes.0.get(scope).ok_or(malformed("a temporary scope past `temp_scopes`"))?.1)
                 .map_err(|_| malformed("a drop depth past `usize`"))?;
             self.insert_held(pos, scope, depth, Held::Temp { at, l, flag: None });
         }

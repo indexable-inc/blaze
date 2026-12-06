@@ -4,6 +4,13 @@
 
 use super::*;
 
+const HEADER: ItemKey = ItemKey(41);
+const SLICE_HDR: ItemKey = ItemKey(42);
+const PROTECTED: ItemKey = ItemKey(43);
+const LENGTH: ItemKey = ItemKey(8);
+const PACKET: ItemKey = ItemKey(40);
+const SUM4: ItemKey = ItemKey(7);
+
 /// The Reference, "Dereference operator": "On non-pointer types `*x` is equivalent to
 /// `*std::ops::Deref::deref(&x)`"; on a reference it denotes the place it points to.
 /// "Dynamically Sized Types": "Pointer types to DSTs are sized but have twice the size of the
@@ -28,7 +35,9 @@ fn a_wide_pointer_reborrows_and_reads_back_whole() {
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let mut b = BodyBuf::new();
     let u8_ty = b.types.intern(U8).expect("a type interns");
     let usize_ty = b.types.intern(USIZE).expect("a type interns");
@@ -122,24 +131,28 @@ fn a_wide_pointer_reborrows_and_reads_back_whole() {
 /// without the prefix) reads `p.body[1]` as 0 and sums 7 + 0 + 2 + 3: 12407 is the wrong fix's.
 #[test]
 fn a_struct_with_a_slice_tail_is_read_through_its_wide_pointer() {
-    const PACKET: ItemKey = ItemKey(40);
-    const SUM4: ItemKey = ItemKey(7);
     let u16_ = PNode::Uint(UintTy::U16);
     let mut w = TestWorld::new();
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let u8_w = w.ty(U8);
     w.strukt(40, "Packet", &[("tag", u16_), ("body", PNode::Slice(u8_w))]);
-    w.reprs.push((PACKET, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((PACKET, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    }
     let ref_slice_w = w.ref_(Mutbl::Not, PNode::Slice(u8_w));
     w.func(7, "sum4", &[ref_slice_w], USIZE);
 
     // sum4: the four elements, each `s[i] as usize`.
     let mut c = BodyBuf::new();
     let s = c.bind("s");
-    c.params.push(s);
+    with alloc = blaze_own::testing::heap().alloc() {
+        c.params.0.push(s);
+    }
     let usize_c = c.types.intern(USIZE).expect("a type interns");
     let mut sum = None;
     for i in 0..4u128 {
@@ -237,29 +250,35 @@ fn a_struct_with_a_slice_tail_is_read_through_its_wide_pointer() {
 /// `scan_part_moves` refuses `self.inner.header.length` with `UNSIZED_BY_VALUE`).
 #[test]
 fn a_nested_unsized_tail_struct_field_projection_is_read_without_by_value_refusal() {
-    const HEADER: ItemKey = ItemKey(41);
-    const SLICE_HDR: ItemKey = ItemKey(42);
-    const PROTECTED: ItemKey = ItemKey(43);
-    const LENGTH: ItemKey = ItemKey(8);
 
     let mut w = TestWorld::new();
     w.func(1, "main", &[], USIZE);
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     w.strukt(41, "HeaderWithLength", &[("length", USIZE)]);
-    w.reprs.push((HEADER, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((HEADER, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    }
     let u8_w = w.ty(U8);
     w.strukt(42, "HeaderSlice", &[("header", PNode::Adt(HEADER, List::EMPTY)), ("slice", PNode::Slice(u8_w))]);
-    w.reprs.push((SLICE_HDR, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((SLICE_HDR, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    }
     w.strukt(43, "Protected", &[("inner", PNode::Adt(SLICE_HDR, List::EMPTY))]);
-    w.reprs.push((PROTECTED, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((PROTECTED, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    }
     let ref_prot_w = w.ref_(Mutbl::Not, PNode::Adt(PROTECTED, List::EMPTY));
     w.func(8, "length", &[ref_prot_w], USIZE);
 
     // fn length(p: &Protected) -> usize { p.inner.header.length }
     let mut lf = BodyBuf::new();
     let p_pat = lf.bind("p");
-    lf.params.push(p_pat);
+    with alloc = blaze_own::testing::heap().alloc() {
+        lf.params.0.push(p_pat);
+    }
     let p_e = lf.local(p_pat);
     let inner = lf.field(p_e, "inner");
     let hdr = lf.field(inner, "header");

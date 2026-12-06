@@ -372,7 +372,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 _ => Err(TyErr::Malformed("`Poll` not laid out as an enum or zero-sized type")),
             };
         };
-        match self.layouts[row as usize].shape {
+        match self.layouts.0[row as usize].shape {
             Shape::Enum { id, .. } => Ok(Some((row, id))),
             _ => Err(TyErr::Malformed("`Poll` not laid out as an enum")),
         }
@@ -386,8 +386,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let Repr::Agg(l) = repr else {
             return Err(TyErr::Unsupported(NOT_ONE));
         };
-        match self.layouts[l as usize].shape {
-            Shape::Fields { first, len: 1 } => match self.layout_fields[first as usize] {
+        match self.layouts.0[l as usize].shape {
+            Shape::Fields { first, len: 1 } => match self.layout_fields.0[first as usize] {
                 (_, off, Repr::Ptr) => Ok((repr, off)),
                 _ => Err(TyErr::Unsupported(NOT_ONE)),
             },
@@ -414,12 +414,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let n = self.body.exprs.len();
         // Per expression: 0 not known yet, 1 inside the block, 2 outside it. Each expression's
         // side is found once, walking up its parents to one whose side is known.
-        let mut side: Vec<u8, A> = Vec::with_capacity_in(n, self.alloc);
-        side.resize(n, 0);
-        let mut path: Vec<u32, A> = Vec::new_in(self.alloc);
+        let mut side = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            side.0.resize(n, 0);
+        }
+        let mut path = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         for i in 0..n {
             let Some(&Expr::Local(p)) = self.body.exprs.get(i) else { continue };
-            path.clear();
+            path.0.clear();
             let mut cur = u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?;
             let mut found = 0u8;
             for _ in 0..=n {
@@ -431,19 +435,21 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     found = 2;
                     break;
                 }
-                let known = *side.get(cur as usize).ok_or(malformed("an expression's parent past the body"))?;
+                let known = *side.0.get(cur as usize).ok_or(malformed("an expression's parent past the body"))?;
                 if known != 0 {
                     found = known;
                     break;
                 }
-                path.push(cur);
+                with alloc = self.cap_alloc {
+                    path.0.push(cur);
+                }
                 cur = self.expr_parent_of(cur as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?.0;
             }
             if found == 0 {
                 return Err(malformed("a cycle among a body's expressions"));
             }
-            for &q in path.iter() {
-                side[q as usize] = found;
+            for &q in path.0.iter() {
+                side.0[q as usize] = found;
             }
             if found != 1 {
                 continue;
@@ -486,23 +492,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // holding a place below its binding (`x.a`, `(*r).b`: RFC 2229, "Async blocks capture
         // variables from their environment using the same capture modes as closures") is the
         // place's address or value (walk/moves/env_places.rs `store_env_place`), as a closure's.
-        let mut fields: Vec<EnvField, A> = Vec::new_in(self.alloc);
-        let mut caps = Vec::new_in(self.alloc);
+        let mut fields = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        let mut caps = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         for f in self.checked.env_fields_by::<crate::layout::BuildEnv>(e) {
-            fields.push(f);
-            caps.push((f.base, f.how));
+            with alloc = self.cap_alloc {
+                fields.0.push(f);
+            }
+            with alloc = self.cap_alloc {
+                caps.0.push((f.base, f.how));
+            }
         }
-        self.uncaptured(e, &caps)?;
+        self.uncaptured(e, &caps.0)?;
         let at = self.temp(repr);
-        if !caps.is_empty() {
+        if !caps.0.is_empty() {
             let parts = self.coroutine_parts(g).map_err(err)?;
             let le = self.layout(parts.env).map_err(err)?;
-            self.env_holds(e, parts.env, caps.len())?;
+            self.env_holds(e, parts.env, caps.0.len())?;
             let base = self.field_offset(l, 0)?;
-            for (j, &(p, by)) in caps.iter().enumerate() {
-                if !fields[j].is_whole() {
+            for (j, &(p, by)) in caps.0.iter().enumerate() {
+                if !fields.0[j].is_whole() {
                     let dst = (at.0, at.1 + (base + self.field_offset(le, j)?) as i32);
-                    self.store_env_place(e, fields[j], dst)?;
+                    self.store_env_place(e, fields.0[j], dst)?;
                     continue;
                 }
                 let (home, prepr) = self.pat_state.slots().get(p.ix()).copied().flatten().ok_or(malformed("a binding captured before its binding"))?;
@@ -576,16 +586,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     fn co_params(&mut self, first: Pass) -> Result<(Value, Value, Value), BuildError> {
         let passes = [first, self.rust_pass(Repr::Ptr)?];
         let (params, rets) = self.sig_of(&passes, self.ret_pass);
-        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let own = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         self.b.set_signature(own);
         let entry = self.create();
-        self.reached[entry.index()] = true;
+        self.reached.0[entry.index()] = true;
         self.begin(entry);
-        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            values.push(self.b.param(p.ty));
+        let mut values = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(params.0.len()), self.cap_alloc)
+        };
+        for p in params.0.iter() {
+            with alloc = self.cap_alloc {
+                values.0.push(self.b.param(p.ty));
+            }
         }
-        match (self.ret_pass, values.as_slice()) {
+        match (self.ret_pass, values.0.as_slice()) {
             (Pass::Ref, &[result, a, cx]) => {
                 self.sret = Some(result);
                 Ok((result, a, cx))
@@ -615,7 +629,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let (_, state, cx) = self.co_params(self.rust_pass(Repr::Ptr)?)?;
         self.co = Some(Co { cx, points: 0, poll, items, pin: None });
         // The upvars' drop scope, the outermost (a fn's parameters' scope).
-        self.scope_marks.push(0);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
         // The environment's fields, as `coroutine_value` stores them. A field holding a place
         // below its binding is that place for every use in the body (walk/moves/env_places.rs
         // `bind_env_place`), held as an `FnOnce` closure's: a by-value one whose type needs drop
@@ -623,16 +639,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // suspension unless moved out (`Held::EnvPlace`); a whole binding is noted beside them
         // for `cover`. A drop flag (a move under a branch) is no saved local: read after a
         // suspension it is refused by name (`UNNAMED_ACROSS`), as a whole binding's field word.
-        let mut fields: Vec<EnvField, A> = Vec::new_in(self.alloc);
+        let mut fields = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         for f in self.checked.env_fields_by::<crate::layout::BuildEnv>(block) {
-            fields.push(f);
+            with alloc = self.cap_alloc {
+                fields.0.push(f);
+            }
         }
         let nparams = self.body.params.len();
-        if !fields.is_empty() || nparams > 0 {
+        if !fields.0.is_empty() || nparams > 0 {
             let le = self.layout(parts.env).map_err(co_err)?;
-            self.env_holds(block, parts.env, fields.len() + nparams)?;
-            for j in 0..fields.len() {
-                let f = fields[j];
+            self.env_holds(block, parts.env, fields.0.len() + nparams)?;
+            for j in 0..fields.0.len() {
+                let f = fields.0[j];
                 let at = (state, self.field_offset(le, j)? as i32);
                 if !f.is_whole() {
                     self.bind_env_place(block, f, Some(at), FnTrait::FnOnce)?;
@@ -652,19 +670,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     }
                 }
             }
-            if !fields.is_empty() {
+            if !fields.0.is_empty() {
                 self.settle_env_places(block)?;
             }
             if nparams > 0 {
                 let PNode::Tuple(env_list) = self.ground_node(parts.env).map_err(co_err)? else {
                     return Err(malformed("a coroutine environment that is not a tuple"));
                 };
-                let mut env_tys: Vec<PTy, A> = Vec::with_capacity_in(fields.len() + nparams, self.alloc);
-                env_tys.extend_from_slice(self.ground.view().list(env_list).map_err(|_| malformed("a list past the ground table"))?);
+                let mut env_tys = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(fields.0.len() + nparams), self.cap_alloc)
+                };
+                with alloc = self.cap_alloc {
+                    env_tys.0.extend_from_slice(self.ground.view().list(env_list).map_err(|_| malformed("a list past the ground table"))?);
+                }
                 for k in 0..nparams {
                     let p = self.body.params[k];
-                    let field_idx = fields.len() + k;
-                    let param_ty = env_tys[field_idx];
+                    let field_idx = fields.0.len() + k;
+                    let param_ty = env_tys.0[field_idx];
                     let prepr = self.repr(param_ty).map_err(co_err)?;
                     let at = (state, self.field_offset(le, field_idx)? as i32);
                     let v = self.load(prepr, at);
@@ -675,7 +697,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.walk_root()?;
         // No edge of the body leads here: the state's drop does, when the tag is `Unresumed`.
         let unresumed = self.create();
-        self.reached[unresumed.index()] = true;
+        self.reached.0[unresumed.index()] = true;
         self.begin(unresumed);
         let env_repr = self.repr(parts.env).map_err(co_err)?;
         let (prefix_size, prefix_align) = self.size_align(env_repr);
@@ -741,7 +763,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             match fl {
                 0 => {}
                 1 => {
-                    let (_, off, frepr) = self.layout_fields[ff as usize];
+                    let (_, off, frepr) = self.layout_fields.0[ff as usize];
                     self.store(v, frepr, (to.0, off as i32))?;
                 }
                 _ => return Err(BuildError::UnsupportedSig { what: "a `Poll` whose `Ready` variant is not one field" }),
@@ -765,8 +787,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if self.co.is_none() {
             return Err(unsupported(e, "`.await` outside an async block's body (an async closure's body is not built)"));
         }
-        self.work.push(Task::Await(e));
-        self.work.push(Task::Eval(operand));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Await(e));
+            self.work.0.push(Task::Eval(operand));
+        }
         Ok(())
     }
 
@@ -991,7 +1015,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let value = match (fl, orepr) {
                     (_, Repr::None) => V::None,
                     (1, _) => {
-                        let (_, off, frepr) = self.layout_fields[ff as usize];
+                        let (_, off, frepr) = self.layout_fields.0[ff as usize];
                         if frepr != orepr {
                             return Err(malformed("`Poll::Ready`'s field not held as the awaited output"));
                         }
@@ -1063,8 +1087,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 "`.do` suspension outside a machine coroutine harness (`build_do_machine_body` / `split_do_machine_body`)",
             ));
         }
-        self.work.push(Task::DoSuspend(e));
-        self.work.push(Task::Eval(operand));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::DoSuspend(e));
+            self.work.0.push(Task::Eval(operand));
+        }
         Ok(())
     }
 
@@ -1181,15 +1207,19 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let ret_g = self.ground_in(sig.types, sig.output).map_err(co_err)?;
         self.ret = self.repr(ret_g).map_err(co_err)?;
 
-        let mut param_tys: blaze_own::Vec<PTy, A> = blaze_own::Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+        let mut param_tys = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(sig.inputs.len()), self.cap_alloc)
+        };
         for &inp in sig.inputs {
-            param_tys.push(self.ground_in(sig.types, inp).map_err(co_err)?);
+            with alloc = self.cap_alloc {
+                param_tys.0.push(self.ground_in(sig.types, inp).map_err(co_err)?);
+            }
         }
-        let (prefix_ty, prefix_layout, prefix_size, prefix_align) = if param_tys.is_empty() {
+        let (prefix_ty, prefix_layout, prefix_size, prefix_align) = if param_tys.0.is_empty() {
             (None, None, 0u32, 0u8)
         } else {
             let full = |_| malformed("the ground table is full");
-            let list = self.ground.intern_list(&param_tys).map_err(full)?;
+            let list = self.ground.intern_list(&param_tys.0).map_err(full)?;
             let pty = self.ground.intern(PNode::Tuple(list)).map_err(full)?;
             let prepr = self.repr(pty).map_err(co_err)?;
             let (size, align) = self.size_align(prepr);
@@ -1209,7 +1239,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         );
         self.b.set_signature(own);
         let entry = self.create();
-        if let Some(slot) = self.reached.get_mut(entry.index()) {
+        if let Some(slot) = self.reached.0.get_mut(entry.index()) {
             *slot = true;
         }
         self.begin(entry);
@@ -1217,9 +1247,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let answer = self.b.param(Ty::PTR);
         let out = self.b.param(Ty::PTR);
         self.do_co = Some(DoCo { answer, out, points: 0 });
-        self.scope_marks.push(0);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
 
-        for (k, (&param_ty, &p)) in param_tys.iter().zip(self.body.params.iter()).enumerate() {
+        for (k, (&param_ty, &p)) in param_tys.0.iter().zip(self.body.params.iter()).enumerate() {
             let off = match prefix_layout {
                 Some(le) => i32::try_from(self.field_offset(le, k)?)
                     .map_err(|_| malformed("a `.do` parameter field offset past `i32`"))?,
@@ -1239,7 +1271,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.walk_root()?;
 
         let unresumed = self.create();
-        if let Some(slot) = self.reached.get_mut(unresumed.index()) {
+        if let Some(slot) = self.reached.0.get_mut(unresumed.index()) {
             *slot = true;
         }
         self.begin(unresumed);
@@ -1289,9 +1321,10 @@ pub fn build_do_machine_body<A: Allocator + Copy>(
         return Err(BuildError::Malformed { what: "an instance whose argument count is not its fn's generic count" });
     }
     with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(body, checked, subst, adts, alloc, &balloc),
+            Walk::new(body, checked, subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
         w.scan_flags()?;
@@ -1382,13 +1415,14 @@ pub(crate) fn build<A: Allocator + Copy>(
         blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
         other => BuildError::Lir(other),
     };
-    let (func, shape, refs, statics, thread_locals, vtables, names, copy_insts) = with_brand(|brand| -> Result<_, BuildError> {
+    let (split, refs, statics, thread_locals, vtables, copy_insts) = with_brand(|brand| -> Result<_, BuildError> {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(&view, checked, &mut *subst, adts, alloc, &balloc),
+            Walk::new(&view, checked, &mut *subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
-        w.names = plan.map(|p| super::state_names::Names::new(p.names, p.plant, root, alloc));
+        w.names = plan.map(|p| super::state_names::Names::new(p.names, p.plant, root, erased.handle()));
         w.scan_flags()?;
         let shape = w.run_coroutine(block)?;
         // `poll` on a finished state: the library's two panics, when it declares them.
@@ -1398,34 +1432,35 @@ pub(crate) fn build<A: Allocator + Copy>(
             let _g = LinearGuard::new(expr_state, move |e| e.free(&balloc));
             pat_state.free(&balloc);
         }
-        Ok((b.finish().map_err(lir)?, (shape, panics), refs, statics, thread_locals, vtables, names, copy_insts))
+        let func = b.finish().map_err(lir)?;
+        let split = match (plan, &names) {
+            (Some(p), Some(n)) => {
+                let l = p.laid;
+                let region = blaze_lir::coroutine::Region {
+                    start: l.region.start,
+                    end: l.region.end,
+                    tag_offset: l.shape.tag_offset,
+                    tag_ty: l.shape.tag_ty,
+                    size: l.shape.size,
+                    align: l.shape.align,
+                };
+                let slot_names = n.slot_names(alloc);
+                blaze_lir::coroutine::split_in(func.view(), shape, panics, region, &slot_names, alloc).map_err(|error| n.split_err(error))?
+            }
+            (None, None) => blaze_lir::coroutine::split_with(func.view(), shape, panics, alloc).map_err(BuildError::Coroutine)?,
+            _ => return Err(malformed("a coroutine's state plan and its walk's names out of step")),
+        };
+        Ok((split, refs, statics, thread_locals, vtables, copy_insts))
     })?;
-    let (shape, panics) = shape;
-    let split = match (plan, &names) {
-        (Some(p), Some(n)) => {
-            let l = p.laid;
-            let region = blaze_lir::coroutine::Region {
-                start: l.region.start,
-                end: l.region.end,
-                tag_offset: l.shape.tag_offset,
-                tag_ty: l.shape.tag_ty,
-                size: l.shape.size,
-                align: l.shape.align,
-            };
-            let slot_names = n.slot_names(alloc);
-            blaze_lir::coroutine::split_in(func.view(), shape, panics, region, &slot_names, alloc).map_err(|error| n.split_err(error))?
-        }
-        (None, None) => blaze_lir::coroutine::split_with(func.view(), shape, panics, alloc).map_err(BuildError::Coroutine)?,
-        _ => return Err(malformed("a coroutine's state plan and its walk's names out of step")),
-    };
     let (state, niche) = match plan {
         Some(p) => (p.laid.shape, p.laid.niche),
         None => (StateShape::of(&split.layout), crate::niche_of(&split.layout)),
     };
     let poll = with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(&view, checked, &mut *subst, adts, alloc, &balloc),
+            Walk::new(&view, checked, &mut *subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
         w.run_poll_entry(block)?;

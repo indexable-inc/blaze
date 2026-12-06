@@ -46,10 +46,10 @@
 //! (`RegionFacts`).
 
 use blaze_build::layout::{IntRepr, ReprAttrs};
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, ItemKey as LibKey};
 use blaze_lower::form as lf;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Vec, cap::{Box as CapBox, Vec as CapVec}};
 use blaze_surface::RecordBytes;
 use blaze_typeck as tc;
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver, Unread};
@@ -58,6 +58,8 @@ use blaze_typeck::region_facts::{
 };
 use blaze_typeck::regions::{Arity, Count, LifetimeParams, Region as RRegion, RegionCol, RegionError, each_slot_node};
 use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Name, PClause, PNode, PTy, PTys, PortableTys, UintTy};
+
+use crate::guarded::{Covariant, Guarded, dedup_sorted, guard};
 
 use super::gat::{AssocWhere, Outlived, Outlives};
 use super::heads::{AdtRow, CoherenceMarks, CtorSig, FnHead, ImplHead, MemberFrame, MemberVis, Store, TraitExtra, TraitHead, Want};
@@ -280,6 +282,7 @@ const T_ALIAS: u8 = 17;
 const T_OPAQUE: u8 = 18;
 const T_ERROR: u8 = 19;
 const T_CONST_VALUE: u8 = 20;
+const NODE_ITEM_TERM: &str = "a term";
 const T_CONST_PARAM: u8 = 21;
 const T_DYNAMIC: u8 = 22;
 const T_EX_TRAIT: u8 = 23;
@@ -1095,11 +1098,11 @@ fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
 pub struct EncodeScratch<'b> {
     terms: RecordBytes<'b>,
     body: RecordBytes<'b>,
-    seen: HashMap<PTy, u32, Alloc<'b>>,
-    stack: Vec<(PTy, bool), Alloc<'b>>,
-    kids: Vec<PTy, Alloc<'b>>,
-    zero_ranges: Vec<(usize, usize), Alloc<'b>>,
-    erased_skip_ranges: Vec<(usize, usize), Alloc<'b>>,
+    seen: Guarded<'b, Map<PTy, u32>>,
+    stack: Guarded<'b, CapVec<(PTy, bool)>>,
+    kids: Guarded<'b, CapVec<PTy>>,
+    zero_ranges: Guarded<'b, CapVec<(usize, usize)>>,
+    erased_skip_ranges: Guarded<'b, CapVec<(usize, usize)>>,
 }
 
 impl<'b> EncodeScratch<'b> {
@@ -1107,22 +1110,22 @@ impl<'b> EncodeScratch<'b> {
         EncodeScratch {
             terms: RecordBytes::new_in(alloc),
             body: RecordBytes::new_in(alloc),
-            seen: HashMap::new_in(alloc),
-            stack: Vec::new_in(alloc),
-            kids: Vec::new_in(alloc),
-            zero_ranges: Vec::new_in(alloc),
-            erased_skip_ranges: Vec::new_in(alloc),
+            seen: guard(Map::new(), alloc),
+            stack: guard(CapVec::new(), alloc),
+            kids: guard(CapVec::new(), alloc),
+            zero_ranges: guard(CapVec::new(), alloc),
+            erased_skip_ranges: guard(CapVec::new(), alloc),
         }
     }
 
     fn clear(&mut self) {
         self.terms.clear();
         self.body.clear();
-        self.seen.clear();
-        self.stack.clear();
-        self.kids.clear();
-        self.zero_ranges.clear();
-        self.erased_skip_ranges.clear();
+        self.seen.0.clear();
+        self.stack.0.clear();
+        self.kids.0.clear();
+        self.zero_ranges.0.clear();
+        self.erased_skip_ranges.0.clear();
     }
 }
 
@@ -1210,7 +1213,7 @@ pub fn encode_with_digests_into<'b>(
     rh.update(&header_end);
     rh.update(&count_le);
     rh.update(&scratch.terms);
-    hash_body_with_edits(&mut rh, &scratch.body, &scratch.zero_ranges, &[]);
+    hash_body_with_edits(&mut rh, &scratch.body, scratch.zero_ranges.0.as_slice(), &[]);
     let regions = rh.finish();
 
     let meaning = if !meta.trait_had_laid_assoc {
@@ -1221,7 +1224,7 @@ pub fn encode_with_digests_into<'b>(
             mh.update(terms_slice);
         }
         if let Some(body_slice) = scratch.body.get(..meta.erased_body_len) {
-            hash_body_with_edits(&mut mh, body_slice, &scratch.zero_ranges, &scratch.erased_skip_ranges);
+            hash_body_with_edits(&mut mh, body_slice, scratch.zero_ranges.0.as_slice(), scratch.erased_skip_ranges.0.as_slice());
         }
         mh.finish()
     } else {
@@ -1307,12 +1310,13 @@ fn encode_into_scratch<'b>(
         origin,
         terms: &mut scratch.terms,
         body: &mut scratch.body,
-        seen: &mut scratch.seen,
+        alloc,
+        seen: &mut scratch.seen.0,
         count: 0,
-        stack: &mut scratch.stack,
-        kids: &mut scratch.kids,
-        zero_ranges: &mut scratch.zero_ranges,
-        erased_skip_ranges: &mut scratch.erased_skip_ranges,
+        stack: &mut scratch.stack.0,
+        kids: &mut scratch.kids.0,
+        zero_ranges: &mut scratch.zero_ranges.0,
+        erased_skip_ranges: &mut scratch.erased_skip_ranges.0,
     };
     let mut trait_had_laid_assoc = false;
     let kind = match head {
@@ -1333,7 +1337,7 @@ fn encode_into_scratch<'b>(
                         o.byte(u8::from(head.text_prefix.is_some()));
                         o.u32(len);
                         o.body.extend_from_slice(&ContentId::of(TEXT_DOMAIN, text).0);
-                        o.zero_ranges.push((z_start, o.body.len()));
+                        o.zero_range(z_start);
                     }
                     Text::Zeroed => {
                         o.byte(0);
@@ -1557,7 +1561,7 @@ fn encode_into_scratch<'b>(
             if o.parts == Parts::WithRegions {
                 let s = o.body.len();
                 o.u32s(&head.self_outlives_params, "a trait's `Self` outlives lifetime parameters")?;
-                o.erased_skip_ranges.push((s, o.body.len()));
+                o.erased_skip_range(s);
             }
             o.opt(extra, |o, x| {
                 o.clauses(&x.supertraits, "a trait's supertrait clauses")?;
@@ -1573,7 +1577,7 @@ fn encode_into_scratch<'b>(
             if o.parts == Parts::WithRegions {
                 let s = o.body.len();
                 o.opt(super_lifetimes, |o, sl| o.super_lifetimes(sl))?;
-                o.erased_skip_ranges.push((s, o.body.len()));
+                o.erased_skip_range(s);
             }
             o.const_params(const_params)?;
             o.opt(preds, |o, p| o.preds(p))?;
@@ -1612,7 +1616,7 @@ fn encode_into_scratch<'b>(
                     match assoc_side.regions(n, item) {
                         AssocRegionsRef::None => {
                             o.byte(0);
-                            o.erased_skip_ranges.push((s, o.body.len()));
+                            o.erased_skip_range(s);
                         }
                         AssocRegionsRef::Laid(r) => {
                             trait_had_laid_assoc = true;
@@ -1623,11 +1627,11 @@ fn encode_into_scratch<'b>(
                             o.byte(2);
                             o.byte(u.byte());
                             o.body.extend_from_slice(&u.detail());
-                            o.erased_skip_ranges.push((s, o.body.len()));
+                            o.erased_skip_range(s);
                         }
                         AssocRegionsRef::HeadRefused => {
                             o.byte(3);
-                            o.erased_skip_ranges.push((s, o.body.len()));
+                            o.erased_skip_range(s);
                         }
                     }
                 }
@@ -1741,7 +1745,7 @@ fn encode_into_scratch<'b>(
             if o.parts == Parts::WithRegions {
                 let s = o.body.len();
                 o.super_lifetimes(&head.super_lifetimes)?;
-                o.erased_skip_ranges.push((s, o.body.len()));
+                o.erased_skip_range(s);
             }
             K_TRAIT_ALIAS
         }
@@ -1774,16 +1778,29 @@ struct Out<'s, 'b, 't, 'o> {
     terms: &'s mut RecordBytes<'b>,
     body: &'s mut RecordBytes<'b>,
     /// Each term written, by its index in `tys`, to its index in the record's table.
-    seen: &'s mut HashMap<PTy, u32, Alloc<'b>>,
+    alloc: Alloc<'b>,
+    seen: &'s mut Map<PTy, u32>,
     count: u32,
     /// The walk's work list: a term, and whether its children are already pushed.
-    stack: &'s mut Vec<(PTy, bool), Alloc<'b>>,
-    kids: &'s mut Vec<PTy, Alloc<'b>>,
-    zero_ranges: &'s mut Vec<(usize, usize), Alloc<'b>>,
-    erased_skip_ranges: &'s mut Vec<(usize, usize), Alloc<'b>>,
+    stack: &'s mut CapVec<(PTy, bool)>,
+    kids: &'s mut CapVec<PTy>,
+    zero_ranges: &'s mut CapVec<(usize, usize)>,
+    erased_skip_ranges: &'s mut CapVec<(usize, usize)>,
 }
 
 impl Out<'_, '_, '_, '_> {
+    fn zero_range(&mut self, start: usize) {
+        with alloc = self.alloc {
+            self.zero_ranges.push((start, self.body.len()));
+        }
+    }
+
+    fn erased_skip_range(&mut self, start: usize) {
+        with alloc = self.alloc {
+            self.erased_skip_ranges.push((start, self.body.len()));
+        }
+    }
+
     fn byte(&mut self, b: u8) {
         self.body.push(b);
     }
@@ -1941,7 +1958,7 @@ impl Out<'_, '_, '_, '_> {
         self.u32(a);
         self.u32(b);
         if ranged && slot == Text::Kept {
-            self.zero_ranges.push((z_start, self.body.len()));
+            self.zero_range(z_start);
         }
     }
     fn ty(&mut self, t: PTy) -> Result<(), E> {
@@ -2062,7 +2079,7 @@ impl Out<'_, '_, '_, '_> {
                     if self.parts == Parts::WithRegions {
                         let s = self.body.len();
                         self.rregion(region);
-                        self.erased_skip_ranges.push((s, self.body.len()));
+                        self.erased_skip_range(s);
                     }
                 }
                 PClause::RegionOutlives { long, short } => {
@@ -2071,7 +2088,7 @@ impl Out<'_, '_, '_, '_> {
                         let s = self.body.len();
                         self.rregion(long);
                         self.rregion(short);
-                        self.erased_skip_ranges.push((s, self.body.len()));
+                        self.erased_skip_range(s);
                     }
                 }
                 PClause::ForFields { container, trait_, args } => {
@@ -2357,7 +2374,9 @@ impl Out<'_, '_, '_, '_> {
             return Ok(at);
         }
         self.stack.clear();
-        self.stack.push((root, false));
+        with alloc = self.alloc {
+            self.stack.push((root, false));
+        }
         while let Some((t, open)) = self.stack.pop() {
             if self.seen.contains_key(&t) {
                 continue;
@@ -2367,10 +2386,14 @@ impl Out<'_, '_, '_, '_> {
                 self.write_node(t, node)?;
                 let at = self.count;
                 self.count = at.checked_add(1).filter(|&c| c <= MOST_TERMS).ok_or(E::TooBig { what: "a head's terms" })?;
-                self.seen.insert(t, at);
+                with alloc = self.alloc {
+                    self.seen.insert(t, at);
+                }
             } else {
-                self.stack.push((t, true));
-                self.push_children(node)?;
+                with alloc = self.alloc {
+                    self.stack.push((t, true));
+                    self.push_children(node)?;
+                }
             }
         }
         self.seen.get(&root).copied().ok_or(E::Outside { what: "a term of the head" })
@@ -2378,7 +2401,7 @@ impl Out<'_, '_, '_, '_> {
 
     /// Pushes `n`'s children not yet written, the first on top. Every form is named: one a
     /// head never holds is refused here.
-    fn push_children(&mut self, n: PNode) -> Result<(), E> {
+    fn push_children(&mut self, n: PNode) -> Result<(), E> using alloc: Alloc<'_> {
         self.kids.clear();
         match n {
             PNode::Bool
@@ -2433,7 +2456,7 @@ impl Out<'_, '_, '_, '_> {
         Ok(())
     }
 
-    fn kid_list(&mut self, l: List) -> Result<(), E> {
+    fn kid_list(&mut self, l: List) -> Result<(), E> using alloc: Alloc<'_> {
         let ts = self.tys.list(l).map_err(|_| E::Outside { what: "a term's list" })?;
         self.kids.extend_from_slice(ts);
         Ok(())
@@ -2696,7 +2719,7 @@ pub fn decode_with_origins_boxed<'n>(
     register: &mut dyn FnMut(ItemKey, OpaqueOrigin) -> Result<(), HeadRecordError>,
 ) -> Result<blaze_own::Box<Head<'n>, Mem>, HeadRecordError> {
     let record = decode_retaining(bytes, text, tys, alloc)?;
-    for &(key, origin) in record.origins.iter() {
+    for &(key, origin) in record.origins.0.iter() {
         register(key, origin)?;
     }
     Ok(record.head)
@@ -2719,7 +2742,7 @@ pub fn decode_with_origins_boxed_inline<'n>(
     register: &mut dyn FnMut(ItemKey, OpaqueOrigin) -> Result<(), HeadRecordError>,
 ) -> Result<blaze_own::Box<Head<'n>, Mem>, HeadRecordError> {
     let record = decode_retaining_with(bytes, text, tys, alloc, Some(keep_text), None)?;
-    for &(key, origin) in record.origins.iter() {
+    for &(key, origin) in record.origins.0.iter() {
         register(key, origin)?;
     }
     Ok(record.head)
@@ -2737,7 +2760,7 @@ pub fn decode_with_origins_boxed_inline_verified<'n>(
     register: &mut dyn FnMut(ItemKey, OpaqueOrigin) -> Result<(), HeadRecordError>,
 ) -> Result<blaze_own::Box<Head<'n>, Mem>, HeadRecordError> {
     let record = decode_retaining_with(bytes, text, tys, alloc, Some(keep_text), Some(verify_text))?;
-    for &(key, origin) in record.origins.iter() {
+    for &(key, origin) in record.origins.0.iter() {
         register(key, origin)?;
     }
     Ok(record.head)
@@ -2747,7 +2770,7 @@ pub fn decode_with_origins_boxed_inline_verified<'n>(
 /// again needs only the table in which its terms were interned.
 pub struct DecodedHead<'n> {
     head: blaze_own::Box<Head<'n>, Mem>,
-    origins: Vec<(ItemKey, OpaqueOrigin), Mem>,
+    origins: Guarded<'static, CapVec<(ItemKey, OpaqueOrigin)>>,
 }
 
 impl<'n> DecodedHead<'n> {
@@ -2757,8 +2780,8 @@ impl<'n> DecodedHead<'n> {
 
     pub fn encode<'b>(&self, tys: PTys<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeadRecordError> {
         encode_with_origins(self.as_ref(), tys, alloc, &|key| {
-            let at = self.origins.binary_search_by_key(&key, |&(k, _)| k).map_err(|_| E::MissingOpaqueOrigin { key })?;
-            Ok(self.origins[at].1)
+            let at = self.origins.0.binary_search_by_key(&key, |&(k, _)| k).map_err(|_| E::MissingOpaqueOrigin { key })?;
+            Ok(self.origins.0[at].1)
         })
     }
 }
@@ -2773,7 +2796,7 @@ pub fn decode_retaining<'n>(bytes: &[u8], text: Option<&'n str>, tys: &PortableT
 /// <= 16 list items) avoids both `blaze_mem::frame::task` setup and heap scratch allocations.
 enum SmallPTys<'s, const N: usize> {
     Inline { len: usize, buf: [PTy; N] },
-    Heap(Vec<PTy, Alloc<'s>>),
+    Heap(Guarded<'s, CapVec<PTy>>),
 }
 
 impl<'s, const N: usize> SmallPTys<'s, N> {
@@ -2784,28 +2807,28 @@ impl<'s, const N: usize> SmallPTys<'s, N> {
     fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => *len,
-            Self::Heap(v) => v.len(),
+            Self::Heap(v) => v.0.len(),
         }
     }
 
     fn get(&self, at: usize) -> Option<&PTy> {
         match self {
             Self::Inline { len, buf } => buf.get(..*len).and_then(|s| s.get(at)),
-            Self::Heap(v) => v.get(at),
+            Self::Heap(v) => v.0.get(at),
         }
     }
 
     fn as_slice(&self) -> &[PTy] {
         match self {
             Self::Inline { len, buf } => buf.get(..*len).unwrap_or(&[]),
-            Self::Heap(v) => v.as_slice(),
+            Self::Heap(v) => v.0.as_slice(),
         }
     }
 
     fn clear(&mut self) {
         match self {
             Self::Inline { len, .. } => *len = 0,
-            Self::Heap(v) => v.clear(),
+            Self::Heap(v) => v.0.clear(),
         }
     }
 
@@ -2814,14 +2837,16 @@ impl<'s, const N: usize> SmallPTys<'s, N> {
             Self::Inline { len, buf } => {
                 let needed = len.saturating_add(additional);
                 if needed > N {
-                    let mut v = Vec::with_capacity_in(needed, alloc);
-                    if let Some(s) = buf.get(..*len) {
-                        v.extend_from_slice(s);
+                    with alloc = alloc {
+                        let mut v = guard(CapVec::with_capacity(needed), alloc);
+                        if let Some(s) = buf.get(..*len) {
+                            v.0.extend_from_slice(s);
+                        }
+                        *self = Self::Heap(v);
                     }
-                    *self = Self::Heap(v);
                 }
             }
-            Self::Heap(v) => v.reserve(additional),
+            Self::Heap(v) => with alloc = v.1 { v.0.reserve(additional) },
         }
     }
 
@@ -2833,12 +2858,14 @@ impl<'s, const N: usize> SmallPTys<'s, N> {
                     *len += 1;
                     return;
                 }
-                let mut v = Vec::with_capacity_in(N.saturating_mul(2).max(8), alloc);
-                v.extend_from_slice(buf.as_slice());
-                v.push(value);
-                *self = Self::Heap(v);
+                with alloc = alloc {
+                    let mut v = guard(CapVec::with_capacity(N.saturating_mul(2).max(8)), alloc);
+                    v.0.extend_from_slice(buf.as_slice());
+                    v.0.push(value);
+                    *self = Self::Heap(v);
+                }
             }
-            Self::Heap(v) => v.push(value),
+            Self::Heap(v) => with alloc = v.1 { v.0.push(value) },
         }
     }
 }
@@ -2861,7 +2888,7 @@ fn decode_retaining_body<'n, 's>(
         tys,
         locals: SmallPTys::new(),
         scratch: SmallPTys::new(),
-        origins: Vec::new_in(alloc),
+        origins: guard(CapVec::new(), alloc),
         alloc,
         scratch_alloc,
     };
@@ -2927,7 +2954,7 @@ struct In<'r, 't, 'a, 's> {
     /// `scratch_alloc` for larger records).
     locals: SmallPTys<'s, INLINE_DECODE_TERMS>,
     scratch: SmallPTys<'s, INLINE_DECODE_SCRATCH>,
-    origins: Vec<(ItemKey, OpaqueOrigin), Mem>,
+    origins: Guarded<'static, CapVec<(ItemKey, OpaqueOrigin)>>,
     alloc: Mem,
     scratch_alloc: Alloc<'s>,
 }
@@ -2962,15 +2989,15 @@ impl<'r> In<'r, '_, '_, '_> {
 
     #[inline(never)]
     fn dedup_origins(&mut self) -> Result<(), E> {
-        self.origins.sort_unstable_by_key(|&(key, _)| key);
-        for pair in self.origins.windows(2) {
+        self.origins.0.sort_unstable_by_key(|&(key, _)| key);
+        for pair in self.origins.0.windows(2) {
             let (key, first) = pair[0];
             let (next, second) = pair[1];
             if key == next && first != second {
                 return Err(E::ConflictingOpaqueOrigin { key, first, second });
             }
         }
-        self.origins.dedup_by_key(|(key, _)| *key);
+        dedup_sorted(&mut self.origins.0);
         Ok(())
     }
 
@@ -3212,13 +3239,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let s = blaze_typeck::RecordSchema(self.u64("a record's schema")?);
         let dtag = self.u64("a record's defaults tag")?;
         let n = self.u32("a record's field name count")?;
-        let mut names = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0).min(self.bytes.len()), self.scratch_alloc);
-        for _ in 0..n {
-            names.push(self.name("a record's field name")?);
-        }
-        if n > 0 || s == blaze_typeck::RecordSchema::EMPTY {
-            self.tys.register_record_schema_shared(s, &names).map_err(E::Table)?;
-        }
+        self.record_field_names(s, n)?;
         let l = self.list("a record's fields")?;
         let t = self.tys.intern_record_with_defaults_shared(s, l, dtag).map_err(E::Table)?;
         self.locals.push(t, self.scratch_alloc);
@@ -3290,7 +3311,6 @@ impl<'r> In<'r, '_, '_, '_> {
 
     #[inline(never)]
     fn node_item(&mut self, tag: u8) -> Result<PNode, E> {
-        const W: &str = "a term";
         Ok(match tag {
             T_ALIAS => {
                 let trait_ = self.key("a projection's trait")?;
@@ -3312,11 +3332,13 @@ impl<'r> In<'r, '_, '_, '_> {
                 };
                 let origin = OpaqueOrigin { want, owner, index };
                 origin.check(k)?;
-                self.origins.push((k, origin));
+                with alloc = self.alloc {
+                    self.origins.0.push((k, origin));
+                }
                 PNode::Opaque(k, self.list("an opaque type's arguments")?)
             }
             T_CONST_VALUE => {
-                let ty = self.ty(W)?;
+                let ty = self.ty(NODE_ITEM_TERM)?;
                 PNode::ConstValue { ty, bits: self.u128("a const value's bits")? }
             }
             T_EX_TRAIT => {
@@ -3327,7 +3349,7 @@ impl<'r> In<'r, '_, '_, '_> {
                 let trait_ = self.key("a trait object's projection trait")?;
                 let name = self.name("a trait object's projection name")?;
                 let args = self.list("a trait object's projection arguments")?;
-                PNode::ExProj { trait_, name, args, term: self.ty(W)? }
+                PNode::ExProj { trait_, name, args, term: self.ty(NODE_ITEM_TERM)? }
             }
             T_EX_AUTO => PNode::ExAuto(self.key("a trait object's auto trait")?),
             T_FOREIGN => PNode::Foreign(self.key("an extern type")?),
@@ -3341,18 +3363,27 @@ impl<'r> In<'r, '_, '_, '_> {
             T_RECORD => {
                 let s = blaze_typeck::RecordSchema(self.u64("a record's schema")?);
                 let n = self.u32("a record's field name count")?;
-                let mut names = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0).min(self.bytes.len()), self.scratch_alloc);
-                for _ in 0..n {
-                    names.push(self.name("a record's field name")?);
-                }
-                if n > 0 || s == blaze_typeck::RecordSchema::EMPTY {
-                    self.tys.register_record_schema_shared(s, &names).map_err(E::Table)?;
-                }
+                self.record_field_names(s, n)?;
                 PNode::Record(s, self.list("a record's fields")?)
             }
             T_UNION => PNode::Union(self.list("a union's members")?),
             byte => return Err(E::Byte { what: "a term's tag", byte }),
         })
+    }
+
+    fn record_field_names(&mut self, schema: blaze_typeck::RecordSchema, n: u32) -> Result<(), E> {
+        let alloc = self.scratch_alloc;
+        with alloc = alloc {
+            let capacity = usize::try_from(n).unwrap_or(0).min(self.bytes.len());
+            let mut names = guard(CapVec::with_capacity(capacity), alloc);
+            for _ in 0..n {
+                names.0.push(self.name("a record's field name")?);
+            }
+            if n > 0 || schema == blaze_typeck::RecordSchema::EMPTY {
+                self.tys.register_record_schema_shared(schema, names.0.as_slice()).map_err(E::Table)?;
+            }
+        }
+        Ok(())
     }
 
     fn named_tys_own(&mut self, what: &'static str) -> Result<Vec<(Name, PTy), Mem>, E> {
@@ -3504,12 +3535,12 @@ impl<'r> In<'r, '_, '_, '_> {
     /// clauses by `nth` and fields by (variant, field) strictly ascending ([`check_parts`]).
     #[inline(never)]
     fn regions_arity(&mut self) -> Result<ArityTable, E> {
-        let adts = self.own("a head's region arity: ADTs", |r| Ok((r.key("an ADT's key")?, r.u32("an ADT's lifetime count")?)))?;
-        let opaques = self.own("a head's region arity: opaque types", |r| Ok((r.key("an opaque type's key")?, r.u32("an opaque type's captures")?)))?;
-        let aliases = self.own("a head's region arity: projections", |r| {
+        let adts = self.arity_rows("a head's region arity: ADTs", |r| Ok((r.key("an ADT's key")?, r.u32("an ADT's lifetime count")?)))?;
+        let opaques = self.arity_rows("a head's region arity: opaque types", |r| Ok((r.key("an opaque type's key")?, r.u32("an opaque type's captures")?)))?;
+        let aliases = self.arity_rows("a head's region arity: projections", |r| {
             Ok((r.key("a projection's trait")?, r.name("a projection's name")?, r.u32("a projection's lifetime count")?))
         })?;
-        let traits = self.own("a head's region arity: traits", |r| Ok((r.key("a trait's key")?, r.u32("a trait's lifetime count")?)))?;
+        let traits = self.arity_rows("a head's region arity: traits", |r| Ok((r.key("a trait's key")?, r.u32("a trait's lifetime count")?)))?;
         if !adts.windows(2).all(|w| w[0].0 < w[1].0)
             || !opaques.windows(2).all(|w| w[0].0 < w[1].0)
             || !aliases.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
@@ -3518,6 +3549,20 @@ impl<'r> In<'r, '_, '_, '_> {
             return Err(E::Shape { what: "a head's region arity table is not in strict key order" });
         }
         Ok(ArityTable { adts, opaques, aliases, traits })
+    }
+
+    fn arity_rows<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Result<T, E>)
+        -> Result<Covariant<'static, CapVec<T>>, E>
+    {
+        let n = self.count(what)?;
+        let alloc = self.alloc;
+        with alloc = alloc {
+            let mut rows = Covariant::new(CapVec::with_capacity(n), alloc);
+            for _ in 0..n {
+                rows.push(one(self)?);
+            }
+            Ok(rows)
+        }
     }
 
     #[inline(never)]
@@ -3611,12 +3656,14 @@ impl<'r> In<'r, '_, '_, '_> {
             }
             RegionCol::lay(self.tys.view(), ty, arity, slice, self.alloc).map_err(|error| E::Regions { what, error })
         } else {
-            let mut slots: Vec<RRegion, Mem> = Vec::with_capacity_in(n, self.alloc);
-            for _ in 0..n {
-                let s = self.rregion()?;
-                slots.push(s);
+            let alloc = self.alloc;
+            with alloc = alloc {
+                let mut slots = guard(CapVec::with_capacity(n), alloc);
+                for _ in 0..n {
+                    slots.0.push(self.rregion()?);
+                }
+                RegionCol::lay(self.tys.view(), ty, arity, slots.0.as_slice(), alloc).map_err(|error| E::Regions { what, error })
             }
-            RegionCol::lay(self.tys.view(), ty, arity, &slots, self.alloc).map_err(|error| E::Regions { what, error })
         }
     }
     fn rregion(&mut self) -> Result<RRegion, E> {
@@ -4484,7 +4531,7 @@ fn regions_same(a: Option<&FiledRegions>, b: Option<&FiledRegions>) -> bool {
 /// `a_future_that_stops_being_send_reaches_its_caller` overflowed a 2 MiB test stack through
 /// `decode_retaining` and `file_frozen`). [`FILED_REGIONS_MOST`] holds the size down.
 pub struct FiledRegions {
-    parts: blaze_own::Box<FiledParts, Mem>,
+    parts: Covariant<'static, CapBox<FiledParts>>,
 }
 
 /// What a [`FiledRegions`] holds.
@@ -4509,16 +4556,23 @@ impl FiledRegions {
     /// in (variant, field) order, a node `facts` does not know, one item given two counts.
     pub fn new<F: Arity + ?Sized>(regions: HeadRegions<Mem>, facts: &F, tys: PTys<'_>, alloc: Mem) -> Result<FiledRegions, HeadRecordError> {
         check_parts(&regions)?;
-        let mut arity = ArityTable { adts: Vec::new_in(alloc), opaques: Vec::new_in(alloc), aliases: Vec::new_in(alloc), traits: Vec::new_in(alloc) };
+        let mut arity = ArityTable {
+            adts: Covariant::new(CapVec::new(), alloc),
+            opaques: Covariant::new(CapVec::new(), alloc),
+            aliases: Covariant::new(CapVec::new(), alloc),
+            traits: Covariant::new(CapVec::new(), alloc),
+        };
         let mut clash = false;
         each_col(&regions, &mut |col, what| {
             each_slot_node(tys, col.ty(), facts, alloc, &mut |_, node, own| {
-                clash |= match node {
-                    PNode::Adt(k, _) => note(&mut arity.adts, k, own),
-                    PNode::Opaque(k, _) => note(&mut arity.opaques, k, own),
-                    PNode::Alias { trait_, name, .. } | PNode::ExProj { trait_, name, .. } => note_alias(&mut arity.aliases, trait_, name, own),
-                    PNode::ExTrait(k, _) => note(&mut arity.traits, k, own),
-                    _ => false,
+                clash |= with alloc = alloc {
+                    match node {
+                        PNode::Adt(k, _) => note(&mut arity.adts, k, own),
+                        PNode::Opaque(k, _) => note(&mut arity.opaques, k, own),
+                        PNode::Alias { trait_, name, .. } | PNode::ExProj { trait_, name, .. } => note_alias(&mut arity.aliases, trait_, name, own),
+                        PNode::ExTrait(k, _) => note(&mut arity.traits, k, own),
+                        _ => false,
+                    }
                 };
                 Ok(())
             })
@@ -4534,7 +4588,9 @@ impl FiledRegions {
     /// The one constructor of the box (the producer's [`FiledRegions::new`] and the record's
     /// reader both check every part before it).
     fn of(regions: HeadRegions<Mem>, arity: ArityTable, alloc: Mem) -> FiledRegions {
-        FiledRegions { parts: blaze_own::Box::new_in(FiledParts { regions, arity }, alloc) }
+        with alloc = alloc {
+            FiledRegions { parts: Covariant::new(CapBox::new(FiledParts { regions, arity }), alloc) }
+        }
     }
 
     /// The regions the producer made.
@@ -4568,7 +4624,7 @@ impl blaze_typeck::region_facts::HeadRegionRead for FiledRegions {
 }
 
 /// `(k, n)` into the key-sorted `v`; whether `k` was there with another count.
-fn note(v: &mut Vec<(ItemKey, u32), Mem>, k: ItemKey, n: u32) -> bool {
+fn note(v: &mut CapVec<(ItemKey, u32)>, k: ItemKey, n: u32) -> bool using alloc: Alloc<'_> {
     match v.binary_search_by(|e| e.0.cmp(&k)) {
         Ok(i) => v[i].1 != n,
         Err(i) => {
@@ -4578,7 +4634,7 @@ fn note(v: &mut Vec<(ItemKey, u32), Mem>, k: ItemKey, n: u32) -> bool {
     }
 }
 
-fn note_alias(v: &mut Vec<(ItemKey, Name, u32), Mem>, trait_: ItemKey, name: Name, n: u32) -> bool {
+fn note_alias(v: &mut CapVec<(ItemKey, Name, u32)>, trait_: ItemKey, name: Name, n: u32) -> bool using alloc: Alloc<'_> {
     match v.binary_search_by(|e| (e.0, e.1).cmp(&(trait_, name))) {
         Ok(i) => v[i].2 != n,
         Err(i) => {
@@ -4591,13 +4647,21 @@ fn note_alias(v: &mut Vec<(ItemKey, Name, u32), Mem>, trait_: ItemKey, name: Nam
 /// The counts a record's columns were laid by, each list in strict key order: what
 /// [`RegionCol::lay`] asks at open. A node not in it is `Count::NotKnown`, so a column over a
 /// type the record did not count is refused, never laid by a guess.
-#[derive(Debug, PartialEq, Eq)]
 struct ArityTable {
-    adts: Vec<(ItemKey, u32), Mem>,
-    opaques: Vec<(ItemKey, u32), Mem>,
-    aliases: Vec<(ItemKey, Name, u32), Mem>,
+    adts: Covariant<'static, CapVec<(ItemKey, u32)>>,
+    opaques: Covariant<'static, CapVec<(ItemKey, u32)>>,
+    aliases: Covariant<'static, CapVec<(ItemKey, Name, u32)>>,
     /// Each trait under a clause's or an object's column (`ExTrait`): its lifetime count.
-    traits: Vec<(ItemKey, u32), Mem>,
+    traits: Covariant<'static, CapVec<(ItemKey, u32)>>,
+}
+
+impl PartialEq for ArityTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.adts.as_slice() == other.adts.as_slice()
+            && self.opaques.as_slice() == other.opaques.as_slice()
+            && self.aliases.as_slice() == other.aliases.as_slice()
+            && self.traits.as_slice() == other.traits.as_slice()
+    }
 }
 
 impl Arity for ArityTable {

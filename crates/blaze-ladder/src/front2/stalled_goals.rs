@@ -48,6 +48,7 @@ use std::vec::Vec;
 use blaze_flow_lower::identity::{Identity, Role};
 use blaze_flow_lower::{AsyncWitness, lower_async_witness};
 use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
 
 use super::body::Body;
@@ -59,6 +60,7 @@ use super::reads::{Read, ReadsError, facts_with_buckets};
 use super::source::NamesSource;
 use super::spell::Spelling;
 use super::world_items::Gap;
+use crate::guarded::{Covariant, dedup_sorted, guard};
 
 /// The decision met a goal the solver leaves open on the exact interior (a variable, an alias
 /// it could not normalize): not built, refused by name, never taken as met.
@@ -91,11 +93,11 @@ pub struct AsyncInteriors<'a> {
     /// Why the record's table could not be forked, when it could not.
     table: Option<tc::CheckError>,
     /// Per async block lowered, its exact interior in `out`, in the order lowered.
-    exact: AVec<'a, (tc::ExprId, tc::PTy)>,
+    exact: Covariant<'a, CapVec<(tc::ExprId, tc::PTy)>>,
     /// The same stored fields before their types are deduplicated into the tuple.
-    fields: AVec<'a, (tc::ExprId, tc::PTy, Storage)>,
-    awaits: AVec<'a, (tc::ExprId, tc::ExprId)>,
-    refused: AVec<'a, (tc::ExprId, tc::CheckError)>,
+    fields: Covariant<'a, CapVec<(tc::ExprId, tc::PTy, Storage)>>,
+    awaits: Covariant<'a, CapVec<(tc::ExprId, tc::ExprId)>>,
+    refused: Covariant<'a, CapVec<(tc::ExprId, tc::CheckError)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -110,8 +112,13 @@ impl<'a> AsyncInteriors<'a> {
     /// For a body whose type check gave `done`.
     pub fn new_in(done: &tc::Checked<'_>, alloc: Alloc<'a>) -> AsyncInteriors<'a> {
         AsyncInteriors {
-            wanted: !done.stalled.is_empty(), out: None, table: None, exact: AVec::new_in(alloc),
-            fields: AVec::new_in(alloc), awaits: AVec::new_in(alloc), refused: AVec::new_in(alloc),
+            wanted: !done.stalled.is_empty(),
+            out: None,
+            table: None,
+            exact: Covariant::new(CapVec::new(), alloc),
+            fields: Covariant::new(CapVec::new(), alloc),
+            awaits: Covariant::new(CapVec::new(), alloc),
+            refused: Covariant::new(CapVec::new(), alloc),
         }
     }
 
@@ -134,9 +141,11 @@ impl<'a> AsyncInteriors<'a> {
             let block = tc::ExprId(i as u32);
             match lower_async_witness(view, done, block, facts, alloc) {
                 Ok(w) => self.keep(&w, done, block, alloc),
-                Err(refusal) => self.refused.push((block, tc::CheckError::FutureWitness {
-                    reason: "the async block's witness lowering refused a form or a layout", at: refusal.range,
-                })),
+                Err(refusal) => with alloc = self.refused.get().1 {
+                    self.refused.push((block, tc::CheckError::FutureWitness {
+                        reason: "the async block's witness lowering refused a form or a layout", at: refusal.range,
+                    }));
+                },
             }
         }
     }
@@ -151,14 +160,23 @@ impl<'a> AsyncInteriors<'a> {
         }
         let Some(out) = self.out.as_mut() else { return };
         let first_field = self.fields.len();
-        match storage_tuple(w, done, block, out, &mut self.fields, alloc) {
+        let tuple = with alloc = alloc {
+            storage_tuple(w, done, block, out, &mut self.fields)
+        };
+        match tuple {
             Ok(t) => {
-                self.exact.push((block, t));
-                self.awaits.extend(w.point_of().iter().map(|&e| (block, e)));
+                with alloc = self.exact.get().1 {
+                    self.exact.push((block, t));
+                }
+                with alloc = self.awaits.get().1 {
+                    self.awaits.extend_from_iter(w.point_of().iter().map(|&e| (block, e)));
+                }
             }
             Err(why) => {
                 self.fields.truncate(first_field);
-                self.refused.push((block, why));
+                with alloc = self.refused.get().1 {
+                    self.refused.push((block, why));
+                }
             }
         }
     }
@@ -173,8 +191,8 @@ impl<'a> AsyncInteriors<'a> {
 /// layout. An owner the place analysis did not decide gives its whole-binding rows.
 fn storage_tuple<'a>(
     w: &AsyncWitness<Alloc<'a>>, done: &tc::Checked<'_>, block: tc::ExprId,
-    out: &mut tc::PortableTys<'a>, fields: &mut AVec<'a, (tc::ExprId, tc::PTy, Storage)>, alloc: Alloc<'a>,
-) -> Result<tc::PTy, tc::CheckError> {
+    out: &mut tc::PortableTys<'a>, fields: &mut Covariant<'a, CapVec<(tc::ExprId, tc::PTy, Storage)>>,
+) -> Result<tc::PTy, tc::CheckError> using alloc: Alloc<'a> {
     let invalid = tc::CheckError::Malformed(tc::Malformed::Expr(block));
     let saved = w.saved(alloc).map_err(|_| tc::CheckError::FutureWitness {
         reason: "saved-local analysis exceeded its bound", at: w.range(),
@@ -184,7 +202,7 @@ fn storage_tuple<'a>(
     if rows != w.args() as usize {
         return Err(invalid);
     }
-    let mut types = AVec::new_in(alloc);
+    let mut types = guard(CapVec::new(), alloc);
     for f in done.env_fields_by::<tc::Places>(block) {
         let place = f.place_ty(done).ok_or(invalid)?;
         done.types.view().node(place)?;
@@ -193,16 +211,20 @@ fn storage_tuple<'a>(
             tc::CaptureKind::ByRef => out.intern(tc::PNode::Ref(tc::Mutbl::Not, place))?,
             tc::CaptureKind::ByMutRef => out.intern(tc::PNode::Ref(tc::Mutbl::Mut, place))?,
         };
-        fields.push((block, ty, Storage::Capture(f.base)));
-        types.push(ty);
+        with alloc = fields.get().1 {
+            fields.push((block, ty, Storage::Capture(f.base)));
+        }
+        types.0.push(ty);
     }
     // A binding the layout still moves whole beside its places (blaze-typeck env_fields.rs
     // `moved_whole_beside_places`): what the state holds until the stage-2 switch.
     for p in done.moved_whole_beside_places(block) {
         let ty = *done.local_ty.get(p.ix()).ok_or(invalid)?;
         done.types.view().node(ty)?;
-        fields.push((block, ty, Storage::Capture(p)));
-        types.push(ty);
+        with alloc = fields.get().1 {
+            fields.push((block, ty, Storage::Capture(p)));
+        }
+        types.0.push(ty);
     }
     for l in w.args() + 1..w.locals() {
         let source = if saved.is_saved(blaze_flow::Local(l)) {
@@ -221,12 +243,14 @@ fn storage_tuple<'a>(
             Some(m) => out.intern(tc::PNode::Ref(m, ty))?,
             None => ty,
         };
-        fields.push((block, ty, source));
-        types.push(ty);
+        with alloc = fields.get().1 {
+            fields.push((block, ty, source));
+        }
+        types.0.push(ty);
     }
-    types.sort_unstable();
-    types.dedup();
-    let list = out.intern_list(&types)?;
+    types.0.sort_unstable();
+    dedup_sorted(&mut types.0);
+    let list = out.intern_list(types.0.as_slice())?;
     out.intern(tc::PNode::Tuple(list))
 }
 
@@ -327,7 +351,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     leaks.extend_from_slice(r.store.hidden.leaking());
     for _ in 0..MOST_ROUNDS {
         r.store.hidden.set_leaking(&leaks);
-        let mut failed_fields = AVec::new_in(alloc);
+        let mut failed_fields = guard(CapVec::new(), alloc);
         let taken = match r.store.round_scratch.take() {
             Some(frame) => Ok(frame),
             None => blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Infer),
@@ -342,8 +366,10 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                     };
                     let view = body.typeck.view(tys);
                     let world = world_at(r, &scope);
-                    let got = done.decide_stalled_with_storage_in(&view, out, &interiors.exact, &world, erased.handle(), alloc, |d, block, field| {
-                        failed_fields.push((d, block, field));
+                    let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, erased.handle(), alloc, |d, block, field| {
+                        with alloc = alloc {
+                            failed_fields.0.push((d, block, field));
+                        }
                     });
                     Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
                 });
@@ -357,8 +383,10 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                 };
                 let view = body.typeck.view(tys);
                 let world = world_at(r, &scope);
-                let got = done.decide_stalled_with_storage_in(&view, out, &interiors.exact, &world, alloc, alloc, |d, block, field| {
-                    failed_fields.push((d, block, field));
+                let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, alloc, alloc, |d, block, field| {
+                    with alloc = alloc {
+                        failed_fields.0.push((d, block, field));
+                    }
                 });
                 Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
             }
@@ -479,7 +507,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             }
             // With no chain, the failed field's storage as the decision named it.
             if steps.is_empty()
-                && let Some(&(_, block, field)) = failed_fields.iter().find(|(finding, _, _)| finding == d)
+                && let Some(&(_, block, field)) = failed_fields.0.iter().find(|(finding, _, _)| finding == d)
                 && let Err(why) = interiors.describe_storage(block, field, &written, lowered_view.item(), &mut text)
             {
                 return check(why);
@@ -580,7 +608,7 @@ impl AsyncInteriors<'_> {
             at.and_then(|r| item.get(r.start as usize..r.end as usize)).ok_or(tc::CheckError::Malformed(bad))
         };
         let mut saved = false;
-        for &(b, ty, source) in &self.fields {
+        for &(b, ty, source) in self.fields.iter() {
             if (b, ty) != (block, field) { continue; }
             let value = match source {
                 Storage::Capture(p) | Storage::Binding(p) => snippet(body.pat_ranges.get(p.ix()), tc::Malformed::Pat(p))?,
@@ -625,6 +653,19 @@ pub(crate) mod tests {
         Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("fixture toolchain")
     }
 
+    const REFUSED_WITNESS_SOURCE: &str = r#"
+fn require_send<T: Send>(_: T) {}
+fn local_send() {
+    require_send(async {
+        let b = 1u8;
+        async {}.await;
+        drop(b);
+    });
+}
+fn main() {}
+"#;
+    const PLANTED_WITNESS_REFUSAL: &str = "planted: the async block's witness lowering refused";
+
     /// WHEN an async block's interior is exact: its witness was lowered (blaze-flow-lower
     /// `lower_async_witness`) and kept ([`AsyncInteriors::keep`]), or the check's own record is
     /// already complete (`CoroutineWitness::Complete`); another fn's future is exact only by
@@ -640,20 +681,9 @@ pub(crate) mod tests {
     /// not decide.
     #[test]
     fn a_refused_witness_never_decides_a_local_send() {
-        const SOURCE: &str = r#"
-fn require_send<T: Send>(_: T) {}
-fn local_send() {
-    require_send(async {
-        let b = 1u8;
-        async {}.await;
-        drop(b);
-    });
-}
-fn main() {}
-"#;
         let alloc = blaze_own::testing::heap().alloc();
         let tc = fixture_toolchain();
-        let files = [("/refused/src/main.rs".to_owned(), SOURCE.to_owned())];
+        let files = [("/refused/src/main.rs".to_owned(), REFUSED_WITNESS_SOURCE.to_owned())];
         let user = UserCrate {
             name: "refused", dir: "/refused/", root: "/refused/src/main.rs", files: &files,
             edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
@@ -663,7 +693,7 @@ fn main() {}
         let inputs = Inputs::new(&user, &tc).expect("fixture crate");
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
-        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let sources = [SourceFile { path: "src/main.rs", text: REFUSED_WITNESS_SOURCE }];
         let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
         let bodies = world.bodies(alloc);
         let local = bodies.iter().find_map(|&(body, _)| match body {
@@ -671,7 +701,6 @@ fn main() {}
             _ => None,
         }).expect("missing fixture function `local_send`");
 
-        const PLANTED: &str = "planted: the async block's witness lowering refused";
         let mut reads = AVec::new_in(alloc);
         let mut decision: Option<Decision<'_>> = None;
         let mut stalled = 0;
@@ -686,7 +715,9 @@ fn main() {}
                 if let tc::Expr::AsyncBlock { .. } = x {
                     let block = tc::ExprId(i as u32);
                     let at = *view.expr_ranges.get(block.ix()).expect("the block's range");
-                    interiors.refused.push((block, tc::CheckError::FutureWitness { reason: PLANTED, at }));
+                    with alloc = alloc {
+                        interiors.refused.push((block, tc::CheckError::FutureWitness { reason: PLANTED_WITNESS_REFUSAL, at }));
+                    }
                 }
             }
             decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut reads, alloc));
@@ -699,7 +730,7 @@ fn main() {}
         decision.file(&mut verdict);
         assert!(!verdict.is_clean() && verdict.reads.is_none(), "{verdict:?}");
         let shown = format!("{:?}", verdict.refused);
-        assert!(shown.contains(PLANTED), "the refusal names the witness: {shown}");
+        assert!(shown.contains(PLANTED_WITNESS_REFUSAL), "the refusal names the witness: {shown}");
     }
 
     /// `check_body` (`LazyProgram::check_one` — the `blaze run`/`blaze test` path) must decide

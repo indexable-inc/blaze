@@ -33,6 +33,8 @@
 
 mod fill;
 mod front_end;
+
+use crate::front2::tables::head::{cell_of, transfer_cell_in_process, want_bytes};
 mod locate;
 /// Command-scoped shared immutable/sharded front-end cache across parallel workers (Phase 3).
 pub mod shared;
@@ -48,8 +50,10 @@ pub use shared::{
 
 use super::*;
 
-use blaze_hash::HashMap as Map;
-use blaze_own::{AString, AVec};
+use blaze_hash::{HashMap as Map, cap::{Map as CapMap, Set as CapSet}};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use crate::guarded::{Covariant, dedup_sorted};
+use blaze_own::AVec;
 
 use crate::front2::source::NamesSource;
 
@@ -202,16 +206,16 @@ blaze_own::soa! {
 struct Rows<'n> {
     cols: FnRows<Alloc<'n>>,
     /// Every row's path, symbol and export, end to end.
-    text: AString<'n>,
-    by_key: Map<ItemKey, u32, Alloc<'n>>,
+    text: Covariant<'n, CapString>,
+    by_key: Covariant<'n, CapMap<ItemKey, u32>>,
 }
 
 impl<'n> Rows<'n> {
     fn new_in(alloc: Alloc<'n>) -> Rows<'n> {
         Rows {
             cols: FnRows::new_in(alloc),
-            text: AString::new_in(alloc),
-            by_key: Map::new_in(alloc),
+            text: Covariant::new(CapString::new(), alloc),
+            by_key: Covariant::new(CapMap::new(), alloc),
         }
     }
 
@@ -257,7 +261,7 @@ impl<'n> Rows<'n> {
 
     fn put(&mut self, s: &str) -> Span {
         let at = self.text.len() as u32;
-        self.text.push_str(s);
+        with alloc = self.text.get().1 { self.text.push_str(s); }
         Span { at, len: s.len() as u32 }
     }
 
@@ -383,7 +387,7 @@ struct LazyConsts<'n, S> {
     /// Lang-crate scope copied from `front.index.scope()` so `index` is built lazily on first
     /// uncached constant evaluation instead of duplicating `Index::from_source` on every
     /// `LazyProgram::from_records` construction.
-    scope: AVec<'static, usize>,
+    scope: Covariant<'static, CapVec<usize>>,
     index: RefCell<Option<crate::front2::index::Index<'n>>>,
     prepared: &'n Prepares<'n>,
     /// Persistent impl-filing index reused across constant evaluations of frozen heads so
@@ -392,7 +396,7 @@ struct LazyConsts<'n, S> {
     bucket_index: RefCell<Option<crate::front2::buckets::BucketIndex>>,
     /// Evaluated constant bit patterns (and primitive types when known) reused across frozen heads
     /// in this program.
-    cached_bits: RefCell<blaze_hash::HashMap<blaze_id::ItemKey, (u128, Option<blaze_typeck::PNode>), Alloc<'static>>>,
+    cached_bits: RefCell<Covariant<'static, CapMap<blaze_id::ItemKey, (u128, Option<blaze_typeck::PNode>)>>>,
     /// Optional shared front-end cache attached to the owning [`LazyProgram`].
     shared: &'n SharedFrontSlot,
     /// The program's allocator (`LazyProgram::over`'s): the lazily built `index` and the kept
@@ -418,7 +422,7 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             && !store.maps.qpaths.borrow().is_leaf(c)
             && !store.maps.inherents.borrow().has(c);
         if cacheable
-            && let Some(&(bits, ty)) = consts.cached_bits.borrow().get(&c)
+            && let Some(&(bits, ty)) = consts.cached_bits.borrow().get().0.get(&c)
         {
             store.maps.file_bits_with_ty(c, bits, ty);
             return Ok(());
@@ -428,7 +432,9 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             && let Some(ref shared) = shared
             && let Some((bits, ty)) = shared.get_const_bit(c)
         {
-            consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+            with alloc = consts.alloc {
+                consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+            }
             store.maps.file_bits_with_ty(c, bits, ty);
             return Ok(());
         }
@@ -473,7 +479,9 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             && let Some(&bits) = store.maps.const_bits.get(&c)
         {
             let ty = store.maps.const_tys.get(&c).copied();
-            consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+            with alloc = consts.alloc {
+                consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+            }
             if let Some(ref shared) = shared {
                 shared.put_const_bit(c, bits, ty);
             }
@@ -498,7 +506,7 @@ struct DirectSeedState<'n> {
     enc_scratch: crate::front2::head_record::EncodeScratch<'static>,
     buf: blaze_surface::RecordBytes<'static>,
     import_cache: crate::front2::tables::head::FrozenImportCache<'n>,
-    failed: blaze_hash::HashSet<[u8; crate::front2::tables::head::WANT_BYTES], Alloc<'static>>,
+    failed: Covariant<'static, CapSet<[u8; crate::front2::tables::head::WANT_BYTES]>>,
     transfers: u32,
 }
 
@@ -702,7 +710,6 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         need: crate::front2::heads::Want,
         scratch: Alloc<'static>,
     ) -> Result<(), ()> {
-        use crate::front2::tables::head::{cell_of, transfer_cell_in_process, want_bytes};
         let cell = cell_of(self.names, need).map_err(|_| ())?;
         if store.made(cell) {
             return Ok(());
@@ -729,7 +736,9 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
             return Err(());
         }
         if self.ensure_in_scratch(state, cell).is_err() {
-            state.failed.insert(key);
+            with alloc = self.alloc {
+                state.failed.insert(key);
+            }
             return Err(());
         }
         if let Some(ref shared) = shared {
@@ -749,7 +758,9 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         )
         .is_err()
         {
-            state.failed.insert(key);
+            with alloc = self.alloc {
+                state.failed.insert(key);
+            }
             return Err(());
         }
         state.transfers = state.transfers.saturating_add(1);
@@ -798,7 +809,7 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for Lazy
                 enc_scratch: crate::front2::head_record::EncodeScratch::new_in(self.alloc),
                 buf: blaze_surface::RecordBytes::new_in(self.alloc),
                 import_cache: crate::front2::tables::head::FrozenImportCache::with_shared_verified(self.alloc, self.verified_bridge),
-                failed: blaze_hash::HashSet::new_in(self.alloc),
+                failed: Covariant::new(CapSet::new(), self.alloc),
                 transfers: 0,
             }
         });
@@ -881,9 +892,9 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     prepared: &'n Prepares<'n>,
     lowerings: fill::Lowerings,
     rows: Rows<'n>,
-    live: AVec<'n, Option<Live<'n>>>,
+    live: Covariant<'n, CapVec<Option<Live<'n>>>>,
     /// Each constant a checked body read by value, by key, sorted: the seam's `const_record`.
-    const_values: AVec<'n, (ItemKey, DataRecord<Global>)>,
+    const_values: Covariant<'n, CapVec<(ItemKey, DataRecord<Global>)>>,
     /// Each static a checked body named (and each static their records point at), evaluated
     /// once, sorted by key: the seam's `static_item` and `static_records` (fill.rs
     /// `body_statics`).
@@ -917,11 +928,11 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     internal_bindings: RefCell<front_end::InternalBindings<'n>>,
     /// Root crate indices defining this program's link closure for same-program export binding
     /// (`front.index.scope()` over solved names; `{0} ∪ lang_crates` over per-program records).
-    export_roots: AVec<'n, usize>,
+    export_roots: Covariant<'n, CapVec<usize>>,
     /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
     /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
     /// take precedence over non-override crates in [`crate::front2::export_shim::bound_in`].
-    export_override_crates: AVec<'n, usize>,
+    export_override_crates: Covariant<'n, CapVec<usize>>,
     /// Each foreign declaration bound to a same-program Rust export (or cached as external C
     /// `None`) once per program (front_end.rs `ExportBindings`).
     export_bindings: RefCell<front_end::ExportBindings<'n>>,
@@ -942,7 +953,7 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     local_rows: Map<usize, locate::LocalIndex<'n>, Alloc<'n>>,
     /// Monomorphized specializations of generic `inline for` functions (`FrontEnd::specialized_row`,
     /// `FrontEnd::specialize_inline_for`), created on demand per `(orig, concrete_args)`.
-    inline_for_specs: AVec<'n, crate::front2::inline_for::SpecRow>,
+    inline_for_specs: Covariant<'n, CapVec<crate::front2::inline_for::SpecRow>>,
     /// Prebuilt fixed spelling table reused by every `in_world` query (ground-type trait
     /// selection/normalization never resolves written body paths, avoiding O(names) HashMap
     /// rebuilds on every query).
@@ -1032,15 +1043,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let shared_slot: &'n SharedFrontSlot = front.frame.alloc(RefCell::new(None));
         let verified_bridge: &'n VerifiedTextsBridge = front.frame.alloc(VerifiedTextsBridge::new());
         let (seed, buckets) = if seeded_heads {
-            let mut scope = AVec::with_capacity_in(front.index.scope().len(), alloc);
-            scope.extend_from_slice(front.index.scope());
+            let scope = with alloc = alloc {
+                Covariant::new(CapVec::from_slice(front.index.scope()), alloc)
+            };
             let consts_cell: &'n RefCell<Option<LazyConsts<'n, S>>> = front.frame.alloc(RefCell::new(Some(LazyConsts {
                 names: front.names,
                 scope,
                 index: RefCell::new(None),
                 prepared,
                 bucket_index: RefCell::new(None),
-                cached_bits: RefCell::new(blaze_hash::HashMap::new_in(alloc)),
+                cached_bits: RefCell::new(Covariant::new(CapMap::new(), alloc)),
                 shared: shared_slot,
                 alloc,
             })));
@@ -1068,13 +1080,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let found = super::super::langs::find(&front.index, front.resolver, item).map_err(|why| Front2Refusal::Lang { item, why })?;
             *slot = (item, found.map(checker_of));
         }
-        let mut export_roots = AVec::with_capacity_in(front.index.scope().len().saturating_add(1), alloc);
-        export_roots.extend_from_slice(front.index.scope());
-        if seeded_heads && front.names.crate_count() > 0 && export_roots.scan_for(&0).is_none() {
-            export_roots.push(0);
-        }
+        let mut export_roots = with alloc = alloc {
+            let mut roots = Covariant::new(CapVec::with_capacity(front.index.scope().len().saturating_add(1)), alloc);
+            roots.extend_from_slice(front.index.scope());
+            if seeded_heads && front.names.crate_count() > 0 && !roots.contains(&0) {
+                roots.push(0);
+            }
+            roots
+        };
         export_roots.sort_unstable();
-        export_roots.dedup();
+        dedup_sorted(&mut export_roots);
         Ok(LazyProgram {
             front,
             store,
@@ -1083,8 +1098,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             prepared,
             lowerings: fill::Lowerings::default(),
             rows: Rows::new_in(alloc),
-            live: AVec::new_in(alloc),
-            const_values: AVec::new_in(alloc),
+            live: Covariant::new(CapVec::new(), alloc),
+            const_values: Covariant::new(CapVec::new(), alloc),
             statics: crate::front2::statics::Statics { values: Vec::new_in(Global), kinds: Vec::new_in(Global), foreign: Vec::new_in(Global) },
             objects: HashMap::new_in(alloc),
             recipes: Vec::new_in(Global),
@@ -1097,13 +1112,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             definers: crate::front2::tait::Definers::new_in(alloc),
             internal_bindings: RefCell::new(front_end::InternalBindings::new_in(alloc)),
             export_roots,
-            export_override_crates: AVec::new_in(alloc),
+            export_override_crates: Covariant::new(CapVec::new(), alloc),
             export_bindings: RefCell::new(front_end::ExportBindings::new_in(alloc)),
             site_cache: RefCell::new(seam_rules::SiteCache::new_in(alloc)),
             member_rows: Map::new_in(alloc),
             lang_member_rows: Map::new_in(alloc),
             local_rows: Map::new_in(alloc),
-            inline_for_specs: AVec::new_in(alloc),
+            inline_for_specs: Covariant::new(CapVec::new(), alloc),
             fixed_spell: Spelling::fixed(),
             adt_scanned_tys: 0,
             object_scanned_tys: 0,
@@ -1124,16 +1139,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// Must be called before any body is checked; resets cached export bindings.
     pub fn set_export_override_crates(&mut self, crates: &[usize]) {
         self.export_override_crates.clear();
-        self.export_override_crates.extend_from_slice(crates);
+        with alloc = self.alloc { self.export_override_crates.extend_from_slice(crates); }
         self.export_override_crates.sort_unstable();
-        self.export_override_crates.dedup();
+        dedup_sorted(&mut self.export_override_crates);
         for &krate in self.export_override_crates.iter() {
-            if self.export_roots.scan_for(&krate).is_none() {
-                self.export_roots.push(krate);
+            if !self.export_roots.contains(&krate) {
+                with alloc = self.alloc { self.export_roots.push(krate); }
             }
         }
         self.export_roots.sort_unstable();
-        self.export_roots.dedup();
+        dedup_sorted(&mut self.export_roots);
         self.export_bindings.get_mut().clear_cache();
     }
 
@@ -1231,12 +1246,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// Row `i`'s live body, `None` when none is made or it was done.
     fn live_of(&self, i: usize) -> Option<&Live<'n>> {
         let slot = (*self.rows.cols.lives().get(i)?)?;
-        self.live.get(slot as usize)?.as_ref()
+        self.live.as_slice().get(slot as usize)?.as_ref()
     }
 
     /// The live body of the fn `owner`, by key.
     fn live_by_key(&self, owner: ItemKey) -> Option<&Live<'n>> {
-        self.live_of(*self.rows.by_key.get(&owner)? as usize)
+        self.live_of(*self.rows.by_key.get().0.get(&owner)? as usize)
     }
 
     /// A lang item of [`SEAM_LANGS`], as looked up when the program was made.

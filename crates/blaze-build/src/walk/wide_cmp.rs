@@ -52,14 +52,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return Err(malformed("a comparison of two types"));
         }
         let Repr::Agg(row) = lrepr else { return Err(malformed("a wide pointer not held as an aggregate")) };
-        let Shape::Fields { first, len: 2 } = self.layouts[row as usize].shape else {
+        let Shape::Fields { first, len: 2 } = self.layouts.0[row as usize].shape else {
             return Err(malformed("a wide pointer whose layout is not its address and its metadata"));
         };
         let la = self.place_any(l)?;
         let ra = self.place_any(r)?;
         let mut acc: Option<Value> = None;
         for i in 0..2u32 {
-            let (_, off, repr) = self.layout_fields[(first + i) as usize];
+            let (_, off, repr) = self.layout_fields.0[(first + i) as usize];
             let ty = repr.scalar().ok_or(malformed("a wide pointer's word that is not a scalar"))?;
             let off = i32::try_from(off).map_err(|_| malformed("a wide pointer's word past `i32` bytes"))?;
             let a = self.load(repr, (la.0, la.1 + off));

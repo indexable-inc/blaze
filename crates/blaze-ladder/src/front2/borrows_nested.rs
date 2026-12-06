@@ -34,9 +34,11 @@ use blaze_flow_lower::{
     lower_async_fn, lower_closure, lower_closure_as_fn_once, lower_closure_external, lower_const_block,
 };
 use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
 use blaze_typeck as tc;
 
 use super::borrows::{BorrowLangs, ReadBy};
+use crate::guarded::{Covariant, guard};
 
 /// Which flow of a body: its own, or the body of one of its closures or async blocks (by the
 /// expression that makes it).
@@ -94,13 +96,16 @@ impl<'f, 'a> NestedFacts<'f, 'a> {
 /// lowering emits at the closure expression (`Facts::closure_requirements`). A result that maps
 /// to none (the environment's reference, the closure's signature) stays `NestedOutlives`.
 pub struct Requirements<'a> {
-    closures: AVec<'a, tc::ExprId>,
-    needs: AVec<'a, Requirement>,
+    closures: Covariant<'a, Vec<tc::ExprId>>,
+    needs: Covariant<'a, Vec<Requirement>>,
 }
 
 impl<'a> Requirements<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Requirements<'a> {
-        Requirements { closures: AVec::new_in(alloc), needs: AVec::new_in(alloc) }
+        Requirements {
+            closures: Covariant::new(Vec::new(), alloc),
+            needs: Covariant::new(Vec::new(), alloc),
+        }
     }
 
     /// Files closure `closure`'s requirement `r` (each once, the columns kept sorted).
@@ -110,8 +115,10 @@ impl<'a> Requirements<'a> {
             Ok(_) => return,
             Err(i) => lo + i,
         };
-        self.closures.insert_shift(at, closure);
-        self.needs.insert_shift(at, r);
+        with alloc = self.closures.get().1 {
+            self.closures.insert_shift(at, closure);
+            self.needs.insert_shift(at, r);
+        }
     }
 
     /// Closure `closure`'s requirements, in order.
@@ -137,7 +144,7 @@ pub fn nested_inner_first<'a>(view: &tc::BodyView<'_>, alloc: Alloc<'a>) -> AVec
     // Span length is normally enough, but macro expansion can give two nested expressions
     // overlapping ranges.  The owner must still be lowered after every body it contains, so
     // order by strict containment depth first and use length only as the stable tie-breaker.
-    let mut out: AVec<'a, (u32, u32, u32, tc::ExprId)> = AVec::new_in(alloc);
+    let mut out = guard(Vec::new(), alloc);
     for (i, x) in view.exprs.iter().enumerate() {
         let e = tc::ExprId(i as u32);
         let nested = match x {
@@ -147,26 +154,30 @@ pub fn nested_inner_first<'a>(view: &tc::BodyView<'_>, alloc: Alloc<'a>) -> AVec
         };
         if nested {
             let range = view.expr_ranges.get(i).copied().unwrap_or_default();
-            out.push((range.start, range.end, range.end.saturating_sub(range.start), e));
+            with alloc = alloc {
+                out.0.push((range.start, range.end, range.end.saturating_sub(range.start), e));
+            }
         }
     }
-    let mut depths: AVec<'a, u32> = AVec::new_in(alloc);
-    for i in 0..out.len() {
-        let (start, end, _, _) = out[i];
-        let depth = out
+    let mut depths = guard(Vec::new(), alloc);
+    for i in 0..out.0.len() {
+        let (start, end, _, _) = out.0[i];
+        let depth = out.0
             .iter()
             .filter(|&&(outer_start, outer_end, _, _)| {
                 (outer_start < start || outer_end > end) && outer_start <= start && end <= outer_end
             })
             .count() as u32;
-        depths.push(depth);
+        with alloc = alloc {
+            depths.0.push(depth);
+        }
     }
-    for (row, &depth) in out.iter_mut().zip(depths.iter()) {
+    for (row, &depth) in out.0.iter_mut().zip(depths.0.iter()) {
         row.0 = depth;
     }
-    out.sort_unstable_by_key(|&(depth, _, len, e)| (u32::MAX - depth, len, core::cmp::Reverse(e)));
-    let mut flows: AVec<'a, FlowOf> = AVec::new_in(alloc);
-    for &(_, _, _, e) in out.iter() {
+    out.0.sort_unstable_by_key(|&(depth, _, len, e)| (u32::MAX - depth, len, core::cmp::Reverse(e)));
+    let mut flows = AVec::with_capacity_in(out.0.len(), alloc);
+    for &(_, _, _, e) in out.0.iter() {
         flows.push(match view.exprs.get(e.ix()) {
             Some(tc::Expr::AsyncBlock { .. }) => FlowOf::AsyncBlock(e),
             _ => FlowOf::Closure(e),
@@ -573,8 +584,8 @@ pub fn classify_closure_env_use<'a>(
         };
         // Verify EVERY clause on `Param(param_idx)` in `callee_key` (including inherited
         // impl/trait clauses): none may require `Fn` or `FnMut`, directly or via supertraits.
-        let mut visited: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-        let mut stack: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+        let mut visited = guard(Vec::new(), alloc);
+        let mut stack = guard(Vec::new(), alloc);
         for clause in preds.clauses.iter() {
             let tc::PClause::Trait { trait_: other_trait, args: other_args } = *clause else {
                 continue;
@@ -594,23 +605,27 @@ pub fn classify_closure_env_use<'a>(
             if is_fn_once(other_trait) || facts.trait_relates_nothing(other_trait) || facts.is_auto_trait(other_trait) {
                 continue;
             }
-            visited.clear();
-            stack.clear();
-            stack.push(other_trait);
-            while let Some(t) = stack.pop() {
+            visited.0.clear();
+            stack.0.clear();
+            with alloc = alloc {
+                stack.0.push(other_trait);
+            }
+            while let Some(t) = stack.0.pop() {
                 if is_fn_or_mut(t) {
                     return ClosureEnvUse::FnOrFnMut;
                 }
                 if is_fn_once(t) || facts.trait_relates_nothing(t) || facts.is_auto_trait(t) {
                     continue;
                 }
-                if visited.contains(&t) {
+                if visited.0.contains(&t) {
                     continue;
                 }
-                if visited.len() >= 64 {
+                if visited.0.len() >= 64 {
                     return ClosureEnvUse::Unknown;
                 }
-                visited.push(t);
+                with alloc = alloc {
+                    visited.0.push(t);
+                }
                 let Some(def) = store.trait_defs.get(&t) else {
                     return ClosureEnvUse::Unknown;
                 };
@@ -618,7 +633,9 @@ pub fn classify_closure_env_use<'a>(
                     if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc
                         && tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(tys.node(f), Ok(tc::PNode::Param(0))))
                     {
-                        stack.push(sup);
+                        with alloc = alloc {
+                            stack.0.push(sup);
+                        }
                     }
                 }
             }
@@ -641,8 +658,8 @@ pub fn classify_closure_env_use<'a>(
                 && let Ok(tc::PNode::Dynamic(preds_list)) = tys.node(dyn_ty)
                 && let Ok(preds) = tys.list(preds_list)
             {
-                let mut visited: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-                let mut stack: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+                let mut visited = guard(Vec::new(), alloc);
+                let mut stack = guard(Vec::new(), alloc);
                 let mut saw_fn_once = false;
                 let store_tys = store.tys.view();
                 for &p in preds {
@@ -657,10 +674,12 @@ pub fn classify_closure_env_use<'a>(
                         if !allow_supertraits {
                             continue;
                         }
-                        visited.clear();
-                        stack.clear();
-                        stack.push(tr);
-                        while let Some(t) = stack.pop() {
+                        visited.0.clear();
+                        stack.0.clear();
+                        with alloc = alloc {
+                            stack.0.push(tr);
+                        }
+                        while let Some(t) = stack.0.pop() {
                             if is_fn_or_mut(t) {
                                 return ClosureEnvUse::FnOrFnMut;
                             }
@@ -668,13 +687,15 @@ pub fn classify_closure_env_use<'a>(
                                 saw_fn_once = true;
                                 continue;
                             }
-                            if facts.trait_relates_nothing(t) || facts.is_auto_trait(t) || visited.contains(&t) {
+                            if facts.trait_relates_nothing(t) || facts.is_auto_trait(t) || visited.0.contains(&t) {
                                 continue;
                             }
-                            if visited.len() >= 64 {
+                            if visited.0.len() >= 64 {
                                 return ClosureEnvUse::Unknown;
                             }
-                            visited.push(t);
+                            with alloc = alloc {
+                                visited.0.push(t);
+                            }
                             let Some(def) = store.trait_defs.get(&t) else {
                                 return ClosureEnvUse::Unknown;
                             };
@@ -682,7 +703,9 @@ pub fn classify_closure_env_use<'a>(
                                 if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc
                                     && store_tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(store_tys.node(f), Ok(tc::PNode::Param(0))))
                                 {
-                                    stack.push(sup);
+                                    with alloc = alloc {
+                                        stack.0.push(sup);
+                                    }
                                 }
                             }
                         }
@@ -773,8 +796,8 @@ pub(crate) fn apply_closure_env<'a>(
     }
     let mut env_idx = 0usize;
     let mut next_cap = 0u32;
-    let mut promotions: AVec<'a, (usize, u32)> = AVec::new_in(alloc);
-    let mut forbidden: AVec<'a, Origin> = AVec::new_in(alloc);
+    let mut promotions = guard(Vec::new(), alloc);
+    let mut forbidden = guard(Vec::new(), alloc);
     for (idx, &(orig, ext)) in externals.iter().enumerate() {
         match ext {
             External::Capture(pos) => {
@@ -798,14 +821,18 @@ pub(crate) fn apply_closure_env<'a>(
                             return false;
                         };
                         next_cap = next;
-                        match usage {
-                            ClosureEnvUse::FnOnceOnly => promotions.push((idx, pos)),
-                            ClosureEnvUse::FnOrFnMut => forbidden.push(orig),
-                            ClosureEnvUse::Unknown => {}
+                        with alloc = alloc {
+                            match usage {
+                                ClosureEnvUse::FnOnceOnly => promotions.0.push((idx, pos)),
+                                ClosureEnvUse::FnOrFnMut => forbidden.0.push(orig),
+                                ClosureEnvUse::Unknown => {}
+                            }
                         }
                     }
                     tc::CaptureKind::ByValue => {
-                        forbidden.push(orig);
+                        with alloc = alloc {
+                            forbidden.0.push(orig);
+                        }
                     }
                     tc::CaptureKind::ByRef => return false,
                 }
@@ -816,10 +843,10 @@ pub(crate) fn apply_closure_env<'a>(
     if env_idx != env_caps.len() {
         return false;
     }
-    for &(idx, pos) in promotions.iter() {
+    for &(idx, pos) in promotions.0.iter() {
         externals[idx].1 = External::Capture(pos);
     }
-    for &orig in forbidden.iter() {
+    for &orig in forbidden.0.iter() {
         forbid_env_escape.push(orig);
     }
     true
@@ -845,13 +872,15 @@ pub fn prepare_closure_env<'a>(
     if kind == tc::ClosureKind::FnOnce {
         return;
     }
-    let mut env_caps: AVec<'a, tc::CaptureKind> = AVec::new_in(alloc);
-    for f in done.env_fields_by::<tc::Places>(closure) {
-        if matches!(f.how, tc::CaptureKind::ByValue | tc::CaptureKind::ByMutRef) {
-            env_caps.push(f.how);
+    let mut env_caps = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        for f in done.env_fields_by::<tc::Places>(closure) {
+            if matches!(f.how, tc::CaptureKind::ByValue | tc::CaptureKind::ByMutRef) {
+                env_caps.0.push(f.how);
+            }
         }
     }
-    let _ = apply_closure_env(&env_caps, usage, externals, forbid_env_escape, alloc);
+    let _ = apply_closure_env(&env_caps.0, usage, externals, forbid_env_escape, alloc);
 }
 
 /// Whether an outlives result `from: into` of a closure's flow is an illegal escape of a
@@ -884,18 +913,20 @@ pub fn env_escapes_closure<'a>(
     if !forbid_env_escape.contains(&from) || end(from) != Some(External::Env) || !owner_names(end(into)) {
         return false;
     }
-    let mut reached: AVec<'a, Origin> = AVec::new_in(alloc);
-    reached.push(from);
-    let mut i = 0usize;
-    while i < reached.len() {
-        let cur = reached[i];
-        i += 1;
-        for &(a, b) in known {
-            if a == cur && !reached.contains(&b) {
-                if owner_names(end(b)) {
-                    return false;
+    let mut reached = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        reached.0.push(from);
+        let mut i = 0usize;
+        while i < reached.0.len() {
+            let cur = reached.0[i];
+            i += 1;
+            for &(a, b) in known {
+                if a == cur && !reached.0.contains(&b) {
+                    if owner_names(end(b)) {
+                        return false;
+                    }
+                    reached.0.push(b);
                 }
-                reached.push(b);
             }
         }
     }
@@ -915,23 +946,23 @@ fn owner_need_of(ext: External) -> Option<Need> {
 }
 
 /// Whether `start` reaches `target` in the directed `known` outlives graph (`a: b` as `a -> b`).
-fn reaches_in<'a>(known: &[(Origin, Origin)], start: Origin, target: Origin, alloc: Alloc<'a>) -> bool {
+fn reaches_in(known: &[(Origin, Origin)], start: Origin, target: Origin) -> bool using alloc: Alloc<'_> {
     if start == target {
         return true;
     }
-    let mut visited: AVec<'a, Origin> = AVec::new_in(alloc);
-    visited.push(start);
+    let mut visited = guard(Vec::new(), alloc);
+    visited.0.push(start);
     let mut i = 0usize;
-    while i < visited.len() {
-        let cur = visited[i];
+    while i < visited.0.len() {
+        let cur = visited.0[i];
         i += 1;
         for &(a, b) in known {
             if a == cur {
                 if b == target {
                     return true;
                 }
-                if !visited.contains(&b) {
-                    visited.push(b);
+                if !visited.0.contains(&b) {
+                    visited.0.push(b);
                 }
             }
         }
@@ -950,50 +981,49 @@ fn reaches_in<'a>(known: &[(Origin, Origin)], start: Origin, target: Origin, all
 ///   meaning `V` is strictly smaller than `U`). If every minimal candidate belongs to one
 ///   equivalence class (same `Need` or mutually reachable in `known`), returns its `Need`. If
 ///   two incomparable minimal upper bounds exist, returns `None` (conservative).
-fn non_local_upper_bound<'a>(
+fn non_local_upper_bound(
     externals: &[(Origin, External)],
     known: &[(Origin, Origin)],
     late: Origin,
-    alloc: Alloc<'a>,
-) -> Option<Need> {
+) -> Option<Need> using alloc: Alloc<'_> {
     let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let mut reached: AVec<'a, Origin> = AVec::new_in(alloc);
-    reached.push(late);
+    let mut reached = guard(Vec::new(), alloc);
+    reached.0.push(late);
     let mut i = 0usize;
-    while i < reached.len() {
-        let cur = reached[i];
+    while i < reached.0.len() {
+        let cur = reached.0[i];
         i += 1;
         for &(a, b) in known {
-            if b == cur && !reached.contains(&a) {
-                reached.push(a);
+            if b == cur && !reached.0.contains(&a) {
+                reached.0.push(a);
             }
         }
     }
-    let mut candidates: AVec<'a, (Origin, Need)> = AVec::new_in(alloc);
-    for &orig in reached.iter() {
+    let mut candidates = guard(Vec::new(), alloc);
+    for &orig in reached.0.iter() {
         if let Some(ext) = end(orig)
             && let Some(need) = owner_need_of(ext)
             && need != Need::Static
         {
-            candidates.push((orig, need));
+            candidates.0.push((orig, need));
         }
     }
-    if candidates.is_empty() {
+    if candidates.0.is_empty() {
         return Some(Need::Static);
     }
-    let mut minimal: AVec<'a, (Origin, Need)> = AVec::new_in(alloc);
-    for &(u, u_need) in candidates.iter() {
-        let dominated = candidates.iter().any(|&(v, _)| {
-            v != u && reaches_in(known, u, v, alloc) && !reaches_in(known, v, u, alloc)
+    let mut minimal = guard(Vec::new(), alloc);
+    for &(u, u_need) in candidates.0.iter() {
+        let dominated = candidates.0.iter().any(|&(v, _)| with alloc = alloc {
+            v != u && reaches_in(known, u, v) && !reaches_in(known, v, u)
         });
         if !dominated {
-            minimal.push((u, u_need));
+            minimal.0.push((u, u_need));
         }
     }
-    let &(first_orig, first_need) = minimal.first()?;
-    let unique = minimal.iter().all(|&(m_orig, m_need)| {
+    let &(first_orig, first_need) = minimal.0.first()?;
+    let unique = minimal.0.iter().all(|&(m_orig, m_need)| with alloc = alloc {
         m_need == first_need
-            || (reaches_in(known, first_orig, m_orig, alloc) && reaches_in(known, m_orig, first_orig, alloc))
+            || (reaches_in(known, first_orig, m_orig) && reaches_in(known, m_orig, first_orig))
     });
     unique.then_some(first_need)
 }
@@ -1008,52 +1038,51 @@ fn non_local_upper_bound<'a>(
 /// - Otherwise keeps only maximal candidates (no non-equivalent candidate `V` with `V ->* l`,
 ///   meaning `V` is strictly larger than `l`). Returns the unique maximal equivalence class's
 ///   `Need`, or `None` if two incomparable maximal lower bounds exist.
-fn non_local_lower_bound<'a>(
+fn non_local_lower_bound(
     externals: &[(Origin, External)],
     known: &[(Origin, Origin)],
     late: Origin,
-    alloc: Alloc<'a>,
-) -> Option<Need> {
+) -> Option<Need> using alloc: Alloc<'_> {
     let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let mut reached: AVec<'a, Origin> = AVec::new_in(alloc);
-    reached.push(late);
+    let mut reached = guard(Vec::new(), alloc);
+    reached.0.push(late);
     let mut i = 0usize;
-    while i < reached.len() {
-        let cur = reached[i];
+    while i < reached.0.len() {
+        let cur = reached.0[i];
         i += 1;
         for &(a, b) in known {
-            if a == cur && !reached.contains(&b) {
-                reached.push(b);
+            if a == cur && !reached.0.contains(&b) {
+                reached.0.push(b);
             }
         }
     }
-    let mut candidates: AVec<'a, (Origin, Need)> = AVec::new_in(alloc);
-    for &orig in reached.iter() {
+    let mut candidates = guard(Vec::new(), alloc);
+    for &orig in reached.0.iter() {
         if let Some(ext) = end(orig)
             && let Some(need) = owner_need_of(ext)
         {
             if need == Need::Static {
                 return Some(Need::Static);
             }
-            candidates.push((orig, need));
+            candidates.0.push((orig, need));
         }
     }
-    if candidates.is_empty() {
+    if candidates.0.is_empty() {
         return None;
     }
-    let mut maximal: AVec<'a, (Origin, Need)> = AVec::new_in(alloc);
-    for &(l, l_need) in candidates.iter() {
-        let dominated = candidates.iter().any(|&(v, _)| {
-            v != l && reaches_in(known, v, l, alloc) && !reaches_in(known, l, v, alloc)
+    let mut maximal = guard(Vec::new(), alloc);
+    for &(l, l_need) in candidates.0.iter() {
+        let dominated = candidates.0.iter().any(|&(v, _)| with alloc = alloc {
+            v != l && reaches_in(known, v, l) && !reaches_in(known, l, v)
         });
         if !dominated {
-            maximal.push((l, l_need));
+            maximal.0.push((l, l_need));
         }
     }
-    let &(first_orig, first_need) = maximal.first()?;
-    let unique = maximal.iter().all(|&(m_orig, m_need)| {
+    let &(first_orig, first_need) = maximal.0.first()?;
+    let unique = maximal.0.iter().all(|&(m_orig, m_need)| with alloc = alloc {
         m_need == first_need
-            || (reaches_in(known, first_orig, m_orig, alloc) && reaches_in(known, m_orig, first_orig, alloc))
+            || (reaches_in(known, first_orig, m_orig) && reaches_in(known, m_orig, first_orig))
     });
     unique.then_some(first_need)
 }
@@ -1082,11 +1111,11 @@ pub fn propagate_nested_requirement<'a>(
     }
     let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
     let from_need = match end(from)? {
-        External::Late => non_local_lower_bound(externals, known, from, alloc)?,
+        External::Late => with alloc = alloc { non_local_lower_bound(externals, known, from)? },
         ext => owner_need_of(ext)?,
     };
     let into_need = match end(into)? {
-        External::Late => non_local_upper_bound(externals, known, into, alloc)?,
+        External::Late => with alloc = alloc { non_local_upper_bound(externals, known, into)? },
         ext => owner_need_of(ext)?,
     };
     Some(Requirement { from: from_need, into: into_need })

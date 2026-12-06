@@ -80,7 +80,9 @@ fn wide_pointers_enums_and_fn_items_cast() {
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     let mut callee = BodyBuf::new();
     let x = callee.bind("x");
-    callee.params.push(x);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.push(x);
+    }
     let x_e = callee.local(x);
     let root = callee.block(&[], Some(x_e));
     let mut g = PortableTys::new_in(blaze_own::testing::heap().alloc());

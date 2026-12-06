@@ -61,7 +61,10 @@
 //! order of their rows.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased};
+
+use crate::guarded::{Guarded, guard};
 use blaze_typeck::{FnPtrHeader, Name, PNode};
 use core::alloc::Allocator;
 use core::fmt::{self, Write};
@@ -778,25 +781,33 @@ enum Row {
     Borrow { dest: Place, kind: BorrowKind, place: Place, loan: Loan, origin: Origin },
 }
 
-struct Parser<A: Allocator + Copy> {
+struct Parser<'a, A: Allocator + Copy> {
     b: BodyBuilder<A>,
-    ops: Vec<Operand, A>,
-    cases: Vec<(u128, Block), A>,
-    bytes: Vec<u8, A>,
+    ops: Guarded<'a, Vec<Operand>>,
+    cases: Guarded<'a, Vec<(u128, Block)>>,
+    bytes: Guarded<'a, Vec<u8>>,
 }
 
 /// Reads a body in the text form, its tables in `alloc`.
 pub fn parse<A: Allocator + Copy>(text: &str, alloc: A) -> Result<Body<A>, ParseError> {
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        parse_body(text, backing)
+    }
+}
+
+fn parse_body<A: Allocator + Copy>(text: &str, backing: A) -> Result<Body<A>, ParseError> using alloc: Alloc<'_> {
     let mut p = Parser {
-        b: BodyBuilder::new_in(alloc),
-        ops: Vec::new_in(alloc),
-        cases: Vec::new_in(alloc),
-        bytes: Vec::new_in(alloc),
+        b: BodyBuilder::new_in(backing),
+        ops: guard(Vec::new(), alloc),
+        cases: guard(Vec::new(), alloc),
+        bytes: guard(Vec::new(), alloc),
     };
     // Blocks first, by id, so a row may name a block written after it.
     let n = text.lines().filter(|l| is_header(l)).count();
-    let mut kinds: Vec<u8, A> = Vec::new_in(alloc);
-    kinds.resize(n, 0);
+    let mut kinds = guard(Vec::from_elem(0u8, n), alloc);
     for (i, line) in text.lines().enumerate() {
         if !is_header(line) {
             continue;
@@ -804,13 +815,13 @@ pub fn parse<A: Allocator + Copy>(text: &str, alloc: A) -> Result<Body<A>, Parse
         let mut c = Cur::new(line, i);
         let (id, kind) = header(&mut c)?;
         let blocks = n as u32;
-        let slot = kinds.get_mut(id as usize).ok_or_else(|| c.err(ParseWhat::BlockId { id, blocks }))?;
+        let slot = kinds.0.get_mut(id as usize).ok_or_else(|| c.err(ParseWhat::BlockId { id, blocks }))?;
         if *slot != 0 {
             return Err(c.err(ParseWhat::DuplicateBlock(id)));
         }
         *slot = 1 + kind.code() as u8;
     }
-    for (id, k) in kinds.iter().enumerate() {
+    for (id, k) in kinds.0.iter().enumerate() {
         match BlockKind::from_code(u32::from(*k).wrapping_sub(1)) {
             Some(kind) => {
                 p.b.new_block(kind);
@@ -840,7 +851,7 @@ pub fn parse<A: Allocator + Copy>(text: &str, alloc: A) -> Result<Body<A>, Parse
     p.b.finish().map_err(|e| ParseError { line: last as u32 + 1, col: 1, what: ParseWhat::Build(e) })
 }
 
-impl<A: Allocator + Copy> Parser<A> {
+impl<A: Allocator + Copy> Parser<'_, A> {
     fn next_id(c: &Cur<'_>, table: Table, want: u32, found: u32) -> Result<(), ParseError> {
         match want == found {
             true => Ok(()),
@@ -979,7 +990,7 @@ impl<A: Allocator + Copy> Parser<A> {
         Ok(n)
     }
 
-    fn decl(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> {
+    fn decl(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> using alloc: Alloc<'_> {
         let view = self.b.body().view();
         let (locals, consts, origins) = (view.locals(), view.consts(), view.origins());
         match c.word() {
@@ -1024,12 +1035,12 @@ impl<A: Allocator + Copy> Parser<A> {
                     "bytes" | "cstr" => {
                         is_cstr = c.line.get(..c.at).is_some_and(|s| s.ends_with("cstr"));
                         c.need("\"")?;
-                        self.bytes.clear();
+                        self.bytes.0.clear();
                         while !c.tight("\"") {
                             let start = c.at;
                             let pair = c.rest().as_bytes().get(..2).and_then(|h| blaze_hex::decode_array::<1>(h).ok()).map(|[byte]| byte);
                             let byte = pair.ok_or_else(|| Cur { at: start, ..*c }.err(ParseWhat::Expected("a hex byte")))?;
-                            self.bytes.push(byte);
+                            self.bytes.0.push(byte);
                             c.at += 2;
                         }
                         None
@@ -1057,8 +1068,8 @@ impl<A: Allocator + Copy> Parser<A> {
                 // Appended as written: a text may repeat a constant, and each keeps its number.
                 match kind {
                     Some(kind) => self.b.push_const(ConstDecl { kind, ty }),
-                    None if is_cstr => self.b.push_c_str(&self.bytes, ty),
-                    None => self.b.push_bytes(&self.bytes, ty),
+                    None if is_cstr => self.b.push_c_str(&self.bytes.0, ty),
+                    None => self.b.push_bytes(&self.bytes.0, ty),
                 };
             }
             "types" => {
@@ -1171,20 +1182,20 @@ impl<A: Allocator + Copy> Parser<A> {
         }
     }
 
-    fn ops(&mut self, c: &mut Cur<'_>) -> Result<Ops, ParseError> {
+    fn ops(&mut self, c: &mut Cur<'_>) -> Result<Ops, ParseError> using alloc: Alloc<'_> {
         c.need("(")?;
-        self.ops.clear();
+        self.ops.0.clear();
         if !c.eat(")") {
             loop {
                 let o = self.operand(c)?;
-                self.ops.push(o);
+                self.ops.0.push(o);
                 if c.eat(")") {
                     break;
                 }
                 c.need(",")?;
             }
         }
-        Ok(self.b.operands(&self.ops))
+        Ok(self.b.operands(&self.ops.0))
     }
 
     fn two(&mut self, c: &mut Cur<'_>) -> Result<(Operand, Operand), ParseError> {
@@ -1222,7 +1233,7 @@ impl<A: Allocator + Copy> Parser<A> {
         Self::then(c)?.ok_or_else(|| c.err(ParseWhat::Expected("then")))
     }
 
-    fn value(&mut self, c: &mut Cur<'_>, dest: Place) -> Result<Row, ParseError> {
+    fn value(&mut self, c: &mut Cur<'_>, dest: Place) -> Result<Row, ParseError> using alloc: Alloc<'_> {
         let start = *c;
         let w = c.word();
         let v = match w {
@@ -1345,7 +1356,7 @@ impl<A: Allocator + Copy> Parser<A> {
         k.ok_or_else(|| c.err(ParseWhat::Expected("an assert kind")))
     }
 
-    fn row(&mut self, c: &mut Cur<'_>) -> Result<Row, ParseError> {
+    fn row(&mut self, c: &mut Cur<'_>) -> Result<Row, ParseError> using alloc: Alloc<'_> {
         c.ws();
         if c.rest().starts_with('_') {
             let dest = self.place(c)?;
@@ -1371,21 +1382,21 @@ impl<A: Allocator + Copy> Parser<A> {
             "switch" => {
                 let on = self.operand(c)?;
                 c.need("[")?;
-                self.cases.clear();
+                self.cases.0.clear();
                 if !c.eat("]") {
                     loop {
                         c.ws();
                         let v = c.digits(10)?;
                         c.need("->")?;
                         let t = Self::block(c)?;
-                        self.cases.push((v, t));
+                        self.cases.0.push((v, t));
                         if c.eat("]") {
                             break;
                         }
                         c.need(",")?;
                     }
                 }
-                let cases = self.b.cases(&self.cases);
+                let cases = self.b.cases(&self.cases.0);
                 if !c.keyword("else") {
                     return Err(c.err(ParseWhat::Expected("else")));
                 }
@@ -1478,7 +1489,7 @@ impl<A: Allocator + Copy> Parser<A> {
         Ok(Row::Kind(k))
     }
 
-    fn stmt(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> {
+    fn stmt(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> using alloc: Alloc<'_> {
         let row = self.row(c)?;
         let span = match c.eat("@") {
             true => {

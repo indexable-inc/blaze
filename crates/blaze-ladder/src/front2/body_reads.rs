@@ -20,17 +20,20 @@
 //! Two different digests under one owner are [`CheckFail::ReadsDiffer`], never a second write
 //! (rule 21).
 
+use core::hash::Hash;
 use std::alloc::Global;
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, ReadList};
 
 use super::body::Body;
 use super::check::{BodyScope, CheckFail, Records};
 use super::source::NamesSource;
+use crate::guarded::Covariant;
 
 const READS_DOMAIN: &str = "blaze-ladder checked body read list 1";
 
@@ -49,8 +52,7 @@ impl ReadsDigest {
 
 /// The digest of `list` ([`ReadsDigest::of`]); with `keep`, also each row's [`KeptRow`]
 /// pushed there, in the list's (sorted) order.
-fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Vec<KeptRow, Alloc<'static>>>) -> ReadsDigest {
-    use core::hash::Hash;
+fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Covariant<'_, CapVec<KeptRow>>>) -> ReadsDigest {
     let mut h = Hasher::new(READS_DOMAIN);
     let questions = list.questions();
     let answers = list.rows.column::<1>();
@@ -62,7 +64,9 @@ fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Ve
         h.part(&bytes);
         h.update(&answer.to_le_bytes());
         if let Some(keep) = keep.as_deref_mut() {
-            keep.push(KeptRow { question: question_print(&bytes), answer: *answer });
+            with alloc = keep.get().1 {
+                keep.push(KeptRow { question: question_print(&bytes), answer: *answer });
+            }
         }
     }
     ReadsDigest(h.finish())
@@ -178,13 +182,13 @@ impl core::fmt::Display for ReadsDiff {
 /// read, kept in the store ([`super::heads::Store::reads`]). About 50 bytes a body, and 16 a
 /// row for a list of at most [`MOST_KEPT_ROWS`] rows (the refusal's evidence).
 pub struct Digests {
-    by_owner: HashMap<ItemKey, FiledReads, Alloc<'static>>,
-    rows: Vec<KeptRow, Alloc<'static>>,
+    by_owner: Covariant<'static, Map<ItemKey, FiledReads>>,
+    rows: Covariant<'static, CapVec<KeptRow>>,
 }
 
 impl Digests {
     pub fn new_in(alloc: Alloc<'static>) -> Digests {
-        Digests { by_owner: HashMap::new_in(alloc), rows: Vec::new_in(alloc) }
+        Digests { by_owner: Covariant::new(Map::new(), alloc), rows: Covariant::new(CapVec::new(), alloc) }
     }
 
     pub fn clear(&mut self) {
@@ -199,7 +203,7 @@ impl Digests {
     /// [`CheckFail::ReadsDiffer`], naming the rows that differ, and the first stays.
     pub fn file(&mut self, owner: ItemKey, list: &ReadList<'_>, scratch: Alloc<'_>) -> Result<(), CheckFail> {
         let count = list.questions().len();
-        if let Some(had) = self.by_owner.get(&owner).copied() {
+        if let Some(had) = self.by_owner.get().0.get(&owner).copied() {
             if had.digest == ReadsDigest::of(list, scratch) {
                 return Ok(());
             }
@@ -212,7 +216,7 @@ impl Digests {
         } else {
             FiledReads { digest: ReadsDigest::of(list, scratch), count: count as u32, kept: None }
         };
-        self.by_owner.insert(owner, filed);
+        with alloc = self.by_owner.get().1 { self.by_owner.insert(owner, filed); }
         Ok(())
     }
 
@@ -222,7 +226,7 @@ impl Digests {
         let mut diff = ReadsDiff { first_rows: had.count, second_rows: questions.len() as u32, first_kept: had.kept.is_some(), second_only: Vec::new_in(Global), second_differ: 0, first_only: 0, shown: Vec::new_in(Global) };
         let Some((start, len)) = had.kept else { return diff };
         let first = &self.rows[start as usize..(start + len) as usize];
-        let mut now: Vec<KeptRow, Alloc<'static>> = Vec::with_capacity_in(questions.len(), *self.rows.allocator());
+        let mut now = Covariant::new(with alloc = scratch { CapVec::with_capacity(questions.len()) }, scratch);
         let _ = digest_rows(list, scratch, Some(&mut now));
         for (at, row) in now.iter().enumerate() {
             let then = first.iter().find(|r| r.question == row.question);
@@ -240,7 +244,7 @@ impl Digests {
 
     /// The digest filed for `owner`'s body, if it was checked clean in this run.
     pub fn get(&self, owner: ItemKey) -> Option<ReadsDigest> {
-        self.by_owner.get(&owner).map(|f| f.digest)
+        self.by_owner.get().0.get(&owner).map(|f| f.digest)
     }
 
     /// How many bodies filed one.
@@ -279,8 +283,8 @@ fn provisional_pending_assoc_cycle(
     body: &Body<'_>,
     done: &tc::Checked<'_>,
     used: &[ItemKey],
-    scratch: Alloc<'_>,
-) -> Option<blaze_id::ItemKey> {
+) -> Option<blaze_id::ItemKey> using alloc: Alloc<'_> {
+    const MOST_WALK: u32 = 1 << 16;
     let matches_pending = |trait_: ItemKey, name: tc::Name| -> Option<blaze_id::ItemKey> {
         for &ck in used {
             if let Some(p) = store.provisional_impls.get(&ck)
@@ -302,7 +306,7 @@ fn provisional_pending_assoc_cycle(
         }
     }
     let Ok(tys) = body.tys.view(&store.tys) else { return None };
-    let mut work: AVec<'_, tc::PTy> = Vec::new_in(scratch);
+    let mut work = Covariant::new(CapVec::new(), alloc);
     work.extend_from_slice(&body.typeck.type_lists);
     for &opt in body.typeck.opt_types.iter() {
         if let Some(t) = opt {
@@ -342,7 +346,6 @@ fn provisional_pending_assoc_cycle(
             work.push(ty);
         }
     }
-    const MOST_WALK: u32 = 1 << 16;
     let mut steps = 0u32;
     while let Some(ty) = work.pop() {
         steps += 1;
@@ -439,7 +442,9 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
     if !r.store.provisional_used.borrow().is_empty() {
         used_provisional = true;
         let used = r.store.provisional_used.borrow();
-        let cycle = provisional_pending_assoc_cycle(r.store, body, &done, &used, scratch);
+        let cycle = with alloc = scratch {
+            provisional_pending_assoc_cycle(r.store, body, &done, &used)
+        };
         drop(used);
         r.store.provisional_used.borrow_mut().clear();
         if let Some(waiting) = cycle {

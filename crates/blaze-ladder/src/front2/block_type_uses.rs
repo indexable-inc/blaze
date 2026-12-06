@@ -33,7 +33,9 @@
 
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::View;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+
+use crate::guarded::guard;
 use blaze_scope::crate_roots::TextMarks;
 use blaze_surface::Range;
 use blaze_typeck::{ItemKey, PathIdx};
@@ -147,10 +149,12 @@ pub fn through_use<'n, S: NamesSource<'n>>(
         at_module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), r))?;
     }
     let dollar = if row.abs { None } else { dollar_of(row.path.first().copied(), row.first_mark) };
-    let mut through: AVec<'_, &str> = AVec::new_in(body.alloc);
-    through.extend_from_slice(row.path);
-    through.extend_from_slice(rest);
-    let target = match resolver.path_with(at_module, dollar, row.abs, &through, ns) {
+    let mut through = guard(Vec::new(), body.alloc);
+    with alloc = body.alloc {
+        through.0.extend_from_slice(row.path);
+        through.0.extend_from_slice(rest);
+    }
+    let target = match resolver.path_with(at_module, dollar, row.abs, through.0.as_slice(), ns) {
         Ok(t) => t,
         Err(ResolveError::Path(_)) => return Err(Why::Unsupported(NAMED_TYPE_TARGET, r)),
         Err(e @ ResolveError::NoText { .. }) => return Err(Why::Resolve(e, r)),

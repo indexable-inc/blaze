@@ -30,8 +30,10 @@ use super::*;
 /// `G { x: <value> }`.
 fn g_of(b: &mut BodyBuf, value: ExprId) -> ExprId {
     let path = b.path("G");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("x"), expr: value });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: value });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
 }
 
@@ -77,9 +79,11 @@ fn place_scrutinee(taken: bool) -> Vec<i32, Global> {
     let p5 = b.call("P", &[g5]);
     let one = b.int(1, None);
     let s_path = b.path("S");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("failed"), expr: p5 });
-    b.field_inits.push(FieldInit { name: Name::of("len"), expr: one });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("failed"), expr: p5 });
+        b.field_inits.0.push(FieldInit { name: Name::of("len"), expr: one });
+    }
     let s_init = b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let s = bind_mut(&mut b, "s");
     let s_l = b.local(s);
@@ -397,9 +401,11 @@ fn an_edition_2021_while_let_drops_borrowed_scrutinee_temp_on_miss() {
     let c = b.e(Expr::Path(c_path));
     let p101 = b.pat_int(101);
     let pw = b.pat(Pat::Wild);
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: p101, guard: None, body: a1 });
-    b.arms.push(Arm { pat: pw, guard: None, body: c });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: p101, guard: None, body: a1 });
+        b.arms.0.push(Arm { pat: pw, guard: None, body: c });
+    }
     let m = b.e(Expr::Match { scrutinee: x_field, arms: List { start, len: 2 } });
     let value = b.e(Expr::Paren(m));
     let pat = a_bind(&mut b, "d");

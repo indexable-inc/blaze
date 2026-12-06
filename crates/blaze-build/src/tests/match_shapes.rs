@@ -5,18 +5,25 @@
 //! Built from a body the checker types, run natively, the result compared.
 
 use super::*;
+use blaze_typeck::UnOp;
+
+const U64: PNode = PNode::Uint(UintTy::U64);
 
 /// A byte string literal pattern of `text`'s bytes (tests.rs `str_pat` reads `pat_strs`).
 fn bytes_pat(b: &mut BodyBuf, text: &'static str) -> PatId {
     let p = b.pat(Pat::Lit(Lit::ByteStr(text.len() as u64)));
-    b.pat_strs.push((p, text));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.pat_strs.0.push((p, text));
+    }
     p
 }
 
 fn arms(b: &mut BodyBuf, list: &[(PatId, ExprId)]) -> List {
-    let start = b.arms.len() as u32;
+    let start = b.arms.0.len() as u32;
     for &(pat, body) in list {
-        b.arms.push(Arm { pat, guard: None, body });
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat, guard: None, body });
+        }
     }
     List { start, len: list.len() as u32 }
 }
@@ -455,8 +462,6 @@ fn slice_and_ref_constant_patterns_compare_pointees() {
 /// (which failed with "a place where a scalar was expected").
 #[test]
 fn match_on_ref_to_enum_with_catchall_binding() {
-    use blaze_typeck::UnOp;
-    const U64: PNode = PNode::Uint(UintTy::U64);
     let mut w = TestWorld::new();
     w.enum_(200, &[("Table", CtorKind::Tuple, &[("0", U32)]), ("Other", CtorKind::Tuple, &[("0", U64)])]);
     let e_ty = w.types.intern(PNode::Adt(ItemKey(200), List::EMPTY)).expect("intern");
@@ -478,7 +483,9 @@ fn match_on_ref_to_enum_with_catchall_binding() {
         let mut b = BodyBuf::new();
         let u32_ty = b.types.intern(U32).expect("intern");
         let x = plain(&mut b, "x");
-        b.params.push(x);
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.params.0.push(x);
+        }
         let s = b.local(x);
         let v1 = plain(&mut b, "v1");
         let p_tbl = b.path("Table");

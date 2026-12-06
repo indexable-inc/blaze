@@ -89,8 +89,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let &[arg] = list else {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "a call of `xgetbv` with other than one `u32` argument" });
                 };
-                let base = self.vals.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-                let v = *self.vals.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+                let base = self.vals.0.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+                let v = *self.vals.0.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
                 self.truncate_vals(base);
                 if !self.live {
                     self.push_val(V::None, None);
@@ -113,8 +113,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let &[arg] = list else {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "a call of other than its one immediate argument" });
                 };
-                let base = self.vals.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-                let v = *self.vals.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+                let base = self.vals.0.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+                let v = *self.vals.0.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
                 self.truncate_vals(base);
                 // After a diverging argument the call is unreachable: nothing to build.
                 if self.live {
@@ -146,10 +146,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let lanes = shape.lanes();
         let stride = shape.stride();
         let align = stride.trailing_zeros() as u8;
-        let base = self.vals.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let base = self.vals.0.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
         let mut ops: [Option<Operand>; MOST_OPERANDS] = [None; MOST_OPERANDS];
         for (i, &a) in list.iter().enumerate() {
-            let v = self.vals[base + i];
+            let v = self.vals.0[base + i];
             let at = self.adjusted_ty(a)?;
             let repr = self.repr_at(a, at)?;
             ops[i] = Some(match lanes {
@@ -218,10 +218,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if list.len() != n {
             return Err(refuse(spec.arity_why));
         }
-        let base = self.vals.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let base = self.vals.0.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
         let mut loaded = [Value(0); 6];
         for (i, (&a, &shape)) in list.iter().zip(spec.operands).enumerate() {
-            let v = self.vals[base + i];
+            let v = self.vals.0[base + i];
             let at = self.adjusted_ty(a)?;
             let repr = self.repr_at(a, at)?;
             let Repr::Agg(_) = repr else { return Err(refuse("an operand that is not the vector its name's shape says")) };
@@ -236,7 +236,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             TrailImm::None => 0,
             TrailImm::Sha3Rotate => {
                 let a = list[vectors];
-                let v = self.vals[base + vectors];
+                let v = self.vals.0[base + vectors];
                 let at = self.adjusted_ty(a)?;
                 let repr = self.repr_at(a, at)?;
                 let ty = repr.scalar().ok_or(refuse("a rotate amount that is not a scalar"))?;
@@ -245,7 +245,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             TrailImm::NeonShift(max) => {
                 let a = list[vectors];
-                let v = self.vals[base + vectors];
+                let v = self.vals.0[base + vectors];
                 let at = self.adjusted_ty(a)?;
                 let repr = self.repr_at(a, at)?;
                 let ty = repr.scalar().ok_or(refuse("a shift amount that is not a scalar"))?;
@@ -301,9 +301,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let &[val_arg, imm_arg] = list else {
             return Err(refuse("a call with other than its function's number of operands"));
         };
-        let base = self.vals.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let val_v = self.vals[base];
-        let imm_v = self.vals[base + 1];
+        let base = self.vals.0.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let val_v = self.vals.0[base];
+        let imm_v = self.vals.0[base + 1];
         self.truncate_vals(base);
         if !self.live {
             self.push_val(V::None, None);
@@ -373,9 +373,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let &[crc_arg, data_arg] = list else {
             return Err(BuildError::Target { target: t, expr: Some(e), why: "a CRC32 call with other than two operands" });
         };
-        let base = self.vals.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let crc_v = self.vals[base];
-        let data_v = self.vals[base + 1];
+        let base = self.vals.0.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let crc_v = self.vals.0[base];
+        let data_v = self.vals.0[base + 1];
         self.truncate_vals(base);
         if !self.live {
             self.push_val(V::None, None);
@@ -405,9 +405,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let &[lhs_arg, rhs_arg] = list else {
             return Err(BuildError::Target { target: t, expr: Some(e), why: "a PMULL call with other than two operands" });
         };
-        let base = self.vals.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let lhs_v = self.vals[base];
-        let rhs_v = self.vals[base + 1];
+        let base = self.vals.0.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let lhs_v = self.vals.0[base];
+        let rhs_v = self.vals.0[base + 1];
         self.truncate_vals(base);
         if !self.live {
             self.push_val(V::None, None);

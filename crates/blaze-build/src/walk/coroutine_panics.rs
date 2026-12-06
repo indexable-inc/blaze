@@ -44,7 +44,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return Ok(None);
         };
         let block = self.create();
-        self.reached[block.index()] = true;
+        self.reached.0[block.index()] = true;
         self.begin(block);
         // The pinned entry points are `#[track_caller]`; the place is the coroutine body's, as
         // rustc's transform gives (walk/track_caller.rs).

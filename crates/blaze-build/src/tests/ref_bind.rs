@@ -30,9 +30,11 @@ fn match_a_ref(b: &mut BodyBuf, scrutinee: ExprId, name: &str) -> ExprId {
     let b_path = b.path("B");
     let b_pat = b.pat(Pat::Path(b_path));
     let zero = b.int(0, None);
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: a_pat, guard: None, body: s_x });
-    b.arms.push(Arm { pat: b_pat, guard: None, body: zero });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: a_pat, guard: None, body: s_x });
+        b.arms.0.push(Arm { pat: b_pat, guard: None, body: zero });
+    }
     b.e(Expr::Match { scrutinee, arms: List { start, len: 2 } })
 }
 
@@ -48,7 +50,9 @@ fn run_with_g_glues(
     let heap = blaze_own::testing::heap().alloc();
     let mut gb = BodyBuf::new();
     let to_drop = gb.bind("to_drop");
-    gb.params.push(to_drop);
+    with alloc = blaze_own::testing::heap().alloc() {
+        gb.params.0.push(to_drop);
+    }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
     let mut cx = InferCtx::new_in(heap);
@@ -240,8 +244,10 @@ fn let_ref_and_ref_mut_over_value_initializers_extend_temporaries() {
     let h_pat = ref_bind(&mut b, "h");
     let h_use = b.local(h_pat);
     let h_x = b.field(h_use, "x");
-    let start = u32::try_from(b.arms.len()).expect("arms fit u32");
-    b.arms.push(Arm { pat: h_pat, guard: None, body: h_x });
+    let start = u32::try_from(b.arms.0.len()).expect("arms fit u32");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: h_pat, guard: None, body: h_x });
+    }
     let m_expr = b.e(Expr::Match { scrutinee: star_g, arms: List { start, len: 1 } });
     let r_pat = b.bind("r");
     let s_r = let_stmt(r_pat, m_expr);

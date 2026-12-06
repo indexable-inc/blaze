@@ -11,7 +11,9 @@
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_lower::scoped::Prepares;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_hash::cap::{Map, Set};
+use blaze_own::{AString, AVec, Alloc, cap::Vec};
+use crate::guarded::{Covariant, dedup_sorted};
 use blaze_scope::resolve::Names;
 
 use super::Front2;
@@ -31,6 +33,9 @@ use super::spell::Spelling;
 use super::types::Why;
 use super::world_items::Gap;
 use crate::refusal::SourceFile;
+use blaze_typeck::{ExprId, PatId};
+use blaze_typeck::{ItemKey as Ck, PNode, PTy};
+use super::effects_driver::{EffectCheckOutcome, EffectInst, EffectNeed, FnEffectSummary, check_body_effects_with_solver};
 
 /// A head as the drive's `Signature` record (D114): the unit, its digest, its place.
 pub mod head_digest;
@@ -396,29 +401,27 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         alloc: Alloc<'_>,
         f: &mut dyn FnMut(LibKey),
     ) {
-        use blaze_typeck::{ItemKey as Ck, PNode, PTy};
-
         let s = &self.store;
         let view = s.tys.view();
-        let mut work: AVec<'_, PTy> = AVec::new_in(alloc);
+        let mut work = Covariant::new(Vec::new(), alloc);
         let emit_ck = |ck: Ck, out: &mut dyn FnMut(LibKey)| {
             if let Some(super::keys::Origin::Item(lib)) = self.front.keys.origin(ck) {
                 out(*lib);
             }
         };
-        let push_list = |list: blaze_typeck::List, work: &mut AVec<'_, PTy>| {
+        let push_list = |list: blaze_typeck::List, work: &mut Vec<PTy>| {
             if let Ok(items) = view.list(list) {
                 for &t in items {
-                    work.push(t);
+                    with alloc = alloc { work.push(t); }
                 }
             }
         };
-        let push_fn = |ck: Ck, work: &mut AVec<'_, PTy>| {
+        let push_fn = |ck: Ck, work: &mut Vec<PTy>| {
             if let Some(sig) = s.fns.get(&ck) {
                 for &t in sig.inputs.iter() {
-                    work.push(t);
+                    with alloc = alloc { work.push(t); }
                 }
-                work.push(sig.output);
+                with alloc = alloc { work.push(sig.output); }
             }
         };
 
@@ -431,18 +434,18 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 }
             }
             if let Some(Some((_, ty))) = s.maps.aliases.get(&lib).copied() {
-                work.push(ty);
+                with alloc = alloc { work.push(ty); }
             }
             if let Some(adt) = s.adts.get(&ck) {
                 for field in adt.fields.iter() {
-                    work.push(field.ty);
+                    with alloc = alloc { work.push(field.ty); }
                 }
             }
             if let Some(imp) = s.impls.get(&ck) {
                 if let Some(tr) = imp.trait_ {
                     emit_ck(tr, f);
                 }
-                work.push(imp.self_ty);
+                with alloc = alloc { work.push(imp.self_ty); }
                 push_list(imp.trait_args.list(), &mut work);
                 for &(_, mk) in imp.fns.iter() {
                     push_fn(mk, &mut work);
@@ -481,7 +484,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 PNode::ExProj { trait_: ck, args, term, .. } => {
                     emit_ck(ck, f);
                     push_list(args, &mut work);
-                    work.push(term);
+                    with alloc = alloc { work.push(term); }
                 }
                 PNode::ExAuto(ck) | PNode::Foreign(ck) => emit_ck(ck, f),
                 PNode::Tuple(l)
@@ -492,14 +495,14 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 | PNode::Closure { args: l, .. }
                 | PNode::Coroutine { args: l, .. } => push_list(l, &mut work),
                 PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
-                    work.push(t);
+                    with alloc = alloc { work.push(t); }
                 }
                 PNode::Array(a, b) | PNode::Future(_, a, b) => {
-                    work.push(a);
-                    work.push(b);
+                    with alloc = alloc { work.push(a); }
+                    with alloc = alloc { work.push(b); }
                 }
                 PNode::Pat(t, l) => {
-                    work.push(t);
+                    with alloc = alloc { work.push(t); }
                     push_list(l, &mut work);
                 }
                 PNode::Bool
@@ -1263,7 +1266,7 @@ struct ResolvedCallEntry {
     pure_override: bool,
 }
 
-struct ProjectEffectProvider<'p, 'r, 'n, 'a, S: NamesSource<'n>> {
+struct ProjectEffectProvider<'p, 'r, 'n, S: NamesSource<'n>> {
     r: &'p Records<'r, 'n, S>,
     core_prefix: Option<[u8; 8]>,
     alloc_prefix: Option<[u8; 8]>,
@@ -1273,16 +1276,16 @@ struct ProjectEffectProvider<'p, 'r, 'n, 'a, S: NamesSource<'n>> {
     maybe_uninit: Option<blaze_typeck::ItemKey>,
     manually_drop: Option<blaze_typeck::ItemKey>,
     fn_trait_methods: [Option<blaze_typeck::ItemKey>; 3],
-    failed_heads: &'p blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>>,
-    failed_adts: &'p blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>>,
-    failed_statics: &'p blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>>,
-    failed_bodies: &'p blaze_hash::HashSet<super::effects_driver::EffectInst, Alloc<'a>>,
-    const_scalars: &'p blaze_hash::HashMap<blaze_typeck::ItemKey, Option<u128>, Alloc<'a>>,
-    resolved_calls: &'p blaze_hash::HashMap<ResolvedCallKey, ResolvedCallEntry, Alloc<'a>>,
-    resolved_store_calls: &'p blaze_hash::HashMap<(blaze_typeck::ItemKey, blaze_typeck::List), ResolvedCallEntry, Alloc<'a>>,
+    failed_heads: &'p Set<blaze_typeck::ItemKey>,
+    failed_adts: &'p Set<blaze_typeck::ItemKey>,
+    failed_statics: &'p Set<blaze_typeck::ItemKey>,
+    failed_bodies: &'p Set<super::effects_driver::EffectInst>,
+    const_scalars: &'p Map<blaze_typeck::ItemKey, Option<u128>>,
+    resolved_calls: &'p Map<ResolvedCallKey, ResolvedCallEntry>,
+    resolved_store_calls: &'p Map<(blaze_typeck::ItemKey, blaze_typeck::List), ResolvedCallEntry>,
 }
 
-impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
+impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
     fn is_allocator_fn(&self, key: blaze_typeck::ItemKey) -> Option<blaze_effects::EffectSet> {
         if let Some(lib) = self.r.keys.library_in(self.r.names, key)
             && let Some(name) = self.r.names.name_of(lib)
@@ -1609,7 +1612,7 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
     }
 }
 
-impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEffectProvider<'_, '_, 'n, '_, S> {
+impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEffectProvider<'_, '_, 'n, S> {
     fn fn_summary(
         &self,
         key: blaze_typeck::ItemKey,
@@ -1850,9 +1853,9 @@ struct ProjectEffectBodies<'b, 'n, 'a> {
     root_inst: super::effects_driver::EffectInst,
     root_body: Option<&'b blaze_body::Body<Alloc<'a>>>,
     root_tys: blaze_typeck::PTys<'b>,
-    cached: &'b blaze_hash::HashMap<super::effects_driver::EffectInst, blaze_body::Body<Alloc<'a>>, Alloc<'a>>,
-    owner_tys: &'b blaze_hash::HashMap<blaze_typeck::ItemKey, blaze_typeck::PortableTys<'static>, Alloc<'a>>,
-    failed_bodies: &'b blaze_hash::HashSet<super::effects_driver::EffectInst, Alloc<'a>>,
+    cached: &'b Map<super::effects_driver::EffectInst, blaze_body::Body<Alloc<'a>>>,
+    owner_tys: &'b Map<blaze_typeck::ItemKey, blaze_typeck::PortableTys<'static>>,
+    failed_bodies: &'b Set<super::effects_driver::EffectInst>,
     store: &'b Store<'n>,
 }
 
@@ -1999,7 +2002,6 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     closure: Option<blaze_typeck::ExprId>,
     alloc: Alloc<'a>,
 ) -> Result<blaze_body::Body<Alloc<'a>>, EffectLowerError> {
-    use blaze_typeck::{ExprId, PatId};
     // Ensure Deref/Index/Fn* lang trait members are filed before borrowing `r.store.tys` so
     // `blaze-body-lower` can lower closure calls (`CallThroughFnTrait`), overloaded derefs, and
     // overloaded indexing even when the checked body never named those traits explicitly.
@@ -2024,10 +2026,10 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     let t = &body.typeck;
     let done_tys = done.types.view();
 
-    let mut ints: AVec<'a, (ExprId, u128)> = AVec::new_in(alloc);
-    let mut floats: AVec<'a, (ExprId, u128)> = AVec::new_in(alloc);
-    let mut chars: AVec<'a, (ExprId, u32)> = AVec::new_in(alloc);
-    let mut owned_strs: AVec<'a, (ExprId, std::vec::Vec<u8, Alloc<'a>>)> = AVec::new_in(alloc);
+    let mut ints = Covariant::new(Vec::new(), alloc);
+    let mut floats = Covariant::new(Vec::new(), alloc);
+    let mut chars = Covariant::new(Vec::new(), alloc);
+    let mut owned_strs = Covariant::new(Vec::new(), alloc);
     for (e, x) in t.exprs.iter().enumerate() {
         let blaze_typeck::Expr::Lit(lit) = x else { continue };
         let id = ExprId(e as u32);
@@ -2035,33 +2037,33 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
         match lit {
             blaze_typeck::Lit::Int(_) => {
                 if let Some(v) = crate::front_words::int_value(text) {
-                    ints.push((id, v));
+                    with alloc = alloc { ints.push((id, v)); }
                 }
             }
             blaze_typeck::Lit::Char => {
                 if let Some(v) = crate::front_words::int_value(text).and_then(|n| u32::try_from(n).ok()) {
-                    chars.push((id, v));
+                    with alloc = alloc { chars.push((id, v)); }
                 }
             }
             blaze_typeck::Lit::Float(_) => {
                 if let Some(&ty) = done.expr_ty.get(e)
                     && let Some(bits) = parse_effect_float(text, ty, done_tys, alloc)
                 {
-                    floats.push((id, bits));
+                    with alloc = alloc { floats.push((id, bits)); }
                 }
             }
             blaze_typeck::Lit::Str | blaze_typeck::Lit::ByteStr(_) | blaze_typeck::Lit::CStr => {
                 if let Some(bytes) = crate::front_words::string_bytes(text, alloc) {
-                    owned_strs.push((id, bytes));
+                    with alloc = alloc { owned_strs.push((id, bytes)); }
                 }
             }
             blaze_typeck::Lit::Bool(_) => {}
         }
     }
 
-    let mut int_pats: AVec<'a, (PatId, u128)> = AVec::new_in(alloc);
-    let mut float_pats: AVec<'a, (PatId, u128)> = AVec::new_in(alloc);
-    let mut owned_str_pats: AVec<'a, (PatId, std::vec::Vec<u8, Alloc<'a>>)> = AVec::new_in(alloc);
+    let mut int_pats = Covariant::new(Vec::new(), alloc);
+    let mut float_pats = Covariant::new(Vec::new(), alloc);
+    let mut owned_str_pats = Covariant::new(Vec::new(), alloc);
     for (p, x) in t.pats.iter().enumerate() {
         let (blaze_typeck::Pat::Lit(lit) | blaze_typeck::Pat::NegLit(lit)) = x else { continue };
         let id = PatId(p as u32);
@@ -2069,7 +2071,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
         match lit {
             blaze_typeck::Lit::Int(_) | blaze_typeck::Lit::Char => {
                 if let Some(v) = crate::front_words::int_value(text) {
-                    int_pats.push((id, v));
+                    with alloc = alloc { int_pats.push((id, v)); }
                 }
             }
             blaze_typeck::Lit::Float(_) => {
@@ -2077,41 +2079,41 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
                 if let Some(&ty) = done.pat_ty.get(p)
                     && let Some(bits) = parse_effect_float(mag, ty, done_tys, alloc)
                 {
-                    float_pats.push((id, bits));
+                    with alloc = alloc { float_pats.push((id, bits)); }
                 }
             }
             blaze_typeck::Lit::Str | blaze_typeck::Lit::ByteStr(_) => {
                 if let Some(bytes) = crate::front_words::string_bytes(text, alloc) {
-                    owned_str_pats.push((id, bytes));
+                    with alloc = alloc { owned_str_pats.push((id, bytes)); }
                 }
             }
             blaze_typeck::Lit::CStr | blaze_typeck::Lit::Bool(_) => {}
         }
     }
 
-    let mut strs: AVec<'a, (ExprId, &[u8])> = AVec::with_capacity_in(owned_strs.len(), alloc);
+    let mut strs = with alloc = alloc { Covariant::new(Vec::with_capacity(owned_strs.len()), alloc) };
     for (id, bytes) in owned_strs.iter() {
-        strs.push((*id, bytes.as_slice()));
+        with alloc = alloc { strs.push((*id, bytes.as_slice())); }
     }
-    let mut str_pats: AVec<'a, (PatId, &[u8])> = AVec::with_capacity_in(owned_str_pats.len(), alloc);
+    let mut str_pats = with alloc = alloc { Covariant::new(Vec::with_capacity(owned_str_pats.len()), alloc) };
     for (id, bytes) in owned_str_pats.iter() {
-        str_pats.push((*id, bytes.as_slice()));
+        with alloc = alloc { str_pats.push((*id, bytes.as_slice())); }
     }
 
-    let mut enum_adts: AVec<'a, blaze_typeck::ItemKey> = AVec::new_in(alloc);
+    let mut enum_adts = Covariant::new(Vec::new(), alloc);
     for &ty in done.expr_ty.iter().chain(done.pat_ty.iter()) {
         if let Some(blaze_typeck::PNode::Adt(adt, _)) = done_tys.get(ty).copied() {
-            enum_adts.push(adt);
+            with alloc = alloc { enum_adts.push(adt); }
         }
     }
     for &def in done.pat_defs.column::<1>().iter().chain(done.expr_defs.column::<1>().iter()) {
         match def {
-            blaze_typeck::Def::Adt(adt) | blaze_typeck::Def::Ctor { adt, .. } => enum_adts.push(adt),
+            blaze_typeck::Def::Adt(adt) | blaze_typeck::Def::Ctor { adt, .. } => with alloc = alloc { enum_adts.push(adt) },
             _ => {}
         }
     }
     enum_adts.sort_unstable();
-    enum_adts.dedup();
+    dedup_sorted(&mut enum_adts);
     let mut discrs: AVec<'a, ((blaze_typeck::ItemKey, u32), blaze_body_lower::Discr)> = AVec::new_in(alloc);
     for &adt in enum_adts.iter() {
         if let Some(row) = r.store.adts.get(&adt)
@@ -2136,9 +2138,9 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     trait_items.sort_unstable();
     trait_items.dedup();
 
-    let mut closure_kinds: AVec<'a, ((blaze_typeck::ItemKey, u32), blaze_typeck::ClosureKind)> = AVec::new_in(alloc);
+    let mut closure_kinds = Covariant::new(Vec::new(), alloc);
     for (ord, &kind) in done.closures.column::<1>().iter().enumerate() {
-        closure_kinds.push(((body.owner, ord as u32), kind));
+        with alloc = alloc { closure_kinds.push(((body.owner, ord as u32), kind)); }
     }
 
     let values = super::tables::task::KeepValues {
@@ -2509,8 +2511,8 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     callee: blaze_typeck::ItemKey,
     store_args: &[blaze_typeck::PTy],
-    inst_args_cache: &mut blaze_hash::HashMap<AVec<'a, blaze_typeck::PTy>, blaze_typeck::List, Alloc<'a>>,
-    inst_counts: &mut blaze_hash::HashMap<blaze_typeck::ItemKey, usize, Alloc<'a>>,
+    inst_args_cache: &mut Map<AVec<'a, blaze_typeck::PTy>, blaze_typeck::List>,
+    inst_counts: &mut Map<blaze_typeck::ItemKey, usize>,
     alloc: Alloc<'a>,
 ) -> ResolvedCallEntry {
     let trait_origin = match r.keys.origin(callee) {
@@ -2523,8 +2525,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     };
 
     let mut resolved_item = callee;
-    let mut resolved_args: AVec<'a, blaze_typeck::PTy> = AVec::with_capacity_in(store_args.len(), alloc);
-    resolved_args.extend_from_slice(store_args);
+    let mut resolved_args = with alloc = alloc { Covariant::new(Vec::from_slice(store_args), alloc) };
     let mut resolved_method = trait_origin.is_none();
     let mut is_allocator = false;
 
@@ -2546,7 +2547,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
                 Ok(Some((impl_item, impl_args))) => {
                     resolved_item = impl_item;
                     resolved_args.clear();
-                    resolved_args.extend_from_slice(&impl_args);
+                    with alloc = alloc { resolved_args.extend_from_slice(&impl_args); }
                     resolved_method = true;
                 }
                 Ok(None) => {
@@ -2633,7 +2634,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
         .iter()
         .all(|&t| store_ty_depth(tys, t, 0) <= MAX_INST_TY_DEPTH);
     let interned_args = if !resolved_args.is_empty() && has_concrete_arg && shallow {
-        if let Some(&existing) = inst_args_cache.get(&resolved_args) {
+        if let Some(&existing) = inst_args_cache.get(resolved_args.as_slice()) {
             Some(existing)
         } else {
             let count = inst_counts.get(&resolved_item).copied().unwrap_or(0);
@@ -2642,8 +2643,10 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
             {
                 let mut key_vec = AVec::with_capacity_in(resolved_args.len(), alloc);
                 key_vec.extend_from_slice(&resolved_args);
-                inst_args_cache.insert(key_vec, list);
-                inst_counts.insert(resolved_item, count + 1);
+                with alloc = alloc {
+                    inst_args_cache.insert(key_vec, list);
+                    inst_counts.insert(resolved_item, count + 1);
+                }
                 Some(list)
             } else {
                 None
@@ -2693,9 +2696,6 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
     alloc: Alloc<'a>,
 ) {
-    use super::effects_driver::{
-        EffectCheckOutcome, EffectInst, EffectNeed, FnEffectSummary, check_body_effects_with_solver,
-    };
     let Some(owner_head) = r.store.fns.get(&body.owner) else {
         return;
     };
@@ -2730,21 +2730,17 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     let mut solver = blaze_effects::Solver::new(alloc);
     let mut last_need: Option<EffectNeed> = None;
     let mut root_body: Option<blaze_body::Body<Alloc<'a>>> = None;
-    let mut cached_bodies: blaze_hash::HashMap<EffectInst, blaze_body::Body<Alloc<'a>>, Alloc<'a>> =
-        blaze_hash::HashMap::new_in(alloc);
-    let mut cached_owner_tys: blaze_hash::HashMap<blaze_typeck::ItemKey, blaze_typeck::PortableTys<'static>, Alloc<'a>> =
-        blaze_hash::HashMap::new_in(alloc);
-    let mut failed_heads: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
-    let mut failed_adts: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
-    let mut failed_statics: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
-    let mut failed_bodies: blaze_hash::HashSet<EffectInst, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
-    let mut const_scalars: blaze_hash::HashMap<blaze_typeck::ItemKey, Option<u128>, Alloc<'a>> = blaze_hash::HashMap::new_in(alloc);
-    let mut resolved_calls: blaze_hash::HashMap<ResolvedCallKey, ResolvedCallEntry, Alloc<'a>> = blaze_hash::HashMap::new_in(alloc);
-    let mut resolved_store_calls: blaze_hash::HashMap<(blaze_typeck::ItemKey, blaze_typeck::List), ResolvedCallEntry, Alloc<'a>> =
-        blaze_hash::HashMap::new_in(alloc);
-    let mut inst_args_cache: blaze_hash::HashMap<AVec<'a, blaze_typeck::PTy>, blaze_typeck::List, Alloc<'a>> =
-        blaze_hash::HashMap::new_in(alloc);
-    let mut inst_counts: blaze_hash::HashMap<blaze_typeck::ItemKey, usize, Alloc<'a>> = blaze_hash::HashMap::new_in(alloc);
+    let mut cached_bodies = Covariant::new(Map::new(), alloc);
+    let mut cached_owner_tys = Covariant::new(Map::new(), alloc);
+    let mut failed_heads = Covariant::new(Set::new(), alloc);
+    let mut failed_adts = Covariant::new(Set::new(), alloc);
+    let mut failed_statics = Covariant::new(Set::new(), alloc);
+    let mut failed_bodies = Covariant::new(Set::new(), alloc);
+    let mut const_scalars = Covariant::new(Map::new(), alloc);
+    let mut resolved_calls = Covariant::new(Map::new(), alloc);
+    let mut resolved_store_calls = Covariant::new(Map::new(), alloc);
+    let mut inst_args_cache = Covariant::new(Map::new(), alloc);
+    let mut inst_counts = Covariant::new(Map::new(), alloc);
 
     for _ in 0..MAX_EFFECT_ROUNDS {
         let outcome = {
@@ -2850,19 +2846,19 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             EffectCheckOutcome::Need(EffectNeed::Head(key)) => {
                 ensure_effect_item(r, key);
                 if r.store.fns.get(&key).is_none() {
-                    failed_heads.insert(key);
+                    with alloc = alloc { failed_heads.insert(key); }
                 }
             }
             EffectCheckOutcome::Need(EffectNeed::Adt(adt)) => {
                 ensure_effect_item(r, adt);
                 if r.store.adts.get(&adt).is_none() {
-                    failed_adts.insert(adt);
+                    with alloc = alloc { failed_adts.insert(adt); }
                 }
             }
             EffectCheckOutcome::Need(EffectNeed::Static(key)) => {
                 ensure_effect_item(r, key);
                 if r.store.statics.get(&key).is_none() {
-                    failed_statics.insert(key);
+                    with alloc = alloc { failed_statics.insert(key); }
                 }
             }
             EffectCheckOutcome::Need(EffectNeed::ResolveCall { caller, callee, args, is_method }) => {
@@ -2878,9 +2874,9 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     root_body.as_ref().and_then(|ir| blaze_body::verify(ir).ok()).map(|v| (v, done.types.view()))
                 } else {
                     let caller_key = caller.unspecialized();
-                    cached_bodies.get(&caller_key).and_then(|entry| {
+                    cached_bodies.get().0.get(&caller_key).and_then(|entry| {
                         let v = blaze_body::verify(entry).ok()?;
-                        let t = cached_owner_tys.get(&caller_key.owner_key()).map_or(done.types.view(), |pt| pt.view());
+                        let t = cached_owner_tys.get().0.get(&caller_key.owner_key()).map_or(done.types.view(), |pt| pt.view());
                         Some((v, t))
                     })
                 };
@@ -2912,7 +2908,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                         pure_override: false,
                     }
                 };
-                resolved_calls.insert(ResolvedCallKey { caller, callee, args, is_method }, entry);
+                with alloc = alloc { resolved_calls.insert(ResolvedCallKey { caller, callee, args, is_method }, entry); }
             }
             EffectCheckOutcome::Need(EffectNeed::ConstItem(key)) => {
                 let val = if let Some((consts, const_prep)) = r.consts.take() {
@@ -2922,7 +2918,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 } else {
                     None
                 };
-                const_scalars.insert(key, val);
+                with alloc = alloc { const_scalars.insert(key, val); }
             }
             EffectCheckOutcome::Need(EffectNeed::ResolveStoreCall { callee, args }) => {
                 let mut copied_args: AVec<'a, blaze_typeck::PTy> = AVec::new_in(alloc);
@@ -2930,7 +2926,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     copied_args.extend_from_slice(slice);
                 }
                 let entry = resolve_effect_call(r, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc);
-                resolved_store_calls.insert((callee, args), entry);
+                with alloc = alloc { resolved_store_calls.insert((callee, args), entry); }
             }
             EffectCheckOutcome::Need(EffectNeed::Body(inst)) => {
                 let body_key = inst.unspecialized();
@@ -2976,7 +2972,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     let closure_expr = done.closures.column::<0>().get(ordinal as usize).copied();
                     match closure_expr.map(|expr| lower_effect_ir(r, body, done, Some(expr), alloc)) {
                         Some(Ok(ir)) if blaze_body::verify(&ir).is_ok() => {
-                            cached_bodies.insert(body_key, ir);
+                            with alloc = alloc { cached_bodies.insert(body_key, ir); }
                         }
                         Some(Err(EffectLowerError::Lower(err))) => {
                             diagnostics.push(BodyDiagnostic {
@@ -3051,18 +3047,18 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                                         && let Ok(cir) = lower_effect_ir(r, &callee_body, &callee_done, Some(expr), alloc)
                                         && blaze_body::verify(&cir).is_ok()
                                     {
-                                        cached_bodies.insert(closure_key, cir);
+                                        with alloc = alloc { cached_bodies.insert(closure_key, cir); }
                                     }
                                 }
                             }
                         }
-                        cached_owner_tys.insert(owner_key, callee_done.types);
+                        with alloc = alloc { cached_owner_tys.insert(owner_key, callee_done.types); }
                         Ok(ir)
                     })(),
                 };
                 match materialized {
                     Ok(entry) => {
-                        cached_bodies.insert(body_key, entry);
+                        with alloc = alloc { cached_bodies.insert(body_key, entry); }
                     }
                     Err(why) => {
                         if matches!(body_key, EffectInst::Closure { .. }) {
@@ -3078,7 +3074,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             });
                             return;
                         }
-                        failed_bodies.insert(body_key);
+                        with alloc = alloc { failed_bodies.insert(body_key); }
                     }
                 }
             }

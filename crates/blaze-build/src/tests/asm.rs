@@ -15,11 +15,31 @@
 //! `quanta_cntvct` prints
 //! `asm "mrs {0}, cntvct_el0": one out(reg) output of i64, options [nomem nostack], stored to t`.
 
-use super::*;
+use blaze_code::record::Symbol;
+use blaze_emit::{Isa, Named, Names, Os, Outside, emit_record};
+use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec};
 use blaze_lir::{Op, Value};
-use blaze_typeck::{AsmArch, AsmKind, AsmOperand as TcOperand, AsmPiece as TcPiece, AsmReg};
+use blaze_tier::RelocKind;
+use blaze_typeck::{AsmArch, AsmKind, AsmOperand as TcOperand, AsmPiece as TcPiece, AsmReg, DiagCode};
+
+use super::*;
 
 const U64: PNode = PNode::Uint(UintTy::U64);
+
+struct OneTarget;
+
+impl Names for OneTarget {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        match of {
+            Outside::Func(0) => Some(Named::Symbol(Symbol([0x22; 32]))),
+            _ => None,
+        }
+    }
+
+    fn routines(&self) -> blaze_emit::RoutinePlaces {
+        blaze_emit::RoutinePlaces::NONE
+    }
+}
 
 /// `fn main() -> u64 { let mut t = 0u64; asm!("mrs {}, cntvct_el0", out(reg) t,
 /// options(nostack, nomem)); t }`, built.
@@ -29,15 +49,19 @@ fn cntvct() -> Built<Global> {
     let mut b = BodyBuf::new();
     // "mrs " is 0..4, ", cntvct_el0" 4..16, the class name "reg" 16..19.
     b.asm_text = "mrs , cntvct_el0reg";
-    b.asm_pieces.extend([
-        TcPiece::Text { first: 0, len: 4 },
-        TcPiece::Operand { index: 0, modifier: None },
-        TcPiece::Text { first: 4, len: 12 },
-    ]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.asm_pieces.0.extend_from_iter([
+                TcPiece::Text { first: 0, len: 4 },
+                TcPiece::Operand { index: 0, modifier: None },
+                TcPiece::Text { first: 4, len: 12 },
+            ]);
+    }
     let t = b.bind("t");
     let zero = b.int(0, Some(IntSuffix::Uint(UintTy::U64)));
     let place = b.local(t);
-    b.asm_operands.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Class { first: 16, len: 3 }), expr: place, out_expr: None });
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.asm_operands.0.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Class { first: 16, len: 3 }), expr: place, out_expr: None });
+    }
     let options = blaze_lir::func::AsmRec::NOMEM as u16 | blaze_lir::func::AsmRec::NOSTACK as u16;
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
@@ -96,23 +120,26 @@ fn quanta_cntvct() {
 /// x86-64, refuses the discarded `edx`, or drops the `:r` modifier or the explicit register.
 #[test]
 fn x86_64_asm_builds_with_a_discarded_general_register() {
-    use blaze_lir::func::{AsmOperandKind, AsmPieceRec};
     let mut w = TestWorld::new();
     w.func(1, "main", &[], U64);
     let mut b = BodyBuf::new();
     // "mov " 0..4, ", rbx" 4..9, "reg" 9..12, "edx" 12..15.
     b.asm_text = "mov , rbxregedx";
-    b.asm_pieces.extend([
-        TcPiece::Text { first: 0, len: 4 },
-        TcPiece::Operand { index: 0, modifier: Some('r') },
-        TcPiece::Text { first: 4, len: 5 },
-    ]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.asm_pieces.0.extend_from_iter([
+                TcPiece::Text { first: 0, len: 4 },
+                TcPiece::Operand { index: 0, modifier: Some('r') },
+                TcPiece::Text { first: 4, len: 5 },
+            ]);
+    }
     let t = b.bind("t");
     let zero = b.int(0, Some(IntSuffix::Uint(UintTy::U64)));
     let place = b.local(t);
     let discard = b.e(Expr::Underscore);
-    b.asm_operands.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Class { first: 9, len: 3 }), expr: place, out_expr: None });
-    b.asm_operands.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Explicit { first: 12, len: 3 }), expr: discard, out_expr: None });
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.asm_operands.0.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Class { first: 9, len: 3 }), expr: place, out_expr: None });
+        b.asm_operands.0.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Explicit { first: 12, len: 3 }), expr: discard, out_expr: None });
+    }
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
         operands: List { start: 0, len: 2 },
@@ -149,33 +176,35 @@ fn x86_64_asm_builds_with_a_discarded_general_register() {
 /// - CONTROL: the same `Expr::Asm` without `ASM_NAKED` fails with `DiagCode::RequiresUnsafe`.
 #[test]
 fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
-    use blaze_code::record::Symbol;
-    use blaze_emit::{Isa, Named, Names, Os, Outside, emit_record};
-    use blaze_lir::func::AsmRec;
-    use blaze_tier::RelocKind;
-    use blaze_typeck::DiagCode;
-
     let mut w = TestWorld::new();
     w.func(1, "resolver", &[U64, U64], U64);
     w.func(2, "target", &[U64, U64], U64);
-    w.naked.push(MAIN);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.naked.0.push(MAIN);
+    }
 
     let mut b = BodyBuf::new();
     let p0 = b.bind("a");
     let p1 = b.bind("b");
-    b.params.extend([p0, p1]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.extend_from_iter([p0, p1]);
+    }
     let pre = "stp x29, x30, [sp, #-16]!\nmov x29, sp\nbl ";
     let post = "\ncbz x0, 2f\nstr x0, [sp, #8]\n2:\nldp x29, x30, [sp], #16\nret";
     let joined: &'static str = Box::leak(format!("{pre}{post}").into_boxed_str());
     b.asm_text = joined;
-    b.asm_pieces.extend([
-        TcPiece::Text { first: 0, len: pre.len() as u32 },
-        TcPiece::Operand { index: 0, modifier: None },
-        TcPiece::Text { first: pre.len() as u32, len: post.len() as u32 },
-    ]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.asm_pieces.0.extend_from_iter([
+                TcPiece::Text { first: 0, len: pre.len() as u32 },
+                TcPiece::Operand { index: 0, modifier: None },
+                TcPiece::Text { first: pre.len() as u32, len: post.len() as u32 },
+            ]);
+    }
     let path = b.path("target");
     let target_expr = b.e(Expr::Path(path));
-    b.asm_operands.push(TcOperand { kind: AsmKind::Sym, reg: None, expr: target_expr, out_expr: None });
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.asm_operands.0.push(TcOperand { kind: AsmKind::Sym, reg: None, expr: target_expr, out_expr: None });
+    }
     let naked_opts = (AsmRec::NAKED | AsmRec::NORETURN) as u16;
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
@@ -187,7 +216,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     let root = b.block(&[], Some(asm));
     // Clear `BodyBuf`'s default unsafe-block markers so `blaze_typeck::unsafety` runs in a safe
     // context and proves `ASM_NAKED` bypasses `E0133 RequiresUnsafe`.
-    b.unsafe_blocks.clear();
+    b.unsafe_blocks.0.clear();
 
     let mut ground = PortableTys::new_in(Alloc::global());
     let built = build_instance(&w, &b, MAIN, root, &[], &mut ground)
@@ -200,19 +229,6 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     );
     assert!(built.traps.is_empty(), "naked fn must not emit TrapSource rows: {:?}", built.traps);
 
-    struct OneTarget;
-    impl Names for OneTarget {
-        fn name(&self, of: Outside) -> Option<Named<'_>> {
-            match of {
-                Outside::Func(0) => Some(Named::Symbol(Symbol([0x22; 32]))),
-                _ => None,
-            }
-        }
-
-        fn routines(&self) -> blaze_emit::RoutinePlaces {
-            blaze_emit::RoutinePlaces::NONE
-        }
-    }
     let heap = blaze_own::testing::heap();
     let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux } };
     let (record, _called) = emit_record(
@@ -235,9 +251,13 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     let mut b_ctrl = BodyBuf::new();
     let ca = b_ctrl.bind("a");
     let cb = b_ctrl.bind("b");
-    b_ctrl.params.extend([ca, cb]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b_ctrl.params.0.extend_from_iter([ca, cb]);
+    }
     b_ctrl.asm_text = "nop";
-    b_ctrl.asm_pieces.push(TcPiece::Text { first: 0, len: 3 });
+    with alloc = blaze_own::testing::heap().alloc() {
+        b_ctrl.asm_pieces.0.push(TcPiece::Text { first: 0, len: 3 });
+    }
     let safe_asm = b_ctrl.e(Expr::Asm {
         pieces: List { start: 0, len: 1 },
         operands: List::EMPTY,
@@ -246,7 +266,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
         arch: AsmArch::Aarch64,
     });
     let ctrl_root = b_ctrl.block(&[], Some(safe_asm));
-    b_ctrl.unsafe_blocks.clear();
+    b_ctrl.unsafe_blocks.0.clear();
     let view_ctrl = b_ctrl.view(MAIN, ctrl_root);
     let mut ty_ctrl = InferCtx::new_in(Alloc::global());
     let checked_ctrl = match blaze_typeck::check(&view_ctrl, &w, &mut ty_ctrl, &Needs::new_in(Alloc::global()), Alloc::global()) {

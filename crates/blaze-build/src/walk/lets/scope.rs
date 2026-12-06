@@ -78,14 +78,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if links > 1 && !edition_2024 {
             return Err(unsupported(e, "a `let` chain before edition 2024 (chains are an edition-2024 form)"));
         }
-        let at = self.scope_pats.len() as u32;
-        self.scope_marks.push(at);
+        let at = self.scope_pats.0.len() as u32;
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(at);
+        }
         if edition_2024 {
             // The temporary scope "The pattern-matching condition(s) and consequent body of
             // `if`", at the same mark, nested in the drop scope just opened: a temporary
             // held in it goes before any scope opened later (walk/temps.rs `hold_temp`).
-            self.temp_marks.push(at);
-            self.temp_scopes.push((cond.0, self.scope_marks.len() as u32));
+            with alloc = self.cap_alloc {
+                self.temp_marks.0.push(at);
+                self.temp_scopes.0.push((cond.0, self.scope_marks.0.len() as u32));
+            }
         }
         Ok(edition_2024)
     }
@@ -121,9 +125,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `fail` itself when the region holds nothing that may need a drop or slot end here, else a
     /// new block `link_fail_end` fills once the test is built.
     pub(in crate::walk) fn link_fail(&mut self, fail: Block) -> Result<(Block, bool), BuildError> {
-        let depth = self.scope_marks.len();
-        let mark = *self.scope_marks.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
-        let has_slots = self.co.is_some() && self.scope_slots.iter().any(|&(d, _, _)| d >= depth);
+        let depth = self.scope_marks.0.len();
+        let mark = *self.scope_marks.0.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
+        let has_slots = self.co.is_some() && self.scope_slots.0.iter().any(|&(d, _, _)| d >= depth);
         if !self.pending_from(mark) && !has_slots {
             return Ok((fail, false));
         }
@@ -136,8 +140,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `fail`. The current block when this is called is left as it was: the caller begins its own
     /// next block.
     pub(in crate::walk) fn link_fail_end(&mut self, undo: Block, fail: Block, extra_slot: Option<blaze_lir::func::SlotId>) -> Result<(), BuildError> {
-        let depth = self.scope_marks.len();
-        let mark = *self.scope_marks.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
+        let depth = self.scope_marks.0.len();
+        let mark = *self.scope_marks.0.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
         self.begin(undo);
         self.drop_from(mark)?;
         self.end_scope_slots_peek(mark, depth);

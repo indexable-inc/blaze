@@ -101,22 +101,24 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return Err(malformed("a const's record with no allocation"));
         }
         let mut all: Option<Value> = None;
-        let mut todo: Vec<ConstPart, A> = Vec::new_in(self.alloc);
-        todo.push(ConstPart { g: at.g, alloc: 0, rt_base: at.at.0, rt_off: at.at.1, const_off: 0 });
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(ConstPart { g: at.g, alloc: 0, rt_base: at.at.0, rt_off: at.at.1, const_off: 0 });
+        }
         let mut steps = 0usize;
-        while let Some(part) = todo.pop() {
+        while let Some(part) = todo.0.pop() {
             steps += 1;
             if steps > MOST_CONST_PARTS {
                 return Err(refuse("a constant pattern with more structural parts than the limit"));
             }
-            let ConstPart { g, alloc, rt_base, rt_off, const_off } = part;
+            let ConstPart { g, alloc: alloc_index, rt_base, rt_off, const_off } = part;
             let node = self.ground_node(g).map_err(|error| Self::pat_ty_err(p, error))?;
             if let PNode::Ref(_, inner) = node {
                 let inner_node = self.ground_node(inner).map_err(|error| Self::pat_ty_err(p, error))?;
                 match inner_node {
                     PNode::Str => {
-                        let addend = u64::try_from(const_word(record, alloc, const_off, 8)?).map_err(|_| malformed("a `&str` constant's addend past u64"))?;
-                        let len = u64::try_from(const_word(record, alloc, const_off + 8, 8)?).map_err(|_| malformed("a `&str` constant's length past u64"))?;
+                        let addend = u64::try_from(const_word(record, alloc_index, const_off, 8)?).map_err(|_| malformed("a `&str` constant's addend past u64"))?;
+                        let len = u64::try_from(const_word(record, alloc_index, const_off + 8, 8)?).map_err(|_| malformed("a `&str` constant's length past u64"))?;
                         if len == 0 {
                             let rt_len = self.b.load(Ty::I64, Flags::NONE, rt_base, rt_off + 8, MemAttrs::aligned(3));
                             let zero = self.b.iconst(Ty::I64, 0);
@@ -127,7 +129,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             });
                             continue;
                         }
-                        let target = local_pointee(p, record, alloc, const_off)?;
+                        let target = local_pointee(p, record, alloc_index, const_off)?;
                         let start = usize::try_from(addend).map_err(|_| malformed("a `&str` constant's addend past a usize"))?;
                         let end = usize::try_from(len)
                             .ok()
@@ -149,8 +151,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         continue;
                     }
                     PNode::Slice(elem_ty) => {
-                        let addend = u64::try_from(const_word(record, alloc, const_off, 8)?).map_err(|_| malformed("a `&[T]` constant's addend past u64"))?;
-                        let len = u64::try_from(const_word(record, alloc, const_off + 8, 8)?).map_err(|_| malformed("a `&[T]` constant's length past u64"))?;
+                        let addend = u64::try_from(const_word(record, alloc_index, const_off, 8)?).map_err(|_| malformed("a `&[T]` constant's addend past u64"))?;
+                        let len = u64::try_from(const_word(record, alloc_index, const_off + 8, 8)?).map_err(|_| malformed("a `&[T]` constant's length past u64"))?;
                         if len == 0 {
                             let rt_len = self.b.load(Ty::I64, Flags::NONE, rt_base, rt_off + 8, MemAttrs::aligned(3));
                             let zero = self.b.iconst(Ty::I64, 0);
@@ -173,7 +175,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             });
                             continue;
                         }
-                        let target = local_pointee(p, record, alloc, const_off)?;
+                        let target = local_pointee(p, record, alloc_index, const_off)?;
                         if elem_node == PNode::Uint(blaze_typeck::UintTy::U8) {
                             let start = usize::try_from(addend).map_err(|_| malformed("a `&[u8]` constant's addend past a usize"))?;
                             let end = usize::try_from(len)
@@ -221,7 +223,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                 .checked_add(byte_off)
                                 .and_then(|o| u32::try_from(o).ok())
                                 .ok_or(malformed("a slice constant's element offset past a u32"))?;
-                            todo.push(ConstPart { g: elem_ty, alloc: target, rt_base: rt_ptr, rt_off: elem_rt_off, const_off: elem_const_off });
+                            with alloc = self.cap_alloc {
+                                todo.0.push(ConstPart { g: elem_ty, alloc: target, rt_base: rt_ptr, rt_off: elem_rt_off, const_off: elem_const_off });
+                            }
                         }
                         continue;
                     }
@@ -234,8 +238,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         if inner_repr == Repr::None {
                             continue;
                         }
-                        let target = local_pointee(p, record, alloc, const_off)?;
-                        let addend = u64::try_from(const_word(record, alloc, const_off, 8)?).map_err(|_| malformed("a reference constant's addend past u64"))?;
+                        let target = local_pointee(p, record, alloc_index, const_off)?;
+                        let addend = u64::try_from(const_word(record, alloc_index, const_off, 8)?).map_err(|_| malformed("a reference constant's addend past u64"))?;
                         let inner_const_off = u32::try_from(addend).map_err(|_| malformed("a reference constant's addend past a u32"))?;
                         if let Some(c) = all.take() {
                             let mid = self.create();
@@ -243,7 +247,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             self.begin(mid);
                         }
                         let rt_ptr = self.b.load(Ty::PTR, Flags::NONE, rt_base, rt_off, MemAttrs::aligned(3));
-                        todo.push(ConstPart { g: inner, alloc: target, rt_base: rt_ptr, rt_off: 0, const_off: inner_const_off });
+                        with alloc = self.cap_alloc {
+                            todo.0.push(ConstPart { g: inner, alloc: target, rt_base: rt_ptr, rt_off: 0, const_off: inner_const_off });
+                        }
                         continue;
                     }
                 }
@@ -252,7 +258,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let hit = match repr {
                 Repr::None => continue,
                 Repr::Int { ty, .. } | Repr::Float(ty) => {
-                    let k = const_word(record, alloc, const_off, ty.bits(PTR_BITS).div_ceil(8))?;
+                    let k = const_word(record, alloc_index, const_off, ty.bits(PTR_BITS).div_ceil(8))?;
                     let attrs = self.mem(repr);
                     let x = self.b.load(ty, Flags::NONE, rt_base, rt_off, attrs);
                     if let Repr::Float(_) = repr {
@@ -278,7 +284,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     }
                 }
                 Repr::Bool => {
-                    let k = const_word(record, alloc, const_off, 1)?;
+                    let k = const_word(record, alloc_index, const_off, 1)?;
                     let attrs = self.mem(repr);
                     let x = self.b.load(Ty::I8, Flags::NONE, rt_base, rt_off, attrs);
                     let k = self.b.iconst(Ty::I8, k);
@@ -288,23 +294,25 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     return Err(refuse("a constant holding a raw pointer or function pointer as a pattern"));
                 }
                 Repr::Agg(l) => {
-                    if self.layouts[l as usize].is_union {
+                    if self.layouts.0[l as usize].is_union {
                         return Err(malformed("a constant pattern of a union type (E0158 refuses it)"));
                     }
-                    match self.layouts[l as usize].shape {
+                    match self.layouts.0[l as usize].shape {
                         Shape::Fields { first, len } => {
                             let start = usize::try_from(first).map_err(|_| malformed("field range start past `usize`"))?;
                             let count = usize::try_from(len).map_err(|_| malformed("field range len past `usize`"))?;
                             let end = start.checked_add(count).ok_or(malformed("field range overflow"))?;
                             for i in (start..end).rev() {
-                                let &(_, at_off, _) = self.layout_fields.get(i).ok_or(malformed("a constant pattern field past `layout_fields`"))?;
-                                let &field_ty = self.layout_field_tys.get(i).ok_or(malformed("a constant pattern field type past `layout_field_tys`"))?;
+                                let &(_, at_off, _) = self.layout_fields.0.get(i).ok_or(malformed("a constant pattern field past `layout_fields`"))?;
+                                let &field_ty = self.layout_field_tys.0.get(i).ok_or(malformed("a constant pattern field type past `layout_field_tys`"))?;
                                 let next_rt = i32::try_from(at_off)
                                     .ok()
                                     .and_then(|o| rt_off.checked_add(o))
                                     .ok_or(refuse("a constant pattern past an `i32` offset"))?;
                                 let next_const = const_off.checked_add(at_off).ok_or(refuse("a constant pattern past a `u32` offset"))?;
-                                todo.push(ConstPart { g: field_ty, alloc, rt_base, rt_off: next_rt, const_off: next_const });
+                                with alloc = self.cap_alloc {
+                                    todo.0.push(ConstPart { g: field_ty, alloc: alloc_index, rt_base, rt_off: next_rt, const_off: next_const });
+                                }
                             }
                         }
                         Shape::Array { len, stride, .. } => {
@@ -318,7 +326,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                     .and_then(|o| rt_off.checked_add(o))
                                     .ok_or(refuse("a constant pattern past an `i32` offset"))?;
                                 let next_const = const_off.checked_add(at_off).ok_or(refuse("a constant pattern past a `u32` offset"))?;
-                                todo.push(ConstPart { g: elem_ty, alloc, rt_base, rt_off: next_rt, const_off: next_const });
+                                with alloc = self.cap_alloc {
+                                    todo.0.push(ConstPart { g: elem_ty, alloc: alloc_index, rt_base, rt_off: next_rt, const_off: next_const });
+                                }
                             }
                         }
                         Shape::Enum { id, .. } => {
@@ -327,7 +337,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                 None => self.ls.variant_of_tag(id, 0),
                                 Some((tag_at, tag)) => {
                                     let tag_at = u32::try_from(tag_at).map_err(|_| malformed("an enum's tag past a u32 offset"))?;
-                                    let bits = const_word(record, alloc, const_off + tag_at, tag.prim.bits() / 8)?;
+                                    let bits = const_word(record, alloc_index, const_off + tag_at, tag.prim.bits() / 8)?;
                                     self.ls.variant_of_tag(id, bits)
                                 }
                             }
@@ -350,14 +360,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             let count = usize::try_from(len).map_err(|_| malformed("variant field len past `usize`"))?;
                             let end = start.checked_add(count).ok_or(malformed("variant field range overflow"))?;
                             for i in (start..end).rev() {
-                                let &(_, at_off, _) = self.layout_fields.get(i).ok_or(malformed("a variant pattern field past `layout_fields`"))?;
-                                let &field_ty = self.layout_field_tys.get(i).ok_or(malformed("a variant pattern field type past `layout_field_tys`"))?;
+                                let &(_, at_off, _) = self.layout_fields.0.get(i).ok_or(malformed("a variant pattern field past `layout_fields`"))?;
+                                let &field_ty = self.layout_field_tys.0.get(i).ok_or(malformed("a variant pattern field type past `layout_field_tys`"))?;
                                 let next_rt = i32::try_from(at_off)
                                     .ok()
                                     .and_then(|o| rt_off.checked_add(o))
                                     .ok_or(refuse("a constant pattern past an `i32` offset"))?;
                                 let next_const = const_off.checked_add(at_off).ok_or(refuse("a constant pattern past a `u32` offset"))?;
-                                todo.push(ConstPart { g: field_ty, alloc, rt_base, rt_off: next_rt, const_off: next_const });
+                                with alloc = self.cap_alloc {
+                                    todo.0.push(ConstPart { g: field_ty, alloc: alloc_index, rt_base, rt_off: next_rt, const_off: next_const });
+                                }
                             }
                             continue;
                         }
@@ -531,30 +543,38 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Each name `root` binds, with its first binding pattern in source order (pre-order, left
     /// to right): the slot every or-alternative's binding of that name stores into.
     pub(super) fn first_binds(&self, root: PatId, out: &mut Vec<(Name, PatId), A>) -> Result<(), BuildError> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(root);
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(root);
+        }
         // Children are pushed last first, so they pop in source order.
-        while let Some(q) = todo.pop() {
+        while let Some(q) = todo.0.pop() {
             match self.pat(q)? {
                 Pat::Bind { name, sub, .. } => {
                     if !out.iter().any(|&(n, _)| n == name) {
                         out.push((name, q));
                     }
                     if let Some(s) = sub {
-                        todo.push(s);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(s);
+                        }
                     }
                 }
-                Pat::Ref { inner, .. } => todo.push(inner),
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
                     for &s in subs.iter().rev() {
-                        todo.push(s);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(s);
+                        }
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                     for fp in fps.iter().rev() {
-                        todo.push(fp.pat);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(fp.pat);
+                        }
                     }
                 }
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}

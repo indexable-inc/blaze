@@ -39,7 +39,7 @@
 //! read at a body whose module is `#![no_implicit_prelude]` brings the glob module's prelude.
 
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_scope::names::{Why as PathWhy, Written};
 use blaze_scope::task::to_path_marked;
 use blaze_surface::{DefKind, Namespace, PathKind};
@@ -49,6 +49,7 @@ use super::glob_uses::GLOB;
 use super::keys::checker_of;
 use super::locals::{BodyLocals, LocalGap, LocalKind, LocalNs, Locals, Row};
 use super::source::NamesSource;
+use crate::guarded::{Covariant, dedup_sorted, guard};
 use crate::resolve::{Kind, Paths};
 
 /// The name a `use path as _;` row of a block is kept under: no identifier is it (it holds a
@@ -97,14 +98,18 @@ pub struct BlockTraits {
     /// A block with no entry of its own; `None`: the module's.
     default: Option<At>,
     /// Sorted by block (`ScopeId`).
-    scopes: AVec<'static, (u32, At)>,
-    keys: AVec<'static, ItemKey>,
+    scopes: Covariant<'static, Vec<(u32, At)>>,
+    keys: Covariant<'static, Vec<ItemKey>>,
 }
 
 impl BlockTraits {
     /// Every block answers the module's traits.
     pub fn module(alloc: Alloc<'static>) -> BlockTraits {
-        BlockTraits { default: None, scopes: AVec::new_in(alloc), keys: AVec::new_in(alloc) }
+        BlockTraits {
+            default: None,
+            scopes: Covariant::new(Vec::new(), alloc),
+            keys: Covariant::new(Vec::new(), alloc),
+        }
     }
 
     /// The traits in scope at block `scope` of the body.
@@ -123,33 +128,35 @@ impl BlockTraits {
     /// `own` is in scope in every block too (a member's own trait, [`super::own_trait`]): each
     /// kept list gets it, still sorted; lists shared by blocks stay shared.
     pub fn add(&mut self, own: ItemKey, alloc: Alloc<'static>) {
-        let mut keys: AVec<'static, ItemKey> = AVec::new_in(alloc);
-        let mut scopes: AVec<'static, (u32, At)> = AVec::with_capacity_in(self.scopes.len(), alloc);
-        // Old range to new, for each distinct range met.
-        let mut moved: AVec<'_, (u32, u32, u32, u32)> = AVec::new_in(alloc);
-        let mut redo = |at: At, keys: &mut AVec<'static, ItemKey>| -> At {
-            let At::Traits { start, end } = at else { return at };
-            if let Some(&(_, _, s, e)) = moved.iter().find(|m| m.0 == start && m.1 == end) {
-                return At::Traits { start: s, end: e };
+        with alloc = alloc {
+            let mut keys = Covariant::new(Vec::new(), alloc);
+            let mut scopes = Covariant::new(Vec::with_capacity(self.scopes.len()), alloc);
+            // Old range to new, for each distinct range met.
+            let mut moved = guard(Vec::<(u32, u32, u32, u32)>::new(), alloc);
+            let mut redo = |at: At, keys: &mut Vec<ItemKey>| -> At {
+                let At::Traits { start, end } = at else { return at };
+                if let Some(&(_, _, s, e)) = moved.0.iter().find(|m| m.0 == start && m.1 == end) {
+                    return At::Traits { start: s, end: e };
+                }
+                let s = keys.len() as u32;
+                let old = &self.keys[start as usize..end as usize];
+                keys.extend_from_slice(old);
+                if old.binary_search(&own).is_err() {
+                    keys.push(own);
+                    keys[s as usize..].sort_unstable();
+                }
+                let e = keys.len() as u32;
+                moved.0.push((start, end, s, e));
+                At::Traits { start: s, end: e }
+            };
+            let default = self.default.map(|d| redo(d, &mut keys));
+            for &(s, at) in self.scopes.iter() {
+                scopes.push((s, redo(at, &mut keys)));
             }
-            let s = keys.len() as u32;
-            let old = &self.keys[start as usize..end as usize];
-            keys.extend_from_slice(old);
-            if old.binary_search(&own).is_err() {
-                keys.push(own);
-                keys[s as usize..].sort_unstable();
-            }
-            let e = keys.len() as u32;
-            moved.push((start, end, s, e));
-            At::Traits { start: s, end: e }
-        };
-        let default = self.default.map(|d| redo(d, &mut keys));
-        for &(s, at) in self.scopes.iter() {
-            scopes.push((s, redo(at, &mut keys)));
+            self.default = default;
+            self.scopes = scopes;
+            self.keys = keys;
         }
-        self.default = default;
-        self.scopes = scopes;
-        self.keys = keys;
     }
 }
 
@@ -172,7 +179,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
 
     /// The traits `row`, an item of a block of the body `owner`, brings into scope there,
     /// appended to `out` (checker keys, unsorted).
-    fn row(&self, owner: ItemKey, row: &Row<'n>, out: &mut AVec<'_, ItemKey>, alloc: Alloc<'_>) -> Result<(), LocalGap> {
+    fn row(&self, owner: ItemKey, row: &Row<'n>, out: &mut Vec<ItemKey>) -> Result<(), LocalGap> using alloc: Alloc<'_> {
         match row.kind {
             LocalKind::Trait => return self.declared(row, out),
             LocalKind::Use => {}
@@ -183,7 +190,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         // The mark of the path's first segment: the row's, or, once that segment is taken
         // through a block import, that import's (its path's first segment is first then).
         let mut first_mark = row.first_mark;
-        let mut path: AVec<'_, &str> = AVec::new_in(alloc);
+        let mut path = Covariant::new(Vec::new(), alloc);
         path.extend_from_slice(row.path);
         // Where the path is walked: the body's module, or the block module of the block `mod`
         // or `extern crate` its first segment names (the scope table's, `Row::module`).
@@ -205,7 +212,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                     if steps > MOST_CHAIN {
                         return Err(Self::gap(row, CHAIN));
                     }
-                    let mut through: AVec<'_, &str> = AVec::new_in(alloc);
+                    let mut through = Covariant::new(Vec::new(), alloc);
                     through.extend_from_slice(local.path);
                     through.extend_from_slice(&path[1..]);
                     path = through;
@@ -233,10 +240,10 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         let krate_key = self.names.crate_key(krate).ok_or(Self::gap(row, UNRESOLVED))?;
         // A `$crate` (or an opaque `crate`) a macro wrote names the macro's crate, by its mark
         // (`Row::first_mark`): read as the names library reads a module's `use`.
-        let written = to_path_marked(abs, &path, first_mark, krate_key, alloc);
+        let written = to_path_marked(abs, path.as_slice(), first_mark, krate_key, alloc);
         let w = Written { kind: written.kind, segments: &written.segments };
         if row.name == GLOB {
-            return self.glob(row, w, krate, at, out, alloc);
+            return self.glob(row, w, krate, at, out);
         }
         let len = w.segments.len();
         match self.names.walk(at, Namespace::Types, w) {
@@ -281,7 +288,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
     /// whose module the library did not make ([`LocalKind::unplaced`]), a trait alias
     /// ([`LOCAL_TRAIT_ALIAS`]), and a name the module does not read as a trait
     /// ([`LOCAL_TRAIT`]).
-    fn declared(&self, row: &Row<'n>, out: &mut AVec<'_, ItemKey>) -> Result<(), LocalGap> {
+    fn declared(&self, row: &Row<'n>, out: &mut Vec<ItemKey>) -> Result<(), LocalGap> using alloc: Alloc<'_> {
         let Some(module) = row.module else { return Err(Self::gap(row, row.kind.unplaced())) };
         let segments = [row.name];
         let w = Written { kind: PathKind::Plain, segments: &segments };
@@ -299,7 +306,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
     }
 
     /// The traits a glob row `use <w>::*;` brings into scope.
-    fn glob(&self, row: &Row<'n>, w: Written<'_, &str>, krate: usize, at: LibKey, out: &mut AVec<'_, ItemKey>, alloc: Alloc<'_>) -> Result<(), LocalGap> {
+    fn glob(&self, row: &Row<'n>, w: Written<'_, &str>, krate: usize, at: LibKey, out: &mut Vec<ItemKey>) -> Result<(), LocalGap> using alloc: Alloc<'_> {
         let target = if w.segments.is_empty() {
             // `self::*`, `super::*`, `crate::*`: the module the head names. `self` and `super`
             // as the names library reads a path's head: a block's module is passed over (the
@@ -336,14 +343,14 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
 
     /// The traits the rows of block `scope` of `body` and of every block around it bring in,
     /// appended to `out`; the innermost refusal, if any.
-    fn chain(&self, owner: ItemKey, body: &BodyLocals<'n>, scope: u32, out: &mut AVec<'_, ItemKey>, alloc: Alloc<'_>) -> Option<LocalGap> {
+    fn chain(&self, owner: ItemKey, body: &BodyLocals<'n>, scope: u32, out: &mut Vec<ItemKey>) -> Option<LocalGap> using alloc: Alloc<'_> {
         let mut refused = None;
         let mut here = Some(scope);
         // A chain is at most as long as the body's blocks.
         for _ in 0..=body.parents.len() {
             let Some(h) = here else { break };
             for row in body.rows.iter().filter(|r| r.scope == h) {
-                if let Err(g) = self.row(owner, row, out, alloc) {
+                if let Err(g) = self.row(owner, row, out) {
                     refused = refused.or(Some(g));
                 }
             }
@@ -354,7 +361,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
 }
 
 /// Appends `list` to `keys` unless the last kept list is equal: its range.
-fn keep_list(keys: &mut AVec<'static, ItemKey>, last: &mut Option<(u32, u32)>, list: &[ItemKey]) -> At {
+fn keep_list(keys: &mut Vec<ItemKey>, last: &mut Option<(u32, u32)>, list: &[ItemKey]) -> At using alloc: Alloc<'_> {
     if let Some((s, e)) = *last {
         if &keys[s as usize..e as usize] == list {
             return At::Traits { start: s, end: e };
@@ -371,6 +378,12 @@ fn keep_list(keys: &mut AVec<'static, ItemKey>, last: &mut Option<(u32, u32)>, l
 /// `krate`) whose list is not `module_traits` (sorted checker keys, the body's `traits`).
 /// Every kept list is in `alloc`; the scratch too.
 pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey, module: LibKey, _krate: usize, module_traits: &[ItemKey], alloc: Alloc<'static>) -> BlockTraits {
+    with alloc = alloc {
+        collect(names, locals, owner, module, module_traits)
+    }
+}
+
+fn collect<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey, module: LibKey, module_traits: &[ItemKey]) -> BlockTraits using alloc: Alloc<'static> {
     let mut out = BlockTraits::module(alloc);
     let body = locals.body(owner);
     if body.is_none() && locals.head(owner).is_none() {
@@ -379,7 +392,7 @@ pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey,
     let reader = Reader { names, locals, module };
     // The base: the module's traits and those of the blocks around the body's item, when the
     // body is a local item's (its declaration's block, then each block and item outward).
-    let mut base: AVec<'static, ItemKey> = AVec::new_in(alloc);
+    let mut base = Covariant::new(Vec::new(), alloc);
     base.extend_from_slice(module_traits);
     let mut base_refused: Option<LocalGap> = None;
     let mut cur = owner;
@@ -391,63 +404,63 @@ pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey,
             break;
         }
         if let Some(b) = locals.body(h.enclosing) {
-            if let Some(g) = reader.chain(h.enclosing, b, h.scope, &mut base, alloc) {
+            if let Some(g) = reader.chain(h.enclosing, b, h.scope, &mut base) {
                 base_refused = base_refused.or(Some(g));
             }
         }
         cur = h.enclosing;
     }
     base.sort_unstable();
-    base.dedup();
+    dedup_sorted(&mut base);
     let mut last: Option<(u32, u32)> = None;
     out.default = match base_refused {
         Some(g) => Some(At::Refused(g)),
         None if &base[..] == module_traits => None,
-        None => Some(keep_list(&mut out.keys, &mut last, &base)),
+        None => Some(keep_list(&mut out.keys, &mut last, base.as_slice())),
     };
     let Some(b) = body else { return out };
     // Each block's own rows, read once: `own[s]` is its range in `own_keys` and its refusal.
     let blocks = b.parents.len();
-    let mut own_keys: AVec<'_, ItemKey> = AVec::new_in(alloc);
-    let mut own: AVec<'_, (u32, u32, Option<LocalGap>)> = AVec::with_capacity_in(blocks, alloc);
+    let mut own_keys = Covariant::new(Vec::new(), alloc);
+    let mut own = guard(Vec::with_capacity(blocks), alloc);
     for s in 0..blocks {
         let start = own_keys.len() as u32;
         let mut refused = None;
         for row in b.rows.iter().filter(|r| r.scope == s as u32) {
-            if let Err(g) = reader.row(owner, row, &mut own_keys, alloc) {
+            if let Err(g) = reader.row(owner, row, &mut own_keys) {
                 refused = refused.or(Some(g));
             }
         }
-        own.push((start, own_keys.len() as u32, refused));
+        own.0.push((start, own_keys.len() as u32, refused));
     }
     // Each block's answer: `None` is the default's. A block that adds nothing answers as its
     // parent does.
-    let mut answer: AVec<'_, Option<At>> = AVec::with_capacity_in(blocks, alloc);
-    let mut list: AVec<'_, ItemKey> = AVec::new_in(alloc);
+    let mut answer = guard(Vec::with_capacity(blocks), alloc);
+    let mut list = Covariant::new(Vec::new(), alloc);
     for s in 0..blocks {
-        let (start, end, refused) = own[s];
+        let (start, end, refused) = own.0[s];
         let parent = b.parents[s];
         if start == end && refused.is_none() {
             match parent {
                 None => {
-                    answer.push(None);
+                    answer.0.push(None);
                     continue;
                 }
                 Some(p) if (p as usize) < s => {
-                    let a = answer[p as usize];
-                    answer.push(a);
+                    let a = answer.0[p as usize];
+                    answer.0.push(a);
                     continue;
                 }
                 Some(_) => {}
             }
         }
         list.clear();
-        list.extend_from_slice(&base);
+        list.extend_from_slice(base.as_slice());
         let mut refused = None;
         let mut here = Some(s as u32);
         for _ in 0..=blocks {
             let Some(h) = here else { break };
-            let (a, e, r) = own[h as usize];
+            let (a, e, r) = own.0[h as usize];
             list.extend_from_slice(&own_keys[a as usize..e as usize]);
             if refused.is_none() {
                 refused = r;
@@ -458,13 +471,13 @@ pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey,
             Some(g) => Some(At::Refused(g)),
             None => {
                 list.sort_unstable();
-                list.dedup();
-                if list[..] == base[..] { None } else { Some(keep_list(&mut out.keys, &mut last, &list)) }
+                dedup_sorted(&mut list);
+                if list[..] == base[..] { None } else { Some(keep_list(&mut out.keys, &mut last, list.as_slice())) }
             }
         };
-        answer.push(a);
+        answer.0.push(a);
     }
-    for (s, a) in answer.iter().enumerate() {
+    for (s, a) in answer.0.iter().enumerate() {
         if let Some(a) = *a {
             if Some(a) != out.default {
                 out.scopes.push((s as u32, a));
