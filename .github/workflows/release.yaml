@@ -273,31 +273,17 @@ jobs:
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
           run_bounded 12000 blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze -o target/release/blaze
-          # Stage the freshly cut toolchain shelf and build `blaze-launcher` & `blaze-fact-shim`
-          # concurrently with the newly built `target/release/blaze` so `blaze-launcher` immediately
-          # inherits this release's own `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
+          # Build `blaze-fact-shim` FIRST with `blaze` so `target/release/blaze-fact-shim` sits
+          # beside `target/release/blaze` before invoking `./target/release/blaze` below (native
+          # build scripts for `ring`/`libc`/`blaze-std` look for `blaze-fact-shim` beside `blaze`).
+          run_bounded 3600 blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          chmod 755 target/release/blaze target/release/blaze-fact-shim
+          # Stage the freshly cut toolchain shelf and build `blaze-launcher` with the newly built
+          # `target/release/blaze` so `blaze-launcher` immediately inherits this release's own
+          # `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
           mkdir -p "$HOME/.blaze/toolchain"
           cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
-          launcher_log="$RUNNER_TEMP/blaze-launcher.log"
-          shim_log="$RUNNER_TEMP/blaze-fact-shim.log"
-          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher >"$launcher_log" 2>&1 &
-          pid_launcher=$!
-          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim >"$shim_log" 2>&1 &
-          pid_shim=$!
-          rc_launcher=0
-          rc_shim=0
-          wait "$pid_launcher" || rc_launcher=$?
-          wait "$pid_shim" || rc_shim=$?
-          echo "::group::blaze-launcher build [exit=$rc_launcher]"
-          cat "$launcher_log"
-          echo "::endgroup::"
-          echo "::group::blaze-fact-shim build [exit=$rc_shim]"
-          cat "$shim_log"
-          echo "::endgroup::"
-          if [ "$rc_launcher" -ne 0 ] || [ "$rc_shim" -ne 0 ]; then
-            echo "::error::parallel helper build failed (blaze-launcher exit=$rc_launcher, blaze-fact-shim exit=$rc_shim)" >&2
-            exit 1
-          fi
+          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
       - name: Archive and checksum
         run: |
           set -euo pipefail
