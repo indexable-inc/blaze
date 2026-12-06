@@ -703,6 +703,10 @@ pub fn verify_pinned_sysroot<'a>(
     Ok(VerifiedPinnedSysroot { target, path, source, sha256: expected_sha256 })
 }
 
+/// Minimum macOS deployment version passed to `clang-23` when cross-compiling for Darwin targets
+/// via [`Sysroot::Pinned`].
+pub const DARWIN_CROSS_MIN: &str = "13.0";
+
 /// Formats a Clang `--config=<path>` file for cross-compilation using a verified
 /// [`VerifiedPinnedSysroot`] proof token (Rule 74: cannot emit cross-compile flags without prior
 /// SHA-256 verification). Sans-IO.
@@ -717,6 +721,12 @@ pub fn format_pinned_cross_clang_cfg<'a>(
     let mut target_arg = String::from_str_in("--target=", alloc);
     target_arg.push_str(verified.target());
     push_cfg_quoted(&mut cfg, target_arg.as_str());
+
+    if verified.target().contains("-apple-darwin") {
+        let mut min_ver = String::from_str_in("-mmacosx-version-min=", alloc);
+        min_ver.push_str(DARWIN_CROSS_MIN);
+        push_cfg_quoted(&mut cfg, min_ver.as_str());
+    }
 
     cfg.push_str("-resource-dir\n");
     let resource_dir = shelf.resource_dir(alloc);

@@ -2525,7 +2525,7 @@ fn make_world<'f>(
         let mut packages = CheckoutOnly { paths, lock: lock_whole, alloc: bump };
         let listed = {
             let _cx = cx.span("names: the crate list and toolchain manifest opened (lazy)");
-            blaze_world::open_list_light(&mut shelf, env.toolchain, crate::graph::TRIPLE, graph, lock, &mut packages, bump).map_err(&world_err)?
+            blaze_world::open_list_light(&mut shelf, env.toolchain, env.target.as_str(), graph, lock, &mut packages, bump).map_err(&world_err)?
         };
         let listed: &'f Listed<'f, crate::toolchain::Held<'static>> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(listed, frame));
         let world = {
@@ -2547,7 +2547,7 @@ fn make_world<'f>(
         let mut packages = crate::proc_callers::Placing::new(&mut fetched, heap);
         let listed = {
             let _cx = cx.span("names: the crate list and the toolchain's packs opened");
-            blaze_world::open_list(&mut shelf, env.toolchain, crate::graph::TRIPLE, graph, lock, &mut packages, bump).map_err(&world_err)?
+            blaze_world::open_list(&mut shelf, env.toolchain, env.target.as_str(), graph, lock, &mut packages, bump).map_err(&world_err)?
         };
         let listed: &'f Listed<'f, crate::toolchain::Held<'static>> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(listed, frame));
         let world = {

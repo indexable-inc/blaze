@@ -964,6 +964,9 @@ pub(crate) struct LazySdk<'f> {
     sdkroot: Option<&'f str>,
     xcrun_env: crate::sdk::XcrunEnv<'f>,
     linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
+    target: crate::graph::TargetTriple,
+    darwin_sysroot_env: Option<&'f str>,
+    home: Option<&'f str>,
     async_sdk: crate::sdk::AsyncSdk,
     frame: &'f Frame,
     heap: &'static blaze_own::Heap,
@@ -1006,17 +1009,31 @@ impl<'f> LazySdk<'f> {
     ) -> (Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>, Option<&'static str>) {
         let mut phase_label: Option<&'static str> = None;
         let &sdk = self.resolved.get_or_init(|| {
-            let (sdk, how) = self.async_sdk.wait(
-                cx,
-                self.fs,
-                blaze_home,
-                self.sdkroot,
-                &self.xcrun_env,
-                crate::sdk::SHIPPED,
-                wall_ns,
-                self.frame,
-            );
-            phase_label = Some(how.phase());
+            let wait_native = || {
+                let (sdk, how) = self.async_sdk.wait(
+                    cx,
+                    self.fs,
+                    blaze_home,
+                    self.sdkroot,
+                    &self.xcrun_env,
+                    crate::sdk::SHIPPED,
+                    wall_ns,
+                    self.frame,
+                );
+                (sdk, Some(how.phase()))
+            };
+            let (sdk, label) = if self.target == crate::graph::TargetTriple::Aarch64AppleDarwin {
+                crate::sdk::resolve_darwin_sdk_for_target(
+                    self.darwin_sysroot_env,
+                    self.home,
+                    wall_ns,
+                    self.frame,
+                    wait_native,
+                )
+            } else {
+                wait_native()
+            };
+            phase_label = label;
             sdk
         });
         (sdk, phase_label)
@@ -1132,6 +1149,7 @@ fn tools_with_request_policy(
     mut tools: blaze_engine::Tools,
     policy: crate::names::UnsafePolicy,
     manifest_path: Option<&str>,
+    target: crate::graph::TargetTriple,
 ) -> blaze_engine::Tools {
     let fold = |slot: &mut blaze_drive::Tool, tag: u8, entries: &[&str]| {
         let mut h = blaze_ids::Hasher::new("blaze-cli unsafe policy tool tag 1");
@@ -1151,6 +1169,12 @@ fn tools_with_request_policy(
         let entries = [mp];
         for kind in [Kind::Units, Kind::UnitGraph] {
             fold(&mut tools.0[kind.index()], 0x40, &entries);
+        }
+    }
+    if !target.is_host() {
+        let entries = [target.as_str()];
+        for kind in [Kind::Units, Kind::UnitGraph, Kind::CrateScope, Kind::BodyCheck, Kind::Lint, Kind::Script] {
+            fold(&mut tools.0[kind.index()], 0x41, &entries);
         }
     }
     tools
@@ -1288,11 +1312,17 @@ fn edge_at<'l, R>(
     let root = located.root;
     let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
     let workers = flags.workers.unwrap_or(NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN));
+    let target = flags.target_triple()?;
+    let target_given = flags.target.is_some();
+    let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
+    let target_sysroot_var = blaze_build_script::toolchain::pinned_sysroot_env_var(target.as_str(), heap.alloc());
+    let target_sysroot_env = var(target_sysroot_var.as_str())?;
     let producers = crate::producers::table(host.build_id()?.as_bytes());
     let tools = tools_with_request_policy(
         crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
         unsafe_policy,
         crate::units::active_manifest_path(frame),
+        target,
     );
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
@@ -1322,6 +1352,9 @@ fn edge_at<'l, R>(
         sdkroot,
         xcrun_env,
         linux_sysroot_env,
+        target,
+        darwin_sysroot_env,
+        home: user_home_dir,
         async_sdk,
         frame,
         heap,
@@ -1335,8 +1368,8 @@ fn edge_at<'l, R>(
     // stale). Every served read takes it from `place`.
     let served = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), checkout_at, frame).map_err(EngineCheckError::ServedRoot)?;
     phases.mark_cx(cx, "open checkout: the checkout's root resolved (one realpath)", frame);
-    // cargo's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for this machine's target (rustflags.rs).
-    let target_rustflags_var = blaze_manifest::rustflags::target_variable(crate::graph::TRIPLE, heap.alloc());
+    // cargo's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for the requested compilation target (rustflags.rs).
+    let target_rustflags_var = blaze_manifest::rustflags::target_variable(target.as_str(), heap.alloc());
     let max_store_bytes = crate::gc::budget_from_env(env)?;
     let place = Place {
         checkout: served.root_text().unwrap_or(checkout_at),
@@ -1362,6 +1395,10 @@ fn edge_at<'l, R>(
         } else {
             blaze_proc_macro::clang_shelf::ShelfMode::Online
         },
+        target,
+        target_given,
+        target_sysroot_env,
+        darwin_sysroot_env,
     };
     let terminal = out.is_terminal();
     // `detect` reads its variables through an infallible lookup; pre-read every variable it
@@ -1557,6 +1594,8 @@ pub(crate) struct Standing<'r, 'm> {
     /// Paged pre-built impl tables (`TableSet::paged`) over check's stored `CrateImpls` rows,
     /// handed directly into `LazyProgram` via `NamesRecords::impl_shelf`.
     pub(crate) impl_shelf: &'r dyn blaze_ladder::front2::buckets::ShelfSource,
+    /// Runtime compilation target (`--target <TRIPLE>`), defaulting to [`TargetTriple::host`].
+    pub(crate) target: crate::graph::TargetTriple,
     /// True when the checkout came from a remote GitHub repo (`remote_checkout.rs`).
     pub(crate) is_remote: bool,
 }
@@ -3256,11 +3295,16 @@ pub(crate) fn open_pinned_standing<R>(
         nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
         nix_ldflags: var("NIX_LDFLAGS")?,
     };
+    let pinned_target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+    let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
     let lazy_sdk = LazySdk {
         fs,
         sdkroot,
         xcrun_env,
         linux_sysroot_env,
+        target: pinned_target,
+        darwin_sysroot_env,
+        home: Some(store_home),
         async_sdk,
         frame,
         heap,
@@ -3291,6 +3335,10 @@ pub(crate) fn open_pinned_standing<R>(
         } else {
             blaze_proc_macro::clang_shelf::ShelfMode::Online
         },
+        target: pinned_target,
+        target_given: false,
+        target_sysroot_env: None,
+        darwin_sysroot_env,
     };
     let opened = crate::store::open_for_command(
         cx,
@@ -3407,6 +3455,7 @@ pub(crate) fn open_pinned_standing<R>(
         env_secret: opened.env_secret,
         probes: &command_probes,
         impl_shelf: &impl_shelf,
+        target: place.target,
         is_remote: false,
     };
     let started = start(standing, phases, rng);
@@ -4617,9 +4666,9 @@ fn check_and_open<R>(
         let request_mem = crate::engine_phase_mem::RequestMem::new()?;
         let alloc = request_mem.shared();
         let answer_root = if checked.used_whole_root {
-            crate::engine_answer::root_name(place.checkout, frame)
+            crate::engine_answer::root_name_for_target(place.checkout, place.target, frame)
         } else {
-            crate::engine_answer::scoped_root_name(place.checkout, check_scope, frame)
+            crate::engine_answer::scoped_root_name_for_target(place.checkout, check_scope, place.target, frame)
         };
         let pointer = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
             Some(Ok(pointer)) => Some(pointer),
@@ -4729,6 +4778,7 @@ fn check_and_open<R>(
                     env_secret: opened.env_secret,
                     probes: &command_probes,
                     impl_shelf: impl_shelf_dyn,
+                    target: place.target,
                     is_remote,
                 })
             }
@@ -4820,6 +4870,10 @@ pub(crate) struct Place<'f> {
     pub(crate) exe_dir: Result<&'f str, crate::fetch::ExeDirWhy>,
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
     pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    pub(crate) target: crate::graph::TargetTriple,
+    pub(crate) target_given: bool,
+    pub(crate) target_sysroot_env: Option<&'f str>,
+    pub(crate) darwin_sysroot_env: Option<&'f str>,
 }
 
 impl<'f> Place<'f> {
@@ -4843,6 +4897,9 @@ impl<'f> Place<'f> {
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
             shelf_mode: self.shelf_mode,
+            target: self.target,
+            target_given: self.target_given,
+            target_sysroot_env: self.target_sysroot_env,
             // PHASE-MEM-DEBT(Units): the fetches' and every stage's `handles.env.heap` (fetch.rs
             // `FetchEnv::heap`, `&'static Heap`): the stages put what they make on the process
             // heap through it; each becomes the phase's handle when its stage takes one (`kept
@@ -5591,8 +5648,8 @@ fn checking<'f, 's: 'f>(
     }
     // 0. The stored answer (engine_answer.rs): its pointer, then the sweep of what it read.
     // Nothing moved, nothing owed and no findings kept: the certificate, from the pointer alone.
-    let whole_root = crate::engine_answer::root_name(place.checkout, frame);
-    let answer_root = crate::engine_answer::scoped_root_name(place.checkout, check_scope, frame);
+    let whole_root = crate::engine_answer::root_name_for_target(place.checkout, place.target, frame);
+    let answer_root = crate::engine_answer::scoped_root_name_for_target(place.checkout, check_scope, place.target, frame);
     let view_slot = crate::engine_lines::ViewSlot::load(&opened.lent, answer_root.as_str(), fresh, shown, &tools, frame)?;
     #[expect(clippy::too_many_arguments, reason = "fallback base lookup helper")]
     fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sharing>(
@@ -6812,10 +6869,31 @@ fn checking<'f, 's: 'f>(
                         None => {
                             if let (Some(lockfile), Some(parts)) = (laid_here.lock.as_ref(), laid_here.parts.take()) {
                                 let program = crate::program::dev_profile_panic(cx, root, frame)?;
-                                // Each with the rustflags cargo gives its unit (graph.rs `target_of`): a `--cfg`
-                                // of the checkout's `.cargo/config.toml` reaches every unit's cfg.
-                                let target = crate::graph::target_of(cx, &env, &laid_here.rustflags, program, &blaze_unit_graph::UnitKind::Lib, frame)?;
-                                let host = crate::graph::target_of(cx, &env, &laid_here.rustflags, program, &blaze_unit_graph::UnitKind::BuildScript, frame)?;
+                                // Each with the rustflags cargo gives its unit (graph.rs `target_of_for`): a `--cfg`
+                                // of the checkout's `.cargo/config.toml` reaches every unit's cfg, while
+                                // target units use the requested `--target` and host units (`BuildScript`,
+                                // `ProcMacro`) remain on the host machine's triple.
+                                let target = crate::graph::target_of_for(
+                                    cx,
+                                    &env,
+                                    &laid_here.rustflags,
+                                    program,
+                                    &blaze_unit_graph::UnitKind::Lib,
+                                    env.target,
+                                    env.target_given,
+                                    frame,
+                                )?;
+                                let host_triple = crate::graph::TargetTriple::host().unwrap_or(env.target);
+                                let host = crate::graph::target_of_for(
+                                    cx,
+                                    &env,
+                                    &laid_here.rustflags,
+                                    program,
+                                    &blaze_unit_graph::UnitKind::BuildScript,
+                                    host_triple,
+                                    env.target_given,
+                                    frame,
+                                )?;
                                 // PHASE-MEM-DEBT(Units): the unit graph on the process heap (graph.rs `Graph::of`,
                                 // `heap: &'static Heap`): the request's; the graph is a record (`discover` puts it).
                                 laid_here.graph = Some(crate::graph::Graph::of(parts, lockfile, units, target, host, true, heap, frame));
@@ -16400,6 +16478,10 @@ mod r4_tests {
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+                target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+                target_given: false,
+                target_sysroot_env: None,
+                darwin_sysroot_env: None,
             },
             fresh: false,
             heads_from: crate::engine_seeds::HeadsFrom::Frozen,

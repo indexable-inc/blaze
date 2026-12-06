@@ -2016,7 +2016,9 @@ pub(crate) fn native_image_for_cached<'r>(
     use blaze_world::crate_list::CrateGraph as _;
 
     let memo_key = (|| -> Result<Option<blaze_cas::Key>, StartError> {
-        let Some(platform) = crate::native_image::platform() else { return Ok(None) };
+        let Some(platform) = crate::native_image::platform_for(standing.target) else {
+            return Ok(None);
+        };
         let macos_sdk = match platform {
             blaze_ladder::native_links::Platform::MacosArm64 => {
                 let Ok(sdk) = standing.resolve_sdk(cx) else { return Ok(None) };
@@ -2087,6 +2089,9 @@ pub(crate) fn native_image_for_cached<'r>(
             blaze_ladder::native_links::Platform::MacosArm64 => MemoSdk::Macos(macos_sdk.expect("resolved macOS SDK above")),
             blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX86_64 => {
                 if any_deferred_c {
+                    if !standing.target.is_host() {
+                        return Ok(None);
+                    }
                     let Ok(resolved) = (standing.linux_sysroot_resolver())() else { return Ok(None) };
                     match resolved {
                         Some(sys) => MemoSdk::LinuxHost(sys),

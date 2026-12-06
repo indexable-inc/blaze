@@ -83,6 +83,9 @@ fn env(io: &Io, checkout: &'static str) -> FetchEnv<'static> {
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+        target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+        target_given: false,
+        target_sysroot_env: None,
         heap: blaze_own::testing::heap(),
     }
 }
@@ -585,6 +588,9 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+        target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+        target_given: false,
+        target_sysroot_env: None,
         heap: blaze_own::testing::heap(),
     };
     let root = sources_dir(&cx, &native_env).expect("sources dir");

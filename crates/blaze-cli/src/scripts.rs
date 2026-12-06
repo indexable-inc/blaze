@@ -198,12 +198,15 @@ pub(crate) enum NativeSysrootId {
     /// Linux host sysroot content SHA-256 (all granted headers, libraries, GCC runtime,
     /// external symlinks, and NixOS link inputs).
     LinuxHost([u8; 32]),
+    /// Verified pinned sysroot content SHA-256 (`Sysroot::Pinned`).
+    Pinned([u8; 32]),
 }
 
-/// The identity of the command's target C library sysroot (macOS `SdkId` or Linux host sysroot
-/// content SHA-256, never its folder), selected strictly by `host_sysroot(crate::graph::TRIPLE)`
-/// so keying matches `open_shared` even if `SDKROOT` is set on a Linux host (Rule 21); `None`
-/// when the command has none, and then a native run fails naming why ([`run`]).
+/// The identity of the command's target C library sysroot (macOS `SdkId`, Linux host sysroot
+/// content SHA-256, or pinned sysroot SHA-256, never its folder), selected strictly by
+/// `host_sysroot(crate::graph::TRIPLE)` so keying matches `open_shared` even if `SDKROOT` is set
+/// on a Linux host (Rule 21); `None` when the command has none, and then a native run fails naming
+/// why ([`run`]).
 pub(crate) fn sdk_identity(env: &FetchEnv<'_>) -> Option<NativeSysrootId> {
     sdk_identity_for_host(env, crate::graph::TRIPLE)
 }
@@ -216,7 +219,8 @@ fn sdk_identity_for_host(env: &FetchEnv<'_>, host: &str) -> Option<NativeSysroot
         Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => {
             env.linux_sysroot.ok().flatten().map(|linux| NativeSysrootId::LinuxHost(linux.id))
         }
-        Ok(blaze_build_script::toolchain::Sysroot::Pinned { .. }) | Err(_) => None,
+        Ok(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => Some(NativeSysrootId::Pinned(sha256)),
+        Err(_) => None,
     }
 }
 
@@ -245,6 +249,15 @@ fn sdk_bytes(ran_as: RanAs, sdk: Option<NativeSysrootId>) -> ([u8; 1 + MAX_SDK_K
         (RanAs::Native, Some(NativeSysrootId::LinuxHost(digest))) => {
             if let Some(tag) = out.first_mut() {
                 *tag = 2;
+            }
+            if let Some(dst) = out.get_mut(1..33) {
+                dst.copy_from_slice(&digest);
+            }
+            (out, 33)
+        }
+        (RanAs::Native, Some(NativeSysrootId::Pinned(digest))) => {
+            if let Some(tag) = out.first_mut() {
+                *tag = 3;
             }
             if let Some(dst) = out.get_mut(1..33) {
                 dst.copy_from_slice(&digest);
@@ -329,6 +342,9 @@ pub(crate) struct Shared<'f> {
     /// Canonical 64-hex `ProducerId<Scripts>` digest scoping self-compiled native build-script
     /// modules (`builder blaze-native`, Issue #3075, Rule 21).
     producer_id: &'f str,
+    /// Runtime target triple (`--target <TRIPLE>`) passed as `TARGET` for `Side::Target` build
+    /// scripts while `Side::Macro` build scripts continue to target `crate::graph::TRIPLE`.
+    target: crate::graph::TargetTriple,
     /// The graph record's bytes, decoded again on each worker (its `Alloc` is a task's).
     graph_record: &'f [u8],
 }
@@ -560,7 +576,7 @@ impl<'f> Scripts<'f> {
         let mut packages = MembersOnly { members: member_slice, lock: lock_ref, bump };
         let listed = {
             let _cx = cx.span("scripts: toolchain list opened");
-            blaze_world::open_list(&mut shelf, env.toolchain, crate::graph::TRIPLE, graph, lock_ref, &mut packages, bump)
+            blaze_world::open_list(&mut shelf, env.toolchain, env.target.as_str(), graph, lock_ref, &mut packages, bump)
                 .map_err(|e| SetupError::Setting(said(frame, format_args!("script list: {e}"))))?
         };
         let listed: &'f blaze_world::Listed<'f, crate::toolchain::Held<'f>> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(listed, frame));
@@ -705,7 +721,7 @@ impl<'f> Scripts<'f> {
         };
         let producer_hex = crate::producers::proc_macro_compiler_id(scripts_producer);
         let producer_id = crate::work::held_str(producer_hex.as_str(), frame);
-        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, native, no_sdk, linux_sysroot, producer_id, graph_record }, frame));
+        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, native, no_sdk, linux_sysroot, producer_id, target: env.target, graph_record }, frame));
         Ok(shared)
     }
 
@@ -1461,14 +1477,53 @@ fn open_native_run(
                 Err(why) => return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, why, shared)),
             }
         }
-        Ok(blaze_build_script::toolchain::Sysroot::Pinned { .. }) => {
-            let text = blaze_text::text_in(&scratch, |out| {
-                use blaze_text::Writes as _;
-                out.str("the native runner's setting (D112): ")
-                    .str(host)
-                    .str("'s pinned sysroot is not built yet")
-            });
-            return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, text.as_str(), shared));
+        Ok(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => {
+            if let Err(error) = ensure_shelf() {
+                let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
+                let err_s = error.to_string();
+                msg.push_str(err_s.as_str());
+                return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+            }
+            let (sysroot_path, observed_sha256, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
+                host,
+                env.target_sysroot_env,
+                Some(home),
+                scratch_alloc,
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    let msg = error.to_string();
+                    return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, msg.as_str(), shared));
+                }
+            };
+            let verified = match blaze_build_script::toolchain::verify_pinned_sysroot(
+                host,
+                sysroot_path.as_str(),
+                source,
+                sha256,
+                |_| Some(observed_sha256),
+            ) {
+                Ok(v) => v,
+                Err(error) => {
+                    let msg = error.format_message(scratch_alloc);
+                    return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, msg.as_str(), shared));
+                }
+            };
+            match blaze_proc_macro::native_setting::command_native_setting_for_pinned(
+                home,
+                &verified,
+                NATIVE_WORK,
+                host,
+                scratch_alloc,
+            ) {
+                Ok(owned) => owned,
+                Err(error) => {
+                    let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
+                    let err_s = error.to_string();
+                    msg.push_str(err_s.as_str());
+                    return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+                }
+            }
         }
         Err(error) => {
             let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
@@ -2169,10 +2224,15 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         }
         _ => None,
     };
+    let script_target = match job.side {
+        Side::Target => shared.target.as_str(),
+        Side::Macro => crate::graph::TRIPLE,
+    };
     let setting = Setting {
         store: &shared.store,
-        // Native zero-Wasm build scripts run for the host triple on both target and macro sides.
-        target: crate::graph::TRIPLE,
+        // Target-side build scripts see the requested `--target` triple in `TARGET` and
+        // `CARGO_CFG_TARGET_*`, while host/macro-side build scripts keep the host triple.
+        target: script_target,
         host: crate::graph::TRIPLE,
         table: Arc::clone(&shared.table),
         // Blaze's own front-end probe checker + CAS `<store>/probes/` record store (Issue #2909):
@@ -2489,6 +2549,9 @@ mod shared_command_probes_dst {
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+            target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+            target_given: false,
+            target_sysroot_env: None,
             heap: blaze_own::testing::heap(),
         }
     }

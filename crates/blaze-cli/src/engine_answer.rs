@@ -208,6 +208,38 @@ pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::C
     }
 }
 
+/// Target-scoped checkout root: equal to [`root_name`] for host builds (100% cache-compatible),
+/// and `"<root_name>.t.<triple>"` for cross-target builds so cross-target checks/builds never
+/// overwrite the host checkout answer while remaining under [`is_checkout_root`] for `blaze clean`.
+pub(crate) fn root_name_for_target<'f>(
+    checkout: &str,
+    target: crate::graph::TargetTriple,
+    frame: &'f Frame,
+) -> blaze_own::String<&'f Frame> {
+    let base = root_name(checkout, frame);
+    if target.is_host() {
+        base
+    } else {
+        bstd::mem::format_in!(frame, "{}.t.{}", base.as_str(), target.as_str())
+    }
+}
+
+/// Target-scoped answer root for `scope`: equal to [`scoped_root_name`] for host builds, and
+/// `"<scoped_root_name>.t.<triple>"` for cross-target builds (Rule 21).
+pub(crate) fn scoped_root_name_for_target<'f>(
+    checkout: &str,
+    scope: crate::engine_check::CheckScope<'_>,
+    target: crate::graph::TargetTriple,
+    frame: &'f Frame,
+) -> blaze_own::String<&'f Frame> {
+    let base = scoped_root_name(checkout, scope, frame);
+    if target.is_host() {
+        base
+    } else {
+        bstd::mem::format_in!(frame, "{}.t.{}", base.as_str(), target.as_str())
+    }
+}
+
 /// Unroots every stored answer root (whole-workspace, scoped, reach, journal, grains, members,
 /// scripts, view) belonging to `checkout` from `lent`, and removes any pointer owned by this
 /// checkout from [`BASES_ROOT`] / [`BASES_KEPT_ROOT`] so a subsequent check does not immediately

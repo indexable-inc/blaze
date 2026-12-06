@@ -114,6 +114,16 @@ pub fn shelf_with_langs(
     shelf_of(&[(triple, cfg)], CORE_WITH_LANGS, std, Shape::Plain, alloc)
 }
 
+/// Multi-target [`shelf_with_langs`] cut for every `(triple, cfg)` pair in `targets` (matching
+/// real multi-target `PINNED` toolchain manifests for cross-target engine tests).
+pub fn shelf_with_targets(
+    targets: &[(&'static str, &'static [(&'static str, Option<&'static str>)])],
+    std: &str,
+    alloc: Alloc<'_>,
+) -> (ToolchainId, StdVec<(StdString, StdVec<u8>)>) {
+    shelf_of(targets, CORE_WITH_LANGS, std, Shape::Plain, alloc)
+}
+
 /// The lang shelf with the core definitions an async fn and its callers use.
 pub fn shelf_with_async_langs(
     triple: &'static str,

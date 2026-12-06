@@ -56,7 +56,10 @@ use blaze_build_script::c_tasks_tree::{self, FIXED_ENV, TREE_LINES, TreeError, T
 use blaze_build_script::host_tools::{self, HostTool};
 use blaze_build_script::key::HostToolKey;
 use blaze_build_script::outputs::{FileLimits, Outputs, OutputsRef, StoredFile};
-use blaze_build_script::toolchain::{LinuxClangLink, Shelf, Sysroot, format_linux_clang_cfg, linux_clang_override_options};
+use blaze_build_script::toolchain::{
+    LinuxClangLink, PinnedSysrootSource, Shelf, Sysroot, format_linux_clang_cfg,
+    format_pinned_cross_clang_cfg, linux_clang_override_options, verify_pinned_sysroot,
+};
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, Heap, SharedAlloc, String, Vec};
@@ -97,8 +100,11 @@ pub struct CTasksSetting<'s> {
     /// store directory, external symlink targets, or on FHS ONLY the individual hashed
     /// `FHS_LIBC_FILES` and loader files — never the unhashed `/usr/lib/<arch>-linux-gnu` dir).
     pub sdk_extra_reads: &'s [&'s str],
-    /// Which sysroot model clang uses (`MacosSdk` vs `LinuxHost`).
+    /// Which sysroot model clang uses (`MacosSdk`, `LinuxHost`, or `Pinned`).
     pub sysroot: Sysroot,
+    /// Target triple for C/C++/asm compilation (`aarch64-apple-darwin`,
+    /// `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, ...).
+    pub target: &'s str,
     /// A folder of the home's, canonical and existing: each worker's task folder is under it.
     pub work: &'s str,
     /// The home's file area (scripts.rs `file_area`), canonical, on `work`'s volume.
@@ -552,6 +558,7 @@ fn worker<'b>(
             sdk: setting.sdk,
             sdk_extra: setting.sdk_extra,
             sysroot: setting.sysroot,
+            target: setting.target,
             sources: sources[job.state as usize],
             roots,
             task_out: &task_out,
@@ -988,7 +995,8 @@ impl TreeRunner for ShelfTree<'_> {
         // whitespace (`CCC_OVERRIDE_OPTIONS` splits on ASCII whitespace).
         let mut external_cfg_guard = crate::native_unit::RunWorkGuard::new(setting.work, alloc);
         let mut external_cfg_dir: Option<AString<'a>> = None;
-        let linux_cfg_stage_dir: AString<'a> = if setting.sysroot == Sysroot::LinuxHost
+        let needs_clang_cfg = matches!(setting.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. });
+        let linux_cfg_stage_dir: AString<'a> = if needs_clang_cfg
             && folder.as_str().bytes().any(|b| b.is_ascii_whitespace())
         {
             let work_digest = blaze_sha256::digest(setting.work.as_bytes());
@@ -1024,28 +1032,46 @@ impl TreeRunner for ShelfTree<'_> {
         } else {
             None
         };
-        let linux_clang_cfg: Option<AString<'a>> = if setting.sysroot == Sysroot::LinuxHost {
-            let mut rpath_hosts: AVec<'a, &str> = Vec::with_capacity_in(setting.sdk_rpaths.len(), alloc);
-            for rpath in setting.sdk_rpaths {
-                rpath_hosts.push(rpath.host);
+        let linux_clang_cfg: Option<AString<'a>> = match setting.sysroot {
+            Sysroot::LinuxHost => {
+                let mut rpath_hosts: AVec<'a, &str> = Vec::with_capacity_in(setting.sdk_rpaths.len(), alloc);
+                for rpath in setting.sdk_rpaths {
+                    rpath_hosts.push(rpath.host);
+                }
+                let link = LinuxClangLink {
+                    lib_dir: setting.sdk_lib.map(|l| l.host),
+                    gcc_lib_dir: setting.sdk_gcc_lib.map(|g| g.host),
+                    dynamic_linker: setting.sdk_dynamic_linker,
+                    rpaths: rpath_hosts.as_slice(),
+                    ld_lld: ld_lld_path.as_deref(),
+                    embed_runtime_paths: runs_out_dir,
+                };
+                let cfg_path = joined(&[linux_cfg_stage_dir.as_str(), "/clang.cfg"], alloc);
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let cfg_text = format_linux_clang_cfg(sdk, link, &shown, Shelf { dir: shelf, clang_major }, alloc);
+                write_tree_file(cfg_path.as_str(), cfg_text.as_bytes(), |_| {
+                    fail(&[cfg_path.as_str(), ": could not write process-tree clang config"])
+                })?;
+                Some(cfg_path)
             }
-            let link = LinuxClangLink {
-                lib_dir: setting.sdk_lib.map(|l| l.host),
-                gcc_lib_dir: setting.sdk_gcc_lib.map(|g| g.host),
-                dynamic_linker: setting.sdk_dynamic_linker,
-                rpaths: rpath_hosts.as_slice(),
-                ld_lld: ld_lld_path.as_deref(),
-                embed_runtime_paths: runs_out_dir,
-            };
-            let cfg_path = joined(&[linux_cfg_stage_dir.as_str(), "/clang.cfg"], alloc);
-            let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
-            let cfg_text = format_linux_clang_cfg(sdk, link, &shown, Shelf { dir: shelf, clang_major }, alloc);
-            write_tree_file(cfg_path.as_str(), cfg_text.as_bytes(), |_| {
-                fail(&[cfg_path.as_str(), ": could not write process-tree clang config"])
-            })?;
-            Some(cfg_path)
-        } else {
-            None
+            Sysroot::Pinned { sha256 } => {
+                let cfg_path = joined(&[linux_cfg_stage_dir.as_str(), "/clang.cfg"], alloc);
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let verified = verify_pinned_sysroot(
+                    setting.target,
+                    sdk,
+                    PinnedSysrootSource::EnvVar,
+                    sha256,
+                    |_| Some(sha256),
+                )
+                .map_err(|err| Refused { words: err.format_message(alloc) })?;
+                let cfg_text = format_pinned_cross_clang_cfg(&verified, &shown, Shelf { dir: shelf, clang_major }, alloc);
+                write_tree_file(cfg_path.as_str(), cfg_text.as_bytes(), |_| {
+                    fail(&[cfg_path.as_str(), ": could not write process-tree pinned cross clang config"])
+                })?;
+                Some(cfg_path)
+            }
+            Sysroot::MacosSdk => None,
         };
         if let Some(ext_dir) = external_cfg_dir.as_deref() {
             shown.push(("/cfg", ext_dir));
@@ -1536,6 +1562,7 @@ mod tree_spelling_tests {
             sdk_rpaths: &rpaths,
             sdk_extra_reads: &nix_extra_reads,
             sysroot: Sysroot::LinuxHost,
+            target: "aarch64-unknown-linux-gnu",
             work: "/h/work",
             area: "/h/area",
             deadline: Duration::from_secs(60),
@@ -1615,6 +1642,7 @@ mod tree_spelling_tests {
             sdk_rpaths: &[],
             sdk_extra_reads: &fhs_hashed_files,
             sysroot: Sysroot::LinuxHost,
+            target: "aarch64-unknown-linux-gnu",
             work: "/h/work",
             area: "/h/area",
             deadline: Duration::from_secs(60),

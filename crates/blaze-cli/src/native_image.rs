@@ -40,10 +40,17 @@ pub(crate) enum LinkPlatform {
 impl LinkPlatform {
     /// Object / executable container format for this link platform.
     pub(crate) const fn object_format(self) -> ObjectFormat {
+        self.target_triple().object_format()
+    }
+
+    /// Canonical [`TargetTriple`] represented by this link platform.
+    pub(crate) const fn target_triple(self) -> TargetTriple {
         match self {
-            LinkPlatform::MachOArm64 => ObjectFormat::MachO,
-            LinkPlatform::Elf64Arm64 | LinkPlatform::Elf64X86_64 => ObjectFormat::Elf64,
-            LinkPlatform::Pe32PlusArm64 | LinkPlatform::Pe32PlusX86_64 => ObjectFormat::CoffPe32Plus,
+            LinkPlatform::MachOArm64 => TargetTriple::Aarch64AppleDarwin,
+            LinkPlatform::Elf64Arm64 => TargetTriple::Aarch64UnknownLinuxGnu,
+            LinkPlatform::Elf64X86_64 => TargetTriple::X86_64UnknownLinuxGnu,
+            LinkPlatform::Pe32PlusArm64 => TargetTriple::Aarch64PcWindowsMsvc,
+            LinkPlatform::Pe32PlusX86_64 => TargetTriple::X86_64PcWindowsMsvc,
         }
     }
 
