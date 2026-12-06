@@ -95,7 +95,9 @@ fn the_native_setting_names_the_pins_shelf_the_sdks_version_and_the_commands_wor
     assert!(owned.work.as_str().ends_with(&format!("{NATIVE_WORK_DIR}/test")), "{}", owned.work.as_str());
     assert!(fs::metadata(owned.work.as_str()).map(|m| m.is_dir()).unwrap_or(false), "the work folder is made");
     let jobs = jobserver(&owned);
-    let setting: NativeSetting<'_> = owned.setting(&jobs);
+    let sim_io = bstd::io::Io::sim(1);
+    let sim_root = sim_io.need_fs().expect("sim fs").root();
+    let setting: NativeSetting<'_> = owned.setting(&jobs, &sim_root);
     assert_eq!(setting.deadline, NATIVE_RUN_DEADLINE);
     assert!(setting.jobs.fifo().starts_with(owned.work.as_str()), "the fifo is the command's own: {}", setting.jobs.fifo());
     jobs.end().unwrap_or_else(|e| panic!("{e}"));
@@ -182,7 +184,9 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
 
     let store = folder("reaches-store");
-    let runtime = ScriptRuntime::new(&store).unwrap_or_else(|e| panic!("{e}"));
+    let sim_io = bstd::io::Io::sim(2);
+    let sim_root = sim_io.need_fs().expect("sim fs").root();
+    let runtime = ScriptRuntime::new(&store, blaze_own::Share::share(&sim_root)).unwrap_or_else(|e| panic!("{e}"));
     let setting_with = |native| setting(&store, native);
     let run = |setting: &Setting<'_>| {
         let tree = Tree::Mem { files: Default::default(), submodules: [].into(), git: None };
@@ -190,7 +194,7 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     };
 
     let jobs = jobserver(&owned);
-    let with = match run(&setting_with(Some(owned.setting(&jobs)))) {
+    let with = match run(&setting_with(Some(owned.setting(&jobs, &sim_root)))) {
         Err(UnitScriptError::Native(NativeUnitError::NoModule { package, .. })) => package,
         Err(other) => panic!("with a native setting, not the binary's lookup: {other}"),
         Ok(_) => panic!("a run with no host binary in the store"),
@@ -456,7 +460,9 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let jobs = jobserver(&full_owned);
-        let lent = full_owned.setting(&jobs);
+        let sim_io = bstd::io::Io::sim(3);
+        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let lent = full_owned.setting(&jobs, &sim_root);
         assert_eq!(lent.sysroot, Sysroot::LinuxHost);
         assert_eq!(lent.sdk_version, full_owned.sdk_version.as_str());
         assert_eq!(lent.sdk_extra, expected_extra.to_str());
@@ -599,7 +605,7 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         assert_eq!(fhs_owned_v1.sdk_gcc_lib.as_deref(), canon_gcc_arm_14.to_str(), "must pick highest host GCC version dir");
         assert_eq!(fhs_owned_v1.sdk_dynamic_linker.as_deref(), canon_ldso.to_str());
         let fhs_jobs = jobserver(&fhs_owned_v1);
-        let fhs_lent = fhs_owned_v1.setting(&fhs_jobs);
+        let fhs_lent = fhs_owned_v1.setting(&fhs_jobs, &sim_root);
         assert_eq!(fhs_lent.sdk_gcc_lib, canon_gcc_arm_14.to_str());
         let extra_reads: std::vec::Vec<&str> = fhs_lent.sdk_extra_reads.iter().collect();
         assert!(extra_reads.contains(&canon_ext_dir.to_str().expect("utf8")), "external header dir symlink target must be granted: {extra_reads:?}");

@@ -50,6 +50,7 @@ use bstd::procs::{
 };
 
 use crate::native_script::{NATIVE_BUDGET, OutDir, listed_under, store_out_dir};
+use crate::record::subdir_for_abs;
 
 /// The longest host path a fact is asked of: macOS's `PATH_MAX`. A longer one is refused by
 /// name ([`TOO_LONG`]), never cut.
@@ -126,12 +127,13 @@ enum Fact {
 /// [`HostFacts`] read from disk, each kept for the command in a sorted memo in the caller's
 /// allocator.
 pub struct DiskFacts<'a> {
+    fs_root: &'a bstd::fs::Dir<bstd::fs::ReadWrite>,
     memo: Lock<AVec<'a, (ContentId, Fact)>>,
 }
 
 impl<'a> DiskFacts<'a> {
-    pub fn new(alloc: Alloc<'a>) -> DiskFacts<'a> {
-        DiskFacts { memo: Lock::new("native_c.facts", Vec::new_in(alloc)) }
+    pub fn new(fs_root: &'a bstd::fs::Dir<bstd::fs::ReadWrite>, alloc: Alloc<'a>) -> DiskFacts<'a> {
+        DiskFacts { fs_root, memo: Lock::new("native_c.facts", Vec::new_in(alloc)) }
     }
 
     fn held(&self, key: ContentId) -> Result<Option<Fact>, u16> {
@@ -190,7 +192,8 @@ impl HostFacts for DiskFacts<'_> {
             Err(error) => return Err(os_code(&error)),
             Ok(meta) if !meta.is_dir() => None,
             Ok(_) => {
-                let listed = listed_under(host).map_err(|_| 0u16)?;
+                let host_dir = subdir_for_abs(self.fs_root, host).map_err(|_| 0u16)?;
+                let listed = listed_under(&host_dir, host).map_err(|_| 0u16)?;
                 Some(blaze_roots::listing_digest(listed.iter().map(|l| l.name.as_str())).map_err(|_| UNSORTED)?)
             }
         };
@@ -416,6 +419,8 @@ pub struct ShelfClang<'s> {
     /// The home's file area, canonical, on the task folder's volume.
     pub area: &'s str,
     pub facts: &'s dyn HostFacts,
+    /// Reusable filesystem-root capability shared with the command (Rule 75).
+    pub fs_root: &'s bstd::fs::Dir<bstd::fs::ReadWrite>,
     /// Each compile's deadline (rule 18).
     pub deadline: Duration,
 }
@@ -717,7 +722,9 @@ impl CCompiler for ShelfClang<'_> {
         mounts.push(Mount { spelling: self.task_out.as_bytes(), root: output });
         let roots = Roots::new(&roots).map_err(|_| refused(alloc, &["the roots of a C task were refused"]))?;
 
-        let files = CFiles { folders: &folders, out: OutDir { root: output, folder: self.task_out, package_root: None }, facts: self.facts };
+        let task_out_dir = subdir_for_abs(self.fs_root, self.task_out)
+            .map_err(|e| refused(alloc, &["the task folder is invalid: ", crate::record::home_why_str(&e.why)]))?;
+        let files = CFiles { folders: &folders, out: OutDir { root: output, folder: self.task_out, dir: blaze_own::Share::share(&task_out_dir), package_root: None }, facts: self.facts };
         files.clear_output().map_err(|_| refused(alloc, &["the task folder could not be emptied: ", self.task_out]))?;
         let report = RelPath::new(DEPFILE, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| refused(alloc, &["the depfile's name"]))?;
         // The first run's depfile is the compile's read list (the preprocessor's, when two).
@@ -739,12 +746,12 @@ impl CCompiler for ShelfClang<'_> {
         }
         // The depfile was the report; the object alone goes to the file area, renamed in.
         std::fs::remove_file(depfile.as_str()).map_err(|_| refused(alloc, &["the depfile could not be removed: ", depfile.as_str()]))?;
-        let mut listed = listed_under(self.task_out).map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
+        let mut listed = listed_under(&task_out_dir, self.task_out).map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
         // The object alone: the preprocessed text (`-save-temps=obj`'s, or the first of two
         // runs') is the compile's own step.
         listed.retain(|entry| entry.name.as_str() == object_name);
         let mut stored = Outputs::new_in(self.roots.out, alloc);
-        store_out_dir(self.task_out, self.area, &listed, &mut stored, FileLimits { bytes: u64::MAX, files: 1 }, alloc)
+        store_out_dir(self.fs_root, self.task_out, self.area, &listed, &mut stored, FileLimits { bytes: u64::MAX, files: 1 }, alloc)
             .map_err(|e| refused(alloc, &["the object could not be stored: ", &e.to_string()]))?;
         let Some(object) = stored.stored.iter().find(|file| file.name.as_str() == object_name) else {
             return Err(refused(alloc, &["the compile left no object named ", object_name]));

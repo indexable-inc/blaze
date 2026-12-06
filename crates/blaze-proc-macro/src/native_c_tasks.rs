@@ -69,7 +69,7 @@ use bstd::procs::hermetic::{Capture, ClockSpec, Fault, Hermetic, HermeticCapOpts
 
 use crate::native_c::{DiskFacts, FileArea, GuestToday, Laid, ShelfClang};
 use crate::native_script::{NATIVE_BUDGET, OutDir, listed_under, store_out_dir};
-use crate::record::native_world;
+use crate::record::subdir_for_abs;
 
 /// Each compile's deadline: the slowest of aws-lc's objects is far under it.
 pub const COMPILE_DEADLINE: Duration = Duration::from_secs(300);
@@ -115,6 +115,9 @@ pub struct CTasksSetting<'s> {
     pub deadline: Duration,
     /// The heap worker results cross threads in.
     pub heap: &'static Heap,
+    /// Reusable filesystem-root capability opened once per command (`record::open_fs_root`),
+    /// shared across all compile workers and process-tree steps (Rule 75).
+    pub fs_root: &'s bstd::fs::Dir<bstd::fs::ReadWrite>,
 }
 
 /// One crate's tasks done: its archives (by name, in plan order) and what it came to.
@@ -223,7 +226,7 @@ pub fn run_tasks<'a, 'b>(
     alloc: Alloc<'a>,
 ) -> Result<TasksRun<'a, 'b>, TasksError<'a, 'b>> {
     let no_worker = |words: &str| TasksError::Worker { package, words: String::from_str_in(words, alloc) };
-    let (world, _) = native_world(Path::new(setting.work)).map_err(|e| no_worker(&e.to_string()))?;
+    let world = setting.fs_root.world();
     let clock = world.need_clock().map_err(|missing| no_worker(missing.capability))?;
     let started = clock.now().since_start();
 
@@ -249,7 +252,7 @@ pub fn run_tasks<'a, 'b>(
     texts.extend(outputs.c_requests());
 
     // Look each unit up against today's facts: its state's for `OUT_DIR`, the laid roots' else.
-    let facts = DiskFacts::new(alloc);
+    let facts = DiskFacts::new(setting.fs_root, alloc);
     let today = GuestToday { laid: sources, facts: &facts };
     let state_today = |state: u32| c_tasks::StateToday { outputs, state, rest: &today };
     let area_ro = FileArea { folder: setting.area };
@@ -534,7 +537,7 @@ fn worker<'b>(
     let mut answers: Vec<(u32, Bytes), SharedAlloc<'static>> = Vec::new_in(shared);
     let task_out = format!("{}/task-{n}", setting.work);
     std::fs::create_dir_all(&task_out).map_err(|e| format!("{task_out}: {e}"))?;
-    let (world, _) = native_world(Path::new(setting.work)).map_err(|e| e.to_string())?;
+    let world = setting.fs_root.world();
     let spawner = world.need_host().and_then(|host| host.spawner()).map_err(|missing| missing.capability.to_owned())?;
     let clock = world.need_clock().map_err(|missing| missing.capability.to_owned())?;
     let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: world.need_clock().map_err(|missing| missing.capability.to_owned())? });
@@ -542,7 +545,7 @@ fn worker<'b>(
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|e| format!("no frame for a compile worker: {e:?}"))?;
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
-    let facts = DiskFacts::new(alloc);
+    let facts = DiskFacts::new(setting.fs_root, alloc);
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -564,6 +567,7 @@ fn worker<'b>(
             task_out: &task_out,
             area: setting.area,
             facts: &facts,
+            fs_root: setting.fs_root,
             deadline: setting.deadline,
         };
         let mut bytes: Bytes = Vec::new_in(shared);
@@ -993,7 +997,9 @@ impl TreeRunner for ShelfTree<'_> {
         // mode-`0700` directory under `$XDG_RUNTIME_DIR` / `$HOME/.blaze/cfg-tmp` (never
         // shared `/tmp`) cleaned up on drop via `RunWorkGuard` when `<folder>` contains
         // whitespace (`CCC_OVERRIDE_OPTIONS` splits on ASCII whitespace).
-        let mut external_cfg_guard = crate::native_unit::RunWorkGuard::new(setting.work, alloc);
+        let work_root = subdir_for_abs(setting.fs_root, setting.work)
+            .map_err(|e| fail(&["the tree's work folder: ", crate::record::home_why_str(&e.why)]))?;
+        let mut external_cfg_guard = crate::native_unit::RunWorkGuard::with_world(setting.fs_root, work_root, alloc);
         let mut external_cfg_dir: Option<AString<'a>> = None;
         let needs_clang_cfg = matches!(setting.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. });
         let linux_cfg_stage_dir: AString<'a> = if needs_clang_cfg
@@ -1098,10 +1104,12 @@ impl TreeRunner for ShelfTree<'_> {
             key,
             alloc,
         )?;
-        let files = OutDir { root: output, folder: folder.as_str(), package_root: None };
+        let folder_dir = subdir_for_abs(setting.fs_root, folder.as_str())
+            .map_err(|e| fail(&["the tree's folder: ", crate::record::home_why_str(&e.why)]))?;
+        let files = OutDir { root: output, folder: folder.as_str(), dir: folder_dir, package_root: None };
 
         // 5. The world, its clock and the hermetic capability: one deadline for every step.
-        let (world, _) = native_world(std::path::Path::new(setting.work)).map_err(|e| fail(&["the tree's world: ", &e.to_string()]))?;
+        let world = setting.fs_root.world();
         let spawner = world.need_host().and_then(|host| host.spawner()).map_err(|missing| fail(&["the tree's world has no ", missing.capability]))?;
         let clock = world.need_clock().map_err(|missing| fail(&["the tree's world has no ", missing.capability]))?;
         let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: world.need_clock().map_err(|missing| fail(&["the tree's world has no ", missing.capability]))? });
@@ -1250,7 +1258,9 @@ impl TreeRunner for ShelfTree<'_> {
         // state's, not the tree's; one holding a host folder is left out when it is a log or a
         // depfile (rule 25, c_tasks_tree.rs `left_out_holding_a_host_folder`), and any other,
         // or one the link asks for, is refused naming the file and the folder it holds.
-        let listed = listed_under(out.as_str()).map_err(|e| fail(&["the tree's OUT_DIR could not be listed: ", &e.to_string()]))?;
+        let out_dir_cap = subdir_for_abs(setting.fs_root, out.as_str())
+            .map_err(|e| fail(&["the tree's OUT_DIR: ", crate::record::home_why_str(&e.why)]))?;
+        let listed = listed_under(&out_dir_cap, out.as_str()).map_err(|e| fail(&["the tree's OUT_DIR could not be listed: ", &e.to_string()]))?;
         let demand = self.demand;
         let demanded = |name: &str| demand.iter().any(|asked| *asked == name);
         let mut kept: std::vec::Vec<crate::native_script::Listed> = std::vec::Vec::with_capacity(listed.len());
@@ -1284,7 +1294,7 @@ impl TreeRunner for ShelfTree<'_> {
             kept.push(entry);
         }
         let mut holder = Outputs::new_in(self.roots.out, alloc);
-        store_out_dir(out.as_str(), setting.area, &kept, &mut holder, FileLimits { bytes: u64::MAX, files: c_tasks_tree::MOST_TREE_FILES }, alloc)
+        store_out_dir(setting.fs_root, out.as_str(), setting.area, &kept, &mut holder, FileLimits { bytes: u64::MAX, files: c_tasks_tree::MOST_TREE_FILES }, alloc)
             .map_err(|e| fail(&["the tree's files could not be stored: ", &e.to_string()]))?;
         std::fs::remove_dir_all(folder.as_str()).map_err(|e| fail(&[folder.as_str(), ": ", &e.to_string()]))?;
         Ok(TreeRan::Made { files: core::mem::replace(&mut holder.stored, Vec::new_in(alloc)), left_out })
@@ -1551,6 +1561,8 @@ mod tree_spelling_tests {
             "/nix/store/c-glibc/lib",
             "/nix/store/d-extra/lib",
         ];
+        let sim_io = bstd::io::Io::sim(1);
+        let sim_root = sim_io.need_fs().expect("sim fs").root();
         let setting = CTasksSetting {
             clang: "/h/shelf/bin/clang-23",
             shelf,
@@ -1568,6 +1580,7 @@ mod tree_spelling_tests {
             deadline: Duration::from_secs(60),
             workers: 1,
             heap: blaze_own::testing::heap(),
+            fs_root: &sim_root,
         };
         let sources = [pkg];
         let tools = TreeTools { tools: &[], keys: &[], os_build: "linux" };
@@ -1631,6 +1644,8 @@ mod tree_spelling_tests {
             "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
             "/usr/lib/gcc/aarch64-linux-gnu/14",
         ];
+        let sim_io = bstd::io::Io::sim(2);
+        let sim_root = sim_io.need_fs().expect("sim fs").root();
         let setting = CTasksSetting {
             clang: "/h/shelf/bin/clang-23",
             shelf,
@@ -1648,6 +1663,7 @@ mod tree_spelling_tests {
             deadline: Duration::from_secs(60),
             workers: 1,
             heap: blaze_own::testing::heap(),
+            fs_root: &sim_root,
         };
         let sources = [pkg];
         let tools = TreeTools { tools: &[], keys: &[], os_build: "linux" };

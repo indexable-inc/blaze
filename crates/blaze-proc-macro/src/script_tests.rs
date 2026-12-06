@@ -297,7 +297,9 @@ fn a_git_fact_reruns_its_script_only_when_its_answer_changes() {
 #[test]
 fn native_script_runtime_rejects_stale_wasm_stages_and_dedups_and_refuses_open_store() {
     let store = folder("native-script-rt");
-    let rt = ScriptRuntime::new(&store).expect("native ScriptRuntime");
+    let sim_io = bstd::io::Io::sim(1);
+    let sim_root = sim_io.need_fs().expect("sim fs").root();
+    let rt = ScriptRuntime::new(&store, sim_root).expect("native ScriptRuntime");
     assert!(!rt.code_id().is_empty());
 
     // 1. Stale Wasm bytecode (`\0asm`) is refused cleanly (Rule 3).

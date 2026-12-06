@@ -124,6 +124,18 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
         seen: blaze_expand::seen::SeenRoot::Package,
         macos_min: "11.0",
     };
+    let io = bstd::io::Io::native(bstd::io::NativeWorld {
+        root: Path::new("/"),
+        threads: 1,
+        env: bstd::env::Vars::given(Default::default()),
+        args: bstd::args::ArgList::given(Default::default()),
+        host_name: Default::default(),
+        seed: Some(0),
+        above: 0,
+        limits: bstd::io::Limits::USUAL,
+    })
+    .expect("native root world");
+    let fs_root = io.need_fs().expect("fs").root();
     let script = NativeScript {
         // A test's run: no record is kept, so any key names its trees.
         key: blaze_ids::ContentId([7; 32]),
@@ -139,6 +151,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
         limits: RunLimits::STANDARD,
         deadline: Duration::from_secs(60),
         files: &files,
+        fs_root: &fs_root,
     };
     let ran = run_script(&script, alloc).unwrap_or_else(|e| panic!("{e}"));
     // The file the script left is a stored file of the record: its bytes are in the file area
@@ -292,6 +305,18 @@ fn cert_scenario<'a>(
         macos_min: "11.0",
     };
     let dep_reads = [ws_real];
+    let io = bstd::io::Io::native(bstd::io::NativeWorld {
+        root: Path::new("/"),
+        threads: 1,
+        env: bstd::env::Vars::given(Default::default()),
+        args: bstd::args::ArgList::given(Default::default()),
+        host_name: Default::default(),
+        seed: Some(0),
+        above: 0,
+        limits: bstd::io::Limits::USUAL,
+    })
+    .expect("native root world");
+    let fs_root = io.need_fs().expect("fs").root();
     let run = NativeScript {
         key: blaze_ids::ContentId([9; 32]),
         program: exe,
@@ -306,6 +331,7 @@ fn cert_scenario<'a>(
         limits: RunLimits::STANDARD,
         deadline: Duration::from_secs(60),
         files,
+        fs_root: &fs_root,
     };
     let ran = match run_script(&run, alloc) {
         Ok(r) => r,

@@ -42,7 +42,6 @@ use bstd::{fs::Durable, mem::TASK_FRAME};
 use super::{DepProducer, DepViewError, resolve};
 use crate::{
     native_script::{listed_under, remove},
-    record::native_world,
     script_sandbox::Tree,
 };
 
@@ -98,16 +97,32 @@ impl fmt::Display for LayError {
 impl core::error::Error for LayError {}
 
 /// Lays the trees `deps` name under `<work>/<rel>` and gives each pair's value as the native
-/// run sees it. `work` is the command's canonical work folder; `rel` a relative folder of this
-/// run's own (`deps/<run key>`), emptied first. `producers` are the reading script's `links`
-/// producers, each with its `links`.
-pub fn lay<'a>(work: &str, rel: &str, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Laid<'a>, LayError> {
-    lay_with_area(work, rel, None, producers, deps, alloc)
+/// run sees it. `work` is the command's canonical work folder; `work_dir` is the caller's
+/// already-open directory capability over `work`; `rel` a relative folder of this run's own
+/// (`deps/<run key>`), emptied first. `producers` are the reading script's `links` producers,
+/// each with its `links`.
+pub fn lay<'a>(
+    work_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    work: &str,
+    rel: &str,
+    producers: &[(&str, &DepProducer)],
+    deps: &[DepMetadata<'_>],
+    alloc: Alloc<'a>,
+) -> Result<Laid<'a>, LayError> {
+    lay_with_area(work_dir, work, rel, None, producers, deps, alloc)
 }
 
 /// Like [`lay`], also materializing stored `OUT_DIR` files from `file_area` (hardlinked,
 /// falling back to copy) when `file_area` is `Some`.
-pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Laid<'a>, LayError> {
+pub fn lay_with_area<'a>(
+    work_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    work: &str,
+    rel: &str,
+    file_area: Option<&Path>,
+    producers: &[(&str, &DepProducer)],
+    deps: &[DepMetadata<'_>],
+    alloc: Alloc<'a>,
+) -> Result<Laid<'a>, LayError> {
     let work = work.trim_end_matches('/');
     let rel = rel.trim_matches('/');
     let root = format!("{work}/{rel}");
@@ -160,8 +175,9 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
         return Ok(Laid { values: resolved.values, folders: AVec::new_in(alloc), shown: AVec::new_in(alloc) });
     }
 
-    empty(&root)?;
-    let (io, world) = native_world(Path::new(work)).map_err(|e| LayError::Files { folder: work.to_owned(), why: e.to_string() })?;
+    empty(work_dir, rel, &root)?;
+    let io = work_dir.world();
+    let world = work_dir;
     let mut folders: AVec<'a, AString<'a>> = AVec::with_capacity_in(places.len(), alloc);
     let mut shown: AVec<'a, (AString<'a>, AString<'a>)> = AVec::with_capacity_in(places.len(), alloc);
     for (native, wasm, files, stored) in places {
@@ -202,7 +218,9 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
             }
         }
         if empty_tree {
-            remove(folder, ".blaze-made").map_err(|e| failed(e.to_string()))?;
+            let under_path = bstd::path::Path::new(under).map_err(|e| failed(e.to_string()))?;
+            let sub_dir = world.subdir(&under_path);
+            remove(&sub_dir, folder, ".blaze-made").map_err(|e| failed(e.to_string()))?;
         }
         folders.push(blaze_own::String::from_str_in(native.as_str(), alloc));
         shown.push((native, wasm));
@@ -300,8 +318,9 @@ mod tests {
         _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("the work folder");
         let work = root.canonicalize().expect("its real path");
+        let (_work_io, work_dir) = crate::record::native_world(&work).expect("work native world");
         let work = work.to_str().expect("a UTF-8 temp path").to_owned();
-        let laid = lay(&work, "deps/k", &producers, &served.deps, alloc.clone());
+        let laid = lay(&work_dir, &work, "deps/k", &producers, &served.deps, alloc.clone());
         let read = |path: String| std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let (header, b) = match &laid {
             Ok(laid) => (read(format!("{}/lz4.h", laid.values[0].as_str())), read(format!("{}/b.h", laid.values[1].as_str()))),
@@ -323,13 +342,12 @@ mod tests {
 }
 
 /// `root` holding nothing: what an earlier run of the same key left there is removed.
-fn empty(root: &str) -> Result<(), LayError> {
-    if !Path::new(root).exists() {
-        return Ok(());
-    }
+fn empty(work_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>, rel: &str, root: &str) -> Result<(), LayError> {
     let failed = |why: String| LayError::Files { folder: root.to_owned(), why };
-    for left in listed_under(root).map_err(|e| failed(e.to_string()))? {
-        remove(root, &left.name).map_err(|e| failed(e.to_string()))?;
+    let rel_path = bstd::path::Path::new(rel).map_err(|e| failed(e.to_string()))?;
+    let sub_dir = work_dir.subdir(&rel_path);
+    for left in listed_under(&sub_dir, root).map_err(|e| failed(e.to_string()))? {
+        remove(&sub_dir, root, &left.name).map_err(|e| failed(e.to_string()))?;
     }
     Ok(())
 }

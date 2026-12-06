@@ -8882,6 +8882,7 @@ impl<'n> Store<'n> {
                                 let view = self.tys.view();
                                 super::head_record::FiledRegions::new(hr, &arity, view, alloc).map_err(RegionGap::Record)
                             }
+                            Err(why @ RegionsRefusal::Shadowed { .. }) => return Err(Why::Regions(why)),
                             Err(why) => Err(RegionGap::Clauses(why)),
                         }
                     }

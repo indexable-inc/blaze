@@ -895,6 +895,7 @@ impl NativeWaveCache {
     fn script_runtime(
         &self,
         store: &Path,
+        fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
     ) -> Result<Arc<ScriptRuntime>, blaze_proc_macro::script::RuntimeError> {
         let mut guard = self.script_runtime.lock();
         if let Some((cached_store, rt)) = guard.as_ref()
@@ -902,7 +903,7 @@ impl NativeWaveCache {
         {
             return Ok(Arc::clone(rt));
         }
-        let rt = Arc::new(ScriptRuntime::new(store)?);
+        let rt = Arc::new(ScriptRuntime::new(store, fs_root)?);
         *guard = Some((store.to_path_buf(), Arc::clone(&rt)));
         Ok(rt)
     }
@@ -3070,11 +3071,31 @@ fn run_dep_build_script(
         )
     };
 
+    let fs_root = match dep_probes.shared {
+        Some(shared) => shared.fs_root(cx).map_err(|e| {
+            SelfCompileError::HostToolUnavailable(e.detail.as_str().into())
+        })?,
+        None => {
+            return Err(SelfCompileError::HostToolUnavailable(
+                "dep build-script lacks command fs capability".into(),
+            ));
+        }
+    };
     let rt: Arc<ScriptRuntime> = match dep_probes.wave {
-        Some(w) => w.script_runtime(store).map_err(|e| std::format!("ScriptRuntime init: {e}"))?,
-        None => Arc::new(
-            ScriptRuntime::new(store).map_err(|e| std::format!("ScriptRuntime init: {e}"))?,
-        ),
+        Some(w) => w.script_runtime(store, fs_root).map_err(|e| {
+            let msg = blaze_text::text_in(&frame, |out| {
+                use blaze_text::{PutDisplay as _, Writes as _};
+                out.str("ScriptRuntime init: ").put_display(&e)
+            });
+            SelfCompileError::Failed(msg.as_str().into())
+        })?,
+        None => Arc::new(ScriptRuntime::new(store, fs_root).map_err(|e| {
+            let msg = blaze_text::text_in(&frame, |out| {
+                use blaze_text::{PutDisplay as _, Writes as _};
+                out.str("ScriptRuntime init: ").put_display(&e)
+            });
+            SelfCompileError::Failed(msg.as_str().into())
+        })?),
     };
     let shipped = tc_names.iter().map(std::string::String::as_str);
     let rows = blaze_world::script_setting::pinned_table(host, shipped, alloc);
@@ -3332,8 +3353,25 @@ fn compile_unit_to_native(
                 .map_err(|e| SelfCompileError::Failed(std::format!("proc-macro runtime init: {e}")))?,
         )
     };
-    let pm_dir_store = (!dep_pm_records.is_empty())
-        .then(|| blaze_proc_macro::record::DirStore::new(&store.join("proc-macro/expansions")));
+    let pm_dir_store = if dep_pm_records.is_empty() {
+        None
+    } else {
+        let shared = dep_probes.shared.ok_or_else(|| {
+            SelfCompileError::HostToolUnavailable(
+                "proc-macro expansion store lacks command fs capability".into(),
+            )
+        })?;
+        let fs_root = shared.fs_root(cx).map_err(|e| {
+            SelfCompileError::HostToolUnavailable(e.detail.as_str().into())
+        })?;
+        let expansions_path = store.join("proc-macro/expansions");
+        let expansions_str = expansions_path.to_str().ok_or_else(|| {
+            SelfCompileError::Failed("proc-macro expansions path is not UTF-8".into())
+        })?;
+        let ds = blaze_proc_macro::record::DirStore::expansions_under(&fs_root, expansions_str)
+            .map_err(|e| SelfCompileError::Failed(blaze_proc_macro::record::home_why_str(&e.why).into()))?;
+        Some(ds)
+    };
     let mut pm_hook = match (&pm_runtime, &pm_dir_store) {
         (Some(rt), Some(ds)) => Some(blaze_proc_macro::hook::ProcMacros::new(
             blaze_proc_macro::hook::ProcMacrosOpts {
@@ -6830,7 +6868,9 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&store);
         std::fs::create_dir_all(&store).expect("create temp store");
-        let rt = ScriptRuntime::new(&store).expect("ScriptRuntime");
+        let sim_io = bstd::io::Io::sim(1);
+        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let rt = ScriptRuntime::new(&store, sim_root).expect("ScriptRuntime");
         let setting = Setting {
             store: &store,
             target: crate::graph::TRIPLE,

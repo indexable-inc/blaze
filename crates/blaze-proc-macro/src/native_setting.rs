@@ -94,8 +94,13 @@ pub struct OwnedNativeSetting<'a> {
 
 impl OwnedNativeSetting<'_> {
     /// The setting `script_unit::Setting::native` takes, with the command's jobserver `jobs`
-    /// (`crate::jobserver::Jobserver::new`, its fifo under `work`).
-    pub fn setting<'s>(&'s self, jobs: &'s crate::jobserver::Jobserver) -> NativeSetting<'s> {
+    /// (`crate::jobserver::Jobserver::new`, its fifo under `work`) and reusable filesystem-root
+    /// capability `fs_root` (Rule 75).
+    pub fn setting<'s>(
+        &'s self,
+        jobs: &'s crate::jobserver::Jobserver,
+        fs_root: &'s bstd::fs::Dir<bstd::fs::ReadWrite>,
+    ) -> NativeSetting<'s> {
         NativeSetting {
             shelf: self.shelf.as_str(),
             sdk: self.sdk.as_str(),
@@ -111,6 +116,7 @@ impl OwnedNativeSetting<'_> {
             deadline: self.deadline,
             jobs,
             shim: None,
+            fs_root,
         }
     }
 }
@@ -122,12 +128,15 @@ pub fn host_sysroot<'t>(host: &'t str) -> Result<Sysroot, PinError<'t>> {
 
 /// What [`NativeRun::new`] opens the native runner from: a resolved setting
 /// ([`command_native_setting`], or [`native_setting`] for a named shelf), the fact shim binary
-/// to place in its work folder (D112, N7) and the worker count the native runs' children share.
+/// to place in its work folder (D112, N7), the worker count the native runs' children share, and
+/// the command's reusable filesystem-root capability (Rule 75).
 pub struct NativeRunOpts<'a, 's> {
     pub setting: OwnedNativeSetting<'a>,
     /// The fact shim binary (`blaze-fact-shim`), as the edge found it.
     pub shim: &'s str,
     pub workers: core::num::NonZeroU32,
+    /// Reusable filesystem-root capability opened once per command (`record::open_fs_root`).
+    pub fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
 }
 
 /// The native runner, open for one command: its setting, the fact shim placed in its work
@@ -139,6 +148,8 @@ pub struct NativeRun<'a> {
     /// The placed shim's real path.
     pub shim: std::string::String,
     pub jobs: crate::jobserver::Jobserver,
+    /// Reusable filesystem-root capability shared by every native script run in this command.
+    pub fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
 }
 
 /// Why the native runner could not be opened; each names the path.
@@ -166,15 +177,15 @@ impl<'a> NativeRun<'a> {
     /// jobserver made there. A failure of either is typed and names the path; nothing is left
     /// open by a failure (the jobserver is made last).
     pub fn new(opts: NativeRunOpts<'a, '_>) -> Result<NativeRun<'a>, NativeRunError> {
-        let NativeRunOpts { setting, shim, workers } = opts;
+        let NativeRunOpts { setting, shim, workers, fs_root } = opts;
         let shim = crate::native_facts::place_shim(setting.work.as_str(), shim).map_err(NativeRunError::Shim)?;
         let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts { work: setting.work.as_str(), workers, id: std::process::id() }).map_err(NativeRunError::Jobs)?;
-        Ok(NativeRun { owned: setting, shim, jobs })
+        Ok(NativeRun { owned: setting, shim, jobs, fs_root })
     }
 
     /// The setting `script_unit::Setting::native` takes.
     pub fn setting(&self) -> NativeSetting<'_> {
-        NativeSetting { shim: Some(self.shim.as_str()), ..self.owned.setting(&self.jobs) }
+        NativeSetting { shim: Some(self.shim.as_str()), ..self.owned.setting(&self.jobs, &self.fs_root) }
     }
 
     /// The jobserver ended: its descriptor closed, its fifo removed.
@@ -591,25 +602,36 @@ fn compare_gcc_version(a: &str, b: &str) -> core::cmp::Ordering {
     }
 }
 
-/// Lists direct subdirectory names immediately under `dir` via `bstd` (`native_world`), never
-/// recursing into grandchildren. Returns an empty list when `dir` is absent or unreadable.
+#[derive(Clone, Copy)]
+enum DirectSubdirIgnore {
+    Unreadable,
+}
+
+impl bstd::error::Why for DirectSubdirIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Unreadable => "direct-subdirs-unreadable: absent or unreadable sysroot probe directory yields no candidates",
+        }
+    }
+}
+
+/// Lists direct subdirectory names immediately under `dir` without opening a nested `bstd::io::Io`
+/// ring, never recursing into grandchildren. Returns an empty list when `dir` is absent or
+/// unreadable.
 fn direct_subdirs<'a>(dir: &str, alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
     let mut out: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-    let Ok((io, root)) = crate::record::native_world(std::path::Path::new(dir)) else {
-        return out;
-    };
-    let Ok(cx) = io.cx(Duration::from_secs(10), bstd::mem::TASK_FRAME) else {
-        return out;
-    };
-    let limits = bstd::fs::WalkLimits { folders: 64, entries: 1024, depth: 1 };
-    let _ = root.walk(&cx, None, limits, cx.frame(), |entries, _enter| {
-        for i in 0..entries.len() {
-            if matches!(entries.kind(i), bstd::fs::EntryKind::Dir | bstd::fs::EntryKind::Link) {
-                out.push(String::from_str_in(entries.name(i), alloc));
-            }
+    let entries = match list_sysroot_dir_unfiltered(dir, alloc) {
+        Ok(entries) => entries,
+        Err(err) => {
+            bstd::error::ignored(err, DirectSubdirIgnore::Unreadable);
+            return out;
         }
-        Ok::<(), ()>(())
-    });
+    };
+    for (name, kind) in entries {
+        if matches!(kind, SysrootEntryKind::Dir | SysrootEntryKind::Link) {
+            out.push(name);
+        }
+    }
     out
 }
 

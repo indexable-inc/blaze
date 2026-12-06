@@ -8464,16 +8464,21 @@ trait Fn<Args: Tuple>: FnMut<Args> {
     extern "rust-call" fn call(&self, args: Args) -> Self::Output;
 }
 
+#[lang = "panic_cannot_unwind"]
+fn panic_cannot_unwind() -> ! {
+    loop {}
+}
+
 fn add_one(x: u32) -> u32 {
     x + 1
 }
 
 fn call_a<F: FnOnce(u32) -> u32>(f: F, x: u32) -> u32 {
-    f(x)
+    FnOnce::call_once(f, (x,))
 }
 
 fn call_b<F: FnOnce(u32) -> u32>(f: F, x: u32) -> u32 {
-    f(x)
+    FnOnce::call_once(f, (x,))
 }
 
 #[unsafe(no_mangle)]
@@ -9038,7 +9043,8 @@ fn over_budget(req: Ping) -> u64 {
     a + b
 }
 
-fn main() -> i32 {
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
     0
 }
 "#;
@@ -9157,6 +9163,14 @@ trait Drop {
     fn drop(&mut self);
 }
 
+#[lang = "drop_in_place"]
+pub unsafe fn drop_in_place<T: ?Sized>(_: *mut T) {}
+
+#[lang = "panic_cannot_unwind"]
+fn panic_cannot_unwind() -> ! {
+    loop {}
+}
+
 #[lang = "panic_location"]
 struct Location<'a> {
     file: &'a str,
@@ -9197,7 +9211,8 @@ fn entry_work(v: u32) -> u32 {
     a + b
 }
 
-fn main() -> i32 {
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
     entry_work(7) as i32
 }
 "#;

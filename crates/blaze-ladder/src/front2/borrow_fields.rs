@@ -1640,15 +1640,18 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         self.unread
     }
 
-    /// Evaluates whether the body type `ty` (in `body_tys`) needs drop glue.
+    /// Evaluates whether the body type `ty` (in `body_tys`) needs drop glue under `owner`'s
+    /// `where` clauses (including elaborated supertraits and associated type bounds).
     pub(super) fn eval_body_ty<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
         langs: super::BorrowLangs,
+        owner: tc::ItemKey,
         body_tys: tc::PTys<'_>,
         ty: tc::PTy,
     ) -> Option<bool> {
         self.strict_outlives = false;
+        self.ensure_owner_clauses(r, owner);
         let mut budget = MOST_INST_DROP_STEPS;
         let root = self.copy_from_table(body_tys, ty, None, 0, &mut budget)?;
         self.eval_inst_ty(r, langs, root, 0, &mut budget)
@@ -1794,10 +1797,15 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 copy
             });
             cursor += 1;
-            if !r.store.trait_defs.contains_key(&tr)
-                && let Some(lib) = r.keys.library_in(r.names, tr)
-            {
-                let _ = super::ensure_fact(r, tr, Want::Members(lib), "a supertrait inspected for conditional Copy");
+            let tr_lib = r.keys.library_in(r.names, tr);
+            if let Some(lib) = tr_lib {
+                if !r.store.trait_defs.contains_key(&tr) {
+                    if let Ok(()) = super::ensure_fact(r, tr, Want::Members(lib), "a supertrait inspected for conditional Copy") {
+                    } else {
+                        self.owner_clauses_incomplete = true;
+                    }
+                }
+                r.store.ensure_assoc_regions(r.names, r.keys, lib);
             }
             let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop super v2");
             if let Some(def) = r.store.trait_defs.get(&tr) {
@@ -1932,6 +1940,163 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                             }
                         }
                         _ => h.tag(0),
+                    }
+                }
+                // Elaborate non-GAT associated type item bounds (`type Len: Copy + ...`) so
+                // conditional `Copy` impls constraining `<T as Trait>::Assoc: Copy` (e.g.
+                // `#[derive(Copy)]` on `Slice<T, O: Offset>`) and `eval_inst_ty` see them,
+                // hashed into `h` for Rule 21 invalidation.
+                let sat_u32 = |n: usize| if let Ok(v) = u32::try_from(n) { v } else { u32::MAX };
+                h.u32(sat_u32(def.assoc.len()));
+                for a in def.assoc.iter() {
+                    let own_g = tr_lib
+                        .and_then(|lib| r.store.maps.assoc_generics.get(&(lib, a.name)).copied())
+                        .unwrap_or(0);
+                    h.u128(a.item.0);
+                    h.u32(own_g);
+                    if own_g > 0 {
+                        continue;
+                    }
+                    let a_own_lts = if let Ok(p) = reader.lifetime_params(a.item) { Some(p.count()) } else { None };
+                    if let Some(n) = a_own_lts {
+                        h.tag(1);
+                        h.u32(n);
+                    } else {
+                        h.tag(0);
+                    }
+                    let a_cregs = if let Ok(cls) = reader.clauses(a.item) { Some(cls) } else { None };
+                    if let Some(cls) = a_cregs {
+                        h.tag(1);
+                        h.u32(sat_u32(cls.len()));
+                        for cv in cls {
+                            h.u32(cv.nth);
+                            h.u32(sat_u32(cv.col.as_slice().len()));
+                            for &reg in cv.col.as_slice() {
+                                hash_region(&mut h, reg);
+                            }
+                        }
+                    } else {
+                        h.tag(0);
+                    }
+                    let same_lts = a_own_lts.is_some() && a_own_lts == tr_own_lts;
+                    if let Some(ap) = r.store.preds.get(&a.item) {
+                        h.tag(1);
+                        h.u32(sat_u32(ap.clauses.len()));
+                        for (a_nth, ac) in ap.clauses.iter().enumerate() {
+                            let a_regs = || -> Option<AVec<'a, Region>> {
+                                if !same_lts {
+                                    return None;
+                                }
+                                let Ok(nth32) = u32::try_from(a_nth) else {
+                                    return None;
+                                };
+                                let cv = a_cregs?.iter().find(|c| c.nth == nth32)?;
+                                let sl = cv.col.as_slice();
+                                if sl.is_empty() {
+                                    return Some(AVec::new_in(alloc));
+                                }
+                                let mut v: AVec<'a, Region> = AVec::with_capacity_in(sl.len(), alloc);
+                                for &reg in sl {
+                                    match reg {
+                                        Region::Static => v.push(Region::Static),
+                                        Region::Param(p) => {
+                                            let own_n = tr_own_lts?;
+                                            if p >= own_n {
+                                                return None;
+                                            }
+                                            let Ok(pi) = usize::try_from(p) else {
+                                                return None;
+                                            };
+                                            let &owner_r = tr_regs.as_deref()?.get(pi)?;
+                                            v.push(owner_r);
+                                        }
+                                        Region::Late { .. } => return None,
+                                    }
+                                }
+                                Some(v)
+                            };
+                            match *ac {
+                                tc::PClause::Trait { trait_: sup, args: sargs } => {
+                                    h.tag(1);
+                                    h.u128(sup.0);
+                                    if let Ok(al) = stys.list(sargs) {
+                                        h.u32(sat_u32(al.len()));
+                                        let mut inst: AVec<'a, tc::PTy> = AVec::with_capacity_in(al.len(), self.alloc);
+                                        let mut ok = true;
+                                        for &arg in al {
+                                            let mut hb = MOST_DROP_NODES;
+                                            hash_pty_structural(stys, arg, &mut h, &mut hb, &mut hstack);
+                                            if ok {
+                                                match self.copy_from_table(stys, arg, Some(&subst), 0, &mut budget) {
+                                                    Some(t) => inst.push(t),
+                                                    None => {
+                                                        ok = false;
+                                                        self.owner_clauses_incomplete = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let regs = a_regs();
+                                        if ok
+                                            && !self.owner_traits.iter().any(|(ot, oa, or)| {
+                                                *ot == sup
+                                                    && oa.as_slice() == inst.as_slice()
+                                                    && or.as_deref() == regs.as_deref()
+                                            })
+                                        {
+                                            self.owner_traits.push((sup, inst, regs));
+                                        }
+                                    } else {
+                                        self.owner_clauses_incomplete = true;
+                                    }
+                                }
+                                tc::PClause::Projection { trait_: sup, name, args: sargs, term } => {
+                                    h.tag(2);
+                                    h.u128(sup.0);
+                                    h.u64(name.0);
+                                    if let Ok(al) = stys.list(sargs) {
+                                        h.u32(sat_u32(al.len()));
+                                        let mut inst: AVec<'a, tc::PTy> = AVec::with_capacity_in(al.len(), self.alloc);
+                                        let mut ok = true;
+                                        for &arg in al {
+                                            let mut hb = MOST_DROP_NODES;
+                                            hash_pty_structural(stys, arg, &mut h, &mut hb, &mut hstack);
+                                            if ok {
+                                                match self.copy_from_table(stys, arg, Some(&subst), 0, &mut budget) {
+                                                    Some(t) => inst.push(t),
+                                                    None => {
+                                                        ok = false;
+                                                        self.owner_clauses_incomplete = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let mut hb = MOST_DROP_NODES;
+                                        hash_pty_structural(stys, term, &mut h, &mut hb, &mut hstack);
+                                        let regs = a_regs();
+                                        if ok {
+                                            if let Some(iterm) = self.copy_from_table(stys, term, Some(&subst), 0, &mut budget) {
+                                                if !self.owner_projs.iter().any(|(pt, pn, pa, _, pr)| {
+                                                    *pt == sup
+                                                        && *pn == name
+                                                        && pa.as_slice() == inst.as_slice()
+                                                        && pr.as_deref() == regs.as_deref()
+                                                }) {
+                                                    self.owner_projs.push((sup, name, inst, iterm, regs));
+                                                }
+                                            } else {
+                                                self.owner_clauses_incomplete = true;
+                                            }
+                                        }
+                                    } else {
+                                        self.owner_clauses_incomplete = true;
+                                    }
+                                }
+                                _ => h.tag(0),
+                            }
+                        }
+                    } else {
+                        h.tag(0);
                     }
                 }
             } else {
@@ -2241,6 +2406,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             | tc::PNode::Int(_)
             | tc::PNode::Uint(_)
             | tc::PNode::Float(_)
+            | tc::PNode::Str
             | tc::PNode::Never
             | tc::PNode::Ptr(..)
             | tc::PNode::Ref(..)
@@ -2248,8 +2414,21 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             | tc::PNode::FnPtr(..)
             | tc::PNode::ConstValue { .. }
             | tc::PNode::ConstParam(_) => Some(false),
-            tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _) => {
+            tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _) | tc::PNode::Slice(elem) => {
                 self.eval_inst_ty(r, langs, elem, depth + 1, budget)
+            }
+            tc::PNode::Dynamic(_) => Some(true),
+            tc::PNode::Param(_) => {
+                if let Some(copy) = langs.copy
+                    && self.owner_traits.iter().any(|(ot, oargs, _)| *ot == copy && oargs.as_slice() == [ty])
+                {
+                    return Some(false);
+                }
+                if self.owner_clauses_incomplete || self.unread.is_some() {
+                    None
+                } else {
+                    Some(true)
+                }
             }
             tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
                 let elems = self.copy_own_list(l)?;
@@ -2263,12 +2442,33 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 }
                 if any_unknown { None } else { Some(false) }
             }
-            tc::PNode::Alias { .. } => {
-                let norm = self.normalize_alias(r, langs, ty, 0, budget)?;
-                if norm == ty {
+            tc::PNode::Alias { trait_: at, name: an, args } => {
+                if let Some(norm) = self.normalize_alias(r, langs, ty, 0, budget)
+                    && norm != ty
+                {
+                    return self.eval_inst_ty(r, langs, norm, depth + 1, budget);
+                }
+                if *budget == 0 || self.unread.is_some() || self.owner_clauses_incomplete {
                     return None;
                 }
-                self.eval_inst_ty(r, langs, norm, depth + 1, budget)
+                if let Some(copy) = langs.copy
+                    && self.owner_traits.iter().any(|(ot, oargs, _)| *ot == copy && oargs.as_slice() == [ty])
+                {
+                    return Some(false);
+                }
+                // A non-GAT rigid unnormalizable projection (`P::Searcher` for generic `P`, or over
+                // a rigid alias/opaque/dyn) not bounded by `Copy` definitively requires drop glue
+                // in Rust's polymorphic dropck, rather than being an unread fact.
+                if !self.is_non_gat_assoc(r, at, an) {
+                    return None;
+                }
+                let raw_args = self.copy_own_list(args)?;
+                let &self_ty = raw_args.first()?;
+                let norm_self = self.normalize_deep(r, langs, self_ty, 0, budget)?;
+                match tabled(&mut self.unread, "a rigid alias self type in the drop evaluator", self.tys.view().node(norm_self))? {
+                    tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Dynamic(_) => Some(true),
+                    _ => None,
+                }
             }
             tc::PNode::Adt(adt, args_list) => {
                 let info = self.adt_info(r, langs, adt);
@@ -4831,6 +5031,26 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 Ok(tc::PNode::Param(_)) => {
                     return if self.strict_outlives { Truth::False } else { Truth::Unknown };
                 }
+                Ok(tc::PNode::Alias { trait_: at, name: an, args: al })
+                    if self.strict_outlives && !self.owner_clauses_incomplete && self.unread.is_none() && *budget > 0 =>
+                {
+                    // Already normalized via `normalize_deep` and checked against `owner_traits`
+                    // (which includes elaborated non-GAT associated type bounds). A non-GAT rigid
+                    // projection over a generic parameter (`O::Len`) not bounded by `Copy` is
+                    // definitively `!Copy` (`Truth::False`), reporting a real move error instead
+                    // of `Form::Bound`.
+                    if self.is_non_gat_assoc(r, at, an)
+                        && let Ok(list) = self.tys.view().list(al)
+                        && let Some(&a0) = list.first()
+                        && matches!(
+                            self.tys.view().node(a0),
+                            Ok(tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Dynamic(_))
+                        )
+                    {
+                        return Truth::False;
+                    }
+                    return Truth::Unknown;
+                }
                 Ok(_) | Err(_) => return Truth::Unknown,
             }
         }
@@ -4845,6 +5065,30 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             ImplMatch::OutlivesUnproven => Truth::OutlivesUnproven,
             ImplMatch::Unknown => Truth::Unknown,
         }
+    }
+
+    fn is_non_gat_assoc<'n, S: NamesSource<'n>>(&self, r: &Records<'_, 'n, S>, trait_: tc::ItemKey, name: tc::Name) -> bool {
+        let is_gat = r
+            .keys
+            .library_in(r.names, trait_)
+            .and_then(|lib| r.store.maps.assoc_generics.get(&(lib, name)).copied())
+            .unwrap_or(0)
+            > 0;
+        if is_gat {
+            return false;
+        }
+        let Some(a_item) = r
+            .store
+            .trait_defs
+            .get(&trait_)
+            .and_then(|def| def.assoc.iter().find(|a| a.name == name).map(|a| a.item))
+        else {
+            return false;
+        };
+        let reader = r.store.regions.reader(r.store.work_alloc());
+        let t_lts = if let Ok(p) = reader.lifetime_params(trait_) { Some(p.count()) } else { None };
+        let a_lts = if let Ok(p) = reader.lifetime_params(a_item) { Some(p.count()) } else { None };
+        t_lts.is_some() && t_lts == a_lts
     }
 
     fn is_known_sized<'n, S: NamesSource<'n>>(

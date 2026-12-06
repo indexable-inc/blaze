@@ -152,6 +152,7 @@ impl Front2Refusal {
             Front2Refusal::Lazy(lazy) => lazy.scope(),
             Front2Refusal::Asked { error, .. } | Front2Refusal::Check(error) => error.scope(),
             Front2Refusal::Front(_)
+            | Front2Refusal::MissingModule { .. }
             | Front2Refusal::Capped { .. }
             | Front2Refusal::Unlisted { .. }
             | Front2Refusal::NoMain

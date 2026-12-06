@@ -1296,7 +1296,7 @@ fn edge_at<'l, R>(
         },
     };
     let _located_manifest_guard = if crate::units::active_manifest_path(frame).is_none() {
-        located.manifest.map(|mp| crate::units::ActiveManifestGuard::enter(Some(mp)))
+        located.manifest.map(|mp| crate::units::ActiveManifestGuard::enter(Some(mp), heap.shared()))
     } else {
         None
     };

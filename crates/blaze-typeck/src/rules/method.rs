@@ -470,11 +470,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // a closure's captures included; an undecided goal (a variable, captures not yet
         // inferred) keeps it, as rustc's `predicate_may_hold` does.
         if let Some(tr) = c.trait_ {
-            if !self.ty.may_hold(Goal::Trait { trait_: tr, args: parent }, &mut self.reads)? {
+            let goal = Goal::Trait { trait_: tr, args: parent };
+            if !self.ty.may_hold(goal, &mut self.reads)? {
                 if let Some(unmet) = unmet {
                     *unmet = self.failed_impl_clause(tr, parent)?.is_some();
                 }
                 return Ok(None);
+            }
+            // If `may_hold` stayed undecided solely because an auto-trait goal stalled on an
+            // unrevealed opaque type (`impl Trait`), surface `OpaqueHiddenUnknown` so the driver
+            // reveals the defining body and retries before picking a method candidate.
+            if let Some(gap) = self.hidden_stall(goal)? {
+                return Err(gap.into());
             }
         } else if !self.impl_clauses_may_hold(c.container, parent, cause)? {
             if let Some(unmet) = unmet {
@@ -538,6 +545,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let Some(goal) = self.clause_goal(wc.types, clause, args, cause)? else { continue };
             if !self.ty.may_hold(goal, &mut self.reads)? {
                 return Ok(false);
+            }
+            if let Some(gap) = self.hidden_stall(goal)? {
+                return Err(gap.into());
             }
         }
         Ok(true)
