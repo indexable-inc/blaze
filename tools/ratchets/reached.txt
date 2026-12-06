@@ -81,7 +81,7 @@ crates/blaze-hash	0	crates/blaze-check,crates/blaze-own,crates/blaze-reclaim,cra
 crates/blaze-hashcons	0	crates/blaze-hash,crates/blaze-ids,crates/blaze-own
 crates/blaze-hex	0	crates/blaze-own
 crates/blaze-hlir	0	crates/blaze-blake3,crates/blaze-lir,crates/blaze-own
-crates/blaze-http	3	crates/blaze-base64,crates/blaze-core,crates/blaze-deflate,crates/blaze-h1,crates/blaze-hex,crates/blaze-own,crates/blaze-pqc,crates/blaze-sha256,crates/blaze-url
+crates/blaze-http	3	crates/blaze-base64,crates/blaze-core,crates/blaze-deflate,crates/blaze-h1,crates/blaze-hex,crates/blaze-own,crates/blaze-sha256,crates/blaze-url
 crates/blaze-id	0	crates/blaze-hash,crates/blaze-ids
 crates/blaze-ids	0	crates/blaze-blake3,crates/blaze-check,crates/blaze-data,crates/blaze-hash,crates/blaze-hex,crates/blaze-int,crates/blaze-meter,crates/blaze-own,crates/blaze-radix,crates/blaze-rng,crates/blaze-roots,crates/blaze-swiss
 crates/blaze-impls	0	crates/blaze-format,crates/blaze-id,crates/blaze-int,crates/blaze-surface
@@ -114,7 +114,7 @@ crates/blaze-paths	0	-
 crates/blaze-pbr	0	crates/blaze-math,crates/blaze-own
 crates/blaze-phf	0	-
 crates/blaze-pins	0	-
-crates/blaze-pqc	1	crates/blaze-blake3,crates/blaze-ed25519,crates/blaze-sha256
+crates/blaze-pqc	0	crates/blaze-blake3,crates/blaze-ed25519,crates/blaze-sha256
 crates/blaze-proc-macro	0	crates/blaze-apple-sdk,crates/blaze-base-tools,crates/blaze-build-script,crates/blaze-comptime,crates/blaze-core,crates/blaze-expand,crates/blaze-fact-shim,crates/blaze-fetch,crates/blaze-format,crates/blaze-hex,crates/blaze-http,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-mem,crates/blaze-own,crates/blaze-paths,crates/blaze-pins,crates/blaze-record,crates/blaze-roots,crates/blaze-sha256,crates/blaze-spawn,crates/blaze-std,crates/blaze-sys,crates/blaze-trace,crates/blaze-unit-graph
 crates/blaze-producers	0	crates/blaze-ids,crates/blaze-own,crates/blaze-toml
 crates/blaze-query	0	-
@@ -122,7 +122,7 @@ crates/blaze-queue	0	crates/blaze-check,crates/blaze-own,crates/blaze-spin
 crates/blaze-radix	0	-
 crates/blaze-reclaim	0	crates/blaze-check
 crates/blaze-record	0	crates/blaze-ids,crates/blaze-own
-crates/blaze-remote	1	crates/blaze-cas,crates/blaze-compute-quic,crates/blaze-core,crates/blaze-data,crates/blaze-ed25519,crates/blaze-format,crates/blaze-hex,crates/blaze-http,crates/blaze-ids,crates/blaze-json,crates/blaze-keyed,crates/blaze-machine,crates/blaze-own,crates/blaze-zstd
+crates/blaze-remote	0	crates/blaze-cas,crates/blaze-compute-quic,crates/blaze-core,crates/blaze-data,crates/blaze-ed25519,crates/blaze-format,crates/blaze-hex,crates/blaze-http,crates/blaze-ids,crates/blaze-json,crates/blaze-keyed,crates/blaze-machine,crates/blaze-own,crates/blaze-pqc,crates/blaze-sha256,crates/blaze-zstd
 crates/blaze-repl	0	crates/blaze-api,crates/blaze-blake3,crates/blaze-data,crates/blaze-hex,crates/blaze-json,crates/blaze-own
 crates/blaze-report	0	crates/blaze-data,crates/blaze-hex,crates/blaze-json,crates/blaze-lex,crates/blaze-own,crates/blaze-text,crates/blaze-toml,crates/blaze-unicode
 crates/blaze-rng	0	-
