@@ -2374,25 +2374,31 @@ fn emit_opt_x64_inner<'a>(
                         let v = at_u32(view.extra, at);
                         (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed(), ty_at(view.tys, to_idx(v)))
                     };
-                    let bytes = if is_vec64_ty(access_ty).is_some() {
-                        8u8
+                    let is_i128_mem = is_i128_ty(access_ty);
+                    let (bytes, allow_sib) = if is_vec64_ty(access_ty).is_some() {
+                        (8u8, false)
                     } else if let Some((_, _, vw)) = is_x64_vec_ty(access_ty, has_avx2, has_avx512) {
-                        match vw {
+                        let b = match vw {
                             VecW::W128 => 16u8,
                             VecW::W256 => 32u8,
                             VecW::W512 => 64u8,
-                        }
-                    } else if is_i128_ty(access_ty) {
-                        16u8
+                        };
+                        (b, false)
+                    } else if is_i128_mem {
+                        (16u8, false)
                     } else {
-                        mem_bytes_of(access_ty)
+                        let b = mem_bytes_of(access_ty)
                             .ok_or(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 mem type" })?
-                            .0
+                            .0;
+                        (b, true)
                     };
                     let pi = to_idx(ptr);
                     let pop = view.op(pi);
                     if pop == Op::SlotAddr {
-                        if let Some(total) = at_i32(&slot_at, to_idx(at_u32(view.data, pi))).checked_add(off) {
+                        if let Some(total) = at_i32(&slot_at, to_idx(at_u32(view.data, pi)))
+                            .checked_add(off)
+                            .filter(|&total| !is_i128_mem || total.checked_add(8).is_some())
+                        {
                             set_at(fusion, inst, X64Fusion::MemRspOff { off: total });
                             inc_u32(slot_folded, pi);
                             continue;
@@ -2401,7 +2407,7 @@ fn emit_opt_x64_inner<'a>(
                     if at_u32(use_count, pi) == 1 && at_u32(inst_block, pi) == b && !has_flag(inst_flags, pi, X64_SKIP_EMIT) {
                         if pop == Op::PtrAdd || (pop == Op::Add && ty_at(view.tys, pi).bits(64) == 64) {
                             if let X64Fusion::LeaAddScale { a: base, b: idx, scale_log2, imm_inst } = at_fusion(fusion, pi) {
-                                if off == 0 && (1u8 << scale_log2) == bytes {
+                                if allow_sib && off == 0 && (1u8 << scale_log2) == bytes {
                                     set_at(fusion, inst, X64Fusion::MemSib { base, idx, scale_log2, shift_imm: imm_inst });
                                     set_flag(inst_flags, pi, X64_SKIP_EMIT, true);
                                     continue;
@@ -2410,15 +2416,18 @@ fn emit_opt_x64_inner<'a>(
                                 let pat = to_idx(at_u32(view.data, pi));
                                 let (l, r) = (at_u32(view.extra, pat), at_u32(view.extra, pat + 1));
                                 if let Some(cv) = at_opt(const_u64, to_idx(r)).and_then(|v| i32::try_from(v.cast_signed()).ok()) {
-                                    if let Some(total) = cv.checked_add(off) {
+                                    if let Some(total) = cv
+                                        .checked_add(off)
+                                        .filter(|&total| !is_i128_mem || total.checked_add(8).is_some())
+                                    {
                                         set_at(fusion, inst, X64Fusion::MemBaseOff { base: l, off: total, imm_inst: r });
                                         set_flag(inst_flags, pi, X64_SKIP_EMIT, true);
                                         continue;
                                     }
-                                } else if off == 0 && pop == Op::PtrAdd {
+                                } else if allow_sib && off == 0 && pop == Op::PtrAdd {
                                     let ri = to_idx(r);
                                     let want_sc = u8_of(bytes.trailing_zeros());
-                                    if want_sc > 0
+                                    if (1..=3).contains(&want_sc)
                                         && at_u32(use_count, ri) == 1
                                         && at_u32(inst_block, ri) == b
                                         && view.op(ri) == Op::Shl
@@ -10654,6 +10663,72 @@ mod tests {
                     assert!(blaze_tier::record::seal(rec).is_ok(), "x86-64 {profile:?} record must seal");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn x64_opt_does_not_memsib_fuse_i128_or_vector_loads_and_stores() {
+        let alloc = test_alloc();
+
+        // 1. `i128` store & load via `ptr_add(base, shl(idx, 4))` (e.g. `core::array::try_from_fn`).
+        //    x86-64 SIB only supports scales 1/2/4/8 (`scale_log2 <= 3`) and `i128` load/store
+        //    does not emit `MemSib`, so `ptr_add` must stay materialized instead of `X64_SKIP_EMIT`.
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::SysV64,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I128)],
+            &[Param::of(Ty::I128)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let base = b.param(Ty::PTR);
+        let idx = b.param(Ty::I64);
+        let val = b.param(Ty::I128);
+        let four = b.iconst(Ty::I64, 4);
+        let off_s = b.binary(Op::Shl, Flags::NONE, idx, four);
+        let p_s = b.ptr_add(Flags::NONE, base, off_s);
+        b.store(Flags::NONE, val, p_s, 0, MemAttrs::aligned(4));
+        let off_l = b.binary(Op::Shl, Flags::NONE, idx, four);
+        let p_l = b.ptr_add(Flags::NONE, base, off_l);
+        let loaded = b.load(Ty::I128, Flags::NONE, p_l, 0, MemAttrs::aligned(4));
+        b.ret(&[loaded]);
+        let func = b.finish_verified().expect("i128 scaled ptr_add LIR verifies");
+        let em = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
+            .expect("x86-64 opt emit must handle i128 scaled ptr_add without skipping ptr_add");
+        assert!(blaze_tier::record::seal(em).is_ok());
+
+        // 2. `vec64` (`<2 x i32>`, scale 3) and `vec128` (`<4 x i32>`, scale 4) scaled `ptr_add`.
+        for (vty, shift_bits, align_log2) in [
+            (Ty::vector(Scalar::I32, 2).expect("v2i32"), 3u128, 3u8),
+            (Ty::vector(Scalar::I32, 4).expect("v4i32"), 4u128, 4u8),
+        ] {
+            let mut vb = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let vsig = vb.sig(
+                Conv::SysV64,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[],
+            );
+            vb.set_signature(vsig);
+            let ve = vb.create_block(BlockKind::Normal);
+            vb.begin(ve);
+            let src = vb.param(Ty::PTR);
+            let dst = vb.param(Ty::PTR);
+            let vi = vb.param(Ty::I64);
+            let sh = vb.iconst(Ty::I64, shift_bits);
+            let o1 = vb.binary(Op::Shl, Flags::NONE, vi, sh);
+            let ps = vb.ptr_add(Flags::NONE, src, o1);
+            let v = vb.load(vty, Flags::NONE, ps, 0, MemAttrs::aligned(align_log2));
+            let o2 = vb.binary(Op::Shl, Flags::NONE, vi, sh);
+            let pd = vb.ptr_add(Flags::NONE, dst, o2);
+            vb.store(Flags::NONE, v, pd, 0, MemAttrs::aligned(align_log2));
+            vb.ret(&[]);
+            let vfunc = vb.finish_verified().expect("vector scaled ptr_add LIR verifies");
+            let vem = emit_opt_x64(vfunc.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
+                .expect("x86-64 opt emit must handle vector scaled ptr_add without skipping ptr_add");
+            assert!(blaze_tier::record::seal(vem).is_ok());
         }
     }
 }
