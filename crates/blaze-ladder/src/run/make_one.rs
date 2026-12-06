@@ -236,16 +236,21 @@ fn blaze_stats_env_enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            // SAFETY: `"BLAZE_STATS"` is a static NUL-terminated C string; `getenv` returns null
-            // or a NUL-terminated C string pointer.
-            let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_STATS".as_ptr()) };
-            let enabled = if ptr.is_null() {
-                false
-            } else {
-                // SAFETY: `ptr` is non-null and NUL-terminated from `getenv`.
-                let bytes = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
-                !bytes.is_empty() && bytes != b"0"
+            #[cfg(unix)]
+            let enabled = {
+                // SAFETY: `"BLAZE_STATS"` is a static NUL-terminated C string; `getenv` returns null
+                // or a NUL-terminated C string pointer.
+                let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_STATS".as_ptr()) };
+                if ptr.is_null() {
+                    false
+                } else {
+                    // SAFETY: `ptr` is non-null and NUL-terminated from `getenv`.
+                    let bytes = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
+                    !bytes.is_empty() && bytes != b"0"
+                }
             };
+            #[cfg(windows)]
+            let enabled = std::env::var_os("BLAZE_STATS").is_some_and(|v| !v.is_empty() && v != "0");
             ENABLED.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
             enabled
         }

@@ -371,13 +371,20 @@ fn symbol(name: &str) -> Option<u64> {
         return Some(&raw const DSO_HANDLE as u64);
     }
     let name = CString::new(name).ok()?;
-    // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null; the
-    // handle `RTLD_DEFAULT` searches every image loaded, as a static link of the program
-    // against the system's libraries would bind it.
-    let at = unsafe {
-        blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, name.as_ptr())
-    };
-    (!at.is_null()).then_some(at as u64)
+    #[cfg(unix)]
+    {
+        // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null; the
+        // handle `RTLD_DEFAULT` searches every image loaded, as a static link of the program
+        // against the system's libraries would bind it.
+        let at = unsafe {
+            blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, name.as_ptr())
+        };
+        (!at.is_null()).then_some(at as u64)
+    }
+    #[cfg(windows)]
+    {
+        blaze_sys::windows::system::find_process_symbol(&name).map(|at| at as u64)
+    }
 }
 
 impl Records for Table<'_> {

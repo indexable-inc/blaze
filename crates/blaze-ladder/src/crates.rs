@@ -34,6 +34,10 @@ pub const TRIPLE: &str = "aarch64-apple-darwin";
 pub const TRIPLE: &str = "aarch64-unknown-linux-gnu";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const TRIPLE: &str = "x86_64-pc-windows-msvc";
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub const TRIPLE: &str = "aarch64-pc-windows-msvc";
 
 /// The profile's atoms, beside the target's: the ladder builds as `dev`.
 const PROFILE: &[(&str, Option<&str>)] = &[("debug_assertions", None)];

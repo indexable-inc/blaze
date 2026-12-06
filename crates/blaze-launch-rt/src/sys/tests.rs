@@ -180,6 +180,7 @@ fn a_decommit_takes_its_pages_out_of_the_footprint() {
 /// step after the fork, and holds no write view. The parent rewrites the code after the fork:
 /// a macOS child runs its snapshot (the run view is inherited as a copy), a Linux child the
 /// parent's new code (the memfd's pages are shared).
+#[cfg(unix)]
 #[test]
 fn a_forked_child_runs_its_code_and_holds_no_write_view() {
     use blaze_sys::posix::{io, proc, signal};

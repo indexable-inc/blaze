@@ -126,6 +126,7 @@ mod tests {
     /// it of private ones; these are public, and a missing one would fail only at the first
     /// panic). Prints "unwind symbols: __register_frame, __deregister_frame, _Unwind_Resume
     /// resolve".
+    #[cfg(unix)]
     #[test]
     fn the_unwind_symbols_resolve() {
         for name in [c"__register_frame", c"__deregister_frame", c"_Unwind_Resume"] {

@@ -8,6 +8,8 @@
 //! slot's thunk; "`words` equals the list's length"; "An `outside()` before the library is
 //! loaded: `RunModeError::NoNativeLibrary { symbol }`"; BNL1 is an old record, refused by tag.
 
+#![cfg(unix)]
+
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::Slot;
 use blaze_launch::wire::RecordId;

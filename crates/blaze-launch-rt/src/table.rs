@@ -13,7 +13,9 @@
 //! of its driver (`blaze_launch::launch`, "The driver's part").
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+#[cfg(unix)]
+use core::ffi::c_int;
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -137,7 +139,10 @@ impl Shared {
             queue: SegQueue::new_in(alloc),
             bell: AtomicU64::new(0),
             waiters,
+            #[cfg(unix)]
             pid: blaze_sys::posix::thread::getpid().cast_unsigned(),
+            #[cfg(windows)]
+            pid: blaze_sys::windows::threading::get_current_process_id(),
             native_inits_base: AtomicU64::new(0),
             native_inits_at: AtomicU64::new(0),
             native_inits_count: AtomicU32::new(0),
@@ -147,6 +152,7 @@ impl Shared {
 
     /// Publishes a lazily loaded native library's initializer list so the waking mutator thread
     /// runs it once before executing the newly bound foreign function.
+    #[cfg(unix)]
     pub(crate) fn publish_lazy_inits(&self, loaded: crate::native_lib::Loaded) {
         if loaded.inits == 0 {
             return;
@@ -211,7 +217,7 @@ impl Shared {
     pub(crate) fn ring(&self) {
         // Release: what was pushed before is seen by the control thread's acquire of the bell.
         self.bell.fetch_add(1, Ordering::Release);
-        blaze_core::wait::wake_shared(&self.bell);
+        stub_wait::wake_word(&self.bell);
     }
 
     /// The next event, when one is there: the queue first (a thread's birth before its need),
@@ -241,7 +247,7 @@ impl Shared {
             // daemon's, the word to stop), to a look every `IDLE_LOOK`. The kernel compares
             // the bell's low half with `rung` as it blocks.
             let deadline = Deadline::after(clock.now(), Self::IDLE_LOOK);
-            let waited = blaze_core::wait::wait_shared(
+            let waited = stub_wait::wait_word(
                 "the launcher's control thread: its next event (table::Shared::wait)",
                 &self.bell,
                 rung as u32,
@@ -262,7 +268,7 @@ impl Shared {
     /// Signals completion of an [`Event::Flush`] request from the control thread.
     pub(crate) fn mark_flushed(&self) {
         self.flush_done.fetch_add(1, Ordering::Release);
-        blaze_core::wait::wake_shared(&self.flush_done);
+        stub_wait::wake_word(&self.flush_done);
     }
 
     /// Asks the control thread to flush hot counters & call-count heat to the parent socket and
@@ -273,7 +279,7 @@ impl Shared {
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), timeout);
         while self.flush_done.load(Ordering::Acquire) == before {
-            if blaze_core::wait::wait_shared(
+            if stub_wait::wait_word(
                 "run mode: flush hot counters before exit (table::Shared::flush_and_wait)",
                 &self.flush_done,
                 before as u32,
@@ -424,39 +430,53 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
     false
 }
 
-/// Saves the calling thread's `errno` on entry to [`resolve`] and restores it on exit so lazy
-/// stub resolution (whose `getpid`, kernel wait, socket, or native-init syscalls may overwrite
-/// `errno`) is invisible to a caller checking `errno` after a failed FFI call.
+/// Saves the calling thread's `errno` (or Win32 last-error on Windows) on entry to [`resolve`]
+/// and restores it on exit so lazy stub resolution is invisible to a caller checking OS error
+/// state after a failed FFI call.
 ///
-/// Async-signal-safe and allocation-free: reads and writes only the thread-local `errno` slot.
+/// Async-signal-safe and allocation-free: reads and writes only the thread-local error slot.
 struct ErrnoGuard {
+    #[cfg(unix)]
     ptr: *mut c_int,
+    #[cfg(unix)]
     saved: c_int,
+    #[cfg(windows)]
+    saved: u32,
 }
 
 impl ErrnoGuard {
     #[inline]
     fn save() -> Self {
-        #[cfg(target_os = "macos")]
-        let ptr = blaze_sys::posix::signal::errno_ptr();
-        #[cfg(target_os = "linux")]
-        // SAFETY: `__errno_location()` returns a valid, aligned pointer to the calling thread's
-        // `errno` slot for the lifetime of the thread and is async-signal-safe.
-        let ptr = unsafe { blaze_sys::posix::signal::__errno_location() };
-        // SAFETY: `ptr` is the calling thread's live `errno` slot returned above.
-        let saved = unsafe { *ptr };
-        Self { ptr, saved }
+        #[cfg(unix)]
+        {
+            #[cfg(target_os = "macos")]
+            let ptr = blaze_sys::posix::signal::errno_ptr();
+            #[cfg(target_os = "linux")]
+            // SAFETY: `__errno_location()` returns a valid, aligned pointer to the calling thread's
+            // `errno` slot for the lifetime of the thread and is async-signal-safe.
+            let ptr = unsafe { blaze_sys::posix::signal::__errno_location() };
+            // SAFETY: `ptr` is the calling thread's live `errno` slot returned above.
+            let saved = unsafe { *ptr };
+            Self { ptr, saved }
+        }
+        #[cfg(windows)]
+        {
+            Self { saved: blaze_sys::windows::WinError::last().code() }
+        }
     }
 }
 
 impl Drop for ErrnoGuard {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: `self.ptr` is the calling thread's live `errno` slot captured in `save()`, and
         // `ErrnoGuard` is `!Send` on `resolve`'s stack so it always drops on the same thread.
         unsafe {
             *self.ptr = self.saved;
         }
+        #[cfg(windows)]
+        blaze_sys::windows::foundation::set_last_error(self.saved);
     }
 }
 
@@ -481,6 +501,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // never called; binding in the child is not built).
     // `getpid` is one system call (Linux) or a cold-table call already bound when `Shared::new`
     // read it (macOS; a fork keeps the table): no lock, no allocation.
+    #[cfg(unix)]
     if blaze_sys::posix::thread::getpid().cast_unsigned() != shared.pid {
         const WHY: &[u8] = b"blaze: a function was first called in a forked child of the program, \
             which has no control thread to ask the daemon for its code (the launcher does not \
@@ -517,6 +538,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
             // this stub, run its C initializers once here on the mutator thread before entering
             // the newly bound function (the control thread is free to serve any Rust word stubs
             // the initializers call).
+            #[cfg(unix)]
             if shared.native_inits_count.load(Ordering::Acquire) != 0 {
                 let inits = shared.native_inits_count.swap(0, Ordering::AcqRel);
                 if inits > 0 {
@@ -561,7 +583,7 @@ fn stop(slot: usize, why: &str) -> ! {
 
 /// The control thread's kernel wait failed: no stub could be answered any more, so the
 /// process stops, naming the wait (rule 18). The control thread is no signal handler.
-fn stop_control(why: &blaze_core::wait::WaitError) -> ! {
+fn stop_control(why: &stub_wait::WordWaitError) -> ! {
     use core::fmt::Write as _;
 
     let mut line = stub_wait::Line::new();

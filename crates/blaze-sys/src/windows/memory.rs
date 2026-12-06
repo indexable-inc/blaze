@@ -29,9 +29,15 @@ pub type UNMAP_VIEW_OF_FILE_FLAGS = u32;
 /// replaces windows_sys::Win32::System::Memory::MEM_EXTENDED_PARAMETER_TYPE
 pub type MEM_EXTENDED_PARAMETER_TYPE = i32;
 
+/// `FILE_MAP_WRITE` (memoryapi.h): a read-write view.
+/// replaces windows_sys::Win32::System::Memory::FILE_MAP_WRITE
+pub const FILE_MAP_WRITE: FILE_MAP = 2u32;
 /// `FILE_MAP_READ` (memoryapi.h): a read-only view.
 /// replaces windows_sys::Win32::System::Memory::FILE_MAP_READ
 pub const FILE_MAP_READ: FILE_MAP = 4u32;
+/// `FILE_MAP_EXECUTE` (memoryapi.h): an executable view.
+/// replaces windows_sys::Win32::System::Memory::FILE_MAP_EXECUTE
+pub const FILE_MAP_EXECUTE: FILE_MAP = 32u32;
 
 /// `MEM_COMMIT` (winnt.h): back reserved pages with commit charge; they read as zero.
 /// replaces windows_sys::Win32::System::Memory::MEM_COMMIT
@@ -530,4 +536,36 @@ pub fn map_view_read_only(
 pub unsafe fn unmap_view(base: NonNull<c_void>) -> Result<(), WinError> {
     // SAFETY: the caller's contract above.
     unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base.as_ptr() }) }.ok()
+}
+
+/// `CreateFileMappingW`: creates an anonymous pagefile-backed section of `bytes` with maximum
+/// protection `protect` (`SEC_COMMIT`). Used for dual-view W^X code mappings.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn create_pagefile_mapping(bytes: usize, protect: Protect) -> Result<Handle, WinError> {
+    let size = bytes as u64;
+    let hi = (size >> 32) as u32;
+    let lo = size as u32;
+    // SAFETY: `Handle::INVALID` creates an unnamed pagefile-backed section of `bytes` length.
+    let mapping = unsafe {
+        CreateFileMappingW(Handle::INVALID, core::ptr::null(), protect.bits() | SEC_COMMIT, hi, lo, core::ptr::null())
+    };
+    if mapping.is_null() { Err(WinError::last()) } else { Ok(mapping) }
+}
+
+/// `MapViewOfFile`: maps a view of `mapping` starting at `offset` with `access` flags.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn map_view_with_access(
+    mapping: Handle,
+    access: FILE_MAP,
+    offset: u64,
+    bytes: usize,
+) -> Result<NonNull<c_void>, WinError> {
+    // SAFETY: `MapViewOfFile` creates a fresh view at an OS-chosen address; invalid handles or
+    // misaligned offsets return null with `GetLastError` set.
+    let view = unsafe {
+        MapViewOfFile(mapping, access, (offset >> 32) as u32, offset as u32, bytes)
+    };
+    NonNull::new(view.Value).ok_or_else(WinError::last)
 }

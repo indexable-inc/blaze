@@ -48,10 +48,7 @@ blaze-core.workspace = true
 blaze-comptime-sys = { workspace = true, features = ["child"] }
 # Home runs/records paths (`blaze_paths::home`).
 blaze-paths.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-# `zygote`: a test's process group killed through the one wrapper (`kill_group`, D177); already
-# below blaze-core, so no new crate is built.
+# OS memory/process/thread/signal primitives (macOS, Linux, Windows).
 blaze-sys.workspace = true
 
 [dev-dependencies]

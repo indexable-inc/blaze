@@ -225,13 +225,23 @@ pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
     let said = stops.said.get(stub as usize).map_or("a stub this run did not make", |s| &**s);
     let parts: [&[u8]; 3] = [b"blaze run: the program called a function that is not built yet, on a thread it started: ", said.as_bytes(), b"\n"];
     for part in parts {
+        #[cfg(unix)]
         // SAFETY: a write of live bytes to descriptor 2; the process ends below whether or
         // not its last words could be written.
         let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, part);
+        #[cfg(windows)]
+        if let Ok(Some(stderr)) =
+            blaze_sys::windows::console::std_handle(blaze_sys::windows::console::StdStream::Error)
+        {
+            let _ = blaze_sys::windows::fs::write_file_sync(stderr, part);
+        }
     }
+    #[cfg(unix)]
     // SAFETY: the process's end, as a signal handler would end it: other threads may hold
     // any lock, so nothing is flushed or unwound.
-    blaze_sys::posix::signal::exit_now(OTHER_THREAD_STATUS)
+    blaze_sys::posix::signal::exit_now(OTHER_THREAD_STATUS);
+    #[cfg(windows)]
+    blaze_sys::windows::threading::exit_process(OTHER_THREAD_STATUS.cast_unsigned());
 }
 
 fn thread_token() -> usize {

@@ -16,6 +16,8 @@ on:
       - 'crates/blaze-scope/**'
       - 'crates/blaze-sim/**'
       - 'crates/blaze-export/**'
+      - 'crates/blaze-launch-rt/**'
+      - 'crates/blaze-ladder/**'
       - 'crates/blaze-launcher/**'
       - 'crates/blaze-cli/src/launcher_stub.rs'
       - 'crates/blaze-cli/src/graph.rs'
@@ -132,12 +134,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-check
-      - name: Compile-check Windows OS, paths, world, core, export, and launcher crates
+      - name: Compile-check Windows OS, paths, world, core, export, launch-rt, ladder, and launcher crates
         shell: pwsh
         timeout-minutes: 15
         run: |
-          cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std
-          cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export --lib
+          cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder
+          cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export -p blaze-launch-rt --lib
 
   build-experimental-release:
     name: build experimental Windows archive (x86_64-pc-windows-msvc)

@@ -297,7 +297,7 @@ pub unsafe extern "C" fn resolver() {
 /// Reached only by a jump from a stub ([`stub`], through [`stub_head`]), never called from Rust: it
 /// does not follow the C convention on entry (its arguments are r11 and a word on the stack)
 /// or on exit (it leaves by a jump through the slot's word).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", unix))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(
@@ -347,6 +347,55 @@ pub unsafe extern "C" fn resolver() {
         // The context goes; the caller's return address is on top again.
         "add rsp, 8",
         // The call again, as every call is made: jump through the word.
+        "jmp qword ptr [r11]",
+        resolve = sym crate::table::resolve,
+    )
+}
+
+/// Windows x64 ABI variant of [`resolver`]: passes `(stub, context)` in `(rcx, rdx)` with
+/// 32 bytes of Win64 shadow space and preserves volatile `xmm0..xmm5` plus GP argument regs.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn resolver() {
+    core::arch::naked_asm!(
+        // Stack is 16-aligned on entry (call pushed 8, stub_head pushed 8). Eight pushes (64B)
+        // + 128B (32B shadow space + 96B for xmm0..xmm5) keeps 16-byte alignment before `call`.
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push rcx",
+        "push r8",
+        "push r9",
+        "push rax",
+        "push r10",
+        "sub rsp, 128",
+        "movups xmmword ptr [rsp + 32], xmm0",
+        "movups xmmword ptr [rsp + 48], xmm1",
+        "movups xmmword ptr [rsp + 64], xmm2",
+        "movups xmmword ptr [rsp + 80], xmm3",
+        "movups xmmword ptr [rsp + 96], xmm4",
+        "movups xmmword ptr [rsp + 112], xmm5",
+        "mov rcx, r11",
+        // The context: above the 128 bytes and the eight pushes.
+        "mov rdx, qword ptr [rsp + 192]",
+        "call {resolve}",
+        "mov r11, rax",
+        "movups xmm5, xmmword ptr [rsp + 112]",
+        "movups xmm4, xmmword ptr [rsp + 96]",
+        "movups xmm3, xmmword ptr [rsp + 80]",
+        "movups xmm2, xmmword ptr [rsp + 64]",
+        "movups xmm1, xmmword ptr [rsp + 48]",
+        "movups xmm0, xmmword ptr [rsp + 32]",
+        "add rsp, 128",
+        "pop r10",
+        "pop rax",
+        "pop r9",
+        "pop r8",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "add rsp, 8",
         "jmp qword ptr [r11]",
         resolve = sym crate::table::resolve,
     )

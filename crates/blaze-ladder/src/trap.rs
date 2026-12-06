@@ -573,12 +573,15 @@ struct Regs {
 
 /// The action SIGTRAP had before this module's: written once, before the handler is installed,
 /// and read only by the handler after.
+#[cfg(unix)]
 struct Previous(UnsafeCell<core::mem::MaybeUninit<blaze_sys::posix::signal::sigaction>>);
 
 // SAFETY: written by the one thread that wins `INSTALLED` before the handler that reads it can
 // run (the handler is installed after the write); never written again.
+#[cfg(unix)]
 unsafe impl Sync for Previous {}
 
+#[cfg(unix)]
 static PREVIOUS: Previous = Previous(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 
 /// 0: no handler; 1: one thread is installing it; 2: installed.

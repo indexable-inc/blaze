@@ -9,14 +9,18 @@
 //! crate implements.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io::{Read, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use blaze_launch::wire::{self, Ask, List, ProgramId, RecordId, Tell};
+#[cfg(unix)]
+use blaze_launch::wire::{Ask, ProgramId, Tell};
+use blaze_launch::wire::{self, List, RecordId};
 use blaze_launch::{CodeId, Frame, FrameKind, Slot, Target, Thread, Tier, Txn};
 
 use crate::sys::{self, Code};
@@ -420,6 +424,7 @@ fn an_edit_that_cannot_be_filled_changes_nothing_a_caller_can_reach() {
 }
 
 /// The next message the launcher wrote: its frame's item.
+#[cfg(unix)]
 fn next_frame(from: &mut UnixStream) -> Vec<u8> {
     let mut len = [0; 4];
     from.read_exact(&mut len).expect("a frame's length from the launcher");
@@ -429,12 +434,14 @@ fn next_frame(from: &mut UnixStream) -> Vec<u8> {
 }
 
 /// Writes one message of the daemon's.
+#[cfg(unix)]
 fn tell(to: &mut UnixStream, id: u64, tell: &Tell<'_>) {
     let mut frame = Vec::new();
     tell.encode(id, &mut frame).expect("a message that fits a frame");
     to.write_all(&frame).expect("written to the launcher");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stub_asks_the_daemon_and_its_caller_resumes_in_the_code_it_sent() {
     let (ours, mut daemon) = UnixStream::pair().expect("a socket pair");
@@ -529,6 +536,7 @@ fn a_stub_asks_the_daemon_and_its_caller_resumes_in_the_code_it_sent() {
 /// main thread is given the entry's thunk and the initializer's address. The image is made
 /// as the daemon makes it, against the addresses of no process; the function runs and the
 /// static holds its value where this process has them.
+#[cfg(unix)]
 #[test]
 fn a_launcher_starts_from_an_image_of_placed_code() {
     use blaze_launch::image::{Bases, Input, lay};
@@ -628,6 +636,7 @@ fn a_launcher_starts_from_an_image_of_placed_code() {
 
 /// An image made for another mapping than this launcher's is refused by name, and the thread
 /// that waits to run the program is told why: nothing of it is used.
+#[cfg(unix)]
 #[test]
 fn an_image_of_another_geometry_is_refused() {
     use blaze_launch::image::{Bases, Input, lay};

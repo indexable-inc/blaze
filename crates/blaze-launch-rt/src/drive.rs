@@ -445,6 +445,18 @@ impl Driver {
     /// and page size; the table's and the area's offsets in the mapping are this driver's;
     /// every range is the core's. A failure leaves the process with no program to run, and
     /// says why (rule `no-fallback`): the daemon made the image for this launcher.
+    #[cfg(target_os = "windows")]
+    pub fn image(&mut self, image: Image, _records: &mut dyn Records) -> Result<(usize, Vec<usize>), Error> {
+        Err(Error::Image {
+            why: format!(
+                "made for {:?} on {:?} in pages of {}, and pre-placed launcher images are not yet \
+                 supported on Windows (`blaze_launch::wire::Os` covers Linux/macOS; track #1389)",
+                image.arch, image.os, image.page
+            ),
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
     pub fn image(&mut self, mut image: Image, records: &mut dyn Records) -> Result<(usize, Vec<usize>), Error> {
         let refuse = |why: String| Error::Image { why };
         let page = sys::page()?;
