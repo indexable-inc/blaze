@@ -11923,7 +11923,7 @@ mod tests {
                 struct PubOutputs<'a, T> {
                     slots: &'a [bstd::sync::PublishOnce<T>],
                 }
-                impl<T: Sync> DagOutputs<T> for PubOutputs<'_, T> {
+                impl<T: Send + Sync> DagOutputs<T> for PubOutputs<'_, T> {
                     fn get(&self, task_idx: usize) -> Option<&T> {
                         self.slots.get(task_idx).and_then(bstd::sync::PublishOnce::get)
                     }
@@ -12279,7 +12279,7 @@ mod tests {
                 struct PubOutputs<'a, T> {
                     slots: &'a [bstd::sync::PublishOnce<T>],
                 }
-                impl<T: Sync> DagOutputs<T> for PubOutputs<'_, T> {
+                impl<T: Send + Sync> DagOutputs<T> for PubOutputs<'_, T> {
                     fn get(&self, task_idx: usize) -> Option<&T> {
                         self.slots.get(task_idx).and_then(bstd::sync::PublishOnce::get)
                     }
