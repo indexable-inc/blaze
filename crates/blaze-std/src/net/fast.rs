@@ -17,11 +17,11 @@
 #![forbid(unsafe_code)]
 
 use blaze_sys::linux_net_abi::{
-    AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_ZCRX_AREA_DMABUF,
+    AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_ZCRX_AREA_DMABUF, MLX5_BF_ALIGNMENT,
     MLX5_BF_MAX_INLINE_BYTES, OP_RECVMSG, OP_RECVMSG_MULTISHOT, OP_SEND_ZC, RdmaDeviceCap,
-    RdmaDeviceKind, SOL_UDP, SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_RING_NEED_WAKEUP,
-    XDP_UMEM_TX_METADATA_LEN, XDP_UMEM_UNALIGNED_CHUNK_FLAG, XdpDesc, XdpUmemReg, ZcrxAreaReg,
-    ZcrxIfqReg, ZcrxOffsets,
+    RdmaDeviceKind, SOL_UDP, SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_COPY, XDP_RING_NEED_WAKEUP,
+    XDP_UMEM_TX_METADATA_LEN, XDP_UMEM_UNALIGNED_CHUNK_FLAG, XDP_ZEROCOPY, XdpDesc, XdpUmemReg,
+    ZcrxAreaReg, ZcrxIfqReg, ZcrxOffsets,
 };
 use blaze_text::{Put, Show, Writes};
 
@@ -57,6 +57,34 @@ pub const SETUP_SUBMIT_ALL: u32 = 1 << 7;
 pub const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 /// `IORING_SETUP_DEFER_TASKRUN` bit (`1 << 13`).
 pub const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+
+/// Measured `io_uring` zero-copy payload crossover threshold (VLDB '26 / HotOS '25):
+/// below 1 KiB, plain `io_uring` + multishot recv + `DEFER_TASKRUN + NAPI` beats `SQPOLL`,
+/// eliminates the 14–21% cross-chiplet IRQ migration tax, and avoids `SEND_ZC` / `zcrx`
+/// notification and buffer-management overhead.
+pub const IOURING_ZC_CROSSOVER_BYTES: usize = 1024;
+
+/// Measured `io_uring` `zcrx` single-shot crossover threshold (VLDB '26 / ASPLOS '26):
+/// at and above 13 KiB, `SEND_ZC` + registered buffers + `zcrx` single-shot achieves ~3.5× fewer
+/// cycles/byte and sustains 400 Gbps on 16 cores.
+pub const IOURING_ZCRX_SINGLESHOT_MIN_BYTES: usize = 13 * 1024;
+
+/// Default `IORING_REGISTER_NAPI` busy-poll budget (microseconds) paired with `DEFER_TASKRUN`
+/// to keep completion processing on the submitting core without cross-chiplet IRQ bounces.
+pub const IOURING_DEFAULT_NAPI_BUSY_POLL_US: u32 = 50;
+
+/// ConnectX `mlx5` BlueFlame all-MMIO inline payload threshold (bytes).
+///
+/// Payloads `<= 256` bytes (e.g. 32-byte BLAKE3 CAS digest lookups + headers) write straight
+/// into the 64-byte write-combining BlueFlame MMIO register with zero PCIe DMA read (~800 ns saved).
+pub const BLUEFLAME_INLINE_MAX_BYTES: u16 = MLX5_BF_MAX_INLINE_BYTES as u16;
+
+/// Thread count above which shared `mlx5` UAR/doorbell spinlocks hit the SMART (ASPLOS '24)
+/// 74% contention cliff; [`DoorbellAffinity::PerThread`] is mandatory beyond 32 threads.
+pub const SMART_SHARED_DOORBELL_CLIFF_THREADS: u16 = 32;
+
+/// Default SMART bounded in-flight WQE depth per Queue Pair to keep RNIC WQE caches resident.
+pub const SMART_DEFAULT_MAX_INFLIGHT_WQES: u16 = 64;
 
 /// Start of IANA dynamic / ephemeral UDP port range used for ECMP & RSS steering.
 pub const EPHEMERAL_PORT_MIN: u16 = 49_152;
@@ -112,6 +140,18 @@ pub enum FastNetError {
     InvalidRssTargetQueue { target_rx_queue: u16, num_rx_queues: u16 },
     /// Bounded O(1) Toeplitz RSS port search did not find a matching ephemeral port.
     RssSolveExhausted,
+    /// `AF_XDP` zero-copy requested without verified NIC hardware flow steering (ASPLOS '26, Rule 3).
+    AfXdpFlowSteeringUnavailable { ifindex: u32 },
+    /// `AF_XDP` SKB copy mode (`XDP_COPY` or missing `XDP_ZEROCOPY`) refused loudly (Rule 3).
+    AfXdpCopyModeRefused,
+    /// Invalid SMART `mlx5` policy parameters (zero threads, zero depth, or inline > 256 B).
+    InvalidSmartPolicy { worker_threads: u16, max_inflight_wqes: u16 },
+    /// Shared `mlx5` UAR doorbell refused above 32 threads (SMART ASPLOS '24 74% spinlock cliff).
+    SharedDoorbellCliff { worker_threads: u16, max_shared_threads: u16 },
+    /// Worker thread index out of range for the configured SMART doorbell table.
+    InvalidWorkerThread { thread_id: u16, worker_threads: u16 },
+    /// Staging additional WQEs would exceed the bounded SMART `max_inflight_wqes` depth.
+    InflightWqeLimitExceeded { requested: u32, max_inflight: u16 },
 }
 
 impl Show for FastNetError {
@@ -196,6 +236,40 @@ impl Show for FastNetError {
             Self::RssSolveExhausted => {
                 out.str("RssSolveExhausted");
             }
+            Self::AfXdpFlowSteeringUnavailable { ifindex } => {
+                out.str("AfXdpFlowSteeringUnavailable(ifindex=").int(*ifindex).byte(b')');
+            }
+            Self::AfXdpCopyModeRefused => {
+                out.str("AfXdpCopyModeRefused");
+            }
+            Self::InvalidSmartPolicy { worker_threads, max_inflight_wqes } => {
+                out.str("InvalidSmartPolicy(threads=")
+                    .int(*worker_threads)
+                    .str(", max_inflight=")
+                    .int(*max_inflight_wqes)
+                    .byte(b')');
+            }
+            Self::SharedDoorbellCliff { worker_threads, max_shared_threads } => {
+                out.str("SharedDoorbellCliff(threads=")
+                    .int(*worker_threads)
+                    .str(" > ")
+                    .int(*max_shared_threads)
+                    .byte(b')');
+            }
+            Self::InvalidWorkerThread { thread_id, worker_threads } => {
+                out.str("InvalidWorkerThread(tid=")
+                    .int(*thread_id)
+                    .str(" >= ")
+                    .int(*worker_threads)
+                    .byte(b')');
+            }
+            Self::InflightWqeLimitExceeded { requested, max_inflight } => {
+                out.str("InflightWqeLimitExceeded(req=")
+                    .int(*requested)
+                    .str(" > ")
+                    .int(*max_inflight)
+                    .byte(b')');
+            }
         }
     }
 }
@@ -263,6 +337,104 @@ impl Show for FastDatapathTier {
     }
 }
 
+/// Hardware NIC flow-steering probe inputs inspected by [`HwFlowSteeringProof::verify`].
+///
+/// Per ASPLOS '26, public-cloud vNICs lacking hardware flow steering silently degrade `AF_XDP`
+/// into SKB copy mode, incurring kernel-copy overhead while losing `io_uring` batching.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub struct HwFlowSteeringProbe {
+    /// Kernel interface index (`if_nametoindex`, must be `>= 1`).
+    pub ifindex: u32,
+    /// Number of dedicated hardware RX queues on the NIC (must be `>= 1`).
+    pub rx_queue_count: u16,
+    /// `true` when the NIC supports hardware n-tuple / Flow Director rules (`ETHTOOL_SRXCLSRLINS`).
+    pub ntuple_rules_supported: bool,
+    /// `true` when the NIC exposes a writable RSS indirection table (`ETHTOOL_SRXFHINDIR`) so
+    /// queue-pinned `AF_XDP` UMEM rings isolate steered flows without copying host traffic.
+    pub rss_indir_writable: bool,
+    /// `true` when the driver supports native `XDP_ZEROCOPY` DMA (never SKB `XDP_COPY`).
+    pub native_xdp_zerocopy: bool,
+    /// `true` when the interface is a virtualized public-cloud vNIC lacking HW flow steering.
+    pub is_cloud_vnic_without_hw_steering: bool,
+}
+
+/// Verified hardware flow-steering proof required to admit [`FastDatapathTier::AfXdpZeroCopy`]
+/// and construct a zero-copy [`AfXdpRingState`] (ASPLOS '26, Rule 3, Rule 74).
+///
+/// Fields are private so a proof can only be forged through [`HwFlowSteeringProof::verify`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub struct HwFlowSteeringProof {
+    ifindex: u32,
+    rx_queue_count: u16,
+    ntuple_rules_supported: bool,
+    rss_indir_writable: bool,
+}
+
+impl HwFlowSteeringProof {
+    /// Verifies that the probed interface supports true NIC hardware flow steering and native
+    /// `XDP_ZEROCOPY` DMA; refuses public-cloud vNICs or copy-mode-only drivers loudly (Rule 3).
+    pub const fn verify(probe: HwFlowSteeringProbe) -> Result<Self, FastNetError> {
+        if probe.ifindex == 0
+            || probe.rx_queue_count == 0
+            || probe.is_cloud_vnic_without_hw_steering
+            || !probe.native_xdp_zerocopy
+            || !(probe.ntuple_rules_supported || probe.rss_indir_writable)
+        {
+            return Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: probe.ifindex });
+        }
+        Ok(Self {
+            ifindex: probe.ifindex,
+            rx_queue_count: probe.rx_queue_count,
+            ntuple_rules_supported: probe.ntuple_rules_supported,
+            rss_indir_writable: probe.rss_indir_writable,
+        })
+    }
+
+    /// Verified interface index.
+    #[inline]
+    #[must_use]
+    pub const fn ifindex(&self) -> u32 {
+        self.ifindex
+    }
+
+    /// Verified number of hardware RX queues.
+    #[inline]
+    #[must_use]
+    pub const fn rx_queue_count(&self) -> u16 {
+        self.rx_queue_count
+    }
+
+    /// Whether hardware n-tuple / Flow Director rules are verified supported.
+    #[inline]
+    #[must_use]
+    pub const fn ntuple_rules_supported(&self) -> bool {
+        self.ntuple_rules_supported
+    }
+
+    /// Whether writable RSS indirection tables are verified supported.
+    #[inline]
+    #[must_use]
+    pub const fn rss_indir_writable(&self) -> bool {
+        self.rss_indir_writable
+    }
+}
+
+impl Show for HwFlowSteeringProof {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("HwFlowSteeringProof(ifindex=")
+            .int(self.ifindex)
+            .str(", rxq=")
+            .int(self.rx_queue_count)
+            .str(", ntuple=")
+            .str(if self.ntuple_rules_supported { "true" } else { "false" })
+            .str(", rss_indir=")
+            .str(if self.rss_indir_writable { "true" } else { "false" })
+            .byte(b')');
+    }
+}
+
 /// Raw probe inputs fed into the pure sans-IO ladder selector [`FastDatapathCap::from_probe_inputs`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -271,6 +443,12 @@ pub struct ProbeInputs {
     pub rdma_device: Option<RdmaDeviceCap>,
     /// Whether `socket(AF_XDP, SOCK_RAW, 0)` succeeded.
     pub af_xdp_supported: bool,
+    /// Whether NIC hardware flow steering + native `XDP_ZEROCOPY` DMA was verified (ASPLOS '26).
+    ///
+    /// When `false` (e.g. public-cloud vNICs without HW flow steering), [`FastDatapathCap`]
+    /// refuses silent `AF_XDP` copy-mode fallback and routes cleanly to `IoUringZeroCopy` or
+    /// RDMA (`BareMetalMlx5Dv` / `AwsEfaSrd` / `AzureMlx5Sriov`).
+    pub af_xdp_hw_flow_steering: bool,
     /// Whether `io_uring_setup` succeeded.
     pub io_uring_present: bool,
     /// Whether `IORING_OP_SEND_ZC` (`47`) is supported.
@@ -292,6 +470,7 @@ impl ProbeInputs {
     pub const NONE: Self = Self {
         rdma_device: None,
         af_xdp_supported: false,
+        af_xdp_hw_flow_steering: false,
         io_uring_present: false,
         io_uring_send_zc: false,
         io_uring_recv_zc: false,
@@ -314,6 +493,8 @@ pub struct FastDatapathCap {
     pub uverbs_present: bool,
     /// Whether `AF_XDP` sockets are supported by the kernel.
     pub af_xdp: bool,
+    /// Whether NIC hardware flow steering + native `XDP_ZEROCOPY` DMA was verified (ASPLOS '26).
+    pub af_xdp_hw_flow_steering: bool,
     /// Whether `io_uring` is available.
     pub io_uring: bool,
     /// Whether `IORING_OP_SEND_ZC` (`47`) is supported.
@@ -336,8 +517,9 @@ pub struct FastDatapathCap {
 
 impl FastDatapathCap {
     /// Pure sans-IO silicon-floor ladder evaluation:
-    /// `BareMetalMlx5Dv` → `AwsEfaSrd` → `AzureMlx5Sriov` → `AfXdpZeroCopy` →
-    /// `IoUringZeroCopy { send_zc, udp_gso, udp_gro, sq_poll, zc_rx }` → `PosixUdp`.
+    /// `BareMetalMlx5Dv` → `AwsEfaSrd` → `AzureMlx5Sriov` → `AfXdpZeroCopy` (strictly gated on
+    /// verified HW flow steering) → `IoUringZeroCopy { send_zc, udp_gso, udp_gro, sq_poll, zc_rx }`
+    /// → `PosixUdp`.
     #[inline]
     #[must_use]
     pub const fn from_probe_inputs(inputs: ProbeInputs) -> Self {
@@ -361,6 +543,7 @@ impl FastDatapathCap {
             rdma_kind,
             uverbs_present,
             af_xdp: inputs.af_xdp_supported,
+            af_xdp_hw_flow_steering: inputs.af_xdp_hw_flow_steering,
             io_uring: inputs.io_uring_present,
             send_zc: inputs.io_uring_send_zc,
             udp_gso: inputs.udp_gso,
@@ -374,7 +557,9 @@ impl FastDatapathCap {
     }
 
     const fn select_non_rdma_tier(inputs: &ProbeInputs) -> FastDatapathTier {
-        if inputs.af_xdp_supported {
+        // ASPLOS '26: admit `AfXdpZeroCopy` ONLY with verified hardware flow steering; refuse
+        // silent copy-mode fallback on public-cloud vNICs and route cleanly to `IoUringZeroCopy`.
+        if inputs.af_xdp_supported && inputs.af_xdp_hw_flow_steering {
             return FastDatapathTier::AfXdpZeroCopy;
         }
         if inputs.io_uring_present
@@ -394,6 +579,38 @@ impl FastDatapathCap {
             };
         }
         FastDatapathTier::PosixUdp
+    }
+
+    /// Attaches a verified [`HwFlowSteeringProof`] to this capability report, promoting a
+    /// non-RDMA host with kernel `AF_XDP` support into [`FastDatapathTier::AfXdpZeroCopy`] while
+    /// preserving any higher RDMA tier (`BareMetalMlx5Dv` / `AwsEfaSrd` / `AzureMlx5Sriov`).
+    #[inline]
+    pub const fn with_verified_af_xdp_steering(
+        mut self,
+        proof: HwFlowSteeringProof,
+    ) -> Result<Self, FastNetError> {
+        if !self.af_xdp {
+            return Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: proof.ifindex() });
+        }
+        self.af_xdp_hw_flow_steering = true;
+        if self.tier_rank() < 2 {
+            self.tier = FastDatapathTier::AfXdpZeroCopy;
+        }
+        Ok(self)
+    }
+
+    /// Verifies that `AF_XDP` zero-copy with hardware flow steering is genuinely available on this
+    /// host; fails loudly if kernel support or the [`HwFlowSteeringProof`] is missing (Rule 3).
+    #[inline]
+    pub const fn require_af_xdp_zerocopy(
+        &self,
+        proof: Option<HwFlowSteeringProof>,
+    ) -> Result<HwFlowSteeringProof, FastNetError> {
+        match proof {
+            Some(p) if self.af_xdp && self.af_xdp_hw_flow_steering => Ok(p),
+            Some(p) => Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: p.ifindex() }),
+            None => Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: 0 }),
+        }
     }
 
     /// Returns `true` when the probed floor provides true kernel-bypass DMA (`mlx5_dv`,
@@ -461,7 +678,7 @@ impl FastDatapathCap {
             rdma_inline_max: self.inline_max_bytes,
             rdma_max_sge: self.max_sge,
             gpudirect_rdma: matches!(self.tier, FastDatapathTier::BareMetalMlx5Dv),
-            af_xdp_zerocopy: self.af_xdp,
+            af_xdp_zerocopy: self.af_xdp && self.af_xdp_hw_flow_steering,
             io_uring_send_zc: self.send_zc,
             io_uring_pbuf_ring: self.io_uring && self.recvmsg_multishot,
             windows_rio: false,
@@ -479,6 +696,8 @@ impl Show for FastDatapathCap {
             .str(if self.uverbs_present { "true" } else { "false" })
             .str(", af_xdp=")
             .str(if self.af_xdp { "true" } else { "false" })
+            .str(", af_xdp_hw_steering=")
+            .str(if self.af_xdp_hw_flow_steering { "true" } else { "false" })
             .str(", io_uring=")
             .str(if self.io_uring { "true" } else { "false" })
             .byte(b')');
@@ -559,6 +778,10 @@ fn probe_fast_datapath_linux() -> FastDatapathCap {
     FastDatapathCap::from_probe_inputs(ProbeInputs {
         rdma_device,
         af_xdp_supported,
+        // Per ASPLOS '26, hardware flow steering is per-NIC and must be explicitly verified
+        // via `HwFlowSteeringProof::verify` + `FastDatapathCap::with_verified_af_xdp_steering`
+        // so public-cloud vNICs never silently fall into SKB copy mode.
+        af_xdp_hw_flow_steering: false,
         io_uring_present,
         io_uring_send_zc,
         io_uring_recv_zc,
@@ -872,6 +1095,29 @@ impl<const RING_CAP: usize> AfXdpRingState<RING_CAP> {
         bind_flags: u16,
     ) -> Result<Self, FastNetError> {
         Self::try_new_at_cursor(umem, ifindex, queue_id, bind_flags, 0)
+    }
+
+    /// Creates a verified zero-copy `AF_XDP` 4-ring state machine gated on an
+    /// [`HwFlowSteeringProof`] (ASPLOS '26, Rule 3):
+    /// - Refuses `XDP_COPY` or missing `XDP_ZEROCOPY` with [`FastNetError::AfXdpCopyModeRefused`].
+    /// - Refuses `queue_id >= proof.rx_queue_count()`.
+    pub const fn try_new_verified(
+        umem: UmemSlabSpec,
+        proof: HwFlowSteeringProof,
+        queue_id: u32,
+        bind_flags: u16,
+    ) -> Result<Self, FastNetError> {
+        if (bind_flags & XDP_COPY) != 0 || (bind_flags & XDP_ZEROCOPY) == 0 {
+            return Err(FastNetError::AfXdpCopyModeRefused);
+        }
+        let max_q = proof.rx_queue_count();
+        if queue_id >= (max_q as u32) {
+            return Err(FastNetError::InvalidRssTargetQueue {
+                target_rx_queue: queue_id as u16,
+                num_rx_queues: max_q,
+            });
+        }
+        Self::try_new(umem, proof.ifindex(), queue_id, bind_flags)
     }
 
     /// Creates an empty `AF_XDP` 4-ring state machine with all four SPSC ring cursors initialized
@@ -1310,6 +1556,232 @@ impl IoUringUdpConfig {
     ) -> Result<UdpGsoBatch, FastNetError> {
         UdpGsoBatch::plan(total_payload_bytes, self.udp_gso_segment_bytes)
     }
+
+    /// Routes a payload of `payload_bytes` through the measured VLDB '26 / ASPLOS '26 / HotOS '25
+    /// [`IoUringPathPolicy`] 1 KiB and 13 KiB crossovers using this configuration's offloads.
+    #[inline]
+    #[must_use]
+    pub const fn route_payload(&self, payload_bytes: usize) -> IoUringPathPolicy {
+        IoUringPathPolicy::select_for_offloads(
+            payload_bytes,
+            self.send_zc,
+            self.zc_rx.is_some(),
+            self.recvmsg_multishot,
+        )
+    }
+}
+
+/// Measured payload-size regime for [`IoUringPathPolicy`] (VLDB '26 + ASPLOS '26 + HotOS '25).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub enum IoUringPayloadTier {
+    /// `< 1 KiB`: plain `io_uring` + multishot recv + `DEFER_TASKRUN + NAPI` (beats `SQPOLL`,
+    /// eliminates 14–21% cross-chiplet IRQ tax, avoids `SEND_ZC` / `zcrx` buffer overhead).
+    SmallCopyDeferNapi,
+    /// `1 KiB .. 13 KiB`: `SEND_ZC` + registered buffers + `zcrx` multishot.
+    MediumZeroCopyMultishot,
+    /// `>= 13 KiB`: `SEND_ZC` + registered buffers + `zcrx` single-shot (~3.5× fewer cycles/byte,
+    /// sustains 400 Gbps on 16 cores).
+    LargeZeroCopySingleShot,
+}
+
+/// Selected `io_uring` TX submission strategy under [`IoUringPathPolicy`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub enum IoUringTxMode {
+    /// Plain `IORING_OP_SENDMSG` (`26`): lowest latency below 1 KiB (no ZC notification CQE).
+    PlainSendMsg,
+    /// Zero-copy `IORING_OP_SEND_ZC` (`47`) backed by registered fixed buffers.
+    SendZcRegistered,
+}
+
+/// Selected `io_uring` RX submission strategy under [`IoUringPathPolicy`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub enum IoUringRxMode {
+    /// Multishot `IORING_OP_RECVMSG` (`10` + `IORING_RECV_MULTISHOT`) over provided buffer ring.
+    MultishotRecvMsg,
+    /// Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) multishot (`1 KiB .. 13 KiB`).
+    ZcrxMultishot,
+    /// Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) single-shot (`>= 13 KiB`, 3.5× fewer cycles/byte).
+    ZcrxSingleShot,
+    /// Single-shot `IORING_OP_RECVMSG` (`10`) when kernel lacks both `zcrx` and multishot.
+    SingleShotRecvMsg,
+}
+
+/// Completion / taskrun polling strategy for [`IoUringPathPolicy`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub enum IoUringCompletionMode {
+    /// `IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_SINGLE_ISSUER` paired with `IORING_REGISTER_NAPI`
+    /// busy polling: beats `SQPOLL` and eliminates 14–21% cross-chiplet IRQ migration overhead.
+    DeferTaskrunNapi { napi_busy_poll_us: u32 },
+}
+
+/// Measured 1 KiB / 13 KiB payload-crossover routing policy for Linux `io_uring`
+/// (VLDB '26 + ASPLOS '26 + HotOS '25).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub struct IoUringPathPolicy {
+    /// Selected payload-size regime (`< 1 KiB`, `1..13 KiB`, or `>= 13 KiB`).
+    pub payload_tier: IoUringPayloadTier,
+    /// Selected TX submission path (`PlainSendMsg` vs `SendZcRegistered`).
+    pub tx_mode: IoUringTxMode,
+    /// Selected RX submission path (`MultishotRecvMsg`, `ZcrxMultishot`, or `ZcrxSingleShot`).
+    pub rx_mode: IoUringRxMode,
+    /// Selected completion/NAPI mode (`DEFER_TASKRUN + NAPI`, never `SQPOLL`).
+    pub completion_mode: IoUringCompletionMode,
+    /// Whether pre-registered fixed buffers (`IORING_REGISTER_BUFFERS`) are used.
+    pub use_registered_buffers: bool,
+    /// Exact `io_uring_params.flags` bitmask (`DEFER_TASKRUN | SINGLE_ISSUER | SUBMIT_ALL | CQ_SIZE`).
+    pub setup_flags: u32,
+}
+
+impl IoUringPathPolicy {
+    /// Selects the optimal `io_uring` datapath policy for `payload_bytes` given probed host
+    /// capabilities [`FastDatapathCap`].
+    #[inline]
+    #[must_use]
+    pub const fn select(payload_bytes: usize, cap: &FastDatapathCap) -> Self {
+        Self::select_for_offloads(payload_bytes, cap.send_zc, cap.zc_rx, cap.recvmsg_multishot)
+    }
+
+    /// Selects the optimal `io_uring` datapath policy directly from offload flags.
+    #[inline]
+    #[must_use]
+    pub const fn select_for_offloads(
+        payload_bytes: usize,
+        send_zc: bool,
+        zc_rx: bool,
+        recvmsg_multishot: bool,
+    ) -> Self {
+        let setup_flags =
+            SETUP_CQ_SIZE | SETUP_SUBMIT_ALL | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN;
+        let completion_mode = IoUringCompletionMode::DeferTaskrunNapi {
+            napi_busy_poll_us: IOURING_DEFAULT_NAPI_BUSY_POLL_US,
+        };
+
+        if payload_bytes < IOURING_ZC_CROSSOVER_BYTES {
+            // < 1 KiB: plain io_uring + multishot recv + DEFER_TASKRUN + NAPI.
+            // Avoids SEND_ZC notification CQE & zcrx buffer overhead, beats SQPOLL.
+            let rx_mode = if recvmsg_multishot {
+                IoUringRxMode::MultishotRecvMsg
+            } else {
+                IoUringRxMode::SingleShotRecvMsg
+            };
+            Self {
+                payload_tier: IoUringPayloadTier::SmallCopyDeferNapi,
+                tx_mode: IoUringTxMode::PlainSendMsg,
+                rx_mode,
+                completion_mode,
+                use_registered_buffers: false,
+                setup_flags,
+            }
+        } else if payload_bytes < IOURING_ZCRX_SINGLESHOT_MIN_BYTES {
+            // 1 KiB .. 13 KiB: SEND_ZC + registered buffers + zcrx multishot.
+            let tx_mode =
+                if send_zc { IoUringTxMode::SendZcRegistered } else { IoUringTxMode::PlainSendMsg };
+            let rx_mode = if zc_rx {
+                IoUringRxMode::ZcrxMultishot
+            } else if recvmsg_multishot {
+                IoUringRxMode::MultishotRecvMsg
+            } else {
+                IoUringRxMode::SingleShotRecvMsg
+            };
+            Self {
+                payload_tier: IoUringPayloadTier::MediumZeroCopyMultishot,
+                tx_mode,
+                rx_mode,
+                completion_mode,
+                use_registered_buffers: send_zc || zc_rx,
+                setup_flags,
+            }
+        } else {
+            // >= 13 KiB: SEND_ZC + registered buffers + zcrx single-shot (3.5x fewer cycles/byte).
+            let tx_mode =
+                if send_zc { IoUringTxMode::SendZcRegistered } else { IoUringTxMode::PlainSendMsg };
+            let rx_mode = if zc_rx {
+                IoUringRxMode::ZcrxSingleShot
+            } else if recvmsg_multishot {
+                IoUringRxMode::MultishotRecvMsg
+            } else {
+                IoUringRxMode::SingleShotRecvMsg
+            };
+            Self {
+                payload_tier: IoUringPayloadTier::LargeZeroCopySingleShot,
+                tx_mode,
+                rx_mode,
+                completion_mode,
+                use_registered_buffers: send_zc || zc_rx,
+                setup_flags,
+            }
+        }
+    }
+
+    /// Exact TX `io_uring` submission opcode (`OP_SEND_ZC = 47` or `OP_SENDMSG = 26`).
+    #[inline]
+    #[must_use]
+    pub const fn send_opcode(&self) -> u8 {
+        match self.tx_mode {
+            IoUringTxMode::PlainSendMsg => OP_SENDMSG,
+            IoUringTxMode::SendZcRegistered => OP_SEND_ZC,
+        }
+    }
+
+    /// Exact RX `(opcode, sqe.ioprio)` pair matching this policy's receive mode.
+    #[inline]
+    #[must_use]
+    pub const fn recv_opcode_and_ioprio(&self) -> (u8, u16) {
+        match self.rx_mode {
+            IoUringRxMode::MultishotRecvMsg => (OP_RECVMSG_MULTISHOT, IORING_RECV_MULTISHOT),
+            IoUringRxMode::ZcrxMultishot => (IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT),
+            IoUringRxMode::ZcrxSingleShot => (IORING_OP_RECV_ZC, 0),
+            IoUringRxMode::SingleShotRecvMsg => (OP_RECVMSG, 0),
+        }
+    }
+
+    /// Returns `true` when `IORING_SETUP_DEFER_TASKRUN` is enabled (always `true` for this policy).
+    #[inline]
+    #[must_use]
+    pub const fn uses_defer_taskrun(&self) -> bool {
+        (self.setup_flags & SETUP_DEFER_TASKRUN) != 0
+    }
+
+    /// Returns `true` when `IORING_SETUP_SQPOLL` is enabled (always `false`; `DEFER_TASKRUN + NAPI`
+    /// strictly beats `SQPOLL` and avoids cross-chiplet IRQ bounces).
+    #[inline]
+    #[must_use]
+    pub const fn uses_sq_poll(&self) -> bool {
+        (self.setup_flags & SETUP_SQ_POLL) != 0
+    }
+
+    /// Returns the configured NAPI busy-poll budget in microseconds.
+    #[inline]
+    #[must_use]
+    pub const fn napi_busy_poll_us(&self) -> u32 {
+        match self.completion_mode {
+            IoUringCompletionMode::DeferTaskrunNapi { napi_busy_poll_us } => napi_busy_poll_us,
+        }
+    }
+}
+
+impl Show for IoUringPathPolicy {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let tier_str = match self.payload_tier {
+            IoUringPayloadTier::SmallCopyDeferNapi => "SmallCopyDeferNapi(<1KiB)",
+            IoUringPayloadTier::MediumZeroCopyMultishot => "MediumZeroCopyMultishot(1..13KiB)",
+            IoUringPayloadTier::LargeZeroCopySingleShot => "LargeZeroCopySingleShot(>=13KiB)",
+        };
+        out.str("IoUringPathPolicy(")
+            .str(tier_str)
+            .str(", send_op=")
+            .int(self.send_opcode())
+            .str(", reg_bufs=")
+            .str(if self.use_registered_buffers { "true" } else { "false" })
+            .str(", napi_us=")
+            .int(self.napi_busy_poll_us())
+            .byte(b')');
+    }
 }
 
 /// Pure sans-IO `UDP_SEGMENT` (`103`) GSO batch plan for one `sendmsg` / `IORING_OP_SEND_ZC`.
@@ -1410,6 +1882,203 @@ impl<'a> Iterator for UdpGroSliceIter<'a> {
 // ============================================================================
 // Part 4: `RdmaNativeEscape` (Bridging `bstd::hw` & `blaze_sys::linux::rdma`)
 // ============================================================================
+
+/// `mlx5` UAR / BlueFlame MMIO doorbell ownership policy (SMART, ASPLOS '24).
+///
+/// Sharing one `mlx5` UAR doorbell page across >32 cores hits a 74% host spinlock cliff.
+/// [`DoorbellAffinity::PerThread`] assigns every worker thread its own lock-free BlueFlame
+/// register / UAR doorbell slot.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub enum DoorbellAffinity {
+    /// Dedicated lock-free per-thread UAR / BlueFlame MMIO doorbell (mandatory for `> 32` threads).
+    PerThread,
+    /// Shared UAR doorbell (permitted strictly up to `SMART_SHARED_DOORBELL_CLIFF_THREADS = 32`;
+    /// refused above 32 threads to prevent the 74% spinlock cliff).
+    SharedBounded,
+}
+
+impl Show for DoorbellAffinity {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::PerThread => {
+                out.str("PerThread");
+            }
+            Self::SharedBounded => {
+                out.str("SharedBounded");
+            }
+        }
+    }
+}
+
+/// Per-WQE ConnectX `mlx5` transport classification under [`Mlx5SmartPolicy`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub enum Mlx5WqeTransport {
+    /// All-MMIO BlueFlame inline write (`payload_bytes <= BLUEFLAME_INLINE_MAX_BYTES = 256`,
+    /// zero PCIe DMA read, saving ~800 ns on CAS digest lookups).
+    BlueFlameInlineMmio { payload_bytes: u16 },
+    /// Registered [`MrRegion`] PCIe DMA transfer (`payload_bytes > blueflame_inline_max_bytes`).
+    RegisteredDma { payload_bytes: u32 },
+}
+
+/// Dedicated per-thread `mlx5` UAR / BlueFlame MMIO doorbell assignment returned by
+/// [`Mlx5SmartPolicy::doorbell_for_thread`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub struct ThreadDoorbellSlot {
+    /// Worker thread index (`0..worker_threads`).
+    pub thread_id: u16,
+    /// Assigned UAR / BlueFlame doorbell index (distinct per thread under [`DoorbellAffinity::PerThread`]).
+    pub uar_doorbell_id: u16,
+    /// 64-byte aligned BlueFlame MMIO register byte offset.
+    pub blueflame_reg_offset: u32,
+    /// `true` when this thread owns its doorbell exclusively with zero spinlock contention.
+    pub lock_free: bool,
+}
+
+/// SMART (ASPLOS '24) + BlueFlame MMIO submission policy for [`FastDatapathTier::BareMetalMlx5Dv`].
+///
+/// Combines:
+/// 1. Per-thread doorbell assignment ([`DoorbellAffinity::PerThread`]) eliminating the >32-core
+///    74% UAR spinlock contention cliff,
+/// 2. Bounded in-flight WQE depth (`max_inflight_wqes`) preventing RNIC WQE-cache thrashing, and
+/// 3. All-MMIO BlueFlame inline threshold (`BLUEFLAME_INLINE_MAX_BYTES = 256`) eliminating PCIe
+///    DMA reads on small payloads (~800 ns saved on CAS digest lookups).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Mlx5SmartPolicy {
+    /// Doorbell affinity policy (forced lock-free per-thread beyond 32 cores).
+    pub doorbell_affinity: DoorbellAffinity,
+    /// Total worker threads provisioned (`>= 1`).
+    pub worker_threads: u16,
+    /// Maximum concurrent in-flight WQEs per Queue Pair (`>= 1`).
+    pub max_inflight_wqes: u16,
+    /// All-MMIO BlueFlame inline threshold (`1..=BLUEFLAME_INLINE_MAX_BYTES = 256`).
+    pub blueflame_inline_max_bytes: u16,
+}
+
+impl Mlx5SmartPolicy {
+    /// Canonical SMART + BlueFlame policy for [`FastDatapathTier::BareMetalMlx5Dv`]:
+    /// lock-free [`DoorbellAffinity::PerThread`], bounded `max_inflight_wqes`, and
+    /// `BLUEFLAME_INLINE_MAX_BYTES = 256`.
+    pub const fn for_bare_metal_mlx5(
+        worker_threads: u16,
+        max_inflight_wqes: u16,
+    ) -> Result<Self, FastNetError> {
+        Self::try_new(
+            DoorbellAffinity::PerThread,
+            worker_threads,
+            max_inflight_wqes,
+            BLUEFLAME_INLINE_MAX_BYTES,
+        )
+    }
+
+    /// Validates and constructs an [`Mlx5SmartPolicy`], loudly refusing shared doorbells above
+    /// `SMART_SHARED_DOORBELL_CLIFF_THREADS` (32) or inline limits above `BLUEFLAME_INLINE_MAX_BYTES` (256).
+    pub const fn try_new(
+        doorbell_affinity: DoorbellAffinity,
+        worker_threads: u16,
+        max_inflight_wqes: u16,
+        blueflame_inline_max_bytes: u16,
+    ) -> Result<Self, FastNetError> {
+        if worker_threads == 0
+            || max_inflight_wqes == 0
+            || blueflame_inline_max_bytes == 0
+            || blueflame_inline_max_bytes > BLUEFLAME_INLINE_MAX_BYTES
+        {
+            return Err(FastNetError::InvalidSmartPolicy { worker_threads, max_inflight_wqes });
+        }
+        if matches!(doorbell_affinity, DoorbellAffinity::SharedBounded)
+            && worker_threads > SMART_SHARED_DOORBELL_CLIFF_THREADS
+        {
+            return Err(FastNetError::SharedDoorbellCliff {
+                worker_threads,
+                max_shared_threads: SMART_SHARED_DOORBELL_CLIFF_THREADS,
+            });
+        }
+        Ok(Self {
+            doorbell_affinity,
+            worker_threads,
+            max_inflight_wqes,
+            blueflame_inline_max_bytes,
+        })
+    }
+
+    /// Resolves the UAR / BlueFlame MMIO doorbell slot for `thread_id`.
+    ///
+    /// Under [`DoorbellAffinity::PerThread`], every thread receives a unique 64-byte aligned
+    /// lock-free BlueFlame doorbell slot (`uar_doorbell_id == thread_id`).
+    pub const fn doorbell_for_thread(
+        &self,
+        thread_id: u16,
+    ) -> Result<ThreadDoorbellSlot, FastNetError> {
+        if thread_id >= self.worker_threads {
+            return Err(FastNetError::InvalidWorkerThread {
+                thread_id,
+                worker_threads: self.worker_threads,
+            });
+        }
+        match self.doorbell_affinity {
+            DoorbellAffinity::PerThread => Ok(ThreadDoorbellSlot {
+                thread_id,
+                uar_doorbell_id: thread_id,
+                blueflame_reg_offset: (thread_id as u32) * (MLX5_BF_ALIGNMENT as u32),
+                lock_free: true,
+            }),
+            DoorbellAffinity::SharedBounded => Ok(ThreadDoorbellSlot {
+                thread_id,
+                uar_doorbell_id: 0,
+                blueflame_reg_offset: 0,
+                lock_free: self.worker_threads == 1,
+            }),
+        }
+    }
+
+    /// Classifies a send payload into all-MMIO [`Mlx5WqeTransport::BlueFlameInlineMmio`]
+    /// (`<= blueflame_inline_max_bytes`, default `256` B) vs [`Mlx5WqeTransport::RegisteredDma`]
+    /// (`> 256` B).
+    pub const fn classify_wqe(&self, payload_bytes: u32) -> Result<Mlx5WqeTransport, FastNetError> {
+        if payload_bytes == 0 {
+            return Err(FastNetError::ZeroLengthPayload);
+        }
+        if payload_bytes <= (self.blueflame_inline_max_bytes as u32) {
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: payload_bytes as u16 })
+        } else {
+            Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes })
+        }
+    }
+
+    /// Enforces SMART bounded WQE in-flight depth before staging `add_wqes` new WQEs.
+    pub const fn admit_inflight(
+        &self,
+        current_inflight: u16,
+        add_wqes: u16,
+    ) -> Result<u16, FastNetError> {
+        let requested = (current_inflight as u32) + (add_wqes as u32);
+        if requested > (self.max_inflight_wqes as u32) {
+            return Err(FastNetError::InflightWqeLimitExceeded {
+                requested,
+                max_inflight: self.max_inflight_wqes,
+            });
+        }
+        Ok(requested as u16)
+    }
+}
+
+impl Show for Mlx5SmartPolicy {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("Mlx5SmartPolicy(affinity=")
+            .show(&self.doorbell_affinity)
+            .str(", threads=")
+            .int(self.worker_threads)
+            .str(", max_inflight=")
+            .int(self.max_inflight_wqes)
+            .str(", bf_inline_max=")
+            .int(self.blueflame_inline_max_bytes)
+            .byte(b')');
+    }
+}
 
 /// Hardware RDMA submission transport mode selected by [`RdmaNativeEscape`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1532,6 +2201,57 @@ impl RdmaNativeEscape {
     #[must_use]
     pub const fn is_unordered_srd(&self) -> bool {
         matches!(self.transport, RdmaTransportMode::AwsEfaSrd { unordered_srd: true, .. })
+    }
+
+    /// Builds a validated SMART + BlueFlame MMIO submission policy ([`Mlx5SmartPolicy`]) for
+    /// ConnectX `mlx5` adapters (`BareMetalMlx5Dv` / `AzureMlx5Sriov`), clamping the inline
+    /// threshold to `min(self.inline_max_bytes(), BLUEFLAME_INLINE_MAX_BYTES)`.
+    pub const fn smart_policy(
+        &self,
+        worker_threads: u16,
+        max_inflight_wqes: u16,
+    ) -> Result<Mlx5SmartPolicy, FastNetError> {
+        if !matches!(
+            self.kind,
+            RdmaDeviceKind::MellanoxConnectX | RdmaDeviceKind::AzureMlx5Sriov
+        ) {
+            return Err(FastNetError::RdmaUnavailable { tier: FastDatapathTier::AwsEfaSrd });
+        }
+        let inline = self.inline_max_bytes();
+        let clamped = if inline > BLUEFLAME_INLINE_MAX_BYTES {
+            BLUEFLAME_INLINE_MAX_BYTES
+        } else {
+            inline
+        };
+        Mlx5SmartPolicy::try_new(
+            DoorbellAffinity::PerThread,
+            worker_threads,
+            max_inflight_wqes,
+            clamped,
+        )
+    }
+
+    /// Classifies a send payload into BlueFlame all-MMIO inline (`<= 256` B) vs registered DMA
+    /// (`> 256` B) according to this escape hatch's hardware inline threshold.
+    #[inline]
+    pub const fn classify_send_transport(
+        &self,
+        payload_bytes: u32,
+    ) -> Result<Mlx5WqeTransport, FastNetError> {
+        if payload_bytes == 0 {
+            return Err(FastNetError::ZeroLengthPayload);
+        }
+        let max_inline = self.inline_max_bytes();
+        let cap = if max_inline > BLUEFLAME_INLINE_MAX_BYTES {
+            BLUEFLAME_INLINE_MAX_BYTES
+        } else {
+            max_inline
+        };
+        if payload_bytes <= (cap as u32) {
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: payload_bytes as u16 })
+        } else {
+            Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes })
+        }
     }
 
     /// Stages a send into `bstd::hw::RdmaSqBatch`, routing payloads `<= inline_max_bytes()` to
@@ -1813,9 +2533,7 @@ pub const fn steer_actor_shard_port(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_sys::linux_net_abi::{
-        XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY, default_cap_for_kind,
-    };
+    use blaze_sys::linux_net_abi::{XDP_USE_NEED_WAKEUP, default_cap_for_kind};
     use crate::hw::{BypassPolicy, DmaAddr, MrKey, MrRegionSpec, NetWorkload, WrId};
 
     #[test]
@@ -1839,6 +2557,7 @@ mod tests {
         let mlx5 = probe_fast_datapath_simulated(ProbeInputs {
             rdma_device: Some(default_cap_for_kind(RdmaDeviceKind::MellanoxConnectX, true)),
             af_xdp_supported: true,
+            af_xdp_hw_flow_steering: true,
             io_uring_present: true,
             io_uring_send_zc: true,
             io_uring_recv_zc: true,
@@ -1854,6 +2573,7 @@ mod tests {
         let efa = probe_fast_datapath_simulated(ProbeInputs {
             rdma_device: Some(default_cap_for_kind(RdmaDeviceKind::AwsEfa, true)),
             af_xdp_supported: true,
+            af_xdp_hw_flow_steering: true,
             io_uring_present: true,
             io_uring_send_zc: true,
             ..ProbeInputs::NONE
@@ -1865,15 +2585,18 @@ mod tests {
         let azure = probe_fast_datapath_simulated(ProbeInputs {
             rdma_device: Some(default_cap_for_kind(RdmaDeviceKind::AzureMlx5Sriov, true)),
             af_xdp_supported: true,
+            af_xdp_hw_flow_steering: true,
             ..ProbeInputs::NONE
         });
         assert_eq!(azure.tier, FastDatapathTier::AzureMlx5Sriov);
         assert!(azure.is_kernel_bypass());
 
-        // 4. AfXdpZeroCopy (also reached if RDMA exists in sysfs without uverbs access!)
+        // 4. AfXdpZeroCopy (strictly requires verified HW flow steering; reached even when RDMA
+        //    exists in sysfs without uverbs access)
         let xdp = probe_fast_datapath_simulated(ProbeInputs {
             rdma_device: Some(default_cap_for_kind(RdmaDeviceKind::MellanoxConnectX, false)),
             af_xdp_supported: true,
+            af_xdp_hw_flow_steering: true,
             io_uring_present: true,
             io_uring_send_zc: true,
             ..ProbeInputs::NONE
@@ -2421,5 +3144,295 @@ mod tests {
                 assert_ne!(sprayed[i], sprayed[j]);
             }
         }
+    }
+
+    #[test]
+    fn io_uring_path_policy_measured_1kib_and_13kib_crossovers() {
+        let cap = probe_fast_datapath_simulated(ProbeInputs {
+            io_uring_present: true,
+            io_uring_send_zc: true,
+            io_uring_recv_zc: true,
+            io_uring_recvmsg_multishot: true,
+            io_uring_sq_poll: true,
+            udp_gso: true,
+            udp_gro: true,
+            ..ProbeInputs::NONE
+        });
+        let zc = ZcrxConfig {
+            if_idx: 2,
+            if_rxq: 0,
+            rq_entries: 1024,
+            area_addr: 0x4000_0000,
+            area_len: 16 * 1024 * 1024,
+            dmabuf_fd: None,
+        };
+        let cfg = IoUringUdpConfig::for_fast_cap(&cap, Some(zc));
+
+        // 1. < 1 KiB (0, 64, 512, 1023 B): plain io_uring + multishot recv + DEFER_TASKRUN + NAPI
+        //    (NO SQPOLL, NO SEND_ZC, NO zcrx, NO registered buffers).
+        for payload in [0usize, 64, 512, IOURING_ZC_CROSSOVER_BYTES - 1] {
+            let p = IoUringPathPolicy::select(payload, &cap);
+            assert_eq!(p, cfg.route_payload(payload));
+            assert_eq!(p.payload_tier, IoUringPayloadTier::SmallCopyDeferNapi);
+            assert_eq!(p.tx_mode, IoUringTxMode::PlainSendMsg);
+            assert_eq!(p.rx_mode, IoUringRxMode::MultishotRecvMsg);
+            assert_eq!(p.send_opcode(), OP_SENDMSG);
+            assert_eq!(p.recv_opcode_and_ioprio(), (OP_RECVMSG_MULTISHOT, IORING_RECV_MULTISHOT));
+            assert!(!p.use_registered_buffers);
+            assert!(p.uses_defer_taskrun());
+            assert!(!p.uses_sq_poll());
+            assert_eq!(p.napi_busy_poll_us(), IOURING_DEFAULT_NAPI_BUSY_POLL_US);
+        }
+
+        // 2. 1 KiB .. 13 KiB (1024, 4096, 13311 B): SEND_ZC + registered buffers + zcrx multishot.
+        for payload in [
+            IOURING_ZC_CROSSOVER_BYTES,
+            4096,
+            IOURING_ZCRX_SINGLESHOT_MIN_BYTES - 1,
+        ] {
+            let p = IoUringPathPolicy::select(payload, &cap);
+            assert_eq!(p, cfg.route_payload(payload));
+            assert_eq!(p.payload_tier, IoUringPayloadTier::MediumZeroCopyMultishot);
+            assert_eq!(p.tx_mode, IoUringTxMode::SendZcRegistered);
+            assert_eq!(p.rx_mode, IoUringRxMode::ZcrxMultishot);
+            assert_eq!(p.send_opcode(), OP_SEND_ZC);
+            assert_eq!(p.recv_opcode_and_ioprio(), (IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT));
+            assert!(p.use_registered_buffers);
+            assert!(p.uses_defer_taskrun());
+            assert!(!p.uses_sq_poll());
+        }
+
+        // 3. >= 13 KiB (13312, 32768, 65536 B): SEND_ZC + registered buffers + zcrx single-shot.
+        for payload in [IOURING_ZCRX_SINGLESHOT_MIN_BYTES, 32 * 1024, 64 * 1024] {
+            let p = IoUringPathPolicy::select(payload, &cap);
+            assert_eq!(p, cfg.route_payload(payload));
+            assert_eq!(p.payload_tier, IoUringPayloadTier::LargeZeroCopySingleShot);
+            assert_eq!(p.tx_mode, IoUringTxMode::SendZcRegistered);
+            assert_eq!(p.rx_mode, IoUringRxMode::ZcrxSingleShot);
+            assert_eq!(p.send_opcode(), OP_SEND_ZC);
+            assert_eq!(p.recv_opcode_and_ioprio(), (IORING_OP_RECV_ZC, 0));
+            assert!(p.use_registered_buffers);
+            assert!(p.uses_defer_taskrun());
+            assert!(!p.uses_sq_poll());
+        }
+    }
+
+    #[test]
+    fn af_xdp_zerocopy_requires_verified_hw_flow_steering_and_refuses_cloud_vnic_copy_mode() {
+        // 1. Public-cloud vNIC: kernel supports AF_XDP sockets, but NIC lacks HW flow steering.
+        //    MUST refuse AfXdpZeroCopy (no silent copy-mode fallback!) and route cleanly to IoUringZeroCopy.
+        let cloud_vnic = probe_fast_datapath_simulated(ProbeInputs {
+            af_xdp_supported: true,
+            af_xdp_hw_flow_steering: false,
+            io_uring_present: true,
+            io_uring_send_zc: true,
+            io_uring_recv_zc: true,
+            io_uring_recvmsg_multishot: true,
+            udp_gso: true,
+            udp_gro: true,
+            ..ProbeInputs::NONE
+        });
+        assert_eq!(
+            cloud_vnic.tier,
+            FastDatapathTier::IoUringZeroCopy {
+                send_zc: true,
+                udp_gso: true,
+                udp_gro: true,
+                sq_poll: false,
+                zc_rx: true,
+            }
+        );
+        assert!(!cloud_vnic.is_kernel_bypass());
+        assert!(!cloud_vnic.to_nic_caps(100, 1500, 8, NumaNode(0)).af_xdp_zerocopy);
+        assert_eq!(
+            cloud_vnic.require_af_xdp_zerocopy(None),
+            Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: 0 })
+        );
+
+        // Cloud vNIC with AWS EFA routes straight to AwsEfaSrd even without AF_XDP HW steering.
+        let cloud_efa = probe_fast_datapath_simulated(ProbeInputs {
+            rdma_device: Some(default_cap_for_kind(RdmaDeviceKind::AwsEfa, true)),
+            af_xdp_supported: true,
+            af_xdp_hw_flow_steering: false,
+            io_uring_present: true,
+            io_uring_send_zc: true,
+            ..ProbeInputs::NONE
+        });
+        assert_eq!(cloud_efa.tier, FastDatapathTier::AwsEfaSrd);
+
+        // 2. HwFlowSteeringProof refuses cloud vNICs, copy-only drivers, and unsteerable NICs.
+        assert_eq!(
+            HwFlowSteeringProof::verify(HwFlowSteeringProbe {
+                ifindex: 4,
+                rx_queue_count: 16,
+                ntuple_rules_supported: true,
+                rss_indir_writable: true,
+                native_xdp_zerocopy: true,
+                is_cloud_vnic_without_hw_steering: true,
+            }),
+            Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: 4 })
+        );
+        assert_eq!(
+            HwFlowSteeringProof::verify(HwFlowSteeringProbe {
+                ifindex: 4,
+                rx_queue_count: 16,
+                ntuple_rules_supported: false,
+                rss_indir_writable: false,
+                native_xdp_zerocopy: true,
+                is_cloud_vnic_without_hw_steering: false,
+            }),
+            Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: 4 })
+        );
+        assert_eq!(
+            HwFlowSteeringProof::verify(HwFlowSteeringProbe {
+                ifindex: 4,
+                rx_queue_count: 16,
+                ntuple_rules_supported: true,
+                rss_indir_writable: true,
+                native_xdp_zerocopy: false,
+                is_cloud_vnic_without_hw_steering: false,
+            }),
+            Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: 4 })
+        );
+
+        // 3. Verified bare-metal NIC with HW flow steering produces a proof, promotes capability
+        //    to AfXdpZeroCopy, and constructs AfXdpRingState::try_new_verified while refusing XDP_COPY.
+        let proof = HwFlowSteeringProof::verify(HwFlowSteeringProbe {
+            ifindex: 7,
+            rx_queue_count: 16,
+            ntuple_rules_supported: true,
+            rss_indir_writable: true,
+            native_xdp_zerocopy: true,
+            is_cloud_vnic_without_hw_steering: false,
+        })
+        .unwrap();
+        let promoted = cloud_vnic.with_verified_af_xdp_steering(proof).unwrap();
+        assert_eq!(promoted.tier, FastDatapathTier::AfXdpZeroCopy);
+        assert!(promoted.to_nic_caps(100, 1500, 16, NumaNode(0)).af_xdp_zerocopy);
+        assert_eq!(promoted.require_af_xdp_zerocopy(Some(proof)), Ok(proof));
+
+        let umem = UmemSlabSpec::try_new(0x1000_0000, 16, 4096, 256, 0, false).unwrap();
+        assert_eq!(
+            AfXdpRingState::<8>::try_new_verified(umem, proof, 3, XDP_COPY),
+            Err(FastNetError::AfXdpCopyModeRefused)
+        );
+        assert_eq!(
+            AfXdpRingState::<8>::try_new_verified(umem, proof, 3, XDP_ZEROCOPY | XDP_COPY),
+            Err(FastNetError::AfXdpCopyModeRefused)
+        );
+        assert_eq!(
+            AfXdpRingState::<8>::try_new_verified(umem, proof, 3, XDP_USE_NEED_WAKEUP),
+            Err(FastNetError::AfXdpCopyModeRefused)
+        );
+        assert_eq!(
+            AfXdpRingState::<8>::try_new_verified(umem, proof, 16, XDP_ZEROCOPY),
+            Err(FastNetError::InvalidRssTargetQueue { target_rx_queue: 16, num_rx_queues: 16 })
+        );
+        let verified_ring = AfXdpRingState::<8>::try_new_verified(
+            umem,
+            proof,
+            3,
+            XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP,
+        )
+        .unwrap();
+        assert_eq!(verified_ring.sockaddr().sxdp_ifindex, 7);
+        assert_eq!(verified_ring.sockaddr().sxdp_queue_id, 3);
+    }
+
+    #[test]
+    fn mlx5_smart_policy_per_thread_doorbells_over_32_cores_and_blueflame_256b_threshold() {
+        let cap = probe_fast_datapath_simulated(ProbeInputs {
+            rdma_device: Some(default_cap_for_kind(RdmaDeviceKind::MellanoxConnectX, true)),
+            ..ProbeInputs::NONE
+        });
+        let Ok(escape) = RdmaNativeEscape::from_fast_cap(&cap, QpNum(99)) else {
+            panic!("ConnectX cap must construct RdmaNativeEscape");
+        };
+
+        // 1. SMART per-thread doorbell allocation for >32 cores (64 and 128 threads): every
+        //    worker thread gets a unique, lock-free 64-byte aligned BlueFlame MMIO doorbell slot.
+        let policy_64 = escape.smart_policy(64, SMART_DEFAULT_MAX_INFLIGHT_WQES).unwrap();
+        assert_eq!(policy_64.doorbell_affinity, DoorbellAffinity::PerThread);
+        assert_eq!(policy_64.worker_threads, 64);
+        assert_eq!(policy_64.max_inflight_wqes, SMART_DEFAULT_MAX_INFLIGHT_WQES);
+        assert_eq!(policy_64.blueflame_inline_max_bytes, BLUEFLAME_INLINE_MAX_BYTES);
+
+        for tid in 0..64u16 {
+            let slot = policy_64.doorbell_for_thread(tid).unwrap();
+            assert_eq!(slot.thread_id, tid);
+            assert_eq!(slot.uar_doorbell_id, tid);
+            assert_eq!(slot.blueflame_reg_offset, u32::from(tid) * (MLX5_BF_ALIGNMENT as u32));
+            assert_eq!(slot.blueflame_reg_offset % (MLX5_BF_ALIGNMENT as u32), 0);
+            assert!(slot.lock_free);
+        }
+        assert_eq!(
+            policy_64.doorbell_for_thread(64),
+            Err(FastNetError::InvalidWorkerThread { thread_id: 64, worker_threads: 64 })
+        );
+
+        let policy_128 = Mlx5SmartPolicy::for_bare_metal_mlx5(128, 32).unwrap();
+        assert_eq!(policy_128.doorbell_for_thread(127).unwrap().uar_doorbell_id, 127);
+
+        // 2. Shared doorbell MUST be refused above 32 threads (SMART ASPLOS '24 74% cliff).
+        assert_eq!(
+            Mlx5SmartPolicy::try_new(
+                DoorbellAffinity::SharedBounded,
+                33,
+                SMART_DEFAULT_MAX_INFLIGHT_WQES,
+                BLUEFLAME_INLINE_MAX_BYTES,
+            ),
+            Err(FastNetError::SharedDoorbellCliff {
+                worker_threads: 33,
+                max_shared_threads: SMART_SHARED_DOORBELL_CLIFF_THREADS,
+            })
+        );
+        assert!(
+            Mlx5SmartPolicy::try_new(
+                DoorbellAffinity::SharedBounded,
+                32,
+                SMART_DEFAULT_MAX_INFLIGHT_WQES,
+                BLUEFLAME_INLINE_MAX_BYTES,
+            )
+            .is_ok()
+        );
+
+        // 3. Bounded WQE in-flight depth prevents RNIC WQE-cache thrashing.
+        assert_eq!(policy_64.admit_inflight(48, 16), Ok(64));
+        assert_eq!(
+            policy_64.admit_inflight(48, 17),
+            Err(FastNetError::InflightWqeLimitExceeded { requested: 65, max_inflight: 64 })
+        );
+
+        // 4. All-MMIO BlueFlame inline <= 256 B (CAS digest lookups) vs Registered DMA > 256 B.
+        assert_eq!(BLUEFLAME_INLINE_MAX_BYTES, 256);
+        assert_eq!(policy_64.classify_wqe(0), Err(FastNetError::ZeroLengthPayload));
+        assert_eq!(
+            policy_64.classify_wqe(32),
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 32 })
+        );
+        assert_eq!(
+            policy_64.classify_wqe(64),
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 64 })
+        );
+        assert_eq!(
+            policy_64.classify_wqe(256),
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 256 })
+        );
+        assert_eq!(
+            escape.classify_send_transport(256),
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 256 })
+        );
+        assert_eq!(
+            policy_64.classify_wqe(257),
+            Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 257 })
+        );
+        assert_eq!(
+            escape.classify_send_transport(257),
+            Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 257 })
+        );
+        assert_eq!(
+            policy_64.classify_wqe(4096),
+            Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 4096 })
+        );
     }
 }

@@ -18,10 +18,13 @@ use crate::cir_bridge::{
     CirElemOp, CirGraphSource, CirMonoidOp, CirNodeDesc, CirNumericPolicy, CirOpDesc, CirScalarTy,
     CirShape, lower_cir_to_hlir,
 };
-use crate::fuse::fuse_module;
+use crate::fuse::{
+    MemLevel, TargetMemHierarchy, TileEdge, TileTrafficPlan, fuse_module, fuse_module_for_target,
+    propagate_tile_sizes, score_fusion_traffic, select_best_mem_level, set_connect,
+};
 use crate::ir::{
-    AddrSpace, BinaryOp, EffectMask, HlirModule, HlirTy, MonoidOp, NodeId, NodeKind, NumericPolicy,
-    RegionKind, ScalarTy, Uniformity,
+    AddrSpace, BinaryOp, EffectMask, EventId, EventOp, HlirModule, HlirTy, MonoidOp, NodeId,
+    NodeKind, NumericPolicy, ProcKind, RegionKind, ScalarTy, Uniformity,
 };
 use crate::lower_gpu::{GpuEmitOpts, emit_msl, emit_wgsl};
 use crate::lower_lir::lower_func_to_lir;
@@ -750,6 +753,528 @@ fn fusion_4_stage_map_filter_map_reduce_and_zip_reduce_eliminate_all_intermediat
         wgsl.drop_with(&alloc);
         fused.drop_with(&alloc);
         m.drop_with(&alloc);
+    });
+    assert_eq!(alloc_raw.live(), 0, "zero leaks");
+}
+
+/// Builds a tiled `Source -> Map(x * 2.0) -> Reduce(Add, 0.0)` inside a `NodeKind::Tile` region
+/// so Welder's `SetConnect`/`Propagate` cost model scores the shared/TMEM tile footprint live.
+fn build_tiled_map_reduce<'id, A: core::alloc::Allocator>(
+    alloc: &BrandedAlloc<'id, A>,
+    tile_m: u16,
+    tile_n: u16,
+    tile_k: u16,
+) -> HlirModule<'id> {
+    let mut m = HlirModule::new();
+    let root = m.create_region(
+        alloc,
+        RegionKind::FuncRoot,
+        &[
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+        ],
+    );
+    let in_buf = m.region_params(root)[0];
+    let s0 = m.region_params(root)[1];
+
+    let tile_body = m.create_region(alloc, RegionKind::TileBody, &[]);
+    let src = m.push_node(
+        alloc,
+        NodeKind::Source { buf: in_buf, len: 256, elem: ScalarTy::F32, state: s0 },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::Stream { elem: ScalarTy::F32, len: 256 }, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let st0 = m.node_outputs(src)[0];
+    let s1 = m.node_outputs(src)[1];
+
+    let map_r = m.create_region(
+        alloc,
+        RegionKind::Combinator,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let mx = m.region_params(map_r)[0];
+    let c2 = m.push_node(
+        alloc,
+        NodeKind::ConstF32(2.0_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let mul = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Mul, lhs: mx, rhs: m.node_outputs(c2)[0] },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    m.seal_region(alloc, map_r, &[c2, mul], &[m.node_outputs(mul)[0]]);
+
+    let map_n = m.push_node(
+        alloc,
+        NodeKind::Map { input: st0, body_region: map_r },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::Stream { elem: ScalarTy::F32, len: 256 }, Uniformity::Uniform, EffectMask::PURE)],
+    );
+
+    let c0 = m.push_node(
+        alloc,
+        NodeKind::ConstF32(0.0_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let red_n = m.push_node(
+        alloc,
+        NodeKind::Reduce {
+            input: m.node_outputs(map_n)[0],
+            op: MonoidOp::Add,
+            init: m.node_outputs(c0)[0],
+        },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    m.seal_region(alloc, tile_body, &[src, map_n, c0, red_n], &[m.node_outputs(red_n)[0], s1]);
+
+    let tile_node = m.push_node(
+        alloc,
+        NodeKind::Tile { input: in_buf, tile_m, tile_n, tile_k, body_region: tile_body },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[],
+    );
+    m.seal_region(alloc, root, &[tile_node], &[]);
+    m.push_func(alloc, "tiled_map_reduce", root, true, [64, 1, 1]);
+    m
+}
+
+/// Builds a 4-node async pipeline (`Load` -> `Mul` -> `Add` -> `Store`) returning
+/// `(module, n_tma, n_mma, n_comp, n_put)` for Cypress `EventArray` verification tests.
+fn build_async_tma_mma_compute_pipeline<'id, A: core::alloc::Allocator>(
+    alloc: &BrandedAlloc<'id, A>,
+) -> (HlirModule<'id>, NodeId, NodeId, NodeId, NodeId) {
+    let mut m = HlirModule::new();
+    let root = m.create_region(
+        alloc,
+        RegionKind::FuncRoot,
+        &[
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (
+                HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            ),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::PURE),
+        ],
+    );
+    let in_buf = m.region_params(root)[0];
+    let out_buf = m.region_params(root)[1];
+    let s0 = m.region_params(root)[2];
+
+    let idx0 = m.push_node(
+        alloc,
+        NodeKind::ConstU32(0),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c2 = m.push_node(
+        alloc,
+        NodeKind::ConstF32(2.0_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c1 = m.push_node(
+        alloc,
+        NodeKind::ConstF32(1.0_f32.to_bits()),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+
+    // Stage 1: TMA async load
+    let n_tma = m.push_node(
+        alloc,
+        NodeKind::Load { buf: in_buf, idx: m.node_outputs(idx0)[0], state: s0 },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let v_tma = m.node_outputs(n_tma)[0];
+    let s1 = m.node_outputs(n_tma)[1];
+
+    // Stage 2: MMA multiply
+    let n_mma = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Mul, lhs: v_tma, rhs: m.node_outputs(c2)[0] },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let v_mma = m.node_outputs(n_mma)[0];
+
+    // Stage 3: Compute epilogue
+    let n_comp = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Add, lhs: v_mma, rhs: m.node_outputs(c1)[0] },
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let v_comp = m.node_outputs(n_comp)[0];
+
+    // Stage 4: CommPut / store writeback
+    let n_put = m.push_node(
+        alloc,
+        NodeKind::Store { buf: out_buf, idx: m.node_outputs(idx0)[0], val: v_comp, state: s1 },
+        EffectMask::WRITE_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::State, Uniformity::Uniform, EffectMask::WRITE_MEM)],
+    );
+    let s2 = m.node_outputs(n_put)[0];
+
+    m.seal_region(alloc, root, &[idx0, c2, c1, n_tma, n_mma, n_comp, n_put], &[v_comp, s2]);
+    m.push_func(alloc, "tma_mma_compute", root, true, [128, 1, 1]);
+    (m, n_tma, n_mma, n_comp, n_put)
+}
+
+#[test]
+fn cypress_event_array_tma_mma_compute_verifies_cleanly() {
+    let alloc_raw = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&alloc_raw, brand);
+        let (mut m, n_tma, n_mma, n_comp, n_put) = build_async_tma_mma_compute_pipeline(&alloc);
+        let ver_no_events = verify_module(&m, &alloc).expect("baseline without events must verify");
+
+        // TMA -> MMA -> Compute (plus fan-out CommPut wait on e_mma)
+        let e_tma = m.signal_event(&alloc, n_tma, ProcKind::TmaCopy);
+        m.wait_event(&alloc, e_tma, n_mma, ProcKind::Mma);
+        let e_mma = m.signal_event(&alloc, n_mma, ProcKind::Mma);
+        m.wait_event(&alloc, e_mma, n_comp, ProcKind::Compute);
+        m.wait_event(&alloc, e_mma, n_put, ProcKind::CommPut);
+
+        assert_eq!(m.events.len(), 5);
+        assert_eq!(m.events.event_count(), 2);
+
+        let ver_with_events =
+            verify_module(&m, &alloc).expect("valid TMA->MMA->Compute EventArray must verify");
+        assert_ne!(
+            ver_no_events.digest(),
+            ver_with_events.digest(),
+            "VerifiedHlir digest must commit to EventArray"
+        );
+
+        // Compile-time erasure proof: lowers cleanly to CPU LIR and GPU MSL/WGSL with 0 stack slots.
+        let lir = lower_func_to_lir(&m, &ver_with_events, 0, &alloc, TestHeap)
+            .expect("verified EventArray module lowers cleanly to LIR");
+        assert_eq!(lir.view().slots.len(), 0);
+        let msl = emit_msl(&m, &ver_with_events, 0, GpuEmitOpts::new(), &alloc).expect("MSL");
+        let wgsl = emit_wgsl(&m, &ver_with_events, 0, GpuEmitOpts::new(), &alloc).expect("WGSL");
+        assert!(msl.as_str().contains("kernel void tma_mma_compute"));
+        assert!(wgsl.as_str().contains("fn tma_mma_compute"));
+
+        msl.drop_with(&alloc);
+        wgsl.drop_with(&alloc);
+        m.drop_with(&alloc);
+    });
+    assert_eq!(alloc_raw.live(), 0, "zero leaks");
+}
+
+#[test]
+fn cypress_event_array_rejects_unawaited_signal_undeclared_wait_and_deadlock_cycles() {
+    let alloc_raw = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&alloc_raw, brand);
+
+        // Case 1: Unawaited Signal (forgotten .wait() / barrier leak).
+        {
+            let (mut m, n_tma, _n_mma, _n_comp, _n_put) =
+                build_async_tma_mma_compute_pipeline(&alloc);
+            let e_leaked = m.signal_event(&alloc, n_tma, ProcKind::TmaCopy);
+            let err = verify_module(&m, &alloc).expect_err("unawaited Signal must be rejected");
+            assert_eq!(
+                err,
+                HlirVerifyError::UnawaitedEventSignal { event: e_leaked, producer_node: n_tma }
+            );
+            m.drop_with(&alloc);
+        }
+
+        // Case 2: Wait on an undeclared EventId.
+        {
+            let (mut m, _n_tma, n_mma, _n_comp, _n_put) =
+                build_async_tma_mma_compute_pipeline(&alloc);
+            m.wait_event(&alloc, EventId(99), n_mma, ProcKind::Mma);
+            let err = verify_module(&m, &alloc).expect_err("undeclared Wait must be rejected");
+            assert_eq!(
+                err,
+                HlirVerifyError::UndeclaredEventWait { event: EventId(99), consumer_node: n_mma }
+            );
+            m.drop_with(&alloc);
+        }
+
+        // Case 3: Pure EventArray deadlock cycle (n_tma -> n_mma -> n_tma).
+        {
+            let (mut m, n_tma, n_mma, _n_comp, _n_put) =
+                build_async_tma_mma_compute_pipeline(&alloc);
+            let e0 = m.signal_event(&alloc, n_tma, ProcKind::TmaCopy);
+            m.wait_event(&alloc, e0, n_mma, ProcKind::Mma);
+            let e1 = m.signal_event(&alloc, n_mma, ProcKind::Mma);
+            m.wait_event(&alloc, e1, n_tma, ProcKind::TmaCopy);
+            let err = verify_module(&m, &alloc).expect_err("cyclic EventArray must be rejected");
+            assert!(
+                matches!(err, HlirVerifyError::EventDeadlockCycle { .. }),
+                "expected EventDeadlockCycle, got {err:?}"
+            );
+            m.drop_with(&alloc);
+        }
+
+        // Case 4: Mixed RVSDG dataflow + EventArray deadlock cycle
+        // (n_tma -> n_mma via SSA value `v_tma`, and n_mma -> n_tma via EventArray).
+        {
+            let (mut m, n_tma, n_mma, _n_comp, _n_put) =
+                build_async_tma_mma_compute_pipeline(&alloc);
+            let e_back = m.signal_event(&alloc, n_mma, ProcKind::Mma);
+            m.wait_event(&alloc, e_back, n_tma, ProcKind::TmaCopy);
+            let err = verify_module(&m, &alloc)
+                .expect_err("mixed dataflow + EventArray cycle must be rejected");
+            assert!(
+                matches!(err, HlirVerifyError::EventDeadlockCycle { .. }),
+                "expected EventDeadlockCycle, got {err:?}"
+            );
+            m.drop_with(&alloc);
+        }
+
+        // Case 5: Duplicate Signal declaration for the same EventId.
+        {
+            let (mut m, n_tma, n_mma, n_comp, _n_put) =
+                build_async_tma_mma_compute_pipeline(&alloc);
+            let e0 = m.signal_event(&alloc, n_tma, ProcKind::TmaCopy);
+            m.events.push_op(
+                &alloc,
+                EventOp::Signal { event: e0, producer_node: n_mma, proc_kind: ProcKind::Mma },
+            );
+            m.wait_event(&alloc, e0, n_comp, ProcKind::Compute);
+            let err = verify_module(&m, &alloc).expect_err("duplicate Signal must be rejected");
+            assert_eq!(err, HlirVerifyError::DuplicateEventSignal { event: e0 });
+            m.drop_with(&alloc);
+        }
+
+        // Case 6: Cross-region Signal -> Wait (producer in FuncRoot, consumer in TileBody).
+        {
+            let mut m = build_tiled_map_reduce(&alloc, 32, 32, 1);
+            let root = m.funcs.as_slice()[0].root_region;
+            let tile_node = m.region_nodes(root)[0];
+            let NodeKind::Tile { body_region, .. } = m.node_kind(tile_node).expect("tile") else {
+                panic!("expected Tile node");
+            };
+            let inner_src = m.region_nodes(body_region)[0];
+            let e_cross = m.signal_event(&alloc, tile_node, ProcKind::TmaCopy);
+            m.wait_event(&alloc, e_cross, inner_src, ProcKind::Compute);
+            let err = verify_module(&m, &alloc).expect_err("cross-region event must be rejected");
+            assert_eq!(
+                err,
+                HlirVerifyError::CrossRegionEvent {
+                    event: e_cross,
+                    producer_region: root,
+                    consumer_region: body_region,
+                }
+            );
+            m.drop_with(&alloc);
+        }
+    });
+    assert_eq!(alloc_raw.live(), 0, "zero leaks");
+}
+
+#[test]
+fn welder_set_connect_propagate_scores_register_smem_tmem_and_rejects_oversized_tiles() {
+    let m4 = TargetMemHierarchy::apple_m4();
+    let m5 = TargetMemHierarchy::apple_m5();
+    let hopper = TargetMemHierarchy::hopper_sm90();
+    let blackwell = TargetMemHierarchy::blackwell_sm100();
+    let cpu = TargetMemHierarchy::cpu_l1_l2_ram();
+    assert!(m5.smem_bytes_per_sm > m4.smem_bytes_per_sm);
+
+    // 1. Streaming elementwise 2-edge chain -> Welder chooses `MemLevel::Register`.
+    let mut stream_plan = TileTrafficPlan::new([1, 1, 1]);
+    let e0 = stream_plan
+        .add_edge(TileEdge::new(NodeId(0), NodeId(1), 4, 1024, 1, false))
+        .expect("edge 0");
+    let e1 = stream_plan
+        .add_edge(TileEdge::new(NodeId(1), NodeId(2), 4, 1024, 1, false))
+        .expect("edge 1");
+    let (stream_lvl, stream_score) = select_best_mem_level(&mut stream_plan, &m4);
+    assert_eq!(stream_lvl, MemLevel::Register);
+    assert!(stream_score.fits_capacity);
+    assert!(stream_score.profitable);
+    assert_eq!(stream_score.hbm_bytes_saved, 2 * 1024 * 4 * 2);
+    assert_eq!(stream_score.smem_bytes_used, 0);
+    assert_eq!(stream_plan.edges()[e0].tile_dims, [1, 1, 1]);
+    assert_eq!(stream_plan.edges()[e1].tile_dims, [1, 1, 1]);
+
+    // Also profitable in Register on CPU L1/L2/RAM hierarchy.
+    let (cpu_lvl, cpu_score) = select_best_mem_level(&mut stream_plan, &cpu);
+    assert_eq!(cpu_lvl, MemLevel::Register);
+    assert!(cpu_score.profitable);
+
+    // 2. Double-buffered 128x128 f32 shared tile (`128 KiB` footprint):
+    //    - Fits Hopper SM90 SMEM (228 KiB), refuses Hopper TMEM (0 KiB).
+    //    - Exceeds Apple M4 SMEM (32 KiB) -> refused!
+    //    - Prefers Blackwell SM100 TMEM (256 KiB, 90 TB/s > 45 TB/s SMEM)!
+    let mut tile_plan = TileTrafficPlan::new([128, 128, 1]);
+    let te0 = tile_plan
+        .add_edge(TileEdge::new(NodeId(10), NodeId(11), 4, 128 * 128 * 16, 2, true))
+        .expect("tile edge");
+
+    assert!(set_connect(&mut tile_plan, te0, MemLevel::Smem));
+    propagate_tile_sizes(&mut tile_plan);
+    assert!(tile_plan.propagated);
+    assert_eq!(tile_plan.edges()[te0].tile_dims, [128, 128, 1]);
+
+    let hopper_smem = score_fusion_traffic(&tile_plan, &hopper);
+    assert!(hopper_smem.fits_capacity);
+    assert!(hopper_smem.profitable);
+    assert_eq!(hopper_smem.smem_bytes_used, 128 * 1024);
+    assert_eq!(hopper_smem.fused_hbm_bytes, 0);
+
+    let m4_smem = score_fusion_traffic(&tile_plan, &m4);
+    assert!(!m4_smem.fits_capacity, "128 KiB tile exceeds Apple M4 32 KiB threadgroup memory");
+    assert!(!m4_smem.profitable);
+
+    assert!(set_connect(&mut tile_plan, te0, MemLevel::Tmem));
+    propagate_tile_sizes(&mut tile_plan);
+    let hopper_tmem = score_fusion_traffic(&tile_plan, &hopper);
+    assert!(!hopper_tmem.fits_capacity, "Hopper SM90 has 0 TMEM");
+    let bw_tmem = score_fusion_traffic(&tile_plan, &blackwell);
+    assert!(bw_tmem.fits_capacity && bw_tmem.profitable);
+
+    let (bw_best, bw_best_score) = select_best_mem_level(&mut tile_plan, &blackwell);
+    assert_eq!(bw_best, MemLevel::Tmem, "Blackwell SM100 should choose faster TMEM over SMEM");
+    assert!(bw_best_score.profitable);
+
+    let (m4_best, m4_best_score) = select_best_mem_level(&mut tile_plan, &m4);
+    assert_eq!(m4_best, MemLevel::Hbm, "Apple M4 must refuse fusion when SMEM is exceeded");
+    assert!(!m4_best_score.profitable);
+}
+
+#[test]
+fn welder_fusion_pass_selects_register_or_smem_and_refuses_when_smem_exceeded() {
+    let alloc_raw = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&alloc_raw, brand);
+
+        // A. Streaming pipeline in FuncRoot fuses in `MemLevel::Register` on Apple M4.
+        let stream_m = build_map_filter_reduce(&alloc);
+        let stream_ver = verify_module(&stream_m, &alloc).expect("verify stream");
+        let (stream_fused, _ver, stream_stats) = fuse_module_for_target(
+            &stream_m,
+            &stream_ver,
+            &TargetMemHierarchy::apple_m4(),
+            &alloc,
+        )
+        .expect("stream fusion");
+        assert_eq!(stream_stats.pipelines_created, 1);
+        assert_eq!(stream_stats.fusions_rejected_by_cost, 0);
+        assert_eq!(stream_stats.last_selected_level, Some(MemLevel::Register));
+        assert!(stream_stats.hbm_bytes_saved > 0);
+        stream_fused.drop_with(&alloc);
+        stream_m.drop_with(&alloc);
+
+        // B. Small 32x32 f32 tiled pipeline (2 edges * 4 KiB = 8 KiB <= 32 KiB M4 SMEM):
+        //    Welder accepts fusion at `MemLevel::Smem`.
+        let small_tile = build_tiled_map_reduce(&alloc, 32, 32, 1);
+        let small_ver = verify_module(&small_tile, &alloc).expect("verify small tile");
+        let (small_fused, _ver, small_stats) = fuse_module_for_target(
+            &small_tile,
+            &small_ver,
+            &TargetMemHierarchy::apple_m4(),
+            &alloc,
+        )
+        .expect("small tile fusion");
+        assert_eq!(small_stats.pipelines_created, 1);
+        assert_eq!(small_stats.fusions_rejected_by_cost, 0);
+        assert_eq!(small_stats.last_selected_level, Some(MemLevel::Smem));
+        assert!(small_stats.hbm_bytes_saved > 0);
+        small_fused.drop_with(&alloc);
+        small_tile.drop_with(&alloc);
+
+        // C. Large 128x128 f32 tiled pipeline (2 edges * 64 KiB = 128 KiB):
+        //    - Apple M4 (32 KiB SMEM): REFUSED by Welder cost model!
+        //    - Hopper SM90 (228 KiB SMEM): FUSED at `MemLevel::Smem`!
+        //    - Blackwell SM100 (256 KiB TMEM): FUSED at `MemLevel::Tmem`!
+        let big_tile = build_tiled_map_reduce(&alloc, 128, 128, 1);
+        let big_ver = verify_module(&big_tile, &alloc).expect("verify big tile");
+
+        let (m4_out, _m4_ver, m4_stats) = fuse_module_for_target(
+            &big_tile,
+            &big_ver,
+            &TargetMemHierarchy::apple_m4(),
+            &alloc,
+        )
+        .expect("M4 cost-gated fusion returns valid unfused HLIR");
+        assert_eq!(m4_stats.pipelines_created, 0, "must refuse fusion when 128 KiB > 32 KiB SMEM");
+        assert_eq!(m4_stats.fusions_rejected_by_cost, 1);
+        assert_eq!(m4_stats.hbm_bytes_saved, 0);
+        assert_eq!(m4_stats.last_selected_level, None);
+
+        let (hopper_out, _h_ver, hopper_stats) = fuse_module_for_target(
+            &big_tile,
+            &big_ver,
+            &TargetMemHierarchy::hopper_sm90(),
+            &alloc,
+        )
+        .expect("Hopper SM90 SMEM fusion");
+        assert_eq!(hopper_stats.pipelines_created, 1);
+        assert_eq!(hopper_stats.fusions_rejected_by_cost, 0);
+        assert_eq!(hopper_stats.last_selected_level, Some(MemLevel::Smem));
+        assert!(hopper_stats.hbm_bytes_saved > 0);
+
+        let (bw_out, _bw_ver, bw_stats) = fuse_module_for_target(
+            &big_tile,
+            &big_ver,
+            &TargetMemHierarchy::blackwell_sm100(),
+            &alloc,
+        )
+        .expect("Blackwell SM100 TMEM fusion");
+        assert_eq!(bw_stats.pipelines_created, 1);
+        assert_eq!(bw_stats.fusions_rejected_by_cost, 0);
+        assert_eq!(bw_stats.last_selected_level, Some(MemLevel::Tmem));
+        assert!(bw_stats.hbm_bytes_saved > 0);
+
+        m4_out.drop_with(&alloc);
+        hopper_out.drop_with(&alloc);
+        bw_out.drop_with(&alloc);
+        big_tile.drop_with(&alloc);
     });
     assert_eq!(alloc_raw.live(), 0, "zero leaks");
 }

@@ -26,7 +26,11 @@ use crate::ir::{
     StepBudget, VarId, VerifyError, VerifyIr, VerifyLimits,
 };
 use crate::plant::VerifyPlant;
-use crate::vc::{VcObligation, VcSet, generate_vcs_planted};
+pub use crate::vc::{PruneStats, TheorySlice};
+use crate::vc::{
+    VcObligation, VcSet, generate_vcs_planted, partition_obligations_by_theory,
+    prune_and_isolate_context,
+};
 
 const DOMAIN_PROOF_DIGEST: &str = "blaze-verify v1 verified-proof";
 
@@ -64,12 +68,18 @@ pub struct VerifiedProof {
     digest: ProofDigest,
     vc_count: u32,
     steps_used: u32,
+    prune_stats: PruneStats,
 }
 
 impl VerifiedProof {
     #[inline]
-    const fn mint(digest: ProofDigest, vc_count: u32, steps_used: u32) -> VerifiedProof {
-        VerifiedProof { digest, vc_count, steps_used }
+    const fn mint(
+        digest: ProofDigest,
+        vc_count: u32,
+        steps_used: u32,
+        prune_stats: PruneStats,
+    ) -> VerifiedProof {
+        VerifiedProof { digest, vc_count, steps_used, prune_stats }
     }
 
     /// Content-addressed BLAKE3 digest of the proved predicate(s).
@@ -88,6 +98,12 @@ impl VerifiedProof {
     #[inline]
     pub const fn steps_used(&self) -> u32 {
         self.steps_used
+    }
+
+    /// Aggregate unreachable-context pruning statistics recorded while proving.
+    #[inline]
+    pub const fn prune_stats(&self) -> PruneStats {
+        self.prune_stats
     }
 
     /// Extracts a zero-cost [`AssumeWitness`] for downstream `Op::Assume` lowering.
@@ -223,38 +239,55 @@ pub fn verify_contract_planted<'id>(
     let vcs_guard = LinearGuard::new(vcs, move |v: VcSet<'id>| v.free(alloc));
 
     let mut total_steps = vcs_guard.steps_used();
+    let mut total_prune = PruneStats::ZERO;
     let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
     hasher.update(ir.name_str(contract.name_offset, contract.name_len).as_bytes());
     let obs = vcs_guard.obligations();
     hasher.update(&(obs.len() as u32).to_le_bytes());
 
+    // Sound Theory Isolation (Verus SOSP '24): partition obligations into isolated theory
+    // slices (`LinearInt` -> `BitVector` -> `NonlinearArith`) so fast linear obligations are
+    // discharged in pure linear/difference logic without dragging nonlinear/BV axioms in.
+    let part = partition_obligations_by_theory(ir, obs, *alloc.alloc())?;
+    let slices: [&[VcObligation]; 3] = [
+        part.linear_int.as_slice(),
+        part.bit_vector.as_slice(),
+        part.nonlinear_arith.as_slice(),
+    ];
+
     let mut first_unknown: Option<(VcObligation, UnknownReason)> = None;
 
-    let mut i = 0;
-    while i < obs.len() {
-        let ob = obs[i];
-        let v = prove_pred_planted(ir, ob.pred, alloc, plant);
-        match v {
-            Verdict::Proved(proof) => {
-                total_steps = total_steps.saturating_add(proof.steps_used());
-                hasher.update(proof.digest().as_bytes());
-            }
-            Verdict::Counterexample { model, steps_used, .. } => {
-                total_steps = total_steps.saturating_add(steps_used);
-                return Ok(Verdict::Counterexample {
-                    failing_vc: Some(ob),
-                    model,
-                    steps_used: total_steps,
-                });
-            }
-            Verdict::Unknown { reason, steps_used, .. } => {
-                total_steps = total_steps.saturating_add(steps_used);
-                if first_unknown.is_none() {
-                    first_unknown = Some((ob, reason));
+    let mut s_idx = 0;
+    while s_idx < slices.len() {
+        let slice_obs = slices[s_idx];
+        let mut i = 0;
+        while i < slice_obs.len() {
+            let ob = slice_obs[i];
+            let v = prove_pred_planted(ir, ob.pred, alloc, plant);
+            match v {
+                Verdict::Proved(proof) => {
+                    total_steps = total_steps.saturating_add(proof.steps_used());
+                    total_prune = total_prune.add(proof.prune_stats());
+                    hasher.update(proof.digest().as_bytes());
+                }
+                Verdict::Counterexample { model, steps_used, .. } => {
+                    total_steps = total_steps.saturating_add(steps_used);
+                    return Ok(Verdict::Counterexample {
+                        failing_vc: Some(ob),
+                        model,
+                        steps_used: total_steps,
+                    });
+                }
+                Verdict::Unknown { reason, steps_used, .. } => {
+                    total_steps = total_steps.saturating_add(steps_used);
+                    if first_unknown.is_none() {
+                        first_unknown = Some((ob, reason));
+                    }
                 }
             }
+            i += 1;
         }
-        i += 1;
+        s_idx += 1;
     }
 
     if let Some((ob, reason)) = first_unknown {
@@ -262,7 +295,7 @@ pub fn verify_contract_planted<'id>(
     }
 
     let digest = ProofDigest(hasher.finalize());
-    Ok(Verdict::Proved(VerifiedProof::mint(digest, obs.len() as u32, total_steps)))
+    Ok(Verdict::Proved(VerifiedProof::mint(digest, obs.len() as u32, total_steps, total_prune)))
 }
 
 /// Proves a single predicate `pred` valid for ALL assignments within variable sorts.
@@ -274,10 +307,102 @@ pub fn prove_pred<'id>(
     prove_pred_planted(ir, pred, alloc, NoPlant)
 }
 
+/// Proves a single predicate `pred`, returning its [`Verdict`] alongside Verus-style
+/// [`PruneStats`] and the isolated [`TheorySlice`] of its goal formula.
+pub fn prove_pred_with_stats<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> (Verdict<'id>, PruneStats, TheorySlice) {
+    prove_pred_with_stats_planted(ir, pred, alloc, NoPlant)
+}
+
 /// Proves a single predicate with an optional planted-bug seam for `blaze-sim` controls.
 pub fn prove_pred_planted<'id>(
     ir: &VerifyIr<'id>,
     pred: PredId,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> Verdict<'id> {
+    prove_pred_with_stats_planted(ir, pred, alloc, plant).0
+}
+
+/// Proves a single predicate with unreachable-context pruning + sound theory isolation
+/// (Verus SOSP '24), returning `(Verdict, PruneStats, TheorySlice)`.
+pub fn prove_pred_with_stats_planted<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> (Verdict<'id>, PruneStats, TheorySlice) {
+    let scratch = *alloc.alloc();
+    let pruned = match prune_and_isolate_context(ir, pred, scratch) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                Verdict::Unknown {
+                    failing_vc: None,
+                    reason: UnknownReason::IrError(e),
+                    steps_used: 0,
+                },
+                PruneStats::ZERO,
+                TheorySlice::LinearInt,
+            );
+        }
+    };
+    let stats = pruned.stats;
+    let slice = pruned.slice;
+    let pruned_mode = stats.pruned_assumptions > 0;
+
+    // Pass 1: Solve the pruned, theory-isolated sub-query `(kept_assumptions ==> goal)`.
+    let first = solve_query_planted(
+        ir,
+        pred,
+        pruned.kept_assumptions.as_slice(),
+        pruned.goal,
+        pruned_mode,
+        stats,
+        alloc,
+        plant,
+    );
+
+    if !pruned_mode {
+        return (first, stats, slice);
+    }
+
+    match first {
+        Verdict::Proved(proof) => {
+            // Soundness: proving `(H_kept ==> G)` mathematically proves `(H_all ==> G)`.
+            (Verdict::Proved(proof), stats, slice)
+        }
+        Verdict::Counterexample { model, .. } => {
+            // Free Pass-1 partial model and verify against the full context so contradictory
+            // pruned assumptions are never missed and every counterexample binds all variables.
+            model.free(alloc);
+            let full = solve_query_planted(ir, pred, &[], pred, false, stats, alloc, plant);
+            (full, stats, slice)
+        }
+        Verdict::Unknown { reason, steps_used, failing_vc } => {
+            match reason {
+                UnknownReason::NonLinear | UnknownReason::NonDifferenceIncomplete => {
+                    let full =
+                        solve_query_planted(ir, pred, &[], pred, false, stats, alloc, plant);
+                    (full, stats, slice)
+                }
+                _ => (Verdict::Unknown { failing_vc, reason, steps_used }, stats, slice),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_query_planted<'id>(
+    ir: &VerifyIr<'id>,
+    original_pred: PredId,
+    assumptions: &[PredId],
+    goal: PredId,
+    pruned_mode: bool,
+    prune_stats: PruneStats,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> Verdict<'id> {
@@ -292,8 +417,16 @@ pub fn prove_pred_planted<'id>(
         }
     };
 
-    // Collect every variable, `len(arr)`, and uninterpreted function appearing in `pred`.
-    if let Err(reason) = terms.collect_pred(ir, pred, 0, &mut budget) {
+    // Collect every variable, `len(arr)`, and uninterpreted function appearing in the kept
+    // assumptions and goal formula (pruned/isolated symbols are never interned).
+    let mut ai = 0;
+    while ai < assumptions.len() {
+        if let Err(reason) = terms.collect_pred(ir, assumptions[ai], 0, &mut budget) {
+            return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
+        }
+        ai += 1;
+    }
+    if let Err(reason) = terms.collect_pred(ir, goal, 0, &mut budget) {
         return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
     }
 
@@ -313,7 +446,10 @@ pub fn prove_pred_planted<'id>(
         plant_skip_neg_cycle: plant.has(VerifyPlant::SkipNegativeCycleCheck),
         plant_ignore_diseq: plant.has(VerifyPlant::IgnoreDisequality),
         plant_skip_congruence: plant.has(VerifyPlant::SkipCongruencePropagation),
-        root_pred: pred,
+        root_pred: original_pred,
+        assumptions,
+        goal_pred: goal,
+        pruned_mode,
     };
 
     let init_state = match BranchState::from_base(base_edges.as_slice(), scratch) {
@@ -323,15 +459,28 @@ pub fn prove_pred_planted<'id>(
         }
     };
 
-    // To prove `pred` valid, we check whether `NOT pred` is UNSAT across all tableau branches.
+    // To prove `(H_1 && ... && H_k) ==> goal` valid, check UNSAT of `H_1 && ... && H_k && !goal`.
+    // Push negated `goal` first and hypotheses in reverse order so hypotheses pop & constrain
+    // the difference graph before any goal disjunction splits.
     let mut queue: OwnVec<TableauTask<'_>, Alloc<'_>> = OwnVec::new_in(scratch);
     let mut init_goals: OwnVec<(PredId, bool), Alloc<'_>> = OwnVec::new_in(scratch);
-    if init_goals.try_push((pred, true)).is_err() {
+    if init_goals.try_push((goal, true)).is_err() {
         return Verdict::Unknown {
             failing_vc: None,
             reason: UnknownReason::AllocFailure,
             steps_used: ctx.budget.used(),
         };
+    }
+    let mut hi = assumptions.len();
+    while hi > 0 {
+        hi -= 1;
+        if init_goals.try_push((assumptions[hi], false)).is_err() {
+            return Verdict::Unknown {
+                failing_vc: None,
+                reason: UnknownReason::AllocFailure,
+                steps_used: ctx.budget.used(),
+            };
+        }
     }
     if queue.try_push(TableauTask { goals: init_goals, state: init_state }).is_err() {
         return Verdict::Unknown {
@@ -374,7 +523,7 @@ pub fn prove_pred_planted<'id>(
     }
 
     let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
-    if let Err(e) = ir.hash_pred_into(pred, &mut hasher, 0) {
+    if let Err(e) = ir.hash_pred_into(original_pred, &mut hasher, 0) {
         return Verdict::Unknown {
             failing_vc: None,
             reason: UnknownReason::IrError(e),
@@ -382,7 +531,7 @@ pub fn prove_pred_planted<'id>(
         };
     }
     let digest = ProofDigest(hasher.finalize());
-    Verdict::Proved(VerifiedProof::mint(digest, 1, ctx.budget.used()))
+    Verdict::Proved(VerifiedProof::mint(digest, 1, ctx.budget.used(), prune_stats))
 }
 
 // ============================================================================
@@ -1135,6 +1284,9 @@ struct SolverCtx<'a, 'id, 'alloc> {
     plant_ignore_diseq: bool,
     plant_skip_congruence: bool,
     root_pred: PredId,
+    assumptions: &'a [PredId],
+    goal_pred: PredId,
+    pruned_mode: bool,
 }
 
 impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
@@ -2608,14 +2760,35 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         bindings.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         let model = Model::from_bindings(LinearGuard::dismiss(bindings));
 
-        // Self-verify: the counterexample MUST genuinely falsify `self.root_pred`!
-        if self.ir.eval_pred(self.root_pred, &model) == Some(false) {
+        // Self-verify: the counterexample MUST genuinely falsify the active obligation!
+        let falsifies = if self.pruned_mode {
+            eval_pruned_falsifies(self.ir, self.assumptions, self.goal_pred, &model)
+        } else {
+            self.ir.eval_pred(self.root_pred, &model) == Some(false)
+        };
+        if falsifies {
             Ok(Some(model))
         } else {
             model.free(alloc);
             Ok(None)
         }
     }
+}
+
+fn eval_pruned_falsifies(
+    ir: &VerifyIr<'_>,
+    assumptions: &[PredId],
+    goal: PredId,
+    model: &Model<'_>,
+) -> bool {
+    let mut i = 0;
+    while i < assumptions.len() {
+        if ir.eval_pred(assumptions[i], model) != Some(true) {
+            return false;
+        }
+        i += 1;
+    }
+    ir.eval_pred(goal, model) == Some(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

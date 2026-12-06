@@ -1,24 +1,37 @@
-//! Solve the two monotone point relations. A point input is a basis of subset edges
-//! and nonzero (loan word, origin) rows. At a point, mutually reachable origins
-//! have the same loans. Across an edge, project the *closed* relation onto the live
-//! origins and pass only those origins' surviving loan words. No origin equivalence
-//! outlives the point that proved it.
+//! Polonius Alpha lazy unified-graph borrow solver (`rust-lang/rust#150551`).
+//!
+//! Solves location-sensitive borrow checking in two lean stages without eagerly materializing
+//! quadratic `(point, origin, loan)` tables:
+//! 1. **Localized outlives (`LocalizedSubsets`)**: propagates only live point-local subset edges
+//!    across CFG edges (projecting dead intermediate bridges via SCC condensation in `Components`),
+//!    recording shared deduplicated edge slices per active point and reporting any unproven
+//!    placeholder outlives at its earliest `Point`. Skips the CFG pass entirely when no kept
+//!    subset edges exist.
+//! 2. **Lazy unified `(Origin, Point)` graph traversal (`lazy_traverse_loans`)**: for each kept
+//!    loan `L`, traverses `(origin, point)` states strictly on demand from `(L.origin, Mid(L.at))`
+//!    using a sparse `O(|visited|)` open-addressed state table, feeding directly into on-demand
+//!    GEN/KILL conflict checks while skipping unreachable dead `(origin, point)` pairs.
+//!
+//! **Opaque/escaping dead-region soundness guard:** intra-point localized outlives edges at
+//! `Mid(s)` are expanded *before* any liveness check (preserving dead intermediate bridges into
+//! opaque/return regions), and universal/opaque placeholder origins (`flow.placeholder[o]`) are
+//! unconditionally preserved across every CFG edge even when no local mentions them.
 #![blaze::sans_io]
 
 use blaze_own::{BTreeMap, BTreeSet, Vec};
-use core::{alloc::Allocator, cmp::Ordering, mem, num::NonZeroUsize};
+use core::{alloc::Allocator, cmp::Ordering, mem, num::NonZeroUsize, ops::Range};
 
 use super::components::Components;
 use super::filter::{Candidates, candidates};
 use super::points::Points;
 use super::{BorrowFinding, Facts, conflicts, for_each_access, kills};
 use crate::bits;
-use crate::flow::{Bound, Flow, Loan, Local, Origin, Point, StmtKind};
+use crate::flow::{Bound, Flow, Loan, Local, Origin, Point};
 use crate::record::Plant;
 
 /// Body-local work, identical on all hosts. Covers the indexed prepass, CFG visits,
-/// edges, closure word unions, joins, and diagnostics. 32 million steps leaves
-/// several complete scans of 1024 x 1024 same-local access/loan pairs in one body.
+/// localized subset projections, lazy `(origin, point)` traversals, and diagnostics.
+/// 32 million steps leaves several complete scans of 1024 x 1024 same-local access/loan pairs.
 pub(super) const LIMIT: u64 = 1 << 25;
 
 #[derive(Debug)]
@@ -46,58 +59,35 @@ impl Meter {
     }
 }
 
+/// Telemetry from the Polonius Alpha lazy unified-graph traversal.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct LazyTraversalStats {
+    /// Number of unique `(origin, point)` states visited across all on-demand loan traversals.
+    pub(super) visited_states: u64,
+    /// Number of intra-point localized outlives edges traversed on demand during loan walks.
+    pub(super) localized_edges_traversed: u64,
+    /// Number of CFG edges traversed on demand during loan walks.
+    pub(super) cfg_edges_traversed: u64,
+    /// Number of CFG transitions preserved by the opaque/escaping placeholder region guard.
+    pub(super) opaque_guard_preservations: u64,
+    /// Number of kept loans explored by lazy unified-graph traversal.
+    pub(super) loans_traversed: u64,
+}
+
 type Edge = (Origin, Origin);
 
-#[derive(Clone, Copy)]
-struct LoanWord {
-    word: u32,
-    origin: Origin,
-    bits: u64,
-}
-
-impl LoanWord {
-    fn key(&self) -> (u32, Origin) { (self.word, self.origin) }
-}
-
-struct Input<A: Allocator> {
-    edges: Vec<Edge, A>,
-    loans: Vec<LoanWord, A>,
-}
-
-impl<A: Allocator + Copy> Input<A> {
-    fn new(alloc: A) -> Self {
-        Self { edges: Vec::new_in(alloc), loans: Vec::new_in(alloc) }
-    }
-
-    fn clear(&mut self) {
-        self.edges.clear();
-        self.loans.clear();
-    }
-
-    fn empty(&self) -> bool { self.edges.is_empty() && self.loans.is_empty() }
-
-    fn normalize(&mut self, meter: &mut Meter) -> Result<(), Exhausted> {
-        meter.sort(self.edges.len())?;
-        self.edges.sort_unstable();
-        self.edges.dedup();
-        meter.sort(self.loans.len())?;
-        self.loans.sort_unstable_by_key(LoanWord::key);
-        self.loans.dedup_by(|new, kept| {
-            if new.key() != kept.key() { return false; }
-            kept.bits |= new.bits;
-            true
-        });
-        Ok(())
-    }
-}
-
-/// Linear join of sorted unique rows. A merge scratch is shared by all CFG edges.
-/// Preserve the destination buffer on an unchanged join, important on loop backs.
-fn join<T: Copy, K: Ord, A: Allocator>(
-    dst: &mut Vec<T, A>, src: &[T], scratch: &mut Vec<T, A>,
-    key: impl Fn(&T) -> K, union: impl Fn(&mut T, T) -> bool, meter: &mut Meter,
+/// Linear join of sorted unique edge slices. A merge scratch is shared by all CFG edges.
+/// Preserves the destination buffer on an unchanged join, important on loop backedges.
+fn join_edges<A: Allocator>(
+    dst: &mut Vec<Edge, A>,
+    src: &[Edge],
+    scratch: &mut Vec<Edge, A>,
+    meter: &mut Meter,
 ) -> Result<bool, Exhausted> {
-    if src.is_empty() { return Ok(false); }
+    if src.is_empty() {
+        return Ok(false);
+    }
     meter.charge(dst.len().saturating_add(src.len()))?;
     if dst.is_empty() {
         dst.extend_from_slice(src);
@@ -107,13 +97,18 @@ fn join<T: Copy, K: Ord, A: Allocator>(
     let (mut i, mut j) = (0, 0);
     let mut grew = false;
     while i < dst.len() && j < src.len() {
-        match key(&dst[i]).cmp(&key(&src[j])) {
-            Ordering::Less => { scratch.push(dst[i]); i += 1; }
-            Ordering::Greater => { scratch.push(src[j]); j += 1; grew = true; }
+        match dst[i].cmp(&src[j]) {
+            Ordering::Less => {
+                scratch.push(dst[i]);
+                i += 1;
+            }
+            Ordering::Greater => {
+                scratch.push(src[j]);
+                j += 1;
+                grew = true;
+            }
             Ordering::Equal => {
-                let mut value = dst[i];
-                grew |= union(&mut value, src[j]);
-                scratch.push(value);
+                scratch.push(dst[i]);
                 i += 1;
                 j += 1;
             }
@@ -128,345 +123,54 @@ fn join<T: Copy, K: Ord, A: Allocator>(
     Ok(grew)
 }
 
-/// Only a point with input owns a slot. Outside a backward-edge interval its last
-/// predecessor has already contributed when it is popped in RPO. Recycle the actual
-/// buffers so a straight-line chain does not leave one allocation per transfer in a frame.
-struct Inputs<A: Allocator> {
+/// Only a point with incoming subset edges owns a slot. Outside a backward-edge interval its
+/// last predecessor has already contributed when popped in RPO; recycle buffers so straight-line
+/// chains reuse one allocation and share immutable `edge_pool` slices.
+struct EdgeInputs<A: Allocator> {
     slot: Vec<Option<NonZeroUsize>, A>,
-    rows: Vec<Input<A>, A>,
+    rows: Vec<Vec<Edge, A>, A>,
+    pool_range: Vec<Option<Range<usize>>, A>,
     free: Vec<usize, A>,
 }
 
-impl<A: Allocator + Copy> Inputs<A> {
+impl<A: Allocator + Copy> EdgeInputs<A> {
     fn new(points: usize, alloc: A) -> Self {
         Self {
             slot: Vec::from_elem_in(None, points, alloc),
-            rows: Vec::new_in(alloc), free: Vec::new_in(alloc),
+            rows: Vec::new_in(alloc),
+            pool_range: Vec::new_in(alloc),
+            free: Vec::new_in(alloc),
         }
     }
 
-    fn at(&mut self, p: usize) -> &mut Input<A> {
+    fn alloc_slot(&mut self, p: usize) -> usize {
         let slot = *self.slot[p].get_or_insert_with(|| {
             let index = self.free.pop().unwrap_or_else(|| {
                 let i = self.rows.len();
-                self.rows.push(Input::new(self.rows.allocator().clone()));
+                let alloc = *self.rows.allocator();
+                self.rows.push(Vec::new_in(alloc));
+                self.pool_range.push(None);
                 i
             });
-            NonZeroUsize::new(index + 1).expect("an allocated input slot has a one-based index")
+            NonZeroUsize::new(index + 1).expect("an allocated edge slot has a one-based index")
         });
-        &mut self.rows[slot.get() - 1]
+        slot.get() - 1
+    }
+
+    fn at_mut(&mut self, p: usize) -> &mut Vec<Edge, A> {
+        let idx = self.alloc_slot(p);
+        &mut self.rows[idx]
     }
 }
 
-struct Scratch<A: Allocator> {
-    graph: Components<A>,
-    // One word for each SCC, for the current occupied block of 64 loans.
-    component_loans: Vec<u64, A>,
-    closed: Vec<LoanWord, A>,
-    live_loans: Vec<u64, A>,
-    live_words: Vec<u32, A>,
-    killed: Vec<u64, A>,
-    killed_words: Vec<u32, A>,
-    returned: Vec<u64, A>,
-    return_origin: Vec<bool, A>,
-    placeholders: Vec<Origin, A>,
-    invalid: BTreeSet<(Point, Loan), A>,
-    first: BTreeMap<Edge, Point, A>,
-}
-
-impl<A: Allocator + Copy> Scratch<A> {
-    fn new(flow: &Flow<A>, alloc: A) -> Self {
-        let words = flow.loans.len().div_ceil(64);
-        let mut return_origin = Vec::from_elem_in(false, flow.origins as usize, alloc);
-        for &(local, origin) in &flow.local_origins {
-            if local == Local(0) { return_origin[origin.index()] = true; }
-        }
-        Self {
-            graph: Components::new(alloc), component_loans: Vec::new_in(alloc),
-            closed: Vec::new_in(alloc), placeholders: Vec::new_in(alloc),
-            live_loans: Vec::from_elem_in(0, words, alloc),
-            live_words: Vec::new_in(alloc),
-            killed: Vec::from_elem_in(0, words, alloc),
-            killed_words: Vec::new_in(alloc),
-            returned: Vec::from_elem_in(0, words, alloc), return_origin,
-            invalid: BTreeSet::new_in(alloc), first: BTreeMap::new_in(alloc),
-        }
-    }
-
-    #[inline]
-    fn clear_killed(&mut self) {
-        for &w in &self.killed_words {
-            self.killed[w as usize] = 0;
-        }
-        self.killed_words.clear();
-    }
-
-    #[inline]
-    fn clear_live(&mut self) {
-        for &w in &self.live_words {
-            self.live_loans[w as usize] = 0;
-        }
-        self.live_words.clear();
-    }
-
-    /// Checks accesses and kills at `Start(s)` against the currently populated `self.live_loans` /
-    /// `self.live_words`, iterating whichever of `(live loans, loans on local)` is smaller.
-    fn check_start_accesses_and_kills(
-        &mut self,
-        p: Point,
-        flow: &Flow<A>,
-        facts: &Facts<A>,
-        keep: &Candidates<A>,
-        total_live: usize,
-        meter: &mut Meter,
-    ) -> Result<(), Exhausted> {
-        let stmt = p.stmt();
-        let mut result = Ok(());
-        for_each_access(flow, stmt, |a| {
-            if result.is_err() { return; }
-            let acc_local = flow.place(a.place).local;
-            let loans = keep.places.row(acc_local.index());
-            if loans.is_empty() { return; }
-            if total_live < loans.len() {
-                result = meter.charge(1 + total_live);
-                if result.is_err() { return; }
-                for &w in &self.live_words {
-                    let mut bits = self.live_loans[w as usize];
-                    let base = (w as usize) * 64;
-                    while bits != 0 {
-                        let l = base + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let loan = Loan(l as u32);
-                        if flow.place(flow.loan(loan).place).local == acc_local
-                            && conflicts(flow, loan, a, facts.is_active(flow, stmt, loan))
-                        {
-                            self.invalid.insert((p, loan));
-                        }
-                    }
-                }
-            } else {
-                result = meter.charge(1 + loans.len());
-                if result.is_err() { return; }
-                for &loan in loans {
-                    if bits::test(&self.live_loans, loan.index())
-                        && conflicts(flow, loan, a, facts.is_active(flow, stmt, loan))
-                    {
-                        self.invalid.insert((p, loan));
-                    }
-                }
-            }
-        });
-        result?;
-        // Kills apply to Start -> Mid only, after recording the invalidation.
-        if let StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } = flow.stmt(stmt).kind {
-            let dest_local = flow.place(dest).local;
-            let loans = keep.places.row(dest_local.index());
-            if !loans.is_empty() {
-                if total_live < loans.len() {
-                    meter.charge(total_live)?;
-                    for &w in &self.live_words {
-                        let mut bits = self.live_loans[w as usize];
-                        let base = (w as usize) * 64;
-                        while bits != 0 {
-                            let l = base + bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let loan = Loan(l as u32);
-                            if flow.place(flow.loan(loan).place).local == dest_local
-                                && kills(flow, stmt, loan)
-                            {
-                                let kw = l / 64;
-                                if self.killed[kw] == 0 {
-                                    self.killed_words.push(kw as u32);
-                                }
-                                bits::put(&mut self.killed, l, true);
-                            }
-                        }
-                    }
-                } else {
-                    meter.charge(loans.len())?;
-                    for &loan in loans {
-                        if bits::test(&self.live_loans, loan.index()) && kills(flow, stmt, loan) {
-                            let kw = loan.index() / 64;
-                            if self.killed[kw] == 0 {
-                                self.killed_words.push(kw as u32);
-                            }
-                            bits::put(&mut self.killed, loan.index(), true);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn close_loans(&mut self, rows: &[LoanWord], plant: Plant, meter: &mut Meter) -> Result<(), Exhausted> {
-        self.closed.clear();
-        meter.charge(rows.len())?;
-        if self.graph.len() == 0 {
-            self.closed.extend_from_slice(rows);
-            return Ok(());
-        }
-        for group in rows.chunk_by(|a, b| a.word == b.word) {
-            let word = group[0].word;
-            let mut touches_graph = false;
-            for row in group {
-                if let Some(c) = self.graph.component(row.origin) {
-                    if !touches_graph {
-                        meter.charge(self.graph.len())?;
-                        self.component_loans.resize(self.graph.len(), 0);
-                        self.component_loans.fill(0);
-                        touches_graph = true;
-                    }
-                    self.component_loans[c] |= row.bits;
-                } else {
-                    self.closed.push(*row);
-                }
-            }
-            if !touches_graph { continue; }
-            let reverse = plant == Plant::TierTwoReversed;
-            for i in 0..self.graph.len() {
-                let c = if reverse { self.graph.len() - 1 - i } else { i };
-                let successors = self.graph.successors(c);
-                meter.charge(successors.len())?;
-                for &target in successors {
-                    let (from, into) = if reverse { (target, c) } else { (c, target) };
-                    let extra = self.component_loans[from];
-                    self.component_loans[into] |= extra;
-                }
-            }
-            for (c, &bits) in self.component_loans.iter().enumerate() {
-                if bits != 0 {
-                    let members = self.graph.members(c);
-                    meter.charge(members.len())?;
-                    self.closed.extend(members.iter().map(|&origin| LoanWord { word, origin, bits }));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn observe(
-        &mut self, p: Point, flow: &Flow<A>, facts: &Facts<A>, keep: &Candidates<A>,
-        known: &Components<A>, check_placeholders: bool, meter: &mut Meter,
-    ) -> Result<(), Exhausted> {
-        if check_placeholders {
-            self.placeholders.clear();
-            for c in 0..self.graph.len() {
-                let members = self.graph.members(c);
-                meter.charge(members.len())?;
-                self.placeholders.extend(members.iter().copied().filter(|x| flow.placeholder[x.index()]));
-            }
-            if self.placeholders.len() >= 2 {
-                self.graph.index_targets(&self.placeholders, meter)?;
-                for &from in &self.placeholders {
-                    self.graph.for_each_target(from, meter, |into| {
-                        if !known.reaches(from, into) {
-                            let first = self.first.entry((from, into)).or_insert(p);
-                            *first = (*first).min(p);
-                        }
-                    })?;
-                }
-            }
-        }
-        if self.closed.is_empty() { return Ok(()); }
-        meter.charge(self.closed.len())?;
-        let mut total_live = 0usize;
-        for row in &self.closed {
-            if self.return_origin[row.origin.index()] {
-                self.returned[row.word as usize] |= row.bits;
-            }
-            // All input to a Start crossed an edge filtered by that Start's liveness.
-            // A subset at Start also has two live endpoints. Mid issues need not be live.
-            if !p.is_mid() {
-                let w = row.word as usize;
-                let was = self.live_loans[w];
-                let next = was | row.bits;
-                if next != was {
-                    if was == 0 {
-                        self.live_words.push(row.word);
-                    }
-                    total_live += (next ^ was).count_ones() as usize;
-                    self.live_loans[w] = next;
-                }
-            }
-        }
-        if !p.is_mid() {
-            self.check_start_accesses_and_kills(p, flow, facts, keep, total_live, meter)?;
-        }
-        Ok(())
-    }
-
-    /// Observe a `Start(s)` whose input is already closed and came from a single earlier
-    /// predecessor: `returned` and `first` were already updated there, so only accesses and
-    /// kills on kept locals need checking. Returns whether any loan was killed.
-    fn observe_start_closed(
-        &mut self,
-        p: Point,
-        flow: &Flow<A>,
-        facts: &Facts<A>,
-        keep: &Candidates<A>,
-        rows: &[LoanWord],
-        meter: &mut Meter,
-    ) -> Result<bool, Exhausted> {
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        let stmt = p.stmt();
-        let mut touches = false;
-        for_each_access(flow, stmt, |a| {
-            if !touches && !keep.places.row(flow.place(a.place).local.index()).is_empty() {
-                touches = true;
-            }
-        });
-        if !touches {
-            if let StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } = flow.stmt(stmt).kind {
-                touches = !keep.places.row(flow.place(dest).local.index()).is_empty();
-            }
-        }
-        if !touches {
-            return Ok(false);
-        }
-        meter.charge(rows.len())?;
-        let mut total_live = 0usize;
-        for row in rows {
-            let w = row.word as usize;
-            let was = self.live_loans[w];
-            let next = was | row.bits;
-            if next != was {
-                if was == 0 {
-                    self.live_words.push(row.word);
-                }
-                total_live += (next ^ was).count_ones() as usize;
-                self.live_loans[w] = next;
-            }
-        }
-        self.check_start_accesses_and_kills(p, flow, facts, keep, total_live, meter)?;
-        self.clear_live();
-        Ok(!self.killed_words.is_empty())
-    }
-
-    fn finish_point(&mut self) {
-        self.clear_live();
-        self.clear_killed();
-    }
-}
-
-pub(super) fn solve<A: Allocator + Copy, N>(
-    function: N, flow: &Flow<A>, facts: &Facts<A>, plant: Plant, alloc: A, meter: &mut Meter,
-) -> Result<Vec<BorrowFinding, A>, Bound<N>> {
-    run(flow, facts, plant, alloc, meter).map_err(|Exhausted| Bound::TierTwo {
-        function, points: 2 * flow.stmts.len(), origins: flow.origins as usize,
-        loans: flow.loans.len(), budget: meter.limit,
-    })
-}
-
-fn deliver<A: Allocator + Copy>(
+#[allow(clippy::too_many_arguments)]
+fn deliver_edges<A: Allocator + Copy>(
     p: usize,
     q: usize,
     edges: &[Edge],
-    loans: &[LoanWord],
-    inputs: &mut Inputs<A>,
-    merge: &mut Input<A>,
+    pool_range: Option<Range<usize>>,
+    inputs: &mut EdgeInputs<A>,
+    merge: &mut Vec<Edge, A>,
     in_degree: &[u8],
     has_seed: &[bool],
     closed_input: &mut [bool],
@@ -474,270 +178,687 @@ fn deliver<A: Allocator + Copy>(
     meter: &mut Meter,
 ) -> Result<(), Exhausted> {
     if inputs.slot[q].is_none() {
-        meter.charge(edges.len().saturating_add(loans.len()))?;
-        let dst = inputs.at(q);
-        dst.edges.extend_from_slice(edges);
-        dst.loans.extend_from_slice(loans);
+        meter.charge(edges.len())?;
+        let idx = inputs.alloc_slot(q);
+        inputs.rows[idx].extend_from_slice(edges);
+        inputs.pool_range[idx] = pool_range;
         closed_input[q] = in_degree[q] == 1 && !has_seed[q] && p < q;
         cfg.schedule(q);
         return Ok(());
     }
     closed_input[q] = false;
-    let dst = inputs.at(q);
-    let edges_grew = join(&mut dst.edges, edges, &mut merge.edges, |e| *e, |_, _| false, meter)?;
-    let loans_grew = join(
-        &mut dst.loans,
-        loans,
-        &mut merge.loans,
-        LoanWord::key,
-        |dst, src| {
-            let old = dst.bits;
-            dst.bits |= src.bits;
-            dst.bits != old
-        },
-        meter,
-    )?;
-    if edges_grew || loans_grew {
+    let idx = inputs.alloc_slot(q);
+    let grew = join_edges(&mut inputs.rows[idx], edges, merge, meter)?;
+    if grew {
+        inputs.pool_range[idx] = None;
         cfg.schedule(q);
     }
     Ok(())
 }
 
-fn run<A: Allocator + Copy>(
-    flow: &Flow<A>, facts: &Facts<A>, plant: Plant, alloc: A, meter: &mut Meter,
-) -> Result<Vec<BorrowFinding, A>, Exhausted> {
-    let keep = candidates(flow, facts, plant, meter, alloc)?;
-    let mut out = Vec::new_in(alloc);
-    if !keep.origins.iter().any(|&keep| keep) { return Ok(out); }
-    let points = flow.stmts.len() * 2;
-    let mut cfg = Points::new(flow, meter, alloc)?;
-    let mut in_degree = Vec::from_elem_in(0u8, points, alloc);
-    for p in 0..points {
-        for &q in cfg.successors(p) {
-            in_degree[q] = in_degree[q].saturating_add(1).min(2);
+/// Sparse localized outlives relation: stores deduplicated canonical point-local subset edge
+/// slices ONLY for points that actually carry active subset edges, plus earliest unproven
+/// placeholder outlives findings.
+struct LocalizedSubsets<A: Allocator> {
+    edge_pool: Vec<Edge, A>,
+    point_edges: Vec<Range<usize>, A>,
+    first_unproven: BTreeMap<Edge, Point, A>,
+}
+
+impl<A: Allocator + Copy> LocalizedSubsets<A> {
+    #[inline]
+    fn edges_at(&self, point: usize) -> &[Edge] {
+        match self.point_edges.get(point) {
+            Some(r) if r.start < r.end => &self.edge_pool[r.start..r.end],
+            _ => &[],
         }
     }
-    let mut inputs = Inputs::new(points, alloc);
-    let mut has_seed = Vec::from_elem_in(false, points, alloc);
-    let mut closed_input = Vec::from_elem_in(false, points, alloc);
-    meter.charge(flow.subsets.len())?;
-    for &(s, a, b) in &flow.subsets {
-        if a != b && keep.origins[a.index()] && keep.origins[b.index()] {
-            let mid = Point::mid(s).index();
-            has_seed[mid] = true;
-            inputs.at(mid).edges.push((a, b));
-        }
+
+    fn record_pool_slice(
+        edge_pool: &mut Vec<Edge, A>,
+        edges: &[Edge],
+        meter: &mut Meter,
+    ) -> Result<Range<usize>, Exhausted> {
+        let start = edge_pool.len();
+        meter.charge(edges.len())?;
+        edge_pool.extend_from_slice(edges);
+        Ok(start..edge_pool.len())
     }
-    for (l, row) in flow.loans.iter().enumerate() {
-        if keep.loans[l] {
-            let mid = Point::mid(row.at).index();
-            has_seed[mid] = true;
-            inputs.at(mid).loans.push(LoanWord {
-                word: (l / 64) as u32, origin: row.origin, bits: 1 << (l % 64),
+
+    /// Emits a canonical minimal generating edge set from the condensed SCC DAG `graph`
+    /// (one cycle per multi-member SCC + one representative edge per DAG successor), preserving
+    /// exact reachability in both forward and reversed directions.
+    fn record_condensed_graph(
+        graph: &Components<A>,
+        canon: &mut Vec<Edge, A>,
+        edge_pool: &mut Vec<Edge, A>,
+        meter: &mut Meter,
+    ) -> Result<Range<usize>, Exhausted> {
+        canon.clear();
+        for c in 0..graph.len() {
+            let members = graph.members(c);
+            meter.charge(members.len())?;
+            if members.len() > 1 {
+                for pair in members.windows(2) {
+                    canon.push((pair[0], pair[1]));
+                }
+                canon.push((members[members.len() - 1], members[0]));
+            }
+            let from = members[0];
+            let succs = graph.successors(c);
+            meter.charge(succs.len())?;
+            for &target in succs {
+                let into = graph.members(target)[0];
+                canon.push((from, into));
+            }
+        }
+        meter.sort(canon.len())?;
+        canon.sort_unstable();
+        canon.dedup();
+        Self::record_pool_slice(edge_pool, canon, meter)
+    }
+
+    fn build(
+        flow: &Flow<A>,
+        facts: &Facts<A>,
+        keep: &Candidates<A>,
+        cfg: &mut Points<A>,
+        has_kept_loans: bool,
+        plant: Plant,
+        alloc: A,
+        meter: &mut Meter,
+    ) -> Result<Self, Exhausted> {
+        let mut has_subset_seed = false;
+        meter.charge(flow.subsets.len())?;
+        for &(_, a, b) in &flow.subsets {
+            if a != b && keep.origins[a.index()] && keep.origins[b.index()] {
+                has_subset_seed = true;
+                break;
+            }
+        }
+        if !has_subset_seed {
+            return Ok(Self {
+                edge_pool: Vec::new_in(alloc),
+                point_edges: Vec::new_in(alloc),
+                first_unproven: BTreeMap::new_in(alloc),
             });
         }
-    }
-    for row in &mut inputs.rows { row.normalize(meter)?; }
 
-    let check_placeholders = keep.check_placeholders;
-    let mut known = Components::new(alloc);
-    if check_placeholders && plant != Plant::KnownIgnored && !flow.known.is_empty() {
-        known.build(&flow.known, meter)?;
-        let targets = Vec::from_iter_in(
-            flow.placeholder.iter().enumerate().filter_map(|(i, &p)| p.then_some(Origin(i as u32))),
-            alloc,
-        );
-        known.index_targets(&targets, meter)?;
-    }
-    meter.charge(flow.local_origins.len())?;
-    let mut scratch = Scratch::new(flow, alloc);
-    let mut source = Input::new(alloc);
-    let mut sent = Input::new(alloc);
-    let mut merge = Input::new(alloc);
-    while let Some(p) = cfg.pop() {
-        meter.charge(1)?;
-        let Some(id) = inputs.slot[p] else { continue; };
-        let slot = id.get() - 1;
-        mem::swap(&mut inputs.rows[slot], &mut source);
-        let pt = Point(p as u32);
-        let revisit = cfg.can_revisit(p);
+        let points = flow.stmts.len() * 2;
+        let mut in_degree = Vec::from_elem_in(0u8, points, alloc);
+        for p in 0..points {
+            for &q in cfg.successors(p) {
+                in_degree[q] = in_degree[q].saturating_add(1).min(2);
+            }
+        }
 
-        if closed_input[p] {
-            if !pt.is_mid() {
-                // `Start(s)` with already-closed input from a single earlier predecessor:
-                // its sole successor is `Mid(s) = p + 1`, and `live(Start(s)) ⊆ live(Mid(s))`.
-                let any_killed = scratch.observe_start_closed(pt, flow, facts, &keep, &source.loans, meter)?;
-                let q = p + 1;
-                if !revisit && inputs.slot[q].is_none() {
-                    if any_killed {
-                        meter.charge(source.loans.len())?;
-                        let mut write = 0;
-                        for read in 0..source.loans.len() {
-                            let mut row = source.loans[read];
-                            let bits = row.bits & !scratch.killed[row.word as usize];
-                            if bits != 0 {
-                                row.bits = bits;
-                                source.loans[write] = row;
-                                write += 1;
-                            }
+        let mut inputs = EdgeInputs::new(points, alloc);
+        let mut has_seed = Vec::from_elem_in(false, points, alloc);
+        let mut closed_input = Vec::from_elem_in(false, points, alloc);
+        for &(s, a, b) in &flow.subsets {
+            if a != b && keep.origins[a.index()] && keep.origins[b.index()] {
+                let mid = Point::mid(s).index();
+                has_seed[mid] = true;
+                inputs.at_mut(mid).push((a, b));
+            }
+        }
+        for row in &mut inputs.rows {
+            meter.sort(row.len())?;
+            row.sort_unstable();
+            row.dedup();
+        }
+
+        let check_placeholders = keep.check_placeholders;
+        let mut known = Components::new(alloc);
+        if check_placeholders && plant != Plant::KnownIgnored && !flow.known.is_empty() {
+            known.build(&flow.known, meter)?;
+            let targets = Vec::from_iter_in(
+                flow.placeholder
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| p.then_some(Origin(i as u32))),
+                alloc,
+            );
+            known.index_targets(&targets, meter)?;
+        }
+
+        let mut graph = Components::new(alloc);
+        let mut placeholders = Vec::new_in(alloc);
+        let mut first_unproven = BTreeMap::new_in(alloc);
+        let mut edge_pool = Vec::new_in(alloc);
+        let mut point_edges = if has_kept_loans {
+            Vec::from_elem_in(0..0, points, alloc)
+        } else {
+            Vec::new_in(alloc)
+        };
+        let mut source = Vec::new_in(alloc);
+        let mut sent = Vec::new_in(alloc);
+        let mut merge = Vec::new_in(alloc);
+        let mut canon = Vec::new_in(alloc);
+
+        while let Some(p) = cfg.pop() {
+            meter.charge(1)?;
+            let Some(id) = inputs.slot[p] else {
+                continue;
+            };
+            let slot = id.get() - 1;
+            mem::swap(&mut inputs.rows[slot], &mut source);
+            let mut source_range = inputs.pool_range[slot].take();
+            let pt = Point(p as u32);
+            let revisit = cfg.can_revisit(p);
+
+            if closed_input[p] {
+                if has_kept_loans && !source.is_empty() {
+                    let r = match source_range.clone() {
+                        Some(r) => r,
+                        None => {
+                            let r = Self::record_pool_slice(&mut edge_pool, &source, meter)?;
+                            source_range = Some(r.clone());
+                            r
                         }
-                        source.loans.truncate(write);
-                        scratch.clear_killed();
-                    }
-                    if !source.empty() {
-                        mem::swap(&mut inputs.rows[slot], &mut source);
-                        inputs.slot[p] = None;
-                        inputs.slot[q] = Some(id);
-                        closed_input[q] = !has_seed[q];
-                        cfg.schedule(q);
-                        continue;
-                    }
-                } else if any_killed {
-                    sent.clear();
-                    meter.charge(source.edges.len().saturating_add(source.loans.len()))?;
-                    sent.edges.extend_from_slice(&source.edges);
-                    for row in &source.loans {
-                        let bits = row.bits & !scratch.killed[row.word as usize];
-                        if bits != 0 {
-                            sent.loans.push(LoanWord { bits, ..*row });
+                    };
+                    point_edges[p] = r;
+                }
+                if !pt.is_mid() {
+                    // `Start(s)` with already-closed subset basis from a single earlier predecessor:
+                    // its sole successor is `Mid(s) = p + 1`, and `live(Start(s)) ⊆ live(Mid(s))`.
+                    let q = p + 1;
+                    if !revisit && inputs.slot[q].is_none() {
+                        if !source.is_empty() {
+                            mem::swap(&mut inputs.rows[slot], &mut source);
+                            inputs.pool_range[slot] = source_range;
+                            inputs.slot[p] = None;
+                            inputs.slot[q] = Some(id);
+                            closed_input[q] = !has_seed[q];
+                            cfg.schedule(q);
+                            continue;
                         }
-                    }
-                    scratch.clear_killed();
-                    if !sent.empty() {
-                        deliver(
-                            p, q, &sent.edges, &sent.loans,
+                    } else if !source.is_empty() {
+                        deliver_edges(
+                            p, q, &source, source_range.clone(),
                             &mut inputs, &mut merge, &in_degree, &has_seed,
-                            &mut closed_input, &mut cfg, meter,
+                            &mut closed_input, cfg, meter,
                         )?;
                     }
-                } else if !source.empty() {
-                    deliver(
-                        p, q, &source.edges, &source.loans,
-                        &mut inputs, &mut merge, &in_degree, &has_seed,
-                        &mut closed_input, &mut cfg, meter,
-                    )?;
+                } else {
+                    // `Mid(s)` with already-closed subset basis (no seeded edges at `Mid(s)`).
+                    let succs_len = cfg.successors(p).len();
+                    let mut built_graph = false;
+                    let mut moved = false;
+                    for edge in 0..succs_len {
+                        meter.charge(1)?;
+                        let q = cfg.successors(p)[edge];
+                        let qp = Point(q as u32);
+                        meter.charge(source.len())?;
+                        let all_edges_live = source
+                            .iter()
+                            .all(|&(a, b)| facts.is_live(flow, qp, a) && facts.is_live(flow, qp, b));
+                        if all_edges_live {
+                            if succs_len == 1 && !revisit && inputs.slot[q].is_none() {
+                                mem::swap(&mut inputs.rows[slot], &mut source);
+                                inputs.pool_range[slot] = source_range;
+                                inputs.slot[p] = None;
+                                inputs.slot[q] = Some(id);
+                                closed_input[q] = in_degree[q] == 1 && !has_seed[q] && p < q;
+                                cfg.schedule(q);
+                                moved = true;
+                                break;
+                            }
+                            deliver_edges(
+                                p, q, &source, source_range.clone(),
+                                &mut inputs, &mut merge, &in_degree, &has_seed,
+                                &mut closed_input, cfg, meter,
+                            )?;
+                            continue;
+                        }
+                        sent.clear();
+                        if !built_graph {
+                            graph.build(&source, meter)?;
+                            built_graph = true;
+                        }
+                        graph.project(|o| facts.is_live(flow, qp, o), &mut sent, meter)?;
+                        if sent.is_empty() {
+                            continue;
+                        }
+                        meter.sort(sent.len())?;
+                        sent.sort_unstable();
+                        sent.dedup();
+                        deliver_edges(
+                            p, q, &sent, None,
+                            &mut inputs, &mut merge, &in_degree, &has_seed,
+                            &mut closed_input, cfg, meter,
+                        )?;
+                    }
+                    if moved {
+                        continue;
+                    }
                 }
             } else {
-                // `Mid(s)` with already-closed input (no seeded edges or loans at `Mid(s)`).
-                let succs_len = cfg.successors(p).len();
-                let mut built_graph = false;
-                let mut moved = false;
-                for edge in 0..succs_len {
+                graph.build(&source, meter)?;
+                if check_placeholders {
+                    placeholders.clear();
+                    for c in 0..graph.len() {
+                        let members = graph.members(c);
+                        meter.charge(members.len())?;
+                        placeholders.extend(
+                            members.iter().copied().filter(|x| flow.placeholder[x.index()]),
+                        );
+                    }
+                    if placeholders.len() >= 2 {
+                        graph.index_targets(&placeholders, meter)?;
+                        for &from in &placeholders {
+                            graph.for_each_target(from, meter, |into| {
+                                if !known.reaches(from, into) {
+                                    let first = first_unproven.entry((from, into)).or_insert(pt);
+                                    *first = (*first).min(pt);
+                                }
+                            })?;
+                        }
+                    }
+                }
+                if has_kept_loans && graph.len() > 0 {
+                    let r = Self::record_condensed_graph(&graph, &mut canon, &mut edge_pool, meter)?;
+                    point_edges[p] = r.clone();
+                    source_range = Some(r);
+                }
+                let is_start = !pt.is_mid();
+                for edge in 0..cfg.successors(p).len() {
                     meter.charge(1)?;
                     let q = cfg.successors(p)[edge];
                     let qp = Point(q as u32);
-                    meter.charge(source.edges.len().saturating_add(source.loans.len()))?;
-                    let all_edges_live = source.edges.iter().all(|&(a, b)| {
-                        facts.is_live(flow, qp, a) && facts.is_live(flow, qp, b)
-                    });
-                    let all_loans_live =
-                        source.loans.iter().all(|row| facts.is_live(flow, qp, row.origin));
-                    if all_edges_live && all_loans_live {
-                        if succs_len == 1 && !revisit && inputs.slot[q].is_none() {
-                            mem::swap(&mut inputs.rows[slot], &mut source);
-                            inputs.slot[p] = None;
-                            inputs.slot[q] = Some(id);
-                            closed_input[q] = in_degree[q] == 1 && !has_seed[q] && p < q;
-                            cfg.schedule(q);
-                            moved = true;
-                            break;
-                        }
-                        deliver(
-                            p, q, &source.edges, &source.loans,
-                            &mut inputs, &mut merge, &in_degree, &has_seed,
-                            &mut closed_input, &mut cfg, meter,
-                        )?;
-                        continue;
-                    }
                     sent.clear();
-                    if all_edges_live {
-                        sent.edges.extend_from_slice(&source.edges);
+                    if is_start {
+                        graph.project(|_| true, &mut sent, meter)?;
                     } else {
-                        if !built_graph {
-                            scratch.graph.build(&source.edges, meter)?;
-                            built_graph = true;
-                        }
-                        scratch.graph.project(|o| facts.is_live(flow, qp, o), &mut sent.edges, meter)?;
-                        meter.sort(sent.edges.len())?;
-                        sent.edges.sort_unstable();
-                        sent.edges.dedup();
+                        graph.project(|o| facts.is_live(flow, qp, o), &mut sent, meter)?;
                     }
-                    for row in &source.loans {
-                        if facts.is_live(flow, qp, row.origin) {
-                            sent.loans.push(*row);
-                        }
-                    }
-                    if sent.empty() {
+                    if sent.is_empty() {
                         continue;
                     }
-                    deliver(
-                        p, q, &sent.edges, &sent.loans,
+                    meter.sort(sent.len())?;
+                    sent.sort_unstable();
+                    sent.dedup();
+                    deliver_edges(
+                        p, q, &sent, None,
                         &mut inputs, &mut merge, &in_degree, &has_seed,
-                        &mut closed_input, &mut cfg, meter,
+                        &mut closed_input, cfg, meter,
                     )?;
                 }
-                if moved {
-                    continue;
-                }
+            }
+
+            if !revisit {
+                source.clear();
+                inputs.slot[p] = None;
+                inputs.pool_range[slot] = None;
+                inputs.free.push(slot);
+            } else {
+                inputs.pool_range[slot] = source_range;
+            }
+            mem::swap(&mut inputs.rows[slot], &mut source);
+        }
+
+        Ok(Self { edge_pool, point_edges, first_unproven })
+    }
+}
+
+const EMPTY_STATE: u64 = u64::MAX;
+
+#[inline]
+fn pack_state(p: Point, o: Origin) -> u64 {
+    (u64::from(p.0) << 32) | u64::from(o.0)
+}
+
+#[inline]
+fn hash_state(key: u64) -> usize {
+    // Deterministic SplitMix64 finalizer (zero ambient randomness, `#![no_std]`).
+    let mut x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x as usize
+}
+
+/// Sparse open-addressed visited set of `(Origin, Point)` states for Polonius Alpha lazy
+/// unified-graph traversal. Allocates strictly `O(|visited|)` (never `O(P * O)`) and resets
+/// between loans in `O(|visited_this_loan|)`.
+struct VisitedStates<A: Allocator> {
+    slots: Vec<u64, A>,
+    touched: Vec<usize, A>,
+    len: usize,
+    mask: usize,
+}
+
+impl<A: Allocator + Copy> VisitedStates<A> {
+    fn new(alloc: A) -> Self {
+        Self {
+            slots: Vec::new_in(alloc),
+            touched: Vec::new_in(alloc),
+            len: 0,
+            mask: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        if self.touched.len().saturating_mul(8) < self.slots.len() {
+            for &idx in &self.touched {
+                self.slots[idx] = EMPTY_STATE;
             }
         } else {
-            scratch.graph.build(&source.edges, meter)?;
-            scratch.close_loans(&source.loans, plant, meter)?;
-            scratch.observe(pt, flow, facts, &keep, &known, check_placeholders, meter)?;
-            let is_start = !pt.is_mid();
-            for edge in 0..cfg.successors(p).len() {
-                meter.charge(1)?;
-                let q = cfg.successors(p)[edge];
-                let qp = Point(q as u32);
-                sent.clear();
-                if is_start {
-                    // `Start(s) -> Mid(s)`: every origin live at `Start(s)` is live at `Mid(s)`.
-                    scratch.graph.project(|_| true, &mut sent.edges, meter)?;
-                    meter.charge(scratch.closed.len())?;
-                    for row in &scratch.closed {
-                        let bits = row.bits & !scratch.killed[row.word as usize];
-                        if bits != 0 {
-                            sent.loans.push(LoanWord { bits, ..*row });
+            self.slots.fill(EMPTY_STATE);
+        }
+        self.touched.clear();
+        self.len = 0;
+    }
+
+    fn grow(&mut self, meter: &mut Meter) -> Result<(), Exhausted> {
+        let new_cap = if self.slots.is_empty() { 64 } else { self.slots.len() * 2 };
+        meter.charge(1 + self.len)?;
+        let alloc = *self.slots.allocator();
+        let mut new_slots = Vec::from_elem_in(EMPTY_STATE, new_cap, alloc);
+        let new_mask = new_cap - 1;
+        self.touched.clear();
+        for &k in &self.slots {
+            if k == EMPTY_STATE {
+                continue;
+            }
+            let mut idx = hash_state(k) & new_mask;
+            while new_slots[idx] != EMPTY_STATE {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = k;
+            self.touched.push(idx);
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+        Ok(())
+    }
+
+    fn insert(&mut self, p: Point, o: Origin, meter: &mut Meter) -> Result<bool, Exhausted> {
+        if self.slots.is_empty() || (self.len + 1) * 4 >= self.slots.len() * 3 {
+            self.grow(meter)?;
+        }
+        let key = pack_state(p, o);
+        let mut idx = hash_state(key) & self.mask;
+        loop {
+            let cur = self.slots[idx];
+            if cur == key {
+                return Ok(false);
+            }
+            if cur == EMPTY_STATE {
+                self.slots[idx] = key;
+                self.touched.push(idx);
+                self.len += 1;
+                return Ok(true);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+/// Liveness predicate with the Polonius Alpha opaque/escaping dead-region soundness guard
+/// (`rust-lang/rust#150551`): universal/opaque placeholder origins escape the body and MUST remain
+/// live across every CFG edge even when no local mentions them at intermediate CFG points.
+#[inline]
+fn is_origin_live_at<A: Allocator>(
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    p: Point,
+    o: Origin,
+    opaque_guard_hits: &mut u64,
+) -> bool {
+    if flow.placeholder[o.index()] {
+        *opaque_guard_hits = opaque_guard_hits.saturating_add(1);
+        return true;
+    }
+    facts.is_live(flow, p, o)
+}
+
+/// Polonius Alpha lazy unified-graph traversal for kept loans: explores reachable `(origin, point)`
+/// states strictly on demand from each kept loan's issue point `(row.origin, Mid(row.at))`,
+/// checking GEN/KILL conflicts at `Start(s)` and skipping unreachable dead `(origin, point)` pairs.
+#[allow(clippy::too_many_arguments)]
+fn lazy_traverse_loans<A: Allocator + Copy>(
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    keep: &Candidates<A>,
+    cfg: &Points<A>,
+    localized: &LocalizedSubsets<A>,
+    plant: Plant,
+    alloc: A,
+    meter: &mut Meter,
+    stats: &mut LazyTraversalStats,
+) -> Result<(BTreeSet<(Point, Loan), A>, Vec<u64, A>), Exhausted> {
+    let words = flow.loans.len().div_ceil(64);
+    let mut returned = Vec::from_elem_in(0u64, words, alloc);
+    let mut invalid = BTreeSet::new_in(alloc);
+
+    meter.charge(flow.local_origins.len())?;
+    let mut return_origin = Vec::from_elem_in(false, flow.origins as usize, alloc);
+    for &(local, origin) in &flow.local_origins {
+        if local == Local(0) {
+            return_origin[origin.index()] = true;
+        }
+    }
+
+    let mut visited = VisitedStates::new(alloc);
+    let mut stack: Vec<(Point, Origin), A> = Vec::new_in(alloc);
+    let mut checked_stmt_epoch = Vec::from_elem_in(0u32, flow.stmts.len(), alloc);
+    let reversed = plant == Plant::TierTwoReversed;
+    let mut loan_epoch = 0u32;
+
+    for (l_idx, row) in flow.loans.iter().enumerate() {
+        if !keep.loans[l_idx] {
+            continue;
+        }
+        let loan = Loan(l_idx as u32);
+        let loan_local = flow.place(row.place).local;
+        if keep.places.row(loan_local.index()).is_empty() {
+            continue;
+        }
+        stats.loans_traversed = stats.loans_traversed.saturating_add(1);
+        loan_epoch = loan_epoch.wrapping_add(1);
+        if loan_epoch == 0 {
+            checked_stmt_epoch.fill(0);
+            loan_epoch = 1;
+        }
+
+        visited.clear();
+        stack.clear();
+        let issue_pt = Point::mid(row.at);
+        if visited.insert(issue_pt, row.origin, meter)? {
+            stack.push((issue_pt, row.origin));
+        }
+
+        while let Some((p, o)) = stack.pop() {
+            meter.charge(1)?;
+            stats.visited_states = stats.visited_states.saturating_add(1);
+            if return_origin[o.index()] {
+                bits::put(&mut returned, l_idx, true);
+            }
+
+            // 1. At `Start(s)`: every reached `(o, Start(s))` arrived across a liveness-checked
+            //    CFG edge (or localized edge between live endpoints at `Start(s)`), so `loan` is
+            //    live at `Start(s)`. Perform the GEN/KILL conflict check at most once per `(s, L)`.
+            if !p.is_mid() {
+                let stmt = p.stmt();
+                let si = stmt.index();
+                if checked_stmt_epoch[si] != loan_epoch {
+                    checked_stmt_epoch[si] = loan_epoch;
+                    let activated = facts.is_active(flow, stmt, loan);
+                    let mut hit = false;
+                    for_each_access(flow, stmt, |a| {
+                        if !hit
+                            && flow.place(a.place).local == loan_local
+                            && conflicts(flow, loan, a, activated)
+                        {
+                            hit = true;
+                        }
+                    });
+                    if hit {
+                        invalid.insert((p, loan));
+                    }
+                }
+            }
+
+            // 2. Intra-point localized outlives transitions at `p` (unfiltered by liveness so
+            //    dead intermediate bridges and opaque/escaping return targets at `Mid(s)` are
+            //    never dropped).
+            let edges = localized.edges_at(p.index());
+            if !edges.is_empty() {
+                if !reversed {
+                    let start = edges.partition_point(|&(from, _)| from < o);
+                    for &(from, into) in &edges[start..] {
+                        if from != o {
+                            break;
+                        }
+                        meter.charge(1)?;
+                        stats.localized_edges_traversed =
+                            stats.localized_edges_traversed.saturating_add(1);
+                        if visited.insert(p, into, meter)? {
+                            stack.push((p, into));
                         }
                     }
                 } else {
-                    scratch.graph.project(|o| facts.is_live(flow, qp, o), &mut sent.edges, meter)?;
-                    meter.charge(scratch.closed.len())?;
-                    for row in &scratch.closed {
-                        let bits = row.bits & !scratch.killed[row.word as usize];
-                        if bits != 0 && facts.is_live(flow, qp, row.origin) {
-                            sent.loans.push(LoanWord { bits, ..*row });
+                    for &(from, into) in edges {
+                        if into == o {
+                            meter.charge(1)?;
+                            stats.localized_edges_traversed =
+                                stats.localized_edges_traversed.saturating_add(1);
+                            if visited.insert(p, from, meter)? {
+                                stack.push((p, from));
+                            }
                         }
                     }
                 }
-                if sent.empty() { continue; }
-                sent.normalize(meter)?;
-                deliver(
-                    p, q, &sent.edges, &sent.loans,
-                    &mut inputs, &mut merge, &in_degree, &has_seed,
-                    &mut closed_input, &mut cfg, meter,
-                )?;
             }
-            scratch.finish_point();
+
+            // 3. Inter-point CFG propagation (KILL on `Start(s) -> Mid(s)`; opaque-guarded
+            //    liveness filter on `Mid(s) -> Start(t)`).
+            if !p.is_mid() {
+                if !kills(flow, p.stmt(), loan) {
+                    let mid = Point::mid(p.stmt());
+                    stats.cfg_edges_traversed = stats.cfg_edges_traversed.saturating_add(1);
+                    if visited.insert(mid, o, meter)? {
+                        stack.push((mid, o));
+                    }
+                }
+            } else {
+                let succs = cfg.successors(p.index());
+                meter.charge(succs.len())?;
+                for &q in succs {
+                    let qp = Point(q as u32);
+                    if is_origin_live_at(
+                        flow,
+                        facts,
+                        qp,
+                        o,
+                        &mut stats.opaque_guard_preservations,
+                    ) {
+                        stats.cfg_edges_traversed = stats.cfg_edges_traversed.saturating_add(1);
+                        if visited.insert(qp, o, meter)? {
+                            stack.push((qp, o));
+                        }
+                    }
+                }
+            }
         }
-        // Start -> Mid and Mid -> Start always have distinct IDs, even on a self-loop.
-        if !revisit {
-            source.clear();
-            inputs.slot[p] = None;
-            inputs.free.push(slot);
-        }
-        mem::swap(&mut inputs.rows[slot], &mut source);
     }
-    meter.charge(scratch.first.len() + scratch.invalid.len())?;
-    for &(at, loan) in scratch.invalid.iter() {
-        out.push(BorrowFinding::Invalidated {
-            at, loan, span: flow.stmt(at.stmt()).span, returned: bits::test(&scratch.returned, loan.index()),
+
+    Ok((invalid, returned))
+}
+
+pub(super) fn solve<A: Allocator + Copy, N>(
+    function: N,
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    plant: Plant,
+    alloc: A,
+    meter: &mut Meter,
+) -> Result<Vec<BorrowFinding, A>, Bound<N>> {
+    solve_with_stats(function, flow, facts, plant, alloc, meter).map(|(out, _)| out)
+}
+
+pub(super) fn solve_with_stats<A: Allocator + Copy, N>(
+    function: N,
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    plant: Plant,
+    alloc: A,
+    meter: &mut Meter,
+) -> Result<(Vec<BorrowFinding, A>, LazyTraversalStats), Bound<N>> {
+    run(flow, facts, plant, alloc, meter).map_err(|Exhausted| Bound::TierTwo {
+        function,
+        points: 2 * flow.stmts.len(),
+        origins: flow.origins as usize,
+        loans: flow.loans.len(),
+        budget: meter.limit,
+    })
+}
+
+fn run<A: Allocator + Copy>(
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    plant: Plant,
+    alloc: A,
+    meter: &mut Meter,
+) -> Result<(Vec<BorrowFinding, A>, LazyTraversalStats), Exhausted> {
+    let keep = candidates(flow, facts, plant, meter, alloc)?;
+    let mut out = Vec::new_in(alloc);
+    let mut stats = LazyTraversalStats::default();
+    if !keep.origins.iter().any(|&keep| keep) {
+        return Ok((out, stats));
+    }
+
+    let has_kept_loans = keep.loans.iter().any(|&k| k);
+    let mut cfg = Points::new(flow, meter, alloc)?;
+    let localized = LocalizedSubsets::build(
+        flow,
+        facts,
+        &keep,
+        &mut cfg,
+        has_kept_loans,
+        plant,
+        alloc,
+        meter,
+    )?;
+
+    if has_kept_loans {
+        let (invalid, returned) = lazy_traverse_loans(
+            flow,
+            facts,
+            &keep,
+            &cfg,
+            &localized,
+            plant,
+            alloc,
+            meter,
+            &mut stats,
+        )?;
+        meter.charge(invalid.len())?;
+        for &(at, loan) in invalid.iter() {
+            out.push(BorrowFinding::Invalidated {
+                at,
+                loan,
+                span: flow.stmt(at.stmt()).span,
+                returned: bits::test(&returned, loan.index()),
+            });
+        }
+    }
+
+    meter.charge(localized.first_unproven.len())?;
+    for (&(from, into), &at) in localized.first_unproven.iter() {
+        out.push(BorrowFinding::UnprovenOutlives {
+            at,
+            from,
+            into,
+            span: flow.stmt(at.stmt()).span,
         });
     }
-    for (&(from, into), &at) in scratch.first.iter() {
-        out.push(BorrowFinding::UnprovenOutlives { at, from, into, span: flow.stmt(at.stmt()).span });
-    }
+
     meter.sort(out.len())?;
     out.sort_unstable_by_key(|f| (f.at(), *f));
-    Ok(out)
+    Ok((out, stats))
 }

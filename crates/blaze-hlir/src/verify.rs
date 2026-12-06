@@ -12,7 +12,10 @@
 //!    region, forbidding implicit side-effect reordering.
 //! 5. **GPU uniformity & barrier convergence:** [`NodeKind::Barrier`] is refused loudly if any
 //!    enclosing conditional or `While` loop has a non-[`Uniformity::Uniform`] control predicate.
-//! 6. **Deterministic BLAKE3 proof token:** mints [`VerifiedHlir`] (private fields; cannot be
+//! 6. **Cypress linear `EventArray` async verification:** every `Signal` must be awaited by at
+//!    least one `Wait`, every `Wait` must reference a declared `Signal` in the same region scope,
+//!    and the combined dataflow + `EventArray` dependency graph must be acyclic (deadlock-free).
+//! 7. **Deterministic BLAKE3 proof token:** mints [`VerifiedHlir`] (private fields; cannot be
 //!    forged outside this module).
 
 use core::alloc::Allocator;
@@ -22,8 +25,8 @@ use blaze_blake3::{Engine, Hasher, Mode};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::ir::{
-    BinaryOp, EffectMask, FusedSink, FusedStage, HlirModule, HlirTy, NodeId, NodeKind, RegionId,
-    RegionKind, ScalarTy, UnaryOp, Uniformity, ValId,
+    BinaryOp, EffectMask, EventId, EventOp, FusedSink, FusedStage, HlirModule, HlirTy, NodeId,
+    NodeKind, RegionId, RegionKind, ScalarTy, UnaryOp, Uniformity, ValDef, ValId,
 };
 
 /// Maximum permitted RVSDG region nesting depth (Rule 18: bounded work).
@@ -56,6 +59,18 @@ pub enum HlirVerifyError {
     ImpureCombinatorRegion { node: NodeId, region: RegionId },
     /// Invalid GPU thread axis (must be `0..=2`).
     InvalidAxis { node: NodeId, axis: u8 },
+    /// A Cypress [`crate::ir::EventArray`] op references an out-of-bounds or unreachable node.
+    InvalidEventNode { event: EventId, node: NodeId },
+    /// Two `EventOp::Signal` operations declared the same linear [`EventId`].
+    DuplicateEventSignal { event: EventId },
+    /// A linear `EventOp::Signal` token was never awaited by any `EventOp::Wait`.
+    UnawaitedEventSignal { event: EventId, producer_node: NodeId },
+    /// An `EventOp::Wait` references an undeclared [`EventId`] with no matching `Signal`.
+    UndeclaredEventWait { event: EventId, consumer_node: NodeId },
+    /// An `EventOp::Signal` and its matching `EventOp::Wait` reside in different RVSDG regions.
+    CrossRegionEvent { event: EventId, producer_region: RegionId, consumer_region: RegionId },
+    /// The combined RVSDG dataflow + [`crate::ir::EventArray`] graph contains a deadlock cycle.
+    EventDeadlockCycle { region: RegionId, node: NodeId },
 }
 
 impl fmt::Display for HlirVerifyError {
@@ -100,6 +115,44 @@ impl fmt::Display for HlirVerifyError {
             }
             Self::InvalidAxis { node, axis } => {
                 write!(f, "HLIR GpuThreadId n{} has invalid axis {axis} (expected 0..=2)", node.0)
+            }
+            Self::InvalidEventNode { event, node } => {
+                write!(
+                    f,
+                    "HLIR event e{} references invalid or unreachable node n{}",
+                    event.0, node.0
+                )
+            }
+            Self::DuplicateEventSignal { event } => {
+                write!(f, "HLIR linear event e{} signaled more than once", event.0)
+            }
+            Self::UnawaitedEventSignal { event, producer_node } => {
+                write!(
+                    f,
+                    "HLIR linear event e{} signaled by n{} has no matching Wait (forgotten barrier/commit)",
+                    event.0, producer_node.0
+                )
+            }
+            Self::UndeclaredEventWait { event, consumer_node } => {
+                write!(
+                    f,
+                    "HLIR event Wait at n{} references undeclared event e{}",
+                    consumer_node.0, event.0
+                )
+            }
+            Self::CrossRegionEvent { event, producer_region, consumer_region } => {
+                write!(
+                    f,
+                    "HLIR event e{} crosses regions (producer in r{}, consumer in r{})",
+                    event.0, producer_region.0, consumer_region.0
+                )
+            }
+            Self::EventDeadlockCycle { region, node } => {
+                write!(
+                    f,
+                    "HLIR combined dataflow + EventArray graph has an async deadlock cycle involving n{} in r{}",
+                    node.0, region.0
+                )
             }
         }
     }
@@ -184,6 +237,9 @@ pub fn verify_module<'id, A: Allocator>(
     let mut state_consumed = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, bool>| v.free(alloc));
     state_consumed.resize(alloc, v_count, false);
 
+    let mut node_region = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    node_region.resize(alloc, n_count, u32::MAX);
+
     let mut scope_stack = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
     let mut stack = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, VerifyFrame>| v.free(alloc));
 
@@ -227,6 +283,7 @@ pub fn verify_module<'id, A: Allocator>(
                 if nid.index() >= n_count {
                     return Err(HlirVerifyError::InvalidNode { node: nid });
                 }
+                node_region.as_mut_slice()[nid.index()] = rid.0;
 
                 let kind = module.node_kinds()[nid.index()];
                 let effects = module.node_effects()[nid.index()];
@@ -296,6 +353,8 @@ pub fn verify_module<'id, A: Allocator>(
             }
         }
     }
+
+    verify_events(module, node_region.as_slice(), alloc)?;
 
     let digest = compute_digest(module);
     Ok(VerifiedHlir {
@@ -1114,7 +1173,243 @@ fn compute_digest(module: &HlirModule<'_>) -> [u8; 32] {
         h.update(&outs.len.to_le_bytes());
         hash_node_kind(&mut h, kind);
     }
+    h.update(&(module.events.len() as u32).to_le_bytes());
+    for &op in module.events.as_slice() {
+        match op {
+            EventOp::Signal { event, producer_node, proc_kind } => {
+                h.update(&[0u8, proc_kind as u8]);
+                h.update(&event.0.to_le_bytes());
+                h.update(&producer_node.0.to_le_bytes());
+            }
+            EventOp::Wait { event, consumer_node, proc_kind } => {
+                h.update(&[1u8, proc_kind as u8]);
+                h.update(&event.0.to_le_bytes());
+                h.update(&consumer_node.0.to_le_bytes());
+            }
+        }
+    }
     h.finalize()
+}
+
+/// Recorded linear `Signal` entry during Cypress [`crate::ir::EventArray`] verification.
+#[derive(Clone, Copy)]
+struct SignalEntry {
+    event: EventId,
+    producer_node: NodeId,
+    region: RegionId,
+    wait_count: u32,
+}
+
+/// Verifies Cypress compile-time erased linear [`crate::ir::EventArray`] invariants:
+/// 1. Every `Signal` and `Wait` targets an in-bounds, reachable RVSDG node.
+/// 2. Every `Signal` declares a unique `EventId` and has at least one matching `Wait`.
+/// 3. Every `Wait` refers to a declared `Signal` in the exact same region scope.
+/// 4. The combined RVSDG dataflow + `EventArray` dependency graph is strictly acyclic (Kahn's DAG).
+fn verify_events<'id, A: Allocator>(
+    module: &HlirModule<'id>,
+    node_region: &[u32],
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<(), HlirVerifyError> {
+    let ops = module.events.as_slice();
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let n_count = module.node_count();
+
+    // Pass 1: collect all Signal declarations and check producer node scope.
+    let mut signals =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SignalEntry>| v.free(alloc));
+    for &op in ops {
+        if let EventOp::Signal { event, producer_node, .. } = op {
+            let p_idx = producer_node.index();
+            let p_reg = node_region.get(p_idx).copied().unwrap_or(u32::MAX);
+            if p_idx >= n_count || p_reg == u32::MAX {
+                return Err(HlirVerifyError::InvalidEventNode { event, node: producer_node });
+            }
+            signals.push(
+                alloc,
+                SignalEntry {
+                    event,
+                    producer_node,
+                    region: RegionId(p_reg),
+                    wait_count: 0,
+                },
+            );
+        }
+    }
+
+    // Sort by EventId for O(log S) Wait lookup and adjacent duplicate-Signal detection.
+    signals.as_mut_slice().sort_unstable_by_key(|s| s.event.0);
+    for pair in signals.as_slice().windows(2) {
+        if pair[0].event == pair[1].event {
+            return Err(HlirVerifyError::DuplicateEventSignal { event: pair[1].event });
+        }
+    }
+
+    // Pass 2: verify every Wait references a declared Signal in the same region scope.
+    let mut event_edges =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, (u32, u32)>| v.free(alloc));
+    for &op in ops {
+        if let EventOp::Wait { event, consumer_node, .. } = op {
+            let c_idx = consumer_node.index();
+            let c_reg = node_region.get(c_idx).copied().unwrap_or(u32::MAX);
+            if c_idx >= n_count || c_reg == u32::MAX {
+                return Err(HlirVerifyError::InvalidEventNode { event, node: consumer_node });
+            }
+            let Ok(sig_idx) = signals.as_slice().binary_search_by_key(&event.0, |s| s.event.0)
+            else {
+                return Err(HlirVerifyError::UndeclaredEventWait { event, consumer_node });
+            };
+            let sig = &mut signals.as_mut_slice()[sig_idx];
+            let consumer_region = RegionId(c_reg);
+            if sig.region != consumer_region {
+                return Err(HlirVerifyError::CrossRegionEvent {
+                    event,
+                    producer_region: sig.region,
+                    consumer_region,
+                });
+            }
+            if sig.producer_node == consumer_node {
+                return Err(HlirVerifyError::EventDeadlockCycle {
+                    region: consumer_region,
+                    node: consumer_node,
+                });
+            }
+            sig.wait_count = sig.wait_count.saturating_add(1);
+            event_edges.push(alloc, (sig.producer_node.0, consumer_node.0));
+        }
+    }
+
+    // Pass 3: Cypress linear-token check — zero unawaited Signals permitted.
+    for sig in signals.as_slice() {
+        if sig.wait_count == 0 {
+            return Err(HlirVerifyError::UnawaitedEventSignal {
+                event: sig.event,
+                producer_node: sig.producer_node,
+            });
+        }
+    }
+
+    // Pass 4: combined RVSDG dataflow + EventArray DAG check (CSR + Kahn topological sort).
+    let mut out_deg =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    out_deg.resize(alloc, n_count, 0);
+    let mut in_deg =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    in_deg.resize(alloc, n_count, 0);
+
+    let val_defs = module.val_defs();
+    let node_kinds = module.node_kinds();
+    let mut active_nodes = 0usize;
+    let mut total_edges = 0usize;
+
+    for (v, &v_reg) in node_region.iter().enumerate() {
+        if v_reg == u32::MAX {
+            continue;
+        }
+        active_nodes += 1;
+        module.for_each_node_val(node_kinds[v], |val| {
+            if let Some(&ValDef::NodeOutput { node: u, .. }) = val_defs.get(val.index()) {
+                let u_idx = u.index();
+                if u_idx < n_count && u_idx != v && node_region[u_idx] == v_reg {
+                    let od = &mut out_deg.as_mut_slice()[u_idx];
+                    *od = od.saturating_add(1);
+                    let id = &mut in_deg.as_mut_slice()[v];
+                    *id = id.saturating_add(1);
+                    total_edges += 1;
+                }
+            }
+        });
+    }
+    for &(u_raw, v_raw) in event_edges.as_slice() {
+        let u_idx = u_raw as usize;
+        let v_idx = v_raw as usize;
+        let od = &mut out_deg.as_mut_slice()[u_idx];
+        *od = od.saturating_add(1);
+        let id = &mut in_deg.as_mut_slice()[v_idx];
+        *id = id.saturating_add(1);
+        total_edges += 1;
+    }
+
+    let mut out_off =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    out_off.resize(alloc, n_count + 1, 0);
+    let mut running = 0u32;
+    for (i, &deg) in out_deg.as_slice().iter().enumerate() {
+        out_off.as_mut_slice()[i] = running;
+        running = running.saturating_add(deg);
+    }
+    out_off.as_mut_slice()[n_count] = running;
+
+    let mut cursor =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    cursor.resize(alloc, n_count, 0);
+    cursor.as_mut_slice().copy_from_slice(&out_off.as_slice()[..n_count]);
+
+    let mut adj =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    adj.resize(alloc, total_edges, 0);
+
+    for (v, &v_reg) in node_region.iter().enumerate() {
+        if v_reg == u32::MAX {
+            continue;
+        }
+        module.for_each_node_val(node_kinds[v], |val| {
+            if let Some(&ValDef::NodeOutput { node: u, .. }) = val_defs.get(val.index()) {
+                let u_idx = u.index();
+                if u_idx < n_count && u_idx != v && node_region[u_idx] == v_reg {
+                    let pos = cursor.as_slice()[u_idx] as usize;
+                    cursor.as_mut_slice()[u_idx] = (pos as u32).saturating_add(1);
+                    adj.as_mut_slice()[pos] = v as u32;
+                }
+            }
+        });
+    }
+    for &(u_raw, v_raw) in event_edges.as_slice() {
+        let u_idx = u_raw as usize;
+        let pos = cursor.as_slice()[u_idx] as usize;
+        cursor.as_mut_slice()[u_idx] = (pos as u32).saturating_add(1);
+        adj.as_mut_slice()[pos] = v_raw;
+    }
+
+    let mut queue =
+        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    for (v, (&v_reg, &deg)) in node_region.iter().zip(in_deg.as_slice().iter()).enumerate() {
+        if v_reg != u32::MAX && deg == 0 {
+            queue.push(alloc, v as u32);
+        }
+    }
+
+    let mut head = 0usize;
+    let mut visited = 0usize;
+    while head < queue.len() {
+        let u = queue.as_slice()[head] as usize;
+        head += 1;
+        visited += 1;
+        let start = out_off.as_slice()[u] as usize;
+        let end = out_off.as_slice()[u + 1] as usize;
+        for &v_raw in &adj.as_slice()[start..end] {
+            let v = v_raw as usize;
+            let next_deg = in_deg.as_slice()[v].saturating_sub(1);
+            in_deg.as_mut_slice()[v] = next_deg;
+            if next_deg == 0 {
+                queue.push(alloc, v_raw);
+            }
+        }
+    }
+
+    if visited < active_nodes {
+        for (v, (&v_reg, &deg)) in node_region.iter().zip(in_deg.as_slice().iter()).enumerate() {
+            if v_reg != u32::MAX && deg > 0 {
+                return Err(HlirVerifyError::EventDeadlockCycle {
+                    region: RegionId(v_reg),
+                    node: NodeId(v as u32),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {

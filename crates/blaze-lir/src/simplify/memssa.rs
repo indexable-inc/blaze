@@ -91,6 +91,65 @@ impl SlotEscape {
     }
 }
 
+/// Tree Borrows (PLDI '25) permission & activation state of a protected pointer root
+/// (`NOALIAS` entry parameter, proven non-escaping local stack slot, or immutable `DataAddr`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BorrowState {
+    /// Protected `&mut T` parameter prior to its first activating child write.
+    /// Foreign reads are permitted (two-phase borrow / raw-pointer tolerance); foreign writes
+    /// violate the protector (UB). Moving the first activating write earlier or inserting a
+    /// speculative write before activation is STRICTLY FORBIDDEN!
+    Reserved,
+    /// Exclusive mutable ownership: a protected `&mut T` parameter AFTER its first activating
+    /// child write (`Reserved -> ActivatedUnique`), or a proven non-escaping local stack slot.
+    ActivatedUnique,
+    /// Shared immutable borrow (`NOALIAS | READONLY` parameter) or immutable static `DataAddr`.
+    /// Reads are freely reorderable; writes are UB.
+    Frozen,
+}
+
+/// Tree Borrows (PLDI '25) protector & escape summary for a pointer root.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TreeBorrowInfo {
+    /// Initial borrow state at function entry (`None` when unprotected / aliasing / escaped).
+    pub initial_state: Option<BorrowState>,
+    /// `true` when the root carries a Tree Borrows function-call protector (`NOALIAS` entry
+    /// parameter) or is an exclusively frame-local non-escaping stack slot.
+    pub protected: bool,
+    /// `true` when no address derived from this root escapes the function.
+    pub non_escaping: bool,
+    /// Earliest activating write instruction index in the entry block, or `u32::MAX` (`NONE`)
+    /// if no unconditional entry-block activating write exists.
+    pub first_activating_write: u32,
+}
+
+/// Legality verdict for reordering two memory reads under Tree Borrows (PLDI '25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadReorderVerdict {
+    /// Sound to reorder: non-volatile reads on non-aliasing, `Frozen`, `Reserved`, or
+    /// Tree-Borrows read-commutative pointers.
+    Allowed,
+    /// Refused: volatile, atomic, or non-load instruction.
+    Refused(&'static str),
+}
+
+/// Legality verdict for hoisting, moving earlier, or speculatively inserting a write under
+/// Tree Borrows (PLDI '25) protector & activation rules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteMotionVerdict {
+    /// Sound: target is non-volatile and already unconditionally `ActivatedUnique` (and
+    /// non-escaping) at the destination point.
+    Allowed,
+    /// REFUSED LOUDLY: moving the first activating write (`Reserved -> ActivatedUnique`) earlier
+    /// or inserting a speculative write before activation on a protected `&mut` parameter would
+    /// prematurely activate the borrow and introduce Tree Borrows UB!
+    RefusedPreActivation { param_index: u32 },
+    /// REFUSED LOUDLY: target is `Frozen` (`READONLY` or immutable `DataAddr`) — writes are UB.
+    RefusedFrozen,
+    /// REFUSED LOUDLY: target is unprotected, escaping, unknown, or the write is volatile.
+    RefusedUnprotected(&'static str),
+}
+
 /// One node in the MemorySSA version graph.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemNodeKind {
@@ -408,6 +467,46 @@ fn param_range_deref(view: &View<'_>, param_idx: u32, off: i64, len: u64) -> boo
     off_u64.checked_add(len).is_some_and(|end| end <= facts.deref)
 }
 
+/// Returns `true` when entry pointer parameter `param_idx` at `[off, off + len)` is statically
+/// `dereferenceable` (and non-null) AND satisfies log2 alignment `req_align` (safe for protected
+/// speculative load hoisting under Tree Borrows PLDI '25).
+#[inline]
+fn param_speculatively_loadable(
+    view: &View<'_>,
+    param_idx: u32,
+    off: i64,
+    len: u64,
+    req_align: u8,
+) -> bool {
+    if !param_range_deref(view, param_idx, off, len) {
+        return false;
+    }
+    if req_align > 0 {
+        let Some(sig_rec) = view.sigs.get(to_idx(view.head.sig)) else {
+            return false;
+        };
+        let p_idx = to_idx(param_idx);
+        let Some(param_rec) = view.sig_params.get(to_idx(sig_rec.first).saturating_add(p_idx))
+        else {
+            return false;
+        };
+        let Some(facts) = view.facts(param_rec) else {
+            return false;
+        };
+        if req_align >= 64 || facts.align < req_align {
+            return false;
+        }
+        let Ok(off_u64) = u64::try_from(off) else {
+            return false;
+        };
+        let align_mask = (1u64 << req_align) - 1;
+        if (off_u64 & align_mask) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline]
 fn op_may_trap_or_diverge(op: Op) -> bool {
     matches!(
@@ -437,7 +536,8 @@ fn op_may_trap_or_diverge(op: Op) -> bool {
 // Canonical Alias & Escape Analysis (One Home, Rule 30)
 // ============================================================================
 
-/// Function-wide slot escape classification and `BaseObj` pointer-provenance table (SoA flat arrays).
+/// Function-wide slot escape classification, `BaseObj` pointer-provenance table, and Tree Borrows
+/// (PLDI '25) protector/escape metadata (SoA flat arrays).
 pub struct AliasAnalysis<A: Allocator> {
     slot_escape: Vec<SlotEscape, A>,
     /// Per SSA instruction: canonical root memory object ([`BaseObj`]) this pointer derives from.
@@ -451,20 +551,42 @@ pub struct AliasAnalysis<A: Allocator> {
     val_off_known: Vec<bool, A>,
     /// Count of proven non-escaping slots (`slot_escape[s].is_non_escaping()`).
     non_escaping_count: usize,
+    /// Per entry parameter: `true` iff pointer parameter carries `ParamFactsRec::NOALIAS`
+    /// (protected under Tree Borrows PLDI '25).
+    param_protected: Vec<bool, A>,
+    /// Per entry parameter: `true` iff pointer parameter carries `ParamFactsRec::READONLY`
+    /// (enters in `BorrowState::Frozen` when protected).
+    param_readonly: Vec<bool, A>,
+    /// Per entry parameter: `true` iff pointer parameter never escapes the function (never passed
+    /// to calls/invokes, stored as a value, exposed via `PtrAddr`/`Expose`, passed to block args
+    /// or atomics/asm, or returned).
+    param_non_escaping: Vec<bool, A>,
+}
+
+#[inline]
+fn mark_param_escaped(val_base: &[BaseObj], param_non_escaping: &mut [bool], v: usize) {
+    if let Some(BaseObj::Param { index, .. }) = val_base.get(v).copied() {
+        set_at(param_non_escaping, to_idx(index), false);
+    }
 }
 
 impl<A: Allocator + Copy> AliasAnalysis<A> {
-    /// Computes canonical slot escape classification and [`BaseObj`] pointer provenance for `view`.
+    /// Computes canonical slot escape classification, [`BaseObj`] pointer provenance, and Tree
+    /// Borrows (PLDI '25) parameter protector/escape metadata for `view`.
     pub fn analyze(view: &View<'_>, alloc: A) -> Self {
         let nslots = view.slots.len();
         let len = view.len();
+        let nparams = if view.blocks() > 0 { view.params(Block(0)).len() } else { 0 };
         let mut slot_escape = filled(nslots, SlotEscape::NonEscaping, &alloc);
         let mut val_base = filled(len, BaseObj::Unknown, &alloc);
         let mut val_slot = filled(len, NONE, &alloc);
         let mut val_off = filled(len, 0i64, &alloc);
         let mut val_off_known = filled(len, false, &alloc);
+        let mut param_protected = filled(nparams, false, &alloc);
+        let mut param_readonly = filled(nparams, false, &alloc);
+        let mut param_non_escaping = filled(nparams, false, &alloc);
 
-        // Seed entry parameter pointer provenance with `ParamFactsRec::NOALIAS`.
+        // Seed entry parameter pointer provenance with `ParamFactsRec::NOALIAS` / `READONLY`.
         if view.blocks() > 0 {
             let entry_params = view.params(Block(0));
             let own_sig_rec = view.sigs.get(to_idx(view.head.sig)).copied();
@@ -473,7 +595,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     continue;
                 }
                 let p_idx = inst.saturating_sub(entry_params.start);
-                let is_noalias = own_sig_rec
+                let facts = own_sig_rec
                     .and_then(|sig| {
                         if p_idx < usize::from(sig.params) {
                             view.sig_params.get(to_idx(sig.first).saturating_add(p_idx))
@@ -481,8 +603,12 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                             None
                         }
                     })
-                    .and_then(|param_rec| view.facts(param_rec))
-                    .is_some_and(|facts| (facts.bits & ParamFactsRec::NOALIAS) != 0);
+                    .and_then(|param_rec| view.facts(param_rec));
+                let is_noalias = facts.is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0);
+                let is_readonly = facts.is_some_and(|f| (f.bits & ParamFactsRec::READONLY) != 0);
+                set_at(&mut param_protected, p_idx, is_noalias);
+                set_at(&mut param_readonly, p_idx, is_readonly);
+                set_at(&mut param_non_escaping, p_idx, true);
                 set_at(&mut val_base, inst, BaseObj::Param { index: to_u32(p_idx), is_noalias });
                 set_at(&mut val_off, inst, 0);
                 set_at(&mut val_off_known, inst, true);
@@ -585,8 +711,9 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
             }
         }
 
-        // Any unconverged pointer-derivation chain (>16 hops) escapes its slot conservatively;
-        // any dynamic-offset `PtrAdd` or `PtrWithAddr` downgrades `NonEscaping` -> `NonEscapingDynamic`.
+        // Any unconverged pointer-derivation chain (>16 hops) escapes its slot or parameter
+        // conservatively; any dynamic-offset `PtrAdd` or `PtrWithAddr` downgrades `NonEscaping` ->
+        // `NonEscapingDynamic`.
         for inst in 0..len {
             match view.op(inst) {
                 Op::PtrAdd | Op::PtrWithAddr => {
@@ -596,6 +723,13 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     let rhs_slot = at_u32(&val_slot, rhs);
                     if rhs_slot != NONE {
                         set_at(&mut slot_escape, to_idx(rhs_slot), SlotEscape::Escaped);
+                    }
+                    mark_param_escaped(&val_base, &mut param_non_escaping, rhs);
+                    if let Some(base_obj @ BaseObj::Param { index, .. }) =
+                        val_base.get(base).copied()
+                        && val_base.get(inst).copied() != Some(base_obj)
+                    {
+                        set_at(&mut param_non_escaping, to_idx(index), false);
                     }
                     let base_slot = at_u32(&val_slot, base);
                     if base_slot != NONE {
@@ -611,6 +745,12 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                 }
                 Op::Freeze | Op::Bitcast => {
                     let src = to_idx(at_u32(view.data, inst));
+                    if let Some(src_obj @ BaseObj::Param { index, .. }) =
+                        val_base.get(src).copied()
+                        && val_base.get(inst).copied() != Some(src_obj)
+                    {
+                        set_at(&mut param_non_escaping, to_idx(index), false);
+                    }
                     let src_slot = at_u32(&val_slot, src);
                     if src_slot != NONE {
                         let s_idx = to_idx(src_slot);
@@ -627,15 +767,16 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
             }
         }
 
-        // Inspect every use of every slot-derived pointer across the function.
+        // Inspect every use of every slot-derived and parameter-derived pointer across the function.
         // Only `Load` (ptr), `Store` (ptr), `Memcpy`/`Memmove` (dst, src), `Memset` (dst),
         // `PtrAdd` (base), `Freeze`, `PtrWithAddr` (ptr), `Bitcast`, `SlotLive`, and `SlotDead`
         // preserve non-escaping status. `PtrAddr`, `Expose`, `Call`/`Invoke`, `Return`, stored
-        // values, and block arguments escape the slot.
+        // values, atomics, asm, and block arguments escape the slot or parameter.
         for inst in 0..len {
             let op = view.op(inst);
             match op {
-                Op::SlotAddr
+                Op::Param
+                | Op::SlotAddr
                 | Op::SlotLive
                 | Op::SlotDead
                 | Op::PtrAdd
@@ -644,13 +785,14 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                 | Op::Bitcast
                 | Op::Load => {}
                 Op::Store => {
-                    // Stored VALUE escapes if it holds a slot address; pointer operand does not.
+                    // Stored VALUE escapes if it holds a slot/param address; pointer operand does not.
                     let at = to_idx(at_u32(view.data, inst));
                     let val = to_idx(at_u32(view.extra, at));
                     let s = at_u32(&val_slot, val);
                     if s != NONE {
                         set_at(&mut slot_escape, to_idx(s), SlotEscape::Escaped);
                     }
+                    mark_param_escaped(&val_base, &mut param_non_escaping, val);
                 }
                 Op::Memset => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -664,6 +806,8 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     if ls != NONE {
                         set_at(&mut slot_escape, to_idx(ls), SlotEscape::Escaped);
                     }
+                    mark_param_escaped(&val_base, &mut param_non_escaping, byte_val);
+                    mark_param_escaped(&val_base, &mut param_non_escaping, len_val);
                 }
                 Op::Memcpy | Op::Memmove => {
                     let at = to_idx(at_u32(view.data, inst));
@@ -672,13 +816,16 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     if ls != NONE {
                         set_at(&mut slot_escape, to_idx(ls), SlotEscape::Escaped);
                     }
+                    mark_param_escaped(&val_base, &mut param_non_escaping, len_val);
                 }
                 _ => {
                     for_each_use(view, inst, |v| {
-                        let s = at_u32(&val_slot, to_idx(v));
+                        let vi = to_idx(v);
+                        let s = at_u32(&val_slot, vi);
                         if s != NONE {
                             set_at(&mut slot_escape, to_idx(s), SlotEscape::Escaped);
                         }
+                        mark_param_escaped(&val_base, &mut param_non_escaping, vi);
                     });
                 }
             }
@@ -691,7 +838,17 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
             }
         }
 
-        Self { slot_escape, val_base, val_slot, val_off, val_off_known, non_escaping_count }
+        Self {
+            slot_escape,
+            val_base,
+            val_slot,
+            val_off,
+            val_off_known,
+            non_escaping_count,
+            param_protected,
+            param_readonly,
+            param_non_escaping,
+        }
     }
 
     #[inline]
@@ -835,6 +992,299 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
             return a_end <= b.off || b_end <= a.off;
         }
         false
+    }
+
+    // ========================================================================
+    // Tree Borrows (PLDI '25) Protector, Activation & Reordering Queries
+    // ========================================================================
+
+    /// Returns `true` when entry parameter `param_idx` carries a Tree Borrows function-call
+    /// protector (`ParamFactsRec::NOALIAS`).
+    #[inline]
+    pub fn param_protected(&self, param_idx: u32) -> bool {
+        at_bool(&self.param_protected, to_idx(param_idx))
+    }
+
+    /// Returns `true` when entry parameter `param_idx` carries `ParamFactsRec::READONLY`.
+    #[inline]
+    pub fn param_readonly(&self, param_idx: u32) -> bool {
+        at_bool(&self.param_readonly, to_idx(param_idx))
+    }
+
+    /// Returns `true` when entry parameter `param_idx` never escapes the function.
+    #[inline]
+    pub fn param_non_escaping(&self, param_idx: u32) -> bool {
+        at_bool(&self.param_non_escaping, to_idx(param_idx))
+    }
+
+    /// Returns `true` when entry parameter `param_idx` is BOTH Tree-Borrows-protected (`NOALIAS`)
+    /// AND proven non-escaping (so no opaque callee can possess a child pointer to mutate it).
+    #[inline]
+    pub fn is_protected_non_escaping_param(&self, param_idx: u32) -> bool {
+        self.param_protected(param_idx) && self.param_non_escaping(param_idx)
+    }
+
+    /// Returns `true` when canonical root `base` is immutable, frame-local non-escaping, or a
+    /// Tree-Borrows-protected non-escaping `NOALIAS` parameter (survives opaque `Call`/`Invoke`).
+    #[inline]
+    pub fn is_protected_non_escaping_base(&self, base: BaseObj) -> bool {
+        match base {
+            BaseObj::DataAddr(_) => true,
+            BaseObj::Slot(s) => self.is_non_escaping(s.0),
+            BaseObj::Param { index, is_noalias: true } => {
+                self.is_protected_non_escaping_param(index)
+            }
+            BaseObj::Param { is_noalias: false, .. } | BaseObj::Unknown => false,
+        }
+    }
+
+    /// Initial Tree Borrows (PLDI '25) state of entry parameter `param_idx` on function entry:
+    /// - `NOALIAS | READONLY` -> `Some(BorrowState::Frozen)`
+    /// - `NOALIAS` (mutable `&mut T`) -> `Some(BorrowState::Reserved)` (until first activating write!)
+    /// - Unprotected -> `None`
+    #[inline]
+    pub fn param_initial_borrow_state(&self, param_idx: u32) -> Option<BorrowState> {
+        if !self.param_protected(param_idx) {
+            return None;
+        }
+        if self.param_readonly(param_idx) {
+            Some(BorrowState::Frozen)
+        } else {
+            Some(BorrowState::Reserved)
+        }
+    }
+
+    /// Initial Tree Borrows (PLDI '25) state of canonical root `base` on function entry.
+    #[inline]
+    pub fn base_initial_borrow_state(&self, base: BaseObj) -> Option<BorrowState> {
+        match base {
+            BaseObj::DataAddr(_) => Some(BorrowState::Frozen),
+            BaseObj::Slot(s) if self.is_non_escaping(s.0) => Some(BorrowState::ActivatedUnique),
+            BaseObj::Param { index, is_noalias: true } => self.param_initial_borrow_state(index),
+            BaseObj::Slot(_) | BaseObj::Param { is_noalias: false, .. } | BaseObj::Unknown => None,
+        }
+    }
+
+    /// Returns `true` if instruction `inst` is a non-volatile child activating write through
+    /// protected parameter `param_idx` (`Reserved -> ActivatedUnique`).
+    fn is_activating_write_to_param(&self, view: &View<'_>, inst: usize, param_idx: u32) -> bool {
+        if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
+            return false;
+        }
+        match view.op(inst) {
+            Op::Store => {
+                let at = to_idx(at_u32(view.data, inst));
+                let val = at_u32(view.extra, at);
+                let ptr = at_u32(view.extra, at.saturating_add(1));
+                view.op(to_idx(val)) != Op::Uninit
+                    && matches!(
+                        self.base_of(ptr),
+                        BaseObj::Param { index, is_noalias: true } if index == param_idx
+                    )
+            }
+            Op::Memset | Op::Memcpy | Op::Memmove => {
+                let at = to_idx(at_u32(view.data, inst));
+                let dst = at_u32(view.extra, at);
+                let len_val = at_u32(view.extra, at.saturating_add(2));
+                const_u64(view, to_idx(len_val)).is_some_and(|n| n > 0)
+                    && matches!(
+                        self.base_of(dst),
+                        BaseObj::Param { index, is_noalias: true } if index == param_idx
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns full Tree Borrows protector/escape metadata for entry parameter `param_idx`.
+    pub fn param_tree_borrow(&self, view: &View<'_>, param_idx: u32) -> TreeBorrowInfo {
+        let initial_state = self.param_initial_borrow_state(param_idx);
+        let protected = self.param_protected(param_idx);
+        let non_escaping = self.param_non_escaping(param_idx);
+        let mut first_activating_write = NONE;
+        if initial_state == Some(BorrowState::Reserved) && view.blocks() > 0 {
+            for inst in view.block(Block(0)) {
+                if self.is_activating_write_to_param(view, inst, param_idx) {
+                    first_activating_write = to_u32(inst);
+                    break;
+                }
+            }
+        }
+        TreeBorrowInfo { initial_state, protected, non_escaping, first_activating_write }
+    }
+
+    /// Computes the Tree Borrows (PLDI '25) state of entry parameter `param_idx` at program point
+    /// `(target_bb, target_inst)`, optionally excluding `exclude_inst` (used when checking whether
+    /// hoisting `exclude_inst` itself would move the first activating write before activation).
+    pub fn param_borrow_state_at(
+        &self,
+        view: &View<'_>,
+        cfg: &CfgAnalysis<A>,
+        param_idx: u32,
+        target_bb: u32,
+        target_inst: usize,
+        exclude_inst: Option<usize>,
+    ) -> Option<BorrowState> {
+        let init = self.param_initial_borrow_state(param_idx)?;
+        if init != BorrowState::Reserved {
+            return Some(init);
+        }
+        let blocks = view.blocks();
+        for b in 0..blocks {
+            let b32 = to_u32(b);
+            if !cfg.dominates(b32, target_bb) {
+                continue;
+            }
+            let range = view.block(Block(b32));
+            let stop = if b32 == target_bb { target_inst.min(range.end) } else { range.end };
+            for i in range.start..stop {
+                if exclude_inst == Some(i) {
+                    continue;
+                }
+                if self.is_activating_write_to_param(view, i, param_idx) {
+                    return Some(BorrowState::ActivatedUnique);
+                }
+            }
+        }
+        Some(BorrowState::Reserved)
+    }
+
+    /// Tree Borrows (PLDI '25) read-read reordering check: explicitly allows reordering two
+    /// non-volatile `Op::Load` instructions across non-aliasing, `Frozen`, `Reserved`, and
+    /// read-commutative pointers, while refusing volatile or non-load operations.
+    pub fn can_reorder_reads(
+        &self,
+        view: &View<'_>,
+        load_a: usize,
+        load_b: usize,
+    ) -> ReadReorderVerdict {
+        if load_a >= view.len() || load_b >= view.len() {
+            return ReadReorderVerdict::Refused("instruction index out of range");
+        }
+        if view.op(load_a) != Op::Load || view.op(load_b) != Op::Load {
+            return ReadReorderVerdict::Refused("instruction is not Op::Load");
+        }
+        if Flags(at_u8(view.flags, load_a)).contains(Flags::VOLATILE)
+            || Flags(at_u8(view.flags, load_b)).contains(Flags::VOLATILE)
+        {
+            return ReadReorderVerdict::Refused("volatile load");
+        }
+        let at_a = to_idx(at_u32(view.data, load_a));
+        let ptr_a = at_u32(view.extra, at_a);
+        let off_a = i64::from(at_u32(view.extra, at_a.saturating_add(1)).cast_signed());
+        let ty_a = Ty(at_u16(view.tys, load_a));
+
+        let at_b = to_idx(at_u32(view.data, load_b));
+        let ptr_b = at_u32(view.extra, at_b);
+        let off_b = i64::from(at_u32(view.extra, at_b.saturating_add(1)).cast_signed());
+        let ty_b = Ty(at_u16(view.tys, load_b));
+
+        let (Some(_loc_a), Some(_loc_b)) = (
+            self.decompose_loc(view, ptr_a, off_a, ty_a),
+            self.decompose_loc(view, ptr_b, off_b, ty_b),
+        ) else {
+            return ReadReorderVerdict::Refused("unanalyzable load location");
+        };
+
+        // Under Tree Borrows (PLDI '25), non-volatile reads on non-aliasing, `Frozen`, `Reserved`,
+        // `ActivatedUnique`, or unprotected pointers commute without triggering protector UB.
+        ReadReorderVerdict::Allowed
+    }
+
+    /// Tree Borrows (PLDI '25) write-hoisting / pre-activation guard:
+    /// checks whether moving `write_inst` earlier to `(target_bb, target_inst)` is sound.
+    ///
+    /// **STRICTLY FORBIDS** moving the first activating write (`Reserved -> ActivatedUnique`) on
+    /// a protected `&mut` parameter before an earlier dominating activating write exists
+    /// (`WriteMotionVerdict::RefusedPreActivation`).
+    pub fn can_hoist_or_speculate_write(
+        &self,
+        view: &View<'_>,
+        cfg: &CfgAnalysis<A>,
+        write_inst: usize,
+        target_bb: u32,
+        target_inst: usize,
+    ) -> WriteMotionVerdict {
+        if write_inst >= view.len() {
+            return WriteMotionVerdict::RefusedUnprotected("instruction index out of range");
+        }
+        if Flags(at_u8(view.flags, write_inst)).contains(Flags::VOLATILE) {
+            return WriteMotionVerdict::RefusedUnprotected("volatile write");
+        }
+        let dst_ptr = match view.op(write_inst) {
+            Op::Store => {
+                let at = to_idx(at_u32(view.data, write_inst));
+                at_u32(view.extra, at.saturating_add(1))
+            }
+            Op::Memset | Op::Memcpy | Op::Memmove => {
+                let at = to_idx(at_u32(view.data, write_inst));
+                at_u32(view.extra, at)
+            }
+            _ => return WriteMotionVerdict::RefusedUnprotected("instruction is not a write"),
+        };
+        self.check_write_motion_target(view, cfg, dst_ptr, target_bb, target_inst, Some(write_inst))
+    }
+
+    /// Tree Borrows (PLDI '25) speculative write-insertion guard:
+    /// checks whether inserting a new speculative write to `dst_ptr` at `(target_bb, target_inst)`
+    /// is sound. STRICTLY REFUSES pre-activation writes on `Reserved` `&mut` parameters.
+    pub fn can_insert_speculative_write(
+        &self,
+        view: &View<'_>,
+        cfg: &CfgAnalysis<A>,
+        dst_ptr: u32,
+        target_bb: u32,
+        target_inst: usize,
+    ) -> WriteMotionVerdict {
+        self.check_write_motion_target(view, cfg, dst_ptr, target_bb, target_inst, None)
+    }
+
+    fn check_write_motion_target(
+        &self,
+        view: &View<'_>,
+        cfg: &CfgAnalysis<A>,
+        dst_ptr: u32,
+        target_bb: u32,
+        target_inst: usize,
+        exclude_inst: Option<usize>,
+    ) -> WriteMotionVerdict {
+        match self.base_of(dst_ptr) {
+            BaseObj::DataAddr(_) => WriteMotionVerdict::RefusedFrozen,
+            BaseObj::Slot(s) => {
+                if self.is_non_escaping(s.0) {
+                    WriteMotionVerdict::Allowed
+                } else {
+                    WriteMotionVerdict::RefusedUnprotected("escaping local slot")
+                }
+            }
+            BaseObj::Param { index, is_noalias: true } => {
+                match self.param_borrow_state_at(
+                    view,
+                    cfg,
+                    index,
+                    target_bb,
+                    target_inst,
+                    exclude_inst,
+                ) {
+                    Some(BorrowState::Frozen) => WriteMotionVerdict::RefusedFrozen,
+                    Some(BorrowState::Reserved) => {
+                        WriteMotionVerdict::RefusedPreActivation { param_index: index }
+                    }
+                    Some(BorrowState::ActivatedUnique) => {
+                        if self.param_non_escaping(index) {
+                            WriteMotionVerdict::Allowed
+                        } else {
+                            WriteMotionVerdict::RefusedUnprotected("escaping parameter")
+                        }
+                    }
+                    None => WriteMotionVerdict::RefusedUnprotected("unprotected parameter"),
+                }
+            }
+            BaseObj::Param { is_noalias: false, .. } => {
+                WriteMotionVerdict::RefusedUnprotected("unprotected non-noalias parameter")
+            }
+            BaseObj::Unknown => WriteMotionVerdict::RefusedUnprotected("unknown pointer provenance"),
+        }
     }
 }
 
@@ -1377,6 +1827,27 @@ fn clobber_heap_by_base<A: Allocator + Copy>(
     }
 }
 
+/// Tree Borrows (PLDI '25): an opaque `Call`/`Invoke` that does not receive a protected,
+/// non-escaping `NOALIAS` parameter (`Frozen`, `Reserved`, or `ActivatedUnique`) can only
+/// perform a foreign access; under an active protector a foreign write is UB, so active
+/// stores and dominating loads on protected non-escaping `Param`s survive opaque calls.
+fn clobber_heap_across_opaque_call<A: Allocator + Copy>(
+    writes: &mut Vec<ActiveWrite, A>,
+    alias: &AliasAnalysis<A>,
+) {
+    let mut i = 0;
+    while i < writes.len() {
+        let Some(&w) = writes.get(i) else {
+            break;
+        };
+        if w.partition == Partition::Heap && !alias.is_protected_non_escaping_base(w.base_obj) {
+            writes.remove_swap(i);
+            continue;
+        }
+        i = i.saturating_add(1);
+    }
+}
+
 #[inline]
 fn push_active_write<A: Allocator>(writes: &mut Vec<ActiveWrite, A>, w: ActiveWrite) {
     if writes.len() >= MAX_ACTIVE_WRITES {
@@ -1389,10 +1860,13 @@ fn push_active_write<A: Allocator>(writes: &mut Vec<ActiveWrite, A>, w: ActiveWr
 struct LoopModSummary {
     /// `true` if any instruction in the loop writes to Heap/Escaped memory.
     mod_heap: bool,
-    /// `true` if an opaque instruction (`Call`, `Invoke`, `Atomic*`, `Fence`, `Asm`,
-    /// `TargetIntrinsic`, `MaskedStore`, `Scatter`, `Suspend`, volatile write, or unanalyzable
-    /// store) modifies Heap/Escaped memory.
-    opaque_heap: bool,
+    /// `true` if an opaque call (`Call`, `CallIndirect`, `Invoke`, `InvokeIndirect`, `TailCall`,
+    /// `TailCallIndirect`) executes in the loop. Under Tree Borrows (PLDI '25), protected
+    /// non-escaping `NOALIAS` parameters survive opaque calls.
+    opaque_call: bool,
+    /// `true` if a hard opaque memory barrier (`Atomic*`, `Fence`, `Asm`, `TargetIntrinsic`,
+    /// `MaskedStore`, `Scatter`, `Suspend`, or volatile write) executes in the loop.
+    hard_opaque_heap: bool,
 }
 
 /// Computes which memory partitions (`heap` and each non-escaping slot) are modified anywhere inside
@@ -1428,7 +1902,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                     } else {
                         summary.mod_heap = true;
                         if volatile {
-                            summary.opaque_heap = true;
+                            summary.hard_opaque_heap = true;
                         } else if let Some(loc) = alias.decompose_loc(view, ptr, off, val_ty)
                             && loc.off.checked_add(loc.size).is_some()
                         {
@@ -1449,7 +1923,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                     } else {
                         summary.mod_heap = true;
                         if volatile {
-                            summary.opaque_heap = true;
+                            summary.hard_opaque_heap = true;
                         } else {
                             let dst_base_obj = alias.base_of(dst);
                             let (dst_base, dst_off, dst_slot, dst_off_known) =
@@ -1486,7 +1960,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                 }
                 Op::Suspend => {
                     summary.mod_heap = true;
-                    summary.opaque_heap = true;
+                    summary.hard_opaque_heap = true;
                     for m in mod_slot.iter_mut() {
                         *m = true;
                     }
@@ -1496,8 +1970,11 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                 | Op::Invoke
                 | Op::InvokeIndirect
                 | Op::TailCall
-                | Op::TailCallIndirect
-                | Op::AtomicLoad
+                | Op::TailCallIndirect => {
+                    summary.mod_heap = true;
+                    summary.opaque_call = true;
+                }
+                Op::AtomicLoad
                 | Op::AtomicStore
                 | Op::AtomicRmw
                 | Op::Cmpxchg
@@ -1508,7 +1985,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                 | Op::AsmBr
                 | Op::TargetIntrinsic => {
                     summary.mod_heap = true;
-                    summary.opaque_heap = true;
+                    summary.hard_opaque_heap = true;
                 }
                 _ => {}
             }
@@ -1696,12 +2173,18 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                 cur_heap_ver = graph.push_phi(b, &phi_scratch);
                 // Even when the loop modifies Heap memory, preheader writes/loads on bases
                 // provably disjoint from every store/bulk-write in the loop survive unchanged!
-                if single_pre_ready && !loop_mod.opaque_heap {
+                // Under Tree Borrows (PLDI '25), protected non-escaping `NOALIAS` parameters also
+                // survive opaque calls inside the loop (when not written by any loop store).
+                if single_pre_ready && !loop_mod.hard_opaque_heap {
                     let pi = to_idx(preheader);
                     let ws = to_idx(at_u32(&exit_write_start, pi));
                     let wl = to_idx(at_u32(&exit_write_len, pi));
                     for &w in exit_write_pool.get(ws..ws.saturating_add(wl)).unwrap_or(&[]) {
                         if w.partition != Partition::Heap {
+                            continue;
+                        }
+                        if loop_mod.opaque_call && !alias.is_protected_non_escaping_base(w.base_obj)
+                        {
                             continue;
                         }
                         if w.escaped_slot != NONE
@@ -2372,11 +2855,15 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         clobber_heap_by_base(&mut cur_writes, alias, BaseObj::Slot(SlotId(s)));
                     }
                 }
-                Op::Call
-                | Op::CallIndirect
-                | Op::Invoke
-                | Op::InvokeIndirect
-                | Op::TailCall
+                Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => {
+                    // Tree Borrows (PLDI '25): opaque calls advance Escaped/Heap `MemVersion`
+                    // and clobber unprotected/escaping heap entries, while preserving proven
+                    // non-escaping local stack slots, immutable `DataAddr` loads, AND protected
+                    // non-escaping `NOALIAS` parameters (`Frozen`, `Reserved`, `ActivatedUnique`).
+                    cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
+                    clobber_heap_across_opaque_call(&mut cur_writes, alias);
+                }
+                Op::TailCall
                 | Op::TailCallIndirect
                 | Op::AtomicLoad
                 | Op::AtomicStore
@@ -3380,9 +3867,11 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
             set_at(&mut in_loop, to_idx(bb), true);
         }
 
-        // Collect all memory clobbers inside the loop body, classified via `BaseObj` / `MemLoc`.
-        let mut has_opaque_clobber = false;
+        // Collect all memory clobbers and loads inside the loop body, classified via `BaseObj` / `MemLoc`.
+        let mut has_call_clobber = false;
+        let mut has_hard_opaque_clobber = false;
         let mut has_suspend = false;
+        let mut loop_loads: Vec<usize, A> = Vec::new_in(alloc);
         store_locs.clear();
         bulk_dst_bases.clear();
         for c in clobbered_slots.iter_mut() {
@@ -3392,6 +3881,9 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
             for inst in view.block(Block(bb)) {
                 let op = view.op(inst);
                 match op {
+                    Op::Load => {
+                        loop_loads.push(inst);
+                    }
                     Op::Store => {
                         let at = to_idx(at_u32(view.data, inst));
                         let val_ty = Ty(at_u16(view.tys, to_idx(at_u32(view.extra, at))));
@@ -3404,7 +3896,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                             if s != NONE && alias.is_non_escaping(s) {
                                 set_at(&mut clobbered_slots, to_idx(s), true);
                             } else {
-                                has_opaque_clobber = true;
+                                has_hard_opaque_clobber = true;
                             }
                         } else if let Some(loc) = alias.decompose_loc(&view, ptr, off, val_ty)
                             && loc.off.checked_add(loc.size).is_some()
@@ -3434,7 +3926,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                             if dst_slot != NONE && alias.is_non_escaping(dst_slot) {
                                 set_at(&mut clobbered_slots, to_idx(dst_slot), true);
                             } else {
-                                has_opaque_clobber = true;
+                                has_hard_opaque_clobber = true;
                             }
                         } else if let Some(clen) = const_len
                             && dst_off.checked_add(clen).is_some()
@@ -3462,16 +3954,18 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     }
                     Op::Suspend => {
                         has_suspend = true;
-                        has_opaque_clobber = true;
+                        has_hard_opaque_clobber = true;
                     }
-                    Op::MaskedStore
-                    | Op::Scatter
-                    | Op::Call
+                    Op::Call
                     | Op::CallIndirect
                     | Op::Invoke
                     | Op::InvokeIndirect
                     | Op::TailCall
-                    | Op::TailCallIndirect
+                    | Op::TailCallIndirect => {
+                        has_call_clobber = true;
+                    }
+                    Op::MaskedStore
+                    | Op::Scatter
                     | Op::AtomicStore
                     | Op::AtomicRmw
                     | Op::Cmpxchg
@@ -3479,7 +3973,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     | Op::Asm
                     | Op::AsmBr
                     | Op::TargetIntrinsic => {
-                        has_opaque_clobber = true;
+                        has_hard_opaque_clobber = true;
                     }
                     _ => {}
                 }
@@ -3521,13 +4015,15 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                 // 1. Guaranteed to execute on every loop entry (unconditional chain from `header`
                 //    before any trap/call/div), OR
                 // 2. Already dereferenced/initialized with compatible alignment & range in `preheader`, OR
-                // 3. Immutable static `BaseObj::DataAddr` proven in-bounds, aligned, and range-free.
-                // NEVER speculatively hoist loads of potentially uninitialized `Slot`s or `Param`s
-                // (e.g. `MaybeUninit<T>`, conditionally initialized locals, or 0-trip loop bodies)!
+                // 3. Immutable static `BaseObj::DataAddr` proven in-bounds, aligned, and range-free, OR
+                // 4. Tree Borrows (PLDI '25) protected, non-escaping `NOALIAS` `BaseObj::Param`
+                //    proven `dereferenceable` + aligned and free of `range`/`nonnull`/`noundef` UB promises
+                //    (a child read on `Frozen`/`Reserved`/`ActivatedUnique` never activates or triggers UB).
                 let load_ty = Ty(at_u16(view.tys, inst));
                 let load_attrs = view.mem_attrs(inst);
                 let load_align = load_attrs.map_or(0, |m| m.align);
                 let load_range = load_attrs.map_or(0, |m| m.range);
+                let load_bits = load_attrs.map_or(0, |m| m.bits);
                 let size_u64 = u64::try_from(loc.size).ok();
                 let speculatively_safe = match loc.base_obj {
                     BaseObj::DataAddr(ref_id) => {
@@ -3537,7 +4033,18 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                                 data_speculatively_loadable(&view, ref_id, loc.off, sz, load_align)
                             })
                     }
-                    BaseObj::Slot(_) | BaseObj::Param { .. } | BaseObj::Unknown => false,
+                    BaseObj::Param { index, is_noalias: true } => {
+                        loc.off_known
+                            && load_range == 0
+                            && (load_bits & (MemAttrsRec::NONNULL | MemAttrsRec::NOUNDEF)) == 0
+                            && alias.is_protected_non_escaping_param(index)
+                            && size_u64.is_some_and(|sz| {
+                                param_speculatively_loadable(&view, index, loc.off, sz, load_align)
+                            })
+                    }
+                    BaseObj::Slot(_) | BaseObj::Param { is_noalias: false, .. } | BaseObj::Unknown => {
+                        false
+                    }
                 };
                 let guaranteed_deref = speculatively_safe
                     || header_unconditionally_reaches(&view, header, bb, inst, blocks)
@@ -3548,10 +4055,22 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     continue;
                 }
 
-                // Alias / invariance check via `BaseObj` disjointness proofs:
+                // Tree Borrows (PLDI '25) read-read reordering check: allow hoisting past
+                // non-volatile reads on non-aliasing / `Frozen` / `Reserved` pointers, while
+                // refusing reordering past `Flags::VOLATILE` loads in the loop.
+                if loop_loads.iter().any(|&other| {
+                    other != inst
+                        && alias.can_reorder_reads(&view, other, inst)
+                            != ReadReorderVerdict::Allowed
+                }) {
+                    continue;
+                }
+
+                // Alias / invariance check via `BaseObj` disjointness & Tree Borrows proofs:
                 // - Immutable `BaseObj::DataAddr` is NEVER clobbered by any store, bulk op, or call!
                 // - Non-escaping `Slot` survives opaque calls/atomics/fences and disjoint stores.
-                // - `NOALIAS` `Param` survives stores/bulk ops to any distinct `Param` or `Slot`.
+                // - Protected non-escaping `NOALIAS` `Param` survives opaque calls (`has_call_clobber`)
+                //   and disjoint stores/bulk ops under Tree Borrows (PLDI '25).
                 if !loc.base_obj.is_immutable_data() {
                     if has_suspend {
                         continue;
@@ -3559,13 +4078,16 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     if loc.slot != NONE && at_bool(&clobbered_slots, to_idx(loc.slot)) {
                         continue;
                     }
-                    let is_invariant_attr = view
-                        .mem_attrs(inst)
-                        .is_some_and(|m| (m.bits & MemAttrsRec::INVARIANT) != 0);
+                    let is_invariant_attr = (load_bits & MemAttrsRec::INVARIANT) != 0;
                     if !is_invariant_attr {
-                        if has_opaque_clobber
-                            && !(loc.slot != NONE && alias.is_non_escaping(loc.slot))
-                        {
+                        let survives_hard_opaque =
+                            loc.slot != NONE && alias.is_non_escaping(loc.slot);
+                        let survives_call = survives_hard_opaque
+                            || alias.is_protected_non_escaping_base(loc.base_obj);
+                        if has_hard_opaque_clobber && !survives_hard_opaque {
+                            continue;
+                        }
+                        if has_call_clobber && !survives_call {
                             continue;
                         }
                         if store_locs.iter().any(|&st| !alias.no_alias(loc, st)) {
@@ -6066,5 +6588,453 @@ mod tests {
             SlotEscape::Escaped,
             "Op::PtrAddr on a slot pointer must mark the slot as Escaped"
         );
+    }
+
+    #[test]
+    fn tree_borrows_allows_read_read_reordering_and_protected_load_hoisting_forwarding_across_calls() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Opaque callee: writes `999` to its escaped pointer argument and returns `5`.
+        let mut cb = Builder::<_, Full>::new_in(64, alloc);
+        let c_sig = cb.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        cb.set_signature(c_sig);
+        let c_entry = cb.create_block(BlockKind::Normal);
+        cb.begin(c_entry);
+        let cp = cb.param(Ty::PTR);
+        let v999 = cb.iconst(Ty::I64, 999);
+        cb.store(Flags::NONE, v999, cp, 0, MemAttrs::aligned(3));
+        let v5 = cb.iconst(Ty::I64, 5);
+        cb.ret(&[v5]);
+        let opaque_callee = cb.finish_checked().expect("valid opaque callee");
+
+        // Worker with Tree Borrows protected non-escaping params:
+        // - param 0 (`ro_p`): `NOALIAS | READONLY, deref(8), align(3)` -> `BorrowState::Frozen`
+        // - param 1 (`res_p`): `NOALIAS, deref(8), align(3)` -> `BorrowState::Reserved`
+        // - param 2 (`mut_p`): `NOALIAS, deref(8), align(3)` -> `BorrowState::Reserved -> ActivatedUnique`
+        // - param 3 (`ext_p`): unprotected ptr (passed to opaque callee)
+        // - param 4 (`n`): loop trip count (may be 0!)
+        let ro_spec = Param {
+            facts: Facts {
+                deref: 8,
+                align: 3,
+                bits: ParamFactsRec::NOALIAS | ParamFactsRec::READONLY,
+                ..Facts::default()
+            },
+            ..Param::of(Ty::PTR)
+        };
+        let mut_spec = Param {
+            facts: Facts {
+                deref: 8,
+                align: 3,
+                bits: ParamFactsRec::NOALIAS,
+                ..Facts::default()
+            },
+            ..Param::of(Ty::PTR)
+        };
+        let w_params = [ro_spec, mut_spec, mut_spec, Param::of(Ty::PTR), Param::of(Ty::I64)];
+
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let w_sig = b.sig(Conv::C, Variadic::No, &w_params, &[Param::of(Ty::I64)]);
+        b.set_signature(w_sig);
+        let call_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        let call_ref = b.reference(RefKind::Func, 0);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let ro_p = b.param(Ty::PTR);
+        let res_p = b.param(Ty::PTR);
+        let mut_p = b.param(Ty::PTR);
+        let ext_p = b.param(Ty::PTR);
+        let n = b.param(Ty::I64);
+
+        // Two reads on `Frozen` (`ro_p`) and `Reserved` (`res_p`) pointers: reorderable under Tree Borrows!
+        let r1 = b.load(Ty::I64, Flags::NONE, ro_p, 0, MemAttrs::aligned(3));
+        let r2 = b.load(Ty::I64, Flags::NONE, res_p, 0, MemAttrs::aligned(3));
+        // Activating store on `mut_p` (`Reserved -> ActivatedUnique`), followed by opaque call on `ext_p`.
+        let c42 = b.iconst(Ty::I64, 42);
+        b.store(Flags::NONE, c42, mut_p, 0, MemAttrs::aligned(3));
+        let call0 = b.call(Flags::NONE, call_ref, call_sig, &[ext_p]);
+        // Protected store-to-load (`mut_p`) and redundant-load (`ro_p`) forwarding across opaque call!
+        let mut_after = b.load(Ty::I64, Flags::NONE, mut_p, 0, MemAttrs::aligned(3));
+        let ro_after = b.load(Ty::I64, Flags::NONE, ro_p, 0, MemAttrs::aligned(3));
+        let s1 = b.binary(Op::Add, Flags::NONE, r1, r2);
+        let s2 = b.binary(Op::Add, Flags::NONE, s1, mut_after);
+        let s3 = b.binary(Op::Add, Flags::NONE, s2, ro_after);
+        let init_acc = b.binary(Op::Add, Flags::NONE, s3, call0);
+        let zero = b.iconst(Ty::I64, 0);
+        b.jump((header, &[zero, init_acc]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let cond = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, cond, (body, &[]), (exit, &[acc]));
+
+        b.begin(body);
+        // 0-trip-capable loop body with an opaque call + protected loads of `Frozen` `ro_p` and
+        // `Reserved` `res_p`: BOTH must speculatively hoist to `entry` and forward!
+        let call_loop = b.call(Flags::NONE, call_ref, call_sig, &[ext_p]);
+        let loop_ro = b.load(Ty::I64, Flags::NONE, ro_p, 0, MemAttrs::aligned(3));
+        let loop_res = b.load(Ty::I64, Flags::NONE, res_p, 0, MemAttrs::aligned(3));
+        let t1 = b.binary(Op::Add, Flags::NONE, call_loop, loop_ro);
+        let t2 = b.binary(Op::Add, Flags::NONE, t1, loop_res);
+        let acc2 = b.binary(Op::Add, Flags::NONE, acc, t2);
+        let one = b.iconst(Ty::I64, 1);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((header, &[i2, acc2]));
+
+        b.begin(exit);
+        let out_v = b.param(Ty::I64);
+        b.ret(&[out_v]);
+        let worker = b.finish_checked().expect("valid Tree Borrows worker");
+
+        let wv = worker.view();
+        let alias = AliasAnalysis::analyze(&wv, alloc);
+        assert_eq!(alias.param_initial_borrow_state(0), Some(BorrowState::Frozen));
+        assert_eq!(alias.param_initial_borrow_state(1), Some(BorrowState::Reserved));
+        assert_eq!(alias.param_initial_borrow_state(2), Some(BorrowState::Reserved));
+        assert_eq!(alias.param_initial_borrow_state(3), None);
+        assert!(alias.is_protected_non_escaping_param(0));
+        assert!(alias.is_protected_non_escaping_param(1));
+        assert!(alias.is_protected_non_escaping_param(2));
+        assert!(!alias.is_protected_non_escaping_param(3));
+        assert_ne!(
+            alias.param_tree_borrow(&wv, 2).first_activating_write,
+            NONE,
+            "entry-block store to mut_p must be recorded as its first activating write"
+        );
+        assert_eq!(
+            alias.can_reorder_reads(&wv, to_idx(r1.0), to_idx(r2.0)),
+            ReadReorderVerdict::Allowed,
+            "Tree Borrows must explicitly allow read-read reordering on Frozen/Reserved pointers"
+        );
+
+        let opt = optimize_memssa(wv, alloc).expect("optimize_memssa succeeds");
+        verify(opt.func.view()).expect("optimized Tree Borrows worker verifies");
+        assert_eq!(
+            opt.stats.loads_hoisted, 2,
+            "protected Frozen (ro_p) and Reserved (res_p) loads must hoist across opaque loop call"
+        );
+        assert_eq!(
+            opt.stats.loads_forwarded, 4,
+            "mut_p store-to-load, ro_p CSE, and both hoisted loop loads must forward across opaque calls"
+        );
+
+        let ov = opt.func.view();
+        for loop_blk in [Block(1), Block(2)] {
+            for inst in ov.block(loop_blk) {
+                assert_ne!(
+                    ov.op(inst),
+                    Op::Load,
+                    "no Op::Load may remain in loop block {loop_blk} after protected hoisting"
+                );
+            }
+        }
+
+        // Driver invokes `worker` via concrete evaluator for n = 0, 1, 3 (verifying 0-trip speculative
+        // hoisting and post-call store-to-load forwarding equivalence!).
+        let mut db = Builder::<_, Full>::new_in(64, alloc);
+        let d_sig = db.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)]);
+        db.set_signature(d_sig);
+        let dw_sig = db.sig(Conv::C, Variadic::No, &w_params, &[Param::of(Ty::I64)]);
+        let dw_ref = db.reference(RefKind::Func, 1);
+        let d_entry = db.create_block(BlockKind::Normal);
+        db.begin(d_entry);
+        let dn = db.param(Ty::I64);
+        let ro_s = db.slot(8, 3, SlotKind::Named);
+        let res_s = db.slot(8, 3, SlotKind::Named);
+        let mut_s = db.slot(8, 3, SlotKind::Named);
+        let ext_s = db.slot(8, 3, SlotKind::Named);
+        let ro_sp = db.slot_addr(ro_s);
+        let res_sp = db.slot_addr(res_s);
+        let mut_sp = db.slot_addr(mut_s);
+        let ext_sp = db.slot_addr(ext_s);
+        let c10 = db.iconst(Ty::I64, 10);
+        let c20 = db.iconst(Ty::I64, 20);
+        let c0 = db.iconst(Ty::I64, 0);
+        db.store(Flags::NONE, c10, ro_sp, 0, MemAttrs::aligned(3));
+        db.store(Flags::NONE, c20, res_sp, 0, MemAttrs::aligned(3));
+        db.store(Flags::NONE, c0, mut_sp, 0, MemAttrs::aligned(3));
+        db.store(Flags::NONE, c0, ext_sp, 0, MemAttrs::aligned(3));
+        let ret_sum = db.call(Flags::NONE, dw_ref, dw_sig, &[ro_sp, res_sp, mut_sp, ext_sp, dn]);
+        let mut_final = db.load(Ty::I64, Flags::NONE, mut_sp, 0, MemAttrs::aligned(3));
+        let ext_final = db.load(Ty::I64, Flags::NONE, ext_sp, 0, MemAttrs::aligned(3));
+        db.ret(&[ret_sum, mut_final, ext_final]);
+        let driver = db.finish_checked().expect("valid driver");
+
+        struct TwoCallees<'a> {
+            opaque: View<'a>,
+            worker: View<'a>,
+        }
+        impl Bodies for TwoCallees<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                match (from, reference) {
+                    (BodyId([1, ..]), RefId(0)) => Some((BodyId([3; 32]), self.worker)),
+                    (BodyId([3, ..]), RefId(0)) => Some((BodyId([2; 32]), self.opaque)),
+                    _ => None,
+                }
+            }
+        }
+
+        let root = BodyId([1; 32]);
+        let fuel = 50_000;
+        let before_bodies = TwoCallees { opaque: opaque_callee.view(), worker: wv };
+        let after_bodies = TwoCallees { opaque: opaque_callee.view(), worker: ov };
+        for (n_val, want_sum) in [(0u64, 87u64), (1u64, 122u64), (3u64, 192u64)] {
+            let args = [Val::Int(u128::from(n_val))];
+            let before = run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc)
+                .expect("eval before");
+            let after = run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc)
+                .expect("eval after");
+            assert_eq!(before, after, "eval mismatch for n={n_val}");
+            assert!(
+                matches!(
+                    after,
+                    Outcome::Returned(ref vals)
+                        if vals.as_slice()
+                            == [Val::Int(u128::from(want_sum)), Val::Int(42), Val::Int(999)]
+                ),
+                "unexpected result for n={n_val}: {after:?}"
+            );
+        }
+
+        // Negative control: a `NOALIAS` parameter PASSED to the opaque call escapes (`!non_escaping`)
+        // and MUST NOT forward across that call!
+        let mut eb = Builder::<_, Full>::new_in(64, alloc);
+        let e_sig = eb.sig(Conv::C, Variadic::No, &[mut_spec], &[Param::of(Ty::I64)]);
+        eb.set_signature(e_sig);
+        let ec_sig = eb.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        let ec_ref = eb.reference(RefKind::Func, 0);
+        let e_entry = eb.create_block(BlockKind::Normal);
+        eb.begin(e_entry);
+        let esc_p = eb.param(Ty::PTR);
+        let c77 = eb.iconst(Ty::I64, 77);
+        eb.store(Flags::NONE, c77, esc_p, 0, MemAttrs::aligned(3));
+        let _ = eb.call(Flags::NONE, ec_ref, ec_sig, &[esc_p]);
+        let after_esc = eb.load(Ty::I64, Flags::NONE, esc_p, 0, MemAttrs::aligned(3));
+        eb.ret(&[after_esc]);
+        let esc_fn = eb.finish_checked().expect("valid escaping noalias param fn");
+
+        let e_alias = AliasAnalysis::analyze(&esc_fn.view(), alloc);
+        assert!(e_alias.param_protected(0));
+        assert!(!e_alias.param_non_escaping(0), "param passed to Call must be marked escaping");
+        assert!(!e_alias.is_protected_non_escaping_param(0));
+        let e_opt = optimize_memssa(esc_fn.view(), alloc).expect("optimize escaping param fn");
+        assert_eq!(
+            e_opt.stats.loads_forwarded, 0,
+            "escaping NOALIAS param passed to callee must NEVER forward across that call"
+        );
+    }
+
+    #[test]
+    fn tree_borrows_refuses_pre_activation_write_hoisting_and_speculative_write_on_reserved_mut_param() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Opaque callee that may perform a legal foreign read while caller's `&mut` is `Reserved`.
+        let mut cb = Builder::<_, Full>::new_in(64, alloc);
+        let c_sig = cb.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        cb.set_signature(c_sig);
+        let c_entry = cb.create_block(BlockKind::Normal);
+        cb.begin(c_entry);
+        let c7 = cb.iconst(Ty::I64, 7);
+        cb.ret(&[c7]);
+        let reader_callee = cb.finish_checked().expect("valid reader callee");
+
+        let mut_spec = Param {
+            facts: Facts {
+                deref: 8,
+                align: 3,
+                bits: ParamFactsRec::NOALIAS,
+                ..Facts::default()
+            },
+            ..Param::of(Ty::PTR)
+        };
+        let ro_spec = Param {
+            facts: Facts {
+                deref: 8,
+                align: 3,
+                bits: ParamFactsRec::NOALIAS | ParamFactsRec::READONLY,
+                ..Facts::default()
+            },
+            ..Param::of(Ty::PTR)
+        };
+        let f_params = [mut_spec, ro_spec, Param::of(Ty::I1)];
+
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &f_params, &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let call_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        let call_ref = b.reference(RefKind::Func, 0);
+        let [entry, then_b, else_b, exit_b] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let mut_p = b.param(Ty::PTR);
+        let ro_p = b.param(Ty::PTR);
+        let cond = b.param(Ty::I1);
+        // Child read on `Reserved` `mut_p` does NOT activate it!
+        let pre_read = b.load(Ty::I64, Flags::NONE, mut_p, 0, MemAttrs::aligned(3));
+        // Volatile read on `ro_p` (negative control for read-read reordering).
+        let vol_read = b.load(Ty::I64, Flags::VOLATILE, ro_p, 0, MemAttrs::aligned(3));
+        // Opaque call executes while `mut_p` is STILL `BorrowState::Reserved`.
+        let c_ret = b.call(Flags::NONE, call_ref, call_sig, &[]);
+        b.br(Flags::NONE, cond, (then_b, &[]), (else_b, &[]));
+
+        b.begin(then_b);
+        let c100 = b.iconst(Ty::I64, 100);
+        b.store(Flags::NONE, c100, mut_p, 0, MemAttrs::aligned(3)); // FIRST activating write!
+        let c200 = b.iconst(Ty::I64, 200);
+        b.store(Flags::NONE, c200, mut_p, 0, MemAttrs::aligned(3)); // Post-activation write!
+        b.jump((exit_b, &[]));
+
+        b.begin(else_b);
+        b.jump((exit_b, &[]));
+
+        b.begin(exit_b);
+        let s1 = b.binary(Op::Add, Flags::NONE, pre_read, vol_read);
+        let s2 = b.binary(Op::Add, Flags::NONE, s1, c_ret);
+        b.ret(&[s2]);
+        let func = b.finish_checked().expect("valid pre-activation write guard fn");
+
+        let v = func.view();
+        let alias = AliasAnalysis::analyze(&v, alloc);
+        let cfg = CfgAnalysis::build(&v, alloc);
+
+        let call_idx = v
+            .block(Block(0))
+            .find(|&i| v.op(i) == Op::Call)
+            .expect("entry block contains Op::Call");
+        let mut then_stores = [0usize; 2];
+        let mut st_count = 0usize;
+        for i in v.block(Block(1)) {
+            if v.op(i) == Op::Store && st_count < 2 {
+                then_stores[st_count] = i;
+                st_count += 1;
+            }
+        }
+        assert_eq!(st_count, 2, "then_b must contain both activating and post-activation stores");
+        let first_w = then_stores[0];
+        let second_w = then_stores[1];
+
+        // 1. Entry states & pre-call activation status: `mut_p` MUST still be `Reserved` at `call_idx`.
+        assert_eq!(alias.param_initial_borrow_state(0), Some(BorrowState::Reserved));
+        assert_eq!(alias.param_initial_borrow_state(1), Some(BorrowState::Frozen));
+        assert_eq!(alias.param_tree_borrow(&v, 0).first_activating_write, NONE);
+        assert_eq!(
+            alias.param_borrow_state_at(&v, &cfg, 0, 0, call_idx, None),
+            Some(BorrowState::Reserved),
+            "child load must NOT activate Reserved &mut param before its first write"
+        );
+
+        // 2. LOUD REFUSAL: hoisting the first activating write (`first_w`) into `entry` before
+        //    `call_idx` (or inserting a speculative write before activation) is STRICTLY FORBIDDEN!
+        assert_eq!(
+            alias.can_hoist_or_speculate_write(&v, &cfg, first_w, 0, call_idx),
+            WriteMotionVerdict::RefusedPreActivation { param_index: 0 },
+            "moving first activating write before call on Reserved &mut MUST be refused loudly"
+        );
+        assert_eq!(
+            alias.can_insert_speculative_write(&v, &cfg, mut_p.0, 0, call_idx),
+            WriteMotionVerdict::RefusedPreActivation { param_index: 0 },
+            "inserting a speculative write before activation on Reserved &mut MUST be refused loudly"
+        );
+        assert_eq!(
+            alias.can_hoist_or_speculate_write(&v, &cfg, first_w, 1, first_w),
+            WriteMotionVerdict::RefusedPreActivation { param_index: 0 },
+            "first_w cannot count as its own prior activating write"
+        );
+
+        // 3. Post-activation transition (`Reserved -> ActivatedUnique`): after `first_w`, `second_w`
+        //    in `then_b` sees `ActivatedUnique` and IS permitted to move after `first_w`.
+        assert_eq!(
+            alias.param_borrow_state_at(&v, &cfg, 0, 1, second_w, None),
+            Some(BorrowState::ActivatedUnique),
+            "after first_w in then_b, mut_p must transition Reserved -> ActivatedUnique"
+        );
+        assert_eq!(
+            alias.can_hoist_or_speculate_write(&v, &cfg, second_w, 1, first_w.saturating_add(1)),
+            WriteMotionVerdict::Allowed,
+            "post-activation write after dominating activating write is allowed"
+        );
+
+        // 4. Frozen param refuses speculative writes; volatile load refuses read-read reordering.
+        assert_eq!(
+            alias.can_insert_speculative_write(&v, &cfg, ro_p.0, 0, call_idx),
+            WriteMotionVerdict::RefusedFrozen,
+            "writing to Frozen READONLY param MUST be refused"
+        );
+        assert_eq!(
+            alias.can_reorder_reads(&v, to_idx(pre_read.0), to_idx(vol_read.0)),
+            ReadReorderVerdict::Refused("volatile load"),
+            "reordering across a volatile load MUST be refused"
+        );
+
+        // 5. End-to-end `optimize_memssa` verification: zero stores hoisted into `entry`, and
+        //    concrete evaluation matches for both `cond = 0` (no write!) and `cond = 1` (writes 200).
+        let opt = optimize_memssa(v, alloc).expect("optimize_memssa succeeds");
+        verify(opt.func.view()).expect("optimized pre-activation fn verifies");
+        let ov = opt.func.view();
+        let entry_stores = ov.block(Block(0)).filter(|&i| ov.op(i) == Op::Store).count();
+        assert_eq!(entry_stores, 0, "no store may ever be hoisted into entry before activation");
+
+        let mut db = Builder::<_, Full>::new_in(64, alloc);
+        let d_sig = db.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1)],
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+        );
+        db.set_signature(d_sig);
+        let df_sig = db.sig(Conv::C, Variadic::No, &f_params, &[Param::of(Ty::I64)]);
+        let df_ref = db.reference(RefKind::Func, 1);
+        let d_entry = db.create_block(BlockKind::Normal);
+        db.begin(d_entry);
+        let dcond = db.param(Ty::I1);
+        let ms = db.slot(8, 3, SlotKind::Named);
+        let rs = db.slot(8, 3, SlotKind::Named);
+        let msp = db.slot_addr(ms);
+        let rsp = db.slot_addr(rs);
+        let c55 = db.iconst(Ty::I64, 55);
+        let c11 = db.iconst(Ty::I64, 11);
+        db.store(Flags::NONE, c55, msp, 0, MemAttrs::aligned(3));
+        db.store(Flags::NONE, c11, rsp, 0, MemAttrs::aligned(3));
+        let fret = db.call(Flags::NONE, df_ref, df_sig, &[msp, rsp, dcond]);
+        let mfinal = db.load(Ty::I64, Flags::NONE, msp, 0, MemAttrs::aligned(3));
+        db.ret(&[fret, mfinal]);
+        let driver = db.finish_checked().expect("valid pre-activation driver");
+
+        struct TwoCallees<'a> {
+            reader: View<'a>,
+            target: View<'a>,
+        }
+        impl Bodies for TwoCallees<'_> {
+            fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+                match (from, reference) {
+                    (BodyId([1, ..]), RefId(0)) => Some((BodyId([3; 32]), self.target)),
+                    (BodyId([3, ..]), RefId(0)) => Some((BodyId([2; 32]), self.reader)),
+                    _ => None,
+                }
+            }
+        }
+
+        let root = BodyId([1; 32]);
+        let fuel = 50_000;
+        let before_bodies = TwoCallees { reader: reader_callee.view(), target: v };
+        let after_bodies = TwoCallees { reader: reader_callee.view(), target: ov };
+        for (cond_v, want_mem) in [(0u128, 55u128), (1u128, 200u128)] {
+            let args = [Val::Int(cond_v)];
+            let before = run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc)
+                .expect("eval pre-act before");
+            let after = run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc)
+                .expect("eval pre-act after");
+            assert_eq!(before, after, "eval mismatch for cond={cond_v}");
+            assert!(
+                matches!(
+                    after,
+                    Outcome::Returned(ref vals)
+                        if vals.as_slice() == [Val::Int(73), Val::Int(want_mem)]
+                ),
+                "unexpected result for cond={cond_v}: {after:?}"
+            );
+        }
     }
 }

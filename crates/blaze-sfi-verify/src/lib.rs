@@ -41,7 +41,8 @@ use constants_gen::{
 
 /// Verification hardening policy enforced on raw 32-bit AArch64 machine words.
 ///
-/// Mirrors `BlazeAarch64.VerifyPolicy` in `lean/BlazeAarch64/BinaryVerifier.lean`.
+/// Mirrors `BlazeAarch64.VerifyPolicy` in `lean/BlazeAarch64/BinaryVerifier.lean` plus SOTA
+/// low-overhead SFI/Spectre-PHT profiles (`Uxtw4GiB`, `AndMaskPht`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SfiVerifyPolicy {
     /// Forbidden-instruction rejection + verified `x23` hostcalls + `x27` fuel-metered loops +
@@ -51,6 +52,22 @@ pub enum SfiVerifyPolicy {
     Slh,
     /// `Slh` + mandatory `MSR SSBS, #0` (`0xD503_403F`) at word 1.
     Strict,
+    /// LFI zero-instruction `uxtw` 4 GiB SFI (ASPLOS '24 / LFI-XL):
+    /// accepts zero-preceding-mask AArch64 register-offset `ldr`/`str`/`ldrb`/`strb`/`ldrh`/`strh`
+    /// with `Rn = x26`, `option = 0b010` (`UXTW`), and `S = 0` (unscaled) — plus non-negative
+    /// `ldur`/`stur [x26, #imm9]` (`0 <= imm9 <= 255`) — guaranteeing every tenant address
+    /// `x26 + zero_extend_32(wN)` stays inside `[x26, x26 + 4 GiB)` with 0 extra mask
+    /// instructions. Loudly rejects any `S = 1` scaled shift, non-`UXTW` extension (`sxtw`,
+    /// `sxtx`, `lsl`), negative `ldur`/`stur` offset, or disallowed base register, while enforcing
+    /// all `Basic` control-flow, hostcall, pinned-ABI, and fuel-metering invariants.
+    Uxtw4GiB,
+    /// Monocle `and`-mask Spectre-PHT policy (ASIA CCS '25):
+    /// verifies power-of-2 tenant slice accesses `[x26, rm]` guarded directly by data-flow
+    /// `and rm, rn, x25` immediately preceding the load/store — defeating Spectre-PHT without
+    /// requiring the 4-word `cmp/b.hs/csel/csdb` SLH sequence — while refusing unmasked
+    /// loads/stores, forbidding any clobber of `x23..x27`/`x30`, and enforcing all `Basic`
+    /// control-flow, hostcall, and fuel-metering invariants.
+    AndMaskPht,
 }
 
 /// Rule-74 private-field proof token returned exclusively by [`verify_aarch64_blob`].
@@ -137,6 +154,9 @@ pub enum SfiVerifyError {
     /// Tenant slice register-offset load/store on `x26` lacks an immediate `and rm, _, x25` or
     /// 4-word SLH (`cmp rm, x24; b.hs; csel rm, rm, xzr, lo; csdb`) guard, or uses a reserved offset reg.
     UnprotectedTenantMemory { index: usize, word: u32, offset_reg: u8 },
+    /// Register-offset tenant slice access uses a disallowed extension or scaled shift (`S = 1`
+    /// or non-`UXTW` under `Uxtw4GiB`; `S = 1` or non-`LSL` under `AndMaskPht`).
+    InvalidUxtwExtension { index: usize, word: u32, option: u8, scaled: bool },
     /// Relative branch targets an index outside `0..words.len()`.
     BranchOutOfBounds { index: usize, word: u32, target: i64 },
     /// Relative branch jumps into the interior of a multi-word security, fuel, or hostcall guard.
@@ -174,6 +194,9 @@ impl SfiVerifyError {
             Self::UnprotectedTenantMemory { .. } => {
                 "tenant slice memory access lacks mask (and x25) or SLH (cmp+b.hs+csel+csdb) guard"
             }
+            Self::InvalidUxtwExtension { .. } => {
+                "tenant register-offset memory access uses forbidden scale (S=1) or extension mode"
+            }
             Self::BranchOutOfBounds { .. } => "branch target lies outside code blob",
             Self::BranchIntoGuardInterior { .. } => {
                 "branch jumps into interior of security/fuel/hostcall guard"
@@ -198,6 +221,7 @@ impl SfiVerifyError {
             | Self::PinnedAbiRegModified { index, .. }
             | Self::UncheckedFuelRegWrite { index, .. }
             | Self::UnprotectedTenantMemory { index, .. }
+            | Self::InvalidUxtwExtension { index, .. }
             | Self::BranchOutOfBounds { index, .. }
             | Self::BranchIntoGuardInterior { index, .. }
             | Self::UnmeteredBackwardBranch { index, .. } => index,
@@ -219,6 +243,7 @@ impl SfiVerifyError {
             | Self::PinnedAbiRegModified { word, .. }
             | Self::UncheckedFuelRegWrite { word, .. }
             | Self::UnprotectedTenantMemory { word, .. }
+            | Self::InvalidUxtwExtension { word, .. }
             | Self::BranchOutOfBounds { word, .. }
             | Self::BranchIntoGuardInterior { word, .. }
             | Self::UnmeteredBackwardBranch { word, .. } => word,
@@ -266,6 +291,34 @@ const COND_HS: u8 = 0b0010;
 const COND_LO: u8 = 0b0011;
 const COND_LE: u8 = 0b1101;
 
+/// AArch64 register-offset load/store extension `option` field (bits `15:13`).
+const EXT_OPT_UXTW: u8 = 0b010;
+const EXT_OPT_LSL: u8 = 0b011;
+const EXT_OPT_SXTW: u8 = 0b110;
+const EXT_OPT_SXTX: u8 = 0b111;
+
+/// Load/Store Register (register offset, integer GPR `VR=0`, all 4 widths `size=00..11`).
+///
+/// Format: `size[31:30] | 111 | 0 | 00 | opc[23:22] | 1 | Rm[20:16] | option[15:13] | S[12] | 10 | Rn[9:5] | Rt[4:0]`.
+const AARCH64_MEM_REG_EXT_MASK: u32 = 0x3FE0_0C00;
+const AARCH64_LDR_REG_EXT_BITS: u32 = 0x3860_0800;
+const AARCH64_STR_REG_EXT_BITS: u32 = 0x3820_0800;
+
+/// Load/Store Register (unscaled signed 9-bit immediate `LDUR`/`STUR`, integer GPR `VR=0`, all 4 widths).
+///
+/// Format: `size[31:30] | 111 | 0 | 00 | opc[23:22] | 0 | imm9[20:12] | 00 | Rn[9:5] | Rt[4:0]`.
+const AARCH64_MEM_UNSCALED_MASK: u32 = 0x3FE0_0C00;
+const AARCH64_LDUR_BITS: u32 = 0x3840_0000;
+const AARCH64_STUR_BITS: u32 = 0x3800_0000;
+
+#[inline]
+const fn is_valid_mem_ext_option(option: u8) -> bool {
+    option == EXT_OPT_UXTW
+        || option == EXT_OPT_LSL
+        || option == EXT_OPT_SXTW
+        || option == EXT_OPT_SXTX
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArmInst {
     AddImm { rd: u8 },
@@ -278,7 +331,7 @@ enum ArmInst {
     AddsReg { rd: u8 },
     SubReg { rd: u8 },
     SubsReg { rd: u8, rn: u8, rm: u8 },
-    AndReg { rd: u8, rm: u8 },
+    AndReg { rd: u8, rn: u8, rm: u8 },
     OrrReg { rd: u8 },
     EorReg { rd: u8 },
     Lslv { rd: u8 },
@@ -292,6 +345,10 @@ enum ArmInst {
     StrImm64 { rn: u8 },
     LdrReg64 { rt: u8, rn: u8, rm: u8 },
     StrReg64 { rn: u8, rm: u8 },
+    LdrRegExt { rt: u8, rn: u8, rm: u8, option: u8, scaled: bool },
+    StrRegExt { rn: u8, rm: u8, option: u8, scaled: bool },
+    Ldur { rt: u8, rn: u8, imm9: i64 },
+    Stur { rn: u8, imm9: i64 },
     LdrbImm { rt: u8, rn: u8 },
     StrbImm { rn: u8 },
     StpPre64 { rn: u8 },
@@ -379,7 +436,11 @@ const fn decode(w: u32) -> Option<ArmInst> {
             rm: bits_u8(w, 16, 5),
         })
     } else if (w & AARCH64_AND_REG_MASK) == AARCH64_AND_REG_BITS {
-        Some(ArmInst::AndReg { rd: bits_u8(w, 0, 5), rm: bits_u8(w, 16, 5) })
+        Some(ArmInst::AndReg {
+            rd: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            rm: bits_u8(w, 16, 5),
+        })
     } else if bits_u32(w, 21, 11) == 0b101_0101_0000 && bits_u32(w, 10, 6) == 0 {
         Some(ArmInst::OrrReg { rd: bits_u8(w, 0, 5) })
     } else if bits_u32(w, 21, 11) == 0b110_0101_0000 && bits_u32(w, 10, 6) == 0 {
@@ -419,6 +480,36 @@ const fn decode(w: u32) -> Option<ArmInst> {
         })
     } else if (w & AARCH64_STR_REG64_MASK) == AARCH64_STR_REG64_BITS {
         Some(ArmInst::StrReg64 { rn: bits_u8(w, 5, 5), rm: bits_u8(w, 16, 5) })
+    } else if (w & AARCH64_MEM_REG_EXT_MASK) == AARCH64_LDR_REG_EXT_BITS
+        && is_valid_mem_ext_option(bits_u8(w, 13, 3))
+    {
+        Some(ArmInst::LdrRegExt {
+            rt: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            rm: bits_u8(w, 16, 5),
+            option: bits_u8(w, 13, 3),
+            scaled: bits_u8(w, 12, 1) == 1,
+        })
+    } else if (w & AARCH64_MEM_REG_EXT_MASK) == AARCH64_STR_REG_EXT_BITS
+        && is_valid_mem_ext_option(bits_u8(w, 13, 3))
+    {
+        Some(ArmInst::StrRegExt {
+            rn: bits_u8(w, 5, 5),
+            rm: bits_u8(w, 16, 5),
+            option: bits_u8(w, 13, 3),
+            scaled: bits_u8(w, 12, 1) == 1,
+        })
+    } else if (w & AARCH64_MEM_UNSCALED_MASK) == AARCH64_LDUR_BITS {
+        Some(ArmInst::Ldur {
+            rt: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            imm9: sign_extend_i64(bits_u32(w, 12, 9), 9),
+        })
+    } else if (w & AARCH64_MEM_UNSCALED_MASK) == AARCH64_STUR_BITS {
+        Some(ArmInst::Stur {
+            rn: bits_u8(w, 5, 5),
+            imm9: sign_extend_i64(bits_u32(w, 12, 9), 9),
+        })
     } else if bits_u32(w, 22, 10) == 0b10_1010_0110 {
         Some(ArmInst::StpPre64 { rn: bits_u8(w, 5, 5) })
     } else if bits_u32(w, 22, 10) == 0b10_1010_0011 {
@@ -490,7 +581,7 @@ fn is_verified_hostcall_blr_at(words: &[u32], i: usize) -> bool {
 }
 
 #[inline]
-const fn is_stack_only_mem(inst: ArmInst) -> bool {
+const fn is_stack_only_mem(inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
     match inst {
         ArmInst::LdrImm64 { rn, .. }
         | ArmInst::StrImm64 { rn }
@@ -500,7 +591,13 @@ const fn is_stack_only_mem(inst: ArmInst) -> bool {
         | ArmInst::LdpPost64 { rn, .. }
         | ArmInst::StpOff64 { rn }
         | ArmInst::LdpOff64 { rn, .. } => rn == SP_REG,
-        ArmInst::LdrReg64 { rn, .. } | ArmInst::StrReg64 { rn, .. } => rn == SLICE_BASE_REG,
+        ArmInst::Ldur { rn, .. } | ArmInst::Stur { rn, .. } => {
+            rn == SP_REG || (matches!(policy, SfiVerifyPolicy::Uxtw4GiB) && rn == SLICE_BASE_REG)
+        }
+        ArmInst::LdrReg64 { rn, .. }
+        | ArmInst::StrReg64 { rn, .. }
+        | ArmInst::LdrRegExt { rn, .. }
+        | ArmInst::StrRegExt { rn, .. } => rn == SLICE_BASE_REG,
         _ => true,
     }
 }
@@ -511,8 +608,9 @@ const fn is_hostcall_load_inst(inst: ArmInst) -> bool {
 }
 
 #[inline]
-fn is_allowed_mem_at(words: &[u32], i: usize, inst: ArmInst) -> bool {
-    is_stack_only_mem(inst) || (is_hostcall_load_inst(inst) && is_hostcall_trampoline_start(words, i))
+fn is_allowed_mem_at(words: &[u32], i: usize, inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
+    is_stack_only_mem(inst, policy)
+        || (is_hostcall_load_inst(inst) && is_hostcall_trampoline_start(words, i))
 }
 
 #[inline]
@@ -600,7 +698,11 @@ fn is_mask_guarded_at(words: &[u32], i: usize, rm: u8) -> bool {
     let Some(&w) = words.get(prev) else {
         return false;
     };
-    matches!(decode(w), Some(ArmInst::AndReg { rd, rm: rmask }) if rd == rm && rmask == SLICE_MASK_REG)
+    matches!(
+        decode(w),
+        Some(ArmInst::AndReg { rd, rn, rm: rmask })
+            if rd == rm && (rmask == SLICE_MASK_REG || rn == SLICE_MASK_REG)
+    )
 }
 
 fn is_slh_guarded_at(words: &[u32], i: usize, rm: u8) -> bool {
@@ -636,7 +738,27 @@ fn is_slh_tenant_mem_at(words: &[u32], idx: usize) -> bool {
     }
 }
 
-fn is_guard_interior(words: &[u32], j: usize) -> bool {
+#[inline]
+const fn is_guarded_tenant_mem(inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
+    match policy {
+        // Under `Uxtw4GiB`, `[x26, wN, uxtw]` and non-negative `ldur`/`stur [x26, #imm9]` are
+        // single-instruction self-contained accesses with zero preceding guard words.
+        SfiVerifyPolicy::Uxtw4GiB => false,
+        SfiVerifyPolicy::AndMaskPht => match inst {
+            ArmInst::LdrReg64 { rn, .. } | ArmInst::StrReg64 { rn, .. } => rn == SLICE_BASE_REG,
+            ArmInst::LdrRegExt { rn, option, scaled, .. }
+            | ArmInst::StrRegExt { rn, option, scaled } => {
+                rn == SLICE_BASE_REG && option == EXT_OPT_LSL && !scaled
+            }
+            _ => false,
+        },
+        SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
+            tenant_mem_off_reg(inst).is_some()
+        }
+    }
+}
+
+fn is_guard_interior(words: &[u32], j: usize, policy: SfiVerifyPolicy) -> bool {
     if let Some(prev) = j.checked_sub(1)
         && is_fuel_check_start(words, prev)
     {
@@ -650,24 +772,26 @@ fn is_guard_interior(words: &[u32], j: usize) -> bool {
     }
     if let Some(&w) = words.get(j)
         && let Some(inst) = decode(w)
-        && tenant_mem_off_reg(inst).is_some()
+        && is_guarded_tenant_mem(inst, policy)
     {
         return true;
     }
-    if let Some(j1) = j.checked_add(1)
-        && is_slh_tenant_mem_at(words, j1)
-    {
-        return true;
-    }
-    if let Some(j2) = j.checked_add(2)
-        && is_slh_tenant_mem_at(words, j2)
-    {
-        return true;
-    }
-    if let Some(j3) = j.checked_add(3)
-        && is_slh_tenant_mem_at(words, j3)
-    {
-        return true;
+    if matches!(policy, SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict) {
+        if let Some(j1) = j.checked_add(1)
+            && is_slh_tenant_mem_at(words, j1)
+        {
+            return true;
+        }
+        if let Some(j2) = j.checked_add(2)
+            && is_slh_tenant_mem_at(words, j2)
+        {
+            return true;
+        }
+        if let Some(j3) = j.checked_add(3)
+            && is_slh_tenant_mem_at(words, j3)
+        {
+            return true;
+        }
     }
     false
 }
@@ -725,6 +849,8 @@ const fn written_gprs(inst: ArmInst) -> WrittenGprs {
         | ArmInst::Csel { rd, .. } => WrittenGprs::one(rd),
         ArmInst::LdrImm64 { rt, .. }
         | ArmInst::LdrReg64 { rt, .. }
+        | ArmInst::LdrRegExt { rt, .. }
+        | ArmInst::Ldur { rt, .. }
         | ArmInst::LdrbImm { rt, .. } => WrittenGprs::one(rt),
         ArmInst::StpPre64 { rn } => {
             if rn == SP_REG {
@@ -744,6 +870,8 @@ const fn written_gprs(inst: ArmInst) -> WrittenGprs {
         ArmInst::Bl | ArmInst::Blr { .. } => WrittenGprs::one(LR_REG),
         ArmInst::StrImm64 { .. }
         | ArmInst::StrReg64 { .. }
+        | ArmInst::StrRegExt { .. }
+        | ArmInst::Stur { .. }
         | ArmInst::StrbImm { .. }
         | ArmInst::StpOff64 { .. }
         | ArmInst::B { .. }
@@ -790,7 +918,7 @@ pub fn verify_aarch64_blob(
 
     // 1. Entry hardening policy (`checkEntryPolicy`).
     match policy {
-        SfiVerifyPolicy::Basic => {}
+        SfiVerifyPolicy::Basic | SfiVerifyPolicy::Uxtw4GiB | SfiVerifyPolicy::AndMaskPht => {}
         SfiVerifyPolicy::Slh => {
             let w0 = words[0];
             if !matches!(decode(w0), Some(ArmInst::BtiC)) {
@@ -847,7 +975,7 @@ pub fn verify_aarch64_blob(
         }
 
         // Memory base check (`isAllowedMemAt`).
-        if !is_allowed_mem_at(words, i, inst) {
+        if !is_allowed_mem_at(words, i, inst, policy) {
             return Err(SfiVerifyError::DisallowedMemoryBase { index: i, word: w });
         }
 
@@ -872,19 +1000,101 @@ pub fn verify_aarch64_blob(
             }
         }
 
-        // Tenant slice memory containment check (`isVerifiedTenantMemAt`).
-        if let Some(rm) = tenant_mem_off_reg(inst) {
-            if rm == XZR_REG
-                || is_reserved_reg(rm)
-                || (!is_mask_guarded_at(words, i, rm) && !is_slh_guarded_at(words, i, rm))
-            {
-                return Err(SfiVerifyError::UnprotectedTenantMemory {
-                    index: i,
-                    word: w,
-                    offset_reg: rm,
-                });
+        // Tenant slice memory containment check (`isVerifiedTenantMemAt`, plus `Uxtw4GiB` and `AndMaskPht`).
+        match inst {
+            ArmInst::LdrReg64 { rn: SLICE_BASE_REG, rm, .. }
+            | ArmInst::StrReg64 { rn: SLICE_BASE_REG, rm } => match policy {
+                SfiVerifyPolicy::Uxtw4GiB => {
+                    return Err(SfiVerifyError::InvalidUxtwExtension {
+                        index: i,
+                        word: w,
+                        option: EXT_OPT_LSL,
+                        scaled: false,
+                    });
+                }
+                SfiVerifyPolicy::AndMaskPht => {
+                    if rm == XZR_REG || is_reserved_reg(rm) || !is_mask_guarded_at(words, i, rm) {
+                        return Err(SfiVerifyError::UnprotectedTenantMemory {
+                            index: i,
+                            word: w,
+                            offset_reg: rm,
+                        });
+                    }
+                    tenant_mem_count = tenant_mem_count.saturating_add(1);
+                }
+                SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
+                    if rm == XZR_REG
+                        || is_reserved_reg(rm)
+                        || (!is_mask_guarded_at(words, i, rm) && !is_slh_guarded_at(words, i, rm))
+                    {
+                        return Err(SfiVerifyError::UnprotectedTenantMemory {
+                            index: i,
+                            word: w,
+                            offset_reg: rm,
+                        });
+                    }
+                    tenant_mem_count = tenant_mem_count.saturating_add(1);
+                }
+            },
+            ArmInst::LdrRegExt { rn: SLICE_BASE_REG, rm, option, scaled, .. }
+            | ArmInst::StrRegExt { rn: SLICE_BASE_REG, rm, option, scaled } => match policy {
+                SfiVerifyPolicy::Uxtw4GiB => {
+                    if option != EXT_OPT_UXTW || scaled {
+                        return Err(SfiVerifyError::InvalidUxtwExtension {
+                            index: i,
+                            word: w,
+                            option,
+                            scaled,
+                        });
+                    }
+                    if is_reserved_reg(rm) {
+                        return Err(SfiVerifyError::UnprotectedTenantMemory {
+                            index: i,
+                            word: w,
+                            offset_reg: rm,
+                        });
+                    }
+                    tenant_mem_count = tenant_mem_count.saturating_add(1);
+                }
+                SfiVerifyPolicy::AndMaskPht => {
+                    if option != EXT_OPT_LSL || scaled {
+                        return Err(SfiVerifyError::InvalidUxtwExtension {
+                            index: i,
+                            word: w,
+                            option,
+                            scaled,
+                        });
+                    }
+                    if rm == XZR_REG || is_reserved_reg(rm) || !is_mask_guarded_at(words, i, rm) {
+                        return Err(SfiVerifyError::UnprotectedTenantMemory {
+                            index: i,
+                            word: w,
+                            offset_reg: rm,
+                        });
+                    }
+                    tenant_mem_count = tenant_mem_count.saturating_add(1);
+                }
+                SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
+                    return Err(SfiVerifyError::InvalidUxtwExtension {
+                        index: i,
+                        word: w,
+                        option,
+                        scaled,
+                    });
+                }
+            },
+            ArmInst::Ldur { rn: SLICE_BASE_REG, imm9, .. }
+            | ArmInst::Stur { rn: SLICE_BASE_REG, imm9 } => {
+                if imm9 < 0 {
+                    return Err(SfiVerifyError::UnprotectedTenantMemory {
+                        index: i,
+                        word: w,
+                        offset_reg: XZR_REG,
+                    });
+                }
+                tenant_mem_count = tenant_mem_count.saturating_add(1);
             }
-            tenant_mem_count = tenant_mem_count.saturating_add(1);
+            _ => {}
         }
 
         // Branch target bounds, guard-interior non-bypass, and backedge fuel metering.
@@ -899,7 +1109,7 @@ pub fn verify_aarch64_blob(
             let Ok(tgt) = usize::try_from(tgt_i64) else {
                 return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: tgt_i64 });
             };
-            if is_guard_interior(words, tgt) {
+            if is_guard_interior(words, tgt, policy) {
                 return Err(SfiVerifyError::BranchIntoGuardInterior { index: i, word: w, target: tgt });
             }
             if delta <= 0 {
@@ -1045,6 +1255,46 @@ mod tests {
     fn enc_str_imm64(rt: u8, rn: u8, imm12: u16) -> u32 {
         AARCH64_STR_IMM64_BITS
             | (u32::from(imm12 & 0xFFF) << 10)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_ldr_reg_ext(size: u8, rt: u8, rn: u8, rm: u8, option: u8, scaled: bool) -> u32 {
+        let s_bit: u32 = if scaled { 1 << 12 } else { 0 };
+        AARCH64_LDR_REG_EXT_BITS
+            | (u32::from(size & 3) << 30)
+            | (u32::from(rm & 31) << 16)
+            | (u32::from(option & 7) << 13)
+            | s_bit
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_str_reg_ext(size: u8, rt: u8, rn: u8, rm: u8, option: u8, scaled: bool) -> u32 {
+        let s_bit: u32 = if scaled { 1 << 12 } else { 0 };
+        AARCH64_STR_REG_EXT_BITS
+            | (u32::from(size & 3) << 30)
+            | (u32::from(rm & 31) << 16)
+            | (u32::from(option & 7) << 13)
+            | s_bit
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_ldur(size: u8, rt: u8, rn: u8, imm9: i32) -> u32 {
+        let bits = imm9.cast_unsigned() & 0x1FF;
+        AARCH64_LDUR_BITS
+            | (u32::from(size & 3) << 30)
+            | (bits << 12)
+            | (u32::from(rn & 31) << 5)
+            | u32::from(rt & 31)
+    }
+
+    fn enc_stur(size: u8, rt: u8, rn: u8, imm9: i32) -> u32 {
+        let bits = imm9.cast_unsigned() & 0x1FF;
+        AARCH64_STUR_BITS
+            | (u32::from(size & 3) << 30)
+            | (bits << 12)
             | (u32::from(rn & 31) << 5)
             | u32::from(rt & 31)
     }
@@ -1389,6 +1639,316 @@ mod tests {
         assert!(matches!(
             verify_aarch64_blob(&oob, SfiVerifyPolicy::Basic),
             Err(SfiVerifyError::BranchOutOfBounds { index: 0, target: 5, .. })
+        ));
+    }
+
+    #[test]
+    fn uxtw_4gib_accepts_zero_instruction_register_offset_and_ldur_all_widths() {
+        // Minimal 0-extra-mask `ldr`/`str [x26, w0, uxtw]` (64-bit) + `ret`:
+        let minimal = [
+            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // ldr x1, [x26, w0, uxtw]
+            enc_str_reg_ext(3, 1, SLICE_BASE_REG, 2, EXT_OPT_UXTW, false), // str x1, [x26, w2, uxtw]
+            AARCH64_RET,
+        ];
+        assert!(minimal[0] == 0xF860_4B41);
+        assert!(minimal[1] == 0xF822_4B41);
+        let proof = match verify_aarch64_blob(&minimal, SfiVerifyPolicy::Uxtw4GiB) {
+            Ok(p) => p,
+            Err(e) => panic!("valid Uxtw4GiB ldr/str rejected: {}", e.reason()),
+        };
+        assert!(proof.policy() == SfiVerifyPolicy::Uxtw4GiB);
+        assert!(proof.tenant_mem_count() == 2);
+
+        // All four widths (`ldrb`/`strb`, `ldrh`/`strh`, `ldr w`/`str w`, `ldr x`/`str x`) +
+        // non-negative `ldur`/`stur [x26, #imm9]` + fuel-metered loop jumping straight to `ldr uxtw`:
+        let all_widths = [
+            enc_ldr_reg_ext(0, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 0: ldrb w1, [x26, w0, uxtw]
+            enc_str_reg_ext(0, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 1: strb w1, [x26, w0, uxtw]
+            enc_ldr_reg_ext(1, 2, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 2: ldrh w2, [x26, w0, uxtw]
+            enc_str_reg_ext(1, 2, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 3: strh w2, [x26, w0, uxtw]
+            enc_ldr_reg_ext(2, 3, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 4: ldr w3, [x26, w0, uxtw]
+            enc_str_reg_ext(2, 3, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 5: str w3, [x26, w0, uxtw]
+            enc_ldr_reg_ext(3, 4, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 6: ldr x4, [x26, w0, uxtw]
+            enc_str_reg_ext(3, 4, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 7: str x4, [x26, w0, uxtw]
+            enc_ldur(3, 5, SLICE_BASE_REG, 24),                            // 8: ldur x5, [x26, #24]
+            enc_stur(3, 5, SLICE_BASE_REG, 32),                            // 9: stur x5, [x26, #32]
+            enc_subs_imm(FUEL_REG, FUEL_REG, 1),                           // 10: subs x27, x27, #1
+            enc_b_cond(COND_LE, 3),                                        // 11: b.le +3 -> 14 (brk)
+            enc_b_cond(0b0001 /* NE */, -12),                              // 12: b.ne -12 -> 0 (ldr uxtw)
+            AARCH64_RET,                                                   // 13: ret x30
+            enc_brk(0xFE12),                                               // 14: brk #0xfe12
+        ];
+        let full_proof = match verify_aarch64_blob(&all_widths, SfiVerifyPolicy::Uxtw4GiB) {
+            Ok(p) => p,
+            Err(e) => panic!("valid all-width Uxtw4GiB loop rejected: {}", e.reason()),
+        };
+        assert!(full_proof.tenant_mem_count() == 10);
+        assert!(full_proof.fuel_check_count() == 1);
+    }
+
+    #[test]
+    fn uxtw_4gib_rejects_scaled_sxtw_wrong_base_and_cross_policy_escapes() {
+        // 1. Scaled `ldr x1, [x26, w0, uxtw #3]` (`S = 1`) MUST be rejected loudly:
+        let scaled_ldr = [
+            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, true),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&scaled_ldr, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension {
+                index: 0,
+                option: EXT_OPT_UXTW,
+                scaled: true,
+                ..
+            })
+        ));
+
+        // 2. Scaled `str x1, [x26, w0, uxtw #3]` (`S = 1`) MUST be rejected loudly:
+        let scaled_str = [
+            enc_str_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, true),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&scaled_str, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension {
+                index: 0,
+                option: EXT_OPT_UXTW,
+                scaled: true,
+                ..
+            })
+        ));
+
+        // 3. Sign-extending `ldr/str [x26, w0, sxtw]` (`option = 0b110`) MUST be rejected loudly:
+        let sxtw_ldr = [
+            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_SXTW, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&sxtw_ldr, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension {
+                index: 0,
+                option: EXT_OPT_SXTW,
+                scaled: false,
+                ..
+            })
+        ));
+        let sxtw_str = [
+            enc_str_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_SXTW, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&sxtw_str, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension {
+                index: 0,
+                option: EXT_OPT_SXTW,
+                scaled: false,
+                ..
+            })
+        ));
+
+        // 4. Sign-extending `sxtx` (`0b111`) and 64-bit `lsl` (`0b011`) MUST be rejected under `Uxtw4GiB`:
+        let sxtx_ldr = [
+            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_SXTX, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&sxtx_ldr, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension {
+                index: 0,
+                option: EXT_OPT_SXTX,
+                scaled: false,
+                ..
+            })
+        ));
+        let lsl64_ldr = [enc_ldr_reg64(1, SLICE_BASE_REG, 0), AARCH64_RET];
+        assert!(matches!(
+            verify_aarch64_blob(&lsl64_ldr, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension {
+                index: 0,
+                option: EXT_OPT_LSL,
+                scaled: false,
+                ..
+            })
+        ));
+
+        // 5. Wrong base register (`x5` or `sp`) with `uxtw` MUST be rejected as `DisallowedMemoryBase`:
+        let wrong_base = [
+            enc_ldr_reg_ext(3, 1, 5, 0, EXT_OPT_UXTW, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&wrong_base, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::DisallowedMemoryBase { index: 0, .. })
+        ));
+        let sp_base = [
+            enc_str_reg_ext(3, 1, SP_REG, 0, EXT_OPT_UXTW, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&sp_base, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::DisallowedMemoryBase { index: 0, .. })
+        ));
+
+        // 6. Negative `ldur [x26, #-8]` escapes below slice base `x26` and MUST be rejected:
+        let neg_ldur = [enc_ldur(3, 1, SLICE_BASE_REG, -8), AARCH64_RET];
+        assert!(matches!(
+            verify_aarch64_blob(&neg_ldur, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::UnprotectedTenantMemory { index: 0, .. })
+        ));
+
+        // 7. Clobbering pinned `x26` or leaking pinned `x23` as offset MUST be rejected:
+        let clobber_base = [
+            enc_ldr_reg_ext(3, SLICE_BASE_REG, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&clobber_base, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::PinnedAbiRegModified { index: 0, reg: SLICE_BASE_REG, .. })
+        ));
+        let reserved_offset = [
+            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, HOSTCALL_TABLE_REG, EXT_OPT_UXTW, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&reserved_offset, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::UnprotectedTenantMemory {
+                index: 0,
+                offset_reg: HOSTCALL_TABLE_REG,
+                ..
+            })
+        ));
+
+        // 8. Cross-policy isolation: unmasked `uxtw` MUST NOT pass under `Basic` or `AndMaskPht`!
+        let valid_uxtw = [
+            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&valid_uxtw, SfiVerifyPolicy::Basic),
+            Err(SfiVerifyError::InvalidUxtwExtension { index: 0, option: EXT_OPT_UXTW, .. })
+        ));
+        assert!(matches!(
+            verify_aarch64_blob(&valid_uxtw, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::InvalidUxtwExtension { index: 0, option: EXT_OPT_UXTW, .. })
+        ));
+    }
+
+    #[test]
+    fn and_mask_pht_accepts_monocle_mask_and_rejects_unmasked_or_pinned_clobber() {
+        // 1. Valid Monocle ASIA CCS '25 sequence: `and x0, x0, x25; ldr x1, [x26, x0]; ret` (no SLH!).
+        let valid_load = [
+            enc_and_reg(0, 0, SLICE_MASK_REG),
+            enc_ldr_reg64(1, SLICE_BASE_REG, 0),
+            AARCH64_RET,
+        ];
+        let proof = match verify_aarch64_blob(&valid_load, SfiVerifyPolicy::AndMaskPht) {
+            Ok(p) => p,
+            Err(e) => panic!("valid AndMaskPht load rejected: {}", e.reason()),
+        };
+        assert!(proof.policy() == SfiVerifyPolicy::AndMaskPht);
+        assert!(proof.tenant_mem_count() == 1);
+
+        // 2. Store + narrow byte load with commutative `and rm, x25, rn`:
+        let valid_store_and_byte = [
+            enc_and_reg(2, 3, SLICE_MASK_REG),
+            enc_str_reg64(1, SLICE_BASE_REG, 2),
+            enc_and_reg(4, SLICE_MASK_REG, 5),
+            enc_ldr_reg_ext(0, 6, SLICE_BASE_REG, 4, EXT_OPT_LSL, false),
+            AARCH64_RET,
+        ];
+        let proof2 = match verify_aarch64_blob(&valid_store_and_byte, SfiVerifyPolicy::AndMaskPht) {
+            Ok(p) => p,
+            Err(e) => panic!("valid AndMaskPht store+ldrb rejected: {}", e.reason()),
+        };
+        assert!(proof2.tenant_mem_count() == 2);
+
+        // 3. Unmasked `ldr x1, [x26, x0]` MUST be rejected loudly:
+        let unmasked_load = [enc_ldr_reg64(1, SLICE_BASE_REG, 0), AARCH64_RET];
+        assert!(matches!(
+            verify_aarch64_blob(&unmasked_load, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::UnprotectedTenantMemory { index: 0, offset_reg: 0, .. })
+        ));
+        let unmasked_store = [enc_str_reg64(1, SLICE_BASE_REG, 0), AARCH64_RET];
+        assert!(matches!(
+            verify_aarch64_blob(&unmasked_store, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::UnprotectedTenantMemory { index: 0, offset_reg: 0, .. })
+        ));
+
+        // 4. Masking with wrong register (`x2` instead of `x25`) or wrong dest (`x2` before `[x26, x0]`):
+        let wrong_mask_reg = [
+            enc_and_reg(0, 0, 2),
+            enc_ldr_reg64(1, SLICE_BASE_REG, 0),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&wrong_mask_reg, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::UnprotectedTenantMemory { index: 1, offset_reg: 0, .. })
+        ));
+        let wrong_dst_reg = [
+            enc_and_reg(2, 0, SLICE_MASK_REG),
+            enc_ldr_reg64(1, SLICE_BASE_REG, 0),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&wrong_dst_reg, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::UnprotectedTenantMemory { index: 1, offset_reg: 0, .. })
+        ));
+
+        // 5. Scaled `lsl #3` escapes power-of-2 mask `x25` even after `and` and MUST be rejected:
+        let scaled_lsl = [
+            enc_and_reg(0, 0, SLICE_MASK_REG),
+            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_LSL, true),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&scaled_lsl, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::InvalidUxtwExtension {
+                index: 1,
+                option: EXT_OPT_LSL,
+                scaled: true,
+                ..
+            })
+        ));
+
+        // 6. Branch jumping directly onto `ldr` (bypassing `and`) MUST be rejected:
+        let bypass_and = [
+            enc_b(2),
+            enc_and_reg(0, 0, SLICE_MASK_REG),
+            enc_ldr_reg64(1, SLICE_BASE_REG, 0),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&bypass_and, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::BranchIntoGuardInterior { index: 0, target: 2, .. })
+        ));
+
+        // 7. Clobbering ANY pinned register (`x23..x26`, `x30`) or `x27` MUST be rejected:
+        let pinned_regs: [u8; 5] = [
+            HOSTCALL_TABLE_REG,
+            SLICE_LEN_REG,
+            SLICE_MASK_REG,
+            SLICE_BASE_REG,
+            LR_REG,
+        ];
+        for &reg in &pinned_regs {
+            let clobber = [
+                enc_and_reg(0, 0, SLICE_MASK_REG),
+                enc_ldr_reg64(reg, SLICE_BASE_REG, 0),
+                AARCH64_RET,
+            ];
+            assert!(matches!(
+                verify_aarch64_blob(&clobber, SfiVerifyPolicy::AndMaskPht),
+                Err(SfiVerifyError::PinnedAbiRegModified { index: 1, reg: r, .. }) if r == reg
+            ));
+        }
+        let clobber_fuel = [
+            enc_and_reg(0, 0, SLICE_MASK_REG),
+            enc_ldr_reg64(FUEL_REG, SLICE_BASE_REG, 0),
+            AARCH64_RET,
+        ];
+        assert!(matches!(
+            verify_aarch64_blob(&clobber_fuel, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::UncheckedFuelRegWrite { index: 1, .. })
         ));
     }
 }
