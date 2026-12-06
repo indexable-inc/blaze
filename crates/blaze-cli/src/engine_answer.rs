@@ -6742,10 +6742,16 @@ mod reach_shard_tests {
         assert_eq!(small_out.as_slice(), &[20, 40, 60]);
 
         // 2. Multi-worker dynamic stealing preserves exact deterministic 0..N order.
-        let jobs: std::vec::Vec<u32> = (0..128u32).collect();
+        let mut jobs = blaze_own::Vec::with_capacity_in(128, alloc);
+        for i in 0..128u32 {
+            jobs.push(i);
+        }
         let par_out = run_jobs_par(&cx, workers, 4, "test par order", &jobs, alloc, |&x| x.wrapping_mul(31).wrapping_add(7))
             .expect("par order");
-        let expected: std::vec::Vec<u32> = jobs.iter().map(|&x| x.wrapping_mul(31).wrapping_add(7)).collect();
+        let mut expected = blaze_own::Vec::with_capacity_in(128, alloc);
+        for &x in jobs.iter() {
+            expected.push(x.wrapping_mul(31).wrapping_add(7));
+        }
         assert_eq!(par_out.as_slice(), expected.as_slice(), "run_jobs_par must preserve exact 0..N index order");
 
         // 3. Framed dynamic stealing preserves order AND creates at most `worker_count` frames
@@ -6758,7 +6764,7 @@ mod reach_shard_tests {
             (val.wrapping_mul(17).wrapping_add(3), frame_addr)
         })
         .expect("framed reuse");
-        let mut distinct_frames = std::collections::BTreeSet::new();
+        let mut distinct_frames = blaze_own::BTreeSet::new_in(alloc);
         for (i, &(val, addr)) in framed_out.iter().enumerate() {
             let want = (i as u32).wrapping_mul(17).wrapping_add(3);
             assert_eq!(val, want, "run_jobs_par_framed must preserve exact index order at {i}");

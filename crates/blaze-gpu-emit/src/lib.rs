@@ -255,9 +255,12 @@ mod hlir_coop_bridge_tests {
             m.seal_region(&alloc, root, &[src, tile0, bridge_map, tile1], &[t1_out, s1]);
             m.push_func(&alloc, "hlir_gpu_emit_chain", root, true, [32, 1, 1]);
 
-            let ver = verify_module(&m, &alloc).expect("HLIR verifies");
-            let msl = lower_hlir_to_msl41_coop_chain(&m, &ver, 0, None, &alloc)
-                .expect("HLIR lowers via emit_msl41_coop_matmul_chain");
+            let Ok(ver) = verify_module(&m, &alloc) else {
+                panic!("HLIR verifies");
+            };
+            let Ok(msl) = lower_hlir_to_msl41_coop_chain(&m, &ver, 0, None, &alloc) else {
+                panic!("HLIR lowers via emit_msl41_coop_matmul_chain");
+            };
             let s = msl.as_str();
             assert!(s.contains("-std=metal4.1"));
             assert!(s.contains("is_compatible_as_left_input"));

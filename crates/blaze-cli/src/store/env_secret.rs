@@ -358,7 +358,14 @@ mod tests {
             std::fs::set_permissions(&secret_path_a, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         // Truncated secret file is refused on every platform.
-        std::fs::write(&secret_path_a, [0u8; 16]).unwrap();
+        let secret_rel = Path::new(blaze_paths::home::names::ENV_SECRET).expect("env-secret path");
+        home_a
+            .publish_synced(&cx_a, &secret_rel, bstd::fs::Content::bytes(&[0u8; 16]))
+            .expect("write truncated secret");
+        #[cfg(unix)]
+        home_a
+            .set_mode_synced(&cx_a, &secret_rel, MODE_0600)
+            .expect("restore 0600 on truncated secret");
         let err = load_or_create(&cx_a, &home_a, &mut rng_a, &frame).unwrap_err();
         assert!(matches!(err, EnvSecretError::BadLength { got: 16 }), "got {err:?}");
 

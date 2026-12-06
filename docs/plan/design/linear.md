@@ -350,7 +350,7 @@ enforced where the borrow check is, with no `#[expect]` to silence it.
 Where: `crates/blaze-flow-lower/src/linear.rs` (the pass, over the owner's flow lowered again
 with type hooks) and `crates/blaze-ladder/src/front2/borrow_linear.rs` (the facts from head
 records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as `linear` and
-`must_handle` beside the borrow check's). Test: `crates/blaze-ladder/tests/front2_linear.rs`.
+`must_handle` beside the borrow check's). Test: `crates/blaze-ladder/tests/front2_borrowck/front2_linear.rs`.
 
 - **Gate.** A body whose expression and pattern types reach no marked ADT through owned
   positions (fields, variants, tuple and array elements, `Box`) is not lowered again: cost one

@@ -3687,7 +3687,7 @@ mod pipeline_tests {
 
     struct BatchRecordingOrigin<'a> {
         inner: FolderOrigin<'a>,
-        pack_batch_sizes: std::vec::Vec<usize>,
+        pack_batch_sizes: blaze_own::Vec<usize, super::StoreAlloc>,
     }
 
     impl blaze_remote::read::Origin for BatchRecordingOrigin<'_> {
@@ -3743,9 +3743,9 @@ mod pipeline_tests {
         }
     }
 
-    fn assert_lent_empty(
+    fn assert_lent_empty<B>(
         lent: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
-        public: &[(blaze_ids::ContentId, std::vec::Vec<u8>)],
+        public: &[(blaze_ids::ContentId, B)],
         msg: &str,
     ) {
         for (key, _) in public {
@@ -3757,10 +3757,10 @@ mod pipeline_tests {
         }
     }
 
-    fn assert_lent_matches(
+    fn assert_lent_matches<B: AsRef<[u8]>>(
         lent_seq: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
         lent_par: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
-        public: &[(blaze_ids::ContentId, std::vec::Vec<u8>)],
+        public: &[(blaze_ids::ContentId, B)],
     ) {
         for (key, expected) in public {
             let got_seq = match lent_seq.get(&blaze_cas::Key(*key)) {
@@ -3772,7 +3772,7 @@ mod pipeline_tests {
                 Err(e) => panic!("par get: {e:?}"),
             };
             assert_eq!(got_par.bytes, got_seq.bytes);
-            assert_eq!(got_par.bytes, expected.as_slice());
+            assert_eq!(got_par.bytes, expected.as_ref());
             assert_eq!(got_par.tag, got_seq.tag);
         }
     }
@@ -3832,8 +3832,8 @@ mod pipeline_tests {
 
         // Emit 20 distinct BZPK v1 pack indices over the sealed segments (16 in batch 0 + 4 in batch 1).
         let total_packs = PACK_INDEX_IN_FLIGHT + 4;
-        let mut pack_digests = std::vec::Vec::with_capacity(total_packs);
-        let mut pack_objects = std::vec::Vec::with_capacity(total_packs);
+        let mut pack_digests = blaze_own::Vec::with_capacity_in(total_packs, heap.alloc());
+        let mut pack_objects = blaze_own::Vec::with_capacity_in(total_packs, heap.alloc());
         pack_digests.push(pack0);
         let pack0_sealed = plan
             .objects
@@ -3872,7 +3872,7 @@ mod pipeline_tests {
             let (_h_par, lent_par) = developer_home(&io, &cx, "/dev-par", 402);
             let mut recorder = BatchRecordingOrigin {
                 inner: FolderOrigin { cx: &cx, folder: &dir },
-                pack_batch_sizes: std::vec::Vec::new(),
+                pack_batch_sizes: blaze_own::Vec::new_in(heap.alloc()),
             };
             let par_taken = take_packs_expect_ok(
                 Some(&cx),
@@ -3956,27 +3956,27 @@ mod pipeline_tests {
         }
     }
 
-    struct MemOverlapOrigin<'a> {
-        objects: &'a [(std::string::String, std::vec::Vec<u8>)],
+    struct MemOverlapOrigin<'a, S, B> {
+        objects: &'a [(S, B)],
         probe: Option<&'a super::OverlapProbe>,
         clock: &'a bstd::clock::Clock,
-        wave_batch_sizes: std::vec::Vec<usize>,
+        wave_batch_sizes: blaze_own::Vec<usize, super::StoreAlloc>,
         wave_calls: usize,
     }
 
-    impl MemOverlapOrigin<'_> {
+    impl<S: AsRef<str>, B: AsRef<[u8]>> MemOverlapOrigin<'_, S, B> {
         fn lookup(&self, object: &blaze_remote::read::Object) -> Result<&[u8], blaze_remote::read::OriginError> {
             let name = object.name();
             let wanted = name.as_str();
             self.objects
                 .iter()
-                .find(|(n, _)| n == wanted)
-                .map(|(_, b)| b.as_slice())
+                .find(|(n, _)| n.as_ref() == wanted)
+                .map(|(_, b)| b.as_ref())
                 .ok_or(blaze_remote::read::OriginError::Missing)
         }
     }
 
-    impl blaze_remote::read::Origin for MemOverlapOrigin<'_> {
+    impl<S: AsRef<str>, B: AsRef<[u8]>> blaze_remote::read::Origin for MemOverlapOrigin<'_, S, B> {
         fn read(
             &mut self,
             object: &blaze_remote::read::Object,
@@ -4034,32 +4034,35 @@ mod pipeline_tests {
         }
     }
 
-    fn forge_wave1_tamper(
-        objects: &[(std::string::String, std::vec::Vec<u8>)],
+    fn forge_wave1_tamper<S: AsRef<str>, B: AsRef<[u8]>>(
+        objects: &[(S, B)],
         target_val: &[u8],
-    ) -> (std::vec::Vec<(std::string::String, std::vec::Vec<u8>)>, bool) {
+        alloc: super::StoreAlloc,
+    ) -> (blaze_own::Vec<(blaze_own::String<super::StoreAlloc>, blaze_own::Vec<u8, super::StoreAlloc>), super::StoreAlloc>, bool) {
         let (raw_seg_name, raw_seg_bytes) = objects
             .iter()
-            .find(|(n, b)| n.starts_with("seg-") && super::super::published_e2e_tests::contains(b, target_val))
+            .find(|(n, b)| n.as_ref().starts_with("seg-") && super::super::published_e2e_tests::contains(b.as_ref(), target_val))
             .expect("raw segment holding target record");
-        let mut wire_seg_name = std::string::String::from("segz-");
-        wire_seg_name.push_str(raw_seg_name.strip_prefix("seg-").expect("seg- prefix"));
-        let orig_wire = &objects
+        let mut wire_seg_name = blaze_own::String::new_in(alloc);
+        wire_seg_name.push_str("segz-");
+        wire_seg_name.push_str(raw_seg_name.as_ref().strip_prefix("seg-").expect("seg- prefix"));
+        let orig_wire = objects
             .iter()
-            .find(|(n, _)| *n == wire_seg_name)
+            .find(|(n, _)| n.as_ref() == wire_seg_name.as_str())
             .expect("wire segment")
-            .1;
+            .1
+            .as_ref();
 
-        let alloc = blaze_own::testing::heap().alloc();
-        let orig_desc = blaze_cas::plain::check_segment(raw_seg_bytes).expect("check original segment");
+        let orig_desc = blaze_cas::plain::check_segment(raw_seg_bytes.as_ref()).expect("check original segment");
         let entry_off = usize::try_from(orig_desc.index_at).expect("index_at");
-        let entry = blaze_cas::plain::Entry::decode(&raw_seg_bytes[entry_off..entry_off + blaze_cas::plain::ENTRY])
+        let entry = blaze_cas::plain::Entry::decode(&raw_seg_bytes.as_ref()[entry_off..entry_off + blaze_cas::plain::ENTRY])
             .expect("decode entry");
         let p_start = usize::try_from(entry.at).expect("entry at");
         let p_len = usize::try_from(entry.len).expect("entry len");
-        let mut flipped_payload = raw_seg_bytes[p_start..p_start + p_len].to_vec();
+        let mut flipped_payload = blaze_own::Vec::new_in(alloc);
+        flipped_payload.extend_from_slice(&raw_seg_bytes.as_ref()[p_start..p_start + p_len]);
         flipped_payload[0] ^= 0x40;
-        let mut forged_raw = std::vec::Vec::new();
+        let mut forged_raw = Vec::new();
         blaze_cas::plain::seal_segment(
             orig_desc.namespace,
             &[(blaze_keyed::exec::RecordRef { key: entry.key, tag: entry.tag }, flipped_payload.as_slice())],
@@ -4073,18 +4076,25 @@ mod pipeline_tests {
 
         let exact_forged = forged_wire.len() == orig_wire.len();
         let forged_vec = if exact_forged {
-            forged_wire.as_slice().to_vec()
+            forged_wire
         } else {
-            let mut raw_flip = orig_wire.clone();
+            let mut raw_flip = blaze_own::Vec::new_in(alloc);
+            raw_flip.extend_from_slice(orig_wire);
             let last = raw_flip.len().saturating_sub(1);
             raw_flip[last] ^= 0x40;
             raw_flip
         };
-        let mut tampered_objects = objects.to_vec();
-        for (n, b) in &mut tampered_objects {
-            if *n == wire_seg_name {
-                *b = forged_vec.clone();
+        let mut tampered_objects = blaze_own::Vec::with_capacity_in(objects.len(), alloc);
+        for (n, b) in objects {
+            let mut name = blaze_own::String::new_in(alloc);
+            name.push_str(n.as_ref());
+            let mut bytes = blaze_own::Vec::new_in(alloc);
+            if n.as_ref() == wire_seg_name.as_str() {
+                bytes.extend_from_slice(forged_vec.as_slice());
+            } else {
+                bytes.extend_from_slice(b.as_ref());
             }
+            tampered_objects.push((name, bytes));
         }
         (tampered_objects, exact_forged)
     }
@@ -4119,13 +4129,14 @@ mod pipeline_tests {
         let pub_key = Signer::from_seed(&SEED).public();
         let sim_clock = sim_io.need_clock().expect("sim clock");
 
+        let alloc = blaze_own::testing::heap().alloc();
         // 2. Sequential baseline (`cx = None`).
         let (_h_seq, lent_seq) = developer_home(&sim_io, &sim_cx, "/dev-seq", 501);
         let mut seq_origin = MemOverlapOrigin {
             objects: &objects,
             probe: None,
             clock: &sim_clock,
-            wave_batch_sizes: std::vec::Vec::new(),
+            wave_batch_sizes: blaze_own::Vec::new_in(alloc),
             wave_calls: 0,
         };
         let seq_taken = match take_from_observed(
@@ -4153,7 +4164,7 @@ mod pipeline_tests {
         let workers = NonZeroU32::new(4).expect("four workers");
         let target_record_idx = SEGMENT_IN_FLIGHT + 2;
         let (target_key, target_val) = &records.public[target_record_idx];
-        let (tampered_objects, exact_forged) = forge_wave1_tamper(&objects, target_val);
+        let (tampered_objects, exact_forged) = forge_wave1_tamper(&objects, target_val, alloc);
 
         native_io.with_test_workers(workers, |native_cx| {
             let (_h_pipe, lent_pipe) = developer_home(&sim_io, &sim_cx, "/dev-pipe", 502);
@@ -4162,7 +4173,7 @@ mod pipeline_tests {
                 objects: &objects,
                 probe: Some(&probe),
                 clock: &native_clock,
-                wave_batch_sizes: std::vec::Vec::new(),
+                wave_batch_sizes: blaze_own::Vec::new_in(alloc),
                 wave_calls: 0,
             };
             let pipe_taken = match take_from_observed(
@@ -4210,7 +4221,7 @@ mod pipeline_tests {
                 objects: &tampered_objects,
                 probe: None,
                 clock: &native_clock,
-                wave_batch_sizes: std::vec::Vec::new(),
+                wave_batch_sizes: blaze_own::Vec::new_in(alloc),
                 wave_calls: 0,
             };
             let tamp_res = take_from_observed(
@@ -4248,7 +4259,7 @@ mod pipeline_tests {
                     objects: &tampered_objects,
                     probe: None,
                     clock: &native_clock,
-                    wave_batch_sizes: std::vec::Vec::new(),
+                    wave_batch_sizes: blaze_own::Vec::new_in(alloc),
                     wave_calls: 0,
                 };
                 let _ctrl_taken = match take_from_observed(
