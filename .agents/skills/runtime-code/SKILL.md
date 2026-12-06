@@ -39,7 +39,12 @@ that is the design itself and says so (a fetch that asks another source for a ra
 bytes that failed their hash, with the failure counted and shown); a deliberate second run that IS
 the check (running a macro again from a fresh state to learn whether it is deterministic), whose
 negative result is said to the user by name. When in doubt, fail: the person can act on an error;
-they cannot act on a build that was silently slow or silently different.
+they cannot act on a build that was silently slow or silently different. **Mechanically trip-wire
+unavoidable bootstrap stopgaps (zero calcified workarounds):** if a one-release bootstrap stopgap is
+truly unavoidable (across CI/release scripts, compiler/toolchain flags, runtime/protocol pins, or
+migrations), it MUST be mechanically gated on the exact broken version, pin, or condition (`if pin
+!= "<broken>" { fail("delete stopgap") }`) so bumping the pin or landing the fix forces immediate
+loud deletion — never leave an undated or unbounded workaround behind.
 
 ## standard-structures (rule 12)
 
