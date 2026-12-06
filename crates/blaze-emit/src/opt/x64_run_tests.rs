@@ -1186,3 +1186,127 @@ fn x64_runs_i128_overflow_and_bitrev_oracle() {
         assert_eq!(out, x.reverse_bits(), "i128 bitrev mismatch for {x:#x}");
     }
 }
+
+/// Hardware oracle for SSE4.2 `llvm.x86.sse42.crc32.{32.8,32.16,32.32,64.64}`, SSSE3
+/// `llvm.x86.ssse3.pshuf.b.128`, and AVX2 `llvm.x86.avx2.pshuf.b` on real x86-64 silicon.
+#[test]
+fn x64_crc32_and_pshufb_match_hardware_oracle() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+
+    let alloc = test_alloc();
+    let ref_crc32c = |mut crc: u32, mut data: u64, bits: u32| -> u32 {
+        for _ in 0..bits {
+            let bit = (crc ^ (data as u32)) & 1;
+            crc >>= 1;
+            if bit != 0 {
+                crc ^= 0x82F6_3B78;
+            }
+            data >>= 1;
+        }
+        crc
+    };
+
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        for (name, crc_ty, data_ty, bits) in [
+            ("llvm.x86.sse42.crc32.32.8", Ty::I32, Ty::I8, 8u32),
+            ("llvm.x86.sse42.crc32.32.16", Ty::I32, Ty::I16, 16),
+            ("llvm.x86.sse42.crc32.32.32", Ty::I32, Ty::I32, 32),
+            ("llvm.x86.sse42.crc32.64.64", Ty::I64, Ty::I64, 64),
+        ] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p_crc = b.param(Ty::I64);
+            let p_data = b.param(Ty::I64);
+            let v_crc = if crc_ty == Ty::I64 { p_crc } else { b.convert(Op::Trunc, Flags::NONE, crc_ty, p_crc) };
+            let v_data = if data_ty == Ty::I64 { p_data } else { b.convert(Op::Trunc, Flags::NONE, data_ty, p_data) };
+            let isig = b.sig(Conv::C, Variadic::No, &[Param::of(crc_ty), Param::of(data_ty)], &[Param::of(crc_ty)]);
+            let iid = b.intrinsic(name, isig);
+            let res = b.target_intrinsic(iid, &[v_crc, v_data]);
+            let out = if crc_ty == Ty::I64 { res } else { b.convert(Op::Zext, Flags::NONE, Ty::I64, res) };
+            b.ret(&[out]);
+            let f = b.finish_checked().expect("crc32 LIR");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+            let exec = place_x64(&emitted).unwrap();
+            for (crc, data) in [
+                (0u64, 0u64),
+                (0x1234_5678_ffff_ffff, 0x0123_4567_89ab_cdef),
+                (0xabcd_0000_dead_beef, 0xfedc_ba98_7654_3210),
+            ] {
+                let got = call(&exec, [crc, data, 0, 0]);
+                let want = u64::from(ref_crc32c(crc as u32, data, bits));
+                assert_eq!(got, want, "{name}({crc:#x}, {data:#x})");
+            }
+        }
+    }
+
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        let v16 = Ty::vector(Scalar::I8, 16).unwrap();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pm = b.param(Ty::PTR);
+        let pout = b.param(Ty::PTR);
+        let va = b.load(v16, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let vm = b.load(v16, Flags::NONE, pm, 0, MemAttrs::aligned(0));
+        let isig = b.sig(Conv::C, Variadic::No, &[Param::of(v16), Param::of(v16)], &[Param::of(v16)]);
+        let iid = b.intrinsic("llvm.x86.ssse3.pshuf.b.128", isig);
+        let vr = b.target_intrinsic(iid, &[va, vm]);
+        b.store(Flags::NONE, vr, pout, 0, MemAttrs::aligned(0));
+        let zero = b.iconst(Ty::I64, 0);
+        b.ret(&[zero]);
+        let f = b.finish_checked().unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+        let tbl: [u8; 16] = core::array::from_fn(|i| u8::try_from(0xa0 + i).unwrap());
+        let mask: [u8; 16] = [15, 0, 0x80, 7, 0x13, 0xff, 4, 2, 0x81, 14, 1, 0x25, 0x90, 8, 9, 10];
+        let mut out = [0u8; 16];
+        call(&exec, [addr_u64(tbl.as_ptr()), addr_u64(mask.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+        let want: [u8; 16] = core::array::from_fn(|i| if mask[i] & 0x80 != 0 { 0 } else { tbl[usize::from(mask[i] & 0x0f)] });
+        assert_eq!(out, want, "ssse3 pshufb mismatch");
+    }
+
+    if std::arch::is_x86_feature_detected!("avx2") {
+        let v32 = Ty::vector(Scalar::I8, 32).unwrap();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pm = b.param(Ty::PTR);
+        let pout = b.param(Ty::PTR);
+        let va = b.load(v32, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let vm = b.load(v32, Flags::NONE, pm, 0, MemAttrs::aligned(0));
+        let isig = b.sig(Conv::C, Variadic::No, &[Param::of(v32), Param::of(v32)], &[Param::of(v32)]);
+        let iid = b.intrinsic("llvm.x86.avx2.pshuf.b", isig);
+        let vr = b.target_intrinsic(iid, &[va, vm]);
+        b.store(Flags::NONE, vr, pout, 0, MemAttrs::aligned(0));
+        let zero = b.iconst(Ty::I64, 0);
+        b.ret(&[zero]);
+        let f = b.finish_checked().unwrap();
+        let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
+        let exec = place_x64(&emitted).unwrap();
+        let tbl: [u8; 32] = core::array::from_fn(|i| u8::try_from(0x40 + i).unwrap());
+        let mask: [u8; 32] = core::array::from_fn(|i| match i % 5 {
+            0 => 0x80,
+            1 => u8::try_from((15 - (i & 15)) | 0x30).unwrap(),
+            2 => u8::try_from(i & 15).unwrap(),
+            3 => 0xff,
+            _ => u8::try_from((i * 7 + 3) & 15).unwrap(),
+        });
+        let mut out = [0u8; 32];
+        call(&exec, [addr_u64(tbl.as_ptr()), addr_u64(mask.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+        let want: [u8; 32] = core::array::from_fn(|i| {
+            let base = i & !15;
+            if mask[i] & 0x80 != 0 { 0 } else { tbl[base + usize::from(mask[i] & 0x0f)] }
+        });
+        assert_eq!(out, want, "avx2 pshufb mismatch");
+    }
+}
