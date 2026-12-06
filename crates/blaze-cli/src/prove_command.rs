@@ -6051,37 +6051,41 @@ fn resolve_check_verify_scope<'a, 'f>(
         let mut root_pkg_name: Option<&'f str> = None;
         let mut root_has_workspace = false;
         let mut root_has_glob_members = false;
-        if root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes).is_ok()
-            && let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice())
-            && let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
-                let tbl = doc.root();
-                if let Some(name) = tbl
-                    .get("package")
-                    .and_then(|p| p.get("name"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    root_pkg_name = Some(frame.alloc_str(name));
-                }
-                if let Some(ws) = tbl.get("workspace") {
-                    root_has_workspace = true;
-                    if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
-                        for item in members.children() {
-                            if let Some(raw_m) = item.as_str() {
-                                if is_glob_member(raw_m) {
-                                    root_has_glob_members = true;
-                                } else {
-                                    let joined = join_rel(ws_start, raw_m, frame);
-                                    literal_members.push(&*frame.alloc_str(joined.as_str()));
+        match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
+            Ok(_) => {
+                if let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice())
+                    && let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                        let tbl = doc.root();
+                        if let Some(name) = tbl
+                            .get("package")
+                            .and_then(|p| p.get("name"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            root_pkg_name = Some(frame.alloc_str(name));
+                        }
+                        if let Some(ws) = tbl.get("workspace") {
+                            root_has_workspace = true;
+                            if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
+                                for item in members.children() {
+                                    if let Some(raw_m) = item.as_str() {
+                                        if is_glob_member(raw_m) {
+                                            root_has_glob_members = true;
+                                        } else {
+                                            let joined = join_rel(ws_start, raw_m, frame);
+                                            literal_members.push(&*frame.alloc_str(joined.as_str()));
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
+                        Ok::<(), CliError>(())
+                    })
+                {
+                    bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
                 }
-                Ok::<(), CliError>(())
-            })
-        {
-            bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+            }
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
         }
 
         let mut selected_root_pkg = false;
@@ -6179,33 +6183,37 @@ fn resolve_check_verify_scope<'a, 'f>(
     let mut all_literal_no_exclude = false;
     let mut root_literal_members: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
     let mut has_root_pkg = false;
-    if root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes).is_ok()
-        && let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice())
-        && let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
-            let tbl = doc.root();
-            has_root_pkg = tbl.get("package").is_some();
-            if let Some(ws) = tbl.get("workspace") {
-                is_workspace = true;
-                let has_exclude = ws.get("exclude").is_some();
-                let mut any_glob = false;
-                if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
-                    for item in members.children() {
-                        if let Some(raw_m) = item.as_str() {
-                            if is_glob_member(raw_m) {
-                                any_glob = true;
-                            } else {
-                                let joined = join_rel(ws_start, raw_m, frame);
-                                root_literal_members.push(&*frame.alloc_str(joined.as_str()));
+    match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
+        Ok(_) => {
+            if let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice())
+                && let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                    let tbl = doc.root();
+                    has_root_pkg = tbl.get("package").is_some();
+                    if let Some(ws) = tbl.get("workspace") {
+                        is_workspace = true;
+                        let has_exclude = ws.get("exclude").is_some();
+                        let mut any_glob = false;
+                        if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
+                            for item in members.children() {
+                                if let Some(raw_m) = item.as_str() {
+                                    if is_glob_member(raw_m) {
+                                        any_glob = true;
+                                    } else {
+                                        let joined = join_rel(ws_start, raw_m, frame);
+                                        root_literal_members.push(&*frame.alloc_str(joined.as_str()));
+                                    }
+                                }
                             }
                         }
+                        all_literal_no_exclude = !any_glob && !has_exclude && !root_literal_members.is_empty();
                     }
-                }
-                all_literal_no_exclude = !any_glob && !has_exclude && !root_literal_members.is_empty();
+                    Ok::<(), CliError>(())
+                })
+            {
+                bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
             }
-            Ok::<(), CliError>(())
-        })
-    {
-        bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+        }
+        Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
     }
 
     if is_workspace {

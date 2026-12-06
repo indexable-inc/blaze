@@ -539,6 +539,8 @@ const TO_EYE: V3 = (() => {
 	const f = cameraAxes(Math.PI / 4, Math.PI / 6).fwd;
 	return [-f[0], -f[1], -f[2]];
 })();
+/** A rehearsal's time a part over its act's own: to get up, walk or turn to it and blend in (some 0.3 s on average, 2026-12-06). */
+const REHEARSE_EACH = 1;
 /** An acting hand at the height of its act shows at least this much of itself past the robot's head and barrel, on average over the act's middle. */
 const SHOWN = 0.6;
 
@@ -587,7 +589,10 @@ function selfSweep(): { fails: string[]; stats: Record<string, string> } {
 	let prev = '';
 	let was = '';
 	let played = 0;
-	const limit = Math.round(3600 / DT);
+	// (Its time: the acts' own, and `REHEARSE_EACH` a part to get up, walk or turn to it and blend in: the circuit grows
+	// as the square of the acts, so a fixed hour ran out as they were added, with nothing stuck.)
+	const budget = parts.reduce((n, p) => n + p.dur, 0) + REHEARSE_EACH * parts.length;
+	const limit = Math.round(budget / DT);
 	for (let k = 0; k < limit && sim.rehearsing; k++) {
 		sim.step(input);
 		const r = sim.robot;
@@ -628,7 +633,7 @@ function selfSweep(): { fails: string[]; stats: Record<string, string> } {
 		}
 	}
 	const fails: string[] = [];
-	if (sim.rehearsing) fails.push(`the rehearsal of ${parts.length} acts did not finish in an hour (it was at "${sim.robot.act}")`);
+	if (sim.rehearsing) fails.push(`the rehearsal of ${parts.length} acts did not finish in its ${budget.toFixed(0)} s (${REHEARSE_EACH} s a part over the acts' own; it was at "${sim.robot.act}")`);
 	const missed = circuit.slice(1).map((v, i) => `${names[circuit[i]]}>${names[v]}`).filter((p) => !seenPairs.has(p));
 	if (missed.length) fails.push(`${missed.length} of ${circuit.length - 1} act-after-act blends were not played (the first: ${missed[0]})`);
 	for (const [k, v] of [...pierce].sort((a, b) => b[1].depth - a[1].depth)) fails.push(`${k}: ${(v.depth * 1000).toFixed(0)} mm, ${v.n} step(s), the deepest ${v.at}`);

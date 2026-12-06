@@ -220,6 +220,21 @@ export class Give {
 	pts: V3[] | null = null;
 	/** Set to hear how each step was solved (scripts/hero-nav-check.ts `--trace`). */
 	log: ((line: string) => void) | null = null;
+	/** The last step's rig, the angles its pose asked for, and whether it gave way (else it was drawn as posed). */
+	private lastAt: ((a: number[]) => V3[]) | null = null;
+	private lastPosed: number[] = [];
+	private gave = false;
+	/**
+	 * Where the pose alone would have put its points in the last step (null: not asked yet). Against `drawnPts`, what
+	 * the giving way did to the pose, which scripts/hero-collide-check.ts holds to no pop and no shake of its own.
+	 */
+	posedPts(): V3[] | null {
+		return this.lastAt ? this.lastAt(this.lastPosed.slice()) : null;
+	}
+	/** Where its points were drawn in the last step: where it put them, or as posed. */
+	drawnPts(): V3[] | null {
+		return this.gave ? this.pts : this.posedPts();
+	}
 	/** `stiff`: how unwilling each angle is to change (the damping on it). `reach`: the furthest any point may go in a step, metres. */
 	constructor(
 		private readonly stiff: readonly number[],
@@ -257,6 +272,9 @@ export class Give {
 	 * Returns the angles, or null for the pose's own.
 	 */
 	fit(posed: readonly number[], lo: readonly number[], hi: readonly number[], at: (a: number[]) => V3[], out: (p: V3, j: number, slack: number) => V3 | null, crowd: boolean, shift = 0, alts: readonly (readonly number[])[] = []): number[] | null {
+		this.lastAt = at;
+		this.lastPosed = posed.slice();
+		this.gave = false;
 		if (!crowd && !this.ang) return null;
 		const n = posed.length;
 		const low = lo.map((v, i) => Math.min(v, posed[i]));
@@ -473,6 +491,7 @@ export class Give {
 		}
 		this.ang = th;
 		this.pts = pts;
+		this.gave = true;
 		return th;
 	}
 }

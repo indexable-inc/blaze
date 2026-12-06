@@ -1,0 +1,211 @@
+{
+	"about": "What red foxes' growls and alarm barks measure, for the hero fox's (client/lib/hero/sound.ts growlOf, barkOf; scripts/fox-voice-check.ts holds them to `range`). The barks: three recordings of red foxes barking, each stated CC0 or a U.S. National Park Service work (public domain), measured by scripts/fox-voice-measure.ts on their previews (mp3) decoded at 48 kHz mono (`measured`, rewritten by --fetch), and the literature. No CC0 recording of a red fox growling was found, so the growl's range is the literature's alone (mean +- 2 SD of each, joined). The fox's voice is made by sound.ts's throat model like the rest of it, to these numbers: a recorded bark would be the one sound of it from another place and microphone, under a different night's air.",
+	"sources": [
+		{
+			"id": "173208",
+			"url": "https://freesound.org/people/Setzilla/sounds/173208/",
+			"author": "Setzilla",
+			"title": "foxBark2.wav",
+			"licence": "CC0 1.0 (http://creativecommons.org/publicdomain/zero/1.0/), as stated on its Freesound page",
+			"preview": "https://cdn.freesound.org/previews/173/173208_3230528-hq.mp3",
+			"sha256": "7776d9ef68eed3173cda5dfb395975fe6b7b33ab7b3c64f904248f640cfe665c",
+			"calls": "barks",
+			"measured": [
+				{
+					"t": 0.49,
+					"dur": 0.075,
+					"f0": 1066.6666666666667,
+					"peakHz": 1066.40625,
+					"lowShare": 0.0880829574505847,
+					"pulse": null,
+					"levelDb": -34.07426199570343
+				},
+				{
+					"t": 0.635,
+					"dur": 0.2,
+					"f0": 1142.857142857143,
+					"peakHz": 1171.875,
+					"lowShare": 0.026786934393424163,
+					"pulse": null,
+					"levelDb": -26.101564577987727
+				},
+				{
+					"t": 0.905,
+					"dur": 0.19,
+					"f0": 1170.7317073170732,
+					"peakHz": 1160.15625,
+					"lowShare": 0.0126787588240948,
+					"pulse": 40,
+					"levelDb": -25.509977436322465
+				},
+				{
+					"t": 1.19,
+					"dur": 0.165,
+					"f0": 1142.857142857143,
+					"peakHz": 1136.71875,
+					"lowShare": 0.023104746418875655,
+					"pulse": 47.61904761904762,
+					"levelDb": -29.262756322147624
+				}
+			]
+		},
+		{
+			"id": "397655",
+			"url": "https://freesound.org/people/gadzooks/sounds/397655/",
+			"author": "gadzooks",
+			"title": "Fox Barking",
+			"licence": "CC0 1.0 (http://creativecommons.org/publicdomain/zero/1.0/), as stated on its Freesound page",
+			"preview": "https://cdn.freesound.org/previews/397/397655_44431-hq.mp3",
+			"sha256": "0369b103ca84aca6605052b9825db53c33e3e8ad35806f39039be53089d08657",
+			"calls": "barks",
+			"measured": [
+				{
+					"t": 5.72,
+					"dur": 0.57,
+					"f0": 1043.4782608695652,
+					"peakHz": 1031.25,
+					"lowShare": 0.0046686186525903796,
+					"pulse": 29.41176470588235,
+					"levelDb": -14.328499458165496
+				},
+				{
+					"t": 8.55,
+					"dur": 0.555,
+					"f0": 1000,
+					"peakHz": 1031.25,
+					"lowShare": 0.006727616920814993,
+					"pulse": 28.571428571428573,
+					"levelDb": -14.755560775082806
+				},
+				{
+					"t": 10.86,
+					"dur": 0.53,
+					"f0": 1021.2765957446809,
+					"peakHz": 1031.25,
+					"lowShare": 0.0048878740787269975,
+					"pulse": 19.23076923076923,
+					"levelDb": -14.343694039965877
+				},
+				{
+					"t": 15.58,
+					"dur": 0.47,
+					"f0": 1000,
+					"peakHz": 1042.96875,
+					"lowShare": 0.002735845668623793,
+					"pulse": 29.41176470588235,
+					"levelDb": -11.932038061067697
+				},
+				{
+					"t": 19.065,
+					"dur": 0.455,
+					"f0": 1043.4782608695652,
+					"peakHz": 1066.40625,
+					"lowShare": 0.0029494909158576327,
+					"pulse": 29.41176470588235,
+					"levelDb": -10.96629102894063
+				}
+			]
+		},
+		{
+			"id": "nps-yell-redfox",
+			"url": "https://www.nps.gov/yell/learn/photosmultimedia/sounds-redfox.htm",
+			"author": "U.S. National Park Service, Yellowstone",
+			"title": "Red Fox",
+			"licence": "Public domain (a work of the U.S. National Park Service)",
+			"preview": "https://www.nps.gov/nps-audiovideo/legacy/mp3/imr/avElement/yell-YELLMJ23200837redfox.mp3",
+			"sha256": "b53f9ec913fdc7102b843801d5fe9df089425ce91bfd5dc255bd1bcb0973d1ac",
+			"calls": "barks",
+			"measured": [
+				{
+					"t": 0.685,
+					"dur": 0.4,
+					"f0": 1090.909090909091,
+					"peakHz": 1089.84375,
+					"lowShare": 0.0000074640571391628665,
+					"pulse": 37.03703703703704,
+					"levelDb": -14.488375285783457
+				},
+				{
+					"t": 2.41,
+					"dur": 0.22,
+					"f0": 1090.909090909091,
+					"peakHz": 1054.6875,
+					"lowShare": 0.000018467828452881974,
+					"pulse": 50,
+					"levelDb": -21.858020944199268
+				},
+				{
+					"t": 4.27,
+					"dur": 0.25,
+					"f0": 1021.2765957446809,
+					"peakHz": 1125,
+					"lowShare": 0.000013411479808612476,
+					"pulse": 47.61904761904762,
+					"levelDb": -18.34101809135354
+				},
+				{
+					"t": 7.66,
+					"dur": 0.33,
+					"f0": 1090.909090909091,
+					"peakHz": 1113.28125,
+					"lowShare": 0.000005760188093766944,
+					"pulse": 40,
+					"levelDb": -16.56921888624847
+				}
+			]
+		}
+	],
+	"literature": [
+		{
+			"cite": "Newton-Fisher, Harris, White & Jones 1993, Structure and function of red fox Vulpes vulpes vocalisations, Bioacoustics 5: 1-31, Table 1",
+			"what": "growl 1.167 +- 0.213 s, lowest band 0.120 +- 0.013 kHz, second 0.274 +- 0.018, loudest 0.191 +- 0.090, its energy under 375 Hz; bark 0.827 +- 0.357 s (a run), lowest band 0.948 +- 0.133 kHz, loudest 1.019 +- 0.150"
+		},
+		{
+			"cite": "Gogoleva, Volodin, Volodina & Trut 2008, To scream or not to scream: vocal behaviour of tame and aggressive silver foxes, J Zool 275: 99-106 (red fox, farm-bred)",
+			"what": "growl 668 +- 428 ms, f0 0.20 falling to 0.18 kHz, loudest 0.19 +- 0.06 kHz, pulsed 22..35 a second (27 +- 3), under 0.4 kHz; bark 106 +- 16 ms, loudest 1.31 +- 0.40 kHz"
+		}
+	],
+	"range": {
+		"growl": {
+			"dur": [
+				0.3,
+				1.6
+			],
+			"f0": [
+				94,
+				260
+			],
+			"peakHz": [
+				70,
+				400
+			],
+			"lowShare": [
+				0.5,
+				1
+			],
+			"pulse": [
+				20,
+				38
+			]
+		},
+		"bark": {
+			"dur": [
+				0.07,
+				0.6
+			],
+			"f0": [
+				680,
+				1250
+			],
+			"peakHz": [
+				700,
+				1700
+			],
+			"lowShare": [
+				0,
+				0.15
+			],
+			"pulse": null
+		}
+	}
+}
