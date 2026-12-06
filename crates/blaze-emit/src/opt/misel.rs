@@ -78,10 +78,10 @@ const MOST_SLOT_ALIGN: u8 = 12;
 const PROBE_STEP: u32 = 4096;
 
 /// Maximum byte length for inline NEON `Memcpy` / `Memset`.
-const INLINE_BULK_MAX: u64 = 256;
+pub(super) const INLINE_BULK_MAX: u64 = 256;
 
 /// Maximum byte length for overlap-safe inline `Memmove` (up to 8× Q128 loads before stores).
-const INLINE_MEMMOVE_MAX: u64 = 128;
+pub(super) const INLINE_MEMMOVE_MAX: u64 = 128;
 
 /// Runtime symbol bound by `blaze-launch-rt` to the protected OSR poll page.
 const OSR_POLL_SYMBOL: &str = "blaze_poll_page";
@@ -5161,6 +5161,29 @@ fn emit_scalar_rotate_var_sink<'a, S: MInstSink<'a>>(
     }
 }
 
+/// Shared constant scalar rotate (`rotr_k` in `1..bits`).
+pub(super) fn emit_scalar_rotate_const_raw(
+    mfunc: &mut MFunc<'_>,
+    dst: VReg,
+    ar: MReg,
+    rotr_k: u32,
+    bits: u32,
+) {
+    let Ok(()) = emit_scalar_rotate_const_sink(&mut MFuncRefSink::new(mfunc), dst, ar, rotr_k, bits);
+}
+
+/// Shared variable scalar rotate (`Rotl`/`Rotr`).
+pub(super) fn emit_scalar_rotate_var_raw(
+    mfunc: &mut MFunc<'_>,
+    dst: VReg,
+    op: Op,
+    ar: MReg,
+    br: MReg,
+    bits: u32,
+) {
+    let Ok(()) = emit_scalar_rotate_var_sink(&mut MFuncRefSink::new(mfunc), dst, op, ar, br, bits);
+}
+
 /// Shared scalar integer `Clz`/`Ctz`/`Popcnt`/`Bswap`/`Bitrev` over any [`MInstSink`].
 fn emit_scalar_bitop_sink<'a, S: MInstSink<'a>>(
     sink: &mut S,
@@ -5587,6 +5610,33 @@ fn emit_scalar_sat_arith_sink<'a, S: MInstSink<'a>>(
     }
 }
 
+/// Shared scalar saturating arithmetic (`UsubSat`/`UaddSat`/`SaddSat`/`SsubSat`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 saturating-ALU emitter shared by misel::Selector and DirectFastIselSink"
+)]
+pub(super) fn emit_scalar_sat_arith_raw(
+    mfunc: &mut MFunc<'_>,
+    next_vflag: &mut u32,
+    dst: VReg,
+    op: Op,
+    ar: MReg,
+    br: MReg,
+    b_const: Option<u64>,
+    bits: u32,
+) {
+    let Ok(()) = emit_scalar_sat_arith_sink(
+        &mut MFuncRefSink::new(mfunc),
+        next_vflag,
+        dst,
+        op,
+        ar,
+        br,
+        b_const,
+        bits,
+    );
+}
+
 /// Shared scalar integer `Udiv`/`Sdiv`/`Urem`/`Srem` with optional div-zero and `MIN / -1` traps
 /// over any [`MInstSink`].
 #[expect(
@@ -5966,6 +6016,1004 @@ pub(super) fn emit_const_memcpy_inline_raw(mfunc: &mut MFunc<'_>, dst: MReg, src
             rem -= bytes;
         }
     }
+}
+
+/// Shared overlap-safe inline constant-length `Memmove` (`len <= INLINE_MEMMOVE_MAX`):
+/// loads all Q128/X64/W32/H16/B8 pieces into fresh SSA VRegs before storing any.
+pub(super) fn emit_const_memmove_inline_raw(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, len: u64) {
+    const MAX_MEMMOVE_PIECES: usize = 11;
+    let mut pieces: [(i32, MemSize, VReg); MAX_MEMMOVE_PIECES] =
+        [(0, MemSize::B8, VReg(0)); MAX_MEMMOVE_PIECES];
+    let mut n_pieces = 0usize;
+    let mut off: i32 = 0;
+    let mut rem = len;
+    while rem >= 16 && n_pieces < MAX_MEMMOVE_PIECES {
+        let tmp = mfunc.alloc_vreg(VRegClass::Vec128);
+        mfunc.push_inst(
+            MOp::Ldr {
+                dst: MReg::V(tmp),
+                addr: AddrMode::BaseOff { base: src, off },
+                size: MemSize::Q128,
+                signed: false,
+            },
+            MInstFlags::MEM_READ,
+        );
+        set(&mut pieces, n_pieces, (off, MemSize::Q128, tmp));
+        n_pieces += 1;
+        off += 16;
+        rem -= 16;
+    }
+    for (bytes, sz, cls) in [
+        (8u64, MemSize::X64, VRegClass::Gpr64),
+        (4, MemSize::W32, VRegClass::Gpr32),
+        (2, MemSize::H16, VRegClass::Gpr32),
+        (1, MemSize::B8, VRegClass::Gpr32),
+    ] {
+        if rem >= bytes && n_pieces < MAX_MEMMOVE_PIECES {
+            let tmp = mfunc.alloc_vreg(cls);
+            mfunc.push_inst(
+                MOp::Ldr {
+                    dst: MReg::V(tmp),
+                    addr: AddrMode::BaseOff { base: src, off },
+                    size: sz,
+                    signed: false,
+                },
+                MInstFlags::MEM_READ,
+            );
+            set(&mut pieces, n_pieces, (off, sz, tmp));
+            n_pieces += 1;
+            off += i32::try_from(bytes).unwrap_or(0);
+            rem -= bytes;
+        }
+    }
+    for &(poff, sz, tmp) in pieces.iter().take(n_pieces) {
+        mfunc.push_inst(
+            MOp::Str { src: MReg::V(tmp), addr: AddrMode::BaseOff { base: dst, off: poff }, size: sz },
+            MInstFlags::MEM_WRITE,
+        );
+    }
+}
+
+/// Shared inline constant-length `Memset` (`len <= INLINE_BULK_MAX`) using NEON Q128 + GPR stores.
+pub(super) fn emit_const_memset_inline_raw(
+    mfunc: &mut MFunc<'_>,
+    dst: MReg,
+    byte_reg: MReg,
+    byte_const: Option<u64>,
+    len: u64,
+) {
+    let is_zero = byte_const == Some(0);
+    let mut off: i32 = 0;
+    let mut rem = len;
+
+    let mut v_fill: Option<VReg> = None;
+    if rem >= 16 {
+        let vf = mfunc.alloc_vreg(VRegClass::Vec128);
+        if is_zero {
+            mfunc.push_inst(
+                MOp::VecAlu {
+                    op: VecAluOp::Zero,
+                    dst: MReg::V(vf),
+                    rn: MReg::vec(0),
+                    rm: None,
+                    elem_size: 0,
+                },
+                MInstFlags::REMATERIALIZABLE,
+            );
+        } else {
+            let dup_src = if let Some(c) = byte_const {
+                MReg::V(emit_materialize_int_const(mfunc, c & 0xff, false))
+            } else {
+                byte_reg
+            };
+            mfunc.push_inst(
+                MOp::VecAlu {
+                    op: VecAluOp::DupGen,
+                    dst: MReg::V(vf),
+                    rn: dup_src,
+                    rm: None,
+                    elem_size: 0,
+                },
+                MInstFlags::NONE,
+            );
+        }
+        v_fill = Some(vf);
+        while rem >= 16 {
+            mfunc.push_inst(
+                MOp::Str {
+                    src: MReg::V(vf),
+                    addr: AddrMode::BaseOff { base: dst, off },
+                    size: MemSize::Q128,
+                },
+                MInstFlags::MEM_WRITE,
+            );
+            off += 16;
+            rem -= 16;
+        }
+    }
+
+    if rem > 0 {
+        let g_fill: MReg = if is_zero {
+            MReg::XZR
+        } else if rem == 1 {
+            if let Some(c) = byte_const {
+                MReg::V(emit_materialize_int_const(mfunc, c & 0xff, false))
+            } else {
+                byte_reg
+            }
+        } else if let Some(vf) = v_fill {
+            let g = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(
+                MOp::VecAlu {
+                    op: VecAluOp::UmovLane { lane: 0 },
+                    dst: MReg::V(g),
+                    rn: MReg::V(vf),
+                    rm: None,
+                    elem_size: 3,
+                },
+                MInstFlags::NONE,
+            );
+            MReg::V(g)
+        } else if let Some(b_c) = byte_const {
+            let rep = (b_c & 0xff).wrapping_mul(0x0101_0101_0101_0101);
+            MReg::V(emit_materialize_int_const(mfunc, rep, true))
+        } else {
+            let ones = emit_materialize_int_const(mfunc, 0x0101_0101_0101_0101, true);
+            let g = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(
+                MOp::Mul { dst: MReg::V(g), rn: byte_reg, rm: MReg::V(ones), wide: true },
+                MInstFlags::NONE,
+            );
+            MReg::V(g)
+        };
+
+        for (bytes, sz) in [
+            (8u64, MemSize::X64),
+            (4, MemSize::W32),
+            (2, MemSize::H16),
+            (1, MemSize::B8),
+        ] {
+            if rem >= bytes {
+                mfunc.push_inst(
+                    MOp::Str { src: g_fill, addr: AddrMode::BaseOff { base: dst, off }, size: sz },
+                    MInstFlags::MEM_WRITE,
+                );
+                off += i32::try_from(bytes).unwrap_or(0);
+                rem -= bytes;
+            }
+        }
+    }
+}
+
+/// Shared scalar `{T, i1}` overflow arithmetic (`UaddOverflow`..`SmulOverflow`) across `I1..=I64`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 overflow emitter shared by misel::Selector and DirectFastIselSink"
+)]
+pub(super) fn emit_scalar_overflow_raw(
+    mfunc: &mut MFunc<'_>,
+    next_vflag: &mut u32,
+    val_v: VReg,
+    flag_v: VReg,
+    op: Op,
+    ar: MReg,
+    br: MReg,
+    b_imm12: Option<(u16, bool)>,
+    w: u32,
+) {
+    let wide = w == 64;
+    let push_fv = |mf: &mut MFunc<'_>, nv: &mut u32, mop: MOp| -> u32 {
+        let vf = *nv;
+        *nv = nv.saturating_add(1);
+        let mi = mf.push_inst(mop, MInstFlags::NONE);
+        mf.set_vflag_def(mi, vf);
+        vf
+    };
+    match (op, w) {
+        (Op::UaddOverflow, 32 | 64) => {
+            let vf = if let Some((imm12, shift12)) = b_imm12 {
+                push_fv(
+                    mfunc,
+                    next_vflag,
+                    MOp::AddImm { dst: MReg::V(val_v), rn: ar, imm12, shift12, wide, sets_flags: true },
+                )
+            } else {
+                push_fv(
+                    mfunc,
+                    next_vflag,
+                    MOp::AddReg { dst: MReg::V(val_v), rn: ar, rm: br, shift: None, wide, sets_flags: true },
+                )
+            };
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Hs);
+        }
+        (Op::UaddOverflow, _) => {
+            let raw = mfunc.alloc_vreg(VRegClass::Gpr32);
+            mfunc.push_inst(
+                MOp::AddReg { dst: MReg::V(raw), rn: ar, rm: br, shift: None, wide: false, sets_flags: false },
+                MInstFlags::NONE,
+            );
+            emit_narrow_mask_raw(mfunc, MReg::V(val_v), MReg::V(raw), w);
+            let immr = u8_of(w).unwrap_or(8);
+            mfunc.push_inst(
+                MOp::Ubfm { dst: MReg::V(flag_v), rn: MReg::V(raw), immr, imms: 31, wide: false },
+                MInstFlags::NONE,
+            );
+        }
+        (Op::UsubOverflow, _) => {
+            let raw = if w < 32 { mfunc.alloc_vreg(VRegClass::Gpr32) } else { val_v };
+            let vf = if let Some((imm12, shift12)) = b_imm12 {
+                push_fv(
+                    mfunc,
+                    next_vflag,
+                    MOp::SubImm { dst: MReg::V(raw), rn: ar, imm12, shift12, wide, sets_flags: true },
+                )
+            } else {
+                push_fv(
+                    mfunc,
+                    next_vflag,
+                    MOp::SubReg { dst: MReg::V(raw), rn: ar, rm: br, shift: None, wide, sets_flags: true },
+                )
+            };
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Lo);
+            if w < 32 {
+                emit_narrow_mask_raw(mfunc, MReg::V(val_v), MReg::V(raw), w);
+            }
+        }
+        (Op::SaddOverflow | Op::SsubOverflow, 32 | 64) => {
+            let arith_op = if op == Op::SaddOverflow {
+                MOp::AddReg { dst: MReg::V(val_v), rn: ar, rm: br, shift: None, wide, sets_flags: true }
+            } else {
+                MOp::SubReg { dst: MReg::V(val_v), rn: ar, rm: br, shift: None, wide, sets_flags: true }
+            };
+            let vf = push_fv(mfunc, next_vflag, arith_op);
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Vs);
+        }
+        (Op::SaddOverflow | Op::SsubOverflow, _) => {
+            let a_s = emit_sign_extend_raw(mfunc, ar, w, false);
+            let b_s = emit_sign_extend_raw(mfunc, br, w, false);
+            let raw = mfunc.alloc_vreg(VRegClass::Gpr32);
+            let arith_op = if op == Op::SaddOverflow {
+                MOp::AddReg { dst: MReg::V(raw), rn: a_s, rm: b_s, shift: None, wide: false, sets_flags: false }
+            } else {
+                MOp::SubReg { dst: MReg::V(raw), rn: a_s, rm: b_s, shift: None, wide: false, sets_flags: false }
+            };
+            mfunc.push_inst(arith_op, MInstFlags::NONE);
+            let sext_raw = emit_sign_extend_raw(mfunc, MReg::V(raw), w, false);
+            let vf = push_fv(
+                mfunc,
+                next_vflag,
+                MOp::CmpReg { rn: MReg::V(raw), rm: sext_raw, shift: None, wide: false },
+            );
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Ne);
+            emit_narrow_mask_raw(mfunc, MReg::V(val_v), MReg::V(raw), w);
+        }
+        (Op::UmulOverflow, 64) => {
+            let hi = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(MOp::Mul { dst: MReg::V(val_v), rn: ar, rm: br, wide: true }, MInstFlags::NONE);
+            mfunc.push_inst(MOp::Umulh { dst: MReg::V(hi), rn: ar, rm: br }, MInstFlags::NONE);
+            let vf = push_fv(
+                mfunc,
+                next_vflag,
+                MOp::CmpImm { rn: MReg::V(hi), imm12: 0, shift12: false, wide: true },
+            );
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Ne);
+        }
+        (Op::UmulOverflow, 32) => {
+            let prod = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(MOp::Mul { dst: MReg::V(prod), rn: ar, rm: br, wide: true }, MInstFlags::NONE);
+            mfunc.push_inst(MOp::Mov { dst: MReg::V(val_v), src: MReg::V(prod), wide: false }, MInstFlags::NONE);
+            let hi = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(
+                MOp::Ubfm { dst: MReg::V(hi), rn: MReg::V(prod), immr: 32, imms: 63, wide: true },
+                MInstFlags::NONE,
+            );
+            let vf = push_fv(
+                mfunc,
+                next_vflag,
+                MOp::CmpImm { rn: MReg::V(hi), imm12: 0, shift12: false, wide: true },
+            );
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Ne);
+        }
+        (Op::UmulOverflow, _) => {
+            let raw = mfunc.alloc_vreg(VRegClass::Gpr32);
+            mfunc.push_inst(MOp::Mul { dst: MReg::V(raw), rn: ar, rm: br, wide: false }, MInstFlags::NONE);
+            emit_narrow_mask_raw(mfunc, MReg::V(val_v), MReg::V(raw), w);
+            let vf = push_fv(
+                mfunc,
+                next_vflag,
+                MOp::CmpReg { rn: MReg::V(raw), rm: MReg::V(val_v), shift: None, wide: false },
+            );
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Ne);
+        }
+        (Op::SmulOverflow, 64) => {
+            let hi = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(MOp::Mul { dst: MReg::V(val_v), rn: ar, rm: br, wide: true }, MInstFlags::NONE);
+            mfunc.push_inst(MOp::Smulh { dst: MReg::V(hi), rn: ar, rm: br }, MInstFlags::NONE);
+            let sign = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(
+                MOp::Sbfm { dst: MReg::V(sign), rn: MReg::V(val_v), immr: 63, imms: 63, wide: true },
+                MInstFlags::NONE,
+            );
+            let vf = push_fv(
+                mfunc,
+                next_vflag,
+                MOp::CmpReg { rn: MReg::V(hi), rm: MReg::V(sign), shift: None, wide: true },
+            );
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Ne);
+        }
+        (Op::SmulOverflow, 32) => {
+            let a_s = emit_sign_extend_raw(mfunc, ar, 32, true);
+            let b_s = emit_sign_extend_raw(mfunc, br, 32, true);
+            let prod = mfunc.alloc_vreg(VRegClass::Gpr64);
+            mfunc.push_inst(MOp::Mul { dst: MReg::V(prod), rn: a_s, rm: b_s, wide: true }, MInstFlags::NONE);
+            let sext_prod = emit_sign_extend_raw(mfunc, MReg::V(prod), 32, true);
+            let vf = push_fv(
+                mfunc,
+                next_vflag,
+                MOp::CmpReg { rn: MReg::V(prod), rm: sext_prod, shift: None, wide: true },
+            );
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Ne);
+            mfunc.push_inst(MOp::Mov { dst: MReg::V(val_v), src: MReg::V(prod), wide: false }, MInstFlags::NONE);
+        }
+        _ => {
+            let a_s = emit_sign_extend_raw(mfunc, ar, w, false);
+            let b_s = emit_sign_extend_raw(mfunc, br, w, false);
+            let raw = mfunc.alloc_vreg(VRegClass::Gpr32);
+            mfunc.push_inst(MOp::Mul { dst: MReg::V(raw), rn: a_s, rm: b_s, wide: false }, MInstFlags::NONE);
+            let sext_raw = emit_sign_extend_raw(mfunc, MReg::V(raw), w, false);
+            let vf = push_fv(
+                mfunc,
+                next_vflag,
+                MOp::CmpReg { rn: MReg::V(raw), rm: sext_raw, shift: None, wide: false },
+            );
+            emit_cset_raw(mfunc, flag_v, vf, MCond::Ne);
+            emit_narrow_mask_raw(mfunc, MReg::V(val_v), MReg::V(raw), w);
+        }
+    }
+}
+
+/// Shared `Op::AtomicLoad` lowering (Relaxed -> volatile `ldr`; Acquire/SeqCst -> `ldar`).
+pub(super) fn emit_atomic_load_raw(
+    mfunc: &mut MFunc<'_>,
+    dst: VReg,
+    ptr_r: MReg,
+    size: MemSize,
+    flags: Flags,
+) {
+    let mi = match flags.ordering() {
+        Some(Ordering::Relaxed) | None => mfunc.push_inst(
+            MOp::Ldr {
+                dst: MReg::V(dst),
+                addr: AddrMode::BaseOff { base: ptr_r, off: 0 },
+                size,
+                signed: false,
+            },
+            MInstFlags::MEM_READ.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
+        ),
+        Some(_) => mfunc.push_inst(
+            MOp::Ldar { dst: MReg::V(dst), base: ptr_r, size },
+            MInstFlags::MEM_READ
+                .union(MInstFlags::MEM_BARRIER)
+                .union(MInstFlags::VOLATILE)
+                .union(MInstFlags::PINNED),
+        ),
+    };
+    mfunc.attach_note(mi, MNoteKind::Volatile);
+}
+
+/// Shared `Op::AtomicStore` lowering (Relaxed -> volatile `str`; Release/SeqCst -> `stlr`).
+pub(super) fn emit_atomic_store_raw(
+    mfunc: &mut MFunc<'_>,
+    val_r: MReg,
+    ptr_r: MReg,
+    size: MemSize,
+    flags: Flags,
+) {
+    let mi = match flags.ordering() {
+        Some(Ordering::Relaxed) | None => mfunc.push_inst(
+            MOp::Str {
+                src: val_r,
+                addr: AddrMode::BaseOff { base: ptr_r, off: 0 },
+                size,
+            },
+            MInstFlags::MEM_WRITE.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
+        ),
+        Some(_) => mfunc.push_inst(
+            MOp::Stlr { src: val_r, base: ptr_r, size },
+            MInstFlags::MEM_WRITE
+                .union(MInstFlags::MEM_BARRIER)
+                .union(MInstFlags::VOLATILE)
+                .union(MInstFlags::PINNED),
+        ),
+    };
+    mfunc.attach_note(mi, MNoteKind::Volatile);
+}
+
+/// Shared `Op::Fence` lowering (`dmb ishld` / `dmb ish` / compiler barrier).
+pub(super) fn emit_fence_raw(mfunc: &mut MFunc<'_>, flags: Flags) {
+    if flags.contains(Flags::SINGLE_THREAD) {
+        mfunc.push_inst(MOp::Nop, MInstFlags::MEM_BARRIER.union(MInstFlags::PINNED));
+        return;
+    }
+    let word = match flags.ordering() {
+        Some(Ordering::Acquire) => enc::dmb(Barrier::IshLd),
+        Some(Ordering::Release | Ordering::AcqRel | Ordering::SeqCst) => enc::dmb(Barrier::Ish),
+        _ => return,
+    };
+    mfunc.push_inst(
+        MOp::RawWord {
+            word,
+            defs_gpr: 0,
+            uses_gpr: 0,
+            defs_fp: 0,
+            uses_fp: 0,
+            writes_flags: false,
+            reads_flags: false,
+            is_mem_barrier: true,
+        },
+        MInstFlags::MEM_BARRIER.union(MInstFlags::PINNED),
+    );
+}
+
+/// Shared `Op::AtomicRmw` lowering (single-instruction FEAT_LSE when available except `Nand`,
+/// else pure-SSA `ldxr`/`stxr` LL/SC loop).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 atomic-RMW emitter shared by misel::Selector and DirectFastIselSink"
+)]
+pub(super) fn emit_atomic_rmw_raw(
+    mfunc: &mut MFunc<'_>,
+    cur_blk: &mut MBlock,
+    next_vflag: &mut u32,
+    mut alloc_block: impl FnMut(&mut MFunc<'_>) -> MBlock,
+    dst: VReg,
+    kind: AtomicRmw,
+    ptr_r: MReg,
+    val_r: MReg,
+    size: MemSize,
+    bits: u32,
+    flags: Flags,
+    has_lse: bool,
+) {
+    let ord = flags.ordering().unwrap_or(Ordering::SeqCst);
+    let acq = matches!(ord, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst);
+    let rel = matches!(ord, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst);
+    let is_64 = bits == 64;
+
+    if has_lse && kind != AtomicRmw::Nand {
+        let (lse_op, eff_val) = match kind {
+            AtomicRmw::Xchg => (MLseOp::Swp, val_r),
+            AtomicRmw::Add => (MLseOp::Add, val_r),
+            AtomicRmw::Sub => {
+                let nv = mfunc.alloc_vreg(if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 });
+                mfunc.push_inst(
+                    MOp::SubReg {
+                        dst: MReg::V(nv),
+                        rn: MReg::XZR,
+                        rm: val_r,
+                        shift: None,
+                        wide: is_64,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                );
+                (MLseOp::Add, MReg::V(nv))
+            }
+            AtomicRmw::And => {
+                let iv = mfunc.alloc_vreg(if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 });
+                mfunc.push_inst(
+                    MOp::Mvn { dst: MReg::V(iv), rm: val_r, shift: None, wide: is_64 },
+                    MInstFlags::NONE,
+                );
+                (MLseOp::Clr, MReg::V(iv))
+            }
+            AtomicRmw::Or => (MLseOp::Set, val_r),
+            AtomicRmw::Xor => (MLseOp::Eor, val_r),
+            AtomicRmw::Max => (MLseOp::Smax, val_r),
+            AtomicRmw::Min => (MLseOp::Smin, val_r),
+            AtomicRmw::Umax => (MLseOp::Umax, val_r),
+            AtomicRmw::Umin => (MLseOp::Umin, val_r),
+            AtomicRmw::Nand => unreachable!("checked kind != AtomicRmw::Nand above"),
+        };
+        let mi = mfunc.push_inst(
+            MOp::LseRmw { op: lse_op, dst: MReg::V(dst), val: eff_val, base: ptr_r, size, acq, rel },
+            MInstFlags::MEM_READ
+                .union(MInstFlags::MEM_WRITE)
+                .union(MInstFlags::MEM_BARRIER)
+                .union(MInstFlags::VOLATILE)
+                .union(MInstFlags::PINNED),
+        );
+        mfunc.attach_note(mi, MNoteKind::Volatile);
+        return;
+    }
+
+    let retry_blk = alloc_block(mfunc);
+    let done_blk = alloc_block(mfunc);
+    mfunc.push_inst(MOp::B { target: retry_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(*cur_blk);
+
+    mfunc.begin_block(retry_blk);
+    *cur_blk = retry_blk;
+    let ld_mi = mfunc.push_inst(
+        MOp::Ldxr { dst: MReg::V(dst), base: ptr_r, size, acq },
+        MInstFlags::MEM_READ.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
+    );
+    mfunc.attach_note(ld_mi, MNoteKind::Volatile);
+
+    let cls = if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+    let new_r: MReg = match kind {
+        AtomicRmw::Xchg => val_r,
+        AtomicRmw::Add => {
+            let v = mfunc.alloc_vreg(cls);
+            mfunc.push_inst(
+                MOp::AddReg { dst: MReg::V(v), rn: MReg::V(dst), rm: val_r, shift: None, wide: is_64, sets_flags: false },
+                MInstFlags::NONE,
+            );
+            MReg::V(v)
+        }
+        AtomicRmw::Sub => {
+            let v = mfunc.alloc_vreg(cls);
+            mfunc.push_inst(
+                MOp::SubReg { dst: MReg::V(v), rn: MReg::V(dst), rm: val_r, shift: None, wide: is_64, sets_flags: false },
+                MInstFlags::NONE,
+            );
+            MReg::V(v)
+        }
+        AtomicRmw::And | AtomicRmw::Or | AtomicRmw::Xor => {
+            let lk = match kind {
+                AtomicRmw::And => LogicalKind::And,
+                AtomicRmw::Or => LogicalKind::Orr,
+                _ => LogicalKind::Eor,
+            };
+            let v = mfunc.alloc_vreg(cls);
+            mfunc.push_inst(
+                MOp::LogicalReg { dst: MReg::V(v), rn: MReg::V(dst), rm: val_r, shift: None, invert_rm: false, kind: lk, wide: is_64 },
+                MInstFlags::NONE,
+            );
+            MReg::V(v)
+        }
+        AtomicRmw::Nand => {
+            let a_v = mfunc.alloc_vreg(cls);
+            mfunc.push_inst(
+                MOp::LogicalReg { dst: MReg::V(a_v), rn: MReg::V(dst), rm: val_r, shift: None, invert_rm: false, kind: LogicalKind::And, wide: is_64 },
+                MInstFlags::NONE,
+            );
+            let v = mfunc.alloc_vreg(cls);
+            mfunc.push_inst(
+                MOp::Mvn { dst: MReg::V(v), rm: MReg::V(a_v), shift: None, wide: is_64 },
+                MInstFlags::NONE,
+            );
+            MReg::V(v)
+        }
+        AtomicRmw::Max | AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Umin => {
+            let signed = matches!(kind, AtomicRmw::Max | AtomicRmw::Min);
+            let cond = match kind {
+                AtomicRmw::Max => MCond::Gt,
+                AtomicRmw::Min => MCond::Lt,
+                AtomicRmw::Umax => MCond::Hi,
+                _ => MCond::Lo,
+            };
+            let (lhs, rhs) = if signed && bits < 64 {
+                (
+                    emit_sign_extend_raw(mfunc, MReg::V(dst), bits, true),
+                    emit_sign_extend_raw(mfunc, val_r, bits, true),
+                )
+            } else {
+                (MReg::V(dst), val_r)
+            };
+            let cmp_wide = is_64 || (signed && bits < 64);
+            let vf = *next_vflag;
+            *next_vflag = next_vflag.saturating_add(1);
+            let cmp = mfunc.push_inst(MOp::CmpReg { rn: lhs, rm: rhs, shift: None, wide: cmp_wide }, MInstFlags::NONE);
+            mfunc.set_vflag_def(cmp, vf);
+            let v = mfunc.alloc_vreg(cls);
+            let cs = mfunc.push_inst(
+                MOp::Csel { dst: MReg::V(v), rn: MReg::V(dst), rm: val_r, cond, wide: is_64 },
+                MInstFlags::NONE,
+            );
+            mfunc.set_vflag_use(cs, vf);
+            MReg::V(v)
+        }
+    };
+    let status_v = mfunc.alloc_vreg(VRegClass::Gpr32);
+    let st_mi = mfunc.push_inst(
+        MOp::Stxr { status: MReg::V(status_v), src: new_r, base: ptr_r, size, rel },
+        MInstFlags::MEM_WRITE
+            .union(MInstFlags::MEM_BARRIER)
+            .union(MInstFlags::VOLATILE)
+            .union(MInstFlags::PINNED),
+    );
+    mfunc.attach_note(st_mi, MNoteKind::Volatile);
+    mfunc.push_inst(
+        MOp::Cbnz { rt: MReg::V(status_v), target: retry_blk, wide: false },
+        MInstFlags::TERMINATOR,
+    );
+    mfunc.push_inst(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(retry_blk);
+
+    mfunc.begin_block(done_blk);
+    *cur_blk = done_blk;
+}
+
+/// Shared `Op::Cmpxchg` lowering producing `(old_v, ok_v)` via FEAT_LSE `cas` or LL/SC loop.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 cmpxchg emitter shared by misel::Selector and DirectFastIselSink"
+)]
+pub(super) fn emit_cmpxchg_raw(
+    mfunc: &mut MFunc<'_>,
+    cur_blk: &mut MBlock,
+    next_vflag: &mut u32,
+    mut alloc_block: impl FnMut(&mut MFunc<'_>) -> MBlock,
+    old_v: VReg,
+    ok_v: VReg,
+    ptr_r: MReg,
+    exp_raw: MReg,
+    new_r: MReg,
+    size: MemSize,
+    vbits: u32,
+    flags: Flags,
+    has_lse: bool,
+) {
+    let succ = flags.ordering().unwrap_or(Ordering::SeqCst);
+    let fail = flags.failure().unwrap_or(Ordering::Relaxed);
+    let acq = matches!(succ, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst)
+        || matches!(fail, Ordering::Acquire | Ordering::SeqCst);
+    let rel = matches!(succ, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst);
+    let is_64 = vbits == 64;
+    let cls = if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
+
+    let exp_narrow = if vbits < 32 {
+        let n = mfunc.alloc_vreg(VRegClass::Gpr32);
+        emit_narrow_mask_raw(mfunc, MReg::V(n), exp_raw, vbits);
+        MReg::V(n)
+    } else if vbits == 32 {
+        let n = mfunc.alloc_vreg(VRegClass::Gpr32);
+        mfunc.push_inst(MOp::Mov { dst: MReg::V(n), src: exp_raw, wide: false }, MInstFlags::NONE);
+        MReg::V(n)
+    } else {
+        exp_raw
+    };
+
+    if has_lse {
+        let cas_v = mfunc.alloc_vreg(cls);
+        mfunc.push_inst(MOp::Mov { dst: MReg::V(cas_v), src: exp_narrow, wide: is_64 }, MInstFlags::NONE);
+        let mi = mfunc.push_inst(
+            MOp::LseCas {
+                dst_expected: MReg::V(cas_v),
+                new_val: new_r,
+                base: ptr_r,
+                size,
+                acq,
+                rel,
+            },
+            MInstFlags::MEM_READ
+                .union(MInstFlags::MEM_WRITE)
+                .union(MInstFlags::MEM_BARRIER)
+                .union(MInstFlags::VOLATILE)
+                .union(MInstFlags::PINNED),
+        );
+        mfunc.attach_note(mi, MNoteKind::Volatile);
+        if vbits < 32 {
+            emit_narrow_mask_raw(mfunc, MReg::V(old_v), MReg::V(cas_v), vbits);
+        } else {
+            mfunc.push_inst(MOp::Mov { dst: MReg::V(old_v), src: MReg::V(cas_v), wide: is_64 }, MInstFlags::NONE);
+        }
+        let vf = *next_vflag;
+        *next_vflag = next_vflag.saturating_add(1);
+        let cmp = mfunc.push_inst(
+            MOp::CmpReg { rn: MReg::V(old_v), rm: exp_narrow, shift: None, wide: is_64 },
+            MInstFlags::NONE,
+        );
+        mfunc.set_vflag_def(cmp, vf);
+        emit_cset_raw(mfunc, ok_v, vf, MCond::Eq);
+        return;
+    }
+
+    let retry_blk = alloc_block(mfunc);
+    let store_blk = alloc_block(mfunc);
+    let succ_blk = alloc_block(mfunc);
+    let fail_blk = alloc_block(mfunc);
+    let done_blk = alloc_block(mfunc);
+    mfunc.push_inst(MOp::B { target: retry_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(*cur_blk);
+
+    mfunc.begin_block(retry_blk);
+    *cur_blk = retry_blk;
+    let ld_dst = if vbits < 32 { mfunc.alloc_vreg(VRegClass::Gpr32) } else { old_v };
+    let ld_mi = mfunc.push_inst(
+        MOp::Ldxr { dst: MReg::V(ld_dst), base: ptr_r, size, acq },
+        MInstFlags::MEM_READ.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
+    );
+    mfunc.attach_note(ld_mi, MNoteKind::Volatile);
+    if vbits < 32 {
+        emit_narrow_mask_raw(mfunc, MReg::V(old_v), MReg::V(ld_dst), vbits);
+    }
+    let vf = *next_vflag;
+    *next_vflag = next_vflag.saturating_add(1);
+    let cmp = mfunc.push_inst(
+        MOp::CmpReg { rn: MReg::V(old_v), rm: exp_narrow, shift: None, wide: is_64 },
+        MInstFlags::NONE,
+    );
+    mfunc.set_vflag_def(cmp, vf);
+    let br_ne = mfunc.push_inst(MOp::BCond { cond: MCond::Ne, target: fail_blk }, MInstFlags::TERMINATOR);
+    mfunc.set_vflag_use(br_ne, vf);
+    mfunc.push_inst(MOp::B { target: store_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(retry_blk);
+
+    mfunc.begin_block(store_blk);
+    *cur_blk = store_blk;
+    let status_v = mfunc.alloc_vreg(VRegClass::Gpr32);
+    let st_mi = mfunc.push_inst(
+        MOp::Stxr { status: MReg::V(status_v), src: new_r, base: ptr_r, size, rel },
+        MInstFlags::MEM_WRITE
+            .union(MInstFlags::MEM_BARRIER)
+            .union(MInstFlags::VOLATILE)
+            .union(MInstFlags::PINNED),
+    );
+    mfunc.attach_note(st_mi, MNoteKind::Volatile);
+    mfunc.push_inst(
+        MOp::Cbnz { rt: MReg::V(status_v), target: retry_blk, wide: false },
+        MInstFlags::TERMINATOR,
+    );
+    mfunc.push_inst(MOp::B { target: succ_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(store_blk);
+
+    mfunc.begin_block(succ_blk);
+    *cur_blk = succ_blk;
+    let one_v = emit_materialize_int_const(mfunc, 1, false);
+    mfunc.push_parallel_copy(&[(MReg::V(ok_v), MReg::V(one_v))], MInstFlags::NONE);
+    mfunc.push_inst(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(succ_blk);
+
+    mfunc.begin_block(fail_blk);
+    *cur_blk = fail_blk;
+    mfunc.push_inst(
+        MOp::RawWord {
+            word: 0xd503_3f5f, // `clrex`
+            defs_gpr: 0,
+            uses_gpr: 0,
+            defs_fp: 0,
+            uses_fp: 0,
+            writes_flags: false,
+            reads_flags: false,
+            is_mem_barrier: true,
+        },
+        MInstFlags::MEM_BARRIER.union(MInstFlags::PINNED),
+    );
+    mfunc.push_parallel_copy(&[(MReg::V(ok_v), MReg::XZR)], MInstFlags::NONE);
+    mfunc.push_inst(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(fail_blk);
+
+    mfunc.begin_block(done_blk);
+    *cur_blk = done_blk;
+}
+
+/// Shared `Op::TlsAddr` indexed fast-path + `Outside::TlsGetter` slow-path lowering.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat stateless AArch64 TLS emitter shared by misel::Selector and DirectFastIselSink"
+)]
+pub(super) fn emit_tls_addr_raw(
+    mfunc: &mut MFunc<'_>,
+    cur_blk: &mut MBlock,
+    next_vflag: &mut u32,
+    mut alloc_block: impl FnMut(&mut MFunc<'_>, bool) -> MBlock,
+    targets: &mut TargetTable<'_>,
+    names: &dyn Names,
+    os: Os,
+    inst: usize,
+    ref_place: u32,
+    res_v: VReg,
+) -> Result<(), TierError> {
+    let desc_t = targets.intern_outside(Outside::TlsDesc, Space::Static, false, names, inst)?;
+    let idx_t = targets.intern_outside(Outside::Tls(ref_place), Space::Tls, false, names, inst)?;
+    let getter_t = targets.intern_outside(Outside::TlsGetter, Space::Func, false, names, inst)?;
+
+    let desc_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, desc_v, desc_t);
+
+    let root_raw = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let desc_root_off = i32::try_from(DESC_ROOT_WORDS.saturating_mul(8)).unwrap_or(0);
+    mfunc.push_inst(
+        MOp::Ldr {
+            dst: MReg::V(root_raw),
+            addr: AddrMode::BaseOff { base: MReg::V(desc_v), off: desc_root_off },
+            size: MemSize::X64,
+            signed: false,
+        },
+        MInstFlags::MEM_READ,
+    );
+    let root_off = mfunc.alloc_vreg(VRegClass::Gpr64);
+    mfunc.push_inst(
+        MOp::LogicalImm {
+            dst: MReg::V(root_off),
+            rn: MReg::V(root_raw),
+            imm: 0x7fff_ffff_ffff_ffffu64,
+            kind: LogicalKind::And,
+            wide: true,
+        },
+        MInstFlags::NONE,
+    );
+
+    let is_macos = os == Os::MacOs;
+    let mrs_word = if is_macos {
+        enc::mrs_tpidrro_el0(enc::X16)
+    } else {
+        enc_tls::mrs_tpidr_el0(enc::X16)
+    };
+    mfunc.push_inst(
+        MOp::RawWord {
+            word: mrs_word,
+            defs_gpr: 1u32 << 16,
+            uses_gpr: 0,
+            defs_fp: 0,
+            uses_fp: 0,
+            writes_flags: false,
+            reads_flags: false,
+            is_mem_barrier: false,
+        },
+        MInstFlags::PINNED,
+    );
+    let tp_raw = mfunc.alloc_vreg(VRegClass::Gpr64);
+    mfunc.push_inst(
+        MOp::Mov { dst: MReg::V(tp_raw), src: MReg::p(PReg::X16), wide: true },
+        MInstFlags::PINNED,
+    );
+    let tp_base = if is_macos {
+        let masked = mfunc.alloc_vreg(VRegClass::Gpr64);
+        mfunc.push_inst(
+            MOp::LogicalImm {
+                dst: MReg::V(masked),
+                rn: MReg::V(tp_raw),
+                imm: !7u64,
+                kind: LogicalKind::And,
+                wide: true,
+            },
+            MInstFlags::NONE,
+        );
+        masked
+    } else {
+        tp_raw
+    };
+
+    let root_slot = mfunc.alloc_vreg(VRegClass::Gpr64);
+    mfunc.push_inst(
+        MOp::AddReg {
+            dst: MReg::V(root_slot),
+            rn: MReg::V(tp_base),
+            rm: MReg::V(root_off),
+            shift: None,
+            wide: true,
+            sets_flags: false,
+        },
+        MInstFlags::NONE,
+    );
+    let table_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    mfunc.push_inst(
+        MOp::Ldr {
+            dst: MReg::V(table_v),
+            addr: AddrMode::BaseOff { base: MReg::V(root_slot), off: 0 },
+            size: MemSize::X64,
+            signed: false,
+        },
+        MInstFlags::MEM_READ,
+    );
+    let idx_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, idx_v, idx_t);
+
+    let chk_len_blk = alloc_block(mfunc, false);
+    let load_slot_blk = alloc_block(mfunc, false);
+    let fast_ok_blk = alloc_block(mfunc, false);
+    let slow_blk = alloc_block(mfunc, true);
+    let join_blk = alloc_block(mfunc, false);
+
+    mfunc.push_inst(MOp::Cbz { rt: MReg::V(table_v), target: slow_blk, wide: true }, MInstFlags::TERMINATOR);
+    mfunc.push_inst(MOp::B { target: chk_len_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(*cur_blk);
+
+    mfunc.begin_block(chk_len_blk);
+    *cur_blk = chk_len_blk;
+    let len_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let len_off = i32::try_from(TABLE_LEN_WORDS.saturating_mul(8)).unwrap_or(0);
+    mfunc.push_inst(
+        MOp::Ldr {
+            dst: MReg::V(len_v),
+            addr: AddrMode::BaseOff { base: MReg::V(table_v), off: len_off },
+            size: MemSize::X64,
+            signed: false,
+        },
+        MInstFlags::MEM_READ,
+    );
+    let vf = *next_vflag;
+    *next_vflag = next_vflag.saturating_add(1);
+    let cmp = mfunc.push_inst(
+        MOp::CmpReg { rn: MReg::V(idx_v), rm: MReg::V(len_v), shift: None, wide: true },
+        MInstFlags::NONE,
+    );
+    mfunc.set_vflag_def(cmp, vf);
+    let br_hs = mfunc.push_inst(MOp::BCond { cond: MCond::Hs, target: slow_blk }, MInstFlags::TERMINATOR);
+    mfunc.set_vflag_use(br_hs, vf);
+    mfunc.push_inst(MOp::B { target: load_slot_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(chk_len_blk);
+
+    mfunc.begin_block(load_slot_blk);
+    *cur_blk = load_slot_blk;
+    let slots_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    mfunc.push_inst(
+        MOp::AddImm {
+            dst: MReg::V(slots_v),
+            rn: MReg::V(table_v),
+            imm12: u16_of(TABLE_SLOTS).unwrap_or(0),
+            shift12: false,
+            wide: true,
+            sets_flags: false,
+        },
+        MInstFlags::NONE,
+    );
+    let fast_ptr = mfunc.alloc_vreg(VRegClass::Gpr64);
+    mfunc.push_inst(
+        MOp::Ldr {
+            dst: MReg::V(fast_ptr),
+            addr: AddrMode::ScaledIdx { base: MReg::V(slots_v), idx: MReg::V(idx_v), shift: 3 },
+            size: MemSize::X64,
+            signed: false,
+        },
+        MInstFlags::MEM_READ,
+    );
+    mfunc.push_inst(MOp::Cbz { rt: MReg::V(fast_ptr), target: slow_blk, wide: true }, MInstFlags::TERMINATOR);
+    mfunc.push_inst(MOp::B { target: fast_ok_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(load_slot_blk);
+
+    mfunc.begin_block(fast_ok_blk);
+    *cur_blk = fast_ok_blk;
+    mfunc.push_parallel_copy(&[(MReg::V(res_v), MReg::V(fast_ptr))], MInstFlags::NONE);
+    mfunc.push_inst(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(fast_ok_blk);
+
+    mfunc.begin_block(slow_blk);
+    *cur_blk = slow_blk;
+    mfunc.push_parallel_copy(
+        &[
+            (MReg::gpr(0), MReg::V(desc_v)),
+            (MReg::gpr(1), MReg::V(idx_v)),
+            (MReg::gpr(2), MReg::V(root_slot)),
+        ],
+        MInstFlags::NONE,
+    );
+    let adrp = mfunc.push_inst(MOp::Adrp { dst: MReg::p(PReg::X16) }, MInstFlags::PINNED);
+    mfunc.attach_note(
+        adrp,
+        MNoteKind::Reloc { kind: RelocKind::GotPage21, target: getter_t, addend: 0 },
+    );
+    let ldr = mfunc.push_inst(
+        MOp::Ldr {
+            dst: MReg::p(PReg::X16),
+            addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
+            size: MemSize::X64,
+            signed: false,
+        },
+        MInstFlags::MEM_READ.union(MInstFlags::PINNED),
+    );
+    mfunc.attach_note(
+        ldr,
+        MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target: getter_t, addend: 0 },
+    );
+    let blr = mfunc.push_inst(
+        MOp::Blr { target: MReg::p(PReg::X16) },
+        MInstFlags::CALL.union(MInstFlags::PINNED),
+    );
+    mfunc.attach_note(
+        blr,
+        MNoteKind::CallClobbers { mask: CallClobbers::C_ABI_ARM64.clobbered.0 },
+    );
+    mfunc.push_parallel_copy(&[(MReg::V(res_v), MReg::gpr(0))], MInstFlags::NONE);
+    mfunc.push_inst(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(slow_blk);
+
+    mfunc.begin_block(join_blk);
+    *cur_blk = join_blk;
+    Ok(())
 }
 
 struct Selector<'a, 'v, 's, 'id> {
@@ -11540,372 +12588,38 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     fn lower_overflow(&mut self, inst: usize, op: Op, a: Value, b: Value) {
         let op_ty = self.view.ty(a);
         let w = int_bits(op_ty);
-        let wide = w == 64;
-
         let (val_id, flag_id) = self.get_or_alloc_ovf_pair(inst);
         let val_v = VReg(val_id);
         let flag_v = VReg(flag_id);
-
-        match (op, w) {
-            (Op::UaddOverflow, 32 | 64) => {
-                let vf = if let Some(c) = self.inst_sel.const_u64s().get(b.index()).copied().flatten()
-                    && let Some((imm12, shift12)) = encode_add_sub_imm12(c & bit_mask(w))
-                {
-                    let ar = self.get_val(a, false);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::AddImm {
-                            dst: MReg::V(val_v),
-                            rn: ar,
-                            imm12,
-                            shift12,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                } else {
-                    let ar = self.get_val(a, true);
-                    let br = self.get_val(b, true);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::AddReg {
-                            dst: MReg::V(val_v),
-                            rn: ar,
-                            rm: br,
-                            shift: None,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                };
-                // `cset flag_v, hs` (`Hs.invert() == Lo`).
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Lo,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            (Op::UaddOverflow, _) => {
-                // `w < 32`: `a + b <= 2 * ((1 << w) - 1)`, so bit `w` of `raw` IS the carry flag!
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                self.push_op(
-                    MOp::AddReg {
-                        dst: MReg::V(raw),
-                        rn: ar,
-                        rm: br,
-                        shift: None,
-                        wide: false,
-                        sets_flags: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.emit_narrow_mask(MReg::V(val_v), MReg::V(raw), w);
-                let immr = u8_of(w).unwrap_or(8);
-                self.push_op(
-                    MOp::Ubfm { dst: MReg::V(flag_v), rn: MReg::V(raw), immr, imms: 31, wide: false },
-                    MInstFlags::NONE,
-                );
-            }
-            (Op::UsubOverflow, _) => {
-                let raw = if w < 32 {
-                    self.mfunc.alloc_vreg(VRegClass::Gpr32)
-                } else {
-                    val_v
-                };
-                let vf = if let Some(c) = self.inst_sel.const_u64s().get(b.index()).copied().flatten()
-                    && let Some((imm12, shift12)) = encode_add_sub_imm12(c & bit_mask(w))
-                {
-                    let ar = self.get_val(a, false);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::SubImm {
-                            dst: MReg::V(raw),
-                            rn: ar,
-                            imm12,
-                            shift12,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                } else {
-                    let ar = self.get_val(a, true);
-                    let br = self.get_val(b, true);
-                    let (_, vf) = self.push_flag_writer(
-                        MOp::SubReg {
-                            dst: MReg::V(raw),
-                            rn: ar,
-                            rm: br,
-                            shift: None,
-                            wide,
-                            sets_flags: true,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    vf
-                };
-                // `cset flag_v, lo` (`Lo.invert() == Hs`).
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Hs,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-                if w < 32 {
-                    self.emit_narrow_mask(MReg::V(val_v), MReg::V(raw), w);
-                }
-            }
-            (Op::SaddOverflow | Op::SsubOverflow, 32 | 64) => {
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let arith_op = if op == Op::SaddOverflow {
-                    MOp::AddReg {
-                        dst: MReg::V(val_v),
-                        rn: ar,
-                        rm: br,
-                        shift: None,
-                        wide,
-                        sets_flags: true,
-                    }
-                } else {
-                    MOp::SubReg {
-                        dst: MReg::V(val_v),
-                        rn: ar,
-                        rm: br,
-                        shift: None,
-                        wide,
-                        sets_flags: true,
-                    }
-                };
-                let (_, vf) = self.push_flag_writer(arith_op, MInstFlags::NONE);
-                // `cset flag_v, vs` (`Vs.invert() == Vc`).
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Vc,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            (Op::SaddOverflow | Op::SsubOverflow, _) => {
-                let a_raw = self.get_val(a, false);
-                let b_raw = self.get_val(b, false);
-                let a_s = self.sign_extend_operand(a_raw, w, false);
-                let b_s = self.sign_extend_operand(b_raw, w, false);
-                let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                let arith_op = if op == Op::SaddOverflow {
-                    MOp::AddReg {
-                        dst: MReg::V(raw),
-                        rn: a_s,
-                        rm: b_s,
-                        shift: None,
-                        wide: false,
-                        sets_flags: false,
-                    }
-                } else {
-                    MOp::SubReg {
-                        dst: MReg::V(raw),
-                        rn: a_s,
-                        rm: b_s,
-                        shift: None,
-                        wide: false,
-                        sets_flags: false,
-                    }
-                };
-                self.push_op(arith_op, MInstFlags::NONE);
-                let sext_raw = self.sign_extend_operand(MReg::V(raw), w, false);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpReg { rn: MReg::V(raw), rm: sext_raw, shift: None, wide: false },
-                    MInstFlags::NONE,
-                );
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Eq,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-                self.emit_narrow_mask(MReg::V(val_v), MReg::V(raw), w);
-            }
-            (Op::UmulOverflow, 64) => {
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(MOp::Mul { dst: MReg::V(val_v), rn: ar, rm: br, wide: true }, MInstFlags::NONE);
-                self.push_op(MOp::Umulh { dst: MReg::V(hi), rn: ar, rm: br }, MInstFlags::NONE);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpImm { rn: MReg::V(hi), imm12: 0, shift12: false, wide: true },
-                    MInstFlags::NONE,
-                );
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Eq,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            (Op::UmulOverflow, 32) => {
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let prod = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(MOp::Mul { dst: MReg::V(prod), rn: ar, rm: br, wide: true }, MInstFlags::NONE);
-                self.push_op(
-                    MOp::Mov { dst: MReg::V(val_v), src: MReg::V(prod), wide: false },
-                    MInstFlags::NONE,
-                );
-                let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::Ubfm { dst: MReg::V(hi), rn: MReg::V(prod), immr: 32, imms: 63, wide: true },
-                    MInstFlags::NONE,
-                );
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpImm { rn: MReg::V(hi), imm12: 0, shift12: false, wide: true },
-                    MInstFlags::NONE,
-                );
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Eq,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            (Op::UmulOverflow, _) => {
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                self.push_op(MOp::Mul { dst: MReg::V(raw), rn: ar, rm: br, wide: false }, MInstFlags::NONE);
-                self.emit_narrow_mask(MReg::V(val_v), MReg::V(raw), w);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpReg { rn: MReg::V(raw), rm: MReg::V(val_v), shift: None, wide: false },
-                    MInstFlags::NONE,
-                );
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Eq,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            (Op::SmulOverflow, 64) => {
-                let ar = self.get_val(a, true);
-                let br = self.get_val(b, true);
-                let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(MOp::Mul { dst: MReg::V(val_v), rn: ar, rm: br, wide: true }, MInstFlags::NONE);
-                self.push_op(MOp::Smulh { dst: MReg::V(hi), rn: ar, rm: br }, MInstFlags::NONE);
-                let sign = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(
-                    MOp::Sbfm { dst: MReg::V(sign), rn: MReg::V(val_v), immr: 63, imms: 63, wide: true },
-                    MInstFlags::NONE,
-                );
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpReg { rn: MReg::V(hi), rm: MReg::V(sign), shift: None, wide: true },
-                    MInstFlags::NONE,
-                );
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Eq,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-            }
-            (Op::SmulOverflow, 32) => {
-                let a_raw = self.get_val(a, false);
-                let b_raw = self.get_val(b, false);
-                let a_s = self.sign_extend_operand(a_raw, 32, true);
-                let b_s = self.sign_extend_operand(b_raw, 32, true);
-                let prod = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                self.push_op(MOp::Mul { dst: MReg::V(prod), rn: a_s, rm: b_s, wide: true }, MInstFlags::NONE);
-                let sext_prod = self.sign_extend_operand(MReg::V(prod), 32, true);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpReg { rn: MReg::V(prod), rm: sext_prod, shift: None, wide: true },
-                    MInstFlags::NONE,
-                );
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Eq,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-                self.push_op(
-                    MOp::Mov { dst: MReg::V(val_v), src: MReg::V(prod), wide: false },
-                    MInstFlags::NONE,
-                );
-            }
-            _ => {
-                // `SmulOverflow` for `I1`/`I8`/`I16`.
-                let a_raw = self.get_val(a, false);
-                let b_raw = self.get_val(b, false);
-                let a_s = self.sign_extend_operand(a_raw, w, false);
-                let b_s = self.sign_extend_operand(b_raw, w, false);
-                let raw = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                self.push_op(MOp::Mul { dst: MReg::V(raw), rn: a_s, rm: b_s, wide: false }, MInstFlags::NONE);
-                let sext_raw = self.sign_extend_operand(MReg::V(raw), w, false);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpReg { rn: MReg::V(raw), rm: sext_raw, shift: None, wide: false },
-                    MInstFlags::NONE,
-                );
-                let cs = self.push_op(
-                    MOp::Csinc {
-                        dst: MReg::V(flag_v),
-                        rn: MReg::XZR,
-                        rm: MReg::XZR,
-                        cond: MCond::Eq,
-                        wide: false,
-                    },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-                self.emit_narrow_mask(MReg::V(val_v), MReg::V(raw), w);
-            }
+        let imm_ok = matches!(op, Op::UsubOverflow) || (op == Op::UaddOverflow && (w == 32 || w == 64));
+        let b_imm12 = if imm_ok {
+            self.inst_sel
+                .const_u64s()
+                .get(b.index())
+                .copied()
+                .flatten()
+                .and_then(|c| encode_add_sub_imm12(c & bit_mask(w)))
+        } else {
+            None
+        };
+        let needs_sext = matches!(op, Op::SaddOverflow | Op::SsubOverflow if w < 32)
+            || matches!(op, Op::SmulOverflow if w <= 32);
+        let ar = self.get_val(a, b_imm12.is_none() && !needs_sext);
+        let br = if b_imm12.is_some() { MReg::XZR } else { self.get_val(b, !needs_sext) };
+        if !matches!((op, w), (Op::UaddOverflow, w) if w < 32) {
+            self.live_cmp = None;
         }
+        emit_scalar_overflow_raw(
+            &mut self.mfunc,
+            &mut self.next_vflag,
+            val_v,
+            flag_v,
+            op,
+            ar,
+            br,
+            b_imm12,
+            w,
+        );
     }
 
     /// Emits an adjacent `PINNED` GOT address-load pair (`adrp x17` + `ldr dst, [x17, #0]`) for
@@ -12342,64 +13056,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     && let Some(n) = const_len
                     && n <= INLINE_MEMMOVE_MAX
                 {
-                    // Overlap-safe: load ALL chunks into fresh SSA VRegs BEFORE storing any!
                     let dst_r = self.get_val(dst_val, false);
                     let src_r = self.get_val(src_val, false);
-                    const MAX_MEMMOVE_PIECES: usize = 11;
-                    let mut pieces: [(i32, MemSize, VReg); MAX_MEMMOVE_PIECES] =
-                        [(0, MemSize::B8, VReg(0)); MAX_MEMMOVE_PIECES];
-                    let mut n_pieces = 0usize;
-                    let mut off: i32 = 0;
-                    let mut rem = n;
-                    while rem >= 16 && n_pieces < MAX_MEMMOVE_PIECES {
-                        let tmp = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                        self.push_op(
-                            MOp::Ldr {
-                                dst: MReg::V(tmp),
-                                addr: AddrMode::BaseOff { base: src_r, off },
-                                size: MemSize::Q128,
-                                signed: false,
-                            },
-                            MInstFlags::MEM_READ,
-                        );
-                        set(&mut pieces, n_pieces, (off, MemSize::Q128, tmp));
-                        n_pieces += 1;
-                        off += 16;
-                        rem -= 16;
-                    }
-                    for (bytes, sz, cls) in [
-                        (8u64, MemSize::X64, VRegClass::Gpr64),
-                        (4, MemSize::W32, VRegClass::Gpr32),
-                        (2, MemSize::H16, VRegClass::Gpr32),
-                        (1, MemSize::B8, VRegClass::Gpr32),
-                    ] {
-                        if rem >= bytes && n_pieces < MAX_MEMMOVE_PIECES {
-                            let tmp = self.mfunc.alloc_vreg(cls);
-                            self.push_op(
-                                MOp::Ldr {
-                                    dst: MReg::V(tmp),
-                                    addr: AddrMode::BaseOff { base: src_r, off },
-                                    size: sz,
-                                    signed: false,
-                                },
-                                MInstFlags::MEM_READ,
-                            );
-                            set(&mut pieces, n_pieces, (off, sz, tmp));
-                            n_pieces += 1;
-                            off += i32::try_from(bytes).unwrap_or(0);
-                            rem -= bytes;
-                        }
-                    }
-                    for &(poff, sz, tmp) in pieces.iter().take(n_pieces) {
-                        self.push_op(
-                            MOp::Str {
-                                src: MReg::V(tmp),
-                                addr: AddrMode::BaseOff { base: dst_r, off: poff },
-                                size: sz,
-                            },
-                            MInstFlags::MEM_WRITE,
-                        );
-                    }
+                    emit_const_memmove_inline_raw(&mut self.mfunc, dst_r, src_r, n);
                     return Ok(());
                 }
                 self.emit_c_bulk_call("memmove", dst_val, src_val, len_val)?;
@@ -12412,104 +13071,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 {
                     let dst_r = self.get_val(dst_val, false);
                     let byte_const = self.inst_sel.const_u64s().get(src_val.index()).copied().flatten();
-                    let is_zero = byte_const == Some(0);
-                    let mut off: i32 = 0;
-                    let mut rem = n;
-
-                    let mut v_fill: Option<VReg> = None;
-                    if rem >= 16 {
-                        let vf = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                        if is_zero {
-                            self.push_op(
-                                MOp::VecAlu {
-                                    op: VecAluOp::Zero,
-                                    dst: MReg::V(vf),
-                                    rn: MReg::vec(0),
-                                    rm: None,
-                                    elem_size: 0,
-                                },
-                                MInstFlags::REMATERIALIZABLE,
-                            );
-                        } else {
-                            let br = self.get_val(src_val, true);
-                            self.push_op(
-                                MOp::VecAlu {
-                                    op: VecAluOp::DupGen,
-                                    dst: MReg::V(vf),
-                                    rn: br,
-                                    rm: None,
-                                    elem_size: 0,
-                                },
-                                MInstFlags::NONE,
-                            );
-                        }
-                        v_fill = Some(vf);
-                        while rem >= 16 {
-                            self.push_op(
-                                MOp::Str {
-                                    src: MReg::V(vf),
-                                    addr: AddrMode::BaseOff { base: dst_r, off },
-                                    size: MemSize::Q128,
-                                },
-                                MInstFlags::MEM_WRITE,
-                            );
-                            off += 16;
-                            rem -= 16;
-                        }
-                    }
-
-                    if rem > 0 {
-                        let g_fill: MReg = if is_zero {
-                            MReg::XZR
-                        } else if rem == 1 {
-                            self.get_val(src_val, true)
-                        } else if let Some(vf) = v_fill {
-                            let g = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                            self.push_op(
-                                MOp::VecAlu {
-                                    op: VecAluOp::UmovLane { lane: 0 },
-                                    dst: MReg::V(g),
-                                    rn: MReg::V(vf),
-                                    rm: None,
-                                    elem_size: 3,
-                                },
-                                MInstFlags::NONE,
-                            );
-                            MReg::V(g)
-                        } else if let Some(b_c) = byte_const {
-                            let rep = (b_c & 0xff).wrapping_mul(0x0101_0101_0101_0101);
-                            MReg::V(self.materialize_int_const(rep, true))
-                        } else {
-                            let br = self.get_val(src_val, true);
-                            let ones = self.materialize_int_const(0x0101_0101_0101_0101, true);
-                            let g = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                            self.push_op(
-                                MOp::Mul { dst: MReg::V(g), rn: br, rm: MReg::V(ones), wide: true },
-                                MInstFlags::NONE,
-                            );
-                            MReg::V(g)
-                        };
-
-                        for (bytes, sz) in [
-                            (8u64, MemSize::X64),
-                            (4, MemSize::W32),
-                            (2, MemSize::H16),
-                            (1, MemSize::B8),
-                        ] {
-                            if rem >= bytes {
-                                self.push_op(
-                                    MOp::Str {
-                                        src: g_fill,
-                                        addr: AddrMode::BaseOff { base: dst_r, off },
-                                        size: sz,
-                                    },
-                                    MInstFlags::MEM_WRITE,
-                                );
-                                off += i32::try_from(bytes).unwrap_or(0);
-                                rem -= bytes;
-                            }
-                        }
-                    }
+                    let byte_reg = if byte_const.is_some() { MReg::XZR } else { self.get_val(src_val, true) };
+                    emit_const_memset_inline_raw(&mut self.mfunc, dst_r, byte_reg, byte_const, n);
                     return Ok(());
                 }
                 self.emit_c_bulk_call("memset", dst_val, src_val, len_val)?;
@@ -12804,26 +13367,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         };
         let ptr_r = self.get_val(ptr, false);
         let dst = self.alloc_res_vreg(inst, res_ty);
-        let ord = flags.ordering();
-        let mi = match ord {
-            Some(Ordering::Relaxed) | None => self.push_op(
-                MOp::Ldr {
-                    dst: MReg::V(dst),
-                    addr: AddrMode::BaseOff { base: ptr_r, off: 0 },
-                    size,
-                    signed: false,
-                },
-                MInstFlags::MEM_READ.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
-            ),
-            Some(_) => self.push_op(
-                MOp::Ldar { dst: MReg::V(dst), base: ptr_r, size },
-                MInstFlags::MEM_READ
-                    .union(MInstFlags::MEM_BARRIER)
-                    .union(MInstFlags::VOLATILE)
-                    .union(MInstFlags::PINNED),
-            ),
-        };
-        self.mfunc.attach_note(mi, MNoteKind::Volatile);
+        emit_atomic_load_raw(&mut self.mfunc, dst, ptr_r, size, flags);
         Ok(())
     }
 
@@ -12841,25 +13385,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         };
         let val_r = self.get_val(val, true);
         let ptr_r = self.get_val(ptr, false);
-        let ord = flags.ordering();
-        let mi = match ord {
-            Some(Ordering::Relaxed) | None => self.push_op(
-                MOp::Str {
-                    src: val_r,
-                    addr: AddrMode::BaseOff { base: ptr_r, off: 0 },
-                    size,
-                },
-                MInstFlags::MEM_WRITE.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
-            ),
-            Some(_) => self.push_op(
-                MOp::Stlr { src: val_r, base: ptr_r, size },
-                MInstFlags::MEM_WRITE
-                    .union(MInstFlags::MEM_BARRIER)
-                    .union(MInstFlags::VOLATILE)
-                    .union(MInstFlags::PINNED),
-            ),
-        };
-        self.mfunc.attach_note(mi, MNoteKind::Volatile);
+        emit_atomic_store_raw(&mut self.mfunc, val_r, ptr_r, size, flags);
         Ok(())
     }
 
@@ -12877,173 +13403,34 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let Some(size) = mem_size_for_ty(res_ty) else {
             return Err(refuse(Some(inst), "unsupported atomic_rmw size"));
         };
-        let ord = flags.ordering().unwrap_or(Ordering::SeqCst);
-        let acq = matches!(ord, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst);
-        let rel = matches!(ord, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst);
         let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
         let ptr_r = self.get_val(ptr, false);
         let val_r = self.get_val(val, true);
         let bits = int_bits(res_ty);
-        let is_64 = bits == 64;
-
-        if has_lse && kind != AtomicRmw::Nand {
-            let (lse_op, eff_val) = match kind {
-                AtomicRmw::Xchg => (MLseOp::Swp, val_r),
-                AtomicRmw::Add => (MLseOp::Add, val_r),
-                AtomicRmw::Sub => {
-                    let nv = self.mfunc.alloc_vreg(if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 });
-                    self.push_op(
-                        MOp::SubReg {
-                            dst: MReg::V(nv),
-                            rn: MReg::XZR,
-                            rm: val_r,
-                            shift: None,
-                            wide: is_64,
-                            sets_flags: false,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    (MLseOp::Add, MReg::V(nv))
-                }
-                AtomicRmw::And => {
-                    let iv = self.mfunc.alloc_vreg(if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 });
-                    self.push_op(
-                        MOp::Mvn { dst: MReg::V(iv), rm: val_r, shift: None, wide: is_64 },
-                        MInstFlags::NONE,
-                    );
-                    (MLseOp::Clr, MReg::V(iv))
-                }
-                AtomicRmw::Or => (MLseOp::Set, val_r),
-                AtomicRmw::Xor => (MLseOp::Eor, val_r),
-                AtomicRmw::Max => (MLseOp::Smax, val_r),
-                AtomicRmw::Min => (MLseOp::Smin, val_r),
-                AtomicRmw::Umax => (MLseOp::Umax, val_r),
-                AtomicRmw::Umin => (MLseOp::Umin, val_r),
-                AtomicRmw::Nand => return Err(refuse(Some(inst), "unreachable nand in LSE path")),
-            };
-            let dst = self.alloc_res_vreg(inst, res_ty);
-            let mi = self.push_op(
-                MOp::LseRmw { op: lse_op, dst: MReg::V(dst), val: eff_val, base: ptr_r, size, acq, rel },
-                MInstFlags::MEM_READ
-                    .union(MInstFlags::MEM_WRITE)
-                    .union(MInstFlags::MEM_BARRIER)
-                    .union(MInstFlags::VOLATILE)
-                    .union(MInstFlags::PINNED),
-            );
-            self.mfunc.attach_note(mi, MNoteKind::Volatile);
-            return Ok(());
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        let cur_weight = self.cur_weight;
+        let block_weights = &mut self.block_weights;
+        emit_atomic_rmw_raw(
+            &mut self.mfunc,
+            &mut self.cur_blk,
+            &mut self.next_vflag,
+            |mf| {
+                let blk = mf.new_block(false);
+                block_weights.push(cur_weight);
+                blk
+            },
+            dst,
+            kind,
+            ptr_r,
+            val_r,
+            size,
+            bits,
+            flags,
+            has_lse,
+        );
+        if !(has_lse && kind != AtomicRmw::Nand) {
+            self.live_cmp = None;
         }
-
-        // LL/SC retry loop (`ldxr`/`ldaxr` + op + `stxr`/`stlxr` + `cbnz retry`).
-        let retry_blk = self.new_mblock(false, self.cur_weight);
-        let done_blk = self.new_mblock(false, self.cur_weight);
-        self.push_op(MOp::B { target: retry_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(self.cur_blk);
-
-        self.mfunc.begin_block(retry_blk);
-        self.cur_blk = retry_blk;
-        self.live_cmp = None;
-        let old_v = self.alloc_res_vreg(inst, res_ty);
-        let ld_mi = self.push_op(
-            MOp::Ldxr { dst: MReg::V(old_v), base: ptr_r, size, acq },
-            MInstFlags::MEM_READ.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
-        );
-        self.mfunc.attach_note(ld_mi, MNoteKind::Volatile);
-
-        let cls = if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-        let new_r: MReg = match kind {
-            AtomicRmw::Xchg => val_r,
-            AtomicRmw::Add => {
-                let v = self.mfunc.alloc_vreg(cls);
-                self.push_op(
-                    MOp::AddReg { dst: MReg::V(v), rn: MReg::V(old_v), rm: val_r, shift: None, wide: is_64, sets_flags: false },
-                    MInstFlags::NONE,
-                );
-                MReg::V(v)
-            }
-            AtomicRmw::Sub => {
-                let v = self.mfunc.alloc_vreg(cls);
-                self.push_op(
-                    MOp::SubReg { dst: MReg::V(v), rn: MReg::V(old_v), rm: val_r, shift: None, wide: is_64, sets_flags: false },
-                    MInstFlags::NONE,
-                );
-                MReg::V(v)
-            }
-            AtomicRmw::And | AtomicRmw::Or | AtomicRmw::Xor => {
-                let lk = match kind {
-                    AtomicRmw::And => LogicalKind::And,
-                    AtomicRmw::Or => LogicalKind::Orr,
-                    _ => LogicalKind::Eor,
-                };
-                let v = self.mfunc.alloc_vreg(cls);
-                self.push_op(
-                    MOp::LogicalReg { dst: MReg::V(v), rn: MReg::V(old_v), rm: val_r, shift: None, invert_rm: false, kind: lk, wide: is_64 },
-                    MInstFlags::NONE,
-                );
-                MReg::V(v)
-            }
-            AtomicRmw::Nand => {
-                let a_v = self.mfunc.alloc_vreg(cls);
-                self.push_op(
-                    MOp::LogicalReg { dst: MReg::V(a_v), rn: MReg::V(old_v), rm: val_r, shift: None, invert_rm: false, kind: LogicalKind::And, wide: is_64 },
-                    MInstFlags::NONE,
-                );
-                let v = self.mfunc.alloc_vreg(cls);
-                self.push_op(
-                    MOp::Mvn { dst: MReg::V(v), rm: MReg::V(a_v), shift: None, wide: is_64 },
-                    MInstFlags::NONE,
-                );
-                MReg::V(v)
-            }
-            AtomicRmw::Max | AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Umin => {
-                let signed = matches!(kind, AtomicRmw::Max | AtomicRmw::Min);
-                let cond = match kind {
-                    AtomicRmw::Max => MCond::Gt,
-                    AtomicRmw::Min => MCond::Lt,
-                    AtomicRmw::Umax => MCond::Hi,
-                    _ => MCond::Lo,
-                };
-                let (lhs, rhs) = if signed && bits < 64 {
-                    (
-                        self.sign_extend_operand(MReg::V(old_v), bits, true),
-                        self.sign_extend_operand(val_r, bits, true),
-                    )
-                } else {
-                    (MReg::V(old_v), val_r)
-                };
-                let cmp_wide = is_64 || (signed && bits < 64);
-                let (_, vf) = self.push_flag_writer(
-                    MOp::CmpReg { rn: lhs, rm: rhs, shift: None, wide: cmp_wide },
-                    MInstFlags::NONE,
-                );
-                let v = self.mfunc.alloc_vreg(cls);
-                let cs = self.push_op(
-                    MOp::Csel { dst: MReg::V(v), rn: MReg::V(old_v), rm: val_r, cond, wide: is_64 },
-                    MInstFlags::NONE,
-                );
-                self.mfunc.set_vflag_use(cs, vf);
-                MReg::V(v)
-            }
-        };
-        let status_v = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-        let st_mi = self.push_op(
-            MOp::Stxr { status: MReg::V(status_v), src: new_r, base: ptr_r, size, rel },
-            MInstFlags::MEM_WRITE
-                .union(MInstFlags::MEM_BARRIER)
-                .union(MInstFlags::VOLATILE)
-                .union(MInstFlags::PINNED),
-        );
-        self.mfunc.attach_note(st_mi, MNoteKind::Volatile);
-        self.push_op(
-            MOp::Cbnz { rt: MReg::V(status_v), target: retry_blk, wide: false },
-            MInstFlags::TERMINATOR,
-        );
-        self.push_op(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(retry_blk);
-
-        self.mfunc.begin_block(done_blk);
-        self.cur_blk = done_blk;
-        self.live_cmp = None;
         Ok(())
     }
 
@@ -13061,192 +13448,40 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let Some(size) = mem_size_for_ty(val_ty) else {
             return Err(refuse(Some(inst), "unsupported cmpxchg size"));
         };
-        let succ = flags.ordering().unwrap_or(Ordering::SeqCst);
-        let fail = flags.failure().unwrap_or(Ordering::Relaxed);
-        let acq = matches!(succ, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst)
-            || matches!(fail, Ordering::Acquire | Ordering::SeqCst);
-        let rel = matches!(succ, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst);
         let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
-
         let ptr_r = self.get_val(ptr, false);
         let exp_raw = self.get_val(exp, true);
         let new_r = self.get_val(new_v, true);
         let vbits = int_bits(val_ty);
-        let is_64 = vbits == 64;
-        let cls = if is_64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-
-        let exp_narrow = if vbits < 32 {
-            let n = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            self.emit_narrow_mask(MReg::V(n), exp_raw, vbits);
-            MReg::V(n)
-        } else if vbits == 32 {
-            let n = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-            self.push_op(MOp::Mov { dst: MReg::V(n), src: exp_raw, wide: false }, MInstFlags::NONE);
-            MReg::V(n)
-        } else {
-            exp_raw
-        };
-
         let (old_id, ok_id) = self.get_or_alloc_ovf_pair(inst);
-        let old_v = VReg(old_id);
-        let ok_v = VReg(ok_id);
-
-        if has_lse {
-            let cas_v = self.mfunc.alloc_vreg(cls);
-            self.push_op(
-                MOp::Mov { dst: MReg::V(cas_v), src: exp_narrow, wide: is_64 },
-                MInstFlags::NONE,
-            );
-            let mi = self.push_op(
-                MOp::LseCas {
-                    dst_expected: MReg::V(cas_v),
-                    new_val: new_r,
-                    base: ptr_r,
-                    size,
-                    acq,
-                    rel,
-                },
-                MInstFlags::MEM_READ
-                    .union(MInstFlags::MEM_WRITE)
-                    .union(MInstFlags::MEM_BARRIER)
-                    .union(MInstFlags::VOLATILE)
-                    .union(MInstFlags::PINNED),
-            );
-            self.mfunc.attach_note(mi, MNoteKind::Volatile);
-            if vbits < 32 {
-                self.emit_narrow_mask(MReg::V(old_v), MReg::V(cas_v), vbits);
-            } else {
-                self.push_op(
-                    MOp::Mov { dst: MReg::V(old_v), src: MReg::V(cas_v), wide: is_64 },
-                    MInstFlags::NONE,
-                );
-            }
-            let (_, vf) = self.push_flag_writer(
-                MOp::CmpReg { rn: MReg::V(old_v), rm: exp_narrow, shift: None, wide: is_64 },
-                MInstFlags::NONE,
-            );
-            let cset = self.push_op(
-                MOp::Csinc {
-                    dst: MReg::V(ok_v),
-                    rn: MReg::XZR,
-                    rm: MReg::XZR,
-                    cond: MCond::Ne,
-                    wide: false,
-                },
-                MInstFlags::NONE,
-            );
-            self.mfunc.set_vflag_use(cset, vf);
-            return Ok(());
-        }
-
-        // LL/SC compare-and-swap loop.
-        let retry_blk = self.new_mblock(false, self.cur_weight);
-        let store_blk = self.new_mblock(false, self.cur_weight);
-        let succ_blk = self.new_mblock(false, self.cur_weight);
-        let fail_blk = self.new_mblock(false, self.cur_weight);
-        let done_blk = self.new_mblock(false, self.cur_weight);
-        self.push_op(MOp::B { target: retry_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(self.cur_blk);
-
-        self.mfunc.begin_block(retry_blk);
-        self.cur_blk = retry_blk;
+        let cur_weight = self.cur_weight;
+        let block_weights = &mut self.block_weights;
         self.live_cmp = None;
-        let ld_dst = if vbits < 32 { self.mfunc.alloc_vreg(VRegClass::Gpr32) } else { old_v };
-        let ld_mi = self.push_op(
-            MOp::Ldxr { dst: MReg::V(ld_dst), base: ptr_r, size, acq },
-            MInstFlags::MEM_READ.union(MInstFlags::VOLATILE).union(MInstFlags::PINNED),
-        );
-        self.mfunc.attach_note(ld_mi, MNoteKind::Volatile);
-        if vbits < 32 {
-            self.emit_narrow_mask(MReg::V(old_v), MReg::V(ld_dst), vbits);
-        }
-        let (_, vf) = self.push_flag_writer(
-            MOp::CmpReg { rn: MReg::V(old_v), rm: exp_narrow, shift: None, wide: is_64 },
-            MInstFlags::NONE,
-        );
-        let br_ne = self.push_op(
-            MOp::BCond { cond: MCond::Ne, target: fail_blk },
-            MInstFlags::TERMINATOR,
-        );
-        self.mfunc.set_vflag_use(br_ne, vf);
-        self.push_op(MOp::B { target: store_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(retry_blk);
-
-        self.mfunc.begin_block(store_blk);
-        self.cur_blk = store_blk;
-        self.live_cmp = None;
-        let status_v = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-        let st_mi = self.push_op(
-            MOp::Stxr { status: MReg::V(status_v), src: new_r, base: ptr_r, size, rel },
-            MInstFlags::MEM_WRITE
-                .union(MInstFlags::MEM_BARRIER)
-                .union(MInstFlags::VOLATILE)
-                .union(MInstFlags::PINNED),
-        );
-        self.mfunc.attach_note(st_mi, MNoteKind::Volatile);
-        self.push_op(
-            MOp::Cbnz { rt: MReg::V(status_v), target: retry_blk, wide: false },
-            MInstFlags::TERMINATOR,
-        );
-        self.push_op(MOp::B { target: succ_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(store_blk);
-
-        self.mfunc.begin_block(succ_blk);
-        self.cur_blk = succ_blk;
-        let one_v = self.materialize_int_const(1, false);
-        self.mfunc.push_parallel_copy(&[(MReg::V(ok_v), MReg::V(one_v))], MInstFlags::NONE);
-        self.push_op(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(succ_blk);
-
-        self.mfunc.begin_block(fail_blk);
-        self.cur_blk = fail_blk;
-        self.push_op(
-            MOp::RawWord {
-                word: 0xd503_3f5f, // `clrex`
-                defs_gpr: 0,
-                uses_gpr: 0,
-                defs_fp: 0,
-                uses_fp: 0,
-                writes_flags: false,
-                reads_flags: false,
-                is_mem_barrier: true,
+        emit_cmpxchg_raw(
+            &mut self.mfunc,
+            &mut self.cur_blk,
+            &mut self.next_vflag,
+            |mf| {
+                let blk = mf.new_block(false);
+                block_weights.push(cur_weight);
+                blk
             },
-            MInstFlags::MEM_BARRIER.union(MInstFlags::PINNED),
+            VReg(old_id),
+            VReg(ok_id),
+            ptr_r,
+            exp_raw,
+            new_r,
+            size,
+            vbits,
+            flags,
+            has_lse,
         );
-        self.mfunc.push_parallel_copy(&[(MReg::V(ok_v), MReg::XZR)], MInstFlags::NONE);
-        self.push_op(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(fail_blk);
-
-        self.mfunc.begin_block(done_blk);
-        self.cur_blk = done_blk;
-        self.live_cmp = None;
         Ok(())
     }
 
     /// Lowers `Op::Fence` (`dmb ishld` for Acquire, `dmb ish` for Release/AcqRel/SeqCst; compiler barrier for single-thread).
     fn lower_fence(&mut self, flags: Flags) {
-        if flags.contains(Flags::SINGLE_THREAD) {
-            self.push_op(MOp::Nop, MInstFlags::MEM_BARRIER.union(MInstFlags::PINNED));
-            return;
-        }
-        let word = match flags.ordering() {
-            Some(Ordering::Acquire) => enc::dmb(Barrier::IshLd),
-            Some(Ordering::Release | Ordering::AcqRel | Ordering::SeqCst) => enc::dmb(Barrier::Ish),
-            _ => return,
-        };
-        self.push_op(
-            MOp::RawWord {
-                word,
-                defs_gpr: 0,
-                uses_gpr: 0,
-                defs_fp: 0,
-                uses_fp: 0,
-                writes_flags: false,
-                reads_flags: false,
-                is_mem_barrier: true,
-            },
-            MInstFlags::MEM_BARRIER.union(MInstFlags::PINNED),
-        );
+        emit_fence_raw(&mut self.mfunc, flags);
     }
 
     /// Lowers `Op::TlsAddr` via the indexed thread-local fast-path + slow-path (`pass/tls_index.rs`):
@@ -13256,226 +13491,30 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         &mut self,
         inst: usize,
         ref_id: RefId,
-        scratch_pairs: &mut Vec<(MReg, MReg), Alloc<'a>>,
+        _scratch_pairs: &mut Vec<(MReg, MReg), Alloc<'a>>,
     ) -> Result<(), TierError> {
         let rec = self.view.reference(ref_id);
-        let desc_t = self.targets.intern_outside(Outside::TlsDesc, Space::Static, false, self.names, inst)?;
-        let idx_t = self.targets.intern_outside(Outside::Tls(rec.place), Space::Tls, false, self.names, inst)?;
-        let getter_t = self.targets.intern_outside(Outside::TlsGetter, Space::Func, false, self.names, inst)?;
-
-        let desc_v = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.emit_got_load_addr(desc_v, desc_t);
-
-        let root_raw = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        let desc_root_off = i32::try_from(DESC_ROOT_WORDS.saturating_mul(8)).unwrap_or(0);
-        self.push_op(
-            MOp::Ldr {
-                dst: MReg::V(root_raw),
-                addr: AddrMode::BaseOff { base: MReg::V(desc_v), off: desc_root_off },
-                size: MemSize::X64,
-                signed: false,
-            },
-            MInstFlags::MEM_READ,
-        );
-        let root_off = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.push_op(
-            MOp::LogicalImm {
-                dst: MReg::V(root_off),
-                rn: MReg::V(root_raw),
-                imm: 0x7fff_ffff_ffff_ffffu64,
-                kind: LogicalKind::And,
-                wide: true,
-            },
-            MInstFlags::NONE,
-        );
-
-        let is_macos = self.opts.machine.os == Os::MacOs;
-        let mrs_word = if is_macos {
-            enc::mrs_tpidrro_el0(enc::X16)
-        } else {
-            enc_tls::mrs_tpidr_el0(enc::X16)
-        };
-        self.push_op(
-            MOp::RawWord {
-                word: mrs_word,
-                defs_gpr: 1u32 << 16,
-                uses_gpr: 0,
-                defs_fp: 0,
-                uses_fp: 0,
-                writes_flags: false,
-                reads_flags: false,
-                is_mem_barrier: false,
-            },
-            MInstFlags::PINNED,
-        );
-        let tp_raw = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.push_op(
-            MOp::Mov { dst: MReg::V(tp_raw), src: MReg::p(PReg::X16), wide: true },
-            MInstFlags::PINNED,
-        );
-        let tp_base = if is_macos {
-            let masked = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-            self.push_op(
-                MOp::LogicalImm {
-                    dst: MReg::V(masked),
-                    rn: MReg::V(tp_raw),
-                    imm: !7u64,
-                    kind: LogicalKind::And,
-                    wide: true,
-                },
-                MInstFlags::NONE,
-            );
-            masked
-        } else {
-            tp_raw
-        };
-
-        let root_slot = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.push_op(
-            MOp::AddReg {
-                dst: MReg::V(root_slot),
-                rn: MReg::V(tp_base),
-                rm: MReg::V(root_off),
-                shift: None,
-                wide: true,
-                sets_flags: false,
-            },
-            MInstFlags::NONE,
-        );
-        let table_v = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.push_op(
-            MOp::Ldr {
-                dst: MReg::V(table_v),
-                addr: AddrMode::BaseOff { base: MReg::V(root_slot), off: 0 },
-                size: MemSize::X64,
-                signed: false,
-            },
-            MInstFlags::MEM_READ,
-        );
-        let idx_v = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.emit_got_load_addr(idx_v, idx_t);
-
         let res_v = self.alloc_res_vreg(inst, Ty::PTR);
-        let chk_len_blk = self.new_mblock(false, self.cur_weight);
-        let load_slot_blk = self.new_mblock(false, self.cur_weight);
-        let fast_ok_blk = self.new_mblock(false, self.cur_weight);
-        let slow_blk = self.new_mblock(false, 1);
-        let join_blk = self.new_mblock(false, self.cur_weight);
-
-        self.push_op(
-            MOp::Cbz { rt: MReg::V(table_v), target: slow_blk, wide: true },
-            MInstFlags::TERMINATOR,
-        );
-        self.push_op(MOp::B { target: chk_len_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(self.cur_blk);
-
-        self.mfunc.begin_block(chk_len_blk);
-        self.cur_blk = chk_len_blk;
-        self.live_cmp = None;
-        let len_v = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        let len_off = i32::try_from(TABLE_LEN_WORDS.saturating_mul(8)).unwrap_or(0);
-        self.push_op(
-            MOp::Ldr {
-                dst: MReg::V(len_v),
-                addr: AddrMode::BaseOff { base: MReg::V(table_v), off: len_off },
-                size: MemSize::X64,
-                signed: false,
-            },
-            MInstFlags::MEM_READ,
-        );
-        let (_, vf) = self.push_flag_writer(
-            MOp::CmpReg { rn: MReg::V(idx_v), rm: MReg::V(len_v), shift: None, wide: true },
-            MInstFlags::NONE,
-        );
-        let br_hs = self.push_op(
-            MOp::BCond { cond: MCond::Hs, target: slow_blk },
-            MInstFlags::TERMINATOR,
-        );
-        self.mfunc.set_vflag_use(br_hs, vf);
-        self.push_op(MOp::B { target: load_slot_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(chk_len_blk);
-
-        self.mfunc.begin_block(load_slot_blk);
-        self.cur_blk = load_slot_blk;
-        self.live_cmp = None;
-        let slots_v = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.push_op(
-            MOp::AddImm {
-                dst: MReg::V(slots_v),
-                rn: MReg::V(table_v),
-                imm12: u16_of(TABLE_SLOTS).unwrap_or(0),
-                shift12: false,
-                wide: true,
-                sets_flags: false,
-            },
-            MInstFlags::NONE,
-        );
-        let fast_ptr = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-        self.push_op(
-            MOp::Ldr {
-                dst: MReg::V(fast_ptr),
-                addr: AddrMode::ScaledIdx { base: MReg::V(slots_v), idx: MReg::V(idx_v), shift: 3 },
-                size: MemSize::X64,
-                signed: false,
-            },
-            MInstFlags::MEM_READ,
-        );
-        self.push_op(
-            MOp::Cbz { rt: MReg::V(fast_ptr), target: slow_blk, wide: true },
-            MInstFlags::TERMINATOR,
-        );
-        self.push_op(MOp::B { target: fast_ok_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(load_slot_blk);
-
-        self.mfunc.begin_block(fast_ok_blk);
-        self.cur_blk = fast_ok_blk;
-        self.mfunc.push_parallel_copy(&[(MReg::V(res_v), MReg::V(fast_ptr))], MInstFlags::NONE);
-        self.push_op(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(fast_ok_blk);
-
-        self.mfunc.begin_block(slow_blk);
-        self.cur_blk = slow_blk;
-        self.live_cmp = None;
-        scratch_pairs.clear();
-        scratch_pairs.push((MReg::gpr(0), MReg::V(desc_v)));
-        scratch_pairs.push((MReg::gpr(1), MReg::V(idx_v)));
-        scratch_pairs.push((MReg::gpr(2), MReg::V(root_slot)));
-        self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+        let cur_weight = self.cur_weight;
+        let block_weights = &mut self.block_weights;
         self.has_calls = true;
-        let adrp = self.push_op(MOp::Adrp { dst: MReg::p(PReg::X16) }, MInstFlags::PINNED);
-        self.mfunc.attach_note(
-            adrp,
-            MNoteKind::Reloc { kind: RelocKind::GotPage21, target: getter_t, addend: 0 },
-        );
-        let ldr = self.push_op(
-            MOp::Ldr {
-                dst: MReg::p(PReg::X16),
-                addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
-                size: MemSize::X64,
-                signed: false,
-            },
-            MInstFlags::MEM_READ.union(MInstFlags::PINNED),
-        );
-        self.mfunc.attach_note(
-            ldr,
-            MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target: getter_t, addend: 0 },
-        );
-        let blr = self.push_op(
-            MOp::Blr { target: MReg::p(PReg::X16) },
-            MInstFlags::CALL.union(MInstFlags::PINNED),
-        );
-        self.mfunc.attach_note(
-            blr,
-            MNoteKind::CallClobbers { mask: CallClobbers::C_ABI_ARM64.clobbered.0 },
-        );
-        self.mfunc.push_parallel_copy(&[(MReg::V(res_v), MReg::gpr(0))], MInstFlags::NONE);
-        self.push_op(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
-        self.mfunc.end_block(slow_blk);
-
-        self.mfunc.begin_block(join_blk);
-        self.cur_blk = join_blk;
         self.live_cmp = None;
-        Ok(())
+        emit_tls_addr_raw(
+            &mut self.mfunc,
+            &mut self.cur_blk,
+            &mut self.next_vflag,
+            |mf, is_cold| {
+                let blk = mf.new_block(false);
+                block_weights.push(if is_cold { 1 } else { cur_weight });
+                blk
+            },
+            &mut self.targets,
+            self.names,
+            self.opts.machine.os,
+            inst,
+            rec.place,
+            res_v,
+        )
     }
 
     /// Lowers `Op::Insert` into a 128-bit NEON vector lane (`ins vd.T[lane], rn` or `ins vd.T[lane], vn.T[0]`).
