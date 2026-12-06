@@ -11,7 +11,7 @@
 //! - Zero-dependency pure-Rust RGB24 PNG encoder outputting a 640×360 ACES-tonemapped render.
 //! - Clean-slate MSL 2.4 & WGSL shader emission via `gpu::emit_abi`.
 
-use blaze_gpu_emit::GpuSafetyCert;
+use blaze_gpu_emit::HlirGpuSafetyCert;
 use blaze_own::{BrandedAlloc, Inline, with_brand};
 use blaze_silicon::metal::MetalDevice;
 use core::f32::consts::PI;
@@ -170,7 +170,7 @@ struct VerificationReport {
     flatten_version: FlattenVersion,
     dps_checksum: u32,
     lir_msl_bytes: usize,
-    lir_safety_cert: GpuSafetyCert,
+    lir_safety_cert: HlirGpuSafetyCert,
 }
 
 /// Summary of emitted clean-slate MSL 2.4 & WGSL shaders.

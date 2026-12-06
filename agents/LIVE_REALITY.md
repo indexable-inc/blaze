@@ -36,4 +36,4 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 - **Unwired tiers:** 2/4 (`Reference`, `Optimized`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
 - **Active replacement switches (`tools/switches.txt`):** 21
-- **Docs front matter (`docs/`):** `current` 39 · `plan` 119 (7 with `unbuilt:`) · `record` 4 · `superseded` 0
+- **Docs front matter (`docs/`):** `current` 40 · `plan` 118 (7 with `unbuilt:`) · `record` 4 · `superseded` 0

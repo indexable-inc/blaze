@@ -504,7 +504,7 @@ pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
     let policy = GpuSafetyPolicy { max_shared_bytes: max_shared, ..GpuSafetyPolicy::default() };
     let safe = verify_safe_gpu_hlir(&module, &verified, 0, policy, alloc)
         .map_err(LowerGpuError::Safety)?;
-    let safety_cert = safe.cert();
+    let safety_cert = *safe.cert();
     let wg = kernel.workgroup_size();
     let emit_opts = GpuEmitOpts::new()
         .with_entry_name(entry_name)

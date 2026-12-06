@@ -623,8 +623,7 @@ name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
- "blaze-fixed",
- "blaze-lir",
+ "blaze-hlir",
  "blaze-own",
 ]
 
@@ -1952,8 +1951,8 @@ dependencies = [
  "blaze-cad-field",
  "blaze-cir",
  "blaze-gpu-emit",
+ "blaze-hlir",
  "blaze-hw-probe",
- "blaze-lir",
  "blaze-own",
  "blaze-silicon",
  "blaze-sim",
