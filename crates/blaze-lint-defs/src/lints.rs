@@ -643,7 +643,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::shared_lock", Warn, "detects shared locks (`Mutex`, `RwLock`, `SpinLock`, `RawMutex`, `RawRwLock`, `FairMutex`, `ReentrantMutex`, `Condvar`, lock guards, and custom `*Lock`/`*Mutex` primitives) in non-test code where a share-nothing actor (`Inbox<M>`), per-worker local buffer merged at end, immutable snapshot + atomic swap, or SPSC/MPSC ring belongs; silence genuinely cold OS/init seams with `#[expect(blaze::shared_lock, reason = \"...\")]`")
         .externally_loaded(),
-    l("blaze::alloc_in_loop", Warn, "detects fresh heap allocations (`Vec::new`, `String::new`, `HashMap::new`, `BTreeMap::new`, `format!`, `.to_string()`, `.to_owned()`) inside `for`/`while`/`loop` bodies where hoisting and `.clear()`ing or reusing a per-turn scratch arena avoids per-iteration allocation")
+    l("blaze::alloc_in_loop", Warn, "detects non-escaping fresh heap allocations (`Vec::new`, `String::new`, `HashMap::new`, `BTreeMap::new`, `::with_capacity`, `format!`, `.to_string()`, `.to_owned()`, `.to_vec()`) inside `for`/`while`/`loop` bodies where hoisting above the loop and `.clear()`ing or allocating in a loop-scoped `region` / scratch arena eliminates per-iteration allocation; skips allocations that escape the loop")
         .externally_loaded(),
     l("blaze::pointer_chasing_collection", Warn, "detects cache-hostile pointer-chasing collections (`LinkedList`, `Vec<Box<dyn ...>>`) that defeat NEON vectorization and inlining, where flat `Vec`/`VecDeque`, a typed `enum`, or `Soa<T>` belongs")
         .externally_loaded(),
@@ -655,7 +655,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::compile_in_loop", Warn, "detects pattern or automaton compilation (`Pattern::new`, `Pattern::new_in`, `Regex::new`, `RegexSet::new`, `Glob::new`, `Finder::new`, `AhoCorasick::new`) inside a `for`/`while`/`loop` body where hoisting outside the loop avoids rebuilding the state machine every iteration")
         .externally_loaded(),
-    l("blaze::collect_then_iter", Warn, "detects `.collect::<...>().into_iter()` / `.collect().into_iter()` / `.collect::<...>().iter()` allocating a temporary collection only to immediately iterate it, where chaining iterator adapters directly avoids allocation")
+    l("blaze::collect_then_iter", Warn, "detects needless intermediate `.collect()` calls that defeat stream fusion — both chained `.collect::<...>().into_iter()` / `.iter()` / `.iter_mut()` and single-use `let tmp: Vec<_> = expr.collect();` bindings whose only use is linear iteration — where removing `.collect()` lets `stream_fusion` + `inline` + `SROA` fuse the pipeline into one zero-allocation loop")
         .externally_loaded(),
     l("blaze::prefer_bstd_battery", Warn, "detects third-party crates.io imports and qualified paths covered by audited first-party `bstd::*` batteries (registry in `blaze_lint_defs::batteries`), guiding users and agents to drop supply-chain risk without leaving `std`")
         .externally_loaded(),
