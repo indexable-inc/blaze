@@ -173,13 +173,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One-time Stage-0 bootstrap hop until the next release publishes and `.github/blaze-cli-version`
-          # is bumped (removed immediately in the post-release bump PR):
-          # - aarch64-apple-darwin: v0.20261203.1 embedded M5 FEAT_CSSC -> SIGILL on M1 macos-15 (#3089)
-          # - aarch64-unknown-linux-gnu: v0.20261203.1 hit misel UndefinedVReg during --opt-all LTO (#3115)
-          # - x86_64-unknown-linux-gnu: first x86-64 release archive (#2919; bzcode10 + opt-CAS landed in #3095/#3098/#3100)
-          - { target: aarch64-apple-darwin, os: [macos-15], stage0: true }
-          - { target: aarch64-unknown-linux-gnu, os: [ubuntu-26.04-arm], stage0: true }
+          # One-time Stage-0 bootstrap hop until v0.20261205.0 publishes and `.github/blaze-cli-version`
+          # is bumped (removed immediately in the post-release bump PR).
+          # Zero macOS runners: aarch64-apple-darwin will cross-compile on Linux (`--target aarch64-apple-darwin`)
+          # once a private macOS SDK sysroot archive is provisioned via `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`.
+          - { target: aarch64-unknown-linux-gnu, os: [self-hosted, arm64, ix, ix-cpu-32], stage0: true }
           - { target: x86_64-unknown-linux-gnu, os: [ubuntu-26.04], stage0: true }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
@@ -283,18 +281,18 @@ jobs:
           # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          run_bounded 12000 blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 12000 blaze build --aot-experimental -p blaze-cli --bin blaze -o target/release/blaze
           # Build `blaze-fact-shim` FIRST with `blaze` so `target/release/blaze-fact-shim` sits
           # beside `target/release/blaze` before invoking `./target/release/blaze` below (native
           # build scripts for `ring`/`libc`/`blaze-std` look for `blaze-fact-shim` beside `blaze`).
-          run_bounded 3600 blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 3600 blaze build --aot-experimental -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
           chmod 755 target/release/blaze target/release/blaze-fact-shim
           # Stage the freshly cut toolchain shelf and build `blaze-launcher` with the newly built
           # `target/release/blaze` so `blaze-launcher` immediately inherits this release's own
           # `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
           mkdir -p "$HOME/.blaze/toolchain"
           cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
-          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          run_bounded 3600 ./target/release/blaze build --aot-experimental -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
       - name: Archive and checksum
         run: |
           set -euo pipefail
