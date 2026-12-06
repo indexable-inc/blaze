@@ -258,10 +258,14 @@ jobs:
             ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
           fi
           rm -rf target/stage0
+          # Clear stale pre-baked store/cache state from older blaze versions or earlier VM snapshot
+          # boots (e.g. ix-cpu-32) before running Stage-0 with a new build_id + PINNED; preserves
+          # `$HOME/.blaze/toolchain` (including the 1.8 GB clang shelf) and `$HOME/.blaze/sources`.
+          rm -rf "$HOME/.blaze/store" "$HOME/.blaze/warm-toolchain" "$HOME/.blaze/proc-macro" "$HOME/.blaze/build-script" "$HOME/.blaze/native-code-v1"
           export PATH="$bin:$PATH"
           echo "$bin" >> "$GITHUB_PATH"
           blaze --version
-          run_bounded 600 blaze warm-toolchain
+          run_bounded 600 blaze warm-toolchain --stats
       - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
