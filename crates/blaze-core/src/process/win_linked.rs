@@ -773,14 +773,17 @@ mod tests {
             arg0: None,
             parent_death: ParentDeath::Kernel,
         };
-        // `ping -n 30 127.0.0.1` sleeps ~29s cleanly using only built-in Windows binaries.
-        let started =
-            start_run(&cmd(&["/C", "ping -n 30 127.0.0.1 > NUL"]), &link).expect("sleep starts");
+        // Pure `cmd.exe` built-in loop (zero external exe / `PATH` / Winsock dependencies); stays
+        // alive until `drop(child)` tears down the `KILL_ON_JOB_CLOSE` Job Object.
+        let started = start_run(&cmd(&["/C", "for", "/L", "%i", "in", "(1,0,2)", "do", "@rem"]), &link)
+            .expect("sleeper starts");
         let pid = started.child.pid();
         let soon = Deadline::after(clock.now(), Duration::from_millis(50));
-        let Waited::Running(child) = started.child.wait_until_on(soon, &clock).expect("wait")
-        else {
-            panic!("expected long-running child to still be alive after 50ms");
+        let child = match started.child.wait_until_on(soon, &clock).expect("wait") {
+            Waited::Running(child) => child,
+            Waited::Ended(exit) => {
+                panic!("expected long-running child to still be alive after 50ms, ended with {exit:?}");
+            }
         };
         assert_eq!(
             blaze_sys::windows::threading::is_process_alive(pid),

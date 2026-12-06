@@ -136,8 +136,9 @@ jobs:
           key: windows-check
       - name: Compile-check Windows OS, core, std, http, proc-macro, launcher, and blaze-cli crates
         shell: pwsh
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder -p blaze-http
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features
           cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features --features runtime

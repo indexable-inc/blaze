@@ -143,10 +143,12 @@ mod native_windows {
             .and_then(|host| host.spawner())
             .expect("Host::spawner on Windows");
         let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("task cx");
+        // Pure `cmd.exe` built-in loop (zero external exe / `PATH` / Winsock dependencies); stays
+        // alive until `drop(child)` tears down the `KILL_ON_JOB_CLOSE` Job Object.
         let spec = RunSpec {
             program: "cmd.exe",
             arg0: None,
-            args: &["/C", "ping -n 30 127.0.0.1 > NUL"],
+            args: &["/C", "for", "/L", "%i", "in", "(1,0,2)", "do", "@rem"],
             env: &[],
             dir: ".",
             streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
@@ -156,8 +158,11 @@ mod native_windows {
         let Started { child, .. } = spawner.start(&cx, &spec).expect("Spawner::start sleeper");
         let pid = child.id().0;
         let soon = Deadline::after(child.now(), Duration::from_millis(50));
-        let Waited::Running(child) = child.wait(soon).expect("short wait") else {
-            panic!("sleeper exited unexpectedly early");
+        let child = match child.wait(soon).expect("short wait") {
+            Waited::Running(child) => child,
+            Waited::Ended(exit) => {
+                panic!("sleeper exited unexpectedly early: {exit:?}");
+            }
         };
         assert_eq!(blaze_sys::windows::threading::is_process_alive(pid), Ok(true));
 
