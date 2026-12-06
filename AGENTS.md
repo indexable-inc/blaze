@@ -13,13 +13,12 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   probes, multi-RTT handshakes, or barriers. Replace clean-slate: single-flight streams, Bloom/batch
   deltas, speculative racing + cancel, BDP stealing, Kahn wake DAGs, 0-copy wire — even if alien.
   Overlap net, disk, CPU, build & agent waves so idle cores & RTTs -> 0.
-- **Subtraction-first & make the old way impossible (2040 SOTA; 0 backcompat):** Treat ALL
-  scaffolding (runners, scripts, workflows, dead crates, wrappers, dual pipelines) as mutable
-  surface, never scenery — absorb into `blaze`/`bstd` & delete legacy unprompted in 1 whole-port
-  (negative net LOC). Dogfood Blaze (0 Python), break APIs/formats/CLI anytime, lock optimal paths
-  in types (`using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proofs) + deny
-  lints. Never pause: parallel subagents fix ALL SOTA gaps & merge. 5-Whys -> **lang/`inline
-  for`/`bstd` -> type -> lint -> rule**; show `Effort`/`Impact` bars.
+- **Subtraction-first (2040 SOTA; 0 backcompat):** Scaffolding (runners, scripts, workflows, dead
+  crates, wrappers, dual pipelines) is mutable surface — absorb into `blaze`/`bstd` & delete legacy
+  in 1 port (negative net LOC). Dogfood Blaze (0 Python), break APIs/formats/CLI anytime, lock
+  optimal paths in types (`using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`,
+  proofs) + deny lints. Never pause: parallel subagents fix ALL SOTA gaps & merge. 5-Whys ->
+  **lang/`inline for`/`bstd` -> type -> lint -> rule**; show `Effort`/`Impact` bars.
 - **Author/lints vs optimizer:** (1) **Author+lints** own layout (`#[repr(soa)]`), effects
   (`#[blaze::pure]`, `using`), alloc & algos (check-time/PGO, no heuristics). (2) **Functional**
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
@@ -32,24 +31,25 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
   **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (~95%; never CLI-only):** Typed APIs in **`blaze-repl`** & **`blaze-shell`** + ADTs,
-  relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs), even if alien to humans.
-  **Dual front ends over 1 core:** non-terminal + terminal (`cd`/`ls`/pipes/TUIs); never nerf LLM
-  power. Use `blaze query`/`inspect`/`codemod`/`prof`.
+- **LLM-first (never CLI-only):** Typed APIs in **`blaze-repl`** & **`blaze-shell`** + ADTs,
+  relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs). **Dual front ends/1 core:**
+  non-terminal + terminal (`cd`/`ls`/pipes/TUIs); never nerf LLM. Use `blaze
+  query`/`inspect`/`codemod`/`prof`.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO `bstd`
-  + `using alloc: Alloc<'_>`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `pins/toolchain`
-  builds core; `blaze` builds all else (Tier 0 `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64
-  SFI `x26`/`x23` `pal::ix` — live-migratable + `bstd::actors` `.do` V1->V2; Tier 2 `hvbox`/KVM/WHPX
-  `DeterministicSentry`). **FV:** 99% types; 1% `requires`/`ensures` (`blaze-verify`/`Op::Assume`);
-  0.01% Lean 4 checkers/tables.
-- **Before work & responses:** **Sync `origin/main` first** (`git fetch origin main` & ff/branch off
-  latest; never read/work on stale HEAD). **Root:** ONLY `invoke_subagent`/`send_message`; queue via
-  `scripts --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` &
-  `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs:
-  `docs/README.md`, `.agents/skills/`. **>2m pre-mortem** (CI/release/build/deploy/bench): audit
-  seams before/during (callers, wire/auth/flag/ver, pins, cache/timeouts). **Responses:** answer
-  first; HTML bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline
-  CSS/`var(--*)`, no CDN/`path`/`height`).
+  + `using alloc`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `pins/toolchain`->core;
+  `blaze`->rest (Tier 0 `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64 SFI `x26`/`x23`
+  `pal::ix` (live-migratable, `.do` V1->V2); Tier 2 `hvbox`/KVM/WHPX `DeterministicSentry`). **FV:**
+  99% types; 1% `requires/ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean4 checkers.
+- **Before work & responses:** **Sync `origin/main` first** (`git fetch origin main`, ff/branch;
+  never work on stale HEAD). **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts
+  --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log
+  gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs: `docs/README.md`,
+  `.agents/skills/`. **>2m pre-mortem** (CI/release/build/deploy/bench): audit seams (callers,
+  wire/auth/flag/ver, pins, cache/timeouts). **Responses:** answer first; teach conversationally
+  (intuition/mental model before jargon; contrast "not X, actually Y" misconceptions; concrete
+  example -> first-principles why -> reusable rule; chunk 1 idea/turn, 1-2 line status updates,
+  offer deeper layers vs walls of text); HTML bars via `generative_ui` (`<agent-embed
+  src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
 
