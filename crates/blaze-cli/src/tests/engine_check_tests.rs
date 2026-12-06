@@ -3343,7 +3343,12 @@ pub fn use_pick() -> u32 { pick() }
             "cross-target check for {} must pass with 0 findings, got {findings:?}",
             target.as_str()
         );
-        assert_eq!(rep.status, bstd::entry::Status::OK, "expected Status::OK for {}", target.as_str());
+        assert!(
+            rep.status == bstd::entry::Status::OK,
+            "expected Status::OK for {}, got {:?}",
+            target.as_str(),
+            rep.status
+        );
     }
 
     // Verify cross-target answer root names are disjoint from the host root name while remaining
@@ -3356,7 +3361,7 @@ pub fn use_pick() -> u32 { pick() }
         TargetTriple::Aarch64AppleDarwin
     };
     let cross_root = crate::engine_answer::root_name_for_target("ws", cross_target, &frame);
-    assert_ne!(host_root.as_str(), cross_root.as_str(), "cross-target root must be disjoint from host root");
+    bstd::test::assert_ne!(host_root.as_str(), cross_root.as_str(), "cross-target root must be disjoint from host root");
     assert!(
         crate::engine_answer::is_checkout_root(cross_root.as_str(), host_root.as_str()),
         "cross-target root must remain under is_checkout_root for blaze clean"

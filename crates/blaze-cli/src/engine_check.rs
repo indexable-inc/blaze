@@ -1162,19 +1162,25 @@ fn tools_with_request_policy(
     };
     if policy.forbids_non_blessed() {
         for kind in [Kind::CrateScope, Kind::BodyCheck, Kind::Lint] {
-            fold(&mut tools.0[kind.index()], policy.tag(), &[]);
+            if let Some(slot) = tools.0.get_mut(kind.index()) {
+                fold(slot, policy.tag(), &[]);
+            }
         }
     }
     if let Some(mp) = manifest_path {
         let entries = [mp];
         for kind in [Kind::Units, Kind::UnitGraph] {
-            fold(&mut tools.0[kind.index()], 0x40, &entries);
+            if let Some(slot) = tools.0.get_mut(kind.index()) {
+                fold(slot, 0x40, &entries);
+            }
         }
     }
     if !target.is_host() {
         let entries = [target.as_str()];
         for kind in [Kind::Units, Kind::UnitGraph, Kind::CrateScope, Kind::BodyCheck, Kind::Lint, Kind::Script] {
-            fold(&mut tools.0[kind.index()], 0x41, &entries);
+            if let Some(slot) = tools.0.get_mut(kind.index()) {
+                fold(slot, 0x41, &entries);
+            }
         }
     }
     tools

@@ -1480,7 +1480,7 @@ fn open_native_run(
         Ok(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => {
             if let Err(error) = ensure_shelf() {
                 let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
-                let err_s = error.to_string();
+                let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
                 msg.push_str(err_s.as_str());
                 return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
             }
@@ -1492,7 +1492,7 @@ fn open_native_run(
             ) {
                 Ok(found) => found,
                 Err(error) => {
-                    let msg = error.to_string();
+                    let msg = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
                     return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, msg.as_str(), shared));
                 }
             };
@@ -1519,7 +1519,7 @@ fn open_native_run(
                 Ok(owned) => owned,
                 Err(error) => {
                     let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
-                    let err_s = error.to_string();
+                    let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
                     msg.push_str(err_s.as_str());
                     return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
                 }

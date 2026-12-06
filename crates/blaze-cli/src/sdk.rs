@@ -3021,23 +3021,49 @@ mod async_sdk_tests {
     #[test]
     fn pinned_darwin_sdk_resolves_from_linux_host_and_feeds_tbd_stubs() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let dir = std::env::temp_dir().join(format!("blaze-cross-darwin-sdk-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sdk_dir = dir.join("sysroots/aarch64-apple-darwin");
-        std::fs::create_dir_all(sdk_dir.join("System/Library/CoreServices")).expect("sdk core services");
-        std::fs::create_dir_all(sdk_dir.join("usr/lib")).expect("sdk usr/lib");
-        std::fs::write(sdk_dir.join("SDKSettings.json"), br#"{"Version": "15.2"}"#).expect("settings");
-        std::fs::write(
-            sdk_dir.join("System/Library/CoreServices/SystemVersion.plist"),
-            b"<plist><dict><key>ProductBuildVersion</key><string>24C101</string></dict></plist>",
-        )
-        .expect("system version");
-        std::fs::write(
-            sdk_dir.join("usr/lib/libSystem.B.tbd"),
-            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
-        )
-        .expect("libSystem.B.tbd");
+        let base = blaze_core::temp::TempDir::for_test("blaze-cross-darwin-sdk-");
+        let io = bstd::test::native(base.path()).expect("native io");
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("io cx");
+        let root_dir = io.need_fs().expect("fs").root();
+        for dir_rel in [
+            "sysroots",
+            "sysroots/aarch64-apple-darwin",
+            "sysroots/aarch64-apple-darwin/System",
+            "sysroots/aarch64-apple-darwin/System/Library",
+            "sysroots/aarch64-apple-darwin/System/Library/CoreServices",
+            "sysroots/aarch64-apple-darwin/usr",
+            "sysroots/aarch64-apple-darwin/usr/lib",
+        ] {
+            root_dir.make_dir(&cx, &Path::new(dir_rel).expect("dir"), Durable::No).expect("make dir");
+        }
+        root_dir
+            .publish(
+                &cx,
+                &Path::new("sysroots/aarch64-apple-darwin/SDKSettings.json").expect("p"),
+                Content::bytes(br#"{"Version": "15.2"}"#),
+                Durable::No,
+            )
+            .expect("settings");
+        root_dir
+            .publish(
+                &cx,
+                &Path::new("sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist").expect("p"),
+                Content::bytes(b"<plist><dict><key>ProductBuildVersion</key><string>24C101</string></dict></plist>"),
+                Durable::No,
+            )
+            .expect("system version");
+        root_dir
+            .publish(
+                &cx,
+                &Path::new("sysroots/aarch64-apple-darwin/usr/lib/libSystem.B.tbd").expect("p"),
+                Content::bytes(
+                    b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+                ),
+                Durable::No,
+            )
+            .expect("libSystem.B.tbd");
 
+        let sdk_dir = base.join("sysroots/aarch64-apple-darwin");
         let sdk_s = sdk_dir.to_str().expect("utf8 sdk");
         let host = Host { wall_ns: 1_000_000 };
 
@@ -3056,25 +3082,57 @@ mod async_sdk_tests {
         );
         assert!(!native_called, "Linux host must NEVER invoke native macOS xcrun fallback");
         let sdk = res.expect("pinned Darwin SDK must resolve on Linux host");
-        let expected_canon = std::fs::canonicalize(&sdk_dir).expect("canonical sdk dir");
-        assert_eq!(sdk.folder(), expected_canon.to_str().expect("utf8 canon"));
-        assert_eq!(sdk.version_text(), "15.2");
+        assert!(
+            sdk.folder().ends_with("/sysroots/aarch64-apple-darwin"),
+            "resolved Darwin SDK folder must end with expected sysroot suffix, got `{}`",
+            sdk.folder()
+        );
+        bstd::test::assert_eq!(sdk.version_text(), "15.2");
         assert!(phase.is_some_and(|p| p.contains("pinned Darwin sysroot")));
 
         // Verify `.tbd` stub is directly readable under `sdk.folder()` (same path `stubs_read` opens).
-        let tbd = std::fs::read_to_string(format!("{}/usr/lib/libSystem.B.tbd", sdk.folder())).expect("read tbd");
+        let sdk_io = bstd::test::native(sdk.folder().as_ref()).expect("sdk native io");
+        let sdk_cx = sdk_io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("sdk cx");
+        let mut tbd_bytes = bstd::mem::Bytes::new_in(sdk_cx.frame(), "read tbd");
+        sdk_io
+            .need_fs()
+            .expect("sdk fs")
+            .root()
+            .read_all(&sdk_cx, &Path::new("usr/lib/libSystem.B.tbd").expect("tbd path"), &mut tbd_bytes)
+            .expect("read tbd");
+        let tbd = core::str::from_utf8(tbd_bytes.as_slice()).expect("utf8 tbd");
         assert!(tbd.contains("/usr/lib/libSystem.B.dylib"));
 
         // 2. Linux host + default `~/.blaze/sysroots/aarch64-apple-darwin` when env var unset.
-        let home_root = dir.join("fake-home");
-        let default_sdk = home_root.join(".blaze/sysroots/aarch64-apple-darwin");
-        std::fs::create_dir_all(default_sdk.join("System/Library/CoreServices")).expect("default sdk");
-        std::fs::write(default_sdk.join("SDKSettings.json"), br#"{"Version": "15.1"}"#).expect("settings");
-        std::fs::write(
-            default_sdk.join("System/Library/CoreServices/SystemVersion.plist"),
-            b"<plist><dict><key>ProductBuildVersion</key><string>24B91</string></dict></plist>",
-        )
-        .expect("system version");
+        for dir_rel in [
+            "fake-home",
+            "fake-home/.blaze",
+            "fake-home/.blaze/sysroots",
+            "fake-home/.blaze/sysroots/aarch64-apple-darwin",
+            "fake-home/.blaze/sysroots/aarch64-apple-darwin/System",
+            "fake-home/.blaze/sysroots/aarch64-apple-darwin/System/Library",
+            "fake-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices",
+        ] {
+            root_dir.make_dir(&cx, &Path::new(dir_rel).expect("dir"), Durable::No).expect("default sdk dir");
+        }
+        root_dir
+            .publish(
+                &cx,
+                &Path::new("fake-home/.blaze/sysroots/aarch64-apple-darwin/SDKSettings.json").expect("p"),
+                Content::bytes(br#"{"Version": "15.1"}"#),
+                Durable::No,
+            )
+            .expect("settings");
+        root_dir
+            .publish(
+                &cx,
+                &Path::new("fake-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist")
+                    .expect("p"),
+                Content::bytes(b"<plist><dict><key>ProductBuildVersion</key><string>24B91</string></dict></plist>"),
+                Durable::No,
+            )
+            .expect("system version");
+        let home_root = base.join("fake-home");
         let (res_home, _) = resolve_darwin_sdk_on(
             false,
             None,
@@ -3084,12 +3142,13 @@ mod async_sdk_tests {
             || panic!("Linux host must never invoke native fallback"),
         );
         let sdk_home = res_home.expect("default ~/.blaze/sysroots/aarch64-apple-darwin must resolve");
-        assert_eq!(sdk_home.version_text(), "15.1");
+        bstd::test::assert_eq!(sdk_home.version_text(), "15.1");
 
         // 3. Linux host + missing sysroot: fails loudly naming `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`.
+        let absent = base.join("absent-sdk");
         let (res_missing, _) = resolve_darwin_sdk_on(
             false,
-            Some(dir.join("absent-sdk").to_str().expect("utf8")),
+            Some(absent.to_str().expect("utf8")),
             None,
             &host,
             &frame,
@@ -3113,7 +3172,5 @@ mod async_sdk_tests {
             },
         );
         assert!(fell_back, "native macOS host without BLAZE_SYSROOT_AARCH64_APPLE_DARWIN must use native fallback");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

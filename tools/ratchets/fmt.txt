@@ -45,7 +45,7 @@ blaze-cc	0	0	39	0	0
 blaze-cert	7	0	114	15	23
 blaze-check	6	15	29	56	85
 blaze-cir	14	0	50	2080	96
-blaze-cli	274	3	789	3198	1224
+blaze-cli	274	3	789	3187	1224
 blaze-cli-spec	1	0	17	14	9
 blaze-code	8	0	30	47	31
 blaze-code-db	1	0	147	17	4
@@ -132,7 +132,7 @@ blaze-pg	16	2	33	82	57
 blaze-pins	0	0	3	1	0
 blaze-pqc	10	25	30	13	115
 blaze-preview	0	0	13	14	1
-blaze-proc-macro	49	6	171	1277	201
+blaze-proc-macro	49	6	171	1276	201
 blaze-producers	1	0	4	13	4
 blaze-project	1	0	9	3	4
 blaze-project-ruby	0	0	5	0	0
