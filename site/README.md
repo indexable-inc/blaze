@@ -542,6 +542,9 @@ move more than one pixel a frame. `--weather rain|storm|clearing|fog` holds a we
 into one sheet, four to a row.
 `--zoom 0,0,8 --follow fox|robot` keeps the closer look on that one at each frame's second, so a sheet of a walk stays
 on the walker (how the character sheets are made). `--hover terminal|fox|robot|firebox` draws the pointer's outline; `--src <dir>` bundles a pinned copy of `client/`.
+The weather sheet, after any change to wet, fog, mood or the ground's shading: `--times 30:rain,30:storm,30:fog,30:clearing
+--zoom 0,0,5 --follow robot --sheet 4 --size 800x600`. Look at the fog frame most: the robot and the ground there must be
+even, with no blocks (the rain's first spots once showed through fog's damp as a fixed grey camouflage).
 
 Re-render the stills after any change to the scene, the story's `STILL_TIME` or `FRAMES`, or the page shows one picture
 and then another. `static/brand/fox-sit.svg` and `fox-sleep.svg` are hand-drawn pixel grids (paths of unit squares,

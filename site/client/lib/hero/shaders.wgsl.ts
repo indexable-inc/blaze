@@ -910,8 +910,12 @@ fn smear(d0: f32, h0: f32, arc: f32, period: f32) -> f32 {
   var wetK = 0.0;
   var sheen = vec3f(0.0);
   if (g.wx.y > 0.004 && n.y > 0.55 && water < 0.5 && ((mat == 0u && i.wpos.y < 2.6) || mat == 5u || mat == 7u || mat == 8u || mat == 10u || mat == 11u || mat == 12u)) {
+    // (In spots only while rain is falling on it: the first drops. Damp that nothing is raining on, fog's dew or a
+    // shower's drying, is even. Spots held at a part-wet with no rain were a fixed camouflage of dark 5 cm blocks
+    // over all that faces the sky, the robot most: fog is wet 0.25 and no rain.)
     let spots = step(hash21(floor(i.wpos.xz * 21.0) + floor(i.wpos.y * 7.0)), g.wx.y * 1.7);
-    let wet = mix(spots, 1.0, smoothstep(0.4, 0.75, g.wx.y)) * smoothstep(0.55, 0.8, n.y);
+    let falling = smoothstep(0.004, 0.06, g.wx.x);
+    let wet = mix(smoothstep(0.0, 0.75, g.wx.y), mix(spots, 1.0, smoothstep(0.4, 0.75, g.wx.y)), falling) * smoothstep(0.55, 0.8, n.y);
     wetK = wet;
     alb *= mix(1.0, 0.5, wet);
     // The sheen: the sky, and each lamp and fire where the eye would see it thrown back.
