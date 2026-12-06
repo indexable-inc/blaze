@@ -73,8 +73,14 @@ pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
     let mut hash = blaze_ids::Hasher::new(blaze_build_script::c_tasks_probe::REPLY_DOMAIN);
     hash.update(&code.to_le_bytes());
     for part in [stdout, stderr] {
-        let [b0, b1, b2, b3, ..] = part.len().to_le_bytes();
-        hash.update(&[b0, b1, b2, b3]).update(part);
+        let len = match u32::try_from(part.len()) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = err;
+                u32::MAX
+            }
+        };
+        hash.update(&len.to_le_bytes()).update(part);
     }
     hash.finish()
 }
