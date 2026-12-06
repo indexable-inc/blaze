@@ -365,7 +365,8 @@ impl crate::poll::StackMemory for SignalStack {
 /// [`crate::poll::on_poll_fault`] + [`crate::poll::apply`] so returning from the signal resumes
 /// execution directly inside the compiled `Opt` loop-entry variant; otherwise disarms
 /// `blaze_poll_page` back to `PROT_READ` so the load retries cleanly.
-fn handle_osr_poll_fault(ctx: *mut c_void) {
+#[inline(never)]
+pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.is_null() {

@@ -337,16 +337,28 @@ static POLL_PAGE_LEN: AtomicUsize = AtomicUsize::new(0);
 /// [`on_poll_fault`].
 #[cfg(unix)]
 pub fn poll_page_addr() -> u64 {
+    ensure_poll_page_near(0)
+}
+
+/// Maps the process's dedicated OSR poll page (`blaze_poll_page`) near `hint` (if not already
+/// mapped) so AArch64 `adrp` (`±4 GiB`) from the JIT code reservation always reaches it.
+#[cfg(unix)]
+pub fn ensure_poll_page_near(hint: usize) -> u64 {
     let existing = POLL_PAGE_BASE.load(Ordering::Acquire);
     if existing != 0 {
         return existing as u64;
     }
     use blaze_sys::posix::io;
     let page = crate::sys::page().unwrap_or(4096);
-    // SAFETY: anonymous private 1-page read-only mapping; never unmapped once published.
+    let hint_ptr = if hint != 0 {
+        core::ptr::NonNull::new((hint & !(page.saturating_sub(1))) as *mut u8)
+    } else {
+        None
+    };
+    // SAFETY: anonymous private 1-page read-only mapping (non-fixed hint); never unmapped once published.
     let Ok(mapped) = (unsafe {
         io::mmap(
-            None,
+            hint_ptr,
             page,
             io::Prot::READ,
             io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS,

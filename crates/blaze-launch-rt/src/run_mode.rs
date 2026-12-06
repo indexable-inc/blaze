@@ -2982,6 +2982,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         let layout = Layout::of(page)?;
         let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
         let base = code.base();
+        #[cfg(unix)]
+        let _ = crate::poll::ensure_poll_page_near(base.saturating_add(layout.whole));
         let shared = std::sync::Arc::new(crate::table::Shared::new(
             MOST_SLOTS,
             base + layout.words,
