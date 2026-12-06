@@ -84,18 +84,30 @@ fn prof_err(msg: &'static str) -> CliError {
 fn open_profiles_dirs(
     cx: &Cx,
     fs: &Fs,
-    home: &str,
+    home: crate::store::HomeRoot<'_>,
 ) -> Result<(Dir<ReadWrite>, Dir<ReadWrite>), CliError> {
-    let profiles_path = Path::new(blaze_paths::home::PROFILES)
+    let (profiles_base, profiles_rel, live_rel) = match home {
+        crate::store::HomeRoot::BlazeHome(bh) => (
+            bh,
+            blaze_paths::home::names::PROFILES,
+            "profiles/live",
+        ),
+        crate::store::HomeRoot::UserHome(uh) => (
+            uh,
+            blaze_paths::home::PROFILES,
+            blaze_paths::home::PROFILES_LIVE,
+        ),
+    };
+    let profiles_path = Path::new(profiles_rel)
         .map_err(|_| prof_err("blaze prof: invalid profiles directory path"))?;
-    let live_path = Path::new(blaze_paths::home::PROFILES_LIVE)
+    let live_path = Path::new(live_rel)
         .map_err(|_| prof_err("blaze prof: invalid live profiles directory path"))?;
     let profiles = fs
-        .home(cx, home, &profiles_path)
-        .map_err(|_| prof_err("blaze prof: could not open `$HOME/.blaze/profiles`"))?;
+        .home(cx, profiles_base, &profiles_path)
+        .map_err(|_| prof_err("blaze prof: could not open profiles directory"))?;
     let live = fs
-        .home(cx, home, &live_path)
-        .map_err(|_| prof_err("blaze prof: could not open `$HOME/.blaze/profiles/live`"))?;
+        .home(cx, profiles_base, &live_path)
+        .map_err(|_| prof_err("blaze prof: could not open live profiles directory"))?;
     Ok((profiles, live))
 }
 
@@ -276,10 +288,8 @@ pub(crate) fn command(
     } else {
         None
     };
-    let home = crate::env_var(env, blaze_paths::env_vars::BLAZE_HOME)?
-        .filter(|v| !v.is_empty())
-        .or(crate::user_home(env)?.filter(|v| !v.is_empty()))
-        .ok_or_else(|| prof_err("blaze prof: HOME is unset"))?;
+    let home = crate::store::HomeRoot::from_env(env)?
+        .ok_or_else(|| prof_err("blaze prof: BLAZE_HOME and HOME are unset"))?;
     let prof_args = ProfArgs {
         action,
         rest,
@@ -299,7 +309,7 @@ pub(crate) fn run(
     cx: &Cx,
     clock: &Clock,
     fs: &Fs,
-    home: &str,
+    home: crate::store::HomeRoot<'_>,
     out: &Out,
     err: &Out,
     args: ProfArgs<'_>,

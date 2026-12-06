@@ -78,12 +78,14 @@ const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 /// loaded (`pgo_bytes.is_none()`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoPgoBehavior {
-    /// Default for `--aot-experimental` without PGO: optimize every non-`#[cold]`,
-    /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt` so
-    /// unprofiled standalone AOT binaries never silently degrade by 3–8× on straight-line and
-    /// recursive hot paths (Rule 3, Rule 16).
+    /// Explicit `--opt-all` behavior without PGO: optimize every non-`#[cold]`,
+    /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt`.
     OptAll,
-    /// Promote only loop-bearing and `#[inline(always)]` functions when unprofiled.
+    /// Default for unprofiled `--aot-experimental` / `--release`: route loop-bearing functions to
+    /// [`blaze_emit::EmitProfile::MidOpt`] (`aegraph` + LICM + BCE + `mra` — 2.64× faster than
+    /// full 25-pass `Opt`, zero `superopt_a64`/mach-egraph/GEMM/SMS) while emitting loop-free
+    /// straight-line bodies (including loop-free `#[inline(always)]` and large-frame bodies) with
+    /// [`blaze_emit::EmitProfile::Fast`] (`mra_fast`, Rule 16).
     StaticLoopsOnly,
     /// Keep all unprofiled functions at `EmitProfile::Fast`.
     FastOnly,
@@ -92,23 +94,24 @@ pub enum NoPgoBehavior {
 /// Tiering policy for standalone `--aot-experimental` / `--release` export codegen and ThinLTO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AotTierPolicy {
-    /// Default `--aot-experimental`:
+    /// Default `--aot-experimental` / `--release`:
     /// - When a persisted `BPG1` PGO profile IS loaded (`pgo_bytes.is_some()`): runs full
-    ///   ThinLTO + Zero-ABI + `EmitProfile::Opt` for PGO-hot symbols (`weight >= min_pgo_weight`)
-    ///   and unprofiled loop / `#[inline(always)]` functions (`pgo_w == 0` when
-    ///   `promote_unprofiled_loops` is true), emitting genuinely cold functions with
-    ///   `EmitProfile::Fast`.
+    ///   ThinLTO + Zero-ABI + `EmitProfile::Opt` strictly for PGO-hot symbols
+    ///   (`weight >= min_pgo_weight`), routes unprofiled loop functions (`pgo_w == 0` when
+    ///   `promote_unprofiled_loops` is true) to `EmitProfile::MidOpt`, and emits genuinely cold
+    ///   and loop-free bodies with `EmitProfile::Fast`.
     /// - When NO PGO profile is loaded (`pgo_bytes.is_none()`): governed explicitly by
-    ///   `without_pgo` (default [`NoPgoBehavior::OptAll`], so unprofiled standalone binaries
-    ///   are always fully optimized out of the box).
+    ///   `without_pgo` (default [`NoPgoBehavior::StaticLoopsOnly`], routing loop-bearing bodies
+    ///   to `EmitProfile::MidOpt` and keeping loop-free cold bodies on `EmitProfile::Fast`; pass
+    ///   `--opt-all` to opt every non-cold body with `EmitProfile::Opt`).
     PgoGated {
         /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
-        /// to promote to opt when a PGO profile is loaded (default: `100`, matching
-        /// `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        /// to promote to `EmitProfile::Opt` when a PGO profile is loaded (default: `100`,
+        /// matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
         min_pgo_weight: u64,
-        /// Under a partial persisted PGO profile (`pgo_bytes.is_some()`), promote unprofiled
-        /// functions (`pgo_w == 0`) containing loops (`loop_heat.max_depth > 0`) or
-        /// `#[inline(always)]` to `EmitProfile::Opt`.
+        /// Under a partial persisted PGO profile (`pgo_bytes.is_some()`), route unprofiled
+        /// loop-bearing functions (`pgo_w == 0` and `loop_heat.max_depth > 0`) to
+        /// `EmitProfile::MidOpt` (keeping `EmitProfile::Opt` strictly on PGO-hot functions).
         promote_unprofiled_loops: bool,
         /// Explicit policy when no persisted PGO profile is loaded (`pgo_bytes.is_none()`).
         without_pgo: NoPgoBehavior,
@@ -123,7 +126,7 @@ impl AotTierPolicy {
         Self::PgoGated {
             min_pgo_weight: 100,
             promote_unprofiled_loops: true,
-            without_pgo: NoPgoBehavior::OptAll,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
         }
     }
 
@@ -131,8 +134,8 @@ impl AotTierPolicy {
     /// loaded.
     ///
     /// When `!has_pgo` and `without_pgo == NoPgoBehavior::OptAll`, canonicalizes to
-    /// [`Self::OptAll`] so unprofiled `--aot-experimental` and `--aot-experimental --opt-all`
-    /// execute identically and share 100% of `BLZOLT01` SCC cache keys (Rule 21).
+    /// [`Self::OptAll`] so explicit `NoPgoBehavior::OptAll` and `--opt-all` execute identically
+    /// and share 100% of `BLZOLT01` SCC cache keys (Rule 21).
     pub const fn resolve(self, has_pgo: bool) -> Self {
         match self {
             Self::OptAll => Self::OptAll,
@@ -164,6 +167,10 @@ pub struct ExportLtoOpts<'b> {
     /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
     /// `EmitProfile::Opt` per body (default: [`AotTierPolicy::pgo_gated_default`]).
     pub tier_policy: AotTierPolicy,
+    /// Optional direct in-memory [`BuiltLir`] slab handed off from an in-process lowering pass so
+    /// continuous Kahn LTO workers consume pre-lowered LIR directly with zero `BLZLIR02`
+    /// serialization/decode round-trip. Transport-only: never hashed into `BLZOLT01` keys.
+    pub in_memory_lir: Option<&'b InMemoryLirSlab>,
 }
 
 impl ExportLtoOpts<'static> {
@@ -189,6 +196,7 @@ impl ExportLtoOpts<'static> {
             },
             pgo_bytes: None,
             tier_policy: AotTierPolicy::pgo_gated_default(),
+            in_memory_lir: None,
         }
     }
 }
@@ -310,7 +318,8 @@ impl fmt::Display for ExportLtoError {
 
 impl core::error::Error for ExportLtoError {}
 
-/// Fine-grained sub-phase timings and cache hit counters for [`optimize_export_all_par_cached`].
+/// Fine-grained sub-phase timings, cache hit counters, tier breakdown, and pre-emit LIR dedup
+/// counters for [`optimize_export_all_par_cached`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExportLtoTimes {
     pub bfs_ns: u64,
@@ -322,6 +331,15 @@ pub struct ExportLtoTimes {
     pub lir_misses: usize,
     pub emit_hits: usize,
     pub emit_misses: usize,
+    /// Bodies emitted through full 25-pass `EmitProfile::Opt` (PGO-hot or `--opt-all`).
+    pub hot_pgo_opt_bodies: usize,
+    /// Bodies emitted through lean `EmitProfile::MidOpt` (`aegraph` + LICM + BCE + `mra`).
+    pub mid_opt_bodies: usize,
+    /// Bodies emitted through `EmitProfile::Fast` (`mra_fast`).
+    pub cold_fast_bodies: usize,
+    /// Singleton SCC duplicates folded before SCC optimization & codegen via canonical BLAKE3
+    /// pre-emit LIR content hashing (Unlock #1 Phase 1).
+    pub pre_emit_lir_dedup_folded: usize,
 }
 
 /// Lock-free live progress sink for whole-program all-crate ThinLTO (Rule 14, Rule 30).
@@ -340,12 +358,158 @@ pub trait LtoProgressSink: Sync {
     fn end_row(&self, _slot: Option<usize>, _completed: bool) {}
 }
 
+/// Pre-lowered in-memory [`BuiltLir`] + walk declarations handed directly into export LTO without
+/// serializing to or decoding from `BLZLIR02` bytes.
+pub struct InMemoryBuiltLir {
+    pub built: BuiltLir<SharedAlloc<'static>>,
+    pub declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+}
+
+/// Deterministic approximate byte-weight estimate for one [`BuiltLir`] body used to rank
+/// heaviest straggler SCCs first in upfront LPT critical-path scheduling.
+#[inline]
+pub fn built_lir_size_hint(built: &BuiltLir<SharedAlloc<'static>>) -> usize {
+    let v = built.func.view();
+    v.len()
+        .saturating_mul(16)
+        .saturating_add(v.blocks().saturating_mul(32))
+        .max(1)
+}
+
+/// Uncontended per-row `Sync` slab of pre-lowered [`InMemoryBuiltLir`] bodies for direct
+/// zero-decode handoff into continuous Kahn LTO workers (Rule 16, Rule 100).
+///
+/// Each walk row owns an independent [`bstd::sync::Lock`] slot so parallel SCC workers consume
+/// their assigned rows via non-blocking `try_lock().take()` with zero contention and zero `unsafe`,
+/// while `size_hints` exposes O(1) lock-free pre-LTO body size estimates for LPT priority ordering.
+pub struct InMemoryLirSlab {
+    slots: Vec<bstd::sync::Lock<Option<InMemoryBuiltLir>>, SharedAlloc<'static>>,
+    size_hints: Vec<u32, SharedAlloc<'static>>,
+    hits: core::sync::atomic::AtomicUsize,
+}
+
+impl fmt::Debug for InMemoryLirSlab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryLirSlab")
+            .field("rows", &self.slots.len())
+            .field("hits", &self.hits.load(core::sync::atomic::Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl InMemoryLirSlab {
+    /// Allocates an empty slab sized for `row_count` walk rows.
+    pub fn with_rows_in(row_count: usize, shared: SharedAlloc<'static>) -> Self {
+        let mut slots = Vec::with_capacity_in(row_count, shared);
+        for _ in 0..row_count {
+            slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+        }
+        let mut size_hints = Vec::with_capacity_in(row_count, shared);
+        size_hints.resize(row_count, 0);
+        Self {
+            slots,
+            size_hints,
+            hits: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Inserts a pre-lowered [`BuiltLir`] and its declarations at walk `row`, recording its O(1)
+    /// LPT size hint.
+    pub fn insert(
+        &mut self,
+        row: usize,
+        built: BuiltLir<SharedAlloc<'static>>,
+        declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+    ) {
+        if row >= self.slots.len() {
+            let needed = row.saturating_add(1);
+            while self.slots.len() < needed {
+                self.slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+                self.size_hints.push(0);
+            }
+        }
+        let hint = u32::try_from(built_lir_size_hint(&built)).unwrap_or(u32::MAX).max(1);
+        if let Some(h) = self.size_hints.get_mut(row) {
+            *h = hint;
+        }
+        if let Some(slot) = self.slots.get_mut(row) {
+            *slot.get_mut() = Some(InMemoryBuiltLir { built, declared });
+        }
+    }
+
+    /// Returns `true` iff walk `row` was populated in this slab (O(1), lock-free).
+    #[inline]
+    pub fn has_row(&self, row: usize) -> bool {
+        self.size_hints.get(row).copied().unwrap_or(0) > 0
+    }
+
+    /// Returns the O(1) lock-free approximate byte-size hint for walk `row`, if populated.
+    #[inline]
+    pub fn size_hint(&self, row: usize) -> Option<usize> {
+        let h = self.size_hints.get(row).copied().unwrap_or(0);
+        (h > 0).then(|| usize::try_from(h).unwrap_or(usize::MAX))
+    }
+
+    /// Borrows the in-memory [`InMemoryBuiltLir`] for walk `row` without consuming or cloning it
+    /// (used by parallel pre-emit BLAKE3 LIR content-hash dedup before Kahn DAG execution).
+    pub fn with_ref<R>(&self, row: usize, f: impl FnOnce(&InMemoryBuiltLir) -> R) -> Option<R> {
+        if !self.has_row(row) {
+            return None;
+        }
+        let slot = self.slots.get(row)?;
+        let guard = slot.try_lock()?;
+        guard.as_ref().map(f)
+    }
+
+    /// Consumes the in-memory [`InMemoryBuiltLir`] for walk `row` without cloning or decoding
+    /// `BLZLIR02` bytes. Safe to call concurrently from distinct SCC workers.
+    pub fn take(&self, row: usize) -> Option<InMemoryBuiltLir> {
+        if !self.has_row(row) {
+            return None;
+        }
+        let slot = self.slots.get(row)?;
+        let item = slot.try_lock()?.take()?;
+        self.hits.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(item)
+    }
+
+    /// Number of direct zero-decode in-memory handoffs served by this slab (Rule 23 telemetry).
+    #[inline]
+    pub fn hits(&self) -> usize {
+        self.hits.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Lock-free `Sync` read-only cache view for parallel LTO workers (`BLZOLT01` SCC hit probing,
+/// `BLZLIR02` zero-copy parallel decode, and `InlineBody` parallel frontier reloads; Rule 16,
+/// Rule 51).
+///
+/// Production implementations (`HomeLtoCache` backed by `blaze_cas::plain::Snapshot`) serve
+/// committed and sealed-arena segments directly from memory-mapped pages with zero locks, zero
+/// copies, and zero syscalls. Records written later in the same LTO run that are absent from the
+/// snapshot return `false` here and fall back to the coordinator's [`ExportLtoCache`].
+pub trait ExportLtoSyncReader: Sync {
+    /// Probes `key` in parallel; if found, invokes `on_hit(bytes)` with the borrowed record bytes
+    /// and returns `true`, else returns `false`.
+    fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool;
+    /// Optional `Sync` direct in-memory [`BuiltLir`] handoff for walk `row`, bypassing `BLZLIR02`
+    /// decode when the caller already lowered LIR in this process.
+    fn take_in_memory_lir(&self, _row: usize) -> Option<InMemoryBuiltLir> {
+        None
+    }
+    /// Optional `Sync` O(1) pre-LTO LIR size hint (in bytes) for walk `row` used for upfront LPT
+    /// critical-path priority computation before decoding `BLZLIR02`.
+    fn lir_size_hint(&self, _row: usize) -> Option<usize> {
+        None
+    }
+}
+
 /// Content-addressed local cache and monotonic clock seam for whole-program export LTO
 /// (Rule 14, Rule 21, Rule 51, Rule 75).
 ///
-/// All cache lookups and writes occur on the caller's thread (between parallel worker phases),
-/// so implementations can borrow a single-threaded store handle (`Lent`) directly with zero
-/// mutex contention or `unsafe`. Entries live strictly in local host storage (`Namespace::LOCAL`).
+/// Read-only snapshot lookups fan out in parallel across workers via [`ExportLtoCache::sync_reader`]
+/// when available, while mutations and batched persistence ([`ExportLtoCache::put_batch`]) run on
+/// the coordinator seam. Entries live strictly in local host storage (`Namespace::LOCAL`).
 pub trait ExportLtoCache {
     /// Returns the content-addressed key for the pre-LTO lowered `BuiltLir` of walk `row` under
     /// `machine` (covering body inputs, `content_key`, `machine`, `blaze_lir::persist::SCHEMA`,
@@ -358,9 +522,24 @@ pub trait ExportLtoCache {
     fn unkeyed_lir(&self, _row: usize) -> Option<&[u8]> {
         None
     }
+    /// Optional direct in-memory [`BuiltLir`] handoff for walk `row` when the caller just lowered
+    /// LIR in the same run, bypassing `BLZLIR02` serialization and decoding.
+    fn take_in_memory_lir(&self, _row: usize) -> Option<InMemoryBuiltLir> {
+        None
+    }
+    /// Optional O(1) pre-LTO LIR size hint (in bytes) for walk `row` for LPT critical-path
+    /// scheduling.
+    fn lir_size_hint(&self, _row: usize) -> Option<usize> {
+        None
+    }
     /// Producer identity digest hashed into every post-LTO emit cache key so compiler/emitter
     /// changes invalidate cached host-ISA LTO records (Rule 21). `None` disables emit caching.
     fn producer_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Optional lock-free `Sync` read-only snapshot view for parallel worker reads (`BLZOLT01`
+    /// SCC hit probes, zero-copy `BLZLIR02` parallel decode, and `InlineBody` frontier reloads).
+    fn sync_reader(&self) -> Option<&dyn ExportLtoSyncReader> {
         None
     }
     /// Fetches a previously stored LTO cache payload by its 32-byte key.
@@ -379,6 +558,14 @@ pub trait ExportLtoCache {
     /// artifacts into the shared toolchain GC root so all workspaces reuse them).
     fn put_with_class(&self, _is_toolchain: bool, key: [u8; 32], bytes: &[u8]) {
         self.put(key, bytes);
+    }
+    /// Batched persistence hook for a wavefront batch's encoded `BLZOLT01` / `BLZLIR02` payloads
+    /// (`(is_toolchain, key, bytes)`), enabling parallel CRC-32C + parallel `TwoValues` probing
+    /// and coarse commits without coordinator stalls. Defaults to looping [`Self::put_with_class`].
+    fn put_batch(&self, items: &[(bool, [u8; 32], &[u8])]) {
+        for &(is_toolchain, key, bytes) in items {
+            self.put_with_class(is_toolchain, key, bytes);
+        }
     }
     /// Records a cache-hit key under its crate class's GC root (`is_toolchain`).
     fn touch_with_class(&self, _is_toolchain: bool, _key: [u8; 32]) {}
@@ -847,6 +1034,338 @@ fn decode_built_lir_rest(
     }
 
     Some((BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text }, declared))
+}
+
+/// Hash domain for canonical pre-emit LIR content-hash dedup (Unlock #1 Phase 1).
+const PRE_EMIT_LIR_DEDUP_DOMAIN: &str = "blaze v2 pre-emit lir dedup 1";
+
+/// Result of canonical pre-emit LIR content hashing for one singleton missed SCC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct PreEmitLirHash {
+    pub(super) digest: [u8; 32],
+    /// `true` iff `built.funcs` contains at least one self-recursive reference to `self_sym`.
+    pub(super) is_self_recursive: bool,
+    /// `true` iff at least one callee/edge was rewritten through the Pass-1 alias map.
+    pub(super) used_alias: bool,
+}
+
+fn hash_adj_callees_into(
+    h: &mut blaze_ids::Hasher,
+    self_sym: Symbol,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> bool {
+    let mut mapped: AVec<'_, [u8; 32]> = Vec::with_capacity_in(adj_callee_syms.len(), scratch);
+    let mut used_alias = false;
+    for &csym in adj_callee_syms {
+        if csym == self_sym {
+            continue;
+        }
+        let eff = if let Some(map) = alias_map
+            && let Some(&rep) = map.get(&csym.0)
+        {
+            if rep != csym {
+                used_alias = true;
+            }
+            rep
+        } else {
+            csym
+        };
+        mapped.push(eff.0);
+    }
+    mapped.sort_unstable();
+    mapped.dedup();
+    h.update(&u32::try_from(mapped.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for sym in mapped.iter() {
+        h.update(sym);
+    }
+    used_alias
+}
+
+/// Computes the canonical BLAKE3 pre-emit dedup hash of an in-memory [`BuiltLir`] (bit-identical
+/// to [`hash_blzlir02_bytes_for_dedup`] on its `BLZLIR02` wire encoding).
+///
+/// Covers `(is_workspace, is_lir_only, func_bytes [including FnAttrs/Conv/sigs/ops/data],
+/// funcs [self-recursion -> sentinel tag 2, optional alias_map rewrite], statics, c_statics,
+/// vtables, vtable_data, tls, traps, and sorted non-self adj callee symbols)`.
+#[expect(clippy::too_many_arguments, reason = "canonical pre-emit LIR content hash over in-memory BuiltLir, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
+pub(super) fn hash_built_lir_for_dedup(
+    built: &BuiltLir<SharedAlloc<'static>>,
+    self_sym: Symbol,
+    is_workspace: bool,
+    is_lir_only: bool,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
+    let mut h = blaze_ids::Hasher::new(PRE_EMIT_LIR_DEDUP_DOMAIN);
+    h.update(&[u8::from(is_workspace), u8::from(is_lir_only)]);
+    h.update(&u64::try_from(func_bytes.len()).ok()?.to_le_bytes());
+    h.update(func_bytes.as_slice());
+
+    let mut is_self_recursive = false;
+    let mut used_alias = false;
+
+    h.update(&u32::try_from(built.funcs.len()).ok()?.to_le_bytes());
+    for f in built.funcs.iter() {
+        match *f {
+            BuiltCallee::Symbol(sym) => {
+                if sym == self_sym {
+                    h.update(&[2u8]);
+                    is_self_recursive = true;
+                } else {
+                    h.update(&[0u8]);
+                    if let Some(map) = alias_map
+                        && let Some(&rep) = map.get(&sym.0)
+                    {
+                        if rep != sym {
+                            used_alias = true;
+                        }
+                        h.update(&rep.0);
+                    } else {
+                        h.update(&sym.0);
+                    }
+                }
+            }
+            BuiltCallee::C { start, len } => {
+                let s = usize::try_from(start).ok()?;
+                let l = usize::try_from(len).ok()?;
+                let text = built.c_text.get(s..s.checked_add(l)?)?;
+                h.update(&[1u8]);
+                h.update(&len.to_le_bytes());
+                h.update(text);
+            }
+        }
+    }
+
+    h.update(&u32::try_from(built.statics.len()).ok()?.to_le_bytes());
+    for &item in built.statics.iter() {
+        h.update(&item.0.to_le_bytes());
+    }
+
+    h.update(&u32::try_from(built.c_statics.len()).ok()?.to_le_bytes());
+    for cs in built.c_statics.iter() {
+        let s = usize::try_from(cs.start).ok()?;
+        let l = usize::try_from(cs.len).ok()?;
+        let text = built.c_text.get(s..s.checked_add(l)?)?;
+        h.update(&cs.item.0.to_le_bytes());
+        h.update(&cs.len.to_le_bytes());
+        h.update(text);
+        h.update(&[u8::from(cs.weak)]);
+    }
+
+    h.update(&u32::try_from(built.vtables.len()).ok()?.to_le_bytes());
+    for &vsym in built.vtables.iter() {
+        h.update(&vsym.0);
+    }
+
+    h.update(&u32::try_from(built.vtable_data.len()).ok()?.to_le_bytes());
+    for (vsym, bytes) in built.vtable_data.iter() {
+        h.update(&vsym.0);
+        h.update(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
+        h.update(bytes.as_slice());
+    }
+
+    h.update(&u32::try_from(built.tls.len()).ok()?.to_le_bytes());
+    for &item in built.tls.iter() {
+        h.update(&item.0.to_le_bytes());
+    }
+
+    h.update(&u32::try_from(built.traps.len()).ok()?.to_le_bytes());
+    for t in built.traps.iter() {
+        h.update(&t.ordinal.to_le_bytes());
+        h.update(&[trap_kind_to_byte(t.kind)]);
+        match t.site {
+            Some((item, at)) => {
+                h.update(&[1u8]);
+                h.update(&item.to_le_bytes());
+                h.update(&at.to_le_bytes());
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        match t.subject {
+            Some(subj) => {
+                h.update(&[1u8]);
+                h.update(&subj.item.to_le_bytes());
+                h.update(&subj.count.to_le_bytes());
+                for &d in subj.discriminants.iter() {
+                    h.update(&d.to_le_bytes());
+                }
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+    }
+
+    if hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map, scratch) {
+        used_alias = true;
+    }
+
+    Some(PreEmitLirHash {
+        digest: h.finish().0,
+        is_self_recursive,
+        used_alias,
+    })
+}
+
+/// Zero-copy, zero-`BuiltLir`-decode canonical BLAKE3 pre-emit dedup hash directly over raw
+/// `BLZLIR02` mmap bytes (bit-identical to [`hash_built_lir_for_dedup`]).
+#[expect(clippy::too_many_arguments, reason = "zero-copy BLZLIR02 pre-emit content hash over raw mmap slice, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
+pub(super) fn hash_blzlir02_bytes_for_dedup(
+    bytes: &[u8],
+    self_sym: Symbol,
+    is_workspace: bool,
+    is_lir_only: bool,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    let mut r = ByteReader::new(bytes);
+    if r.take(8)? != BUILT_LIR_CACHE_MAGIC {
+        return None;
+    }
+    let func_len_u64 = r.u64()?;
+    let func_len = usize::try_from(func_len_u64).ok()?;
+    let func_bytes = r.take(func_len)?;
+
+    let funcs_start = r.at;
+    let funcs_len = r.len()?;
+    for _ in 0..funcs_len {
+        match r.u8()? {
+            0 => {
+                let _ = r.take(32)?;
+            }
+            1 => {
+                let _ = r.take(8)?;
+            }
+            _ => return None,
+        }
+    }
+
+    let statics_start = r.at;
+    let statics_len = r.len()?;
+    let _ = r.take(statics_len.checked_mul(16)?)?;
+    let statics_end = r.at;
+
+    let c_statics_start = r.at;
+    let c_statics_len = r.len()?;
+    let _ = r.take(c_statics_len.checked_mul(25)?)?;
+
+    // `vtables`, `vtable_data`, `tls`, and `traps` are already in exact canonical wire order!
+    let vtables_to_traps_start = r.at;
+    let vtables_len = r.len()?;
+    let _ = r.take(vtables_len.checked_mul(32)?)?;
+    let vtable_data_len = r.len()?;
+    for _ in 0..vtable_data_len {
+        let _ = r.take(32)?;
+        let dlen = r.len()?;
+        let _ = r.take(dlen)?;
+    }
+    let tls_len = r.len()?;
+    let _ = r.take(tls_len.checked_mul(16)?)?;
+    let traps_len = r.len()?;
+    for _ in 0..traps_len {
+        let _ = r.take(4)?; // ordinal
+        let _ = trap_kind_from_byte(r.u8()?)?; // kind
+        match r.u8()? {
+            0 => {}
+            1 => {
+                let _ = r.take(20)?; // item: u128 + at: u32
+            }
+            _ => return None,
+        }
+        match r.u8()? {
+            0 => {}
+            1 => {
+                let _ = r.take(16 + 4 + 64)?; // item + count + 8*u64
+            }
+            _ => return None,
+        }
+    }
+    let vtables_to_traps_end = r.at;
+
+    let c_text_len = r.len()?;
+    let c_text = r.take(c_text_len)?;
+
+    let mut h = blaze_ids::Hasher::new(PRE_EMIT_LIR_DEDUP_DOMAIN);
+    h.update(&[u8::from(is_workspace), u8::from(is_lir_only)]);
+    h.update(&func_len_u64.to_le_bytes());
+    h.update(func_bytes);
+
+    let mut is_self_recursive = false;
+    let mut used_alias = false;
+
+    let mut fr = ByteReader::new(bytes.get(funcs_start..statics_start)?);
+    let flen_u32 = fr.u32()?;
+    h.update(&flen_u32.to_le_bytes());
+    for _ in 0..funcs_len {
+        match fr.u8()? {
+            0 => {
+                let sym = fr.sym()?;
+                if sym == self_sym {
+                    h.update(&[2u8]);
+                    is_self_recursive = true;
+                } else {
+                    h.update(&[0u8]);
+                    if let Some(map) = alias_map
+                        && let Some(&rep) = map.get(&sym.0)
+                    {
+                        if rep != sym {
+                            used_alias = true;
+                        }
+                        h.update(&rep.0);
+                    } else {
+                        h.update(&sym.0);
+                    }
+                }
+            }
+            1 => {
+                let start = usize::try_from(fr.u32()?).ok()?;
+                let len_u32 = fr.u32()?;
+                let len = usize::try_from(len_u32).ok()?;
+                let text = c_text.get(start..start.checked_add(len)?)?;
+                h.update(&[1u8]);
+                h.update(&len_u32.to_le_bytes());
+                h.update(text);
+            }
+            _ => return None,
+        }
+    }
+
+    h.update(bytes.get(statics_start..statics_end)?);
+
+    let mut csr = ByteReader::new(bytes.get(c_statics_start..vtables_to_traps_start)?);
+    let cslen_u32 = csr.u32()?;
+    h.update(&cslen_u32.to_le_bytes());
+    for _ in 0..c_statics_len {
+        let item_bytes = csr.take(16)?;
+        let start = usize::try_from(csr.u32()?).ok()?;
+        let len_u32 = csr.u32()?;
+        let len = usize::try_from(len_u32).ok()?;
+        let weak = csr.u8()?;
+        let text = c_text.get(start..start.checked_add(len)?)?;
+        h.update(item_bytes);
+        h.update(&len_u32.to_le_bytes());
+        h.update(text);
+        h.update(&[weak]);
+    }
+
+    h.update(bytes.get(vtables_to_traps_start..vtables_to_traps_end)?);
+
+    if hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map, scratch) {
+        used_alias = true;
+    }
+
+    Some(PreEmitLirHash {
+        digest: h.finish().0,
+        is_self_recursive,
+        used_alias,
+    })
 }
 
 /// One LTO-optimized and re-emitted function record for `blaze export`.

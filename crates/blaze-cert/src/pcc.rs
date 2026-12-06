@@ -17,7 +17,8 @@
 use blaze_int::Int;
 use blaze_own::{AString, Alloc, format_in};
 
-use crate::bv_lrat::verify_lrat_text;
+pub use crate::bv_lrat::LratTrimStats;
+use crate::bv_lrat::{trim_lrat_for_cnf, verify_lrat_text};
 use crate::lean_kernel::{DEFAULT_ALLOWED_AXIOMS, KernelEnv};
 
 /// Current canonical `BLAZE-PCC-V1` envelope format version.
@@ -429,8 +430,51 @@ fn take_len_block<'s, 'a>(
     Ok((body, rest))
 }
 
+fn trim_lrat_for_pcc<'a>(
+    cnf_text: &str,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> (AString<'a>, LratTrimStats) {
+    match trim_lrat_for_cnf(cnf_text, lrat_text, alloc) {
+        Ok(trimmed) => trimmed,
+        // Preserve unparseable/incomplete raw bytes so the TCB `verify_lrat_text` gate rejects
+        // them loudly rather than silently masking malformed inputs during sealing.
+        Err(trim_err) => {
+            drop(trim_err);
+            (AString::from_str_in(lrat_text, alloc), LratTrimStats::default())
+        }
+    }
+}
+
 /// Seal a native bitvector / translation-validation LRAT certificate into a canonical
-/// [`PccEnvelope`].
+/// [`PccEnvelope`], running untrusted backward-mark [`trim_lrat_for_cnf`] before sealing and
+/// returning the [`LratTrimStats`].
+pub fn seal_bitvec_lrat_with_stats<'a>(
+    item: &str,
+    effects: EffectManifest,
+    spec_bytes: &[u8],
+    impl_bytes: &[u8],
+    cnf_text: &str,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> (PccEnvelope<'a>, LratTrimStats) {
+    let payload_a = AString::from_str_in(cnf_text, alloc);
+    let (payload_b, trim_stats) = trim_lrat_for_pcc(cnf_text, lrat_text, alloc);
+    let env = seal_inner(
+        item,
+        CertKind::BitVecLrat,
+        effects,
+        spec_bytes,
+        impl_bytes,
+        payload_a,
+        payload_b,
+        alloc,
+    );
+    (env, trim_stats)
+}
+
+/// Seal a native bitvector / translation-validation LRAT certificate into a canonical
+/// [`PccEnvelope`] (automatically trimming unused LRAT steps to shrink `BLAZE-PCC-V1` wire size).
 pub fn seal_bitvec_lrat<'a>(
     item: &str,
     effects: EffectManifest,
@@ -440,22 +484,42 @@ pub fn seal_bitvec_lrat<'a>(
     lrat_text: &str,
     alloc: Alloc<'a>,
 ) -> PccEnvelope<'a> {
-    let payload_a = AString::from_str_in(cnf_text, alloc);
-    let payload_b = AString::from_str_in(lrat_text, alloc);
-    seal_inner(
+    seal_bitvec_lrat_with_stats(item, effects, spec_bytes, impl_bytes, cnf_text, lrat_text, alloc).0
+}
+
+/// Seal a coinductive transition-system proof (initiation LRAT + consecution LRAT) into a
+/// canonical [`PccEnvelope`], trimming both LRAT proofs before packing and returning
+/// `(envelope, init_trim_stats, step_trim_stats)`.
+pub fn seal_coinductive_lrat_with_stats<'a>(
+    item: &str,
+    effects: EffectManifest,
+    spec_bytes: &[u8],
+    impl_bytes: &[u8],
+    init_cnf: &str,
+    init_lrat: &str,
+    step_cnf: &str,
+    step_lrat: &str,
+    alloc: Alloc<'a>,
+) -> (PccEnvelope<'a>, LratTrimStats, LratTrimStats) {
+    let (trimmed_init, init_stats) = trim_lrat_for_pcc(init_cnf, init_lrat, alloc);
+    let (trimmed_step, step_stats) = trim_lrat_for_pcc(step_cnf, step_lrat, alloc);
+    let payload_a = pack_cnf_lrat(init_cnf, trimmed_init.as_str(), alloc);
+    let payload_b = pack_cnf_lrat(step_cnf, trimmed_step.as_str(), alloc);
+    let env = seal_inner(
         item,
-        CertKind::BitVecLrat,
+        CertKind::CoinductiveLrat,
         effects,
         spec_bytes,
         impl_bytes,
         payload_a,
         payload_b,
         alloc,
-    )
+    );
+    (env, init_stats, step_stats)
 }
 
 /// Seal a coinductive transition-system proof (initiation LRAT + consecution LRAT) into a
-/// canonical [`PccEnvelope`].
+/// canonical [`PccEnvelope`] (automatically trimming both LRAT proofs).
 pub fn seal_coinductive_lrat<'a>(
     item: &str,
     effects: EffectManifest,
@@ -467,18 +531,10 @@ pub fn seal_coinductive_lrat<'a>(
     step_lrat: &str,
     alloc: Alloc<'a>,
 ) -> PccEnvelope<'a> {
-    let payload_a = pack_cnf_lrat(init_cnf, init_lrat, alloc);
-    let payload_b = pack_cnf_lrat(step_cnf, step_lrat, alloc);
-    seal_inner(
-        item,
-        CertKind::CoinductiveLrat,
-        effects,
-        spec_bytes,
-        impl_bytes,
-        payload_a,
-        payload_b,
-        alloc,
+    seal_coinductive_lrat_with_stats(
+        item, effects, spec_bytes, impl_bytes, init_cnf, init_lrat, step_cnf, step_lrat, alloc,
     )
+    .0
 }
 
 /// Seal a dependent CIC theorem `.export` certificate into a canonical [`PccEnvelope`].
@@ -984,5 +1040,46 @@ mod tests {
         assert_eq!(verified.impl_blake3(), env.impl_blake3);
         assert_eq!(verified.envelope_blake3(), env.envelope_blake3);
         assert!(verified.checked_steps() >= 1);
+    }
+
+    #[test]
+    fn pcc_bitvec_lrat_sealing_trims_redundant_steps_and_shrinks_wire() {
+        let alloc = test_alloc();
+        let cnf = "p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n";
+        let redundant_lrat = "\
+5 2 0 1 3 0
+6 1 0 1 2 0
+7 1 2 0 5 0
+7 d 5 7 0
+8 -2 0 2 4 0
+9 -1 0 3 4 0
+10 0 6 9 0
+11 0 6 9 0
+";
+
+        let (env, stats) = crate::pcc::seal_bitvec_lrat_with_stats(
+            "demo::trimmed_lrat",
+            EffectManifest::pure_total(),
+            b"spec: redundant proof trim",
+            b"impl: trimmed_bv",
+            cnf,
+            redundant_lrat,
+            alloc,
+        );
+        assert_eq!(stats.original_steps, 7);
+        assert_eq!(stats.trimmed_steps, 3);
+        assert!(stats.trimmed_steps < stats.original_steps);
+        assert!(
+            env.payload_b.len() < redundant_lrat.len(),
+            "sealed PCC LRAT payload ({}) must be strictly smaller than untrimmed ({})",
+            env.payload_b.len(),
+            redundant_lrat.len()
+        );
+
+        let wire = serialize_envelope(&env, alloc);
+        let verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
+            .expect("trimmed BLAZE-PCC-V1 envelope must pass unmodified zero-TCB checker");
+        assert_eq!(verified.kind(), CertKind::BitVecLrat);
+        assert_eq!(verified.checked_steps(), stats.trimmed_steps);
     }
 }

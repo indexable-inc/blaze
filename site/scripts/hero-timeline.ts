@@ -14,11 +14,36 @@
  *   bun scripts/hero-timeline.ts --who fox               # one of them
  *   bun scripts/hero-timeline.ts --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --who robot --to 40
  *                                                        # the seconds of hero-shot's `--rehearse` acts, the same text
+ *
+ * `--strikes` lists the lightning instead (sky.ts `strikesAt`), one line a stroke: the second, the hour (seconds into
+ * the 72 s day, and how much night), the distance, the return strokes (ms after the first), whether the stroke is in
+ * front of the eye (`ahead`, `side`, `behind`: engine.ts `boltPlace`), and what the picture shows: `bolt` (its
+ * brightness a few ms in, and where across the picture), `sheet` (too far for a bolt) or `light` (behind the eye).
+ *   bun scripts/hero-timeline.ts --strikes --weather storm --to 600 [--seed 1] [--near-m 1200] [--bolt]
+ *                                                        # a held storm (hero-shot's `t:storm`); without --weather a
+ *                                                        # visit's own weather; --near-m: only strokes nearer; --bolt:
+ *                                                        # only those that draw one. Hand `--times <second + 0.01>:storm`.
+ * `--sparks` lists the splice's fizzes the same way (sky.ts `fizzesAt`, world.ts `PLACES.splice`), one line each: the
+ * second, the hour, its cracks (ms after the first), its size `k`, the rain and wetness then, the nearest stroke (s
+ * away; none within 4 s by construction) and whether it glows (`calm`: reduced motion, heard but not drawn).
+ *   bun scripts/hero-timeline.ts --sparks --weather storm --to 600 [--seed 1] [--double]
+ *                                                        # --double: only those that crack twice. Hand
+ *                                                        # `--times <second + 0.02>:storm` (the sparks are out for 0.5 s).
+ * The scenes the two act between their routines (behave.ts `SceneName`: pet, comfort, greet, sleep, tailFire,
+ * visitor) are lines too: `scene` when one begins, moves on a phase or ends, and `beat` at each of its moments (the
+ * `SimEvent`s of kind `scene` the ear gets: fox_beg, pet_stroke, douse ...); a night visitor's eyes `on` and `off`
+ * (`visitor`), and the fox's `voice` at it (`hackles`, `growl`, `bark`).
+ *   bun scripts/hero-timeline.ts --scene visitor@40 --from 40 --to 62   # the visitor, the first night
+ *   bun scripts/hero-timeline.ts --to 1440 --scenes      # only the scenes: which, when, over twenty days
+ *   bun scripts/hero-timeline.ts --scene pet@100 --from 100 --to 140
+ *                                                        # a scene asked for (`name@second`, `,` between: begun at the
+ *                                                        # first moment from then that one may begin); hero-shot's `--scene`
  */
-import '../client/lib/hero/engine';
-import { DT, Sim, rehearsal } from '../client/lib/hero/behave';
+import { boltPlace } from '../client/lib/hero/engine';
+import { DT, Sim, type SimEvent, askedScenes, rehearsal } from '../client/lib/hero/behave';
+import { PITCH, YAW } from '../client/lib/hero/mount';
 import { layWorld } from '../client/lib/hero/scene';
-import { type Spell, weatherAt } from '../client/lib/hero/sky';
+import { BOLT_FAR, DAY, type Fizz, type Spell, type Strike, fizzesAt, hour, strikesAt, weatherAt } from '../client/lib/hero/sky';
 import { REST } from '../client/lib/hero/story';
 
 const arg = (name: string) => {
@@ -31,6 +56,57 @@ const only = arg('only');
 const who = arg('who');
 const near = arg('near')?.split(',').map(Number);
 const force = arg('weather') as Spell['force'];
+const scenesOnly = process.argv.includes('--scenes');
+
+if (process.argv.includes('--sparks')) {
+	const spell: Spell = { seed: Number(arg('seed') ?? 1), origin: 0, force };
+	const seen = new Map<number, Fizz>();
+	const strokes = new Map<number, number>();
+	// (fizzesAt gives the cells round `time`, strikesAt the cell `time` is in: a 2 s step finds every one.)
+	for (let t = Math.max(0, from - 64); t < to + 8; t += 2) {
+		for (const f of fizzesAt(t, spell)) seen.set(f.at, f);
+		for (const st of strikesAt(t, spell)) strokes.set(st.at, st.at);
+	}
+	let n = 0;
+	for (const f of [...seen.values()].sort((a, b) => a.at - b.at)) {
+		if (f.at < from || f.at >= to) continue;
+		if (process.argv.includes('--double') && f.pops.length < 2) continue;
+		const w = weatherAt(f.at, spell);
+		const d = ((f.at % DAY) + DAY) % DAY;
+		let near = Number.POSITIVE_INFINITY;
+		for (const a of strokes.values()) if (Math.abs(a - f.at) < Math.abs(near)) near = a - f.at;
+		const pops = f.pops.map((x) => Math.round(x * 1000)).join(',');
+		const stroke = Number.isFinite(near) ? `stroke ${near >= 0 ? '+' : ''}${near.toFixed(1)} s` : 'no stroke';
+		console.log(`${f.at.toFixed(3).padStart(9)}  day ${d.toFixed(1).padStart(4)} night ${hour(d).night.toFixed(2)}  ${f.pops.length} crack${f.pops.length > 1 ? 's' : ' '} (${pops} ms)  k ${f.k.toFixed(2)}  rain ${w.rain.toFixed(2)} wet ${w.wet.toFixed(2)}  ${stroke.padEnd(16)}  ${f.glow > 0 ? 'glows' : 'calm'}`);
+		n++;
+	}
+	console.log(`${n} fizzes from ${from} to ${to} s (seed ${spell.seed}, ${force ?? "a visit's own weather"})`);
+	process.exit(0);
+}
+
+if (process.argv.includes('--strikes')) {
+	const spell: Spell = { seed: Number(arg('seed') ?? 1), origin: 0, force };
+	const nearM = Number(arg('near-m') ?? Number.POSITIVE_INFINITY);
+	const seen = new Map<number, Strike>();
+	// (strikesAt gives the cell `time` falls in; a step under any cell's length finds every one.)
+	for (let t = Math.max(0, from - 64); t < to; t += 2) for (const st of strikesAt(t, spell)) seen.set(st.at, st);
+	let n = 0;
+	for (const st of [...seen.values()].sort((a, b) => a.at - b.at)) {
+		if (st.at < from || st.at >= to || st.distance >= nearM) continue;
+		const place = boltPlace(st.bearing, YAW, PITCH);
+		// A few ms in: the first return stroke at its full (as hero-shot's frames of it).
+		const bolt = weatherAt(st.at + 0.008, spell).bolt * place.face;
+		if (process.argv.includes('--bolt') && bolt <= 0) continue;
+		const d = ((st.at % DAY) + DAY) % DAY;
+		const facing = place.face >= 1 ? 'ahead' : place.face > 0 ? 'side' : 'behind';
+		const shows = bolt > 0 ? `bolt ${bolt.toFixed(2)} at x ${place.x.toFixed(2)}` : st.distance >= BOLT_FAR ? 'sheet' : 'light';
+		const strokes = st.strokes.map((k) => Math.round(k.at * 1000)).join(',');
+		console.log(`${st.at.toFixed(3).padStart(9)}  day ${d.toFixed(1).padStart(4)} night ${hour(d).night.toFixed(2)}  ${String(Math.round(st.distance)).padStart(5)} m  ${st.strokes.length} strokes (${strokes} ms)  ${facing.padEnd(6)}  ${shows}`);
+		n++;
+	}
+	console.log(`${n} strokes from ${from} to ${to} s (seed ${spell.seed}, ${force ?? "a visit's own weather"})`);
+	process.exit(0);
+}
 
 // The clearing as the page lays it: the crowns give the shelter the two look for in rain.
 layWorld();
@@ -38,12 +114,37 @@ const sim = new Sim(1);
 // (As story.ts `simAt` begins one for hero-shot's `--rehearse`.)
 const rehearse = arg('rehearse');
 if (rehearse) sim.rehearse(rehearsal(rehearse));
+const askedText = arg('scene');
+if (askedText) sim.asked = askedScenes(askedText);
 const last = ['', ''];
+let lastScene = '';
+const heard = new Set<SimEvent>();
+const counts: Record<string, number> = {};
+const line = (who: string, what: string, x: number, z: number) => {
+	if (sim.time >= from) console.log(`${sim.time.toFixed(2).padStart(8)}  ${who.padEnd(5)}  ${what.padEnd(28)}  at (${x.toFixed(2)}, ${z.toFixed(2)})`);
+};
 for (let i = 0; i < to / DT; i++) {
 	// (As the stills are stepped, mount.ts `shot`: the weather held, clear unless another is named.)
 	sim.step({ ...REST, weather: weatherAt(sim.time, { seed: 1, origin: 0, force: force ?? 'clear' }) });
 	const r = sim.robot;
 	const f = sim.fox;
+	// The scene: begun, a phase, ended; and its moments.
+	const sc = sim.scene;
+	const nowScene = sc.name ? `${sc.name} ${sc.phase}` : '';
+	if (nowScene !== lastScene) {
+		if (sc.name && !lastScene.startsWith(`${sc.name} `)) counts[sc.name] = (counts[sc.name] ?? 0) + 1;
+		line('scene', nowScene || `end ${sc.last}`, f.mover.x, f.mover.z);
+		lastScene = nowScene;
+	}
+	for (const e of sim.events) {
+		if (heard.has(e)) continue;
+		if (e.kind === 'scene') line('beat', `${e.beat} (${e.who}${e.dur ? `, ${e.dur} s` : ''})`, e.x, e.z);
+		else if (e.kind === 'visitor') line('visitor', `eyes ${e.what} (${e.y.toFixed(2)} m up)`, e.x, e.z);
+		else if (e.kind === 'fox' && (e.act === 'hackles' || e.act === 'growl' || e.act === 'bark')) line('voice', `${e.act} (fox, ${e.dur} s)`, e.x, e.z);
+		else continue;
+		heard.add(e);
+	}
+	if (scenesOnly) continue;
 	const now = [
 		`${r.act || '-'} ${r.mover.v > 0.05 ? 'walk' : r.mover.face !== null ? 'turn' : 'still'}${r.down ? ' down' : ''}`,
 		`${f.act || '-'} ${f.posture} ${f.mover.v > 0.95 ? 'trot' : f.mover.v > 0.05 ? 'walk' : 'still'}${f.asleep ? ' asleep' : ''}`,
@@ -57,3 +158,4 @@ for (let i = 0; i < to / DT; i++) {
 		console.log(`${sim.time.toFixed(2).padStart(8)}  ${name.padEnd(5)}  ${now[k].padEnd(28)}  at (${w.mover.x.toFixed(2)}, ${w.mover.z.toFixed(2)}) heading ${w.mover.h.toFixed(2)}`);
 	});
 }
+if (scenesOnly) console.log(`scenes begun: ${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'} in ${to} s`);

@@ -19,6 +19,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import type { SimOut } from './hero-sound-sim';
+import { readBank } from './igniter-bank';
+import { readThornBank } from './thorn-bank';
 import { measure, wav16 } from './loudness';
 
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -88,7 +90,7 @@ const unpack = (s: string) => {
 
 type UiOut = { L: string; R: string; heard: Record<string, number> };
 type Api = {
-	renderHero(x: { only: null; seed: number; seconds: number }): Promise<SimOut>;
+	renderHero(x: { only: null; seed: number; seconds: number; igniter: string; thorn: string }): Promise<SimOut>;
 	renderUi(x: { seed: number; seconds: number; instants: Instant[] }): Promise<UiOut>;
 };
 
@@ -103,7 +105,7 @@ try {
 	await page.goto('about:blank');
 	await page.addScriptTag({ content: bundle });
 	ui = await page.evaluate((a) => (globalThis as unknown as { heroUi: Api }).heroUi.renderUi(a), { seed, seconds: UI_SECONDS, instants: INSTANTS });
-	scene = await page.evaluate((a) => (globalThis as unknown as { heroUi: Api }).heroUi.renderHero(a), { only: null, seed, seconds: sceneSeconds });
+	scene = await page.evaluate((a) => (globalThis as unknown as { heroUi: Api }).heroUi.renderHero(a), { only: null, seed, seconds: sceneSeconds, igniter: await readBank(), thorn: await readThornBank() });
 	if (errors.length) throw new Error(`the page threw: ${errors.join('; ')}`);
 } finally {
 	await browser.close();

@@ -381,11 +381,19 @@ impl Default for BvOpts {
     }
 }
 
+/// Telemetry from [`trim_lrat_proof`] (OOPSLA '25 `bv_decide`-style backward-mark LRAT trim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LratTrimStats {
+    pub original_steps: u32,
+    pub trimmed_steps: u32,
+}
+
 #[derive(Debug)]
 pub struct LratCert<'a> {
     pub num_vars: u32,
     pub num_orig_clauses: u32,
     pub num_proof_steps: u32,
+    pub trim_stats: LratTrimStats,
     pub cnf_text: AString<'a>,
     pub lrat_text: AString<'a>,
     pub fresh_verified: bool,
@@ -724,11 +732,278 @@ fn parse_i32_tok<'a>(tok: Option<&str>, alloc: Alloc<'a>) -> Result<i32, AString
 // =================================================================================================
 
 // =================================================================================================
+// Untrusted Backward-Mark LRAT Proof Trimming (OOPSLA '25 `bv_decide` / `lrat-trim`, Zero TCB)
+// =================================================================================================
+
+#[derive(Clone, Copy)]
+struct ParsedLratStep {
+    orig_id: u32,
+    lit_start: u32,
+    lit_len: u32,
+    hint_start: u32,
+    hint_len: u32,
+}
+
+/// Parses `num_orig_clauses` from a DIMACS CNF header (`p cnf <num_vars> <num_clauses>`).
+fn parse_dimacs_clause_count<'a>(cnf_text: &str, alloc: Alloc<'a>) -> Result<u32, AString<'a>> {
+    for raw_line in cnf_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('c') {
+            continue;
+        }
+        if line.starts_with('p') {
+            let mut it = line.split_ascii_whitespace();
+            let (p_tok, cnf_tok, v_tok, c_tok) = (it.next(), it.next(), it.next(), it.next());
+            if p_tok != Some("p") || cnf_tok != Some("cnf") || it.next().is_some() {
+                return Err(format_in!(alloc, "malformed DIMACS header: {line}"));
+            }
+            let _nv = parse_u32_tok(v_tok, alloc)?;
+            return parse_u32_tok(c_tok, alloc);
+        }
+        return Err(format_in!(alloc, "CNF literals appeared before `p cnf` header"));
+    }
+    Err(format_in!(alloc, "missing `p cnf` header"))
+}
+
+/// Untrusted OOPSLA '25 (`bv_decide`-style) backward-mark LRAT proof trimmer.
+///
+/// Starting from the first empty-clause derivation step `[]`, walks LRAT hint dependencies
+/// backward to mark the exact reachable clause DAG, drops all unused derived clauses, deletion
+/// lines, and post-empty trailing steps, and compacts surviving clause IDs into a dense sequential
+/// range `num_orig_clauses + 1 ..= num_orig_clauses + trimmed_steps` (remapping every derived hint
+/// ID while preserving exact RUP propagation order).
+///
+/// Completely outside the TCB: the unmodified [`verify_lrat_text`] checker validates the trimmed
+/// proof identically with zero TCB expansion.
+pub fn trim_lrat_proof<'a>(
+    num_orig_clauses: u32,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, LratTrimStats), AString<'a>> {
+    let mut lit_pool: AVec<'a, i32> = AVec::new_in(alloc);
+    let mut hint_pool: AVec<'a, u32> = AVec::new_in(alloc);
+    let mut steps: AVec<'a, ParsedLratStep> = AVec::new_in(alloc);
+    let mut max_id = num_orig_clauses;
+    let mut first_empty_step: Option<usize> = None;
+
+    for raw_line in lrat_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('c') {
+            continue;
+        }
+        let mut it = line.split_ascii_whitespace();
+        let id = parse_u32_tok(it.next(), alloc)?;
+        if id == 0 {
+            return Err(format_in!(alloc, "trim_lrat_proof: LRAT step ID must be positive"));
+        }
+        let Some(second) = it.next() else {
+            return Err(format_in!(alloc, "trim_lrat_proof: truncated LRAT line for step {id}"));
+        };
+        if second == "d" {
+            let mut saw_zero = false;
+            for tok in it.by_ref() {
+                let del_id = parse_u32_tok(Some(tok), alloc)?;
+                if del_id == 0 {
+                    saw_zero = true;
+                    break;
+                }
+            }
+            if !saw_zero || it.next().is_some() {
+                return Err(format_in!(
+                    alloc,
+                    "trim_lrat_proof: LRAT delete {id}: malformed terminator"
+                ));
+            }
+            continue;
+        }
+
+        if id <= max_id || id - max_id > MAX_LRAT_ID_GAP {
+            return Err(format_in!(
+                alloc,
+                "trim_lrat_proof: LRAT clause ID {id} invalid (max {max_id})"
+            ));
+        }
+
+        let lit_start = count32(lit_pool.len());
+        let mut saw_clause_zero = false;
+        for tok in core::iter::once(second).chain(it.by_ref()) {
+            let lit = parse_i32_tok(Some(tok), alloc)?;
+            if lit == 0 {
+                saw_clause_zero = true;
+                break;
+            }
+            lit_pool.push(lit);
+        }
+        if !saw_clause_zero {
+            return Err(format_in!(
+                alloc,
+                "trim_lrat_proof: LRAT step {id} missing clause terminator 0"
+            ));
+        }
+        let lit_len = count32(lit_pool.len()) - lit_start;
+
+        let hint_start = count32(hint_pool.len());
+        let mut saw_hint_zero = false;
+        for tok in it.by_ref() {
+            let h = parse_i32_tok(Some(tok), alloc)?;
+            if h == 0 {
+                saw_hint_zero = true;
+                break;
+            }
+            if h < 0 {
+                return Err(format_in!(
+                    alloc,
+                    "trim_lrat_proof: LRAT step {id}: RAT hint {h} unsupported"
+                ));
+            }
+            hint_pool.push(h.cast_unsigned());
+        }
+        if !saw_hint_zero || it.next().is_some() {
+            return Err(format_in!(
+                alloc,
+                "trim_lrat_proof: LRAT step {id}: malformed hint list"
+            ));
+        }
+        let hint_len = count32(hint_pool.len()) - hint_start;
+
+        let step_idx = steps.len();
+        steps.push(ParsedLratStep { orig_id: id, lit_start, lit_len, hint_start, hint_len });
+        max_id = id;
+        if lit_len == 0 && first_empty_step.is_none() {
+            first_empty_step = Some(step_idx);
+        }
+    }
+
+    let original_steps = count32(steps.len());
+    let Some(empty_idx) = first_empty_step else {
+        return Err(format_in!(
+            alloc,
+            "trim_lrat_proof: LRAT proof did not derive the empty clause"
+        ));
+    };
+
+    // Backward-mark reachable derived clauses starting from the first empty-clause derivation.
+    let mut used: AVec<'a, bool> = AVec::from_elem_in(false, empty_idx + 1, alloc);
+    let mut work: AVec<'a, usize> = AVec::new_in(alloc);
+    if let Some(slot) = used.get_mut(empty_idx) {
+        *slot = true;
+    }
+    work.push(empty_idx);
+
+    while let Some(si) = work.pop() {
+        let Some(&step) = steps.get(si) else {
+            return Err(AString::from_str_in("trim_lrat_proof: step index out of bounds", alloc));
+        };
+        let h_start = idx(step.hint_start);
+        let h_end = h_start + idx(step.hint_len);
+        let Some(hints) = hint_pool.as_slice().get(h_start..h_end) else {
+            return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
+        };
+        let prefix = steps.as_slice().get(..si).unwrap_or(&[]);
+        for &h in hints {
+            if h <= num_orig_clauses {
+                continue;
+            }
+            let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
+                return Err(format_in!(
+                    alloc,
+                    "trim_lrat_proof: step {} references missing or non-preceding hint clause {h}",
+                    step.orig_id
+                ));
+            };
+            if let Some(slot) = used.get_mut(dep_idx)
+                && !*slot
+            {
+                *slot = true;
+                work.push(dep_idx);
+            }
+        }
+    }
+
+    // Assign dense sequential clause IDs starting at `num_orig_clauses + 1`.
+    let mut new_ids: AVec<'a, u32> = AVec::from_elem_in(0u32, empty_idx + 1, alloc);
+    let mut next_id = num_orig_clauses;
+    let mut trimmed_steps: u32 = 0;
+    for (&is_used, id_slot) in used.iter().zip(new_ids.iter_mut()) {
+        if is_used {
+            let Some(assigned) = next_id.checked_add(1) else {
+                return Err(format_in!(alloc, "trim_lrat_proof: LRAT clause ID overflow"));
+            };
+            next_id = assigned;
+            *id_slot = assigned;
+            trimmed_steps += 1;
+        }
+    }
+
+    let mut out = AString::with_capacity_in(lrat_text.len(), alloc);
+    for (si, ((&is_used, &new_id), &step)) in
+        used.iter().zip(new_ids.iter()).zip(steps.iter()).enumerate()
+    {
+        if !is_used {
+            continue;
+        }
+        push_u32(&mut out, new_id);
+        out.push(' ');
+        let l_start = idx(step.lit_start);
+        let l_end = l_start + idx(step.lit_len);
+        let Some(lits) = lit_pool.as_slice().get(l_start..l_end) else {
+            return Err(AString::from_str_in("trim_lrat_proof: literal slice out of bounds", alloc));
+        };
+        for &lit in lits {
+            push_i32(&mut out, lit);
+            out.push(' ');
+        }
+        out.push_str("0 ");
+        let h_start = idx(step.hint_start);
+        let h_end = h_start + idx(step.hint_len);
+        let Some(hints) = hint_pool.as_slice().get(h_start..h_end) else {
+            return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
+        };
+        let prefix = steps.as_slice().get(..si).unwrap_or(&[]);
+        for &h in hints {
+            let mapped = if h <= num_orig_clauses {
+                h
+            } else {
+                let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
+                    return Err(AString::from_str_in(
+                        "trim_lrat_proof: marked derived hint must precede step",
+                        alloc,
+                    ));
+                };
+                let Some(&mapped_id) = new_ids.get(dep_idx) else {
+                    return Err(AString::from_str_in(
+                        "trim_lrat_proof: mapped hint index out of bounds",
+                        alloc,
+                    ));
+                };
+                mapped_id
+            };
+            push_u32(&mut out, mapped);
+            out.push(' ');
+        }
+        out.push_str("0\n");
+    }
+
+    Ok((out, LratTrimStats { original_steps, trimmed_steps }))
+}
+
+/// Convenience wrapper around [`trim_lrat_proof`] that reads `num_orig_clauses` directly from
+/// `cnf_text`'s DIMACS `p cnf` header.
+pub fn trim_lrat_for_cnf<'a>(
+    cnf_text: &str,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, LratTrimStats), AString<'a>> {
+    let num_orig_clauses = parse_dimacs_clause_count(cnf_text, alloc)?;
+    trim_lrat_proof(num_orig_clauses, lrat_text, alloc)
+}
+
+// =================================================================================================
 // Internal Literals, Wires & Compact Formatting
 // =================================================================================================
 
 /// Internal SAT literal: `var = raw >> 1`, `is_neg = (raw & 1) != 0`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Lit(u32);
 
 impl Lit {
@@ -2551,7 +2826,20 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
     );
 
     match solver.solve(opts.max_conflicts) {
-        SolveOutcome::Unsat { lrat_text, num_proof_steps, conflicts } => {
+        SolveOutcome::Unsat { lrat_text: raw_lrat_text, num_proof_steps: _raw_steps, conflicts } => {
+            let (lrat_text, trim_stats) =
+                match trim_lrat_proof(num_orig_clauses, raw_lrat_text.as_str(), alloc) {
+                    Ok(trimmed) => trimmed,
+                    Err(err) => {
+                        return BvVerdict::Refused {
+                            reason: format_in!(
+                                alloc,
+                                "internal error: backward-mark lrat-trim failed on emitted proof: {err}"
+                            ),
+                        };
+                    }
+                };
+            let num_proof_steps = trim_stats.trimmed_steps;
             let fresh_verified = if opts.verify_fresh {
                 match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str(), alloc) {
                     Ok(_) => true,
@@ -2559,7 +2847,7 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                         return BvVerdict::Refused {
                             reason: format_in!(
                                 alloc,
-                                "internal error: emitted LRAT proof failed independent TCB check: {err}"
+                                "internal error: trimmed LRAT proof failed independent TCB check: {err}"
                             ),
                         };
                     }
@@ -2571,6 +2859,7 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                 num_vars,
                 num_orig_clauses,
                 num_proof_steps,
+                trim_stats,
                 cnf_text,
                 lrat_text,
                 fresh_verified,
@@ -2651,7 +2940,8 @@ mod tests {
     use blaze_own::Alloc;
 
     use super::{
-        BvBinOp, BvBuilder, BvCmp, BvOpts, BvUnOp, BvVerdict, prove_bv, verify_lrat_text,
+        BvBinOp, BvBuilder, BvCmp, BvOpts, BvUnOp, BvVerdict, prove_bv, trim_lrat_for_cnf,
+        trim_lrat_proof, verify_lrat_text,
     };
 
     fn alloc() -> Alloc<'static> {
@@ -2946,8 +3236,90 @@ mod tests {
             BvVerdict::Proved(cert) => {
                 assert!(cert.fresh_verified);
                 assert!(cert.num_proof_steps >= 1);
+                assert_eq!(cert.num_proof_steps, cert.trim_stats.trimmed_steps);
+                assert!(cert.trim_stats.trimmed_steps <= cert.trim_stats.original_steps);
             }
             other => panic!("expected 8-bit div/rem identity proved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lrat_trim_shrinks_synthetic_redundant_proof_and_passes_zero_tcb_checker() {
+        let a = alloc();
+        let cnf = "p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n";
+        // Valid 7-step LRAT proof containing 4 dead/redundant steps (5, 7, 8, 11) + a delete line.
+        let redundant_lrat = "\
+5 2 0 1 3 0
+6 1 0 1 2 0
+7 1 2 0 5 0
+7 d 5 7 0
+8 -2 0 2 4 0
+9 -1 0 3 4 0
+10 0 6 9 0
+11 0 6 9 0
+";
+        let orig_checked =
+            verify_lrat_text(cnf, redundant_lrat, a).expect("untrimmed proof must pass TCB");
+        assert_eq!(orig_checked, 7);
+
+        let (trimmed, stats) =
+            trim_lrat_proof(4, redundant_lrat, a).expect("lrat-trim must succeed");
+        assert_eq!(stats.original_steps, 7);
+        assert_eq!(stats.trimmed_steps, 3);
+        assert!(
+            stats.trimmed_steps < stats.original_steps,
+            "trimmed steps ({}) must be strictly fewer than original ({})",
+            stats.trimmed_steps,
+            stats.original_steps
+        );
+        assert!(
+            trimmed.len() < redundant_lrat.len(),
+            "trimmed LRAT bytes ({}) must shrink below untrimmed ({})",
+            trimmed.len(),
+            redundant_lrat.len()
+        );
+
+        let trimmed_checked = verify_lrat_text(cnf, trimmed.as_str(), a)
+            .expect("trimmed proof must pass unmodified zero-TCB LRAT checker");
+        assert_eq!(trimmed_checked, stats.trimmed_steps);
+
+        // `trim_lrat_for_cnf` must agree and be idempotent on an already-trimmed proof.
+        let (trimmed_via_cnf, cnf_stats) =
+            trim_lrat_for_cnf(cnf, redundant_lrat, a).expect("trim_lrat_for_cnf must succeed");
+        assert_eq!(cnf_stats, stats);
+        assert_eq!(trimmed_via_cnf.as_str(), trimmed.as_str());
+
+        let (retrimmed, retrim_stats) =
+            trim_lrat_proof(4, trimmed.as_str(), a).expect("re-trimming must be idempotent");
+        assert_eq!(retrim_stats.original_steps, 3);
+        assert_eq!(retrim_stats.trimmed_steps, 3);
+        assert_eq!(retrimmed.as_str(), trimmed.as_str());
+    }
+
+    #[test]
+    fn prove_bv_emits_trimmed_lrat_verified_by_zero_tcb_checker() {
+        let a = alloc();
+        let mut b = BvBuilder::new_in(a);
+        // Nontrivial 16-bit wrapping identity exercising CDCL conflict learning + lrat-trim.
+        let x = b.add_bv_var("x", 16);
+        let y = b.add_bv_var("y", 16);
+        let sum = b.bv_bin(BvBinOp::Add, x, y);
+        let diff = b.bv_bin(BvBinOp::Sub, sum, y);
+        let eq = b.cmp(BvCmp::Eq, diff, x);
+        b.set_goal(eq);
+
+        match prove_bv(&b, BvOpts::default_fast(), a) {
+            BvVerdict::Proved(cert) => {
+                assert!(cert.fresh_verified);
+                assert!(cert.trim_stats.trimmed_steps >= 1);
+                assert_eq!(cert.num_proof_steps, cert.trim_stats.trimmed_steps);
+                assert!(cert.trim_stats.trimmed_steps <= cert.trim_stats.original_steps);
+                let checked =
+                    verify_lrat_text(cert.cnf_text.as_str(), cert.lrat_text.as_str(), a)
+                        .expect("trimmed prove_bv LRAT must pass unmodified TCB checker");
+                assert_eq!(checked, cert.trim_stats.trimmed_steps);
+            }
+            other => panic!("expected 16-bit (x + y) - y == x proved, got {other:?}"),
         }
     }
 }

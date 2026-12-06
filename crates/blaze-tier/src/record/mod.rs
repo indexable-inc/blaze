@@ -39,10 +39,16 @@ use crate::Reg;
 mod declared;
 mod form;
 mod place;
+pub mod stencil;
 
 pub use declared::{Declare, Declared, DeclaredKind, DeclaredRow, Declares, declare};
 pub use form::{FLAG_X86_64, FormError, MAGIC, RecordView, Sealed, encode, read, seal, seal_x86_64};
 pub use place::{calls, page_offset, place, place_resolved, trap_at};
+pub use stencil::{
+    FunctionStencil, LOCAL_OWN_CODE, LOCAL_OWN_RELRO, RelocParam, RelocParams, RelocSlot,
+    StencilDigest, extract_stencil, is_clean_zero_cow_reloc, is_clean_zero_cow_text,
+    stencil_digest,
+};
 
 #[cfg(test)]
 mod declared_tests;

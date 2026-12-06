@@ -85,6 +85,28 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 self.push_val(V::None, None);
                 Ok(())
             }
+            Target::X86Xgetbv => {
+                let &[arg] = list else {
+                    return Err(BuildError::Target { target: t, expr: Some(e), why: "a call of `xgetbv` with other than one `u32` argument" });
+                };
+                let base = self.vals.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+                let v = *self.vals.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+                self.truncate_vals(base);
+                if !self.live {
+                    self.push_val(V::None, None);
+                    return Ok(());
+                }
+                let at = self.adjusted_ty(arg)?;
+                let repr = self.repr_at(arg, at)?;
+                let ty = repr.scalar().ok_or(BuildError::Target { target: t, expr: Some(e), why: "an `xgetbv` argument that is not a scalar" })?;
+                let xcr = self.scalar(v, ty)?;
+                let res = intrinsics::target::build_xgetbv(&mut self.b, xcr).map_err(|error| match error {
+                    BuildError::Target { target, why, .. } => BuildError::Target { target, expr: Some(e), why },
+                    other => other,
+                })?;
+                self.push_val(V::Scalar(res), None);
+                Ok(())
+            }
             // A barrier or hint (THREADS.md D1, intrinsics/target.rs): `fn(i32 imm)`, the
             // immediate a constant (the library passes `arg::SY` and the like), no result.
             _ => {
@@ -92,7 +114,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     return Err(BuildError::Target { target: t, expr: Some(e), why: "a call of other than its one immediate argument" });
                 };
                 let base = self.vals.len().checked_sub(1).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-                let v = self.vals[base];
+                let v = *self.vals.get(base).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
                 self.truncate_vals(base);
                 // After a diverging argument the call is unreachable: nothing to build.
                 if self.live {

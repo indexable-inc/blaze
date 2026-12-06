@@ -18,12 +18,16 @@
 
 use core::fmt::{self, Write};
 
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec as OwnVec, with_brand};
 
 use crate::ir::{
     CmpOp, Expr, ExprId, FuncArity, FuncSymId, IntSort, Pred, PredId, VarId, VerifyError, VerifyIr,
 };
-use crate::vc::VcKind;
+pub use crate::vc::{PruneStats, TheorySlice};
+use crate::vc::{
+    PrunedObligation, VcKind, is_builtin_smt_bv_op, is_const_expr, prune_and_isolate_context,
+    prune_context_for_slice,
+};
 
 /// Target SMT-LIB2 logic for emission.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -96,7 +100,26 @@ impl<W: Write> Write for BoundedWriter<'_, W> {
     }
 }
 
-/// Emits a complete, deterministic SMT-LIB2 validity query for `pred` (`(assert (not <pred>))`)
+/// Result summary returned by [`emit_smtlib2_isolated`] and [`emit_smtlib2_for_slice`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SmtEmitReport {
+    /// Exact number of UTF-8 bytes written into the caller buffer.
+    pub bytes_written: usize,
+    /// Isolated [`TheorySlice`] chosen for the emitted query (`QF_LIA` / `QF_BV` / `QF_NIA`).
+    pub slice: TheorySlice,
+    /// Unreachable-context pruning statistics recorded before emission.
+    pub prune_stats: PruneStats,
+}
+
+fn map_verify_err(e: VerifyError) -> SmtEmitError {
+    match e {
+        VerifyError::AllocFailure => SmtEmitError::AllocFailure,
+        VerifyError::DepthExceeded { depth, limit } => SmtEmitError::DepthExceeded { depth, limit },
+        other => SmtEmitError::IrError(other),
+    }
+}
+
+/// Emits a complete, deterministic, unreachable-context-pruned SMT-LIB2 validity query for `pred`
 /// into `out`, returning the exact byte count written.
 ///
 /// Uses `scratch` only for temporary sorted symbol tables (zero stored allocators).
@@ -109,16 +132,94 @@ pub fn emit_smtlib2<W: Write>(
     out: &mut W,
     scratch: Alloc<'_>,
 ) -> Result<usize, SmtEmitError> {
+    match logic {
+        SmtLogic::QfBv64 => {
+            emit_smtlib2_for_slice(ir, pred, label, kind, TheorySlice::BitVector, out, scratch)
+                .map(|r| r.bytes_written)
+        }
+        SmtLogic::QfLia => with_brand(|brand| {
+            let balloc = BrandedAlloc::new(scratch, brand);
+            let pruned = prune_and_isolate_context(ir, pred, &balloc).map_err(map_verify_err)?;
+            let pruned = if pruned.slice == TheorySlice::BitVector {
+                pruned.free(&balloc);
+                prune_context_for_slice(ir, pred, TheorySlice::LinearInt, &balloc)
+                    .map_err(map_verify_err)?
+            } else {
+                pruned
+            };
+            let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(&balloc));
+            emit_pruned_core(ir, &pruned, label, kind, out, scratch).map(|r| r.bytes_written)
+        }),
+    }
+}
+
+/// Emits an unreachable-context-pruned, theory-isolated SMT-LIB2 sub-query for `pred`
+/// (Verus SOSP '24), automatically selecting the minimal logic header (`QF_LIA` vs `QF_BV`
+/// vs `QF_NIA`, or `QF_UFLIA` / `QF_UFBV` / `QF_UFNIA` when uninterpreted functions remain).
+pub fn emit_smtlib2_isolated<W: Write>(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    label: &str,
+    kind: Option<VcKind>,
+    out: &mut W,
+    scratch: Alloc<'_>,
+) -> Result<SmtEmitReport, SmtEmitError> {
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(scratch, brand);
+        let pruned = prune_and_isolate_context(ir, pred, &balloc).map_err(map_verify_err)?;
+        let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(&balloc));
+        emit_pruned_core(ir, &pruned, label, kind, out, scratch)
+    })
+}
+
+/// Emits an unreachable-context-pruned SMT-LIB2 sub-query explicitly targeted at `slice`
+/// (`LinearInt` -> `QF_LIA`, `BitVector` -> `QF_BV`, `NonlinearArith` -> `QF_NIA`).
+pub fn emit_smtlib2_for_slice<W: Write>(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    label: &str,
+    kind: Option<VcKind>,
+    slice: TheorySlice,
+    out: &mut W,
+    scratch: Alloc<'_>,
+) -> Result<SmtEmitReport, SmtEmitError> {
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(scratch, brand);
+        let pruned = prune_context_for_slice(ir, pred, slice, &balloc).map_err(map_verify_err)?;
+        let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(&balloc));
+        emit_pruned_core(ir, &pruned, label, kind, out, scratch)
+    })
+}
+
+fn emit_pruned_core<W: Write>(
+    ir: &VerifyIr<'_>,
+    pruned: &PrunedObligation<'_>,
+    label: &str,
+    kind: Option<VcKind>,
+    out: &mut W,
+    scratch: Alloc<'_>,
+) -> Result<SmtEmitReport, SmtEmitError> {
     let limits = ir.limits();
+    let smt_logic = match pruned.slice {
+        TheorySlice::BitVector => SmtLogic::QfBv64,
+        TheorySlice::LinearInt | TheorySlice::NonlinearArith => SmtLogic::QfLia,
+    };
+
     let mut syms = SymbolCollector {
         vars: OwnVec::new_in(scratch),
         lens: OwnVec::new_in(scratch),
         funcs: OwnVec::new_in(scratch),
         has_nonlinear_mul: false,
+        is_bv: pruned.slice == TheorySlice::BitVector,
         max_depth: limits.max_depth,
     };
 
-    syms.collect_pred(ir, pred, 0)?;
+    // Collect ONLY symbols appearing in kept reachable assumptions and the goal formula!
+    let kept = pruned.kept_assumptions.as_slice();
+    for &kpred in kept {
+        syms.collect_pred(ir, kpred, 0)?;
+    }
+    syms.collect_pred(ir, pruned.goal, 0)?;
 
     // Canonical deterministic ordering (Rule 25).
     syms.vars.sort_unstable();
@@ -143,65 +244,52 @@ pub fn emit_smtlib2<W: Write>(
         }
         write_checked(&mut w, "\n")?;
 
-        // Logic declaration (upgrade `QF_LIA` to `QF_NIA` if non-linear multiplication appears,
-        // or `QF_UFLIA`/`QF_UFNIA` if uninterpreted functions appear, while keeping explicit
-        // `QF_LIA` / `QF_BV` when pure).
+        // Minimal logic header per isolated theory slice (`QF_LIA` / `QF_BV` / `QF_NIA`,
+        // adding `UF` only when non-builtin uninterpreted functions remain after pruning).
         write_checked(&mut w, "(set-logic ")?;
-        match logic {
-            SmtLogic::QfLia => {
-                if !funcs.is_empty() && has_nonlinear_mul {
-                    write_checked(&mut w, "QF_UFNIA")?;
-                } else if !funcs.is_empty() {
-                    write_checked(&mut w, "QF_UFLIA")?;
-                } else if has_nonlinear_mul {
-                    write_checked(&mut w, "QF_NIA")?;
+        let logic_header = match pruned.slice {
+            TheorySlice::LinearInt => {
+                if has_nonlinear_mul {
+                    TheorySlice::NonlinearArith.smt_logic_header_with_uf(!funcs.is_empty())
                 } else {
-                    write_checked(&mut w, "QF_LIA")?;
+                    TheorySlice::LinearInt.smt_logic_header_with_uf(!funcs.is_empty())
                 }
             }
-            SmtLogic::QfBv64 => {
-                if !funcs.is_empty() {
-                    write_checked(&mut w, "QF_UFBV")?;
-                } else {
-                    write_checked(&mut w, "QF_BV")?;
-                }
+            TheorySlice::BitVector => {
+                TheorySlice::BitVector.smt_logic_header_with_uf(!funcs.is_empty())
             }
-        }
+            TheorySlice::NonlinearArith => {
+                TheorySlice::NonlinearArith.smt_logic_header_with_uf(!funcs.is_empty())
+            }
+        };
+        write_checked(&mut w, logic_header)?;
         write_checked(&mut w, ")\n")?;
 
-        let sort_str = match logic {
+        let sort_str = match smt_logic {
             SmtLogic::QfLia => "Int",
             SmtLogic::QfBv64 => "(_ BitVec 64)",
         };
 
-        // Declare variables.
-        let mut i = 0;
-        while i < vars.len() {
-            let v = vars[i];
+        // Declare reachable variables only.
+        for &v in vars.as_slice() {
             write_checked(&mut w, "(declare-const ")?;
             write_var_symbol(&mut w, ir, v)?;
             write_checked(&mut w, " ")?;
             write_checked(&mut w, sort_str)?;
             write_checked(&mut w, ")\n")?;
-            i += 1;
         }
 
-        // Declare `len(<var>)` constants (and congruence function if multiple lengths appear).
-        let mut li = 0;
-        while li < lens.len() {
-            let v = lens[li];
+        // Declare reachable `len(<var>)` constants.
+        for &v in lens.as_slice() {
             write_checked(&mut w, "(declare-const ")?;
             write_len_symbol(&mut w, ir, v)?;
             write_checked(&mut w, " ")?;
             write_checked(&mut w, sort_str)?;
             write_checked(&mut w, ")\n")?;
-            li += 1;
         }
 
-        // Declare uninterpreted functions.
-        let mut fi = 0;
-        while fi < funcs.len() {
-            let f = funcs[fi];
+        // Declare reachable uninterpreted functions.
+        for &f in funcs.as_slice() {
             let info = ir.func_info(f).map_err(SmtEmitError::IrError)?;
             write_checked(&mut w, "(declare-fun ")?;
             write_func_symbol(&mut w, ir, f)?;
@@ -214,55 +302,59 @@ pub fn emit_smtlib2<W: Write>(
             write_checked(&mut w, ") ")?;
             write_checked(&mut w, sort_str)?;
             write_checked(&mut w, ")\n")?;
-            fi += 1;
         }
 
-        // Domain axioms for variables (under `QF_LIA`; bit-vectors carry width inherently).
-        if logic == SmtLogic::QfLia {
-            let mut vi = 0;
-            while vi < vars.len() {
-                let v = vars[vi];
+        // Domain axioms for reachable variables (under integer slices; bitvectors carry width).
+        if smt_logic == SmtLogic::QfLia {
+            for &v in vars.as_slice() {
                 let info = ir.var_info(v).map_err(SmtEmitError::IrError)?;
                 emit_sort_axiom_lia(&mut w, ir, v, info.sort)?;
-                vi += 1;
             }
-            let mut lj = 0;
-            while lj < lens.len() {
-                let v = lens[lj];
+            for &v in lens.as_slice() {
                 write_checked(&mut w, "(assert (>= ")?;
                 write_len_symbol(&mut w, ir, v)?;
                 write_checked(&mut w, " 0))\n")?;
-                lj += 1;
             }
-            // Pairwise congruence axioms for `len`: `(= a b) => (= len_a len_b)`.
-            let mut a = 0;
-            while a < lens.len() {
-                let mut b = a + 1;
-                while b < lens.len() {
+            // Pairwise congruence axioms for reachable `len` terms.
+            let len_slice = lens.as_slice();
+            for (a, &la) in len_slice.iter().enumerate() {
+                for &lb in len_slice.iter().skip(a + 1) {
                     write_checked(&mut w, "(assert (=> (= ")?;
-                    write_var_symbol(&mut w, ir, lens[a])?;
+                    write_var_symbol(&mut w, ir, la)?;
                     write_checked(&mut w, " ")?;
-                    write_var_symbol(&mut w, ir, lens[b])?;
+                    write_var_symbol(&mut w, ir, lb)?;
                     write_checked(&mut w, ") (= ")?;
-                    write_len_symbol(&mut w, ir, lens[a])?;
+                    write_len_symbol(&mut w, ir, la)?;
                     write_checked(&mut w, " ")?;
-                    write_len_symbol(&mut w, ir, lens[b])?;
+                    write_len_symbol(&mut w, ir, lb)?;
                     write_checked(&mut w, ")))\n")?;
-                    b += 1;
                 }
-                a += 1;
             }
         }
 
-        // Negated obligation: UNSAT iff valid.
+        // Kept reachable assumptions (unreachable/out-of-slice assumptions are pruned).
+        for &apred in kept {
+            write_checked(&mut w, "(assert ")?;
+            emit_pred(&mut w, ir, apred, smt_logic, 0, limits.max_depth)?;
+            write_checked(&mut w, ")\n")?;
+        }
+
+        // Negated goal obligation: UNSAT iff valid.
         write_checked(&mut w, "(assert (not ")?;
-        emit_pred(&mut w, ir, pred, logic, 0, limits.max_depth)?;
+        emit_pred(&mut w, ir, pruned.goal, smt_logic, 0, limits.max_depth)?;
         write_checked(&mut w, "))\n(check-sat)\n(get-model)\n")?;
         Ok(())
     })();
 
     match emit_result {
-        Ok(()) => w.finish(),
+        Ok(()) => {
+            let bytes_written = w.finish()?;
+            Ok(SmtEmitReport {
+                bytes_written,
+                slice: pruned.slice,
+                prune_stats: pruned.stats,
+            })
+        }
         Err(e) => {
             if w.overflowed {
                 Err(SmtEmitError::BufferLimitExceeded { limit: limits.max_smtlib_bytes })
@@ -338,34 +430,32 @@ fn emit_pred<W: Write>(
             write_checked(w, ")")
         }
         Pred::Cmp { op, lhs, rhs } => {
-            if op == CmpOp::Ne {
-                write_checked(w, "(not (= ")?;
-                emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
-                write_checked(w, " ")?;
-                emit_expr(w, ir, rhs, logic, depth + 1, max_depth)?;
-                write_checked(w, "))")
-            } else {
-                let op_str = match (logic, op) {
-                    (SmtLogic::QfLia, CmpOp::Lt) => "<",
-                    (SmtLogic::QfLia, CmpOp::Le) => "<=",
-                    (SmtLogic::QfLia, CmpOp::Eq) => "=",
-                    (SmtLogic::QfLia, CmpOp::Gt) => ">",
-                    (SmtLogic::QfLia, CmpOp::Ge) => ">=",
-                    (SmtLogic::QfBv64, CmpOp::Lt) => "bvslt",
-                    (SmtLogic::QfBv64, CmpOp::Le) => "bvsle",
-                    (SmtLogic::QfBv64, CmpOp::Eq) => "=",
-                    (SmtLogic::QfBv64, CmpOp::Gt) => "bvsgt",
-                    (SmtLogic::QfBv64, CmpOp::Ge) => "bvsge",
-                    (_, CmpOp::Ne) => unreachable!(),
-                };
-                write_checked(w, "(")?;
-                write_checked(w, op_str)?;
-                write_checked(w, " ")?;
-                emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
-                write_checked(w, " ")?;
-                emit_expr(w, ir, rhs, logic, depth + 1, max_depth)?;
-                write_checked(w, ")")
-            }
+            let op_str = match (logic, op) {
+                (_, CmpOp::Ne) => {
+                    write_checked(w, "(not (= ")?;
+                    emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
+                    write_checked(w, " ")?;
+                    emit_expr(w, ir, rhs, logic, depth + 1, max_depth)?;
+                    return write_checked(w, "))");
+                }
+                (SmtLogic::QfLia, CmpOp::Lt) => "<",
+                (SmtLogic::QfLia, CmpOp::Le) => "<=",
+                (SmtLogic::QfLia, CmpOp::Eq) => "=",
+                (SmtLogic::QfLia, CmpOp::Gt) => ">",
+                (SmtLogic::QfLia, CmpOp::Ge) => ">=",
+                (SmtLogic::QfBv64, CmpOp::Lt) => "bvslt",
+                (SmtLogic::QfBv64, CmpOp::Le) => "bvsle",
+                (SmtLogic::QfBv64, CmpOp::Eq) => "=",
+                (SmtLogic::QfBv64, CmpOp::Gt) => "bvsgt",
+                (SmtLogic::QfBv64, CmpOp::Ge) => "bvsge",
+            };
+            write_checked(w, "(")?;
+            write_checked(w, op_str)?;
+            write_checked(w, " ")?;
+            emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
+            write_checked(w, " ")?;
+            emit_expr(w, ir, rhs, logic, depth + 1, max_depth)?;
+            write_checked(w, ")")
         }
     }
 }
@@ -432,14 +522,24 @@ fn emit_expr<W: Write>(
         }
         Expr::App { func, arg } => {
             write_checked(w, "(")?;
-            write_func_symbol(w, ir, func)?;
+            let fname = ir.func_name(func);
+            if logic == SmtLogic::QfBv64 && is_builtin_smt_bv_op(fname) {
+                write_checked(w, fname)?;
+            } else {
+                write_func_symbol(w, ir, func)?;
+            }
             write_checked(w, " ")?;
             emit_expr(w, ir, arg, logic, depth + 1, max_depth)?;
             write_checked(w, ")")
         }
         Expr::App2 { func, lhs, rhs } => {
             write_checked(w, "(")?;
-            write_func_symbol(w, ir, func)?;
+            let fname = ir.func_name(func);
+            if logic == SmtLogic::QfBv64 && is_builtin_smt_bv_op(fname) {
+                write_checked(w, fname)?;
+            } else {
+                write_func_symbol(w, ir, func)?;
+            }
             write_checked(w, " ")?;
             emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
             write_checked(w, " ")?;
@@ -531,21 +631,16 @@ fn write_func_symbol<W: Write>(
 }
 
 fn is_simple_smt_ident(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
+    let Some((&first, rest)) = s.as_bytes().split_first() else {
         return false;
-    }
-    let first = bytes[0];
+    };
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
-    let mut i = 1;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for &b in rest {
         if !(b.is_ascii_alphanumeric() || b == b'_') {
             return false;
         }
-        i += 1;
     }
     true
 }
@@ -555,6 +650,7 @@ struct SymbolCollector<'alloc> {
     lens: OwnVec<VarId, Alloc<'alloc>>,
     funcs: OwnVec<FuncSymId, Alloc<'alloc>>,
     has_nonlinear_mul: bool,
+    is_bv: bool,
     max_depth: u32,
 }
 
@@ -604,8 +700,8 @@ impl<'alloc> SymbolCollector<'alloc> {
             }
             Expr::Neg(a) => self.collect_expr(ir, a, depth + 1),
             Expr::Mul(a, b) => {
-                let a_const = matches!(ir.expr(a).map_err(SmtEmitError::IrError)?, Expr::Const(_));
-                let b_const = matches!(ir.expr(b).map_err(SmtEmitError::IrError)?, Expr::Const(_));
+                let a_const = is_const_expr(ir, a, depth + 1, self.max_depth).map_err(map_verify_err)?;
+                let b_const = is_const_expr(ir, b, depth + 1, self.max_depth).map_err(map_verify_err)?;
                 if !a_const && !b_const {
                     self.has_nonlinear_mul = true;
                 }
@@ -613,11 +709,15 @@ impl<'alloc> SymbolCollector<'alloc> {
                 self.collect_expr(ir, b, depth + 1)
             }
             Expr::App { func, arg } => {
-                push_unique(&mut self.funcs, func)?;
+                if !(self.is_bv && is_builtin_smt_bv_op(ir.func_name(func))) {
+                    push_unique(&mut self.funcs, func)?;
+                }
                 self.collect_expr(ir, arg, depth + 1)
             }
             Expr::App2 { func, lhs, rhs } => {
-                push_unique(&mut self.funcs, func)?;
+                if !(self.is_bv && is_builtin_smt_bv_op(ir.func_name(func))) {
+                    push_unique(&mut self.funcs, func)?;
+                }
                 self.collect_expr(ir, lhs, depth + 1)?;
                 self.collect_expr(ir, rhs, depth + 1)
             }

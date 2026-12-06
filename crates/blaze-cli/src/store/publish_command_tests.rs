@@ -143,7 +143,7 @@ fn no_output_origin_file_or_store_file_holds_the_seed() {
     let fs = io.need_fs().expect("files");
     let mut all = StdVec::new();
     files(&cx, &fs.root(), "", &mut all);
-    let home = super::super::Home::of(&cx, &fs, Some("/a")).expect("the home");
+    let home = super::super::Home::of(&cx, &fs, Some(super::super::HomeRoot::UserHome("/a"))).expect("the home");
     files(&cx, home.dir(), "/a/.blaze", &mut all);
     let origin = all.iter().filter(|(name, _)| name.starts_with("o/public/")).count();
     let store = all.iter().filter(|(name, _)| name.contains(".blaze/")).count();

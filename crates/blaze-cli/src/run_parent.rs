@@ -551,12 +551,22 @@ pub(crate) fn isa() -> Result<Isa, ParentError> {
 /// STRATEGY: `panic`, the program's one panic strategy, the profile's `panic` (UNWIND.md 3.1),
 /// passed in by the caller; it enters the code key here, and the maker reads it from there
 /// (make_one.rs `Maker::new`). `overflow` is the profile's `overflow-checks` (D101). The tier is
-/// the emitter's that makes every entry (code_records.rs `EMITTING`, checked by `emits`), the
-/// toolchain the pinned one, `producer` the code builder's identity (D105), `edition` the
-/// program package's as its manifest writes it.
+/// [`TierName::Fast`] (matching `make_entry_with_vtables` -> `EmitProfile::Fast` / `FastTier`
+/// cold JIT emission; PGO-hot tier-up and AOT export opt into `EmitProfile::Opt` /
+/// `TierName::Optimizer`), the toolchain the pinned one, `producer` the code builder's identity
+/// (D105), `edition` the program package's as its manifest writes it.
 pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_ladder::run::Panic, producer: ProducerId<CodeBuilder>, isa: Isa) -> Result<Builder, ParentError> {
     let edition = edition::PackageEdition::of_manifest(edition).map_err(|_| ParentError::Build(RunError::Edition { written: Box::from(edition) }))?;
-    Builder { isa, tier: TierName::Reference, settings: Settings::baseline(overflow, panic), toolchain: blaze_toolchain::PINNED, producer, edition }.emits().map_err(ParentError::NotEmitting)
+    Builder {
+        isa,
+        tier: TierName::Fast,
+        settings: Settings::baseline(overflow, panic),
+        toolchain: blaze_toolchain::PINNED,
+        producer,
+        edition,
+    }
+    .emits()
+    .map_err(ParentError::NotEmitting)
 }
 
 /// The launcher run mode's environment: the command's own (`env`, each pair in the world's
@@ -6604,6 +6614,116 @@ impl<'a> Needs<'a> {
     }
 }
 
+/// Locates the `header_idx`-th natural/irreducible loop-header `Block` (`b > 0`) in RPO order,
+/// matching `blaze_emit::opt::misel`'s `LoopHeader` table ordering 1:1 via `blaze_lir::cfg::CfgAnalysis`.
+fn find_osr_header_block(
+    view: blaze_lir::View<'_>,
+    header_idx: usize,
+    alloc: Alloc<'_>,
+) -> Option<blaze_lir::Block> {
+    let cfg = blaze_lir::cfg::CfgAnalysis::build(&view, alloc);
+    let loops = cfg.loops(alloc);
+    let mut seen = 0usize;
+    for &b in cfg.rpo.iter() {
+        if b == 0 {
+            continue;
+        }
+        if loops.is_header(b) || loops.is_irreducible(b) {
+            if seen == header_idx {
+                return Some(blaze_lir::Block(b));
+            }
+            seen += 1;
+        }
+    }
+    None
+}
+
+/// Compiles a mid-loop OSR entry variant for `header` (`0..fast_view.loops()`) of a running fast
+/// function using the ONE canonical LIR transform [`blaze_lir::loop_entry::entry_variant`] (Rule 30),
+/// and emits a sealed `Opt` `CodeRecord` for `machine`.
+///
+/// Extracts the sorted `LiveKey` rows directly from `fast_record`'s `loops`/`live` table, decodes
+/// `blzlir_bytes` (`BLZLIR02`), prepares libm/target lowering, builds the loop-entry variant via
+/// `entry_variant`, verifies it, and emits via `emit_code_record_for_machine`. Returns
+/// `Some((record_id, code_bytes))`, or `None` if the header/live-map/LIR cannot form a valid OSR
+/// variant (never guessing or falling back).
+pub(crate) fn compile_osr_variant_in<'a>(
+    fast_record: &[u8],
+    blzlir_bytes: &[u8],
+    header: u32,
+    machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
+    alloc: Alloc<'a>,
+) -> Option<([u8; 32], AVec<'a, u8>)> {
+    use blaze_ladder::code_records::{Callee, ForeignStatic, InstanceNames, emit_code_record_for_machine};
+    use blaze_ladder::front2::builtins_shim::Routines;
+    use blaze_ladder::run::make_one::BuiltCallee;
+    use blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place;
+    use blaze_lir::loop_entry::{LiveKey, entry_variant};
+
+    let fast_view = blaze_tier::record::read(fast_record).ok()?;
+    let hdr_idx = usize::try_from(header).ok()?;
+    if hdr_idx >= fast_view.loops() {
+        return None;
+    }
+    let loop_hdr = fast_view.loop_header(hdr_idx);
+    let live_range = fast_view.live_of(loop_hdr);
+    let mut live_keys: AVec<'a, LiveKey> = Vec::with_capacity_in(live_range.len(), alloc);
+    for row in live_range {
+        live_keys.push(LiveKey(fast_view.live(row).value));
+    }
+
+    let mut built = crate::code_pool::decode_built_lir_in(blzlir_bytes, alloc)?;
+    prepare_built_lir_in_place(&mut built, machine, alloc).ok()?;
+    let verified_base = blaze_lir::verify::verify_in(built.func.view(), alloc).ok()?;
+    let hdr_block = find_osr_header_block(verified_base.view(), hdr_idx, alloc)?;
+
+    // Build the OSR entry variant through the ONE canonical home (`blaze_lir::loop_entry::entry_variant`).
+    let variant_func = entry_variant(verified_base.view(), hdr_block, live_keys.as_slice(), alloc).ok()?;
+    let verified_variant = blaze_lir::verify::verify_in(variant_func.view(), alloc).ok()?;
+
+    let mut funcs: AVec<'a, Callee<'_>> = Vec::with_capacity_in(built.funcs.len(), alloc);
+    for callee in built.funcs.iter() {
+        match *callee {
+            BuiltCallee::Symbol(sym) => funcs.push(Callee::Symbol(sym)),
+            BuiltCallee::C { start, len } => {
+                let st = usize::try_from(start).ok()?;
+                let end = st.checked_add(usize::try_from(len).ok()?)?;
+                let cname = core::str::from_utf8(built.c_text.get(st..end)?).ok()?;
+                funcs.push(Callee::C(cname));
+            }
+        }
+    }
+    let mut c_statics: AVec<'a, ForeignStatic<'_>> = Vec::with_capacity_in(built.c_statics.len(), alloc);
+    for cs in built.c_statics.iter() {
+        let st = usize::try_from(cs.start).ok()?;
+        let end = st.checked_add(usize::try_from(cs.len).ok()?)?;
+        let cname = core::str::from_utf8(built.c_text.get(st..end)?).ok()?;
+        c_statics.push(ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
+    }
+    let names = InstanceNames {
+        funcs: funcs.as_slice(),
+        statics: built.statics.as_slice(),
+        c_statics: c_statics.as_slice(),
+        vtables: built.vtables.as_slice(),
+        tls: built.tls.as_slice(),
+    };
+    let (code, extra_declared) = emit_code_record_for_machine(
+        verified_variant,
+        &names,
+        Routines::NONE,
+        &[],
+        machine,
+        alloc,
+    )
+    .ok()?;
+    if !extra_declared.is_empty() {
+        return None;
+    }
+    let _view = blaze_tier::record::read(code.as_slice()).ok()?;
+    let record_id = blaze_blake3::hash(code.as_slice());
+    Some((record_id, code))
+}
+
 /// The slot bookkeeping, and the lazy parent over a model program (run_parent_tests.rs).
 #[cfg(test)]
 #[path = "run_parent_tests.rs"]
@@ -6922,6 +7042,7 @@ fn unified_catalog_fast_path_lowers_bzir01_and_counts_hits_vs_legacy_fallback() 
         Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
     )
     .unwrap_or_else(|e| panic!("builder_for: {e}"));
+    assert_eq!(builder.tier, TierName::Fast, "cold JIT builder must record TierName::Fast");
 
     let mut add_name = Vec::new_in(alloc);
     encode_instance(K_ADD, List::EMPTY, PTys::EMPTY, alloc, &mut add_name)

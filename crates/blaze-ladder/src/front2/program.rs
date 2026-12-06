@@ -69,6 +69,12 @@ pub mod walk_report;
 pub enum Front2Refusal {
     /// The front end over the program's names could not start.
     Front(super::FrontError),
+    /// A `mod` declaration in the program's crate names a file that does not exist (E0583).
+    MissingModule {
+        name: blaze_own::String<Alloc<'static>>,
+        rs: blaze_own::String<Alloc<'static>>,
+        mod_rs: Option<blaze_own::String<Alloc<'static>>>,
+    },
     /// The crate root names no `main` in the value namespace.
     NoMain,
     /// The root's `fn main` is the input of an attribute call that wrote no `main` (Class P: a
@@ -170,6 +176,22 @@ impl core::fmt::Display for Front2Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Front2Refusal::Front(e) => write!(f, "front2 could not start: {e}"),
+            Front2Refusal::MissingModule { name, rs, mod_rs } => match mod_rs {
+                Some(mod_rs) => {
+                    f.write_str("front2: file not found for module `")?;
+                    f.write_str(name.as_str())?;
+                    f.write_str("` (looked for `")?;
+                    f.write_str(rs.as_str())?;
+                    f.write_str("` and `")?;
+                    f.write_str(mod_rs.as_str())?;
+                    f.write_str("`)")
+                }
+                None => {
+                    f.write_str("front2: file not found for `#[path = \"")?;
+                    f.write_str(rs.as_str())?;
+                    f.write_str("\"]` module")
+                }
+            },
             Front2Refusal::Lazy(e) => write!(f, "{e}"),
             Front2Refusal::NoRowPath(e) => write!(f, "{e}"),
             Front2Refusal::NoMain => write!(f, "front2: the crate root has no `main`"),
@@ -1509,6 +1531,32 @@ impl<'n> Front2Program<'n> {
         body_sources: Option<&'n dyn super::body_host::BodySources>,
         alloc: Alloc<'static>,
     ) -> Result<Made<'n>, Front2Refusal> {
+        if matches!(starts, Starts::Main) {
+            let own_str = |s: &str| {
+                let mut out = blaze_own::String::new_in(alloc);
+                out.push_str(s);
+                out
+            };
+            for note in names.krate(0).tree.notes.iter() {
+                match note {
+                    blaze_scope::task::WalkNote::NeitherFile { name, rs, mod_rs, .. } => {
+                        return Err(Front2Refusal::MissingModule {
+                            name: own_str(name),
+                            rs: own_str(rs.as_str()),
+                            mod_rs: Some(own_str(mod_rs.as_str())),
+                        });
+                    }
+                    blaze_scope::task::WalkNote::PathFileNotFound { path, .. } => {
+                        return Err(Front2Refusal::MissingModule {
+                            name: blaze_own::String::new_in(alloc),
+                            rs: own_str(path.as_str()),
+                            mod_rs: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         // The program's lang rows are its link closure's (linked.rs): `main`'s program is
         // crate 0's; given roots (a workspace's binary in `survey_from`, a test unit's tests,
         // a walk's roots) are the program of their crates.
@@ -2205,6 +2253,21 @@ impl FrontEnd for Front2Program<'_> {
         self.entry
     }
 
+    fn impl_header_text(&self, i: usize) -> Option<&str> {
+        let owner = self.fns[i].key;
+        let container = self.store.fns.get(&owner)?.container?;
+        if !self.store.impls.contains_key(&container) {
+            return None;
+        }
+        let header = if let Some(local) = self.store.locals.head(container) {
+            super::type_name::local_impl_header(local.text)
+        } else {
+            let lib = self.front.keys.library_in(self.front.names, container)?;
+            super::source::NamesSource::signature_text_of(self.front.names, lib).and_then(|t| t.impl_header)
+        };
+        header.filter(|h| !h.is_empty())
+    }
+
     fn types(&self) -> PTys<'_> {
         self.tys.view()
     }
@@ -2494,6 +2557,17 @@ impl FrontEnd for Front2Program<'_> {
         let o = self.objects.get(&t)?;
         let tys = o.super_tys.as_ref().map_or(PTys::EMPTY, PortableTys::view);
         Some(blaze_build::vtable::ObjectTrait { supers: &o.supers, tys, methods: &o.methods, shape: o.shape })
+    }
+
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        let row = self.fn_index(method)?;
+        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+            return None;
+        }
+        match self.front.keys.origin(method) {
+            Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) => Some(*container),
+            _ => None,
+        }
     }
 
     /// The fn `name` of the lang trait `trait_` (`Deref::deref`), filed with its trait's head,

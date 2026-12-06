@@ -1,16 +1,16 @@
-//! Real `bstd::gpu` & `blaze-gpu-emit` Neural TTS Vocoder Compute Pipeline.
+//! Real `bstd::gpu`, `blaze-hlir`, & `blaze-gpu-emit` Neural TTS Vocoder Compute Pipeline.
 //!
 //! Dogfoods Blaze's real GPU stack without duplicating any capability, buffer, or kernel proof
 //! types (Rule 30 & Rule 74):
-//! - Constructs real verified `Conv::GpuKernel` LIR functions (`blaze_lir::Builder`) for all 5
+//! - Constructs real verified RVSDG `HlirModule` compute kernels (`blaze_hlir`) for all 5
 //!   neural TTS vocoder stages (`Conv1D`, `LayerNorm`, `GELU`, `HarmonicOscillatorBank`,
 //!   `OverlapAddIstft`).
-//! - Verifies & hardens every kernel once via `blaze_gpu_emit::verify_and_harden_gpu_kernel`
-//!   (uniformity + Pod bounds clamping + bounded loop fuel), producing unforgeable
-//!   `VerifiedSafeGpuKernel` proof tokens, deterministic BLAKE3 `GpuSafetyCert`s, and optional
-//!   WGSL / Metal 4 (MSL 4.1) shader source.
+//! - Verifies every kernel once via `blaze_hlir::{verify_module, verify_safe_gpu_hlir}`
+//!   (lexical RVSDG scoping + linear state tokens + uniform barriers + Pod scalar checks +
+//!   static/fuel-bounded loops), producing unforgeable `VerifiedSafeGpuHlir` proof tokens,
+//!   deterministic BLAKE3 `HlirGpuSafetyCert`s, and direct zero-Relooper WGSL / MSL shader source.
 //! - Seals each kernel into `bstd::gpu::SafeKernelRef::from_verified` using the exact
-//!   `GpuSafetyCert::digest` and `blaze_gpu_emit::hash_uniform_layout` schema hash.
+//!   `VerifiedSafeGpuHlir::digest()` and `blaze_gpu_emit::hash_uniform_layout` schema hash.
 //! - Stores quantized weights (Kokoro / VITS / Piper compatible `Int8PerChannel`, `Int4Group32`,
 //!   `Fp32`) in a typed [`QuantizedWeightTable`] with deterministic BLAKE3 content digest.
 //! - Executes the full 5-stage compute dispatch graph through `bstd::gpu::{Gpu, GpuBuf,
@@ -22,24 +22,21 @@
 use core::alloc::Allocator;
 
 use blaze_gpu_emit::{
-    BufferSpec, GpuSafetyCert, GpuSafetyPolicy, MslOpts, ShaderId, ShaderStage, ShaderTarget,
-    UniformFieldSpec, UniformSchemaHash, WgslOpts, emit_msl, emit_wgsl, hash_uniform_layout,
-    verify_and_harden_gpu_kernel,
+    ShaderId, ShaderStage, ShaderTarget, UniformFieldSpec, UniformSchemaHash, hash_uniform_layout,
 };
-use blaze_lir::{
-    AddrSpace, BlockKind, Builder, Flags, GpuBuiltinKind, IntCond, Op, Scalar, Ty,
-    builder::{Full, MemAttrs, Param, Variadic},
-    func::{Conv, FnAttrs},
-    verify_in,
+use blaze_hlir::{
+    AddrSpace, BinaryOp, EffectMask, GpuEmitOpts, GpuSafetyPolicy, HlirGpuSafetyCert, HlirModule,
+    HlirTy, NodeKind, NumericPolicy, RegionKind, ScalarTy, Uniformity, ValId, emit_msl, emit_wgsl,
+    verify_module, verify_safe_gpu_hlir,
 };
 use blaze_own::{
     BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec,
-    pod::{Pod, bytes_of, try_pod_read_unaligned},
+    pod::{bytes_of, try_pod_read_unaligned},
 };
 use bstd::{
     digest::Blake3,
     gpu::{
-        AccelStructId, BindingAccess, Gpu, GpuBackend, GpuBuf, GpuBufId, GpuDispatchKind,
+        AccelStructId, BindingAccess, Gpu, GpuBackend, GpuBufId, GpuDispatchKind,
         GpuDispatchNeed, GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, SafeKernelDesc,
         SafeKernelRef, SubmissionId,
     },
@@ -284,22 +281,22 @@ pub fn stage_uniform_schema_hash(stage: VocoderStage) -> UniformSchemaHash {
 }
 
 // =================================================================================================
-// 2. Real `blaze-gpu-emit` Safe GPU Kernel Verification & `bstd::gpu::SafeKernelRef` Sealing
+// 2. Real `blaze-hlir` Safe GPU Kernel Verification & `bstd::gpu::SafeKernelRef` Sealing
 // =================================================================================================
 
 /// Verified kernel metadata + Rule-74 proof certificate for one vocoder stage.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedStageKernel {
     pub stage: VocoderStage,
     pub shader_id: ShaderId,
     pub uniform_schema_hash: UniformSchemaHash,
-    pub safety_cert: GpuSafetyCert,
+    pub safety_cert: HlirGpuSafetyCert,
     pub kernel_ref: SafeKernelRef,
 }
 
 /// Complete verified 5-stage neural TTS vocoder kernel bundle compiled through
-/// `blaze_gpu_emit::verify_and_harden_gpu_kernel` and sealed into `bstd::gpu::SafeKernelRef`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// `blaze_hlir::{verify_module, verify_safe_gpu_hlir}` and sealed into `bstd::gpu::SafeKernelRef`.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VocoderKernelBundle {
     pub conv1d: VerifiedStageKernel,
     pub layer_norm: VerifiedStageKernel,
@@ -309,24 +306,21 @@ pub struct VocoderKernelBundle {
 }
 
 impl VocoderKernelBundle {
-    /// Builds, verifies, and hardens all 5 vocoder GPU compute kernels via `blaze-lir` +
-    /// `blaze-gpu-emit`, returning sealed `bstd::gpu::SafeKernelRef` tokens carrying real
-    /// `GpuSafetyCert` digests.
-    pub fn compile_and_verify<'id, A: Allocator + Copy>(
+    /// Builds and verifies all 5 vocoder GPU compute kernels via `blaze-hlir`, returning sealed
+    /// `bstd::gpu::SafeKernelRef` tokens carrying real `HlirGpuSafetyCert` digests.
+    pub fn compile_and_verify<'id, A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
-        raw_alloc: A,
         max_gpu_fuel: u32,
     ) -> Result<Self, TtsError> {
-        let conv1d = compile_stage_kernel(VocoderStage::Conv1D, 4, 8, alloc, raw_alloc, max_gpu_fuel)?;
+        let conv1d = compile_stage_kernel(VocoderStage::Conv1D, 4, 8, alloc, max_gpu_fuel)?;
         let layer_norm =
-            compile_stage_kernel(VocoderStage::LayerNorm, 4, 8, alloc, raw_alloc, max_gpu_fuel)?;
-        let gelu = compile_stage_kernel(VocoderStage::Gelu, 3, 1, alloc, raw_alloc, max_gpu_fuel)?;
+            compile_stage_kernel(VocoderStage::LayerNorm, 4, 8, alloc, max_gpu_fuel)?;
+        let gelu = compile_stage_kernel(VocoderStage::Gelu, 3, 1, alloc, max_gpu_fuel)?;
         let harmonic_osc = compile_stage_kernel(
             VocoderStage::HarmonicOscillatorBank,
             3,
             8,
             alloc,
-            raw_alloc,
             max_gpu_fuel,
         )?;
         let istft = compile_stage_kernel(
@@ -334,7 +328,6 @@ impl VocoderKernelBundle {
             4,
             16,
             alloc,
-            raw_alloc,
             max_gpu_fuel,
         )?;
         Ok(Self {
@@ -347,11 +340,10 @@ impl VocoderKernelBundle {
     }
 }
 
-/// Emitted WGSL & Metal 4 (MSL 4.1) shader source for a verified vocoder stage.
-#[derive(Debug)]
+/// Emitted structured WGSL & MSL shader source for a verified vocoder stage (zero Relooper).
 pub struct EmittedStageShaders<'id> {
     pub stage: VocoderStage,
-    pub safety_cert: GpuSafetyCert,
+    pub safety_cert: HlirGpuSafetyCert,
     pub wgsl: UnmanagedString<'id>,
     pub msl: UnmanagedString<'id>,
 }
@@ -370,74 +362,186 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EmittedStageS
     }
 }
 
-/// Builds a real `Conv::GpuKernel` LIR function modeling `stage`'s buffer bindings, uniform load,
-/// and statically bounded accumulation loop (`static_iters`), verifies it with `blaze-lir`, and
-/// hardens it with `blaze-gpu-emit`.
-fn build_stage_lir<A: Allocator + Clone>(
+/// Builds a structured RVSDG [`HlirModule`] compute kernel modeling `stage`'s device buffer
+/// bindings, uniform load, thread invocation ID, and statically bounded `NodeKind::For`
+/// accumulation loop (`static_iters`).
+fn build_stage_hlir<'id, A: Allocator>(
     stage: VocoderStage,
     num_bufs: usize,
-    static_iters: i32,
-    raw_alloc: A,
-) -> Result<blaze_lir::Func<A>, TtsError> {
-    let mut b = Builder::<A, Full>::new_in(64, raw_alloc);
-    // Parameters: `num_bufs` global buffer pointers + 1 constant uniform buffer pointer.
-    let mut params = [Param::of(Ty::ptr_in(AddrSpace::Global)); 5];
-    let total_params = num_bufs + 1;
-    for slot in &mut params[..num_bufs] {
-        *slot = Param::of(Ty::ptr_in(AddrSpace::Global));
+    static_iters: u32,
+    alloc: &BrandedAlloc<'id, A>,
+) -> HlirModule<'id> {
+    let mut m = HlirModule::new();
+    let mut param_specs = [
+        (
+            HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Device },
+            Uniformity::Uniform,
+            EffectMask::PURE,
+        );
+        6
+    ];
+    let clamped_bufs = num_bufs.clamp(2, 4);
+    if let Some(slot) = param_specs.get_mut(clamped_bufs) {
+        *slot = (
+            HlirTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Uniform },
+            Uniformity::Uniform,
+            EffectMask::PURE,
+        );
     }
-    params[num_bufs] = Param::of(Ty::ptr_in(AddrSpace::Constant));
-    let sig = b.sig(Conv::GpuKernel, Variadic::No, &params[..total_params], &[]);
-    b.set_signature(sig);
-    b.set_attrs(FnAttrs(FnAttrs::NOUNWIND | FnAttrs::GPU_CONVERGENT));
-
-    let entry = b.create_block(BlockKind::Normal);
-    let loop_hdr = b.create_block(BlockKind::Normal);
-    let loop_body = b.create_block(BlockKind::Normal);
-    let exit_bb = b.create_block(BlockKind::Normal);
-
-    b.begin(entry);
-    let p_in = b.param(Ty::ptr_in(AddrSpace::Global));
-    let mut p_out = p_in;
-    for _ in 1..num_bufs {
-        p_out = b.param(Ty::ptr_in(AddrSpace::Global));
+    if let Some(slot) = param_specs.get_mut(clamped_bufs + 1) {
+        *slot = (HlirTy::State, Uniformity::Uniform, EffectMask::PURE);
     }
-    let p_uniform = b.param(Ty::ptr_in(AddrSpace::Constant));
 
-    let gid = b.gpu_builtin(Ty::vector(Scalar::I32, 4).unwrap(), GpuBuiltinKind::GlobalId);
-    let _gx = b.extract(gid, 0);
-    let u0 = b.load(Ty::F32, Flags::NONE, p_uniform, 0, MemAttrs::default());
-    let x0 = b.load(Ty::F32, Flags::NONE, p_in, 0, MemAttrs::default());
-    let init = b.binary(Op::Fadd, Flags::NONE, x0, u0);
-    let zero = b.iconst(Ty::I32, 0);
-    let one = b.iconst(Ty::I32, 1);
-    let limit_u128 = u128::from(static_iters.unsigned_abs().max(1));
-    let bound = b.iconst(Ty::I32, limit_u128);
-    let step_scale = b.fconst(
-        Ty::F32,
-        u128::from((0.125_f32 * f32::from(u8::from(stage_tag(stage)) + 1)).to_bits()),
+    let spec_slice = param_specs.get(..clamped_bufs + 2).unwrap_or(&param_specs);
+    let root = m.create_region(alloc, RegionKind::FuncRoot, spec_slice);
+    let params = m.region_params(root);
+    let p_in = params.first().copied().unwrap_or(ValId(0));
+    let p_out = params.get(clamped_bufs - 1).copied().unwrap_or(ValId(0));
+    let p_uniform = params.get(clamped_bufs).copied().unwrap_or(ValId(0));
+    let s0 = params.get(clamped_bufs + 1).copied().unwrap_or(ValId(0));
+
+    let gid = m.push_node(
+        alloc,
+        NodeKind::GpuThreadId { axis: 0 },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::ThreadVarying, EffectMask::PURE)],
     );
-    b.jump((loop_hdr, &[zero, init]));
+    let c0 = m.push_node(
+        alloc,
+        NodeKind::ConstU32(0),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c1 = m.push_node(
+        alloc,
+        NodeKind::ConstU32(1),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let c_bound = m.push_node(
+        alloc,
+        NodeKind::ConstU32(static_iters.max(1)),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+    );
+    let step_bits = (0.125_f32 * f32::from(stage_tag(stage) + 1)).to_bits();
+    let step_scale = m.push_node(
+        alloc,
+        NodeKind::ConstF32(step_bits),
+        EffectMask::PURE,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::Uniform, EffectMask::PURE)],
+    );
 
-    b.begin(loop_hdr);
-    let idx = b.param(Ty::I32);
-    let acc = b.param(Ty::F32);
-    let keep = b.icmp(IntCond::Slt, idx, bound);
-    b.br(Flags::NONE, keep, (loop_body, &[]), (exit_bb, &[acc]));
+    let ld_u = m.push_node(
+        alloc,
+        NodeKind::Load { buf: p_uniform, idx: m.node_outputs(c0)[0], state: s0 },
+        EffectMask::READ_MEM,
+        Uniformity::Uniform,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
+        ],
+    );
+    let u0 = m.node_outputs(ld_u)[0];
+    let s1 = m.node_outputs(ld_u)[1];
 
-    b.begin(loop_body);
-    let acc2 = b.binary(Op::Fadd, Flags::NONE, acc, step_scale);
-    let idx2 = b.binary(Op::Add, Flags::NONE, idx, one);
-    b.jump((loop_hdr, &[idx2, acc2]));
+    let ld_x = m.push_node(
+        alloc,
+        NodeKind::Load { buf: p_in, idx: m.node_outputs(gid)[0], state: s1 },
+        EffectMask::READ_MEM,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+            (HlirTy::State, Uniformity::ThreadVarying, EffectMask::READ_MEM),
+        ],
+    );
+    let x0 = m.node_outputs(ld_x)[0];
+    let s2 = m.node_outputs(ld_x)[1];
 
-    b.begin(exit_bb);
-    let final_val = b.param(Ty::F32);
-    b.store(Flags::NONE, final_val, p_out, 0, MemAttrs::default());
-    b.ret(&[]);
+    let init = m.push_node(
+        alloc,
+        NodeKind::Binary { op: BinaryOp::Add, lhs: x0, rhs: u0 },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
 
-    b.finish().map_err(|_| TtsError::KernelVerificationFailed {
-        stage: stage.entry_name(),
-    })
+    let loop_body = m.create_region(
+        alloc,
+        RegionKind::ForBody,
+        &[
+            (HlirTy::U32, Uniformity::Uniform, EffectMask::PURE),
+            (HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE),
+        ],
+    );
+    let acc_in = m.region_params(loop_body)[1];
+    let acc_next = m.push_node(
+        alloc,
+        NodeKind::Binary {
+            op: BinaryOp::Add,
+            lhs: acc_in,
+            rhs: m.node_outputs(step_scale)[0],
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+    m.seal_region(alloc, loop_body, &[acc_next], &[m.node_outputs(acc_next)[0]]);
+
+    let for_inits = m.push_val_list(alloc, &[m.node_outputs(init)[0]]);
+    let for_node = m.push_node(
+        alloc,
+        NodeKind::For {
+            start: m.node_outputs(c0)[0],
+            end: m.node_outputs(c_bound)[0],
+            step: m.node_outputs(c1)[0],
+            init_vals: for_inits,
+            body_region: loop_body,
+            unroll_hint: 0,
+        },
+        EffectMask::PURE,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::F32, Uniformity::ThreadVarying, EffectMask::PURE)],
+    );
+
+    let store_node = m.push_node(
+        alloc,
+        NodeKind::Store {
+            buf: p_out,
+            idx: m.node_outputs(gid)[0],
+            val: m.node_outputs(for_node)[0],
+            state: s2,
+        },
+        EffectMask::WRITE_MEM,
+        Uniformity::ThreadVarying,
+        NumericPolicy::STRICT,
+        &[(HlirTy::State, Uniformity::ThreadVarying, EffectMask::WRITE_MEM)],
+    );
+    let s3 = m.node_outputs(store_node)[0];
+
+    m.seal_region(
+        alloc,
+        root,
+        &[gid, c0, c1, c_bound, step_scale, ld_u, ld_x, init, for_node, store_node],
+        &[s3],
+    );
+    m.push_func(alloc, stage.entry_name(), root, true, stage.workgroup_size());
+    m
 }
 
 const fn stage_tag(stage: VocoderStage) -> u8 {
@@ -450,40 +554,33 @@ const fn stage_tag(stage: VocoderStage) -> u8 {
     }
 }
 
-fn compile_stage_kernel<'id, A: Allocator + Copy>(
+fn compile_stage_kernel<'id, A: Allocator>(
     stage: VocoderStage,
     num_bufs: usize,
-    static_iters: i32,
+    static_iters: u32,
     alloc: &BrandedAlloc<'id, A>,
-    raw_alloc: A,
     max_gpu_fuel: u32,
 ) -> Result<VerifiedStageKernel, TtsError> {
-    let func = build_stage_lir(stage, num_bufs, static_iters, raw_alloc)?;
-    let verified = verify_in(func.view(), raw_alloc).map_err(|_| {
+    let module = LinearGuard::new(
+        build_stage_hlir(stage, num_bufs, static_iters, alloc),
+        |m: HlirModule<'id>| m.free(alloc),
+    );
+    let verified = verify_module(&module, alloc).map_err(|_| TtsError::KernelVerificationFailed {
+        stage: stage.entry_name(),
+    })?;
+    let policy = GpuSafetyPolicy { loop_fuel: max_gpu_fuel, ..GpuSafetyPolicy::default() };
+    let safe = verify_safe_gpu_hlir(&module, &verified, 0, policy, alloc).map_err(|_| {
         TtsError::KernelVerificationFailed {
             stage: stage.entry_name(),
         }
     })?;
-    let buf_specs = [
-        BufferSpec { param_index: 0, static_len_bytes: None },
-        BufferSpec { param_index: 1, static_len_bytes: None },
-    ];
-    let policy = GpuSafetyPolicy::DEFAULT
-        .with_dynamic_loop_fuel(max_gpu_fuel)
-        .with_buffer_specs(&buf_specs);
-    let safe_kernel = verify_and_harden_gpu_kernel(verified, policy, alloc).map_err(|_| {
-        TtsError::KernelVerificationFailed {
-            stage: stage.entry_name(),
-        }
-    })?;
-    let safety_cert = safe_kernel.cert();
-    safe_kernel.free(alloc);
+    let safety_cert = *safe.cert();
 
     let shader_id = stage.shader_id();
     let uniform_schema_hash = stage_uniform_schema_hash(stage);
     let kernel_ref = SafeKernelRef::from_verified(SafeKernelDesc {
         kernel_id: shader_id.as_u128(),
-        safety_cert_digest: safety_cert.digest,
+        safety_cert_digest: safe.digest(),
         uniform_schema_hash: uniform_schema_hash.as_u128(),
         workgroup_size: stage.workgroup_size(),
         max_gpu_fuel,
@@ -499,12 +596,11 @@ fn compile_stage_kernel<'id, A: Allocator + Copy>(
     })
 }
 
-/// Emits real hardened WGSL and Metal 4 (MSL 4.1) shaders for `stage` through
-/// `blaze_gpu_emit::{verify_and_harden_gpu_kernel, emit_wgsl, emit_msl}`.
-pub fn emit_verified_stage_shaders<'id, A: Allocator + Copy>(
+/// Emits real structured WGSL and MSL shaders for `stage` directly from `blaze-hlir`
+/// (`verify_module` + `verify_safe_gpu_hlir` + `emit_wgsl` + `emit_msl`, zero Relooper).
+pub fn emit_verified_stage_shaders<'id, A: Allocator>(
     stage: VocoderStage,
     alloc: &BrandedAlloc<'id, A>,
-    raw_alloc: A,
 ) -> Result<EmittedStageShaders<'id>, TtsError> {
     let (num_bufs, static_iters) = match stage {
         VocoderStage::Conv1D | VocoderStage::LayerNorm => (4, 8),
@@ -512,38 +608,37 @@ pub fn emit_verified_stage_shaders<'id, A: Allocator + Copy>(
         VocoderStage::HarmonicOscillatorBank => (3, 8),
         VocoderStage::OverlapAddIstft => (4, 16),
     };
-    let func = build_stage_lir(stage, num_bufs, static_iters, raw_alloc)?;
-    let verified = verify_in(func.view(), raw_alloc).map_err(|_| {
-        TtsError::KernelVerificationFailed {
-            stage: stage.entry_name(),
-        }
+    let module = LinearGuard::new(
+        build_stage_hlir(stage, num_bufs, static_iters, alloc),
+        |m: HlirModule<'id>| m.free(alloc),
+    );
+    let verified = verify_module(&module, alloc).map_err(|_| TtsError::KernelVerificationFailed {
+        stage: stage.entry_name(),
     })?;
-    let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, alloc).map_err(
+    let safe = verify_safe_gpu_hlir(&module, &verified, 0, GpuSafetyPolicy::default(), alloc)
+        .map_err(|_| TtsError::KernelVerificationFailed {
+            stage: stage.entry_name(),
+        })?;
+    let safety_cert = *safe.cert();
+    let wg = stage.workgroup_size();
+    let emit_opts = GpuEmitOpts::new()
+        .with_entry_name(stage.entry_name())
+        .with_workgroup_size(wg[0], wg[1], wg[2]);
+
+    let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts, alloc).map_err(
         |_| TtsError::KernelVerificationFailed {
             stage: stage.entry_name(),
         },
     )?;
-    let safety_cert = safe.cert();
-    let wgsl = match emit_wgsl(&safe, WgslOpts::new(stage.entry_name()), alloc) {
-        Ok(s) => s,
-        Err(_) => {
-            safe.free(alloc);
-            return Err(TtsError::KernelVerificationFailed {
-                stage: stage.entry_name(),
-            });
-        }
-    };
-    let msl = match emit_msl(&safe, MslOpts::new(stage.entry_name()), alloc) {
+    let msl = match emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts, alloc) {
         Ok(s) => s,
         Err(_) => {
             wgsl.free(alloc);
-            safe.free(alloc);
             return Err(TtsError::KernelVerificationFailed {
                 stage: stage.entry_name(),
             });
         }
     };
-    safe.free(alloc);
     Ok(EmittedStageShaders {
         stage,
         safety_cert,

@@ -12,13 +12,15 @@
 //! | const | `plan.const_head` bytes the writer fills (ELF's dynamic section), the GOT, the records' relro parts, read-only data | read only |
 //! | data | writable statics, then zeroed ones (no file bytes) | read, write |
 //!
-//! The order of functions: 16 KB Apple Silicon page-aware 3-tier BOLT / Ext-TSP / C³ layout
-//! ([`bolt_order_members`]):
+//! The order of functions: 16 KB Apple Silicon page-aware 3-tier BOLT / Bounded CDSort
+//! (Cache-Directed Sort) layout ([`bolt_order_members`]):
 //! 1. **Hot tier** (profile-weighted functions when a [`Profile`] is supplied, or direct-call
-//!    reachable non-trap functions from `entry` when none is supplied), merged into <= 16 KB
-//!    call-affinity chains and ranked by execution density (`weight / bytes`).
+//!    reachable non-trap functions from `entry` when none is supplied), merged via bounded CDSort
+//!    (`MAX_CDSORT_CHAIN_LEN = 128`, `<= 16 KB` page budget, multi-level 64 B cache-line +
+//!    4 KB / 16 KB iTLB call-distance gain across both `A ++ B` and `B ++ A` orientations) and
+//!    ranked by execution density (`weight / bytes`).
 //! 2. **Warm tier** (remaining direct-call reachable non-trap functions when a profile is supplied,
-//!    or code-loaded non-trap callbacks when none is), merged by 16 KB Ext-TSP call affinity.
+//!    or code-loaded non-trap callbacks when none is), merged by bounded CDSort call affinity.
 //! 3. **Cold tail** (noreturn trap/panic stubs, their exclusive callees, and relro/vtable/data-only
 //!    targets never reached by direct calls), packed after all hot and warm code.
 //! Equal records (equal bytes: code, relro part, targets, names) are placed once.
@@ -32,16 +34,17 @@ use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
-use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{AVec, Alloc, BrandedAlloc, LargeUnmanagedVec, LinearGuard, Vec, with_brand};
+use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
 use crate::error::ExportError;
 use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, SectionStatic, Tier};
-use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
-
-const FOLD_DOMAIN: &str = "blaze-export fold bzcode10 1";
+use crate::par::{
+    ExportLinkTimes, ExportRunner, SequentialExportRunner, alloc_zeroed, extend_zeros,
+    parallel_prefix_sum_u64, parallel_prefix_sum_usize, resize_zero, usize_to_u64,
+};
 
 /// A poll's `adrp x16`.
 const ADRP_X16_FORM: (u32, u32) = (0x9F00_001F, 0x9000_0010);
@@ -54,6 +57,15 @@ const STUB_LDR_X16: u32 = 0xF940_0210;
 const STUB_LEN: u64 = 16;
 /// Sentinel indicating an import needs no direct-branch PLT stub.
 const NO_STUB: u64 = u64::MAX;
+/// AArch64 `b` / `bl` signed 26-bit word-offset reach (`±128 MiB`).
+const A64_BRANCH26_REACH: u64 = 1 << 27;
+/// Target maximum byte span per function chunk between AArch64 veneer islands (`64 MiB`), keeping
+/// every normal call site well inside `±128 MiB` even after island growth.
+const A64_VENEER_CHUNK_BYTES: u64 = 64 << 20;
+/// Size of one AArch64 range-extension veneer (`adrp x16; add x16; br x16; nop`), 16-byte aligned.
+const VENEER_LEN: u64 = 16;
+/// Base `add x16, x16, #0` instruction for AArch64 range-extension veneers.
+const VENEER_ADD_X16: u32 = 0x9100_0210;
 
 /// The image may not reach past 4 GiB: `adrp` reaches ±4 GiB and a chained fixup's target is
 /// 36 bits; one bound for both keeps every encoding exact.
@@ -178,9 +190,11 @@ pub(crate) fn dedup_imports(imports: &mut AVec<'_, Import<'_>>) {
 /// The program laid out: each region's bytes at its image offset, and what the loader fixes.
 pub struct Laid<'a, 'r> {
     pub page: u64,
-    /// The code: image offsets `[text_at, text_at + text.len())`.
+    /// The code: image offsets `[text_at, text_at + text_len_bytes())`. Empty when deferred to
+    /// direct-write into the final output buffer (`deferred_text_len > 0`).
     pub text_at: u64,
     pub text: AVec<'a, u8>,
+    pub(crate) deferred_text_len: u64,
     /// The const region: `[const_at, const_at + konst.len())`; its first `const_head` bytes zero
     /// for the writer to fill. Empty when nothing is in it and the head is empty.
     pub const_at: u64,
@@ -232,12 +246,25 @@ pub struct Laid<'a, 'r> {
     pub has_tls: bool,
     /// Number of Rust thread-local statics (`Space::Tls`) laid out in `DESC.vars`.
     pub tls_count: u32,
+    /// Number of synthesized 16-byte AArch64 `> 128 MiB` range-extension veneers emitted in
+    /// `__text` (`0` when `.text <= 128 MiB` or on x86-64).
+    pub veneers: u32,
 }
 
 impl Laid<'_, '_> {
+    /// Byte length of `__text` (whether materialized in `self.text` or deferred to direct-write).
+    #[inline]
+    pub(crate) fn text_len_bytes(&self) -> u64 {
+        if self.text.is_empty() {
+            self.deferred_text_len
+        } else {
+            usize_to_u64(self.text.len())
+        }
+    }
+
     /// The end of the code.
     pub fn text_end(&self) -> u64 {
-        self.text_at + self.text.len() as u64
+        self.text_at + self.text_len_bytes()
     }
 
     /// The end of the const region's bytes.
@@ -406,6 +433,13 @@ fn x64_disp32(pc: u64, to: u64, addend: i64, symbol: Symbol) -> Result<u32, Expo
         .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "x86-64 pc32 (±2 GiB)" }))
 }
 
+/// Returns `true` iff an AArch64 `b` or `bl` at `pc` directly reaches `to` (`±128 MiB`, 4-byte aligned).
+#[inline]
+fn branch_in_reach(pc: u64, to: u64) -> bool {
+    let delta = i128::from(to) - i128::from(pc);
+    delta % 4 == 0 && (-(1i128 << 27)..(1i128 << 27)).contains(&delta)
+}
+
 /// `inst`, an AArch64 `b` or `bl` at `pc`, made to reach `to`.
 fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportError> {
     let delta = i128::from(to) - i128::from(pc);
@@ -416,6 +450,58 @@ fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportErro
         .map(i32::cast_unsigned)
         .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }))?;
     Ok((inst & 0xFC00_0000) | (shifted & 0x03FF_FFFF))
+}
+
+/// One synthesized 16-byte AArch64 range-extension veneer (`adrp x16; add x16; br x16; nop`)
+/// placed inside a veneer island in `__text`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PlacedVeneer {
+    /// Image offset of the 16-byte veneer inside `__text` (16-byte aligned).
+    pub(crate) at: u64,
+    /// Destination image offset (`Space::Func` + addend, `OWN_CODE` + addend, or PLT stub).
+    pub(crate) target_addr: u64,
+    /// Target symbol used to name any `adrp` out-of-reach diagnostic.
+    pub(crate) symbol: Symbol,
+}
+
+/// Finds a synthesized veneer in `veneers` (sorted ascending by `(target_addr, at)`) targeting
+/// `target_addr` within `±128 MiB` `Branch26` reach of `pc`, choosing the nearest reachable one.
+#[inline]
+fn find_veneer(veneers: &[PlacedVeneer], pc: u64, target_addr: u64) -> Option<u64> {
+    if veneers.is_empty() {
+        return None;
+    }
+    let start = veneers.partition_point(|v| v.target_addr < target_addr);
+    let mut best: Option<(u64, u64)> = None;
+    for v in veneers.get(start..)? {
+        if v.target_addr != target_addr {
+            break;
+        }
+        if branch_in_reach(pc, v.at) {
+            let dist = v.at.abs_diff(pc);
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, v.at));
+            }
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
+/// Counts how many members in `members` share an identical [`StencilDigest`] with an earlier
+/// member (`members.len() - unique_stencils`), recognizing identical-stencil generic
+/// monomorphizations whose `.text` differs only in external symbol bindings.
+pub fn count_shared_stencils(members: &[Member<'_>], alloc: Alloc<'_>) -> usize {
+    if members.len() < 2 {
+        return 0;
+    }
+    let mut digests: AVec<'_, StencilDigest> = Vec::with_capacity_in(members.len(), alloc);
+    for m in members {
+        digests.push(stencil_digest(m.record));
+    }
+    digests.sort_unstable();
+    let total = digests.len();
+    digests.dedup();
+    total.saturating_sub(digests.len())
 }
 
 impl Member<'_> {
@@ -864,20 +950,22 @@ fn lay_out_const_and_data<'a, 'r>(
         }
     }
     let mut konst: AVec<'a, u8> = Vec::with_capacity_in(usize::try_from(est_konst).unwrap_or(0), alloc);
-    konst.resize(plan.const_head as usize, 0);
+    let const_head = usize::try_from(plan.const_head)
+        .map_err(|_| ExportError::TooLarge { what: "const region header", len: plan.const_head })?;
+    resize_zero(&mut konst, const_head);
     pad_to(&mut konst, const_at, 8);
     let got_at = const_at + konst.len() as u64;
-    konst.resize(konst.len() + 8 * imports_len, 0);
+    extend_zeros(&mut konst, 8 * imports_len);
     let mut data_home: AVec<'a, u64> = Vec::from_elem_in(0, data.len(), alloc);
     let inits_start = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
     let tls_init_at = init_plan.tls_init_fn.map(|_| {
         let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
-        konst.resize(konst.len() + 8, 0);
+        extend_zeros(&mut konst, 8);
         at
     });
     let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| {
         let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
-        konst.resize(konst.len() + 8, 0);
+        extend_zeros(&mut konst, 8);
         at
     });
     for &d in sorted_inits.iter() {
@@ -893,7 +981,7 @@ fn lay_out_const_and_data<'a, 'r>(
         let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
         let tail_usize = usize::try_from(init_plan.native_tail_len)
             .map_err(|_| ExportError::TooLarge { what: "native Inits tail", len: init_plan.native_tail_len })?;
-        konst.resize(konst.len() + tail_usize, 0);
+        extend_zeros(&mut konst, tail_usize);
         Some(at)
     } else {
         None
@@ -912,7 +1000,7 @@ fn lay_out_const_and_data<'a, 'r>(
     let tls_rows_at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
     let tls_rows_len = tls_targets.len().saturating_mul(TLS_ROW_BYTES);
     let tls_rows_offset = konst.len();
-    konst.resize(konst.len() + tls_rows_len, 0);
+    extend_zeros(&mut konst, tls_rows_len);
     let mut relro_at: AVec<'a, u64> = Vec::from_elem_in(0, n, alloc);
     for (pos, &i) in order.iter().enumerate() {
         let r = rep[pos] as usize;
@@ -972,7 +1060,7 @@ fn lay_out_const_and_data<'a, 'r>(
             match datum.place {
                 DataPlace::Zeroed { len } => {
                     let add = usize::try_from(len).map_err(|_| ExportError::TooLarge { what: "a custom section datum", len })?;
-                    konst.resize(konst.len().saturating_add(add), 0);
+                    extend_zeros(&mut konst, add);
                 }
                 DataPlace::ReadOnly | DataPlace::Writable => konst.extend_from_slice(datum.bytes),
             }
@@ -1054,7 +1142,7 @@ fn lay_out_const_and_data<'a, 'r>(
             match datum.place {
                 DataPlace::Zeroed { len } => {
                     let add = usize::try_from(len).map_err(|_| ExportError::TooLarge { what: "a custom section datum", len })?;
-                    bytes.resize(bytes.len().saturating_add(add), 0);
+                    extend_zeros(&mut bytes, add);
                 }
                 DataPlace::ReadOnly | DataPlace::Writable => bytes.extend_from_slice(datum.bytes),
             }
@@ -1162,11 +1250,12 @@ fn table_cap(len: usize) -> usize {
 
 /// O(1) symbol, datum, and import lookup tables stored in caller-allocated flat power-of-2 slices
 /// whose borrowed [`FastIndicesView`] is `Copy + Sync` for parallel `ExportRunner` workers
-/// (zero `unsafe`, 100% deterministic — Rule 25).
-pub(crate) struct FastIndices<'a> {
-    sym_to_member: AVec<'a, SymSlot>,
-    target_to_data: AVec<'a, TargetSlot>,
-    import_to_idx: AVec<'a, SymSlot>,
+/// (zero `unsafe`, zero stored allocator, 100% deterministic — Rule 11 & Rule 25).
+#[blaze::linear]
+pub(crate) struct FastIndices<'id> {
+    sym_to_member: LargeUnmanagedVec<'id, SymSlot>,
+    target_to_data: LargeUnmanagedVec<'id, TargetSlot>,
+    import_to_idx: LargeUnmanagedVec<'id, SymSlot>,
 }
 
 #[derive(Clone, Copy)]
@@ -1176,54 +1265,71 @@ pub(crate) struct FastIndicesView<'a> {
     import_to_idx: &'a [SymSlot],
 }
 
-impl<'a> FastIndices<'a> {
-    fn build(
+impl<'id> FastIndices<'id> {
+    fn build<A: core::alloc::Allocator>(
         members: &[Member<'_>],
         data: &[Data<'_>],
         imports: &[Import<'_>],
-        alloc: Alloc<'a>,
+        balloc: &BrandedAlloc<'id, A>,
     ) -> Self {
         let sym_cap = table_cap(members.len());
-        let mut sym_to_member = Vec::from_elem_in(SymSlot { symbol: Symbol([0; 32]), idx: EMPTY_SLOT }, sym_cap, alloc);
+        let mut sym_to_member = LargeUnmanagedVec::from_elem_in(
+            balloc,
+            SymSlot { symbol: Symbol([0; 32]), idx: EMPTY_SLOT },
+            sym_cap,
+        );
         if sym_cap > 0 {
             let mask = sym_cap - 1;
+            let slots = sym_to_member.as_mut_slice();
             for (i, m) in members.iter().enumerate() {
                 let sym = m.symbol();
                 let mut pos = hash_symbol_bytes(&sym.0) & mask;
-                while sym_to_member[pos].idx != EMPTY_SLOT {
+                while slots.get(pos).is_some_and(|s| s.idx != EMPTY_SLOT) {
                     pos = (pos + 1) & mask;
                 }
-                sym_to_member[pos] = SymSlot { symbol: sym, idx: i as u32 };
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = SymSlot { symbol: sym, idx: to_u32(i) };
+                }
             }
         }
 
         let data_cap = table_cap(data.len());
-        let mut target_to_data = Vec::from_elem_in(
+        let mut target_to_data = LargeUnmanagedVec::from_elem_in(
+            balloc,
             TargetSlot { target: Target { space: Space::Func, symbol: Symbol([0; 32]) }, idx: EMPTY_SLOT },
             data_cap,
-            alloc,
         );
         if data_cap > 0 {
             let mask = data_cap - 1;
+            let slots = target_to_data.as_mut_slice();
             for (d, datum) in data.iter().enumerate() {
                 let mut pos = hash_target(datum.target) & mask;
-                while target_to_data[pos].idx != EMPTY_SLOT {
+                while slots.get(pos).is_some_and(|s| s.idx != EMPTY_SLOT) {
                     pos = (pos + 1) & mask;
                 }
-                target_to_data[pos] = TargetSlot { target: datum.target, idx: d as u32 };
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = TargetSlot { target: datum.target, idx: to_u32(d) };
+                }
             }
         }
 
         let imp_cap = table_cap(imports.len());
-        let mut import_to_idx = Vec::from_elem_in(SymSlot { symbol: Symbol([0; 32]), idx: EMPTY_SLOT }, imp_cap, alloc);
+        let mut import_to_idx = LargeUnmanagedVec::from_elem_in(
+            balloc,
+            SymSlot { symbol: Symbol([0; 32]), idx: EMPTY_SLOT },
+            imp_cap,
+        );
         if imp_cap > 0 {
             let mask = imp_cap - 1;
+            let slots = import_to_idx.as_mut_slice();
             for (k, imp) in imports.iter().enumerate() {
                 let mut pos = hash_symbol_bytes(&imp.symbol.0) & mask;
-                while import_to_idx[pos].idx != EMPTY_SLOT {
+                while slots.get(pos).is_some_and(|s| s.idx != EMPTY_SLOT) {
                     pos = (pos + 1) & mask;
                 }
-                import_to_idx[pos] = SymSlot { symbol: imp.symbol, idx: k as u32 };
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = SymSlot { symbol: imp.symbol, idx: to_u32(k) };
+                }
             }
         }
 
@@ -1237,6 +1343,13 @@ impl<'a> FastIndices<'a> {
             target_to_data: self.target_to_data.as_slice(),
             import_to_idx: self.import_to_idx.as_slice(),
         }
+    }
+
+    #[blaze::consumes]
+    fn free<A: core::alloc::Allocator>(self, balloc: &BrandedAlloc<'id, A>) {
+        self.sym_to_member.free(balloc);
+        self.target_to_data.free(balloc);
+        self.import_to_idx.free(balloc);
     }
 }
 
@@ -1280,6 +1393,11 @@ impl FastIndicesView<'_> {
     }
 
     #[inline]
+    fn member_of(self, symbol: Symbol) -> Option<usize> {
+        Self::lookup_sym(self.sym_to_member, symbol)
+    }
+
+    #[inline]
     fn import_of(self, symbol: Symbol) -> Option<usize> {
         Self::lookup_sym(self.import_to_idx, symbol)
     }
@@ -1311,9 +1429,10 @@ impl FastIndicesView<'_> {
 impl<'a, 'r> ConstAndData<'a, 'r> {
     /// Emits every placed record's word fixups, every datum's word fixups, and the TLS descriptor,
     /// `VarRow` `init` and `__mod_init_func` fixups into `fixups`, sorts them by offset, and
-    /// assembles the final [`Laid`] image.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_with_indices(
+    /// assembles the final [`Laid`] image alongside branded zero-stored-allocator tables for
+    /// [`TextEmitPlan`] direct-write emission.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn finish_with_indices<'id, A: core::alloc::Allocator>(
         self,
         members: &[Member<'_>],
         indices: &FastIndices<'_>,
@@ -1326,11 +1445,24 @@ impl<'a, 'r> ConstAndData<'a, 'r> {
         plan: Plan,
         tail: u64,
         text: AVec<'a, u8>,
+        deferred_text_len: u64,
         imports: AVec<'a, Import<'r>>,
         mut fixups: AVec<'a, Fixup>,
         placed: AVec<'a, Placed>,
         alloc: Alloc<'a>,
-    ) -> Result<Laid<'a, 'r>, ExportError> {
+        balloc: &BrandedAlloc<'id, A>,
+    ) -> Result<
+        (
+            Laid<'a, 'r>,
+            LargeUnmanagedVec<'id, u64>,
+            LargeUnmanagedVec<'id, u64>,
+            LargeUnmanagedVec<'id, (Symbol, u32)>,
+            u64,
+            Option<(Symbol, u64)>,
+            u64,
+        ),
+        ExportError,
+    > {
         let Self {
             const_at,
             mut konst,
@@ -1342,7 +1474,7 @@ impl<'a, 'r> ConstAndData<'a, 'r> {
             bootstrap_init_at,
             bootstrap_init_fn,
             native_inits_at,
-            tls_indices_at: _,
+            tls_indices_at,
             tls_rows_at,
             tls_desc,
             tls_targets,
@@ -1502,13 +1634,11 @@ impl<'a, 'r> ConstAndData<'a, 'r> {
             let pos = placed_data.partition_point(|p| p.target < target);
             placed_data.insert_shift(pos, PlacedData { target, at });
         }
-        drop(relro_at);
-        drop(data_home);
-        drop(tls_targets);
-        Ok(Laid {
+        let laid = Laid {
             page: plan.page,
             text_at: plan.text_at,
             text,
+            deferred_text_len,
             const_at,
             konst,
             got_at,
@@ -1531,14 +1661,25 @@ impl<'a, 'r> ConstAndData<'a, 'r> {
             native_inits_at,
             has_tls,
             tls_count,
-        })
+            veneers: 0,
+        };
+        let relro_at_u = LargeUnmanagedVec::from_slice_in(balloc, relro_at.as_slice());
+        let data_home_u = LargeUnmanagedVec::from_slice_in(balloc, data_home.as_slice());
+        let tls_targets_u = LargeUnmanagedVec::from_slice_in(balloc, tls_targets.as_slice());
+        Ok((laid, relro_at_u, data_home_u, tls_targets_u, tls_indices_at, tls_desc, got_at))
     }
 }
 
 /// Pads `bytes` with zeros until `region_at + bytes.len()` is a multiple of `align`.
 pub(crate) fn pad_to(bytes: &mut AVec<'_, u8>, region_at: u64, align: u64) {
-    let len = up(region_at + bytes.len() as u64, align) - region_at;
-    bytes.resize(len as usize, 0);
+    let cur = region_at + usize_to_u64(bytes.len());
+    let mut rem = up(cur, align) - cur;
+    while rem >= 65_536 {
+        extend_zeros(bytes, 65_536);
+        rem -= 65_536;
+    }
+    let [b0, b1, ..] = rem.to_le_bytes();
+    extend_zeros(bytes, usize::from(u16::from_le_bytes([b0, b1])));
 }
 
 /// Checks every datum's form and returns their indices sorted by target.
@@ -1580,8 +1721,18 @@ pub(crate) fn check_data<'a>(data: &[Data<'_>], tls_desc: Option<Symbol>, page: 
 
 /// Apple Silicon virtual-memory / iTLB page size (`hw.pagesize == 16384`).
 const APPLE_PAGE_BYTES: u64 = 16_384;
-/// Minimum cluster budget for 16 KB-page-aware Ext-TSP / C³ chain merging.
-const MIN_CLUSTER_PAGE_BYTES: u64 = 4_096;
+/// 4 KB small-page iTLB locality window (x86-64 / secondary page tier).
+const SMALL_PAGE_BYTES: u64 = 4_096;
+/// L1i cache-line locality window (64 bytes).
+const CACHE_LINE_BYTES: u64 = 64;
+/// Minimum cluster budget for page-aware CDSort chain merging.
+const MIN_CLUSTER_PAGE_BYTES: u64 = SMALL_PAGE_BYTES;
+/// Strict maximum number of functions permitted in a single CDSort chain, bounding per-merge
+/// neighbor evaluation to prevent quadratic blowup on huge call graphs.
+pub(crate) const MAX_CDSORT_CHAIN_LEN: usize = 128;
+/// Per-node incident edge cap for CDSort neighbor evaluation, retaining the heaviest incident
+/// edges deterministically on extreme hub functions.
+const MAX_NODE_INCIDENT_EDGES: usize = 512;
 /// Code alignment between placed functions in `__text` (16-byte AArch64 fetch-group alignment).
 const CODE_ALIGN_BYTES: u64 = 16;
 
@@ -1723,28 +1874,347 @@ const CHAIN_END: u32 = u32::MAX;
 struct BoltChain {
     head: u32,
     tail: u32,
+    len: u32,
+    version: u32,
     total_bytes: u64,
     total_weight: u64,
     min_rank: u32,
     alive: bool,
 }
 
+/// One directed tier call edge stored in a node's undirected incident CSR slice.
 #[derive(Clone, Copy)]
-struct TierEdge {
-    u_slot: usize,
-    v_slot: usize,
-    u_sym: usize,
-    v_sym: usize,
+struct IncidentEdge {
+    /// Other endpoint's slot index in `0..tier_nodes.len()`.
+    other: u32,
+    /// Directed call edge weight.
     weight: u64,
-    callee_dfs: u32,
-    caller_dfs: u32,
-    first_site: u32,
+    /// `true` for `owner -> other`; `false` for `other -> owner`.
+    outgoing: bool,
 }
 
-/// 16 KB-page-aware Ext-TSP / C³ greedy chain merging over one tier (`tier_nodes`), running in
-/// `O(E log E)` with a hard `page_cap` (`<= 16384` bytes) merge budget so callers and their hottest
-/// callees pack into the fewest Apple Silicon 16 KB iTLB pages. All tie-breakers use canonical
-/// symbol order (Rule 25).
+/// Candidate chain concatenation (`dst ++ src`) ranked by size-normalized CDSort locality gain.
+#[derive(Clone, Copy)]
+struct MergeCand {
+    /// Size-normalized multi-level call-distance gain: `(raw_gain * 65536) / isqrt(bytes_dst + bytes_src)`.
+    norm_gain: u128,
+    /// Aggregate multi-level locality gain summed over all cross-edges between `dst` and `src`.
+    raw_gain: u128,
+    /// Leading chain index (`dst ++ src`).
+    dst: u32,
+    /// Trailing chain index (`dst ++ src`).
+    src: u32,
+    /// Version stamp of `dst` when this candidate was scored (rejects stale heap entries in O(1)).
+    dst_ver: u32,
+    /// Version stamp of `src` when this candidate was scored.
+    src_ver: u32,
+    /// Canonical deterministic tie-breakers (invariant to input slice permutation, Rule 25).
+    min_rank: u32,
+    dst_dfs: u32,
+    src_dfs: u32,
+    dst_sym: u32,
+    src_sym: u32,
+}
+
+impl MergeCand {
+    #[inline]
+    fn cmp_priority(&self, other: &Self) -> core::cmp::Ordering {
+        self.norm_gain
+            .cmp(&other.norm_gain)
+            .then_with(|| self.raw_gain.cmp(&other.raw_gain))
+            .then_with(|| other.min_rank.cmp(&self.min_rank))
+            .then_with(|| other.dst_dfs.cmp(&self.dst_dfs))
+            .then_with(|| other.src_dfs.cmp(&self.src_dfs))
+            .then_with(|| other.dst_sym.cmp(&self.dst_sym))
+            .then_with(|| other.src_sym.cmp(&self.src_sym))
+    }
+}
+
+/// Exact integer floor square root (`floor(sqrt(n))`), `#![no_std]` and deterministic.
+#[inline]
+fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let shift = (64 - n.leading_zeros()).div_ceil(2);
+    let mut x = 1u64 << shift;
+    loop {
+        let next = (x + n / x) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+/// Multi-level hardware locality score for a call edge of byte distance `dist` across:
+/// - Level 1: 64 B L1i cache-line locality (`CACHE_LINE_BYTES`)
+/// - Level 2: 4 KB small-page iTLB window (`SMALL_PAGE_BYTES`)
+/// - Level 3: 16 KB Apple Silicon / target page iTLB window (`page_cap`)
+///
+/// Uses strictly monotone integer hyperbolic decay `W * L / (dist + L)` at each memory-hierarchy
+/// tier plus in-window bonuses and a +12.5% forward-branch spatial-prefetch bonus.
+#[inline]
+fn call_locality_score(dist: u64, forward: bool, page_cap: u64) -> u64 {
+    let page_win = page_cap.max(SMALL_PAGE_BYTES);
+    let cache_line = (4_096u64 * CACHE_LINE_BYTES) / dist.saturating_add(CACHE_LINE_BYTES);
+    let small_page = (2_048u64 * SMALL_PAGE_BYTES) / dist.saturating_add(SMALL_PAGE_BYTES);
+    let i_tlb_page = (2_048u64 * page_win) / dist.saturating_add(page_win);
+
+    let mut bonus = 0u64;
+    if dist < CACHE_LINE_BYTES {
+        bonus = bonus.saturating_add(512);
+    }
+    if dist < SMALL_PAGE_BYTES {
+        bonus = bonus.saturating_add(256);
+    }
+    if dist < page_win {
+        bonus = bonus.saturating_add(512);
+    }
+
+    let base = cache_line
+        .saturating_add(small_page)
+        .saturating_add(i_tlb_page)
+        .saturating_add(bonus);
+    if forward {
+        base.saturating_add(base >> 3)
+    } else {
+        base
+    }
+}
+
+fn heap_push(heap: &mut AVec<'_, MergeCand>, item: MergeCand) {
+    let mut i = heap.len();
+    heap.push(item);
+    while i > 0 {
+        let p = (i - 1) >> 1;
+        if let (Some(child), Some(parent)) = (heap.get(i).copied(), heap.get(p).copied())
+            && child.cmp_priority(&parent) == core::cmp::Ordering::Greater
+        {
+            heap.swap(i, p);
+            i = p;
+        } else {
+            break;
+        }
+    }
+}
+
+fn heap_pop(heap: &mut AVec<'_, MergeCand>) -> Option<MergeCand> {
+    if heap.is_empty() {
+        return None;
+    }
+    let last = heap.len() - 1;
+    heap.swap(0, last);
+    let top = heap.pop();
+    let len = heap.len();
+    let mut i = 0usize;
+    loop {
+        let l = (i << 1) + 1;
+        if l >= len {
+            break;
+        }
+        let r = l + 1;
+        let mut best = l;
+        if r < len
+            && let (Some(rv), Some(lv)) = (heap.get(r).copied(), heap.get(l).copied())
+            && rv.cmp_priority(&lv) == core::cmp::Ordering::Greater
+        {
+            best = r;
+        }
+        if let (Some(bv), Some(iv)) = (heap.get(best).copied(), heap.get(i).copied())
+            && bv.cmp_priority(&iv) == core::cmp::Ordering::Greater
+        {
+            heap.swap(i, best);
+            i = best;
+        } else {
+            break;
+        }
+    }
+    top
+}
+
+struct CdSortCtx<'a, 'b> {
+    tier_nodes: &'b [usize],
+    slot_bytes: &'b [u64],
+    slot_dfs: &'b [u32],
+    inc_head: &'b [usize],
+    inc_end: &'b [usize],
+    inc_edges: &'b [IncidentEdge],
+    chains: &'b [BoltChain],
+    next_node: &'b [u32],
+    chain_of: &'b [usize],
+    offset_in_chain: &'b [u64],
+    page_cap: u64,
+    cur_gen: &'b mut u32,
+    nbr_gen: &'b mut [u32],
+    nbr_gain_cd: &'b mut [u128],
+    nbr_gain_dc: &'b mut [u128],
+    touched_nbrs: &'b mut AVec<'a, usize>,
+    heap: &'b mut AVec<'a, MergeCand>,
+}
+
+/// Evaluates all eligible neighboring chains `d` adjacent to chain `c` in one pass over `c`'s
+/// bounded nodes (`<= MAX_CDSORT_CHAIN_LEN`), computing exact aggregate call-distance gain for
+/// BOTH concatenation orientations (`c ++ d` and `d ++ c`) and pushing the best orientation per
+/// neighbor onto the deterministic max-heap.
+fn push_chain_neighbors(ctx: &mut CdSortCtx<'_, '_>, c: usize, only_greater: bool) {
+    let Some(chain_c) = ctx.chains.get(c).copied() else {
+        return;
+    };
+    if !chain_c.alive || chain_c.head == CHAIN_END {
+        return;
+    }
+    let len_c = chain_c.total_bytes;
+    let count_c = usize::try_from(chain_c.len).unwrap_or(usize::MAX);
+    if count_c >= MAX_CDSORT_CHAIN_LEN {
+        return;
+    }
+
+    if *ctx.cur_gen == u32::MAX {
+        ctx.nbr_gen.fill(0);
+        *ctx.cur_gen = 1;
+    } else {
+        *ctx.cur_gen += 1;
+    }
+    let gen_id = *ctx.cur_gen;
+    ctx.touched_nbrs.clear();
+
+    let mut cur = chain_c.head;
+    while cur != CHAIN_END {
+        let u = to_idx(cur);
+        let off_u = at_u64(ctx.offset_in_chain, u);
+        let sz_u = at_u64(ctx.slot_bytes, u);
+        let half_u = sz_u >> 1;
+        let e_start = at_usize(ctx.inc_head, u);
+        let e_end = at_usize(ctx.inc_end, u);
+        if let Some(edges) = ctx.inc_edges.get(e_start..e_end) {
+            for edge in edges {
+                let v = to_idx(edge.other);
+                let d = at_usize(ctx.chain_of, v);
+                if d == c || (only_greater && d <= c) {
+                    continue;
+                }
+                let Some(chain_d) = ctx.chains.get(d) else {
+                    continue;
+                };
+                if !chain_d.alive {
+                    continue;
+                }
+                let count_d = usize::try_from(chain_d.len).unwrap_or(usize::MAX);
+                if count_c.saturating_add(count_d) > MAX_CDSORT_CHAIN_LEN {
+                    continue;
+                }
+                let len_d = chain_d.total_bytes;
+                if len_c.saturating_add(len_d) > ctx.page_cap {
+                    continue;
+                }
+
+                let off_v = at_u64(ctx.offset_in_chain, v);
+                let sz_v = at_u64(ctx.slot_bytes, v);
+                let half_v = sz_v >> 1;
+
+                // Evaluate call distance under BOTH `c ++ d` (forward) and `d ++ c` (reverse).
+                let (score_cd, score_dc) = if edge.outgoing {
+                    // Directed call `u -> v` (`u` in `c`, `v` in `d`).
+                    let dist_cd = len_c.saturating_sub(off_u.saturating_add(half_u)).saturating_add(off_v);
+                    let dist_dc = len_d.saturating_sub(off_v).saturating_add(off_u).saturating_add(half_u);
+                    (
+                        call_locality_score(dist_cd, true, ctx.page_cap),
+                        call_locality_score(dist_dc, false, ctx.page_cap),
+                    )
+                } else {
+                    // Directed call `v -> u` (`v` in `d`, `u` in `c`).
+                    let dist_cd = len_c.saturating_sub(off_u).saturating_add(off_v).saturating_add(half_v);
+                    let dist_dc = len_d.saturating_sub(off_v.saturating_add(half_v)).saturating_add(off_u);
+                    (
+                        call_locality_score(dist_cd, false, ctx.page_cap),
+                        call_locality_score(dist_dc, true, ctx.page_cap),
+                    )
+                };
+
+                let w = u128::from(edge.weight);
+                let add_cd = w.saturating_mul(u128::from(score_cd));
+                let add_dc = w.saturating_mul(u128::from(score_dc));
+
+                if at_u32(ctx.nbr_gen, d) != gen_id {
+                    set_at(ctx.nbr_gen, d, gen_id);
+                    set_at(ctx.nbr_gain_cd, d, add_cd);
+                    set_at(ctx.nbr_gain_dc, d, add_dc);
+                    ctx.touched_nbrs.push(d);
+                } else {
+                    if let Some(slot) = ctx.nbr_gain_cd.get_mut(d) {
+                        *slot = slot.saturating_add(add_cd);
+                    }
+                    if let Some(slot) = ctx.nbr_gain_dc.get_mut(d) {
+                        *slot = slot.saturating_add(add_dc);
+                    }
+                }
+            }
+        }
+        cur = at_u32(ctx.next_node, u);
+    }
+
+    let c_head = to_idx(chain_c.head);
+    let c_dfs = at_u32(ctx.slot_dfs, c_head);
+    let c_sym = to_u32(ctx.tier_nodes.get(c_head).copied().unwrap_or(usize::MAX));
+
+    for &d in ctx.touched_nbrs.iter() {
+        let Some(chain_d) = ctx.chains.get(d) else {
+            continue;
+        };
+        let gain_cd = ctx.nbr_gain_cd.get(d).copied().unwrap_or(0);
+        let gain_dc = ctx.nbr_gain_dc.get(d).copied().unwrap_or(0);
+        if gain_cd == 0 && gain_dc == 0 {
+            continue;
+        }
+        let d_head = to_idx(chain_d.head);
+        let d_dfs = at_u32(ctx.slot_dfs, d_head);
+        let d_sym = to_u32(ctx.tier_nodes.get(d_head).copied().unwrap_or(usize::MAX));
+
+        // Choose the higher-gain orientation (`c ++ d` vs `d ++ c`); break exact ties by
+        // canonical chain priority `(min_rank, head_dfs, head_sym)`.
+        let choose_cd = match gain_cd.cmp(&gain_dc) {
+            core::cmp::Ordering::Greater => true,
+            core::cmp::Ordering::Less => false,
+            core::cmp::Ordering::Equal => {
+                (chain_c.min_rank, c_dfs, c_sym) <= (chain_d.min_rank, d_dfs, d_sym)
+            }
+        };
+
+        let (dst, src, dst_ver, src_ver, dst_dfs, src_dfs, dst_sym, src_sym, raw_gain) = if choose_cd {
+            (c, d, chain_c.version, chain_d.version, c_dfs, d_dfs, c_sym, d_sym, gain_cd)
+        } else {
+            (d, c, chain_d.version, chain_c.version, d_dfs, c_dfs, d_sym, c_sym, gain_dc)
+        };
+
+        let combined_bytes = len_c.saturating_add(chain_d.total_bytes).max(1);
+        let denom = u128::from(isqrt_u64(combined_bytes).max(1));
+        let norm_gain = raw_gain.saturating_mul(65_536) / denom;
+        let min_rank = chain_c.min_rank.min(chain_d.min_rank);
+
+        heap_push(
+            ctx.heap,
+            MergeCand {
+                norm_gain,
+                raw_gain,
+                dst: to_u32(dst),
+                src: to_u32(src),
+                dst_ver,
+                src_ver,
+                min_rank,
+                dst_dfs,
+                src_dfs,
+                dst_sym,
+                src_sym,
+            },
+        );
+    }
+}
+
+/// Bounded Cache-Directed Sort (`CDSort`) over one tier (`tier_nodes`), optimizing multi-level
+/// 64 B cache-line + 4 KB / 16 KB page iTLB call-distance locality across both `A ++ B` and
+/// `B ++ A` merge orientations under strict `MAX_CDSORT_CHAIN_LEN` (`128`) and `page_cap`
+/// (`<= 16384` bytes) bounds. All tie-breakers use canonical symbol order (Rule 25).
 #[allow(clippy::too_many_arguments)]
 fn pack_tier_ext_tsp<'a>(
     tier_nodes: &[usize],
@@ -1773,31 +2243,93 @@ fn pack_tier_ext_tsp<'a>(
     let dfs_pre = members_meta.dfs_pre();
     let n = members_meta.len();
     let mut slot_of: AVec<'_, usize> = Vec::from_elem_in(usize::MAX, n, alloc);
+    let mut slot_bytes: AVec<'_, u64> = Vec::with_capacity_in(t_len, alloc);
+    let mut slot_dfs: AVec<'_, u32> = Vec::with_capacity_in(t_len, alloc);
     let mut chains: AVec<'_, BoltChain> = Vec::with_capacity_in(t_len, alloc);
     let mut next_node: AVec<'_, u32> = Vec::from_elem_in(CHAIN_END, t_len, alloc);
     let mut chain_of: AVec<'_, usize> = Vec::with_capacity_in(t_len, alloc);
     let mut offset_in_chain: AVec<'_, u64> = Vec::from_elem_in(0, t_len, alloc);
+    let mut min_fn_bytes = u64::MAX;
 
     for (slot, &sym_id) in tier_nodes.iter().enumerate() {
         set_at(&mut slot_of, sym_id, slot);
         let bytes = at_u64(fn_bytes, sym_id).max(CODE_ALIGN_BYTES);
+        min_fn_bytes = min_fn_bytes.min(bytes);
         let weight = at_u64(node_weight, sym_id).max(1);
         let rank = at_u32(node_rank, sym_id);
         let slot_u32 = to_u32(slot);
-        chains.push(BoltChain { head: slot_u32, tail: slot_u32, total_bytes: bytes, total_weight: weight, min_rank: rank, alive: true });
+        slot_bytes.push(bytes);
+        slot_dfs.push(at_u32(dfs_pre, sym_id));
+        chains.push(BoltChain {
+            head: slot_u32,
+            tail: slot_u32,
+            len: 1,
+            version: 0,
+            total_bytes: bytes,
+            total_weight: weight,
+            min_rank: rank,
+            alive: true,
+        });
         chain_of.push(slot);
     }
 
-    // Gather directed edges whose endpoints both live in this tier.
-    let mut edges: AVec<'_, TierEdge> = Vec::new_in(alloc);
+    // Build flat incident CSR graph (both outgoing and incoming directed tier edges) so each
+    // chain's neighbor evaluation visits every cross-edge exactly once with zero hashing.
+    let mut inc_deg: AVec<'_, usize> = Vec::from_elem_in(0, t_len, alloc);
+    let mut total_inc = 0usize;
     for (u_slot, &u_sym) in tier_nodes.iter().enumerate() {
         let start = at_usize(call_head, u_sym);
         let end = at_usize(call_head, u_sym.saturating_add(1));
         let Some(slice) = call_edges.get(start..end) else {
             continue;
         };
-        let u_rank_w = u64::try_from(t_len.saturating_sub(usize::try_from(at_u32(node_rank, u_sym)).unwrap_or(t_len))).unwrap_or(1).max(1);
-        let caller_dfs = at_u32(dfs_pre, u_sym);
+        for edge in slice {
+            let v_sym = to_idx(edge.to);
+            if v_sym == u_sym {
+                continue;
+            }
+            let v_slot = at_usize(&slot_of, v_sym);
+            if v_slot >= t_len {
+                continue;
+            }
+            if let Some(d) = inc_deg.get_mut(u_slot) {
+                *d = d.saturating_add(1);
+            }
+            if let Some(d) = inc_deg.get_mut(v_slot) {
+                *d = d.saturating_add(1);
+            }
+            total_inc = total_inc.saturating_add(2);
+        }
+    }
+
+    let mut inc_head: AVec<'_, usize> = Vec::with_capacity_in(t_len.saturating_add(1), alloc);
+    let mut acc = 0usize;
+    for &deg in inc_deg.iter() {
+        inc_head.push(acc);
+        acc = acc.saturating_add(deg);
+    }
+    inc_head.push(acc);
+    let mut inc_cursor: AVec<'_, usize> = Vec::with_capacity_in(t_len, alloc);
+    for i in 0..t_len {
+        inc_cursor.push(at_usize(&inc_head, i));
+    }
+    let mut inc_edges: AVec<'_, IncidentEdge> = Vec::from_elem_in(
+        IncidentEdge { other: 0, weight: 0, outgoing: false },
+        total_inc,
+        alloc,
+    );
+
+    for (u_slot, &u_sym) in tier_nodes.iter().enumerate() {
+        let start = at_usize(call_head, u_sym);
+        let end = at_usize(call_head, u_sym.saturating_add(1));
+        let Some(slice) = call_edges.get(start..end) else {
+            continue;
+        };
+        let u_rank_w = u64::try_from(
+            t_len.saturating_sub(usize::try_from(at_u32(node_rank, u_sym)).unwrap_or(t_len)),
+        )
+        .unwrap_or(1)
+        .max(1);
         for edge in slice {
             let v_sym = to_idx(edge.to);
             if v_sym == u_sym {
@@ -1809,91 +2341,155 @@ fn pack_tier_ext_tsp<'a>(
             }
             let mult = u64::from(edge.mult).max(1);
             let weight = if use_profile_edge_weight {
-                let v_rank_w = u64::try_from(t_len.saturating_sub(usize::try_from(at_u32(node_rank, v_sym)).unwrap_or(t_len))).unwrap_or(1).max(1);
+                let v_rank_w = u64::try_from(
+                    t_len.saturating_sub(usize::try_from(at_u32(node_rank, v_sym)).unwrap_or(t_len)),
+                )
+                .unwrap_or(1)
+                .max(1);
                 u_rank_w.saturating_mul(mult).saturating_mul(64).saturating_add(v_rank_w)
             } else {
                 let v_bonus = at_u64(node_weight, v_sym).min(63);
                 mult.saturating_mul(64).saturating_add(v_bonus)
             };
-            edges.push(TierEdge {
-                u_slot,
-                v_slot,
-                u_sym,
-                v_sym,
-                weight,
-                callee_dfs: at_u32(dfs_pre, v_sym),
-                caller_dfs,
-                first_site: edge.first_site,
-            });
+            if let Some(pos) = inc_cursor.get_mut(u_slot) {
+                let idx = *pos;
+                *pos = idx.saturating_add(1);
+                set_at(&mut inc_edges, idx, IncidentEdge { other: to_u32(v_slot), weight, outgoing: true });
+            }
+            if let Some(pos) = inc_cursor.get_mut(v_slot) {
+                let idx = *pos;
+                *pos = idx.saturating_add(1);
+                set_at(&mut inc_edges, idx, IncidentEdge { other: to_u32(u_slot), weight, outgoing: false });
+            }
         }
     }
 
-    // Sort edges once in `O(E log E)`: heaviest call edges first; equal-weight ties follow DFS
-    // callee preorder (preserving caller-before-first-callee on simple trees) and canonical symbol
-    // ids (Rule 25).
-    edges.sort_unstable_by(|a, b| {
-        b.weight
-            .cmp(&a.weight)
-            .then_with(|| a.callee_dfs.cmp(&b.callee_dfs))
-            .then_with(|| a.caller_dfs.cmp(&b.caller_dfs))
-            .then_with(|| a.first_site.cmp(&b.first_site))
-            .then_with(|| a.u_sym.cmp(&b.u_sym))
-            .then_with(|| a.v_sym.cmp(&b.v_sym))
-    });
+    let mut inc_end: AVec<'_, usize> = Vec::with_capacity_in(t_len, alloc);
+    for slot in 0..t_len {
+        let start = at_usize(&inc_head, slot);
+        let end = at_usize(&inc_head, slot.saturating_add(1));
+        let len = end.saturating_sub(start);
+        if len > 1
+            && let Some(slice) = inc_edges.get_mut(start..end)
+        {
+            slice.sort_unstable_by(|a, b| {
+                b.weight
+                    .cmp(&a.weight)
+                    .then_with(|| a.other.cmp(&b.other))
+                    .then_with(|| b.outgoing.cmp(&a.outgoing))
+            });
+        }
+        inc_end.push(start.saturating_add(len.min(MAX_NODE_INCIDENT_EDGES)));
+    }
 
-    // Single-pass C³ / Ext-TSP greedy chain merge bounded by `page_cap` (16 KB on Apple Silicon).
+    let mut nbr_gen: AVec<'_, u32> = Vec::from_elem_in(0, t_len, alloc);
+    let mut nbr_gain_cd: AVec<'_, u128> = Vec::from_elem_in(0, t_len, alloc);
+    let mut nbr_gain_dc: AVec<'_, u128> = Vec::from_elem_in(0, t_len, alloc);
+    let mut touched_nbrs: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut heap: AVec<'_, MergeCand> = Vec::with_capacity_in(total_inc / 2, alloc);
+    let mut cur_gen = 0u32;
+
+    // Seed candidate max-heap once over every unordered adjacent pair (c < d).
+    for c in 0..t_len {
+        let mut ctx = CdSortCtx {
+            tier_nodes,
+            slot_bytes: slot_bytes.as_slice(),
+            slot_dfs: slot_dfs.as_slice(),
+            inc_head: inc_head.as_slice(),
+            inc_end: inc_end.as_slice(),
+            inc_edges: inc_edges.as_slice(),
+            chains: chains.as_slice(),
+            next_node: next_node.as_slice(),
+            chain_of: chain_of.as_slice(),
+            offset_in_chain: offset_in_chain.as_slice(),
+            page_cap,
+            cur_gen: &mut cur_gen,
+            nbr_gen: nbr_gen.as_mut_slice(),
+            nbr_gain_cd: nbr_gain_cd.as_mut_slice(),
+            nbr_gain_dc: nbr_gain_dc.as_mut_slice(),
+            touched_nbrs: &mut touched_nbrs,
+            heap: &mut heap,
+        };
+        push_chain_neighbors(&mut ctx, c, true);
+    }
+
+    // Bounded CDSort greedy merge loop: repeatedly apply the highest-gain valid `(dst ++ src)`
+    // merge under `MAX_CDSORT_CHAIN_LEN` and `page_cap`, then rescore `dst`'s live neighbors.
     let max_merges = t_len.saturating_sub(1);
     let mut merges = 0usize;
-    for e in edges.iter() {
-        if merges >= max_merges {
+    while merges < max_merges {
+        let Some(cand) = heap_pop(&mut heap) else {
             break;
-        }
-        let ca = at_usize(&chain_of, e.u_slot);
-        let cb = at_usize(&chain_of, e.v_slot);
-        if ca == cb {
+        };
+        let dst_c = to_idx(cand.dst);
+        let src_c = to_idx(cand.src);
+        if dst_c == src_c {
             continue;
         }
-        let (Some(chain_a), Some(chain_b)) = (chains.get(ca), chains.get(cb)) else {
+        let (Some(dc), Some(sc)) = (chains.get(dst_c).copied(), chains.get(src_c).copied()) else {
             continue;
         };
-        if !chain_a.alive || !chain_b.alive {
+        if !dc.alive || !sc.alive || dc.version != cand.dst_ver || sc.version != cand.src_ver {
             continue;
         }
-        if chain_a.total_bytes.saturating_add(chain_b.total_bytes) > page_cap {
+        let combined_len = usize::try_from(dc.len)
+            .unwrap_or(usize::MAX)
+            .saturating_add(usize::try_from(sc.len).unwrap_or(usize::MAX));
+        if combined_len > MAX_CDSORT_CHAIN_LEN {
+            continue;
+        }
+        if dc.total_bytes.saturating_add(sc.total_bytes) > page_cap {
             continue;
         }
 
-        // Choose concatenation order:
-        // - When `v` is the head of `cb` (`off_v == 0`), append `cb` after `ca` (`ca ++ cb`),
-        //   keeping callers before their primary callees for sequential L1i prefetch.
-        // - When `v` is already inside `cb` behind a hotter caller (`off_v > 0`), append `ca`
-        //   after `cb` (`cb ++ ca`) so the hotter chain stays intact at the front of the 16 KB
-        //   page while `u` still lands adjacent to `v` on the same page.
-        let off_v = at_u64(&offset_in_chain, e.v_slot);
-        let (dst_c, src_c) = if off_v == 0 { (ca, cb) } else { (cb, ca) };
+        if let Some(src_chain) = chains.get_mut(src_c) {
+            src_chain.alive = false;
+        }
+        let base_off = dc.total_bytes;
+        let mut cur = sc.head;
+        while cur != CHAIN_END {
+            let node_slot = to_idx(cur);
+            set_at(&mut chain_of, node_slot, dst_c);
+            let prev_off = at_u64(&offset_in_chain, node_slot);
+            set_at(&mut offset_in_chain, node_slot, base_off.saturating_add(prev_off));
+            cur = at_u32(&next_node, node_slot);
+        }
+        set_at(&mut next_node, to_idx(dc.tail), sc.head);
+        let new_bytes = dc.total_bytes.saturating_add(sc.total_bytes);
+        let new_len = dc.len.saturating_add(sc.len);
+        if let Some(dst_chain) = chains.get_mut(dst_c) {
+            dst_chain.tail = sc.tail;
+            dst_chain.len = new_len;
+            dst_chain.version = dst_chain.version.saturating_add(1);
+            dst_chain.total_bytes = new_bytes;
+            dst_chain.total_weight = dst_chain.total_weight.saturating_add(sc.total_weight);
+            dst_chain.min_rank = dst_chain.min_rank.min(sc.min_rank);
+        }
+        merges = merges.saturating_add(1);
 
-        let (src_head, src_tail, src_bytes, src_weight, src_min_rank) = if let Some(sc) = chains.get_mut(src_c) {
-            sc.alive = false;
-            (sc.head, sc.tail, sc.total_bytes, sc.total_weight, sc.min_rank)
-        } else {
-            continue;
-        };
-        if let Some(dc) = chains.get_mut(dst_c) {
-            let base_off = dc.total_bytes;
-            let mut cur = src_head;
-            while cur != CHAIN_END {
-                let node_slot = to_idx(cur);
-                set_at(&mut chain_of, node_slot, dst_c);
-                let prev_off = at_u64(&offset_in_chain, node_slot);
-                set_at(&mut offset_in_chain, node_slot, base_off.saturating_add(prev_off));
-                cur = at_u32(&next_node, node_slot);
-            }
-            set_at(&mut next_node, to_idx(dc.tail), src_head);
-            dc.tail = src_tail;
-            dc.total_bytes = dc.total_bytes.saturating_add(src_bytes);
-            dc.total_weight = dc.total_weight.saturating_add(src_weight);
-            dc.min_rank = dc.min_rank.min(src_min_rank);
-            merges = merges.saturating_add(1);
+        if usize::try_from(new_len).unwrap_or(usize::MAX) < MAX_CDSORT_CHAIN_LEN
+            && new_bytes.saturating_add(min_fn_bytes) <= page_cap
+        {
+            let mut ctx = CdSortCtx {
+                tier_nodes,
+                slot_bytes: slot_bytes.as_slice(),
+                slot_dfs: slot_dfs.as_slice(),
+                inc_head: inc_head.as_slice(),
+                inc_end: inc_end.as_slice(),
+                inc_edges: inc_edges.as_slice(),
+                chains: chains.as_slice(),
+                next_node: next_node.as_slice(),
+                chain_of: chain_of.as_slice(),
+                offset_in_chain: offset_in_chain.as_slice(),
+                page_cap,
+                cur_gen: &mut cur_gen,
+                nbr_gen: nbr_gen.as_mut_slice(),
+                nbr_gain_cd: nbr_gain_cd.as_mut_slice(),
+                nbr_gain_dc: nbr_gain_dc.as_mut_slice(),
+                touched_nbrs: &mut touched_nbrs,
+                heap: &mut heap,
+            };
+            push_chain_neighbors(&mut ctx, dst_c, false);
         }
     }
 
@@ -1937,14 +2533,19 @@ fn pack_tier_ext_tsp<'a>(
     }
 }
 
-/// 16 KB Apple Silicon BOLT / Ext-TSP / C³ function ordering for unified `bzcode10` [`Member`]s.
+/// 16 KB Apple Silicon BOLT / Bounded CDSort function ordering for unified `bzcode10` [`Member`]s.
 ///
 /// Partitions functions into three tiers — **Hot**, **Warm**, and **Cold tail** — applies
-/// 16 KB-page-aware Ext-TSP / C³ greedy chain merging inside Hot and Warm, and packs cold trap
-/// stubs and indirect/relro/vtable-only targets into the cold tail. Every internal index is in
-/// canonical symbol space (`0..by_symbol.len()`), guaranteeing identical placement regardless of
-/// input `members` permutation (Rule 25).
-fn bolt_order_members<'a>(
+/// bounded Cache-Directed Sort (`MAX_CDSORT_CHAIN_LEN = 128`, multi-level 64 B cache-line +
+/// 4 KB / 16 KB page iTLB call-distance gain over both `A ++ B` and `B ++ A` orientations) inside
+/// Hot and Warm, and packs cold trap stubs and indirect/relro/vtable-only targets into the cold
+/// tail. Parallelizes per-member `is_trap_stub` + direct call-edge extraction & coalescing across
+/// `runner` using a flat `Sync` open-addressed symbol index and parallel prefix-sum CSR
+/// construction. Every internal index is in canonical symbol space (`0..by_symbol.len()`),
+/// guaranteeing identical placement regardless of input `members` permutation or worker count
+/// (Rule 25).
+#[allow(clippy::too_many_arguments)]
+fn bolt_order_members<'a, R: ExportRunner>(
     members: &[Member<'_>],
     by_symbol: &[u32],
     entry: usize,
@@ -1952,30 +2553,46 @@ fn bolt_order_members<'a>(
     page: u64,
     is_x86_64: bool,
     alloc: Alloc<'a>,
+    runner: &R,
 ) -> AVec<'a, u32> {
     let n = members.len();
     if n == 0 {
         return Vec::new_in(alloc);
     }
     let page_cap = page.clamp(MIN_CLUSTER_PAGE_BYTES, APPLE_PAGE_BYTES);
-    // O(1) lookup from `Symbol` to canonical symbol index `0..n` (matching `by_symbol` exactly,
-    // invariant under input `members` permutations — Rule 25).
-    let mut sym_to_id: Map<Symbol, u32, FixedState, Alloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) });
-    for (sym_id, &raw) in by_symbol.iter().enumerate() {
-        if let Some(m) = members.get(to_idx(raw)) {
-            sym_to_id.insert(m.symbol(), to_u32(sym_id));
+    // Flat `Sync` O(1) lookup from `Symbol` to canonical symbol index `0..n` (matching `by_symbol`
+    // exactly, invariant under input `members` permutations — Rule 25).
+    let sym_cap = table_cap(n);
+    let mut sym_table: AVec<'_, SymSlot> = Vec::from_elem_in(
+        SymSlot { symbol: Symbol([0; 32]), idx: EMPTY_SLOT },
+        sym_cap,
+        alloc,
+    );
+    if sym_cap > 0 {
+        let mask = sym_cap - 1;
+        for (sym_id, &raw) in by_symbol.iter().enumerate() {
+            if let Some(m) = members.get(to_idx(raw)) {
+                let sym = m.symbol();
+                let mut pos = hash_symbol_bytes(&sym.0) & mask;
+                while sym_table.get(pos).is_some_and(|s| s.idx != EMPTY_SLOT) {
+                    pos = (pos + 1) & mask;
+                }
+                if let Some(slot) = sym_table.get_mut(pos) {
+                    *slot = SymSlot { symbol: sym, idx: to_u32(sym_id) };
+                }
+            }
         }
     }
-    let find_id = |symbol: Symbol| -> Option<usize> { sym_to_id.get(&symbol).map(|&id| to_idx(id)) };
+    let sym_table_slice = sym_table.as_slice();
+    let find_id = |symbol: Symbol| -> Option<usize> { FastIndicesView::lookup_sym(sym_table_slice, symbol) };
     let entry_sym_id = members
         .get(entry)
         .and_then(|m| find_id(m.symbol()))
         .unwrap_or(0);
 
     // 1. Build per-function canonical metadata in ONE single-slab `BoltMembers` SoA and flat CSR
-    //    direct call graph in `0..n` symbol order so nothing below ever observes the raw input
-    //    slice permutation.
+    //    direct call graph in `0..n` symbol order in parallel via `runner` so nothing below ever
+    //    observes the raw input slice permutation.
     with_brand(|brand| {
     let balloc = BrandedAlloc::new(alloc, brand);
     let mut meta = LinearGuard::new(
@@ -1997,73 +2614,164 @@ fn bolt_order_members<'a>(
     let mut call_edges: AVec<'_, RawCallEdge> = Vec::new_in(alloc);
 
     {
-        let (fn_bytes, in_calls, _, _, _, flags) = meta.columns_mut();
-        for sym_id in 0..n {
-            call_head.push(call_edges.len());
-            let Some(m) = members.get(to_idx(at_u32(by_symbol, sym_id))) else {
-                continue;
-            };
-            let code_len = u64::try_from(m.code().len()).unwrap_or(u64::MAX);
-            set_at(fn_bytes, sym_id, align_up_u64(code_len, CODE_ALIGN_BYTES).max(CODE_ALIGN_BYTES));
-            let start_flag = m.is_made_start();
-            if start_flag {
-                set_flag(flags, sym_id, MemberFlags::IS_START);
-            }
-            let stub_flag = sym_id != entry_sym_id && !start_flag && is_trap_stub(m, is_x86_64);
-            if stub_flag {
-                set_flag(flags, sym_id, MemberFlags::TRAP_STUB);
-            }
-
-            let edge_start = call_edges.len();
-            let mut site_ord = 0u32;
-            m.for_each_direct_call(|target_sym| {
-                if let Some(to_id) = find_id(target_sym)
-                    && to_id != sym_id
-                {
-                    call_edges.push(RawCallEdge { to: to_u32(to_id), mult: 1, first_site: site_ord });
+        // Pass 1 (parallel): scan per-member code size, start/trap-stub flags, and raw call count.
+        #[derive(Clone, Copy, Default)]
+        struct ScanMeta {
+            fn_bytes: u64,
+            flags: MemberFlags,
+            raw_calls: usize,
+        }
+        let mut scan: AVec<'_, ScanMeta> = Vec::from_elem_in(ScanMeta::default(), n, alloc);
+        runner.for_each_chunk_mut(scan.as_mut_slice(), 256, |start, chunk| {
+            for (k, slot) in chunk.iter_mut().enumerate() {
+                let sym_id = start + k;
+                let Some(m) = members.get(to_idx(at_u32(by_symbol, sym_id))) else {
+                    continue;
+                };
+                let code_len = usize_to_u64(m.code().len());
+                let bytes = align_up_u64(code_len, CODE_ALIGN_BYTES).max(CODE_ALIGN_BYTES);
+                let mut f = MemberFlags::EMPTY;
+                let start_flag = m.is_made_start();
+                if start_flag {
+                    f.set(MemberFlags::IS_START);
                 }
-                site_ord = site_ord.saturating_add(1);
-            });
-            // Coalesce duplicate edges `(sym_id -> to)` while preserving callsite multiplicity and
-            // earliest callsite index, then restore code order (`first_site`).
-            if let Some(slice) = call_edges.get_mut(edge_start..) {
-                slice.sort_unstable_by(|a, b| a.to.cmp(&b.to).then_with(|| a.first_site.cmp(&b.first_site)));
-                let mut w = 0usize;
-                for r in 0..slice.len() {
-                    let Some(cur) = slice.get(r).copied() else {
-                        break;
-                    };
-                    let merged = if w > 0
-                        && let Some(prev) = slice.get_mut(w - 1)
-                        && prev.to == cur.to
+                let stub_flag = sym_id != entry_sym_id && !start_flag && is_trap_stub(m, is_x86_64);
+                if stub_flag {
+                    f.set(MemberFlags::TRAP_STUB);
+                }
+                let mut raw_calls = 0usize;
+                m.for_each_direct_call(|target_sym| {
+                    if let Some(to_id) = FastIndicesView::lookup_sym(sym_table_slice, target_sym)
+                        && to_id != sym_id
                     {
-                        prev.mult = prev.mult.saturating_add(cur.mult);
-                        true
-                    } else {
-                        false
+                        raw_calls = raw_calls.saturating_add(1);
+                    }
+                });
+                *slot = ScanMeta { fn_bytes: bytes, flags: f, raw_calls };
+            }
+        });
+
+        let mut raw_counts: AVec<'_, usize> = Vec::with_capacity_in(n, alloc);
+        let (fn_bytes, in_calls, _, _, _, flags) = meta.columns_mut();
+        for (sym_id, &s) in scan.iter().enumerate() {
+            set_at(fn_bytes, sym_id, s.fn_bytes);
+            set_at(flags, sym_id, s.flags);
+            raw_counts.push(s.raw_calls);
+        }
+        let mut raw_offsets: AVec<'_, usize> = Vec::from_elem_in(0usize, n, alloc);
+        let total_raw = parallel_prefix_sum_usize(raw_counts.as_slice(), raw_offsets.as_mut_slice(), runner, alloc);
+
+        if total_raw == 0 {
+            call_head.resize(n.saturating_add(1), 0);
+        } else {
+            // Pass 2 (parallel): extract, coalesce, and restore code order of direct call edges
+            // per member in disjoint slices of `raw_buf`.
+            let mut raw_buf: AVec<'_, RawCallEdge> = Vec::from_elem_in(
+                RawCallEdge { to: 0, mult: 0, first_site: 0 },
+                total_raw,
+                alloc,
+            );
+            const EDGE_PART_SYMS: usize = 256;
+            let num_parts = n.div_ceil(EDGE_PART_SYMS);
+            let mut splits: AVec<'_, usize> = Vec::with_capacity_in(num_parts + 1, alloc);
+            splits.push(0);
+            for p in 1..num_parts {
+                let sym_lo = p * EDGE_PART_SYMS;
+                let off = raw_offsets.get(sym_lo).copied().unwrap_or(total_raw);
+                splits.push(off);
+            }
+            splits.push(total_raw);
+            let mut part_done: AVec<'_, Option<()>> = Vec::from_elem_in(None, num_parts, alloc);
+            let raw_offsets_slice = raw_offsets.as_slice();
+            let raw_counts_slice = raw_counts.as_slice();
+            let splits_slice = splits.as_slice();
+            // Write coalesced edges at the front of each member's `[off..off + count)` slot;
+            // mark unused trailing slots with `mult == 0` so no extra output slice is needed.
+            runner.map_splits_mut(raw_buf.as_mut_slice(), splits_slice, part_done.as_mut_slice(), |part_idx, slice| {
+                let base_off = splits_slice.get(part_idx).copied().unwrap_or(0);
+                let sym_lo = part_idx * EDGE_PART_SYMS;
+                let sym_hi = (sym_lo + EDGE_PART_SYMS).min(n);
+                for sym_id in sym_lo..sym_hi {
+                    let count = raw_counts_slice.get(sym_id).copied().unwrap_or(0);
+                    if count == 0 {
+                        continue;
+                    }
+                    let abs_off = raw_offsets_slice.get(sym_id).copied().unwrap_or(0);
+                    let local_off = abs_off.saturating_sub(base_off);
+                    let Some(edge_slice) = slice.get_mut(local_off..local_off + count) else {
+                        continue;
                     };
-                    if !merged {
-                        set_at(slice, w, cur);
-                        w = w.saturating_add(1);
+                    let Some(m) = members.get(to_idx(at_u32(by_symbol, sym_id))) else {
+                        continue;
+                    };
+                    let mut filled = 0usize;
+                    let mut site_ord = 0u32;
+                    m.for_each_direct_call(|target_sym| {
+                        if let Some(to_id) = FastIndicesView::lookup_sym(sym_table_slice, target_sym)
+                            && to_id != sym_id
+                        {
+                            set_at(edge_slice, filled, RawCallEdge { to: to_u32(to_id), mult: 1, first_site: site_ord });
+                            filled = filled.saturating_add(1);
+                        }
+                        site_ord = site_ord.saturating_add(1);
+                    });
+                    if let Some(used) = edge_slice.get_mut(..filled) {
+                        used.sort_unstable_by(|a, b| a.to.cmp(&b.to).then_with(|| a.first_site.cmp(&b.first_site)));
+                        let mut w = 0usize;
+                        for r in 0..used.len() {
+                            let Some(cur) = used.get(r).copied() else {
+                                break;
+                            };
+                            let merged = if w > 0
+                                && let Some(prev) = used.get_mut(w - 1)
+                                && prev.to == cur.to
+                            {
+                                prev.mult = prev.mult.saturating_add(cur.mult);
+                                true
+                            } else {
+                                false
+                            };
+                            if !merged {
+                                set_at(used, w, cur);
+                                w = w.saturating_add(1);
+                            }
+                        }
+                        if let Some(dedup) = used.get_mut(..w) {
+                            dedup.sort_unstable_by(|a, b| a.first_site.cmp(&b.first_site).then_with(|| a.to.cmp(&b.to)));
+                        }
+                        for clear in used.get_mut(w..).into_iter().flatten() {
+                            clear.mult = 0;
+                        }
                     }
                 }
-                if let Some(dedup) = slice.get_mut(..w) {
-                    dedup.sort_unstable_by(|a, b| a.first_site.cmp(&b.first_site).then_with(|| a.to.cmp(&b.to)));
+            });
+
+            // Compact coalesced edges into CSR `(call_head, call_edges)` and accumulate `in_calls`.
+            call_edges.reserve(total_raw);
+            for sym_id in 0..n {
+                call_head.push(call_edges.len());
+                let count = raw_counts_slice.get(sym_id).copied().unwrap_or(0);
+                if count == 0 {
+                    continue;
                 }
-                call_edges.truncate(edge_start.saturating_add(w));
-            }
-            if !stub_flag
-                && let Some(slice) = call_edges.get(edge_start..)
-            {
-                for edge in slice {
-                    let dst = to_idx(edge.to);
-                    let prev = at_u64(in_calls, dst);
-                    set_at(in_calls, dst, prev.saturating_add(u64::from(edge.mult)));
+                let abs_off = raw_offsets_slice.get(sym_id).copied().unwrap_or(0);
+                let stub_flag = has_flag(flags, sym_id, MemberFlags::TRAP_STUB);
+                if let Some(slot) = raw_buf.get(abs_off..abs_off + count) {
+                    let valid_len = slot.iter().take_while(|e| e.mult != 0).count();
+                    let valid = slot.get(..valid_len).unwrap_or(&[]);
+                    call_edges.extend_from_slice(valid);
+                    if !stub_flag {
+                        for edge in valid {
+                            let dst = to_idx(edge.to);
+                            let prev = at_u64(in_calls, dst);
+                            set_at(in_calls, dst, prev.saturating_add(u64::from(edge.mult)));
+                        }
+                    }
                 }
             }
+            call_head.push(call_edges.len());
         }
     }
-    call_head.push(call_edges.len());
 
     // 2. Gather profile hot symbols (deduplicated, preserving hottest-first rank).
     let hot = profile.map_or(&[][..], |p| p.hot);
@@ -2438,15 +3146,1039 @@ pub(crate) fn lay_out_with_tls<'a, 'r>(
     lay_out_with_tls_par(members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, alloc, &SequentialExportRunner, &mut times)
 }
 
-/// Parallel [`lay_out_with_tls`]: unified `bzcode10` (`RecordView`) layout engine supporting
-/// AArch64 (`Branch26`, `Page21`, `PageOff12`, `GotPage21`, `GotPageOff12`, `Abs64`, GOT
-/// call-triple relaxation, loop poll NOP-ing) and System V AMD64 (`Pc32`, `GotPc32` with
-/// `GOTPCRELX` relaxation, `Abs64`, 16-byte PLT stubs). Hashes equal-record fold digests in
-/// parallel, pre-sizes `text`/`konst`/`data`/`fixups` to exact final bounds, fuses text copying
-/// with relocation + poll patching across disjoint function-aligned partitions via `runner`,
-/// and uses O(1) lookup indices (100% bit-for-bit identical regardless of worker count, Rule 25).
+#[inline]
+fn fold_mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn fold_mix_u64(h0: u64, h1: u64, w: u64) -> (u64, u64) {
+    let n0 = (h0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
+    let n1 = h1.wrapping_add(w.wrapping_mul(0xBF58_476D_1CE4_E5B9)).rotate_left(31);
+    (n0, n1)
+}
+
+#[inline]
+fn fold_mix_bytes(mut h0: u64, mut h1: u64, bytes: &[u8]) -> (u64, u64) {
+    let len_u64 = usize_to_u64(bytes.len());
+    (h0, h1) = fold_mix_u64(h0, h1, len_u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        (h0, h1) = fold_mix_u64(h0, h1, w);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        if let Some(dst) = tail.get_mut(..rem.len()) {
+            dst.copy_from_slice(rem);
+        }
+        let w = u64::from_le_bytes(tail);
+        (h0, h1) = fold_mix_u64(h0, h1, w);
+    }
+    (h0, h1)
+}
+
+#[inline]
+const fn space_tag(space: Space) -> u64 {
+    match space {
+        Space::Func => 0,
+        Space::Static => 1,
+        Space::Vtable => 2,
+        Space::Tls => 3,
+        Space::Outside => 4,
+        Space::WeakOutside => 5,
+    }
+}
+
+#[inline]
+fn reloc_kind_tag(kind: RelocKind) -> u64 {
+    match kind {
+        RelocKind::Branch26 => 1,
+        RelocKind::Page21 => 2,
+        RelocKind::PageOff12 { scale } => 3 | (u64::from(scale) << 8),
+        RelocKind::GotPage21 => 4,
+        RelocKind::GotPageOff12 => 5,
+        RelocKind::Abs64 => 6,
+        RelocKind::Pc32 => 7,
+        RelocKind::GotPc32 => 8,
+    }
+}
+
+/// Fast deterministic 128-bit ICF bucket hash over EVERY field compared by [`same`] (`code`,
+/// `relro`, `targets`, `relocs`, `words`, `polls`, `unwind_frame`, `unwind_rows`).
+///
+/// Exact equality is always verified by [`same`] inside every non-trivial hash bucket, so this
+/// hash never affects soundness while eliminating false collisions between identical-code wrappers
+/// calling different targets and running ~40-50x faster than cryptographic hashing over 64 MiB+.
+fn fast_fold_hash(r: &RecordView<'_>) -> (u64, u64) {
+    let mut h0 = 0x243F_6A88_85A3_08D3u64;
+    let mut h1 = 0x1319_8A2E_0370_7344u64;
+    (h0, h1) = fold_mix_bytes(h0, h1, r.code());
+    (h0, h1) = fold_mix_bytes(h0, h1, r.relro());
+
+    let n_targets = r.targets();
+    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_targets));
+    for k in 0..n_targets {
+        let t = r.target(k);
+        (h0, h1) = fold_mix_u64(h0, h1, space_tag(t.space));
+        let b = &t.symbol.0;
+        let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+        let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+        (h0, h1) = fold_mix_u64(h0, h1, w0 ^ w2.rotate_left(19));
+        (h0, h1) = fold_mix_u64(h0, h1, w1 ^ w3.rotate_left(37));
+    }
+
+    let n_relocs = r.relocs();
+    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_relocs));
+    for k in 0..n_relocs {
+        let rel = r.reloc(k);
+        let packed = u64::from(rel.at)
+            | (u64::from(rel.in_relro) << 32)
+            | (reloc_kind_tag(rel.kind) << 33);
+        (h0, h1) = fold_mix_u64(h0, h1, packed);
+        (h0, h1) = fold_mix_u64(h0, h1, u64::from(rel.target) ^ rel.addend.cast_unsigned().rotate_left(13));
+    }
+
+    let n_words = r.words();
+    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_words));
+    for k in 0..n_words {
+        let w = r.word(k);
+        (h0, h1) = fold_mix_u64(h0, h1, u64::from(w.at) | (u64::from(w.target) << 32));
+        (h0, h1) = fold_mix_u64(h0, h1, w.addend.cast_unsigned());
+    }
+
+    let n_polls = r.polls();
+    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_polls));
+    for k in 0..n_polls {
+        (h0, h1) = fold_mix_u64(h0, h1, u64::from(r.poll(k).at));
+    }
+
+    let frame_tag = r.unwind_frame().map_or(0u64, |f| {
+        1u64 | (u64::from(f.word().unwrap_or(0)) << 1)
+    });
+    (h0, h1) = fold_mix_u64(h0, h1, frame_tag);
+    let n_urows = r.unwind_rows();
+    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_urows));
+    for k in 0..n_urows {
+        let row = r.unwind_row(k);
+        (h0, h1) = fold_mix_u64(h0, h1, u64::from(row.start) | (u64::from(row.len) << 32));
+        (h0, h1) = fold_mix_u64(h0, h1, u64::from(row.landing) | (u64::from(row.action.code()) << 32));
+    }
+
+    (fold_mix64(h0 ^ h1.rotate_left(17)), fold_mix64(h1 ^ h0.rotate_left(29)))
+}
+
+#[derive(Clone, Copy, Default)]
+struct FoldEntry {
+    h0: u64,
+    h1: u64,
+    pos: u32,
+    rep: u32,
+}
+
+/// Deduplicates one sorted-or-unsorted radix bucket in place, storing each entry's canonical
+/// lowest-`pos` representative into `entry.rep` (verified with [`same`]).
+fn dedup_fold_bucket(bucket: &mut [FoldEntry], members: &[Member<'_>], order: &[u32]) {
+    if bucket.is_empty() {
+        return;
+    }
+    if let [only] = bucket {
+        only.rep = only.pos;
+        return;
+    }
+    bucket.sort_unstable_by(|a, b| (a.h0, a.h1, a.pos).cmp(&(b.h0, b.h1, b.pos)));
+    let mut run_start = 0usize;
+    while let Some(&first) = bucket.get(run_start) {
+        let key0 = first.h0;
+        let key1 = first.h1;
+        let mut run_end = run_start + 1;
+        while let Some(next) = bucket.get(run_end) {
+            if next.h0 != key0 || next.h1 != key1 {
+                break;
+            }
+            run_end += 1;
+        }
+        if let Some(slot) = bucket.get_mut(run_start) {
+            slot.rep = slot.pos;
+        }
+        if run_end > run_start + 1 {
+            // Entries in `run_start..run_end` are sorted ascending by `pos`. Compare against the
+            // earliest canonical reps in this hash group so even a 128-bit collision maps every
+            // identical record to its exact lowest-`pos` representative deterministically.
+            for k in (run_start + 1)..run_end {
+                let Some(cur_pos) = bucket.get(k).map(|e| e.pos) else {
+                    break;
+                };
+                let cur_rec = order
+                    .get(to_idx(cur_pos))
+                    .and_then(|&idx| members.get(to_idx(idx)))
+                    .map(|m| &m.record);
+                let mut found = cur_pos;
+                if let (Some(cur_rec), Some(prevs)) = (cur_rec, bucket.get(run_start..k)) {
+                    for prev in prevs {
+                        if prev.rep == prev.pos
+                            && let Some(rep_rec) = order
+                                .get(to_idx(prev.rep))
+                                .and_then(|&idx| members.get(to_idx(idx)))
+                                .map(|m| &m.record)
+                            && same(rep_rec, cur_rec)
+                        {
+                            found = prev.rep;
+                            break;
+                        }
+                    }
+                }
+                if let Some(slot) = bucket.get_mut(k) {
+                    slot.rep = found;
+                }
+            }
+        }
+        run_start = run_end;
+    }
+}
+
+/// `mold`-style parallel 256-way radix ICF folding:
+/// 1. Hashes all records' `same()`-relevant contents in parallel (`fast_fold_hash`).
+/// 2. Partitions entries into 256 independent radix buckets by the low hash byte.
+/// 3. Sorts and verifies (`same`) every bucket in parallel via `runner.map_splits_mut`, always
+///    electing the canonical lowest-`pos` representative (100% bit-for-bit identical across
+///    `workers = 1` vs `workers = N`, Rule 25).
+fn fold_records_par<'a, R: ExportRunner>(
+    members: &[Member<'_>],
+    order: &[u32],
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> AVec<'a, u32> {
+    let n = order.len();
+    let mut rep: AVec<'a, u32> = Vec::from_elem_in(0u32, n, alloc);
+    if n == 0 {
+        return rep;
+    }
+    let mut entries: AVec<'_, FoldEntry> = Vec::from_elem_in(FoldEntry::default(), n, alloc);
+    runner.for_each_chunk_mut(entries.as_mut_slice(), 128, |start, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            let pos = start + k;
+            if let Some(m) = order.get(pos).and_then(|&i| members.get(to_idx(i))) {
+                let (h0, h1) = fast_fold_hash(&m.record);
+                let pos_u32 = to_u32(pos);
+                *slot = FoldEntry { h0, h1, pos: pos_u32, rep: pos_u32 };
+            }
+        }
+    });
+
+    if n < 512 {
+        dedup_fold_bucket(entries.as_mut_slice(), members, order);
+        for e in entries.iter() {
+            if let Some(dst) = rep.get_mut(to_idx(e.pos)) {
+                *dst = e.rep;
+            }
+        }
+        return rep;
+    }
+
+    // Parallel 256-way radix histogram -> prefix-sum bucket offsets -> scatter -> parallel per-bucket dedup.
+    const HIST_BLOCK: usize = 512;
+    let num_blocks = n.div_ceil(HIST_BLOCK);
+    let mut hists: AVec<'_, [u32; 256]> = Vec::from_elem_in([0u32; 256], num_blocks, alloc);
+    let entries_slice = entries.as_slice();
+    runner.for_each_chunk_mut(hists.as_mut_slice(), 1, |start_b, chunk| {
+        for (k, hist) in chunk.iter_mut().enumerate() {
+            let b = start_b + k;
+            let lo = b * HIST_BLOCK;
+            let hi = (lo + HIST_BLOCK).min(n);
+            if let Some(slice) = entries_slice.get(lo..hi) {
+                for e in slice {
+                    let [low, ..] = e.h0.to_le_bytes();
+                    if let Some(slot) = hist.get_mut(usize::from(low)) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+        }
+    });
+
+    let mut bucket_splits: [usize; 257] = [0usize; 257];
+    let mut cursor = 0usize;
+    for (b, split_slot) in bucket_splits.iter_mut().take(256).enumerate() {
+        *split_slot = cursor;
+        let mut sum = 0usize;
+        for hist in hists.iter() {
+            if let Some(&c) = hist.get(b) {
+                sum += to_idx(c);
+            }
+        }
+        cursor += sum;
+    }
+    bucket_splits[256] = cursor;
+    drop(hists);
+
+    let mut write_pos: [usize; 256] = [0usize; 256];
+    write_pos.copy_from_slice(&bucket_splits[..256]);
+    let mut bucketed: AVec<'_, FoldEntry> = Vec::from_elem_in(FoldEntry::default(), n, alloc);
+    for &e in entries.iter() {
+        let [low, ..] = e.h0.to_le_bytes();
+        if let Some(wp) = write_pos.get_mut(usize::from(low)) {
+            let dst = *wp;
+            if let Some(slot) = bucketed.get_mut(dst) {
+                *slot = e;
+            }
+            *wp = dst + 1;
+        }
+    }
+    drop(entries);
+
+    let mut bucket_done: [Option<()>; 256] = [None; 256];
+    runner.map_splits_mut(bucketed.as_mut_slice(), &bucket_splits, &mut bucket_done, |_b, slice| {
+        dedup_fold_bucket(slice, members, order);
+    });
+
+    for e in bucketed.iter() {
+        if let Some(dst) = rep.get_mut(to_idx(e.pos)) {
+            *dst = e.rep;
+        }
+    }
+    rep
+}
+
+/// Pre-planned direct-write `__text` relocation & stub emitter (`mold`-style): holds exact
+/// prefix-sum offsets and O(1) symbol/data/import lookup indices in branded zero-stored-allocator
+/// vectors so Mach-O and ELF writers can copy machine code AND patch all relocations directly
+/// into the final pre-sized output buffer in parallel without allocating or double-copying an
+/// intermediate `Laid::text` buffer (Rule 11 & Rule 25).
+#[blaze::linear]
+pub(crate) struct TextEmitPlan<'id> {
+    unique_placed: LargeUnmanagedVec<'id, (u32, usize)>,
+    home: LargeUnmanagedVec<'id, u64>,
+    relro_at: LargeUnmanagedVec<'id, u64>,
+    data_home: LargeUnmanagedVec<'id, u64>,
+    tls_targets: LargeUnmanagedVec<'id, (Symbol, u32)>,
+    tls_indices_at: u64,
+    tls_desc: Option<(Symbol, u64)>,
+    got_at: u64,
+    text_at: u64,
+    fns_text_len: usize,
+    total_text_len: usize,
+    is_x86_64: bool,
+    stub_at: LargeUnmanagedVec<'id, u64>,
+    veneers: LargeUnmanagedVec<'id, PlacedVeneer>,
+    indices: FastIndices<'id>,
+}
+
+impl<'id> TextEmitPlan<'id> {
+    /// Frees every branded backing buffer held by this plan against `balloc`.
+    #[blaze::consumes]
+    pub(crate) fn free<A: core::alloc::Allocator>(self, balloc: &BrandedAlloc<'id, A>) {
+        self.unique_placed.free(balloc);
+        self.home.free(balloc);
+        self.relro_at.free(balloc);
+        self.data_home.free(balloc);
+        self.tls_targets.free(balloc);
+        self.stub_at.free(balloc);
+        self.veneers.free(balloc);
+        self.indices.free(balloc);
+    }
+
+    /// Total byte length of `__text` (functions + PLT stubs).
+    #[inline]
+    pub(crate) fn total_text_len(&self) -> usize {
+        self.total_text_len
+    }
+
+    /// Directly copies every unique function's machine code, applies every ARM64/x86-64
+    /// relocation and loop-poll NOP, and writes every direct-branch PLT stub directly into
+    /// `dst[..self.total_text_len]` across disjoint function-aligned partitions via `runner`.
+    pub(crate) fn emit_into_par<R: ExportRunner>(
+        &self,
+        members: &[Member<'_>],
+        imports: &[Import<'_>],
+        dst: &mut [u8],
+        alloc: Alloc<'_>,
+        runner: &R,
+    ) -> Result<(), ExportError> {
+        let Some(text) = dst.get_mut(..self.total_text_len) else {
+            return Err(ExportError::TooLarge {
+                what: "direct-write __text output slice",
+                len: usize_to_u64(self.total_text_len),
+            });
+        };
+        let unique_slice = self.unique_placed.as_slice();
+        let home_slice = self.home.as_slice();
+        let relro_slice = self.relro_at.as_slice();
+        let data_home_slice = self.data_home.as_slice();
+        let tls_targets_slice = self.tls_targets.as_slice();
+        let tls_indices_at = self.tls_indices_at;
+        let tls_desc = self.tls_desc;
+        let got_at = self.got_at;
+        let stub_at_slice = self.stub_at.as_slice();
+        let veneers_slice = self.veneers.as_slice();
+        let indices_view = self.indices.view();
+        let is_x86_64 = self.is_x86_64;
+        let fns_text_len = self.fns_text_len;
+
+        // Partition `unique_placed` into balanced byte-range slices (~256 KiB each, up to 256
+        // parts) so 4/8/16+ workers stay saturated even on medium 4-16 MiB binaries.
+        const TARGET_PART_BYTES: usize = 256 << 10;
+        const MIN_PAR_TEXT_BYTES: usize = 64 << 10;
+        const MAX_TEXT_PARTS: usize = 256;
+        let mut splits: AVec<'_, usize> = Vec::new_in(alloc);
+        let mut part_fn_ranges: AVec<'_, (usize, usize)> = Vec::new_in(alloc);
+        splits.push(0);
+        if !unique_slice.is_empty() {
+            if fns_text_len < MIN_PAR_TEXT_BYTES || unique_slice.len() < 32 {
+                part_fn_ranges.push((0, unique_slice.len()));
+                splits.push(fns_text_len);
+            } else {
+                let target_bytes = (fns_text_len / MAX_TEXT_PARTS).max(TARGET_PART_BYTES);
+                let mut fn_start = 0usize;
+                let mut part_start_byte = 0usize;
+                for (u_idx, &(_member_idx, rel_off)) in unique_slice.iter().enumerate() {
+                    if u_idx > fn_start && rel_off.saturating_sub(part_start_byte) >= target_bytes {
+                        part_fn_ranges.push((fn_start, u_idx));
+                        splits.push(rel_off);
+                        fn_start = u_idx;
+                        part_start_byte = rel_off;
+                    }
+                }
+                part_fn_ranges.push((fn_start, unique_slice.len()));
+                splits.push(fns_text_len);
+            }
+        }
+
+        let num_parts = part_fn_ranges.len();
+        let mut part_results: AVec<'_, Option<Result<(), ExportError>>> = Vec::with_capacity_in(num_parts, alloc);
+        for _ in 0..num_parts {
+            part_results.push(None);
+        }
+        let splits_slice = splits.as_slice();
+        let ranges_slice = part_fn_ranges.as_slice();
+
+        if let Some(fns_text_mut) = text.get_mut(..fns_text_len) {
+            runner.map_splits_mut(fns_text_mut, splits_slice, part_results.as_mut_slice(), |part_idx, slice| {
+                let Some(&base_rel) = splits_slice.get(part_idx) else {
+                    return Ok(());
+                };
+                let Some(&(fn_start, fn_end)) = ranges_slice.get(part_idx) else {
+                    return Ok(());
+                };
+                let Some(part_fns) = unique_slice.get(fn_start..fn_end) else {
+                    return Ok(());
+                };
+                for &(i, rel_off) in part_fns {
+                    let m_idx = to_idx(i);
+                    let Some(m) = members.get(m_idx) else {
+                        continue;
+                    };
+                    let (r, symbol) = (m.record, m.symbol);
+                    let at_home = home_slice.get(m_idx).copied().unwrap_or(0);
+                    let own_relro = relro_slice.get(m_idx).copied().unwrap_or(0);
+                    let code = r.code();
+                    let local_start = rel_off - base_rel;
+                    let local_start_u64 = usize_to_u64(local_start);
+                    let Some(code_dst) = slice.get_mut(local_start..local_start + code.len()) else {
+                        return Err(ExportError::TooLarge {
+                            what: "partition code slice",
+                            len: usize_to_u64(local_start + code.len()),
+                        });
+                    };
+                    code_dst.copy_from_slice(code);
+
+                    let word_of = |sym: Symbol| -> Result<u64, ExportError> {
+                        let Some(index) = indices_view.import_of(sym) else {
+                            return Err(ExportError::OutOfReach {
+                                from: symbol,
+                                target: Target { space: Space::Outside, symbol: sym },
+                            });
+                        };
+                        Ok(got_at + 8 * usize_to_u64(index))
+                    };
+                    let tls_index_of = |sym: Symbol| -> Option<u64> {
+                        tls_targets_slice
+                            .binary_search_by_key(&sym, |&(s, _)| s)
+                            .ok()
+                            .map(usize_to_u64)
+                    };
+                    let address = |reloc: Reloc| -> Result<u64, ExportError> {
+                        let base = match reloc.target {
+                            OWN_CODE => at_home,
+                            OWN_RELRO => own_relro,
+                            index => {
+                                let t = r.target(to_idx(index));
+                                match t.space {
+                                    Space::Tls => return Err(ExportError::TlsAddress { from: symbol, at: reloc.at }),
+                                    Space::Outside | Space::WeakOutside => {
+                                        return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
+                                    }
+                                    Space::Func | Space::Static | Space::Vtable => {
+                                        match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
+                                            Some(to) => to,
+                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        Ok(base.wrapping_add_signed(reloc.addend))
+                    };
+
+                    for k in 0..r.relocs() {
+                        let reloc = r.reloc(k);
+                        if reloc.kind == RelocKind::Abs64 || in_poll(&r, reloc.at) {
+                            continue;
+                        }
+                        let pc = at_home + u64::from(reloc.at);
+                        let x = local_start_u64 + u64::from(reloc.at);
+                        match reloc.kind {
+                            RelocKind::Branch26
+                            | RelocKind::Page21
+                            | RelocKind::PageOff12 { .. }
+                            | RelocKind::GotPage21
+                            | RelocKind::GotPageOff12
+                                if is_x86_64 =>
+                            {
+                                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                    symbol,
+                                    at: u64::from(reloc.at),
+                                    want: "x86-64 relocation (Pc32 or GotPc32; arm64 relocations are refused in an x86-64 export)",
+                                })));
+                            }
+                            RelocKind::Branch26 => {
+                                let inst = expect(slice, x, B_OR_BL, symbol, "b or bl")?;
+                                let to = match named(&r, reloc.target) {
+                                    None if reloc.target == OWN_RELRO => {
+                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                    }
+                                    None => address(reloc)?,
+                                    Some(t) => match t.space {
+                                        Space::Func => address(reloc)?,
+                                        Space::Outside | Space::WeakOutside => match indices_view
+                                            .import_of(t.symbol)
+                                            .and_then(|index| stub_at_slice.get(index).copied())
+                                            .filter(|&at| at != NO_STUB)
+                                        {
+                                            Some(at) => at,
+                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                                        },
+                                        Space::Static | Space::Vtable | Space::Tls => {
+                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                        }
+                                    },
+                                };
+                                let branch_to = if branch_in_reach(pc, to) {
+                                    to
+                                } else if let Some(veneer_at) = find_veneer(veneers_slice, pc, to) {
+                                    veneer_at
+                                } else {
+                                    to
+                                };
+                                write32(slice, x, branch(inst, pc, branch_to, symbol)?);
+                            }
+                            RelocKind::Page21 => {
+                                let inst = expect(slice, x, ADRP, symbol, "adrp")?;
+                                let to = address(reloc)?;
+                                write32(slice, x, adrp(inst, pc, to, symbol)?);
+                            }
+                            RelocKind::PageOff12 { scale } => {
+                                let inst = read32(slice, x);
+                                let to = address(reloc)?;
+                                write32(slice, x, page_offset(inst, scale, to, u64::from(reloc.at), symbol).map_err(ExportError::Place)?);
+                            }
+                            RelocKind::GotPage21 => {
+                                let inst = expect(slice, x, ADRP, symbol, "adrp")?;
+                                let t = r.target(to_idx(reloc.target));
+                                let triple = call_triple(&r, k);
+                                let to = match t.space {
+                                    Space::Outside | Space::WeakOutside => word_of(t.symbol)?,
+                                    Space::Tls => {
+                                        if triple {
+                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                        }
+                                        let Some(index) = tls_index_of(t.symbol) else {
+                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                        };
+                                        tls_indices_at + 8 * index
+                                    }
+                                    Space::Func if triple => {
+                                        let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                        };
+                                        if bl(pc + 8, to, symbol).is_ok() {
+                                            write32(slice, x, NOP);
+                                        } else {
+                                            write32(slice, x, adrp(inst, pc, to, symbol)?);
+                                        }
+                                        continue;
+                                    }
+                                    Space::Static | Space::Vtable if triple => {
+                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                    }
+                                    Space::Func | Space::Static | Space::Vtable => {
+                                        match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
+                                            Some(to) => to,
+                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                                        }
+                                    }
+                                };
+                                write32(slice, x, adrp(inst, pc, to, symbol)?);
+                            }
+                            RelocKind::GotPageOff12 => {
+                                let inst = expect(slice, x, LDR64, symbol, "ldr")?;
+                                let t = r.target(to_idx(reloc.target));
+                                let call = calls(code, reloc.at);
+                                match t.space {
+                                    Space::Outside | Space::WeakOutside => write32(slice, x, ldr_lo12(inst, word_of(t.symbol)?)),
+                                    Space::Tls => {
+                                        if call {
+                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                        }
+                                        let Some(index) = tls_index_of(t.symbol) else {
+                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                        };
+                                        let word = tls_indices_at + 8 * index;
+                                        write32(slice, x, ldr_lo12(inst, word));
+                                    }
+                                    Space::Func | Space::Static | Space::Vtable => {
+                                        let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                        };
+                                        match (call, t.space) {
+                                            (true, Space::Func) => {
+                                                expect(slice, x + 4, BLR, symbol, "blr")?;
+                                                if let Ok(branch_word) = bl(pc + 4, to, symbol) {
+                                                    write32(slice, x, NOP);
+                                                    write32(slice, x + 4, branch_word);
+                                                } else {
+                                                    write32(slice, x, add_lo12(inst, to));
+                                                }
+                                            }
+                                            (true, _) => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
+                                            (false, _) => write32(slice, x, add_lo12(inst, to)),
+                                        }
+                                    }
+                                }
+                            }
+                            RelocKind::Pc32 => {
+                                if !is_x86_64 {
+                                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                        symbol,
+                                        at: u64::from(reloc.at),
+                                        want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                                    })));
+                                }
+                                let disp = match named(&r, reloc.target) {
+                                    Some(t) if t.space.is_outside() => {
+                                        if !x64_is_pc32_branch(code, reloc.at) {
+                                            return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
+                                        }
+                                        let stub = match indices_view
+                                            .import_of(t.symbol)
+                                            .and_then(|index| stub_at_slice.get(index).copied())
+                                            .filter(|&at| at != NO_STUB)
+                                        {
+                                            Some(at) => at,
+                                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                                        };
+                                        x64_disp32(pc, stub, reloc.addend, symbol)?
+                                    }
+                                    _ => {
+                                        if x64_is_pc32_branch(code, reloc.at)
+                                            && (reloc.target == OWN_RELRO
+                                                || named(&r, reloc.target)
+                                                    .is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
+                                        {
+                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                        }
+                                        let to = address(reloc)?;
+                                        x64_disp32(pc, to, 0, symbol)?
+                                    }
+                                };
+                                write32(slice, x, disp);
+                            }
+                            RelocKind::GotPc32 => {
+                                if !is_x86_64 {
+                                    return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                        symbol,
+                                        at: u64::from(reloc.at),
+                                        want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
+                                    })));
+                                }
+                                let t = r.target(to_idx(reloc.target));
+                                let x_idx = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 text offset", len: x })?;
+                                match t.space {
+                                    Space::Outside | Space::WeakOutside => {
+                                        let disp = x64_disp32(pc, word_of(t.symbol)?, reloc.addend, symbol)?;
+                                        write32(slice, x, disp);
+                                    }
+                                    Space::Tls => {
+                                        if x64_is_got_branch(code, reloc.at) {
+                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                        }
+                                        let Some(index) = tls_index_of(t.symbol) else {
+                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                        };
+                                        let word = tls_indices_at + 8 * index;
+                                        let disp = x64_disp32(pc, word, reloc.addend, symbol)?;
+                                        write32(slice, x, disp);
+                                    }
+                                    Space::Func | Space::Static | Space::Vtable => {
+                                        let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
+                                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                                        };
+                                        if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x15][..]) {
+                                            if t.space != Space::Func {
+                                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                            }
+                                            if let Some(patch) = slice.get_mut(x_idx - 2..x_idx) {
+                                                patch.copy_from_slice(&[0x90, 0xE8]);
+                                            }
+                                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                            write32(slice, x, disp);
+                                        } else if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x25][..]) {
+                                            if t.space != Space::Func {
+                                                return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
+                                            }
+                                            if let Some(patch) = slice.get_mut(x_idx - 2..x_idx) {
+                                                patch.copy_from_slice(&[0x90, 0xE9]);
+                                            }
+                                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                            write32(slice, x, disp);
+                                        } else if x_idx >= 3
+                                            && slice.get(x_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
+                                            && slice.get(x_idx - 2) == Some(&0x8B)
+                                            && slice.get(x_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
+                                        {
+                                            if let Some(op) = slice.get_mut(x_idx - 2) {
+                                                *op = 0x8D;
+                                            }
+                                            let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
+                                            write32(slice, x, disp);
+                                        } else {
+                                            return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
+                                                symbol,
+                                                at: u64::from(reloc.at),
+                                                want: "x86-64 GOTPCRELX call/jmp/mov [rip + disp32]",
+                                            })));
+                                        }
+                                    }
+                                }
+                            }
+                            RelocKind::Abs64 => continue,
+                        }
+                    }
+                    for p in 0..r.polls() {
+                        let px = local_start_u64 + u64::from(r.poll(p).at);
+                        expect(slice, px, ADRP_X16_FORM, symbol, "adrp x16 (a poll's first instruction)")?;
+                        expect(slice, px + 4, LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16] (a poll's second instruction)")?;
+                        write32(slice, px, NOP);
+                        write32(slice, px + 4, NOP);
+                    }
+                }
+                Ok(())
+            });
+        }
+        for res in part_results {
+            if let Some(err_or_ok) = res {
+                err_or_ok?;
+            }
+        }
+
+        // Write synthesized AArch64 `> 128 MiB` range-extension veneers (`adrp x16; add x16; br x16; nop`).
+        for v in self.veneers.as_slice().iter() {
+            let x = v.at - self.text_at;
+            write32(text, x, adrp(STUB_ADRP_X16, v.at, v.target_addr, v.symbol)?);
+            write32(text, x + 4, add_lo12(VENEER_ADD_X16, v.target_addr));
+            write32(text, x + 8, BR_X16);
+            write32(text, x + 12, NOP);
+        }
+
+        // Write direct-branch PLT stubs in the tail of `text`.
+        for (k, (imp, &at)) in imports.iter().zip(self.stub_at.as_slice().iter()).enumerate() {
+            if at == NO_STUB {
+                continue;
+            }
+            let word = got_at + 8 * usize_to_u64(k);
+            let x = at - self.text_at;
+            let stub = imp.symbol;
+            if is_x86_64 {
+                let x_usize = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 stub offset", len: x })?;
+                let stub_bytes: [u8; 16] = [0xFF, 0x25, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+                if let Some(slot) = text.get_mut(x_usize..x_usize + 16) {
+                    slot.copy_from_slice(&stub_bytes);
+                }
+                let disp = x64_disp32(at + 6, word, 0, stub)?;
+                write32(text, x + 2, disp);
+            } else {
+                write32(text, x, adrp(STUB_ADRP_X16, at, word, stub)?);
+                write32(text, x + 4, ldr_lo12(STUB_LDR_X16, word));
+                write32(text, x + 8, BR_X16);
+                write32(text, x + 12, NOP);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Canonical, input-order-invariant key for deduplicating veneers inside an AArch64 veneer island.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct VeneerKey {
+    is_import: bool,
+    symbol: Symbol,
+    addend: i64,
+}
+
+#[derive(Clone, Copy)]
+struct IslandVeneer {
+    key: VeneerKey,
+    target_idx: u32,
+    at: u64,
+}
+
+/// Inserts chunked 16-byte AArch64 range-extension veneer islands (`<= 64 MiB` chunks, with a
+/// leading island slot before chunk 0 and a trailing island slot after every chunk) whenever
+/// `.text >= 128 MiB` and any `Branch26` target exceeds `±128 MiB`, converging function, island,
+/// and PLT stub addresses to a deterministic fixed point (Rule 25).
+fn plan_a64_veneers<'a>(
+    members: &[Member<'_>],
+    order: &[u32],
+    rep: &[u32],
+    unique_placed: &mut [(u32, usize)],
+    home: &mut [u64],
+    placed: &mut [Placed],
+    stub_at: &mut [u64],
+    imports: &[Import<'_>],
+    indices_view: FastIndicesView<'_>,
+    text_at: u64,
+    veneers_out: &mut AVec<'a, PlacedVeneer>,
+    alloc: Alloc<'a>,
+) -> Result<u64, ExportError> {
+    let u_len = unique_placed.len();
+    if u_len == 0 {
+        return Ok(0);
+    }
+
+    // Map every member index to its canonical ICF representative's symbol so folded aliases share
+    // one deduplicated veneer per island.
+    let mut rep_sym: AVec<'_, Symbol> = Vec::from_elem_in(Symbol([0; 32]), members.len(), alloc);
+    for (pos, &i) in order.iter().enumerate() {
+        let r = to_idx(rep[pos]);
+        rep_sym[to_idx(i)] = members[to_idx(order[r])].symbol;
+    }
+
+    // Partition `unique_placed` into chunks of at most `A64_VENEER_CHUNK_BYTES` (`64 MiB`),
+    // closing a chunk immediately before any function that would overflow the budget (including
+    // oversized `> 64 MiB` single functions so islands sit both immediately before and after them).
+    let mut chunk_ranges: AVec<'_, (usize, usize)> = Vec::new_in(alloc);
+    let mut chunk_start = 0usize;
+    let mut chunk_bytes = 0u64;
+    for u_idx in 0..u_len {
+        let member_idx = to_idx(unique_placed[u_idx].0);
+        let code_len = u64::try_from(members[member_idx].record.code().len()).unwrap_or(u64::MAX);
+        let aligned_len = up(code_len, CODE_ALIGN_BYTES);
+        if chunk_bytes > 0 && chunk_bytes.saturating_add(aligned_len) > A64_VENEER_CHUNK_BYTES {
+            chunk_ranges.push((chunk_start, u_idx));
+            chunk_start = u_idx;
+            chunk_bytes = aligned_len;
+        } else {
+            chunk_bytes = chunk_bytes.saturating_add(aligned_len);
+        }
+    }
+    chunk_ranges.push((chunk_start, u_len));
+
+    let num_islands = chunk_ranges.len().saturating_add(1);
+    let mut island_at: AVec<'_, u64> = Vec::from_elem_in(0u64, num_islands, alloc);
+    let mut island_count: AVec<'_, usize> = Vec::from_elem_in(0usize, num_islands, alloc);
+    let mut entries: AVec<'_, (usize, IslandVeneer)> = Vec::new_in(alloc);
+    let mut final_cursor = 0u64;
+
+    const MAX_VENEER_PASSES: usize = 16;
+    for _pass in 0..MAX_VENEER_PASSES {
+        island_count.fill(0);
+        for &(isl, _) in entries.iter() {
+            if let Some(slot) = island_count.get_mut(isl) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+
+        let mut cursor = 0u64;
+        if island_count[0] > 0 {
+            let aligned = up(text_at + cursor, VENEER_LEN) - text_at;
+            island_at[0] = text_at + aligned;
+            cursor = aligned + u64::try_from(island_count[0]).unwrap_or(u64::MAX).saturating_mul(VENEER_LEN);
+        } else {
+            island_at[0] = up(text_at + cursor, VENEER_LEN);
+        }
+
+        for (c, &(u_start, u_end)) in chunk_ranges.iter().enumerate() {
+            for item in &mut unique_placed[u_start..u_end] {
+                let member_idx = item.0;
+                let code_len = u64::try_from(members[to_idx(member_idx)].record.code().len()).unwrap_or(u64::MAX);
+                let aligned = up(text_at + cursor, CODE_ALIGN_BYTES) - text_at;
+                let at = text_at + aligned;
+                let aligned_usize = usize::try_from(aligned)
+                    .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
+                *item = (member_idx, aligned_usize);
+                home[to_idx(member_idx)] = at;
+                cursor = aligned + code_len;
+            }
+            let isl = c + 1;
+            if island_count[isl] > 0 {
+                let aligned = up(text_at + cursor, VENEER_LEN) - text_at;
+                island_at[isl] = text_at + aligned;
+                cursor = aligned + u64::try_from(island_count[isl]).unwrap_or(u64::MAX).saturating_mul(VENEER_LEN);
+            } else {
+                island_at[isl] = up(text_at + cursor, VENEER_LEN);
+            }
+        }
+
+        for (pos, &i) in order.iter().enumerate() {
+            let r = to_idx(rep[pos]);
+            let at = home[to_idx(order[r])];
+            home[to_idx(i)] = at;
+            placed[pos].at = at;
+        }
+
+        for slot in stub_at.iter_mut() {
+            if *slot == NO_STUB {
+                continue;
+            }
+            let aligned = up(text_at + cursor, STUB_LEN) - text_at;
+            *slot = text_at + aligned;
+            cursor = aligned + STUB_LEN;
+        }
+
+        let mut cur_isl = usize::MAX;
+        let mut slot_in_isl = 0u64;
+        for &mut (isl, ref mut ev) in entries.iter_mut() {
+            if isl != cur_isl {
+                cur_isl = isl;
+                slot_in_isl = 0;
+            }
+            ev.at = island_at[isl] + slot_in_isl.saturating_mul(VENEER_LEN);
+            slot_in_isl = slot_in_isl.saturating_add(1);
+        }
+
+        let old_len = entries.len();
+        let mut added = false;
+        for (c, &(u_start, u_end)) in chunk_ranges.iter().enumerate() {
+            let own_trailing_isl = c + 1;
+            for &(i, _) in &unique_placed[u_start..u_end] {
+                let m = &members[to_idx(i)];
+                let r = m.record;
+                let at_home = home[to_idx(i)];
+                for k in 0..r.relocs() {
+                    let reloc = r.reloc(k);
+                    if reloc.kind != RelocKind::Branch26 || reloc.in_relro || in_poll(&r, reloc.at) {
+                        continue;
+                    }
+                    let pc = at_home + u64::from(reloc.at);
+                    let Some((to, key, target_idx)) = (match named(&r, reloc.target) {
+                        None if reloc.target == OWN_CODE => {
+                            let to = at_home.wrapping_add_signed(reloc.addend);
+                            Some((
+                                to,
+                                VeneerKey { is_import: false, symbol: rep_sym[to_idx(i)], addend: reloc.addend },
+                                i,
+                            ))
+                        }
+                        None => None,
+                        Some(t) => match t.space {
+                            Space::Func => indices_view.member_of(t.symbol).map(|target_m| {
+                                let to = home[target_m].wrapping_add_signed(reloc.addend);
+                                (
+                                    to,
+                                    VeneerKey { is_import: false, symbol: rep_sym[target_m], addend: reloc.addend },
+                                    to_u32(target_m),
+                                )
+                            }),
+                            Space::Outside | Space::WeakOutside => indices_view.import_of(t.symbol).and_then(|imp| {
+                                let stub = stub_at[imp];
+                                (stub != NO_STUB).then(|| {
+                                    (
+                                        stub,
+                                        VeneerKey { is_import: true, symbol: imports[imp].symbol, addend: 0 },
+                                        to_u32(imp),
+                                    )
+                                })
+                            }),
+                            Space::Static | Space::Vtable | Space::Tls => None,
+                        },
+                    }) else {
+                        continue;
+                    };
+                    if pc % 4 != 0 || to % 4 != 0 || branch_in_reach(pc, to) {
+                        continue;
+                    }
+                    // Prefer the chunk's own trailing island when it is within ±128 MiB so
+                    // chunk 0's entry function stays at `text_at` whenever possible; otherwise
+                    // pick the nearest island whose whole range is within ±128 MiB of `pc`.
+                    let island_fits = |isl: usize| -> bool {
+                        let base = island_at[isl];
+                        let end = base + u64::try_from(island_count[isl]).unwrap_or(0).saturating_mul(VENEER_LEN);
+                        branch_in_reach(pc, base) && branch_in_reach(pc, end)
+                    };
+                    let chosen_isl = if island_fits(own_trailing_isl) {
+                        Some(own_trailing_isl)
+                    } else {
+                        let mut best: Option<(u64, usize)> = None;
+                        for (isl, &isl_at) in island_at.iter().enumerate() {
+                            if island_fits(isl) {
+                                let dist = isl_at.abs_diff(pc);
+                                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                                    best = Some((dist, isl));
+                                }
+                            }
+                        }
+                        best.map(|(_, isl)| isl)
+                    };
+                    let Some(isl) = chosen_isl else {
+                        continue;
+                    };
+                    let already = entries[..old_len]
+                        .binary_search_by(|&(e_isl, ref ev)| (e_isl, ev.key).cmp(&(isl, key)))
+                        .is_ok();
+                    if !already {
+                        entries.push((isl, IslandVeneer { key, target_idx, at: 0 }));
+                        added = true;
+                    }
+                }
+            }
+        }
+
+        final_cursor = cursor;
+        if !added {
+            break;
+        }
+        entries.sort_unstable_by(|a, b| (a.0, a.1.key).cmp(&(b.0, b.1.key)));
+        entries.dedup_by(|later, kept| later.0 == kept.0 && later.1.key == kept.1.key);
+    }
+
+    veneers_out.clear();
+    veneers_out.reserve(entries.len());
+    for &(_, ev) in entries.iter() {
+        let target_addr = if ev.key.is_import {
+            stub_at[to_idx(ev.target_idx)]
+        } else {
+            home[to_idx(ev.target_idx)].wrapping_add_signed(ev.key.addend)
+        };
+        veneers_out.push(PlacedVeneer { at: ev.at, target_addr, symbol: ev.key.symbol });
+    }
+    veneers_out.sort_unstable_by(|a, b| (a.target_addr, a.at).cmp(&(b.target_addr, b.at)));
+    Ok(final_cursor)
+}
+
+/// `mold`-style parallel layout planner: runs parallel BOLT ordering, 256-way parallel radix ICF
+/// folding, 2-pass parallel prefix-sum offset assignment, const/data/fixup layout, and returns
+/// `(Laid, TextEmitPlan)` WITHOUT allocating or touching the `__text` byte buffer yet so Mach-O
+/// and ELF writers can direct-write machine code + relocations straight into the final output
+/// buffer in parallel (zero double-copy, 100% bit-for-bit deterministic — Rule 25).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
+pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     members: &[Member<'r>],
     data: &[Data<'r>],
     entry: Symbol,
@@ -2457,9 +4189,10 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     init_plan: InitPlan<'_, 'r>,
     is_x86_64: bool,
     alloc: Alloc<'a>,
+    balloc: &BrandedAlloc<'id, Alloc<'a>>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<Laid<'a, 'r>, ExportError> {
+) -> Result<(Laid<'a, 'r>, TextEmitPlan<'id>), ExportError> {
     let t_order = runner.now_ns();
     let n = members.len();
     let page = plan.page;
@@ -2481,74 +4214,112 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     let Some(entry_member) = find_member(members, &by_symbol, entry) else {
         return Err(ExportError::NoEntry { symbol: entry });
     };
-    let order = bolt_order_members(members, &by_symbol, entry_member, profile, page, is_x86_64, alloc);
+    let order = bolt_order_members(members, &by_symbol, entry_member, profile, page, is_x86_64, alloc, runner);
     times.order_ns = runner.now_ns().saturating_sub(t_order);
 
-    // Folding: each position's representative is the first position with an equal `bzcode10`
-    // record (parallel BLAKE3 over `(code, relro)`, verified by `same`).
+    // Parallel 256-way radix ICF folding (canonical lowest-`pos` representative, verified by `same`).
     let t_fold = runner.now_ns();
-    let mut digests: AVec<'_, ([u8; 32], u32)> = Vec::from_elem_in(([0u8; 32], 0u32), n, alloc);
-    let order_slice = order.as_slice();
-    runner.for_each_chunk_mut(digests.as_mut_slice(), 256, |start, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            let pos = start + k;
-            let i = to_idx(order_slice[pos]);
-            let r = members[i].record;
-            let mut h = Hasher::new(FOLD_DOMAIN);
-            h.update(r.code());
-            h.update(r.relro());
-            *slot = (h.finish().0, to_u32(pos));
-        }
-    });
-    digests.sort_unstable();
-    let mut rep: AVec<'_, u32> = Vec::from_elem_in(0, n, alloc);
-    let mut run = 0usize;
-    for k in 0..digests.len() {
-        let (digest, pos) = digests[k];
-        if digests[run].0 != digest {
-            run = k;
-        }
-        let first = digests[run].1;
-        let equal = same(&members[to_idx(order[to_idx(first)])].record, &members[to_idx(order[to_idx(pos)])].record);
-        rep[to_idx(pos)] = if equal { first } else { pos };
-    }
-    drop(digests);
+    let rep = fold_records_par(members, order.as_slice(), alloc, runner);
     times.fold_ns = runner.now_ns().saturating_sub(t_fold);
 
-    // Pre-compute exact function homes (`home[member]`), `placed`, and `fns_text_cursor` without
-    // touching code bytes yet, so `text` allocates once and copying + relocation fuse in parallel.
+    // Parallel prefix-sum layout: `offsets[pos] = sum(aligned_size[0..pos])` in O(N/P + P).
     let t_reloc = runner.now_ns();
-    let mut home: AVec<'_, u64> = Vec::from_elem_in(0, n, alloc);
-    let mut placed: AVec<'a, Placed> = Vec::with_capacity_in(n, alloc);
-    let mut unique_placed: AVec<'_, (u32, usize)> = Vec::with_capacity_in(n, alloc);
+    let order_slice = order.as_slice();
+    let rep_slice = rep.as_slice();
+    let mut aligned_sizes: AVec<'_, u64> = Vec::from_elem_in(0u64, n, alloc);
+    let mut raw_lens: AVec<'_, u64> = Vec::from_elem_in(0u64, n, alloc);
+    runner.for_each_chunk_mut(aligned_sizes.as_mut_slice(), 256, |start, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            let pos = start + k;
+            if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos)
+                && let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx)))
+            {
+                let code_len = usize_to_u64(m.record.code().len());
+                *slot = up(code_len, 16);
+            }
+        }
+    });
+    runner.for_each_chunk_mut(raw_lens.as_mut_slice(), 256, |start, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            let pos = start + k;
+            if let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx))) {
+                *slot = usize_to_u64(m.record.code().len());
+            }
+        }
+    });
+    let mut aligned_offsets: AVec<'_, u64> = Vec::from_elem_in(0u64, n, alloc);
+    let _total_aligned = parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner, alloc);
+    let first_pad = up(plan.text_at, 16) - plan.text_at;
+
+    // Parallel `pos_home` for every unique position, then parallel `Placed` for every position.
+    let mut pos_home: AVec<'_, u64> = Vec::from_elem_in(0u64, n, alloc);
+    let aligned_offsets_slice = aligned_offsets.as_slice();
+    runner.for_each_chunk_mut(pos_home.as_mut_slice(), 256, |start, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            let pos = start + k;
+            if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos)
+                && let Some(&off) = aligned_offsets_slice.get(pos)
+            {
+                *slot = plan.text_at + first_pad + off;
+            }
+        }
+    });
+    let pos_home_slice = pos_home.as_slice();
+    let raw_lens_slice = raw_lens.as_slice();
+    let mut placed: AVec<'a, Placed> = Vec::from_elem_in(
+        Placed { symbol: Symbol([0; 32]), at: 0, len: 0, tier: None, folded: false },
+        n,
+        alloc,
+    );
+    runner.for_each_chunk_mut(placed.as_mut_slice(), 256, |start, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            let pos = start + k;
+            let Some(m) = order_slice.get(pos).and_then(|&i| members.get(to_idx(i))) else {
+                continue;
+            };
+            let Some(&r_u32) = rep_slice.get(pos) else {
+                continue;
+            };
+            let r = to_idx(r_u32);
+            let folded = r != pos;
+            let at = pos_home_slice.get(r).copied().unwrap_or(0);
+            let len = raw_lens_slice.get(pos).copied().unwrap_or(0);
+            *slot = Placed { symbol: m.symbol, at, len, tier: m.tier, folded };
+        }
+    });
+
+    let mut home = LinearGuard::new(LargeUnmanagedVec::from_elem_in(balloc, 0u64, n), |v| v.free(balloc));
+    let mut unique_placed = LinearGuard::new(LargeUnmanagedVec::with_capacity_in(balloc, n), |v| v.free(balloc));
     let mut text_cursor = 0u64;
-    for (pos, &i) in order.iter().enumerate() {
-        let m = &members[to_idx(i)];
-        let r = to_idx(rep[pos]);
-        let folded = r != pos;
-        let code_len = u64::try_from(m.record.code().len())
-            .map_err(|_| ExportError::TooLarge { what: "a function's code", len: u64::MAX })?;
-        if folded {
-            home[to_idx(i)] = home[to_idx(order[r])];
-        } else {
-            let aligned = up(plan.text_at + text_cursor, 16) - plan.text_at;
+    for (pos, (&i, &r_u32)) in order.iter().zip(rep.iter()).enumerate() {
+        let r = to_idx(r_u32);
+        let at = pos_home.get(r).copied().unwrap_or(0);
+        if let Some(slot) = home.get_mut(to_idx(i)) {
+            *slot = at;
+        }
+        if r == pos {
+            let aligned = at - plan.text_at;
             let aligned_usize = usize::try_from(aligned)
                 .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
-            home[to_idx(i)] = plan.text_at + aligned;
-            unique_placed.push((i, aligned_usize));
-            text_cursor = aligned + code_len;
+            unique_placed.push(balloc, (i, aligned_usize));
+            text_cursor = aligned + raw_lens.get(pos).copied().unwrap_or(0);
         }
-        placed.push(Placed { symbol: m.symbol, at: home[to_idx(i)], len: code_len, tier: m.tier, folded });
     }
-    let fns_text_len = usize::try_from(text_cursor)
+    drop(aligned_sizes);
+    drop(raw_lens);
+    drop(aligned_offsets);
+    drop(pos_home);
+    let mut fns_text_len = usize::try_from(text_cursor)
         .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
 
     // Every target a placed record actually USES (loop polls are NOP-ed and never bound; dead
     // strong targets not referenced by any word or reloc are ignored so they cannot override a
     // used weak reference to the same symbol).
     let mut imports: AVec<'a, Import<'r>> = Vec::new_in(alloc);
-    for &(i, _) in unique_placed.iter() {
-        let m = &members[to_idx(i)];
+    for &(i, _) in unique_placed.as_slice() {
+        let Some(m) = members.get(to_idx(i)) else {
+            continue;
+        };
         let r = m.record;
         let word_targets = (0..r.words()).map(|w| r.word(w).target);
         let reloc_targets = (0..r.relocs())
@@ -2594,37 +4365,43 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         }
     }
     dedup_imports(&mut imports);
-    let indices = FastIndices::build(members, data, &imports, alloc);
-    let indices_view = indices.view();
+    let indices = LinearGuard::new(FastIndices::build(members, data, &imports, balloc), |v| v.free(balloc));
 
     // Direct-branch PLT stubs: one 16-byte stub per C import reached by a direct branch
     // (`Branch26` on arm64, `Pc32` call/jmp on x86-64), placed right after the functions in
     // import order.
-    let mut stub_at: AVec<'_, u64> = Vec::from_elem_in(NO_STUB, imports.len(), alloc);
-    for &(i, _) in unique_placed.iter() {
-        let r = members[to_idx(i)].record;
-        for k in 0..r.relocs() {
-            let reloc = r.reloc(k);
-            if reloc.in_relro || in_poll(&r, reloc.at) {
+    let mut stub_at = LinearGuard::new(LargeUnmanagedVec::from_elem_in(balloc, NO_STUB, imports.len()), |v| v.free(balloc));
+    {
+        let indices_view = indices.view();
+        for &(i, _) in unique_placed.as_slice() {
+            let Some(m) = members.get(to_idx(i)) else {
                 continue;
-            }
-            let needs_stub = match reloc.kind {
-                RelocKind::Branch26 if !is_x86_64 => true,
-                RelocKind::Pc32 if is_x86_64 && x64_is_pc32_branch(r.code(), reloc.at) => true,
-                _ => false,
             };
-            if !needs_stub {
-                continue;
-            }
-            if let Some(t) = named(&r, reloc.target)
-                && t.space.is_outside()
-                && let Some(index) = indices_view.import_of(t.symbol)
-            {
-                stub_at[index] = 0;
+            let r = m.record;
+            for k in 0..r.relocs() {
+                let reloc = r.reloc(k);
+                if reloc.in_relro || in_poll(&r, reloc.at) {
+                    continue;
+                }
+                let needs_stub = match reloc.kind {
+                    RelocKind::Branch26 if !is_x86_64 => true,
+                    RelocKind::Pc32 if is_x86_64 && x64_is_pc32_branch(r.code(), reloc.at) => true,
+                    _ => false,
+                };
+                if !needs_stub {
+                    continue;
+                }
+                if let Some(t) = named(&r, reloc.target)
+                    && t.space.is_outside()
+                    && let Some(index) = indices_view.import_of(t.symbol)
+                    && let Some(slot) = stub_at.get_mut(index)
+                {
+                    *slot = 0;
+                }
             }
         }
     }
-    for slot in stub_at.iter_mut() {
+    for slot in stub_at.as_mut_slice() {
         if *slot == NO_STUB {
             continue;
         }
@@ -2632,384 +4409,38 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         *slot = plan.text_at + aligned;
         text_cursor = aligned + STUB_LEN;
     }
+    let mut veneers = LinearGuard::new(LargeUnmanagedVec::new(), |v| v.free(balloc));
+    if !is_x86_64 && text_cursor >= A64_BRANCH26_REACH {
+        let mut veneers_tmp: AVec<'a, PlacedVeneer> = Vec::new_in(alloc);
+        text_cursor = plan_a64_veneers(
+            members,
+            &order,
+            &rep,
+            unique_placed.as_mut_slice(),
+            home.as_mut_slice(),
+            placed.as_mut_slice(),
+            stub_at.as_mut_slice(),
+            imports.as_slice(),
+            indices.view(),
+            plan.text_at,
+            &mut veneers_tmp,
+            alloc,
+        )?;
+        veneers.reserve(balloc, veneers_tmp.len());
+        for v in veneers_tmp {
+            veneers.push(balloc, v);
+        }
+        fns_text_len = unique_placed.last().map_or(0, |&(i, rel_off)| {
+            rel_off.saturating_add(members[to_idx(i)].record.code().len())
+        });
+    }
+    let veneer_count = u32::try_from(veneers.len())
+        .map_err(|_| ExportError::TooLarge { what: "AArch64 range-extension veneers", len: u64::MAX })?;
     let total_text_len = usize::try_from(text_cursor)
         .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
     let text_end = plan.text_at + text_cursor;
 
     let mut regions = lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), tls_plan, init_plan, text_end, plan, tail, alloc)?;
-
-    // Single exact allocation for `text`, then fused parallel copy + relocation + poll NOP-ing
-    // over disjoint function-aligned byte partitions of `text[..fns_text_len]` (Rule 25).
-    let mut text: AVec<'a, u8> = Vec::from_elem_in(0u8, total_text_len, alloc);
-    let unique_slice = unique_placed.as_slice();
-    let home_slice = home.as_slice();
-    let relro_slice = regions.relro_at.as_slice();
-    let data_home_slice = regions.data_home.as_slice();
-    let tls_targets_slice = regions.tls_targets.as_slice();
-    let tls_indices_at = regions.tls_indices_at;
-    let tls_desc = regions.tls_desc;
-    let got_at = regions.got_at;
-    let stub_at_slice = stub_at.as_slice();
-
-    // Partition `unique_placed` into balanced byte-range slices (~2 MiB each, at most 128 parts).
-    const TARGET_PART_BYTES: usize = 2 << 20;
-    const MIN_PAR_TEXT_BYTES: usize = 256 << 10;
-    const MAX_TEXT_PARTS: usize = 128;
-    let mut splits: AVec<'_, usize> = Vec::new_in(alloc);
-    let mut part_fn_ranges: AVec<'_, (usize, usize)> = Vec::new_in(alloc);
-    splits.push(0);
-    if !unique_slice.is_empty() {
-        if fns_text_len < MIN_PAR_TEXT_BYTES || unique_slice.len() < 64 {
-            part_fn_ranges.push((0, unique_slice.len()));
-            splits.push(fns_text_len);
-        } else {
-            let target_bytes = (fns_text_len / MAX_TEXT_PARTS).max(TARGET_PART_BYTES);
-            let mut fn_start = 0usize;
-            let mut part_start_byte = 0usize;
-            for (u_idx, &(_member_idx, rel_off)) in unique_slice.iter().enumerate() {
-                if u_idx > fn_start && rel_off.saturating_sub(part_start_byte) >= target_bytes {
-                    part_fn_ranges.push((fn_start, u_idx));
-                    splits.push(rel_off);
-                    fn_start = u_idx;
-                    part_start_byte = rel_off;
-                }
-            }
-            part_fn_ranges.push((fn_start, unique_slice.len()));
-            splits.push(fns_text_len);
-        }
-    }
-
-    let num_parts = part_fn_ranges.len();
-    let mut part_results: AVec<'_, Option<Result<(), ExportError>>> = Vec::with_capacity_in(num_parts, alloc);
-    for _ in 0..num_parts {
-        part_results.push(None);
-    }
-    let splits_slice = splits.as_slice();
-    let ranges_slice = part_fn_ranges.as_slice();
-
-    if let Some(fns_text_mut) = text.get_mut(..fns_text_len) {
-        runner.map_splits_mut(fns_text_mut, splits_slice, part_results.as_mut_slice(), |part_idx, slice| {
-            let base_rel = splits_slice[part_idx];
-            let (fn_start, fn_end) = ranges_slice[part_idx];
-            for &(i, rel_off) in &unique_slice[fn_start..fn_end] {
-                let m = &members[to_idx(i)];
-                let (r, symbol) = (m.record, m.symbol);
-                let at_home = home_slice[to_idx(i)];
-                let own_relro = relro_slice[to_idx(i)];
-                let code = r.code();
-                let local_start = rel_off - base_rel;
-                let local_start_u64 = u64::try_from(local_start)
-                    .map_err(|_| ExportError::TooLarge { what: "partition code offset", len: u64::MAX })?;
-                slice[local_start..local_start + code.len()].copy_from_slice(code);
-
-                let word_of = |sym: Symbol| -> u64 {
-                    match indices_view.import_of(sym) {
-                        Some(index) => got_at + 8 * u64::try_from(index).unwrap_or(u64::MAX),
-                        None => unreachable!("every outside target a placed record uses was gathered above"),
-                    }
-                };
-                let tls_index_of = |sym: Symbol| -> Option<u32> {
-                    tls_targets_slice
-                        .binary_search_by_key(&sym, |&(s, _)| s)
-                        .ok()
-                        .and_then(|idx| u32::try_from(idx).ok())
-                };
-                let address = |reloc: Reloc| -> Result<u64, ExportError> {
-                    let base = match reloc.target {
-                        OWN_CODE => at_home,
-                        OWN_RELRO => own_relro,
-                        index => {
-                            let t = r.target(to_idx(index));
-                            match t.space {
-                                Space::Tls => return Err(ExportError::TlsAddress { from: symbol, at: reloc.at }),
-                                Space::Outside | Space::WeakOutside => {
-                                    return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
-                                }
-                                Space::Func | Space::Static | Space::Vtable => {
-                                    match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
-                                        Some(to) => to,
-                                        None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    Ok(base.wrapping_add_signed(reloc.addend))
-                };
-
-                for k in 0..r.relocs() {
-                    let reloc = r.reloc(k);
-                    if reloc.kind == RelocKind::Abs64 || in_poll(&r, reloc.at) {
-                        continue;
-                    }
-                    let pc = at_home + u64::from(reloc.at);
-                    let x = local_start_u64 + u64::from(reloc.at);
-                    match reloc.kind {
-                        RelocKind::Branch26
-                        | RelocKind::Page21
-                        | RelocKind::PageOff12 { .. }
-                        | RelocKind::GotPage21
-                        | RelocKind::GotPageOff12
-                            if is_x86_64 =>
-                        {
-                            return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                symbol,
-                                at: u64::from(reloc.at),
-                                want: "x86-64 relocation (Pc32 or GotPc32; arm64 relocations are refused in an x86-64 export)",
-                            })));
-                        }
-                        RelocKind::Branch26 => {
-                            let inst = expect(slice, x, B_OR_BL, symbol, "b or bl")?;
-                            let to = match named(&r, reloc.target) {
-                                None if reloc.target == OWN_RELRO => {
-                                    return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                }
-                                None => address(reloc)?,
-                                Some(t) => match t.space {
-                                    Space::Func => address(reloc)?,
-                                    Space::Outside | Space::WeakOutside => match indices_view.import_of(t.symbol) {
-                                        Some(index) if stub_at_slice[index] != NO_STUB => stub_at_slice[index],
-                                        _ => unreachable!("every outside target a b/bl reaches was given a stub above"),
-                                    },
-                                    Space::Static | Space::Vtable | Space::Tls => {
-                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                    }
-                                },
-                            };
-                            write32(slice, x, branch(inst, pc, to, symbol)?);
-                        }
-                        RelocKind::Page21 => {
-                            let inst = expect(slice, x, ADRP, symbol, "adrp")?;
-                            let to = address(reloc)?;
-                            write32(slice, x, adrp(inst, pc, to, symbol)?);
-                        }
-                        RelocKind::PageOff12 { scale } => {
-                            let inst = read32(slice, x);
-                            let to = address(reloc)?;
-                            write32(slice, x, page_offset(inst, scale, to, u64::from(reloc.at), symbol).map_err(ExportError::Place)?);
-                        }
-                        RelocKind::GotPage21 => {
-                            let inst = expect(slice, x, ADRP, symbol, "adrp")?;
-                            let t = r.target(to_idx(reloc.target));
-                            let triple = call_triple(&r, k);
-                            let to = match t.space {
-                                Space::Outside | Space::WeakOutside => word_of(t.symbol),
-                                Space::Tls => {
-                                    if triple {
-                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                    }
-                                    let Some(index) = tls_index_of(t.symbol) else {
-                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                    };
-                                    tls_indices_at + 8 * u64::from(index)
-                                }
-                                Space::Func if triple => {
-                                    let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
-                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                    };
-                                    if bl(pc + 8, to, symbol).is_ok() {
-                                        write32(slice, x, NOP);
-                                    } else {
-                                        write32(slice, x, adrp(inst, pc, to, symbol)?);
-                                    }
-                                    continue;
-                                }
-                                Space::Static | Space::Vtable if triple => {
-                                    return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                }
-                                Space::Func | Space::Static | Space::Vtable => {
-                                    match indices_view.target_home(home_slice, data_home_slice, tls_desc, t) {
-                                        Some(to) => to,
-                                        None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
-                                    }
-                                }
-                            };
-                            write32(slice, x, adrp(inst, pc, to, symbol)?);
-                        }
-                        RelocKind::GotPageOff12 => {
-                            let inst = expect(slice, x, LDR64, symbol, "ldr")?;
-                            let t = r.target(to_idx(reloc.target));
-                            let call = calls(code, reloc.at);
-                            match t.space {
-                                Space::Outside | Space::WeakOutside => write32(slice, x, ldr_lo12(inst, word_of(t.symbol))),
-                                Space::Tls => {
-                                    if call {
-                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                    }
-                                    let Some(index) = tls_index_of(t.symbol) else {
-                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                    };
-                                    let word = tls_indices_at + 8 * u64::from(index);
-                                    write32(slice, x, ldr_lo12(inst, word));
-                                }
-                                Space::Func | Space::Static | Space::Vtable => {
-                                    let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
-                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                    };
-                                    match (call, t.space) {
-                                        (true, Space::Func) => {
-                                            expect(slice, x + 4, BLR, symbol, "blr")?;
-                                            if let Ok(branch_word) = bl(pc + 4, to, symbol) {
-                                                write32(slice, x, NOP);
-                                                write32(slice, x + 4, branch_word);
-                                            } else {
-                                                // Target is past `bl`'s ±128 MiB reach; `GotPage21`
-                                                // kept `adrp`, so convert `ldr` to `add_lo12` and
-                                                // keep `blr`.
-                                                write32(slice, x, add_lo12(inst, to));
-                                            }
-                                        }
-                                        (true, _) => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
-                                        (false, _) => write32(slice, x, add_lo12(inst, to)),
-                                    }
-                                }
-                            }
-                        }
-                        RelocKind::Pc32 => {
-                            if !is_x86_64 {
-                                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                    symbol,
-                                    at: u64::from(reloc.at),
-                                    want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
-                                })));
-                            }
-                            let disp = match named(&r, reloc.target) {
-                                Some(t) if t.space.is_outside() => {
-                                    if !x64_is_pc32_branch(code, reloc.at) {
-                                        return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at });
-                                    }
-                                    let stub = match indices_view.import_of(t.symbol) {
-                                        Some(index) if stub_at_slice[index] != NO_STUB => stub_at_slice[index],
-                                        _ => unreachable!("every outside target a pc32 branch reaches was given a stub above"),
-                                    };
-                                    x64_disp32(pc, stub, reloc.addend, symbol)?
-                                }
-                                _ => {
-                                    if x64_is_pc32_branch(code, reloc.at)
-                                        && (reloc.target == OWN_RELRO
-                                            || named(&r, reloc.target)
-                                                .is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
-                                    {
-                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                    }
-                                    let to = address(reloc)?;
-                                    x64_disp32(pc, to, 0, symbol)?
-                                }
-                            };
-                            write32(slice, x, disp);
-                        }
-                        RelocKind::GotPc32 => {
-                            if !is_x86_64 {
-                                return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                    symbol,
-                                    at: u64::from(reloc.at),
-                                    want: "arm64 relocation (Pc32 and GotPc32 are x86-64's; an export is for arm64)",
-                                })));
-                            }
-                            let t = r.target(to_idx(reloc.target));
-                            let x_idx = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 text offset", len: x })?;
-                            match t.space {
-                                Space::Outside | Space::WeakOutside => {
-                                    let disp = x64_disp32(pc, word_of(t.symbol), reloc.addend, symbol)?;
-                                    write32(slice, x, disp);
-                                }
-                                Space::Tls => {
-                                    if x64_is_got_branch(code, reloc.at) {
-                                        return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                    }
-                                    let Some(index) = tls_index_of(t.symbol) else {
-                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                    };
-                                    let word = tls_indices_at + 8 * u64::from(index);
-                                    let disp = x64_disp32(pc, word, reloc.addend, symbol)?;
-                                    write32(slice, x, disp);
-                                }
-                                Space::Func | Space::Static | Space::Vtable => {
-                                    let Some(to) = indices_view.target_home(home_slice, data_home_slice, tls_desc, t) else {
-                                        return Err(ExportError::OutOfReach { from: symbol, target: t });
-                                    };
-                                    // Relax x86-64 `GOTPCRELX` to direct PC-relative instructions in place:
-                                    // - `call [rip+disp32]` (`FF 15`) -> `nop; call rel32` (`90 E8`)
-                                    // - `jmp  [rip+disp32]` (`FF 25`) -> `nop; jmp  rel32` (`90 E9`)
-                                    // - `mov  r64, [rip+disp32]` (`48/4C 8B modrm`) -> `lea r64, [rip+disp32]` (`48/4C 8D modrm`)
-                                    if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x15][..]) {
-                                        if t.space != Space::Func {
-                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                        }
-                                        slice[x_idx - 2] = 0x90;
-                                        slice[x_idx - 1] = 0xE8;
-                                        let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
-                                        write32(slice, x, disp);
-                                    } else if x_idx >= 2 && slice.get(x_idx - 2..x_idx) == Some(&[0xFF, 0x25][..]) {
-                                        if t.space != Space::Func {
-                                            return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
-                                        }
-                                        slice[x_idx - 2] = 0x90;
-                                        slice[x_idx - 1] = 0xE9;
-                                        let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
-                                        write32(slice, x, disp);
-                                    } else if x_idx >= 3
-                                        && slice.get(x_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
-                                        && slice.get(x_idx - 2) == Some(&0x8B)
-                                        && slice.get(x_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
-                                    {
-                                        slice[x_idx - 2] = 0x8D;
-                                        let disp = x64_disp32(pc, to, reloc.addend, symbol)?;
-                                        write32(slice, x, disp);
-                                    } else {
-                                        return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
-                                            symbol,
-                                            at: u64::from(reloc.at),
-                                            want: "x86-64 GOTPCRELX call/jmp/mov [rip + disp32]",
-                                        })));
-                                    }
-                                }
-                            }
-                        }
-                        RelocKind::Abs64 => unreachable!("Abs64 was skipped above"),
-                    }
-                }
-                for p in 0..r.polls() {
-                    let px = local_start_u64 + u64::from(r.poll(p).at);
-                    expect(slice, px, ADRP_X16_FORM, symbol, "adrp x16 (a poll's first instruction)")?;
-                    expect(slice, px + 4, LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16] (a poll's second instruction)")?;
-                    write32(slice, px, NOP);
-                    write32(slice, px + 4, NOP);
-                }
-            }
-            Ok(())
-        });
-    }
-    for res in part_results {
-        if let Some(err_or_ok) = res {
-            err_or_ok?;
-        }
-    }
-
-    // Write direct-branch PLT stubs in the tail of `text`.
-    for k in 0..imports.len() {
-        let at = stub_at[k];
-        if at == NO_STUB {
-            continue;
-        }
-        let word = regions.got_at + 8 * u64::try_from(k).unwrap_or(u64::MAX);
-        let x = at - plan.text_at;
-        let stub = imports[k].symbol;
-        if is_x86_64 {
-            let x_usize = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 stub offset", len: x })?;
-            let stub_bytes: [u8; 16] = [0xFF, 0x25, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
-            if let Some(dst) = text.get_mut(x_usize..x_usize + 16) {
-                dst.copy_from_slice(&stub_bytes);
-            }
-            let disp = x64_disp32(at + 6, word, 0, stub)?;
-            write32(&mut text, x + 2, disp);
-        } else {
-            write32(&mut text, x, adrp(STUB_ADRP_X16, at, word, stub)?);
-            write32(&mut text, x + 4, ldr_lo12(STUB_LDR_X16, word));
-            write32(&mut text, x + 8, BR_X16);
-            write32(&mut text, x + 12, NOP);
-        }
-    }
     times.reloc_ns = runner.now_ns().saturating_sub(t_reloc);
 
     // Every word the loader fixes: the GOT's, `Abs64` relro relocs, `words()`, and data's.
@@ -3020,73 +4451,133 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
         let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: k_u64 })?;
         fixups.push(Fixup { at: regions.got_at + 8 * k_u64, to: FixTo::Bind { import: k_u32 } });
     }
-    for &(i, _) in unique_placed.iter() {
-        let m = &members[to_idx(i)];
-        let (r, symbol) = (m.record, m.symbol);
-        let at_home = home[to_idx(i)];
-        let own_relro = regions.relro_at[to_idx(i)];
-        for k in 0..r.relocs() {
-            let reloc = r.reloc(k);
-            if reloc.kind != RelocKind::Abs64 {
+    {
+        let indices_view = indices.view();
+        let home_slice = home.as_slice();
+        for &(i, _) in unique_placed.as_slice() {
+            let m_idx = to_idx(i);
+            let Some(m) = members.get(m_idx) else {
                 continue;
-            }
-            let at = own_relro + u64::from(reloc.at);
-            match named(&r, reloc.target) {
-                Some(t) if t.space == Space::Tls => {
-                    let Some(index) = regions.tls_index_of(t.symbol) else {
-                        return Err(ExportError::OutOfReach { from: symbol, target: t });
-                    };
-                    let value = u64::from(index).wrapping_add_signed(reloc.addend);
-                    regions.write_const_word(symbol, at, value)?;
+            };
+            let (r, symbol) = (m.record, m.symbol);
+            let at_home = home_slice.get(m_idx).copied().unwrap_or(0);
+            let own_relro = regions.relro_at.get(m_idx).copied().unwrap_or(0);
+            for k in 0..r.relocs() {
+                let reloc = r.reloc(k);
+                if reloc.kind != RelocKind::Abs64 {
+                    continue;
                 }
-                Some(t) if t.space.is_outside() => {
-                    if reloc.addend != 0 {
-                        return Err(ExportError::OutsideAddend { from: symbol, target: t });
+                let at = own_relro + u64::from(reloc.at);
+                match named(&r, reloc.target) {
+                    Some(t) if t.space == Space::Tls => {
+                        let Some(index) = regions.tls_index_of(t.symbol) else {
+                            return Err(ExportError::OutOfReach { from: symbol, target: t });
+                        };
+                        let value = u64::from(index).wrapping_add_signed(reloc.addend);
+                        regions.write_const_word(symbol, at, value)?;
                     }
-                    let import = match indices_view.import_of(t.symbol) {
-                        Some(idx) => u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "bind import index", len: u64::MAX })?,
-                        None => unreachable!("every outside target a placed record uses was gathered above"),
-                    };
-                    fixups.push(Fixup { at, to: FixTo::Bind { import } });
-                }
-                _ => {
-                    let base = match reloc.target {
-                        OWN_CODE => at_home,
-                        OWN_RELRO => own_relro,
-                        index => {
-                            let t = r.target(to_idx(index));
-                            match indices_view.target_home(&home, &regions.data_home, regions.tls_desc, t) {
-                                Some(to) => to,
-                                None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
-                            }
+                    Some(t) if t.space.is_outside() => {
+                        if reloc.addend != 0 {
+                            return Err(ExportError::OutsideAddend { from: symbol, target: t });
                         }
-                    };
-                    let target = i128::from(base) + i128::from(reloc.addend);
-                    let to = rebase_target_i128(symbol, at, target, regions.end)?;
-                    fixups.push(Fixup { at, to });
+                        let import = match indices_view.import_of(t.symbol) {
+                            Some(idx) => u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "bind import index", len: u64::MAX })?,
+                            None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                        };
+                        fixups.push(Fixup { at, to: FixTo::Bind { import } });
+                    }
+                    _ => {
+                        let base = match reloc.target {
+                            OWN_CODE => at_home,
+                            OWN_RELRO => own_relro,
+                            index => {
+                                let t = r.target(to_idx(index));
+                                match indices_view.target_home(home_slice, &regions.data_home, regions.tls_desc, t) {
+                                    Some(to) => to,
+                                    None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
+                                }
+                            }
+                        };
+                        let target = i128::from(base) + i128::from(reloc.addend);
+                        let to = rebase_target_i128(symbol, at, target, regions.end)?;
+                        fixups.push(Fixup { at, to });
+                    }
                 }
             }
         }
     }
-    let laid = regions.finish_with_indices(
+    let (mut laid, relro_at, data_home, tls_targets, tls_indices_at, tls_desc, got_at) = regions.finish_with_indices(
         members,
         &indices,
         &order,
         &rep,
-        &home,
+        home.as_slice(),
         data,
         &by_target,
         entry_member,
         plan,
         tail,
-        text,
+        Vec::new_in(alloc),
+        text_cursor,
         imports,
         fixups,
         placed,
         alloc,
+        balloc,
     )?;
+    laid.veneers = veneer_count;
     times.fixups_ns = runner.now_ns().saturating_sub(t_fixups);
-    Ok(laid)
+    let text_plan = TextEmitPlan {
+        unique_placed: LinearGuard::dismiss(unique_placed),
+        home: LinearGuard::dismiss(home),
+        relro_at,
+        data_home,
+        tls_targets,
+        tls_indices_at,
+        tls_desc,
+        got_at,
+        text_at: plan.text_at,
+        fns_text_len,
+        total_text_len,
+        is_x86_64,
+        stub_at: LinearGuard::dismiss(stub_at),
+        veneers: LinearGuard::dismiss(veneers),
+        indices: LinearGuard::dismiss(indices),
+    };
+    Ok((laid, text_plan))
+}
+
+/// Parallel [`lay_out_with_tls`]: unified `bzcode10` (`RecordView`) layout engine supporting
+/// AArch64 and System V AMD64, materializing `Laid::text` via [`lay_out_plan_par`] +
+/// [`TextEmitPlan::emit_into_par`] (100% bit-for-bit identical regardless of worker count, Rule 25).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
+    members: &[Member<'r>],
+    data: &[Data<'r>],
+    entry: Symbol,
+    profile: Option<Profile<'_>>,
+    plan: Plan,
+    tail: u64,
+    tls_plan: Option<TlsPlan>,
+    init_plan: InitPlan<'_, 'r>,
+    is_x86_64: bool,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<Laid<'a, 'r>, ExportError> {
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let (mut laid, text_plan) = lay_out_plan_par(
+            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, alloc, &balloc, runner, times,
+        )?;
+        let text_plan = LinearGuard::new(text_plan, |p| p.free(&balloc));
+        let t_emit = runner.now_ns();
+        let mut text = alloc_zeroed(text_plan.total_text_len(), alloc);
+        text_plan.emit_into_par(members, laid.imports.as_slice(), text.as_mut_slice(), alloc, runner)?;
+        laid.text = text;
+        times.reloc_ns = times.reloc_ns.saturating_add(runner.now_ns().saturating_sub(t_emit));
+        Ok(laid)
+    })
 }
 
 const DELTA_NON_TEXT_DOMAIN: &str = "blaze-export delta non-text 1";
@@ -3569,15 +5060,17 @@ impl<'a> SlotTable<'a> {
         })
     }
 
-    /// Captures a complete Mach-O delta [`SlotTable`] from a full export, including per-slot raw
-    /// record and unwind digests, GOT imports, placed data homes, TLS index table, and `LC_UUID`.
-    pub(crate) fn from_laid_with_context(
+    /// Captures a complete Mach-O delta [`SlotTable`] from a full export, reading relocated code
+    /// bytes from `text_bytes` (which may be `&out[text_at..text_end]` in direct-write mode or
+    /// `laid.text.as_slice()`).
+    pub(crate) fn from_laid_with_context_and_text(
         laid: &Laid<'_, '_>,
+        text_bytes: &[u8],
         members: &[Member<'_>],
         ctx: &SlotExportContext<'_>,
         alloc: Alloc<'a>,
     ) -> Result<SlotTable<'a>, ExportError> {
-        let text_len = u64::try_from(laid.text.len())
+        let text_len = u64::try_from(text_bytes.len())
             .map_err(|_| ExportError::TooLarge { what: "SlotTable __text length", len: u64::MAX })?;
         let text_end = laid.text_at.saturating_add(text_len);
 
@@ -3615,8 +5108,7 @@ impl<'a> SlotTable<'a> {
             let end_usize = rel
                 .checked_add(len_usize)
                 .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
-            let code_slice = laid
-                .text
+            let code_slice = text_bytes
                 .get(rel..end_usize)
                 .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
 

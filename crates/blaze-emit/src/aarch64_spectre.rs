@@ -13,6 +13,14 @@
 //!   - Everything in `Slh`, plus [`MSR_SSBS_0`] (`0xD503_403F`, `msr ssbs, #0`) on tenant entry
 //!     and [`MSR_SSBS_1`] (`0xD503_413F`, `msr ssbs, #1`) on tenant exit (Spectre v4 hardware
 //!     Speculative Store Bypass mitigation).
+//!
+//! Also provides SOTA low-overhead tenant memory isolation & Spectre-PHT mitigation encoders
+//! ([`SpectreMitigationMode`]):
+//! - [`SpectreMitigationMode::CselSlh`]: 4-word `cmp; b.hs; csel; csdb` SLH bounds clamping.
+//! - [`SpectreMitigationMode::AndMaskPht`]: Monocle (ASIA CCS '25) 1-word data-flow
+//!   `and rm, rn, x25` masking immediately before `[x26, rm]` (power-of-2 slices).
+//! - [`SpectreMitigationMode::Uxtw4GiB`]: LFI / LFI-XL (ASPLOS '24) zero-instruction
+//!   `ldr/str [x26, wN, uxtw]` (`S = 0`) 4 GiB hardware-guarded register-offset addressing.
 
 use core::alloc::Allocator;
 
@@ -58,6 +66,214 @@ pub const MSR_SSBS_0: u32 = 0xD503_403F;
 /// Encoding: `1101_0101_0000_0011_0100_0001_0011_1111` = `0xD503_413F`.
 pub const MSR_SSBS_1: u32 = 0xD503_413F;
 
+/// Pinned 2^k-aligned / 4 GiB-guarded tenant slice base pointer (`x26`).
+pub const SFI_SLICE_BASE_REG: u8 = 26;
+
+/// Pinned power-of-two tenant slice mask `(1 << k) - 1` (`x25`) for Monocle `AndMaskPht`.
+pub const SFI_SLICE_MASK_REG: u8 = 25;
+
+/// Pinned tenant slice byte length (`x24`) for `CselSlh`.
+pub const SFI_SLICE_LEN_REG: u8 = 24;
+
+/// ARM64 condition code `HS` / `CS` (unsigned `>=`, `0b0010`).
+pub const COND_HS: u8 = 0b0010;
+
+/// ARM64 condition code `LO` / `CC` (unsigned `<`, `0b0011`).
+pub const COND_LO: u8 = 0b0011;
+
+/// AArch64 tenant memory isolation & Spectre-PHT mitigation mode.
+///
+/// Selects the address-containment sequence emitted around dynamic tenant slice loads/stores:
+/// - [`SpectreMitigationMode::CselSlh`]: 4-word `cmp; b.hs; csel; csdb` branchless SLH clamp.
+/// - [`SpectreMitigationMode::AndMaskPht`]: Monocle (ASIA CCS '25) 1-word data-flow
+///   `and rm, rn, x25` address mask before `[x26, rm]` (power-of-2 slices).
+/// - [`SpectreMitigationMode::Uxtw4GiB`]: LFI / LFI-XL (ASPLOS '24) zero-instruction
+///   `ldr/str [x26, wN, uxtw]` (`option = 0b010`, `S = 0`) over a 4 GiB guarded slice.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SpectreMitigationMode {
+    /// 4-word `cmp; b.hs; csel; csdb` Speculative Load Hardening (arbitrary slice lengths).
+    CselSlh = 0,
+    /// Monocle (ASIA CCS '25) data-flow `and rm, rn, x25` masking before `[x26, rm]`.
+    AndMaskPht = 1,
+    /// LFI (ASPLOS '24) zero-instruction `ldr/str [x26, wN, uxtw]` 4 GiB guard isolation.
+    Uxtw4GiB = 2,
+}
+
+impl SpectreMitigationMode {
+    /// Number of extra guard instructions emitted before each tenant load/store.
+    #[inline]
+    pub const fn mask_instruction_count(self) -> usize {
+        match self {
+            Self::CselSlh => 4,
+            Self::AndMaskPht => 1,
+            Self::Uxtw4GiB => 0,
+        }
+    }
+
+    /// Whether this mode requires the tenant slice size to be a power of two (`x25 = 2^k - 1`).
+    #[inline]
+    pub const fn requires_power_of_two_slice(self) -> bool {
+        matches!(self, Self::AndMaskPht)
+    }
+
+    /// Whether this mode requires a 4 GiB virtual address reservation starting at `x26`.
+    #[inline]
+    pub const fn requires_4gib_guard_region(self) -> bool {
+        matches!(self, Self::Uxtw4GiB)
+    }
+}
+
+/// Memory access width for zero-instruction `Uxtw4GiB` register-offset loads and stores.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum UxtwAccessWidth {
+    /// 8-bit (`ldrb` / `strb`, `size = 0b00`).
+    B8 = 0,
+    /// 16-bit (`ldrh` / `strh`, `size = 0b01`).
+    B16 = 1,
+    /// 32-bit (`ldr Wt` / `str Wt`, `size = 0b10`).
+    B32 = 2,
+    /// 64-bit (`ldr Xt` / `str Xt`, `size = 0b11`).
+    B64 = 3,
+}
+
+impl UxtwAccessWidth {
+    #[inline]
+    const fn size_bits(self) -> u32 {
+        match self {
+            Self::B8 => 0,
+            Self::B16 => 1,
+            Self::B32 => 2,
+            Self::B64 => 3,
+        }
+    }
+}
+
+#[inline]
+const fn u32_of(v: u8) -> u32 {
+    u32::from_le_bytes([v, 0, 0, 0])
+}
+
+/// Encodes an unscaled LFI `Uxtw4GiB` register-offset load `ldr{b,h,,} Rt, [x26, Wm, uxtw]`
+/// (`Rn = x26`, `option = 0b010` (`UXTW`), `S = 0`).
+///
+/// Hardware zero-extension of `Wm` guarantees `x26 + zero_extend_32(Wm) ∈ [x26, x26 + 4 GiB)`
+/// with zero preceding mask instructions.
+#[inline]
+pub const fn encode_ldr_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) -> u32 {
+    0x3860_4800
+        | (width.size_bits() << 30)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
+}
+
+/// Encodes an unscaled LFI `Uxtw4GiB` register-offset store `str{b,h,,} Rt, [x26, Wm, uxtw]`
+/// (`Rn = x26`, `option = 0b010` (`UXTW`), `S = 0`).
+#[inline]
+pub const fn encode_str_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) -> u32 {
+    0x3820_4800
+        | (width.size_bits() << 30)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
+}
+
+/// Encodes a 64-bit LFI `Uxtw4GiB` load `ldr Xt, [x26, Wm, uxtw]` (`option = 0b010`, `S = 0`).
+#[inline]
+pub const fn encode_ldr_uxtw_base(rt: u8, rm: u8) -> u32 {
+    encode_ldr_uxtw_base_sized(UxtwAccessWidth::B64, rt, rm)
+}
+
+/// Encodes a 64-bit LFI `Uxtw4GiB` store `str Xt, [x26, Wm, uxtw]` (`option = 0b010`, `S = 0`).
+#[inline]
+pub const fn encode_str_uxtw_base(rt: u8, rm: u8) -> u32 {
+    encode_str_uxtw_base_sized(UxtwAccessWidth::B64, rt, rm)
+}
+
+/// Encodes a non-negative 64-bit unscaled-immediate load `ldur Xt, [x26, #imm8]` (`0 <= imm8 <= 255`).
+///
+/// Accepting `u8` makes negative offsets below `x26` unrepresentable at compile time.
+#[inline]
+pub const fn encode_ldur_base(rt: u8, imm8: u8) -> u32 {
+    0xF840_0000
+        | (u32_of(imm8) << 12)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
+}
+
+/// Encodes a non-negative 64-bit unscaled-immediate store `stur Xt, [x26, #imm8]` (`0 <= imm8 <= 255`).
+#[inline]
+pub const fn encode_stur_base(rt: u8, imm8: u8) -> u32 {
+    0xF800_0000
+        | (u32_of(imm8) << 12)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
+}
+
+/// Encodes Monocle `AndMaskPht` data-flow index mask `and Xd, Xn, x25` (64-bit, `LSL #0`).
+#[inline]
+pub const fn encode_and_mask_x(rd: u8, rn: u8) -> u32 {
+    0x8A00_0000
+        | (u32_of(SFI_SLICE_MASK_REG) << 16)
+        | ((u32_of(rn) & 0x1f) << 5)
+        | (u32_of(rd) & 0x1f)
+}
+
+/// Encodes a 64-bit tenant slice register-offset load `ldr Xt, [x26, Xm]` (`option = 0b011` LSL, `S = 0`).
+#[inline]
+pub const fn encode_ldr_reg64_base(rt: u8, rm: u8) -> u32 {
+    0xF860_6800
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
+}
+
+/// Encodes a 64-bit tenant slice register-offset store `str Xt, [x26, Xm]` (`option = 0b011` LSL, `S = 0`).
+#[inline]
+pub const fn encode_str_reg64_base(rt: u8, rm: u8) -> u32 {
+    0xF820_6800
+        | ((u32_of(rm) & 0x1f) << 16)
+        | (u32_of(SFI_SLICE_BASE_REG) << 5)
+        | (u32_of(rt) & 0x1f)
+}
+
+/// Encodes a Monocle (ASIA CCS '25) 2-word Spectre-PHT masked load:
+/// `and X<masked_reg>, X<idx_reg>, x25; ldr X<rt>, [x26, X<masked_reg>]`.
+#[inline]
+pub const fn encode_and_mask_pht_load(rt: u8, masked_reg: u8, idx_reg: u8) -> [u32; 2] {
+    [
+        encode_and_mask_x(masked_reg, idx_reg),
+        encode_ldr_reg64_base(rt, masked_reg),
+    ]
+}
+
+/// Encodes a Monocle (ASIA CCS '25) 2-word Spectre-PHT masked store:
+/// `and X<masked_reg>, X<idx_reg>, x25; str X<rt>, [x26, X<masked_reg>]`.
+#[inline]
+pub const fn encode_and_mask_pht_store(rt: u8, masked_reg: u8, idx_reg: u8) -> [u32; 2] {
+    [
+        encode_and_mask_x(masked_reg, idx_reg),
+        encode_str_reg64_base(rt, masked_reg),
+    ]
+}
+
+/// Encodes 64-bit `cmp Xn, x24` (`subs xzr, Xn, x24`) for `CselSlh` slice length check.
+#[inline]
+pub const fn encode_cmp_slice_len(rn: u8) -> u32 {
+    0xEB00_0000
+        | (u32_of(SFI_SLICE_LEN_REG) << 16)
+        | ((u32_of(rn) & 0x1f) << 5)
+        | 31
+}
+
+/// Encodes conditional branch `b.<cond> #imm19` (PC-relative word delta in `-262144..=262143`).
+#[inline]
+pub const fn encode_b_cond(cond: u8, imm19: i32) -> u32 {
+    0x5400_0000 | ((imm19.cast_unsigned() & 0x7_FFFF) << 5) | (u32_of(cond) & 0x0f)
+}
+
 /// Encodes a 64-bit ARM64 `CSEL Xd, Xn, Xm, cond` instruction (`sf=1`, ARM ARM C6.2.68).
 ///
 /// `rd`, `rn`, `rm` are general-purpose register indices `0..=31` (`31 == xzr`), and `cond` is a
@@ -65,10 +281,10 @@ pub const MSR_SSBS_1: u32 = 0xD503_413F;
 #[inline]
 pub const fn encode_csel_x(rd: u8, rn: u8, rm: u8, cond: u8) -> u32 {
     0x9A80_0000
-        | (((rm as u32) & 0x1f) << 16)
-        | (((cond as u32) & 0x0f) << 12)
-        | (((rn as u32) & 0x1f) << 5)
-        | ((rd as u32) & 0x1f)
+        | ((u32_of(rm) & 0x1f) << 16)
+        | ((u32_of(cond) & 0x0f) << 12)
+        | ((u32_of(rn) & 0x1f) << 5)
+        | (u32_of(rd) & 0x1f)
 }
 
 /// Appends one 32-bit ARM64 instruction word in little-endian order into `code`.
@@ -166,6 +382,98 @@ pub fn emit_csdb_if_enabled<A: Allocator>(code: &mut Vec<u8, A>, policy: Spectre
     }
 }
 
+/// Emits a zero-instruction `Uxtw4GiB` 64-bit load `ldr Xt, [x26, Wm, uxtw]` (4 bytes).
+pub fn emit_uxtw_load<A: Allocator>(code: &mut Vec<u8, A>, rt: u8, rm: u8) -> usize {
+    push_word(code, encode_ldr_uxtw_base(rt, rm));
+    4
+}
+
+/// Emits a zero-instruction `Uxtw4GiB` 64-bit store `str Xt, [x26, Wm, uxtw]` (4 bytes).
+pub fn emit_uxtw_store<A: Allocator>(code: &mut Vec<u8, A>, rt: u8, rm: u8) -> usize {
+    push_word(code, encode_str_uxtw_base(rt, rm));
+    4
+}
+
+/// Emits a Monocle `AndMaskPht` 64-bit masked load (`and; ldr`, 8 bytes).
+pub fn emit_and_mask_pht_load<A: Allocator>(
+    code: &mut Vec<u8, A>,
+    rt: u8,
+    masked_reg: u8,
+    idx_reg: u8,
+) -> usize {
+    let [and_w, ldr_w] = encode_and_mask_pht_load(rt, masked_reg, idx_reg);
+    push_word(code, and_w);
+    push_word(code, ldr_w);
+    8
+}
+
+/// Emits a Monocle `AndMaskPht` 64-bit masked store (`and; str`, 8 bytes).
+pub fn emit_and_mask_pht_store<A: Allocator>(
+    code: &mut Vec<u8, A>,
+    rt: u8,
+    masked_reg: u8,
+    idx_reg: u8,
+) -> usize {
+    let [and_w, str_w] = encode_and_mask_pht_store(rt, masked_reg, idx_reg);
+    push_word(code, and_w);
+    push_word(code, str_w);
+    8
+}
+
+/// Emits a hardened 64-bit tenant slice load under `mode`.
+///
+/// - [`SpectreMitigationMode::Uxtw4GiB`]: 4 bytes (`ldr Xt, [x26, W<idx_reg>, uxtw]`).
+/// - [`SpectreMitigationMode::AndMaskPht`]: 8 bytes (`and X<masked_reg>, X<idx_reg>, x25; ldr`).
+/// - [`SpectreMitigationMode::CselSlh`]: 20 bytes (`cmp X<masked_reg>, x24; b.hs #oob; csel; csdb; ldr`).
+pub fn emit_tenant_load<A: Allocator>(
+    code: &mut Vec<u8, A>,
+    mode: SpectreMitigationMode,
+    rt: u8,
+    masked_reg: u8,
+    idx_reg: u8,
+    oob_trap_rel_words: i32,
+) -> usize {
+    match mode {
+        SpectreMitigationMode::Uxtw4GiB => emit_uxtw_load(code, rt, idx_reg),
+        SpectreMitigationMode::AndMaskPht => emit_and_mask_pht_load(code, rt, masked_reg, idx_reg),
+        SpectreMitigationMode::CselSlh => {
+            push_word(code, encode_cmp_slice_len(masked_reg));
+            push_word(code, encode_b_cond(COND_HS, oob_trap_rel_words));
+            push_word(code, encode_csel_x(masked_reg, masked_reg, 31, COND_LO));
+            push_word(code, CSDB);
+            push_word(code, encode_ldr_reg64_base(rt, masked_reg));
+            20
+        }
+    }
+}
+
+/// Emits a hardened 64-bit tenant slice store under `mode`.
+///
+/// - [`SpectreMitigationMode::Uxtw4GiB`]: 4 bytes (`str Xt, [x26, W<idx_reg>, uxtw]`).
+/// - [`SpectreMitigationMode::AndMaskPht`]: 8 bytes (`and X<masked_reg>, X<idx_reg>, x25; str`).
+/// - [`SpectreMitigationMode::CselSlh`]: 20 bytes (`cmp X<masked_reg>, x24; b.hs #oob; csel; csdb; str`).
+pub fn emit_tenant_store<A: Allocator>(
+    code: &mut Vec<u8, A>,
+    mode: SpectreMitigationMode,
+    rt: u8,
+    masked_reg: u8,
+    idx_reg: u8,
+    oob_trap_rel_words: i32,
+) -> usize {
+    match mode {
+        SpectreMitigationMode::Uxtw4GiB => emit_uxtw_store(code, rt, idx_reg),
+        SpectreMitigationMode::AndMaskPht => emit_and_mask_pht_store(code, rt, masked_reg, idx_reg),
+        SpectreMitigationMode::CselSlh => {
+            push_word(code, encode_cmp_slice_len(masked_reg));
+            push_word(code, encode_b_cond(COND_HS, oob_trap_rel_words));
+            push_word(code, encode_csel_x(masked_reg, masked_reg, 31, COND_LO));
+            push_word(code, CSDB);
+            push_word(code, encode_str_reg64_base(rt, masked_reg));
+            20
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
@@ -237,5 +545,119 @@ mod tests {
             decode_words(&strict_buf).as_slice(),
             &[BTI_C, MSR_SSBS_0, SB, encode_csel_x(2, 3, 31, 3), CSDB, MSR_SSBS_1, SB]
         );
+    }
+
+    #[test]
+    fn uxtw_4gib_and_monocle_and_mask_pht_cross_check_against_sfi_verifier() {
+        use blaze_sfi_verify::{
+            SfiVerifyError, SfiVerifyPolicy,
+            constants_gen::{AARCH64_RET, SLICE_BASE_REG, SLICE_LEN_REG, SLICE_MASK_REG},
+            verify_aarch64_blob,
+        };
+
+        // 0. Pinned ABI registers match Lean-4 generated constants bit-for-bit.
+        assert_eq!(SFI_SLICE_BASE_REG, SLICE_BASE_REG);
+        assert_eq!(SFI_SLICE_MASK_REG, SLICE_MASK_REG);
+        assert_eq!(SFI_SLICE_LEN_REG, SLICE_LEN_REG);
+        assert_eq!(SpectreMitigationMode::CselSlh.mask_instruction_count(), 4);
+        assert_eq!(SpectreMitigationMode::AndMaskPht.mask_instruction_count(), 1);
+        assert_eq!(SpectreMitigationMode::Uxtw4GiB.mask_instruction_count(), 0);
+        assert!(SpectreMitigationMode::AndMaskPht.requires_power_of_two_slice());
+        assert!(SpectreMitigationMode::Uxtw4GiB.requires_4gib_guard_region());
+
+        // 1. LFI `Uxtw4GiB`: 0 extra mask instructions; all widths + `ldur`/`stur` pass verifier.
+        let mut uxtw_buf = Vec::new_in(TestHeap);
+        assert_eq!(
+            emit_tenant_load(&mut uxtw_buf, SpectreMitigationMode::Uxtw4GiB, 1, 0, 0, 0),
+            4
+        );
+        assert_eq!(
+            emit_tenant_store(&mut uxtw_buf, SpectreMitigationMode::Uxtw4GiB, 1, 2, 2, 0),
+            4
+        );
+        push_word(&mut uxtw_buf, encode_ldr_uxtw_base_sized(UxtwAccessWidth::B8, 3, 0));
+        push_word(&mut uxtw_buf, encode_str_uxtw_base_sized(UxtwAccessWidth::B8, 3, 0));
+        push_word(&mut uxtw_buf, encode_ldr_uxtw_base_sized(UxtwAccessWidth::B16, 4, 0));
+        push_word(&mut uxtw_buf, encode_str_uxtw_base_sized(UxtwAccessWidth::B16, 4, 0));
+        push_word(&mut uxtw_buf, encode_ldr_uxtw_base_sized(UxtwAccessWidth::B32, 5, 0));
+        push_word(&mut uxtw_buf, encode_str_uxtw_base_sized(UxtwAccessWidth::B32, 5, 0));
+        push_word(&mut uxtw_buf, encode_ldur_base(6, 16));
+        push_word(&mut uxtw_buf, encode_stur_base(6, 24));
+        push_word(&mut uxtw_buf, AARCH64_RET);
+        let uxtw_words = decode_words(&uxtw_buf);
+        assert_eq!(uxtw_words[0], encode_ldr_uxtw_base(1, 0));
+        assert_eq!(uxtw_words[0], 0xF860_4B41);
+        assert_eq!(uxtw_words[1], encode_str_uxtw_base(1, 2));
+        assert_eq!(uxtw_words[1], 0xF822_4B41);
+        let uxtw_proof = match verify_aarch64_blob(uxtw_words.as_slice(), SfiVerifyPolicy::Uxtw4GiB)
+        {
+            Ok(p) => p,
+            Err(e) => panic!("emitted Uxtw4GiB sequence rejected by verifier: {}", e.reason()),
+        };
+        assert_eq!(uxtw_proof.tenant_mem_count(), 10);
+
+        // Negative control: setting `S = 1` (bit 12) on emitted `uxtw` load MUST be rejected.
+        let mut scaled_uxtw = [encode_ldr_uxtw_base(1, 0) | (1 << 12), AARCH64_RET];
+        assert!(matches!(
+            verify_aarch64_blob(&scaled_uxtw, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension { index: 0, scaled: true, .. })
+        ));
+        // Negative control: flipping `option` from `UXTW` (`0b010`) to `SXTW` (`0b110`, bit 15) MUST be rejected.
+        scaled_uxtw[0] = encode_ldr_uxtw_base(1, 0) | (1 << 15);
+        assert!(matches!(
+            verify_aarch64_blob(&scaled_uxtw, SfiVerifyPolicy::Uxtw4GiB),
+            Err(SfiVerifyError::InvalidUxtwExtension { index: 0, option: 0b110, scaled: false, .. })
+        ));
+
+        // 2. Monocle `AndMaskPht`: 1-word data-flow `and` before `[x26, rm]` passes verifier without SLH.
+        let mut monocle_buf = Vec::new_in(TestHeap);
+        assert_eq!(
+            emit_tenant_load(&mut monocle_buf, SpectreMitigationMode::AndMaskPht, 1, 0, 0, 0),
+            8
+        );
+        assert_eq!(
+            emit_tenant_store(&mut monocle_buf, SpectreMitigationMode::AndMaskPht, 1, 2, 3, 0),
+            8
+        );
+        push_word(&mut monocle_buf, AARCH64_RET);
+        let monocle_words = decode_words(&monocle_buf);
+        assert_eq!(&monocle_words[0..2], encode_and_mask_pht_load(1, 0, 0).as_slice());
+        assert_eq!(&monocle_words[2..4], encode_and_mask_pht_store(1, 2, 3).as_slice());
+        assert!(
+            monocle_words.iter().all(|&w| w != CSDB),
+            "Monocle AndMaskPht must not require CSDB"
+        );
+        let monocle_proof =
+            match verify_aarch64_blob(monocle_words.as_slice(), SfiVerifyPolicy::AndMaskPht) {
+                Ok(p) => p,
+                Err(e) => {
+                    panic!("emitted AndMaskPht sequence rejected by verifier: {}", e.reason())
+                }
+            };
+        assert_eq!(monocle_proof.tenant_mem_count(), 2);
+
+        // Negative control: dropping the `and` mask leaves unmasked `ldr [x26, x0]` -> rejected!
+        let unmasked = [encode_ldr_reg64_base(1, 0), AARCH64_RET];
+        assert!(matches!(
+            verify_aarch64_blob(&unmasked, SfiVerifyPolicy::AndMaskPht),
+            Err(SfiVerifyError::UnprotectedTenantMemory { index: 0, offset_reg: 0, .. })
+        ));
+
+        // 3. `CselSlh`: 4-word `cmp; b.hs; csel; csdb` + `ldr` passes `SfiVerifyPolicy::Slh`.
+        let mut slh_buf = Vec::new_in(TestHeap);
+        push_word(&mut slh_buf, BTI_C); // 0: bti c
+        // 1..=5: cmp x0, x24; b.hs +5 (-> 7: brk); csel x0, x0, xzr, lo; csdb; ldr x1, [x26, x0]
+        assert_eq!(
+            emit_tenant_load(&mut slh_buf, SpectreMitigationMode::CselSlh, 1, 0, 0, 5),
+            20
+        );
+        push_word(&mut slh_buf, AARCH64_RET); // 6: ret x30
+        push_word(&mut slh_buf, 0xD420_0000 | (0xFE12u32 << 5)); // 7: brk #0xfe12
+        let slh_words = decode_words(&slh_buf);
+        let slh_proof = match verify_aarch64_blob(slh_words.as_slice(), SfiVerifyPolicy::Slh) {
+            Ok(p) => p,
+            Err(e) => panic!("emitted CselSlh sequence rejected by verifier: {}", e.reason()),
+        };
+        assert_eq!(slh_proof.tenant_mem_count(), 1);
     }
 }

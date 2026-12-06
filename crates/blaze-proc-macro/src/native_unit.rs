@@ -31,7 +31,7 @@ use bstd::{
 use crate::{
     native_facts,
     native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, listed_under, remove, run_script, walk_tree},
-    record::native_world,
+    record::subdir_for_abs,
     script::ScriptRun,
     script_sandbox::{
         NOT_A_FILE, Read, Tree, TreeRead, answer_now,
@@ -157,6 +157,9 @@ pub struct NativeSetting<'s> {
     /// The canonical path of the content-addressed fact shim placed by this command
     /// ([`crate::native_facts::place_shim`]); `None` falls back to `placed_shim(work)`.
     pub shim: Option<&'s str>,
+    /// Reusable filesystem-root capability opened once per command (`record::open_fs_root`),
+    /// shared across all native build scripts so no nested `Io::native` / `io_uring` ring is made.
+    pub fs_root: &'s bstd::fs::Dir<bstd::fs::ReadWrite>,
 }
 
 /// The native part of a run key, known before the run.
@@ -446,11 +449,26 @@ fn read_file_on(
     Ok(bytes.as_slice().to_vec())
 }
 
-/// A file's bytes through the effect layer.
-fn read_file(folder: &str, name: &str) -> Result<std::vec::Vec<u8>, NativeUnitError> {
+#[derive(Clone, Copy)]
+enum UnitIgnore {
+    WorkCleanup,
+    CertifyFallback,
+}
+
+impl bstd::error::Why for UnitIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::WorkCleanup => "native-unit-work-cleanup: best-effort private scratch directory removal on drop",
+            Self::CertifyFallback => "native-unit-certify-fallback: certification failure falls back to coarse whole-workspace read list",
+        }
+    }
+}
+
+/// A file's bytes through the caller's reusable filesystem-root capability.
+fn read_file(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str, name: &str) -> Result<std::vec::Vec<u8>, NativeUnitError> {
     let failed = |why: String| NativeUnitError::Read { path: format!("{folder}/{name}"), why };
-    let (io, root) = native_world(Path::new(folder)).map_err(|e| failed(e.to_string()))?;
-    read_file_on(&io, &root, folder, name)
+    let root = subdir_for_abs(fs_root, folder).map_err(|e| failed(crate::record::home_why_str(&e.why).to_owned()))?;
+    read_file_on(fs_root.world(), &root, folder, name)
 }
 
 /// Deadline for staging or cleaning a native build-script work tree (`fresh_folder`,
@@ -464,46 +482,61 @@ const WORK_TREE_DEADLINE: Duration = Duration::from_secs(300);
 fn remove_tree_under_on(
     io: &bstd::io::Io,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-    work: &str,
     rel: &str,
     alloc: Alloc<'_>,
 ) {
-    let Ok(cx) = io.cx(WORK_TREE_DEADLINE, TASK_FRAME) else { return };
-    let full = blaze_own::format_in!(alloc, "{work}/{rel}");
-    if let Some((dirs, files)) = walk_tree(full.as_str(), alloc) {
+    let cx = match io.cx(WORK_TREE_DEADLINE, TASK_FRAME) {
+        Ok(cx) => cx,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+            return;
+        }
+    };
+    let rel_path = match bstd::path::Path::new(rel) {
+        Ok(p) => p,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+            return;
+        }
+    };
+    let sub_dir = root.subdir(&rel_path);
+    if let Some((dirs, files)) = walk_tree(&sub_dir, alloc) {
         for file in files.iter() {
             let sub = blaze_own::format_in!(alloc, "{rel}/{}", file.as_str());
-            if let Ok(path) = bstd::path::Path::new(sub.as_str()) {
-                let _ = root.remove(&cx, &path, Durable::No);
+            match bstd::path::Path::new(sub.as_str()) {
+                Ok(path) => {
+                    if let Err(err) = root.remove(&cx, &path, Durable::No) {
+                        bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+                    }
+                }
+                Err(err) => bstd::error::ignored(err, UnitIgnore::WorkCleanup),
             }
         }
         // `walk_tree` sorts paths lexicographically by bytes, so reverse order visits every child
         // directory before its parent (`a/b` before `a`).
         for dir in dirs.iter().rev() {
             let sub = blaze_own::format_in!(alloc, "{rel}/{}", dir.as_str());
-            if let Ok(path) = bstd::path::Path::new(sub.as_str()) {
-                let _ = root.remove_dir(&cx, &path, Durable::No);
+            match bstd::path::Path::new(sub.as_str()) {
+                Ok(path) => {
+                    if let Err(err) = root.remove_dir(&cx, &path, Durable::No) {
+                        bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+                    }
+                }
+                Err(err) => bstd::error::ignored(err, UnitIgnore::WorkCleanup),
             }
         }
     }
-    if let Ok(path) = bstd::path::Path::new(rel) {
-        let _ = root.remove_dir(&cx, &path, Durable::No);
+    if let Err(err) = root.remove_dir(&cx, &rel_path, Durable::No) {
+        bstd::error::ignored(err, UnitIgnore::WorkCleanup);
     }
-}
-
-/// Removes `<work>/<rel>` (files, then nested directories deepest-first, then `<rel>` itself)
-/// through `bstd`, never touching ambient `std::fs`.
-fn remove_tree_under(work: &str, rel: &str, alloc: Alloc<'_>) {
-    let Ok((io, root)) = native_world(Path::new(work)) else { return };
-    remove_tree_under_on(&io, &root, work, rel, alloc);
 }
 
 /// Removes a single native build-script invocation's private work folders and lock files (each
 /// named relative to `work`) when the run ends (whether `Ok` or `Err`). Must be declared before
 /// any lock handle (`ShimRun`) so the lock fd closes before the lock file is unlinked.
 pub(crate) struct RunWorkGuard<'w, 'a> {
-    work: &'w str,
-    world: Option<(bstd::io::Io, bstd::fs::Dir<bstd::fs::ReadWrite>)>,
+    fs_root: &'w bstd::fs::Dir<bstd::fs::ReadWrite>,
+    work_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
     dirs: AVec<'a, AString<'a>>,
     external_dirs: AVec<'a, (AString<'a>, AString<'a>)>,
     files: AVec<'a, AString<'a>>,
@@ -511,21 +544,16 @@ pub(crate) struct RunWorkGuard<'w, 'a> {
 }
 
 impl<'w, 'a> RunWorkGuard<'w, 'a> {
-    pub(crate) fn new(work: &'w str, alloc: Alloc<'a>) -> Self {
-        Self { work, world: None, dirs: Vec::new_in(alloc), external_dirs: Vec::new_in(alloc), files: Vec::new_in(alloc), alloc }
-    }
-
     pub(crate) fn with_world(
-        work: &'w str,
-        io: bstd::io::Io,
-        root: bstd::fs::Dir<bstd::fs::ReadWrite>,
+        fs_root: &'w bstd::fs::Dir<bstd::fs::ReadWrite>,
+        work_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
         alloc: Alloc<'a>,
     ) -> Self {
-        Self { work, world: Some((io, root)), dirs: Vec::new_in(alloc), external_dirs: Vec::new_in(alloc), files: Vec::new_in(alloc), alloc }
+        Self { fs_root, work_root, dirs: Vec::new_in(alloc), external_dirs: Vec::new_in(alloc), files: Vec::new_in(alloc), alloc }
     }
 
-    fn world(&self) -> Option<(&bstd::io::Io, &bstd::fs::Dir<bstd::fs::ReadWrite>)> {
-        self.world.as_ref().map(|(io, root)| (io, root))
+    fn world(&self) -> (&bstd::io::Io, &bstd::fs::Dir<bstd::fs::ReadWrite>) {
+        (self.fs_root.world(), &self.work_root)
     }
 
     pub(crate) fn push_dir(&mut self, rel: AString<'a>) {
@@ -543,31 +571,34 @@ impl<'w, 'a> RunWorkGuard<'w, 'a> {
 
 impl Drop for RunWorkGuard<'_, '_> {
     fn drop(&mut self) {
+        let io = self.fs_root.world();
         for (base, rel) in self.external_dirs.iter() {
-            remove_tree_under(base.as_str(), rel.as_str(), self.alloc);
+            match subdir_for_abs(self.fs_root, base.as_str()) {
+                Ok(ext_root) => remove_tree_under_on(io, &ext_root, rel.as_str(), self.alloc),
+                Err(err) => bstd::error::ignored(err, UnitIgnore::WorkCleanup),
+            }
         }
         if self.dirs.is_empty() && self.files.is_empty() {
             return;
         }
-        let opened;
-        let (io, root) = match self.world.as_ref() {
-            Some((io, root)) => (io, root),
-            None => {
-                let Ok(w) = native_world(Path::new(self.work)) else { return };
-                opened = w;
-                (&opened.0, &opened.1)
-            }
-        };
         for rel in self.dirs.iter() {
-            remove_tree_under_on(io, root, self.work, rel.as_str(), self.alloc);
+            remove_tree_under_on(io, &self.work_root, rel.as_str(), self.alloc);
         }
-        if !self.files.is_empty()
-            && let Ok(cx) = io.cx(Duration::from_secs(60), TASK_FRAME)
-        {
-            for rel in self.files.iter() {
-                if let Ok(path) = bstd::path::Path::new(rel.as_str()) {
-                    let _ = root.remove(&cx, &path, Durable::No);
+        if !self.files.is_empty() {
+            match io.cx(Duration::from_secs(60), TASK_FRAME) {
+                Ok(cx) => {
+                    for rel in self.files.iter() {
+                        match bstd::path::Path::new(rel.as_str()) {
+                            Ok(path) => {
+                                if let Err(err) = self.work_root.remove(&cx, &path, Durable::No) {
+                                    bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+                                }
+                            }
+                            Err(err) => bstd::error::ignored(err, UnitIgnore::WorkCleanup),
+                        }
+                    }
                 }
+                Err(err) => bstd::error::ignored(err, UnitIgnore::WorkCleanup),
             }
         }
     }
@@ -739,7 +770,8 @@ fn stage_linux_clang_cfg<'a>(
         (base, rel, full)
     } else {
         work_guard.push_dir(OwnString::from_str_in(default_rel.as_str(), alloc));
-        let created = fresh_folder(native.work, default_rel.as_str(), &[], pkg_label, alloc)?;
+        let (io, work_root) = work_guard.world();
+        let created = fresh_folder_on(io, work_root, native.work, default_rel.as_str(), &[], pkg_label, alloc)?;
         (OwnString::from_str_in(native.work, alloc), default_rel, OwnString::from_str_in(&created, alloc))
     };
     let failed = |why: AString<'a>| NativeUnitError::Files {
@@ -775,7 +807,9 @@ fn stage_linux_clang_cfg<'a>(
     let cfg_text = toolchain::format_linux_clang_cfg(native.sdk, link, shown_maps, shelf, alloc);
     let cfg_path = join_parts(&[cfg_dir.as_str(), "/clang.cfg"], alloc);
     let cfg_rel_file = join_parts(&[stage_rel.as_str(), "/clang.cfg"], alloc);
-    let (io, stage_root) = native_world(Path::new(stage_base.as_str())).map_err(|e| failed(OwnString::from_str_in(&e.to_string(), alloc)))?;
+    let io = native.fs_root.world();
+    let stage_root = subdir_for_abs(native.fs_root, stage_base.as_str())
+        .map_err(|e| failed(OwnString::from_str_in(crate::record::home_why_str(&e.why), alloc)))?;
     let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed(OwnString::from_str_in("its world stopped", alloc)))?;
     let path = bstd::path::Path::new(cfg_rel_file.as_str()).map_err(|_| failed(OwnString::from_str_in("clang.cfg: not a relative path", alloc)))?;
     let file = stage_root.create(&cx, &path).map_err(|e| failed(join_parts(&["clang.cfg: ", &e.to_string()], alloc)))?;
@@ -801,7 +835,7 @@ fn fresh_folder_on(
     let folder = format!("{work}/{rel}");
     let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: folder.clone(), why };
     if Path::new(&folder).exists() {
-        remove_tree_under_on(io, root, work, rel, alloc);
+        remove_tree_under_on(io, root, rel, alloc);
     }
     let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     let marker = ".blaze-made";
@@ -836,12 +870,10 @@ fn fresh_folder_on(
 }
 
 /// `work/<rel>/` made to hold exactly `files` (none when `files` is empty: an empty folder):
-/// what an earlier run left there is removed completely (subdirectories included) first.
-pub(crate) fn fresh_folder(work: &str, rel: &str, files: &[(String, std::vec::Vec<u8>)], package: &str, alloc: Alloc<'_>) -> Result<String, NativeUnitError> {
-    let folder = format!("{work}/{rel}");
-    let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: folder.clone(), why };
-    let (io, root) = native_world(Path::new(work)).map_err(|e| failed(e.to_string()))?;
-    fresh_folder_on(&io, &root, work, rel, files, package, alloc)
+/// what an earlier run left there is removed completely (subdirectories included) first, reusing
+/// `work_root` with zero nested `Io::native` calls.
+pub(crate) fn fresh_folder(work_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, work: &str, rel: &str, files: &[(String, std::vec::Vec<u8>)], package: &str, alloc: Alloc<'_>) -> Result<String, NativeUnitError> {
+    fresh_folder_on(work_root.world(), work_root, work, rel, files, package, alloc)
 }
 
 /// Content-addressed read-only cache of an immutable `Tree::Mem` package under
@@ -879,7 +911,7 @@ fn cached_mem_pkg_folder(
     let from = bstd::path::Path::new(stage_rel.as_str()).map_err(|_| failed("stage rel invalid".to_owned()))?;
     let to = bstd::path::Path::new(final_rel.as_str()).map_err(|_| failed("final rel invalid".to_owned()))?;
     if root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No).is_err() {
-        remove_tree_under_on(io, root, work, stage_rel.as_str(), alloc);
+        remove_tree_under_on(io, root, stage_rel.as_str(), alloc);
         if !Path::new(&final_dir).is_dir() {
             return Err(failed("could not publish cached package tree".to_owned()));
         }
@@ -927,7 +959,7 @@ pub fn native_outputs<'a>(
     let module = std::fs::canonicalize(&module).map_err(|e| NativeUnitError::Read { path: module.display().to_string(), why: e.to_string() })?;
     let module = module.to_str().ok_or_else(|| NativeUnitError::Read { path: module.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
     let program = format!("{module}/script.bin");
-    let module_digest = blaze_sha256::digest(&read_file(&module, "script.bin")?);
+    let module_digest = blaze_sha256::digest(&read_file(native.fs_root, &module, "script.bin")?);
 
     // The same environment as the wasm path: the unit's features, the served unit's cfg.
     let serves_unit = &graph.units[serves.index()];
@@ -971,17 +1003,18 @@ pub fn native_outputs<'a>(
             return Err(NativeUnitError::ToolNotReal { package: pkg(), tool: tool.name.to_owned(), path: program.to_owned(), real: real.display().to_string() });
         }
         let (dir, file) = program.rsplit_once('/').unwrap_or(("/", program));
-        let digest = blaze_sha256::digest(&read_file(if dir.is_empty() { "/" } else { dir }, file)?);
+        let digest = blaze_sha256::digest(&read_file(native.fs_root, if dir.is_empty() { "/" } else { dir }, file)?);
         tool_keys.push(HostToolKey::of(tool, name.as_str(), digest));
     }
 
     // The key: the compiler by its shelf digest, the SDK by its version (D69), the tools.
     let sysroot_key = match native.sysroot {
         Sysroot::MacosSdk => {
-            let (sdk_io, sdk_root) = native_world(Path::new(native.sdk))
-                .map_err(|e| NativeUnitError::Read { path: native.sdk.to_owned(), why: e.to_string() })?;
+            let sdk_root = subdir_for_abs(native.fs_root, native.sdk)
+                .map_err(|e| NativeUnitError::Read { path: native.sdk.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
+            let sdk_io = native.fs_root.world();
             let text = |file: &str| -> Result<String, NativeUnitError> {
-                String::from_utf8(read_file_on(&sdk_io, &sdk_root, native.sdk, file)?).map_err(|_| NativeUnitError::Read { path: format!("{}/{file}", native.sdk), why: "it is not UTF-8".to_owned() })
+                String::from_utf8(read_file_on(sdk_io, &sdk_root, native.sdk, file)?).map_err(|_| NativeUnitError::Read { path: join_parts(&[native.sdk, "/", file], alloc).as_str().to_owned(), why: "it is not UTF-8".to_owned() })
             };
             let (settings, built) = (text(blaze_apple_sdk::SETTINGS)?, text(blaze_apple_sdk::SYSTEM_VERSION)?);
             let (_, id) = blaze_apple_sdk::identity_of(&settings, &built).map_err(|why| NativeUnitError::Read { path: native.sdk.to_owned(), why: format!("{why}, which a native script's key holds (D69)") })?;
@@ -1087,12 +1120,12 @@ pub fn native_outputs<'a>(
     let key_hex = hex(&base.0);
     let (cmd_id, run_seq) = native.jobs.next_run_id();
     let run_key = blaze_own::format_in!(alloc, "{key_hex}-{cmd_id}-{run_seq}");
-    let (work_io, work_root) = native_world(Path::new(native.work)).map_err(|e| NativeUnitError::Files {
+    let work_root = subdir_for_abs(native.fs_root, native.work).map_err(|e| NativeUnitError::Files {
         package: pkg(),
         folder: native.work.to_owned(),
-        why: e.to_string(),
+        why: crate::record::home_why_str(&e.why).to_owned(),
     })?;
-    let mut work_guard = RunWorkGuard::with_world(native.work, work_io, work_root, alloc);
+    let mut work_guard = RunWorkGuard::with_world(native.fs_root, work_root, alloc);
     // `written_root`: a fetched tree written out whose package is a folder in it (a git
     // dependency's repository, D230): granted read-only beside the package, as a member's
     // workspace root is, so `$CARGO_MANIFEST_DIR/../../vendor/x` reads the tree.
@@ -1123,7 +1156,7 @@ pub fn native_outputs<'a>(
                     why: format!("package contains unpopulated git submodule `{sub}` at commit {hex}; native build-script materialization refuses unpopulated submodules"),
                 });
             }
-            let (io, root_dir) = work_guard.world().expect("work world initialized above");
+            let (io, root_dir) = work_guard.world();
             let dir = cached_mem_pkg_folder(io, root_dir, native.work, run_key.as_str(), &pkg(), files, alloc)?;
             // The tree is cached read-only under `pkg-cache/<digest>/` and never deleted per run;
             // the package is at the root's folder in it (`""` for a registry crate, whose tree is
@@ -1137,7 +1170,7 @@ pub fn native_outputs<'a>(
     };
     let out_rel = blaze_own::format_in!(alloc, "out/{}", run_key.as_str());
     let out_dir = {
-        let (io, root_dir) = work_guard.world().expect("work world initialized above");
+        let (io, root_dir) = work_guard.world();
         fresh_folder_on(io, root_dir, native.work, out_rel.as_str(), &[], &pkg(), alloc)?
     };
     work_guard.push_dir(out_rel);
@@ -1177,7 +1210,10 @@ pub fn native_outputs<'a>(
     // Brief N8: the producers' trees laid read-only under this run's own folder, each value as
     // this run sees it; what the script prints under them is kept in the record's form.
     let deps_rel = blaze_own::format_in!(alloc, "deps/{}", run_key.as_str());
-    let laid = dep_mount::native::lay_with_area(native.work, deps_rel.as_str(), Some(Path::new(&area)), producers, deps, alloc).map_err(dep_error)?;
+    let laid = {
+        let (_, work_dir) = work_guard.world();
+        dep_mount::native::lay_with_area(work_dir, native.work, deps_rel.as_str(), Some(Path::new(&area)), producers, deps, alloc).map_err(dep_error)?
+    };
     if !laid.folders.is_empty() {
         work_guard.push_dir(deps_rel);
     }
@@ -1271,6 +1307,7 @@ pub fn native_outputs<'a>(
         confined: None,
         limits: RunLimits::STANDARD,
         deadline: native.deadline,
+        fs_root: native.fs_root,
     };
     let probe_rpc = match &setting.probes {
         Some(probes) => Some(
@@ -1326,7 +1363,9 @@ pub fn native_outputs<'a>(
             // every file (e.g. 1,500+ files in `libc`) only to discard them is pure waste.
             None => Vec::new_in(alloc),
             Some(ws_real) => {
-                let names: AVec<'a, AString<'a>> = match listed_under(ws_real) {
+                let ws_dir = subdir_for_abs(native.fs_root, ws_real)
+                    .map_err(|e| NativeUnitError::Files { package: pkg(), folder: ws_real.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
+                let names: AVec<'a, AString<'a>> = match listed_under(&ws_dir, ws_real) {
                     Ok(entries) => {
                         let mut out = Vec::with_capacity_in(entries.len(), alloc);
                         for entry in entries {
@@ -1448,10 +1487,24 @@ fn join_rel<'a>(base: &str, sub: &str, alloc: Alloc<'a>) -> AString<'a> {
     }
 }
 
-fn cleanup_cert_dir(dir: &str) {
-    if let Ok(entries) = listed_under(dir) {
-        for entry in entries {
-            let _ = remove(dir, &entry.name);
+fn cleanup_cert_dir(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, dir: &str) {
+    let sub = match subdir_for_abs(fs_root, dir) {
+        Ok(sub) => sub,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+            return;
+        }
+    };
+    let entries = match listed_under(&sub, dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+            return;
+        }
+    };
+    for entry in entries {
+        if let Err(err) = remove(&sub, dir, &entry.name) {
+            bstd::error::ignored(err, UnitIgnore::WorkCleanup);
         }
     }
 }
@@ -1487,7 +1540,15 @@ pub fn certify_member_reads<'a>(
         return None;
     }
     let pkg_rel = strip_dir_prefix(input.pkg_real, input.ws_real)?;
-    let mut cert_guard = RunWorkGuard::new(input.work, alloc);
+    let fs_root = input.run.fs_root;
+    let work_root = match subdir_for_abs(fs_root, input.work) {
+        Ok(dir) => dir,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::CertifyFallback);
+            return None;
+        }
+    };
+    let mut cert_guard = RunWorkGuard::with_world(fs_root, work_root, alloc);
     let cert_key = match input.run.jobs {
         Some(jobs) => {
             let (cmd_id, seq) = jobs.next_run_id();
@@ -1496,7 +1557,16 @@ pub fn certify_member_reads<'a>(
         None => blaze_own::format_in!(alloc, "{}-cert", input.key_hex),
     };
     let cert_out_rel = blaze_own::format_in!(alloc, "out/{}", cert_key.as_str());
-    let cert_out_dir = fresh_folder(input.work, cert_out_rel.as_str(), &[], input.package_label, alloc).ok()?;
+    let cert_out_dir = {
+        let (_, work_dir) = cert_guard.world();
+        match fresh_folder(work_dir, input.work, cert_out_rel.as_str(), &[], input.package_label, alloc) {
+            Ok(dir) => dir,
+            Err(err) => {
+                bstd::error::ignored(err, UnitIgnore::CertifyFallback);
+                return None;
+            }
+        }
+    };
     cert_guard.push_dir(cert_out_rel);
     let cert_facts = match input.shim {
         Some(shim) => {
@@ -1523,7 +1593,7 @@ pub fn certify_member_reads<'a>(
             match resolve_rerun_path(raw.as_str(), input.ws_real, pkg_rel, input.out_dir, alloc) {
                 RerunTarget::OutDir => {}
                 RerunTarget::WorkspaceRoot | RerunTarget::Escape => {
-                    cleanup_cert_dir(&cert_out_dir);
+                    cleanup_cert_dir(fs_root, &cert_out_dir);
                     return None;
                 }
                 RerunTarget::WorkspaceRel(rel) => candidates.push(rel),
@@ -1541,7 +1611,7 @@ pub fn certify_member_reads<'a>(
             let rel_str = rel.as_str();
             match TreeRead::File.answer(input.tree, rel_str) {
                 Err(_) => {
-                    cleanup_cert_dir(&cert_out_dir);
+                    cleanup_cert_dir(fs_root, &cert_out_dir);
                     return None;
                 }
                 Ok(None) => {
@@ -1549,17 +1619,24 @@ pub fn certify_member_reads<'a>(
                 }
                 Ok(Some(digest)) if digest == NOT_A_FILE => {
                     if !input.tree.is_direct(rel_str) {
-                        cleanup_cert_dir(&cert_out_dir);
+                        cleanup_cert_dir(fs_root, &cert_out_dir);
                         return None;
                     }
                     let listing = TreeRead::Listing.answer(input.tree, rel_str).ok()?;
                     specs.push(("dir:", OwnString::from_str_in(rel_str, alloc), listing));
                     let full_dir = blaze_own::format_in!(alloc, "{}/{rel_str}", input.ws_real);
-                    let (sub_dirs, sub_files) = walk_tree(full_dir.as_str(), alloc)?;
+                    let sub_cap = match subdir_for_abs(fs_root, full_dir.as_str()) {
+                        Ok(dir) => dir,
+                        Err(err) => {
+                            bstd::error::ignored(err, UnitIgnore::CertifyFallback);
+                            return None;
+                        }
+                    };
+                    let (sub_dirs, sub_files) = walk_tree(&sub_cap, alloc)?;
                     for sub in sub_dirs.iter() {
                         let sub_rel = join_rel(rel_str, sub.as_str(), alloc);
                         if !input.tree.is_direct(sub_rel.as_str()) {
-                            cleanup_cert_dir(&cert_out_dir);
+                            cleanup_cert_dir(fs_root, &cert_out_dir);
                             return None;
                         }
                         let sub_listing = TreeRead::Listing.answer(input.tree, sub_rel.as_str()).ok()?;
@@ -1568,7 +1645,7 @@ pub fn certify_member_reads<'a>(
                     for file in sub_files.iter() {
                         let file_rel = join_rel(rel_str, file.as_str(), alloc);
                         if !input.tree.is_direct(file_rel.as_str()) {
-                            cleanup_cert_dir(&cert_out_dir);
+                            cleanup_cert_dir(fs_root, &cert_out_dir);
                             return None;
                         }
                         let file_digest = TreeRead::File.answer(input.tree, file_rel.as_str()).ok()?;
@@ -1579,7 +1656,7 @@ pub fn certify_member_reads<'a>(
                 }
                 Ok(Some(digest)) => {
                     if !input.tree.is_direct(rel_str) {
-                        cleanup_cert_dir(&cert_out_dir);
+                        cleanup_cert_dir(fs_root, &cert_out_dir);
                         return None;
                     }
                     confined_files.push(OwnString::from_str_in(rel_str, alloc));
@@ -1608,7 +1685,7 @@ pub fn certify_member_reads<'a>(
                 }
             }
             if !anchored {
-                cleanup_cert_dir(&cert_out_dir);
+                cleanup_cert_dir(fs_root, &cert_out_dir);
                 return None;
             }
         }
@@ -1643,7 +1720,7 @@ pub fn certify_member_reads<'a>(
             Some(server) => Some(server.finish().ok()?),
             None => None,
         };
-        cleanup_cert_dir(&cert_out_dir);
+        cleanup_cert_dir(fs_root, &cert_out_dir);
         let cert = cert_res.ok()?;
         if let Some(ref cf) = cert_facts {
             let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
@@ -1685,7 +1762,7 @@ pub fn certify_member_reads<'a>(
             Some(server) => Some(server.finish().ok()?),
             None => None,
         };
-        cleanup_cert_dir(&cert_out_dir);
+        cleanup_cert_dir(fs_root, &cert_out_dir);
         let cert = cert_res.ok()?;
         if let Some(ref cf) = cert_facts {
             let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
@@ -1700,7 +1777,14 @@ pub fn certify_member_reads<'a>(
             return None;
         }
         let pkg_listing = TreeRead::Listing.answer(input.tree, pkg_rel).ok()?;
-        let (sub_dirs, sub_files) = walk_tree(input.pkg_real, alloc)?;
+        let pkg_cap = match subdir_for_abs(fs_root, input.pkg_real) {
+            Ok(dir) => dir,
+            Err(err) => {
+                bstd::error::ignored(err, UnitIgnore::CertifyFallback);
+                return None;
+            }
+        };
+        let (sub_dirs, sub_files) = walk_tree(&pkg_cap, alloc)?;
         let mut out = Vec::with_capacity_in(1 + sub_dirs.len() + sub_files.len(), alloc);
         out.push(("dir:", OwnString::from_str_in(pkg_rel, alloc), pkg_listing));
         for sub in sub_dirs.iter() {
@@ -1722,7 +1806,7 @@ pub fn certify_member_reads<'a>(
         return Some(out);
     }
 
-    cleanup_cert_dir(&cert_out_dir);
+    cleanup_cert_dir(fs_root, &cert_out_dir);
     None
 }
 
@@ -1896,6 +1980,7 @@ mod tests {
             id: std::process::id(),
         })
         .expect("jobserver");
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work).expect("fs root");
         let make_setting = |host: &'static str, sysroot| crate::script_unit::Setting {
             store: store.as_path(),
             target: host,
@@ -1920,6 +2005,7 @@ mod tests {
                 deadline: core::time::Duration::from_secs(60),
                 jobs: &jobs,
                 shim: None,
+                fs_root: &fs_root,
             }),
             spawn_setting: std::sync::Arc::new(crate::spawn_route::SpawnSetting::off()),
             files_digest: None,
@@ -1973,6 +2059,9 @@ mod tests {
             id: std::process::id(),
         })
         .expect("jobserver");
+        let work_canon = work.canonicalize().expect("canon work");
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work_canon).expect("fs root");
+        let work_root = crate::record::subdir_for_abs(&fs_root, work_canon.to_str().expect("utf8")).expect("work root");
         let native = super::NativeSetting {
             shelf: shelf.to_str().expect("utf8"),
             sdk: "/usr",
@@ -1984,14 +2073,15 @@ mod tests {
             sdk_extra_reads: super::Rpaths(""),
             sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
             sysroot: blaze_build_script::toolchain::Sysroot::LinuxHost,
-            work: work.to_str().expect("utf8"),
+            work: work_canon.to_str().expect("utf8"),
             deadline: core::time::Duration::from_secs(60),
             jobs: &jobs,
             shim: None,
+            fs_root: &fs_root,
         };
         let staged_dir_path;
         {
-            let mut guard = super::RunWorkGuard::new(native.work, alloc);
+            let mut guard = super::RunWorkGuard::with_world(&fs_root, work_root, alloc);
             let cfg_path = super::stage_linux_clang_cfg(
                 &native,
                 "0123456789abcdef0123456789abcdef",

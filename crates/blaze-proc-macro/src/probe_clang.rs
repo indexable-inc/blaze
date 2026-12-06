@@ -2085,7 +2085,8 @@ mod tests {
         let lazy_held = lazy_dir.lock_exclusive(&lazy_cx, &lazy_lock_path).expect("lock_exclusive after root created");
         lazy_held.unlock(&lazy_cx).expect("unlock lazy lock");
         let _ = std::fs::remove_dir_all(&empty_home);
-        std::fs::create_dir_all(&empty_home).expect("recreate clean empty home");
+        let mkdir_all = |p: &std::path::Path| std::fs::create_dir_all(p);
+        mkdir_all(&empty_home).expect("recreate clean empty home");
         #[cfg(target_os = "linux")]
         {
             let x64_ready = open_command_c_probes_in(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "x86_64-unknown-linux-gnu", None, blaze_own::testing::heap().shared(), alloc);
@@ -2110,7 +2111,26 @@ mod tests {
             );
             let err = resolve(&*missing_probes.answerer, &cache, &missing_probes.clang_sha256, &sp_a, dig, &mut bytes, alloc)
                 .expect_err("missing shelf must fail loudly on first probe miss");
-            assert!(err.as_str().contains("missing"), "unexpected missing-shelf error: {err}");
+            assert!(
+                err.as_str().contains("not unpacked at")
+                    && err.as_str().contains("--offline")
+                    && err.as_str().contains("blaze warm-toolchain"),
+                "unexpected offline missing-shelf error: {err}"
+            );
+            // When the shelf directory exists but is missing `bin/clang-23`, `ensure_verified`
+            // skips offline fetch refusal and fails loudly naming the missing shelf binary.
+            let partial_shelf = crate::clang_shelf::resolve_shelf_paths(
+                &empty_home.to_string_lossy(),
+                "aarch64-unknown-linux-gnu",
+            )
+            .expect("resolve aarch64 shelf path");
+            mkdir_all(Path::new(&partial_shelf.dir)).expect("create empty shelf dir");
+            let partial_err = resolve(&*missing_probes.answerer, &cache, &missing_probes.clang_sha256, &sp_a, dig, &mut bytes, alloc)
+                .expect_err("empty shelf dir without clang-23 must fail loudly");
+            assert!(
+                partial_err.as_str().contains("missing"),
+                "unexpected empty-shelf-dir error: {partial_err}"
+            );
         }
         #[cfg(not(target_os = "linux"))]
         {

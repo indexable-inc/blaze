@@ -18,13 +18,25 @@
 import { EYE, REEL } from './motion';
 import { AIR_WGSL } from './flow';
 import { GUST, WIND_WGSL } from './wind';
-import { CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROBOT_PRINT, FOX_PRINT, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+import { TRAMPLE_CS, TRAMPLE_VS } from './trample.wgsl';
+import { BONE, BONES, CATWALK, FLOOR, GLASS, GLASS_KINDS, MUD, PAD, PLACES, POOLS, PRINTS, ROBOT_PRINT, FOX_PRINT, ROOF, SLAB, SOLIDS, SPILLS } from './world';
+
+/** The spare mark (solidF) that says a pixel is a bird's: compose quantises it to BIRD_PALETTE alone. */
+export const BIRD_MARK = 0.005;
 
 /** The big things that stand in the firebox's light and throw a shadow in it (world.ts SOLIDS, as boxes). */
 const BLOCKS = SOLIDS.filter((s) => ['machine', 'cabinets', 'socket', 'desk', 'crate', 'drum', 'drum-lying', 'stove', 'post', 'husk-terminal'].includes(s.name));
 
 /** A number as WGSL writes a float. */
 const f = (v: number) => (Number.isInteger(v) ? `${v}.0` : `${+v.toFixed(5)}`);
+
+/**
+ * Above white, on a screen that has the range (engine.ts `Engine.hdr`), times paper white's light: the scene's own
+ * lights (the fire's core, sparks, a lamp's glass, the screen's letters, a flash's palest) go up to `fire`, and
+ * lightning's channel alone above that, up to `bolt`. composeF's alpha carries it: 0..`scene` is the scene's
+ * lift (0 white, `scene` the fire's peak), `scene`..1 the bolt's (presentF `aboveWhite`, the one curve).
+ */
+export const HDR = { fire: 4, bolt: 8, scene: 0.8 } as const;
 
 export const COMMON = /* wgsl */ `
 struct Light { pos: vec4f, col: vec4f };
@@ -36,8 +48,8 @@ struct G {
   camFwd: vec4f,     // w: half the depth range, world units
   camPos: vec4f,     // w: the same, downwards
   sunDir: vec4f,     // to the sun; w: time, seconds
-  sunCol: vec4f,
-  skyCol: vec4f,
+  sunCol: vec4f,     // w: how near the stroke whose bolt is drawn, 1 overhead .. 0 at sky.ts BOLT_FAR (its size)
+  skyCol: vec4f,     // w: how bright the cloud is lit from inside by a stroke, any distance, 0..1 (sheet lightning)
   gndCol: vec4f,     // w: the height of standing water (the flagstones' top), which the mirror image is taken about
   wind: vec4f,       // xz the way it blows, z its strength (wind.ts works the gusts out from these); w spare
   ptr: vec4f,        // the pointer on the ground (world), w: strength
@@ -45,7 +57,7 @@ struct G {
   misc: vec4f,       // x: screen scroll, y: typing 0..1, z: shadow texel (world), w: focus band
   shade: vec4f,      // x: device pixels to an art pixel, y: light shafts 0..1, zw: the picture's slide when enlarged, device pixels
   hover: vec4f,      // x: the thing under the pointer, its WHO (mesh.ts), 0 for nothing; y: 1 the check's plant; z: 1 no ink (Engine.inkOff); w spare
-  hoverR: vec4f,     // x, y, z spare; w: how many of the rain's petals have fallen, 0..1
+  hoverR: vec4f,     // the bolt (composeF boltAt): x its channel's brightness now, 0..1, y its shape, z where across the picture (0..1); w: how many of the rain's petals have fallen, 0..1
   fire: vec4f,       // the firebox door, for the heat above it; w: 1 while the scene is drawn as the water mirrors it
   wx: vec4f,         // weather: rain falling, wetness, how full the hollows are, fog and mist (each 0..1)
   wx2: vec4f,        // x: mist lifting, y: how far the cloud shadows have slid, z: cloud cover, w: 1 if water mirrors
@@ -53,15 +65,17 @@ struct G {
   lights: array<Light, 12>,
   rings: array<vec4f, 6>,  // where something stepped in water: x, z, when (the smooth clock), how hard
   walk: array<vec4f, 2>,   // the robot and the fox: x, z, half their width, their top (y)
-  bones: array<mat4x4f, 48>,
+  bones: array<mat4x4f, ${BONES}>,
   roof: array<vec4f, ${(ROOF.nx * ROOF.nz) / 4}>,
   quiet: vec4f,      // the quiet side of the picture (engine.ts View.quiet): 1 where a*u + b*v is past w, 0 before z
   spin: array<vec4f, 2>,   // the tape unit's reels (motion.ts): angle, speed (radians a second), the tape's radius on it
-  hdr: vec4f,        // x: how far above white the hottest pixel is lifted, times white, less one (0: not at all); y: 1 shows where, 2 the dimmed look; z: the peak; w: a near flash, 0..1
+  hdr: vec4f,        // x: 1 when the canvas has the range above white (HDR); y: 1 shows where, 2 the dimmed look; z spare; w: a near flash, 0..1
   mood: vec4f,       // the weather felt (engine.ts): x a storm's cold and weight, y the relief of clearing, z fog's hush, w the dark of the hour, 0..1
   prints: array<vec4f, ${PRINTS}>,  // footprints, newest first (behave.ts Sim.print): x, z, when (the smooth clock), code
 };
 @group(0) @binding(0) var<uniform> g: G;
+// The ivy's hanging strands, point by point (ivy.ts Ropes, engine.ts writes them each frame): xyz where the point is.
+@group(0) @binding(5) var<storage, read> ivyNodes: array<vec4f>;
 
 // A world point on the picture. While the mirror image is drawn (fire.w) the world is turned over about the water's
 // plane first: the same camera then sees, at each pixel, exactly what the water there throws back.
@@ -138,6 +152,8 @@ fn rainBlow(u: f32) -> f32 {
 fn dropsOf(k: i32, u: f32, blow: f32) -> Drops {
   let fk = f32(k);
   let hard = clamp(g.wx.x, 0.0, 1.0);
+  // (Above 1: the sky opening after a near crack, Weather.pour: more drops and a little bigger; none falls faster.)
+  let opens = clamp((g.wx.x - 1.0) / 0.35, 0.0, 1.0);
   var d: Drops;
   // Each slab has drops of its own, fine to heavy, and how they fall never changes: their speed and their spacing are
   // the slab's whatever the rain does. (They once followed how hard it rained. But a drop's place in its column is
@@ -150,14 +166,14 @@ fn dropsOf(k: i32, u: f32, blow: f32) -> Drops {
   d.speed = 4.0 + 5.5 * heavy;
   d.gap = max(d.speed * 0.011 * (0.5 + heavy), g.camRight.w * 1.6);
   // (Fine drizzle looks small and the wind carries it; a storm's drops are heavy and steep.)
-  d.size = heavy * mix(0.55, 1.0, hard);
+  d.size = heavy * mix(0.55, 1.0, hard) * (1.0 + 0.2 * opens);
   // (Not all parallel: a degree or two between slabs and across the picture.)
   d.lean = blow / d.speed + (hash11(fk * 7.1 + 2.0) - 0.5) * 0.06 + 0.03 * sin(u * 0.21 + fk * 1.9);
   d.cw = g.camRight.w * (10.0 + 2.0 * f32(k % 3));
   // (A streak is as long as its drop falls in a ninetieth of a second: dots and short dashes in drizzle.)
   d.len = max(d.speed * 0.011 * (0.5 + d.size), g.camRight.w * 1.6);
   // (In drizzle the slabs of heavy drops are thinner still.)
-  d.dens = hard * mix(0.45, 0.85, fk / 7.0) * (1.0 - 0.6 * (1.0 - hard) * r);
+  d.dens = min(1.0, hard * mix(0.45, 0.85, fk / 7.0) * (1.0 - 0.6 * (1.0 - hard) * r) * (1.0 + 0.45 * opens));
   return d;
 }
 // Where the drops of column col of slab k are, at a height yy above the floor: whose place it is (n: the drops of a
@@ -314,7 +330,9 @@ fn slabLift(p: vec2f) -> f32 {
 fn skyInWater(p: vec2f) -> vec3f {
   let band = 0.5 + 0.5 * sin(dot(p, vec2f(0.7071)) * 1.25 + 0.4);
   let cl = vnoise(p * 0.6 + vec2f(g.wx2.y, -g.wx2.y * 0.44) * 2.0 + 3.0);
-  return g.skyCol.rgb * mix(1.45, 0.72, smoothstep(0.15, 0.85, 0.55 * band + 0.45 * cl)) + g.sunCol.rgb * 0.05;
+  // (A stroke lights the cloud from inside, unevenly: its lit undersides flash in the pools, near or far.)
+  let inside = vec3f(0.62, 0.72, 0.95) * g.skyCol.w * (0.25 + 0.75 * smoothstep(0.35, 0.75, cl));
+  return g.skyCol.rgb * mix(1.45, 0.72, smoothstep(0.15, 0.85, 0.55 * band + 0.45 * cl)) + g.sunCol.rgb * 0.05 + inside;
 }
 // The one puddle that is mud (world.ts MUD), on the trodden way: how far inside its edge a place is.
 fn mudDeep(p: vec2f) -> f32 {
@@ -339,6 +357,17 @@ fn printsAt(p: vec2f) -> f32 {
     let e = g.prints[k];
     let age = t - e.z;
     let code = u32(e.w);
+    if ((code & 8192u) != 0u) {
+      // The tail fire's scorch (behave.ts printsNow): a black ragged ring of burnt grass with a sooty middle, as dark
+      // as its take, fading out over a minute from when it was put out. Not a print: left out of the trails' counts.
+      let sd = p - e.xy;
+      let sr = length(sd);
+      if (age < 0.0 || age > 60.0 || sr > 0.34) { continue; }
+      let edge = 0.21 + 0.05 * (vnoise(p * 19.0) - 0.5) + 0.03 * sin(atan2(sd.y, sd.x) * 5.0 + e.x * 7.0);
+      let soot = (1.0 - smoothstep(edge * 0.6, edge, sr)) * (0.8 + 0.2 * vnoise(p * 47.0));
+      dark = max(dark, soot * f32((code >> 1u) & 7u) / 7.0 * (1.0 - smoothstep(15.0, 60.0, age)));
+      continue;
+    }
     let take = f32((code >> 1u) & 7u) / 7.0;
     let life = mix(30.0, 60.0, max(wet, step(0.95, take))) / wash;
     if (age < 0.0 || age > life) { continue; }
@@ -489,8 +518,18 @@ fn hung(v: SIn) -> vec3f {
   let k = sin(3.14159 * clamp(v.uv.x / (f32(v.aux.z) * 0.1), 0.0, 1.0));
   return vec3f(g.wind.x, -0.25, g.wind.y) * k * (0.01 + 0.05 * gustCrown(v.pos)) * min(g.wind.z, 1.8);
 }
-// Kinds: 0 rooted (blade, frond, flower): bends from the root. 1 hung (a leaf on a twig): flutters about its stem.
-// 2 falling: a leaf that drops from where it hangs by i1.y metres, tumbling, then starts again.
+// q turned as the turn that takes the unit way a to the unit way b turns it (the shortest such turn).
+fn turnBy(q: vec3f, a: vec3f, b: vec3f) -> vec3f {
+  let c = dot(a, b);
+  if (c < -0.999) { return q - 2.0 * dot(q, a) * a; }
+  let v = cross(a, b);
+  return q * c + cross(v, q) + v * dot(v, q) / (1.0 + c);
+}
+// Kinds: 0 rooted (blade, frond, flower): bends from the root. 1 hung (a leaf on a twig, or on a creeping stem of
+// ivy): turns about where its stalk meets the stem, which never moves. 2 falling: a leaf that drops from where it
+// hangs by i1.y metres, tumbling, then starts again. 3 a leaf on a hanging strand of ivy: on the strand's point
+// i2.w (its whole part the point, its fraction the way on to the next), turned as the strand there is turned from
+// hanging straight down. 4 a stretch of a hanging strand's stem, from its point i2.w to the next, i0.w wide.
 // nod: 1 for the picture, 0 for the shadow it casts (a leaf's own small nodding is left out of its shadow, so the
 // dapple on the ground moves with the bough and the sun only).
 fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
@@ -504,6 +543,21 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   o.seen = 1.0;
   // (The kind's fraction is how open to the sky the thing is, in steps of 0.4: plants.ts lays it there.)
   let expo = clamp(fract(i1.w) * 2.5, 0.0, 1.0);
+  if (kind > 3.5) {
+    // A stretch of a strand's stem: a ribbon between two of its points, turned to face the eye (the sun, in the
+    // shadow: a ribbon edge-on to it would cast none).
+    let k = u32(i2.w);
+    let a = ivyNodes[k].xyz;
+    let b = ivyNodes[k + 1u].xyz;
+    let d = b - a;
+    let look = select(g.camFwd.xyz, g.sunDir.xyz, nod < 0.5);
+    let across = normalize(cross(d, look) + vec3f(0.0, 0.0, 1e-5));
+    o.pos = mix(a, b, v.y) + across * v.x * i0.w * 0.5;
+    o.nrm = normalize(cross(across, d));
+    o.tip = 0.5;
+    o.sheen = 0.0;
+    return o;
+  }
   if (kind < 0.5) {
     // A flower head (its number is past 50: plants.ts adds sixteen turns to its stem's): five petals round a centre
     // of another colour (gold, or brown in a yellow flower). It shuts in rain and as night comes, its petals folding
@@ -538,7 +592,23 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   var wid = 1.0;
   var len = 1.0;
   var curl = 0.0;
-  if (kind > 1.5) {
+  // (The turn the wind, or the strand it is on, gives the whole leaf about its stalk's foot: from turnA to turnB.)
+  var turnA = vec3f(0.0, 1.0, 0.0);
+  var turnB = turnA;
+  if (kind > 2.5) {
+    // A leaf on a hanging strand: where the strand is, turned as it is turned, nodding a little on its own stalk.
+    let k = u32(i2.w);
+    let a = ivyNodes[k].xyz;
+    let b = ivyNodes[k + 1u].xyz;
+    base = mix(a, b, fract(i2.w));
+    turnA = vec3f(0.0, -1.0, 0.0);
+    turnB = normalize(b - a + vec3f(0.0, -1e-5, 0.0));
+    let amt = clamp(g.wind.z, 0.0, 1.6) * (1.0 - 0.6 * shelterAt(base));
+    let ld = leafLoad(i1.z, expo);
+    o.load = ld.x;
+    pitch += (0.06 * sin(t * 1.9 + i1.z * 0.7) + 0.1 * gustCrown(base)) * amt * nod + ld.y;
+    o.sheen = 0.5 * min(gustCrown(base) * amt, 1.0) * nod;
+  } else if (kind > 1.5) {
     // A leaf of the great tree's. It lets go from its twig, comes down tumbling (carried as far as the gust was hard
     // when it let go, round what stands), and comes to lie: sunk between the blades of the grass, tilted against
     // them and darker under their tips, or flat on a slab or a crate. There it browns and curls for the rest of its
@@ -637,7 +707,12 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
     let ld = leafLoad(i1.z, expo);
     o.load = ld.x;
     pitch += (0.07 * bough + 0.05 * own + 0.3 * gl) * amt + 0.3 * poke * i2.w + ld.y + 0.3 * strike(i1.z, expo) * nod;
-    base += vec3f(dir.x, -0.25, dir.y) * (0.035 * bough + 0.11 * gl) * amt + normalize(away + vec3f(0.0001, 0.0, 0.0)) * poke * 0.06 * i2.w;
+    // The bough's sway and the gust lean the whole leaf downwind about its stalk's foot, which stays on the twig or
+    // the stem: the leaf goes with the air, never off what holds it.
+    let tipW = vec3f(sin(pitch) * sy, cos(pitch), sin(pitch) * cy);
+    let push = vec3f(dir.x, -0.25, dir.y) * (0.035 * bough + 0.11 * gl) * amt * 4.0 + normalize(away + vec3f(0.0001, 0.0, 0.0)) * poke * 0.25 * i2.w;
+    turnA = tipW;
+    turnB = normalize(tipW + push);
     // (A gust turns the leaves over: the crown goes pale where the front is in it.)
     o.sheen = 0.6 * min(gl * amt, 1.0) * nod * (1.0 - 0.7 * quietAt(i0.xyz));
   }
@@ -646,12 +721,12 @@ fn plant(v: vec4f, i0: vec4f, i1: vec4f, i2: vec4f, nod: f32) -> Plant {
   let lp = vec3f(v.x * wid, v.y * len, v.z + curl * abs(v.x) * 0.8) * size;
   // The leaf lies in its local xy plane, stem at the origin: pitch about x, then yaw about y.
   let q = vec3f(lp.x, lp.y * cp - lp.z * sp, lp.y * sp + lp.z * cp);
-  o.pos = base + vec3f(q.x * yawc + q.z * yaws, q.y, -q.x * yaws + q.z * yawc);
+  o.pos = base + turnBy(vec3f(q.x * yawc + q.z * yaws, q.y, -q.x * yaws + q.z * yawc), turnA, turnB);
   let n = vec3f(0.0, -sp, cp);
-  o.nrm = vec3f(n.z * yaws, n.y, n.z * yawc);
+  o.nrm = turnBy(vec3f(n.z * yaws, n.y, n.z * yawc), turnA, turnB);
   return o;
 }
-`;
+${TRAMPLE_VS}`;
 
 export const SHADOW = /* wgsl */ `
 ${COMMON}
@@ -660,14 +735,43 @@ ${PLANT_VS_IO}
 @vertex fn solid(v: SIn) -> @builtin(position) vec4f {
   return g.sunProj * (g.bones[v.aux.x] * vec4f(v.pos + hung(v), 1.0));
 }
-@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f) -> @builtin(position) vec4f {
-  let p = plant(v, i0, i1, i2, 0.0);
+@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f, @builtin(instance_index) ix: u32) -> @builtin(position) vec4f {
+  let p = trample(plant(v, i0, i1, i2, 0.0), v, i0, i1, ix);
   return g.sunProj * vec4f(p.pos, 1.0);
+}
+`;
+
+/** The pass that bends the rooted plants out of the bodies and steps what they remember (trample.ts). */
+export const TRAMPLE = /* wgsl */ `
+${COMMON}
+${SOLID_VS_IO}
+${PLANT_VS_IO}
+${TRAMPLE_CS}`;
+
+/**
+ * Rain's first drops on what faces the sky (solidF's wet): 1 on a drop, 0 between. Round drops scattered over the
+ * thing's own ground plan (`lp`: its place before its bone moves it, so the drops stay on a walker): a cell of
+ * `DROP_CELL` holds at most one, anywhere in it but wholly inside, so no drop is cut straight; more of them, and
+ * bigger, the wetter (`wet`, 0..1); never under an art pixel across (`mpp`, metres an art pixel) and fewer the smaller
+ * they come out, so a far look is not glitter. (Each 5 cm cell of the world's axes and heights wholly in or out made
+ * one camouflage of dark blocks over all that faces the sky, the robot most, for the first 17 s of every shower.)
+ * scripts/hero-drops-check.ts holds it to that.
+ */
+export const DROPS = /* wgsl */ `
+const DROP_CELL = 0.06;
+fn rainSpots(lp: vec3f, wet: f32, mpp: f32) -> f32 {
+  let cell = floor(lp.xz / DROP_CELL);
+  let k = hash21(cell + 2.7);
+  let ctr = (cell + 0.3 + 0.4 * vec2f(hash21(cell + 5.1), hash21(cell + 9.3))) * DROP_CELL;
+  let r = min(max(mpp * 0.8, (0.008 + 0.01 * k) * (0.7 + 0.3 * smoothstep(0.1, 0.5, wet))), 0.3 * DROP_CELL);
+  let many = wet * 2.2 * clamp(0.006 / mpp, 0.35, 1.0);
+  return step(hash21(cell + 17.3), many) * step(length(lp.xz - ctr), r);
 }
 `;
 
 export const SCENE = /* wgsl */ `
 ${COMMON}
+${DROPS}
 @group(1) @binding(0) var shadowMap: texture_depth_2d;
 @group(1) @binding(1) var shadowSamp: sampler_comparison;
 @group(1) @binding(2) var atlas: texture_2d<f32>;
@@ -787,6 +891,11 @@ fn lightOn(alb: vec3f, n: vec3f, wpos: vec3f, bake: f32, wrap: f32) -> vec3f {
   fire = fire / (1.0 + 0.45 * max(fire.r, max(fire.g, fire.b)));
   return alb * (sun * (1.0 - 0.8 * quiet) + amb + fire * (0.4 + 0.6 * bake) * (1.0 - 0.5 * quiet));
 }
+
+// The birds' parts (every bone of each, world.ts BONE): their pixels keep to the birds' own colours (BIRD_MARK).
+fn isBird(b: u32) -> bool { return ${Object.entries(BONE).filter(([name]) => name.startsWith('bird')).map(([, v]) => `b == ${v}u`).join(' || ')}; }
+// A bird's spare mark: compose quantises its pixels to BIRD_PALETTE alone.
+const BIRD_MARK = ${f(BIRD_MARK)};
 
 fn encode(c: vec3f) -> vec3f {
   // A soft shoulder, then sRGB.
@@ -1474,10 +1583,9 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
   var wetK = 0.0;
   var sheen = vec3f(0.0);
   if (g.wx.y > 0.004 && n.y > 0.55 && water < 0.5 && ((mat == 0u && i.wpos.y < 2.6) || mat == 5u || mat == 7u || mat == 8u || mat == 10u || mat == 11u || mat == 12u)) {
-    // (In spots only while rain is falling on it: the first drops. Damp that nothing is raining on, fog's dew or a
-    // shower's drying, is even. Spots held at a part-wet with no rain were a fixed camouflage of dark 5 cm blocks
-    // over all that faces the sky, the robot most: fog is wet 0.25 and no rain.)
-    let spots = step(hash21(floor(i.wpos.xz * 21.0) + floor(i.wpos.y * 7.0)), g.wx.y * 1.7);
+    // (In spots only while rain is falling on it: the first drops (DROPS). Damp that nothing is raining on, fog's dew
+    // or a shower's drying, is even: fog is wet 0.25 and no rain.)
+    let spots = rainSpots(i.lpos, g.wx.y, g.camRight.w);
     let falling = smoothstep(0.004, 0.06, g.wx.x);
     let wet = mix(smoothstep(0.0, 0.75, g.wx.y), mix(spots, 1.0, smoothstep(0.4, 0.75, g.wx.y)), falling) * smoothstep(0.55, 0.8, n.y);
     wetK = wet;
@@ -1493,6 +1601,13 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
       sheen += L.col.rgb * at * at * (sp * sp * sp * sp * sp * sp) * 0.22;
     }
     emit += sheen * wet * step(0.5, vnoise(i.wpos.xz * vec2f(26.0, 7.0)) + 0.25 * g.wx.y);
+    // A near stroke thrown back by the wet (sunDir and sunCol are the stroke's while it lights the ground, sky.ts
+    // envAt): cold glints from its side for the instant it lasts, a little above white.
+    if (g.hdr.w > 0.004) {
+      let glint = pow(max(dot(r, g.sunDir.xyz), 0.0), 14.0) * wet * g.hdr.w * step(0.4, vnoise(i.wpos.xz * vec2f(31.0, 11.0)));
+      emit += g.sunCol.rgb * glint * 2.4;
+      heat = max(heat, 0.5 * glint);
+    }
     // Under each warm light a long soft streak of it lies on the wet ground toward the eye (the wet-night
     // reflection), broken into dashes; the pool's true mirror image is besides this.
     if (n.y > 0.9) {
@@ -1659,7 +1774,8 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
   var o: FOut;
   o.col = vec4f(mix(encode(c), paint.rgb, paint.a), hot(heat));
   // The spare mark: 0 a solid; 0.02 glass that glows (the firebox door, the terminal's screen: rain is not drawn across it); 0.06 to 0.18 wet flagstone (how wet); 0.22 to 0.48 standing water (how much of it is
-  // mirror); 1 plants.
+  // mirror); 1 plants; BIRD_MARK a bird.
+  if (isBird(i.aux.x)) { spare = BIRD_MARK; }
   o.mark = markOf(n, i.aux.w, spare);
   return o;
 }
@@ -1672,8 +1788,9 @@ struct POut {
   @location(3) tip: f32,
   @location(4) load: f32,
 };
-@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f) -> POut {
-  let p = plant(v, i0, i1, i2, 1.0);
+@vertex fn plantV(@location(0) v: vec4f, @location(1) i0: vec4f, @location(2) i1: vec4f, @location(3) i2: vec4f, @builtin(instance_index) ix: u32) -> POut {
+  // (Bent out of the bodies that go through it: trample.ts.)
+  let p = trample(plant(v, i0, i1, i2, 1.0), v, i0, i1, ix);
   var o: POut;
   o.wpos = p.pos;
   o.nrm = p.nrm;
@@ -1750,9 +1867,9 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
   var axis = vec2f(1.0, 0.0);
   var thin = 1.0;
   var seg = vec3f(0.0);
-  // What the air carries goes round what stands (carry) and never into it (keepOut). How far keepOut had to move it:
-  // one that began well inside something is not drawn.
-  var moved = 0.0;
+  // What the air carries goes round what stands (carry) and never into it (keepOut). How much of it keepOut lets show:
+  // one deep in a tall thing, or where the way out of it is not one way, is not drawn.
+  var show = 1.0;
   if (i1.x < 0.5) { size *= lit; }
   if (i1.x > 0.5 && i1.x < 1.5) {
     // A spark or firefly: wanders, and winks.
@@ -1763,7 +1880,7 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     pos = carry(pos, shove) + vec3f(0.0, 0.06 * shove, 0.0);
     let ko = keepOut(pos);
     pos = ko.xyz;
-    moved = ko.w;
+    show = ko.w;
     size *= (0.55 + 0.45 * sin(t * 2.3 + i1.y * 17.0)) * max(lit, i1.w);
   }
   if (i1.x > 1.5 && i1.x < 2.5) {
@@ -1778,7 +1895,7 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     pos = carry(pos + half, u * (0.3 + u) * i1.w * 0.5 * blown) + half + vec3f(sin(u * 5.0 + i1.y * 9.0) * 0.08, 0.0, 0.0);
     let ko = keepOut(pos);
     pos = ko.xyz;
-    moved = ko.w;
+    show = ko.w;
     size *= (0.5 + u) * sin(u * 3.14159) * select(1.0, clamp(lit, 0.0, 1.0), i1.w > 0.5);
   }
   if (i1.x > 2.5 && i1.x < 3.5) {
@@ -1804,12 +1921,16 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     pos = carry(pos + thrown + half, s * (0.6 * tore + 0.6 * s) * reach) + half;
     let ko = keepOut(pos);
     pos = ko.xyz;
-    moved = ko.w;
+    show = ko.w;
     size *= lit * (1.0 - u * u) * step(0.02, u) * (0.8 + 0.2 * sin(t * 7.0 + a));
     // (How far through its life: it cools as it goes, cardF.)
     prog = u;
   }
-  if (i1.x > 10.5) {
+  if (i1.x > 12.5) {
+    // A worm (birds.ts wormCards): it lies where it is put; cardV lays the card along it.
+  } else if (i1.x > 11.5) {
+    // A night visitor's eye (story.ts TAPETUM): it stays where it is put.
+  } else if (i1.x > 10.5) {
     // Dust off the dry path as a front crosses it: a few grains skitter up and downwind, low, and settle; none once
     // the path is wet.
     let fr = frontAt(pos);
@@ -1817,10 +1938,10 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let take = step(hash11(fr.y * 1.7 + i1.y * 13.0), clamp((g.wind.z - 0.45) * 0.9, 0.0, 0.9));
     let on = take * step(0.0, sn) * step(sn, 1.4) * (1.0 - smoothstep(0.08, 0.35, g.wx.y));
     let hop = 0.3 * (0.4 + hash11(i1.y * 5.0)) * sin(clamp(sn / 1.4, 0.0, 1.0) * 3.14159);
-    pos = carry(pos, clamp(sn, 0.0, 1.4) * (1.6 + 0.9 * hash11(i1.y * 3.0))) + vec3f(0.12 * sin(sn * 5.0 + i1.y * 9.0), hop, 0.12 * cos(sn * 4.0 + i1.y * 7.0));
+    pos = carrySince(pos, clamp(sn, 0.0, 1.4) * (1.6 + 0.9 * hash11(i1.y * 3.0)), t - max(sn, 0.0), false) + vec3f(0.12 * sin(sn * 5.0 + i1.y * 9.0), hop, 0.12 * cos(sn * 4.0 + i1.y * 7.0));
     let ko = keepOut(pos);
     pos = ko.xyz;
-    moved = ko.w;
+    show = ko.w;
     size *= on * (1.0 - sn / 1.4);
   } else if (i1.x > 9.5) {
     // A wind line: the way an illustrator draws wind, a stroke that rides a gust front across the clearing. It draws
@@ -1831,10 +1952,11 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let take = step(hash11(fr.y * 2.3 + i1.y * 17.0), clamp((g.wind.z - 0.62) * 1.1, 0.0, 0.6));
     prog = fr.x / 1.8;
     let run = min(fr.x, 1.8) * ${f(GUST.speed)};
-    pos = carry(pos, run) + vec3f(0.0, 0.05 * run, 0.0);
-    let ko = keepOut(pos);
+    let hy = pos.y;
+    pos = carrySince(pos, run, t - fr.x, true) + vec3f(0.0, 0.05 * run, 0.0);
+    let ko = keepOutAt(pos, hy);
     pos = ko.xyz;
-    moved = ko.w;
+    show = ko.w;
     size *= take * step(prog, 1.0) * step(g.fire.w, 0.5);
     let fl = airAt(pos) + g.wind.xy * 0.05;
     let v3 = normalize(vec3f(fl.x, 0.0, fl.y));
@@ -1889,18 +2011,29 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let go = step(s, 3.2) * step(0.05, s) * take;
     let k = clamp(i2.w, 0.0, 1.0);
     let drop = (-0.5 * s * s - 0.3 * s) * k + (0.45 * s - 0.06 * s * s) * (1.0 - k);
-    let half = vec3f(0.0, 0.5 * drop, 0.0);
-    pos = carry(pos + half, clamp(s, 0.0, 3.2) * 2.4) + half + vec3f(sin(s * 5.0 + i1.y * 20.0) * 0.25, 0.2 * sin(s * 7.0 + i1.y * 9.0), cos(s * 4.0 + i1.y * 13.0) * 0.25);
-    let ko = keepOut(pos);
+    // (Carried along one streamline, at one height the whole flight (half its drop at the flight's middle, s 1.6), and
+    // lifted or dropped after. Carried from half its drop so far, its start slid each frame onto a new streamline, and
+    // where the air parts round a post the next one ran down the post's other side: a seed jumped 0.45 m a frame.)
+    let ride = 0.5 * (-1.76 * k + 0.5664 * (1.0 - k));
+    let run = carrySince(pos + vec3f(0.0, ride, 0.0), clamp(s, 0.0, 3.2) * 2.4, t - max(s, 0.0), true);
+    let hy = pos.y + ride;
+    // (Its flutter, 25 cm either way off its streamline, dies within 87 cm of a tall thing's footprint, where it
+    // would take it in: put out again by keepOut, round a corner of the cabinets or the terminal, a torn leaf popped
+    // 8 art px in a frame, 4 a second. Over 30 cm a seed at 6 m/s lost its flutter in three frames and popped too.)
+    let room = smoothstep(AIR_GAP, AIR_GAP + 0.8, tallFoot(run.xz).x);
+    pos = vec3f(run.x, pos.y + drop, run.z) + vec3f(sin(s * 5.0 + i1.y * 20.0) * 0.25 * room, 0.2 * sin(s * 7.0 + i1.y * 9.0), cos(s * 4.0 + i1.y * 13.0) * 0.25 * room);
+    let ko = keepOutAt(pos, hy);
     pos = ko.xyz;
-    moved = ko.w;
+    show = ko.w;
     flap = 0.3 + 0.7 * abs(sin(s * 9.0 + i1.y * 31.0));
     size *= go * (1.0 - s / 3.2);
   } else if (i1.x > 4.5) {
     // A butterfly: loops about its place, wings beating; round what stands, never into it.
     let a = t * 0.5 + i1.y * 40.0;
     pos += vec3f(sin(a * 1.3) * 1.3 + sin(a * 3.1) * 0.3, sin(a * 2.3) * 0.35 + 0.1 * sin(t * 6.0 + i1.y * 9.0), cos(a * 0.9) * 1.1 + cos(a * 2.7) * 0.3) * i2.w;
-    pos = keepOut(pos).xyz;
+    let ko = keepOut(pos);
+    pos = ko.xyz;
+    show = ko.w;
     // (The fox's butterfly flies on the CPU, strength 0: its phase is then its heading, and its beat its own.)
     let led = i2.w == 0.0;
     flap = 0.25 + 0.75 * abs(sin(t * 11.0 + select(i1.y * 31.0, 9.6, led)));
@@ -1909,7 +2042,7 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
     let fly = vec2f(1.69 * cos(a * 1.3) + 0.93 * cos(a * 3.1), -0.99 * sin(a * 0.9) - 0.81 * sin(a * 2.7)) * sign(i2.w);
     seg = vec3f(select(normalize(fly + vec2f(0.0001, 0.0)), vec2f(cos(i1.y), sin(i1.y)), led), 0.0);
   }
-  size *= 1.0 - smoothstep(0.15, 0.4, moved);
+  size *= show;
   // (Nothing that flies or falls crosses the quiet side.)
   if (flat < 0.5 && quietAt(pos) > 0.5) { size = 0.0; }
   c.pos = pos;
@@ -1968,6 +2101,29 @@ fn carried(i0: vec4f, i1: vec4f, i2: vec4f) -> Carried {
   // (A wind line carries its own shape's number and its size, to draw its stroke an art pixel wide.)
   if (c.thin < 0.99) { o.k = vec4f(v.i1.x, c.prog, hash11(v.i1.y * 3.1), size); }
   o.col = v.i2;
+  if (v.i1.x > 12.5) {
+    // A worm (birds.ts wormCards): a stroke from its tail (the card's place, at its burrow) along its run (the
+    // colour) to its head. The card is laid along the run as the picture shows it, as long as it and as wide as the worm
+    // (i1.w, at least an art pixel and a half) with a pixel's margin, and drawn a little toward the eye (it lies on the
+    // ground). k: the kind, its own phase, the card's half length and half width; col: its length across the picture,
+    // its width, how loose it lies (1 crawling on the ground, 0 taut in a beak).
+    let run = v.i2.xyz;
+    let a = vec2f(dot(run, g.camRight.xyz), dot(run, upv));
+    let len = max(length(a), 1e-5);
+    let ax = a / len;
+    let px = g.camRight.w;
+    let wid = max(v.i1.w, 1.5 * px);
+    let hw = 0.5 * wid + px;
+    let hl = 0.5 * len + hw;
+    let q = (ax * v.corner.x * hl + vec2f(-ax.y, ax.x) * v.corner.y * hw) * step(1e-6, size);
+    let mid = pos + run * 0.5;
+    w = mid + g.camRight.xyz * q.x + upv * q.y;
+    o.clip = clipOf(w - fw * 0.06);
+    o.wp = w;
+    o.dep = o.clip.z / o.clip.w;
+    o.k = vec4f(v.i1.x, v.i1.y, hl, hw);
+    o.col = vec4f(len, wid, v.i2.w, 0.0);
+  }
   return o;
 }
 
@@ -2067,6 +2223,39 @@ fn cardShade(i: COut) -> FOut {
   let r = length(i.uv);
   // The light a mark drawn on the air is seen by: pale in the day, faint at night, warm near the fire.
   let seen = clamp(dot(g.skyCol.rgb, vec3f(1.03)) * 1.5 + 0.2, 0.25, 1.0);
+  if (kind > 12.5) {
+    // A worm: pink-brown, its saddle (the clitellum) a little paler two thirds of the way to its head, a few art
+    // pixels long and one or two wide. Loose on the ground it crawls: a wave of narrowing and swelling runs back along
+    // it (peristalsis) and its body sways a little; taut in a beak it is drawn straight and thin. Both ends taper.
+    let len = i.col.x;
+    let wid = i.col.y;
+    let loose = i.col.z;
+    let px = g.camRight.w;
+    let s = (i.uv.x * i.k.z + 0.5 * len) / len;
+    if (s < 0.0 || s > 1.0) { discard; }
+    let y = i.uv.y * i.k.w;
+    let ph = i.k.y * 6.2831853;
+    let mid = loose * 0.35 * wid * sin(s * 9.0 - t * 2.3 + ph) * smoothstep(0.0, 0.3, s);
+    let pulse = 1.0 + 0.3 * loose * sin(s * 18.0 + t * 5.0 + ph);
+    let taper = mix(0.45, 1.0, smoothstep(0.0, 0.15, s) * smoothstep(1.0, 0.8, s));
+    let half = max(0.5 * wid * taper * pulse * mix(0.8, 1.0, loose), 0.5 * px);
+    let off = abs(y - mid);
+    if (off > half) { discard; }
+    let saddle = smoothstep(0.6, 0.63, s) * smoothstep(0.73, 0.7, s);
+    var c = mix(vec3f(0.62, 0.36, 0.33), vec3f(0.78, 0.5, 0.45), saddle);
+    // (Rounder in the middle: the lit side a touch paler, the far edge a touch darker.)
+    c *= 0.86 + 0.14 * (1.0 - off / half);
+    o.col = vec4f(c * seen, 1.0);
+    o.mark = vec4f(0.5, 0.5, 0.0, 0.0);
+    return o;
+  }
+  if (kind > 11.5) {
+    // A night visitor's eye: a round point of the light it throws back, flat, no line round it, never above white.
+    if (r > 1.0) { discard; }
+    o.col = vec4f(i.col.rgb, 1.0);
+    o.mark = vec4f(0.5, 0.5, 0.0, 0.0);
+    return o;
+  }
   if (kind > 10.5) {
     // A grain of dust.
     if (r > 0.75) { discard; }
@@ -2143,9 +2332,26 @@ fn cardShade(i: COut) -> FOut {
     o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
     return o;
   }
+  if (kind > 3.5 && kind < 4.5 && i.col.a > 0.5) {
+    // The splice's fizz (story.ts, sky.ts Weather.fizz): a blue-white point, white through its middle and the middle
+    // well above white, for the few hundredths of a second each lives; its strength, 0.5..1, says how hot.
+    if (r > 0.62) { discard; }
+    let pale = step(r, 0.24);
+    o.col = vec4f(mix(i.col.rgb, vec3f(0.95, 0.98, 1.0), pale), hot(pale * (i.col.a - 0.1)));
+    o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+    return o;
+  }
   if (kind < 1.5 || kind > 2.5) {
     if (r > 0.62) { discard; }
     let core = step(r, 0.34);
+    if (kind > 3.5 && i.col.b > i.col.r + 0.15) {
+      // A cold spark (blue: the firebox's igniter, and its gas's first lick of flame): its colour, a small middle
+      // white and a little above it.
+      let pale = step(r, 0.2);
+      o.col = vec4f(mix(i.col.rgb, vec3f(0.92, 0.96, 1.0), pale), hot(0.3 * pale));
+      o.mark = vec4f(0.5, 0.5, 1.0, 0.0);
+      return o;
+    }
     if (kind > 2.5) {
       // An ember: pale and above white as it leaves the fire, then orange, then a red that is going out.
       let u = i.k.y;
@@ -2201,6 +2407,25 @@ export const PALETTE = [
 	'#5a5a28', '#7a7a2c', '#a39234', '#c9ab45',
 	'#3a2a40', '#5a3a4a',
 ];
+/**
+ * The colours a bird's pixels may take (of `PALETTE`): the darks, rust to its brightest orange and the fire's reds (a
+ * robin's breast and back), the warm greys, the sand and the iron greys (a tit's). Not the greens, yellows, olives,
+ * pinks or plums: a bird's browns lit dimly lie between those and its own, and quantised to the whole palette a bird in
+ * flight, its light changing a little each frame, came out yellow-green one frame and pink the next.
+ * (scripts/hero-bird-check.ts --render holds every bird pixel to these.)
+ */
+export const BIRD_PALETTE = [
+	'#14121a', '#1f1d2b', '#2a2a3a',
+	'#2f1e22', '#4a2a26', '#6b3a2a', '#8f4f2b', '#b56b32', '#d48a45',
+	'#232838', '#343c4f', '#4a566b', '#66758a', '#8a99a8', '#b3bfc4',
+	'#4c4a4a', '#6e6a62', '#8f8a7c', '#b1ab97', '#d0c9b0',
+	'#7d6e58', '#a8977a', '#c9b994', '#e2d6b3', '#f3ecd2',
+	'#7a1f1a', '#b3321d', '#d6401c', '#ee7a2b', '#f6a53a',
+];
+const wgslOf = (h: string) => {
+	const n = parseInt(h.slice(1), 16);
+	return `vec3f(${((n >> 16) / 255).toFixed(4)}, ${(((n >> 8) & 255) / 255).toFixed(4)}, ${((n & 255) / 255).toFixed(4)})`;
+};
 const palWgsl = PALETTE.map((h) => {
 	const n = parseInt(h.slice(1), 16);
 	return `vec3f(${((n >> 16) / 255).toFixed(4)}, ${(((n >> 8) & 255) / 255).toFixed(4)}, ${((n & 255) / 255).toFixed(4)})`;
@@ -2224,6 +2449,8 @@ ${FULL}
 
 const NPAL = ${PALETTE.length};
 const PAL = array<vec3f, NPAL>(${palWgsl});
+const NBPAL = ${BIRD_PALETTE.length};
+const BPAL = array<vec3f, NBPAL>(${BIRD_PALETTE.map(wgslOf).join(', ')});
 const BAYER = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
 
 fn dAt(p: vec2i) -> f32 { return textureLoad(depthT, p, 0); }
@@ -2232,6 +2459,20 @@ fn nearestPal(c: vec3f) -> vec3f {
   var best = pal[0];
   var bd = 1e9;
   for (var k = 0; k < NPAL; k++) {
+    let e = (pal[k] - c) * vec3f(0.55, 0.77, 0.4);
+    // Lightness counts for more than hue: a ramp should step in value first.
+    let l = dot(pal[k] - c, vec3f(0.299, 0.587, 0.114));
+    let dd = dot(e, e) + l * l * 1.4;
+    if (dd < bd) { bd = dd; best = pal[k]; }
+  }
+  return best;
+}
+// The same, from the birds' colours alone (BIRD_PALETTE).
+fn nearestBird(c: vec3f) -> vec3f {
+  var pal = BPAL;
+  var best = pal[0];
+  var bd = 1e9;
+  for (var k = 0; k < NBPAL; k++) {
     let e = (pal[k] - c) * vec3f(0.55, 0.77, 0.4);
     // Lightness counts for more than hue: a ramp should step in value first.
     let l = dot(pal[k] - c, vec3f(0.299, 0.587, 0.114));
@@ -2290,6 +2531,56 @@ fn idOf(m: vec4f) -> f32 { return m.w - 256.0 * floor(m.w / 256.0); }
 fn whoOf(m: vec4f) -> f32 { return floor(m.w / 256.0); }
 const INK_SEL = vec3f(0.984, 0.949, 0.812);
 
+const PAL_BOLT_CORE = vec3f(0.9137, 0.8941, 0.9412);  // #e9e4f0
+const PAL_BOLT_HALO = vec3f(0.5608, 0.7529, 0.8157);  // #8fc0d0
+const PAL_BOLT_DEEP = vec3f(0.3098, 0.4980, 0.6392);  // #4f7fa3
+// The bolt at an art pixel p (g.hoverR: its brightness, shape and place across; g.sunCol.w: how near, its size): it
+// comes down from above the top of the picture into the far wood in jagged steps, a few branches leaving it and
+// stepping down and out. x: how far p is from the nearest of it, art pixels; y: how thick the part there is (1 the
+// channel, less for a branch, less down it); z: 0 past the channel's foot, where it goes into the wood.
+fn boltAt(p: vec2f, size: vec2f) -> vec3f {
+  let seed = g.hoverR.y * 113.0;
+  let nf = g.sunCol.w;
+  let len = size.y * mix(0.17, 0.3, nf);
+  let x0 = g.hoverR.z * size.x;
+  if (p.y > len + 4.0 || abs(p.x - x0) > len * 0.9) { return vec3f(99.0, 1.0, 0.0); }
+  let seg = len / 12.0;
+  let lean = (hash11(seed + 0.5) - 0.5) * 0.5;
+  var a = vec2f(x0, -3.0);
+  var best = 99.0;
+  var thick = 1.0;
+  var bk = array<i32, 3>(2 + i32(hash11(seed + 1.1) * 3.0), 5 + i32(hash11(seed + 2.2) * 3.0), 8 + i32(hash11(seed + 3.3) * 2.0));
+  for (var i = 0; i < 12; i++) {
+    let fi = f32(i);
+    let b = a + vec2f((hash11(seed + fi * 7.13) - 0.5 + lean) * seg * 1.5, seg * (0.75 + 0.5 * hash11(seed + fi * 3.71)));
+    let d = segDist(p, a, b);
+    let th = mix(1.0, 0.7, fi / 12.0);
+    if (d / th < best / thick) { best = d; thick = th; }
+    // A branch from this node: down and out to one side, in shorter steps, thinner and dimmer as it goes.
+    for (var k = 0; k < 3; k++) {
+      if (bk[k] != i) { continue; }
+      let side = select(-1.0, 1.0, hash11(seed + f32(k) * 5.9 + fi) > 0.5);
+      var q = b;
+      for (var j = 0; j < 5; j++) {
+        let fj = f32(j);
+        let back = select(1.0, -0.7, hash11(seed + fi * 3.3 + fj * 8.9) < 0.3);
+        let r = q + vec2f(side * back * seg * (0.25 + 0.55 * hash11(seed + fi * 1.9 + fj * 4.3)), seg * (0.3 + 0.45 * hash11(seed + fi * 2.7 + fj * 6.1)));
+        let dq = segDist(p, q, r);
+        let tq = 0.62 - 0.08 * fj;
+        if (dq / tq < best / thick) { best = dq; thick = tq; }
+        q = r;
+      }
+    }
+    a = b;
+  }
+  // (Into the wood: the last steps sink into the dark between the trunks.)
+  return vec3f(best, thick, smoothstep(a.y + 2.0, a.y - seg * 1.5, p.y));
+}
+fn segDist(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+  let ab = b - a;
+  let t = clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0);
+  return length(p - a - ab * t);
+}
 @fragment fn composeF(i: FV) -> @location(0) vec4f {
   let size = vec2i(textureDimensions(colT));
   let p0 = clamp(vec2i(i.pos.xy), vec2i(0), size - 1);
@@ -2357,6 +2648,8 @@ const INK_SEL = vec3f(0.984, 0.949, 0.812);
     // (Not a fire or a lamp: what gives light of its own is as bright in the water as it is, or a low fire's image is mud.)
     let hot = smoothstep(0.25, 0.6, refl.r - refl.b) * mr.a;
     refl = max(vec3f(lum) + (refl - vec3f(lum)) * 1.25, vec3f(0.0)) * mix(0.86, 1.08, hot);
+    // (A near stroke on the far side of the water is thrown back by all of it at once, broken by the rings.)
+    refl += g.sunCol.rgb * pow(max(dot(reflect(g.camFwd.xyz, vec3f(0.0, 1.0, 0.0)), g.sunDir.xyz), 0.0), 5.0) * g.hdr.w * (0.8 - 0.6 * clamp(abs(rp.x) + abs(rp.y), 0.0, 1.0));
     rgb = mix(rgb, refl + g.skyCol.rgb * 0.1, k);
     rgb *= 1.0 - 0.45 * max(-rp.w, 0.0);
     splash = max(rp.w, 0.0);
@@ -2384,6 +2677,15 @@ const INK_SEL = vec3f(0.984, 0.949, 0.812);
   // Distance: what is far up the picture sinks into the dark between the trunks.
   let haze = clamp((zc - 3.0) / 15.0, 0.0, 0.55);
   rgb = mix(rgb, mix(vec3f(0.13, 0.3, 0.25) * lightK, g.skyCol.rgb * 0.8, 0.25), haze * (1.0 - 0.6 * max(bright - 0.75, 0.0) * 4.0));
+  // The cloud lit from inside by a stroke (skyCol.w): its light lies on the far wood up the picture, unevenly, as
+  // through gaps in the cloud, and most near the bolt when one is drawn. A far stroke is this alone: sheet lightning.
+  let uv = (vec2f(px) + 0.5) / vec2f(size);
+  if (g.skyCol.w > 0.002) {
+    let farK = smoothstep(1.0, 11.0, zc);
+    let gap = smoothstep(0.25, 0.85, vnoise(uv * vec2f(5.0, 3.0) + vec2f(g.hoverR.y * 37.0, g.wx2.y)));
+    let side = select(1.0, 0.4 + 0.6 * exp(-pow((uv.x - g.hoverR.z) * 3.0, 2.0)), g.hoverR.x > 0.0);
+    rgb += vec3f(0.3, 0.37, 0.52) * g.skyCol.w * farK * (0.3 + 0.7 * gap) * side;
+  }
   // How the weather and the hour feel, drawn rather than measured. The fire is the one warm, safe place: round it the
   // colour is full and warm, and that warmth falls away with distance from it, to a cold that drains the colour
   // out and turns it blue in a storm and in the dark. A storm is heavy too: what is far goes flat and grey. Clearing
@@ -2495,7 +2797,30 @@ const INK_SEL = vec3f(0.984, 0.949, 0.812);
   // Ordered dither, then the palette.
   // The dither's grid is the world's, not the glass's: when the camera steps an art pixel, the pattern goes with the things.
   let b = (BAYER[((px.y + i32(g.camPos.w)) & 3) * 4 + ((px.x + i32(g.camUp.w)) & 3)] + 0.5) / 16.0 - 0.5;
-  rgb = nearestPal(rgb + b * 0.085);
+  if (abs(m.z - ${f(BIRD_MARK)}) < 0.002) { rgb = nearestBird(rgb + b * 0.085); } else { rgb = nearestPal(rgb + b * 0.085); }
+  // The bolt, beyond the clearing (boltAt): in stepped bands of the palette's cold colours, a white core, a pale blue
+  // halo and a dithered deep blue round it, seen only where the picture shows what is far (the far wood between the
+  // trunks: anything near stands before it) and faint in the quiet side. Between its return strokes the channel
+  // still glows, dim and blue. Its core goes above the fire's peak on a screen with the range (over).
+  var over = 0.0;
+  var boltLift = 0.0;
+  if (g.hoverR.x > 0.003) {
+    let bd = boltAt(vec2f(px) + 0.5, vec2f(size));
+    let seen = smoothstep(4.0, 8.0, zc) * (1.0 - 0.8 * qz) * bd.z;
+    let bk = g.hoverR.x * seen;
+    let strong = bk > 0.3;
+    let dots = ((px.x + i32(g.camUp.w) + px.y + i32(g.camPos.w)) & 1) == 0;
+    if (bd.x < 0.62 * bd.y + 0.1 && bk > 0.04) {
+      rgb = select(PAL_BOLT_HALO, PAL_BOLT_CORE, strong);
+      boltLift = select(0.4 * bk, 1.0, strong);
+      over = select(0.0, bk, strong);
+    } else if (bd.x < 1.7 * bd.y && bk > 0.08) {
+      rgb = select(PAL_BOLT_DEEP, PAL_BOLT_HALO, strong);
+      boltLift = 0.45 * bk;
+    } else if (bd.x < 3.4 * bd.y && bk > 0.3 && dots) {
+      rgb = PAL_BOLT_DEEP;
+    }
+  }
   // Alpha: how far above white this pixel goes on a screen that can show it (presentF). What the scene said (the
   // fire's core, sparks, a lamp's glass, the screen's letters), less what mist is before it; and in a near flash the
   // brightest of what the stroke lights, a little: at most 0.15 (light times 1.45 at the peak of 4), and only on
@@ -2504,7 +2829,9 @@ const INK_SEL = vec3f(0.984, 0.949, 0.812);
   // flashes' count is sky.ts flashOf's and does not change: two peaks a stroke, strokes 8 s or more apart.
   var lift = (1.0 - c.a) / 0.8 * (1.0 - fogK);
   lift = max(lift, g.hdr.w * 0.15 * smoothstep(0.72, 0.95, dot(rgb, vec3f(0.3, 0.59, 0.11))) * (1.0 - qz));
-  return vec4f(rgb, lift);
+  lift = max(lift, boltLift);
+  // (The scene's lift takes alpha 0..HDR.scene, the bolt's own above the fire the rest: presentF aboveWhite.)
+  return vec4f(rgb, min(lift, 1.0) * ${f(HDR.scene)} + over * ${f(1 - HDR.scene)});
 }
 `;
 
@@ -2515,6 +2842,23 @@ ${FULL}
 @group(1) @binding(0) var srcT: texture_2d<f32>;
 @group(1) @binding(1) var srcS: sampler;
 
+// A 'display-p3' canvas (engine.ts create: a P3 screen that kept the range): the picture's sRGB numbers become P3's.
+override P3: bool = false;
+// composeF's alpha to light, times paper white: the one curve (HDR). 0 is white; the scene's lifts reach the fire's
+// peak at HDR.scene, and lightning's core goes on above it to HDR.bolt.
+fn aboveWhite(a: f32) -> f32 {
+  if (a <= ${f(HDR.scene)}) { return 1.0 + ${f(HDR.fire - 1)} * a / ${f(HDR.scene)}; }
+  return ${f(HDR.fire)} + ${f(HDR.bolt - HDR.fire)} * (a - ${f(HDR.scene)}) / ${f(1 - HDR.scene)};
+}
+// sRGB's curve both ways, kept odd and unclamped above 1 (extended sRGB, which display-p3 shares).
+fn unSrgb(c: vec3f) -> vec3f {
+  let a = abs(c);
+  return sign(c) * select(a / 12.92, pow((a + 0.055) / 1.055, vec3f(2.4)), a > vec3f(0.04045));
+}
+fn reSrgb(c: vec3f) -> vec3f {
+  let a = abs(c);
+  return sign(c) * select(a * 12.92, 1.055 * pow(a, vec3f(1.0 / 2.4)) - 0.055, a > vec3f(0.0031308));
+}
 @fragment fn presentF(i: FV) -> @location(0) vec4f {
   let size = vec2i(textureDimensions(srcT));
   // The camera's move is whole art pixels in the scene and the rest here, in device pixels: the picture glides.
@@ -2522,8 +2866,13 @@ ${FULL}
   let c = textureLoad(srcT, p, 0);
   // c.a: how far above white (composeF). The picture is sRGB-encoded, and so is the canvas, with or without the range
   // above white: light times k is the number times k to the power 1 / 2.2. With no lift this is the picture as it was.
-  if (g.hdr.y > 1.5) { return vec4f(c.rgb * pow((1.0 + c.a * (g.hdr.z - 1.0)) / g.hdr.z, 1.0 / 2.2), 1.0); }
+  if (g.hdr.y > 1.5) { return vec4f(c.rgb * pow(aboveWhite(c.a) / ${f(HDR.bolt)}, 1.0 / 2.2), 1.0); }
   if (g.hdr.y > 0.5) { return vec4f(mix(c.rgb * 0.4, vec3f(1.0, c.a, 1.0), step(0.004, c.a) * (0.4 + 0.6 * c.a)), 1.0); }
-  return vec4f(c.rgb * pow(1.0 + c.a * g.hdr.x, 1.0 / 2.2), 1.0);
+  let lit = c.rgb * pow(select(1.0, aboveWhite(c.a), g.hdr.x > 0.5), 1.0 / 2.2);
+  if (P3) {
+    let l = unSrgb(lit);
+    return vec4f(reSrgb(vec3f(dot(l, vec3f(0.822462, 0.177538, 0.0)), dot(l, vec3f(0.033194, 0.966806, 0.0)), dot(l, vec3f(0.017083, 0.072397, 0.910520)))), 1.0);
+  }
+  return vec4f(lit, 1.0);
 }
 `;

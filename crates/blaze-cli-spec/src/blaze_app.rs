@@ -1158,6 +1158,7 @@ const WARM_TOOLCHAIN_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const WARM_TOOLCHAIN_OPTS: &[OptSpec<'static>] = &[
+    OptSpec { long: "target", value_name: "TRIPLE", help: "Target triple to pre-warm (defaults to host)", .. },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
         long: "origin",

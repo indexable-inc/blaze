@@ -156,6 +156,8 @@ impl<B: Bind> Bind for LauncherOwn<B> {
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),
             #[cfg(target_os = "linux")]
             "dl_iterate_phdr" => Some(crate::symbols::iterate as *const () as u64),
+            #[cfg(unix)]
+            "blaze_poll_page" => Some(crate::poll::poll_page_addr()),
             _ => None,
         } {
             return Some(addr);
@@ -644,6 +646,15 @@ impl Table {
 }
 
 impl Bind for Table {
+    fn intercept(&mut self, name: &str) -> Option<u64> {
+        #[cfg(unix)]
+        if name == "blaze_poll_page" {
+            return Some(crate::poll::poll_page_addr());
+        }
+        let _ = name;
+        None
+    }
+
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
         // A data row: the address `bind` took on the layer's thread; the cell is not touched.
         if let Some(&(_, at)) = self.data[..self.count].iter().find(|(row, _)| *row == name) {

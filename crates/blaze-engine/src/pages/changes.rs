@@ -17,10 +17,10 @@ use core::alloc::Allocator;
 
 use blaze_own::{BTreeMap, BTreeSet, Vec};
 
-use super::bep7::{self, EntrySource, PAGE_FLAG_COMPACT, READER_FLAG_BLOOMS, READER_HEAD_V7, RowBlooms};
+use super::bep7::{self, EntrySource, PAGE_FLAG_COMPACT, READER_HEAD_V7, RowBlooms};
 use super::*;
 use crate::overlay::ModBloom;
-use crate::task_table::{TaskId, TaskTable};
+use crate::task_table::{CellNo, TaskId, TaskTable};
 use crate::{Ask, RowFacts, StoredPages, Work};
 
 fn put_plan(out: &mut SVec<'_, u8>, plan: &Planned) {
@@ -1390,7 +1390,7 @@ fn estimate_added_bytes(kept: &Kept<'_>, work: &Work<'_>, compact: bool) -> u64 
 /// A synthetic [`Name`] whose [`page_of`] at `bits` is `index`.
 fn page_witness(index: usize, bits: u8) -> Name {
     let mut subject = [0u8; 32];
-    let shift = 16u32.saturating_sub(u32::from(bits.min(blaze_drive::answers::MOST_BITS)));
+    let shift = 16u32.saturating_sub(u32::from(bits.min(MOST_BITS)));
     let lead = u16::try_from(index << shift).unwrap_or(0);
     if let Some(head) = subject.get_mut(0..2) {
         head.copy_from_slice(&lead.to_be_bytes());
@@ -1540,13 +1540,13 @@ fn merge_one_reader_names<'a>(
 
     let mut ch = edits.map(|e| e.iter().peekable());
     if let Some((base_page, raw)) = base_entry {
-        let (ids_bytes, blooms_bytes) = VerifiedPage::split_readers_entry(raw);
+        let (ids, mut blooms_iter) = VerifiedPage::split_readers_entry(raw, base_page.is_global_delta());
         let dicts = base_page.dicts();
-        for (i, chunk) in ids_bytes.chunks_exact(bep7::IDX).enumerate() {
-            let reader = dicts.name(view::word(chunk));
-            let old_b = blooms_bytes
-                .and_then(|bs| bs.get(i * 16..(i + 1) * 16))
-                .map(|s| ModBloom(view::u128_le(s)))
+        for raw_idx in ids.iter() {
+            let reader = dicts.name(raw_idx);
+            let old_b = blooms_iter
+                .as_mut()
+                .and_then(|bi| bi.next())
                 .filter(|&b| b != ModBloom::ALL);
             if let Some(ref mut ch_iter) = ch {
                 while ch_iter.peek().is_some_and(|item| item.0 < reader) {
@@ -1653,18 +1653,18 @@ fn merge_one_reader_ids<'a>(
     let mut ei = 0usize;
     let edit_slice = scratch.edit_ids.as_slice();
     if let Some((base_page, raw)) = base_entry {
-        let (ids_bytes, blooms_bytes) = VerifiedPage::split_readers_entry(raw);
+        let (ids, mut blooms_iter) = VerifiedPage::split_readers_entry(raw, base_page.is_global_delta());
         if base_page.is_compact() {
-            // Compact base page `ids_bytes` are already strictly ascending by `TaskId`.
-            for (i, chunk) in ids_bytes.chunks_exact(bep7::IDX).enumerate() {
-                let tid = TaskId(view::word(chunk));
+            // Compact base page `ids` are already strictly ascending by `TaskId`.
+            for raw_tid in ids.iter() {
+                let tid = TaskId(raw_tid);
+                let old_b = blooms_iter
+                    .as_mut()
+                    .and_then(|bi| bi.next())
+                    .filter(|&b| b != ModBloom::ALL);
                 if tasks.name_of(tid).is_none() {
                     continue;
                 }
-                let old_b = blooms_bytes
-                    .and_then(|bs| bs.get(i * 16..(i + 1) * 16))
-                    .map(|s| ModBloom(view::u128_le(s)))
-                    .filter(|&b| b != ModBloom::ALL);
                 while let Some(&(etid, add)) = edit_slice.get(ei) && etid < tid {
                     ei += 1;
                     if add {
@@ -1683,13 +1683,13 @@ fn merge_one_reader_ids<'a>(
         } else {
             scratch.fallback_old_ids.clear();
             let dicts = base_page.dicts();
-            for (i, chunk) in ids_bytes.chunks_exact(bep7::IDX).enumerate() {
-                let reader = dicts.name(view::word(chunk));
-                let Some(tid) = tasks.id_of(reader) else { continue };
-                let old_b = blooms_bytes
-                    .and_then(|bs| bs.get(i * 16..(i + 1) * 16))
-                    .map(|s| ModBloom(view::u128_le(s)))
+            for raw_idx in ids.iter() {
+                let reader = dicts.name(raw_idx);
+                let old_b = blooms_iter
+                    .as_mut()
+                    .and_then(|bi| bi.next())
                     .filter(|&b| b != ModBloom::ALL);
+                let Some(tid) = tasks.id_of(reader) else { continue };
                 scratch.fallback_old_ids.push((tid, old_b));
             }
             scratch.fallback_old_ids.sort_unstable_by_key(|&(tid, _)| tid);
@@ -2268,7 +2268,7 @@ where
 
 /// Permutes `items` in place according to `order`, where `order[dst].1` is the source index
 /// currently holding the element that belongs at `dst`. Consumes `order[..].1` as visited marks.
-fn apply_compact_permutation<T>(items: &mut [T], order: &mut [((u32, Cell), usize)]) {
+fn apply_compact_permutation<T>(items: &mut [T], order: &mut [(u32, usize)]) {
     debug_assert_eq!(items.len(), order.len());
     for start in 0..order.len() {
         let mut dst = start;
@@ -2588,32 +2588,32 @@ fn merge_page<'a, A: Allocator + Copy>(
         return bep7::encode_page_from_sources(bits, index, page_flags, None, slices, alloc, scratch);
     }
 
-    // Compact TaskTable mode: sections are ordered strictly ascending by `(TaskId, Cell)`!
+    // Compact BEP8 mode: task sections are ordered strictly ascending by `TaskId(u32)`,
+    // and cell sections (`CELLS`, `OWED_CELLS`, `READERS`) strictly ascending by `CellNo(u32)`!
     let Some(t) = tasks else {
         return (SVec::new_in(alloc), SVec::new_in(alloc));
     };
     let task_key = |name: Name| -> u32 { t.id_of(name).map_or(u32::MAX, |id| id.0) };
-    let cell_key = |id: CellId| -> (u32, Cell) { (task_key(id.of), id.cell) };
+    let cell_key = |id: CellId| -> u32 { t.cell_no_of(&id).map_or(u32::MAX, |cno| cno.0) };
 
-    // Collect & sort each section by `(TaskId, Cell)` in worker scratch using compact index
-    // orders (`((u32, Cell), usize)` = 32 B/entry) and in-place cycle permutation so large
-    // single-page answers never duplicate `EntrySource` buffers or double-grow in bump frames.
+    // Collect & sort each section by `u32` ID (`TaskId` or `CellNo`) in worker scratch using
+    // compact `(u32, usize)` orders and in-place cycle permutation.
     if let Some(sec) = sections.get_mut(ROWS) {
-        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(ROWS), scratch);
+        let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(ROWS), scratch);
         if let Some(bp) = base {
             for bytes in bp.entries(ROWS) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.rows.contains_key(&name)
                 {
-                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
         for (&name, val) in change.rows.iter() {
             if let Some(row) = val {
-                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                order.push((task_key(name), sec.len()));
                 sec.push(EntrySource::RowRef { name, row, blooms: row_blooms });
             }
         }
@@ -2621,14 +2621,14 @@ fn merge_page<'a, A: Allocator + Copy>(
         apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
     }
     if let Some(sec) = sections.get_mut(CELLS) {
-        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(CELLS), scratch);
+        let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(CELLS), scratch);
         if let Some(bp) = base {
             for bytes in bp.entries(CELLS) {
-                let (tid, cell) = bp.entry_compact_key(CELLS, bytes);
-                if let Some(name) = t.name_of(TaskId(tid))
-                    && !change.cells.contains_key(&CellId { of: name, cell })
+                let cno = view::word(bytes);
+                if let Some(cid) = t.cell_id_of(CellNo(cno))
+                    && !change.cells.contains_key(&cid)
                 {
-                    order.push(((tid, cell), sec.len()));
+                    order.push((cno, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
@@ -2643,14 +2643,14 @@ fn merge_page<'a, A: Allocator + Copy>(
         apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
     }
     if let Some(sec) = sections.get_mut(OWED_CELLS) {
-        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(OWED_CELLS), scratch);
+        let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(OWED_CELLS), scratch);
         if let Some(bp) = base {
             for bytes in bp.entries(OWED_CELLS) {
-                let (tid, cell) = bp.entry_compact_key(OWED_CELLS, bytes);
-                if let Some(name) = t.name_of(TaskId(tid))
-                    && !change.owed_cells.contains_key(&CellId { of: name, cell })
+                let cno = view::word(bytes);
+                if let Some(cid) = t.cell_id_of(CellNo(cno))
+                    && !change.owed_cells.contains_key(&cid)
                 {
-                    order.push(((tid, cell), sec.len()));
+                    order.push((cno, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
@@ -2665,21 +2665,21 @@ fn merge_page<'a, A: Allocator + Copy>(
         apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
     }
     if let Some(sec) = sections.get_mut(OWED_TASKS) {
-        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(OWED_TASKS), scratch);
+        let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(OWED_TASKS), scratch);
         if let Some(bp) = base {
             for bytes in bp.entries(OWED_TASKS) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.owed_tasks.contains_key(&name)
                 {
-                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
         for (&name, val) in change.owed_tasks.iter() {
             if let Some(planned) = val {
-                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                order.push((task_key(name), sec.len()));
                 sec.push(EntrySource::OwedTaskVal { planned: *planned });
             }
         }
@@ -2687,21 +2687,21 @@ fn merge_page<'a, A: Allocator + Copy>(
         apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
     }
     if let Some(sec) = sections.get_mut(FILES) {
-        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(FILES), scratch);
+        let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(FILES), scratch);
         if let Some(bp) = base {
             for bytes in bp.entries(FILES) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.files.contains_key(&name)
                 {
-                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
         for (&file, val) in change.files.iter() {
             if let Some(flat) = val {
-                order.push(((task_key(file), Cell([0; CELL])), sec.len()));
+                order.push((task_key(file), sec.len()));
                 sec.push(EntrySource::FileFlat(flat.as_slice()));
             }
         }
@@ -2709,21 +2709,21 @@ fn merge_page<'a, A: Allocator + Copy>(
         apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
     }
     if let Some(sec) = sections.get_mut(CAUSES) {
-        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(CAUSES), scratch);
+        let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(CAUSES), scratch);
         if let Some(bp) = base {
             for bytes in bp.entries(CAUSES) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.causes.contains_key(&name)
                 {
-                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
         for (&name, val) in change.causes.iter() {
             if let Some((serial, cause)) = val {
-                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                order.push((task_key(name), sec.len()));
                 sec.push(EntrySource::CauseVal { name, serial: *serial, cause: *cause });
             }
         }
@@ -2731,21 +2731,21 @@ fn merge_page<'a, A: Allocator + Copy>(
         apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
     }
     if let Some(sec) = sections.get_mut(RECORDS) {
-        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(RECORDS), scratch);
+        let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(RECORDS), scratch);
         if let Some(bp) = base {
             for bytes in bp.entries(RECORDS) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.records.contains_key(&name)
                 {
-                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
         for (&name, val) in change.records.iter() {
             if let Some(rec_key) = val {
-                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                order.push((task_key(name), sec.len()));
                 sec.push(EntrySource::RecordVal { name, key: *rec_key });
             }
         }
@@ -2756,13 +2756,12 @@ fn merge_page<'a, A: Allocator + Copy>(
     let mut reader_scratch = CompactReaderScratch::new_in(alloc);
     let mut merged_arena = MergedIdsArena::new_in(alloc);
     let mut merged_spans: Vec<MergedReaderSpan, A> = Vec::with_capacity_in(change.readers.len(), scratch);
-    let mut reader_keyed: Vec<((u32, Cell), Result<usize, (&VerifiedPage<'_>, &[u8])>), A> =
+    let mut reader_keyed: Vec<(u32, Result<usize, (&VerifiedPage<'_>, &[u8])>), A> =
         Vec::with_capacity_in(section_cap(READERS), scratch);
     if let Some(bp) = base {
         for bytes in bp.entries(READERS) {
-            let (tid, cell) = bp.entry_compact_key(READERS, bytes);
-            if let Some(name) = t.name_of(TaskId(tid)) {
-                let cid = CellId { of: name, cell };
+            let cno = view::word(bytes);
+            if let Some(cid) = t.cell_id_of(CellNo(cno)) {
                 if let Some(&cell_edits) = change.readers.get(&cid) {
                     if let Some(span) = merge_one_reader_ids(
                         cid,
@@ -2775,10 +2774,10 @@ fn merge_page<'a, A: Allocator + Copy>(
                     ) {
                         let slot = merged_spans.len();
                         merged_spans.push(span);
-                        reader_keyed.push(((tid, cell), Ok(slot)));
+                        reader_keyed.push((cno, Ok(slot)));
                     }
                 } else {
-                    reader_keyed.push(((tid, cell), Err((bp, bytes))));
+                    reader_keyed.push((cno, Err((bp, bytes))));
                 }
             }
         }
@@ -3094,21 +3093,25 @@ where
     F: FnOnce(&[PageJob<'_, '_, '_, '_, '_>]) -> SVec<'a, PageBuilt<'a>>,
 {
     // Intern all newly referenced names deterministically in strictly ascending Name order,
-    // and tombstone tasks retired with no remaining references in `work`.
+    // intern all newly referenced cells in strictly ascending `(TaskId, Cell)` order, and
+    // tombstone tasks retired with no remaining references in `work`.
     let work = kept.answer.work().ok_or(PagesError::Base { serial: kept.answer.serial })?;
     let mut new_names: crate::SSet<'a, Name> = BTreeSet::new_in(alloc);
+    let mut new_cells: crate::SSet<'a, CellId> = BTreeSet::new_in(alloc);
     for (&name, row) in work.rows.iter() {
         if let Some(row) = row {
             new_names.insert(name);
             new_names.insert(row.file);
             for &(cid, _) in row.reads.iter() {
                 new_names.insert(cid.of);
+                new_cells.insert(cid);
             }
         }
     }
     for (&id, val) in work.cells.iter() {
         if val.is_some() {
             new_names.insert(id.of);
+            new_cells.insert(id);
         }
     }
     for (&name, plan) in work.owed_tasks.iter() {
@@ -3117,6 +3120,7 @@ where
     }
     for &id in work.owed_cells.keys() {
         new_names.insert(id.of);
+        new_cells.insert(id);
     }
     for (&file, members) in work.by_file.iter() {
         if let Some(names) = members {
@@ -3128,16 +3132,25 @@ where
     }
     for (id, edits) in work.readers.iter() {
         new_names.insert(id.of);
+        new_cells.insert(id);
         for (reader, added) in edits.iter() {
             if added {
                 new_names.insert(reader);
             }
         }
     }
+    for (&(id, reader), bloom) in work.reader_blooms.iter() {
+        if bloom.is_some() {
+            new_names.insert(id.of);
+            new_names.insert(reader);
+            new_cells.insert(id);
+        }
+    }
     for (&name, &(_, cause)) in kept.causes.iter() {
         new_names.insert(name);
         if let Cause::ReadMoved { read, .. } = cause {
             new_names.insert(read.of);
+            new_cells.insert(read);
         }
     }
     for &name in kept.records.keys() {
@@ -3145,6 +3158,19 @@ where
     }
     for name in new_names.iter() {
         let _ = tasks.intern(*name)?;
+    }
+    let mut sorted_cells: SVec<'a, (TaskId, Cell)> = Vec::with_capacity_in(new_cells.len(), alloc);
+    for cid in new_cells.iter() {
+        if let Some(of) = tasks.id_of(cid.of)
+            && tasks.cell_no_of_parts(of, cid.cell).is_none()
+        {
+            sorted_cells.push((of, cid.cell));
+        }
+    }
+    sorted_cells.sort_unstable();
+    sorted_cells.dedup();
+    for (of, cell) in sorted_cells {
+        let _ = tasks.intern_cell_parts(of, cell)?;
     }
     for (&name, row) in work.rows.iter() {
         if row.is_none() && !new_names.contains(&name) {
@@ -3188,8 +3214,8 @@ where
 
     if !compact {
         let added = estimate_added_bytes(kept, work, false);
-        let half_bits = last.bits.saturating_sub(1).min(blaze_drive::answers::MOST_BITS - 1);
-        let page_budget = blaze_drive::answers::PAGE_BYTES << half_bits;
+        let half_bits = last.bits.saturating_sub(1).min(MOST_BITS - 1);
+        let page_budget = PAGE_BYTES << half_bits;
         if added > page_budget / 2
             && bits_kept_partitioned(last.bytes.saturating_add(added), Some(last.bits)) > last.bits
             && let Some(encoded) = try_repage(kept, last, source, work, get_record, &mut run_pages, alloc)?

@@ -7,16 +7,27 @@
  * left of it in the picture and its +x face the shaded one on the right. `buildWorld` adds the solid parts to the
  * mesh and returns where plants.ts should grow things.
  */
-import { type Rng, type V3, TAU, add, chain, clamp, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
+import { type Collider, ROPE, type Strand, colliderDist, nearest } from './ivy';
+import { type Rng, type V3, TAU, add, chain, clamp, cross, dot, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
 import { SUN } from './engine';
 import { MAT, type Mesh, WHO } from './mesh';
+import type { Bounds } from './nav';
 
 export const BONE = {
 	robotBody: 1, robotHead: 2, robotArmL: 3, robotArmR: 4, robotKey: 5,
 	foxBody: 6, foxHead: 7, foxTail: 8, foxTailTip: 9, foxEarL: 10, foxEarR: 11,
-	reelA: 12, needleA: 13, needleB: 14, needleC: 15, reelB: 16, lid: 19,
+	reelA: 12, needleA: 13, needleB: 14, needleC: 15, reelB: 16, kettle: 17, lid: 19,
+	// The crumb the robot holds out on its palm for a bird (behave.ts `Robot.crumb`): nothing, the rest of the time.
+	crumb: 18,
 	birdA: 20, birdAHead: 21, birdB: 22, birdBHead: 23,
+	// Each bird's wings (an arm and a hand a side, so the hand folds at the wrist), its tail and its feet (birds.ts).
+	birdAArmL: 48, birdAHandL: 49, birdAArmR: 50, birdAHandR: 51, birdATail: 52, birdAFeet: 53,
+	birdBArmL: 54, birdBHandL: 55, birdBArmR: 56, birdBHandR: 57, birdBTail: 58, birdBFeet: 59,
+	// The thorn (behave.ts scene `thorn`): the sliver, the strip wound on the paw, and the strip loose (story.ts poses them).
+	thornSliver: 60, thornBand: 61, thornStrip: 62,
 } as const;
+/** How many bones a frame has (engine.ts uploads them, shaders.wgsl.ts reads them): `BONE`, `WORLD_BONE` and rig.ts `ABONE` all fit under it. */
+export const BONES = 64;
 
 /** Bones the world moves itself (sky.ts), not the story: from 24 up. */
 export const WORLD_BONE = { shade: 24, dial: 25 } as const;
@@ -70,6 +81,15 @@ const CHEST = { at: [-3.88, 3.33, -4.1] as V3, size: [1.75, 0.66, 1.3] as V3 };
 /** The bank the great drum's far end is buried in: a mound, its middle and radii. */
 const BANK = { at: [REAR.x1 + 0.3, -0.2, REAR.z - 0.1] as V3, r: [2.3, 2.9, 2.6] as V3 };
 const POST: V3 = [-5.2, FLOOR, 2.3];
+/**
+ * The wire from the post's lamp to the catwalk's rail, sagging: the point `t` of the way along it (0 at the post, 1
+ * at the catwalk). A bird sits on it (`PLACES.perches`, a little over its point 7/16) and may hop along it
+ * (behave.ts `Sim.stirBird`).
+ */
+export function wireAt(t: number): V3 {
+	const p = lerp3([POST[0] + 0.36, 3.42, POST[2]], [-2.28, 3.45, -0.92], t);
+	return [p[0], p[1] - 0.55 * Math.sin(t * Math.PI), p[2]];
+}
 export const TREE: V3 = [3.7, 0, -5.4];
 
 /**
@@ -97,7 +117,18 @@ export const PLACES = {
 	/** The tape unit's window: its middle (x, y) and half its width and height. */
 	tapeWindow: [-1.475, 1.35, 0.475, 0.35] as const,
 	cable: [] as V3[],
-	perches: [] as { at: V3; yaw: number }[],
+	/**
+	 * The splice on the live (red) cable at the cabinets' foot, on the cable's middle: an old joint taped over, split,
+	 * two strands of copper out of it, at the rim of the water before the firebox door. In hard rain it fizzes now and
+	 * then (sky.ts `fizzesAt`): the sparks, steam and blue light are story.ts's, the sound ear.ts's and sound.ts's, the
+	 * fox's flinch and the robot's look behave.ts's.
+	 */
+	splice: [-1.28, FLOOR + 0.05, -0.866] as V3,
+	/**
+	 * Where the two birds sit and which way they face (birds.ts `Spot`): on the hung wire a little over its point 7/16,
+	 * and on the catwalk's rail. Set here, not by the mesh, so the simulation without a picture (the scripts) has them.
+	 */
+	perches: [{ at: add(wireAt(7 / 16), [0, 0.012, 0]), yaw: 0.9 }, { at: [0.5, 2.45 + 1.03, -0.92], yaw: -0.4 }] as { at: V3; yaw: number }[],
 };
 
 /**
@@ -152,6 +183,25 @@ function slabThere(i: number, j: number): boolean {
 	if (i >= 3 && i <= 5 && j <= 2) return true;
 	const edge = (i === 0 ? 1 : 0) + (j === PAD.nz - 1 ? 1 : 0) + (i === PAD.nx - 1 ? 1 : 0);
 	return hash2(i, j) > 0.12 + 0.3 * edge;
+}
+/**
+ * How far (x, z) is from the nearest slab as drawn (each one's square, `slabAt`'s own edge; 0 on or in one, a
+ * knocked-off corner counted as there): what a ball over the ground keeps its height from (hull.ts `floorUnder`).
+ */
+export function slabGap(x: number, z: number): number {
+	const i0 = Math.floor((x - PAD.x0) / SLAB);
+	const j0 = Math.floor((z - PAD.z0) / SLAB);
+	let best = Infinity;
+	for (let i = i0 - 1; i <= i0 + 1; i++)
+		for (let j = j0 - 1; j <= j0 + 1; j++) {
+			if (!slabThere(i, j)) continue;
+			const lx = PAD.x0 + i * SLAB + 0.03;
+			const lz = PAD.z0 + j * SLAB + 0.03;
+			const dx = Math.max(lx - x, 0, x - (lx + SLAB - 0.06));
+			const dz = Math.max(lz - z, 0, z - (lz + SLAB - 0.06));
+			best = Math.min(best, Math.sqrt(dx * dx + dz * dz));
+		}
+	return best;
 }
 /** True where a concrete slab covers the ground (its gaps do not count). */
 export function slabAt(x: number, z: number, margin = 0.03): boolean {
@@ -283,6 +333,25 @@ const ROCKS: { x: number; z: number; size: number; moss: number; lump: boolean }
 })();
 
 /**
+ * The places worth finding, up the meadow the fox explores (behave.ts `Fox.explore`): few and small, each with
+ * something to nose at. `burrow`, a mouth in a low earth bank (the mouth faces `face`, a heading); `log`, a mossy
+ * log with mushrooms at one end, lying along `face`, `len` long; `clover`, a patch a moth keeps to; `spanner`, an
+ * old spanner dropped in the grass and grown over with fern. Round each the grass is short (`findClearing`), so the
+ * fox at it is seen.
+ */
+export const FINDS = {
+	burrow: { x: -9.4, z: -4.4, face: -1.28, len: 0 },
+	log: { x: -7.5, z: -3.3, face: 0.6, len: 1.0 },
+	clover: { x: -8.9, z: -2.6, face: 0, len: 0 },
+	spanner: { x: -7.1, z: -1.3, face: 2.2, len: 0 },
+} as const;
+export type FindName = keyof typeof FINDS;
+/** How far the burrow's bank of earth reaches round its middle. */
+export const BURROW_R = 0.32;
+/** The log's radius. */
+export const LOG_R = 0.15;
+
+/**
  * Everything a walker must go round, in world space. The cables on the slabs lie flat and are not here; nor is the
  * water (`PUDDLES`). story.ts and its helpers read this; nothing in this file may place a solid thing any other way.
  */
@@ -307,6 +376,12 @@ export const SOLIDS: Solid[] = [
 	...Array.from({ length: 7 }, (_, i) => spline(ROOTS[2].pts, 0.35 + (i / 6) * 0.65)).map((p) => round('root', p[0], p[2], 0.2, 0.3)),
 	...WOOD.map(([x, z, h]) => round('tree', x, z, trunkOf(h) * 1.6, h)),
 	...ROCKS.map((k) => round(k.lump ? 'lump' : 'rock', k.x, k.z, k.size * 1.1, k.size * 0.55)),
+	// The finds up the meadow that stand off the ground: the burrow's bank and the log. (Boxes, as the log lies; the
+	// bank's corners are grass a walker keeps off. Not round: `KEEP`'s circles are for what stands, and grass grows
+	// up round both.)
+	// (Their tops as heights, as the others': the meadow lies a little above the slabs' level.)
+	boxed('burrow', FINDS.burrow.x, FINDS.burrow.z, BURROW_R, BURROW_R, FINDS.burrow.face, heightAt(FINDS.burrow.x, FINDS.burrow.z) + 0.2),
+	boxed('log', FINDS.log.x, FINDS.log.z, FINDS.log.len / 2 + 0.04, LOG_R + 0.03, FINDS.log.face, heightAt(FINDS.log.x, FINDS.log.z) + 2 * LOG_R + 0.04),
 ];
 /**
  * The machine as the air knows it (flow.ts): the walker's `machine` and `machine-rear` are one padded block 5 m
@@ -330,8 +405,153 @@ export const MACHINE_AIR: Solid[] = [
  * the ground, as in `SOLIDS`.
  */
 export const TRUNKS_AIR: Solid[] = [round('great-tree', TREE[0], TREE[2], 0.95 * 1.2 + 0.3, 8.2 * 0.7), ...WOOD.map(([x, z, h]) => round('tree', x, z, trunkOf(h) * 1.26 + 0.3, h * 1.06 * 0.7))];
-/** The ground a walker may use: the slabs and the grass round them, in front of the machine. */
-export const WALK = { x0: -7.4, x1: 4.6, z0: -1.25, z1: 5.2 };
+/**
+ * The ground a walker may use (nav.ts `Bounds`): the slabs and the grass round them, in front of the machine, and the
+ * meadow up the picture's left, behind the lamp post, as far as the trees and the stack's foot, where the fox goes
+ * exploring (`FINDS`). The box less what of it is not that ground (`out`): the wood off the picture's left edge,
+ * the grass the stack and the firebox hide, and all behind the machine's front line.
+ */
+export const WALK = {
+	x0: -10.0,
+	x1: 4.6,
+	z0: -5.1,
+	z1: 5.2,
+	out: [
+		{ x0: -10.0, x1: -7.4, z0: -0.8, z1: 5.2 },
+		{ x0: -10.0, x1: -8.6, z0: -1.7, z1: -0.8 },
+		{ x0: -5.3, x1: 4.6, z0: -5.1, z1: -1.25 },
+		{ x0: -8.0, x1: -5.3, z0: -5.1, z1: -4.2 },
+		{ x0: -7.0, x1: -5.3, z0: -4.2, z1: -3.5 },
+		{ x0: -6.3, x1: -5.3, z0: -3.5, z1: -2.6 },
+	],
+};
+/** How short the grass is at (x, z) for the finds' clearings: 1 as it grows, down to about a fifth at a find. */
+export const findClearing = (x: number, z: number): number => {
+	// (All of them lie up the meadow: a clearing reaches 0.95 m, none to x -6.1 or z -0.3.)
+	if (x > -6.1 || z > -0.3) return 1;
+	let k = 1;
+	for (const f of Object.values(FINDS)) k = Math.min(k, 0.18 + 0.82 * smooth(0.35, 0.95, Math.hypot(x - f.x, z - f.z)));
+	return k;
+};
+/** How the top of a place to stand lies: the `ground` (the slabs and the earth: `groundAt`), or `flat` at height `y`. */
+export type Top = { kind: 'ground' } | { kind: 'flat'; y: number };
+/**
+ * A place a walker can stand, one level of the walkable world: the ground is level 0 (`WALK`, `SOLIDS`); the rest
+ * are the raised places on the machine the fox climbs to on its outing up there (behave.ts `Fox.roofOuting`). `at`:
+ * its footprint (nav.ts `Bounds`: where a body's middle may be); `top`: the height under a foot anywhere over it;
+ * `solids`: what stands on it, as `SOLIDS` (tops as heights in the world, not above the level); `warm`: metal the
+ * fire under it warms (it suns there); `spots`: what the fox goes to there (behave.ts `Fox.roofOuting`), facing
+ * `face` (a heading). Ways from one level to another are `HOPS`; a walker is on one level at a time (behave.ts
+ * `Mover.level`), and paths, the room it has and the ground under its feet are that level's.
+ */
+export type Surface = {
+	name: string;
+	at: Bounds;
+	top: Top;
+	solids: readonly Solid[];
+	warm: boolean;
+	spots: readonly { name: 'edge' | 'chimney' | 'vents' | 'moss'; x: number; z: number; face: number }[];
+};
+/** The drum the fox gets up on first: the green one's lid, inside its rim (the lathe's lid lies 0.879 above its foot, `props`). */
+const STEP_DRUM = DRUMS[0];
+const DRUM_LID = heightAt(STEP_DRUM.x, STEP_DRUM.z) + 0.02 + 0.879;
+/** The catwalk's deck: the slats' tops (`cabinets`). */
+const DECK = CATWALK.y + 0.05;
+/** The firebox's roof, round the stack: moss over iron plate. */
+const ROOF_Y = FIREBOX.y1;
+export const SURFACES = [
+	{ name: 'ground', at: WALK, top: { kind: 'ground' }, solids: SOLIDS, warm: false, spots: [] },
+	{ name: 'drum', at: { x0: STEP_DRUM.x - 0.22, x1: STEP_DRUM.x + 0.22, z0: STEP_DRUM.z - 0.22, z1: STEP_DRUM.z + 0.22 }, top: { kind: 'flat', y: DRUM_LID }, solids: [], warm: false, spots: [] },
+	{
+		name: 'catwalk',
+		at: { x0: CATWALK.x0 + 0.06, x1: CATWALK.x1 - 0.02, z0: CATWALK.z0 + 0.02, z1: CATWALK.z1 - 0.03 },
+		top: { kind: 'flat', y: DECK },
+		// The rail's posts along the front edge (`cabinets`).
+		solids: [0, 1, 2, 3, 4].map((k) => round('rail-post', CATWALK.x0 + (k * (CATWALK.x1 - CATWALK.x0)) / 4, CATWALK.z1, 0.04, DECK + 1.0)),
+		warm: false,
+		spots: [],
+	},
+	{
+		name: 'roof',
+		at: { x0: FIREBOX.x0 + 0.05, x1: FIREBOX.x1 - 0.03, z0: FIREBOX.z0 + 0.05, z1: -2.08, out: [{ x0: FIREBOX.x0, x1: CHEST.at[0] + CHEST.size[0] / 2 + 0.08, z0: FIREBOX.z0, z1: CHEST.at[2] + CHEST.size[2] / 2 + 0.05 }] },
+		top: { kind: 'flat', y: ROOF_Y },
+		// The stack, and its foot's flange (paws keep off it; a head goes over it); the steam chest; the pipe from the dome
+		// where it comes down onto the roof; the pipe along the front edge.
+		solids: [
+			round('stack', STACK[0], STACK[2], 0.64, STACK[1] + 1.95),
+			round('stack foot', STACK[0], STACK[2], 0.8, STACK[1] + 0.14),
+			boxed('steam-chest', CHEST.at[0], CHEST.at[2], CHEST.size[0] / 2 + 0.05, CHEST.size[2] / 2 + 0.05, 0, CHEST.at[1] + CHEST.size[1] / 2 + 0.06),
+			round('pipe', -3.1, -3.9, 0.15, 3.6),
+			boxed('pipe', (FIREBOX.x0 + 0.3 + FIREBOX.x1) / 2, -1.93, (FIREBOX.x1 - FIREBOX.x0 - 0.3) / 2, 0.1, 0, ROOF_Y + 0.4),
+			// (The boiler's end, where it meets the roof: a wall where its round side stands a head's height over the roof.)
+			boxed('boiler', (BOILER.x0 + BOILER.x1) / 2, BOILER.z - 0.2, (BOILER.x1 - BOILER.x0) / 2, 0.85, 0, BOILER.y + BOILER.r),
+		],
+		warm: true,
+		// (Each where the fox fits facing it, whole, on the roof: the moss by the front pipe, the stack's warm side, the
+		// steam chest, and the front edge by the landing, facing out over it toward where the robot keeps.)
+		spots: [
+			{ name: 'moss', x: -2.75, z: -2.7, face: Math.PI * 0.8 },
+			{ name: 'chimney', x: -2.7, z: -2.5, face: Math.PI * 0.92 },
+			{ name: 'vents', x: -3.1, z: -2.7, face: Math.PI * 0.75 },
+			{ name: 'edge', x: -3.05, z: -2.85, face: Math.PI * 1.75 },
+		],
+	},
+] as const satisfies readonly Surface[];
+/**
+ * How thick a raised place's top is taken to be (a lid, a deck, a plate): a part of a body over it and further under
+ * it than this is under it, not in it (behave.ts `Fox.floorAt`, hero-nav-check's `flight`).
+ */
+export const TOP_DEPTH = 0.15;
+/** A level: which of `SURFACES` a walker stands on. 0 is the ground. */
+export type Level = number;
+/** The level of the place named `name` in `SURFACES`. */
+export const levelOf = (name: (typeof SURFACES)[number]['name']): Level => SURFACES.findIndex((s) => s.name === name);
+/** A place the fox goes to up on the machine (`Surface.spots`). */
+export type PerchSpot = Surface['spots'][number];
+/**
+ * A way between two levels: a jump from `a` on level `from` to `b` on level `to`, heading from one to the other (and
+ * back the same way, `hopsFrom`). Every one is a scripted jump (behave.ts `Fox.jump`), never a path's step. The rise
+ * is the tops' difference at the two ends; up or down is its sign. `clear`: how high over the higher end the arc's top
+ * is (what it must get over on the way: the drum's rim, the deck's edge, the pipe along the front of the roof).
+ */
+export type Hop = { from: Level; to: Level; a: readonly [number, number]; b: readonly [number, number]; clear: number };
+export const HOPS: readonly Hop[] = [
+	{ from: 0, to: 1, a: [1.95, 0.5], b: [STEP_DRUM.x, STEP_DRUM.z], clear: 0.18 },
+	{ from: 1, to: 2, a: [STEP_DRUM.x, STEP_DRUM.z], b: [0.15, -1.5], clear: 0.2 },
+	{ from: 2, to: 3, a: [-1.7, -1.5], b: [-2.95, -2.75], clear: 0.55 },
+];
+/** The height of level `level`'s top at (x, z), for a level that is not the ground (`groundAt` is that). */
+export function topAt(level: Level, x: number, z: number): number {
+	const t: Top = SURFACES[level].top;
+	if (t.kind === 'flat') return t.y;
+	throw new Error(`topAt: level ${level} (${SURFACES[level].name}) is the ground: ask groundAt`);
+}
+/** The jumps off level `level`, each as from it: `a` where it springs from, `b` where it lands on level `to`. */
+export function hopsFrom(level: Level): Leap[] {
+	return HOPS.flatMap((h) => (h.from === level ? [{ to: h.to, a: h.a, b: h.b, clear: h.clear }] : h.to === level ? [{ to: h.from, a: h.b, b: h.a, clear: h.clear }] : []));
+}
+/** One jump as it is taken, from where a walker stands: from `a` to `b` on level `to` (a `Hop`, either way). */
+export type Leap = { to: Level; a: readonly [number, number]; b: readonly [number, number]; clear: number };
+/** The jumps from level `from` to level `to`, in order (the fewest: `HOPS` searched breadth first); none if they are one. */
+export function hopRoute(from: Level, to: Level): Leap[] {
+	const via = new Map<Level, { from: Level; leap: Leap }>();
+	const q: Level[] = [from];
+	for (let i = 0; i < q.length && !via.has(to); i++)
+		for (const l of hopsFrom(q[i]))
+			if (l.to !== from && !via.has(l.to)) {
+				via.set(l.to, { from: q[i], leap: l });
+				q.push(l.to);
+			}
+	if (from !== to && !via.has(to)) throw new Error(`hopRoute: no way from ${SURFACES[from].name} to ${SURFACES[to].name} in HOPS`);
+	const out: Leap[] = [];
+	for (let at = to; at !== from; ) {
+		const v = via.get(at);
+		if (!v) throw new Error(`hopRoute: lost the way back at ${SURFACES[at].name}`);
+		out.unshift(v.leap);
+		at = v.from;
+	}
+	return out;
+}
 /** The solid thing at (x, z), if any, counting a walker `margin` wide and stepping over anything up to `step` high. */
 export function solidAt(x: number, z: number, margin = 0, step = 0): Solid | undefined {
 	for (const s of SOLIDS) {
@@ -361,6 +581,26 @@ export function heightAt(x: number, z: number): number {
 	const far = smooth(2.5, 9, Math.hypot(x + 1.5, (z - 0.5) * 1.2));
 	const base = 0.02 + far * (0.55 * (fbm2(x * 0.16 + 3, z * 0.16 + 9) - 0.45) + 0.12 * (noise2(x * 0.9, z * 0.9) - 0.5));
 	return Math.max(base, -0.05) + 0.03 * (noise2(x * 2.3 + 5, z * 2.3) - 0.5);
+}
+/**
+ * The ground's height under a walker's foot: the slabs' top (to 6 cm past their edge: a paw half on it is on it), or the
+ * earth (behave.ts's walkers); on a raised `level` (`SURFACES`), its top.
+ */
+export const groundAt = (x: number, z: number, level: Level = 0) => (level ? topAt(level, x, z) : slabAt(x, z, -0.06) ? FLOOR : Math.max(heightAt(x, z), -0.02));
+/**
+ * The ground as drawn, for small things on it (birds.ts's birds, worms.ts's worms): the slabs' top to within 3 cm of
+ * an edge with no slab beyond (between two slabs there is no step), as the shader's `onSlab` draws it, else the earth.
+ */
+export function soilAt(x: number, z: number): number {
+	const u = (x - PAD.x0) / SLAB;
+	const v = (z - PAD.z0) / SLAB;
+	const i = Math.floor(u);
+	const j = Math.floor(v);
+	if (!slabThere(i, j)) return heightAt(x, z);
+	const fu = (u - i) * SLAB;
+	const fv = (v - j) * SLAB;
+	const e = Math.min(slabThere(i - 1, j) ? 9 : fu, slabThere(i + 1, j) ? 9 : SLAB - fu, slabThere(i, j - 1) ? 9 : fv, slabThere(i, j + 1) ? 9 : SLAB - fv);
+	return e > 0.03 ? FLOOR : heightAt(x, z);
 }
 function groundColour(x: number, z: number): V3 {
 	const n = fbm2(x * 0.5 + 20, z * 0.5 + 7);
@@ -559,8 +799,7 @@ function machine(mb: Mesh, r: Rng) {
 	};
 	pipe([[-1.35, B.y + B.r + 0.3, B.z], [-1.8, B.y + B.r + 0.75, B.z], [-2.6, 3.7, B.z - 0.2], [-3.1, 3.5, -3.9], [-3.1, 3.0, -3.9]], 0.11, C.rust);
 	pipe([[fx0 + 0.3, 3.0, -2.0], [fx0 + 0.3, 3.3, -1.95], [-3.0, 3.32, -1.9], [-2.3, 3.2, -1.95], [-2.1, 2.9, -1.9], [-2.1, 2.6, -1.84]], 0.08, C.ironPale);
-	pipe([[B.x1 + 0.25, 2.6, -2.4], [B.x1 + 0.45, 2.3, -2.3], [B.x1 + 0.5, 1.2, -2.3], [B.x1 + 0.5, 0.5, -2.3], [B.x1 + 0.9, 0.2, -2.1], [B.x1 + 1.5, -0.1, -1.9]], 0.13, C.rustDark);
-	pipe([[B.x1 + 0.3, 1.3, -4.2], [B.x1 + 0.55, 1.2, -4.2], [B.x1 + 0.6, 0.6, -4.1], [B.x1 + 0.6, 0.0, -4.1]], 0.09, C.ironPale, 12);
+	for (const p of LOW_PIPES.slice(1)) pipe(p.pts, p.r, p.col, p.n);
 	// A valve wheel where the front pipe turns.
 	facing(mb, [-2.1, 2.75, -1.72], () => mb.lathe([[0.17, 0], [0.17, 0.04], [0.12, 0.04], [0.12, 0]], 10, { col: C.red }));
 	// A round vent in the plinth's flank that glows when the fire is up.
@@ -643,7 +882,7 @@ function rear(mb: Mesh, pipe: (pts: V3[], rad: number, col: V3, n?: number) => v
 	// The fat pipes: the drum to the boiler's crown; the drum down its front into the ground by the roots; a
 	// riser up the chest's corner.
 	pipe([[-2.3, R.y + R.r - 0.1, R.z + 0.4], [-2.3, R.y + R.r + 0.5, R.z + 1.0], [-2.1, 4.3, -4.0], [-1.9, 3.7, -3.5], [-1.9, 3.3, -3.4]], 0.17, C.rust, 22);
-	pipe([[1.1, R.y + 1.2, R.z + 1.2], [1.25, R.y + 1.3, R.z + 1.75], [1.35, 2.4, -3.55], [1.35, 0.8, -3.5], [1.35, -0.1, -3.5]], 0.15, C.rustDark, 22);
+	pipe(LOW_PIPES[0].pts, LOW_PIPES[0].r, LOW_PIPES[0].col, LOW_PIPES[0].n);
 	pipe([[c0[0] + 0.7, c0[1] + 0.3, c0[2] - 0.45], [c0[0] + 0.7, 4.25, c0[2] - 0.45], [c0[0] + 0.9, 4.45, R.z + 1.2], [c0[0] + 1.0, 4.1, R.z + 0.9]], 0.09, C.ironPale, 16);
 	// The bank the drum's far end is buried in.
 	mb.at(translate(BANK.at[0], BANK.at[1], BANK.at[2]), () => mb.blob(BANK.r, () => 1, { col: hex('#254a33'), mat: MAT.ground, rings: 8, seg: 14, noline: true }));
@@ -862,17 +1101,10 @@ function props(mb: Mesh, r: Rng) {
 		);
 	});
 	// A wire from the post to the catwalk, sagging: a bird sits on it.
-	const w0: V3 = [POST[0] + 0.36, 3.42, POST[2]];
-	const w1: V3 = [-2.28, 3.45, -0.92];
-	const wire = Array.from({ length: 17 }, (_, i): V3 => {
-		const t = i / 16;
-		const p = lerp3(w0, w1, t);
-		return [p[0], p[1] - 0.55 * Math.sin(t * Math.PI), p[2]];
-	});
+	const wire = Array.from({ length: 17 }, (_, i): V3 => wireAt(i / 16));
 	const wireLen = wire.reduce((a, q, i) => (i ? a + Math.hypot(...sub(q, wire[i - 1])) : 0), 0);
 	// It sways (the vertex shader moves a `wire` by its place along its length, given in decimetres).
 	mb.tube(wire, 0.014, 4, { col: C.sumi, mat: MAT.wire, param: Math.round(wireLen * 10), noline: true });
-	PLACES.perches = [{ at: add(wire[7], [0, 0.012, 0]), yaw: 0.9 }, { at: [0.5, 2.45 + 1.03, -0.92], yaw: -0.4 }];
 	// Crates by the post, one open, straw in it; a drum; a coil of cable.
 	for (const c of CRATES) crate(mb, r, c.x, c.z, c.w, c.h, c.d, c.yaw, FLOOR + c.up);
 	for (const { x, z, col, tilt } of DRUMS) {
@@ -907,6 +1139,9 @@ function props(mb: Mesh, r: Rng) {
 		}
 		mb.lathe([[0.14, 0.2], [0.16, 0.28], [0.1, 0.3]], 10, { col: hex('#4f7fa3'), thin: true });
 		mb.lathe([[0, 0.29], [0.1, 0.29]], 8, { col: C.ember, mat: MAT.glow, param: 10, noline: true, caps: false });
+		// The kettle rides its own bone (picked up and carried by the robot to put out the tail fire: behave.ts
+		// `Robot.kettle`); its lid's bone rides on it (story.ts).
+		mb.with({ bone: BONE.kettle }, () => {
 		mb.lathe([[0.112, 0.321], [0.151, 0.332], [0.17, 0.365]], 12, { col: C.ironDark, thin: true });
 		mb.lathe([[0.17, 0.365], [0.184, 0.404], [0.174, 0.474], [0.139, 0.519], [0.102, 0.546], [0.105, 0.559]], 12, { col: C.beigePale });
 		// A pressed spout, broad at its soldered root, flares around a dark open mouth at the steam source.
@@ -926,7 +1161,15 @@ function props(mb: Mesh, r: Rng) {
 			mb.lathe([[0.1, 0.553], [0.113, 0.558], [0.11, 0.569], [0.082, 0.576], [0.047, 0.587], [0.018, 0.589]], 12, { col: C.ironPale, thin: true });
 			mb.lathe([[0.016, 0.585], [0.016, 0.602], [0.03, 0.607], [0.029, 0.625]], 8, { col: C.woodDark, caps: true });
 		});
+		});
 	});
+	// The thorn (behave.ts scene `thorn`), each on its own bone, placed by story.ts and shrunk to nothing when not there:
+	// the dark sliver (out along -y from its root), the off-white strip wound on the paw (a sleeve over the sock of the
+	// fox's lower fore leg, just over the paw, in that bone's frame: actors.ts), and the strip loose (in the robot's
+	// fingers, in the fox's teeth, on the ground: along x, a little crumpled).
+	mb.with({ bone: BONE.thornSliver }, () => mb.rod([0, 0.006, 0], [0, -0.024, 0], 0.005, 0.0015, 5, { col: C.barkDark, noline: true }));
+	mb.with({ bone: BONE.thornBand }, () => mb.lathe([[0.03, -0.142], [0.034, -0.136], [0.035, -0.112], [0.033, -0.09], [0.029, -0.086]], 10, { col: C.cream, caps: true }));
+	mb.with({ bone: BONE.thornStrip }, () => mb.tube([[-0.07, 0, 0], [-0.035, 0.005, 0.008], [0, 0, -0.004], [0.035, 0.004, 0.006], [0.07, 0, 0]], 0.016, 6, { col: C.cream, flat: 0.22 }));
 	// A dead terminal, tipped over in the ferns on the quiet side, and a cabinet half sunk.
 	mb.at(chain(translate(HUSKS.terminal[0], heightAt(HUSKS.terminal[0], HUSKS.terminal[1]) + 0.2, HUSKS.terminal[1]), rotY(0.5), rotZ(0.28)), () => {
 		mb.at(translate(0, -0.204, 0.136), () => monitor(mb, true));
@@ -956,6 +1199,66 @@ function props(mb: Mesh, r: Rng) {
 	}
 }
 
+/**
+ * The finds up the meadow (`FINDS`), each a few big soft shapes: the burrow's bank with its dark mouth and the fresh
+ * earth thrown out before it; the log with a cap of moss and three mushrooms at its near end; the clover's round
+ * clumps with a few white heads; the spanner, its ring end and its open jaw, rusted, half in the ground. (No
+ * random draws: what follows in `buildWorld` keeps its own.)
+ */
+function finds(mb: Mesh) {
+	const earth = hex('#5b4330');
+	const b = FINDS.burrow;
+	mb.at(chain(translate(b.x, heightAt(b.x, b.z) - 0.03, b.z), rotY(b.face)), () => {
+		mb.blob([BURROW_R, 0.19, BURROW_R * 0.92], (d) => 1 - 0.1 * Math.max(0, d[0]) ** 2, { col: earth, mat: MAT.stone, param: 140, rings: 6, seg: 10, sit: true });
+		// The mouth: dark, in the bank's face, a little under its brow.
+		mb.at(translate(BURROW_R * 0.78, 0.08, 0), () => mb.blob([0.07, 0.085, 0.11], () => 1, { col: hex('#17120f'), rings: 4, seg: 8, noline: true }));
+		// The earth it threw out: a low fan of paler soil before the mouth.
+		mb.at(translate(BURROW_R + 0.12, 0.0, 0.02), () => mb.blob([0.17, 0.035, 0.15], () => 1, { col: hex('#7a5a3c'), mat: MAT.stone, param: 0, rings: 4, seg: 8, sit: true, thin: true }));
+	});
+	const l = FINDS.log;
+	const lx = Math.cos(l.face);
+	const lz = -Math.sin(l.face);
+	const end: V3 = [l.x - (lx * l.len) / 2, heightAt(l.x, l.z) + LOG_R * 0.8, l.z - (lz * l.len) / 2];
+	mb.at(chain(translate(end[0], end[1], end[2]), rotY(l.face)), () => {
+		mb.at(rotZ(-Math.PI / 2), () => {
+			mb.lathe([[0, -0.005], [LOG_R * 0.85, -0.005], [LOG_R, 0.04], [LOG_R * 1.03, l.len * 0.5], [LOG_R, l.len - 0.04], [LOG_R * 0.85, l.len + 0.005], [0, l.len + 0.005]], 10, { col: C.bark, mat: MAT.wood, param: 60 });
+			// The cut ends, pale.
+			for (const y of [-0.008, l.len + 0.008]) mb.lathe([[0, y], [LOG_R * 0.8, y]], 10, { col: hex('#a88a62'), noline: true, thin: true });
+		});
+		// Moss over its back, along most of it.
+		mb.at(translate(l.len * 0.42, LOG_R * 0.72, 0.01), () => mb.blob([l.len * 0.34, 0.06, LOG_R * 0.9], () => 1, { col: C.moss, rings: 4, seg: 10, noline: true }));
+		// Mushrooms at its near end: two on its back, one in the grass at its foot.
+		for (const [ax, ay, az, cap, tall] of [[l.len * 0.86, LOG_R * 0.9, 0.05, 0.06, 0.06], [l.len * 0.95, LOG_R * 0.75, -0.05, 0.045, 0.05], [l.len * 0.8, -LOG_R * 0.75, LOG_R + 0.09, 0.055, 0.08]]) {
+			mb.at(translate(ax, ay, az), () => {
+				mb.rod([0, 0, 0], [0, tall, 0], cap * 0.32, cap * 0.28, 6, { col: C.cream, noline: true });
+				mb.at(translate(0, tall, 0), () => mb.lathe([[cap, -0.008], [cap * 0.95, 0.012], [cap * 0.6, cap * 0.55], [0, cap * 0.62]], 8, { col: hex('#c75f35'), caps: true }));
+			});
+		}
+	});
+	const c = FINDS.clover;
+	for (const [dx, dz, rr] of [[0, 0, 0.17], [0.2, 0.12, 0.13], [-0.15, 0.16, 0.12], [0.08, -0.2, 0.14], [-0.22, -0.08, 0.1]]) {
+		const x = c.x + dx;
+		const z = c.z + dz;
+		mb.at(translate(x, heightAt(x, z) - 0.01, z), () => mb.blob([rr, 0.05, rr * 0.9], () => 1, { col: rr > 0.13 ? C.leaf : C.leafPale, rings: 4, seg: 9, sit: true, noline: true }));
+	}
+	for (const [dx, dz] of [[0.05, 0.03], [0.22, 0.1], [-0.12, 0.2], [0.1, -0.22]]) {
+		const x = c.x + dx;
+		const z = c.z + dz;
+		mb.at(translate(x, heightAt(x, z) + 0.075, z), () => mb.blob([0.03, 0.03, 0.03], () => 1, { col: dx > 0.15 ? hex('#f0b7c8') : C.cream, rings: 3, seg: 6, noline: true }));
+	}
+	const s = FINDS.spanner;
+	mb.at(chain(translate(s.x, heightAt(s.x, s.z) + 0.012, s.z), rotY(s.face), rotX(0.12)), () => {
+		const iron = { col: C.rust, mat: MAT.iron, param: 230 };
+		mb.box([0, 0, 0], [0.3, 0.022, 0.05], iron);
+		// The ring end.
+		mb.at(translate(-0.19, -0.011, 0), () => mb.lathe([[0.03, 0], [0.062, 0], [0.062, 0.024], [0.03, 0.024], [0.03, 0]], 10, iron));
+		// The open jaw.
+		for (const side of [-1, 1]) mb.box([0.2, 0, side * 0.045], [0.09, 0.022, 0.03], iron);
+		mb.box([0.165, 0, 0], [0.03, 0.022, 0.07], iron);
+	});
+}
+
+const COPPER = hex('#c8763a');
 /** The cables from the terminal to the machine: three, lying in loops over the slabs. */
 function cables(mb: Mesh) {
 	const b: V3 = onDesk(0, FLOOR + 0.62, -0.4);
@@ -975,6 +1278,14 @@ function cables(mb: Mesh) {
 		const path = Array.from({ length: 121 }, (_, i) => spline(pts, i / 120));
 		mb.tube(path, 0.045, 6, { col: cols[c], thin: true });
 		if (c === 1) PLACES.cable = path.map((p) => add(p, [0, 0.05, 0]));
+		if (c === 1) {
+			// The splice (`PLACES.splice`): a lump of black tape round it, and two bare strands of copper out of its split end.
+			const near = (q: V3) => Math.hypot(q[0] - PLACES.splice[0], q[2] - PLACES.splice[2]);
+			const i = path.reduce((best, q, k) => (near(q) < near(path[best]) ? k : best), 0);
+			mb.tube(path.slice(i - 3, i + 4), 0.064, 6, { col: C.sumi, thin: true });
+			const end = path[i + 3];
+			for (const [dx, dz] of [[0.05, 0.04], [0.02, 0.07]]) mb.tube([end, add(end, [dx * 0.5, 0.03, dz * 0.5]), add(end, [dx, 0.012, dz])], 0.01, 4, { col: COPPER, thin: true });
+		}
 	}
 	// Old runs nobody pulled up: from the cabinets to the dead terminal, and off into the grass by the post.
 	const lay = (pts: [number, number][], col: V3, rad = 0.03) => {
@@ -992,7 +1303,6 @@ function cables(mb: Mesh) {
 
 /** A crown of leaves. `unseen`: one of the wood's crowns above the picture, there only for the shade it throws. */
 export type Crown = { c: V3; r: V3; tone: number; unseen?: boolean };
-export type Ivy = { p: V3; n: V3 };
 
 function tree(mb: Mesh, r: Rng, at: V3, h: number, rad: number, spread: number, n: number, crowns: Crown[]) {
 	const [x, , z] = at;
@@ -1043,133 +1353,313 @@ function wood(mb: Mesh, r: Rng, crowns: Crown[]) {
 }
 
 /**
- * Where ivy grows on the machine: points on its skin with the way each faces.
+ * A stem of ivy creeping over a surface: its points (on the surface, a stem's thickness off it) and the surface's
+ * outward way at each. It does not move; only its leaves do, each on its petiole at one of its points (plants.ts).
+ */
+export type Creeper = { pts: V3[]; n: V3[] };
+/**
+ * Where ivy grows on the machine: stems creeping over its skin, and strands hanging free from its edges (ivy.ts
+ * moves them), with what a strand may not go into (`solids`, `Strand.hit` indexes it).
+ */
+export type IvyPlan = { creepers: Creeper[]; strands: Strand[]; solids: Collider[] };
+/** A creeping stem's half-thickness, and a node's step along it. */
+export const IVY_STEM = 0.012;
+const IVY_STEP = 0.075;
+/** The pipes low by the great drum and the boiler's end, which hanging strands may meet (`machine` draws them). */
+const LOW_PIPES: { pts: V3[]; r: number; col: V3; n: number }[] = [
+	{ pts: [[1.1, REAR.y + 1.2, REAR.z + 1.2], [1.25, REAR.y + 1.3, REAR.z + 1.75], [1.35, 2.4, -3.55], [1.35, 0.8, -3.5], [1.35, -0.1, -3.5]], r: 0.15, col: C.rustDark, n: 22 },
+	{ pts: [[BOILER.x1 + 0.25, 2.6, -2.4], [BOILER.x1 + 0.45, 2.3, -2.3], [BOILER.x1 + 0.5, 1.2, -2.3], [BOILER.x1 + 0.5, 0.5, -2.3], [BOILER.x1 + 0.9, 0.2, -2.1], [BOILER.x1 + 1.5, -0.1, -1.9]], r: 0.13, col: C.rustDark, n: 24 },
+	{ pts: [[BOILER.x1 + 0.3, 1.3, -4.2], [BOILER.x1 + 0.55, 1.2, -4.2], [BOILER.x1 + 0.6, 0.6, -4.1], [BOILER.x1 + 0.6, 0.0, -4.1]], r: 0.09, col: C.ironPale, n: 12 },
+];
+
+/** The machine's solid parts near the ivy, as distances (ivy.ts): what its strands hang over and may swing into. */
+export function ivySolids(): Collider[] {
+	const { x0, x1, z0: za, z1: zb, y } = CATWALK;
+	const B = BOILER;
+	const R = REAR;
+	const out: Collider[] = [
+		// The catwalk: its two beams, the slats between, the rail's posts and rails.
+		{ k: 'box', c: [(x0 + x1) / 2, y, zb], h: [(x1 - x0) / 2, 0.05, 0.035] },
+		{ k: 'box', c: [(x0 + x1) / 2, y, za], h: [(x1 - x0) / 2, 0.05, 0.035] },
+		{ k: 'box', c: [(x0 + x1) / 2, y + 0.03, (za + zb) / 2], h: [(x1 - x0) / 2, 0.018, (zb - za) / 2] },
+		...[0, 1, 2, 3, 4].map((k): Collider => ({ k: 'cylY', x: x0 + (k / 4) * (x1 - x0), z: zb, r: 0.03, y0: y, y1: y + 1 })),
+		...[0.55, 1.0].map((h): Collider => ({ k: 'cylX', y: y + h, z: zb, r: 0.028, x0, x1 })),
+		// The cabinets under it.
+		...CABS.map((c): Collider => ({ k: 'box', c: [c.x0 + c.w / 2, FLOOR + c.h / 2, CAB_Z - 0.34], h: [c.w / 2, c.h / 2, 0.36] })),
+		// The boiler (its dished end as far as the dish's middle stands out), the great drum, the plinth.
+		{ k: 'cylX', y: B.y, z: B.z, r: B.r, x0: B.x0, x1: B.x1 + 0.2 },
+		{ k: 'cylX', y: R.y, z: R.z, r: R.r, x0: R.x0, x1: R.x1 },
+		{ k: 'box', c: [(M.x0 + M.x1) / 2, 0.2, (M.z0 + M.z1) / 2], h: [(M.x1 - M.x0) / 2 + 0.15, 0.25, (M.z1 - M.z0) / 2 + 0.15] },
+		{ k: 'box', c: [(FIREBOX.x0 + FIREBOX.x1) / 2, (FIREBOX.y0 + FIREBOX.y1) / 2, (FIREBOX.z0 + FIREBOX.z1) / 2], h: [(FIREBOX.x1 - FIREBOX.x0) / 2, (FIREBOX.y1 - FIREBOX.y0) / 2, (FIREBOX.z1 - FIREBOX.z0) / 2] },
+	];
+	// Pipes and roots, as runs of capsules along the curves they are drawn on.
+	const run = (pts: V3[], r: (t: number) => number, n: number) => {
+		for (let i = 0; i < n; i++) out.push({ k: 'capsule', a: spline(pts, i / n), b: spline(pts, (i + 1) / n), r: r((i + 0.5) / n) });
+	};
+	for (const p of LOW_PIPES) run(p.pts, () => p.r + 0.01, 16);
+	for (const k of ROOTS) run(k.pts, (t) => k.r * (1 - 0.7 * t), 14);
+	return out;
+}
+
+/**
+ * Where ivy grows on the machine, and how. Every leaf is on a stem: stems creep over the machine's skin (`creep`, a
+ * walk over a surface from a seed, turning a little at each step, stopping where it may not go), wind up the
+ * catwalk's posts and along its rails, run along its front beam; and from that beam, the drum's belly and the arch of
+ * the root, strands hang free (ivy.ts swings them).
  *
  * Two rules keep it from reading as an error. A leaf sits on the outer skin of something, or on a strand that hangs
  * free from an edge it is tied to; it is never laid on a wall behind a fitting, where the fitting would slice it. And
  * a trail that comes down a wall stops above the first fitting in its way (`reach`); it does not start again below.
  * Nothing grows over the firebox door: the fire has to read cleanly there.
  */
-function ivy(r: Rng): Ivy[] {
-	const out: Ivy[] = [];
+function ivy(r: Rng): IvyPlan {
 	const B = BOILER;
 	const R = REAR;
+	const creepers: Creeper[] = [];
 	const far = (p: V3, q: V3, d: number) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) > d;
+	type At = { p: V3; n: V3 };
+	/** v along the surface (the part of it across n), unit; any such way if v is along n. */
+	const along = (v: V3, n: V3): V3 => {
+		const t = sub(v, mulS(n, dot(v, n)));
+		const l = Math.hypot(t[0], t[1], t[2]);
+		return l > 1e-6 ? mulS(t, 1 / l) : norm(cross(n, Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+	};
+	/**
+	 * A stem creeping over `skin` (the nearest point of the surface and its outward way) from `at`, setting off along
+	 * `head`, for up to `nodes` points while `ok` holds; drawn toward `pull` (down a wall) as it goes.
+	 */
+	const creep = (skin: (p: V3) => At, at: V3, head: V3, nodes: number, ok: (p: V3, n: V3) => boolean, pull: V3 | null = null, wander = 0.45) => {
+		let { p, n } = skin(at);
+		if (!ok(p, n)) return;
+		let t = along(head, n);
+		const pts: V3[] = [];
+		const ns: V3[] = [];
+		for (let i = 0; i < nodes; i++) {
+			pts.push(add(p, mulS(n, IVY_STEM)));
+			ns.push(n);
+			const a = r.s() * wander;
+			t = add(mulS(t, Math.cos(a)), mulS(cross(n, t), Math.sin(a)));
+			if (pull) t = along(add(t, mulS(pull, 0.45)), n);
+			const q = skin(add(p, mulS(t, IVY_STEP)));
+			if (!ok(q.p, q.n)) break;
+			t = along(sub(q.p, p), q.n);
+			p = q.p;
+			n = q.n;
+		}
+		if (pts.length >= 2) creepers.push({ pts, n: ns });
+	};
+	const cylX = (y0: number, z0: number, rad: number) => (p: V3): At => {
+		const dy = p[1] - y0, dz = p[2] - z0;
+		const l = Math.hypot(dy, dz) || 1;
+		return { p: [p[0], y0 + (dy / l) * rad, z0 + (dz / l) * rad], n: [0, dy / l, dz / l] };
+	};
+	/** The surface of a box (centre, half sizes): over an edge it rounds the corner. */
+	const box = (c: V3, h: V3) => (p: V3): At => {
+		const q: V3 = [Math.max(-h[0], Math.min(h[0], p[0] - c[0])), Math.max(-h[1], Math.min(h[1], p[1] - c[1])), Math.max(-h[2], Math.min(h[2], p[2] - c[2]))];
+		const d = sub(sub(p, c), q);
+		if (Math.hypot(d[0], d[1], d[2]) > 1e-4) return { p: add(c, q), n: norm(d) };
+		// Inside: out through the nearest face.
+		const g = [h[0] - Math.abs(q[0]), h[1] - Math.abs(q[1]), h[2] - Math.abs(q[2])];
+		const ax = g[0] <= g[1] && g[0] <= g[2] ? 0 : g[1] <= g[2] ? 1 : 2;
+		const s = Math.sign(q[ax]) || 1;
+		const pp: V3 = [q[0], q[1], q[2]];
+		pp[ax] = s * h[ax];
+		const n: V3 = [0, 0, 0];
+		n[ax] = s;
+		return { p: add(c, pp), n };
+	};
+	const seed = (n: number) => Math.round(n / 4);
+
 	// Over the boiler's back and crown, thinning toward the lit front; thick at the end the tree holds. Not where
 	// the steam dome stands on it, nor round the foot of the pipes that enter its crown.
-	for (let i = 0; i < 2600; i++) {
+	const boiler = cylX(B.y, B.z, B.r);
+	const onBoiler = (p: V3, n: V3) => p[0] > B.x0 + 0.03 && p[0] < B.x1 + 0.12 && n[1] > -0.37 && far(p, [-1.0, B.y + B.r, B.z], 0.7) && far(p, [-1.9, B.y + B.r, B.z - 0.15], 0.35);
+	for (let i = 0; i < seed(2600); i++) {
 		const x = lerp(B.x0, B.x1 + 0.2, Math.sqrt(r()));
 		const a = Math.PI * (0.5 + r.s() * 0.62);
 		const front = Math.cos(a) < 0 ? 1 : 0;
 		const keep = front ? 0.35 + 0.65 * smooth(-1.6, 0.2, x) - 0.5 * (1 - Math.sin(a)) : 1;
 		if (r() > keep) continue;
-		const n: V3 = [0, Math.sin(a), -Math.cos(a)];
-		const p: V3 = [x, B.y + n[1] * (B.r + 0.06), B.z + n[2] * (B.r + 0.06)];
-		if (!far(p, [-1.0, B.y + B.r, B.z], 0.7) || !far(p, [-1.9, B.y + B.r, B.z - 0.15], 0.35)) continue;
-		out.push({ p, n });
+		creep(boiler, [x, B.y + Math.sin(a), B.z - Math.cos(a)], [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), onBoiler);
 	}
 	// Its end, in the tree's hold: on the dished plate itself, round the manhole.
-	for (let i = 0; i < 700; i++) {
+	const dish = (p: V3): At => {
+		const dy = p[1] - B.y, dz = p[2] - B.z;
+		const rho = Math.min(B.r, Math.hypot(dy, dz));
+		const u = rho / B.r;
+		return { p: [B.x1 + 0.33 * (1 - u * u) ** 0.6, p[1], p[2]], n: norm([1, dy / B.r, dz / B.r]) };
+	};
+	for (let i = 0; i < seed(700); i++) {
 		const a = r() * TAU;
 		const rho = B.r * Math.sqrt(r());
 		if (rho < 0.62) continue;
-		const u = rho / B.r;
-		const bulge = 0.33 * (1 - u * u) ** 0.6;
-		out.push({ p: [B.x1 + bulge + 0.06, B.y + Math.sin(a) * rho, B.z + Math.cos(a) * rho], n: norm([1, Math.sin(a) * u, Math.cos(a) * u]) });
+		creep(dish, [0, B.y + Math.sin(a) * rho, B.z + Math.cos(a) * rho], [0, r.s(), r.s()], 6 + Math.floor(r() * 6), (p) => {
+			const rr = Math.hypot(p[1] - B.y, p[2] - B.z);
+			return rr > 0.62 && rr < B.r - 0.03;
+		});
 	}
 	// What stands on the firebox's front wall, as discs in its plane: a trail stops above them.
 	const fittings: [number, number, number][] = [[DOOR[0], DOOR[1], 0.98], ...PLACES.needles.map((g): [number, number, number] => [g[0], g[1], 0.3]), [PLACES.lamps[1][0], PLACES.lamps[1][1], 0.22]];
-	const roofY = 3.0;
+	const roofY = FIREBOX.y1;
 	/** How far down the front wall a trail at `x` may come from the roof's edge. */
 	const reach = (x: number) => {
 		let d = 1.6;
 		for (const [cx, cy, cr] of fittings) if (Math.abs(x - cx) < cr) d = Math.min(d, roofY - (cy + Math.sqrt(cr * cr - (x - cx) ** 2)) - 0.04);
 		return Math.max(0, d);
 	};
-	// The firebox's roof (not under the steam chest or the stack's foot), and trails down the top of its front.
-	for (let i = 0; i < 1500; i++) {
-		const x = r.in(-4.85, -2.3);
-		if (r() < 0.45) {
-			const z = r.in(-4.8, -1.75);
-			if (x > -4.9 && x < -2.9 && z > -4.85 && z < -3.35) continue;
-			if (Math.hypot(x - STACK[0], z - STACK[2]) < 0.86) continue;
-			out.push({ p: [x, roofY + 0.05, z], n: [0, 1, 0] });
-		} else {
-			const tongue = 0.25 + 0.9 * noise2(x * 1.7, 4.2) ** 1.5;
-			const d = r() * r() * Math.min(tongue * 1.3, reach(x));
-			out.push({ p: [x, roofY - d, DOOR[2] + 0.05], n: [0, 0.2, 1] });
-		}
+	// The firebox's roof (not under the steam chest or the stack's foot), and trails over its front edge and down the
+	// top of its front.
+	const fb = box([(FIREBOX.x0 + FIREBOX.x1) / 2, (FIREBOX.y0 + FIREBOX.y1) / 2, (FIREBOX.z0 + FIREBOX.z1) / 2], [(FIREBOX.x1 - FIREBOX.x0) / 2, (FIREBOX.y1 - FIREBOX.y0) / 2, (FIREBOX.z1 - FIREBOX.z0) / 2]);
+	const onRoof = (p: V3) => p[0] > -4.85 && p[0] < -2.32 && p[2] > -4.8 && !(p[0] > -4.9 && p[0] < -2.9 && p[2] > -4.85 && p[2] < -3.35) && Math.hypot(p[0] - STACK[0], p[2] - STACK[2]) >= 0.86;
+	for (let i = 0; i < seed(1500 * 0.45); i++) creep(fb, [r.in(-4.85, -2.3), roofY, r.in(-4.8, -1.75)], [r.s(), 0, r.s()], 6 + Math.floor(r() * 7), (p, n) => n[1] > 0.5 && onRoof(p));
+	for (let i = 0; i < 150; i++) {
+		const x = r.in(-4.8, -2.35);
+		const tongue = 0.25 + 0.9 * noise2(x * 1.7, 4.2) ** 1.5;
+		const deep = Math.min(tongue * 1.3, reach(x)) * (0.35 + 0.65 * r());
+		// (From a little back on the roof, over the edge, down the wall as far as it may.)
+		creep(fb, [x, roofY, FIREBOX.z1 - 0.12], [0, 0, 1], 3 + Math.ceil(deep / IVY_STEP), (p) => onRoof(p) && p[1] > roofY - deep && p[0] < -2.32, [0, -1, 0], 0.25);
 	}
 	// The steam chest's lid.
-	for (let i = 0; i < 420; i++) {
-		const p: V3 = [r.in(-4.75, -3.0), 3.75, r.in(-4.75, -3.45)];
-		if (far(p, [-4.38, 3.75, -4.3], 0.3)) out.push({ p, n: [0, 1, 0] });
-	}
-	// The catwalk: on its deck, and wound along its two rails and their posts.
-	const cw = { x0: -2.28, x1: 0.5, y: 2.45, za: -1.82, zb: -0.92 };
-	for (let i = 0; i < 520; i++) {
+	const lidY = 3.7;
+	for (let i = 0; i < seed(420); i++) creep((p) => ({ p: [p[0], lidY, p[2]], n: [0, 1, 0] }), [r.in(-4.75, -3.0), lidY, r.in(-4.75, -3.45)], [r.s(), 0, r.s()], 5 + Math.floor(r() * 6), (p) => p[0] > -4.75 && p[0] < -3.0 && p[2] > -4.75 && p[2] < -3.45 && far(p, [-4.38, lidY, -4.3], 0.3));
+
+	// The catwalk. Over its deck; up its posts, wound round each, and on along its rails; along the top of its front
+	// beam, which the curtains hang from.
+	const cw = CATWALK;
+	const deckY = cw.y + 0.048;
+	for (let i = 0; i < 26; i++) {
 		const x = r.in(cw.x0, cw.x1);
-		const dense = 0.3 + 0.7 * noise2(x * 1.9, 7.7);
-		if (r() > dense) continue;
-		if (r() < 0.45) out.push({ p: [x, cw.y + 0.07, r.in(cw.za, cw.zb)], n: [0, 1, 0] });
-		else if (r() < 0.75) out.push({ p: [x, cw.y + (r() < 0.5 ? 0.55 : 1.0) + r.s() * 0.03, cw.zb + 0.02], n: [0, 0.5, 0.85] });
-		else {
-			const post = cw.x0 + (Math.round(((x - cw.x0) / (cw.x1 - cw.x0)) * 4) / 4) * (cw.x1 - cw.x0);
-			out.push({ p: [post + r.s() * 0.03, cw.y + r.in(0.05, 1.0), cw.zb + 0.03], n: [0, 0.2, 1] });
+		if (r() > 0.3 + 0.7 * noise2(x * 1.9, 7.7)) continue;
+		creep((p) => ({ p: [p[0], deckY, p[2]], n: [0, 1, 0] }), [x, deckY, r.in(cw.z0, cw.z1)], [r.s(), 0, r.s()], 5 + Math.floor(r() * 6), (p) => p[0] > cw.x0 + 0.03 && p[0] < cw.x1 - 0.03 && p[2] > cw.z0 + 0.04 && p[2] < cw.z1 - 0.04);
+	}
+	const postX = (k: number) => cw.x0 + (k / 4) * (cw.x1 - cw.x0);
+	const coil = (pts: V3[], ns: V3[], c: V3, axis: 0 | 1, rad: number, a0: number, from: number, to: number) => {
+		// A helix round a rod along `axis` (0: x, a rail; 1: y, a post), from `from` to `to` along it, a turn every 0.45 m.
+		const n = Math.max(2, Math.round(Math.abs(to - from) / 0.06));
+		for (let i = 0; i <= n; i++) {
+			const s = from + ((to - from) * i) / n;
+			const a = a0 + (Math.abs(s - from) / 0.45) * TAU;
+			const o: V3 = axis === 1 ? [Math.cos(a), 0, Math.sin(a)] : [0, Math.cos(a), Math.sin(a)];
+			const p: V3 = axis === 1 ? [c[0] + o[0] * rad, s, c[2] + o[2] * rad] : [s, c[1] + o[1] * rad, c[2] + o[2] * rad];
+			pts.push(p);
+			ns.push(o);
+		}
+		return a0 + (Math.abs(to - from) / 0.45) * TAU;
+	};
+	for (let k = 0; k <= 4; k++) {
+		const climbers = 1 + (noise2(k * 3.1, 2.2) > 0.45 ? 1 : 0);
+		for (let c = 0; c < climbers; c++) {
+			const pts: V3[] = [];
+			const ns: V3[] = [];
+			const up = r() < 0.6 ? 1.0 : 0.55;
+			let a = coil(pts, ns, [postX(k), 0, cw.z1], 1, 0.03 + IVY_STEM, r() * TAU, cw.y + 0.05, cw.y + up - 0.03);
+			// On along the rail it reached, one way or the other, for a stretch.
+			const way = k === 0 ? 1 : k === 4 ? -1 : r() < 0.5 ? -1 : 1;
+			const go = r.in(0.25, 0.8);
+			const x0 = postX(k) + way * 0.04;
+			a = coil(pts, ns, [0, cw.y + up, cw.z1], 0, 0.028 + IVY_STEM, a, x0, Math.max(cw.x0 + 0.02, Math.min(cw.x1 - 0.02, x0 + way * go)));
+			creepers.push({ pts, n: ns });
 		}
 	}
+	// Along the front beam's top, in runs; a strand hangs over its front edge from every so often.
+	const beamTop = cw.y + 0.05 + IVY_STEM;
+	const runs: [number, number][] = [];
+	for (let x = cw.x0 + 0.02; x < cw.x1 - 0.1; ) {
+		const l = r.in(0.35, 0.9);
+		const e = Math.min(cw.x1 - 0.02, x + l);
+		if (noise2(x * 2.1, 9) > 0.25) {
+			const pts: V3[] = [];
+			const ns: V3[] = [];
+			for (let s = x; s <= e; s += IVY_STEP) {
+				pts.push([s, beamTop, cw.z1 + 0.012 + 0.012 * Math.sin(s * 23)]);
+				ns.push([0, 1, 0]);
+			}
+			if (pts.length >= 2) {
+				creepers.push({ pts, n: ns });
+				runs.push([x, e]);
+			}
+		}
+		x = e + r.in(0.05, 0.3);
+	}
 	// The stack: round its foot and climbing it, on its own skin.
-	for (let i = 0; i < 420; i++) {
+	const stackR = (h: number) => lerp(0.56, 0.5, clamp((h - 0.26) / 0.94));
+	const stack = (p: V3): At => {
+		const dx = p[0] - STACK[0], dz = p[2] - STACK[2];
+		const l = Math.hypot(dx, dz) || 1;
+		const rad = stackR(p[1] - STACK[1]);
+		return { p: [STACK[0] + (dx / l) * rad, p[1], STACK[2] + (dz / l) * rad], n: [dx / l, 0, dz / l] };
+	};
+	for (let i = 0; i < seed(420); i++) {
 		const a = r() * TAU;
-		const h = 0.3 + r() * r() * 1.3;
-		const rad = lerp(0.56, 0.5, clamp((h - 0.26) / 0.94)) + 0.05;
-		out.push({ p: [STACK[0] + Math.cos(a) * rad, STACK[1] + h, STACK[2] + Math.sin(a) * rad], n: [Math.cos(a), 0.3, Math.sin(a)] });
+		creep(stack, [STACK[0] + Math.cos(a), STACK[1] + 0.3 + r() * 0.3, STACK[2] + Math.sin(a)], [r.s() * 0.5, 1, 0], 4 + Math.floor(r() * 10), (p) => p[1] > STACK[1] + 0.28 && p[1] < STACK[1] + 1.6, [0, 1, 0], 0.5);
 	}
 	// The great drum behind: its crown and front thick with it, thicker toward the bank. Not where its vents and
 	// its gauge board stand.
 	const vents: V3[] = [-3.4, -1.3, 0.7].map((x): V3 => [x, R.y + R.r, R.z - 0.1]);
-	for (let i = 0; i < 5200; i++) {
+	const drum = cylX(R.y, R.z, R.r);
+	const onDrum = (p: V3, n: V3) => p[0] > R.x0 + 0.03 && p[0] < R.x1 + 0.25 && n[1] > -0.33 && !vents.some((v) => !far(p, v, 0.5)) && far(p, [0.05, R.y + R.r - 0.2, R.z + 1.15], 0.75) && far(p, [-2.3, R.y + R.r, R.z + 0.4], 0.4);
+	for (let i = 0; i < seed(5200); i++) {
 		const x = lerp(R.x0, R.x1 + 0.3, r() ** 0.6);
 		const a = Math.PI * (0.5 + r.s() * 0.6);
 		const keep = 0.04 + 0.9 * smooth(-2.6, 1.6, x) + 0.5 * smooth(0.45, 0.8, noise2(x * 0.9, a * 2.2));
 		if (r() > keep) continue;
-		const n: V3 = [0, Math.sin(a), -Math.cos(a)];
-		const p: V3 = [x, R.y + n[1] * (R.r + 0.07), R.z + n[2] * (R.r + 0.07)];
-		if (vents.some((v) => !far(p, v, 0.5)) || !far(p, [0.05, R.y + R.r - 0.2, R.z + 1.15], 0.75) || !far(p, [-2.3, R.y + R.r, R.z + 0.4], 0.4)) continue;
-		out.push({ p, n });
+		creep(drum, [x, R.y + Math.sin(a), R.z - Math.cos(a)], [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), onDrum);
 	}
 	// The bank its end is buried in.
-	for (let i = 0; i < 2600; i++) {
+	const bank = (p: V3): At => {
+		const q: V3 = [(p[0] - BANK.at[0]) / BANK.r[0], (p[1] - BANK.at[1]) / BANK.r[1], (p[2] - BANK.at[2]) / BANK.r[2]];
+		const u = norm(q);
+		return { p: [BANK.at[0] + u[0] * BANK.r[0], BANK.at[1] + u[1] * BANK.r[1], BANK.at[2] + u[2] * BANK.r[2]], n: norm([u[0] / BANK.r[0], u[1] / BANK.r[1], u[2] / BANK.r[2]]) };
+	};
+	for (let i = 0; i < seed(2600); i++) {
 		const a = r() * TAU;
 		const e = r.in(0.15, 1.0) ** 0.7;
-		const n: V3 = norm([Math.cos(a) * Math.cos(e), Math.sin(e), Math.sin(a) * Math.cos(e)]);
-		if (n[0] + n[2] < -0.9) continue;
-		out.push({ p: [BANK.at[0] + n[0] * (BANK.r[0] + 0.06), BANK.at[1] + n[1] * (BANK.r[1] + 0.06), BANK.at[2] + n[2] * (BANK.r[2] + 0.06)], n });
+		const d: V3 = [Math.cos(a) * Math.cos(e), Math.sin(e), Math.sin(a) * Math.cos(e)];
+		creep(bank, add(BANK.at, [d[0] * BANK.r[0], d[1] * BANK.r[1], d[2] * BANK.r[2]]), [r.s(), r.s(), r.s()], 6 + Math.floor(r() * 7), (p, n) => n[1] > Math.sin(0.15 ** 0.7) * 0.8 && n[0] + n[2] >= -0.9);
 	}
-	// Curtains: strands that hang free from an edge they are tied to, leaf under leaf from the very top: the
-	// catwalk's front edge (short, so the cabinets' faces show), the drum's belly, the arch of the root.
-	const strand = (top: V3, len: number, n: V3) => {
-		for (let d = 0; d < len; d += 0.085) out.push({ p: [top[0] + r.s() * 0.04, top[1] - d, top[2] + r.s() * 0.03], n });
+	// The plinth's front edge, either side of the cables' socket.
+	const plinth = box([(M.x0 + M.x1) / 2, 0.2, (M.z0 + M.z1) / 2], [(M.x1 - M.x0) / 2 + 0.15, 0.25, (M.z1 - M.z0) / 2 + 0.15]);
+	for (let i = 0; i < 40; i++) {
+		const x = r.in(M.x0, M.x1);
+		if (Math.abs(x + 2.7) < 0.45) continue;
+		creep(plinth, [x, 0.45, M.z1 + 0.15], [r() < 0.5 ? -1 : 1, 0, 0], 5 + Math.floor(r() * 6), (p) => p[1] > 0.32 && p[0] > M.x0 && p[0] < M.x1 && Math.abs(p[0] + 2.7) > 0.4, null, 0.35);
+	}
+
+	// Strands that hang free from an edge they are tied to, leaf under leaf from the very top: the catwalk's front
+	// beam (short, so the cabinets' faces show), the drum's belly, the arch of the root. Each with what it can reach.
+	const solids = ivySolids();
+	const strands: Strand[] = [];
+	const hang = (top: V3, len: number, out: V3) => {
+		const segs = Math.max(3, Math.min(16, Math.round(len / 0.07)));
+		const ground = slabAt(top[0], top[2]) ? FLOOR : heightAt(top[0], top[2]);
+		const all = [...solids, { k: 'floor', y: ground } as Collider];
+		const hit: number[] = [];
+		const rest = (i: number): V3 => [top[0] + out[0] * ROPE.room, top[1] - (len * i) / segs, top[2] + out[2] * ROPE.room];
+		// (What it can reach: all within its length of its top. Swinging, it stays inside that ball.)
+		for (let c = 0; c < all.length; c++) if (colliderDist(all[c], ...top) < len + ROPE.room + 0.02) hit.push(c);
+		// Not one whose stem would hang through something as it rests.
+		for (let i = 1; i <= segs; i++) if (nearest(all, hit, ...rest(i)) < ROPE.room * 0.6) return;
+		// (Its ground joins the list where it can reach it: at the index it was given.)
+		if (hit.includes(solids.length)) solids.push(all[solids.length]);
+		strands.push({ top, len, segs, out, hit });
 	};
-	for (let i = 0; i < 26; i++) {
-		const x = r.in(cw.x0, cw.x1);
-		strand([x, cw.y - 0.04, cw.zb + 0.05], Math.min(0.5, 0.1 + 0.7 * noise2(x * 2.1, 9) ** 2 * r.in(0.5, 1)), [0, 0.2, 1]);
+	for (const [a, b] of runs) {
+		for (let x = a + 0.04; x < b - 0.02; x += r.in(0.07, 0.16)) {
+			const len = Math.min(0.6, 0.12 + 0.75 * noise2(x * 2.1, 9) ** 2 * r.in(0.5, 1));
+			hang([x, cw.y + 0.05 + IVY_STEM, cw.z1 + 0.035], len, [0, 0, 1]);
+		}
 	}
-	for (let i = 0; i < 70; i++) {
-		const x = r.in(R.x0 + 0.5, R.x1);
-		strand([x, R.y + 0.15, R.z + R.r + 0.06], (0.4 + 1.5 * noise2(x * 1.4, 2) ** 1.5) * smooth(-5, 0, x), [0, 0.2, 1]);
+	// (The drum's belly shows only past the boiler's end: further left the boiler and the firebox stand before it.)
+	for (let i = 0; i < 40; i++) {
+		const x = r.in(BOILER.x1 + 0.25, R.x1);
+		hang([x, R.y + 0.15, R.z + Math.sqrt(R.r * R.r - 0.15 * 0.15) + IVY_STEM], 0.35 + 1.4 * noise2(x * 1.4, 2) ** 1.5, [0, 0, 1]);
 	}
 	for (let i = 0; i < 26; i++) {
 		const u = r.in(0.3, 0.95);
 		const p = spline(ROOTS[0].pts, u);
-		strand([p[0], p[1] - ROOTS[0].r * (1 - 0.7 * u) + 0.02, p[2] + 0.06], r.in(0.3, 1.1), [0.3, 0.2, 0.9]);
+		hang([p[0], p[1] - ROOTS[0].r * (1 - 0.7 * u) - IVY_STEM, p[2]], r.in(0.3, 1.1), norm([0.3, 0, 0.9]));
 	}
-	// The plinth's front edge, either side of the cables' socket.
-	for (let i = 0; i < 300; i++) {
-		const x = r.in(M.x0, M.x1);
-		if (Math.abs(x + 2.7) > 0.4) out.push({ p: [x, 0.47, M.z1 + 0.16], n: [0, 0.5, 1] });
-	}
-	return out;
+	return { creepers, strands, solids };
 }
 
 /** Circles nothing grows in: under the things that stand on the ground off the slabs. */
@@ -1202,7 +1692,9 @@ export function printTake(x: number, z: number): number {
 	return p > 0.35 ? p : 0;
 }
 
-export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: Ivy[] } {
+/** The ivy's own seed: what else is laid does not move a stem of it. */
+export const IVY_SEED = 120577;
+export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: IvyPlan } {
 	const crowns: Crown[] = [];
 	land(mb);
 	slabs(mb, r);
@@ -1211,6 +1703,10 @@ export function buildWorld(mb: Mesh, r: Rng): { crowns: Crown[]; ivy: Ivy[] } {
 	terminal(mb, r);
 	props(mb, r);
 	cables(mb);
+	finds(mb);
 	wood(mb, r, crowns);
-	return { crowns, ivy: ivy(r) };
+	// The ivy's creeping stems are part of the machine (they never move); its leaves and hanging strands are plants.ts's.
+	const plan = ivy(rng(IVY_SEED));
+	for (const c of plan.creepers) mb.tube(c.pts, IVY_STEM, 3, { col: C.bark, mat: MAT.wood, thin: true, noline: true });
+	return { crowns, ivy: plan };
 }

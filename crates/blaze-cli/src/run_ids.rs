@@ -2259,11 +2259,11 @@ impl Runnable {
         Runnable { body: RunsFor::Fn(body), basis: Basis::Toolchain }
     }
 
-    /// A body of a locked dependency (a fetched package). It needs no check of its own: its key
-    /// and its one read are its crate's closure digest (the module doc, case 2), over a locked
-    /// package that does not change under the command and depends on no checkout crate (`new`
-    /// refuses that, [`RunIdsError::LockedReadsWorkspace`]); no `BodyCheck` task is made for
-    /// its bodies, and D151's verdict is a workspace check's.
+    /// A body of a locked dependency (a fetched package or non-member checkout dep). It needs no
+    /// check of its own: its key and its one read are its crate's closure digest (the module doc,
+    /// case 2), covering its pack/files and all transitive dependencies (including any workspace
+    /// crate reached via `[patch.crates-io]`, hashed coarsely by its `CrateScope` inputs); no
+    /// `BodyCheck` task is made for its bodies, and D151's verdict is a workspace check's.
     fn locked(body: ItemKey) -> Runnable {
         Runnable { body: RunsFor::Fn(body), basis: Basis::Locked }
     }
@@ -2413,9 +2413,6 @@ pub(crate) enum RunIdsError<'n> {
     PrefixClash { first: &'n str, second: &'n str, prefix: [u8; 8] },
     /// The list places crate `krate` nowhere this file knows.
     Unplaced { krate: &'n str, why: &'static str },
-    /// The locked crate `krate` depends on the checkout's crate `dep`: its body's check reads
-    /// a workspace crate, which no coarse fact covers.
-    LockedReadsWorkspace { krate: &'n str, dep: &'n str },
     /// The locked crates' dependencies loop through `krate`.
     Cycle { krate: &'n str },
     /// A dependency names no row of the list.
@@ -2479,9 +2476,6 @@ impl fmt::Display for RunIdsError<'_> {
                 write!(f, ", so a checker key cannot say which crate it is of (rule 21) {rule}")
             }
             RunIdsError::Unplaced { krate, why } => write!(f, "crate `{krate}` has no grain for `blaze run`'s keys: {why} {rule}"),
-            RunIdsError::LockedReadsWorkspace { krate, dep } => {
-                write!(f, "the locked crate `{krate}` depends on `{dep}`, a crate of the checkout: no coarse fact covers its bodies' checks {rule}")
-            }
             RunIdsError::Cycle { krate } => write!(f, "the locked crates' dependencies loop through `{krate}` {rule}"),
             RunIdsError::NoRow { krate, dep } => write!(f, "crate `{krate}` depends on row {dep}, which the crate list does not have {rule}"),
             RunIdsError::NotWorkspace { item } => write!(f, "the workspace body {:#034x} is of no crate of the checkout {rule}", item.0),
@@ -5340,10 +5334,19 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
                 return true;
             }
             match crates.place(at) {
-                Place::Fetched { .. } => matches!(
-                    previous.and_then(|prev| prev.crate_by_key(crates.key(at))),
-                    Some(CrateRow { grain: CrateGrain::Locked(_), .. })
-                ),
+                Place::Fetched { .. } => {
+                    let mut reads_checkout = false;
+                    crates.each_dep(at, &mut |dep| {
+                        if dep >= n || matches!(crates.place(dep), Place::Checkout | Place::CheckoutDep) {
+                            reads_checkout = true;
+                        }
+                    });
+                    !reads_checkout
+                        && matches!(
+                            previous.and_then(|prev| prev.crate_by_key(crates.key(at))),
+                            Some(CrateRow { grain: CrateGrain::Locked(_), .. })
+                        )
+                }
                 Place::CheckoutDep => false,
                 Place::Toolchain | Place::Checkout | Place::Unplaced { .. } => true,
             }
@@ -5481,8 +5484,8 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                 continue;
             }
             let place = crates.place(at);
-            if !matches!(place, Place::Fetched { .. } | Place::CheckoutDep) {
-                // Only a locked or checkout-dep crate is pushed (its dependencies are checked below).
+            if !matches!(place, Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout) {
+                // Only locked, checkout-dep, or workspace crates reached from them are pushed.
                 if let Some(slot) = state.get_mut(at) {
                     *slot = DONE;
                 }
@@ -5511,11 +5514,14 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                                 *slot = DONE;
                             }
                         }
-                        Place::Checkout => return Err(RunIdsError::LockedReadsWorkspace { krate: crates.name(at), dep: crates.name(dep) }),
                         Place::Unplaced { why } => return Err(RunIdsError::Unplaced { krate: crates.name(dep), why }),
-                        Place::Fetched { .. } | Place::CheckoutDep if dep_state == OPEN => return Err(RunIdsError::Cycle { krate: crates.name(dep) }),
-                        Place::Fetched { .. } | Place::CheckoutDep if dep_state == UNSEEN => stack.push((dep, false)),
-                        Place::Fetched { .. } | Place::CheckoutDep => {}
+                        Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout if dep_state == OPEN => {
+                            return Err(RunIdsError::Cycle { krate: crates.name(dep) });
+                        }
+                        Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout if dep_state == UNSEEN => {
+                            stack.push((dep, false));
+                        }
+                        Place::Fetched { .. } | Place::CheckoutDep | Place::Checkout => {}
                     }
                 }
                 continue;
@@ -5533,12 +5539,15 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                     }
                     h.finish().0
                 }
-                Place::CheckoutDep => {
+                Place::CheckoutDep | Place::Checkout => {
                     let scope = blaze_drive::key::crate_scope_name(&crates.key(at));
                     let Some(dep_digest) = answer.checkout_dep_digest(scope, alloc)? else {
                         return Err(RunIdsError::Unplaced {
                             krate: crates.name(at),
-                            why: "a non-member checkout crate whose `CrateScope` inputs are not known today",
+                            why: match place {
+                                Place::Checkout => "a workspace crate depended on by a locked crate whose `CrateScope` inputs are not known today",
+                                _ => "a non-member checkout crate whose `CrateScope` inputs are not known today",
+                            },
                         });
                     };
                     let mut h = Hasher::new(CHECKOUT_DEP_DIGEST_DOMAIN);

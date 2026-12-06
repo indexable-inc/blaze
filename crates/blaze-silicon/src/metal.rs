@@ -7,6 +7,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_void;
 
+use crate::abi::GpuAddr;
 use crate::error::{ErrorMsg, SiliconError};
 #[cfg(target_os = "macos")]
 use crate::objc::{
@@ -36,7 +37,7 @@ const MTL_TEXTURE_USAGE_SHADER_READ_WRITE: usize = 1 | 2;
 const MTL_STORAGE_MODE_PRIVATE: usize = 2;
 
 /// Static capabilities queried from the live Metal GPU device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MetalDeviceInfo {
     pub name: ErrorMsg,
     pub has_unified_memory: bool,
@@ -46,7 +47,7 @@ pub struct MetalDeviceInfo {
 }
 
 /// GPU and host wall-clock timing for one completed Metal compute dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MetalDispatchTiming {
     pub gpu_elapsed_ns: u64,
     pub host_elapsed_ns: u64,
@@ -54,7 +55,7 @@ pub struct MetalDispatchTiming {
 
 /// Cache lookup outcome, total pipeline load/compile time, and serialized AGX binary archive
 /// size for [`MetalDevice::compile_msl_cached`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MetalPipelineCacheStats {
     pub cache_hit: bool,
     pub compile_elapsed_ns: u64,
@@ -62,7 +63,7 @@ pub struct MetalPipelineCacheStats {
 }
 
 /// Metal Shading Language (`MTLLanguageVersion`) target for MSL compilation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MetalLanguageVersion {
     /// Let Metal pick the platform default language version.
     Default,
@@ -164,7 +165,7 @@ impl PipelineKeyHasher {
 /// Keys every compiled Metal compute pipeline by a deterministic 128-bit digest over
 /// `(msl_source, entry_name, language_version, gpu_device_name)` (Rule 21) and stores
 /// precompiled Apple AGX machine code at `<cache_dir>/agx_<entry>_<hex>.metallib`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MetalPipelineCache {
     dir_buf: [u8; PIPELINE_CACHE_DIR_CAP],
     dir_len: u16,
@@ -357,7 +358,7 @@ pub struct MetalDevice {
 }
 
 /// Pixel formats for offscreen GPU-private [`MetalTexture2d`] attachments (exact `<Metal/MTLPixelFormat.h>` values).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MetalTexFormat {
     /// `MTLPixelFormatRGBA16Float` (`115`) — 64-bit linear HDR color / G-buffer / temporal history.
     Rgba16Float,
@@ -1333,6 +1334,12 @@ impl MetalBuffer {
         }
     }
 
+    /// Returns the real 64-bit Apple Silicon GPU virtual address wrapped as a typed [`GpuAddr`].
+    #[inline]
+    pub fn gpu_addr(&self) -> GpuAddr {
+        GpuAddr::new(self.gpu_address())
+    }
+
     /// Returns the mapped CPU pointer to the shared buffer's backing bytes.
     #[inline]
     pub fn contents(&self) -> *mut u8 {
@@ -1457,6 +1464,12 @@ impl<T: Copy> MetalBuf<T> {
     #[inline]
     pub fn gpu_address(&self) -> u64 {
         self.inner.gpu_address()
+    }
+
+    /// Returns the 64-bit Apple Silicon GPU virtual address wrapped as a typed [`GpuAddr`].
+    #[inline]
+    pub fn gpu_addr(&self) -> GpuAddr {
+        self.inner.gpu_addr()
     }
 }
 

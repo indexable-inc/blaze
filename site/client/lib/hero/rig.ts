@@ -11,7 +11,7 @@
  * planted foot stays where it was planted.
  */
 import { hang, leg2, type Foot } from './gait';
-import { type M4, type V3, chain, clamp, lerp, mul, rotX, rotY, rotZ, scale, translate, xform } from './math';
+import { type M4, type V3, chain, clamp, lerp, lerp3, mul, rotX, rotY, rotZ, scale, smooth, translate, xform } from './math';
 
 /** Bone ids of the two characters. 0, 12..25 belong to the world (world.ts `BONE`); 48 is the engine's limit. */
 export const ABONE = {
@@ -250,13 +250,24 @@ export const TAIL_RS = [TAIL_THICK.one(0.5), TAIL_THICK.linkA(0), TAIL_THICK.two
 /** Seven points down the tail (the middles of its three lengths, its two joints, three quarters of the way down the last length, its tip) for a tail base, the hips' heading and the tail's angles: the chain `foxBones` builds. */
 export function tailPoints(tb: V3, hH: number, yaw: readonly number[], up: readonly number[]): V3[] {
 	const [l1, l2, l3] = FX.tail;
+	const [t1, ta, t2, tc, t3] = tailFrames(tb, hH, yaw, up);
+	return [xform(t1, [-(l1 - TAIL_LINK) / 2, 0, 0]), xform(ta, [0, 0, 0]), xform(t2, [-(l2 - 2 * TAIL_LINK) / 2, 0, 0]), xform(tc, [0, 0, 0]), xform(t3, [-(l3 - TAIL_LINK) / 2, 0, 0]), xform(t3, [-(l3 - TAIL_LINK) * 0.75, 0, 0]), xform(t3, [-(l3 - TAIL_LINK), 0, 0])];
+}
+/**
+ * The tail's five frames (its three lengths and the two links between them: `foxTail1`, `foxTailA`, `foxTail2`,
+ * `foxTailB`, `foxTail3`, before the fluff's scale) for a tail base, the hips' heading and the tail's angles. Three
+ * lengths, and a short link round each of the two joints that takes half the bend at either end: a curve, not two
+ * corners. (`tailTo` solves for this same chain; behave.ts moves the tail by these frames.)
+ */
+export function tailFrames(tb: V3, hH: number, yaw: readonly number[], up: readonly number[]): [M4, M4, M4, M4, M4] {
+	const [l1, l2] = FX.tail;
 	const half = (i: number) => chain(rotY(yaw[i] / 2), rotZ(-up[i] / 2));
 	const t1 = chain(translate(tb[0], tb[1], tb[2]), rotY(hH + yaw[0]), rotZ(-up[0]));
 	const ta = chain(t1, translate(-(l1 - TAIL_LINK), 0, 0), half(1));
 	const t2 = chain(ta, translate(-2 * TAIL_LINK, 0, 0), half(1));
 	const tc = chain(t2, translate(-(l2 - 2 * TAIL_LINK), 0, 0), half(2));
 	const t3 = chain(tc, translate(-2 * TAIL_LINK, 0, 0), half(2));
-	return [xform(t1, [-(l1 - TAIL_LINK) / 2, 0, 0]), xform(ta, [0, 0, 0]), xform(t2, [-(l2 - 2 * TAIL_LINK) / 2, 0, 0]), xform(tc, [0, 0, 0]), xform(t3, [-(l3 - TAIL_LINK) / 2, 0, 0]), xform(t3, [-(l3 - TAIL_LINK) * 0.75, 0, 0]), xform(t3, [-(l3 - TAIL_LINK), 0, 0])];
+	return [t1, ta, t2, tc, t3];
 }
 export function tailTo(base: V3, hH: number, target: V3): { up: [number, number, number]; yaw: [number, number, number] } {
 	const dx = target[0] - base[0];
@@ -328,6 +339,14 @@ export type FoxPose = {
 	hunker: number;
 	/** The whole body off the ground: a leap's arc. */
 	rise: number;
+	/**
+	 * Up on its hind legs (0..1), springing at a bird out of reach: the chest raised high over the hips (`REAR_PITCH`),
+	 * the hips sunk on bent hind legs where they stood, the fore legs reaching up and out ahead of the chest at full
+	 * stretch (`REAR_REACH`), swiping the air in turn at `paw` (radians: each paw's swing is a sine of it, the two
+	 * half a turn apart).
+	 */
+	rear?: number;
+	paw?: number;
 	bobF: number;
 	bobH: number;
 	roll: number;
@@ -349,10 +368,27 @@ export type FoxPose = {
 	fluff: number;
 	/** The chest's swell with a breath: about 1. */
 	breath: number;
+	/**
+	 * Hackles up (0..1): the fur along its back from the shoulders to the hips raised on end, the coat standing taller
+	 * over the spine with the belly's line where it was (`HACKLE_RISE`).
+	 */
+	hackles?: number;
+	/**
+	 * Each end of the trunk (chest, hips) raised off the ground it would lie on by this much: where the body lying,
+	 * sitting or curled over a slab's step or a rise would be in it (behave.ts `Fox.fitBody`). 0 when left out.
+	 */
+	lift?: [number, number];
 };
 export type FoxPoints = { soles: V3[]; tailTip: V3; tailBase: V3; hipsH: number; head: V3; nose: V3; planted: boolean[]; neckBase: V3; chestH: number; pitch: number };
 
 const POLE_STAND_F: V3 = [-1, 0.15, 0];
+/** The spine's pitch reared right up (`FoxPose.rear`): about 66 degrees. */
+const REAR_PITCH = 1.15;
+/**
+ * Reared, the fore legs reach out from the shoulder at `angle` radians over level (up and out toward what it springs
+ * at, not tucked to the chest), `stretch` of their length, each swinging `swing` radians either way as it swipes.
+ */
+const REAR_REACH = { angle: 0.95, stretch: 0.93, swing: 0.28 } as const;
 const POLE_STAND_H: V3 = [-1, 0.5, 0];
 
 /**
@@ -369,27 +405,39 @@ export function foxHead(nb: V3, hC: number, pitch: number, p: { neck: number; he
 	const head = chain(translate(hp[0], hp[1], hp[2]), rotY(hC + p.headYaw), rotZ(p.headPitch), rotX(p.headRoll));
 	return { neck, head, hp, nose: xform(head, [0.24, -0.03, 0]) };
 }
+/**
+ * Hackles up (`FoxPose.hackles` 1): how much taller the coat over the trunk stands (a fraction: about 2.5 cm on its
+ * back), and how far below the trunk bones' middle the belly's line is, which stays where it was (actors.ts `pelt`).
+ */
+const HACKLE_RISE = 0.11;
+const HACKLE_FROM = 0.11;
 
 export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 	const down = clamp(p.sit + p.lie);
 	// (The lower foot of a pair rules, nearly: with one paw down off a slab, the shoulder comes down to it and the
 	// other leg bends, where the mean of the two would leave the low paw hanging short of the ground.)
-	const gF = Math.min(p.ground[0], p.ground[1]) + Math.abs(p.ground[0] - p.ground[1]) * 0.15;
-	const gH = Math.min(p.ground[2], p.ground[3]) + Math.abs(p.ground[2] - p.ground[3]) * 0.15;
-	let hipY = FX.stand + p.sit * (FX.sit[0] - FX.stand) + p.lie * (FX.lie[0] - FX.stand) + 0.025 * p.bow * (1 - down) - 0.07 * p.hunker * (1 - down);
+	const gF = Math.min(p.ground[0], p.ground[1]) + Math.abs(p.ground[0] - p.ground[1]) * 0.15 + (p.lift?.[0] ?? 0);
+	const gH = Math.min(p.ground[2], p.ground[3]) + Math.abs(p.ground[2] - p.ground[3]) * 0.15 + (p.lift?.[1] ?? 0);
+	const rear = clamp(p.rear ?? 0);
+	let hipY = FX.stand + p.sit * (FX.sit[0] - FX.stand) + p.lie * (FX.lie[0] - FX.stand) + 0.025 * p.bow * (1 - down) - 0.07 * p.hunker * (1 - down) - 0.07 * rear;
 	let chestY = FX.stand + p.sit * (FX.sit[1] - FX.stand) + p.lie * (FX.lie[1] - FX.stand) - 0.13 * p.bow * (1 - down) - 0.02 * p.hunker * (1 - down);
+	// (Reared, the spine's length stands up over the hips; the hips stay over the hind paws where it stood, so the
+	// middle goes back by as much as the spine's plan shortens.)
+	const plan0 = Math.sqrt(Math.max(0.01, FX.spine * FX.spine - (chestY - hipY + (gF - gH)) ** 2));
+	chestY = lerp(chestY, hipY - (gF - gH) + FX.spine * Math.sin(REAR_PITCH), rear);
 	const dy = chestY - hipY + (gF - gH);
 	const plan = Math.sqrt(Math.max(0.01, FX.spine * FX.spine - dy * dy));
+	const back = (plan0 - plan) * 0.5;
 	const pitch = Math.atan2(dy, plan);
 	hipY += gH + p.bobH + p.rise;
 	chestY += gF + p.bobF + p.rise;
 	const hC = p.h + p.bend / 2;
 	const hH = p.h - p.bend / 2;
 	// The spine's two ends sit either side of the middle, each along its own heading.
-	const cx = p.x + Math.cos(hC) * plan * 0.5;
-	const cz = p.z - Math.sin(hC) * plan * 0.5;
-	const hx = p.x - Math.cos(hH) * plan * 0.5;
-	const hz = p.z + Math.sin(hH) * plan * 0.5;
+	const cx = p.x + Math.cos(hC) * (plan * 0.5 - back);
+	const cz = p.z - Math.sin(hC) * (plan * 0.5 - back);
+	const hx = p.x - Math.cos(hH) * (plan * 0.5 + back);
+	const hz = p.z + Math.sin(hH) * (plan * 0.5 + back);
 	let chest = chain(translate(cx, chestY, cz), rotY(hC), rotZ(pitch * 0.85), rotX(p.roll));
 	let hips = chain(translate(hx, hipY, hz), rotY(hH), rotZ(pitch), rotX(p.rollH));
 	// Its height follows its feet: where a leg at its full length would not reach the paw it stands on (a paw down
@@ -410,7 +458,8 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 		}
 		return Math.min(most, 0.12);
 	};
-	const downF = short(true, chest);
+	// (Reared, the fore paws are not on the ground to come down to.)
+	const downF = short(true, chest) * (1 - rear);
 	const downH = short(false, hips);
 	if (downF > 0) {
 		chestY -= downF;
@@ -420,9 +469,12 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 		hipY -= downH;
 		hips = chain(translate(hx, hipY, hz), rotY(hH), rotZ(pitch), rotX(p.rollH));
 	}
-	out[ABONE.foxChest] = mul(chest, scale(1, p.breath, p.breath));
-	out[ABONE.foxHips] = hips;
-	out[ABONE.foxBelly] = chain(translate((cx + hx) / 2, (chestY + hipY) / 2 - 0.005, (cz + hz) / 2), rotY(Math.atan2(-(cz - hz), cx - hx)), rotZ(pitch), rotX((p.roll + p.rollH) / 2), scale(1, 0.5 + 0.5 * p.breath, 0.5 + 0.5 * p.breath));
+	// (Hackles: the coat scaled up from its lowest line, so the back rises and the belly stays.)
+	const hk = p.hackles ?? 0;
+	const bristle = chain(translate(0, HACKLE_RISE * HACKLE_FROM * hk, 0), scale(1, 1 + HACKLE_RISE * hk, 1 + 0.25 * HACKLE_RISE * hk));
+	out[ABONE.foxChest] = chain(chest, bristle, scale(1, p.breath, p.breath));
+	out[ABONE.foxHips] = mul(hips, bristle);
+	out[ABONE.foxBelly] = chain(translate((cx + hx) / 2, (chestY + hipY) / 2 - 0.005, (cz + hz) / 2), rotY(Math.atan2(-(cz - hz), cx - hx)), rotZ(pitch), rotX((p.roll + p.rollH) / 2), bristle, scale(1, 0.5 + 0.5 * p.breath, 0.5 + 0.5 * p.breath));
 
 	// ---- legs ----
 	const fwdC: V3 = [Math.cos(hC), 0, -Math.sin(hC)];
@@ -438,8 +490,18 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 		const j = front ? FX.shoulder : FX.hip;
 		const joint = xform(front ? chest : hips, [j[0], j[1], side * j[2]]);
 		const f = p.feet[i];
-		const ankle: V3 = [f.x, p.ground[i] + f.y + FX.ankle, f.z];
+		let ankle: V3 = [f.x, p.ground[i] + f.y + FX.ankle, f.z];
 		const fw = front ? fwdC : fwdH;
+		// Reared: the fore legs reach up and out ahead at full stretch, swiping at the air by turns. (Not below a fifth
+		// of the way up: there the paws are still planted where they stand, `planted` below.)
+		const air = front ? rear : 0;
+		const lift = smooth(0.2, 1, air);
+		if (lift > 0) {
+			const b = Math.sin((p.paw ?? 0) + (side < 0 ? 0 : Math.PI));
+			const a = REAR_REACH.angle + REAR_REACH.swing * b;
+			const len = REAR_REACH.stretch * (FX.front[0] + FX.front[1]);
+			ankle = lerp3(ankle, [joint[0] + fw[0] * len * Math.cos(a), joint[1] + len * Math.sin(a), joint[2] + fw[2] * len * Math.cos(a)], lift);
+		}
 		const rt = front ? rightC : rightH;
 		// Standing, a joint bends backward. Sitting, the hind knees come up and out beside the belly. Lying, nothing
 		// sticks up: the elbows lie back along the chest, the knees flat out to the sides as haunches.
@@ -448,21 +510,22 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 		const lieP: V3 = front ? [-0.6, 0.12, 0.45] : [0.4, 0.22, 1];
 		const ws = front ? 0 : p.sit;
 		const wl = clamp(p.lie);
-		const pf = st[0] * (1 - ws - wl) + sitP[0] * ws + lieP[0] * wl;
-		const pu = st[1] * (1 - ws - wl) + sitP[1] * ws + lieP[1] * wl;
+		// (Reared, the elbows bend a little down and back under the legs held out.)
+		const pf = lerp(st[0] * (1 - ws - wl) + sitP[0] * ws + lieP[0] * wl, -0.6, air);
+		const pu = lerp(st[1] * (1 - ws - wl) + sitP[1] * ws + lieP[1] * wl, -0.8, air);
 		const po = (sitP[2] * ws + lieP[2] * wl) * side;
 		const pole: V3 = [fw[0] * pf + rt[0] * po, pu, fw[2] * pf + rt[2] * po];
 		const [l1, l2] = front ? FX.front : FX.hind;
 		// A leg stretched to its end rolls up onto its toes: the heel comes off the ground and the paw stays where it is.
 		const reach = (l1 + l2) * 0.985;
 		const dh = Math.hypot(ankle[0] - joint[0], ankle[2] - joint[2]);
-		if (dh < reach) ankle[1] = Math.max(ankle[1], joint[1] - Math.sqrt(reach * reach - dh * dh));
+		if (dh < reach && air < 1) ankle[1] = Math.max(ankle[1], joint[1] - Math.sqrt(reach * reach - dh * dh));
 		const k = leg2(joint, ankle, l1, l2, pole);
 		out[legBones[i][0]] = hang(joint, k.knee, fw);
 		out[legBones[i][1]] = hang(k.knee, k.foot, fw);
 		soles.push([k.foot[0], k.foot[1] - FX.ankle, k.foot[2]]);
 		// (In a hop or a leap the whole fox is off the ground, whatever its gait's clock says of a foot.)
-		planted.push(f.planted && p.rise < 0.002);
+		planted.push(f.planted && p.rise < 0.002 && air < 0.2);
 	}
 
 	// ---- neck and head ----

@@ -284,7 +284,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     ) -> ProjectWorld<'n, S> {
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
         store.pointers = pointers.unwrap_or_else(|| super::receiver::Pointers::find(&front.index, front.resolver));
-        let prepared = match prepared {
+        let prepared = match prepared.or(store.prepared) {
             Some(prepared) => prepared,
             None => {
                 let bump = front.frame.alloc(blaze_own::Erased::new(front.frame)).bump();
@@ -306,7 +306,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         prepared: Option<&'n Prepares<'n>>,
         alloc: Alloc<'static>,
     ) -> ProjectWorld<'n, S> {
-        let prepared = match prepared {
+        let prepared = match prepared.or(store.prepared) {
             Some(prepared) => prepared,
             None => {
                 let bump = front.frame.alloc(blaze_own::Erased::new(front.frame)).bump();

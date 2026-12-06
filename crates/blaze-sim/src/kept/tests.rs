@@ -150,7 +150,7 @@ fn reads_back(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         [Ok(line)]
             if line.test == test
                 && line.version == version
-                && text::parse(line.tape).as_deref() == Ok(&values[..cut]) =>
+                && text::parse_in(line.tape, crate::Root::default()).as_deref() == Ok(&values[..cut]) =>
         {
             Ok(())
         }

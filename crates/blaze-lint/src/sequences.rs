@@ -121,8 +121,9 @@ pub(crate) const WORDS: &[&str] = &[
     // Fast-path lex/attribute/fmt-idiom/loop triggers (eliminates string checks on hot paths)
     "is_ascii_control", "test", "constant_time", "lock_exception", "implicit_allocator", "allow",
     "iter", "iter_mut", "into_iter", "break", "return", "else", "pub", "min",
-    // New FP & perf lints (`zip_truncating`, `compile_in_loop`, `collect_then_iter`)
+    // New FP & perf lints (`zip_truncating`, `compile_in_loop`, `collect_then_iter`, `shared_lock`)
     "zip", "collect", "Pattern", "Regex", "RegexSet", "Glob", "Finder", "AhoCorasick",
+    "try_lock", "read", "try_read", "try_write",
 ];
 
 const _: () = {
@@ -638,11 +639,21 @@ pub(crate) const W_CONST: u16 = word("const");
 pub(crate) const W_MATCHES: u16 = word("matches");
 pub(crate) const W_MUTEX: u16 = word("Mutex");
 pub(crate) const W_RWLOCK: u16 = word("RwLock");
+pub(crate) const W_CONDVAR: u16 = word("Condvar");
+pub(crate) const W_LOCK_TYPE: u16 = word("Lock");
+pub(crate) const W_READ_LOCK: u16 = word("ReadLock");
+pub(crate) const W_RANKED_LOCK: u16 = word("RankedLock");
+pub(crate) const W_TRY_LOCK: u16 = word("try_lock");
+pub(crate) const W_READ: u16 = word("read");
+pub(crate) const W_TRY_READ: u16 = word("try_read");
+pub(crate) const W_WRITE: u16 = word("write");
+pub(crate) const W_TRY_WRITE: u16 = word("try_write");
 pub(crate) const W_LINKED_LIST: u16 = word("LinkedList");
 pub(crate) const W_BOX: u16 = word("Box");
 pub(crate) const W_FORMAT: u16 = word("format");
 pub(crate) const W_TO_STRING: u16 = word("to_string");
 pub(crate) const W_TO_OWNED: u16 = word("to_owned");
+pub(crate) const W_TO_VEC: u16 = word("to_vec");
 pub(crate) const W_NEW: u16 = word("new");
 pub(crate) const W_NEW_IN: u16 = word("new_in");
 pub(crate) const W_WITH_CAPACITY: u16 = word("with_capacity");
@@ -701,10 +712,20 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
     );
     mark_all(&mut table, &["matches", "match", "const", "static"], WC_MOD_SPELLING_KW);
     mark_all(&mut table, &["Frame", "SharedBump", "Root", "const"], WC_MOD_FREESTANDING);
-    mark_all(&mut table, &["Mutex", "RwLock"], WC_MOD_SHARED_LOCK);
     mark_all(
         &mut table,
-        &["Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "format", "to_string", "to_owned"],
+        &[
+            "Mutex", "RwLock", "Condvar", "Lock", "ReadLock", "RankedLock",
+            "lock", "try_lock", "read", "try_read", "write", "try_write",
+        ],
+        WC_MOD_SHARED_LOCK,
+    );
+    mark_all(
+        &mut table,
+        &[
+            "Vec", "String", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque",
+            "format", "to_string", "to_owned", "to_vec",
+        ],
         WC_MOD_ALLOC_LOOP,
     );
     mark_all(&mut table, &["LinkedList", "Box"], WC_MOD_PTR_CHASE);
@@ -764,7 +785,14 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
         SAW_LINEAR_OP,
     );
     mark_all(&mut table, &["is_ascii_control"], SAW_FMT_MAGIC);
-    mark_all(&mut table, &["Mutex", "RwLock"], SAW_SHARED_LOCK);
+    mark_all(
+        &mut table,
+        &[
+            "Mutex", "RwLock", "Condvar", "Lock", "ReadLock", "RankedLock",
+            "lock", "try_lock", "read", "try_read", "write", "try_write",
+        ],
+        SAW_SHARED_LOCK,
+    );
     mark_all(&mut table, &["new", "with_capacity", "format", "to_string", "to_owned"], SAW_ALLOC_LOOP);
     mark_all(&mut table, &["LinkedList", "Box"], SAW_POINTER_CHASE);
     mark_all(&mut table, &["clone"], SAW_CLONE);

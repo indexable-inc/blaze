@@ -548,7 +548,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
 
     let ws_ptr = Key(ContentId::of("clean test ws ptr", b"ws"));
     let other_ptr = Key(ContentId::of("clean test other ptr", b"other"));
-    let store_home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     {
         let facts = crate::store::Facts { boot: Some(1), nonce: 11 };
         let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("open store");

@@ -42,10 +42,26 @@ export function nearest(x: number, z: number, solids: readonly Solid[] = SOLIDS)
 	}
 	return { d, s };
 }
-export type Bounds = { x0: number; x1: number; z0: number; z1: number };
+/** A box of ground: `x0`..`x1` by `z0`..`z1`. */
+export type Box = { x0: number; x1: number; z0: number; z1: number };
+/** Walkable ground: a box, less the boxes in `out` (the corners of it that are not the clearing). */
+export type Bounds = Box & { out?: readonly Box[] };
+/** `b` with `d` taken off it all round: its box `d` in from each side, each box cut out of it `d` wider. */
+export const inset = (b: Bounds, d: number): Bounds => ({ x0: b.x0 + d, x1: b.x1 - d, z0: b.z0 + d, z1: b.z1 - d, out: b.out?.map((o) => ({ x0: o.x0 - d, x1: o.x1 + d, z0: o.z0 - d, z1: o.z1 + d })) });
+/** Whether a body of radius `r` at (x, z) is wholly on the ground `b`: inside its box and clear of every box cut out of it. */
+export function within(b: Bounds, x: number, z: number, r: number): boolean {
+	if (x < b.x0 + r || x > b.x1 - r || z < b.z0 + r || z > b.z1 - r) return false;
+	if (b.out)
+		for (const o of b.out) {
+			const dx = Math.max(o.x0 - x, 0, x - o.x1);
+			const dz = Math.max(o.z0 - z, 0, z - o.z1);
+			if (dx * dx + dz * dz < r * r || (dx === 0 && dz === 0)) return false;
+		}
+	return true;
+}
 /** Whether a body of radius `r` at (x, z) is inside the walkable bounds and touches no footprint. The exact test. */
 export function clear(x: number, z: number, r: number, solids: readonly Solid[] = SOLIDS, b: Bounds = WALK): boolean {
-	if (x < b.x0 + r || x > b.x1 - r || z < b.z0 + r || z > b.z1 - r) return false;
+	if (!within(b, x, z, r)) return false;
 	for (const k of solids) if (solidDist(k, x, z) < r) return false;
 	return true;
 }

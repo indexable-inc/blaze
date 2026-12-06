@@ -19,8 +19,8 @@ use blaze_proc_macro::{
 };
 
 /// The runtime over the folder `store` (its compiled modules).
-fn script_runtime(store: &Path) -> ScriptRuntime {
-    ScriptRuntime::new(store).unwrap_or_else(|error| panic!("the script runtime: {error}"))
+fn script_runtime(store: &Path, fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>) -> ScriptRuntime {
+    ScriptRuntime::new(store, fs_root).unwrap_or_else(|error| panic!("the script runtime: {error}"))
 }
 
 const TARGET: &str = "aarch64-apple-darwin";
@@ -35,7 +35,11 @@ const KNOWN: &[Known] = &[Known {
     needs: &["core", "std"],
 }];
 
-fn main() {
+fn main() -> bstd::entry::Exit {
+    bstd::entry::run_with(bstd::entry::Os::process(), run_script_example)
+}
+
+fn run_script_example(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs::HomeError> {
     let args: Vec<String> = std::env::args().collect();
     let [_, store, module, folder, name, version] = &args[..] else {
         eprintln!("usage: script_run <store> <module.wasm> <package folder> <name> <version>");
@@ -69,7 +73,8 @@ fn main() {
         spawn_setting: Arc::new(blaze_proc_macro::fact_pins::command_spawn_setting(TARGET, alloc).unwrap_or_else(|e| panic!("{e}"))),
         deps: Arc::new(blaze_proc_macro::script_sandbox::dep_mount::DepViews::none()),
     });
-    let runtime = script_runtime(Path::new(store));
+    let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
+    let runtime = script_runtime(Path::new(store), fs_root);
     let started = Instant::now();
     let loaded = runtime.load(&script.package, &wasm).unwrap_or_else(|e| panic!("{e}"));
     println!("load {:?} (compiled now: {})", started.elapsed(), loaded.compiled);
@@ -105,4 +110,5 @@ fn main() {
             Err(error) => println!("{pass}: {error}"),
         }
     }
+    Ok(())
 }

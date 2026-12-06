@@ -31,7 +31,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
     let fs = io.need_fs().expect("filesystem");
-    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let alloc = heap.shared();
     let frame = cx.frame();
@@ -80,7 +80,8 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     for (_, names) in cold.answer.by_file.iter_mut() {
         names.sort_unstable();
     }
-    let saved = save_edit(&cx, &mut store, &lent, "answer", toolchain, &tools, &cold, Printed::default(), (lines.0, &lines.1),
+    let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+    let saved = save_edit(&cx, &mut store, &lent, "answer", toolchain, target, &tools, &cold, Printed::default(), (lines.0, &lines.1),
         None, &leaves, &journal, alloc, frame, &[], (None, core::num::NonZeroU32::MIN), crate::engine_answer::SaveBase::Keep).expect("save all rows");
     assert_eq!(saved.rekeyed.whole, Some(WhyWhole::NoLast), "a first commit keys every page");
     assert!(saved.new_pages > 1, "the answer spans multiple pages");
@@ -117,7 +118,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let mut payloads = BTreeMap::new_in(alloc);
     payloads.insert(plan.name, after);
     let changed = Kept::after(BTreeMap::new_in(alloc), finished.answer, &finished.causes, payloads);
-    let saved = save_edit(&cx, &mut store, &lent, "answer", toolchain, &tools, &changed, Printed::default(), (lines.0, &lines.1),
+    let saved = save_edit(&cx, &mut store, &lent, "answer", toolchain, target, &tools, &changed, Printed::default(), (lines.0, &lines.1),
         Some(&stored), &leaves, &journal, alloc, frame, &[], (Some(pointer.root), core::num::NonZeroU32::MIN), crate::engine_answer::SaveBase::Keep).expect("publish edit");
     assert_eq!(stored.pages_read(), 2, "planning, merging and publication read the file plan and the changed row");
     assert!((1..=2).contains(&saved.new_pages), "only the edited row and file plan can require a new page");
@@ -241,7 +242,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let checked = verified.pages_read_line();
     assert_eq!(checked.hashed, checked.bytes, "the verify path hashes every page byte it reads: {checked}");
     // PLANTED: the same edit keying every page (never committed): the count names it.
-    let planted = save_edit_rekeying_all(&cx, &mut store, &lent, "answer", toolchain, &tools, &changed, Printed::default(), (lines.0, &lines.1),
+    let planted = save_edit_rekeying_all(&cx, &mut store, &lent, "answer", toolchain, target, &tools, &changed, Printed::default(), (lines.0, &lines.1),
         Some(&stored), &leaves, &journal, alloc, frame, None).expect("publish edit, every page keyed");
     assert_eq!(planted.rekeyed.whole, Some(WhyWhole::Planted));
     assert_ne!(planted.rekeyed.pages as usize, moved, "CONTROL: a commit keying every page is caught by the count");
@@ -265,7 +266,7 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
     let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
     let fs = io.need_fs().expect("filesystem");
-    let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let alloc = heap.shared();
     let frame = cx.frame();
@@ -315,7 +316,8 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
         names.sort_unstable();
     }
 
-    let _ = save_edit(&cx, &mut store, &lent, "small-answer", toolchain, &tools, &cold, Printed::default(), (lines.0, &lines.1),
+    let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+    let _ = save_edit(&cx, &mut store, &lent, "small-answer", toolchain, target, &tools, &cold, Printed::default(), (lines.0, &lines.1),
         None, &leaves, &journal, alloc, frame, &[], (None, core::num::NonZeroU32::MIN), crate::engine_answer::SaveBase::Keep).expect("save cold");
     lent.commit().expect("commit cold");
     drop(cold);
@@ -348,7 +350,7 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
     payloads.insert(graph, after);
     let changed = Kept::after(BTreeMap::new_in(alloc), finished.answer, &finished.causes, payloads);
 
-    let _ = save_edit(&cx, &mut store, &lent, "small-answer", toolchain, &tools, &changed, Printed::default(), (lines.0, &lines.1),
+    let _ = save_edit(&cx, &mut store, &lent, "small-answer", toolchain, target, &tools, &changed, Printed::default(), (lines.0, &lines.1),
         Some(&stored), &leaves, &journal, alloc, frame, &[], (Some(pointer.root), core::num::NonZeroU32::MIN), crate::engine_answer::SaveBase::Keep).expect("publish edit");
     lent.commit().expect("commit edit");
 

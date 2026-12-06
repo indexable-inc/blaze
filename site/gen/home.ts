@@ -37,6 +37,7 @@
  *
  * Reads the inline SVGs from `crates/blaze-site/assets/` and the posts from `site/gen/tweets.json` + `site/static/tweets/`.
  */
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { filmJson, type FilmScript } from './film';
@@ -205,6 +206,9 @@ function loadAssetSvg(repoRoot: string, name: string): string {
 	return readFileSync(path.join(repoRoot, 'crates/blaze-site/assets', name), 'utf8').trim();
 }
 
+/** @handles in a post's words, set apart as X sets them (the card is one link, so they are coloured, not linked). */
+const mentions = (html: string) => html.replace(/(^|[^\w@])@(\w{1,15})\b/g, '$1<span class="qcard-at">@$2</span>');
+
 /**
  * A card for the marquee: who said it and what, clamped; the whole card links to the post. A post that is
  * only a reaction to a quoted one ("🤭") shows the quoted post's words and author, still linking to the reaction.
@@ -222,7 +226,7 @@ function renderQuoteCard(id: string, href: (p: string) => string): string {
 		(who.verified ? VERIFIED_SVG : '') +
 		`<span class="qcard-handle">@${esc(who.handle)}</span>` +
 		`</span>` +
-		`<span class="qcard-text">${esc(text)}</span>` +
+		`<span class="qcard-text">${mentions(esc(text))}</span>` +
 		`</a>`
 	);
 }
@@ -596,6 +600,22 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
   </header>`;
 }
 
+/**
+ * The opening picture's still, asked for before anything else: it is the page's first picture and stands in for the
+ * scene until the scene's first frame (client/lib/hero/mount.ts), so it is fetched first and at high priority, the
+ * phone's or the wide one as the `<picture>` below picks (the same media query). The scene's script is asked for
+ * at the end of the head (`modulepreload`), so it loads while the page does rather than after home.js has run.
+ * scripts/hero-startup-check.ts measures both and fails without them.
+ */
+function stillFirst(opening: (p: string) => string): string {
+	const phone = '(max-width: 700px)';
+	return `<link rel="preload" href="${esc(opening('/brand/first-fire-phone.webp'))}" as="image" type="image/webp" media="${phone}" fetchpriority="high" />
+<link rel="preload" href="${esc(opening('/brand/first-fire.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />
+<link rel="preload" href="${esc(opening(OPENING_STATE))}" as="fetch" crossorigin />`;
+}
+/** The record of the opening's simulation (scripts/pictures.ts `first-fire-state`): the scene restores it instead of walking the story to the still's moment. */
+const OPENING_STATE = '/brand/first-fire.sim';
+
 /** What both pages' heads share after their titles: the faces to fetch early (the pixel face sets the logo; `title` adds the home title's face) and the sheet. */
 function headAssets(href: (p: string) => string, title: boolean): string {
 	const jersey = title
@@ -609,8 +629,13 @@ function headAssets(href: (p: string) => string, title: boolean): string {
 <link rel="stylesheet" href="${esc(href('/blaze-home.css'))}" />`;
 }
 
-export function renderHomeHtml(repoRoot: string, base: string, origin: string, film: FilmScript): string {
+/**
+ * The home page. `immutable(p)` names the file at site path `p` by its bytes (gen/build.ts): the opening's files
+ * (the stills, the scene's script, its record, the page's script) are asked for so, and a later visit has them all.
+ */
+export function renderHomeHtml(repoRoot: string, base: string, origin: string, film: FilmScript, immutable: (p: string) => string): string {
 	const href = (p: string) => (p.startsWith('/') && !p.startsWith('//') ? `${base}${p}` : p);
+	const opening = (p: string) => href(immutable(p));
 
 	const ycSvg = loadAssetSvg(repoRoot, 'yc.svg');
 	const signatureSvg = loadAssetSvg(repoRoot, 'signature.svg');
@@ -752,6 +777,12 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 
 	const canonical = origin ? `<link rel="canonical" href="${esc(origin + base + '/')}" />\n` : '';
 	const ogImage = origin ? `${origin}${base}/og.png` : href('/og.png');
+	// The link preview's loop (scripts/og-video.ts): og.png alive, played inline by iMessage, Discord and Facebook. Its
+	// URL names its bytes (`?v=`): a crawler that kept the last one fetches the new one. Below, twitter:card comes
+	// before og:type: Discord takes the last layout tag, and only `video.other` gives its inline player (X reads
+	// twitter:card wherever it is).
+	const ogMp4 = readFileSync(path.join(repoRoot, 'site/static/og.mp4'));
+	const ogVideo = `${origin ? `${origin}${base}/og.mp4` : href('/og.mp4')}?v=${createHash('sha256').update(ogMp4).digest('hex').slice(0, 12)}`;
 	const headline = 'The Rust compiler built for AI agents.';
 	const pageTitle = 'blaze: the Rust compiler built for AI agents';
 	const description =
@@ -815,7 +846,8 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 <link rel="icon" type="image/svg+xml" href="${esc(href('/brand/blaze-icon-dark.svg'))}" />
 <link rel="apple-touch-icon" href="${esc(href('/brand/blaze-icon-dark-180.png'))}" />
 <meta name="description" content="${esc(description)}" />
-${canonical}<meta property="og:type" content="website" />
+<meta name="twitter:card" content="summary_large_image" />
+${canonical}<meta property="og:type" content="video.other" />
 <meta property="og:site_name" content="blaze" />
 <meta property="og:title" content="${esc(pageTitle)}" />
 <meta property="og:description" content="${esc(description)}" />
@@ -823,12 +855,18 @@ ${canonical}<meta property="og:type" content="website" />
 <meta property="og:image" content="${esc(ogImage)}" />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="630" />
-<meta name="twitter:card" content="summary_large_image" />
+<meta property="og:video" content="${esc(ogVideo)}" />
+<meta property="og:video:secure_url" content="${esc(ogVideo)}" />
+<meta property="og:video:type" content="video/mp4" />
+<meta property="og:video:width" content="1200" />
+<meta property="og:video:height" content="630" />
 <meta name="twitter:title" content="${esc(pageTitle)}" />
 <meta name="twitter:description" content="${esc(description)}" />
 <meta name="twitter:image" content="${esc(ogImage)}" />
+${stillFirst(opening)}
 ${headAssets(href, true)}
-<script type="module" src="${esc(href('/js/home.js'))}"></script>
+<script type="module" src="${esc(opening('/js/home.js'))}"></script>
+<link rel="modulepreload" href="${esc(opening('/js/hero.js'))}" />
 </head>
 <body class="home">
 ${renderDefs()}
@@ -837,10 +875,10 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print" data-hero="${esc(href('/js/hero.js'))}">
+    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-hero-state="${esc(opening(OPENING_STATE))}">
       <picture class="print-still">
-        <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-phone.webp'))}" width="1200" height="1500" />
-        <img src="${esc(href('/brand/first-fire.webp'))}" width="2400" height="1350" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
+        <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone.webp'))}" width="400" height="500" />
+        <img src="${esc(opening('/brand/first-fire.webp'))}" width="1200" height="675" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
       </picture>
       <canvas class="print-live" aria-hidden="true"></canvas>
       <span class="print-shade" aria-hidden="true"></span>
@@ -923,8 +961,8 @@ ${renderDefs()}
   <section class="ending machine" id="install" aria-labelledby="install-heading">
     ${dither('dither-end', 'page')}
     <picture class="ending-still">
-      <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-night-phone.webp'))}" width="1200" height="1500" />
-      <img src="${esc(href('/brand/first-fire-night.webp'))}" width="2400" height="1350" loading="lazy" decoding="async" alt="The same clearing at night, in light rain: the furnace's fire is lit and the lamp is on." />
+      <source media="(max-width: 700px)" srcset="${esc(href('/brand/first-fire-night-phone.webp'))}" width="400" height="500" />
+      <img src="${esc(href('/brand/first-fire-night.webp'))}" width="1200" height="675" loading="lazy" decoding="async" alt="The same clearing at night, in light rain: the furnace's fire is lit and the lamp is on." />
     </picture>
     <span class="ending-shade" aria-hidden="true"></span>
     <div class="ending-words">

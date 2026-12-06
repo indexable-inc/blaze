@@ -592,10 +592,10 @@ fn a_flipped_or_cut_page_is_refused_by_name() {
     }
 }
 
-/// Previous persisted root layouts (`BER4`, `BER5`, `BER6`) are rejected cleanly by magic (rule 26 / `layouts.txt`).
+/// Previous persisted root layouts (`BER4`, `BER5`, `BER6`, `BER7`) are rejected cleanly by magic (rule 26 / `layouts.txt`).
 #[test]
 fn previous_root_magic_ber4_is_rejected() {
-    for old_magic in [b"BER4", b"BER5", b"BER6"] {
+    for old_magic in [b"BER4", b"BER5", b"BER6", b"BER7"] {
         let mut old = StdVec::from(&old_magic[..]);
         old.extend_from_slice(&[0u8; 64]);
         let key = content_key(&old);
@@ -606,10 +606,10 @@ fn previous_root_magic_ber4_is_rejected() {
     }
 }
 
-/// Previous persisted page layouts (`BEP5`, `BEP6`) are rejected cleanly by magic (rule 3 & rule 26 / `layouts.txt`).
+/// Previous persisted page layouts (`BEP5`, `BEP6`, `BEP7`) are rejected cleanly by magic (rule 3 & rule 26 / `layouts.txt`).
 #[test]
 fn previous_page_magic_bep5_is_rejected() {
-    for old_magic in [b"BEP5", b"BEP6"] {
+    for old_magic in [b"BEP5", b"BEP6", b"BEP7"] {
         let mut old_page = StdVec::from(&old_magic[..]);
         old_page.push(1); // bits
         old_page.extend_from_slice(&0u32.to_le_bytes()); // index
@@ -628,9 +628,9 @@ fn previous_page_magic_bep5_is_rejected() {
     }
 }
 
-/// `BEP7` compact SoA + global chunked `TaskTable` (`BEXT`) eliminates 100% of per-page
-/// `names_dict` duplication, compresses `ROWS.reads` to 4 B/read, stores 16-byte `CELLS` prefixes,
-/// and round-trips deterministically (Rule 25 & Rule 26).
+/// `BEP8` compact SoA + global chunked `TaskTable`/`CellTable` (`BEX2`) eliminates 100% of
+/// per-page `names_dict` AND `cells_dict` duplication, delta-varint compresses `ROWS.reads` and
+/// `READERS`, stores 16-byte `CELLS` prefixes, and round-trips deterministically (Rule 25 & Rule 26).
 #[test]
 fn bep7_compact_soa_page_density_and_task_table() {
     let kept = answer(&(0..600).map(|i| (i, i)).collect(), 11, 1);
@@ -638,7 +638,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
     let task_puts = encoded.task_puts as usize;
     assert!(task_puts > 0);
     for (_, bytes) in encoded.puts.iter().take(task_puts) {
-        assert!(bytes.starts_with(b"BEP7"), "page must use BEP7 magic");
+        assert!(bytes.starts_with(b"BEP8"), "page must use BEP8 magic");
     }
     let a = alloc();
     let mut store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
@@ -735,6 +735,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
         .expect("open_whole_compact");
         assert!(vp.is_compact(), "page {idx} must set PAGE_FLAG_COMPACT");
         assert_eq!(vp.names_dict_len(), 0, "compact page {idx} must have ZERO names_dict entries (100% dedup)");
+        assert_eq!(vp.cells_dict_len(), 0, "compact page {idx} must have ZERO cells_dict entries (100% dedup)");
         checked_pages += 1;
     }
     assert!(checked_pages > 0);
@@ -1352,5 +1353,170 @@ fn control_skip_generation_bump_is_caught() {
         CompactBug::SkipGenerationBump,
         "generation check stale row",
         compact_bep7_dst,
+    );
+}
+
+/// Realistic `scripts`-proportioned scale benchmark: 10,000 tasks, 40,000 unique cells,
+/// 3,000,000 read edges (300 reads/task, mix of hot shared core/bstd cells + module cells,
+/// plus sparse `ModBloom`s on 2% of cells). Measures exact total bytes, page count, bits,
+/// task-chunk bytes, and single-core encode wall time (`ms`, cold).
+#[test]
+#[ignore = "scale benchmark: run explicitly with --release -- --ignored --nocapture"]
+fn bench_compact_answer_scale() {
+    let a = alloc();
+    let n_files: u64 = 200;
+    let n_tasks: u64 = 10_000;
+    let cells_per_task: u64 = 4;
+    let reads_per_task: usize = 300;
+    let n_cells = (n_tasks * cells_per_task) as usize; // 40,000 unique cells
+
+    let mut kept = Kept::new_in(a);
+    kept.answer.serial = Gen(1);
+
+    let files: StdVec<Name> = (0..n_files).map(|f| name(Kind::FileItems, 42, f)).collect();
+    let tasks_names: StdVec<Name> = (0..n_tasks).map(|t| name(Kind::BodyCheck, 42, t)).collect();
+    let mut all_cells: StdVec<(CellId, ContentId)> = StdVec::with_capacity(n_cells);
+    for (ti, &tn) in tasks_names.iter().enumerate() {
+        for c in 0..cells_per_task {
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&(ti as u64).to_le_bytes());
+            raw[8..].copy_from_slice(&c.to_le_bytes());
+            let cid = CellId { of: tn, cell: Cell(raw) };
+            let dig = id(42, ti as u64, (c as u8) + 10);
+            all_cells.push((cid, dig));
+            kept.answer.cells.insert(cid, (dig, Gen(1)));
+        }
+    }
+
+    let mut reader_pairs: Vec<(CellId, Name), _> = Vec::with_capacity_in((n_tasks as usize) * reads_per_task, a);
+    for (ti, &tn) in tasks_names.iter().enumerate() {
+        let file = files[ti % (n_files as usize)];
+        let mut defines = Vec::with_capacity_in(cells_per_task as usize, a);
+        for c in 0..(cells_per_task as usize) {
+            let (cid, dig) = all_cells[ti * (cells_per_task as usize) + c];
+            defines.push((cid.cell, dig));
+        }
+        defines.sort_unstable_by_key(|(c, _)| *c);
+
+        // Mix of 150 hot shared core/bstd cells (indices 0..4000) + 150 local crate/module cells.
+        let mut reads = Vec::with_capacity_in(reads_per_task, a);
+        let base_hot = (ti * 7) % 3_500;
+        for k in 0..150usize {
+            let idx = (base_hot + k * 3) % 4_000;
+            let (cid, dig) = all_cells[idx];
+            reads.push((cid, dig));
+            reader_pairs.push((cid, tn));
+        }
+        let crate_base = (ti / 50) * 200; // 50 tasks per crate -> 200 cells per crate
+        for k in 0..150usize {
+            let idx = (crate_base + (ti * 13 + k) % 400) % n_cells;
+            let (cid, dig) = all_cells[idx];
+            reads.push((cid, dig));
+            reader_pairs.push((cid, tn));
+        }
+        reads.sort_unstable_by_key(|(c, _)| *c);
+        reads.dedup_by_key(|(c, _)| *c);
+        let by_cell = crate::engine::by_cell(tn, &reads, a).expect("sorted reads");
+
+        // Sparse ModBlooms: 2% of hot cells, 15% of their readers have non-ALL blooms.
+        if ti % 7 == 0 {
+            for &(cid, _) in reads.iter().take(6) {
+                kept.answer.reader_blooms.insert((cid, tn), crate::ModBloom(1u128 << (ti % 128)));
+            }
+        }
+
+        kept.answer.rows.insert(
+            tn,
+            Row {
+                key: Key(id(42, ti as u64, 1)),
+                phase: Phase::new(Stage::Bodies, 0),
+                file,
+                source: id(42, ti as u64, 2),
+                out: id(42, ti as u64, 3),
+                serial: Gen(1),
+                defines,
+                reads,
+                by_cell,
+                findings: 0,
+                inline: false,
+                failed: false,
+            },
+        );
+        kept.causes.insert(tn, (Gen(1), Cause::New));
+        kept.records.insert(tn, Key(id(42, ti as u64, 1)));
+        kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(a)).push(tn);
+    }
+    // Rebuild reader_pairs strictly from deduped rows so oracle matches exact edge count.
+    reader_pairs.clear();
+    let mut total_reads = 0usize;
+    for (&tn, row) in kept.answer.rows.iter() {
+        total_reads += row.reads.len();
+        for &(cid, _) in row.reads.iter() {
+            reader_pairs.push((cid, tn));
+        }
+    }
+    kept.answer.readers = crate::engine::Readers::from_pairs(reader_pairs, a);
+    for members in kept.answer.by_file.values_mut() {
+        members.sort_unstable();
+    }
+
+    let mut tasks = crate::TaskTable::new_in(a);
+    let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, a).expect("encode_compact");
+
+    let total_put_bytes: u64 = encoded.puts.iter().map(|(_, b)| b.len() as u64).sum();
+    let chunk_bytes: u64 = encoded
+        .puts
+        .iter()
+        .filter(|(k, _)| encoded.task_chunks.contains(k))
+        .map(|(_, b)| b.len() as u64)
+        .sum();
+    let task_page_bytes: u64 = encoded.puts.iter().take(encoded.task_puts as usize).map(|(_, b)| b.len() as u64).sum();
+    let mut sum_cells_dict_bytes = 0u64;
+    let mut sum_ids_dict_bytes = 0u64;
+    let mut sum_content_pages_bytes = 0u64;
+    let mut sum_readers_pages_bytes = 0u64;
+    let half = crate::pages::half_pages(encoded.bits);
+    for (_, b) in encoded.puts.iter().take(encoded.task_puts as usize) {
+        if b.len() >= 22 && &b[0..4] == PAGE_MAGIC {
+            let idx = u32::from_le_bytes([b[5], b[6], b[7], b[8]]);
+            let cells_cnt = u32::from_le_bytes([b[14], b[15], b[16], b[17]]) as u64;
+            let ids_cnt = u32::from_le_bytes([b[18], b[19], b[20], b[21]]) as u64;
+            sum_cells_dict_bytes += cells_cnt * 20;
+            sum_ids_dict_bytes += ids_cnt * 32;
+            if idx < half {
+                sum_content_pages_bytes += b.len() as u64;
+            } else {
+                sum_readers_pages_bytes += b.len() as u64;
+            }
+        }
+    }
+
+    println!(
+        "=== SCALE BENCH (10k tasks, 40k cells, {} edges, {} blooms) ===\n\
+         bits={} live_pages={} total_puts={} task_chunks={}\n\
+         total_put_bytes={:.2} MiB ({} B) | task_pages={:.2} MiB (content={:.2} MiB, readers={:.2} MiB) | chunks={:.2} MiB\n\
+         per-page cells_dict={:.2} MiB | ids_dict={:.2} MiB | bytes/edge={:.2}",
+        total_reads,
+        kept.answer.reader_blooms.len(),
+        encoded.bits,
+        encoded.live_pages,
+        encoded.puts.len(),
+        encoded.task_chunks.len(),
+        total_put_bytes as f64 / (1024.0 * 1024.0),
+        total_put_bytes,
+        task_page_bytes as f64 / (1024.0 * 1024.0),
+        sum_content_pages_bytes as f64 / (1024.0 * 1024.0),
+        sum_readers_pages_bytes as f64 / (1024.0 * 1024.0),
+        chunk_bytes as f64 / (1024.0 * 1024.0),
+        sum_cells_dict_bytes as f64 / (1024.0 * 1024.0),
+        sum_ids_dict_bytes as f64 / (1024.0 * 1024.0),
+        total_put_bytes as f64 / (total_reads.max(1) as f64),
+    );
+    assert_eq!(sum_cells_dict_bytes, 0, "compact BEP8 must emit zero per-page cells_dict bytes");
+    assert!(encoded.live_pages <= 256, "compact BEP8 live_pages should stay <= 256 (was 2,048 in BEP7)");
+    assert!(
+        total_put_bytes <= 16 * 1024 * 1024,
+        "compact BEP8 total_put_bytes {} must stay <= 16 MiB (was 83.30 MiB in BEP7)",
+        total_put_bytes
     );
 }

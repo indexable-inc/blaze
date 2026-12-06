@@ -205,9 +205,16 @@ use bstd::{Cx, Io, entry::Error};
 use crate::phases::Phases;
 
 /// One-line experimental notice printed on stderr when running on Windows v0.2.
-#[cfg_attr(not(windows), allow(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
+#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
 pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =
     "note: Windows support is experimental in v0.2 — please report issues on #1389 or https://discord.gg/KWnzdyJpZ3";
+
+/// Whether `subcommand` emits [`WINDOWS_EXPERIMENTAL_BANNER`] on stderr on Windows hosts.
+/// Machine-consumed and installer-hook commands (`__complete`, `rpc`, `mcp`, `toolchain`) stay clean.
+#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "called on Windows hosts and asserted in tests"))]
+pub(crate) fn show_windows_banner(subcommand: &str) -> bool {
+    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain")
+}
 
 /// The variable `name` of the command's environment as read at its edge (rule 75): `None`
 /// when there is no environment grant or the variable is unset. A name that is no variable's,
@@ -217,6 +224,14 @@ pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result
     let Some(env) = env else { return Ok(None) };
     let key = bstd::env::VarName::new(name).map_err(CliError::EnvName)?;
     env.get(&key).map_err(CliError::EnvNotAllowed)
+}
+
+/// Resolves the explicit `BLAZE_HOME` override from the command's environment (rule 75, rule 30):
+/// `Some(path)` when set and non-empty (used directly as the `.blaze` root directory, matching
+/// `docs/plan/design/caches.md` and `site/install.sh`), else `None` (callers fall back to
+/// `<user_home>/.blaze`).
+pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
+    Ok(env_var(env, blaze_paths::env_vars::BLAZE_HOME)?.filter(|val| !val.is_empty()))
 }
 
 /// Resolves the user's home root from the command's environment:
@@ -1577,7 +1592,7 @@ fn command(
         return Err(parse_error_to_cli(cli_err));
     };
     #[cfg(windows)]
-    if !matches!(spec.name, "__complete" | "rpc" | "mcp" | "toolchain") {
+    if show_windows_banner(spec.name) {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
     if !matches!(spec.name, "warm-toolchain" | "__complete")
@@ -1595,7 +1610,13 @@ fn command(
     } else {
         None
     };
-    let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path);
+    let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path, heap.shared());
+    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test") {
+        extract_packages(args, cx.frame())
+    } else {
+        Vec::new_in(cx.frame())
+    };
+    let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice(), heap.shared());
     let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
@@ -1668,6 +1689,33 @@ fn extract_manifest_path(args: &Args) -> Result<Option<&str>, CliError> {
         }
     }
     Ok(found)
+}
+
+/// Extracts explicit `-p` / `--package` values from `args` before any `--` passthrough
+/// separator so `units::lay` and `Graph::new` prune unreachable workspace proc-macros and
+/// external crate fetches. Returns empty when `--workspace` / `--all` is present.
+fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> Vec<&'a str, &'f Frame> {
+    let mut out = Vec::new_in(frame);
+    let mut iter = args.each().skip(2).take_while(|a| *a != "--");
+    while let Some(arg) = iter.next() {
+        if arg == blaze_cli_spec::FLAG_WORKSPACE || arg == "--all" {
+            out.clear();
+            return out;
+        }
+        if matches!(arg, "-p" | "--package") {
+            if let Some(val) = iter.next()
+                && !val.is_empty()
+                && !val.starts_with('-')
+            {
+                out.push(val);
+            }
+        } else if let Some(val) = arg.strip_prefix("--package=").or_else(|| arg.strip_prefix("-p=")) {
+            if !val.is_empty() {
+                out.push(val);
+            }
+        }
+    }
+    out
 }
 
 /// Maximum size of a JSON request read from stdin by `blaze rpc` (1 MiB, rule 18).
@@ -3560,6 +3608,22 @@ mod tests {
     }
 
     #[test]
+    fn extract_packages_handles_all_forms_and_passthrough() {
+        let args_of = |words: &[&str]| {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let a = args_of(&["blaze", "check", "-p", "blaze-own", "--package", "blaze-int", "--package=blaze-sim", "-p=blaze-rng", "--", "-p", "ignored"]);
+        bstd::test::assert_eq!(extract_packages(&a, &frame).as_slice(), &["blaze-own", "blaze-int", "blaze-sim", "blaze-rng"]);
+        let ws = args_of(&["blaze", "check", "-p", "blaze-own", "--workspace"]);
+        assert!(extract_packages(&ws, &frame).is_empty(), "--workspace overrides -p");
+        let none = args_of(&["blaze", "check"]);
+        assert!(extract_packages(&none, &frame).is_empty());
+    }
+
+    #[test]
     fn rpc_plan_dispatches_all_request_variants_and_rejects_invalid_targets() {
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -3868,5 +3932,33 @@ mod tests {
             parse_rerun(&["blaze", "run", "-p", "rg", "--bin", "rg", "--", "hello world"]),
             "run -p rg --bin rg -- 'hello world'"
         );
+    }
+
+    #[test]
+    fn windows_banner_suppression_and_user_home_resolution() {
+        assert!(WINDOWS_EXPERIMENTAL_BANNER.contains("Windows support is experimental in v0.2"));
+        assert!(WINDOWS_EXPERIMENTAL_BANNER.contains("#1389"));
+        assert!(!show_windows_banner("__complete"));
+        assert!(!show_windows_banner("rpc"));
+        assert!(!show_windows_banner("mcp"));
+        assert!(!show_windows_banner("toolchain"));
+        assert!(show_windows_banner("check"));
+        assert!(show_windows_banner("build"));
+        assert!(show_windows_banner("run"));
+        assert!(show_windows_banner("test"));
+
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.env = vec![
+            ("HOME".into(), "".into()),
+            ("USERPROFILE".into(), r"C:\Users\runneradmin".into()),
+        ];
+        let io = Io::simulated(world);
+        let env = io.env();
+        let resolved = user_home(env.as_ref()).expect("user_home");
+        if cfg!(windows) {
+            assert_eq!(resolved, Some(r"C:\Users\runneradmin"));
+        } else {
+            assert_eq!(resolved, Some(""));
+        }
     }
 }

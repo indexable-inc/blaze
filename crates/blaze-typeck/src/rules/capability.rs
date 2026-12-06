@@ -16,7 +16,10 @@
 //!   [`MAX_WALK_DEPTH`] so recursive types (`struct Node { next: *const Node }`) terminate cleanly.
 
 use blaze_own::{Alloc, Vec};
-use blaze_ty::effect_ty::EffectSet;
+use blaze_ty::effect_ty::{
+    CapClassId, CapClassifier, CapClassifierError, EffectSet, RcapSet, ReachCap,
+    rcap_filter_check,
+};
 use blaze_ty::syscall_ty::{
     AsyncSignalSafetyError, SyscallPolicyError, SyscallSet, check_async_signal_safe, check_sans_io,
     check_syscall_policy,
@@ -325,13 +328,73 @@ pub(crate) fn check_adt_generic_capability_params_in<'a, W: World>(
     check_adt_capabilities_strict_in(reads, adt, capability_param_mask | derived_mask, alloc)
 }
 
+/// Resolves the [`CapClassId`] of a concrete `#[blaze::capability]` ADT from `cap_classes`,
+/// defaulting conservatively to [`CapClassId::Root`] (the universal capability class, rejected by
+/// both [`CapClassifier::SANS_IO_PURE`] and [`CapClassifier::ACTOR_SPAWN_SAFE`]).
+#[inline]
+fn lookup_cap_class(adt: ItemKey, cap_classes: &[(ItemKey, CapClassId)]) -> CapClassId {
+    for &(key, class) in cap_classes {
+        if key == adt {
+            return class;
+        }
+    }
+    CapClassId::Root
+}
+
 /// Shared sans-IO core for the strict capability firewall over `reads`: walks every field of
-/// `adt` and flags both concrete `#[blaze::capability]` ADTs and any uninstantiated root generic
-/// parameter `PNode::Param(ix)` whose bit is set in `capability_param_mask`.
+/// `adt` under [`CapClassifier::SANS_IO_PURE`] and flags both concrete `#[blaze::capability]`
+/// ADTs and any uninstantiated root generic parameter `PNode::Param(ix)` whose bit is set in
+/// `capability_param_mask`.
 pub(crate) fn check_adt_capabilities_strict_in<'a, W: World>(
     reads: &mut Reads<'_, 'a, W>,
     adt: ItemKey,
     capability_param_mask: u64,
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
+    check_adt_capabilities_classified_in(
+        reads,
+        adt,
+        capability_param_mask,
+        CapClassifier::SANS_IO_PURE,
+        &[],
+        alloc,
+    )
+}
+
+/// Classifier-aware capability check (`only[C]` / `except[C]`; Scala 3 Capless) on a
+/// `#![blaze::sans_io]` or `#[blaze::handle]` ADT: admits capabilities whose [`CapClassId`] in
+/// `cap_classes` satisfies `classifier`, and rejects every disallowed concrete or generic
+/// capability reached directly or transitively.
+pub fn check_adt_capabilities_classified<'a, W: World>(
+    world: &W,
+    adt: ItemKey,
+    capability_param_mask: u64,
+    classifier: CapClassifier,
+    cap_classes: &[(ItemKey, CapClassId)],
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    match check_adt_capabilities_classified_in(
+        &mut reads,
+        adt,
+        capability_param_mask,
+        classifier,
+        cap_classes,
+        alloc,
+    ) {
+        Ok(findings) => Ok(findings),
+        Err(Stop::Error(e)) => Err(e),
+        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
+    }
+}
+
+/// Shared sans-IO core for [`check_adt_capabilities_classified`] over a sealed [`Reads`] recorder.
+pub fn check_adt_capabilities_classified_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    adt: ItemKey,
+    capability_param_mask: u64,
+    classifier: CapClassifier,
+    cap_classes: &[(ItemKey, CapClassId)],
     alloc: Alloc<'a>,
 ) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
     let attrs = reads.attrs(adt)?;
@@ -342,14 +405,75 @@ pub(crate) fn check_adt_capabilities_strict_in<'a, W: World>(
     if (!attrs.is_sans_io() && !attrs.is_handle()) || attrs.is_capability() {
         return Ok(Vec::new_in(alloc));
     }
-    walk_adt_fields_capabilities_in(reads, adt, capability_param_mask, alloc)
+    walk_adt_fields_capabilities_in(reads, adt, capability_param_mask, classifier, cap_classes, alloc)
+}
+
+/// Checks that a closure or container ADT passed across `actors.spawn` satisfies
+/// [`CapClassifier::ACTOR_SPAWN_SAFE`] (`except(LocalRegion) ∩ except(ThreadLocal) ∩
+/// except(NonPortable)`): accepts portable `Alloc` / `IoNet` captures while rejecting
+/// `LocalRegion`, `ThreadLocal`, `NonPortable`, and unclassified `Root` captures (directly or
+/// transitively through generic containers).
+pub fn check_actor_spawn_closure<'a, W: World>(
+    world: &W,
+    closure_adt: ItemKey,
+    capability_param_mask: u64,
+    cap_classes: &[(ItemKey, CapClassId)],
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    match check_actor_spawn_closure_in(
+        &mut reads,
+        closure_adt,
+        capability_param_mask,
+        cap_classes,
+        alloc,
+    ) {
+        Ok(findings) => Ok(findings),
+        Err(Stop::Error(e)) => Err(e),
+        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
+    }
+}
+
+/// Shared sans-IO core for [`check_actor_spawn_closure`] over a sealed [`Reads`] recorder.
+pub fn check_actor_spawn_closure_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    closure_adt: ItemKey,
+    capability_param_mask: u64,
+    cap_classes: &[(ItemKey, CapClassId)],
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
+    if reads.attrs(closure_adt)?.is_capability() {
+        let cap_class = lookup_cap_class(closure_adt, cap_classes);
+        let witness = RcapSet::single(ReachCap::direct(cap_class));
+        if rcap_filter_check(&witness, &CapClassifier::ACTOR_SPAWN_SAFE).is_err() {
+            let mut out: Vec<StrictCapabilityFinding<'a>, Alloc<'a>> = Vec::with_capacity_in(1, alloc);
+            out.push(StrictCapabilityFinding {
+                adt: closure_adt,
+                kind: CapabilityFindingKind::ConcreteCapability(closure_adt),
+                field: Name::of("self"),
+                variant: None,
+                path: Vec::new_in(alloc),
+                via_adt: None,
+                borrowed: false,
+            });
+            return Ok(out);
+        }
+    }
+    walk_adt_fields_capabilities_in(
+        reads,
+        closure_adt,
+        capability_param_mask,
+        CapClassifier::ACTOR_SPAWN_SAFE,
+        cap_classes,
+        alloc,
+    )
 }
 
 /// Checks that a closure environment ADT (`closure_adt`) passed across `fork()` (e.g.
-/// `Boot::fork_zygote`) satisfies `NoCapability`: captures zero `#[blaze::capability]` values
-/// (`File`, `Conn`, `Lock`, `Mutex`, `Io`, `Fs`, `Net`, `Alloc`, `BrandedAlloc`, direct or
-/// transitive, owned or borrowed) and zero generic type parameters marked in
-/// `capability_param_mask`.
+/// `Boot::fork_zygote`) satisfies `NoCapability` ([`CapClassifier::NONE`]): captures zero
+/// `#[blaze::capability]` values (`File`, `Conn`, `Lock`, `Mutex`, `Io`, `Fs`, `Net`, `Alloc`,
+/// `BrandedAlloc`, direct or transitive, owned or borrowed) and zero generic type parameters
+/// marked in `capability_param_mask`.
 ///
 /// Unlike [`check_adt_capabilities_strict`], this check does NOT require `#![blaze::sans_io]` on
 /// `closure_adt` itself (closures created in `main` or driver code are still checked), and also
@@ -388,16 +512,25 @@ pub fn check_fork_safe_closure_in<'a, W: World>(
         });
         return Ok(out);
     }
-    walk_adt_fields_capabilities_in(reads, closure_adt, capability_param_mask, alloc)
+    walk_adt_fields_capabilities_in(
+        reads,
+        closure_adt,
+        capability_param_mask,
+        CapClassifier::NONE,
+        &[],
+        alloc,
+    )
 }
 
-/// Walks every field of every variant of `adt` via [`walk_pty`] without requiring
-/// `#![blaze::sans_io]` on `adt` itself, reporting both concrete `#[blaze::capability]` ADTs and
-/// root generic parameters selected by `capability_param_mask`.
+/// Walks every field of every variant of `adt` via [`walk_pty`] under `classifier`, reporting
+/// concrete `#[blaze::capability]` ADTs rejected by `classifier` and root generic parameters
+/// selected by `capability_param_mask`.
 fn walk_adt_fields_capabilities_in<'a, W: World>(
     reads: &mut Reads<'_, 'a, W>,
     adt: ItemKey,
     capability_param_mask: u64,
+    classifier: CapClassifier,
+    cap_classes: &[(ItemKey, CapClassId)],
     alloc: Alloc<'a>,
 ) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
     let mut out: Vec<StrictCapabilityFinding<'a>, Alloc<'a>> = Vec::new_in(alloc);
@@ -423,7 +556,11 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
                 reads,
                 def.types,
                 field.ty,
-                WalkTarget::Capability { param_mask: capability_param_mask },
+                WalkTarget::Capability {
+                    param_mask: capability_param_mask,
+                    classifier,
+                    cap_classes,
+                },
                 &mut visited,
                 &mut path_buf,
                 &mut hit,
@@ -544,10 +681,15 @@ pub(crate) fn check_item_query_params_in<'a, W: World>(
 
 /// Which [`TypeAttrs`] bit (or root generic parameter mask) [`walk_pty`] searches for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WalkTarget {
-    /// Any ADT carrying [`TypeAttrs::CAPABILITY`], plus any uninstantiated root generic parameter
-    /// whose index is set in `param_mask`.
-    Capability { param_mask: u64 },
+enum WalkTarget<'c> {
+    /// Any ADT carrying [`TypeAttrs::CAPABILITY`] whose [`CapClassId`] is rejected by
+    /// `classifier`, plus any uninstantiated root generic parameter whose index is set in
+    /// `param_mask` (classified conservatively as [`CapClassId::Root`]).
+    Capability {
+        param_mask: u64,
+        classifier: CapClassifier,
+        cap_classes: &'c [(ItemKey, CapClassId)],
+    },
     /// Any ADT carrying [`TypeAttrs::COARSE_KEY`].
     CoarseKey,
 }
@@ -592,7 +734,7 @@ fn walk_pty<'a, 't, W: World>(
     reads: &mut Reads<'t, 'a, W>,
     root_types: PTys<'t>,
     root_ty: PTy,
-    target: WalkTarget,
+    target: WalkTarget<'_>,
     visited: &mut Vec<ItemKey, Alloc<'a>>,
     path_buf: &mut Vec<Name, Alloc<'a>>,
     hit: &mut Option<Hit>,
@@ -648,8 +790,9 @@ fn walk_pty<'a, 't, W: World>(
                                     via_adt,
                                 });
                             }
-                        } else if let WalkTarget::Capability { param_mask } = target
+                        } else if let WalkTarget::Capability { param_mask, classifier, .. } = target
                             && param_in_mask(param_mask, ix)
+                            && !classifier.admits(CapClassId::Root)
                         {
                             *hit = Some(Hit {
                                 kind: WalkHitKind::GenericParam(ix),
@@ -694,7 +837,18 @@ fn walk_pty<'a, 't, W: World>(
                     PNode::Adt(inner_adt, args_list) => {
                         let inner_attrs = reads.attrs(inner_adt)?;
                         let matched = match target {
-                            WalkTarget::Capability { .. } => inner_attrs.is_capability(),
+                            WalkTarget::Capability { classifier, cap_classes, .. } => {
+                                if inner_attrs.is_capability() {
+                                    let cap_class = lookup_cap_class(inner_adt, cap_classes);
+                                    let witness = RcapSet::single(ReachCap::through_container(
+                                        (inner_adt.0 & 0xffff_ffff) as u32,
+                                        cap_class,
+                                    ));
+                                    rcap_filter_check(&witness, &classifier).is_err()
+                                } else {
+                                    false
+                                }
+                            }
                             WalkTarget::CoarseKey => inner_attrs.is_coarse_key(),
                         };
                         if matched {
@@ -991,6 +1145,33 @@ pub const fn check_pre_exec_body(
         Ok(()) => Ok(()),
         Err(error) => Err(PreExecBodyFinding { owner, error }),
     }
+}
+
+/// Projects a body's inferred `(effects, syscalls)` into a Capless [`RcapSet`] and validates it
+/// against `classifier` (e.g. [`CapClassifier::SANS_IO_PURE`] or
+/// [`CapClassifier::ACTOR_SPAWN_SAFE`]).
+pub fn check_body_rcap_classifier(
+    effects: EffectSet,
+    syscalls: SyscallSet,
+    classifier: &CapClassifier,
+) -> Result<(), CapClassifierError> {
+    let mut rcaps = RcapSet::from_effects(effects);
+    if syscalls.contains(SyscallSet::FS) {
+        rcaps.insert(ReachCap::direct(CapClassId::IoFs))?;
+    }
+    if syscalls.contains(SyscallSet::NET) {
+        rcaps.insert(ReachCap::direct(CapClassId::IoNet))?;
+    }
+    if syscalls.contains(SyscallSet::CLOCK) {
+        rcaps.insert(ReachCap::direct(CapClassId::Clock))?;
+    }
+    if syscalls.contains(SyscallSet::RNG) {
+        rcaps.insert(ReachCap::direct(CapClassId::Rng))?;
+    }
+    if syscalls.contains(SyscallSet::PROC) || syscalls.contains(SyscallSet::SYNC) {
+        rcaps.insert(ReachCap::direct(CapClassId::Io))?;
+    }
+    rcap_filter_check(&rcaps, classifier)
 }
 
 #[cfg(test)]
@@ -1937,5 +2118,198 @@ mod tests {
         assert_eq!(bad_res[7].coarse_adt, coarse_adt);
         assert_eq!(bad_res[7].via_adt, Some(boxed_adt));
         assert_eq!(bad_res[7].path.as_slice(), &[Name::of("inner")]);
+    }
+
+    #[test]
+    fn cap_classifier_enforces_sans_io_pure_actor_spawn_safe_and_custom_only_except() {
+        let mut fx = Fx::new();
+        let u32_ = fx.u32();
+        let p0 = fx.param(0);
+
+        // Capability ADTs with explicit Scala 3 capability classes.
+        let alloc_cap = fx.strukt("AllocCap", 0, &[("id", u32_)]);
+        fx.set_attrs(alloc_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let alloc_ty = Fx::adt(&mut fx, alloc_cap, &[]);
+
+        let net_cap = fx.strukt("NetCap", 0, &[("sock", u32_)]);
+        fx.set_attrs(net_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let net_ty = Fx::adt(&mut fx, net_cap, &[]);
+
+        let fs_cap = fx.strukt("FsCap", 0, &[("fd", u32_)]);
+        fx.set_attrs(fs_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let fs_ty = Fx::adt(&mut fx, fs_cap, &[]);
+
+        let region_cap = fx.strukt("LocalRegionCap", 0, &[("frame", u32_)]);
+        fx.set_attrs(region_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let region_ty = Fx::adt(&mut fx, region_cap, &[]);
+
+        let non_portable_cap = fx.strukt("NonPortableCap", 0, &[("tls", u32_)]);
+        fx.set_attrs(non_portable_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let np_ty = Fx::adt(&mut fx, non_portable_cap, &[]);
+
+        let clock_cap = fx.strukt("ClockCap", 0, &[("tick", u32_)]);
+        fx.set_attrs(clock_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let clock_ty = Fx::adt(&mut fx, clock_cap, &[]);
+
+        // Generic container `Container<T> { item: T }`.
+        let container = fx.strukt("Container", 1, &[("item", p0)]);
+        let container_region = Fx::adt(&mut fx, container, &[region_ty]);
+        let container_net = Fx::adt(&mut fx, container, &[net_ty]);
+
+        // `#![blaze::sans_io]` ADTs for `SANS_IO_PURE` & custom `only`/`except` checks.
+        let sans_io_alloc_only = fx.strukt("SansIoAllocOnly", 0, &[("alloc", alloc_ty)]);
+        fx.set_attrs(sans_io_alloc_only, TypeAttrs(TypeAttrs::SANS_IO));
+
+        let sans_io_with_clock = fx.strukt("SansIoWithClock", 0, &[("clock", clock_ty)]);
+        fx.set_attrs(sans_io_with_clock, TypeAttrs(TypeAttrs::SANS_IO));
+
+        let sans_io_with_net = fx.strukt("SansIoWithNet", 0, &[("net", net_ty)]);
+        fx.set_attrs(sans_io_with_net, TypeAttrs(TypeAttrs::SANS_IO));
+
+        let sans_io_with_fs = fx.strukt("SansIoWithFs", 0, &[("fs", fs_ty)]);
+        fx.set_attrs(sans_io_with_fs, TypeAttrs(TypeAttrs::SANS_IO));
+
+        // Actor-spawn closures (no `#![blaze::sans_io]` needed).
+        let actor_ok = fx.strukt(
+            "ActorPortableClosure",
+            0,
+            &[("alloc", alloc_ty), ("net_box", container_net)],
+        );
+        let actor_local_region =
+            fx.strukt("ActorLocalRegionClosure", 0, &[("boxed", container_region)]);
+        let actor_non_portable =
+            fx.strukt("ActorNonPortableClosure", 0, &[("tls", np_ty)]);
+
+        fx.finish();
+
+        let cap_classes = [
+            (alloc_cap, CapClassId::Alloc),
+            (net_cap, CapClassId::IoNet),
+            (fs_cap, CapClassId::IoFs),
+            (region_cap, CapClassId::LocalRegion),
+            (non_portable_cap, CapClassId::NonPortable),
+            (clock_cap, CapClassId::Clock),
+        ];
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. `CapClassifier::SANS_IO_PURE` admits `Alloc` while rejecting `Clock` and `IoNet`.
+        let ok_sans = check_adt_capabilities_classified(
+            &fx,
+            sans_io_alloc_only,
+            0,
+            CapClassifier::SANS_IO_PURE,
+            &cap_classes,
+            alloc,
+        )
+        .expect("check");
+        assert!(ok_sans.is_empty(), "SANS_IO_PURE must admit Alloc: {ok_sans:?}");
+
+        let bad_clock = check_adt_capabilities_classified(
+            &fx,
+            sans_io_with_clock,
+            0,
+            CapClassifier::SANS_IO_PURE,
+            &cap_classes,
+            alloc,
+        )
+        .expect("check");
+        assert_eq!(bad_clock.len(), 1);
+        assert_eq!(bad_clock[0].kind, CapabilityFindingKind::ConcreteCapability(clock_cap));
+
+        let bad_net = check_adt_capabilities_classified(
+            &fx,
+            sans_io_with_net,
+            0,
+            CapClassifier::SANS_IO_PURE,
+            &cap_classes,
+            alloc,
+        )
+        .expect("check");
+        assert_eq!(bad_net.len(), 1);
+        assert_eq!(bad_net[0].kind, CapabilityFindingKind::ConcreteCapability(net_cap));
+
+        // 2. Custom `only[Io] ∩ except[IoFs]` admits `IoNet` and rejects `IoFs` & `Alloc`.
+        let net_only = CapClassifier::ALL.only(CapClassId::Io).except(CapClassId::IoFs);
+        let net_ok = check_adt_capabilities_classified(
+            &fx,
+            sans_io_with_net,
+            0,
+            net_only,
+            &cap_classes,
+            alloc,
+        )
+        .expect("check");
+        assert!(net_ok.is_empty());
+
+        let fs_bad = check_adt_capabilities_classified(
+            &fx,
+            sans_io_with_fs,
+            0,
+            net_only,
+            &cap_classes,
+            alloc,
+        )
+        .expect("check");
+        assert_eq!(fs_bad.len(), 1);
+        assert_eq!(fs_bad[0].kind, CapabilityFindingKind::ConcreteCapability(fs_cap));
+
+        let alloc_bad = check_adt_capabilities_classified(
+            &fx,
+            sans_io_alloc_only,
+            0,
+            net_only,
+            &cap_classes,
+            alloc,
+        )
+        .expect("check");
+        assert_eq!(alloc_bad.len(), 1);
+        assert_eq!(alloc_bad[0].kind, CapabilityFindingKind::ConcreteCapability(alloc_cap));
+
+        // 3. `check_actor_spawn_closure` (`ACTOR_SPAWN_SAFE`): accepts `Alloc + Container<IoNet>`,
+        //    rejects `Container<LocalRegion>` and `NonPortable` with exact field paths!
+        let spawn_ok = check_actor_spawn_closure(&fx, actor_ok, 0, &cap_classes, alloc)
+            .expect("check");
+        assert!(spawn_ok.is_empty(), "Alloc + IoNet must pass ACTOR_SPAWN_SAFE: {spawn_ok:?}");
+
+        let spawn_reg = check_actor_spawn_closure(&fx, actor_local_region, 0, &cap_classes, alloc)
+            .expect("check");
+        assert_eq!(spawn_reg.len(), 1);
+        assert_eq!(spawn_reg[0].kind, CapabilityFindingKind::ConcreteCapability(region_cap));
+        assert_eq!(spawn_reg[0].via_adt, Some(container));
+        assert_eq!(spawn_reg[0].path.as_slice(), &[Name::of("boxed"), Name::of("item")]);
+
+        let spawn_np = check_actor_spawn_closure(&fx, actor_non_portable, 0, &cap_classes, alloc)
+            .expect("check");
+        assert_eq!(spawn_np.len(), 1);
+        assert_eq!(spawn_np[0].kind, CapabilityFindingKind::ConcreteCapability(non_portable_cap));
+
+        // 4. Body-level `check_body_rcap_classifier` bridges `(EffectSet, SyscallSet)` into `RcapSet`.
+        assert_eq!(
+            check_body_rcap_classifier(
+                EffectSet::ALLOC,
+                SyscallSet::EMPTY,
+                &CapClassifier::SANS_IO_PURE,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_body_rcap_classifier(
+                EffectSet::PURE,
+                SyscallSet::CLOCK,
+                &CapClassifier::SANS_IO_PURE,
+            ),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::direct(CapClassId::Clock),
+                classifier: CapClassifier::SANS_IO_PURE,
+            })
+        );
+        assert_eq!(
+            check_body_rcap_classifier(
+                EffectSet::NET,
+                SyscallSet::NET,
+                &CapClassifier::ACTOR_SPAWN_SAFE,
+            ),
+            Ok(())
+        );
     }
 }

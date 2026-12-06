@@ -140,7 +140,7 @@ const CARGO_FLAGS: &[FlagRow] = &[
     ("--offline", "", "", "Run without accessing the network"),
     ("--locked", "", "", "Assert that Cargo.lock will remain unchanged"),
     ("--release", "-r", "", "Build artifacts in release mode"),
-    ("--workspace", "", "", "Operate on all workspace members"),
+    (crate::FLAG_WORKSPACE, "", "", "Operate on all workspace members"),
     ("--package", "-p", "<spec>", "Package to operate on"),
     ("--jobs", "-j", "<n>", "Number of parallel jobs"),
     ("--quiet", "-q", "", "Do not print cargo log messages"),

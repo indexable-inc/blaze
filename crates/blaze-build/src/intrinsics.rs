@@ -574,13 +574,13 @@ fn ordering(v: u128) -> Option<Ordering> {
     })
 }
 
-struct B<'b, 'c, 'g, 't, LA: Allocator + Clone, S: Sink, A: Allocator + Clone> {
+struct B<'b, 'c, 'g, 't, LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> {
     b: &'b mut Builder<LA, S>,
     cx: &'b mut IntrinsicCx<'c, 'g, 't, A>,
     which: Which,
 }
 
-impl<LA: Allocator + Clone, S: Sink, A: Allocator + Clone> B<'_, '_, '_, '_, LA, S, A> {
+impl<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> B<'_, '_, '_, '_, LA, S, A> {
     fn shape(&self, why: &'static str) -> IntrinsicError {
         IntrinsicError::Shape { which: self.which, why }
     }
@@ -641,7 +641,7 @@ fn const_arg(c: &Call<'_>, i: usize) -> Option<u128> {
 }
 
 /// Builds intrinsic call `c` into `b`, its arguments already built.
-pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     b: &mut Builder<LA, S>,
     c: &Call<'_>,
     cx: &mut IntrinsicCx<'_, '_, '_, A>,
@@ -1616,7 +1616,7 @@ pub fn fn_code_id(
 }
 
 /// `discriminant_value::<T>(v)`: the tag at `v` decoded by `T`'s encoding, as the call's type.
-fn discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+fn discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &mut B<'_, '_, '_, '_, LA, S, A>,
     c: &Call<'_>,
     t: PTy,
@@ -1635,7 +1635,7 @@ fn discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
 }
 
 /// `v` converted to `to`'s width, zero- or sign-extended.
-pub fn resize_in<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, v: Value, to: Ty, signed: bool) -> Value {
+pub fn resize_in<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, v: Value, to: Ty, signed: bool) -> Value {
     let (fb, tb) = (b.ty(v).bits(64), to.bits(64));
     if fb == tb {
         v
@@ -1651,7 +1651,7 @@ pub fn resize_in<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, v: Valu
 /// for a layout without a tag (`at` is then not read and may be `None`). The one decoder of a
 /// tag: `discriminant_value` and the walk's `match` and enum copy all read it here (rule 30).
 /// `None` when the layout has a tag and `at` is `None`, or the tag's offset overflows `i32`.
-pub fn read_discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     b: &mut Builder<LA, S>,
     layouts: &Layouts<A>,
     id: LayoutId,
@@ -1713,7 +1713,7 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
 /// fields, a source position each of `at` (its item and item-relative byte: rule 71), which
 /// placement fills from the item's present place (blaze-lir `DataPositionRec`). The bytes there
 /// stay zero, so a line inserted above the item moves no record.
-fn location<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+fn location<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &mut B<'_, '_, '_, '_, LA, S, A>,
     loc_ty: PTy,
     at: crate::CallerSite<'_>,

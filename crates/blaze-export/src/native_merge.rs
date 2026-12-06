@@ -853,6 +853,7 @@ mod tests {
             page: PAGE,
             text_at: START,
             text: Vec::new_in(a),
+            deferred_text_len: 0,
             const_at: 0x8000,
             konst: Vec::new_in(a),
             got_at: 0x8000,
@@ -875,6 +876,7 @@ mod tests {
             native_inits_at: None,
             has_tls: false,
             tls_count: 0,
+            veneers: 0,
         }
     }
 

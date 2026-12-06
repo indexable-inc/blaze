@@ -554,8 +554,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// (*b).a;`, `b.consume()` through a box), of a type that needs drop, gets field flags
     /// (`partial`): the word its moves clear and its drops read. Replaces walk/moves.rs
     /// `scan_field_moves`, which saw fields only: one scan for every place path.
-    pub(in crate::walk) fn scan_part_moves(&mut self) -> Result<(), BuildError> {
+    pub(in crate::walk) fn scan_part_moves(&mut self, in_region: Option<&[u8]>) -> Result<(), BuildError> {
         for i in 0..self.body.exprs.len() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             let e = ExprId(i as u32);
             if let Expr::Paren(_) = self.expr(e)? {
                 continue;

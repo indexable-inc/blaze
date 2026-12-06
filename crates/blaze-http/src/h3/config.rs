@@ -338,13 +338,13 @@ fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a
 /// Blaze's 4-family Quad-Hybrid (`0xFE01`) for Blaze servers. Third-party boundary: rustls takes
 /// it in std's `Arc`.
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(blaze_pqc::rustls_provider::default_provider())
+    Arc::new(rustls::crypto::blaze_pqc::default_provider())
 }
 
 fn server_provider() -> Arc<CryptoProvider> {
     // Prioritizes Blaze's 4-family Quad-Hybrid (`0xFE01`) for Blaze clients while serving
     // `X25519MLKEM768` to browsers and standard clients.
-    Arc::new(blaze_pqc::rustls_provider::default_server_provider())
+    Arc::new(rustls::crypto::blaze_pqc::default_server_provider())
 }
 
 /// quinn-proto's transport config of `limits`; one per config, in std's `Arc` as quinn-proto
@@ -411,7 +411,7 @@ pub(crate) fn client<'a>(config: &ClientConfig, alloc: SharedAlloc<'a>) -> Resul
     let algorithms = provider.signature_verification_algorithms;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|why| config_error(alloc, format_args!("rustls refused TLS 1.3 with ring: {why}")))?;
+        .map_err(|why| config_error(alloc, format_args!("rustls refused TLS 1.3 with blaze-pqc: {why}")))?;
     let mut tls = match &config.trust {
         Trust::Pinned(pins) => builder
             .dangerous()

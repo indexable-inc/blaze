@@ -12,9 +12,6 @@
 //!   defense-in-depth mixing ([`hybrid::Psk`] / [`hybrid::mix_psk`]), and hybrid
 //!   `Ed25519 + SLH-DSA-SHAKE-128s` signature verification.
 //! - [`recommended`]: Opinionated high-level defaults and December 2026 threat-model guidance.
-//! - `rustls_provider` (enabled via the `rustls` feature): pure-Rust `rustls` `CryptoProvider`
-//!   adding `X25519MLKEM768`, `secp256r1MLKEM768`, `MLKEM768`, and `MLKEM1024` with 256-bit
-//!   TLS 1.3 cipher suite priority.
 //!
 //! # Design invariants
 //!
@@ -24,21 +21,23 @@
 //! - Secret keys and shared secrets redact themselves in `Debug` and zeroize their backing storage
 //!   on `Drop`.
 
-#![cfg_attr(not(any(test, feature = "rustls")), no_std)]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![feature(const_convert, const_trait_impl)]
 
 pub mod aes_gcm;
 pub mod channel;
 pub mod ct;
+pub mod ed25519_sign;
 pub mod frodokem;
+pub mod hmac;
 pub mod hqc;
 pub mod hybrid;
 pub mod mceliece;
 pub mod ml_kem;
+pub mod nist_ecc;
 pub mod recommended;
-#[cfg(feature = "rustls")]
-pub mod rustls_provider;
+pub mod rsa;
 pub mod sha3;
 pub mod slh_dsa;
 pub mod x25519;
@@ -46,7 +45,7 @@ pub mod x25519;
 /// Overwrite every byte of `bytes` with zero and emit an optimization barrier so the compiler
 /// cannot elide the wipe.
 #[inline]
-pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+pub fn zeroize_bytes(bytes: &mut [u8]) {
     for slot in bytes.iter_mut() {
         *slot = 0;
     }

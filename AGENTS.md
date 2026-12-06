@@ -24,32 +24,32 @@ Apple Silicon Macs, Windows & bare metal for shortest edit-to-result time & hard
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
   (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
   (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
-- **Bootstrap hops only (never arch):** Fastest hop ONLY for one-time stage-0, prebuilt release,
-  cross-host compile, or empty cache — NEVER arch, protocols, types, soundness (`62. sota-first`).
+- **Bootstrap hops only (never arch):** Fast hop ONLY for stage-0/release/cross-host/cold cache,
+  NEVER arch/protocols/types (`62`); trip-wire stopgaps to exact broken pin (`pin != X => fail`).
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
   cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
   **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
-- **LLM-first (never CLI-only):** Typed APIs in **`blaze-repl`** & **`blaze-shell`** + ADTs,
-  relational/batch queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs). **Dual front ends/1 core:**
-  non-terminal + terminal (`cd`/`ls`/pipes/TUIs); never nerf LLM. Use `blaze
+- **LLM-first (not CLI-only):** Typed APIs in `blaze-repl`/`blaze-shell` + ADTs, relational/batch
+  queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs); dual non-terminal + terminal
+  (`cd`/`ls`/pipes/TUIs) front ends (1 core, never nerf LLM); use `blaze
   query`/`inspect`/`codemod`/`prof`.
 - **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO `bstd`
   + `using alloc`; **not now:** `blaze watch`, Buck/Bazel, remote runs. `pins/toolchain`->core;
   `blaze`->rest (Tier 0 `reflect`/`inline for`/`soa`; Tier 1 Lean-4 AArch64 SFI `x26`/`x23`
   `pal::ix` (live-migratable, `.do` V1->V2); Tier 2 `hvbox`/KVM/WHPX `DeterministicSentry`). **FV:**
   99% types; 1% `requires/ensures` (`blaze-verify`/`Op::Assume`); 0.01% Lean4 checkers.
-- **Before work & responses:** **Sync `origin/main` first** (`git fetch origin main`, ff/branch;
-  never work on stale HEAD). **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts
-  --bin tasks`/coordinator. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log
-  gaps (`agents/feature-requests.md`, `docs/philosophy.md`); docs: `docs/README.md`,
-  `.agents/skills/`. **>2m pre-mortem** (CI/release/build/deploy/bench): audit seams (callers,
-  wire/auth/flag/ver, pins, cache/timeouts). **Responses:** answer first; teach conversationally
-  (intuition/mental model before jargon; contrast "not X, actually Y" misconceptions; concrete
-  example -> first-principles why -> reusable rule; chunk 1 idea/turn, 1-2 line status updates,
-  offer deeper layers vs walls of text); HTML bars via `generative_ui` (`<agent-embed
-  src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
+- **Before work & responses:** **Sync `origin/main` first** (fetch+ff/branch; no stale HEAD).
+  **Root:** ONLY `invoke_subagent`/`send_message`; queue via `scripts --bin tasks`. **Subagents:**
+  read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps (`agents/feature-requests.md`,
+  `docs/philosophy.md`); `docs/README.md`. **Fail-fast by cost (`88`) & >2m pre-mortem:**
+  cheapest-first (µs/ms -> ms -> s -> min; never gate cheap checks on slow stages); audit
+  callers/wire/auth/flags/pins/timeouts. **Responses:** answer first; plain English (rounded
+  `~10m`/`~300k`; no raw IDs/SHAs/PR lists/`594.8s` unless asked); tag observed facts `🦬` ONLY,
+  estimates `%` + intervals (`80%`, `95% within X–Y`); teach conversationally (model->jargon; "not
+  X, Y"; example->why->rule; 1 idea/turn, 1-2 line updates, offer depth); HTML via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
 
 ## Core Rules
 
@@ -82,12 +82,12 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: Tightest loop first (ms > s > min; no_std/single-crate before full/AOT); rearchitect slow loops.
-- **100. pipeline-dont-barrier**: Min barriers (Max, never Sum): 0-RTT streams, Bloom/batch deltas, speculative racing, Kahn wake.
+- **88. sharpen-your-tools**: Fail-fast by cost (µs/ms graph/schema -> ms sigs -> s check -> min build); never hide cheap checks.
+- **100. pipeline-dont-barrier**: Min barriers (Max, not Sum): 0-RTT streams, Bloom deltas, racing, Kahn wake, LPT heaviest-first.
 
 ### Evidence and debugging (skill `debugging`)
 - **17. ask-the-profile-first**: Explain a slow, rerun or grown build from its profile before guessing or measuring.
-- **61. claims-from-evidence**: Calibrate confidence to prior misses; falsify cheaply before long runs; quote measured proof.
+- **61. claims-from-evidence**: Tag ONLY observed/measured facts 🦬; estimates get % + intervals; calibrate to misses; falsify.
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Subtraction-first (0 backcompat): absorb & delete shims/aliases/wrappers/scaffolding in 1 port.
@@ -106,7 +106,7 @@ The 37 rules below apply to every task; all 91 live in `.agents/skills/<skill>/S
 
 ### Landing (skill `landing`)
 - **37. land-through-pr**: Land finished work at once by PR + smoke (admin-merge when verified) and fast-forward base.
-- **68. proof-before-merge**: The PR quotes a blaze (JIT-first) built from the exact tree running/checking/testing hello-world.
+- **68. proof-before-merge**: PR quotes exact-tree blaze smoke (+ blaze-fact-shim --aot-experimental on compiler/backend PRs).
 
 ### Docs and scripts (skill `docs-and-scripts`)
 - **49. docs-stay-small**: The plan, the decisions, the bounds and one spec per unbuilt design; delete what stops being true.
@@ -122,7 +122,7 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   Refusing rustc soundness holes by name is right; opt-in extensions leave unused code unchanged.
 - **Fallbacks & scaffolding.** Flag fallbacks, stubs/stub callbacks (always-`NotFound`), unit-tested
   islands (`blaze::test_only`), dropped decisions/sessions, shims, legacy sidecars/wrappers/OS
-  compile runners, or retries. Safe path: absorb into core, delete legacy, or fail loud.
+  compile runners, retries, or untripwired stopgaps. Safe path: absorb, delete, or fail loud.
 - **Keys.** Flag keys missing any input (text, name resolutions, cfg, features, target, toolchain,
   layout, late `env!`) or holding machine state (path, host, time, address).
 - **Unsafe.** Flag unsafe code (loader, patcher, launcher) whose assumption no comment states.

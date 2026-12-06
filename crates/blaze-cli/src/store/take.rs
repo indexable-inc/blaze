@@ -3345,7 +3345,7 @@ mod pipeline_tests {
         assert_eq!(set_id, set_name.id());
 
         // 1. Trusted CI home builds & publishes a compact BER7 + BEP7 + BEXT + task records workspace base.
-        let ci_home = Home::of(&cx, &fs, Some("/ci-ws")).expect("ci home");
+        let ci_home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/ci-ws"))).expect("ci home");
         let ci_lent = ci_home
             .open_store(&Settings { trusted_writer: true, ..Settings::default() }, Facts { boot: Some(1), nonce: 21 }, alloc)
             .expect("ci store");
@@ -3535,7 +3535,7 @@ mod pipeline_tests {
         let pass_key = result_slot_key(addr1, Slot::Pass);
 
         // 1. CI home publishes valid SuiteReceipt.
-        let ci_home = Home::of(&cx, &fs, Some("/ci-tr")).expect("ci home");
+        let ci_home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/ci-tr"))).expect("ci home");
         let ci_lent = ci_home
             .open_store(&Settings { trusted_writer: true, ..Settings::default() }, Facts { boot: Some(1), nonce: 31 }, alloc)
             .expect("ci store");

@@ -1322,11 +1322,15 @@ fn frame_span_grows_in_place_and_comes_back_warm() {
 /// ends. On a thread of its own, whose shelf starts empty. The cause, tested by removing it:
 /// without the decommit in `Shelf::give_span` the shelf keeps the span's 64 MiB and the first
 /// bound fails.
+pub(crate) fn run_on_thread<F: FnOnce() + Send + 'static>(f: F) {
+    thread::spawn(f).join().expect("the test's thread");
+}
+
 #[test]
 fn frame_task_leaves_at_most_the_warm_shelf_however_much_it_held() {
     const HELD: usize = 64 << 20;
     const { assert!(HELD > frame::WARM) };
-    thread::spawn(|| {
+    run_on_thread(|| {
         assert_eq!(frame::spare_bytes(), 0, "a new thread keeps nothing warm");
         for round in 0..3 {
             frame::task(Tag::Codegen, |frame| {
@@ -1349,9 +1353,7 @@ fn frame_task_leaves_at_most_the_warm_shelf_however_much_it_held() {
         }
         frame::trim_spare(0);
         assert_eq!(frame::spare_bytes(), 0, "trimming to nothing gives every warm page back");
-    })
-    .join()
-    .expect("the task's thread");
+    });
 }
 
 /// An idle daemon's ask reaches each thread once: a thread that kept frames warm gives them

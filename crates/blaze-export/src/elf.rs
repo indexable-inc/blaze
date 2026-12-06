@@ -19,7 +19,6 @@
 //! unversioned reference binds to glibc's default version of the name; a one-bucket SysV hash
 //! with every chain empty is a valid table for an executable that exports nothing.
 
-use blaze_ids::Hasher;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Image, Region};
 use blaze_own::{AString, AVec, Alloc, Vec};
@@ -28,9 +27,12 @@ use crate::bytes;
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
 use crate::input::{DEFAULT_PRODUCER, Platform};
-use crate::layout::{FixTo, Laid, Plan};
+use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
-use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
+use crate::par::{
+    ExportLinkTimes, ExportRunner, SequentialExportRunner, parallel_blake3_seeded, parallel_copy,
+    resize_zero,
+};
 use crate::plant::{self, Plant};
 
 /// Linux AArch64 maximum page alignment (64 KiB).
@@ -466,7 +468,39 @@ pub fn write_native_with_producer_for_par<'a, R: ExportRunner>(
     runner: &R,
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> {
-    write_image_par(arch, laid, eh, native, producer, ElfKind::Executable, seed, out, alloc, runner, times)
+    write_image_par(arch, laid, None, eh, native, producer, ElfKind::Executable, seed, out, alloc, runner, times)
+}
+
+/// Direct-write variant of [`write_native_with_producer_for_par`] (`mold`-style).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_native_with_producer_for_direct_par<'a, R: ExportRunner>(
+    arch: ElfArch,
+    laid: &Laid<'_, '_>,
+    members: &[Member<'_>],
+    text_plan: &TextEmitPlan<'_>,
+    eh: &EhSections<'_>,
+    native: Option<&MergedElf<'_, '_>>,
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image_par(
+        arch,
+        laid,
+        Some((members, text_plan)),
+        eh,
+        native,
+        producer,
+        ElfKind::Executable,
+        seed,
+        out,
+        alloc,
+        runner,
+        times,
+    )
 }
 
 /// Parallel AArch64 ELF `ET_DYN` shared library writer (`.so`).
@@ -508,6 +542,41 @@ pub fn write_dylib_for_par<'a, R: ExportRunner>(
     write_image_par(
         arch,
         laid,
+        None,
+        eh,
+        native,
+        producer,
+        ElfKind::Dylib { soname, exports },
+        seed,
+        out,
+        alloc,
+        runner,
+        times,
+    )
+}
+
+/// Direct-write variant of [`write_dylib_for_par`] (`mold`-style).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_dylib_for_direct_par<'a, R: ExportRunner>(
+    arch: ElfArch,
+    laid: &Laid<'_, '_>,
+    members: &[Member<'_>],
+    text_plan: &TextEmitPlan<'_>,
+    eh: &EhSections<'_>,
+    native: Option<&MergedElf<'_, '_>>,
+    soname: &str,
+    exports: &[ElfExport<'_>],
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image_par(
+        arch,
+        laid,
+        Some((members, text_plan)),
         eh,
         native,
         producer,
@@ -524,6 +593,7 @@ pub fn write_dylib_for_par<'a, R: ExportRunner>(
 fn write_image_par<'a, R: ExportRunner>(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
+    text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
     eh: &EhSections<'_>,
     native: Option<&MergedElf<'_, '_>>,
     producer: &str,
@@ -574,10 +644,13 @@ fn write_image_par<'a, R: ExportRunner>(
     };
     let mut kept: AVec<'_, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
     let mut row_of: AVec<'_, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
+    let mut direct_of: AVec<'_, Option<u64>> = Vec::with_capacity_in(laid.imports.len(), alloc);
     for k in 0..laid.imports.len() {
         row_of.push(u32_of(kept.len(), "an ELF import index")?);
         let idx = u32_of(k, "a program import index")?;
-        if direct(idx).is_none() {
+        let d = direct(idx);
+        direct_of.push(d);
+        if d.is_none() {
             kept.push(idx);
         }
     }
@@ -712,70 +785,175 @@ fn write_image_par<'a, R: ExportRunner>(
     }
     bytes::pad(&mut meta, 8);
     let rela_at = u64_of(meta.len(), "meta offset")?;
-    let got_end = laid.got_at + 8 * u64_of(laid.imports.len(), "program GOT length")?;
-    let mut relative = 0u64;
-    // All relative entries first (`DT_RELACOUNT`), program then native (sorted).
-    for f in laid.fixups.iter() {
-        match f.to {
-            FixTo::Rebase { target } => {
-                bytes::u64(&mut meta, f.at);
-                bytes::u64(&mut meta, rel_relative);
-                bytes::u64(&mut meta, target);
-                relative += 1;
-            }
-            FixTo::Bind { import } => {
-                if let Some(target) = direct(import) {
-                    bytes::u64(&mut meta, f.at);
-                    bytes::u64(&mut meta, rel_relative);
-                    bytes::u64(&mut meta, target);
-                    relative += 1;
+    let got_at = laid.got_at;
+    let got_end = got_at + 8 * u64_of(laid.imports.len(), "program GOT length")?;
+    let prog_fixups = laid.fixups.as_slice();
+    let direct_of_slice = direct_of.as_slice();
+    let row_of_slice = row_of.as_slice();
+    let native_rel_len = native.map_or(0, |m| m.relative.len());
+    let native_other_len = native.map_or(0, |m| m.other.len());
+    // Parallel 2-pass `.rela.dyn` emission: count relative & bind fixups per block, pre-size `meta`
+    // once, then write 24-byte `Elf64_Rela` entries into disjoint slices in parallel via `runner`.
+    const RELA_BLOCK: usize = 512;
+    let num_fblocks = prog_fixups.len().div_ceil(RELA_BLOCK);
+    let mut block_counts: AVec<'_, Result<(usize, usize), ExportError>> =
+        Vec::from_elem_in(Ok((0, 0)), num_fblocks, alloc);
+    runner.for_each_chunk_mut(block_counts.as_mut_slice(), 1, |start_b, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            let b = start_b + k;
+            let lo = b * RELA_BLOCK;
+            let hi = (lo + RELA_BLOCK).min(prog_fixups.len());
+            *slot = (|| -> Result<(usize, usize), ExportError> {
+                let mut rel_c = 0usize;
+                let mut bind_c = 0usize;
+                if let Some(slice) = prog_fixups.get(lo..hi) {
+                    for f in slice {
+                        match f.to {
+                            FixTo::Rebase { .. } => rel_c += 1,
+                            FixTo::Bind { import } => {
+                                let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge {
+                                    what: "a program import index",
+                                    len: u64::from(import),
+                                })?;
+                                if direct_of_slice.get(idx).copied().flatten().is_some() {
+                                    rel_c += 1;
+                                } else {
+                                    bind_c += 1;
+                                }
+                            }
+                        }
+                    }
                 }
-            }
+                Ok((rel_c, bind_c))
+            })();
+        }
+    });
+    let mut rel_splits: AVec<'_, usize> = Vec::with_capacity_in(num_fblocks + 1, alloc);
+    let mut bind_splits: AVec<'_, usize> = Vec::with_capacity_in(num_fblocks + 1, alloc);
+    rel_splits.push(0);
+    bind_splits.push(0);
+    let mut prog_rel_total = 0usize;
+    let mut prog_bind_total = 0usize;
+    for res in block_counts {
+        let (rc, bc) = res?;
+        prog_rel_total += rc;
+        prog_bind_total += bc;
+        rel_splits.push(prog_rel_total * 24);
+        bind_splits.push(prog_bind_total * 24);
+    }
+    let relative = u64_of(prog_rel_total + native_rel_len, "DT_RELACOUNT")?;
+    let total_rela_entries = prog_rel_total + native_rel_len + prog_bind_total + native_other_len;
+    let rela_start_usize = meta.len();
+    resize_zero(&mut meta, rela_start_usize + total_rela_entries * 24);
+
+    if prog_rel_total > 0 {
+        let mut done: AVec<'_, Option<Result<(), ExportError>>> = Vec::from_elem_in(None, num_fblocks, alloc);
+        let rel_bytes = prog_rel_total * 24;
+        if let Some(rel_region) = meta.get_mut(rela_start_usize..rela_start_usize + rel_bytes) {
+            runner.map_splits_mut(rel_region, rel_splits.as_slice(), done.as_mut_slice(), |b, slice| {
+                let lo = b * RELA_BLOCK;
+                let hi = (lo + RELA_BLOCK).min(prog_fixups.len());
+                let mut pos = 0usize;
+                if let Some(fslice) = prog_fixups.get(lo..hi) {
+                    for f in fslice {
+                        let target_opt = match f.to {
+                            FixTo::Rebase { target } => Some(target),
+                            FixTo::Bind { import } => {
+                                let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge {
+                                    what: "a program import index",
+                                    len: u64::from(import),
+                                })?;
+                                direct_of_slice.get(idx).copied().flatten()
+                            }
+                        };
+                        if let Some(target) = target_opt {
+                            if let Some(cell) = slice.get_mut(pos..pos + 24) {
+                                cell[0..8].copy_from_slice(&f.at.to_le_bytes());
+                                cell[8..16].copy_from_slice(&rel_relative.to_le_bytes());
+                                cell[16..24].copy_from_slice(&target.to_le_bytes());
+                            }
+                            pos += 24;
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        for res in done.into_iter().flatten() {
+            res?;
         }
     }
+    let mut cur_rela = rela_start_usize + prog_rel_total * 24;
     if let Some(m) = native {
         for &(at, target) in m.relative.iter() {
-            bytes::u64(&mut meta, at);
-            bytes::u64(&mut meta, rel_relative);
-            bytes::u64(&mut meta, target);
-            relative += 1;
+            if let Some(cell) = meta.get_mut(cur_rela..cur_rela + 24) {
+                cell[0..8].copy_from_slice(&at.to_le_bytes());
+                cell[8..16].copy_from_slice(&rel_relative.to_le_bytes());
+                cell[16..24].copy_from_slice(&target.to_le_bytes());
+            }
+            cur_rela += 24;
         }
     }
-    // Non-relative relocations: program's remaining binds, then native's imports & TLS relocs.
-    for f in laid.fixups.iter() {
-        if let FixTo::Bind { import } = f.to
-            && direct(import).is_none()
-        {
-            let kind = if f.at >= laid.got_at && f.at < got_end { rel_glob_dat } else { rel_abs64 };
-            let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(import) })?;
-            let Some(&row) = row_of.get(idx) else {
-                return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
-            };
-            let sym = u64::from(row) + 1;
-            bytes::u64(&mut meta, f.at);
-            bytes::u64(&mut meta, (sym << 32) | kind);
-            bytes::u64(&mut meta, 0);
+    if prog_bind_total > 0 {
+        let mut done: AVec<'_, Option<Result<(), ExportError>>> = Vec::from_elem_in(None, num_fblocks, alloc);
+        let bind_bytes = prog_bind_total * 24;
+        if let Some(bind_region) = meta.get_mut(cur_rela..cur_rela + bind_bytes) {
+            runner.map_splits_mut(bind_region, bind_splits.as_slice(), done.as_mut_slice(), |b, slice| {
+                let lo = b * RELA_BLOCK;
+                let hi = (lo + RELA_BLOCK).min(prog_fixups.len());
+                let mut pos = 0usize;
+                if let Some(fslice) = prog_fixups.get(lo..hi) {
+                    for f in fslice {
+                        if let FixTo::Bind { import } = f.to {
+                            let idx = usize::try_from(import)
+                                .map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(import) })?;
+                            if direct_of_slice.get(idx).copied().flatten().is_some() {
+                                continue;
+                            }
+                            let kind = if f.at >= got_at && f.at < got_end { rel_glob_dat } else { rel_abs64 };
+                            let Some(&row) = row_of_slice.get(idx) else {
+                                return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
+                            };
+                            let sym = u64::from(row) + 1;
+                            if let Some(cell) = slice.get_mut(pos..pos + 24) {
+                                cell[0..8].copy_from_slice(&f.at.to_le_bytes());
+                                cell[8..16].copy_from_slice(&((sym << 32) | kind).to_le_bytes());
+                                cell[16..24].copy_from_slice(&0u64.to_le_bytes());
+                            }
+                            pos += 24;
+                        }
+                    }
+                }
+                Ok(())
+            });
         }
+        for res in done.into_iter().flatten() {
+            res?;
+        }
+        cur_rela += bind_bytes;
     }
     if let Some(m) = native {
         for r in m.other.iter() {
-            bytes::u64(&mut meta, r.at);
-            match r.kind {
-                ElfRelaKind::Import { import, addend, got } => {
-                    let kind = if got && addend == 0 { rel_glob_dat } else { rel_abs64 };
-                    let sym = native_sym_base + u64::from(import);
-                    bytes::u64(&mut meta, (sym << 32) | kind);
-                    meta.extend_from_slice(&addend.to_le_bytes());
-                }
-                ElfRelaKind::TlsDesc { offset } => {
-                    bytes::u64(&mut meta, rel_tlsdesc);
-                    bytes::u64(&mut meta, offset);
-                }
-                ElfRelaKind::TlsTpRel { offset } => {
-                    bytes::u64(&mut meta, rel_tls_tprel);
-                    bytes::u64(&mut meta, offset);
+            if let Some(cell) = meta.get_mut(cur_rela..cur_rela + 24) {
+                cell[0..8].copy_from_slice(&r.at.to_le_bytes());
+                match r.kind {
+                    ElfRelaKind::Import { import, addend, got } => {
+                        let kind = if got && addend == 0 { rel_glob_dat } else { rel_abs64 };
+                        let sym = native_sym_base + u64::from(import);
+                        cell[8..16].copy_from_slice(&((sym << 32) | kind).to_le_bytes());
+                        cell[16..24].copy_from_slice(&addend.to_le_bytes());
+                    }
+                    ElfRelaKind::TlsDesc { offset } => {
+                        cell[8..16].copy_from_slice(&rel_tlsdesc.to_le_bytes());
+                        cell[16..24].copy_from_slice(&offset.to_le_bytes());
+                    }
+                    ElfRelaKind::TlsTpRel { offset } => {
+                        cell[8..16].copy_from_slice(&rel_tls_tprel.to_le_bytes());
+                        cell[16..24].copy_from_slice(&offset.to_le_bytes());
+                    }
                 }
             }
+            cur_rela += 24;
         }
     }
     let rela_len = u64_of(meta.len(), "meta offset")? - rela_at;
@@ -961,38 +1139,72 @@ fn write_image_par<'a, R: ExportRunner>(
     let id_at = out.len();
     out.extend_from_slice(&[0u8; 16]);
 
-    // The loads' bytes at their offsets.
+    // Single bulk zero-extend to exact `final_len`, then `mold`-style direct parallel writes +
+    // relocation patching straight into disjoint slices of `out`.
     let final_len = usize_of(total_file_len, "ELF final length")?;
+    let shoff_usize = usize_of(shoff, "e_shoff")?;
     out.reserve_exact(final_len.saturating_sub(out.len()));
-    out.resize(usize_of(laid.text_at, "text_at")?, 0);
-    // Direct single-pass copy into pre-reserved capacity avoids an extra full-size zero-fill pass.
-    out.extend_from_slice(&laid.text);
-    out.resize(usize_of(eh.eh_frame_at, "eh_frame_at")?, 0);
-    out.extend_from_slice(&eh.eh_frame);
-    out.resize(usize_of(eh.except_tab_at, "except_tab_at")?, 0);
-    out.extend_from_slice(&eh.except_tab);
-    out.resize(usize_of(eh.eh_frame_hdr_at, "eh_frame_hdr_at")?, 0);
-    out.extend_from_slice(&eh.eh_frame_hdr);
-    out.resize(usize_of(laid.const_at, "const_at")?, 0);
-    out.extend_from_slice(&laid.konst);
+    resize_zero(out, shoff_usize);
+
+    let text_at_usize = usize_of(laid.text_at, "text_at")?;
+    let text_len_usize = usize_of(laid.text_len_bytes(), "text_len")?;
+    let mut direct_reloc_ns = 0u64;
+    if let Some((members, text_plan)) = text_emit {
+        let t_reloc_emit = runner.now_ns();
+        let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + text_len_usize) else {
+            return Err(ExportError::TooLarge { what: "ELF __text output slice", len: laid.text_at + laid.text_len_bytes() });
+        };
+        text_plan.emit_into_par(members, laid.imports.as_slice(), text_dst, alloc, runner)?;
+        direct_reloc_ns = runner.now_ns().saturating_sub(t_reloc_emit);
+        times.reloc_ns = times.reloc_ns.saturating_add(direct_reloc_ns);
+    } else if !laid.text.is_empty() {
+        let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + laid.text.len()) else {
+            return Err(ExportError::TooLarge { what: "ELF __text output slice", len: laid.text_at + laid.text_len_bytes() });
+        };
+        parallel_copy(runner, &laid.text, text_dst);
+    }
+
+    let eh_frame_at = usize_of(eh.eh_frame_at, "eh_frame_at")?;
+    if !eh.eh_frame.is_empty()
+        && let Some(dst) = out.get_mut(eh_frame_at..eh_frame_at + eh.eh_frame.len())
+    {
+        parallel_copy(runner, &eh.eh_frame, dst);
+    }
+    let except_tab_at = usize_of(eh.except_tab_at, "except_tab_at")?;
+    if !eh.except_tab.is_empty()
+        && let Some(dst) = out.get_mut(except_tab_at..except_tab_at + eh.except_tab.len())
+    {
+        parallel_copy(runner, &eh.except_tab, dst);
+    }
+    let eh_frame_hdr_at = usize_of(eh.eh_frame_hdr_at, "eh_frame_hdr_at")?;
+    if !eh.eh_frame_hdr.is_empty()
+        && let Some(dst) = out.get_mut(eh_frame_hdr_at..eh_frame_hdr_at + eh.eh_frame_hdr.len())
+    {
+        parallel_copy(runner, &eh.eh_frame_hdr, dst);
+    }
     let const_at_usize = usize_of(laid.const_at, "const_at")?;
+    if !laid.konst.is_empty()
+        && let Some(dst) = out.get_mut(const_at_usize..const_at_usize + laid.konst.len())
+    {
+        parallel_copy(runner, &laid.konst, dst);
+    }
     for (k, &(tag, value)) in dyn_entries.iter().enumerate() {
         let at = const_at_usize + 16 * k;
         bytes::set64(out, at, tag);
         bytes::set64(out, at + 8, value);
     }
-    out.resize(usize_of(laid.const_at + const_mem, "const end")?, 0);
     if !laid.data.is_empty() {
-        out.resize(usize_of(laid.data_at, "data_at")?, 0);
-        out.extend_from_slice(&laid.data);
+        let data_at_usize = usize_of(laid.data_at, "data_at")?;
+        if let Some(dst) = out.get_mut(data_at_usize..data_at_usize + laid.data.len()) {
+            parallel_copy(runner, &laid.data, dst);
+        }
     }
     if let Some(m) = native {
         let native_file_usize = usize_of(native_file, "native_file")?;
-        out.resize(native_file_usize, 0);
-        out.extend_from_slice(m.bytes);
-        let native_end = usize_of(native_file + native_code_len + native_data_filesz, "native end")?;
-        if out.len() < native_end {
-            out.resize(native_end, 0);
+        if !m.bytes.is_empty()
+            && let Some(dst) = out.get_mut(native_file_usize..native_file_usize + m.bytes.len())
+        {
+            parallel_copy(runner, m.bytes, dst);
         }
         // RELA convention: every relocated native cell holds 0 in the file (addend is in Elf64_Rela).
         for &(at, _) in m.relative.iter() {
@@ -1007,13 +1219,21 @@ fn write_image_par<'a, R: ExportRunner>(
             }
         }
     }
-    out.resize(usize_of(meta_off, "meta_off")?, 0);
-    out.extend_from_slice(&meta);
-    // `.comment`, `.shstrtab`, and the section headers.
-    out.extend_from_slice(producer.as_bytes());
-    out.push(0);
-    out.extend_from_slice(&shstrtab);
-    out.resize(usize_of(shoff, "e_shoff")?, 0);
+    let meta_off_usize = usize_of(meta_off, "meta_off")?;
+    if !meta.is_empty()
+        && let Some(dst) = out.get_mut(meta_off_usize..meta_off_usize + meta.len())
+    {
+        parallel_copy(runner, &meta, dst);
+    }
+    let comment_off_usize = usize_of(comment_off, "comment_off")?;
+    if let Some(dst) = out.get_mut(comment_off_usize..comment_off_usize + producer.len()) {
+        dst.copy_from_slice(producer.as_bytes());
+    }
+    let shstrtab_off_usize = usize_of(shstrtab_off, "shstrtab_off")?;
+    if let Some(dst) = out.get_mut(shstrtab_off_usize..shstrtab_off_usize + shstrtab.len()) {
+        dst.copy_from_slice(&shstrtab);
+    }
+    // Append section headers at `shoff`.
     shdr(out, 0, 0, 0, 0, 0, 0, 0, 0);
     shdr(out, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, 0, comment_off, comment_len, 1, 1);
     shdr(out, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 1, 0);
@@ -1025,13 +1245,10 @@ fn write_image_par<'a, R: ExportRunner>(
     if written_total != total_file_len {
         return Err(ExportError::Remeasured { what: "the ELF file with .comment section headers", measured: total_file_len, written: written_total });
     }
-    times.write_ns = runner.now_ns().saturating_sub(t_write);
+    times.write_ns = runner.now_ns().saturating_sub(t_write).saturating_sub(direct_reloc_ns);
 
     let t_uuid = runner.now_ns();
-    let mut hasher = Hasher::new(ID_DOMAIN);
-    hasher.update(seed);
-    hasher.update(&out[..]);
-    let digest = hasher.finish().0;
+    let digest = parallel_blake3_seeded(ID_DOMAIN, seed, &out[..], alloc, runner);
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
     if let Some(dst) = out.get_mut(id_at..id_at + 16) {

@@ -12,7 +12,7 @@
 use blaze_own::AVec;
 
 use crate::bytes;
-use crate::par::{ExportRunner, SequentialExportRunner};
+use crate::par::{ExportRunner, SequentialExportRunner, resize_zero};
 
 pub const SUPER_BLOB: u32 = 0xFADE_0CC0;
 pub const CODE_DIRECTORY: u32 = 0xFADE_0C02;
@@ -88,14 +88,14 @@ pub fn sign_par<R: ExportRunner>(file: &mut AVec<'_, u8>, identifier: &str, text
     file.push(0);
 
     let hash_start = file.len();
-    file.resize(start + total, 0);
+    resize_zero(file, start + total);
     if pages > 0 {
         let (before_hashes, sig_tail) = file.split_at_mut(hash_start);
         let payload = &before_hashes[..limit];
         let hash_bytes = pages * HASH;
         if let Some(dst) = sig_tail.get_mut(..hash_bytes) {
             let (hash_slots, _) = dst.as_chunks_mut::<HASH>();
-            runner.for_each_chunk_mut(hash_slots, 64, |first_page, chunk| {
+            runner.for_each_chunk_mut(hash_slots, 32, |first_page, chunk| {
                 for (k, slot) in chunk.iter_mut().enumerate() {
                     let page = first_page + k;
                     let from = page * PAGE;

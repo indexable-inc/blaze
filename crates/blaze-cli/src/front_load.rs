@@ -1056,6 +1056,73 @@ struct OpenedCrate<'r> {
     module_cache: VerifiedModules<'r, SharedAlloc<'static>>,
 }
 
+struct HeadsSnapNode {
+    snap: crate::store::SharedSnapshot,
+    next: core::cell::OnceCell<blaze_own::Box<HeadsSnapNode, blaze_own::Alloc<'static>>>,
+}
+
+/// Append-only snapshot pin list for [`ScopeRecords`] across pipelined `Names` -> `Heads` waves.
+///
+/// Each pushed [`crate::store::SharedSnapshot`] lives in its own heap node behind `OnceCell`, so
+/// every `&StoreSnapshot` reference handed out stays valid for the lifetime of `HeadsSnaps` with
+/// zero `unsafe`, while [`ScopeRecords::advance_snapshot`] advances the active read snapshot after
+/// a `Names` wave without dropping previously opened `core`/`alloc`/`std`/dep slots.
+pub(crate) struct HeadsSnaps {
+    head: core::cell::OnceCell<blaze_own::Box<HeadsSnapNode, blaze_own::Alloc<'static>>>,
+}
+
+impl HeadsSnaps {
+    pub(crate) fn new() -> Self {
+        Self { head: core::cell::OnceCell::new() }
+    }
+
+    /// Returns the most recently pushed snapshot, if any.
+    pub(crate) fn latest(&self) -> Option<&StoreSnapshot> {
+        let mut cur = self.head.get()?;
+        while let Some(next) = cur.next.get() {
+            cur = next;
+        }
+        Some(cur.snap.as_ref())
+    }
+
+    /// Appends `snap` and returns a `&StoreSnapshot` pinned for `&self`.
+    pub(crate) fn push(
+        &self,
+        snap: crate::store::SharedSnapshot,
+        alloc: Alloc<'static>,
+    ) -> &StoreSnapshot {
+        let mut cur = &self.head;
+        while let Some(node) = cur.get() {
+            cur = &node.next;
+        }
+        let node = cur.get_or_init(|| {
+            blaze_own::Box::new_in(HeadsSnapNode { snap, next: core::cell::OnceCell::new() }, alloc)
+        });
+        node.snap.as_ref()
+    }
+
+    /// Returns the latest snapshot, or pushes `make()` when empty.
+    pub(crate) fn latest_or_push(
+        &self,
+        alloc: Alloc<'static>,
+        make: impl FnOnce() -> crate::store::SharedSnapshot,
+    ) -> &StoreSnapshot {
+        if let Some(existing) = self.latest() {
+            return existing;
+        }
+        self.push(make(), alloc)
+    }
+}
+
+impl Drop for HeadsSnaps {
+    fn drop(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut node) = cur {
+            cur = node.next.take();
+        }
+    }
+}
+
 pub(crate) struct ScopeRecords<'r> {
     snapshot: &'r StoreSnapshot,
     heap: &'static blaze_own::Heap,
@@ -1124,6 +1191,13 @@ impl<'r> ScopeRecords<'r> {
     ) -> Self {
         self.expansion_cache = Some(cache);
         self
+    }
+
+    /// Advances the active store snapshot used for future unopened crate slots and pack-outline
+    /// lookups while preserving all previously opened `CrateRecords` slots (whose bytes remain
+    /// pinned by earlier snapshots in [`HeadsSnaps`]).
+    pub(crate) fn advance_snapshot(&mut self, snapshot: &'r StoreSnapshot) {
+        self.snapshot = snapshot;
     }
 
     /// Build or fetch cached `CurrentFile` for file `(world_at, file)` (sized by `nfiles`).
@@ -2130,7 +2204,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("the test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("the test home");
         let alloc = blaze_own::testing::heap().alloc();
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 31 }, alloc).expect("the store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("the command store");
@@ -2510,7 +2584,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 71 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
         store.put(&cx, k2021, &encoded_a).expect("put cached pack FileItems");
@@ -2592,7 +2666,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(72, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-pos")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-pos"))).expect("test home");
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 72 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
         let stale_old_bytes = encode_with_surface(stale_key, stale_surface);
@@ -2615,7 +2689,7 @@ mod tests {
         let io_neg = Io::simulated(SimWorld::new(73, Limits::USUAL));
         let cx_neg = io_neg.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err_neg = io_neg.need_err().expect("stderr");
-        let home_neg = Home::of(&cx_neg, &io_neg.need_fs().expect("files"), Some("/h-neg")).expect("test home");
+        let home_neg = Home::of(&cx_neg, &io_neg.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-neg"))).expect("test home");
         let lent_neg = home_neg.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 73 }, alloc).expect("store");
         let mut store_neg = CommandStore::new(&cx_neg, &lent_neg, false, 0, None, io_neg.need_clock().expect("clock"), &err_neg, alloc).expect("command store");
         let stale_cur_bytes = encode_with_surface(current_key, stale_surface);
@@ -2752,7 +2826,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(79, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 79 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
 
@@ -2778,7 +2852,7 @@ mod tests {
         // must return `Some(Ok(CurrentFile { surface: real_surface, .. }))` directly (never `None`,
         // avoiding a second outline via `CurrentFile::from_text`), while leaving the shared cell
         // empty so a matching caller still populates the cell cleanly.
-        let home_cold = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-cold")).expect("test home cold");
+        let home_cold = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-cold"))).expect("test home cold");
         let lent_cold = home_cold.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 81 }, alloc).expect("store cold");
         let mut store_cold = CommandStore::new(&cx, &lent_cold, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store cold");
         let empty_snap = store_cold.commit_for_body_reads().expect("empty snapshot");
@@ -2800,7 +2874,7 @@ mod tests {
         assert_eq!(cold_match.surface, real_surface);
 
         // Positive control: a fresh store holds a matching `real_surface` record and serves it directly.
-        let home2 = Home::of(&cx, &io.need_fs().expect("files"), Some("/h2")).expect("test home 2");
+        let home2 = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h2"))).expect("test home 2");
         let lent2 = home2.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 80 }, alloc).expect("store 2");
         let mut store2 = CommandStore::new(&cx, &lent2, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store 2");
         store2.put(&cx, cas_key, &make_record(real_surface)).expect("put fresh record");
@@ -2843,7 +2917,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-sf")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-sf"))).expect("test home");
         let lent = home
             .open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 91 }, alloc)
             .expect("store");
@@ -2978,7 +3052,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(92, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-panic")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-panic"))).expect("test home");
         let lent = home
             .open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 92 }, alloc)
             .expect("store");
@@ -3096,5 +3170,80 @@ mod tests {
         assert!(load2.unserved().is_empty());
         assert_eq!(second.text, first.text);
         assert_eq!(second.origins, first.origins);
+    }
+
+    /// Rule 23 causal test: `HeadsSnaps` + `ScopeRecords::advance_snapshot` preserve already-opened
+    /// `core`/`std`/dep `ScopeRecords` slots across pipelined `Names` waves (`reopens == 0`), while
+    /// newly written crates in the subsequent snapshot open seamlessly on demand.
+    #[test]
+    fn heads_snaps_and_advance_snapshot_preserve_opened_crates_across_names_waves() {
+        use crate::store::{CommandStore, Facts, Home};
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let names = solved();
+        let keys: std::vec::Vec<CrateItemKey> = names.crates().iter().map(|c| c.key).collect();
+        let payloads = payloads(&names);
+        assert!(keys.len() >= 2, "fixture must contain at least 2 crates");
+
+        let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root cx");
+        let err = io.need_err().expect("stderr");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
+        let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 37 }, alloc).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
+
+        let make_unopened = |idx: usize, store: &mut CommandStore<'_, '_, _, _>| -> Unopened {
+            let krate = keys[idx];
+            let name = scope_name(krate);
+            let out = ContentId::of("front_load advance_snapshot test out", &krate.0.0);
+            let payload = payloads[idx].as_slice();
+            let head = blaze_drive::record::write_plain_head(name, ContentId([0; 32]), out, &[], payload.len(), alloc);
+            let mut full = blaze_own::Vec::with_capacity_in(head.len() + payload.len(), alloc);
+            full.extend_from_slice(&head);
+            full.extend_from_slice(payload);
+            let key = Key(ContentId::of("front_load advance_snapshot test key", &full));
+            store.put(&cx, key, &full).expect("put CrateScope record");
+            Unopened {
+                input: Input { name, at: key, out },
+                key: krate,
+                world_at: idx,
+                name: if idx == 0 { "crate0" } else { "crate1" },
+                package: "/",
+            }
+        };
+
+        // Wave 1: only crate 0 exists in Snapshot 1.
+        let crate0 = make_unopened(0, &mut store);
+        let snap1 = store.commit_for_body_reads().expect("snap1");
+        let heads_snaps = HeadsSnaps::new();
+        let s1 = heads_snaps.push(snap1, alloc);
+        let mut scope_records = ScopeRecords::new(s1, keys.len(), heap);
+
+        let opened0 = scope_records.open(&crate0).expect("crate 0 opens from snap1");
+        assert_eq!(opened0.key, keys[0]);
+        let counts_after_wave1 = scope_records.counts();
+        assert_eq!(counts_after_wave1.opened, 1, "wave 1 opens crate 0 once");
+        assert_eq!(counts_after_wave1.asks, 1);
+
+        // Wave 2: crate 1 is written by a later `Names` wave into Snapshot 2; advance snapshot
+        // WITHOUT dropping `scope_records`!
+        let crate1 = make_unopened(1, &mut store);
+        let snap2 = store.commit_for_body_reads().expect("snap2");
+        let s2 = heads_snaps.push(snap2, alloc);
+        scope_records.advance_snapshot(s2);
+
+        // Re-asking crate 0 must hit its already-opened slot with ZERO re-opens!
+        let reopened0 = scope_records.open(&crate0).expect("crate 0 stays cached across advance_snapshot");
+        assert_eq!(reopened0.key, keys[0]);
+        let counts_after_reask = scope_records.counts();
+        assert_eq!(counts_after_reask.opened, 1, "re-asking crate 0 after advance_snapshot must have 0 reopens");
+        assert_eq!(counts_after_reask.asks, 2);
+
+        // Asking crate 1 (only present in snap2) must open cleanly from the advanced snapshot!
+        let opened1 = scope_records.open(&crate1).expect("crate 1 opens from advanced snap2");
+        assert_eq!(opened1.key, keys[1]);
+        let counts_after_wave2 = scope_records.counts();
+        assert_eq!(counts_after_wave2.opened, 2, "only crate 1 opens in wave 2 (crate 0 reopens == 0)");
+        assert_eq!(counts_after_wave2.asks, 3);
     }
 }

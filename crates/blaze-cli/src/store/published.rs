@@ -1265,7 +1265,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
-        let home = Home::of(&cx, &fs, Some("/ws-walk")).expect("home");
+        let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/ws-walk"))).expect("home");
         let alloc = blaze_own::testing::heap().alloc();
         let shared = blaze_own::testing::heap().shared();
         let settings = Settings { trusted_writer: true, ..Settings::default() };
@@ -1372,7 +1372,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
-        let home = Home::of(&cx, &fs, Some("/tr-walk")).expect("home");
+        let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/tr-walk"))).expect("home");
         let alloc = blaze_own::testing::heap().alloc();
         let settings = Settings { trusted_writer: true, ..Settings::default() };
         let lent = home.open_store(&settings, Facts { boot: Some(1), nonce: 13 }, alloc).expect("store");
@@ -1474,7 +1474,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(79, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
-        let home = Home::of(&cx, &fs, Some("/tc-walk")).expect("home");
+        let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/tc-walk"))).expect("home");
         let alloc = blaze_own::testing::heap().alloc();
         let settings = Settings { trusted_writer: true, ..Settings::default() };
         let lent = home.open_store(&settings, Facts { boot: Some(1), nonce: 19 }, alloc).expect("store");

@@ -156,11 +156,11 @@ impl Settings {
     }
 }
 
-/// The tier whose emitter makes every entry: [`make_entry`] calls the Reference emitter
-/// (`blaze_emit::emit_record_measured`) and no other, so this is the one tier a [`Builder`]
-/// may name; a run whose builder names another is refused before its first entry is made
-/// ([`Builder::emits`]).
-pub const EMITTING: TierName = TierName::Reference;
+/// The default cold-JIT tier whose emitter makes entries (`make_entry_with_vtables` ->
+/// `EmitProfile::Fast` / `FastTier`). [`Builder::emits`] accepts both [`TierName::Fast`] and
+/// [`TierName::Reference`] (the baseline oracle tier) and refuses optimizing tiers whose records
+/// must never be stored under baseline code keys.
+pub const EMITTING: TierName = TierName::Fast;
 
 /// What every record of one run is built for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,9 +194,14 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
-    /// The builder, refused when its tier is not the one whose emitter makes entries.
+    /// The builder, refused when its tier is not one of the baseline/fast emitting tiers
+    /// (`TierName::Fast` or `TierName::Reference`).
     pub fn emits(self) -> Result<Builder, NotEmitting> {
-        if self.tier == EMITTING { Ok(self) } else { Err(NotEmitting { named: self.tier }) }
+        if matches!(self.tier, TierName::Fast | TierName::Reference) {
+            Ok(self)
+        } else {
+            Err(NotEmitting { named: self.tier })
+        }
     }
 }
 
@@ -729,27 +734,29 @@ pub fn emit_code_record_for_machine<'a, 'd>(
     Ok((code, extra_declared))
 }
 
-/// Emits a sealed canonical `CodeRecord` for `func` with explicit Zero-ABI, bottom-up IPRA, and
-/// 2-tier hot/cold options ([`blaze_emit::OptRecordAbiOpts`]), returning the encoded `CodeRecord`
-/// bytes, any `SoftFloat` routines called by legalization, and the emitted function's exact
-/// [`blaze_tier::CallClobbers`] summary for downstream callers.
+/// Emits a sealed canonical `CodeRecord` for `func` with explicit [`blaze_emit::EmitProfile`],
+/// Zero-ABI, and bottom-up IPRA options ([`blaze_emit::OptRecordAbiOpts`]), returning the encoded
+/// `CodeRecord` bytes, any `SoftFloat` routines called by legalization, and the emitted function's
+/// exact [`blaze_tier::CallClobbers`] summary for downstream callers.
 ///
 /// Unlike [`make_entry_with_vtables`], this produces raw `CodeRecord` bytes (not an `ENTRY`
 /// wrapper for `CodeStore`) so host-specific LTO records stay ephemeral in the export buffer and
 /// never pollute portable cached store entries (Rule 25).
-pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
+pub fn emit_code_record_for_machine_with_profile_and_abi<'a, 'd>(
     func: Verified<'_>,
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
     traps: &[TrapSource],
+    profile: blaze_emit::EmitProfile,
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, blaze_tier::CallClobbers), CodeRecordError> {
     let (mut record, _insts, called, clobbers) =
-        blaze_emit::emit_opt_record_for_machine_with_abi(
+        blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
             func,
             names,
             routines.places(),
+            profile,
             abi_opts,
             traps,
             alloc,
@@ -770,6 +777,28 @@ pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
     let mut code: AVec<'a, u8> = Vec::new_in(alloc);
     encode(&sealed, &mut code);
     Ok((code, extra_declared, clobbers))
+}
+
+/// Emits a sealed canonical `CodeRecord` for `func` with explicit Zero-ABI, bottom-up IPRA, and
+/// 2-tier hot/cold options ([`blaze_emit::OptRecordAbiOpts`]), delegating to
+/// [`emit_code_record_for_machine_with_profile_and_abi`] with `abi_opts.emit_profile()`.
+pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
+    func: Verified<'_>,
+    names: &InstanceNames<'_>,
+    routines: crate::front2::builtins_shim::Routines<'d>,
+    traps: &[TrapSource],
+    abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, blaze_tier::CallClobbers), CodeRecordError> {
+    emit_code_record_for_machine_with_profile_and_abi(
+        func,
+        names,
+        routines,
+        traps,
+        abi_opts.emit_profile(),
+        abi_opts,
+        alloc,
+    )
 }
 
 /// The declared statics block onto `out`: their count (4), then each item key (16), ascending

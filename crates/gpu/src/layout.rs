@@ -1,9 +1,12 @@
-//! CuTe-style 2D tile layouts, address-space markers, XOR shared-memory swizzling, static
-//! bank-conflict verification ([`check_bank_conflicts`] → [`ConflictFreeProof`]), typed
-//! [`TileView`]s, and linear async DMA tokens ([`AsyncCopyToken`] → `.wait()` → `TileView<Shared>`).
+//! CuTe-style 2D and hierarchical N-D tile layouts ([`Layout`], [`CuteLayout`], [`TvLayout`]),
+//! address-space markers, XOR shared-memory swizzling, static bank-conflict verification
+//! ([`check_bank_conflicts`], [`CuteLayout::check_bank_conflicts`] → [`ConflictFreeProof`]),
+//! TileLang 3-stage layout inference ([`infer_tile_layouts`]), typed [`TileView`]s, and linear
+//! async DMA tokens ([`AsyncCopyToken`] → `.wait()` → `TileView<Shared>`).
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
+use crate::schedule::{TargetModel, Vendor};
 use core::marker::PhantomData;
 
 /// Classification of a GPU/accelerator memory address space.
@@ -203,6 +206,16 @@ impl Layout {
             col_stride: self.row_stride,
             swizzle: self.swizzle,
         }
+    }
+
+    /// Lifts this 2D [`Layout`] into the hierarchical [`CuteLayout`] algebra, preserving both
+    /// `(rows:row_stride, cols:col_stride)` modes and the attached [`Swizzle`].
+    #[inline]
+    pub const fn to_cute(self) -> CuteLayout {
+        let mut modes = [Mode::UNIT; MAX_MODES];
+        modes[0] = Mode { shape: self.rows, stride: self.row_stride };
+        modes[1] = Mode { shape: self.cols, stride: self.col_stride };
+        CuteLayout { modes, rank: 2, swizzle: self.swizzle, group_split: 1 }
     }
 }
 
@@ -589,4 +602,1886 @@ pub fn start_async_copy<'a, T: Copy>(
         }
     }
     Some(AsyncCopyToken { dst: &dst[..span], layout, stage })
+}
+
+// ===========================================================================
+// Hierarchical CuTe Layout Algebra (`Shape : Stride`)
+// ===========================================================================
+
+/// Fixed maximum number of modes in a `#![no_std]` zero-allocation [`CuteLayout`].
+pub const MAX_MODES: usize = 8;
+
+/// One `(shape : stride)` mode in a hierarchical [`CuteLayout`].
+///
+/// A `stride` of `0` denotes a broadcast mode (all coordinates along this mode map to offset `0`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mode {
+    pub shape: u32,
+    pub stride: u32,
+}
+
+impl Mode {
+    /// Canonical unit mode `1 : 0` (single coordinate `0` mapped to offset `0`).
+    pub const UNIT: Self = Self { shape: 1, stride: 0 };
+
+    /// Constructs a mode `shape : stride`.
+    #[inline]
+    pub const fn new(shape: u32, stride: u32) -> Self {
+        Self { shape, stride }
+    }
+}
+
+/// Typed error returned by hierarchical CuTe layout algebra operations.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayoutAlgebraError {
+    /// Operation would exceed [`MAX_MODES`] fixed-capacity modes.
+    TooManyModes,
+    /// A mode shape or target extent was zero.
+    ZeroShape,
+    /// Composition or complement straddles an indivisible mode boundary or non-identity inner
+    /// swizzle.
+    NonDivisibleComposition,
+    /// Operation requires an injective (non-overlapping, non-broadcast) layout.
+    NonInjective,
+    /// Intermediate shape, stride, or offset arithmetic overflowed `u32` / `usize`.
+    Overflow,
+    /// Layout rank, tiling divisor, or target hardware capability is incompatible with the
+    /// requested operation.
+    IncompatibleTarget,
+}
+
+/// Fixed-capacity hierarchical CuTe layout `(s_0, ..., s_{r-1}) : (d_0, ..., d_{r-1})` with
+/// optional outer XOR [`Swizzle`] and optional 2-group hierarchical boundary `group_split`.
+///
+/// Coordinates follow CuTe co-lexicographical ordering: mode `0` varies fastest in 1D index space
+/// (`c_0 = idx % s_0`, `c_1 = (idx / s_0) % s_1`, ...), and `eval_1d(idx)` computes
+/// `swizzle.apply(sum_i c_i * d_i)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CuteLayout {
+    pub modes: [Mode; MAX_MODES],
+    pub rank: u8,
+    pub swizzle: Swizzle,
+    /// Optional hierarchical group split separating modes `[0..group_split)` from
+    /// `[group_split..rank)`. `0` denotes an ungrouped flat mode tuple.
+    pub group_split: u8,
+}
+
+impl Default for CuteLayout {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            modes: [Mode::UNIT; MAX_MODES],
+            rank: 1,
+            swizzle: Swizzle::NONE,
+            group_split: 0,
+        }
+    }
+}
+
+#[inline]
+fn push_mode(buf: &mut [Mode; MAX_MODES], len: &mut usize, mode: Mode) -> Result<(), LayoutAlgebraError> {
+    if *len >= MAX_MODES {
+        return Err(LayoutAlgebraError::TooManyModes);
+    }
+    buf[*len] = mode;
+    *len += 1;
+    Ok(())
+}
+
+/// Coalesces a raw mode slice in place (dropping size-1 modes and fusing contiguous `s_i * d_i ==
+/// d_{i+1}` modes), returning `(modes, rank)`.
+fn coalesce_slice(modes: &[Mode]) -> ([Mode; MAX_MODES], u8) {
+    let mut out = [Mode::UNIT; MAX_MODES];
+    let mut len = 0usize;
+
+    for &m in modes {
+        if m.shape == 0 {
+            out[0] = m;
+            return (out, 1);
+        }
+        if m.shape == 1 {
+            continue;
+        }
+        if len > 0 {
+            let prev = out[len - 1];
+            if prev.shape.checked_mul(prev.stride) == Some(m.stride)
+                && let Some(merged_shape) = prev.shape.checked_mul(m.shape)
+            {
+                out[len - 1] = Mode { shape: merged_shape, stride: prev.stride };
+                continue;
+            }
+        }
+        if len < MAX_MODES {
+            out[len] = m;
+            len += 1;
+        }
+    }
+
+    if len == 0 {
+        out[0] = Mode::UNIT;
+        return (out, 1);
+    }
+    (out, len as u8)
+}
+
+/// Evaluates the worst shared-memory bank conflict for a single warp transaction across `count`
+/// linear byte offsets (same-word broadcasts do not conflict).
+fn check_bank_transaction_offsets(offsets: &[usize], elem_bytes: usize, cfg: BankConfig) -> (u32, u32) {
+    let banks = cfg.banks as usize;
+    let word_bytes = cfg.word_bytes as usize;
+    let count = offsets.len();
+
+    if cfg.banks <= 64 && count <= 64 {
+        let mut seen_banks: u64 = 0;
+        let mut bank_first_word = [0usize; 64];
+        let mut bank_count = [0u32; 64];
+        let mut words = [0usize; 64];
+        let mut banks_hit = [0u32; 64];
+        let mut worst_way = 1u32;
+        let mut worst_bank = 0u32;
+
+        for (idx, &elem_off) in offsets.iter().enumerate() {
+            let word = elem_off.saturating_mul(elem_bytes) / word_bytes;
+            let bank = (word % banks) as u32;
+            words[idx] = word;
+            banks_hit[idx] = bank;
+
+            let bit = 1u64 << bank;
+            let b = bank as usize;
+            if (seen_banks & bit) == 0 {
+                seen_banks |= bit;
+                bank_first_word[b] = word;
+                bank_count[b] = 1;
+            } else if bank_first_word[b] != word {
+                let mut duplicate = false;
+                for prev in 0..idx {
+                    if banks_hit[prev] == bank && words[prev] == word {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if !duplicate {
+                    bank_count[b] += 1;
+                    if bank_count[b] > worst_way {
+                        worst_way = bank_count[b];
+                        worst_bank = bank;
+                    }
+                }
+            }
+        }
+        return (worst_way, worst_bank);
+    }
+
+    let mut worst_way = 1u32;
+    let mut worst_bank = 0u32;
+    for i in 0..count {
+        let word_i = offsets[i].saturating_mul(elem_bytes) / word_bytes;
+        let bank_i = (word_i % banks) as u32;
+
+        let mut seen_earlier = false;
+        for &off_k in &offsets[..i] {
+            let bank_k = ((off_k.saturating_mul(elem_bytes) / word_bytes) % banks) as u32;
+            if bank_k == bank_i {
+                seen_earlier = true;
+                break;
+            }
+        }
+        if seen_earlier {
+            continue;
+        }
+
+        let mut way = 1u32;
+        for j in (i + 1)..count {
+            let word_j = offsets[j].saturating_mul(elem_bytes) / word_bytes;
+            let bank_j = (word_j % banks) as u32;
+            if bank_j == bank_i {
+                let mut dup = false;
+                for &off_m in &offsets[i..j] {
+                    if off_m.saturating_mul(elem_bytes) / word_bytes == word_j {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    way += 1;
+                }
+            }
+        }
+        if way > worst_way {
+            worst_way = way;
+            worst_bank = bank_i;
+        }
+    }
+    (worst_way, worst_bank)
+}
+
+impl CuteLayout {
+    /// Constructs a validated [`CuteLayout`] from `modes` (0..=[`MAX_MODES`]).
+    ///
+    /// Rejects zero-shaped modes, `modes.len() > MAX_MODES`, and `u32` size/cosize overflow.
+    pub fn new(modes: &[Mode]) -> Result<Self, LayoutAlgebraError> {
+        if modes.len() > MAX_MODES {
+            return Err(LayoutAlgebraError::TooManyModes);
+        }
+        let mut arr = [Mode::UNIT; MAX_MODES];
+        let mut total_size = 1u32;
+        let mut max_off = 0u32;
+        for (i, &m) in modes.iter().enumerate() {
+            if m.shape == 0 {
+                return Err(LayoutAlgebraError::ZeroShape);
+            }
+            total_size = total_size.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
+            let span = (m.shape - 1).checked_mul(m.stride).ok_or(LayoutAlgebraError::Overflow)?;
+            max_off = max_off.checked_add(span).ok_or(LayoutAlgebraError::Overflow)?;
+            arr[i] = m;
+        }
+        let _ = total_size;
+        let _ = max_off.checked_add(1).ok_or(LayoutAlgebraError::Overflow)?;
+        Ok(Self {
+            modes: arr,
+            rank: modes.len() as u8,
+            swizzle: Swizzle::NONE,
+            group_split: 0,
+        })
+    }
+
+    /// Returns a copy of this layout with `swizzle` attached.
+    #[inline]
+    pub const fn with_swizzle(mut self, swizzle: Swizzle) -> Self {
+        self.swizzle = swizzle;
+        self
+    }
+
+    /// Returns a copy of this layout with hierarchical 2-group boundary `group_split`.
+    #[inline]
+    pub const fn with_group_split(mut self, group_split: u8) -> Result<Self, LayoutAlgebraError> {
+        if group_split > self.rank {
+            return Err(LayoutAlgebraError::IncompatibleTarget);
+        }
+        self.group_split = group_split;
+        Ok(self)
+    }
+
+    /// Active modes slice `self.modes[..self.rank as usize]`.
+    #[inline]
+    pub fn active_modes(&self) -> &[Mode] {
+        let len = (self.rank as usize).min(MAX_MODES);
+        &self.modes[..len]
+    }
+
+    /// Total number of logical coordinates in the domain (`prod_i shape_i`; `1` for rank 0, `0`
+    /// if any mode has shape `0`).
+    #[inline]
+    pub const fn size(&self) -> u32 {
+        let len = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
+        let mut prod = 1u32;
+        let mut i = 0usize;
+        while i < len {
+            let s = self.modes[i].shape;
+            if s == 0 {
+                return 0;
+            }
+            prod = prod.saturating_mul(s);
+            i += 1;
+        }
+        prod
+    }
+
+    /// Codomain extent (`1 + sum_i (shape_i - 1) * stride_i`, or `0` if empty).
+    #[inline]
+    pub const fn cosize(&self) -> u32 {
+        let len = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
+        let mut max_off = 0u32;
+        let mut i = 0usize;
+        while i < len {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return 0;
+            }
+            max_off = max_off.saturating_add((m.shape - 1).saturating_mul(m.stride));
+            i += 1;
+        }
+        max_off.saturating_add(1)
+    }
+
+    /// Minimum backing buffer length in elements covering all coordinates including swizzling.
+    #[inline]
+    pub const fn span_elems(&self) -> usize {
+        let base_span = self.cosize() as usize;
+        if base_span == 0 || self.swizzle.is_none() {
+            return base_span;
+        }
+        let width = (self.swizzle.base as u32).saturating_add(self.swizzle.bits as u32);
+        if width < usize::BITS {
+            let block = 1usize << width;
+            base_span.div_ceil(block).saturating_mul(block)
+        } else {
+            base_span
+        }
+    }
+
+    /// Bridges back to a flat 2D [`Layout`] when this layout has rank 2, or when `group_split`
+    /// partitions the modes into two groups that each coalesce to a single 1D mode.
+    pub fn as_2d(&self) -> Option<Layout> {
+        let rank = (self.rank as usize).min(MAX_MODES);
+        if rank == 2 {
+            return Some(Layout {
+                rows: self.modes[0].shape,
+                cols: self.modes[1].shape,
+                row_stride: self.modes[0].stride,
+                col_stride: self.modes[1].stride,
+                swizzle: self.swizzle,
+            });
+        }
+        let split = self.group_split as usize;
+        if split > 0 && split < rank {
+            let (left, left_rank) = coalesce_slice(&self.modes[..split]);
+            let (right, right_rank) = coalesce_slice(&self.modes[split..rank]);
+            if left_rank == 1 && right_rank == 1 {
+                return Some(Layout {
+                    rows: left[0].shape,
+                    cols: right[0].shape,
+                    row_stride: left[0].stride,
+                    col_stride: right[0].stride,
+                    swizzle: self.swizzle,
+                });
+            }
+        }
+        None
+    }
+
+    /// Decomposes 1D co-lexicographical coordinate `idx` (`0 <= idx < self.size()`) into
+    /// per-mode coordinates written to `out[..rank]`, returning `Some(rank)`.
+    pub fn idx2crd(&self, idx: u32, out: &mut [u32]) -> Option<usize> {
+        let rank = (self.rank as usize).min(MAX_MODES);
+        if out.len() < rank || idx >= self.size() {
+            return None;
+        }
+        let mut rem = idx;
+        for (dst, &m) in out[..rank].iter_mut().zip(self.modes[..rank].iter()) {
+            *dst = rem % m.shape;
+            rem /= m.shape;
+        }
+        Some(rank)
+    }
+
+    /// Evaluates the unswizzled affine offset for 1D co-lexicographical index `idx`.
+    fn eval_1d_linear(&self, idx: u32) -> Option<usize> {
+        let rank = (self.rank as usize).min(MAX_MODES);
+        if idx >= self.size() {
+            return None;
+        }
+        let mut rem = idx;
+        let mut acc = 0usize;
+        for &m in &self.modes[..rank] {
+            let c = rem % m.shape;
+            rem /= m.shape;
+            let term = (c as usize).checked_mul(m.stride as usize)?;
+            acc = acc.checked_add(term)?;
+        }
+        Some(acc)
+    }
+
+    /// Evaluates the swizzled linear element offset for 1D co-lexicographical index `idx`.
+    #[inline]
+    pub fn eval_1d(&self, idx: u32) -> Option<usize> {
+        let linear = self.eval_1d_linear(idx)?;
+        Some(self.swizzle.apply(linear))
+    }
+
+    /// Evaluates the swizzled linear element offset for N-D coordinates `coords` (`coords.len() ==
+    /// self.rank`).
+    pub fn eval_nd(&self, coords: &[u32]) -> Option<usize> {
+        let rank = (self.rank as usize).min(MAX_MODES);
+        if coords.len() != rank {
+            return None;
+        }
+        let mut acc = 0usize;
+        for (&c, &m) in coords.iter().zip(self.modes[..rank].iter()) {
+            if c >= m.shape {
+                return None;
+            }
+            let term = (c as usize).checked_mul(m.stride as usize)?;
+            acc = acc.checked_add(term)?;
+        }
+        Some(self.swizzle.apply(acc))
+    }
+
+    /// CuTe `coalesce`: drops unit modes (`shape == 1`) and fuses adjacent contiguous modes
+    /// (`s_i * d_i == d_{i+1}`) while preserving `eval_1d(i)` identically for all `i in 0..size()`.
+    pub fn coalesce(&self) -> CuteLayout {
+        let (modes, rank) = coalesce_slice(self.active_modes());
+        CuteLayout { modes, rank, swizzle: self.swizzle, group_split: 0 }
+    }
+
+    /// CuTe functional composition `A ∘ B` satisfying `(A ∘ B)(c) == A(B(c))` for every `c` in
+    /// `B`'s domain whose image lies in `A`.
+    ///
+    /// Performs exact mode splitting across `A`'s mode boundaries and cleanly refuses straddling,
+    /// non-divisible, carry-violating, or inner-swizzled compositions with
+    /// [`LayoutAlgebraError::NonDivisibleComposition`].
+    pub fn compose(&self, rhs: &CuteLayout) -> Result<CuteLayout, LayoutAlgebraError> {
+        if !rhs.swizzle.is_none() {
+            return Err(LayoutAlgebraError::NonDivisibleComposition);
+        }
+        if self.size() == 0 || rhs.size() == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+
+        let a = self.coalesce();
+        let a_modes = a.active_modes();
+        let m = a_modes.len();
+        let last = m - 1;
+        let b_modes = rhs.active_modes();
+
+        if b_modes.is_empty() {
+            return Ok(CuteLayout {
+                modes: [Mode::UNIT; MAX_MODES],
+                rank: 0,
+                swizzle: self.swizzle,
+                group_split: 0,
+            });
+        }
+
+        let mut out = [Mode::UNIT; MAX_MODES];
+        let mut out_len = 0usize;
+
+        // 1. Exact single-mode composition for every mode `B_j = (sb : db)` of `rhs`.
+        for &bm in b_modes {
+            if bm.shape == 0 {
+                return Err(LayoutAlgebraError::ZeroShape);
+            }
+            if bm.shape == 1 {
+                push_mode(&mut out, &mut out_len, Mode::UNIT)?;
+                continue;
+            }
+            if bm.stride == 0 {
+                push_mode(&mut out, &mut out_len, Mode { shape: bm.shape, stride: 0 })?;
+                continue;
+            }
+
+            let mut rem_s = bm.shape;
+            let mut rem_d = bm.stride;
+
+            for &am in &a_modes[..last] {
+                if rem_s == 1 {
+                    break;
+                }
+                let sa = am.shape;
+                let da = am.stride;
+                if rem_d >= sa {
+                    if !rem_d.is_multiple_of(sa) {
+                        return Err(LayoutAlgebraError::NonDivisibleComposition);
+                    }
+                    rem_d /= sa;
+                } else {
+                    let max_step = u64::from(rem_s - 1) * u64::from(rem_d);
+                    let out_stride = da.checked_mul(rem_d).ok_or(LayoutAlgebraError::Overflow)?;
+                    if max_step < u64::from(sa) {
+                        push_mode(&mut out, &mut out_len, Mode { shape: rem_s, stride: out_stride })?;
+                        rem_s = 1;
+                        break;
+                    }
+                    if !sa.is_multiple_of(rem_d) {
+                        return Err(LayoutAlgebraError::NonDivisibleComposition);
+                    }
+                    let avail = sa / rem_d;
+                    if !rem_s.is_multiple_of(avail) {
+                        return Err(LayoutAlgebraError::NonDivisibleComposition);
+                    }
+                    push_mode(&mut out, &mut out_len, Mode { shape: avail, stride: out_stride })?;
+                    rem_s /= avail;
+                    rem_d = 1;
+                }
+            }
+
+            if rem_s > 1 {
+                let da_last = a_modes[last].stride;
+                let out_stride = da_last.checked_mul(rem_d).ok_or(LayoutAlgebraError::Overflow)?;
+                push_mode(&mut out, &mut out_len, Mode { shape: rem_s, stride: out_stride })?;
+            }
+        }
+
+        // 2. Multi-mode carry-freedom check across every internal mode boundary `P_i = prod_{k<i} sa_k`
+        //    of coalesced `A`, guaranteeing `A(sum_j c_j * db_j) == sum_j (A ∘ B_j)(c_j)`.
+        if b_modes.len() > 1 && m > 1 {
+            let mut boundary = 1u64;
+            for &am in &a_modes[..last] {
+                boundary = boundary.checked_mul(u64::from(am.shape)).ok_or(LayoutAlgebraError::Overflow)?;
+                let mut lower_sum = 0u64;
+                for &bm in b_modes {
+                    if bm.shape <= 1 || bm.stride == 0 {
+                        continue;
+                    }
+                    let db = u64::from(bm.stride);
+                    if db.is_multiple_of(boundary) {
+                        continue;
+                    }
+                    let span = u64::from(bm.shape - 1).checked_mul(db).ok_or(LayoutAlgebraError::Overflow)?;
+                    let l_max = if span < boundary {
+                        span
+                    } else {
+                        if !boundary.is_multiple_of(db) {
+                            return Err(LayoutAlgebraError::NonDivisibleComposition);
+                        }
+                        boundary - db
+                    };
+                    lower_sum = lower_sum.checked_add(l_max).ok_or(LayoutAlgebraError::Overflow)?;
+                    if lower_sum >= boundary {
+                        return Err(LayoutAlgebraError::NonDivisibleComposition);
+                    }
+                }
+            }
+        }
+
+        // Validate resulting total size and cosize fit in `u32`.
+        let mut res = CuteLayout::new(&out[..out_len])?;
+        res.swizzle = self.swizzle;
+        Ok(res)
+    }
+
+    /// CuTe `complement(self, cotarget)`: sorts non-broadcast modes by ascending stride and fills
+    /// every stride gap plus the outer tail up to `cotarget` so `(self, complement)` covers
+    /// `[0..cotarget)` cleanly.
+    pub fn complement(&self, cotarget: u32) -> Result<CuteLayout, LayoutAlgebraError> {
+        if cotarget == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+        if !self.swizzle.is_none() {
+            return Err(LayoutAlgebraError::NonDivisibleComposition);
+        }
+
+        let mut active = [Mode::UNIT; MAX_MODES];
+        let mut active_len = 0usize;
+        for &m in self.active_modes() {
+            if m.shape == 0 {
+                return Err(LayoutAlgebraError::ZeroShape);
+            }
+            if m.shape > 1 && m.stride > 0 {
+                active[active_len] = m;
+                active_len += 1;
+            }
+        }
+
+        // Insertion sort by ascending stride (small fixed buffer <= MAX_MODES).
+        for i in 1..active_len {
+            let key = active[i];
+            let mut j = i;
+            while j > 0 && active[j - 1].stride > key.stride {
+                active[j] = active[j - 1];
+                j -= 1;
+            }
+            active[j] = key;
+        }
+
+        let mut out = [Mode::UNIT; MAX_MODES];
+        let mut out_len = 0usize;
+        let mut curr_stride = 1u64;
+
+        for &m in &active[..active_len] {
+            let d = u64::from(m.stride);
+            if d < curr_stride {
+                return Err(LayoutAlgebraError::NonInjective);
+            }
+            if !d.is_multiple_of(curr_stride) {
+                return Err(LayoutAlgebraError::NonDivisibleComposition);
+            }
+            let gap = d / curr_stride;
+            if gap > 1 {
+                let gap_u32 = u32::try_from(gap).map_err(|_| LayoutAlgebraError::Overflow)?;
+                let stride_u32 = u32::try_from(curr_stride).map_err(|_| LayoutAlgebraError::Overflow)?;
+                push_mode(&mut out, &mut out_len, Mode { shape: gap_u32, stride: stride_u32 })?;
+            }
+            curr_stride = d.checked_mul(u64::from(m.shape)).ok_or(LayoutAlgebraError::Overflow)?;
+        }
+
+        let target = u64::from(cotarget);
+        if curr_stride < target {
+            let tail = target.div_ceil(curr_stride);
+            let tail_u32 = u32::try_from(tail).map_err(|_| LayoutAlgebraError::Overflow)?;
+            let stride_u32 = u32::try_from(curr_stride).map_err(|_| LayoutAlgebraError::Overflow)?;
+            push_mode(&mut out, &mut out_len, Mode { shape: tail_u32, stride: stride_u32 })?;
+        }
+
+        if out_len == 0 {
+            return Ok(CuteLayout::default());
+        }
+
+        let raw = CuteLayout::new(&out[..out_len])?;
+        Ok(raw.coalesce())
+    }
+
+    /// CuTe `logical_divide(A, B) = (A ∘ B, A ∘ complement(B, size(A)))`, partitioning `self`
+    /// into `(intra_tile_layout, inter_tile_layout)`.
+    pub fn logical_divide(&self, tiler: &CuteLayout) -> Result<(CuteLayout, CuteLayout), LayoutAlgebraError> {
+        let total = self.size();
+        if total == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+        let comp = tiler.complement(total)?;
+        let tile = self.compose(tiler)?;
+        let rest = self.compose(&comp)?;
+        Ok((tile, rest))
+    }
+
+    /// CuTe `right_inverse(A)`: produces the largest layout `R` such that `A(R(k)) == k` for every
+    /// `k in 0..R.size()`.
+    pub fn right_inverse(&self) -> Result<CuteLayout, LayoutAlgebraError> {
+        if !self.swizzle.is_none() {
+            return Err(LayoutAlgebraError::NonDivisibleComposition);
+        }
+        if self.size() == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+
+        // Collect `(shape, stride, pre_stride)` where `pre_stride = prod_{j < i} s_j`.
+        let mut items = [(0u32, 0u32, 0u32); MAX_MODES];
+        let mut count = 0usize;
+        let mut pre = 1u32;
+        for &m in self.active_modes() {
+            if m.shape == 0 {
+                return Err(LayoutAlgebraError::ZeroShape);
+            }
+            if m.shape > 1 && m.stride > 0 {
+                items[count] = (m.shape, m.stride, pre);
+                count += 1;
+            }
+            pre = pre.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
+        }
+
+        // Insertion sort by ascending stride.
+        for i in 1..count {
+            let key = items[i];
+            let mut j = i;
+            while j > 0 && items[j - 1].1 > key.1 {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = key;
+        }
+
+        let mut out = [Mode::UNIT; MAX_MODES];
+        let mut out_len = 0usize;
+        let mut curr_offset = 1u64;
+
+        let mut idx = 0usize;
+        while idx < count {
+            let (s, d, r) = items[idx];
+            let d64 = u64::from(d);
+            if d64 < curr_offset {
+                idx += 1;
+                continue;
+            }
+            if d64 > curr_offset {
+                break;
+            }
+            push_mode(&mut out, &mut out_len, Mode { shape: s, stride: r })?;
+            curr_offset = curr_offset.checked_mul(u64::from(s)).ok_or(LayoutAlgebraError::Overflow)?;
+            idx += 1;
+        }
+
+        if out_len == 0 {
+            return Ok(CuteLayout::default());
+        }
+        let raw = CuteLayout::new(&out[..out_len])?;
+        Ok(raw.coalesce())
+    }
+
+    /// CuTe `left_inverse(A)`: produces layout `L` such that `L(A(i)) == i` for every
+    /// `i in 0..A.size()`.
+    ///
+    /// Returns [`LayoutAlgebraError::NonInjective`] if `self` has broadcast or overlapping modes.
+    pub fn left_inverse(&self) -> Result<CuteLayout, LayoutAlgebraError> {
+        if !self.swizzle.is_none() {
+            return Err(LayoutAlgebraError::NonDivisibleComposition);
+        }
+        if self.size() == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+
+        let mut items = [(0u32, 0u32, 0u32); MAX_MODES];
+        let mut count = 0usize;
+        let mut pre = 1u32;
+        for &m in self.active_modes() {
+            if m.shape == 0 {
+                return Err(LayoutAlgebraError::ZeroShape);
+            }
+            if m.shape > 1 {
+                if m.stride == 0 {
+                    return Err(LayoutAlgebraError::NonInjective);
+                }
+                items[count] = (m.shape, m.stride, pre);
+                count += 1;
+            }
+            pre = pre.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
+        }
+
+        if count == 0 {
+            return Ok(CuteLayout::default());
+        }
+
+        // Insertion sort by ascending stride.
+        for i in 1..count {
+            let key = items[i];
+            let mut j = i;
+            while j > 0 && items[j - 1].1 > key.1 {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = key;
+        }
+
+        let mut out = [Mode::UNIT; MAX_MODES];
+        let mut out_len = 0usize;
+        let mut curr_offset = 1u64;
+
+        for &(s, d, r) in &items[..count] {
+            let d64 = u64::from(d);
+            if d64 < curr_offset {
+                return Err(LayoutAlgebraError::NonInjective);
+            }
+            if !d64.is_multiple_of(curr_offset) {
+                return Err(LayoutAlgebraError::NonDivisibleComposition);
+            }
+            let gap = d64 / curr_offset;
+            if gap > 1 {
+                let gap_u32 = u32::try_from(gap).map_err(|_| LayoutAlgebraError::Overflow)?;
+                push_mode(&mut out, &mut out_len, Mode { shape: gap_u32, stride: 0 })?;
+            }
+            push_mode(&mut out, &mut out_len, Mode { shape: s, stride: r })?;
+            curr_offset = d64.checked_mul(u64::from(s)).ok_or(LayoutAlgebraError::Overflow)?;
+        }
+
+        let raw = CuteLayout::new(&out[..out_len])?;
+        Ok(raw.coalesce())
+    }
+
+    /// Logical 2D transpose: swaps the two modes of a rank-2 layout, or swaps the two mode groups
+    /// `[0..group_split)` and `[group_split..rank)` of a 2-group hierarchical layout (such as an
+    /// SME2 ZA tile).
+    pub fn transpose_2d(&self) -> Result<CuteLayout, LayoutAlgebraError> {
+        let rank = (self.rank as usize).min(MAX_MODES);
+        if rank == 2 {
+            let mut modes = self.modes;
+            modes.swap(0, 1);
+            return Ok(CuteLayout {
+                modes,
+                rank: 2,
+                swizzle: self.swizzle,
+                group_split: self.group_split,
+            });
+        }
+        let split = self.group_split as usize;
+        if split > 0 && split < rank {
+            let mut modes = [Mode::UNIT; MAX_MODES];
+            let right_len = rank - split;
+            modes[..right_len].copy_from_slice(&self.modes[split..rank]);
+            modes[right_len..rank].copy_from_slice(&self.modes[..split]);
+            return Ok(CuteLayout {
+                modes,
+                rank: self.rank,
+                swizzle: self.swizzle,
+                group_split: right_len as u8,
+            });
+        }
+        Err(LayoutAlgebraError::IncompatibleTarget)
+    }
+
+    /// CPU SIMD AoSoA (Array of Structures of Arrays) blocked layout for `count` entities,
+    /// `fields` fields per entity, and `simd_width` vector lanes (e.g. 4 for NEON f32, 8 for
+    /// AVX2, 16 for AVX-512 / SVE).
+    ///
+    /// Mode order: `(simd_width : 1, fields : simd_width, blocks : fields * simd_width)` where
+    /// `blocks = count.div_ceil(simd_width)`. Consecutive lanes of the same field are stride-1
+    /// contiguous for single-instruction vector loads/stores.
+    pub fn aosoa(count: u32, fields: u32, simd_width: u32) -> Result<Self, LayoutAlgebraError> {
+        if count == 0 || fields == 0 || simd_width == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+        let blocks = count.div_ceil(simd_width);
+        let block_stride = fields.checked_mul(simd_width).ok_or(LayoutAlgebraError::Overflow)?;
+        let mut layout = Self::new(&[
+            Mode { shape: simd_width, stride: 1 },
+            Mode { shape: fields, stride: simd_width },
+            Mode { shape: blocks, stride: block_stride },
+        ])?;
+        layout.group_split = 2;
+        Ok(layout)
+    }
+
+    /// Arm SME2 ZA hierarchical tile layout partitioning a `tile_m × tile_n` matrix into
+    /// `(tile_m / sub_m) × (tile_n / sub_n)` contiguous `sub_m × sub_n` ZA sub-tiles.
+    ///
+    /// Mode order (`group_split = 2`, separating M-modes from N-modes):
+    /// `((sub_m : sub_n, outer_m : outer_n * sub_m * sub_n), (sub_n : 1, outer_n : sub_m * sub_n))`.
+    /// Each ZA sub-tile is contiguous in memory with stride-1 horizontal `MOVA` slices, and
+    /// [`Self::transpose_2d`] cleanly swaps the M and N mode groups.
+    pub fn sme2_za_tile(
+        tile_m: u32,
+        tile_n: u32,
+        sub_m: u32,
+        sub_n: u32,
+    ) -> Result<Self, LayoutAlgebraError> {
+        if tile_m == 0 || tile_n == 0 || sub_m == 0 || sub_n == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+        if !tile_m.is_multiple_of(sub_m) || !tile_n.is_multiple_of(sub_n) {
+            return Err(LayoutAlgebraError::IncompatibleTarget);
+        }
+        let outer_m = tile_m / sub_m;
+        let outer_n = tile_n / sub_n;
+        let sub_elems = sub_m.checked_mul(sub_n).ok_or(LayoutAlgebraError::Overflow)?;
+        let outer_m_stride = outer_n.checked_mul(sub_elems).ok_or(LayoutAlgebraError::Overflow)?;
+        let mut layout = Self::new(&[
+            Mode { shape: sub_m, stride: sub_n },
+            Mode { shape: outer_m, stride: outer_m_stride },
+            Mode { shape: sub_n, stride: 1 },
+            Mode { shape: outer_n, stride: sub_elems },
+        ])?;
+        layout.group_split = 2;
+        Ok(layout)
+    }
+
+    /// Statically verifies that warp/wavefront accesses across this [`CuteLayout`] are 1-way
+    /// shared-memory bank-conflict-free under `cfg`.
+    ///
+    /// - For 2D / 2-group layouts ([`Self::as_2d`]), checks both [`AccessAxis::Row`] and
+    ///   [`AccessAxis::Col`].
+    /// - For targets without banked SRAM (`cfg.banks <= 1`, e.g. CPU L1 cache), returns
+    ///   `Ok(ConflictFreeProof)` immediately.
+    pub fn check_bank_conflicts(
+        &self,
+        elem_bytes: u32,
+        cfg: BankConfig,
+    ) -> Result<ConflictFreeProof, BankConflict> {
+        if self.size() == 0
+            || elem_bytes == 0
+            || cfg.banks <= 1
+            || cfg.word_bytes == 0
+            || cfg.warp_lanes <= 1
+        {
+            return Ok(ConflictFreeProof { _private: () });
+        }
+
+        if let Some(layout_2d) = self.as_2d() {
+            check_bank_conflicts(layout_2d, elem_bytes, AccessAxis::Row, cfg)?;
+            return check_bank_conflicts(layout_2d, elem_bytes, AccessAxis::Col, cfg);
+        }
+
+        let rank = (self.rank as usize).min(MAX_MODES);
+        if rank == 1 {
+            let l1d = Layout {
+                rows: 1,
+                cols: self.modes[0].shape,
+                row_stride: 0,
+                col_stride: self.modes[0].stride,
+                swizzle: self.swizzle,
+            };
+            return check_bank_conflicts(l1d, elem_bytes, AccessAxis::Row, cfg);
+        }
+
+        // General N-D check: verify warp transactions along each non-trivial mode axis.
+        let lanes = (cfg.warp_lanes as usize).min(64);
+        let mut offsets = [0usize; 64];
+        let mut coords = [0u32; MAX_MODES];
+
+        for axis_idx in 0..rank {
+            let dim = self.modes[axis_idx].shape;
+            if dim <= 1 {
+                continue;
+            }
+            let axis_tag = if axis_idx == 0 { AccessAxis::Col } else { AccessAxis::Row };
+            let outer_total = (self.size() / dim).min(cfg.banks.saturating_mul(4).max(1));
+
+            for outer in 0..outer_total {
+                // Decode `outer` into all coordinates except `axis_idx`.
+                let mut rem = outer;
+                for (m_idx, m) in self.modes[..rank].iter().enumerate() {
+                    if m_idx == axis_idx {
+                        coords[m_idx] = 0;
+                    } else {
+                        coords[m_idx] = rem % m.shape;
+                        rem /= m.shape;
+                    }
+                }
+
+                let mut start = 0u32;
+                while start < dim {
+                    let count = ((dim - start) as usize).min(lanes);
+                    for (lane, slot) in offsets[..count].iter_mut().enumerate() {
+                        coords[axis_idx] = start + lane as u32;
+                        *slot = self.eval_nd(&coords[..rank]).unwrap_or(0);
+                    }
+                    let (way, bank) = check_bank_transaction_offsets(&offsets[..count], elem_bytes as usize, cfg);
+                    if way > 1 {
+                        return Err(BankConflict { access_axis: axis_tag, worst_way: way, bank });
+                    }
+                    start = start.saturating_add(lanes as u32);
+                }
+            }
+        }
+
+        Ok(ConflictFreeProof { _private: () })
+    }
+}
+
+/// Thread-Value (TV) partition layout mapping `(thread_id, value_id)` into tile offsets
+/// (CuTe `make_tv_layout` semantics).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TvLayout {
+    pub thr: CuteLayout,
+    pub val: CuteLayout,
+}
+
+impl TvLayout {
+    /// Total number of threads in this TV partition (`thr.size()`).
+    #[inline]
+    pub const fn num_threads(&self) -> u32 {
+        self.thr.size()
+    }
+
+    /// Number of values owned per thread (`val.size()`).
+    #[inline]
+    pub const fn vals_per_thread(&self) -> u32 {
+        self.val.size()
+    }
+
+    /// Constructs a canonical 2D Thread-Value partition of a `(thr_m * val_m) × (thr_n * val_n)`
+    /// row-major tile where each thread `(tm, tn)` owns a `val_m × val_n` micro-tile.
+    pub fn from_2d_partition(
+        thr_m: u32,
+        thr_n: u32,
+        val_m: u32,
+        val_n: u32,
+    ) -> Result<Self, LayoutAlgebraError> {
+        if thr_m == 0 || thr_n == 0 || val_m == 0 || val_n == 0 {
+            return Err(LayoutAlgebraError::ZeroShape);
+        }
+        let total_n = thr_n.checked_mul(val_n).ok_or(LayoutAlgebraError::Overflow)?;
+        let thr_row_stride = val_m.checked_mul(total_n).ok_or(LayoutAlgebraError::Overflow)?;
+        let thr = CuteLayout::new(&[
+            Mode { shape: thr_m, stride: thr_row_stride },
+            Mode { shape: thr_n, stride: val_n },
+        ])?;
+        let val = CuteLayout::new(&[
+            Mode { shape: val_m, stride: total_n },
+            Mode { shape: val_n, stride: 1 },
+        ])?;
+        make_tv_layout(thr, val)
+    }
+
+    /// Evaluates the tile element offset owned by thread `tid` at local value index `vid`.
+    #[inline]
+    pub fn coord_for(&self, tid: u32, vid: u32) -> Option<usize> {
+        let t_lin = self.thr.eval_1d_linear(tid)?;
+        let v_lin = self.val.eval_1d_linear(vid)?;
+        let sum = t_lin.checked_add(v_lin)?;
+        let sw = if !self.thr.swizzle.is_none() { self.thr.swizzle } else { self.val.swizzle };
+        Some(sw.apply(sum))
+    }
+}
+
+/// Validates and constructs a [`TvLayout`] pairing a thread layout `thr` and value layout `val`.
+pub fn make_tv_layout(thr: CuteLayout, val: CuteLayout) -> Result<TvLayout, LayoutAlgebraError> {
+    let t_sz = thr.size();
+    let v_sz = val.size();
+    if t_sz == 0 || v_sz == 0 {
+        return Err(LayoutAlgebraError::ZeroShape);
+    }
+    let _ = t_sz.checked_mul(v_sz).ok_or(LayoutAlgebraError::Overflow)?;
+    if !thr.swizzle.is_none() && !val.swizzle.is_none() && thr.swizzle != val.swizzle {
+        return Err(LayoutAlgebraError::IncompatibleTarget);
+    }
+    Ok(TvLayout { thr, val })
+}
+
+// ===========================================================================
+// TileLang 3-Stage Layout Inference (`Strict -> Common -> Free`)
+// ===========================================================================
+
+/// Fixed maximum number of tile nodes in a [`LayoutGraph`].
+pub const MAX_NODES: usize = 32;
+
+/// Fixed maximum number of constraint edges in a [`LayoutGraph`].
+pub const MAX_EDGES: usize = 64;
+
+/// TileLang 3-stage layout constraint priority for one tile node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayoutConstraintKind {
+    /// Stage 1: hardware-pinned layout (WGMMA / tcgen05 / MFMA / TMA / SME2 ZA).
+    Strict(CuteLayout),
+    /// Stage 2: layout derived via monotone propagation from `Strict` or sibling nodes.
+    Common,
+    /// Stage 3: unconstrained tile synthesized for zero bank conflicts (GPU) or SIMD AoSoA (CPU).
+    Free,
+}
+
+/// Dataflow edge kind connecting two tiles in a [`LayoutGraph`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayoutEdgeKind {
+    Copy,
+    Elementwise,
+    Transpose,
+    MatMulA,
+    MatMulB,
+    MatMulC,
+}
+
+/// One tile node in a [`LayoutGraph`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LayoutNode {
+    pub rows: u32,
+    pub cols: u32,
+    pub elem_bytes: u32,
+    pub space: SpaceKind,
+    pub constraint: LayoutConstraintKind,
+}
+
+/// Directed constraint edge between two nodes in a [`LayoutGraph`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LayoutEdge {
+    pub from: u8,
+    pub to: u8,
+    pub kind: LayoutEdgeKind,
+}
+
+/// Fixed-capacity `#![no_std]` tile layout inference graph (`<= MAX_NODES`, `<= MAX_EDGES`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LayoutGraph {
+    pub nodes: [Option<LayoutNode>; MAX_NODES],
+    pub num_nodes: u8,
+    pub edges: [Option<LayoutEdge>; MAX_EDGES],
+    pub num_edges: u8,
+}
+
+impl Default for LayoutGraph {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LayoutGraph {
+    /// Creates an empty [`LayoutGraph`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            nodes: [None; MAX_NODES],
+            num_nodes: 0,
+            edges: [None; MAX_EDGES],
+            num_edges: 0,
+        }
+    }
+
+    /// Appends `node` to the graph and returns its dense node index.
+    pub fn add_node(&mut self, node: LayoutNode) -> Result<u8, LayoutInferError> {
+        let idx = self.num_nodes as usize;
+        if idx >= MAX_NODES {
+            return Err(LayoutInferError::TooManyNodes);
+        }
+        self.nodes[idx] = Some(node);
+        self.num_nodes += 1;
+        Ok(idx as u8)
+    }
+
+    /// Appends an edge `from -> to` of `kind` to the graph and returns its edge index.
+    pub fn add_edge(&mut self, from: u8, to: u8, kind: LayoutEdgeKind) -> Result<u8, LayoutInferError> {
+        if from >= self.num_nodes {
+            return Err(LayoutInferError::InvalidNodeIndex(from));
+        }
+        if to >= self.num_nodes {
+            return Err(LayoutInferError::InvalidNodeIndex(to));
+        }
+        let idx = self.num_edges as usize;
+        if idx >= MAX_EDGES {
+            return Err(LayoutInferError::TooManyEdges);
+        }
+        self.edges[idx] = Some(LayoutEdge { from, to, kind });
+        self.num_edges += 1;
+        Ok(idx as u8)
+    }
+}
+
+/// Solved layouts for every node in a [`LayoutGraph`], carrying an unforgeable
+/// [`ConflictFreeProof`] certifying every shared-memory tile is bank-conflict-free on the target.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LayoutSolution {
+    pub layouts: [Option<CuteLayout>; MAX_NODES],
+    pub num_nodes: u8,
+    pub bank_proof: ConflictFreeProof,
+}
+
+impl LayoutSolution {
+    /// Returns the inferred [`CuteLayout`] for `node`, if `node < self.num_nodes`.
+    #[inline]
+    pub const fn layout(&self, node: u8) -> Option<CuteLayout> {
+        let idx = node as usize;
+        if idx < self.num_nodes as usize && idx < MAX_NODES {
+            self.layouts[idx]
+        } else {
+            None
+        }
+    }
+}
+
+/// Typed failure returned by [`infer_tile_layouts`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayoutInferError {
+    TooManyNodes,
+    TooManyEdges,
+    InvalidNodeIndex(u8),
+    InvalidNodeShape { node: u8 },
+    Algebra { node: u8, err: LayoutAlgebraError },
+    StrictConflict { edge: u8, from: u8, to: u8 },
+    BankConflict { node: u8, conflict: BankConflict },
+    SharedMemExceeded { node: u8, required: u64, available: u32 },
+    CannotSynthesize { node: u8 },
+}
+
+/// Validates one resolved tile layout against its node's address space, target capacity, and
+/// SRAM bank geometry.
+fn validate_node_layout(
+    node_idx: u8,
+    node: &LayoutNode,
+    layout: &CuteLayout,
+    target: &TargetModel,
+) -> Result<ConflictFreeProof, LayoutInferError> {
+    if layout.size() == 0 {
+        return Err(LayoutInferError::Algebra { node: node_idx, err: LayoutAlgebraError::ZeroShape });
+    }
+    let required = (layout.span_elems() as u64).saturating_mul(u64::from(node.elem_bytes));
+    match node.space {
+        SpaceKind::Shared => {
+            if required > u64::from(target.shared_mem_bytes) {
+                return Err(LayoutInferError::SharedMemExceeded {
+                    node: node_idx,
+                    required,
+                    available: target.shared_mem_bytes,
+                });
+            }
+            if target.banks > 0 {
+                return layout
+                    .check_bank_conflicts(node.elem_bytes, target.bank_config())
+                    .map_err(|conflict| LayoutInferError::BankConflict { node: node_idx, conflict });
+            }
+            Ok(ConflictFreeProof { _private: () })
+        }
+        SpaceKind::TensorMem => {
+            if target.tensor_mem_bytes == 0 {
+                return Err(LayoutInferError::Algebra {
+                    node: node_idx,
+                    err: LayoutAlgebraError::IncompatibleTarget,
+                });
+            }
+            if required > u64::from(target.tensor_mem_bytes) {
+                return Err(LayoutInferError::SharedMemExceeded {
+                    node: node_idx,
+                    required,
+                    available: target.tensor_mem_bytes,
+                });
+            }
+            Ok(ConflictFreeProof { _private: () })
+        }
+        SpaceKind::Global | SpaceKind::Reg => Ok(ConflictFreeProof { _private: () }),
+    }
+}
+
+/// Synthesizes a conflict-free swizzled (or bank-padded) 2D [`CuteLayout`] for GPU targets, or a
+/// cache-line-aligned AoSoA / SME2 ZA [`CuteLayout`] for CPU targets.
+fn synthesize_free_layout(
+    node_idx: u8,
+    node: &LayoutNode,
+    target: &TargetModel,
+) -> Result<(CuteLayout, ConflictFreeProof), LayoutInferError> {
+    if node.space == SpaceKind::TensorMem && target.tensor_mem_bytes == 0 {
+        return Err(LayoutInferError::Algebra {
+            node: node_idx,
+            err: LayoutAlgebraError::IncompatibleTarget,
+        });
+    }
+    if target.banks > 0 {
+        let cfg = target.bank_config();
+        let base_2d = Layout::row_major(node.rows, node.cols);
+        // 1. Zero-overhead unswizzled fast path when already conflict-free.
+        let plain = base_2d.to_cute();
+        if let Ok(proof) = plain.check_bank_conflicts(node.elem_bytes, cfg)
+            && validate_node_layout(node_idx, node, &plain, target).is_ok()
+        {
+            return Ok((plain, proof));
+        }
+
+        // 2. Search bijective XOR swizzles (`shift >= bits`) that preserve exact SRAM footprint.
+        let elems_per_word = (cfg.word_bytes / node.elem_bytes.max(1)).max(1);
+        let default_base = elems_per_word.trailing_zeros().min(3) as u8;
+        let base_candidates = [default_base, 0u8, 1u8, 2u8, 3u8];
+        let max_bits = cfg.banks.trailing_zeros().min(6) as u8;
+
+        for &base in &base_candidates {
+            let mut bits = max_bits;
+            while bits >= 1 {
+                for shift in bits..=10u8 {
+                    let cand = base_2d.with_swizzle(Swizzle::xor(bits, base, shift)).to_cute();
+                    if let Ok(proof) = cand.check_bank_conflicts(node.elem_bytes, cfg)
+                        && validate_node_layout(node_idx, node, &cand, target).is_ok()
+                    {
+                        return Ok((cand, proof));
+                    }
+                }
+                bits -= 1;
+            }
+        }
+
+        // 3. Fallback to minimal row-stride bank padding for non-power-of-two / narrow tiles.
+        let max_pad = elems_per_word.saturating_mul(4).max(4);
+        for pad in 1..=max_pad {
+            let Some(row_stride) = node.cols.checked_add(pad) else {
+                break;
+            };
+            let padded = Layout {
+                rows: node.rows,
+                cols: node.cols,
+                row_stride,
+                col_stride: 1,
+                swizzle: Swizzle::NONE,
+            }
+            .to_cute();
+            if let Ok(proof) = padded.check_bank_conflicts(node.elem_bytes, cfg)
+                && validate_node_layout(node_idx, node, &padded, target).is_ok()
+            {
+                return Ok((padded, proof));
+            }
+        }
+
+        return Err(LayoutInferError::CannotSynthesize { node: node_idx });
+    }
+
+    // CPU target (`target.banks == 0`): SME2 ZA tiles for TensorMem, cache-line-aligned AoSoA
+    // for all other spaces.
+    let layout = if target.vendor == Vendor::Cpu
+        && node.space == SpaceKind::TensorMem
+        && target.matrix_tile_m > 0
+        && target.matrix_tile_n > 0
+        && node.rows.is_multiple_of(target.matrix_tile_m)
+        && node.cols.is_multiple_of(target.matrix_tile_n)
+    {
+        CuteLayout::sme2_za_tile(node.rows, node.cols, target.matrix_tile_m, target.matrix_tile_n)
+            .map_err(|err| LayoutInferError::Algebra { node: node_idx, err })?
+    } else {
+        let cache_line_elems = (64u32 / node.elem_bytes.max(1)).max(1);
+        let simd_width = target.warp_size.max(cache_line_elems);
+        CuteLayout::aosoa(node.rows, node.cols, simd_width)
+            .map_err(|err| LayoutInferError::Algebra { node: node_idx, err })?
+    };
+
+    let proof = validate_node_layout(node_idx, node, &layout, target)?;
+    Ok((layout, proof))
+}
+
+/// Runs monotone fixed-point propagation over `Copy`, `Elementwise`, and `Transpose` edges into
+/// unresolved `Common` nodes, rejecting conflicting resolved endpoints with
+/// [`LayoutInferError::StrictConflict`].
+fn propagate_common(
+    graph: &LayoutGraph,
+    target: &TargetModel,
+    resolved: &mut [Option<CuteLayout>; MAX_NODES],
+    check_conflicts: bool,
+) -> Result<(), LayoutInferError> {
+    let n = graph.num_nodes as usize;
+    let m = graph.num_edges as usize;
+
+    for _ in 0..=n {
+        let mut changed = false;
+        for edge_idx in 0..m {
+            let Some(edge) = graph.edges[edge_idx] else {
+                continue;
+            };
+            let u = edge.from as usize;
+            let v = edge.to as usize;
+            let Some(node_u) = graph.nodes[u].as_ref() else {
+                return Err(LayoutInferError::InvalidNodeIndex(edge.from));
+            };
+            let Some(node_v) = graph.nodes[v].as_ref() else {
+                return Err(LayoutInferError::InvalidNodeIndex(edge.to));
+            };
+
+            match edge.kind {
+                LayoutEdgeKind::Copy | LayoutEdgeKind::Elementwise => match (resolved[u], resolved[v]) {
+                    (Some(lu), Some(lv)) => {
+                        if check_conflicts && lu != lv {
+                            return Err(LayoutInferError::StrictConflict {
+                                edge: edge_idx as u8,
+                                from: edge.from,
+                                to: edge.to,
+                            });
+                        }
+                    }
+                    (Some(lu), None) => {
+                        if matches!(node_v.constraint, LayoutConstraintKind::Common) {
+                            validate_node_layout(edge.to, node_v, &lu, target)?;
+                            resolved[v] = Some(lu);
+                            changed = true;
+                        }
+                    }
+                    (None, Some(lv)) => {
+                        if matches!(node_u.constraint, LayoutConstraintKind::Common) {
+                            validate_node_layout(edge.from, node_u, &lv, target)?;
+                            resolved[u] = Some(lv);
+                            changed = true;
+                        }
+                    }
+                    (None, None) => {}
+                },
+                LayoutEdgeKind::Transpose => match (resolved[u], resolved[v]) {
+                    (Some(lu), Some(lv)) => {
+                        if check_conflicts {
+                            let expected = lu
+                                .transpose_2d()
+                                .map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
+                            if expected != lv {
+                                return Err(LayoutInferError::StrictConflict {
+                                    edge: edge_idx as u8,
+                                    from: edge.from,
+                                    to: edge.to,
+                                });
+                            }
+                        }
+                    }
+                    (Some(lu), None) => {
+                        if matches!(node_v.constraint, LayoutConstraintKind::Common) {
+                            let lv = lu
+                                .transpose_2d()
+                                .map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
+                            validate_node_layout(edge.to, node_v, &lv, target)?;
+                            resolved[v] = Some(lv);
+                            changed = true;
+                        }
+                    }
+                    (None, Some(lv)) => {
+                        if matches!(node_u.constraint, LayoutConstraintKind::Common) {
+                            let lu = lv
+                                .transpose_2d()
+                                .map_err(|err| LayoutInferError::Algebra { node: edge.to, err })?;
+                            validate_node_layout(edge.from, node_u, &lu, target)?;
+                            resolved[u] = Some(lu);
+                            changed = true;
+                        }
+                    }
+                    (None, None) => {}
+                },
+                LayoutEdgeKind::MatMulA | LayoutEdgeKind::MatMulB | LayoutEdgeKind::MatMulC => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Executes TileLang-style 3-stage layout inference (`Strict -> Common -> Free`) over `graph` for
+/// hardware target `target`:
+///
+/// 1. **Stage 1 (`Strict`)**: validates pinned hardware layouts (MMA / SME2 ZA / TMA) against
+///    `target` capacity and SRAM bank geometry.
+/// 2. **Stage 2 (`Common`)**: monotone fixed-point propagation across `Copy`, `Elementwise`, and
+///    `Transpose` edges, rejecting incompatible `Strict` endpoints with
+///    [`LayoutInferError::StrictConflict`].
+/// 3. **Stage 3 (`Free`)**: synthesizes bank-conflict-free swizzled/padded [`CuteLayout`]s for GPU
+///    targets (`target.banks > 0`) or cache-line-aligned AoSoA / SME2 ZA [`CuteLayout`]s for CPU
+///    targets (`target.banks == 0`), proving every shared tile conflict-free.
+pub fn infer_tile_layouts(
+    graph: &LayoutGraph,
+    target: &TargetModel,
+) -> Result<LayoutSolution, LayoutInferError> {
+    let n = graph.num_nodes as usize;
+    let m = graph.num_edges as usize;
+    if n > MAX_NODES {
+        return Err(LayoutInferError::TooManyNodes);
+    }
+    if m > MAX_EDGES {
+        return Err(LayoutInferError::TooManyEdges);
+    }
+
+    let mut resolved = [None; MAX_NODES];
+
+    // Validate graph structure + Stage 1 (`Strict`).
+    for i in 0..n {
+        let Some(node) = graph.nodes[i].as_ref() else {
+            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
+        };
+        if node.rows == 0 || node.cols == 0 || node.elem_bytes == 0 {
+            return Err(LayoutInferError::InvalidNodeShape { node: i as u8 });
+        }
+        if let LayoutConstraintKind::Strict(layout) = node.constraint {
+            validate_node_layout(i as u8, node, &layout, target)?;
+            resolved[i] = Some(layout);
+        }
+    }
+    for &edge_opt in &graph.edges[..m] {
+        let Some(edge) = edge_opt else {
+            continue;
+        };
+        if edge.from as usize >= n {
+            return Err(LayoutInferError::InvalidNodeIndex(edge.from));
+        }
+        if edge.to as usize >= n {
+            return Err(LayoutInferError::InvalidNodeIndex(edge.to));
+        }
+    }
+
+    // Stage 2 (`Common`): monotone propagation + strict-conflict verification.
+    propagate_common(graph, target, &mut resolved, true)?;
+
+    // Stage 3a (`Free`): synthesize all `Free` nodes and propagate into any unresolved `Common`
+    // neighbors.
+    for i in 0..n {
+        if resolved[i].is_some() {
+            continue;
+        }
+        let Some(node) = graph.nodes[i].as_ref() else {
+            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
+        };
+        if matches!(node.constraint, LayoutConstraintKind::Free) {
+            let (layout, _proof) = synthesize_free_layout(i as u8, node, target)?;
+            resolved[i] = Some(layout);
+        }
+    }
+    propagate_common(graph, target, &mut resolved, false)?;
+
+    // Stage 3b: synthesize any remaining isolated `Common` components and propagate within them.
+    for i in 0..n {
+        if resolved[i].is_some() {
+            continue;
+        }
+        let Some(node) = graph.nodes[i].as_ref() else {
+            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
+        };
+        let (layout, _proof) = synthesize_free_layout(i as u8, node, target)?;
+        resolved[i] = Some(layout);
+        propagate_common(graph, target, &mut resolved, false)?;
+    }
+
+    // Final verification: prove every resolved tile satisfies target space and SRAM bank rules.
+    let mut bank_proof = ConflictFreeProof { _private: () };
+    for i in 0..n {
+        let Some(node) = graph.nodes[i].as_ref() else {
+            return Err(LayoutInferError::InvalidNodeIndex(i as u8));
+        };
+        let Some(layout) = resolved[i] else {
+            return Err(LayoutInferError::CannotSynthesize { node: i as u8 });
+        };
+        bank_proof = validate_node_layout(i as u8, node, &layout, target)?;
+    }
+
+    Ok(LayoutSolution { layouts: resolved, num_nodes: graph.num_nodes, bank_proof })
+}
+
+#[cfg(test)]
+mod cute_tests {
+    use super::*;
+    use crate::schedule::TargetModel;
+    use blaze_sim::Config;
+
+    #[test]
+    fn bridge_to_cute_as_2d_idx2crd_and_transpose() {
+        let l = Layout::row_major(4, 8).with_swizzle(Swizzle::xor(2, 0, 3));
+        let c = l.to_cute();
+        assert_eq!(c.rank, 2);
+        assert_eq!(c.size(), 32);
+        assert_eq!(c.as_2d(), Some(l));
+
+        let mut crd = [0u32; MAX_MODES];
+        for idx in 0..c.size() {
+            let r = c.idx2crd(idx, &mut crd).expect("in bounds");
+            assert_eq!(r, 2);
+            assert_eq!(c.eval_1d(idx), c.eval_nd(&crd[..2]));
+            assert_eq!(c.eval_nd(&crd[..2]), l.offset(crd[0], crd[1]));
+        }
+        assert_eq!(c.eval_1d(32), None);
+        assert_eq!(c.idx2crd(32, &mut crd), None);
+
+        let ct = c.transpose_2d().expect("transpose 2d");
+        assert_eq!(ct.as_2d(), Some(l.transpose()));
+        for r in 0..4 {
+            for col in 0..8 {
+                assert_eq!(ct.eval_nd(&[col, r]), c.eval_nd(&[r, col]));
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_and_compose_exact_examples() {
+        // Col-major (4, 8):(1, 4) coalesces to 32:1; row-major (4, 8):(8, 1) does not.
+        let cm = Layout::col_major(4, 8).to_cute();
+        let cm_c = cm.coalesce();
+        assert_eq!(cm_c.active_modes(), &[Mode::new(32, 1)]);
+
+        let rm = Layout::row_major(4, 8).to_cute();
+        let rm_c = rm.coalesce();
+        assert_eq!(rm_c.active_modes(), &[Mode::new(4, 8), Mode::new(8, 1)]);
+
+        // Mode-splitting composition: A = (4, 8):(8, 1), B = 8:2 -> (2, 4):(16, 1).
+        let b = CuteLayout::new(&[Mode::new(8, 2)]).expect("b");
+        let ab = rm.compose(&b).expect("compose");
+        assert_eq!(ab.active_modes(), &[Mode::new(2, 16), Mode::new(4, 1)]);
+        for idx in 0..b.size() {
+            let b_off = b.eval_1d(idx).expect("b_off") as u32;
+            assert_eq!(ab.eval_1d(idx), rm.eval_1d(b_off));
+        }
+
+        // Non-divisible straddling composition is refused cleanly.
+        let bad_b = CuteLayout::new(&[Mode::new(5, 2)]).expect("bad_b");
+        assert_eq!(rm.compose(&bad_b), Err(LayoutAlgebraError::NonDivisibleComposition));
+
+        // Carry-violating multi-mode composition `(3, 2):(1, 2)` on `(4, 8):(8, 1)` is refused.
+        let carry_b = CuteLayout::new(&[Mode::new(3, 1), Mode::new(2, 2)]).expect("carry_b");
+        assert_eq!(rm.compose(&carry_b), Err(LayoutAlgebraError::NonDivisibleComposition));
+    }
+
+    #[test]
+    fn complement_logical_divide_and_inverses_exact() {
+        let a = Layout::row_major(4, 8).to_cute(); // (4, 8):(8, 1), size 32
+        let tiler = CuteLayout::new(&[Mode::new(2, 1), Mode::new(4, 4)]).expect("tiler");
+        let (tile, rest) = a.logical_divide(&tiler).expect("logical_divide");
+        assert_eq!(tile.size() * rest.size(), a.size());
+
+        let mut seen = [false; 32];
+        for t in 0..tile.size() {
+            for r in 0..rest.size() {
+                let off = tile.eval_1d(t).expect("t") + rest.eval_1d(r).expect("r");
+                assert!(!seen[off], "duplicate offset {off} at ({t}, {r})");
+                seen[off] = true;
+            }
+        }
+        assert!(seen.iter().all(|&x| x));
+
+        // Right & left inverse of compact transpose `(4, 8):(8, 1)` are both `(8, 4):(4, 1)`.
+        let rinv = a.right_inverse().expect("right_inverse");
+        let linv = a.left_inverse().expect("left_inverse");
+        assert_eq!(rinv, linv);
+        for k in 0..rinv.size() {
+            let idx = rinv.eval_1d(k).expect("rinv") as u32;
+            assert_eq!(a.eval_1d(idx), Some(k as usize));
+        }
+        for i in 0..a.size() {
+            let off = a.eval_1d(i).expect("a") as u32;
+            assert_eq!(linv.eval_1d(off), Some(i as usize));
+        }
+
+        // Strided injective layout `(2, 3):(2, 12)` has an exact left inverse.
+        let strided = CuteLayout::new(&[Mode::new(2, 2), Mode::new(3, 12)]).expect("strided");
+        let s_linv = strided.left_inverse().expect("strided left_inverse");
+        for i in 0..strided.size() {
+            let off = strided.eval_1d(i).expect("off") as u32;
+            assert_eq!(s_linv.eval_1d(off), Some(i as usize));
+        }
+
+        // Broadcast layout `(2, 4):(0, 1)` has a valid right inverse `4:2` but no left inverse.
+        let bcast = CuteLayout::new(&[Mode::new(2, 0), Mode::new(4, 1)]).expect("bcast");
+        let b_rinv = bcast.right_inverse().expect("bcast right_inverse");
+        assert_eq!(b_rinv.size(), 4);
+        for k in 0..b_rinv.size() {
+            let idx = b_rinv.eval_1d(k).expect("idx") as u32;
+            assert_eq!(bcast.eval_1d(idx), Some(k as usize));
+        }
+        assert_eq!(bcast.left_inverse(), Err(LayoutAlgebraError::NonInjective));
+    }
+
+    #[test]
+    fn tv_layout_aosoa_sme2_and_bank_conflicts() {
+        // 1. 2D Thread-Value partition of 8x8 tile across 2x4 threads owning 4x2 values each.
+        let tv = TvLayout::from_2d_partition(2, 4, 4, 2).expect("tv");
+        assert_eq!(tv.num_threads(), 8);
+        assert_eq!(tv.vals_per_thread(), 8);
+        let mut hit = [false; 64];
+        for tid in 0..tv.num_threads() {
+            for vid in 0..tv.vals_per_thread() {
+                let off = tv.coord_for(tid, vid).expect("coord");
+                assert!(!hit[off], "TV collision at ({tid}, {vid}) -> {off}");
+                hit[off] = true;
+            }
+        }
+        assert!(hit.iter().all(|&x| x));
+
+        // 2. CPU AoSoA layout: 10 entities, 3 fields, SIMD width 4 -> 3 blocks × 3 fields × 4 lanes.
+        let aosoa = CuteLayout::aosoa(10, 3, 4).expect("aosoa");
+        assert_eq!(aosoa.active_modes(), &[Mode::new(4, 1), Mode::new(3, 4), Mode::new(3, 12)]);
+        assert_eq!(aosoa.size(), 36);
+        assert_eq!(aosoa.coalesce().active_modes(), &[Mode::new(36, 1)]);
+        // Lanes 0..4 of field 2 in block 1 are strictly contiguous.
+        for lane in 0..4u32 {
+            assert_eq!(aosoa.eval_nd(&[lane, 2, 1]), Some(12 + 8 + lane as usize));
+        }
+
+        // 3. Arm SME2 ZA tile: 32x32 tiled into 2x2 contiguous 16x16 ZA sub-tiles.
+        let za = CuteLayout::sme2_za_tile(32, 32, 16, 16).expect("za");
+        assert_eq!(za.size(), 1024);
+        assert_eq!(za.cosize(), 1024);
+        let mut za_hit = [false; 1024];
+        for om in 0..2 {
+            for on in 0..2 {
+                let tile_base = (om * 2 + on) * 256;
+                for sm in 0..16 {
+                    for sn in 0..16 {
+                        let off = za.eval_nd(&[sm, om, sn, on]).expect("za off");
+                        assert_eq!(off, (tile_base + sm * 16 + sn) as usize);
+                        assert!(!za_hit[off]);
+                        za_hit[off] = true;
+                    }
+                }
+            }
+        }
+        assert!(za_hit.iter().all(|&x| x));
+        let za_t = za.transpose_2d().expect("za transpose");
+        assert_eq!(za_t.eval_nd(&[3, 1, 7, 0]), za.eval_nd(&[7, 0, 3, 1]));
+        assert_eq!(CuteLayout::sme2_za_tile(30, 32, 16, 16), Err(LayoutAlgebraError::IncompatibleTarget));
+
+        // 4. CuteLayout::check_bank_conflicts catches 32-way conflict and proves swizzle conflict-free.
+        let naive = Layout::row_major(32, 32).to_cute();
+        assert_eq!(
+            naive.check_bank_conflicts(4, BankConfig::NVIDIA_32),
+            Err(BankConflict { access_axis: AccessAxis::Col, worst_way: 32, bank: 0 })
+        );
+        let swizzled = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+        assert!(swizzled.check_bank_conflicts(4, BankConfig::NVIDIA_32).is_ok());
+        assert!(naive.check_bank_conflicts(4, TargetModel::CPU_NEON_SME.bank_config()).is_ok());
+    }
+
+    #[test]
+    fn infer_tile_layouts_three_stage_gpu_and_cpu() {
+        // 1. GPU (NVIDIA SM90): Strict swizzled MMA tile -> Common copy -> Common transpose + Free staging.
+        let strict_mma = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+        let mut g = LayoutGraph::new();
+        let n_strict = g
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Strict(strict_mma),
+            })
+            .expect("n_strict");
+        let n_common = g
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Common,
+            })
+            .expect("n_common");
+        let n_trans = g
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Common,
+            })
+            .expect("n_trans");
+        let n_free = g
+            .add_node(LayoutNode {
+                rows: 64,
+                cols: 64,
+                elem_bytes: 2,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Free,
+            })
+            .expect("n_free");
+        g.add_edge(n_strict, n_common, LayoutEdgeKind::Copy).expect("e0");
+        g.add_edge(n_common, n_trans, LayoutEdgeKind::Transpose).expect("e1");
+        g.add_edge(n_free, n_strict, LayoutEdgeKind::MatMulA).expect("e2");
+
+        let sol = infer_tile_layouts(&g, &TargetModel::NVIDIA_SM90).expect("SM90 inference succeeds");
+        assert_eq!(sol.layout(n_strict), Some(strict_mma));
+        assert_eq!(sol.layout(n_common), Some(strict_mma));
+        assert_eq!(sol.layout(n_trans), Some(strict_mma.transpose_2d().expect("t")));
+        let free_l = sol.layout(n_free).expect("free synthesized");
+        assert!(free_l.check_bank_conflicts(2, TargetModel::NVIDIA_SM90.bank_config()).is_ok());
+        assert!(!free_l.swizzle.is_none(), "64x64 FP16 shared tile should synthesize an XOR swizzle");
+
+        // 2. Conflicting Strict endpoints connected through a Common node must fail with StrictConflict.
+        let other_strict = Layout::col_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+        let mut g_bad = LayoutGraph::new();
+        let a0 = g_bad
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Strict(strict_mma),
+            })
+            .expect("a0");
+        let mid = g_bad
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Common,
+            })
+            .expect("mid");
+        let a1 = g_bad
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Strict(other_strict),
+            })
+            .expect("a1");
+        g_bad.add_edge(a0, mid, LayoutEdgeKind::Copy).expect("e0");
+        g_bad.add_edge(mid, a1, LayoutEdgeKind::Elementwise).expect("e1");
+        assert_eq!(
+            infer_tile_layouts(&g_bad, &TargetModel::NVIDIA_SM90),
+            Err(LayoutInferError::StrictConflict { edge: 1, from: mid, to: a1 })
+        );
+
+        // 3. Conflicting unswizzled Strict Shared node on GPU fails Stage 1 with BankConflict.
+        let mut g_bank = LayoutGraph::new();
+        g_bank
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Strict(Layout::row_major(32, 32).to_cute()),
+            })
+            .expect("bank_node");
+        assert!(matches!(
+            infer_tile_layouts(&g_bank, &TargetModel::APPLE_M4),
+            Err(LayoutInferError::BankConflict { node: 0, .. })
+        ));
+
+        // 4. CPU (NEON + SME): Free Shared node synthesizes cache-line AoSoA; Free TensorMem
+        //    synthesizes SME2 ZA tile.
+        let mut g_cpu = LayoutGraph::new();
+        let cpu_s = g_cpu
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 4,
+                elem_bytes: 4,
+                space: SpaceKind::Shared,
+                constraint: LayoutConstraintKind::Free,
+            })
+            .expect("cpu_s");
+        let cpu_za = g_cpu
+            .add_node(LayoutNode {
+                rows: 32,
+                cols: 32,
+                elem_bytes: 4,
+                space: SpaceKind::TensorMem,
+                constraint: LayoutConstraintKind::Free,
+            })
+            .expect("cpu_za");
+        let cpu_sol = infer_tile_layouts(&g_cpu, &TargetModel::CPU_NEON_SME).expect("CPU inference succeeds");
+        assert_eq!(cpu_sol.layout(cpu_s), Some(CuteLayout::aosoa(32, 4, 16).expect("aosoa")));
+        assert_eq!(cpu_sol.layout(cpu_za), Some(CuteLayout::sme2_za_tile(32, 32, 16, 16).expect("za")));
+
+        // TensorMem on Apple M4 (`tensor_mem_bytes == 0`) fails with IncompatibleTarget.
+        assert_eq!(
+            infer_tile_layouts(&g_cpu, &TargetModel::APPLE_M4),
+            Err(LayoutInferError::Algebra { node: cpu_za, err: LayoutAlgebraError::IncompatibleTarget })
+        );
+    }
+
+    #[test]
+    fn blaze_sim_cute_algebra_laws() {
+        blaze_sim::check(Config::cases(200), |tape| {
+            // Draw random 1..=3 mode layout `A`.
+            let rank_a = tape.range(1..4, "rank_a") as usize;
+            let mut modes_a = [Mode::UNIT; MAX_MODES];
+            for m in &mut modes_a[..rank_a] {
+                let s = tape.range(1..7, "sa") as u32;
+                let d = tape.range(0..9, "da") as u32;
+                *m = Mode::new(s, d);
+            }
+            let a = CuteLayout::new(&modes_a[..rank_a]).expect("valid A");
+
+            // Law 1: `coalesce` preserves `size()` and every `eval_1d(i)` and is idempotent.
+            let ac = a.coalesce();
+            assert_eq!(ac.size(), a.size());
+            assert_eq!(ac.coalesce(), ac);
+            for i in 0..a.size() {
+                assert_eq!(ac.eval_1d(i), a.eval_1d(i));
+            }
+
+            // Law 2: `right_inverse` satisfies `A(A_rinv(k)) == k` for every `k in 0..A_rinv.size()`.
+            let rinv = a.right_inverse().expect("right_inverse");
+            for k in 0..rinv.size() {
+                let idx = rinv.eval_1d(k).expect("rinv idx") as u32;
+                assert_eq!(a.eval_1d(idx), Some(k as usize));
+            }
+
+            // Law 3: `left_inverse`, when `Ok`, satisfies `L(A(i)) == i` for every `i in 0..A.size()`.
+            if let Ok(linv) = a.left_inverse() {
+                for i in 0..a.size() {
+                    let off = a.eval_1d(i).expect("a off") as u32;
+                    assert_eq!(linv.eval_1d(off), Some(i as usize));
+                }
+            }
+
+            // Law 4: `compose` satisfies `(A ∘ B)(c) == A(B(c))` whenever `Ok` and `B(c) < A.size()`.
+            let rank_b = tape.range(1..3, "rank_b") as usize;
+            let mut modes_b = [Mode::UNIT; MAX_MODES];
+            for m in &mut modes_b[..rank_b] {
+                let s = tape.range(1..6, "sb") as u32;
+                let d = tape.range(0..7, "db") as u32;
+                *m = Mode::new(s, d);
+            }
+            let b = CuteLayout::new(&modes_b[..rank_b]).expect("valid B");
+            if let Ok(ab) = a.compose(&b) {
+                assert_eq!(ab.size(), b.size());
+                for c in 0..b.size() {
+                    let b_off = b.eval_1d(c).expect("b_off") as u32;
+                    if b_off < a.size() {
+                        assert_eq!(
+                            ab.eval_1d(c),
+                            a.eval_1d(b_off),
+                            "compose law violated for A={a:?}, B={b:?}, AB={ab:?}, c={c}"
+                        );
+                    }
+                }
+            }
+
+            // Law 5: `logical_divide` on a bijective permuted 2D/3D layout with a dividing tiler
+            // is a strict bijection on `0..A.size()`.
+            let s0 = tape.range(1..5, "d0") as u32;
+            let s1 = tape.range(1..5, "d1") as u32;
+            let s2 = tape.range(1..4, "d2") as u32;
+            let perm_choice = tape.range(0..3, "perm");
+            let bij = match perm_choice {
+                0 => CuteLayout::new(&[
+                    Mode::new(s0, 1),
+                    Mode::new(s1, s0),
+                    Mode::new(s2, s0 * s1),
+                ]),
+                1 => CuteLayout::new(&[
+                    Mode::new(s0, s1 * s2),
+                    Mode::new(s1, s2),
+                    Mode::new(s2, 1),
+                ]),
+                _ => CuteLayout::new(&[
+                    Mode::new(s0, s2),
+                    Mode::new(s1, s0 * s2),
+                    Mode::new(s2, 1),
+                ]),
+            }
+            .expect("bijective layout");
+            let tiler = CuteLayout::new(&[Mode::new(s0, 1)]).expect("tiler");
+            let (tile, rest) = bij.logical_divide(&tiler).expect("logical_divide");
+            assert_eq!(tile.size() * rest.size(), bij.size());
+            let mut seen = [false; 64];
+            for t in 0..tile.size() {
+                for r in 0..rest.size() {
+                    let off = tile.eval_1d(t).expect("t") + rest.eval_1d(r).expect("r");
+                    assert!(!seen[off], "logical_divide collision at {off}");
+                    seen[off] = true;
+                }
+            }
+            for &hit in &seen[..bij.size() as usize] {
+                assert!(hit, "logical_divide missed offset");
+            }
+        });
+    }
 }

@@ -58,8 +58,8 @@ const MACRO_TARGET: &str = "wasm32-wasip1";
 const ONE_RUN_TOOL: blaze_ids::ContentId = blaze_ids::ContentId([0; 32]);
 
 /// The runtime over the folder `store` (its compiled modules).
-fn script_runtime(store: &Path) -> ScriptRuntime {
-    ScriptRuntime::new(store).unwrap_or_else(|error| panic!("the script runtime: {error}"))
+fn script_runtime(store: &Path, fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>) -> ScriptRuntime {
+    ScriptRuntime::new(store, fs_root).unwrap_or_else(|error| panic!("the script runtime: {error}"))
 }
 
 /// The installed toolchain's files (`$HOME/.blaze/toolchain`, by 64-hex name), read whole
@@ -195,7 +195,11 @@ impl Records<'static> for Folder {
 }
 
 /// The module record of `name version`'s script in `store`: its folder.
-fn main() {
+fn main() -> bstd::entry::Exit {
+    bstd::entry::run_with(bstd::entry::Os::process(), run_tempo_scripts)
+}
+
+fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs::HomeError> {
     let args: Vec<String> = std::env::args().collect();
     let [_, checkout, fetch_store, store, wanted @ ..] = &args[..] else {
         eprintln!(
@@ -287,7 +291,8 @@ fn main() {
         Box::leak(Box::new(blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).unwrap_or_else(|e| panic!("the world: {e}"))))
     };
 
-    let runtime = script_runtime(&store);
+    let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
+    let runtime = script_runtime(&store, blaze_own::Share::share(&fs_root));
     // `check`'s placement: C requests deferred; the bindgen class (D69's NATIVE_EVERY_MODE)
     // runs native with `native <shelf> <sdk> <fact shim>` (D112), and is refused by name
     // without it. The runner (the shim placed, the jobserver with a token for each core but the
@@ -301,7 +306,7 @@ fn main() {
         Some((shelf, sdk, shim)) => {
             let owned = native_setting(shelf, sdk, &work, TARGET, alloc).unwrap_or_else(|e| panic!("{e}"));
             println!("native: shelf {}, SDK {} (version {}), work {}", owned.shelf.as_str(), owned.sdk.as_str(), owned.sdk_version.as_str(), owned.work.as_str());
-            Ok(NativeRunOpts { setting: owned, shim, workers })
+            Ok(NativeRunOpts { setting: owned, shim, workers, fs_root })
         }
     };
     let mut features = blaze_world::lib_features_record::FeatureMemory::new(alloc);
@@ -346,7 +351,7 @@ fn main() {
             let all = seen.iter().filter(|s| **s).count();
             println!("{name}: {libs} library units depend on it ({all} units of any kind)");
         }
-        return;
+        return Ok(());
     }
     // No package named: every build script of the graph.
     let every: Vec<String> = if wanted.is_empty() {
@@ -475,6 +480,7 @@ fn main() {
     {
         println!("native: {error}");
     }
+    Ok(())
 }
 
 /// `export <dir>`: the run's outputs record written as `<dir>/<name>@<version>@<side>.outputs`

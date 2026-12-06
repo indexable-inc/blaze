@@ -80,6 +80,7 @@ crates/blaze-cli/src/run_ids.rs	TABLE_VERSION	none
 crates/blaze-cli/src/run_names.rs	MAGIC	none
 crates/blaze-cli/src/run_names.rs	TEST_INVENTORY_MAGIC	test previous_inventory_magic_is_refused
 crates/blaze-cli/src/run_names.rs	TEST_INVENTORY_VERSION	test previous_inventory_magic_is_refused
+crates/blaze-cli/src/run_package.rs	PKG_INDEX_MAGIC	test package_index_hits_invalidates_and_rejects_previous_magic
 crates/blaze-cli/src/sdk.rs	MAGIC	none
 crates/blaze-cli/src/seal.rs	SEAL_MAGIC	none
 crates/blaze-cli/src/start_list.rs	MAGIC	none
@@ -114,10 +115,7 @@ crates/blaze-code-db/src/store.rs	WAL_TX_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SIGNED_REF_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SYNC_MSG_MAGIC	not persisted: decentralized sync wire protocol message magic
 crates/blaze-cunit/src/index.rs	INDEX_MAGIC	none
-crates/blaze-drive/src/answers.rs	LAST_MAGIC	none
-crates/blaze-drive/src/answers.rs	PAGE_MAGIC	none
-crates/blaze-drive/src/answers.rs	ROOT_MAGIC	none
-crates/blaze-drive/src/lib.rs	FORMATS	none
+crates/blaze-drive/src/lib.rs	FORMATS	test earlier_answer_formats_are_rejected
 crates/blaze-drive/src/record.rs	MAGIC	none
 crates/blaze-emit/src/opt/bolt.rs	BPG2_MAGIC	none
 crates/blaze-emit/src/opt/bolt.rs	BPG2_VERSION	none
@@ -400,7 +398,7 @@ crates/blaze-body/src/unified.rs	UNIFIED_VERSION	none
 crates/blaze-cli/src/boot_image.rs	MAGIC	none
 crates/blaze-cli/src/boot_image.rs	VERSION	none
 crates/blaze-cli/src/engine_check.rs	RESPLIT_SIDECAR_MAGIC	none
-crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	none
+crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	test previous_task_chunk_magic_bext_is_rejected
 crates/blaze-export/src/layout.rs	SLOT_TABLE_MAGIC	none
 crates/blaze-export/src/layout.rs	SLOT_TABLE_VERSION	none
 crates/blaze-format-core/src/derive_record.rs	MAGIC	none
@@ -442,8 +440,8 @@ crates/blaze-cli/src/run_ids.rs	SHARD_VERSION	none
 crates/blaze-cli/src/test_suite_cache.rs	BOOT_FRONTIER_MAGIC	none
 crates/blaze-git/src/wal.rs	BGWL_MAGIC	none
 crates/blaze-git/src/wal.rs	BGWS_MAGIC	none
-crates/blaze-gpu-emit/src/spirv.rs	SPIRV_MAGIC	not persisted: Khronos SPIR-V binary specification magic
-crates/blaze-gpu-emit/src/spirv.rs	SPIRV_VERSION_1_6	not persisted: Khronos SPIR-V 1.6 specification version
+crates/blaze-hlir/src/lower_spirv.rs	SPIRV_MAGIC	not persisted: Khronos SPIR-V binary specification magic
+crates/blaze-hlir/src/lower_spirv.rs	SPIRV_VERSION_1_6	not persisted: Khronos SPIR-V 1.6 specification version
 crates/blaze-ladder/src/front2/buckets/records.rs	WIDEN_REPLY_MAGIC	none
 crates/blaze-launch/src/lib.rs	STUB_SLOT_MAGIC	not persisted: in-binary patched stub header magic matched between blaze-cli and blaze-launcher
 crates/blaze-launch/src/lib.rs	WARM_BOOT_IMAGE_MAGIC	none

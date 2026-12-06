@@ -1,0 +1,1124 @@
+/**
+ * The bodies of everyone in "First fire" as capsules, fitted from the meshes the picture draws (actors.ts), and the
+ * one place collision between them, and between them and the world's solids, is measured. One home: the walkers'
+ * solvers (behave.ts), the collision check (scripts/hero-collide-check.ts) and anything that wants to know where a
+ * body is (the grass that a foot or a tail pushes aside) read `Hull`.
+ *
+ * The fit. Skinning is rigid (one bone a vertex), so each bone's own triangles are a rigid piece: it gets the fewest
+ * capsules that hold every one of its vertices (a capsule round the piece along its long axis, split in two where
+ * two hold it in much less room, a few times over; each triangle goes whole to one side, so nothing drawn lies
+ * between two). A triangle stitched across two bones (the fox's coat, its brush of a tail) lies inside the hull of
+ * its corners, which are on two bones: it gets a seam capsule from the middle of its corners on the one bone to the
+ * middle of those on the other, as wide as the furthest of them, so the coat is held however the joint bends. Every
+ * vertex is inside the posed hull, by construction (`fitError` measures it: 0).
+ *
+ * Posed, each capsule's ends ride their bones (a bone that scales, a fluffed tail, a breathing chest, widens it by
+ * its largest scale). The broadphase is a box per capsule and per body, and a fixed tree of boxes over the world's
+ * solids (built once: they never move); there are a few bodies, so bodies against bodies are box tests. The
+ * narrowphase is exact: segment against segment, and a segment against a solid's signed distance (convex along a
+ * line, so its least is found by golden section).
+ */
+import { RIG, buildActors } from './actors';
+import { type Room, solidDist3 } from './body';
+import { type M4, type V3 } from './math';
+import { Mesh, STRIDE } from './mesh';
+import { ABONE } from './rig';
+import { type Bounds, inset, solidDist, within } from './nav';
+import { BONE, FLOOR, PLACES, SURFACES, type Solid, TOP_DEPTH, heightAt, slabGap, topAt } from './world';
+
+/** Who a capsule belongs to. */
+export const WHO_HULL = { robot: 0, fox: 1, birdA: 2, birdB: 3 } as const;
+export type HullWho = keyof typeof WHO_HULL;
+export const HULL_WHO = Object.keys(WHO_HULL) as HullWho[];
+
+/** A capsule in the rest frame: end `a` on bone `bone`, end `b` on bone `bone2` (the same bone but at a seam), radius `r`. */
+export type Cap = { who: number; part: string; bone: number; a: V3; bone2: number; b: V3; r: number };
+
+const BONE_NAME: Record<number, string> = {
+	...Object.fromEntries(Object.entries(ABONE).map(([k, v]) => [v, k])),
+	[BONE.birdA]: 'birdA',
+	[BONE.birdB]: 'birdB',
+	[BONE.birdAHead]: 'birdA head',
+	[BONE.birdBHead]: 'birdB head',
+	// (Each bird's wings, tail and feet: `birdA armL` and so on.)
+	...Object.fromEntries(
+		(['A', 'B'] as const).flatMap((w) =>
+			(['ArmL', 'HandL', 'ArmR', 'HandR', 'Tail', 'Feet'] as const).map((p) => [BONE[`bird${w}${p}`], `bird${w} ${p[0].toLowerCase()}${p.slice(1)}`]),
+		),
+	),
+};
+const whoOfBone = (b: number): number => {
+	const n = BONE_NAME[b];
+	if (n === undefined) return -1;
+	return n.startsWith('robot') ? WHO_HULL.robot : n.startsWith('fox') ? WHO_HULL.fox : n.startsWith('birdA') ? WHO_HULL.birdA : WHO_HULL.birdB;
+};
+
+// ---------------------------------------------------------------- the fit
+
+type Fit = { a: V3; b: V3; r: number; vol: number };
+const capVol = (r: number, l: number) => Math.PI * r * r * l + (4 / 3) * Math.PI * r * r * r;
+
+/** The axes of some points (the covariance's eigenvectors, longest first, by power iteration and deflation) and their middle. */
+function axesOf(p: Float64Array, ids: readonly number[]): { c: V3; us: V3[] } {
+	const c: V3 = [0, 0, 0];
+	for (const i of ids) for (let k = 0; k < 3; k++) c[k] += p[i * 3 + k];
+	for (let k = 0; k < 3; k++) c[k] /= ids.length || 1;
+	const m = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+	for (const i of ids) {
+		const d = [p[i * 3] - c[0], p[i * 3 + 1] - c[1], p[i * 3 + 2] - c[2]];
+		for (let r = 0; r < 3; r++) for (let k = 0; k < 3; k++) m[r * 3 + k] += d[r] * d[k];
+	}
+	const us: V3[] = [];
+	for (let k = 0; k < 2; k++) {
+		// (Started off the largest diagonal, a little askew, so a symmetric piece does not stall on a zero.)
+		let u: V3 = m[0] >= m[4] && m[0] >= m[8] ? [1, 0.013, 0.021] : m[4] >= m[8] ? [0.017, 1, 0.011] : [0.012, 0.019, 1];
+		for (let it = 0; it < 60; it++) {
+			const v: V3 = [m[0] * u[0] + m[1] * u[1] + m[2] * u[2], m[3] * u[0] + m[4] * u[1] + m[5] * u[2], m[6] * u[0] + m[7] * u[1] + m[8] * u[2]];
+			const l = Math.hypot(v[0], v[1], v[2]);
+			if (l < 1e-12) break;
+			u = [v[0] / l, v[1] / l, v[2] / l];
+		}
+		us.push(u);
+		const lam = u[0] * (m[0] * u[0] + m[1] * u[1] + m[2] * u[2]) + u[1] * (m[3] * u[0] + m[4] * u[1] + m[5] * u[2]) + u[2] * (m[6] * u[0] + m[7] * u[1] + m[8] * u[2]);
+		for (let r = 0; r < 3; r++) for (let q = 0; q < 3; q++) m[r * 3 + q] -= lam * u[r] * u[q];
+	}
+	const [a, b] = us;
+	us.push([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]);
+	return { c, us };
+}
+
+/** The least capsule along one of the points' axes that holds them all (each end as near the middle as its points let it). */
+function fitPoints(p: Float64Array, ids: readonly number[]): Fit {
+	const { c, us } = axesOf(p, ids);
+	let best: Fit | null = null;
+	for (const u of us) {
+		const f = fitAlong(p, ids, c, u);
+		if (!best || f.vol < best.vol) best = f;
+	}
+	return best as Fit;
+}
+function fitAlong(p: Float64Array, ids: readonly number[], c: V3, u: V3): Fit {
+	const ts: number[] = [];
+	const ds: number[] = [];
+	let r = 0;
+	for (const i of ids) {
+		const d: V3 = [p[i * 3] - c[0], p[i * 3 + 1] - c[1], p[i * 3 + 2] - c[2]];
+		const t = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+		const q = Math.sqrt(Math.max(0, d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - t * t));
+		ts.push(t);
+		ds.push(q);
+		r = Math.max(r, q);
+	}
+	// The radius may be more than the widest point needs, for shorter ends: the least volume of a few tries.
+	let best: Fit | null = null;
+	for (const k of [1, 1.05, 1.12, 1.22, 1.35, 1.5]) {
+		const R = r * k + 1e-5;
+		let hi = -Infinity;
+		let lo = Infinity;
+		for (let j = 0; j < ts.length; j++) {
+			const s = Math.sqrt(Math.max(0, R * R - ds[j] * ds[j]));
+			hi = Math.max(hi, ts[j] - s);
+			lo = Math.min(lo, ts[j] + s);
+		}
+		let fit: Fit;
+		if (lo <= hi) fit = { a: [c[0] + u[0] * lo, c[1] + u[1] * lo, c[2] + u[2] * lo], b: [c[0] + u[0] * hi, c[1] + u[1] * hi, c[2] + u[2] * hi], r: R, vol: capVol(R, hi - lo) };
+		else {
+			// (Shorter than round: a ball, about the middle of where the ends would be.)
+			const m = (lo + hi) / 2;
+			const o: V3 = [c[0] + u[0] * m, c[1] + u[1] * m, c[2] + u[2] * m];
+			let rr = 0;
+			for (const i of ids) rr = Math.max(rr, Math.hypot(p[i * 3] - o[0], p[i * 3 + 1] - o[1], p[i * 3 + 2] - o[2]));
+			fit = { a: o, b: o, r: rr + 1e-5, vol: capVol(rr, 0) };
+		}
+		if (!best || fit.vol < best.vol) best = fit;
+	}
+	return best as Fit;
+}
+
+/** A rigid piece's triangles (as corner index triples) split into the capsules that hold it in least room. */
+function fitPiece(p: Float64Array, tris: readonly (readonly [number, number, number])[], budget: number): Fit[] {
+	const corners = (ts: readonly (readonly [number, number, number])[]) => [...new Set(ts.flat())];
+	const whole = fitPoints(p, corners(tris));
+	if (budget <= 1 || tris.length < 8) return [whole];
+	// Cut across each of its axes by the triangles' middles, at a few places; keep the best cut if it saves enough.
+	const { c, us } = axesOf(p, corners(tris));
+	let best: { vol: number; at: number; order: number[] } | null = null;
+	for (const u of us) {
+		const mid = tris.map((t) => {
+			let s = 0;
+			for (const i of t) s += (p[i * 3] - c[0]) * u[0] + (p[i * 3 + 1] - c[1]) * u[1] + (p[i * 3 + 2] - c[2]) * u[2];
+			return s / 3;
+		});
+		const order = tris.map((_, i) => i).sort((x, y) => mid[x] - mid[y]);
+		for (let q = 1; q < 10; q++) {
+			const at = Math.round((q / 10) * order.length);
+			if (at < 4 || order.length - at < 4) continue;
+			const A = fitPoints(p, corners(order.slice(0, at).map((i) => tris[i])));
+			const B = fitPoints(p, corners(order.slice(at).map((i) => tris[i])));
+			if (!best || A.vol + B.vol < best.vol) best = { vol: A.vol + B.vol, at, order };
+		}
+	}
+	if (!best || best.vol > SPLIT * whole.vol) return [whole];
+	const left = best.order.slice(0, best.at).map((i) => tris[i]);
+	const right = best.order.slice(best.at).map((i) => tris[i]);
+	const half = Math.max(1, Math.floor(budget / 2));
+	return [...fitPiece(p, left, half), ...fitPiece(p, right, budget - half)];
+}
+
+/** How many capsules a bone's own piece may take, and how much less room a cut in two must hold it in to be taken. */
+const BUDGET = 16;
+const SPLIT = 0.92;
+
+/**
+ * The capsules of every body in a built mesh: each actor bone's own triangles, and a seam for each pair of bones a
+ * triangle is stitched across. `verts`/`idx` as `Mesh.finish` gives them (positions in each bone's rest frame).
+ */
+export function fitHull(verts: Uint8Array, idx: Uint32Array, nv: number): HullFit {
+	const f32 = new Float32Array(verts.buffer, verts.byteOffset, nv * (STRIDE / 4));
+	const p = new Float64Array(nv * 3);
+	const bone = new Int32Array(nv);
+	for (let i = 0; i < nv; i++) {
+		p[i * 3] = f32[i * 8];
+		p[i * 3 + 1] = f32[i * 8 + 1];
+		p[i * 3 + 2] = f32[i * 8 + 2];
+		bone[i] = verts[i * STRIDE + 20];
+	}
+	const own = new Map<number, [number, number, number][]>();
+	const seam = new Map<string, { b0: number; b1: number; v0: Set<number>; v1: Set<number> }>();
+	for (let t = 0; t + 2 < idx.length; t += 3) {
+		const tri: [number, number, number] = [idx[t], idx[t + 1], idx[t + 2]];
+		const bs = [...new Set(tri.map((i) => bone[i]))];
+		if (bs.some((b) => whoOfBone(b) < 0)) continue;
+		if (bs.length === 1) {
+			const l = own.get(bs[0]) ?? [];
+			l.push(tri);
+			own.set(bs[0], l);
+			continue;
+		}
+		// (Stitched across bones: a seam between each two of them.)
+		for (let x = 0; x < bs.length; x++)
+			for (let y = x + 1; y < bs.length; y++) {
+				const [b0, b1] = bs[x] < bs[y] ? [bs[x], bs[y]] : [bs[y], bs[x]];
+				const key = `${b0}|${b1}`;
+				const s = seam.get(key) ?? { b0, b1, v0: new Set<number>(), v1: new Set<number>() };
+				for (const i of tri) {
+					if (bone[i] === b0) s.v0.add(i);
+					else if (bone[i] === b1) s.v1.add(i);
+					// (A corner on a third bone: its own place, in the nearer end's frame, is not known here. Not met.)
+					else throw new Error(`hull: a triangle across three bones (${bs.join(', ')})`);
+				}
+				seam.set(key, s);
+			}
+	}
+	const caps: Cap[] = [];
+	for (const [b, tris] of [...own].sort((x, y) => x[0] - y[0]))
+		for (const f of fitPiece(p, tris, BUDGET)) caps.push({ who: whoOfBone(b), part: BONE_NAME[b], bone: b, a: f.a, bone2: b, b: f.b, r: f.r });
+	for (const s of seam.values()) {
+		const mid = (vs: Set<number>): V3 => {
+			const c: V3 = [0, 0, 0];
+			for (const i of vs) for (let k = 0; k < 3; k++) c[k] += p[i * 3 + k] / vs.size;
+			return c;
+		};
+		const a = mid(s.v0);
+		const b = mid(s.v1);
+		let r = 0;
+		for (const i of s.v0) r = Math.max(r, Math.hypot(p[i * 3] - a[0], p[i * 3 + 1] - a[1], p[i * 3 + 2] - a[2]));
+		for (const i of s.v1) r = Math.max(r, Math.hypot(p[i * 3] - b[0], p[i * 3 + 1] - b[1], p[i * 3 + 2] - b[2]));
+		caps.push({ who: whoOfBone(s.b0), part: `${BONE_NAME[s.b0]}~${BONE_NAME[s.b1]}`, bone: s.b0, a, bone2: s.b1, b, r: r + 1e-5 });
+	}
+	// Each bone's piece: its convex bound (how far each of `DIRS` its vertices reach), and the places on it the check
+	// measures (its vertices, and its own triangles' edges every `EDGE` metres).
+	const byBone = new Map<number, number[]>();
+	for (let i = 0; i < nv; i++) {
+		if (whoOfBone(bone[i]) < 0) continue;
+		const l = byBone.get(bone[i]) ?? [];
+		l.push(i);
+		byBone.set(bone[i], l);
+	}
+	const pieces: Piece[] = [];
+	for (const [b, vs] of [...byBone].sort((x, y) => x[0] - y[0])) {
+		const reach = new Float64Array(K).fill(-Infinity);
+		for (const i of vs)
+			for (let k = 0; k < K; k++) {
+				const d = DIRS[k * 3] * p[i * 3] + DIRS[k * 3 + 1] * p[i * 3 + 1] + DIRS[k * 3 + 2] * p[i * 3 + 2];
+				if (d > reach[k]) reach[k] = d;
+			}
+		const at: number[] = [];
+		for (const i of vs) at.push(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
+		const seen = new Set<string>();
+		for (const t of own.get(b) ?? [])
+			for (let e = 0; e < 3; e++) {
+				const u = t[e];
+				const w = t[(e + 1) % 3];
+				const key = u < w ? `${u}|${w}` : `${w}|${u}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const L = Math.hypot(p[w * 3] - p[u * 3], p[w * 3 + 1] - p[u * 3 + 1], p[w * 3 + 2] - p[u * 3 + 2]);
+				const n = Math.ceil(L / EDGE);
+				for (let k = 1; k < n; k++) for (let c = 0; c < 3; c++) at.push(p[u * 3 + c] + ((p[w * 3 + c] - p[u * 3 + c]) * k) / n);
+			}
+		pieces.push({ who: whoOfBone(b), bone: b, part: BONE_NAME[b], reach, at: new Float32Array(at), balls: chainBalls(p, vs, own.get(b) ?? []), caps: caps.flatMap((c, i) => (c.bone === b && c.bone2 === b ? [i] : [])) });
+	}
+	return { caps, pieces };
+}
+
+/** A piece's balls are about this far apart along its long axis; its triangles are cut to pieces no longer than `CUT` first. */
+const BALL = 0.025;
+const CUT = 0.012;
+/**
+ * A chain of balls that holds a piece: its triangles cut small (no edge over `CUT`), binned by their middles along
+ * the piece's long axis (and any vertex on none), a ball round each bin's corners. A triangle whose corners are in a
+ * ball is in it (a ball is convex), so the piece is in the balls' union, whatever its shape; cut small, no long
+ * triangle swells a ball past the piece's own girth. [x, y, z, r] each, in the bone's frame.
+ */
+function chainBalls(p: Float64Array, vs: readonly number[], tris: readonly (readonly [number, number, number])[]): Float64Array {
+	const { c, us } = axesOf(p, vs);
+	const u = us[0];
+	const on = (x: number, y: number, z: number) => (x - c[0]) * u[0] + (y - c[1]) * u[1] + (z - c[2]) * u[2];
+	// Every small triangle's corners (three points, nine numbers) and its middle's place along the axis.
+	const pts: number[] = [];
+	const mids: number[] = [];
+	const used = new Set<number>();
+	const P = (i: number, k: number) => p[i * 3 + k];
+	for (const [i, j, k] of tris) {
+		used.add(i).add(j).add(k);
+		const e = Math.max(Math.hypot(P(j, 0) - P(i, 0), P(j, 1) - P(i, 1), P(j, 2) - P(i, 2)), Math.hypot(P(k, 0) - P(j, 0), P(k, 1) - P(j, 1), P(k, 2) - P(j, 2)), Math.hypot(P(i, 0) - P(k, 0), P(i, 1) - P(k, 1), P(i, 2) - P(k, 2)));
+		const m = Math.max(1, Math.ceil(e / CUT));
+		const at = (a: number, b: number): V3 => {
+			const w = 1 - a / m - b / m;
+			return [P(i, 0) * w + (P(j, 0) * a) / m + (P(k, 0) * b) / m, P(i, 1) * w + (P(j, 1) * a) / m + (P(k, 1) * b) / m, P(i, 2) * w + (P(j, 2) * a) / m + (P(k, 2) * b) / m];
+		};
+		const put = (x: V3, y: V3, z: V3) => {
+			pts.push(...x, ...y, ...z);
+			mids.push(on((x[0] + y[0] + z[0]) / 3, (x[1] + y[1] + z[1]) / 3, (x[2] + y[2] + z[2]) / 3));
+		};
+		for (let a = 0; a < m; a++)
+			for (let b = 0; a + b < m; b++) {
+				put(at(a, b), at(a + 1, b), at(a, b + 1));
+				if (a + b + 1 < m) put(at(a + 1, b), at(a + 1, b + 1), at(a, b + 1));
+			}
+	}
+	for (const i of vs)
+		if (!used.has(i)) {
+			const v: V3 = [P(i, 0), P(i, 1), P(i, 2)];
+			pts.push(...v, ...v, ...v);
+			mids.push(on(...v));
+		}
+	let lo = Infinity;
+	let hi = -Infinity;
+	for (const x of mids) {
+		lo = Math.min(lo, x);
+		hi = Math.max(hi, x);
+	}
+	const n = Math.max(1, Math.min(24, Math.ceil((hi - lo) / BALL)));
+	const bin = (x: number) => Math.min(n - 1, Math.floor(((x - lo) / (hi - lo || 1)) * n));
+	const l = new Float64Array(n * 3).fill(Infinity);
+	const h = new Float64Array(n * 3).fill(-Infinity);
+	for (let t = 0; t < mids.length; t++) {
+		const b = bin(mids[t]);
+		for (let q = 0; q < 9; q++) {
+			const k = q % 3;
+			l[b * 3 + k] = Math.min(l[b * 3 + k], pts[t * 9 + q]);
+			h[b * 3 + k] = Math.max(h[b * 3 + k], pts[t * 9 + q]);
+		}
+	}
+	const r = new Float64Array(n);
+	const mid = (b: number, k: number) => (l[b * 3 + k] + h[b * 3 + k]) / 2;
+	for (let t = 0; t < mids.length; t++) {
+		const b = bin(mids[t]);
+		for (let q = 0; q < 9; q += 3) r[b] = Math.max(r[b], Math.hypot(pts[t * 9 + q] - mid(b, 0), pts[t * 9 + q + 1] - mid(b, 1), pts[t * 9 + q + 2] - mid(b, 2)));
+	}
+	const out: number[] = [];
+	for (let b = 0; b < n; b++) if (l[b * 3] !== Infinity) out.push(mid(b, 0), mid(b, 1), mid(b, 2), r[b] + 1e-5);
+	return new Float64Array(out);
+}
+
+/** The ways a piece's convex bound is measured along: `K` spread evenly over the sphere (a Fibonacci lattice). */
+export const K = 96;
+const DIRS = (() => {
+	const d = new Float64Array(K * 3);
+	const g = Math.PI * (3 - Math.sqrt(5));
+	for (let k = 0; k < K; k++) {
+		const y = 1 - (2 * (k + 0.5)) / K;
+		const r = Math.sqrt(1 - y * y);
+		d[k * 3] = Math.cos(g * k) * r;
+		d[k * 3 + 1] = y;
+		d[k * 3 + 2] = Math.sin(g * k) * r;
+	}
+	return d;
+})();
+/** The check's places along a piece's own edges are at most this far apart. */
+const EDGE = 0.012;
+
+/**
+ * A bone's rigid piece: its convex bound (the `K`-sided solid that holds its vertices: `reach[k]` how far they go
+ * along `DIRS[k]`, in the bone's frame), the places on it the check measures, and its capsules (indices into `caps`).
+ * The capsules are the fast bound (closed forms, the broadphase's boxes); the piece's solid the tight one (a few
+ * millimetres off a smooth part's surface), and its balls (`chainBalls`) the one a solver moves a limb by: a solver
+ * keeps out of whichever is furthest out.
+ */
+export type Piece = { who: number; bone: number; part: string; reach: Float64Array; at: Float32Array; balls: Float64Array; caps: number[] };
+export type HullFit = { caps: Cap[]; pieces: Piece[] };
+
+let fitted: HullFit | null = null;
+/**
+ * Every body's capsules, fitted once from the meshes the picture draws (the robot, the fox, and the two birds where
+ * they perch, if the world has been laid). Built from a mesh of their own, so a check without a screen has them.
+ */
+export function hullFit(): HullFit {
+	if (fitted && (fitted.caps.some((c) => c.who >= WHO_HULL.birdA) || PLACES.perches.length === 0)) return fitted;
+	const keep = RIG.birds;
+	const mb = new Mesh();
+	buildActors(mb, PLACES.perches);
+	RIG.birds = keep.length ? keep : RIG.birds;
+	const { vertices, indices, nv } = mb.finish();
+	fitted = fitHull(vertices, indices, nv);
+	return fitted;
+}
+
+// ---------------------------------------------------------------- the ground
+
+/** The earth's highest in each `CELL`-square cell (its corners and middle: the earth bends slowly), kept as asked for. */
+const CELL = 0.04;
+/** The grid's reach: cells from -`SPAN` to `SPAN` on each axis (41 m square, past anything a walker reaches); beyond, worked out each time. */
+const SPAN = 512;
+/** Each level of maxima: level L's cell is 2^L of the first's, and holds the highest of the four below it (NaN: not yet asked for). */
+const LEVELS = 4;
+const earthLevels = Array.from({ length: LEVELS }, (_, L) => new Float32Array(((2 * SPAN) >> L) ** 2).fill(Number.NaN));
+function earthCell(i: number, j: number, L = 0): number {
+	const n = (2 * SPAN) >> L;
+	const a = i + (SPAN >> L);
+	const b = j + (SPAN >> L);
+	const inside = a >= 0 && b >= 0 && a < n && b < n;
+	if (inside) {
+		const v = earthLevels[L][a * n + b];
+		if (v === v) return v;
+	}
+	let v: number;
+	if (L === 0) {
+		const x = i * CELL;
+		const z = j * CELL;
+		v = Math.max(heightAt(x, z), heightAt(x + CELL, z), heightAt(x, z + CELL), heightAt(x + CELL, z + CELL), heightAt(x + CELL / 2, z + CELL / 2), -0.02);
+	} else v = Math.max(earthCell(2 * i, 2 * j, L - 1), earthCell(2 * i + 1, 2 * j, L - 1), earthCell(2 * i, 2 * j + 1, L - 1), earthCell(2 * i + 1, 2 * j + 1, L - 1));
+	if (inside) earthLevels[L][a * n + b] = v;
+	return v;
+}
+/**
+ * The lowest a ball of radius `r` over (x, z) may have its middle and touch no ground as drawn: the earth's highest
+ * under it, and a slab's top where the ball reaches over one (by the ball's own curve over the slab's edge, so it
+ * rises smoothly as it comes over the edge, and never jumps). What every solver keeps a part over (behave.ts).
+ */
+export function floorUnder(x: number, z: number, r: number): number {
+	let e = -Infinity;
+	// (On the level whose cells are about the ball's size, a handful of cells: each the highest of the earth under it.)
+	let L = 0;
+	while (L < LEVELS - 1 && CELL * 2 ** L < r) L++;
+	const c = CELL * 2 ** L;
+	for (let i = Math.floor((x - r) / c); i <= Math.floor((x + r) / c); i++)
+		for (let j = Math.floor((z - r) / c); j <= Math.floor((z + r) / c); j++) {
+			// (Only the cells the disc reaches.)
+			const dx = Math.max(i * c - x, 0, x - (i + 1) * c);
+			const dz = Math.max(j * c - z, 0, z - (j + 1) * c);
+			if (dx * dx + dz * dz <= r * r) e = Math.max(e, earthCell(i, j, L));
+		}
+	const d = slabGap(x, z);
+	return Math.max(e + r, d < r ? FLOOR + Math.sqrt(r * r - d * d) : -Infinity);
+}
+
+// ---------------------------------------------------------------- posed
+
+const pieceOfBone = new Map<number, Piece>();
+/**
+ * A bone's balls (`chainBalls`) put where `m` has the bone, appended to `out` as [x, y, z, r] (r grown by `pad`):
+ * what a solver moves a limb by, trying a bone's frame before it is drawn.
+ */
+export function boneBalls(bone: number, m: M4, out: number[], pad = 0): number[] {
+	if (!pieceOfBone.size) for (const p of hullFit().pieces) pieceOfBone.set(p.bone, p);
+	const pc = pieceOfBone.get(bone);
+	if (!pc) throw new Error(`hull: no piece on bone ${bone}`);
+	const sc = most(m);
+	const lb = pc.balls;
+	for (let k = 0; k < lb.length; k += 4) {
+		const l: V3 = [lb[k], lb[k + 1], lb[k + 2]];
+		out.push(px(m, l), py(m, l), pz(m, l), lb[k + 3] * sc + pad);
+	}
+	return out;
+}
+
+const supportOfBone = new Map<number, Float64Array>();
+/**
+ * The places on a bone's mesh furthest out each of the `K` ways (its solid's corners, in the bone's frame, as
+ * [x, y, z] runs): however the bone is turned, its lowest place is one of these, to within a few millimetres. What a
+ * solver sets a trunk on the ground by, exactly as drawn (behave.ts `Fox.fitBody`).
+ */
+export function boneSupport(bone: number): Float64Array {
+	let s = supportOfBone.get(bone);
+	if (s) return s;
+	if (!pieceOfBone.size) for (const p of hullFit().pieces) pieceOfBone.set(p.bone, p);
+	const pc = pieceOfBone.get(bone);
+	if (!pc) throw new Error(`hull: no piece on bone ${bone}`);
+	const at = pc.at;
+	const keep = new Set<number>();
+	for (let k = 0; k < K; k++) {
+		let best = -Infinity;
+		let bi = 0;
+		for (let i = 0; i < at.length; i += 3) {
+			const d = DIRS[k * 3] * at[i] + DIRS[k * 3 + 1] * at[i + 1] + DIRS[k * 3 + 2] * at[i + 2];
+			if (d > best) {
+				best = d;
+				bi = i;
+			}
+		}
+		keep.add(bi);
+	}
+	s = Float64Array.from([...keep].flatMap((i) => [at[i], at[i + 1], at[i + 2]]));
+	supportOfBone.set(bone, s);
+	return s;
+}
+
+/** Where a point of a bone's frame is in the world. */
+const px = (m: M4, p: V3) => m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+const py = (m: M4, p: V3) => m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+const pz = (m: M4, p: V3) => m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+/** A bone's largest scale (rigid bones: 1). */
+const most = (m: M4) => Math.sqrt(Math.max(m[0] * m[0] + m[1] * m[1] + m[2] * m[2], m[4] * m[4] + m[5] * m[5] + m[6] * m[6], m[8] * m[8] + m[9] * m[9] + m[10] * m[10]));
+
+/** The closest points of segments p0-p1 and q0-q1: the parameters s, t along each and the squared distance. */
+export function segSeg(ax: number, ay: number, az: number, bx: number, by: number, bz: number, cx: number, cy: number, cz: number, dx: number, dy: number, dz: number, out: Float64Array): number {
+	const ux = bx - ax, uy = by - ay, uz = bz - az;
+	const vx = dx - cx, vy = dy - cy, vz = dz - cz;
+	const wx = ax - cx, wy = ay - cy, wz = az - cz;
+	const a = ux * ux + uy * uy + uz * uz;
+	const e = vx * vx + vy * vy + vz * vz;
+	const f = vx * wx + vy * wy + vz * wz;
+	let s = 0;
+	let t = 0;
+	if (a <= 1e-12 && e <= 1e-12) {
+		s = t = 0;
+	} else if (a <= 1e-12) {
+		t = Math.min(1, Math.max(0, f / e));
+	} else {
+		const c = ux * wx + uy * wy + uz * wz;
+		if (e <= 1e-12) {
+			s = Math.min(1, Math.max(0, -c / a));
+		} else {
+			const b = ux * vx + uy * vy + uz * vz;
+			const den = a * e - b * b;
+			s = den > 1e-12 ? Math.min(1, Math.max(0, (b * f - c * e) / den)) : 0;
+			t = (b * s + f) / e;
+			if (t < 0) {
+				t = 0;
+				s = Math.min(1, Math.max(0, -c / a));
+			} else if (t > 1) {
+				t = 1;
+				s = Math.min(1, Math.max(0, (b - c) / a));
+			}
+		}
+	}
+	const qx = ax + ux * s - (cx + vx * t);
+	const qy = ay + uy * s - (cy + vy * t);
+	const qz = az + uz * s - (cz + vz * t);
+	out[0] = s;
+	out[1] = t;
+	return qx * qx + qy * qy + qz * qz;
+}
+
+const PHI = (Math.sqrt(5) - 1) / 2;
+/** How far a raised place's top goes past where a body's middle may be on it (world.ts `Surface.at`, a few cm in from its edge): its edge. */
+const OVERHANG = 0.05;
+
+/** A touch between two capsules, or a capsule and a solid or the ground: `depth` > 0 is how far one is into the other. */
+export type Contact = { i: number; j: number; solid: Solid | null; depth: number; p: V3; n: V3 };
+
+/** A node of the world's tree of boxes: a leaf holds one solid. */
+type Node = { lo: V3; hi: V3; kids: [Node, Node] | null; s: Solid | null };
+function boxOf(s: Solid): { lo: V3; hi: V3 } {
+	const e = s.r !== undefined ? s.r : Math.abs(Math.cos(s.yaw)) * s.hx + Math.abs(Math.sin(s.yaw)) * s.hz;
+	const f = s.r !== undefined ? s.r : Math.abs(Math.sin(s.yaw)) * s.hx + Math.abs(Math.cos(s.yaw)) * s.hz;
+	return { lo: [s.x - e, -1e3, s.z - f], hi: [s.x + e, s.h, s.z + f] };
+}
+function buildTree(ss: readonly Solid[]): Node | null {
+	if (!ss.length) return null;
+	if (ss.length === 1) return { ...boxOf(ss[0]), kids: null, s: ss[0] };
+	const bs = ss.map(boxOf);
+	const lo: V3 = [Infinity, Infinity, Infinity];
+	const hi: V3 = [-Infinity, -Infinity, -Infinity];
+	for (const b of bs)
+		for (let k = 0; k < 3; k++) {
+			lo[k] = Math.min(lo[k], b.lo[k]);
+			hi[k] = Math.max(hi[k], b.hi[k]);
+		}
+	// (Split at the middle of the longer of x and z.)
+	const k = hi[0] - lo[0] > hi[2] - lo[2] ? 0 : 2;
+	const order = ss.map((s, i) => [s, (bs[i].lo[k] + bs[i].hi[k]) / 2] as const).sort((a, b) => a[1] - b[1]);
+	const h = order.length >> 1;
+	const a = buildTree(order.slice(0, h).map((o) => o[0])) as Node;
+	const b = buildTree(order.slice(h).map((o) => o[0])) as Node;
+	return { lo, hi, kids: [a, b], s: null };
+}
+
+/**
+ * The bodies posed: every capsule in the world, its box, and each body's box. `pose(bones)` puts them where a frame's
+ * bones have them; then `pairs`, `world` and `ground` give every touch deeper than `-gap` (so a solver can keep a gap).
+ */
+export class Hull {
+	readonly caps: Cap[];
+	readonly pieces: Piece[];
+	readonly n: number;
+	/** Each piece's solid in the world, as posed: `K` planes, [nx, ny, nz, d] each (inside where n.p <= d). */
+	readonly planes: Float64Array;
+	/** Each piece's box (its capsules'), as posed. */
+	readonly pbox: Float64Array;
+	/** Each piece's bone as posed, for its places (`samples`). */
+	private readonly mats: (M4 | null)[];
+	/** Each piece's balls as posed, [x, y, z, r] each: piece pi's from `ballAt[pi]` to `ballAt[pi + 1]`. */
+	readonly balls: Float64Array;
+	readonly ballAt: Int32Array;
+	/** The ends and radius of each, in the world: [ax, ay, az, bx, by, bz, r] seven numbers a capsule. */
+	readonly at: Float64Array;
+	/** Each capsule's box: [lo x, lo y, lo z, hi x, hi y, hi z]. */
+	readonly box: Float64Array;
+	/** Each body's box, and whether it is posed (a body whose bones were not given is left out). */
+	readonly bodyBox: Float64Array;
+	readonly on: boolean[];
+	private tree: Node | null = null;
+	private solids: readonly Solid[] = [];
+	/** The raised places to stand (world.ts `SURFACES` past the ground): where a body over them may be (`OVERHANG` past where a body's middle may), and their tops. */
+	private raised: { at: Bounds; top: number }[] = [];
+	/** The raised places each ground solid holds up (the machine its deck and roof, a drum its lid). */
+	private readonly holds = new Map<Solid, { at: Bounds; top: number }[]>();
+	/** Where each raised place's solids stand from (its top, less its plate): they are not there under it (a rail post on the deck, not down to the ground). */
+	private readonly floors = new Map<Solid, number>();
+	/** The ground's solids (the rest stand on a raised place). */
+	private grounded = new Set<Solid>();
+	private readonly tmp = new Float64Array(2);
+	constructor(fit: HullFit = hullFit()) {
+		this.caps = fit.caps;
+		this.pieces = fit.pieces;
+		this.n = this.caps.length;
+		this.planes = new Float64Array(this.pieces.length * K * 4);
+		this.planed = new Uint8Array(this.pieces.length);
+		this.pbox = new Float64Array(this.pieces.length * 6);
+		this.mats = this.pieces.map(() => null);
+		this.ballAt = new Int32Array(this.pieces.length + 1);
+		this.pieces.forEach((p, i) => (this.ballAt[i + 1] = this.ballAt[i] + p.balls.length / 4));
+		this.balls = new Float64Array(this.ballAt[this.pieces.length] * 4);
+		this.at = new Float64Array(this.n * 7);
+		this.box = new Float64Array(this.n * 6);
+		this.bodyBox = new Float64Array(HULL_WHO.length * 6);
+		this.on = HULL_WHO.map(() => false);
+	}
+	/**
+	 * The world's solids (body.ts `bodySolids`: each with its height) and its raised places to stand (world.ts
+	 * `SURFACES`: the drum's lid, the catwalk's deck, the firebox's roof) with what stands on each, in a tree of boxes
+	 * built once. A ground solid that holds a raised place up stands as a block to its height for those on the ground (the
+	 * machine's to 5 m); up where the places are, it is what is under them (`solidAt`). Over a place and above its top
+	 * (less `TOP_DEPTH`, its plate) a point is in no ground solid but on the place, where what is there is the place's
+	 * own solids and its top is the floor (`floorAt`). So a body up on the roof stands on it, not 1.9 m into the
+	 * machine, and is held to the stack, the steam chest and the pipes up there, and to the firebox's side under the roof.
+	 */
+	setWorld(solids: readonly Solid[], surfaces: readonly { at: Bounds; solids: readonly Solid[] }[] = SURFACES): this {
+		this.raised = surfaces.slice(1).map((p, i) => ({ at: inset(p.at, -OVERHANG), top: topAt(i + 1, (p.at.x0 + p.at.x1) / 2, (p.at.z0 + p.at.z1) / 2) }));
+		this.holds.clear();
+		this.grounded = new Set(solids);
+		for (const g of solids) {
+			const held = this.raised.filter((r, i) => solidDist(g, (surfaces[i + 1].at.x0 + surfaces[i + 1].at.x1) / 2, (surfaces[i + 1].at.z0 + surfaces[i + 1].at.z1) / 2) < 0 && g.h >= r.top - TOP_DEPTH);
+			if (held.length) this.holds.set(g, held);
+		}
+		this.floors.clear();
+		surfaces.slice(1).forEach((p, i) => {
+			for (const q of p.solids) this.floors.set(q, this.raised[i].top - TOP_DEPTH);
+		});
+		this.solids = [...solids, ...surfaces.slice(1).flatMap((p) => p.solids)];
+		this.tree = buildTree(this.solids);
+		return this;
+	}
+	/** The level (world.ts `SURFACES`) whose top is the floor under (x, y, z): the highest raised place it is over and not under (`TOP_DEPTH`), else 0, the ground. */
+	levelAt(x: number, y: number, z: number): number {
+		let top = -Infinity;
+		let level = 0;
+		this.raised.forEach((r, i) => {
+			if (r.top > top && y > r.top - TOP_DEPTH && within(r.at, x, z, 0)) [top, level] = [r.top, i + 1];
+		});
+		return level;
+	}
+	/** The floor under (x, y, z): the top of its level (`levelAt`), or on the ground `groundAt`'s. */
+	floorAt(groundAt: (x: number, z: number) => number, x: number, y: number, z: number): number {
+		const l = this.levelAt(x, y, z);
+		return l ? this.raised[l - 1].top : groundAt(x, z);
+	}
+	/**
+	 * The signed distance from a point to solid `s`. A raised place's own solid stands on its top (`floors`). A ground solid is not there over a raised place above its plate
+	 * (`levelAt`: the place's own solids are). One that holds places up (`holds`) is its block as the ground's walkers
+	 * meet it up to under the lowest of them; above that it is what is under the places, a block under each down from
+	 * its plate (the firebox under the roof), for the block's height is a stand-in for the ways round it.
+	 */
+	private solidAt(s: Solid, p: V3): number {
+		const [x, y, z] = p;
+		const from = this.floors.get(s);
+		if (from !== undefined) return Math.max(solidDist3(s, p), from - y);
+		if (this.grounded.has(s) && this.levelAt(x, y, z)) return 1;
+		const h = this.holds.get(s);
+		if (!h || y <= Math.min(...h.map((r) => r.top)) - TOP_DEPTH) return solidDist3(s, p);
+		let d = Infinity;
+		for (const r of h) {
+			const dx = Math.max(r.at.x0 - x, x - r.at.x1), dz = Math.max(r.at.z0 - z, z - r.at.z1), dy = y - (r.top - TOP_DEPTH);
+			const out = Math.hypot(Math.max(dx, 0), Math.max(dy, 0), Math.max(dz, 0));
+			d = Math.min(d, out > 0 ? out : Math.max(dx, dy, dz));
+		}
+		return d;
+	}
+	/** Each capsule of the bodies named (all by default) put where `bones` has its bones. */
+	pose(bones: readonly M4[], who: readonly number[] = [0, 1, 2, 3]): this {
+		for (const w of who) {
+			this.on[w] = true;
+			this.bodyBox.set([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], w * 6);
+		}
+		for (let i = 0; i < this.n; i++) {
+			const c = this.caps[i];
+			if (!who.includes(c.who)) continue;
+			const ma = bones[c.bone];
+			const mb = bones[c.bone2];
+			if (!ma || !mb) continue;
+			const r = c.r * Math.max(most(ma), most(mb));
+			const o = i * 7;
+			this.at[o] = px(ma, c.a);
+			this.at[o + 1] = py(ma, c.a);
+			this.at[o + 2] = pz(ma, c.a);
+			this.at[o + 3] = px(mb, c.b);
+			this.at[o + 4] = py(mb, c.b);
+			this.at[o + 5] = pz(mb, c.b);
+			this.at[o + 6] = r;
+			const q = i * 6;
+			for (let k = 0; k < 3; k++) {
+				this.box[q + k] = Math.min(this.at[o + k], this.at[o + 3 + k]) - r;
+				this.box[q + 3 + k] = Math.max(this.at[o + k], this.at[o + 3 + k]) + r;
+				const B = c.who * 6;
+				this.bodyBox[B + k] = Math.min(this.bodyBox[B + k], this.box[q + k]);
+				this.bodyBox[B + 3 + k] = Math.max(this.bodyBox[B + 3 + k], this.box[q + 3 + k]);
+			}
+		}
+		// Each piece's solid: a plane n.q <= d of the bone's frame is (M^-T n).p <= d + (M^-T n).t in the world.
+		for (let pi = 0; pi < this.pieces.length; pi++) {
+			const pc = this.pieces[pi];
+			if (!who.includes(pc.who)) continue;
+			const m = bones[pc.bone];
+			this.mats[pi] = m ?? null;
+			// (Its planes are posed when first asked for: most pieces are near nothing most steps.)
+			this.planed[pi] = 0;
+			if (!m) continue;
+			const sc = most(m);
+			const lb = pc.balls;
+			for (let k = 0, o = this.ballAt[pi] * 4; k < lb.length; k += 4, o += 4) {
+				const l: V3 = [lb[k], lb[k + 1], lb[k + 2]];
+				this.balls[o] = px(m, l);
+				this.balls[o + 1] = py(m, l);
+				this.balls[o + 2] = pz(m, l);
+				this.balls[o + 3] = lb[k + 3] * sc;
+			}
+			const q = pi * 6;
+			this.pbox.set([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], q);
+			for (const ci of pc.caps)
+				for (let k = 0; k < 3; k++) {
+					this.pbox[q + k] = Math.min(this.pbox[q + k], this.box[ci * 6 + k]);
+					this.pbox[q + 3 + k] = Math.max(this.pbox[q + 3 + k], this.box[ci * 6 + 3 + k]);
+				}
+		}
+		return this;
+	}
+	/** Whether each piece's planes are posed for its bone as it is now. */
+	private readonly planed: Uint8Array;
+	/** Piece pi's planes put where its bone is. */
+	private plane(pi: number): void {
+		this.planed[pi] = 1;
+		{
+			const pc = this.pieces[pi];
+			const m = this.mats[pi] as M4;
+			// (The inverse of the bone's 3x3: its cofactors over its determinant; M^-T is the cofactor matrix over it.)
+			const a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
+			const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+			const D = -(b * i - c * h), E = a * i - c * g, F = -(a * h - b * g);
+			const G = b * f - c * e, H = -(a * f - c * d), I = a * e - b * d;
+			const det = a * A + b * B + c * C;
+			const o = pi * K * 4;
+			for (let k = 0; k < K; k++) {
+				const x = DIRS[k * 3], y = DIRS[k * 3 + 1], z = DIRS[k * 3 + 2];
+				// (M^-T n: M^-1 is the cofactors' transpose over the determinant, so M^-T is the cofactors over it.)
+				const nx = (A * x + B * y + C * z) / det;
+				const ny = (D * x + E * y + F * z) / det;
+				const nz = (G * x + H * y + I * z) / det;
+				const l = Math.sqrt(nx * nx + ny * ny + nz * nz);
+				this.planes[o + k * 4] = nx / l;
+				this.planes[o + k * 4 + 1] = ny / l;
+				this.planes[o + k * 4 + 2] = nz / l;
+				this.planes[o + k * 4 + 3] = (pc.reach[k] + nx * m[12] + ny * m[13] + nz * m[14]) / l;
+			}
+		}
+	}
+	/** How far a point is outside piece pi's solid (the most of its planes: exact inside, at most the true distance outside), and the plane that says so. */
+	solidRoom(pi: number, x: number, y: number, z: number): { d: number; k: number } {
+		if (!this.planed[pi]) this.plane(pi);
+		const P = this.planes;
+		const o = pi * K * 4;
+		let d = -Infinity;
+		let best = 0;
+		for (let k = 0; k < K; k++) {
+			const v = P[o + k * 4] * x + P[o + k * 4 + 1] * y + P[o + k * 4 + 2] * z - P[o + k * 4 + 3];
+			if (v > d) {
+				d = v;
+				best = k;
+			}
+		}
+		return { d, k: best };
+	}
+	/**
+	 * The least room a ball of radius `r` at (x, y, z) has from body `who`: for each of its pieces near, the further
+	 * out of its capsules and its solid (both hold the mesh: the mesh is at least that far), the least over pieces.
+	 * Negative: that deep in. With the way out (unit) in `out` and the piece in `out[3]`. A solver keeps its limbs'
+	 * balls out by this; a touch puts a hand at room 0 (on the fur, not in it).
+	 */
+	room(who: number, x: number, y: number, z: number, r: number, out: Float64Array | null = null, reach = 0.06, grow: Float64Array | null = null, off: readonly boolean[] | null = null, most = 0, clear = Infinity): number {
+		let least = Infinity;
+		const B = who * 6;
+		const g = r + reach + most;
+		if (!this.on[who] || x < this.bodyBox[B] - g || x > this.bodyBox[B + 3] + g || y < this.bodyBox[B + 1] - g || y > this.bodyBox[B + 4] + g || z < this.bodyBox[B + 2] - g || z > this.bodyBox[B + 5] + g) return least;
+		const A = this.at;
+		for (let pi = 0; pi < this.pieces.length; pi++) {
+			if (this.pieces[pi].who !== who || !this.mats[pi] || off?.[pi]) continue;
+			const q = pi * 6;
+			if (x < this.pbox[q] - g || x > this.pbox[q + 3] + g || y < this.pbox[q + 1] - g || y > this.pbox[q + 4] + g || z < this.pbox[q + 2] - g || z > this.pbox[q + 5] + g) continue;
+			// (Each bound holds the mesh, so the mesh is at least as far as the furthest of them: cheapest first, and the
+			// rest not looked at once one already puts the piece further than `clear` or than a nearer piece.)
+			const gp = r + (grow ? grow[pi] : 0);
+			const enough = Math.min(clear, least);
+			// Its balls: the distance to the nearest's surface.
+			let bd = Infinity;
+			let bn0 = 0, bn1 = 1, bn2 = 0;
+			const W = this.balls;
+			for (let o = this.ballAt[pi] * 4; o < this.ballAt[pi + 1] * 4; o += 4) {
+				const wx = x - W[o], wy = y - W[o + 1], wz = z - W[o + 2];
+				const l = Math.sqrt(wx * wx + wy * wy + wz * wz);
+				const d = l - W[o + 3];
+				if (d < bd) {
+					bd = d;
+					if (l > 1e-9) {
+						bn0 = wx / l;
+						bn1 = wy / l;
+						bn2 = wz / l;
+					}
+				}
+			}
+			if (bd - gp >= enough) continue;
+			// The capsules: the distance to the nearest's axis less its radius.
+			let cd = Infinity;
+			let cn0 = 0, cn1 = 1, cn2 = 0;
+			for (const ci of this.pieces[pi].caps) {
+				const o = ci * 7;
+				const ux = A[o + 3] - A[o], uy = A[o + 4] - A[o + 1], uz = A[o + 5] - A[o + 2];
+				const L = ux * ux + uy * uy + uz * uz;
+				const t = L > 1e-12 ? Math.min(1, Math.max(0, ((x - A[o]) * ux + (y - A[o + 1]) * uy + (z - A[o + 2]) * uz) / L)) : 0;
+				const wx = x - A[o] - ux * t, wy = y - A[o + 1] - uy * t, wz = z - A[o + 2] - uz * t;
+				const l = Math.sqrt(wx * wx + wy * wy + wz * wz);
+				const d = l - A[o + 6];
+				if (d < cd) {
+					cd = d;
+					if (l > 1e-9) {
+						cn0 = wx / l;
+						cn1 = wy / l;
+						cn2 = wz / l;
+					}
+				}
+			}
+			if (cd - gp >= enough) continue;
+			const s = this.solidRoom(pi, x, y, z);
+			const o = pi * K * 4 + s.k * 4;
+			// (Each holds the mesh, so the mesh is at least as far as the furthest of the three.)
+			const far = Math.max(cd, s.d, bd);
+			const d = far - r - (grow ? grow[pi] : 0);
+			if (d < least) {
+				least = d;
+				if (out) {
+					if (far === s.d) [out[0], out[1], out[2]] = [this.planes[o], this.planes[o + 1], this.planes[o + 2]];
+					else if (far === bd) [out[0], out[1], out[2]] = [bn0, bn1, bn2];
+					else [out[0], out[1], out[2]] = [cn0, cn1, cn2];
+					out[3] = pi;
+				}
+			}
+		}
+		return least;
+	}
+	/**
+	 * How far the meshes of two bodies are into each other, measured on the meshes themselves: every place on each
+	 * piece of one (its vertices and its edges' points, posed) against the solids of the other's pieces whose boxes
+	 * its piece's box meets, both ways. The deepest, which pieces, and where.
+	 */
+	meshDepth(u: number, v: number): { depth: number; a: number; b: number; p: V3 } {
+		let best = { depth: -Infinity, a: -1, b: -1, p: [0, 0, 0] as V3 };
+		const near = (i: number, j: number) => {
+			const P = this.pbox;
+			const a = i * 6;
+			const b = j * 6;
+			return P[a] <= P[b + 3] && P[b] <= P[a + 3] && P[a + 1] <= P[b + 4] && P[b + 1] <= P[a + 4] && P[a + 2] <= P[b + 5] && P[b + 2] <= P[a + 5];
+		};
+		for (let i = 0; i < this.pieces.length; i++) {
+			const pa = this.pieces[i];
+			const m = this.mats[i];
+			if ((pa.who !== u && pa.who !== v) || !m) continue;
+			const other = pa.who === u ? v : u;
+			for (let j = 0; j < this.pieces.length; j++) {
+				if (this.pieces[j].who !== other || !this.mats[j] || !near(i, j)) continue;
+				const at = pa.at;
+				for (let s = 0; s < at.length; s += 3) {
+					const x = m[0] * at[s] + m[4] * at[s + 1] + m[8] * at[s + 2] + m[12];
+					const y = m[1] * at[s] + m[5] * at[s + 1] + m[9] * at[s + 2] + m[13];
+					const z = m[2] * at[s] + m[6] * at[s + 1] + m[10] * at[s + 2] + m[14];
+					const d = this.depthIn(j, x, y, z);
+					if (d > best.depth) best = { depth: d, a: i, b: j, p: [x, y, z] };
+				}
+			}
+		}
+		return best;
+	}
+	/**
+	 * How deep (x, y, z) is in piece j's mesh, at most: each of its three bounds holds the mesh, so a place is no
+	 * deeper in the mesh than in the least deep of them (its k-DOP, the union of its balls, the union of its
+	 * capsules; negative: outside one of them by so much). A k-DOP is convex, and a head's muzzle and cheek leave
+	 * room in theirs that the balls do not.
+	 */
+	depthIn(j: number, x: number, y: number, z: number): number {
+		let d = -this.solidRoom(j, x, y, z).d;
+		let bd = -Infinity;
+		const W = this.balls;
+		for (let o = this.ballAt[j] * 4; o < this.ballAt[j + 1] * 4; o += 4) {
+			const wx = x - W[o], wy = y - W[o + 1], wz = z - W[o + 2];
+			bd = Math.max(bd, W[o + 3] - Math.sqrt(wx * wx + wy * wy + wz * wz));
+		}
+		d = Math.min(d, bd);
+		let cd = -Infinity;
+		const A = this.at;
+		for (const ci of this.pieces[j].caps) {
+			const o = ci * 7;
+			const ux = A[o + 3] - A[o], uy = A[o + 4] - A[o + 1], uz = A[o + 5] - A[o + 2];
+			const L = ux * ux + uy * uy + uz * uz;
+			const t = L > 1e-12 ? Math.min(1, Math.max(0, ((x - A[o]) * ux + (y - A[o + 1]) * uy + (z - A[o + 2]) * uz) / L)) : 0;
+			const wx = x - A[o] - ux * t, wy = y - A[o + 1] - uy * t, wz = z - A[o + 2] - uz * t;
+			cd = Math.max(cd, A[o + 6] - Math.sqrt(wx * wx + wy * wy + wz * wz));
+		}
+		return Math.min(d, cd);
+	}
+	/** The deepest any place on the named bodies' meshes is under the ground (`groundAt`), for the pieces `which` names. */
+	meshGround(groundAt: (x: number, z: number) => number, which: (pi: number) => boolean): { depth: number; a: number; p: V3 } {
+		let best = { depth: -Infinity, a: -1, p: [0, 0, 0] as V3 };
+		for (let i = 0; i < this.pieces.length; i++) {
+			const m = this.mats[i];
+			if (!m || !this.on[this.pieces[i].who] || !which(i)) continue;
+			// (Only a piece whose box reaches down near the ground.)
+			if (this.pbox[i * 6 + 1] > this.floorAt(groundAt, this.pbox[i * 6], this.pbox[i * 6 + 1], this.pbox[i * 6 + 2]) + 0.4) continue;
+			const at = this.pieces[i].at;
+			for (let s = 0; s < at.length; s += 3) {
+				const x = m[0] * at[s] + m[4] * at[s + 1] + m[8] * at[s + 2] + m[12];
+				const y = m[1] * at[s] + m[5] * at[s + 1] + m[9] * at[s + 2] + m[13];
+				const z = m[2] * at[s] + m[6] * at[s + 1] + m[10] * at[s + 2] + m[14];
+				const d = this.floorAt(groundAt, x, y, z) - y;
+				if (d > best.depth) best = { depth: d, a: i, p: [x, y, z] };
+			}
+		}
+		return best;
+	}
+	/**
+	 * A perch on a bone's mesh as drawn this step: the top of its surface under a foot at (x, z) (the highest place of
+	 * the mesh within `r` of it, across), or with no (x, z) the highest place on the bone: where a bird's feet stand on
+	 * the robot's hand, its open palm or its aerial, on it and not in it. Null if the bone is not posed (or nothing of it
+	 * is under the foot). Birds take their feet to `at` and their weight onto it (birds.ts, behave.ts).
+	 */
+	perch(bone: number, x?: number, z?: number, r = 0.012): { at: V3; up: V3 } | null {
+		const pi = this.pieces.findIndex((p) => p.bone === bone);
+		const m = pi < 0 ? null : this.mats[pi];
+		if (!m || !this.on[this.pieces[pi].who]) return null;
+		const at = this.pieces[pi].at;
+		let best: V3 | null = null;
+		for (let s = 0; s < at.length; s += 3) {
+			const px = m[0] * at[s] + m[4] * at[s + 1] + m[8] * at[s + 2] + m[12];
+			const py = m[1] * at[s] + m[5] * at[s + 1] + m[9] * at[s + 2] + m[13];
+			const pz = m[2] * at[s] + m[6] * at[s + 1] + m[10] * at[s + 2] + m[14];
+			if (x !== undefined && z !== undefined && (px - x) ** 2 + (pz - z) ** 2 > r * r) continue;
+			if (!best || py > best[1]) best = [px, py, pz];
+		}
+		if (!best) return null;
+		// (Which way is up off it there: the way out of its solid at the place, for a bird to stand square on.)
+		const s = this.solidRoom(pi, best[0], best[1] + 0.001, best[2]);
+		const o = pi * K * 4 + s.k * 4;
+		const n: V3 = [this.planes[o], this.planes[o + 1], this.planes[o + 2]];
+		return { at: best, up: n[1] > 0.3 ? n : [0, 1, 0] };
+	}
+	/** The deepest any place on piece pi's mesh is in solid s. */
+	meshInSolid(pi: number, s: Solid): { depth: number; p: V3 } {
+		const m = this.mats[pi];
+		let best = { depth: -Infinity, p: [0, 0, 0] as V3 };
+		if (!m) return best;
+		const at = this.pieces[pi].at;
+		for (let k = 0; k < at.length; k += 3) {
+			const x = m[0] * at[k] + m[4] * at[k + 1] + m[8] * at[k + 2] + m[12];
+			const y = m[1] * at[k] + m[5] * at[k + 1] + m[9] * at[k + 2] + m[13];
+			const z = m[2] * at[k] + m[6] * at[k + 1] + m[10] * at[k + 2] + m[14];
+			const d = -this.solidAt(s, [x, y, z]);
+			if (d > best.depth) best = { depth: d, p: [x, y, z] };
+		}
+		return best;
+	}
+	/**
+	 * Body `who` as a thing a solver keeps a part out of (body.ts `Room`): its mesh as posed last, each piece grown by
+	 * `pad(bone)` metres (for how far it may have moved since), less the pieces `skip` names.
+	 */
+	body(who: number, pad: (bone: number) => number = () => 0, skip: (bone: number) => boolean = () => false): Room {
+		const grow = new Float64Array(this.pieces.length);
+		const off = this.pieces.map((p) => p.who !== who || skip(p.bone));
+		this.pieces.forEach((p, i) => (grow[i] = pad(p.bone)));
+		const most = Math.max(0, ...grow);
+		return {
+			// (A solver asks only how far in a part is: anything clear is told no more than that.)
+			room: (x, y, z, r, out) => this.room(who, x, y, z, r, out, 0.06, grow, off, most, 0),
+		};
+	}
+	/** Which piece holds capsule i (a seam's: its first bone's). */
+	pieceOf(i: number): number {
+		const c = this.caps[i];
+		return this.pieces.findIndex((p) => p.bone === c.bone);
+	}
+	/** Whether two boxes (offsets into `a` and `b`) come within `gap` of each other. */
+	private static near(a: Float64Array, i: number, b: Float64Array, j: number, gap: number): boolean {
+		return a[i] - gap <= b[j + 3] && b[j] - gap <= a[i + 3] && a[i + 1] - gap <= b[j + 4] && b[j + 1] - gap <= a[i + 4] && a[i + 2] - gap <= b[j + 5] && b[j + 2] - gap <= a[i + 5];
+	}
+	/** How far capsules i and j are into each other (negative: the gap between them), with the place and the way out for i. */
+	capCap(i: number, j: number): Contact {
+		const A = this.at;
+		const o = i * 7;
+		const q = j * 7;
+		const d2 = segSeg(A[o], A[o + 1], A[o + 2], A[o + 3], A[o + 4], A[o + 5], A[q], A[q + 1], A[q + 2], A[q + 3], A[q + 4], A[q + 5], this.tmp);
+		const s = this.tmp[0];
+		const t = this.tmp[1];
+		const p: V3 = [A[o] + (A[o + 3] - A[o]) * s, A[o + 1] + (A[o + 4] - A[o + 1]) * s, A[o + 2] + (A[o + 5] - A[o + 2]) * s];
+		const w: V3 = [A[q] + (A[q + 3] - A[q]) * t, A[q + 1] + (A[q + 4] - A[q + 1]) * t, A[q + 2] + (A[q + 5] - A[q + 2]) * t];
+		const d = Math.sqrt(d2);
+		const n: V3 = d > 1e-9 ? [(p[0] - w[0]) / d, (p[1] - w[1]) / d, (p[2] - w[2]) / d] : [0, 1, 0];
+		return { i, j, solid: null, depth: A[o + 6] + A[q + 6] - d, p, n };
+	}
+	/** Every pair of capsules of two different bodies deeper into each other than `-gap`. */
+	pairs(gap = 0, out: Contact[] = []): Contact[] {
+		const W = HULL_WHO.length;
+		for (let u = 0; u < W; u++)
+			for (let v = u + 1; v < W; v++) {
+				if (!this.on[u] || !this.on[v] || !Hull.near(this.bodyBox, u * 6, this.bodyBox, v * 6, gap)) continue;
+				for (let i = 0; i < this.n; i++) {
+					if (this.caps[i].who !== u || !Hull.near(this.box, i * 6, this.bodyBox, v * 6, gap)) continue;
+					for (let j = 0; j < this.n; j++) {
+						if (this.caps[j].who !== v || !Hull.near(this.box, i * 6, this.box, j * 6, gap)) continue;
+						const c = this.capCap(i, j);
+						if (c.depth > -gap) out.push(c);
+					}
+				}
+			}
+		return out;
+	}
+	/** How far capsule i is into solid s (negative: the gap), the deepest place along it and the way out. */
+	capSolid(i: number, s: Solid): Contact {
+		const A = this.at;
+		const o = i * 7;
+		const f = (t: number) => this.solidAt(s, [A[o] + (A[o + 3] - A[o]) * t, A[o + 1] + (A[o + 4] - A[o + 1]) * t, A[o + 2] + (A[o + 5] - A[o + 2]) * t]);
+		// (The signed distance of a convex thing is convex along a line: golden section finds its least.)
+		let lo = 0;
+		let hi = 1;
+		let x1 = hi - PHI * (hi - lo);
+		let x2 = lo + PHI * (hi - lo);
+		let f1 = f(x1);
+		let f2 = f(x2);
+		for (let it = 0; it < 22; it++) {
+			if (f1 <= f2) {
+				hi = x2;
+				x2 = x1;
+				f2 = f1;
+				x1 = hi - PHI * (hi - lo);
+				f1 = f(x1);
+			} else {
+				lo = x1;
+				x1 = x2;
+				f1 = f2;
+				x2 = lo + PHI * (hi - lo);
+				f2 = f(x2);
+			}
+		}
+		let t = (lo + hi) / 2;
+		let d = f(t);
+		const e0 = f(0);
+		const e1 = f(1);
+		if (e0 < d) [t, d] = [0, e0];
+		if (e1 < d) [t, d] = [1, e1];
+		const p: V3 = [A[o] + (A[o + 3] - A[o]) * t, A[o + 1] + (A[o + 4] - A[o + 1]) * t, A[o + 2] + (A[o + 5] - A[o + 2]) * t];
+		const E = 1e-3;
+		const g: V3 = [this.solidAt(s, [p[0] + E, p[1], p[2]]) - this.solidAt(s, [p[0] - E, p[1], p[2]]), this.solidAt(s, [p[0], p[1] + E, p[2]]) - this.solidAt(s, [p[0], p[1] - E, p[2]]), this.solidAt(s, [p[0], p[1], p[2] + E]) - this.solidAt(s, [p[0], p[1], p[2] - E])];
+		const l = Math.hypot(g[0], g[1], g[2]) || 1;
+		return { i, j: -1, solid: s, depth: A[o + 6] - d, p, n: [g[0] / l, g[1] / l, g[2] / l] };
+	}
+	/** Every capsule of the posed bodies deeper into a world solid than `-gap` (the tree of boxes first, then each capsule's box). */
+	world(gap = 0, out: Contact[] = [], skip?: (i: number, s: Solid) => boolean): Contact[] {
+		const tree = this.tree;
+		if (!tree) return out;
+		const hits: Solid[] = [];
+		const walk = (nd: Node, w: number) => {
+			const B = w * 6;
+			if (this.bodyBox[B] - gap > nd.hi[0] || nd.lo[0] - gap > this.bodyBox[B + 3] || this.bodyBox[B + 1] - gap > nd.hi[1] || this.bodyBox[B + 2] - gap > nd.hi[2] || nd.lo[2] - gap > this.bodyBox[B + 5]) return;
+			if (nd.s) hits.push(nd.s);
+			else if (nd.kids) {
+				walk(nd.kids[0], w);
+				walk(nd.kids[1], w);
+			}
+		};
+		for (let w = 0; w < HULL_WHO.length; w++) {
+			if (!this.on[w]) continue;
+			hits.length = 0;
+			walk(tree, w);
+			for (const s of hits) {
+				const b = boxOf(s);
+				for (let i = 0; i < this.n; i++) {
+					if (this.caps[i].who !== w) continue;
+					const q = i * 6;
+					if (this.box[q] - gap > b.hi[0] || b.lo[0] - gap > this.box[q + 3] || this.box[q + 1] - gap > b.hi[1] || this.box[q + 2] - gap > b.hi[2] || b.lo[2] - gap > this.box[q + 5]) continue;
+					if (skip?.(i, s)) continue;
+					const c = this.capSolid(i, s);
+					if (c.depth > -gap) out.push(c);
+				}
+			}
+		}
+		return out;
+	}
+	/** Every capsule of the posed bodies that `which` names, deeper into the ground (`groundAt`) than `-gap`: sampled every 2 cm along it. */
+	ground(groundAt: (x: number, z: number) => number, which: (i: number) => boolean, gap = 0, out: Contact[] = []): Contact[] {
+		const A = this.at;
+		for (let i = 0; i < this.n; i++) {
+			if (!this.on[this.caps[i].who] || !which(i)) continue;
+			const o = i * 7;
+			const L = Math.hypot(A[o + 3] - A[o], A[o + 4] - A[o + 1], A[o + 5] - A[o + 2]);
+			const k = Math.max(1, Math.ceil(L / 0.02));
+			let worst = -Infinity;
+			let at: V3 = [0, 0, 0];
+			for (let s = 0; s <= k; s++) {
+				const t = s / k;
+				const x = A[o] + (A[o + 3] - A[o]) * t;
+				const y = A[o + 1] + (A[o + 4] - A[o + 1]) * t;
+				const z = A[o + 2] + (A[o + 5] - A[o + 2]) * t;
+				const d = A[o + 6] - (y - this.floorAt(groundAt, x, y, z));
+				if (d > worst) {
+					worst = d;
+					at = [x, y, z];
+				}
+			}
+			if (worst > -gap) out.push({ i, j: -1, solid: null, depth: worst, p: at, n: [0, 1, 0] });
+		}
+		return out;
+	}
+	/** Capsule i's name: who and which part. */
+	name(i: number): string {
+		const c = this.caps[i];
+		return `${HULL_WHO[c.who]} ${c.part}`;
+	}
+}

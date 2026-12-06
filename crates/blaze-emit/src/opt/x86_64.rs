@@ -27,10 +27,11 @@ use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 use blaze_tier::{Emitted, Named, Names, Outside, Reloc, RelocKind, TierError, TierName};
 
 use super::CallMode;
+use super::bolt::{Bpg2BodyKey, Bpg2View};
 use super::enc_x64::{
     self as x64, Cc, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, XReg,
 };
-use super::layout::compute_block_layout;
+use super::layout::{compute_block_layout, compute_block_layout_with_pgo, compute_fast_block_layout};
 use super::lir_helpers::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls_x64};
 
@@ -1074,6 +1075,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     && matches!(
                         op,
                         Op::Param | Op::Load | Op::Uninit | Op::Freeze | Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor
+                            | Op::Shl | Op::Lshr | Op::Ashr
                             | Op::Splat
                     )
                     && (op != Op::Splat || extract_const_u64(view, to_idx(at_u32(view.data, inst))) == Some(0))
@@ -1095,7 +1097,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                         let a = view.operands(inst).value();
                         is_x64_vec_ty(ty_at(view.tys, to_idx(a.0)), has_avx2, has_avx512).is_some_and(|(_, _, aw)| aw != VecW::W512)
                     }
-                    Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => !vfp,
+                    Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Not | Op::Neg => !vfp,
                     Op::Mul => !vfp && (vsize == 1 || (has_avx2 && vsize == 2)), // pmullw / vpmulld
                     Op::Smin | Op::Smax | Op::Umin | Op::Umax => !vfp && has_avx2 && vsize <= 2,
                     Op::Fadd | Op::Fsub | Op::Fmul => vfp,
@@ -1205,6 +1207,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             let argc = to_idx(at_u32(view.extra, at + 1));
             let tok = if name == b"llvm.x86.sse2.pause" {
                 argc == 0 && ty == Ty::NONE
+            } else if name == b"llvm.x86.xgetbv" && argc == 1 && ty == Ty::I64 {
+                ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I32
             } else if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
@@ -1948,14 +1952,86 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
     }
 }
 
+/// Telemetry returned by [`emit_opt_x64_with_stats`] (Rule 23 causal proof counters).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(crate) struct X64EmitStats {
+    /// `1` when `compute_fast_block_layout` (`O(V + E)` RPO) was used (`fast_mode == true`).
+    pub fast_layout_hits: u32,
+    /// `1` when Ext-TSP `compute_block_layout` was used (`fast_mode == false`).
+    pub exttsp_layout_hits: u32,
+    /// `1` when multi-instruction ISLE pattern fusion and 16B loop alignment were skipped (`fast_mode == true`).
+    pub pattern_fusion_skipped: u32,
+}
+
 /// Emits native x86-64 (SysV64 / Win64) machine code for verified, optimized `view`.
+/// When `fast_mode == true` (`EmitProfile::Fast` / mega-functions), uses `O(V + E)` RPO block
+/// layout (`compute_fast_block_layout`), skips `O(B^2)` loop-depth accumulation and 16B loop-header
+/// alignment, and skips multi-instruction ISLE pattern fusion while preserving 100% SysV64/Win64
+/// ABI and runtime semantics.
 pub(crate) fn emit_opt_x64<'a>(
     view: View<'_>,
     names: &dyn Names,
     call_mode: CallMode,
     features: u64,
+    fast_mode: bool,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
+    emit_opt_x64_with_stats(view, names, call_mode, features, fast_mode, alloc).map(|(em, _)| em)
+}
+
+/// [`emit_opt_x64`] with causal layout/fusion telemetry ([`X64EmitStats`]).
+pub(crate) fn emit_opt_x64_with_stats<'a>(
+    view: View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    features: u64,
+    fast_mode: bool,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, X64EmitStats), TierError> {
+    emit_opt_x64_inner(view, names, call_mode, features, fast_mode, None, None, alloc)
+}
+
+/// Emits native x86-64 machine code using optional PGO branch weights
+/// `branch_weights(src_block, then_target) -> Option<(taken, not_taken)>` to drive `Ext-TSP`
+/// basic-block layout (`compute_block_layout_with_pgo`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ready for Wave 2 BPG2 wiring in opt/mod.rs"))]
+pub(crate) fn emit_opt_x64_with_pgo<'a>(
+    view: View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    features: u64,
+    branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
+    alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, TierError> {
+    emit_opt_x64_inner(view, names, call_mode, features, false, branch_weights, None, alloc).map(|(em, _)| em)
+}
+
+/// Emits native x86-64 machine code using an optional persisted `BPG2` profile (`Bpg2View`,
+/// `Bpg2BodyKey`) to drive `Ext-TSP` basic-block layout, remapping `br_inst` indices through
+/// `reorder_blocks_rpo` when the input CFG was not already dominator-ordered.
+#[cfg_attr(not(test), expect(dead_code, reason = "ready for Wave 2 BPG2 wiring in opt/mod.rs"))]
+pub(crate) fn emit_opt_x64_with_bpg2<'a>(
+    view: View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    features: u64,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, TierError> {
+    emit_opt_x64_inner(view, names, call_mode, features, false, None, bpg2, alloc).map(|(em, _)| em)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal x86-64 emitter taking explicit fast_mode, PGO, BPG2, and allocator")]
+fn emit_opt_x64_inner<'a>(
+    view: View<'_>,
+    names: &dyn Names,
+    call_mode: CallMode,
+    features: u64,
+    fast_mode: bool,
+    branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
+    alloc: Alloc<'a>,
+) -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     let has_bmi2 = features & blaze_tier::Machine::BMI2 != 0;
     let has_fma = features & blaze_tier::Machine::FMA != 0;
     let has_avx2 = features & blaze_tier::Machine::AVX2 != 0;
@@ -2002,7 +2078,57 @@ pub(crate) fn emit_opt_x64<'a>(
             }
         }
     }
-    let block_order = compute_block_layout(&view, alloc).order;
+    let (block_order, stats) = if fast_mode {
+        (
+            compute_fast_block_layout(&view, alloc).order,
+            X64EmitStats {
+                fast_layout_hits: 1,
+                exttsp_layout_hits: 0,
+                pattern_fusion_skipped: 1,
+            },
+        )
+    } else if let Some(cb) = branch_weights {
+        (
+            compute_block_layout_with_pgo(&view, Some(cb), alloc).order,
+            X64EmitStats {
+                fast_layout_hits: 0,
+                exttsp_layout_hits: 1,
+                pattern_fusion_skipped: 0,
+            },
+        )
+    } else if let Some((profile, body)) = bpg2 {
+        let cb = |src_block: usize, _then_target: usize| -> Option<(u64, u64)> {
+            if src_block >= view.blocks() {
+                return None;
+            }
+            let term = view.terminator(Block(u32_of(src_block)));
+            if view.op(term) != Op::Br {
+                return None;
+            }
+            let orig_inst = rpo_owned
+                .as_ref()
+                .and_then(|r| r.old_inst_of_new.get(term).copied())
+                .unwrap_or(term);
+            profile.branch_counts(body, u32_of(orig_inst))
+        };
+        (
+            compute_block_layout_with_pgo(&view, Some(&cb), alloc).order,
+            X64EmitStats {
+                fast_layout_hits: 0,
+                exttsp_layout_hits: 1,
+                pattern_fusion_skipped: 0,
+            },
+        )
+    } else {
+        (
+            compute_block_layout(&view, alloc).order,
+            X64EmitStats {
+                fast_layout_hits: 0,
+                exttsp_layout_hits: 1,
+                pattern_fusion_skipped: 0,
+            },
+        )
+    };
 
     // Precompute outgoing call area size (Win64 32B home space + max stacked outgoing args)
     // and Win64 caller-local `ParamKind::Byval` copy area.
@@ -2032,23 +2158,45 @@ pub(crate) fn emit_opt_x64<'a>(
     let slot_base = (win64_byval_base_u64 + max_win64_byval_bytes).next_multiple_of(16);
 
     // 0. Layout local stack slots at `[rsp + slot_base..spill_base]`.
-    let mut slot_cursor = slot_base;
-    let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
-    for slot in view.slots {
-        let align = 1u64 << slot.align.min(12);
-        slot_cursor = slot_cursor.next_multiple_of(align);
-        let Ok(off) = i32::try_from(slot_cursor) else {
+    //    Pack disjoint slot lifetimes when raw slots exceed 1 KiB so `EmitProfile::Fast`
+    //    (which skips mid-end SROA) stays compact on large dispatchers.
+    let raw_slot_bytes: u64 = view.slots.iter().map(|s| u64::from(s.size)).sum();
+    let (slot_at, slot_cursor) = if view.slots.len() > 1
+        && raw_slot_bytes > 1024
+        && view.slots.iter().all(|s| s.align <= 12)
+    {
+        const X64_FRAME_LIMIT: u64 = 0x7fff_ffff;
+        let Ok(packed) = crate::pass::frame::pack_slots(view, slot_base, X64_FRAME_LIMIT, alloc) else {
             return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
         };
-        slot_at.push(off);
-        slot_cursor += u64::from(slot.size);
-    }
+        let mut packed_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(packed.slot_at.len(), alloc);
+        for &off in packed.slot_at.iter() {
+            let Ok(off_i32) = i32::try_from(off) else {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            };
+            packed_slots.push(off_i32);
+        }
+        (packed_slots, packed.end)
+    } else {
+        let mut linear_cursor = slot_base;
+        let mut linear_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
+        for slot in view.slots {
+            let align = 1u64 << slot.align.min(12);
+            linear_cursor = linear_cursor.next_multiple_of(align);
+            let Ok(off) = i32::try_from(linear_cursor) else {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            };
+            linear_slots.push(off);
+            linear_cursor += u64::from(slot.size);
+        }
+        (linear_slots, linear_cursor)
+    };
     let Ok(spill_base) = i32::try_from(slot_cursor.next_multiple_of(8)) else {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
     };
 
     // 1. Precompute block ownership, use counts, constants, and loop depths (single-slab SoAs).
-    with_brand(|brand| -> Result<Emitted<'a>, TierError> {
+    with_brand(|brand| -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     let balloc = BrandedAlloc::new(alloc, brand);
     let mut inst_soa = LinearGuard::new(
         X64InstTable::from_elem_in(
@@ -2123,19 +2271,43 @@ pub(crate) fn emit_opt_x64<'a>(
                     }
                 });
             }
-            let term = view.terminator(Block(b_u32));
-            lir_helpers::for_each_edge(&view, term, |tb, _, _| {
-                let tbi = to_idx(tb);
-                if tbi <= b {
-                    set_at(is_loop_header, tbi, true);
-                    for lb in tbi..=b {
-                        inc_sat_u32(block_depth, lb);
+            if !fast_mode {
+                let term = view.terminator(Block(b_u32));
+                lir_helpers::for_each_edge(&view, term, |tb, _, _| {
+                    let tbi = to_idx(tb);
+                    if tbi <= b {
+                        set_at(is_loop_header, tbi, true);
+                        for lb in tbi..=b {
+                            inc_sat_u32(block_depth, lb);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
-        // 2. ISLE-style x86-64 pattern fusion (`lea [a + b*scale]`, SIB `[base + idx*scale]`, `cmp+jcc`, `cmp+cmovcc`).
+        // 2. ISLE-style x86-64 pattern fusion (`lea [a + b*scale]`, SIB `[base + idx*scale]`,
+        //    `cmp+jcc`, `cmp+cmovcc`, `fma`). In `fast_mode`, keep only `O(N)` `SlotAddr` ->
+        //    `[rsp + off]` direct folding and skip multi-instruction pattern matching.
+        if fast_mode {
+            for inst in 0..len {
+                let op = view.op(inst);
+                if matches!(op, Op::Load | Op::Store) {
+                    let at = to_idx(at_u32(view.data, inst));
+                    let (ptr, off) = if op == Op::Load {
+                        (at_u32(view.extra, at), at_u32(view.extra, at + 1).cast_signed())
+                    } else {
+                        (at_u32(view.extra, at + 1), at_u32(view.extra, at + 2).cast_signed())
+                    };
+                    let pi = to_idx(ptr);
+                    if view.op(pi) == Op::SlotAddr
+                        && let Some(total) = at_i32(&slot_at, to_idx(at_u32(view.data, pi))).checked_add(off)
+                    {
+                        set_at(fusion, inst, X64Fusion::MemRspOff { off: total });
+                        inc_u32(slot_folded, pi);
+                    }
+                }
+            }
+        } else {
         for inst in 0..len {
             let op = view.op(inst);
             let ty = ty_at(view.tys, inst);
@@ -2352,6 +2524,7 @@ pub(crate) fn emit_opt_x64<'a>(
                 }
                 _ => {}
             }
+        }
         }
         for inst in 0..len {
             if view.op(inst) == Op::SlotAddr && at_u32(use_count, inst) > 0 && at_u32(slot_folded, inst) == at_u32(use_count, inst) {
@@ -2944,7 +3117,7 @@ pub(crate) fn emit_opt_x64<'a>(
     let loc_of = inst_soa.loc_of();
     let (_block_depth, is_loop_header, block_byte_off) = blk_soa.columns_mut();
     let is_loop_header: &[bool] = is_loop_header;
-    emit_x64_body(
+    let emitted = emit_x64_body(
         view,
         names,
         call_mode,
@@ -2974,7 +3147,8 @@ pub(crate) fn emit_opt_x64<'a>(
         is_loop_header,
         block_byte_off,
         alloc,
-    )
+    )?;
+    Ok((emitted, stats))
     })
 }
 
@@ -3821,6 +3995,121 @@ fn emit_x64_vec_inst<'a>(
                                 }
                                 x64::vec_int_bin(&mut code, opc, vd, vb);
                             }
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Not => {
+                        let (vd, sp) = dst_vec(inst)?;
+                        let va = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        if has_avx2 {
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0x76, XMM15, XMM15, XMM15); // vpcmpeqd all-1s
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, vd, va, XMM15); // vpxor
+                        } else {
+                            x64::vec_int_bin(&mut code, 0x76, XMM15, XMM15); // pcmpeqd all-1s
+                            if vd != va {
+                                x64::movdqa_rr(&mut code, vd, va);
+                            }
+                            x64::vec_int_bin(&mut code, 0xef, vd, XMM15); // pxor
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Neg => {
+                        let (vd, sp) = dst_vec(inst)?;
+                        let va = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        let sub_opc = match vsize {
+                            0 => 0xf8u8,
+                            1 => 0xf9,
+                            2 => 0xfa,
+                            _ => 0xfb,
+                        };
+                        if has_avx2 {
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, XMM15, XMM15, XMM15); // vpxor zero
+                            x64::avx_vec_int_bin_w(&mut code, l256, sub_opc, vd, XMM15, va); // vpsub*
+                        } else {
+                            x64::vec_int_bin(&mut code, 0xef, XMM15, XMM15); // pxor zero
+                            x64::vec_int_bin(&mut code, sub_opc, XMM15, va); // psub*
+                            if vd != XMM15 {
+                                x64::movdqa_rr(&mut code, vd, XMM15);
+                            }
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Shl | Op::Lshr | Op::Ashr => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let (lhs_v, rhs_v) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+                        let (vd, sp) = dst_vec(inst)?;
+                        if has_avx2 && !l512 && (vsize == 2 || (vsize == 3 && op != Op::Ashr)) {
+                            // AVX2 1-instruction per-lane variable shift (`vpsllvd`/`vpsrlvd`/`vpsravd`/
+                            // `vpsllvq`/`vpsrlvq`), masking counts modulo lane width to match LIR semantics.
+                            let vb = load_vec(&mut code, rhs_v, XMM15)?;
+                            let mask = (8u64 << vsize) - 1;
+                            x64::mov_imm64(&mut code, R10, mask);
+                            x64::mov_gpr_to_xmm(&mut code, vsize == 3, XMM14, R10);
+                            x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM14, XMM14);
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xdb, XMM15, vb, XMM14); // vpand
+                            let va = load_vec(&mut code, lhs_v, XMM14)?;
+                            let opc = match op {
+                                Op::Shl => 0x47u8,
+                                Op::Lshr => 0x45,
+                                _ => 0x46,
+                            };
+                            x64::avx_vec_int_0f38_w(&mut code, l256, vsize == 3, opc, vd, va, XMM15);
+                        } else {
+                            // Baseline SSE2 (`!has_avx2`), `i8`/`i16`, `i64` `ashr`, or 512-bit:
+                            // spill both vectors to a temporary stack scratch (no red zone needed) and
+                            // shift lane-by-lane with exact modulo-width LIR semantics.
+                            let va = load_vec(&mut code, lhs_v, XMM14)?;
+                            let vb = load_vec(&mut code, rhs_v, XMM15)?;
+                            let vec_bytes: i32 = match vw {
+                                VecW::W128 => 16,
+                                VecW::W256 => 32,
+                                VecW::W512 => 64,
+                            };
+                            let lane_bytes: i32 = 1i32 << vsize;
+                            let lane_u8 = u8::try_from(lane_bytes).map_err(|_| TierError::Refused {
+                                tier: TIER,
+                                inst: Some(u32_of(inst)),
+                                what: "x86-64 vector shift lane width",
+                            })?;
+                            let lane_bits: u32 = 8u32 << vsize;
+                            let lanes = vec_bytes / lane_bytes;
+                            let ext = match op {
+                                Op::Shl => 4u8,
+                                Op::Lshr => 5,
+                                _ => 7,
+                            };
+                            x64::push_r64(&mut code, RCX);
+                            x64::alu_ri(&mut code, true, 5, RSP, 2 * vec_bytes);
+                            if l512 {
+                                x64::avx512_vmovdqu64_store(&mut code, va, RSP, 0);
+                                x64::avx512_vmovdqu64_store(&mut code, vb, RSP, vec_bytes);
+                            } else if has_avx2 {
+                                x64::vmovdqu_store(&mut code, l256, va, RSP, 0);
+                                x64::vmovdqu_store(&mut code, l256, vb, RSP, vec_bytes);
+                            } else {
+                                x64::movdqu_store(&mut code, va, RSP, 0);
+                                x64::movdqu_store(&mut code, vb, RSP, vec_bytes);
+                            }
+                            for k in 0..lanes {
+                                let off = k * lane_bytes;
+                                x64::load_disp(&mut code, lane_u8, R10, RSP, off);
+                                x64::load_disp(&mut code, lane_u8, RCX, RSP, vec_bytes + off);
+                                if lane_bits < 32 {
+                                    X64EmitCtx::extend_x64(&mut code, R10, R10, lane_bits, op == Op::Ashr);
+                                    x64::alu_ri(&mut code, false, 4, RCX, i32_of(u64::from(lane_bits - 1)));
+                                }
+                                x64::shift_cl(&mut code, lane_bits == 64, ext, R10);
+                                x64::store_disp(&mut code, lane_u8, R10, RSP, off);
+                            }
+                            if l512 {
+                                x64::avx512_vmovdqu64_load(&mut code, vd, RSP, 0);
+                            } else if has_avx2 {
+                                x64::vmovdqu_load(&mut code, l256, vd, RSP, 0);
+                            } else {
+                                x64::movdqu_load(&mut code, vd, RSP, 0);
+                            }
+                            x64::alu_ri(&mut code, true, 0, RSP, 2 * vec_bytes);
+                            x64::pop_r64(&mut code, RCX);
                         }
                         store_vec_spill(&mut code, vd, sp);
                     }
@@ -8098,6 +8387,31 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         x64::prefetcht0(&mut code, rptr, 0);
                     } else if name == b"llvm.x86.sse2.pause" {
                         code.extend_from_slice(&[0xF3, 0x90]);
+                    } else if name == b"llvm.x86.xgetbv" {
+                        let (rd, sp) = dst_gpr(inst)?;
+                        let xcr_v = at_u32(view.extra, at + 2);
+                        let rxcr = load_gpr(&mut code, xcr_v, R10)?;
+                        if rxcr != R10 {
+                            x64::mov_rr(&mut code, false, R10, rxcr);
+                        }
+                        x64::push_r64(&mut code, RAX);
+                        x64::push_r64(&mut code, RCX);
+                        x64::push_r64(&mut code, RDX);
+                        x64::mov_rr(&mut code, false, RCX, R10);
+                        // `xgetbv`: reads XCR[ECX] into EDX:EAX.
+                        code.extend_from_slice(&[0x0F, 0x01, 0xD0]);
+                        x64::shift_ri(&mut code, true, 4, RDX, 32);
+                        x64::mov_rr(&mut code, false, R10, RAX);
+                        x64::alu_rr(&mut code, true, 0x09, R10, RDX);
+                        x64::pop_r64(&mut code, RDX);
+                        x64::pop_r64(&mut code, RCX);
+                        x64::pop_r64(&mut code, RAX);
+                        if rd != R10 {
+                            x64::mov_rr(&mut code, true, rd, R10);
+                        }
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
                     } else {
                         return Err(TierError::Refused {
                             tier: TIER,
@@ -8125,7 +8439,17 @@ mod tests {
     use blaze_own::Alloc;
     use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
 
-    use super::{CallMode, emit_opt_x64};
+    use super::{CallMode, emit_opt_x64_with_stats};
+
+    fn emit_opt_x64<'a>(
+        view: blaze_lir::View<'_>,
+        names: &dyn Names,
+        call_mode: CallMode,
+        features: u64,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_tier::Emitted<'a>, blaze_tier::TierError> {
+        super::emit_opt_x64(view, names, call_mode, features, false, alloc)
+    }
 
     struct OneCName(&'static str);
 
@@ -8247,6 +8571,84 @@ mod tests {
         assert!(has_vex3(&emitted.code, 1, false, false, 0x59), "expected vmulps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x58), "expected vaddps");
         assert!(!has_vex3(&emitted.code, 2, false, false, 0xb8), "must not emit FMA3 without Machine::FMA");
+    }
+
+    #[test]
+    fn emits_x86_xgetbv_target_intrinsic() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let xcr = b.param(Ty::I32);
+        let intr_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+        let intr_id = b.intrinsic("llvm.x86.xgetbv", intr_sig);
+        let val = b.target_intrinsic(intr_id, &[xcr]);
+        b.ret(&[val]);
+        let func = b.finish_checked().expect("xgetbv LIR builds");
+
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+            .expect("llvm.x86.xgetbv emits on x86-64");
+        assert!(
+            emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]),
+            "expected xgetbv opcode 0F 01 D0 in {:02x?}",
+            emitted.code.as_slice()
+        );
+    }
+
+    #[test]
+    fn emits_vector_shifts_not_and_neg_sse2_and_avx2() {
+        let alloc = test_alloc();
+        // Verify all 3 vector shifts on baseline SSE2 (0) and AVX2 across i8/i16/i32/i64 lanes.
+        for (scalar, lanes, avx2_only) in [
+            (Scalar::I8, 16u32, false),
+            (Scalar::I16, 8, false),
+            (Scalar::I32, 4, false),
+            (Scalar::I64, 2, false),
+            (Scalar::I32, 8, true),
+            (Scalar::I64, 4, true),
+        ] {
+            let vty = Ty::vector(scalar, lanes).expect("vec ty");
+            for (op, avx2_opc) in [(Op::Shl, 0x47u8), (Op::Lshr, 0x45), (Op::Ashr, 0x46)] {
+                let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                let sig = b.sig(
+                    Conv::C,
+                    Variadic::No,
+                    &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                    &[],
+                );
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let pa = b.param(Ty::PTR);
+                let pb = b.param(Ty::PTR);
+                let pout = b.param(Ty::PTR);
+                let va = b.load(vty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+                let vb = b.load(vty, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+                let shifted = b.binary(op, Flags::NONE, va, vb);
+                let flipped = b.unary(Op::Not, Flags::NONE, shifted);
+                let negated = b.unary(Op::Neg, Flags::NONE, flipped);
+                b.store(Flags::NONE, negated, pout, 0, MemAttrs::aligned(0));
+                b.ret(&[]);
+                let func = b.finish_checked().expect("vec shift LIR builds");
+
+                if !avx2_only {
+                    let sse2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                        .expect("baseline SSE2 vector shift/not/neg emits");
+                    assert!(!sse2.code.is_empty());
+                }
+                let avx2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
+                    .expect("AVX2 vector shift/not/neg emits");
+                let l256 = lanes * scalar.bits(64) == 256;
+                if scalar == Scalar::I32 || (scalar == Scalar::I64 && op != Op::Ashr) {
+                    assert!(
+                        has_vex3(&avx2.code, 2, scalar == Scalar::I64, l256, avx2_opc),
+                        "expected AVX2 variable shift opcode {avx2_opc:#x} for {scalar:?}x{lanes} {op:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -9582,6 +9984,248 @@ mod tests {
             // And the record must seal cleanly into `bzcode10`!
             let sealed = blaze_tier::record::seal(emitted).expect("framed x86-64 record must seal cleanly");
             assert!(sealed.record().unwind_frame.is_some());
+        }
+    }
+
+    #[test]
+    fn emits_x64_bpg2_branch_weights_flip_emitted_block_order() {
+        use blaze_own::testing::TestHeap;
+
+        use super::{emit_opt_x64_with_bpg2, emit_opt_x64_with_pgo};
+        use super::super::bolt::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry};
+
+        // Symmetric side-effecting diamond with distinct 32-bit immediates
+        // (`0x1357_2469` in `arm_a` storing to `[ptr + 0]` vs `0x2469_1357` in `arm_b` storing to
+        // `[ptr + 8]`): flipping `BPG2` branch weights on `entry`'s `Op::Br` must flip which arm
+        // is emitted first in the x86-64 machine code (Rule 23: test the cause directly).
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::SysV64,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let arm_a = b.create_block(BlockKind::Normal);
+        let arm_b = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let cond_x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let ptr = b.param(Ty::PTR);
+        let c0 = b.iconst(Ty::I64, 0);
+        let is_zero = b.icmp(blaze_lir::IntCond::Eq, cond_x, c0);
+        b.br(Flags::NONE, is_zero, (arm_a, &[]), (arm_b, &[]));
+
+        b.begin(arm_a);
+        let k_a = b.iconst(Ty::I64, 0x1357_2469);
+        let a1 = b.binary(Op::Add, Flags::NONE, y, k_a);
+        b.store(Flags::NONE, a1, ptr, 0, MemAttrs::aligned(3));
+        let a2 = b.binary(Op::Xor, Flags::NONE, a1, k_a);
+        b.jump((merge, &[a2]));
+
+        b.begin(arm_b);
+        let k_b = b.iconst(Ty::I64, 0x2469_1357);
+        let b1 = b.binary(Op::Add, Flags::NONE, y, k_b);
+        b.store(Flags::NONE, b1, ptr, 8, MemAttrs::aligned(3));
+        let b2 = b.binary(Op::Xor, Flags::NONE, b1, k_b);
+        b.jump((merge, &[b2]));
+
+        b.begin(merge);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+
+        let func = b.finish_checked().expect("bpg2 x64 diamond LIR builds");
+        let view = func.view();
+        let entry_br = u32::try_from(view.terminator(entry)).expect("entry br fits u32");
+        let sym = Symbol::of_name("x86_64::bpg2_diamond");
+
+        let prof_favor_a = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym.0,
+                br_inst: entry_br,
+                taken: 9_950,
+                not_taken: 50,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+        let prof_favor_b = Bpg2Profile::new_in(
+            &[BranchEntropyEntry {
+                body: sym.0,
+                br_inst: entry_br,
+                taken: 50,
+                not_taken: 9_950,
+                mispredicts: 10,
+            }],
+            &[],
+            TestHeap,
+        );
+
+        let em_a = emit_opt_x64_with_bpg2(
+            view,
+            &NoNames,
+            CallMode::DirectBl,
+            0,
+            Some((prof_favor_a.as_view(), Bpg2BodyKey::from(sym))),
+            alloc,
+        )
+        .expect("x64 emit favoring arm_a succeeds");
+        let em_b = emit_opt_x64_with_bpg2(
+            view,
+            &NoNames,
+            CallMode::DirectBl,
+            0,
+            Some((prof_favor_b.as_view(), Bpg2BodyKey::from(sym))),
+            alloc,
+        )
+        .expect("x64 emit favoring arm_b succeeds");
+
+        let tag_a = 0x1357_2469u32.to_le_bytes();
+        let tag_b = 0x2469_1357u32.to_le_bytes();
+        let find_tag = |code: &[u8], tag: [u8; 4]| -> usize {
+            code.windows(4)
+                .position(|w| w == tag)
+                .unwrap_or_else(|| panic!("missing x86-64 immediate tag {tag:02x?} in emitted code"))
+        };
+
+        let a_pos_a = find_tag(&em_a.code, tag_a);
+        let a_pos_b = find_tag(&em_a.code, tag_b);
+        assert!(
+            a_pos_a < a_pos_b,
+            "BPG2 favoring then-arm must emit arm_a (byte {a_pos_a}) before arm_b (byte {a_pos_b})"
+        );
+
+        let b_pos_a = find_tag(&em_b.code, tag_a);
+        let b_pos_b = find_tag(&em_b.code, tag_b);
+        assert!(
+            b_pos_b < b_pos_a,
+            "BPG2 favoring else-arm must emit arm_b (byte {b_pos_b}) before arm_a (byte {b_pos_a})"
+        );
+        assert_ne!(em_a.code.as_slice(), em_b.code.as_slice());
+
+        // Callback entry point produces identical bytes to BPG2 entry point.
+        let cb_favor_b = |src: usize, then_tgt: usize| -> Option<(u64, u64)> {
+            if src == 0 && then_tgt == 1 { Some((50, 9_950)) } else { None }
+        };
+        let em_cb = emit_opt_x64_with_pgo(
+            view,
+            &NoNames,
+            CallMode::DirectBl,
+            0,
+            Some(&cb_favor_b),
+            alloc,
+        )
+        .expect("x64 emit_with_pgo succeeds");
+        assert_eq!(em_cb.code.as_slice(), em_b.code.as_slice());
+    }
+
+    /// Rule 23 causal proof: x86-64 `fast_mode: true` (`EmitProfile::Fast`) MUST take `O(V + E)`
+    /// RPO block layout (`compute_fast_block_layout`), skip multi-instruction ISLE pattern fusion,
+    /// and emit valid sealed SysV64 & Win64 machine code across all 3 `EmitProfile`s.
+    #[test]
+    fn x64_fast_mode_uses_rpo_layout_and_emits_valid_code() {
+        let alloc = test_alloc();
+
+        for conv in [Conv::SysV64, Conv::Win64] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                conv,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            let slot = b.slot(8, 3, SlotKind::Temp);
+
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let seed = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let one = b.iconst(Ty::I64, 1);
+            let two = b.iconst(Ty::I64, 2);
+            let sptr = b.slot_addr(slot);
+            b.store(Flags::NONE, seed, sptr, 0, MemAttrs::aligned(3));
+            b.jump((header, &[zero, seed]));
+
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let cond = b.icmp(blaze_lir::IntCond::Slt, i, n);
+            b.br(Flags::NONE, cond, (body, &[]), (exit, &[acc]));
+
+            b.begin(body);
+            let base = b.load(Ty::I64, Flags::NONE, sptr, 0, MemAttrs::aligned(3));
+            let sh = b.binary(Op::Shl, Flags::NONE, i, two);
+            let mixed = b.binary(Op::Add, Flags::NONE, base, sh);
+            let next_acc = b.binary(Op::Add, Flags::NONE, acc, mixed);
+            let next_i = b.binary(Op::Add, Flags::NONE, i, one);
+            b.jump((header, &[next_i, next_acc]));
+
+            b.begin(exit);
+            let res = b.param(Ty::I64);
+            b.ret(&[res]);
+
+            let func = b.finish_verified().expect("x86-64 fast_mode loop LIR verifies");
+
+            let (em_fast, st_fast) = emit_opt_x64_with_stats(
+                func.view(),
+                &NoNames,
+                CallMode::GotSlot,
+                Machine::X64_LEVEL,
+                true,
+                alloc,
+            )
+            .expect("x86-64 fast_mode emit must succeed");
+            let (em_opt, st_opt) = emit_opt_x64_with_stats(
+                func.view(),
+                &NoNames,
+                CallMode::GotSlot,
+                Machine::X64_LEVEL,
+                false,
+                alloc,
+            )
+            .expect("x86-64 opt emit must succeed");
+
+            assert_eq!(st_fast.fast_layout_hits, 1, "{conv:?} fast_mode must take compute_fast_block_layout");
+            assert_eq!(st_fast.exttsp_layout_hits, 0, "{conv:?} fast_mode must skip Ext-TSP");
+            assert_eq!(st_fast.pattern_fusion_skipped, 1, "{conv:?} fast_mode must skip pattern fusion");
+
+            assert_eq!(st_opt.fast_layout_hits, 0, "{conv:?} opt mode must use Ext-TSP");
+            assert_eq!(st_opt.exttsp_layout_hits, 1, "{conv:?} opt mode must hit compute_block_layout");
+            assert_eq!(st_opt.pattern_fusion_skipped, 0, "{conv:?} opt mode must run pattern fusion");
+
+            assert!(!em_fast.code.is_empty());
+            assert!(!em_opt.code.is_empty());
+            assert!(blaze_tier::record::seal(em_fast).is_ok(), "{conv:?} fast_mode record must seal");
+            assert!(blaze_tier::record::seal(em_opt).is_ok(), "{conv:?} opt record must seal");
+
+            if conv == Conv::SysV64 {
+                let linux_x64 = Machine {
+                    arch: blaze_tier::Arch::X86_64,
+                    os: blaze_tier::Os::Linux,
+                    features: Machine::X64_LEVEL,
+                };
+                for profile in [crate::EmitProfile::Fast, crate::EmitProfile::MidOpt, crate::EmitProfile::Opt] {
+                    let (rec, insts, _) = crate::emit_opt_record_with_profile(
+                        func.verified(),
+                        &NoNames,
+                        &RoutinePlaces::NONE,
+                        linux_x64,
+                        profile,
+                        &[],
+                        alloc,
+                    )
+                    .unwrap_or_else(|e| panic!("x86-64 {profile:?} record emit failed: {e:?}"));
+                    assert!(insts > 0, "x86-64 {profile:?} must emit non-empty code");
+                    assert!(blaze_tier::record::seal(rec).is_ok(), "x86-64 {profile:?} record must seal");
+                }
+            }
         }
     }
 }

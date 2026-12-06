@@ -232,7 +232,7 @@ impl Vars {
             Source::Process(entries) => {
                 for entry in *entries {
                     if let Some((it, value)) = split(entry.to_bytes())
-                        && it == name
+                        && process_var_eq(it.as_bytes(), name.as_bytes())
                     {
                         return Some(value);
                     }
@@ -269,7 +269,7 @@ impl Vars {
             Source::Process(entries) => {
                 for entry in *entries {
                     if let Some((it, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=')
-                        && it.as_bytes() == name
+                        && process_var_eq(it.as_bytes(), name)
                     {
                         return Some(value);
                     }
@@ -336,6 +336,15 @@ impl fmt::Debug for Vars {
 fn split(entry: &[u8]) -> Option<(&str, &str)> {
     let at = entry.iter().position(|byte| *byte == b'=')?;
     Some((core::str::from_utf8(&entry[..at]).ok()?, core::str::from_utf8(&entry[at + 1..]).ok()?))
+}
+
+/// Process environment variable name equality: exact on POSIX, ASCII case-insensitive on Windows
+/// (where `GetEnvironmentStringsW` exposes mixed-case keys such as `Path` and `UserProfile`).
+#[blaze::pure]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn process_var_eq(a: &[u8], b: &[u8]) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
 /// The variables a holder may read.

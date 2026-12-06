@@ -126,19 +126,27 @@ fn check_export_flags_rejects_opt_all_without_aot_experimental_and_accepts_with_
 fn select_export_tier_policy_optimizes_all_when_no_pgo_and_gates_when_pgo_present() {
     use blaze_ladder::run::make_one::export_lto::{AotTierPolicy, NoPgoBehavior};
 
-    // Unprofiled `--aot-experimental` (no PGO, no `--opt-all`) MUST resolve to `OptAll` so
-    // straight-line and recursive hot paths never silently emit `EmitProfile::Fast` (Rule 3, Rule 16).
-    assert_eq!(select_export_tier_policy(false, false), AotTierPolicy::OptAll);
-    assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
-    assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
+    // Unprofiled `--aot-experimental` (no PGO, no `--opt-all`) defaults to `StaticLoopsOnly`
+    // (heavy `Opt` for loop-bearing / `#[inline(always)]` functions, `EmitProfile::Fast` for
+    // loop-free cold functions); explicit `--opt-all` always resolves to `OptAll`.
+    bstd::test::assert_eq!(
+        select_export_tier_policy(false, false),
+        AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
+        }
+    );
+    bstd::test::assert_eq!(select_export_tier_policy(true, false), AotTierPolicy::OptAll);
+    bstd::test::assert_eq!(select_export_tier_policy(true, true), AotTierPolicy::OptAll);
 
     // When a persisted `BPG1` PGO profile IS loaded without `--opt-all`, PGO-gated tiering stays active.
-    assert_eq!(
+    bstd::test::assert_eq!(
         select_export_tier_policy(false, true),
         AotTierPolicy::PgoGated {
             min_pgo_weight: 100,
             promote_unprofiled_loops: true,
-            without_pgo: NoPgoBehavior::OptAll,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
         }
     );
 }
@@ -1793,11 +1801,15 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
             lir_misses: 1,
             emit_hits: 998,
             emit_misses: 2,
+            hot_pgo_opt_bodies: 5,
+            mid_opt_bodies: 20,
+            cold_fast_bodies: 100,
+            pre_emit_lir_dedup_folded: 15,
         },
     );
     assert_eq!(
         lto_line.as_str(),
-        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000)"
+        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000 hot_opt=5 mid_opt=20 cold_fast=100 lir_dedup=15)"
     );
 
     let mut link_line = String::new_in(erased.handle());

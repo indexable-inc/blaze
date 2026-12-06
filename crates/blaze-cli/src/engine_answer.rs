@@ -878,15 +878,27 @@ pub(crate) struct Printed {
     /// two can never disagree.
     pub(crate) bodies_whole: bool,
     pub(crate) replayable: bool,
+    /// `Stage::Lints` was intentionally skipped (e.g. `check_for_start` in `blaze build`/`run`/`test`):
+    /// a `blaze check` (`skip_lints = false`) must never certify from a `lints_skipped` answer,
+    /// while another start command (`skip_lints = true`) can certify immediately.
+    pub(crate) lints_skipped: bool,
 }
 
 impl Printed {
     fn byte(self) -> u8 {
-        u8::from(self.names) | u8::from(self.bodies_whole) << 1 | u8::from(self.replayable) << 2
+        u8::from(self.names)
+            | u8::from(self.bodies_whole) << 1
+            | u8::from(self.replayable) << 2
+            | u8::from(self.lints_skipped) << 3
     }
 
     fn of_byte(byte: u8) -> Printed {
-        Printed { names: byte & 1 != 0, bodies_whole: byte & 2 != 0, replayable: byte & 4 != 0 }
+        Printed {
+            names: byte & 1 != 0,
+            bodies_whole: byte & 2 != 0,
+            replayable: byte & 4 != 0,
+            lints_skipped: byte & 8 != 0,
+        }
     }
 }
 
@@ -1854,7 +1866,7 @@ pub(crate) fn decode_pointer_bytes<'m>(first: Key, sealed: &'m [u8]) -> Result<R
         return Ok(Err(Unreadable::Older));
     }
     let facts = Facts { files: word(pointer, 68), printed: Printed::of_byte(pointer[72]), findings: word(pointer, 73), owed: word(pointer, 77) };
-    if pointer[72] > 7 {
+    if pointer[72] > 15 {
         return Ok(Err(Unreadable::Older));
     }
     let keys = HeaderPages { keys: core::array::from_fn(|i| key_at(pointer, SHARDS_AT + i * 32)) };
@@ -2000,7 +2012,7 @@ pub(crate) const ANSWER_ROOT: &str = "answer";
 /// shards are folded and `{name}.reach.delta` is reset to empty. Small answers (`<= 512` pages)
 /// keep the single `{name}.reach` root.
 pub(crate) const REACH_SHARD_PAGES: usize = 512;
-pub(crate) const REACH_SHARDS_MOST: usize = (1usize << blaze_drive::answers::MOST_BITS) / REACH_SHARD_PAGES;
+pub(crate) const REACH_SHARDS_MOST: usize = (1usize << blaze_engine::pages::MOST_BITS) / REACH_SHARD_PAGES;
 /// Maximum page indexes accumulated in `{name}.reach.delta` before folding into changed base shards.
 pub(crate) const REACH_DELTA_CAP: usize = 512;
 const REACH_DELTA_SUFFIX: &str = "delta";
@@ -2197,6 +2209,7 @@ pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: Printed,
@@ -2210,7 +2223,7 @@ pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     (last_root, workers): (Option<Key>, core::num::NonZeroU32),
     save_base: SaveBase,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
 }
 
 /// [`save_edit`] encoding in compact `BER7`/`BEP7` + `BEXT` `TaskTable` mode (`encode_compact` /
@@ -2224,6 +2237,7 @@ pub(crate) fn save_edit_compact<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: Printed,
@@ -2237,7 +2251,7 @@ pub(crate) fn save_edit_compact<'m, D: Driver, S: Sharing>(
     (last_root, workers): (Option<Key>, core::num::NonZeroU32),
     save_base: SaveBase,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, EncodeMode::Compact)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, EncodeMode::Compact)
 }
 
 /// [`save_edit`] keying every page into the reach root: the page edit test's planted control.
@@ -2249,6 +2263,7 @@ pub(crate) fn save_edit_rekeying_all<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: Printed,
@@ -2260,7 +2275,7 @@ pub(crate) fn save_edit_rekeying_all<'m, D: Driver, S: Sharing>(
     frame: &Frame,
     last_root: Option<Key>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Keep, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Keep, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
 }
 
 /// The `Ready` driver's commit of an edit (D187, engine_ready_check.rs): `kept`'s changed rows
@@ -2275,6 +2290,7 @@ pub(crate) fn save_changes<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: Printed,
@@ -2289,7 +2305,7 @@ pub(crate) fn save_changes<'m, D: Driver, S: Sharing>(
     save_base: SaveBase,
     hint: LastSaveHint<'_>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, DEFAULT_ENCODE_MODE)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, DEFAULT_ENCODE_MODE)
 }
 
 /// [`save_changes`] encoding in compact `BER7`/`BEP7` + `BEXT` `TaskTable` mode
@@ -2302,6 +2318,7 @@ pub(crate) fn save_changes_compact<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: Printed,
@@ -2316,7 +2333,7 @@ pub(crate) fn save_changes_compact<'m, D: Driver, S: Sharing>(
     save_base: SaveBase,
     hint: LastSaveHint<'_>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, EncodeMode::Compact)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, EncodeMode::Compact)
 }
 
 const SAVE_TASK_FRAME: usize = 64 << 10;
@@ -2870,6 +2887,7 @@ fn save<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: Printed,
@@ -3406,7 +3424,7 @@ fn save<'m, D: Driver, S: Sharing>(
     // this build holds non-failed closed toolchain rows, so any fresh project or git worktree
     // automatically reuses pre-warmed `core`/`alloc`/`std`/`bstd`.
     let tc_cx = cx.span("answer: toolchain_base");
-    keep_toolchain_base(&tc_cx, store, lent, toolchain, tools, kept, workers, alloc, frame)?;
+    keep_toolchain_base(&tc_cx, store, lent, toolchain, target, tools, kept, workers, alloc, frame)?;
     drop(tc_cx);
     store.pin(name, &[key])?;
     // Reset `<name>.journal` to `[key]` (reusing the exact same 32-byte root record as `name`)
@@ -4196,19 +4214,21 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     Ok(fallback)
 }
 
-/// Opens the pre-warmed toolchain-only fallback base (`tool-base.<PINNED>.<TRIPLE>.<tools>`),
+/// Opens the pre-warmed toolchain-only fallback base (`tool-base.<PINNED>.<target>.<tools>`),
 /// verifying its pointer, lines, root directory, reach roots, and non-empty `root.files` (so a
 /// pre-fix `tool-base` written without `by_file` is never loaded to leak stale `CrateScope` rows).
+#[expect(clippy::too_many_arguments, reason = "toolchain base open edge: each argument one handle")]
 pub(crate) fn open_toolchain_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     alloc: SharedAlloc<'a>,
     frame: &'f Frame,
 ) -> Result<Option<LoadedBase<'m, 'a>>, CliError> {
-    let name = toolchain_base_root(toolchain, tools, frame);
+    let name = toolchain_base_root(toolchain, target, tools, frame);
     let Some(loaded) = open_named_base(
         cx,
         store,
@@ -4229,12 +4249,13 @@ pub(crate) fn open_toolchain_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     Ok(Some(loaded))
 }
 
-/// The home-wide toolchain-only answer root: `tool-base.<PINNED>.<TRIPLE>.<tools>`.
+/// The home-wide toolchain-only answer root: `tool-base.<PINNED>.<target>.<tools>`.
 /// Holds only closed toolchain crate rows (`CrateScope` and `ImplBucket`) with empty checkout
 /// leaves so any fresh project or git worktree on the same `(toolchain, target, tools)` starts
 /// with `core`/`alloc`/`std`/`bstd` already standing via [`StoredBase::OtherCheckout`].
 pub(crate) fn toolchain_base_root<'f>(
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     frame: &'f Frame,
 ) -> blaze_own::String<&'f Frame> {
@@ -4244,7 +4265,7 @@ pub(crate) fn toolchain_base_root<'f>(
     name.push_str("tool-base.");
     name.push_str(&tc_hex.as_str()[..16]);
     name.push('.');
-    name.push_str(crate::graph::TRIPLE);
+    name.push_str(target.as_str());
     name.push('.');
     for byte in &tools_id.0[..8] {
         let _ = write!(name, "{byte:02x}");
@@ -4254,16 +4275,17 @@ pub(crate) fn toolchain_base_root<'f>(
 
 /// Fallback lookup for a fresh checkout that has neither its own answer nor a matching workspace
 /// base: loads the pre-warmed toolchain-only `Answer` pointer under
-/// `tool-base.<PINNED>.<TRIPLE>.<tools>`.
+/// `tool-base.<PINNED>.<target>.<tools>`.
 #[cfg(test)]
 pub(crate) fn load_toolchain_base<'m, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     frame: &Frame,
 ) -> Result<Option<Result<Pointer<'m>, Unreadable>>, CliError> {
-    let name = toolchain_base_root(toolchain, tools, frame);
+    let name = toolchain_base_root(toolchain, target, tools, frame);
     load_pointer(cx, store, name.as_str())
 }
 
@@ -4285,7 +4307,7 @@ fn copy_row<'a>(row: &blaze_engine::Row<'_>, alloc: SharedAlloc<'a>) -> blaze_en
     }
 }
 
-/// Writes or merges the toolchain-only fallback base (`tool-base.<PINNED>.<TRIPLE>.<tools>`)
+/// Writes or merges the toolchain-only fallback base (`tool-base.<PINNED>.<target>.<tools>`)
 /// whenever `kept` contains non-failed toolchain rows (`store.is_toolchain`). Unchanged bases
 /// perform no writes; new toolchain sets (e.g. `bstd` added after `std`) are merged cleanly.
 #[expect(clippy::too_many_arguments, reason = "toolchain base save edge: each argument one handle")]
@@ -4294,6 +4316,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     workers: core::num::NonZeroU32,
@@ -4331,7 +4354,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     if fresh_names.is_empty() {
         return Ok(());
     }
-    let tc_root = toolchain_base_root(toolchain, tools, frame);
+    let tc_root = toolchain_base_root(toolchain, target, tools, frame);
     let existing_ptr = match load_pointer(cx, store, tc_root.as_str())? {
         Some(Ok(ptr)) => Some((ptr.root, ptr.headers)),
         _ => None,
@@ -4542,7 +4565,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     pointer.extend_from_slice(POINTER_MAGIC);
     pointer.extend_from_slice(&encoded.root.0.0);
     pointer.extend_from_slice(&empty_lines_key.0.0);
-    let printed = Printed { names: true, bodies_whole: false, replayable: false };
+    let printed = Printed { names: true, bodies_whole: false, replayable: false, lints_skipped: false };
     let facts = Facts { files: encoded.files, printed, findings: encoded.findings, owed: encoded.owed };
     pointer.extend_from_slice(&facts.files.to_le_bytes());
     pointer.push(facts.printed.byte());
@@ -5223,7 +5246,7 @@ mod reach_shard_tests {
     fn sharded_reach_roots_renew_unchanged_shards_in_o1_and_keep_every_page_reachable() {
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5303,7 +5326,7 @@ mod reach_shard_tests {
     fn multi_page_edit_across_shards_probes_only_changed_pages_and_folds_cleanly() {
         let io = Io::simulated(SimWorld::new(43, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5442,7 +5465,7 @@ mod reach_shard_tests {
         let mut rng = io.need_rng().expect("rng");
         let out = io.need_out().expect("out");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5621,7 +5644,7 @@ mod reach_shard_tests {
         // roots are NOT LRU-evicted while unpinned records are swept), and verify ALL radix shards,
         // directory sub-records, top root, and task pages survive!
         let gc = crate::gc::run_with(
-            &cx, &fs, &host, &clock, &mut rng, Some("/h"),
+            &cx, &fs, &host, &clock, &mut rng, Some(crate::store::HomeRoot::UserHome("/h")),
             crate::gc::GcOpts { max_store_bytes: Some(16 << 20), dry_run: false, all_formats: false, background: false },
             &out, &err, heap,
         ).expect("run gc");
@@ -5665,7 +5688,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_a_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_a").expect("wt_a")).expect("open wt_a");
         let wt_b_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_b").expect("wt_b")).expect("open wt_b");
         let manifest_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
@@ -5739,8 +5762,8 @@ mod reach_shard_tests {
         let wt_a_root = root_name("/wt_a", frame);
         let wt_b_root = root_name("/wt_b", frame);
         let saved = save_edit(
-            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, &tools, &cold,
-            Printed { names: true, bodies_whole: true, replayable: true },
+            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &cold,
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
             (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
             (None, core::num::NonZeroU32::MIN), SaveBase::KeepWith(aux),
         ).expect("save wt_a");
@@ -5802,7 +5825,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5875,7 +5898,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5952,7 +5975,7 @@ mod reach_shard_tests {
         ptr_bytes.extend_from_slice(&enc.root.0.0);
         ptr_bytes.extend_from_slice(&lines_key.0.0);
         ptr_bytes.extend_from_slice(&enc.files.to_le_bytes());
-        ptr_bytes.push(Printed { names: true, bodies_whole: true, replayable: true }.byte());
+        ptr_bytes.push(Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }.byte());
         ptr_bytes.extend_from_slice(&enc.findings.to_le_bytes());
         ptr_bytes.extend_from_slice(&enc.owed.to_le_bytes());
         ptr_bytes.extend_from_slice(&tools_digest(&tools).0);
@@ -6136,7 +6159,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_compact").expect("wt_compact")).expect("wt dir");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
@@ -6193,9 +6216,10 @@ mod reach_shard_tests {
             &lent,
             "compact.test",
             toolchain,
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
             &tools,
             &cold,
-            Printed { names: true, bodies_whole: true, replayable: true },
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
             (lines.0, &lines.1),
             None,
             &rows,
@@ -6270,9 +6294,10 @@ mod reach_shard_tests {
             &lent,
             "compact.test",
             toolchain,
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
             &tools,
             &inc,
-            Printed { names: true, bodies_whole: true, replayable: true },
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
             (lines.0, &lines.1),
             &stored_store,
             &rows,
@@ -6327,7 +6352,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_a_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_a").expect("wt_a")).expect("open wt_a");
         let wt_b_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_b").expect("wt_b")).expect("open wt_b");
         let manifest_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
@@ -6395,8 +6420,8 @@ mod reach_shard_tests {
         let wt_a_root = root_name("/wt_a_compact", frame);
         let wt_b_root = root_name("/wt_b_compact", frame);
         let saved = save_edit(
-            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, &tools, &cold,
-            Printed { names: true, bodies_whole: true, replayable: true },
+            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &cold,
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
             (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
             (None, core::num::NonZeroU32::MIN), SaveBase::Keep,
         ).expect("save wt_a compact");
@@ -6499,7 +6524,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_dirty_pages").expect("wt_dirty_pages")).expect("wt dir");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
@@ -6586,8 +6611,8 @@ mod reach_shard_tests {
         cold.records.insert(task_reader, rec_v1);
 
         let saved_cold = save_edit_compact(
-            &cx, &mut store, &lent, "dirty.pages.test", toolchain, &tools, &cold,
-            Printed { names: true, bodies_whole: true, replayable: true },
+            &cx, &mut store, &lent, "dirty.pages.test", toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &cold,
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
             (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
             (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
         ).expect("save cold");
@@ -6654,8 +6679,8 @@ mod reach_shard_tests {
             }
             let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc), edit_answer, &edit_causes, inc_records);
             save_changes_compact(
-                &cx, &mut store, &lent, "dirty.pages.test", toolchain, &tools, &kept,
-                Printed { names: true, bodies_whole: true, replayable: true },
+                &cx, &mut store, &lent, "dirty.pages.test", toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &kept,
+                Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
                 (lines.0, &lines.1), &stored, &rows, &journal, alloc, frame, &[],
                 (Some(saved_cold.root), core::num::NonZeroU32::MIN), SaveBase::Skip, LastSaveHint::NONE,
             ).expect("save delta")

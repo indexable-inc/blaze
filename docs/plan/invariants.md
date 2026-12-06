@@ -997,7 +997,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-6279 claims. By level: 30 none, 479 unverified, 425 obligation, 5298 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
+6313 claims. By level: 30 none, 481 unverified, 425 obligation, 5330 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1034,20 +1034,21 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-scope | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sha256 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-shapes | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| blaze-silicon | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sim | 0 | 17 | 0 | 802 | 0 | 0 | 0 | 0 |
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
 | blaze-std | 0 | 70 | 19 | 1628 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 357 | 112 | 2261 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 112 | 2293 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
 | consts | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | defaults | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | derives | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| gpu | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| gpu | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-native-api | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
@@ -1248,6 +1249,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::backtrace::registers#1`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is noalloc Unverified: inline register read touches no memory and never allocates.
 - **`blaze-sys::backtrace::registers#2`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is nopanic Unverified: inline register read never panics.
 - **`blaze-sys::backtrace::registers#3`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is nonblocking Unverified: inline register read never blocks.
+- **`blaze-sys::cpu::cpuid#1`** *unverified* trusted (`crates/blaze-sys/src/cpu.rs:442`): `cpuid` is noalloc Unverified: CPUID/XGETBV read-only hardware feature queries: inline assembly never allocates.
+- **`blaze-sys::cpu::cpuid#2`** *unverified* trusted (`crates/blaze-sys/src/cpu.rs:442`): `cpuid` is nopanic Unverified: CPUID/XGETBV read-only hardware feature queries: inline assembly never panics.
 - **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:320`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
 - **`blaze-sys::linux::wait::clock_gettime_vdso#2`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:320`): `clock_gettime_vdso` is nopanic Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page or makes the system call and returns an integer, never unwinding or panicking.
 - **`blaze-sys::macos::__error#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:220`): `__error` is noalloc Unverified: libSystem thread-local errno pointer.

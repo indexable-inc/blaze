@@ -61,6 +61,13 @@ aws_lc_rs = [
     "aws-lc-rs/aws-lc-sys",
     "aws-lc-rs/prebuilt-nasm",
 ]
+blaze-pqc = [
+    "dep:blaze-ed25519",
+    "dep:blaze-pqc",
+    "dep:blaze-sha256",
+    "dep:blaze-sys",
+    "tls12",
+]
 brotli = [
     "dep:brotli",
     "dep:brotli-decompressor",
@@ -115,6 +122,22 @@ required-features = ["ring"]
 version = "1.18"
 optional = true
 default-features = false
+
+[dependencies.blaze-ed25519]
+path = "../../crates/blaze-ed25519"
+optional = true
+
+[dependencies.blaze-pqc]
+path = "../../crates/blaze-pqc"
+optional = true
+
+[dependencies.blaze-sha256]
+path = "../../crates/blaze-sha256"
+optional = true
+
+[dependencies.blaze-sys]
+path = "../../crates/blaze-sys"
+optional = true
 
 [dependencies.brotli]
 version = "8"

@@ -1,9 +1,10 @@
 name: release
 
 # Builds and publishes self-contained v2 `blaze` (`blaze-cli`), `blaze-launcher`, `blaze-fact-shim`,
-# and the pinned v2 toolchain shelf (`crates/blaze-toolchain/PINNED` + source packs) for macOS ARM64,
-# Linux ARM64, and Linux x86-64 using pinned v2 `blaze` (with a one-time Stage-0 bootstrap hop on
-# Linux x86-64 until its first release is published).
+# and the pinned v2 toolchain shelf (`crates/blaze-toolchain/PINNED` + source packs) for Linux ARM64,
+# Linux x86-64, and macOS ARM64 on ONE fast `ix-cpu-32` ARM64 runner using `--target` cross-compilation
+# (plus a ~30s native x86-64 execution smoke check of the packaged tarball; zero `macos-*` runners
+# and zero `ubuntu-*` compiler build jobs).
 # Uploads all release assets + SHA256SUMS + B3SUMS + library archive to Cloudflare R2
 # (`blaze-releases`, served at https://blaze-releases.ix.dev) and GitHub Releases, and updates
 # the `canary` (and optionally `stable`) channel pointers.
@@ -41,8 +42,183 @@ env:
   BLAZE_CORES: all
 
 jobs:
+  preflight:
+    name: preflight release invariants
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 200
+      - name: Validate pins, scripts, and crates/blaze-toolchain/PINNED freshness (<15s)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BLAZE_VERSION: ${{ inputs.blaze_version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          # 1. Fail fast on malformed release tag (if explicitly provided by tag push or workflow_dispatch).
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag=""
+          fi
+          if [ -n "$tag" ] && [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::release tag '$tag' must match vMAJOR.MINOR[.PATCH] (e.g. v0.2, v0.2.1, v1.0, or canary v0.YYYYMMDD.N)" >&2
+            exit 1
+          fi
+
+          # 2. Validate .github/blaze-cli-version, pins/toolchain, and build.sh stopgap tripwire.
+          [ -s .github/blaze-cli-version ] || { echo "::error::missing or empty .github/blaze-cli-version" >&2; exit 1; }
+          cli_ver="$(tr -d '[:space:]' < .github/blaze-cli-version)"
+          cli_ver="${cli_ver#v}"
+          if [[ ! "$cli_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::.github/blaze-cli-version ('$cli_ver') is not a valid version" >&2
+            exit 1
+          fi
+          [ -s pins/toolchain ] || { echo "::error::missing or empty pins/toolchain" >&2; exit 1; }
+
+          eff_ver="$cli_ver"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BLAZE_VERSION:-}" ]; then
+            eff_ver="${INPUT_BLAZE_VERSION#v}"
+          fi
+          stopgap_ver="$(sed -nE 's/^AOT_STOPGAP_VERSION="([^"]+)"$/\1/p' .github/actions/script/build.sh | head -n 1)"
+          if [ -n "$stopgap_ver" ] && [ "$eff_ver" != "$stopgap_ver" ]; then
+            echo "::error::effective blaze version '$eff_ver' disagrees with build.sh AOT_STOPGAP_VERSION='$stopgap_ver'; remove or update the stopgap before releasing" >&2
+            exit 1
+          fi
+
+          # 3. Validate shell scripts syntax and release script list (zero Python).
+          bash -n \
+            .github/actions/script/build.sh \
+            .github/actions/script/key.sh \
+            .github/actions/script/bins.sh \
+            .github/actions/script/check.sh \
+            .github/actions/blaze/resolve.sh \
+            .github/actions/blaze/install.sh \
+            .github/actions/blaze/warm-toolchain.sh
+          .github/actions/script/bins.sh release >/dev/null
+
+          # 4. Validate pins/clang.json and pins/answers/*.json structure via jq (zero Python).
+          command -v jq >/dev/null 2>&1 || { echo "::error::jq is required for release preflight JSON validation" >&2; exit 1; }
+          jq -e '
+            (.version | type == "string" and length > 0) and
+            (.targets["aarch64-unknown-linux-gnu"].sha256 | type == "string" and length == 64) and
+            (.targets["x86_64-unknown-linux-gnu"].sha256 | type == "string" and length == 64) and
+            (.targets["aarch64-apple-darwin"].sha256 | type == "string" and length == 64) and
+            (.cross_sysroots | type == "object" and length > 0)
+          ' pins/clang.json >/dev/null || { echo "::error::pins/clang.json is invalid or missing required target/sysroot fields" >&2; exit 1; }
+          jq empty pins/answers/rustc.json pins/answers/own_targets.json
+
+          # 5. Validate crates/blaze-toolchain/PINNED format and freshness against the exact default
+          #    blaze-std workspace crate closure + library/ + pins/answers/ (zero AOT compile).
+          [ -f crates/blaze-toolchain/PINNED ] || { echo "::error::missing crates/blaze-toolchain/PINNED" >&2; exit 1; }
+          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+          if [[ ! "$pinned" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::crates/blaze-toolchain/PINNED ('$pinned') must be 64 lower-case hex digits" >&2
+            exit 1
+          fi
+
+          pin_commit="$(git log -n 1 --format=%H -- crates/blaze-toolchain/PINNED)"
+          if [ -z "$pin_commit" ] && [ -f .git/shallow ]; then
+            git fetch --unshallow --quiet
+            pin_commit="$(git log -n 1 --format=%H -- crates/blaze-toolchain/PINNED)"
+          fi
+          if [ -z "$pin_commit" ]; then
+            echo "::error::could not locate commit history for crates/blaze-toolchain/PINNED" >&2
+            exit 1
+          fi
+
+          manifests=()
+          while IFS= read -r m; do
+            [ -n "$m" ] && manifests+=("$m")
+          done < <(find crates -maxdepth 4 -name Cargo.toml \
+            ! -path '*/target/*' ! -path '*/tests/*' ! -path '*/benches/*' ! -path '*/examples/*' ! -path '*/vendor/*' \
+            -type f | sort)
+
+          bstd_dirs=()
+          while IFS= read -r d; do
+            [ -n "$d" ] && bstd_dirs+=("$d")
+          done < <(awk '
+            FNR == 1 {
+              cur_dir = FILENAME
+              sub(/\/Cargo\.toml$/, "", cur_dir)
+              cur_pkg = ""
+              section = ""
+            }
+            /^\[/ {
+              section = $0
+              sub(/[ \t]*#.*$/, "", section)
+              next
+            }
+            section == "[package]" && cur_pkg == "" && /^[ \t]*name[ \t]*=/ {
+              v = $0
+              sub(/^[^"]*"/, "", v)
+              sub(/".*$/, "", v)
+              cur_pkg = v
+              pkg_dir[cur_pkg] = cur_dir
+              next
+            }
+            (section == "[dependencies]" || section ~ /^\[target\..*\.dependencies\]$/) && cur_pkg != "" {
+              line = $0
+              sub(/#.*$/, "", line)
+              if (line ~ /optional[ \t]*=[ \t]*true/) next
+              if (line ~ /^[ \t]*[A-Za-z0-9_-]+[ \t]*(\.|=)/) {
+                k = line
+                sub(/^[ \t]*/, "", k)
+                sub(/[ \t]*(\.|=).*$/, "", k)
+                if (line ~ /package[ \t]*=[ \t]*"/) {
+                  p = line
+                  sub(/^.*package[ \t]*=[ \t]*"/, "", p)
+                  sub(/".*$/, "", p)
+                  dep = p
+                } else {
+                  dep = k
+                }
+                deps[cur_pkg] = deps[cur_pkg] "\t" dep
+              }
+            }
+            END {
+              q[1] = "blaze-std"; h = 1; t = 1
+              while (h <= t) {
+                p = q[h++]
+                if (seen[p]++) continue
+                if (p in pkg_dir) {
+                  print pkg_dir[p]
+                  n = split(deps[p], arr, "\t")
+                  for (i = 2; i <= n; i++) {
+                    if (arr[i] != "" && !seen[arr[i]]) q[++t] = arr[i]
+                  }
+                }
+              }
+            }
+          ' "${manifests[@]}" | sort -u)
+
+          [ "${#bstd_dirs[@]}" -gt 0 ] || { echo "::error::failed to resolve default blaze-std crate closure" >&2; exit 1; }
+
+          stale_files="$(git diff --name-only "$pin_commit"..HEAD -- \
+            library/ \
+            pins/answers/rustc.json \
+            pins/answers/own_targets.json \
+            "${bstd_dirs[@]}" | grep -Ev '(^|/)\.|(^|/)target/' || true)"
+          if [ -n "$stale_files" ]; then
+            echo "::error::crates/blaze-toolchain/PINNED ($pinned, last updated in ${pin_commit:0:10}) is stale: toolchain source files changed since then!" >&2
+            printf '%s\n' "$stale_files" | head -n 30 >&2
+            echo "::error::refresh crates/blaze-toolchain/PINNED via toolchain_cut (write_pin: true) before running a release" >&2
+            exit 1
+          fi
+
+          echo "Release preflight OK (blaze-cli=$eff_ver, PINNED=${pinned:0:12}, bstd_closure=${#bstd_dirs[@]} crates)"
+
   prepare:
     name: prepare release
+    needs: [preflight]
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     outputs:
@@ -165,49 +341,14 @@ jobs:
           if-no-files-found: error
 
   build:
-    name: ${{ matrix.target }}
-    needs: prepare
-    runs-on: ${{ matrix.os }}
+    name: build all targets (Linux ARM64, Linux x86-64, macOS ARM64)
+    needs: [preflight, prepare]
+    runs-on: [self-hosted, arm64, ix, ix-cpu-32]
     timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # One-time Stage-0 bootstrap hop until the next release publishes and `.github/blaze-cli-version`
-          # is bumped (removed immediately in the post-release bump PR):
-          # - aarch64-apple-darwin: v0.20261203.1 embedded M5 FEAT_CSSC -> SIGILL on M1 macos-15 (#3089)
-          # - aarch64-unknown-linux-gnu: v0.20261203.1 hit misel UndefinedVReg during --opt-all LTO (#3115)
-          # - x86_64-unknown-linux-gnu: first x86-64 release archive (#2919; bzcode10 + opt-CAS landed in #3095/#3098/#3100)
-          - { target: aarch64-apple-darwin, os: [macos-15], stage0: true }
-          - { target: aarch64-unknown-linux-gnu, os: [ubuntu-26.04-arm], stage0: true }
-          - { target: x86_64-unknown-linux-gnu, os: [ubuntu-26.04], stage0: true }
     env:
-      NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: configure swap headroom on 16 GiB hosted runner
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          if [ "${RUNNER_ENVIRONMENT:-}" != self-hosted ] && [ ! -f /swapfile-blaze ]; then
-            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-            swap_gb=0
-            if [ "${avail_gb:-0}" -ge 40 ]; then
-              swap_gb=16
-            elif [ "${avail_gb:-0}" -ge 20 ]; then
-              swap_gb=8
-            fi
-            if [ "$swap_gb" -gt 0 ]; then
-              sudo fallocate -l "${swap_gb}G" /swapfile-blaze
-              sudo chmod 600 /swapfile-blaze
-              sudo mkswap /swapfile-blaze
-              sudo swapon /swapfile-blaze
-              sudo sysctl -w vm.swappiness=10
-              free -h
-              df -h /
-            fi
-          fi
       - uses: actions/download-artifact@v8
         with:
           name: toolchain-shelf
@@ -216,17 +357,17 @@ jobs:
         id: blaze-setup
         uses: ./.github/actions/blaze
         with:
-          install-pinned: ${{ matrix.stage0 && 'false' || 'true' }}
+          # One-time Stage-0 bootstrap hop until v0.20261205.0 publishes and `.github/blaze-cli-version`
+          # is bumped (removed immediately in the post-release bump PR).
+          install-pinned: "false"
           version: ${{ needs.prepare.outputs.blaze_version }}
-          warm-toolchain: ${{ !matrix.stage0 && 'true' || 'false' }}
+          warm-toolchain: "false"
           need-clang: "true"
-          cache-store: ${{ (!matrix.stage0 && runner.environment != 'self-hosted') && 'true' || 'false' }}
-          save-store: ${{ (!matrix.stage0 && runner.environment != 'self-hosted') && 'true' || 'false' }}
+          cache-store: "false"
+          save-store: "false"
       - name: ensure rustup (one-time bootstrap hop)
-        if: matrix.stage0
         uses: ./.github/actions/rustup
       - name: Build Stage-0 blaze via pinned nightly (one-time bootstrap hop)
-        if: matrix.stage0
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -246,7 +387,8 @@ jobs:
           tc="$(tr -d '[:space:]' < pins/toolchain)"
           run_bounded 600 rustup toolchain install "$tc" --profile minimal --no-self-update
           run_bounded 3600 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release --target-dir target/stage0 \
-            -p blaze-cli --bin blaze --bin blaze-fact-shim \
+            -p blaze-cli --bin blaze \
+            -p blaze-fact-shim --bin blaze-fact-shim \
             -p blaze-launcher --bin blaze-launcher
           bin="$HOME/.blaze/bin"
           mkdir -p "$bin" "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
@@ -262,14 +404,43 @@ jobs:
           rm -rf target/stage0
           export PATH="$bin:$PATH"
           echo "$bin" >> "$GITHUB_PATH"
-          blaze --version
-          run_bounded 600 blaze warm-toolchain
-      - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
+          blaze_ver_line="$(blaze --version)"
+          echo "$blaze_ver_line"
+          # Persistent ABI-versioned NVMe store keyed by compiler producer ABI (from `blaze --version`)
+          # + `crates/blaze-toolchain/PINNED` so release retries on the same compiler ABI reuse warm
+          # NVMe records instead of rebuilding ~250k items cold, while ABI or PINNED bumps cleanly
+          # isolate into a fresh directory. Keeps only the 2 most recently used ABI stores on NVMe.
+          abi_tag="$(printf '%s' "$blaze_ver_line" | sed -nE 's/^blaze [^ ]+ \((.*)\)$/\1/p')"
+          [ -n "$abi_tag" ] || abi_tag="$blaze_ver_line"
+          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+          abi_key="$(printf '%s\n%s\n' "$abi_tag" "$pinned" | sha256sum | cut -c1-16)"
+          release_stores_root="$HOME/.blaze/ci-release-stores"
+          release_home="$release_stores_root/$abi_key"
+          mkdir -p "$release_stores_root" "$release_home"
+          chmod 700 "$release_stores_root" "$release_home"
+          touch "$release_home"
+          old_idx=0
+          while IFS= read -r dir; do
+            [ -d "$dir" ] || continue
+            old_idx=$((old_idx + 1))
+            if [ "$old_idx" -gt 2 ]; then
+              echo "Pruning old CI release store: $dir"
+              rm -rf -- "$dir"
+            fi
+          done < <(ls -1dt "$release_stores_root"/* 2>/dev/null || true)
+          export BLAZE_HOME="$release_home"
+          echo "BLAZE_HOME=$release_home" >> "$GITHUB_ENV"
+          echo "Using persistent NVMe release store: $release_home (abi='$abi_tag', pinned=${pinned:0:12})"
+          for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            echo "::group::blaze warm-toolchain --target $target"
+            run_bounded 600 blaze warm-toolchain --target "$target" --stats
+            echo "::endgroup::"
+          done
+      - name: Fail-fast tiny-target canary (blaze-fact-shim across all 3 targets)
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
           set -euo pipefail
-          mkdir -p target/release
           run_bounded() {
             local secs=$1; shift
             if command -v timeout >/dev/null 2>&1; then
@@ -280,22 +451,87 @@ jobs:
               "$@"
             fi
           }
+          if ! command -v xz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xz-utils
+          fi
           # Stamp crates/blaze-cli/RELEASE so hermetic self-hosted `blaze build` embeds the exact
           # release version (blaze does not expose ambient host env vars to `option_env!`).
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          run_bounded 12000 blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze -o target/release/blaze
-          # Build `blaze-fact-shim` FIRST with `blaze` so `target/release/blaze-fact-shim` sits
-          # beside `target/release/blaze` before invoking `./target/release/blaze` below (native
-          # build scripts for `ring`/`libc`/`blaze-std` look for `blaze-fact-shim` beside `blaze`).
-          run_bounded 3600 blaze build --aot-experimental --opt-all -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
-          chmod 755 target/release/blaze target/release/blaze-fact-shim
-          # Stage the freshly cut toolchain shelf and build `blaze-launcher` with the newly built
-          # `target/release/blaze` so `blaze-launcher` immediately inherits this release's own
-          # `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
+          # Stage the freshly cut toolchain shelf before building so cross-target std/core packs
+          # (x86_64-unknown-linux-gnu and aarch64-apple-darwin) are present under `$HOME/.blaze/toolchain`.
           mkdir -p "$HOME/.blaze/toolchain"
           cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
-          run_bounded 3600 ./target/release/blaze build --aot-experimental --opt-all -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
-      - name: Archive and checksum
+
+          check_linux_glibc_bin() {
+            local elf_bin="$1"
+            if command -v readelf >/dev/null 2>&1; then
+              bad_ver="$(readelf -V "$elf_bin" 2>/dev/null | grep -E 'Name: GLIBC_2\.(3[5-9]|[4-9][0-9])' || true)"
+              if [ -n "$bad_ver" ]; then
+                echo "::error::$elf_bin requires glibc > 2.34 (breaks site/install.sh glibc_floor=34): $bad_ver" >&2
+                exit 1
+              fi
+              bad_sym="$(readelf -D -sW "$elf_bin" 2>/dev/null | awk '$5 == "GLOBAL" && $7 == "UND" && $8 ~ /^__isoc23_/ { print $8 }' || true)"
+              if [ -n "$bad_sym" ]; then
+                echo "::error::$elf_bin has strong glibc 2.38+ __isoc23_* import(s) (breaks site/install.sh glibc_floor=34): $bad_sym" >&2
+                exit 1
+              fi
+            fi
+          }
+
+          # Prove sysroot auto-fetch, cross-std, ELF/Mach-O linking, and ad-hoc signing across all 3
+          # targets in seconds BEFORE building giant `blaze-cli` (Rule 88: fail-fast by cost order).
+          # Built `blaze-fact-shim` binaries are reused directly by each target's packaging step.
+          for TARGET in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            out_dir="target/release/${TARGET}"
+            mkdir -p "$out_dir"
+            echo "::group::Fail-fast tiny target: blaze-fact-shim (${TARGET})"
+            if [ "$TARGET" = "aarch64-unknown-linux-gnu" ]; then
+              run_bounded 600 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o "$out_dir/blaze-fact-shim" --stats
+            else
+              run_bounded 600 blaze build --aot-experimental --target "$TARGET" -p blaze-fact-shim --bin blaze-fact-shim -o "$out_dir/blaze-fact-shim" --stats
+            fi
+            chmod 755 "$out_dir/blaze-fact-shim"
+            case "$TARGET" in
+              aarch64-unknown-linux-gnu)
+                rc=0
+                err_out="$(run_bounded 30 "$out_dir/blaze-fact-shim" 2>&1)" || rc=$?
+                if [ "$rc" -ne 127 ]; then
+                  echo "::error::$out_dir/blaze-fact-shim exited $rc (expected 127 without BLAZE_FACT_SHIM_RUN); output: $err_out" >&2
+                  exit 1
+                fi
+                check_linux_glibc_bin "$out_dir/blaze-fact-shim"
+                echo "Verified native ARM64 Linux blaze-fact-shim (exit 127 refusal: $err_out)"
+                ;;
+              x86_64-unknown-linux-gnu)
+                if ! readelf -h "$out_dir/blaze-fact-shim" | grep -q 'X86-64'; then
+                  echo "::error::$out_dir/blaze-fact-shim is not an ELF64 x86-64 binary" >&2
+                  exit 1
+                fi
+                check_linux_glibc_bin "$out_dir/blaze-fact-shim"
+                echo "Verified cross-compiled x86-64 ELF64 blaze-fact-shim"
+                ;;
+              aarch64-apple-darwin)
+                hdr="$(od -An -tx1 -N8 "$out_dir/blaze-fact-shim" | tr -d ' \n')"
+                if [ "$hdr" != "cffaedfe0c000001" ]; then
+                  echo "::error::$out_dir/blaze-fact-shim is not an arm64 Mach-O 64-bit image (header=$hdr)" >&2
+                  exit 1
+                fi
+                if ! grep -aFq "/usr/lib/libSystem.B.dylib" "$out_dir/blaze-fact-shim"; then
+                  echo "::error::$out_dir/blaze-fact-shim does not link /usr/lib/libSystem.B.dylib" >&2
+                  exit 1
+                fi
+                if grep -aFq "/usr/lib/libiconv.2.dylib" "$out_dir/blaze-fact-shim"; then
+                  echo "::error::$out_dir/blaze-fact-shim links stray unused /usr/lib/libiconv.2.dylib" >&2
+                  exit 1
+                fi
+                echo "Verified cross-compiled arm64 Mach-O blaze-fact-shim"
+                ;;
+            esac
+            echo "::endgroup::"
+          done
+      - name: Build, verify, and archive aarch64-unknown-linux-gnu (1/3)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
           set -euo pipefail
           run_bounded() {
@@ -308,17 +544,33 @@ jobs:
               "$@"
             fi
           }
+          TARGET="aarch64-unknown-linux-gnu"
+          NAME="blaze-v${BLAZE_RELEASE}-${TARGET}"
+          SRC="target/release/${TARGET}"
+          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+          mkdir -p "$SRC"
+
+          echo "::group::Build ${TARGET} (native host)"
+          run_bounded 12000 blaze build --aot-experimental -p blaze-cli --bin blaze -o "$SRC/blaze"
+          chmod 755 "$SRC/blaze"
+          # Build `blaze-launcher` with the newly built `blaze` so it immediately inherits this
+          # release's own `blaze-export` ABI (e.g. 2-slot Linux `PT_TLS`).
+          run_bounded 3600 "./$SRC/blaze" build --aot-experimental -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher"
+          chmod 755 "$SRC/blaze-launcher"
+          echo "::endgroup::"
+
+          rm -rf "$NAME"
           mkdir -p "$NAME"
           cp LICENSE-APACHE LICENSE-MIT README.md "$NAME/"
-          cp target/release/blaze "$NAME/blaze-${BLAZE_RELEASE}"
+          cp "$SRC/blaze" "$NAME/blaze-${BLAZE_RELEASE}"
           ln -s "blaze-${BLAZE_RELEASE}" "$NAME/blaze"
-          cp target/release/blaze-launcher "$NAME/blaze-launcher"
-          cp target/release/blaze-fact-shim "$NAME/blaze-fact-shim"
+          cp "$SRC/blaze-launcher" "$NAME/blaze-launcher"
+          cp "$SRC/blaze-fact-shim" "$NAME/blaze-fact-shim"
           chmod 755 "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"
           cp -R "$RUNNER_TEMP/toolchain-shelf" "$NAME/toolchain"
           chmod 644 "$NAME/toolchain/"*
-          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
-          [ -f "$NAME/toolchain/$pinned" ] || { echo "::error::bundled toolchain shelf missing pinned manifest $pinned" >&2; exit 1; }
+          [ -f "$NAME/toolchain/$pinned" ] || { echo "::error::bundled toolchain shelf missing pinned manifest $pinned for $TARGET" >&2; exit 1; }
+
           ver_line="$("$NAME/blaze" --version)"
           echo "$ver_line"
           case "$ver_line" in
@@ -326,8 +578,6 @@ jobs:
             *) echo "::error::built blaze --version ($ver_line) does not match BLAZE_RELEASE (${BLAZE_RELEASE})" >&2; exit 1 ;;
           esac
           "$NAME/blaze" toolchain
-          # Smoke-test the packaged `blaze` + sibling `blaze-launcher` end-to-end on a minimal
-          # hello-world crate before archiving and publishing (catches broken launcher ABI or SIGILL).
           smoke_dir="$RUNNER_TEMP/release-smoke"
           rm -rf "$smoke_dir"
           mkdir -p "$smoke_dir/src"
@@ -337,12 +587,10 @@ jobs:
           smoke_out="$(cd "$smoke_dir" && run_bounded 180 "$blaze_bin" run -q --offline)"
           rm -rf "$smoke_dir"
           printf '%s\n' "$smoke_out" | grep -qx "blaze-release-smoke-ok" || {
-            echo "::error::packaged release smoke failed; expected 'blaze-release-smoke-ok', got: $smoke_out" >&2
+            echo "::error::packaged Linux ARM64 smoke failed; expected 'blaze-release-smoke-ok', got: $smoke_out" >&2
             exit 1
           }
-          # Guard site/install.sh's glibc_floor=34 contract on Linux binaries (unversioned or <= 2.34,
-          # zero strong __isoc23_* imports from newer runner headers).
-          if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
+          if command -v readelf >/dev/null 2>&1; then
             for elf_bin in "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"; do
               bad_ver="$(readelf -V "$elf_bin" 2>/dev/null | grep -E 'Name: GLIBC_2\.(3[5-9]|[4-9][0-9])' || true)"
               if [ -n "$bad_ver" ]; then
@@ -356,46 +604,218 @@ jobs:
               fi
             done
           fi
-          if ! command -v xz >/dev/null 2>&1; then
-            if command -v brew >/dev/null 2>&1; then
-              brew install xz
-            else
-              sudo apt-get update && sudo apt-get install -y xz-utils
-            fi
-          fi
           run_bounded 600 bash -euo pipefail -c 'tar cf - "$1" | xz -6 -T0 > "$1.tar.xz"' -- "$NAME"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
-          else
-            shasum -a 256 "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
-          fi
+          sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
           ls -lh "$NAME.tar.xz"
-      - uses: actions/upload-artifact@v7
+      - name: Upload aarch64-unknown-linux-gnu release archive
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.NAME }}
+          name: blaze-v${{ needs.prepare.outputs.version }}-aarch64-unknown-linux-gnu
           path: |
-            ${{ env.NAME }}.tar.xz*
+            blaze-v${{ needs.prepare.outputs.version }}-aarch64-unknown-linux-gnu.tar.xz
+            blaze-v${{ needs.prepare.outputs.version }}-aarch64-unknown-linux-gnu.tar.xz.sha256
           if-no-files-found: error
-      - name: save incremental blaze store
-        if: always() && !matrix.stage0 && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
-        uses: actions/cache/save@v6
+      - name: Cross-compile, verify, and archive x86_64-unknown-linux-gnu (2/3)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          run_bounded() {
+            local secs=$1; shift
+            if command -v timeout >/dev/null 2>&1; then
+              timeout -k 30 "$secs" "$@"
+            elif command -v gtimeout >/dev/null 2>&1; then
+              gtimeout -k 30 "$secs" "$@"
+            else
+              "$@"
+            fi
+          }
+          TARGET="x86_64-unknown-linux-gnu"
+          NAME="blaze-v${BLAZE_RELEASE}-${TARGET}"
+          SRC="target/release/${TARGET}"
+          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+          mkdir -p "$SRC"
+
+          echo "::group::Cross-compile ${TARGET}"
+          run_bounded 12000 blaze build --aot-experimental --target "$TARGET" -p blaze-cli --bin blaze -o "$SRC/blaze"
+          run_bounded 3600 blaze build --aot-experimental --target "$TARGET" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher"
+          chmod 755 "$SRC/blaze" "$SRC/blaze-launcher"
+          echo "::endgroup::"
+
+          rm -rf "$NAME"
+          mkdir -p "$NAME"
+          cp LICENSE-APACHE LICENSE-MIT README.md "$NAME/"
+          cp "$SRC/blaze" "$NAME/blaze-${BLAZE_RELEASE}"
+          ln -s "blaze-${BLAZE_RELEASE}" "$NAME/blaze"
+          cp "$SRC/blaze-launcher" "$NAME/blaze-launcher"
+          cp "$SRC/blaze-fact-shim" "$NAME/blaze-fact-shim"
+          chmod 755 "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"
+          cp -R "$RUNNER_TEMP/toolchain-shelf" "$NAME/toolchain"
+          chmod 644 "$NAME/toolchain/"*
+          [ -f "$NAME/toolchain/$pinned" ] || { echo "::error::bundled toolchain shelf missing pinned manifest $pinned for $TARGET" >&2; exit 1; }
+
+          for elf_bin in "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"; do
+            if ! readelf -h "$elf_bin" | grep -q 'X86-64'; then
+              echo "::error::$elf_bin is not an ELF64 x86-64 binary" >&2
+              exit 1
+            fi
+            bad_ver="$(readelf -V "$elf_bin" 2>/dev/null | grep -E 'Name: GLIBC_2\.(3[5-9]|[4-9][0-9])' || true)"
+            if [ -n "$bad_ver" ]; then
+              echo "::error::$elf_bin requires glibc > 2.34 (breaks site/install.sh glibc_floor=34): $bad_ver" >&2
+              exit 1
+            fi
+            bad_sym="$(readelf -D -sW "$elf_bin" 2>/dev/null | awk '$5 == "GLOBAL" && $7 == "UND" && $8 ~ /^__isoc23_/ { print $8 }' || true)"
+            if [ -n "$bad_sym" ]; then
+              echo "::error::$elf_bin has strong glibc 2.38+ __isoc23_* import(s) (breaks site/install.sh glibc_floor=34): $bad_sym" >&2
+              exit 1
+            fi
+          done
+          echo "Verified cross-compiled x86-64 ELF64 release binaries for ${TARGET}"
+          run_bounded 600 bash -euo pipefail -c 'tar cf - "$1" | xz -6 -T0 > "$1.tar.xz"' -- "$NAME"
+          sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
+          ls -lh "$NAME.tar.xz"
+      - name: Upload x86_64-unknown-linux-gnu release archive
+        uses: actions/upload-artifact@v7
         with:
+          name: blaze-v${{ needs.prepare.outputs.version }}-x86_64-unknown-linux-gnu
           path: |
-            ~/.blaze/store
-            ~/.blaze/sources
-            ~/.blaze/proc-macro
-            ~/.blaze/build-script
-            ~/.blaze/native-code-v1
-            ~/.blaze/native-sysroot-v1
-            ~/.blaze/warm-toolchain
-            ~/.blaze/c-cache
-            ~/.blaze/sdk-answers
-            ~/.blaze/pgo
-          key: ${{ steps.blaze-setup.outputs.store-cache-key }}
+            blaze-v${{ needs.prepare.outputs.version }}-x86_64-unknown-linux-gnu.tar.xz
+            blaze-v${{ needs.prepare.outputs.version }}-x86_64-unknown-linux-gnu.tar.xz.sha256
+          if-no-files-found: error
+      - name: Cross-compile, verify, and archive aarch64-apple-darwin (3/3)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          run_bounded() {
+            local secs=$1; shift
+            if command -v timeout >/dev/null 2>&1; then
+              timeout -k 30 "$secs" "$@"
+            elif command -v gtimeout >/dev/null 2>&1; then
+              gtimeout -k 30 "$secs" "$@"
+            else
+              "$@"
+            fi
+          }
+          TARGET="aarch64-apple-darwin"
+          NAME="blaze-v${BLAZE_RELEASE}-${TARGET}"
+          SRC="target/release/${TARGET}"
+          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+          mkdir -p "$SRC"
+
+          # Cross-compile aarch64-apple-darwin directly on ARM64 Linux using Blaze's public
+          # open-source Darwin sysroot (auto-fetched & SHA-256 verified from pins/clang.json; zero macOS runner).
+          echo "::group::Cross-compile ${TARGET}"
+          run_bounded 12000 blaze build --aot-experimental --target "$TARGET" -p blaze-cli --bin blaze -o "$SRC/blaze"
+          run_bounded 3600 blaze build --aot-experimental --target "$TARGET" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher"
+          chmod 755 "$SRC/blaze" "$SRC/blaze-launcher"
+          echo "::endgroup::"
+
+          rm -rf "$NAME"
+          mkdir -p "$NAME"
+          cp LICENSE-APACHE LICENSE-MIT README.md "$NAME/"
+          cp "$SRC/blaze" "$NAME/blaze-${BLAZE_RELEASE}"
+          ln -s "blaze-${BLAZE_RELEASE}" "$NAME/blaze"
+          cp "$SRC/blaze-launcher" "$NAME/blaze-launcher"
+          cp "$SRC/blaze-fact-shim" "$NAME/blaze-fact-shim"
+          chmod 755 "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"
+          cp -R "$RUNNER_TEMP/toolchain-shelf" "$NAME/toolchain"
+          chmod 644 "$NAME/toolchain/"*
+          [ -f "$NAME/toolchain/$pinned" ] || { echo "::error::bundled toolchain shelf missing pinned manifest $pinned for $TARGET" >&2; exit 1; }
+
+          for macho_bin in "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"; do
+            hdr="$(od -An -tx1 -N8 "$macho_bin" | tr -d ' \n')"
+            if [ "$hdr" != "cffaedfe0c000001" ]; then
+              echo "::error::$macho_bin is not an arm64 Mach-O 64-bit image (header=$hdr)" >&2
+              exit 1
+            fi
+            if ! grep -aFq "/usr/lib/libSystem.B.dylib" "$macho_bin"; then
+              echo "::error::$macho_bin does not link /usr/lib/libSystem.B.dylib" >&2
+              exit 1
+            fi
+            if grep -aFq "/usr/lib/libiconv.2.dylib" "$macho_bin"; then
+              echo "::error::$macho_bin links stray unused /usr/lib/libiconv.2.dylib" >&2
+              exit 1
+            fi
+          done
+          echo "Verified cross-compiled arm64 Mach-O release binaries for ${TARGET}"
+          run_bounded 600 bash -euo pipefail -c 'tar cf - "$1" | xz -6 -T0 > "$1.tar.xz"' -- "$NAME"
+          sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
+          ls -lh "$NAME.tar.xz"
+      - name: Upload aarch64-apple-darwin release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: blaze-v${{ needs.prepare.outputs.version }}-aarch64-apple-darwin
+          path: |
+            blaze-v${{ needs.prepare.outputs.version }}-aarch64-apple-darwin.tar.xz
+            blaze-v${{ needs.prepare.outputs.version }}-aarch64-apple-darwin.tar.xz.sha256
+          if-no-files-found: error
+
+  smoke-x86_64:
+    name: native smoke x86_64-unknown-linux-gnu
+    needs: [prepare, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
+      NAME: blaze-v${{ needs.prepare.outputs.version }}-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: blaze-v${{ needs.prepare.outputs.version }}-x86_64-unknown-linux-gnu
+          path: dist
+      - name: Verify cross-compiled x86-64 release archive natively
+        run: |
+          set -euo pipefail
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ "$(ulimit -l)" != "unlimited" ]; then
+            worker=$(pgrep -o -f Runner.Worker) || { echo "::error::locked memory: no Runner.Worker process to raise RLIMIT_MEMLOCK of"; exit 1; }
+            sudo prlimit --pid "$worker" --memlock=unlimited:unlimited
+          fi
+          if ! command -v xz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xz-utils
+          fi
+          (cd dist && sha256sum -c "${NAME}.tar.xz.sha256")
+          tar -xJf "dist/${NAME}.tar.xz"
+          ver_line="$("$NAME/blaze" --version)"
+          echo "$ver_line"
+          case "$ver_line" in
+            "blaze ${BLAZE_RELEASE} "*) ;;
+            *) echo "::error::x86-64 blaze --version ($ver_line) does not match BLAZE_RELEASE (${BLAZE_RELEASE})" >&2; exit 1 ;;
+          esac
+          "$NAME/blaze" toolchain
+          smoke_dir="$RUNNER_TEMP/release-smoke-x64"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir/src"
+          cat > "$smoke_dir/Cargo.toml" <<'EOF'
+          [package]
+          name = "hello"
+          version = "0.1.0"
+          edition = "2024"
+
+          [workspace]
+          EOF
+          cat > "$smoke_dir/Cargo.lock" <<'EOF'
+          version = 4
+
+          [[package]]
+          name = "hello"
+          version = "0.1.0"
+          EOF
+          printf 'fn main() { println!("blaze-release-smoke-ok"); }\n' > "$smoke_dir/src/main.rs"
+          blaze_bin="$PWD/$NAME/blaze"
+          smoke_out="$(cd "$smoke_dir" && timeout -k 30 180 "$blaze_bin" run -q --offline)"
+          printf '%s\n' "$smoke_out" | grep -qx "blaze-release-smoke-ok" || {
+            echo "::error::native x86-64 release smoke failed; expected 'blaze-release-smoke-ok', got: $smoke_out" >&2
+            exit 1
+          }
+          echo "Native x86-64 Linux execution smoke passed!"
 
   publish:
     name: publish release and channels
-    needs: [prepare, build]
+    needs: [prepare, build, smoke-x86_64]
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     permissions:

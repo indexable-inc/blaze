@@ -6,10 +6,12 @@
 //!   `dpdx`, `dpdy`, `fwidth`, perspective-correct interpolation, depth testing, and `discard`
 //!   into caller-owned slices with zero heap allocations and zero global mutable state.
 
-use crate::compute::{Grid, SharedMem, SharedRead, SharedWrite};
+use crate::compute::{DpsOut, Grid, IndexSet, IxSlice, SharedMem, SharedRead, SharedWrite};
 use crate::entry::{InstanceIndex, Position, Thread, VertexIndex};
 use crate::math::{abs, ceil, floor};
+use crate::schedule::{BoundKernel, FlattenVersion, ScheduleError};
 use crate::vec::{Vec2, Vec3, Vec4, uvec3, vec3, vec4};
+use crate::worklist::{Monoid, reduce_seq, reduce_tree};
 
 /// Executes `kernel` deterministically for every thread in `grid`, in workgroup order
 /// (`z`, `y`, `x`) and local thread order (`z`, `y`, `x`).
@@ -408,4 +410,162 @@ pub fn rasterize_triangles<V: Copy>(
 #[inline]
 fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+// ===========================================================================
+// Deterministic Bit-Exact CPU Oracle Executors (Dex DPS, Helion GEMM, Futhark Flattening)
+// ===========================================================================
+
+/// Deterministically evaluates `f(ix)` across every coordinate in Dex-style [`IndexSet`] `I`
+/// into write-once destination [`DpsOut<'a, I, T>`], returning the sealed read-only slice.
+#[inline]
+pub fn dispatch_indexed<'a, I: IndexSet, T>(
+    out: DpsOut<'a, I, T>,
+    f: impl FnMut(I) -> T,
+) -> &'a [T] {
+    out.fill_with(f)
+}
+
+/// Deterministically evaluates `f(ix)` across every coordinate in Dex-style [`IndexSet`] `I`,
+/// sealing the destination directly into a typed [`IxSlice<'a, I, T>`].
+#[inline]
+pub fn dispatch_indexed_ix<'a, I: IndexSet, T>(
+    mut out: DpsOut<'a, I, T>,
+    mut f: impl FnMut(I) -> T,
+) -> IxSlice<'a, I, T> {
+    for ord in 0..I::LEN {
+        if let Some(ix) = I::from_ordinal(ord) {
+            out.write_at(ix, f(ix));
+        }
+    }
+    out.finish_ix()
+}
+
+/// Deterministic `#![no_std]` CPU oracle for a Helion-bound tiled GEMM `C[m, n] = A[m, k] * B[k, n]`.
+///
+/// Walks the exact `(tile_m, tile_n, tile_k)` blocking from `kernel.config()` in ascending `k`
+/// order so IEEE-754 accumulation matches the canonical `(i, j, k)` reference GEMM bit-for-bit
+/// with zero heap allocations and zero `unsafe`.
+pub fn execute_scheduled_gemm(
+    kernel: &BoundKernel,
+    a: &[f32],
+    b: &[f32],
+    c_out: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<(), ScheduleError> {
+    let cfg = kernel.config();
+    let tm = cfg.tile_m as usize;
+    let tn = cfg.tile_n as usize;
+    let tk = cfg.tile_k as usize;
+    if tm == 0 || tn == 0 || tk == 0 {
+        return Err(ScheduleError::ZeroTileDim);
+    }
+
+    let a_req = m.saturating_mul(k);
+    let b_req = k.saturating_mul(n);
+    let c_req = m.saturating_mul(n);
+    if a.len() < a_req {
+        return Err(ScheduleError::BufferTooSmall { required: a_req, actual: a.len() });
+    }
+    if b.len() < b_req {
+        return Err(ScheduleError::BufferTooSmall { required: b_req, actual: b.len() });
+    }
+    if c_out.len() < c_req {
+        return Err(ScheduleError::BufferTooSmall { required: c_req, actual: c_out.len() });
+    }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    c_out[..c_req].fill(0.0);
+    if k == 0 {
+        return Ok(());
+    }
+
+    // Verify bound CuTe operand layouts cover every intra-tile coordinate.
+    debug_assert!(kernel.tile_a().size() >= cfg.tile_m.saturating_mul(cfg.tile_k));
+    debug_assert!(kernel.tile_b().size() >= cfg.tile_n.saturating_mul(cfg.tile_k));
+
+    let mut bm = 0usize;
+    while bm < m {
+        let bm_end = (bm + tm).min(m);
+        let mut bn = 0usize;
+        while bn < n {
+            let bn_end = (bn + tn).min(n);
+            let mut bk = 0usize;
+            while bk < k {
+                let bk_end = (bk + tk).min(k);
+                for i in bm..bm_end {
+                    let a_row = &a[i * k..(i + 1) * k];
+                    let c_row = &mut c_out[i * n..(i + 1) * n];
+                    for j in bn..bn_end {
+                        let mut acc = c_row[j];
+                        for kk in bk..bk_end {
+                            acc += a_row[kk] * b[kk * n + j];
+                        }
+                        c_row[j] = acc;
+                    }
+                }
+                bk = bk_end;
+            }
+            bn = bn_end;
+        }
+        bm = bm_end;
+    }
+    Ok(())
+}
+
+/// Deterministic `#![no_std]` CPU oracle executing any Futhark [`FlattenVersion`] reduction over an
+/// `outer × inner` row-major array of [`Monoid`] elements into `out[..outer]`.
+pub fn execute_flattened_reduce<M: Monoid + Copy>(
+    version: FlattenVersion,
+    outer: usize,
+    inner: usize,
+    input: &[M],
+    out: &mut [M],
+) -> Result<(), ScheduleError> {
+    let in_req = outer.saturating_mul(inner);
+    if input.len() < in_req {
+        return Err(ScheduleError::BufferTooSmall { required: in_req, actual: input.len() });
+    }
+    if out.len() < outer {
+        return Err(ScheduleError::BufferTooSmall { required: outer, actual: out.len() });
+    }
+    if outer == 0 {
+        return Ok(());
+    }
+    if inner == 0 {
+        out[..outer].fill(M::identity());
+        return Ok(());
+    }
+
+    match version {
+        FlattenVersion::IntraGroupShared => {
+            for (o, dst) in out[..outer].iter_mut().enumerate() {
+                *dst = reduce_tree(&input[o * inner..(o + 1) * inner]);
+            }
+        }
+        FlattenVersion::SequentialInner => {
+            for (o, dst) in out[..outer].iter_mut().enumerate() {
+                *dst = reduce_seq(&input[o * inner..(o + 1) * inner]);
+            }
+        }
+        FlattenVersion::FlatSegmented => {
+            let mut seg = 0usize;
+            let mut within = 0usize;
+            let mut acc = M::identity();
+            for &val in &input[..in_req] {
+                acc = if within == 0 { val } else { M::combine(acc, val) };
+                within += 1;
+                if within == inner {
+                    out[seg] = acc;
+                    seg += 1;
+                    within = 0;
+                    acc = M::identity();
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -655,12 +655,15 @@ fn block_rpo<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Vec<u32, A> {
 }
 
 /// Packs LIR stack slots starting at `base_offset` using sound forward may-addressed lifetime
-/// coloring (`SlotLive`, `SlotDead`, and provenance-tracked `SlotAddr` uses).
+/// coloring (`SlotLive`, `SlotDead`, and provenance-tracked `SlotAddr` uses), refusing if the
+/// packed frame reaches `frame_limit`.
 ///
-/// Reused by both `pass.rs` (Reference tier) and `opt/isel.rs` (Optimizer tier).
+/// Reused by `pass.rs` (Reference tier), `opt/misel.rs` (AArch64 opt/fast), and `opt/x86_64.rs`
+/// (x86-64 opt/fast).
 pub(crate) fn pack_slots<A: Allocator + Copy>(
     view: View<'_>,
     base_offset: u64,
+    frame_limit: u64,
     alloc: A,
 ) -> Result<SlotLayout<A>, EmitError> {
     let slot_count = view.slots.len();
@@ -682,7 +685,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
             let align = 1u64 << slot.align;
             let off = base_offset.next_multiple_of(align);
             let end = off + u64::from(slot.size);
-            if end >= FRAME_LIMIT {
+            if end >= frame_limit {
                 return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
             }
             set_u32(&mut slot_at, 0, u32_of_u64(off));
@@ -717,12 +720,12 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         for (i, slot) in view.slots.iter().enumerate() {
             let align = 1u64 << slot.align;
             cursor = cursor.next_multiple_of(align);
-            if cursor >= FRAME_LIMIT {
+            if cursor >= frame_limit {
                 return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
             }
             set_u32(&mut slot_at, i, u32_of_u64(cursor));
             cursor += u64::from(slot.size);
-            if cursor >= FRAME_LIMIT {
+            if cursor >= frame_limit {
                 return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
             }
         }
@@ -1003,7 +1006,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         }
 
         let end = off + size;
-        if end >= FRAME_LIMIT {
+        if end >= frame_limit {
             return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
         }
         let off_u32 = u32_of_u64(off);
@@ -1025,7 +1028,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         if rec.size == 0 {
             let align = 1u64 << rec.align;
             let off = base_offset.next_multiple_of(align);
-            if off >= FRAME_LIMIT {
+            if off >= frame_limit {
                 return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
             }
             set_u32(&mut slot_at, i, u32_of_u64(off));
@@ -1042,7 +1045,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         let align = 1u64 << rec.align;
         let off = max_end.next_multiple_of(align);
         let end = off + u64::from(rec.size);
-        if end >= FRAME_LIMIT {
+        if end >= frame_limit {
             return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
         }
         set_u32(&mut slot_at, s, u32_of_u64(off));

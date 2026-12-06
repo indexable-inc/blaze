@@ -128,6 +128,7 @@ impl core::error::Error for RuntimeError {}
 pub struct ScriptRuntime {
     code_id: String,
     store: PathBuf,
+    fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
     run_seq: AtomicU64,
 }
 
@@ -229,8 +230,10 @@ fn reject_wasm_magic(package: &str, bytes: &[u8]) -> Result<(), ScriptError> {
 }
 
 impl ScriptRuntime {
-    /// Creates a native build-script runtime keeping staged binaries and work dirs under `store`.
-    pub fn new(store: &Path) -> Result<ScriptRuntime, RuntimeError> {
+    /// Creates a native build-script runtime keeping staged binaries and work dirs under `store`,
+    /// reusing the caller's existing filesystem-root capability `fs_root` instead of opening a
+    /// fresh native world (Rule 75).
+    pub fn new(store: &Path, fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>) -> Result<ScriptRuntime, RuntimeError> {
         let code_id = sha256_hex(
             format!(
                 "blaze build-script host native 1\n{}\n{}\n",
@@ -242,6 +245,7 @@ impl ScriptRuntime {
         Ok(ScriptRuntime {
             code_id,
             store: store.to_owned(),
+            fs_root,
             run_seq: AtomicU64::new(0),
         })
     }
@@ -448,6 +452,7 @@ impl ScriptRuntime {
         let extra_refs: Vec<&Path> = extra_reads.iter().map(PathBuf::as_path).collect();
 
         let ran = run_native_build_script(
+            &self.fs_root,
             &loaded.program,
             &canon_manifest,
             &canon_out,
@@ -503,6 +508,7 @@ struct NativeScriptOutput {
 /// sandbox (`bstd::procs::hermetic`: macOS Seatbelt / Linux Landlock + seccomp) with
 /// deterministic clock (`SOURCE_DATE_EPOCH=0`) and explicit read/output roots.
 fn run_native_build_script(
+    fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     binary: &Path,
     manifest_dir: &Path,
     out_dir: &Path,
@@ -569,9 +575,9 @@ fn run_native_build_script(
     }
 
     let mut helper_paths: Vec<String> = Vec::new();
-    let push_helper = |list: &mut Vec<String>, path: String| {
-        if !list.iter().any(|existing| existing == &path) {
-            list.push(path);
+    let push_helper = |list: &mut Vec<String>, path: &str| {
+        if !list.iter().any(|existing| existing == path) {
+            list.push(path.to_owned());
         }
     };
     let mut needs_sh = bin_bytes.starts_with(b"#!");
@@ -587,7 +593,7 @@ fn run_native_build_script(
         }) || (canon_rustc_str.starts_with(manifest_str)
             && canon_rustc_str.as_bytes().get(manifest_str.len()) == Some(&b'/'));
         if under_root {
-            push_helper(&mut helper_paths, canon_rustc_str.to_owned());
+            push_helper(&mut helper_paths, canon_rustc_str);
             if let Ok(rustc_bytes) = fs::read(&canon_rustc)
                 && rustc_bytes.starts_with(b"#!")
             {
@@ -600,8 +606,7 @@ fn run_native_build_script(
     }
     let helper_refs: Vec<&str> = helper_paths.iter().map(String::as_str).collect();
 
-    let (world, _) = crate::record::native_world(&canon_out)
-        .map_err(|e| format!("open hermetic world: {e}"))?;
+    let world = fs_root.world();
     let spawner = world
         .need_host()
         .and_then(|h| h.spawner())
@@ -669,7 +674,9 @@ fn run_native_build_script(
     .map_err(|e| format!("hermetic spec refused: {:?}", e.fault))?;
 
     let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock });
-    let files = crate::native_script::OutDir { root: output_id, folder: out_str, package_root: None };
+    let out_cap = crate::record::subdir_for_abs(fs_root, out_str)
+        .map_err(|why| why.to_string())?;
+    let files = crate::native_script::OutDir { root: output_id, folder: out_str, dir: out_cap, package_root: None };
     let ran = hermetic.run(&cx, &spec, &files, alloc);
     let _ = fs::remove_dir_all(&blaze_tmp);
     let ran = ran.map_err(|e| format!("hermetic run failed: {:?}", e.fault))?;
@@ -1343,17 +1350,17 @@ pub(crate) fn stage_pinned_rustc_shim_in<'e>(
 /// required by OS confinement (Seatbelt / Landlock) to run a `#!/bin/sh` script such as
 /// `pinned-rustc-<sha256>.sh`.
 pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: &mut Vec<String>) {
-    let push_unique = |list: &mut Vec<String>, path: String| {
-        if !list.iter().any(|existing| existing == &path) {
-            list.push(path);
+    let push_unique = |list: &mut Vec<String>, path: &str| {
+        if !list.iter().any(|existing| existing == path) {
+            list.push(path.to_owned());
         }
     };
     if Path::new("/bin/sh").exists() {
-        push_unique(helpers, "/bin/sh".to_owned());
+        push_unique(helpers, "/bin/sh");
         if let Ok(real_sh) = fs::canonicalize("/bin/sh")
             && let Some(s) = real_sh.to_str()
         {
-            push_unique(helpers, s.to_owned());
+            push_unique(helpers, s);
         }
     }
     #[cfg(target_os = "macos")]
@@ -1362,17 +1369,17 @@ pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: 
         // (`/bin/bash`, `/bin/dash`, or `/bin/zsh`) — matching `blaze-std` `process_tests.rs`.
         for shell in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
             if Path::new(shell).exists() {
-                push_unique(helpers, shell.to_owned());
+                push_unique(helpers, shell);
             }
         }
         if let Ok(selected) = fs::canonicalize("/private/var/select/sh")
             && selected.is_file()
             && let Some(s) = selected.to_str()
         {
-            push_unique(helpers, s.to_owned());
+            push_unique(helpers, s);
         }
         if Path::new("/private/var/select").is_dir() {
-            push_unique(read_dirs, "/private/var/select".to_owned());
+            push_unique(read_dirs, "/private/var/select");
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -1561,7 +1568,8 @@ mod pinned_rustc_tests {
         fs::create_dir_all(&manifest).expect("create manifest");
         fs::create_dir_all(&out_dir).expect("create out_dir");
 
-        let rt = ScriptRuntime::new(&store).expect("ScriptRuntime::new");
+        let (_world, fs_root) = crate::record::native_fs_root_for_test(&out_dir).expect("native fs root");
+        let rt = ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).expect("ScriptRuntime::new");
         let script = test_script(vec![
             ("CARGO_CFG_TARGET_ARCH".to_owned(), "aarch64".to_owned()),
             ("CARGO_CFG_TARGET_OS".to_owned(), "macos".to_owned()),
@@ -1626,6 +1634,7 @@ fi
         let shim_str = shim.to_string_lossy().into_owned();
         let shim_parent = shim.parent().expect("shim parent");
         let res = run_native_build_script(
+            &fs_root,
             &build_script,
             &manifest,
             &out_dir,
@@ -1698,7 +1707,8 @@ fi
         let out_dir = base.0.join("out");
         let shelf_dir = base.0.join("shelf");
         let sdk_dir = base.0.join("sdk");
-        for dir in [&files_dir, &pkg_dir, &out_dir, &shelf_dir, &sdk_dir] {
+        let sdk_include = sdk_dir.join("include");
+        for dir in [&files_dir, &pkg_dir, &out_dir, &shelf_dir, &sdk_dir, &sdk_include] {
             fs::create_dir_all(dir).expect("create test dir");
         }
         let canon = |p: &std::path::Path| fs::canonicalize(p).expect("canonicalize").to_str().expect("UTF-8").to_owned();
@@ -1760,6 +1770,7 @@ esac
             seen: blaze_expand::seen::SeenRoot::Package,
             macos_min: "11.0",
         };
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(super::Path::new(&out)).expect("native fs root");
         let native = NativeScript {
             key: ContentId([9; 32]),
             program: &program,
@@ -1774,6 +1785,7 @@ esac
             limits: LIMITS,
             deadline: Duration::from_secs(30),
             files: &files,
+            fs_root: &fs_root,
         };
         let ran = run_script(&native, alloc).expect("confined native_script::run_script must answer $RUSTC --version");
         assert!(
@@ -1826,7 +1838,8 @@ esac
         .expect("write script");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod script");
 
-        let res = run_native_build_script(&bin, &manifest, &out, &[], &[], Duration::from_secs(30))
+        let (_world, fs_root) = crate::record::native_fs_root_for_test(&out).expect("native fs root");
+        let res = run_native_build_script(&fs_root, &bin, &manifest, &out, &[], &[], Duration::from_secs(30))
             .expect("run_native_build_script");
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
         assert!(

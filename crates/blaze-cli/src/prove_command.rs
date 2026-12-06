@@ -48,13 +48,16 @@ use blaze_lir::simplify::cert_validate::{
 };
 use blaze_lir::simplify::certified_opt::verify_optimizer_rewrite_suite;
 use blaze_lir::{Flags as LirFlags, IntCond, Op, Ty as LirTy};
+use blaze_manifest::layout::{
+    Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass, Units as LayoutUnits,
+};
 use blaze_own::{AString, AVec, Alloc, Erased, String as OwnString, Vec as OwnVec};
 use blaze_report::frame::Choice;
 use blaze_report::frame::plain::View;
 use bstd::args::Args;
 use bstd::cx::Cx;
 use bstd::entry::Status;
-use bstd::fs::{Content, Dir, EntryKind, Fs, FsKind, ReadWrite, Unsynced, WalkLimits};
+use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsKind, ReadWrite, Stamp, Unsynced, WalkLimits};
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -77,9 +80,23 @@ const WALK_LIMITS: WalkLimits = WalkLimits {
 
 /// Maximum size of a single `.rs` source file read for formal verification (4 MiB, Rule 18).
 const MAX_SOURCE_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SOURCE_FILE_BYTES_U64: u64 = 4 * 1024 * 1024;
 
-/// Maximum combined bytes across all `.rs` source files in one `blaze prove` run (64 MiB, Rule 18).
-const MAX_TOTAL_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum passes for workspace `Layout` resolution during scoped verify discovery (Rule 18).
+const MAX_MANIFEST_PASSES: usize = 64;
+
+/// Maximum stamp entries persisted in a `.blaze/answer` clean-verify receipt (Rule 18).
+const MAX_RECEIPT_ENTRIES: usize = 16_384;
+
+/// Maximum byte size accepted when reading a `.blaze/answer` clean-verify receipt (Rule 18).
+const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECEIPT_BYTES_U64: u64 = 2 * 1024 * 1024;
+
+/// Header line for `.blaze/answer` clean zero-obligation verification receipts.
+const VERIFY_RECEIPT_HEADER: &str = "verify-clean-v1";
+
+/// Prefix written to `.blaze/profile.txt` when `engine_check` certified a warm no-op.
+const CERTIFIED_PROFILE_PREFIX: &str = "certificate stood:";
 
 /// Maximum AST recursion depth when lowering expressions into `CicExpr` (Rule 18).
 const MAX_EXPR_DEPTH: u32 = 128;
@@ -1996,6 +2013,14 @@ fn is_deny_implicit_overflow_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Allo
     is_deny && s.contains("blaze::implicit_overflow")
 }
 
+/// Checks whether an `ATTR` node enables `#![feature(...blaze_verify...)]`.
+fn is_feature_blaze_verify_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
+    let mut text = AString::new_in(alloc);
+    tree.collect_text(attr, &mut text, 0);
+    let s = text.as_str();
+    s.starts_with("#![feature(") && s.contains("blaze_verify")
+}
+
 /// If `attr` is `#[blaze::proof(<pred>)]`, returns the exact source slice `<pred>`.
 fn extract_blaze_proof_pred<'s>(
     tree: &CstTree<'s, '_>,
@@ -3515,13 +3540,17 @@ fn lower_unsafe_proof_obligation<'s, 'a>(
 /// Audits every `unsafe { ... }` block inside `fn_node`:
 /// - `#[blaze::proof(P)]`: proves `requires ∧ param_wheres → P` via `bv_lrat` + `BLAZE-PCC-V1`.
 /// - Unproven `unsafe` with no `#[blaze::proof]`, no fn contract, and no `#[blaze::trust]`:
-///   emits an explicit `ObligationKind::UnsafeProof` `Refused` diagnostic.
+///   when `crate_has_blaze_verify` is enabled (`#![feature(blaze_verify)]`), emits an explicit
+///   `ObligationKind::UnsafeProof` `Refused` diagnostic; ordinary Rust files without
+///   `#![feature(blaze_verify)]` are left unchanged (Rule 4 `superset-of-rust`).
+#[expect(clippy::too_many_arguments, reason = "unsafe-block verification carries CST, fn context, policy, and allocators")]
 fn prove_unsafe_blocks_in_fn<'a, 's>(
     tree: &CstTree<'s, 'a>,
     fn_node: u32,
     fn_name: &'s str,
     qual: &str,
     body_node: u32,
+    crate_has_blaze_verify: bool,
     fn_has_contract: bool,
     fn_has_trust: bool,
     opts: ProveOpts,
@@ -3564,7 +3593,7 @@ fn prove_unsafe_blocks_in_fn<'a, 's>(
                     ));
                 }
             }
-        } else if !fn_has_contract && !blk.has_trust && !fn_has_trust {
+        } else if crate_has_blaze_verify && !fn_has_contract && !blk.has_trust && !fn_has_trust {
             reports.push(report_refused(
                 item_name.as_str(),
                 ObligationKind::UnsafeProof,
@@ -3576,6 +3605,217 @@ fn prove_unsafe_blocks_in_fn<'a, 's>(
             ));
         }
     }
+}
+
+/// Zero-allocation, single-pass lexical pre-filter returning `true` iff `source` contains any
+/// non-comment, non-string token that could possibly produce a verification obligation in
+/// [`prove_source_text`]:
+/// - `blaze_verify` (`#![feature(blaze_verify)]`, including proof-carrying `unsafe` enforcement)
+/// - `blaze::theorem`, `blaze::synthesize`, `blaze::proof`, `blaze::secret`,
+///   `blaze::constant_time`, `blaze::implicit_overflow`, `blaze::contract_test`
+/// - `ensures`, `recommends`, `decreases` specification keywords
+/// - `is` pattern-type refinement keyword (`-> T is ...`)
+/// - `-> (ident:` named return type (`-> (r: T where ...)`)
+///
+/// Guarantees zero false negatives while allowing ordinary Rust files (including comments
+/// mentioning `requires`/`ensures`/`is`) to skip full CST parsing in O(N) byte time.
+pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while let Some(&b) = bytes.get(i) {
+        // 1. Line comment: `// ... \n`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 2. Nested block comment: `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let Some(&c) = bytes.get(i) else {
+                    break;
+                };
+                if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 3. Raw string literal: `r#"..."#`, `r"..."`, `br#"..."#`, `cr#"..."#`
+        let raw_prefix = if b == b'r' {
+            Some(i + 1)
+        } else if (b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'r') {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_prefix {
+            let mut hashes = 0usize;
+            while bytes.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                j += 1;
+                while let Some(&c) = bytes.get(j) {
+                    if c == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && bytes.get(k) == Some(&b'#') {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            j = k;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        // 4. Normal string literal: `"..."`
+        if b == b'"' {
+            i += 1;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if c == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 5. Char literal (`'x'` or `'\x'`), avoiding Rust lifetimes (`'a`, `'static`)
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                while let Some(&c) = bytes.get(i) {
+                    if c == b'\'' || c == b'\n' {
+                        break;
+                    }
+                    if c == b'\\' {
+                        i = i.saturating_add(2);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if bytes.get(i) == Some(&b'\'') {
+                    i += 1;
+                }
+                continue;
+            } else if bytes.get(i + 2) == Some(&b'\'') && bytes.get(i + 1) != Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+        }
+
+        // 6. Named return type: `-> (ident:` (for `-> (r: T where ...)`)
+        if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            let mut j = i + 2;
+            while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'(') {
+                j += 1;
+                while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                    j += 1;
+                }
+                if bytes.get(j).is_some_and(|&c| is_ident_start(c)) {
+                    while bytes.get(j).is_some_and(|&c| is_ident_cont(c)) {
+                        j += 1;
+                    }
+                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
+                        return true;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+
+        // 7. Identifier tokens & `blaze::<attr>` paths
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while bytes.get(i).is_some_and(|&c| is_ident_cont(c)) {
+                i += 1;
+            }
+            let word = bytes.get(start..i).unwrap_or_default();
+            if matches!(
+                word,
+                b"blaze_verify" | b"ensures" | b"recommends" | b"decreases" | b"is"
+            ) {
+                return true;
+            }
+            if word == b"blaze" {
+                let mut j = i;
+                while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') && bytes.get(j + 1) == Some(&b':') {
+                    j += 2;
+                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                        j += 1;
+                    }
+                    if bytes.get(j).is_some_and(|&c| is_ident_start(c)) {
+                        let s2 = j;
+                        j += 1;
+                        while bytes.get(j).is_some_and(|&c| is_ident_cont(c)) {
+                            j += 1;
+                        }
+                        if matches!(
+                            bytes.get(s2..j).unwrap_or_default(),
+                            b"theorem"
+                                | b"synthesize"
+                                | b"proof"
+                                | b"secret"
+                                | b"constant_time"
+                                | b"implicit_overflow"
+                                | b"contract_test"
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    false
 }
 
 /// Discovers, lowers, and proves every `#[blaze::theorem]`, `requires`/`ensures` / inline
@@ -3591,19 +3831,25 @@ pub(crate) fn prove_source_text<'a, 's>(
 ) where
     'a: 's,
 {
+    if !source_may_have_verification_obligations(source) {
+        return;
+    }
     let cic_alloc: Alloc<'s> = alloc;
     let tree = CstTree::parse(source, alloc);
     let _ = tree.parse_errors;
 
-    // Detect crate-level `#![deny(blaze::implicit_overflow)]`.
+    // Detect crate-level `#![deny(blaze::implicit_overflow)]` and `#![feature(blaze_verify)]`.
     let mut crate_deny_overflow = false;
+    let mut crate_has_blaze_verify = false;
     if !tree.nodes.is_empty() {
         for c in tree.children(0) {
-            if tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::ATTR)
-                && is_deny_implicit_overflow_attr(&tree, c, alloc)
-            {
-                crate_deny_overflow = true;
-                break;
+            if tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::ATTR) {
+                if is_deny_implicit_overflow_attr(&tree, c, alloc) {
+                    crate_deny_overflow = true;
+                }
+                if is_feature_blaze_verify_attr(&tree, c, alloc) {
+                    crate_has_blaze_verify = true;
+                }
             }
         }
     }
@@ -3774,6 +4020,7 @@ pub(crate) fn prove_source_text<'a, 's>(
             fn_name,
             qual.as_str(),
             body_node,
+            crate_has_blaze_verify,
             fn_has_contract,
             fn_has_trust,
             opts,
@@ -5118,10 +5365,91 @@ fn should_skip_dir(name: &str) -> bool {
     matches!(name, "target" | ".blaze" | "vendor" | ".git" | "node_modules")
 }
 
-/// One discovered `.rs` source file loaded into memory.
-struct LoadedSource<'a> {
-    display_path: AString<'a>,
-    text: AString<'a>,
+/// Policy when a single `.rs` source file exceeds [`MAX_SOURCE_FILE_BYTES`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SizeLimitPolicy {
+    /// Explicit `blaze prove` / `blaze check --verify`: report the offending path and fail loudly.
+    FailLoudly,
+    /// Default auto-verify during `blaze check`: skip giant generated `.rs` files without crashing
+    /// unrelated checks, recording the skip count.
+    SkipAndCount,
+}
+
+/// Telemetry counters from one verification pass (Rule 23: directly asserts fast-path hits).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VerifyScanStats {
+    pub(crate) warm_cache_hit: bool,
+    pub(crate) files_walked: usize,
+    pub(crate) files_read: usize,
+    pub(crate) files_parsed: usize,
+    pub(crate) skipped_oversized: usize,
+    pub(crate) obligations: usize,
+}
+
+/// Full outcome returned by [`run_verify_after_check_with_stats`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifyCheckOutcome {
+    pub(crate) status: Status,
+    pub(crate) stats: VerifyScanStats,
+}
+
+/// Recorded filesystem stamp entry for a clean zero-obligation `.blaze/answer` receipt.
+struct StampEntry<'f> {
+    is_dir: bool,
+    rel_path: OwnString<&'f Frame>,
+    stamp: Stamp,
+}
+
+/// Accumulates directory and `.rs` file stamps during a clean verification walk.
+struct ReceiptCollector<'f> {
+    entries: OwnVec<StampEntry<'f>, &'f Frame>,
+    complete: bool,
+}
+
+impl<'f> ReceiptCollector<'f> {
+    fn new(frame: &'f Frame) -> Self {
+        Self {
+            entries: OwnVec::new_in(frame),
+            complete: true,
+        }
+    }
+
+    fn record_path(&mut self, cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, is_dir: bool, frame: &'f Frame) {
+        if !self.complete {
+            return;
+        }
+        if self.entries.len() >= MAX_RECEIPT_ENTRIES {
+            self.complete = false;
+            return;
+        }
+        match dir.stat(cx, path) {
+            Ok(Some(meta)) if meta.dir == is_dir && meta.stamp.ino != 0 => {
+                self.entries.push(StampEntry {
+                    is_dir,
+                    rel_path: OwnString::from_str_in(path.as_str(), frame),
+                    stamp: meta.stamp,
+                });
+            }
+            _ => {
+                self.complete = false;
+            }
+        }
+    }
+
+    fn record_meta(&mut self, rel_path: &str, is_dir: bool, stamp: Stamp, frame: &'f Frame) {
+        if !self.complete {
+            return;
+        }
+        if self.entries.len() >= MAX_RECEIPT_ENTRIES || stamp.ino == 0 {
+            self.complete = false;
+            return;
+        }
+        self.entries.push(StampEntry {
+            is_dir,
+            rel_path: OwnString::from_str_in(rel_path, frame),
+            stamp,
+        });
+    }
 }
 
 /// Normalizes a relative path by stripping empty / `.` components.
@@ -5136,57 +5464,188 @@ fn clean_rel<'f>(raw: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
     out
 }
 
-/// Reads a single `.rs` file from `dir` at `path`, bounded by `MAX_SOURCE_FILE_BYTES`.
-fn read_source_file<'a>(
+/// Joins `base` and `rel` with `/` and normalizes empty / `.` segments.
+fn join_rel<'f>(base: &str, rel: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
+    if base.is_empty() {
+        return clean_rel(rel, frame);
+    }
+    let clean_r = clean_rel(rel, frame);
+    if clean_r.is_empty() {
+        return clean_rel(base, frame);
+    }
+    let mut combined = OwnString::with_capacity_in(base.len() + 1 + clean_r.len(), frame);
+    combined.push_str(base);
+    combined.push('/');
+    combined.push_str(clean_r.as_str());
+    clean_rel(combined.as_str(), frame)
+}
+
+/// Returns the parent directory of a normalized relative path (`""` if no `/`).
+fn parent_rel(rel: &str) -> &str {
+    match rel.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    }
+}
+
+/// Streams a single `.rs` file from `dir` at `path`, checking `stat` size before reading,
+/// reusing `scratch` (peak O(1) file buffer, zero 64 MiB accumulation), running the fast
+/// byte pre-filter before CST parsing, and appending any obligations to `reports`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming file verifier takes capability handles, policy, reused scratch buffer, and telemetry"
+)]
+fn stream_verify_source_file<'f>(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
     path: &Path,
     display: &str,
-    total_bytes: &mut usize,
-    frame: &Frame,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, LoadedSource<'a>>,
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    scratch: &mut Bytes<'_>,
+    err: &Out,
+    frame: &'f Frame,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
+    mut receipt: Option<&mut ReceiptCollector<'f>>,
+    reports: &mut AVec<'static, ObligationReport<'static>>,
 ) -> Result<(), CliError> {
-    let mut raw = Bytes::new_in(frame, "blaze prove source");
-    dir.read_all(cx, path, &mut raw)?;
-    let len = raw.as_slice().len();
-    if len > MAX_SOURCE_FILE_BYTES
-        || total_bytes.saturating_add(len) > MAX_TOTAL_SOURCE_BYTES
-    {
-        return Err(CliError::Text {
-            what: "source file exceeds `blaze prove` size limit",
-        });
+    stats.files_walked += 1;
+    let stat_meta = dir.stat(cx, path)?;
+    if let Some(meta) = stat_meta {
+        if meta.len > MAX_SOURCE_FILE_BYTES_U64 {
+            match size_policy {
+                SizeLimitPolicy::FailLoudly => {
+                    use blaze_text::Writes as _;
+                    let mut msg = OwnString::new_in(frame);
+                    msg.str("error: `")
+                        .str(display)
+                        .str("` (")
+                        .int(meta.len)
+                        .str(" bytes) exceeds `blaze prove` single-file limit (")
+                        .int(MAX_SOURCE_FILE_BYTES)
+                        .str(" bytes)\n");
+                    err.write_all(cx, msg.as_bytes())?;
+                    return Err(CliError::Text {
+                        what: "source file exceeds `blaze prove` single-file size limit",
+                    });
+                }
+                SizeLimitPolicy::SkipAndCount => {
+                    stats.skipped_oversized += 1;
+                    if let Some(rec) = receipt.as_deref_mut() {
+                        rec.complete = false;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(rec) = receipt.as_deref_mut() {
+            rec.record_meta(path.as_str(), false, meta.stamp, frame);
+        }
+    } else if let Some(rec) = receipt.as_deref_mut() {
+        rec.complete = false;
     }
-    let text = core::str::from_utf8(raw.as_slice()).map_err(|_| CliError::Text {
+
+    scratch.truncate(0);
+    dir.read_all(cx, path, scratch)?;
+    stats.files_read += 1;
+
+    let len = scratch.as_slice().len();
+    if len > MAX_SOURCE_FILE_BYTES {
+        match size_policy {
+            SizeLimitPolicy::FailLoudly => {
+                use blaze_text::Writes as _;
+                let mut msg = OwnString::new_in(frame);
+                msg.str("error: `")
+                    .str(display)
+                    .str("` (")
+                    .int(len)
+                    .str(" bytes) exceeds `blaze prove` single-file limit (")
+                    .int(MAX_SOURCE_FILE_BYTES)
+                    .str(" bytes)\n");
+                err.write_all(cx, msg.as_bytes())?;
+                return Err(CliError::Text {
+                    what: "source file exceeds `blaze prove` single-file size limit",
+                });
+            }
+            SizeLimitPolicy::SkipAndCount => {
+                stats.skipped_oversized += 1;
+                if let Some(rec) = receipt.as_deref_mut() {
+                    rec.complete = false;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let text = core::str::from_utf8(scratch.as_slice()).map_err(|_| CliError::Text {
         what: "source file is not valid UTF-8",
     })?;
-    *total_bytes = total_bytes.saturating_add(len);
-    out.push(LoadedSource {
-        display_path: AString::from_str_in(display, alloc),
-        text: AString::from_str_in(text, alloc),
-    });
+    if !source_may_have_verification_obligations(text) {
+        return Ok(());
+    }
+    stats.files_parsed += 1;
+    prove_source_text(display, text, prove_opts, alloc, reports);
     Ok(())
 }
 
-/// Recursively walks `dir` (starting at `start_rel`, or `dir` root when `None`) collecting every
-/// `.rs` file while skipping `target/`, `.blaze/`, `vendor/`, `.git/`.
-fn walk_rs_files<'a>(
+/// Returns `true` when `rel_path` matches one of `excluded_dirs` (exact match).
+fn is_excluded_dir(rel_path: &str, excluded_dirs: &[&str]) -> bool {
+    excluded_dirs.iter().any(|&ex| !ex.is_empty() && ex == rel_path)
+}
+
+/// Recursively walks `dir` (starting at `start_rel`, or `dir` root when `None`) and streams
+/// every `.rs` file through [`stream_verify_source_file`] while skipping `target/`, `.blaze/`,
+/// `vendor/`, `.git/`, `node_modules/`, and any directory listed in `excluded_dirs`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming directory walk carries FS handle, exclusions, policy, scratch buffer, receipt, and telemetry"
+)]
+fn stream_verify_walk<'f>(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
     start_rel: Option<&Path>,
     prefix: &str,
-    total_bytes: &mut usize,
-    frame: &Frame,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, LoadedSource<'a>>,
+    excluded_dirs: &[&str],
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    scratch: &mut Bytes<'_>,
+    err: &Out,
+    frame: &'f Frame,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
+    mut receipt: Option<&mut ReceiptCollector<'f>>,
+    reports: &mut AVec<'static, ObligationReport<'static>>,
 ) -> Result<(), CliError> {
+    if let Some(start) = start_rel {
+        if let Some(rec) = receipt.as_deref_mut() {
+            rec.record_path(cx, dir, start, true, frame);
+        }
+    } else if let Some(rec) = receipt.as_deref_mut() {
+        match Path::new("Cargo.toml") {
+            Ok(manifest_path) => match dir.stat(cx, &manifest_path) {
+                Ok(Some(meta)) if !meta.dir => {
+                    rec.record_meta("Cargo.toml", false, meta.stamp, frame);
+                }
+                Ok(_) => {}
+                Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+            },
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+        }
+    }
+
     let mut rs_paths: OwnVec<Path, &Frame> = OwnVec::new_in(frame);
+    let mut visited_dirs: OwnVec<Path, &Frame> = OwnVec::new_in(frame);
     dir.walk(cx, start_rel, WALK_LIMITS, frame, |entries, enter| {
         for (i, (name, kind)) in entries.iter().enumerate() {
             match kind {
                 EntryKind::Dir => {
                     if !should_skip_dir(name) {
-                        enter.enter(i);
+                        let path = entries.path(i)?;
+                        if !is_excluded_dir(path.as_str(), excluded_dirs) {
+                            visited_dirs.push(path);
+                            enter.enter(i);
+                        }
                     }
                 }
                 EntryKind::File if name.ends_with(".rs") => {
@@ -5208,6 +5667,12 @@ fn walk_rs_files<'a>(
         },
     })?;
 
+    if let Some(rec) = receipt.as_deref_mut() {
+        for dpath in visited_dirs.iter() {
+            rec.record_path(cx, dir, dpath, true, frame);
+        }
+    }
+
     for path in rs_paths.iter() {
         let display = if prefix.is_empty() {
             OwnString::from_str_in(path.as_str(), frame)
@@ -5219,29 +5684,42 @@ fn walk_rs_files<'a>(
             s.push_str(path.as_str());
             s
         };
-        read_source_file(
+        stream_verify_source_file(
             cx,
             dir,
             path,
             display.as_str(),
-            total_bytes,
+            size_policy,
+            prove_opts,
+            scratch,
+            err,
             frame,
             alloc,
-            out,
+            stats,
+            receipt.as_deref_mut(),
+            reports,
         )?;
     }
     Ok(())
 }
 
-/// Discovers and loads `.rs` source files from a relative or absolute file/directory path.
-fn load_target_path<'a>(
+/// Discovers and streams `.rs` source files from a relative or absolute file/directory path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "target path verifier takes FS, path, policy, scratch buffer, telemetry, and report sink"
+)]
+fn stream_verify_target_path(
     cx: &Cx,
     fs: &Fs,
     raw: &str,
-    total_bytes: &mut usize,
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    scratch: &mut Bytes<'_>,
+    err: &Out,
     frame: &Frame,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, LoadedSource<'a>>,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
+    reports: &mut AVec<'static, ObligationReport<'static>>,
 ) -> Result<(), CliError> {
     if raw.starts_with('/') {
         let trimmed = raw.trim_end_matches('/');
@@ -5262,15 +5740,20 @@ fn load_target_path<'a>(
                 .map_err(|_| CliError::Text {
                     what: "prove target directory could not be opened",
                 })?;
-            return read_source_file(
+            return stream_verify_source_file(
                 cx,
                 &dir,
                 &Path::new(leaf)?,
                 trimmed,
-                total_bytes,
+                size_policy,
+                prove_opts,
+                scratch,
+                err,
                 frame,
                 alloc,
-                out,
+                stats,
+                None,
+                reports,
             );
         }
         let parent = if folder.is_empty() { "/" } else { folder };
@@ -5279,7 +5762,22 @@ fn load_target_path<'a>(
             .map_err(|_| CliError::Text {
                 what: "prove target directory could not be opened",
             })?;
-        return walk_rs_files(cx, &dir, None, trimmed, total_bytes, frame, alloc, out);
+        return stream_verify_walk(
+            cx,
+            &dir,
+            None,
+            trimmed,
+            &[],
+            size_policy,
+            prove_opts,
+            scratch,
+            err,
+            frame,
+            alloc,
+            stats,
+            None,
+            reports,
+        );
     }
 
     let cleaned = clean_rel(raw, frame);
@@ -5290,29 +5788,741 @@ fn load_target_path<'a>(
         if let Ok(Some(meta)) = root.stat(cx, &src_path)
             && meta.dir
         {
-            return walk_rs_files(cx, &root, Some(&src_path), "", total_bytes, frame, alloc, out);
+            return stream_verify_walk(
+                cx,
+                &root,
+                Some(&src_path),
+                "",
+                &[],
+                size_policy,
+                prove_opts,
+                scratch,
+                err,
+                frame,
+                alloc,
+                stats,
+                None,
+                reports,
+            );
         }
-        return walk_rs_files(cx, &root, None, "", total_bytes, frame, alloc, out);
+        return stream_verify_walk(
+            cx,
+            &root,
+            None,
+            "",
+            &[],
+            size_policy,
+            prove_opts,
+            scratch,
+            err,
+            frame,
+            alloc,
+            stats,
+            None,
+            reports,
+        );
     }
 
     let rel_path = Path::new(cleaned.as_str())?;
     match root.stat(cx, &rel_path)? {
-        Some(meta) if meta.dir => {
-            walk_rs_files(cx, &root, Some(&rel_path), "", total_bytes, frame, alloc, out)
-        }
-        Some(_) => read_source_file(
+        Some(meta) if meta.dir => stream_verify_walk(
+            cx,
+            &root,
+            Some(&rel_path),
+            "",
+            &[],
+            size_policy,
+            prove_opts,
+            scratch,
+            err,
+            frame,
+            alloc,
+            stats,
+            None,
+            reports,
+        ),
+        Some(_) => stream_verify_source_file(
             cx,
             &root,
             &rel_path,
             cleaned.as_str(),
-            total_bytes,
+            size_policy,
+            prove_opts,
+            scratch,
+            err,
             frame,
             alloc,
-            out,
+            stats,
+            None,
+            reports,
         ),
         None => Err(CliError::Text {
             what: "prove target path not found",
         }),
+    }
+}
+
+/// Checks whether a workspace member path entry uses Cargo glob characters.
+fn is_glob_member(member: &str) -> bool {
+    member.contains('*') || member.contains('?') || member.contains('[')
+}
+
+/// Checks whether two package/directory names match directly or modulo Cargo's `-`/`_` equivalence.
+fn loose_pkg_dir_match(dir_name: &str, pkg_name: &str) -> bool {
+    if dir_name.len() != pkg_name.len() {
+        return false;
+    }
+    dir_name.bytes().zip(pkg_name.bytes()).all(|(a, b)| {
+        a == b || (a == b'-' && b == b'_') || (a == b'_' && b == b'-')
+    })
+}
+
+/// Reads `[package].name` from a single `Cargo.toml` under `root`.
+fn read_manifest_pkg_name<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    manifest_rel: &str,
+    frame: &'f Frame,
+) -> Result<Option<&'f str>, CliError> {
+    let mut bytes = Bytes::new_in(frame, "verify manifest probe");
+    let path = Path::new(manifest_rel)?;
+    match root.read_all(cx, &path, &mut bytes) {
+        Ok(_) => {}
+        Err(e) if matches!(e.kind, FsKind::NotFound | FsKind::IsADirectory) => return Ok(None),
+        Err(e) => return Err(CliError::Fs(e)),
+    }
+    let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+        return Ok(None);
+    };
+    let parsed = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+        let name: Option<&'f str> = doc
+            .root()
+            .get("package")
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(|item| item.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| &*frame.alloc_str(s));
+        Ok::<Option<&'f str>, CliError>(name)
+    });
+    match parsed {
+        Ok(res) => res,
+        Err(e) => {
+            bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+            Ok(None)
+        }
+    }
+}
+
+/// Resolves a manifest table index from `units.manifests` without unchecked casts or silent drops.
+fn manifest_str<'a>(units: &'a LayoutUnits<'a>, id: u32) -> &'a str {
+    match usize::try_from(id) {
+        Ok(idx) => units.manifests.get(idx).map(|s| s.as_str()).unwrap_or(""),
+        Err(e) => {
+            bstd::error::ignored(e, VerifyIgnore::ManifestIndexOverflow);
+            ""
+        }
+    }
+}
+
+/// Runs `blaze_manifest::layout::Layout` starting at `start` beneath `root`, invoking `select`
+/// on the resolved workspace `Units`.
+fn with_verify_layout<'f, T>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    start: &str,
+    frame: &'f Frame,
+    select: impl FnOnce(&LayoutUnits<'_>) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let erased = Erased::new(frame);
+    let mut layout =
+        Layout::new(start, erased.handle()).map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?;
+    for _ in 0..MAX_MANIFEST_PASSES {
+        let needs = match layout
+            .pass()
+            .map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?
+        {
+            LayoutPass::Need(needs) => needs,
+            LayoutPass::Done(units) => return select(&units),
+        };
+        for need in needs.iter() {
+            match need {
+                LayoutNeed::Manifest(path) => {
+                    let mut bytes = Bytes::new_in(frame, "verify layout manifest");
+                    let text: Option<&'f str> = match root.read_all(cx, &Path::new(path.as_str())?, &mut bytes) {
+                        Ok(_) => {
+                            let s = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text {
+                                what: "a manifest is not UTF-8",
+                            })?;
+                            Some(&*frame.alloc_str(s))
+                        }
+                        Err(e) if e.kind == FsKind::NotFound => None,
+                        Err(e) => return Err(CliError::Fs(e)),
+                    };
+                    layout
+                        .manifest(path.as_str(), text)
+                        .map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?;
+                }
+                LayoutNeed::Listing(dir) => {
+                    let listing = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
+                    let entries: Option<OwnVec<LayoutEntry<'_>, &Frame>> = listing.as_ref().map(|listing| {
+                        let mut out = OwnVec::with_capacity_in(listing.dirs.len(), frame);
+                        out.extend(listing.entries().map(|(name, is_dir)| LayoutEntry { name, is_dir }));
+                        out
+                    });
+                    layout.listing(dir.as_str(), entries.as_deref());
+                }
+            }
+        }
+    }
+    Err(CliError::Text {
+        what: "workspace layout exceeded pass bound during verify scoping",
+    })
+}
+
+/// Scoped target plan resolved for `blaze check`'s post-check verification pass.
+enum ResolvedVerifyScope<'f> {
+    /// Remote checkout or nothing local to walk.
+    Skip,
+    /// Single standalone `.rs` script (`blaze check script.rs`).
+    SingleFile(&'f str),
+    /// Local checkout rooted at `root` with exact checkout-relative directories to verify and
+    /// any child workspace member directories to exclude when verifying a workspace root package.
+    Workspace {
+        root: Dir<ReadWrite>,
+        manifest_rel: &'f str,
+        target_dirs: OwnVec<&'f str, &'f Frame>,
+        excluded_dirs: OwnVec<&'f str, &'f Frame>,
+    },
+}
+
+/// Resolves the exact directories (or single file) checked by `blaze check`, honoring
+/// `[dir]`, `--manifest-path`, `-p`/`--package` (including glob/query selectors), and
+/// member subdirectory invocations without walking unrelated workspace members.
+fn resolve_check_verify_scope<'a, 'f>(
+    cx: &Cx,
+    fs: &Fs,
+    dir: Option<&'a str>,
+    manifest_path: Option<&'a str>,
+    packages: &[&'a str],
+    frame: &'f Frame,
+    alloc: Alloc<'static>,
+) -> Result<ResolvedVerifyScope<'f>, CliError> {
+    if let Some(raw) = dir {
+        if blaze_fetch::remote_spec::is_any_remote_spec(raw) {
+            return Ok(ResolvedVerifyScope::Skip);
+        }
+        if crate::single_file::is_script_arg(raw) {
+            return Ok(ResolvedVerifyScope::SingleFile(frame.alloc_str(raw)));
+        }
+    }
+
+    let checkout = crate::checkout::checkout(dir, frame)?;
+    let located = crate::run_package::locate_with_manifest(cx, fs, &checkout, manifest_path, frame)?;
+    let root = located.root;
+    let effective_manifest = manifest_path.or(located.manifest);
+    let manifest_rel: &'f str = match effective_manifest {
+        Some(mp) => frame.alloc_str(clean_rel(mp, frame).as_str()),
+        None => "Cargo.toml",
+    };
+    let ws_start = match effective_manifest {
+        Some(mp) => crate::units::manifest_start_dir(mp, frame)?,
+        None => "",
+    };
+
+    // Case 1: Explicit `-p <pkg>` package(s).
+    if !packages.is_empty() {
+        let expanded = crate::pkg_selector::expand_package_specs(cx, &root, packages, frame, alloc)?;
+        let requested: &[&str] = match expanded {
+            crate::pkg_selector::ExpandedPackages::Plain => packages,
+            crate::pkg_selector::ExpandedPackages::Query { packages, .. } => packages,
+        };
+        if requested.is_empty() {
+            return Ok(ResolvedVerifyScope::Skip);
+        }
+
+        let mut target_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::with_capacity_in(requested.len(), frame);
+        let mut excluded_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
+        let mut unresolved: OwnVec<&str, &Frame> = OwnVec::new_in(frame);
+
+        // Fast O(1) probe: read ONLY the root manifest and match literal `[workspace].members`
+        // by trailing directory name before ever touching all 181+ member manifests.
+        let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
+        let mut literal_members: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
+        let mut root_pkg_name: Option<&'f str> = None;
+        let mut root_has_workspace = false;
+        let mut root_has_glob_members = false;
+        match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
+            Ok(_) => match core::str::from_utf8(root_bytes.as_slice()) {
+                Ok(root_text) => {
+                    if let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                        let tbl = doc.root();
+                        if let Some(name) = tbl
+                            .get("package")
+                            .and_then(|p| p.get("name"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            root_pkg_name = Some(frame.alloc_str(name));
+                        }
+                        if let Some(ws) = tbl.get("workspace") {
+                            root_has_workspace = true;
+                            if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
+                                for item in members.children() {
+                                    if let Some(raw_m) = item.as_str() {
+                                        if is_glob_member(raw_m) {
+                                            root_has_glob_members = true;
+                                        } else {
+                                            let joined = join_rel(ws_start, raw_m, frame);
+                                            literal_members.push(&*frame.alloc_str(joined.as_str()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }) {
+                        bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+                    }
+                }
+                Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+            },
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+        }
+
+        let mut selected_root_pkg = false;
+        for &pkg in requested {
+            if root_pkg_name == Some(pkg) {
+                selected_root_pkg = true;
+                target_dirs.push(frame.alloc_str(ws_start));
+                continue;
+            }
+            let mut matched = false;
+            for &member_dir in literal_members.as_slice() {
+                let leaf = member_dir.rsplit('/').next().unwrap_or(member_dir);
+                if loose_pkg_dir_match(leaf, pkg) {
+                    let member_manifest = join_rel(member_dir, "Cargo.toml", frame);
+                    if read_manifest_pkg_name(cx, &root, member_manifest.as_str(), frame)? == Some(pkg) {
+                        target_dirs.push(member_dir);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                unresolved.push(pkg);
+            }
+        }
+
+        // Complete fallback via `Layout` when a package's directory name differs from its
+        // `[package].name`, or `[workspace].members` uses globs, or we selected the root package
+        // of a workspace with glob members and need exact excluded child dirs.
+        if !unresolved.is_empty() || (selected_root_pkg && root_has_workspace && root_has_glob_members) {
+            with_verify_layout(cx, &root, ws_start, frame, |units| {
+                for &pkg in unresolved.as_slice() {
+                    if let Some(member) = units.members.iter().find(|m| m.name.as_str() == pkg) {
+                        let m_manifest = manifest_str(units, member.manifest.0);
+                        let m_dir = parent_rel(m_manifest);
+                        if m_dir == ws_start {
+                            selected_root_pkg = true;
+                        }
+                        target_dirs.push(frame.alloc_str(m_dir));
+                    }
+                }
+                if selected_root_pkg && root_has_workspace {
+                    for member in units.members.iter() {
+                        let m_manifest = manifest_str(units, member.manifest.0);
+                        let m_dir = parent_rel(m_manifest);
+                        if !m_dir.is_empty() && m_dir != ws_start {
+                            excluded_dirs.push(frame.alloc_str(m_dir));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        } else if selected_root_pkg && root_has_workspace {
+            for &member_dir in literal_members.as_slice() {
+                if !member_dir.is_empty() && member_dir != ws_start {
+                    excluded_dirs.push(member_dir);
+                }
+            }
+        }
+
+        target_dirs.sort_unstable();
+        target_dirs.dedup();
+        excluded_dirs.sort_unstable();
+        excluded_dirs.dedup();
+        // Never exclude a directory that was also explicitly selected.
+        excluded_dirs.retain(|ex| !target_dirs.as_slice().contains(ex));
+
+        if target_dirs.is_empty() {
+            return Ok(ResolvedVerifyScope::Skip);
+        }
+        return Ok(ResolvedVerifyScope::Workspace {
+            root,
+            manifest_rel,
+            target_dirs,
+            excluded_dirs,
+        });
+    }
+
+    // Case 2: No `-p`, invoked on or inside a workspace member directory.
+    if !located.member.is_empty() {
+        let mut member_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::with_capacity_in(1, frame);
+        member_dirs.push(located.member);
+        return Ok(ResolvedVerifyScope::Workspace {
+            root,
+            manifest_rel,
+            target_dirs: member_dirs,
+            excluded_dirs: OwnVec::new_in(frame),
+        });
+    }
+
+    // Case 3: No `-p`, invoked at the workspace/package root.
+    let mut root_target_dirs: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
+    let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
+    let mut is_workspace = false;
+    let mut all_literal_no_exclude = false;
+    let mut root_literal_members: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
+    let mut has_root_pkg = false;
+    match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
+        Ok(_) => match core::str::from_utf8(root_bytes.as_slice()) {
+            Ok(root_text) => {
+                if let Err(e) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                    let tbl = doc.root();
+                    has_root_pkg = tbl.get("package").is_some();
+                    if let Some(ws) = tbl.get("workspace") {
+                        is_workspace = true;
+                        let has_exclude = ws.get("exclude").is_some();
+                        let mut any_glob = false;
+                        if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
+                            for item in members.children() {
+                                if let Some(raw_m) = item.as_str() {
+                                    if is_glob_member(raw_m) {
+                                        any_glob = true;
+                                    } else {
+                                        let joined = join_rel(ws_start, raw_m, frame);
+                                        root_literal_members.push(&*frame.alloc_str(joined.as_str()));
+                                    }
+                                }
+                            }
+                        }
+                        all_literal_no_exclude = !any_glob && !has_exclude && !root_literal_members.is_empty();
+                    }
+                }) {
+                    bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+                }
+            }
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+        },
+        Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+    }
+
+    if is_workspace {
+        if all_literal_no_exclude && !has_root_pkg {
+            for &m_dir in root_literal_members.as_slice() {
+                root_target_dirs.push(m_dir);
+            }
+        } else {
+            with_verify_layout(cx, &root, ws_start, frame, |units| {
+                for member in units.members.iter() {
+                    let m_manifest = manifest_str(units, member.manifest.0);
+                    root_target_dirs.push(frame.alloc_str(parent_rel(m_manifest)));
+                }
+                Ok(())
+            })?;
+        }
+        root_target_dirs.sort_unstable();
+        root_target_dirs.dedup();
+    } else {
+        root_target_dirs.push(frame.alloc_str(ws_start));
+    }
+
+    if root_target_dirs.is_empty() {
+        return Ok(ResolvedVerifyScope::Skip);
+    }
+    Ok(ResolvedVerifyScope::Workspace {
+        root,
+        manifest_rel,
+        target_dirs: root_target_dirs,
+        excluded_dirs: OwnVec::new_in(frame),
+    })
+}
+
+/// Computes a deterministic 64-hex BLAKE3 key from the raw CLI check invocation arguments
+/// (`dir`, `manifest_path`, and sorted `packages`), enabling zero-TOML-parse warm no-op receipt
+/// validation before touching any `Cargo.toml`.
+fn compute_raw_verify_scope_hex<'a>(
+    dir: Option<&str>,
+    manifest_path: Option<&str>,
+    packages: &[&str],
+    frame: &Frame,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    let mut sorted: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(packages.len(), frame);
+    for &p in packages {
+        sorted.push(p);
+    }
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut buf = OwnString::new_in(frame);
+    buf.push_str(VERIFY_RECEIPT_HEADER);
+    buf.push('\n');
+    buf.push_str("D:");
+    if let Some(d) = dir {
+        buf.push_str(d);
+    }
+    buf.push('\n');
+    buf.push_str("M:");
+    if let Some(m) = manifest_path {
+        buf.push_str(m);
+    }
+    buf.push('\n');
+    for &p in sorted.as_slice() {
+        buf.push_str("P:");
+        buf.push_str(p);
+        buf.push('\n');
+    }
+    blake3_hex(buf.as_bytes(), alloc)
+}
+
+/// Returns `true` iff `.blaze/profile.txt` under `root` reports that `engine_check` just
+/// certified a warm no-op (`"certificate stood:"`).
+fn engine_check_was_certified(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> bool {
+    let Ok(profile_path) = Path::new(crate::print::PROFILE) else {
+        return false;
+    };
+    let mut bytes = Bytes::new_in(frame, "verify profile check");
+    if root.read_all(cx, &profile_path, &mut bytes).is_err() {
+        return false;
+    }
+    bytes.as_slice().starts_with(CERTIFIED_PROFILE_PREFIX.as_bytes())
+}
+
+/// Validates a `.blaze/answer` clean zero-obligation receipt against `expected_scope_hex` and
+/// live directory + `.rs` file stamps under `root`.
+///
+/// Returns `true` ONLY when:
+/// 1. The receipt parses cleanly as `verify-clean-v1` with exact `scope <expected_scope_hex>`,
+/// 2. At least one directory/file stamp entry is recorded, and
+/// 3. Every recorded directory and `.rs` file currently exists with `ino != 0` and an exact
+///    matching [`Stamp`] (`len`, `modified_ns`, `changed_ns`, `ino`, `dev`).
+fn verify_clean_receipt_valid(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    expected_scope_hex: &str,
+    frame: &Frame,
+) -> bool {
+    let Ok(answer_path) = Path::new(crate::clean::CheckoutEntry::Answer.path()) else {
+        return false;
+    };
+    match root.stat(cx, &answer_path) {
+        Ok(Some(meta)) if !meta.dir && meta.len > 0 && meta.len <= MAX_RECEIPT_BYTES_U64 => {}
+        _ => return false,
+    }
+    let mut raw = Bytes::new_in(frame, "verify clean receipt");
+    if root.read_all(cx, &answer_path, &mut raw).is_err() {
+        return false;
+    }
+    let Ok(text) = core::str::from_utf8(raw.as_slice()) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(VERIFY_RECEIPT_HEADER) {
+        return false;
+    }
+    let Some(scope_line) = lines.next() else {
+        return false;
+    };
+    if scope_line.strip_prefix("scope ") != Some(expected_scope_hex) {
+        return false;
+    }
+
+    let mut checked = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(7, '\t');
+        let (
+            Some(kind),
+            Some(len_s),
+            Some(mod_s),
+            Some(chg_s),
+            Some(ino_s),
+            Some(dev_s),
+            Some(rel_path),
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        )
+        else {
+            return false;
+        };
+        let is_dir = match kind {
+            "D" => true,
+            "F" => false,
+            _ => return false,
+        };
+        let (Ok(len), Ok(modified_ns), Ok(changed_ns), Ok(ino), Ok(dev)) = (
+            len_s.parse::<u64>(),
+            mod_s.parse::<u64>(),
+            chg_s.parse::<u64>(),
+            ino_s.parse::<u64>(),
+            dev_s.parse::<u64>(),
+        ) else {
+            return false;
+        };
+        if ino == 0 || rel_path.is_empty() {
+            return false;
+        }
+        let Ok(path) = Path::new(rel_path) else {
+            return false;
+        };
+        let expected = Stamp {
+            len,
+            modified_ns,
+            changed_ns,
+            ino,
+            dev,
+        };
+        match root.stat(cx, &path) {
+            Ok(Some(meta))
+                if meta.dir == is_dir && meta.stamp.ino != 0 && meta.stamp == expected =>
+            {
+                checked += 1;
+            }
+            _ => return false,
+        }
+    }
+
+    checked > 0
+}
+
+/// Why best-effort clean-receipt cache helpers in `prove_command.rs` ignore an error explicitly
+/// (`bstd::error::ignored`, Rule 3 / `discarded-error` ratchet).
+#[derive(Clone, Copy)]
+enum VerifyIgnore {
+    /// Fast manifest probe failed to parse; falls through to canonical `blaze_manifest::Layout`.
+    FastManifestProbeFallback,
+    /// Manifest index did not fit `usize` (only possible on 16-bit targets).
+    ManifestIndexOverflow,
+    /// Clean-verify cache receipt write or invalidation is purely an optimization; failure leaves
+    /// verification sound (next run simply re-verifies).
+    ReceiptCacheBestEffort,
+}
+
+impl bstd::error::Why for VerifyIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            VerifyIgnore::FastManifestProbeFallback => {
+                "fast-manifest-probe-fallback: falls through to canonical blaze_manifest::Layout"
+            }
+            VerifyIgnore::ManifestIndexOverflow => {
+                "manifest-index-overflow: u32 manifest index could not fit usize"
+            }
+            VerifyIgnore::ReceiptCacheBestEffort => {
+                "receipt-cache-best-effort: verify clean receipt is a warm-skip cache; IO refusal simply re-verifies next run"
+            }
+        }
+    }
+}
+
+/// Persists a clean zero-obligation verification receipt under `root`.
+fn write_clean_verify_receipt(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    scope_hex: &str,
+    collector: &ReceiptCollector<'_>,
+    frame: &Frame,
+) {
+    if !collector.complete || collector.entries.is_empty() {
+        remove_clean_verify_receipt(cx, root);
+        return;
+    }
+    let Ok(answer_path) = Path::new(crate::clean::CheckoutEntry::Answer.path()) else {
+        return;
+    };
+    let mut body = OwnString::with_capacity_in(collector.entries.len().saturating_mul(96) + 128, frame);
+    body.push_str(VERIFY_RECEIPT_HEADER);
+    body.push('\n');
+    body.push_str("scope ");
+    body.push_str(scope_hex);
+    body.push('\n');
+    for entry in collector.entries.as_slice() {
+        use blaze_text::Writes as _;
+        let tag = if entry.is_dir { 'D' } else { 'F' };
+        let s = entry.stamp;
+        body.char(tag)
+            .char('\t')
+            .int(s.len)
+            .char('\t')
+            .int(s.modified_ns)
+            .char('\t')
+            .int(s.changed_ns)
+            .char('\t')
+            .int(s.ino)
+            .char('\t')
+            .int(s.dev)
+            .char('\t')
+            .str(entry.rel_path.as_str())
+            .char('\n');
+    }
+    if body.len() > MAX_RECEIPT_BYTES {
+        remove_clean_verify_receipt(cx, root);
+        return;
+    }
+    if let Err(e) = crate::print::ensure_checkout_ignore(cx, root) {
+        bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
+        return;
+    }
+    if let Err(e) = root.publish(cx, &answer_path, Content::bytes(body.as_bytes()), Durable::No) {
+        bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
+    }
+}
+
+/// Removes any cached clean-verify receipt under `root`.
+fn remove_clean_verify_receipt(cx: &Cx, root: &Dir<ReadWrite>) {
+    match Path::new(crate::clean::CheckoutEntry::Answer.path()) {
+        Ok(answer_path) => {
+            if let Err(e) = root.remove(cx, &answer_path, Durable::No) {
+                bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
+            }
+        }
+        Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+    }
+}
+
+/// Invalidates the clean-verify receipt for the checkout targeted by `dir` and
+/// `manifest_path` (called when `blaze check --no-verify` runs so a subsequent default
+/// `blaze check` will never trust a pre-edit clean receipt).
+pub(crate) fn invalidate_check_verify_cache(
+    cx: &Cx,
+    fs: &Fs,
+    dir: Option<&str>,
+    manifest_path: Option<&str>,
+) {
+    if let Some(raw) = dir
+        && (blaze_fetch::remote_spec::is_any_remote_spec(raw)
+            || crate::single_file::is_script_arg(raw))
+    {
+        return;
+    }
+    if dir.is_none() {
+        remove_clean_verify_receipt(cx, &fs.root());
+        return;
+    }
+    let frame = cx.frame();
+    match crate::checkout::checkout(dir, frame) {
+        Ok(checkout) => match crate::run_package::locate_with_manifest(cx, fs, &checkout, manifest_path, frame) {
+            Ok(located) => remove_clean_verify_receipt(cx, &located.root),
+            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+        },
+        Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
     }
 }
 
@@ -5833,23 +7043,38 @@ pub(crate) fn run(
             && !cli.verify_all
             && cli.verify_pcc.is_none());
     if scan_sources {
-        let mut sources: AVec<'static, LoadedSource<'static>> = AVec::new_in(alloc);
-        let mut total_bytes = 0usize;
+        let mut scratch = Bytes::new_in(frame, "blaze prove source");
+        let mut scan_stats = VerifyScanStats::default();
         if cli.paths.is_empty() {
-            load_target_path(cx, fs, ".", &mut total_bytes, frame, alloc, &mut sources)?;
+            stream_verify_target_path(
+                cx,
+                fs,
+                ".",
+                SizeLimitPolicy::FailLoudly,
+                prove_opts,
+                &mut scratch,
+                err,
+                frame,
+                alloc,
+                &mut scan_stats,
+                &mut reports,
+            )?;
         } else {
             for &raw in cli.paths.as_slice() {
-                load_target_path(cx, fs, raw, &mut total_bytes, frame, alloc, &mut sources)?;
+                stream_verify_target_path(
+                    cx,
+                    fs,
+                    raw,
+                    SizeLimitPolicy::FailLoudly,
+                    prove_opts,
+                    &mut scratch,
+                    err,
+                    frame,
+                    alloc,
+                    &mut scan_stats,
+                    &mut reports,
+                )?;
             }
-        }
-        for src in sources.as_slice() {
-            prove_source_text(
-                src.display_path.as_str(),
-                src.text.as_str(),
-                prove_opts,
-                alloc,
-                &mut reports,
-            );
         }
     }
 
@@ -5936,16 +7161,21 @@ pub(crate) fn run(
 
 /// Invoked by `blaze check` after `engine_check::run` succeeds (`Status::OK`).
 ///
-/// Fast path: when a checkout contains zero verification obligations (`reports.is_empty()`),
-/// returns `Ok(Status::OK)` silently with zero output.
+/// Scopes strictly to the selected package(s) / target checked by `blaze check`, skips all `.rs`
+/// file reads on a certified clean warm no-op (when `explicit_verify` is `false` and the
+/// `.blaze/answer` receipt's directory & file stamps still match), and returns `Ok(Status::OK)`
+/// silently when zero verification obligations exist.
 #[expect(
     clippy::too_many_arguments,
-    reason = "CLI verify hook takes the exact checked directory and rendering capabilities"
+    reason = "CLI verify hook takes the exact checked scope and rendering capabilities"
 )]
 pub(crate) fn run_verify_after_check(
     cx: &Cx,
     fs: &Fs,
     dir: Option<&str>,
+    manifest_path: Option<&str>,
+    packages: &[&str],
+    explicit_verify: bool,
     view: Option<View>,
     color: Choice,
     stats: bool,
@@ -5953,6 +7183,44 @@ pub(crate) fn run_verify_after_check(
     err: &Out,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
+    let outcome = run_verify_after_check_with_stats(
+        cx,
+        fs,
+        dir,
+        manifest_path,
+        packages,
+        explicit_verify,
+        view,
+        color,
+        stats,
+        out,
+        err,
+        heap,
+    )?;
+    Ok(outcome.status)
+}
+
+/// Like [`run_verify_after_check`], returning structured [`VerifyScanStats`] so regression tests
+/// can directly assert fast-path hits (`warm_cache_hit`, `files_read == 0`, `files_parsed == 0`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI verify hook takes the exact checked scope and rendering capabilities"
+)]
+pub(crate) fn run_verify_after_check_with_stats(
+    cx: &Cx,
+    fs: &Fs,
+    dir: Option<&str>,
+    manifest_path: Option<&str>,
+    packages: &[&str],
+    explicit_verify: bool,
+    view: Option<View>,
+    color: Choice,
+    stats: bool,
+    out: &Out,
+    err: &Out,
+    heap: &'static blaze_own::Heap,
+) -> Result<VerifyCheckOutcome, CliError> {
+    let cx = cx.span("blaze check: verify");
     let frame = cx.frame();
     let alloc = heap.alloc();
     let prove_opts = ProveOpts {
@@ -5962,32 +7230,156 @@ pub(crate) fn run_verify_after_check(
         round_trip_export: true,
         falsify_samples: ProveOpts::default_fast().falsify_samples,
     };
+    let size_policy = if explicit_verify {
+        SizeLimitPolicy::FailLoudly
+    } else {
+        SizeLimitPolicy::SkipAndCount
+    };
 
-    let mut sources: AVec<'static, LoadedSource<'static>> = AVec::new_in(alloc);
-    let mut total_bytes = 0usize;
-    load_target_path(
-        cx,
-        fs,
-        dir.unwrap_or("."),
-        &mut total_bytes,
-        frame,
-        alloc,
-        &mut sources,
-    )?;
+    let mut scan_stats = VerifyScanStats::default();
+    let scope_hex = compute_raw_verify_scope_hex(dir, manifest_path, packages, frame, alloc);
 
-    let mut reports: AVec<'static, ObligationReport<'static>> = AVec::new_in(alloc);
-    for src in sources.as_slice() {
-        prove_source_text(
-            src.display_path.as_str(),
-            src.text.as_str(),
-            prove_opts,
-            alloc,
-            &mut reports,
-        );
+    // Zero-TOML-parse, zero-read warm no-op fast path: when invoked at checkout root without
+    // `--verify`, check `.blaze/profile.txt` (`certificate stood:`) and `.blaze/answer` BEFORE
+    // reading or parsing `Cargo.toml` (the receipt itself pins `Cargo.toml`'s stamp).
+    if !explicit_verify && dir.is_none() {
+        let fast_root = fs.root();
+        if engine_check_was_certified(&cx, &fast_root, frame)
+            && verify_clean_receipt_valid(&cx, &fast_root, scope_hex.as_str(), frame)
+        {
+            scan_stats.warm_cache_hit = true;
+            return Ok(VerifyCheckOutcome {
+                status: Status::OK,
+                stats: scan_stats,
+            });
+        }
     }
 
+    let scope = resolve_check_verify_scope(&cx, fs, dir, manifest_path, packages, frame, alloc)?;
+    let mut reports: AVec<'static, ObligationReport<'static>> = AVec::new_in(alloc);
+
+    match scope {
+        ResolvedVerifyScope::Skip => {
+            return Ok(VerifyCheckOutcome {
+                status: Status::OK,
+                stats: scan_stats,
+            });
+        }
+        ResolvedVerifyScope::SingleFile(script_path) => {
+            let mut scratch = Bytes::new_in(frame, "blaze prove script");
+            stream_verify_target_path(
+                &cx,
+                fs,
+                script_path,
+                size_policy,
+                prove_opts,
+                &mut scratch,
+                err,
+                frame,
+                alloc,
+                &mut scan_stats,
+                &mut reports,
+            )?;
+        }
+        ResolvedVerifyScope::Workspace {
+            root,
+            manifest_rel,
+            target_dirs,
+            excluded_dirs,
+        } => {
+            // Also check warm no-op receipt after workspace root resolution (covers subdirectory
+            // invocations like `blaze check crates/pkg_a` where `.blaze/` lives at workspace root).
+            if !explicit_verify
+                && dir.is_some()
+                && engine_check_was_certified(&cx, &root, frame)
+                && verify_clean_receipt_valid(&cx, &root, scope_hex.as_str(), frame)
+            {
+                scan_stats.warm_cache_hit = true;
+                return Ok(VerifyCheckOutcome {
+                    status: Status::OK,
+                    stats: scan_stats,
+                });
+            }
+
+            let mut scratch = Bytes::new_in(frame, "blaze prove source");
+            let mut collector = ReceiptCollector::new(frame);
+            // Pin the workspace manifest so edits to `[workspace].members` always bust the receipt.
+            match Path::new(manifest_rel) {
+                Ok(mp) => collector.record_path(&cx, &root, &mp, false, frame),
+                Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+            }
+            for &target_dir in target_dirs.as_slice() {
+                if !target_dir.is_empty() {
+                    let pkg_manifest = join_rel(target_dir, "Cargo.toml", frame);
+                    if pkg_manifest.as_str() != manifest_rel {
+                        match Path::new(pkg_manifest.as_str()) {
+                            Ok(mp) => collector.record_path(&cx, &root, &mp, false, frame),
+                            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+                        }
+                    }
+                }
+                if target_dir.is_empty() {
+                    stream_verify_walk(
+                        &cx,
+                        &root,
+                        None,
+                        "",
+                        excluded_dirs.as_slice(),
+                        size_policy,
+                        prove_opts,
+                        &mut scratch,
+                        err,
+                        frame,
+                        alloc,
+                        &mut scan_stats,
+                        Some(&mut collector),
+                        &mut reports,
+                    )?;
+                } else {
+                    let rel = Path::new(target_dir)?;
+                    stream_verify_walk(
+                        &cx,
+                        &root,
+                        Some(&rel),
+                        "",
+                        excluded_dirs.as_slice(),
+                        size_policy,
+                        prove_opts,
+                        &mut scratch,
+                        err,
+                        frame,
+                        alloc,
+                        &mut scan_stats,
+                        Some(&mut collector),
+                        &mut reports,
+                    )?;
+                }
+            }
+
+            if reports.is_empty() && scan_stats.skipped_oversized == 0 {
+                write_clean_verify_receipt(&cx, &root, scope_hex.as_str(), &collector, frame);
+            } else {
+                remove_clean_verify_receipt(&cx, &root);
+            }
+        }
+    }
+
+    scan_stats.obligations = reports.len();
     if reports.is_empty() {
-        return Ok(Status::OK);
+        if stats && scan_stats.skipped_oversized > 0 {
+            use blaze_text::Writes as _;
+            let mut msg = OwnString::new_in(frame);
+            msg.str("prove stats: 0 obligations (")
+                .int(scan_stats.skipped_oversized)
+                .str(" oversized source file(s) > ")
+                .int(MAX_SOURCE_FILE_BYTES)
+                .str(" bytes skipped; pass `--verify` to enforce limit)\n");
+            err.write_all(&cx, msg.as_bytes())?;
+        }
+        return Ok(VerifyCheckOutcome {
+            status: Status::OK,
+            stats: scan_stats,
+        });
     }
 
     let mut counts = SummaryCounts::default();
@@ -5996,7 +7388,7 @@ pub(crate) fn run_verify_after_check(
     }
 
     emit_reports(
-        cx,
+        &cx,
         reports.as_slice(),
         &counts,
         view.unwrap_or(View::Person),
@@ -6009,11 +7401,15 @@ pub(crate) fn run_verify_after_check(
         frame,
     )?;
 
-    if counts.all_proved() {
-        Ok(Status::OK)
+    let status = if counts.all_proved() {
+        Status::OK
     } else {
-        Ok(Status(1))
-    }
+        Status(1)
+    };
+    Ok(VerifyCheckOutcome {
+        status,
+        stats: scan_stats,
+    })
 }
 
 #[cfg(test)]
@@ -6823,5 +8219,351 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
         assert_eq!(backend_ok, 8);
         assert_eq!(memory_ok, 5);
         assert_eq!(opt_ok, 28);
+    }
+
+    #[test]
+    fn source_prefilter_has_zero_false_negatives_and_skips_comments() {
+        let plain_with_comments = r##"
+// requires x < 10
+/* ensures r > x
+   #[blaze::theorem]
+   u32 is 1..
+*/
+pub fn ordinary(x: u32) -> (u32, u32) {
+    let msg = "ensures r > x #[blaze::proof(x > 0)]";
+    let raw = r#"#![feature(blaze_verify)]"#;
+    let _ = (msg, raw);
+    unsafe { (x, x + 1) }
+}
+"##;
+        assert!(
+            !source_may_have_verification_obligations(plain_with_comments),
+            "ordinary Rust with verification keywords only in comments/strings must skip CST parse"
+        );
+
+        let must_match = [
+            "#[blaze::theorem]\nfn t(x: u32) -> bool { x == x }",
+            "#[blaze::synthesize]\nfn s(x: u8) -> u8 { todo!() }",
+            "fn p(x: u32) { #[blaze::proof(x == x)] unsafe {} }",
+            "fn s(#[blaze::secret] k: u32) -> u32 { k }",
+            "#[blaze::constant_time]\nfn c(k: u32) -> u32 { k }",
+            "#![deny(blaze::implicit_overflow)]\nfn f(a: i32, b: i32) -> i32 { a + b }",
+            "#![feature(blaze_verify)]\nfn f() -> u32 { unsafe { 1 } }",
+            "fn f(x: u32) -> (r: u32) requires x < 10 ensures r > x { x + 1 }",
+            "fn f(x: u32) -> (r: u32 where r >= x) { x }",
+            "fn f(x: u32 is 1..) -> u32 is 1.. { x }",
+        ];
+        for sample in must_match {
+            assert!(
+                source_may_have_verification_obligations(sample),
+                "pre-filter must return true for verification construct:\n{sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_verify_scoped_package_ignores_oversized_sibling_and_catches_selected_contract() {
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let out = io.need_out().expect("out");
+        let err = io.need_err().expect("err");
+        let root = fs.root();
+        let heap = blaze_own::testing::heap();
+
+        let ws_toml = "[workspace]\nmembers = [\"crates/pkg_a\", \"crates/pkg_b\", \"crates/pkg_bad\"]\n";
+        let pkg_a_toml = "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let pkg_b_toml = "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let pkg_bad_toml = "[package]\nname = \"pkg_bad\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        // Plain Rust with an ordinary `unsafe` block and NO `#![feature(blaze_verify)]`.
+        let pkg_a_lib = "pub fn ok(x: u32) -> u32 { unsafe { x } }\n";
+        // Failing contract inside `pkg_bad` (overflows at u32::MAX).
+        let pkg_bad_lib = "#![feature(blaze_verify)]\nfn bad_next(x: u32) -> (r: u32)\n    ensures r > x\n{\n    x + 1\n}\n";
+
+        // Oversized `.rs` file (> MAX_SOURCE_FILE_BYTES) inside sibling `pkg_b`.
+        let oversized_len = MAX_SOURCE_FILE_BYTES + 128;
+        let mut oversized = OwnVec::<u8, _>::with_capacity_in(oversized_len, heap.alloc());
+        oversized.extend_from_slice(b"// ");
+        while oversized.len() < oversized_len {
+            oversized.push(b'a');
+        }
+
+        for (rel, bytes) in [
+            ("Cargo.toml", ws_toml.as_bytes()),
+            ("crates/pkg_a/Cargo.toml", pkg_a_toml.as_bytes()),
+            ("crates/pkg_a/src/lib.rs", pkg_a_lib.as_bytes()),
+            ("crates/pkg_b/Cargo.toml", pkg_b_toml.as_bytes()),
+            ("crates/pkg_b/src/lib.rs", oversized.as_slice()),
+            ("crates/pkg_bad/Cargo.toml", pkg_bad_toml.as_bytes()),
+            ("crates/pkg_bad/src/lib.rs", pkg_bad_lib.as_bytes()),
+        ] {
+            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No)
+                .expect("write fixture file");
+        }
+
+        // 1. Selecting `-p pkg_a` MUST succeed, touch ONLY `pkg_a`'s 1 `.rs` file, and NEVER
+        //    walk or fail on `pkg_b`'s oversized file or `pkg_bad`'s failing contract.
+        let ok_a = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("pkg_a verify must succeed");
+        bstd::test::assert_eq!(ok_a.status, Status::OK);
+        assert!(!ok_a.stats.warm_cache_hit, "first cold run must not hit warm cache");
+        bstd::test::assert_eq!(ok_a.stats.files_walked, 1, "must walk ONLY pkg_a's single .rs file");
+        bstd::test::assert_eq!(ok_a.stats.files_read, 1, "must read ONLY pkg_a's single .rs file");
+        bstd::test::assert_eq!(ok_a.stats.files_parsed, 0, "pre-filter must skip CST parse for plain Rust");
+        bstd::test::assert_eq!(ok_a.stats.obligations, 0);
+
+        // 2. Selecting `-p pkg_b` with explicit `--verify` MUST fail loudly on the oversized file.
+        let err_b = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_b"],
+            true,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        );
+        assert!(
+            matches!(
+                err_b,
+                Err(CliError::Text {
+                    what: "source file exceeds `blaze prove` single-file size limit"
+                })
+            ),
+            "explicit --verify on oversized pkg_b must fail loudly"
+        );
+
+        // 3. Default auto-verify on `-p pkg_b` (without `--verify`) skips the oversized file cleanly.
+        let skip_b = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_b"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("default auto-verify must not crash on oversized generated file");
+        bstd::test::assert_eq!(skip_b.status, Status::OK);
+        bstd::test::assert_eq!(skip_b.stats.skipped_oversized, 1);
+        bstd::test::assert_eq!(skip_b.stats.files_read, 0, "oversized file must be caught via stat before read");
+
+        // 4. Negative soundness control: selecting `-p pkg_bad` MUST catch the failing contract.
+        let bad = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_bad"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("pkg_bad verify must return Status(1) rather than IO error");
+        bstd::test::assert_eq!(bad.status, Status(1), "refuted contract in selected package must exit 1");
+        bstd::test::assert_eq!(bad.stats.obligations, 1);
+        bstd::test::assert_eq!(bad.stats.files_parsed, 1);
+    }
+
+    #[test]
+    fn check_verify_warm_noop_hits_clean_receipt_and_catches_edits_and_no_verify() {
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let out = io.need_out().expect("out");
+        let err = io.need_err().expect("err");
+        let root = fs.root();
+        let heap = blaze_own::testing::heap();
+
+        let ws_toml = "[workspace]\nmembers = [\"crates/pkg_a\"]\n";
+        let pkg_a_toml = "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let clean_lib = "pub fn id(x: u32) -> u32 { x }\n";
+
+        for (rel, text) in [
+            ("Cargo.toml", ws_toml),
+            ("crates/pkg_a/Cargo.toml", pkg_a_toml),
+            ("crates/pkg_a/src/lib.rs", clean_lib),
+        ] {
+            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(text.as_bytes()), Durable::No)
+                .expect("write fixture");
+        }
+
+        // 1. Cold run: scans `pkg_a`, writes `.blaze/answer` clean receipt.
+        let cold = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("cold run");
+        bstd::test::assert_eq!(cold.status, Status::OK);
+        assert!(!cold.stats.warm_cache_hit);
+        bstd::test::assert_eq!(cold.stats.files_read, 1);
+        bstd::test::assert_eq!(cold.stats.files_parsed, 0);
+
+        // Simulate `engine_check` certifying on the subsequent warm no-op run.
+        root.publish(
+            &cx,
+            &Path::new(crate::print::PROFILE).expect("profile path"),
+            Content::bytes(b"certificate stood: nothing the stored answer read moved\n"),
+            Durable::No,
+        )
+        .expect("write certified profile");
+
+        // 2. Warm no-op run: MUST hit the clean receipt with ZERO `.rs` reads or parses (Rule 23).
+        let warm = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("warm no-op run");
+        bstd::test::assert_eq!(warm.status, Status::OK);
+        assert!(warm.stats.warm_cache_hit, "warm no-op MUST hit clean receipt fast path");
+        bstd::test::assert_eq!(warm.stats.files_walked, 0, "warm no-op must walk 0 files");
+        bstd::test::assert_eq!(warm.stats.files_read, 0, "warm no-op must read 0 files");
+        bstd::test::assert_eq!(warm.stats.files_parsed, 0, "warm no-op must parse 0 files");
+
+        // 3. Explicit `--verify` MUST bypass the warm skip and re-scan the package.
+        let forced = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            true,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("explicit --verify run");
+        bstd::test::assert_eq!(forced.status, Status::OK);
+        assert!(!forced.stats.warm_cache_hit, "explicit --verify must never skip");
+        bstd::test::assert_eq!(forced.stats.files_read, 1);
+
+        // 4. `--no-verify` invalidation clears the clean receipt so the next run re-verifies.
+        invalidate_check_verify_cache(&cx, &fs, None, None);
+        let after_inval = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("post-invalidation run");
+        bstd::test::assert_eq!(after_inval.status, Status::OK);
+        assert!(!after_inval.stats.warm_cache_hit, "invalidated receipt must miss");
+        bstd::test::assert_eq!(after_inval.stats.files_read, 1);
+
+        // 5. Soundness control: edit `pkg_a/src/lib.rs` to add a failing contract EVEN WHILE
+        //    `.blaze/profile.txt` still claims `certificate stood:` (simulating an out-of-band
+        //    edit + `blaze build`). Stamp mismatch MUST bust the receipt and catch the bug!
+        let bad_lib = "#![feature(blaze_verify)]\nfn bad(x: u32) -> (r: u32)\n    ensures r > x\n{\n    x + 1\n}\n";
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_a/src/lib.rs").expect("lib path"),
+            Content::bytes(bad_lib.as_bytes()),
+            Durable::No,
+        )
+        .expect("overwrite lib.rs with failing contract");
+
+        let caught = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("edited failing contract run");
+        assert!(!caught.stats.warm_cache_hit, "edited file stamp must invalidate receipt");
+        bstd::test::assert_eq!(caught.status, Status(1), "refuted contract after edit must exit 1");
+        bstd::test::assert_eq!(caught.stats.obligations, 1);
+
+        // 6. Repeat run with failing contract STILL present and certified profile STILL present:
+        //    receipt was cleared on failure, so it MUST STILL exit 1 (zero soundness hole!).
+        let repeat_bad = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("repeat failing contract run");
+        assert!(!repeat_bad.stats.warm_cache_hit);
+        bstd::test::assert_eq!(repeat_bad.status, Status(1), "repeat run with failing contract must still exit 1");
     }
 }

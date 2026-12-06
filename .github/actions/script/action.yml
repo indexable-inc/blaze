@@ -86,6 +86,8 @@ runs:
         cache-scope: ${{ steps.key.outputs.pkg }}
     - if: steps.nvme-restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        BLAZE_CLI_VERSION_OVERRIDE: ${{ steps.blaze-setup.outputs.blaze-version }}
       run: '"$GITHUB_ACTION_PATH/build.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}" "${{ inputs.job }}"'
     - name: save blaze-scripts to local NVMe cache
       if: runner.environment == 'self-hosted' && steps.nvme-restore.outputs.cache-hit != 'true'

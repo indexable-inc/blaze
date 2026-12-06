@@ -5421,7 +5421,20 @@ mod read_id_tests {
             let fresh: std::collections::BTreeSet<_> = alone.reads.iter().copied().filter(|key| union.insert(*key)).collect();
             assert_eq!(together.reads.iter().copied().collect::<std::collections::BTreeSet<_>>(), fresh);
             assert_eq!(together.reads.len(), fresh.len());
-            assert_eq!(together.read_tally.offered, alone.read_tally.offered);
+            if label == "left" {
+                assert_eq!(together.read_tally.offered, alone.read_tally.offered);
+            } else {
+                // Recorder-persistent `SeenFilter`s suppress re-offering cells already recorded
+                // by earlier siblings in the same entry while keeping every fresh cell.
+                assert!(
+                    together.read_tally.offered < alone.read_tally.offered
+                        && together.read_tally.offered >= fresh.len() as u64,
+                    "recorder-persistent filters should cut redundant offers on sibling {label}: offered={}, alone={}, fresh={}",
+                    together.read_tally.offered,
+                    alone.read_tally.offered,
+                    fresh.len()
+                );
+            }
             assert_eq!(together.read_tally.kept, fresh.len() as u64);
             assert_eq!(together.out, alone.out);
             assert_eq!(together.said.iter().filter(|line| matches!(line.what, SaidWhat::Type { code: "E0308" })).count(), usize::from(label == "right"));
@@ -6529,6 +6542,7 @@ pub mod inner {
     }
     pub trait T {
         fn live_m(&self) -> u8;
+        fn default_m(&self) -> u8 { 1u8 }
         #[cfg(any())]
         fn cfg_out_m(&self) -> u8;
     }
@@ -6548,6 +6562,7 @@ pub mod inner {
     }
     pub trait T {
         fn live_m(&self) -> u8;
+        fn default_m(&self) -> u8 { 1u8 }
         #[cfg(any())]
         fn cfg_out_m(&self) -> u8;
     }
@@ -6627,17 +6642,24 @@ pub mod inner {
         );
 
         let mut live_m_key = None;
+        let mut default_m_key = None;
         let mut cfg_out_m_key = None;
         NamesSource::each_member(rec_priv, trait_key, &mut |m| {
             if m.kind == ItemKind::Function && m.name == Some("live_m") {
                 live_m_key = Some(m.key);
+            }
+            if m.kind == ItemKind::Function && m.name == Some("default_m") {
+                default_m_key = Some(m.key);
             }
             if m.kind == ItemKind::Function && m.name == Some("cfg_out_m") {
                 cfg_out_m_key = Some(m.key);
             }
         });
         let live_m_key = live_m_key.expect("trait live_m");
-        let cfg_out_m_key = cfg_out_m_key.expect("trait cfg_out_m");
+        let default_m_key = default_m_key.expect("trait default_m");
+        // `blaze-scope` strips `#[cfg(any())]` associated items during lowering, so `cfg_out_m`
+        // is already omitted from `each_member` (and flipping its cfg invalidates `NameCell::Members`).
+        assert!(cfg_out_m_key.is_none(), "cfg(any()) trait member is stripped by blaze-scope");
 
         let ensure_impl = |records: &'static Records<'static>, sized: Option<ItemKey>, frame: &'static blaze_mem::Frame, want: Want| {
             let rec = Recorder::new(RecorderOpts { alloc: a() });
@@ -6686,7 +6708,7 @@ pub mod inner {
         );
 
         // Verify `trait_head` (`Want::Head`) independently records `TableRead::Signature` for both
-        // live and `#[cfg(any())]` fn members.
+        // required and defaulted fn members.
         let trait_head_reads = {
             let rec = Recorder::new(RecorderOpts { alloc: a() });
             let tables = Tables::new(TablesOpts { records: rec_priv, impls: None, lang_crates: &[CORE_AT], reads: &rec });
@@ -6697,15 +6719,15 @@ pub mod inner {
         };
         assert!(
             trait_head_reads.binary_search(&TableRead::Signature { key: live_m_key }).is_ok(),
-            "trait_head must record TableRead::Signature for live fn member"
+            "trait_head must record TableRead::Signature for required fn member"
         );
         assert!(
-            trait_head_reads.binary_search(&TableRead::Signature { key: cfg_out_m_key }).is_ok(),
-            "trait_head must record TableRead::Signature for cfg-out fn member"
+            trait_head_reads.binary_search(&TableRead::Signature { key: default_m_key }).is_ok(),
+            "trait_head must record TableRead::Signature for defaulted fn member"
         );
 
         // Verify `trait_members` (`Want::Members`) independently records `TableRead::Signature`
-        // for both live and `#[cfg(any())]` fn members by pre-making `Want::Head` unrecorded first.
+        // for both required and defaulted fn members by pre-making `Want::Head` unrecorded first.
         let trait_members_reads = {
             let mut store = Store::new(sized_priv, frame_priv, a());
             let mut keys = Keys::new_in(a());
@@ -6717,11 +6739,11 @@ pub mod inner {
         };
         assert!(
             trait_members_reads.binary_search(&TableRead::Signature { key: live_m_key }).is_ok(),
-            "trait_members must record TableRead::Signature for live fn member"
+            "trait_members must record TableRead::Signature for required fn member"
         );
         assert!(
-            trait_members_reads.binary_search(&TableRead::Signature { key: cfg_out_m_key }).is_ok(),
-            "trait_members must record TableRead::Signature for cfg-out fn member"
+            trait_members_reads.binary_search(&TableRead::Signature { key: default_m_key }).is_ok(),
+            "trait_members must record TableRead::Signature for defaulted fn member"
         );
     }
 

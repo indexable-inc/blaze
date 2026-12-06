@@ -86,11 +86,21 @@ pub enum Target {
     /// `llvm.x86.sse2.pause`: the spin-loop hint `pause`, `fn()` (core's `hint::spin_loop` on
     /// x86-64 is `_mm_pause`). Built by [`build_pause`].
     X86Pause,
+    /// `llvm.x86.xgetbv`: read extended control register `XCR[ecx]` into `edx:eax` (`fn(u32) -> i64`;
+    /// core's `core::arch::x86_64::_xgetbv`). Built by [`build_xgetbv`].
+    X86Xgetbv,
 }
 
 /// Every barrier and hint, in declaration order (the float functions are target/float.rs's
 /// `FNS` at its `SHAPES`).
-pub const ALL: [Target; 5] = [Target::Aarch64Isb, Target::Aarch64Dmb, Target::Aarch64Dsb, Target::Aarch64Hint, Target::X86Pause];
+pub const ALL: [Target; 6] = [
+    Target::Aarch64Isb,
+    Target::Aarch64Dmb,
+    Target::Aarch64Dsb,
+    Target::Aarch64Hint,
+    Target::X86Pause,
+    Target::X86Xgetbv,
+];
 
 /// The most bytes of an unknown name [`UnknownTarget`] keeps.
 const KEPT: usize = 64;
@@ -165,6 +175,7 @@ impl Target {
             Target::Aarch64Dsb => "llvm.aarch64.dsb",
             Target::Aarch64Hint => "llvm.aarch64.hint",
             Target::X86Pause => "llvm.x86.sse2.pause",
+            Target::X86Xgetbv => "llvm.x86.xgetbv",
             Target::Float(call) => call.link_name(),
             Target::Neon(call) => call.link_name(),
             Target::Sha3(call) => call.link_name(),
@@ -199,6 +210,9 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         Target::X86Pause => {
             return Err(BuildError::Target { target: t, expr: None, why: "`pause` built as a barrier with an immediate (a build bug)" });
         }
+        Target::X86Xgetbv => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`xgetbv` built as a barrier with an immediate (a build bug)" });
+        }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
     // `ty` answers `Ty::NONE` for a value past the function's, so the index below is in range
@@ -221,4 +235,15 @@ pub fn build_pause<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     let id = b.intrinsic(Target::X86Pause.link_name(), sig);
     b.target_intrinsic(id, &[]);
+}
+
+/// Builds `llvm.x86.xgetbv`: declared once per function as `fn(i32) -> i64` in `Conv::C`, then a
+/// `target_intrinsic` returning the 64-bit `XCR[xcr]` value.
+pub fn build_xgetbv<A: Allocator + Clone>(b: &mut Builder<A, Full>, xcr: Value) -> Result<Value, BuildError> {
+    if b.ty(xcr) != Ty::I32 {
+        return Err(BuildError::Target { target: Target::X86Xgetbv, expr: None, why: "an `xgetbv` register index that is not an `i32`" });
+    }
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+    let id = b.intrinsic(Target::X86Xgetbv.link_name(), sig);
+    Ok(b.target_intrinsic(id, &[xcr]))
 }

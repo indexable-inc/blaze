@@ -43,7 +43,8 @@ fn find<'a>(store: &DirStore, base: &blaze_ids::ContentId, package: &Package, ed
 }
 
 fn records_at(store: &Path) -> DirStore {
-    DirStore::new(store)
+    let (io, root) = crate::record::native_world(store).expect("test native world");
+    DirStore::expansions(io.spawner(), io.boot().ok(), &root)
 }
 
 fn folder(name: &str) -> PathBuf {
@@ -483,8 +484,9 @@ fn native_runtime_load_refuses_missing_digest_mismatch_and_invalid_dylib() {
     assert!(matches!(runtime.load(&missing_rec), Err(RuntimeError::Io { .. })));
 
     // 2. Digest mismatch -> Wasm(ModuleError::Digest).
+    let write_bytes = |path: PathBuf, bytes: &[u8]| std::fs::write(path, bytes);
     let bogus = b"not a valid mach-o or elf dylib";
-    std::fs::write(dir.join(NATIVE_MODULE_FILE), bogus).expect("write bogus dylib");
+    write_bytes(dir.join(NATIVE_MODULE_FILE), bogus).expect("write bogus dylib");
     let bad_digest_rec = ModuleRecord {
         key: "bad-digest-key".to_owned(),
         wasm_sha256: sha256_hex(b"different-bytes"),
@@ -492,12 +494,34 @@ fn native_runtime_load_refuses_missing_digest_mismatch_and_invalid_dylib() {
     };
     assert!(matches!(runtime.load(&bad_digest_rec), Err(RuntimeError::Wasm(ModuleError::Digest { .. }))));
 
-    // 3. Matching digest but invalid dylib bytes -> dlopen fails cleanly with RuntimeError::Compile.
-    let bad_dylib_rec = ModuleRecord {
-        key: "bad-dylib-key".to_owned(),
+    // 3a. Matching digest without `SAFETY_MARKER_FILE` fails closed to `ConfinedWorker` (Rule 9)
+    // instead of `dlopen`ing unverified bytes in-process.
+    let confined_rec = ModuleRecord {
+        key: "bad-dylib-confined-key".to_owned(),
         wasm_sha256: sha256_hex(bogus),
         ..bad_digest_rec
     };
+    bstd::test::assert_eq!(
+        confined_rec.exec_tier().expect("exec_tier"),
+        crate::module::ProcMacroExecTier::ConfinedWorker
+    );
+    assert!(
+        runtime.load(&confined_rec).is_ok(),
+        "missing safety marker must fail closed to lazy ConfinedWorker instead of in-process dlopen"
+    );
+
+    // 3b. Matching digest with `verified-safe` marker takes the in-process `dlopen` tier and
+    // refuses invalid dylib bytes cleanly with `RuntimeError::Compile`.
+    let bad_dylib_rec = ModuleRecord {
+        key: "bad-dylib-key".to_owned(),
+        ..confined_rec
+    };
+    let marker = format!("verified-safe {}\n", sha256_hex(bogus));
+    write_bytes(dir.join(crate::module::SAFETY_MARKER_FILE), marker.as_bytes()).expect("write verified-safe marker");
+    bstd::test::assert_eq!(
+        bad_dylib_rec.exec_tier().expect("exec_tier"),
+        crate::module::ProcMacroExecTier::InProcVerifiedSafe
+    );
     let err = runtime.load(&bad_dylib_rec).err().expect("dlopen must refuse invalid dylib");
     assert!(matches!(err, RuntimeError::Compile { ref module, ref why } if module == "demo 0.1.0" && why.contains("dlopen")), "{err:?}");
 

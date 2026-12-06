@@ -561,8 +561,26 @@ impl<'f> Graph<'f> {
         heap: &'static blaze_own::Heap,
         frame: &'f Frame,
     ) -> Graph<'f> {
+        let selected = crate::units::active_packages(frame);
         let mut roots = Vec::with_capacity_in(parts.members.len(), heap.alloc());
-        roots.extend(parts.members.iter().map(|(id, _)| *id));
+        if !selected.is_empty() && crate::units::all_selectors_simple(&selected) {
+            let all_matched = selected.iter().all(|sel| {
+                parts.members.iter().any(|(_, pkg)| crate::units::package_selector_matches(sel, pkg.name.as_str()))
+            });
+            if all_matched {
+                // Preserve canonical `parts.members` order so `-p a -p b` and `-p b -p a` yield
+                // identical `Ask::roots` and `UnitGraph` keys (Rule 25), and selecting every
+                // member matches `CheckScope::Whole` identically.
+                for (id, pkg) in parts.members.iter() {
+                    if selected.iter().any(|sel| crate::units::package_selector_matches(sel, pkg.name.as_str())) {
+                        roots.push(*id);
+                    }
+                }
+            }
+        }
+        if roots.is_empty() {
+            roots.extend(parts.members.iter().map(|(id, _)| *id));
+        }
         let ask = Ask { roots, features: Vec::new_in(heap.alloc()), all_features: false, no_default_features: false, tests };
         let members: &'f [(LockId, Package<'static>)] = std::boxed::Box::leak(std::boxed::Box::new_in(parts.members, frame));
         let path_packages: &'f [(LockId, Package<'static>)] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.path_packages, frame));

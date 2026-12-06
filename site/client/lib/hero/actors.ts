@@ -8,13 +8,14 @@ import { BONE, C, GLASS } from './world';
 import { type V3, TAU, add, chain, cross, hex, mulS, norm, rotX, rotY, rotZ, sub, translate } from './math';
 import { MAT, type Mesh, WHO } from './mesh';
 import { ABONE, FX, RB, TAIL_LINK, TAIL_THICK } from './rig';
+import { BIRD_BONES, HIP, SHOULDER, TAIL_ROOT } from './birds';
 
 export const RIG = { birds: [] as { at: V3; yaw: number }[] };
 
 export function buildActors(mb: Mesh, perches: { at: V3; yaw: number }[]) {
 	mb.with({ who: WHO.robot }, () => robot(mb));
 	mb.with({ who: WHO.fox }, () => fox(mb));
-	perches.slice(0, 2).forEach((p, i) => bird(mb, p.at, p.yaw, i === 0 ? BONE.birdA : BONE.birdB, i === 0 ? BONE.birdAHead : BONE.birdBHead));
+	perches.slice(0, 2).forEach((p, i) => bird(mb, p.at, p.yaw, i));
 	RIG.birds = perches.slice(0, 2);
 }
 
@@ -24,23 +25,11 @@ const alongX = (mb: Mesh, at: V3, fn: () => void) => mb.at(chain(translate(at[0]
 function robot(mb: Mesh) {
 	const shell = hex('#efe6d0');
 	const dark = hex('#3b3531');
-	const trim = hex('#d9cfb6');
-	// ---- the body: a barrel with a vermilion sash, a row of rivets, a hatch on its back ----
+	// ---- the body: a barrel with a vermilion sash ----
 	mb.with({ bone: ABONE.robotBody }, () => {
 		mb.group(() => mb.lathe([[0.2, 0], [0.3, 0.06], [0.34, 0.28], [0.31, 0.5], [0.2, 0.6], [0.12, 0.62]], 18, { col: shell }));
 		mb.lathe([[0.0, 0.004], [0.2, 0.0]], 12, { col: dark, noline: true, caps: false });
 		mb.lathe([[0.343, 0.2], [0.35, 0.22], [0.348, 0.3], [0.338, 0.32]], 18, { col: C.verm });
-		for (let i = 0; i < 12; i++) {
-			const a = ((i + 0.5) / 12) * TAU;
-			mb.at(translate(Math.cos(a) * 0.325, 0.42, Math.sin(a) * 0.325), () => mb.blob([0.016, 0.016, 0.016], () => 1, { col: hex('#b9b09a'), rings: 3, seg: 5, noline: true }));
-		}
-		mb.box([-0.33, 0.36, 0], [0.025, 0.2, 0.26], { col: trim });
-		for (let i = 0; i < 4; i++) mb.box([-0.345, 0.42 - i * 0.04, 0], [0.004, 0.012, 0.16], { col: dark, noline: true });
-		// A little dial on its chest.
-		alongX(mb, [0.318, 0.42, 0], () => {
-			mb.lathe([[0.062, 0], [0.062, 0.03], [0.048, 0.034]], 10, { col: C.brass, thin: true });
-			mb.lathe([[0, 0.03], [0.048, 0.03]], 10, { col: hex('#ffd98a'), mat: MAT.glow, param: 12, noline: true, caps: false });
-		});
 		mb.lathe([[0.13, 0.62], [0.1, 0.66], [0.1, 0.7]], 12, { col: dark });
 	});
 	// The wind-up key in its back: it turns about its own shaft.
@@ -66,6 +55,12 @@ function robot(mb: Mesh) {
 			mb.at(translate(0.008, -RB.fore + 0.02, 0), () => mb.blob([0.074, 0.086, 0.066], () => 1, { col: dark, rings: 5, seg: 8 }));
 		});
 	}
+	// ---- the crumb it holds out for a bird (behave.ts `Robot.crumb`): a golden lump in the open palm, a shallow
+	// pale cup on the mitten's top (the bone is at the top of the hand, turned palm up) ----
+	mb.with({ bone: BONE.crumb }, () => {
+		mb.lathe([[0.0, -0.004], [0.034, -0.002], [0.05, 0.008], [0.046, 0.014], [0.03, 0.006], [0.0, 0.004]], 10, { col: shell });
+		mb.at(translate(0, 0.016, 0), () => mb.blob([0.026, 0.016, 0.022], (d) => 1 + 0.18 * d[0] * d[2], { col: hex('#d9a24a'), rings: 3, seg: 6 }));
+	});
 	// ---- feet: a rounded shoe on a short leg that slides up inside the barrel ----
 	for (const bone of [ABONE.robotFootL, ABONE.robotFootR]) {
 		mb.with({ bone }, () => {
@@ -78,9 +73,17 @@ function robot(mb: Mesh) {
 		// Built looking down -z, as it was first drawn, then turned to look along +x.
 		mb.at(chain(translate(0, 0.22, 0), rotY(-Math.PI / 2)), () => {
 			mb.blob([0.36, 0.3, 0.33], (d) => 1 - 0.06 * Math.max(0, -d[1]), { col: shell, rings: 12, seg: 20 });
-			mb.at(rotY(0.96 * Math.PI), () => mb.lathe([[0.345, -0.1], [0.366, -0.04], [0.366, 0.07], [0.345, 0.13]], 16, { col: dark, mat: MAT.glass, param: GLASS.visor, arc: Math.PI * 0.92, squash: 0.925 }));
-			for (const s of [-1, 1]) mb.at(chain(translate(s * 0.35, 0, 0), rotZ(-s * Math.PI / 2)), () => mb.lathe([[0.09, 0], [0.09, 0.05], [0.05, 0.08], [0.0, 0.08]], 10, { col: C.verm }));
-			mb.lathe([[0.352, 0.14], [0.356, 0.15], [0.35, 0.16]], 20, { col: hex('#cfc5ac'), noline: true, squash: 0.92 });
+			// A single lip frames the smoked glass. Both arcs wrap the same way towards the ears.
+			mb.group(() => {
+				mb.at(rotY(0.96 * Math.PI), () => mb.lathe([[0.338, -0.105], [0.368, -0.045], [0.365, 0.075], [0.338, 0.132]], 16,
+					{ col: hex('#6e675a'), arc: Math.PI * 0.92, squash: 0.925 }));
+				mb.at(rotY(0.94 * Math.PI), () => mb.lathe([[0.355, -0.075], [0.372, -0.034], [0.37, 0.063], [0.353, 0.103]], 16,
+					{ col: hex('#343839'), mat: MAT.glass, param: GLASS.visor, arc: Math.PI * 0.88, squash: 0.925 }));
+			});
+			for (const s of [-1, 1]) mb.at(chain(translate(s * 0.35, 0, 0), rotZ(-s * Math.PI / 2)), () => mb.group(() => {
+				mb.lathe([[0.092, 0], [0.093, 0.043], [0.042, 0.078]], 10, { col: C.verm });
+				mb.lathe([[0.042, 0.078], [0, 0.083]], 10, { col: hex('#dc7446'), mat: MAT.glow, param: 12, noline: true });
+			}));
 		});
 	});
 	// The eyes: two warm lamps behind the glass. On their own bone, so a blink can shut them.
@@ -88,7 +91,7 @@ function robot(mb: Mesh) {
 		for (const s of [-1, 1]) {
 			// Each sits on the dome's curve, a little to its side of the middle; taller than wide.
 			mb.at(chain(translate(-RB.eyes[0], 0, 0), rotY(-s * 0.34), translate(RB.eyes[0], 0, 0)), () =>
-				alongX(mb, [0, 0, 0], () => mb.at(rotY(Math.PI / 2), () => mb.lathe([[0.0, 0], [0.05, 0], [0.05, 0.012], [0.0, 0.012]], 12, { col: hex('#ffd98a'), mat: MAT.glow, param: 12, squash: 1.25, noline: true }))),
+				alongX(mb, [0, 0, 0], () => mb.at(rotY(Math.PI / 2), () => mb.lathe([[0.053, 0], [0.052, 0.013], [0, 0.018]], 12, { col: hex('#ffd98a'), mat: MAT.glow, param: 12, squash: 1.25, noline: true }))),
 			);
 		}
 	});
@@ -256,25 +259,94 @@ function fox(mb: Mesh) {
 	mb.group(() => pelt(tail.reverse(), buff));
 }
 
-function bird(mb: Mesh, at: V3, yaw: number, body: number, head: number) {
-	const brown = hex('#8a6a4c');
-	mb.at(chain(translate(at[0], at[1], at[2]), rotY(yaw)), () => {
-		mb.with({ bone: body }, () => {
-			mb.group(() => {
-				mb.at(translate(0, 0.085, 0), () => mb.blob([0.1, 0.085, 0.08], (d) => 1 + 0.1 * d[0], { col: brown, rings: 6, seg: 9 }));
-				mb.at(chain(translate(-0.1, 0.1, 0), rotZ(0.5)), () => mb.box([-0.06, 0, 0], [0.14, 0.012, 0.06], { col: hex('#5b463a') }));
+/**
+ * A bird where it perches (birds.ts poses it): an egg of a body, a round head, a paddle tail, two short legs, and two
+ * wings built spread (an arm and a hand each, on their own bones, a few primaries in the hand's outline) that birds.ts
+ * folds against the flank as it sits.
+ */
+function bird(mb: Mesh, at: V3, yaw: number, i: number) {
+	const B = BIRD_BONES[i];
+	const body = B.body;
+	const head = B.head;
+	const robin = i === 0;
+	const back = hex(robin ? '#95734f' : '#89958e');
+	const breast = hex(robin ? '#df7048' : '#dad5ba');
+	const belly = hex('#e5d7b6');
+	const wing = hex(robin ? '#75593e' : '#647271');
+	const cap = robin ? back : hex('#383e40');
+	const legs = hex(robin ? '#8a6552' : '#4c4f57');
+
+	// Paint the markings directly on the egg. The two sides of a colour boundary share the same normal.
+	const egg = (r: V3, heights: number[], colours: V3[]) => {
+		const sides = 10;
+		for (let band = 0; band < colours.length; band++) {
+			const ps: V3[] = [], ns: V3[] = [], tris: number[] = [];
+			for (let i = 0; i < sides; i++) {
+				const a = i * TAU / sides;
+				for (const h of [heights[band], heights[band + 1]]) {
+					const radius = Math.sqrt(1 - h * h), x = radius * Math.cos(a), z = radius * Math.sin(a);
+					ps.push([r[0] * x, r[1] * h, r[2] * z]);
+					ns.push(norm([x / r[0], h / r[1], z / r[2]]));
+				}
+				const lo = i * 2, next = (lo + 2) % (2 * sides);
+				if (heights[band + 1] < 1) tris.push(lo, lo + 1, next + 1);
+				if (heights[band] > -1) tris.push(lo, next + 1, next);
+			}
+			mb.with({ col: colours[band] }, () => mb.smooth(ps, ns, tris));
+		}
+	};
+
+	mb.at(chain(translate(...at), rotY(yaw)), () => {
+		// The body, tail and wings are one drawn part (no ink between them, as when the wing lay painted on the flank).
+		mb.group(() => {
+			mb.with({ bone: body }, () => mb.at(chain(translate(0, 0.097, 0), rotZ(0.7)), () =>
+				egg([0.121, 0.10, 0.085], [-1, -0.52, 0.08, 0.66, 1], [belly, breast, back, back])));
+			// A single paddle tail, on its own bone: it fans and dips.
+			mb.with({ bone: B.tail }, () => alongX(mb, [TAIL_ROOT[0] - 0.01, TAIL_ROOT[1], 0], () => mb.at(rotZ(-0.15), () =>
+				mb.lathe([[0, -0.149], [0.012, -0.124], [0.018, 0]], 8, { col: wing, squash: 2.8 }))));
+			// Two short legs under the belly, a toe forward on each: tucked in flight, swung forward to land.
+			mb.with({ bone: B.feet }, () => {
+				for (const s of [-1, 1]) {
+					const hip: V3 = [HIP[0], HIP[1], s * 0.022];
+					const foot: V3 = [0.012, 0.004, s * 0.024];
+					mb.rod(hip, foot, 0.0055, 0.0045, 4, { col: legs, noline: true });
+					mb.rod(foot, [0.034, 0.002, s * 0.026], 0.004, 0.003, 4, { col: legs, noline: true });
+				}
 			});
-			mb.at(translate(0.01, 0.07, 0), () => mb.blob([0.07, 0.05, 0.085], () => 1, { col: C.cream, rings: 4, seg: 7, noline: true }));
+			// The wings, built spread: span out along the side (z), chord along x (leading edge forward), flat. A lens of a
+			// fan round a middle above and one below, rim shared. The arm is broad and round (the secondaries); the hand
+			// tapers to a round tip, its trailing edge in four primaries' scallops. birds.ts turns each about the shoulder
+			// and the hand about the wrist.
+			const ARM: [number, number][] = [[0, 0.018], [0.03, 0.022], [0.06, 0.02], [0.088, 0.012], [0.105, -0.07], [0.08, -0.074], [0.05, -0.072], [0.02, -0.064], [0, -0.045]];
+			const HAND: [number, number][] = [[0.088, 0.012], [0.12, 0.006], [0.15, -0.004], [0.175, -0.014], [0.19, -0.027], [0.181, -0.036], [0.177, -0.05], [0.165, -0.051], [0.157, -0.064], [0.143, -0.062], [0.132, -0.073], [0.105, -0.07]];
+			const piece = (s: number, rim: [number, number][], thick: number) => {
+				const sh = SHOULDER(s);
+				const cu = rim.reduce((a, q) => a + q[0], 0) / rim.length;
+				const cv = rim.reduce((a, q) => a + q[1], 0) / rim.length;
+				const ps: V3[] = [[sh[0] + cv, sh[1] + thick, sh[2] + s * cu], [sh[0] + cv, sh[1] - thick, sh[2] + s * cu]];
+				const ns: V3[] = [[0, 1, 0], [0, -1, 0]];
+				const tris: number[] = [];
+				for (const [k, [u, v]] of rim.entries()) {
+					ps.push([sh[0] + v, sh[1], sh[2] + s * u]);
+					ns.push(norm([v - cv, 0, s * (u - cu)]));
+					const a = 2 + k, b = 2 + (k + 1) % rim.length;
+					tris.push(0, a, b, 1, b, a);
+				}
+				mb.with({ col: wing }, () => mb.smooth(ps, ns, tris));
+			};
+			for (const s of [-1, 1]) {
+				mb.with({ bone: s < 0 ? B.armL : B.armR }, () => piece(s, ARM, 0.017));
+				mb.with({ bone: s < 0 ? B.handL : B.handR }, () => piece(s, HAND, 0.011));
+			}
 		});
-		mb.with({ bone: head }, () => {
-			mb.at(translate(0.07, 0.19, 0), () => {
-				mb.group(() => {
-					mb.blob([0.065, 0.06, 0.06], () => 1, { col: hex('#7a5a3e'), rings: 5, seg: 8 });
-					mb.at(chain(translate(0.05, -0.005, 0), rotZ(-Math.PI / 2)), () => mb.lathe([[0.02, 0], [0.0, 0.05]], 5, { col: C.sumi }));
-				});
-				for (const s of [-1, 1]) mb.at(translate(0.035, 0.012, s * 0.045), () => mb.blob([0.012, 0.012, 0.012], () => 1, { col: C.sumi, rings: 3, seg: 5, noline: true }));
-			});
-		});
+		mb.with({ bone: head }, () => mb.at(translate(0.061, 0.178, 0), () => mb.group(() => {
+			const cheek = robin ? breast : belly;
+			egg([0.074, 0.069, 0.067], [-1, -0.53, robin ? -0.18 : 0.28, 0.71, 1], [cheek, cheek, cap, cap]);
+			alongX(mb, [0.06, -0.003, 0], () =>
+				mb.lathe([[0.023, 0], [0, 0.058]], 6, { col: C.sumi }));
+			for (const s of [-1, 1]) mb.at(translate(0.036, 0.014, s * 0.054), () =>
+				mb.blob([0.013, 0.013, 0.011], () => 1, { col: C.sumi, rings: 3, seg: 5, noline: true }));
+		})));
 	});
 }
 export const BIRD_PIVOT = (at: V3): V3 => add(at, [0, 0.19, 0]);

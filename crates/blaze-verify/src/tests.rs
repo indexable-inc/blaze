@@ -14,13 +14,19 @@ use blaze_own::{
 use blaze_sim::{Broke, Config, Tape, broke, check};
 
 use crate::ir::{
-    CmpOp, ExprId, FuncArity, IntSort, Model, ModelBinding, ModelKey, PredId, VarId, VerifyIr,
-    VerifyLimits,
+    CmpOp, ExprId, FuncArity, IntSort, Model, ModelBinding, ModelKey, PredId, VarId, VcId,
+    VerifyIr, VerifyLimits,
 };
 use crate::plant::VerifyPlant;
-use crate::smtlib2::{SmtEmitError, SmtLogic, emit_smtlib2};
-use crate::solver::{UnknownReason, Verdict, prove_pred, prove_pred_planted, verify_contract, verify_contract_planted};
-use crate::vc::VcKind;
+use crate::smtlib2::{SmtEmitError, SmtLogic, emit_smtlib2, emit_smtlib2_isolated};
+use crate::solver::{
+    UnknownReason, Verdict, prove_pred, prove_pred_planted, prove_pred_with_stats, verify_contract,
+    verify_contract_planted,
+};
+use crate::vc::{
+    TheorySlice, VcKind, VcObligation, bind_mut_borrow_prophecy, generate_vcs_with_prophecies,
+    lower_mut_borrow_call, lower_mut_borrow_scope, partition_obligations_by_theory,
+};
 
 /// Runs `f` with a leak-checked [`Counting`] allocator wrapped in [`Erased`] + [`BrandedAlloc`],
 /// asserting zero leaked blocks on exit.
@@ -1078,5 +1084,426 @@ fn if_branch_assume_and_nested_loops_proved() {
         let verdict = verify_contract(&mut ir, &contract, alloc).unwrap();
         let v_guard = LinearGuard::new(verdict, |v: Verdict<'_>| v.free(alloc));
         assert!(v_guard.is_proved(), "nested 2D loop must verify: {:?}", &*v_guard);
+    });
+}
+
+// ============================================================================
+// Verus SOSP '24 Unreachable-Context Pruning & Sound Theory Isolation +
+// Thrust PLDI '25 Prophecy Variable Propagation Tests
+// ============================================================================
+
+#[test]
+fn verus_unreachable_context_pruning_preserves_verdicts_and_isolates_nonlinear() {
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
+            x.free(alloc);
+        });
+
+        let i = ir.add_var("i", IntSort::Nat, alloc).unwrap();
+        let n = ir.add_var("n", IntSort::Nat, alloc).unwrap();
+        let u = ir.add_var("u", IntSort::Int, alloc).unwrap();
+        let v = ir.add_var("v", IntSort::Int, alloc).unwrap();
+        let a = ir.add_var("a", IntSort::Int, alloc).unwrap();
+        let b = ir.add_var("b", IntSort::Int, alloc).unwrap();
+        let c = ir.add_var("c", IntSort::Int, alloc).unwrap();
+        let noise_fn = ir.add_func("noise", FuncArity::Unary, alloc).unwrap();
+
+        let i_e = ir.var(i, alloc).unwrap();
+        let n_e = ir.var(n, alloc).unwrap();
+        let u_e = ir.var(u, alloc).unwrap();
+        let v_e = ir.var(v, alloc).unwrap();
+        let a_e = ir.var(a, alloc).unwrap();
+        let b_e = ir.var(b, alloc).unwrap();
+        let c_e = ir.var(c, alloc).unwrap();
+        let zero = ir.const_int(0, alloc).unwrap();
+        let k10 = ir.const_int(10, alloc).unwrap();
+        let k20 = ir.const_int(20, alloc).unwrap();
+
+        // Unrelated linear, UF, and nonlinear hypotheses (including `i * i >= 0` sharing `i`!).
+        let h_u = ir.eq(u_e, k10, alloc).unwrap();
+        let h_v = ir.eq(v_e, k20, alloc).unwrap();
+        let nu = ir.app(noise_fn, u_e, alloc).unwrap();
+        let h_uf = ir.gt(nu, zero, alloc).unwrap();
+        let ab = ir.mul(a_e, b_e, alloc).unwrap();
+        let h_nl_unrelated = ir.eq(ab, c_e, alloc).unwrap();
+        let ii = ir.mul(i_e, i_e, alloc).unwrap();
+        let h_nl_shared = ir.ge(ii, zero, alloc).unwrap();
+        let h_rel = ir.lt(i_e, n_e, alloc).unwrap();
+
+        let p1 = ir.and(h_u, h_v, alloc).unwrap();
+        let p2 = ir.and(p1, h_uf, alloc).unwrap();
+        let p3 = ir.and(p2, h_nl_unrelated, alloc).unwrap();
+        let p4 = ir.and(p3, h_nl_shared, alloc).unwrap();
+        let all_hyps = ir.and(p4, h_rel, alloc).unwrap();
+
+        // 1. Valid linear goal: all 5 unrelated/nonlinear assumptions are pruned (`pruned == 5`),
+        //    leaving only `i < n`, proved in pure `TheorySlice::LinearInt`!
+        let valid_formula = ir.implies(all_hyps, h_rel, alloc).unwrap();
+        let (verdict, stats, slice) = prove_pred_with_stats(&ir, valid_formula, alloc);
+        let v_guard = LinearGuard::new(verdict, |v: Verdict<'_>| v.free(alloc));
+        let proof = v_guard
+            .proof()
+            .expect("isolated linear goal must be proved without nonlinear pollution");
+        assert_eq!(slice, TheorySlice::LinearInt);
+        assert_eq!(stats.kept_assumptions, 1);
+        assert_eq!(stats.pruned_assumptions, 5);
+        assert_eq!(proof.prune_stats(), stats);
+
+        // 2. Transitive reachability chain: `x == y && y == z && z == 7 && u < v ==> x == 7`.
+        let x = ir.add_var("x", IntSort::Int, alloc).unwrap();
+        let y = ir.add_var("y", IntSort::Int, alloc).unwrap();
+        let z = ir.add_var("z", IntSort::Int, alloc).unwrap();
+        let x_e = ir.var(x, alloc).unwrap();
+        let y_e = ir.var(y, alloc).unwrap();
+        let z_e = ir.var(z, alloc).unwrap();
+        let k7 = ir.const_int(7, alloc).unwrap();
+        let h_xy = ir.eq(x_e, y_e, alloc).unwrap();
+        let h_yz = ir.eq(y_e, z_e, alloc).unwrap();
+        let h_z7 = ir.eq(z_e, k7, alloc).unwrap();
+        let h_uv = ir.lt(u_e, v_e, alloc).unwrap();
+        let chain1 = ir.and(h_xy, h_yz, alloc).unwrap();
+        let chain2 = ir.and(chain1, h_z7, alloc).unwrap();
+        let chain_with_noise = ir.and(chain2, h_uv, alloc).unwrap();
+        let goal_x7 = ir.eq(x_e, k7, alloc).unwrap();
+        let trans_formula = ir.implies(chain_with_noise, goal_x7, alloc).unwrap();
+
+        let (tv, t_stats, t_slice) = prove_pred_with_stats(&ir, trans_formula, alloc);
+        let tv_guard = LinearGuard::new(tv, |v: Verdict<'_>| v.free(alloc));
+        assert!(tv_guard.is_proved(), "transitive chain must verify");
+        assert_eq!(t_slice, TheorySlice::LinearInt);
+        assert_eq!(t_stats.kept_assumptions, 3);
+        assert_eq!(t_stats.pruned_assumptions, 1);
+
+        // 3. Falsifiable formula with unrelated assumptions: pruning occurs (`pruned == 2`),
+        //    verdict stays Counterexample, and counterexample self-verifies on full formula!
+        let weak_rel = ir.le(i_e, n_e, alloc).unwrap();
+        let noise_hyps = ir.and(h_u, h_v, alloc).unwrap();
+        let bad_prem = ir.and(noise_hyps, weak_rel, alloc).unwrap();
+        let bad_formula = ir.implies(bad_prem, h_rel, alloc).unwrap();
+        let (bv, b_stats, _) = prove_pred_with_stats(&ir, bad_formula, alloc);
+        let bv_guard = LinearGuard::new(bv, |v: Verdict<'_>| v.free(alloc));
+        assert_eq!(b_stats.kept_assumptions, 1);
+        assert_eq!(b_stats.pruned_assumptions, 2);
+        match &*bv_guard {
+            Verdict::Counterexample { model, .. } => {
+                assert_eq!(ir.eval_pred(bad_formula, model), Some(false));
+            }
+            other => panic!("expected self-verified Counterexample, got {other:?}"),
+        }
+
+        // 4. Contradictory unrelated assumption (`u < 0 && u > 0`): Pass 2 preserves exact
+        //    completeness so verdicts remain identical to unpruned solving!
+        let u_lt0 = ir.lt(u_e, zero, alloc).unwrap();
+        let u_gt0 = ir.gt(u_e, zero, alloc).unwrap();
+        let contra = ir.and(u_lt0, u_gt0, alloc).unwrap();
+        let contra_prem = ir.and(contra, weak_rel, alloc).unwrap();
+        let contra_formula = ir.implies(contra_prem, h_rel, alloc).unwrap();
+        let (cv, c_stats, _) = prove_pred_with_stats(&ir, contra_formula, alloc);
+        let cv_guard = LinearGuard::new(cv, |v: Verdict<'_>| v.free(alloc));
+        assert_eq!(c_stats.pruned_assumptions, 2);
+        assert!(cv_guard.is_proved(), "contradictory unrelated premise must still prove valid");
+    });
+}
+
+#[test]
+fn theory_isolation_partitions_obligations_and_emits_minimal_smtlib2_headers() {
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
+            x.free(alloc);
+        });
+
+        let i = ir.add_var("i", IntSort::Nat, alloc).unwrap();
+        let n = ir.add_var("n", IntSort::Nat, alloc).unwrap();
+        let m = ir.add_var("mask_in", IntSort::U64, alloc).unwrap();
+        let p = ir.add_var("p", IntSort::Nat, alloc).unwrap();
+        let q = ir.add_var("q", IntSort::Nat, alloc).unwrap();
+        let bvand = ir.add_func("bvand", FuncArity::Binary, alloc).unwrap();
+
+        let i_e = ir.var(i, alloc).unwrap();
+        let n_e = ir.var(n, alloc).unwrap();
+        let m_e = ir.var(m, alloc).unwrap();
+        let p_e = ir.var(p, alloc).unwrap();
+        let q_e = ir.var(q, alloc).unwrap();
+        let zero = ir.const_int(0, alloc).unwrap();
+        let k255 = ir.const_int(255, alloc).unwrap();
+
+        // Shared mixed precondition containing LinearInt + BitVector + NonlinearArith facts.
+        let h_lin = ir.lt(i_e, n_e, alloc).unwrap();
+        let masked = ir.app2(bvand, m_e, k255, alloc).unwrap();
+        let h_bv = ir.le(masked, k255, alloc).unwrap();
+        let pq = ir.mul(p_e, q_e, alloc).unwrap();
+        let h_nl = ir.ge(pq, zero, alloc).unwrap();
+        let h_p_pos = ir.ge(p_e, zero, alloc).unwrap();
+        let mix1 = ir.and(h_lin, h_bv, alloc).unwrap();
+        let mix2 = ir.and(mix1, h_nl, alloc).unwrap();
+        let shared_pre = ir.and(mix2, h_p_pos, alloc).unwrap();
+
+        // Obligation 1: pure LinearInt goal (`0 <= i && i < n`).
+        let ge0 = ir.le(zero, i_e, alloc).unwrap();
+        let goal_lin = ir.and(ge0, h_lin, alloc).unwrap();
+        let pred_lin = ir.implies(shared_pre, goal_lin, alloc).unwrap();
+
+        // Obligation 2: pure BitVector goal (`bvand(mask_in, 255) <= 255`).
+        let pred_bv = ir.implies(shared_pre, h_bv, alloc).unwrap();
+
+        // Obligation 3: NonlinearArith goal (`p * p >= p`).
+        let pp = ir.mul(p_e, p_e, alloc).unwrap();
+        let goal_nl = ir.ge(pp, p_e, alloc).unwrap();
+        let pred_nl = ir.implies(shared_pre, goal_nl, alloc).unwrap();
+
+        let obs = [
+            VcObligation { id: VcId(0), kind: VcKind::IndexBounds { label: 1 }, pred: pred_lin },
+            VcObligation { id: VcId(1), kind: VcKind::Assertion { label: 2 }, pred: pred_bv },
+            VcObligation { id: VcId(2), kind: VcKind::Postcondition, pred: pred_nl },
+        ];
+
+        // Partition obligations into isolated theory slices.
+        let part = partition_obligations_by_theory(&ir, &obs, &alloc).unwrap();
+        assert_eq!(part.total_len(), 3);
+        assert_eq!(part.linear_int.len(), 1);
+        assert_eq!(part.linear_int.as_slice()[0].id, VcId(0));
+        assert_eq!(part.bit_vector.len(), 1);
+        assert_eq!(part.bit_vector.as_slice()[0].id, VcId(1));
+        assert_eq!(part.nonlinear_arith.len(), 1);
+        assert_eq!(part.nonlinear_arith.as_slice()[0].id, VcId(2));
+        part.free(&alloc);
+
+        // 1. Isolated LinearInt SMT-LIB2 emission: pure `QF_LIA`, no `bvand`, no `p`/`q`!
+        let mut buf_lia = OwnString::new_in(*alloc.alloc());
+        let rep_lia = emit_smtlib2_isolated(
+            &ir,
+            pred_lin,
+            "isolated_lin",
+            Some(VcKind::IndexBounds { label: 1 }),
+            &mut buf_lia,
+            *alloc.alloc(),
+        )
+        .unwrap();
+        assert_balanced_sexpr(buf_lia.as_str());
+        assert_eq!(rep_lia.slice, TheorySlice::LinearInt);
+        assert_eq!(rep_lia.prune_stats.kept_assumptions, 1);
+        assert_eq!(rep_lia.prune_stats.pruned_assumptions, 3);
+        assert!(buf_lia.as_str().contains("(set-logic QF_LIA)"));
+        assert!(!buf_lia.as_str().contains("QF_NIA"));
+        assert!(!buf_lia.as_str().contains("QF_BV"));
+        assert!(!buf_lia.as_str().contains("bvand"));
+        assert!(!buf_lia.as_str().contains("mask_in"));
+        assert!(!buf_lia.as_str().contains("p_v"));
+
+        // 2. Isolated BitVector SMT-LIB2 emission: pure `QF_BV` with native `(bvand ...)`, no `i`/`n`/`p`!
+        let mut buf_bv = OwnString::new_in(*alloc.alloc());
+        let rep_bv = emit_smtlib2_isolated(
+            &ir,
+            pred_bv,
+            "isolated_bv",
+            Some(VcKind::Assertion { label: 2 }),
+            &mut buf_bv,
+            *alloc.alloc(),
+        )
+        .unwrap();
+        assert_balanced_sexpr(buf_bv.as_str());
+        assert_eq!(rep_bv.slice, TheorySlice::BitVector);
+        assert_eq!(rep_bv.prune_stats.kept_assumptions, 1);
+        assert_eq!(rep_bv.prune_stats.pruned_assumptions, 3);
+        assert!(buf_bv.as_str().contains("(set-logic QF_BV)"));
+        assert!(buf_bv.as_str().contains("(_ BitVec 64)"));
+        assert!(buf_bv.as_str().contains("(bvand "));
+        assert!(!buf_bv.as_str().contains("QF_UFBV"));
+        assert!(!buf_bv.as_str().contains("QF_LIA"));
+        assert!(!buf_bv.as_str().contains("QF_NIA"));
+        assert!(!buf_bv.as_str().contains("i_v"));
+
+        // 3. Isolated NonlinearArith SMT-LIB2 emission: pure `QF_NIA`, no `bvand`, no `i`/`n`!
+        let mut buf_nia = OwnString::new_in(*alloc.alloc());
+        let rep_nia = emit_smtlib2_isolated(
+            &ir,
+            pred_nl,
+            "isolated_nia",
+            Some(VcKind::Postcondition),
+            &mut buf_nia,
+            *alloc.alloc(),
+        )
+        .unwrap();
+        assert_balanced_sexpr(buf_nia.as_str());
+        assert_eq!(rep_nia.slice, TheorySlice::NonlinearArith);
+        assert_eq!(rep_nia.prune_stats.kept_assumptions, 2);
+        assert_eq!(rep_nia.prune_stats.pruned_assumptions, 2);
+        assert!(buf_nia.as_str().contains("(set-logic QF_NIA)"));
+        assert!(buf_nia.as_str().contains("(* "));
+        assert!(!buf_nia.as_str().contains("QF_LIA"));
+        assert!(!buf_nia.as_str().contains("QF_BV"));
+        assert!(!buf_nia.as_str().contains("bvand"));
+        assert!(!buf_nia.as_str().contains("i_v"));
+    });
+}
+
+#[test]
+fn thrust_prophecy_variable_mut_borrow_proves_post_mutation_bounds_and_rejects_oob() {
+    run_leak_checked(|alloc| {
+        // 1. Callee `&mut` borrow contract: `advance(&mut idx)` ensures `^r == *r + 1`.
+        //    Under `requires(idx + 1 < len(xs))`, post-mutation `index_check(idx, len(xs))` proves!
+        {
+            let mut ir =
+                LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
+                    x.free(alloc);
+                });
+            let xs = ir.add_var("xs", IntSort::Int, alloc).unwrap();
+            let idx = ir.add_var("idx", IntSort::Nat, alloc).unwrap();
+            let one = ir.const_int(1, alloc).unwrap();
+            let idx_e = ir.var(idx, alloc).unwrap();
+            let len_xs = ir.len(xs, alloc).unwrap();
+
+            let h = bind_mut_borrow_prophecy(&mut ir, idx, alloc).unwrap();
+            let cur_e = ir.var(h.current, alloc).unwrap();
+            let proph_e = ir.var(h.prophecy, alloc).unwrap();
+            let cur_plus_1 = ir.add(cur_e, one, alloc).unwrap();
+            let post_inv = ir.eq(proph_e, cur_plus_1, alloc).unwrap();
+            let binding = h.with_invariant(post_inv);
+
+            let borrow_call = lower_mut_borrow_call(&mut ir, binding, alloc).unwrap();
+            let chk = ir.index_check(idx_e, len_xs, 1, alloc).unwrap();
+            let body = ir.seq(&[borrow_call, chk], alloc).unwrap();
+
+            let idx_plus_1 = ir.add(idx_e, one, alloc).unwrap();
+            let req = ir.lt(idx_plus_1, len_xs, alloc).unwrap();
+            let ens = ir.lt(idx_e, len_xs, alloc).unwrap();
+            let contract = ir.make_contract("advance_and_index", req, ens, body, alloc).unwrap();
+
+            let verdict = verify_contract(&mut ir, &contract, alloc).unwrap();
+            let v_guard = LinearGuard::new(verdict, |v: Verdict<'_>| v.free(alloc));
+            assert!(
+                v_guard.is_proved(),
+                "prophecy propagation of &mut advance must prove post-mutation bounds: {:?}",
+                &*v_guard
+            );
+
+            // Negative control: weak precondition `idx < len(xs)` allows `^r == len(xs)` (OOB)!
+            let weak_req = ir.lt(idx_e, len_xs, alloc).unwrap();
+            let chk_bad = ir.index_check(idx_e, len_xs, 2, alloc).unwrap();
+            let bad_body = ir.seq(&[borrow_call, chk_bad], alloc).unwrap();
+            let bad_contract =
+                ir.make_contract("advance_oob", weak_req, ens, bad_body, alloc).unwrap();
+            let bad_v = verify_contract(&mut ir, &bad_contract, alloc).unwrap();
+            let bad_g = LinearGuard::new(bad_v, |v: Verdict<'_>| v.free(alloc));
+            match &*bad_g {
+                Verdict::Counterexample { failing_vc, model, .. } => {
+                    let vc = failing_vc.expect("must name failing IndexBounds VC");
+                    assert_eq!(vc.kind, VcKind::IndexBounds { label: 2 });
+                    assert_eq!(ir.eval_pred(vc.pred, model), Some(false));
+                }
+                other => panic!("expected OOB counterexample after &mut advance, got {other:?}"),
+            }
+        }
+
+        // 2. Inline `&mut` borrow scope with wrapping conditional mutation:
+        //    `let r = &mut idx; if *r + 1 < n { *r = *r + 1; } else { *r = 0; }`
+        //    Proves prophecy invariant `0 <= ^r && ^r < n` AND propagates it to post-borrow bounds!
+        {
+            let mut ir =
+                LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
+                    x.free(alloc);
+                });
+            let n = ir.add_var("n", IntSort::Nat, alloc).unwrap();
+            let idx = ir.add_var("idx", IntSort::I64, alloc).unwrap();
+            let zero = ir.const_int(0, alloc).unwrap();
+            let one = ir.const_int(1, alloc).unwrap();
+            let n_e = ir.var(n, alloc).unwrap();
+            let idx_e = ir.var(idx, alloc).unwrap();
+
+            let h = bind_mut_borrow_prophecy(&mut ir, idx, alloc).unwrap();
+            let cur_e = ir.var(h.current, alloc).unwrap();
+            let proph_e = ir.var(h.prophecy, alloc).unwrap();
+
+            let cur_plus_1 = ir.add(cur_e, one, alloc).unwrap();
+            let cond = ir.lt(cur_plus_1, n_e, alloc).unwrap();
+            let then_s = ir.assign(h.current, cur_plus_1, alloc).unwrap();
+            let else_s = ir.assign(h.current, zero, alloc).unwrap();
+            let borrow_body = ir.if_stmt(cond, then_s, else_s, alloc).unwrap();
+
+            let proph_ge0 = ir.le(zero, proph_e, alloc).unwrap();
+            let proph_lt_n = ir.lt(proph_e, n_e, alloc).unwrap();
+            let post_inv = ir.and(proph_ge0, proph_lt_n, alloc).unwrap();
+
+            let scoped =
+                lower_mut_borrow_scope(&mut ir, h.with_invariant(post_inv), borrow_body, 10, alloc)
+                    .unwrap();
+            let post_chk = ir.index_check(idx_e, n_e, 11, alloc).unwrap();
+            let body = ir.seq(&[scoped, post_chk], alloc).unwrap();
+
+            // `requires(0 < n && 0 <= idx)` ensures `*r + 1 >= 1 > 0` on the then-branch and `0 < n` on else.
+            let n_pos = ir.gt(n_e, zero, alloc).unwrap();
+            let idx_ge0 = ir.le(zero, idx_e, alloc).unwrap();
+            let req = ir.and(n_pos, idx_ge0, alloc).unwrap();
+            let ens_lo = ir.le(zero, idx_e, alloc).unwrap();
+            let ens_hi = ir.lt(idx_e, n_e, alloc).unwrap();
+            let ens = ir.and(ens_lo, ens_hi, alloc).unwrap();
+
+            let contract = ir.make_contract("wrap_increment_mut", req, ens, body, alloc).unwrap();
+            let verdict = verify_contract(&mut ir, &contract, alloc).unwrap();
+            let v_guard = LinearGuard::new(verdict, |v: Verdict<'_>| v.free(alloc));
+            assert!(
+                v_guard.is_proved(),
+                "inline &mut borrow scope must verify prophecy invariant + post-borrow bounds: {:?}",
+                &*v_guard
+            );
+        }
+
+        // 3. Chained `&mut` prophecy bindings via `generate_vcs_with_prophecies`:
+        //    Two sequential `&mut idx` increments (+1 each) prove `idx < len(xs)` under `idx + 2 < len(xs)`,
+        //    and fail under `idx + 1 < len(xs)`!
+        {
+            let mut ir =
+                LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
+                    x.free(alloc);
+                });
+            let xs = ir.add_var("xs", IntSort::Int, alloc).unwrap();
+            let idx = ir.add_var("idx", IntSort::Nat, alloc).unwrap();
+            let one = ir.const_int(1, alloc).unwrap();
+            let two = ir.const_int(2, alloc).unwrap();
+            let idx_e = ir.var(idx, alloc).unwrap();
+            let len_xs = ir.len(xs, alloc).unwrap();
+
+            let h1 = bind_mut_borrow_prophecy(&mut ir, idx, alloc).unwrap();
+            let h1_cur = ir.var(h1.current, alloc).unwrap();
+            let h1_proph = ir.var(h1.prophecy, alloc).unwrap();
+            let h1_inc = ir.add(h1_cur, one, alloc).unwrap();
+            let b1 = h1.with_invariant(ir.eq(h1_proph, h1_inc, alloc).unwrap());
+
+            let h2 = bind_mut_borrow_prophecy(&mut ir, idx, alloc).unwrap();
+            let h2_cur = ir.var(h2.current, alloc).unwrap();
+            let h2_proph = ir.var(h2.prophecy, alloc).unwrap();
+            let h2_inc = ir.add(h2_cur, one, alloc).unwrap();
+            let b2 = h2.with_invariant(ir.eq(h2_proph, h2_inc, alloc).unwrap());
+
+            let nop = ir.nop(alloc).unwrap();
+            let ens = ir.lt(idx_e, len_xs, alloc).unwrap();
+
+            // Sound precondition: `idx + 2 < len(xs)`.
+            let idx_plus_2 = ir.add(idx_e, two, alloc).unwrap();
+            let req_ok = ir.lt(idx_plus_2, len_xs, alloc).unwrap();
+            let c_ok = ir.make_contract("double_advance_ok", req_ok, ens, nop, alloc).unwrap();
+            let vcs_ok =
+                generate_vcs_with_prophecies(&mut ir, &c_ok, &[b1, b2], alloc).unwrap();
+            let vcs_ok_g = LinearGuard::new(vcs_ok, |v: crate::vc::VcSet<'_>| v.free(alloc));
+            assert_eq!(vcs_ok_g.obligations().len(), 1);
+            let v_ok = LinearGuard::new(
+                prove_pred(&ir, vcs_ok_g.obligations()[0].pred, alloc),
+                |v: Verdict<'_>| v.free(alloc),
+            );
+            assert!(v_ok.is_proved(), "chained +1/+1 prophecy must prove idx < len(xs)");
+
+            // Negative control: `idx + 1 < len(xs)` is insufficient after two +1 mutations!
+            let idx_plus_1 = ir.add(idx_e, one, alloc).unwrap();
+            let req_bad = ir.lt(idx_plus_1, len_xs, alloc).unwrap();
+            let c_bad = ir.make_contract("double_advance_bad", req_bad, ens, nop, alloc).unwrap();
+            let vcs_bad =
+                generate_vcs_with_prophecies(&mut ir, &c_bad, &[b1, b2], alloc).unwrap();
+            let vcs_bad_g = LinearGuard::new(vcs_bad, |v: crate::vc::VcSet<'_>| v.free(alloc));
+            let v_bad = LinearGuard::new(
+                prove_pred(&ir, vcs_bad_g.obligations()[0].pred, alloc),
+                |v: Verdict<'_>| v.free(alloc),
+            );
+            assert!(v_bad.is_counterexample(), "chained +1/+1 prophecy must catch OOB");
+        }
     });
 }

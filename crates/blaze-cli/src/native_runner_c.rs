@@ -50,7 +50,7 @@
 //! FLOOR (rule 67): a hit costs one hash of the key's inputs and one get; the floor of a miss
 //! is clang's own time on the misses spread over the workers, plus laying the package once.
 
-use core::fmt;
+use core::fmt::{self, Display};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::io::{Read as _, Write as _};
 
@@ -252,6 +252,7 @@ struct Setup {
     sdk_key: SdkKey,
     sdk_digest: [u8; 32],
     linux_pin: Option<LinuxSysrootPin>,
+    fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
 }
 
 /// What [`built_for`] reads beyond one crate: handed by engine_native.rs `image_for`, for the
@@ -290,9 +291,9 @@ impl<'e, 'f> CTasks<'e, 'f> {
     }
 
     /// The toolchain, set up once.
-    fn setup<'w>(&mut self, scratch: &'w Frame) -> Result<&Setup, CTaskWhy<'w>> {
+    fn setup<'w>(&mut self, cx: &Cx, scratch: &'w Frame) -> Result<&Setup, CTaskWhy<'w>> {
         if self.setup.is_none() {
-            self.setup = Some(set_up(self.home, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
+            self.setup = Some(set_up(cx, self.fs, self.home, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
         Ok(self.setup.as_ref().expect("native_runner_c: set up just above"))
     }
@@ -323,7 +324,31 @@ fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
     crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
 }
 
+fn kept_display<'s>(scratch: &'s Frame, prefix: Option<&str>, value: &impl Display) -> &'s str {
+    let text = blaze_text::text_in(scratch, |out| {
+        if let Some(p) = prefix {
+            out.push_str(p);
+            out.push_str(": ");
+        }
+        blaze_text::PutDisplay::put_display(out, value)
+    });
+    crate::work::held_str(text.as_str(), scratch)
+}
+
+fn kept_parts<'s>(scratch: &'s Frame, parts: &[&str]) -> &'s str {
+    let text = blaze_text::text_in(scratch, |out| {
+        for part in parts {
+            out.push_str(part);
+        }
+        out
+    });
+    crate::work::held_str(text.as_str(), scratch)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one-time C task toolchain and capability setup")]
 fn set_up<'w>(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
     home: Option<&str>,
     target: crate::graph::TargetTriple,
     sdk: TargetSdk<'_>,
@@ -333,13 +358,14 @@ fn set_up<'w>(
     scratch: &'w Frame,
 ) -> Result<Setup, CTaskWhy<'w>> {
     let alloc: Alloc<'static> = heap.alloc();
-    let words = |what: fmt::Arguments<'_>| CTaskWhy::Setup { words: kept(scratch, what) };
-    let Some(home) = home else { return Err(words(format_args!("HOME is not set, and the shelf and the work folder are beneath it"))) };
+    let Some(home) = home else {
+        return Err(CTaskWhy::Setup { words: "HOME is not set, and the shelf and the work folder are beneath it" });
+    };
     ensure_clang_shelf(
         EnsureClangShelfOpts { home, host: crate::graph::TRIPLE, mode: shelf_mode, tls, heap },
         None,
     )
-    .map_err(|e| words(format_args!("{e}")))?;
+    .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
     let (setting, sdk_key, linux_pin) = match sdk {
         TargetSdk::Macos(apple_sdk) => {
             let setting = command_native_setting_with_link(
@@ -350,7 +376,7 @@ fn set_up<'w>(
                 crate::graph::TRIPLE,
                 alloc,
             )
-            .map_err(|e| words(format_args!("{e}")))?;
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
             (setting, SdkKey::Macos(apple_sdk.identity().key()), None)
         }
         TargetSdk::PinnedDarwin(apple_sdk) => {
@@ -363,7 +389,7 @@ fn set_up<'w>(
                 sha256,
                 |_| Some(sha256),
             )
-            .map_err(|err| words(format_args!("{}", err.format_message(alloc).as_str())))?;
+            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str(err.format_message(alloc).as_str(), scratch) })?;
             let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
                 home,
                 &verified,
@@ -371,11 +397,11 @@ fn set_up<'w>(
                 crate::graph::TRIPLE,
                 alloc,
             )
-            .map_err(|e| words(format_args!("{e}")))?;
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
             (setting, SdkKey::Macos(id_key), None)
         }
         TargetSdk::LinuxHost(resolve) => {
-            let (sdk_folder, link) = match resolve().map_err(|e| words(format_args!("{e}")))? {
+            let (sdk_folder, link) = match resolve().map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })? {
                 Some(sysroot) => (
                     sysroot.dir,
                     LinuxLinkInputs {
@@ -387,10 +413,12 @@ fn set_up<'w>(
                 None => (blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR, LinuxLinkInputs::default()),
             };
             let setting = command_native_setting_with_link(home, sdk_folder, link, WORK, crate::graph::TRIPLE, alloc)
-                .map_err(|e| words(format_args!("{e}")))?;
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
             let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
                 .ok()
-                .ok_or_else(|| words(format_args!("Linux host sysroot digest is malformed: {}", setting.sdk_version.as_str())))?;
+                .ok_or_else(|| CTaskWhy::Setup {
+                    words: kept_parts(scratch, &["Linux host sysroot digest is malformed: ", setting.sdk_version.as_str()]),
+                })?;
             let mut pin_rpaths: AVec<'static, AString<'static>> = Vec::with_capacity_in(link.rpaths.len(), alloc);
             for rpath in link.rpaths {
                 pin_rpaths.push(String::from_str_in(rpath, alloc));
@@ -405,13 +433,28 @@ fn set_up<'w>(
             (setting, SdkKey::LinuxHost(bytes), Some(pin))
         }
         TargetSdk::PinnedCross { env_override } => {
+            if env_override.is_none_or(|v| v.trim_end_matches('/').is_empty())
+                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target.as_str()).is_ok()
+            {
+                blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
+                    blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
+                        home,
+                        target: target.as_str(),
+                        mode: shelf_mode,
+                        tls,
+                        heap,
+                    },
+                    None,
+                )
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            }
             let (path, sha256, source) = blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 target.as_str(),
                 env_override,
                 Some(home),
                 alloc,
             )
-            .map_err(|e| words(format_args!("{e}")))?;
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
             let verified = blaze_build_script::toolchain::verify_pinned_sysroot(
                 target.as_str(),
                 path.as_str(),
@@ -419,7 +462,7 @@ fn set_up<'w>(
                 sha256,
                 |_| Some(sha256),
             )
-            .map_err(|err| words(format_args!("{}", err.format_message(alloc).as_str())))?;
+            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str(err.format_message(alloc).as_str(), scratch) })?;
             let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
                 home,
                 &verified,
@@ -427,29 +470,47 @@ fn set_up<'w>(
                 crate::graph::TRIPLE,
                 alloc,
             )
-            .map_err(|e| words(format_args!("{e}")))?;
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
             (setting, SdkKey::Pinned(sha256), None)
         }
     };
     let mut clang = String::from_str_in(setting.shelf.as_str(), alloc);
     clang.push_str("/bin/clang");
-    let real = std::fs::canonicalize(clang.as_str()).map_err(|e| words(format_args!("{}: {e}", clang.as_str())))?;
-    let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", clang.as_str())))?;
+    let real = std::fs::canonicalize(clang.as_str())
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(clang.as_str()), &e) })?;
+    let real = real.to_str().ok_or_else(|| CTaskWhy::Setup {
+        words: kept_parts(scratch, &[clang.as_str(), ": its real path is not UTF-8"]),
+    })?;
     let clang = String::from_str_in(real, alloc);
-    let compiler = blaze_hex::decode_lower_array::<32>(setting.shelf.as_str().rsplit('/').next().unwrap_or("").as_bytes()).ok().ok_or_else(|| words(format_args!("the shelf {} is not named by its digest", setting.shelf.as_str())))?;
+    let compiler = blaze_hex::decode_lower_array::<32>(setting.shelf.as_str().rsplit('/').next().unwrap_or("").as_bytes())
+        .ok()
+        .ok_or_else(|| CTaskWhy::Setup {
+            words: kept_parts(scratch, &["the shelf ", setting.shelf.as_str(), " is not named by its digest"]),
+        })?;
     let mut area = String::from_str_in(home, alloc);
     area.push('/');
     area.push_str(crate::scripts::STORE_UNDER_HOME);
     area.push('/');
     area.push_str(blaze_build_script::outputs::FILE_AREA);
-    std::fs::create_dir_all(area.as_str()).map_err(|e| words(format_args!("{}: {e}", area.as_str())))?;
-    let real = std::fs::canonicalize(area.as_str()).map_err(|e| words(format_args!("{}: {e}", area.as_str())))?;
-    let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", area.as_str())))?;
+    std::fs::create_dir_all(area.as_str())
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area.as_str()), &e) })?;
+    let real = std::fs::canonicalize(area.as_str())
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area.as_str()), &e) })?;
+    let real = real.to_str().ok_or_else(|| CTaskWhy::Setup {
+        words: kept_parts(scratch, &[area.as_str(), ": its real path is not UTF-8"]),
+    })?;
     let area = String::from_str_in(real, alloc);
     let mut digest = Hasher::new("blaze-cli c tasks sdk root 1");
     digest.update(sdk_key.as_bytes());
     let sysroot = setting.sysroot;
-    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0, linux_pin })
+    let fs_root = blaze_proc_macro::record::open_fs_root(cx, fs, setting.work.as_str()).map_err(|e| {
+        let text = blaze_text::text_in(scratch, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("opening reusable C task filesystem root: ").put_display(&e)
+        });
+        CTaskWhy::Setup { words: crate::work::held_str(text.as_str(), scratch) }
+    })?;
+    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0, linux_pin, fs_root })
 }
 
 /// The command's store as c_tasks' [`CStore`]; the first refusal is kept to be named.
@@ -608,7 +669,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let mut demand_text: AVec<'_, &str> = Vec::with_capacity_in(demand.len(), alloc);
     demand_text.extend(demand.iter().map(|d| d.as_str()));
     let (compiler, sdk_key) = {
-        let setup = c.setup(scratch)?;
+        let setup = c.setup(&cx, scratch)?;
         (setup.compiler, setup.sdk_key)
     };
     let toolchain = Toolchain { kind: CompilerKind::ShelfClang, compiler, sdk: sdk_key.as_bytes(), target: c.target.as_str() };
@@ -620,7 +681,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let trees = match has_tree {
         false => None,
         true => {
-            let shelf = c.setup(scratch)?.setting.shelf.as_str();
+            let shelf = c.setup(&cx, scratch)?.setting.shelf.as_str();
             // The table's `needed_by` names PACKAGES (`tikv-jemalloc-sys`), as the script
             // runner's grant does (native_unit.rs): never the crate's name (`tikv_jemalloc_sys`,
             // which `package` is here, for messages), which matched no row (the first real run:
@@ -746,6 +807,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         workers: c.workers,
         deadline: COMPILE_DEADLINE,
         heap: c.heap,
+        fs_root: &setup.fs_root,
     };
     if let Some(pin) = setup.linux_pin.as_ref()
         && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
@@ -1579,9 +1641,11 @@ mod dep_out_tests {
 
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(17, bstd::io::Limits::USUAL));
         let fs = io.need_fs().expect("simulated fs");
+        let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("simulated cx");
         let mut tasks = CTasks::new(
             Some("/tmp/blaze-test-unused-home"),
             None,
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
             TargetSdk::LinuxHost(&resolver),
             &fs,
             1,
@@ -1595,7 +1659,7 @@ mod dep_out_tests {
         // Once a crate with deferred C requests triggers setup, the resolver runs and propagates
         // the exact Nix wrapper error through `CTaskWhy::Setup`.
         let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
-        let why = tasks.setup(&scratch).err().expect("failing Linux sysroot resolver must fail C setup");
+        let why = tasks.setup(&cx, &scratch).err().expect("failing Linux sysroot resolver must fail C setup");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "setup must invoke Linux sysroot resolver once");
         let msg = std::format!("{why}");
         assert!(msg.contains("/nix/store/bad-wrapper/nix-support/libc-cflags"), "missing path in setup error: {msg}");
@@ -1842,13 +1906,19 @@ mod checkout_tests {
     #[test]
     fn c_tasks_set_up_offline_refuses_naming_warm_toolchain_and_exact_shelf_path() {
         let home = TempDir::new("c-tasks-offline");
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(19, bstd::io::Limits::USUAL));
+        let fs = io.need_fs().expect("simulated fs");
+        let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("simulated cx");
         let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
         let expected = blaze_proc_macro::clang_shelf::resolve_shelf_paths(home.path_str(), crate::graph::TRIPLE)
             .expect("host has a clang pin");
         let resolver = || Ok(None);
         let sdk = TargetSdk::LinuxHost(&resolver);
         let err = match set_up(
+            &cx,
+            &fs,
             Some(home.path_str()),
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
             sdk,
             ShelfMode::Offline,
             TlsCertPlaces::default(),

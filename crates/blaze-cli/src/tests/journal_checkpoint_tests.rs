@@ -494,7 +494,7 @@ fn reset_sentinel_avoids_stale_checkpoint_read_and_heals_on_certificate() {
 
     let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-    let home = crate::store::Home::of(&cx, &io.need_fs().expect("fs"), Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &io.need_fs().expect("fs"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);

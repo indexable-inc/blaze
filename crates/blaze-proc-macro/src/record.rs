@@ -17,13 +17,12 @@
 //! ([`DirStore::build_scripts`], blaze-record's [`Store`]): a put never replaces bytes, and
 //! other bytes under a held key are refused.
 
+#[cfg(test)]
 use std::path::Path;
 
-use bstd::args::ArgList;
 use bstd::cx::{Cx, CxSpawn};
-use bstd::env::Vars;
 use bstd::fs::{Content, Dir, Durable, FsError, FsKind, ReadWrite};
-use bstd::io::{Io, Limits, NativeWorld, OpenError};
+use bstd::io::OpenError;
 use bstd::mem::TASK_FRAME;
 use core::time::Duration;
 use bstd::path::Path as BPath;
@@ -262,15 +261,156 @@ impl OnDir {
     }
 }
 
-/// A world over the folder `store` for a program's start (an example, a test), and that
-/// folder, its root. A command's driver hands its own world instead.
-pub fn native_world(store: &Path) -> Result<(Io, Dir<ReadWrite>), FilesError> {
+#[derive(Clone, Copy)]
+enum RecordIgnore {
+    BootIdUnavailable,
+    FsUnavailable,
+    NormUtf8,
+}
+
+impl bstd::error::Why for RecordIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::BootIdUnavailable => "record-boot-id: boot voucher is an optional fast path; absence falls back to full table checks",
+            Self::FsUnavailable => "record-fs-unavailable: world lacks fs capability; mapped to HomeWhy::NoSecondTree",
+            Self::NormUtf8 => "record-norm-utf8: replacing ASCII backslashes in a valid &str cannot produce invalid UTF-8",
+        }
+    }
+}
+
+/// Short static reason string for a [`bstd::fs::HomeWhy`] refusal.
+pub const fn home_why_str(why: &bstd::fs::HomeWhy) -> &'static str {
+    match why {
+        bstd::fs::HomeWhy::NotAbsolute => "path is not absolute",
+        bstd::fs::HomeWhy::Dotted => "path contains invalid segments",
+        bstd::fs::HomeWhy::Open(_) => "could not open filesystem driver",
+        bstd::fs::HomeWhy::Fs(_) => "filesystem operation refused",
+        bstd::fs::HomeWhy::NotPrivate { .. } => "directory is not private to this user",
+        bstd::fs::HomeWhy::NoSecondTree => "world has no second filesystem tree",
+    }
+}
+
+/// Splits an absolute host path into its root anchor (`"/"` on Unix, `"C:\\"` on Windows) and its
+/// slash-separated relative remainder beneath that root.
+fn split_abs_root<'a>(abs: &'a str, buf: &'a mut [u8; 4096]) -> Option<(&'a str, &'a str)> {
+    if let Some(rest) = abs.strip_prefix('/') {
+        let trimmed = rest.trim_matches('/');
+        return Some(("/", trimmed));
+    }
+    let bytes = abs.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let (root, tail) = abs.split_at_checked(3)?;
+        let rest = tail.trim_matches(['/', '\\']);
+        if !rest.contains('\\') {
+            return Some((root, rest));
+        }
+        let dst_slice = buf.get_mut(..rest.len())?;
+        for (dst, &b) in dst_slice.iter_mut().zip(rest.as_bytes()) {
+            *dst = if b == b'\\' { b'/' } else { b };
+        }
+        let norm = match core::str::from_utf8(dst_slice) {
+            Ok(s) => s,
+            Err(err) => {
+                bstd::error::ignored(err, RecordIgnore::NormUtf8);
+                return None;
+            }
+        };
+        return Some((root, norm));
+    }
+    None
+}
+
+/// Opens one reusable filesystem-root [`Dir<ReadWrite>`] capability through the command's existing
+/// `fs` anchored at `anchor` (e.g. `work` or `home`). Callers derive subdirectories via
+/// [`subdir_for_abs`] without ever creating nested `bstd::io::Io` / `io_uring` instances (Rule 75).
+pub fn open_fs_root(cx: &Cx, fs: &bstd::fs::Fs, anchor: &str) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+    let mut norm_buf = [0u8; 4096];
+    let Some((root_prefix, rel)) = split_abs_root(anchor, &mut norm_buf) else {
+        return Err(bstd::fs::HomeError {
+            home: anchor.into(),
+            why: bstd::fs::HomeWhy::NotAbsolute,
+        });
+    };
+    let rel_str = if rel.is_empty() { "tmp" } else { rel };
+    let rel_path = match BPath::new(rel_str) {
+        Ok(p) => p,
+        Err(_) => {
+            return Err(bstd::fs::HomeError {
+                home: anchor.into(),
+                why: bstd::fs::HomeWhy::Dotted,
+            });
+        }
+    };
+    let dir = fs.home(cx, root_prefix, &rel_path)?;
+    match dir.world().need_fs() {
+        Ok(root_fs) => Ok(root_fs.root()),
+        Err(_) => Err(bstd::fs::HomeError {
+            home: anchor.into(),
+            why: bstd::fs::HomeWhy::NoSecondTree,
+        }),
+    }
+}
+
+/// Opens one reusable filesystem-root [`Dir<ReadWrite>`] capability directly from a program entry's
+/// [`bstd::io::Io`] handle without creating any nested `Io` / `io_uring` ring (Rule 75).
+pub fn open_fs_root_from_io(cx: &Cx, io: &bstd::io::Io, anchor: &str) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+    let fs = match io.need_fs() {
+        Ok(fs) => fs,
+        Err(err) => {
+            bstd::error::ignored(err, RecordIgnore::FsUnavailable);
+            return Err(bstd::fs::HomeError {
+                home: anchor.into(),
+                why: bstd::fs::HomeWhy::NoSecondTree,
+            });
+        }
+    };
+    open_fs_root(cx, &fs, anchor)
+}
+
+/// Narrows a filesystem-root [`Dir<ReadWrite>`] capability to the absolute host path `abs`
+/// without creating a new `Io` driver or `io_uring` ring.
+pub fn subdir_for_abs(fs_root: &Dir<ReadWrite>, abs: &str) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+    use blaze_own::Share as _;
+    let mut norm_buf = [0u8; 4096];
+    let Some((_root_prefix, rel)) = split_abs_root(abs, &mut norm_buf) else {
+        return Err(bstd::fs::HomeError {
+            home: abs.into(),
+            why: bstd::fs::HomeWhy::NotAbsolute,
+        });
+    };
+    if rel.is_empty() {
+        return Ok(fs_root.share());
+    }
+    let rel_path = match BPath::new(rel) {
+        Ok(p) => p,
+        Err(_) => {
+            return Err(bstd::fs::HomeError {
+                home: abs.into(),
+                why: bstd::fs::HomeWhy::Dotted,
+            });
+        }
+    };
+    Ok(fs_root.subdir(&rel_path))
+}
+
+/// Test-only helper: opens a standalone native world over `store`. Production code MUST reuse the
+/// caller's existing `bstd::io::Io` / `Dir<ReadWrite>` capability instead (Rule 75; nested
+/// `Io::native` calls exhaust Linux `RLIMIT_MEMLOCK` with `io_uring_setup ENOMEM`).
+#[cfg(test)]
+pub(crate) fn native_world(store: &Path) -> Result<(bstd::io::Io, Dir<ReadWrite>), FilesError> {
+    use bstd::args::ArgList;
+    use bstd::env::Vars;
+    use bstd::io::{Io, Limits, NativeWorld};
     let io = Io::native(NativeWorld {
         root: store,
         threads: 1,
-        env: Vars::given(Vec::new()),
-        args: ArgList::given(Vec::new()),
-        host_name: std::sync::Arc::from(""),
+        env: Vars::given(Default::default()),
+        args: ArgList::given(Default::default()),
+        host_name: Default::default(),
         seed: Some(0),
         above: 0,
         limits: Limits::USUAL,
@@ -278,6 +418,19 @@ pub fn native_world(store: &Path) -> Result<(Io, Dir<ReadWrite>), FilesError> {
     .map_err(FilesError::World)?;
     let root = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     Ok((io, root))
+}
+
+/// Test-only helper: opens a standalone native filesystem root (`"/"` on Unix, drive root on
+/// Windows) for tests that exercise production functions accepting `fs_root: &Dir<ReadWrite>`.
+#[cfg(test)]
+pub(crate) fn native_fs_root_for_test(anchor: &Path) -> Result<(bstd::io::Io, Dir<ReadWrite>), FilesError> {
+    let abs = anchor.to_str().unwrap_or("/");
+    let mut norm_buf = [0u8; 4096];
+    let root_prefix = match split_abs_root(abs, &mut norm_buf) {
+        Some((prefix, _)) => prefix,
+        None => "/",
+    };
+    native_world(Path::new(root_prefix))
 }
 
 /// A record file that could not be read or written, naming it.
@@ -385,6 +538,21 @@ impl DirStore {
         DirStore::within(cx, boot, store, "proc-macro/records")
     }
 
+    /// Expansion records under the absolute store folder `abs_store`, reusing the caller's
+    /// existing `fs_root` capability without creating a nested `Io` / `io_uring` ring (Rule 75).
+    pub fn expansions_under(fs_root: &Dir<ReadWrite>, abs_store: &str) -> Result<DirStore, bstd::fs::HomeError> {
+        let dir = subdir_for_abs(fs_root, abs_store)?;
+        let io = dir.world();
+        let boot = match io.boot() {
+            Ok(b) => Some(b),
+            Err(err) => {
+                bstd::error::ignored(err, RecordIgnore::BootIdUnavailable);
+                None
+            }
+        };
+        Ok(DirStore::expansions(io.spawner(), boot, &dir))
+    }
+
     /// The spawn answers' records (`spawn_records::Recorded`), `build-script/records` beneath the
     /// store's folder `store`. A script run itself is kept by no store here: its only cache is
     /// the command's `Script` task record (D115).
@@ -402,17 +570,6 @@ impl DirStore {
     fn within(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>, at: &'static str) -> DirStore {
         let at = BPath::new(at).expect("a records folder's name is a relative path by construction");
         DirStore::on(OnDir { cx, boot, dir: store.subdir(&at) }, RecordPlant::None)
-    }
-
-    /// The expansion records under `<store>/proc-macro/records`, over a world opened here.
-    /// DEBT, for removal: kept only for the names lane's examples (blaze-real
-    /// examples/names_load, blaze-world examples/names.rs), which hand no world; every other
-    /// caller makes [`DirStore::expansions`] from its own.
-    pub fn new(store: &Path) -> DirStore {
-        match native_world(store) {
-            Ok((io, root)) => DirStore::expansions(io.spawner(), io.boot().ok(), &root),
-            Err(error) => panic!("the expansion records at {}: {error}", store.display()),
-        }
     }
 
     /// The store over `files`; `plant` is [`RecordPlant::None`] but in the simulation.

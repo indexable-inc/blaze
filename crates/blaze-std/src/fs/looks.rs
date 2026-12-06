@@ -26,7 +26,7 @@ use core::{cmp::Ordering, fmt};
 
 use blaze_core::{DirName, Done, Effect, FileName, Listing, Names, STAMP_MOST, Stamp as Stamped, Tag};
 use blaze_mem::Frame;
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Share as _, Vec as OwnVec};
 
 use super::{Arc, Dir, EntryKind, FsError, FsKind, FsOp, Meta, Rights, Vec, call, unexpected};
 use crate::{Stopped, cx::Cx, io::Ends, mem::Bytes, path::Path};
@@ -150,8 +150,13 @@ impl<P: Rights> Dir<P> {
             }
         }
         let asked = names.len();
+        let mut stamps = Vec::new();
         if asked == 0 {
-            return Ok(Looks { stamps: Vec::new() });
+            return Ok(Looks { stamps });
+        }
+        if let Some(done) = self.io.linux_stamp_each(cx, &names, |_, stamp| stamps.push(stamp)) {
+            done.map_err(|stopped| FsError::new(FsOp::Stat, &self.base, FsKind::Stopped(stopped)))?;
+            return Ok(Looks { stamps });
         }
         // alloc: the column, shared with the effect that carries it to the driver.
         let files = Arc::new(names);
@@ -452,32 +457,61 @@ impl<P: Rights> Dir<P> {
             }
         }
 
-        // Every effect handed to the driver, then each waited for.
+        // Every effect handed to the driver, then each waited for. On native non-recording worlds
+        // with lock-free inline stamp/entries support (Linux direct `statx` into `frame`, macOS
+        // `Inline` via `Io::call`), execute on the calling worker thread so parallel sweep workers
+        // never contend on the global `bstd.io.world` lock.
         let stop = |op, stopped| FactsError::Fs(FsError::new(op, &self.base, FsKind::Stopped(stopped)));
         cx.stopped_by(self.io.now()).map_err(|stopped| stop(FsOp::Stat, stopped))?;
         let asked = batch.len();
         facts.stamped = asked as u32;
-        let stamp_tag = match asked {
-            0 => None,
-            _ => {
-                // alloc: the column, shared with the effect that carries it to the driver.
-                let files = Arc::new(names);
-                Some(self.io.submit(|tag| Effect::Stamp { files, tag }))
+        let mut frame_stamps: OwnVec<Stamped, &Frame> = OwnVec::new_in(frame);
+        let linux_done = if asked > 0 {
+            room(&mut frame_stamps, asked)?;
+            match self.io.linux_stamp_each(cx, &names, |_, stamp| frame_stamps.push(stamp)) {
+                Some(Ok(())) => true,
+                Some(Err(stopped)) => return Err(stop(FsOp::Stat, stopped)),
+                None => false,
             }
+        } else {
+            false
         };
-        for group in groups.iter_mut() {
-            if let Some(dir) = &group.dir {
-                // clone: the effect's folder, a refcount.
-                let dir = dir.clone();
-                group.tag = Some(self.io.submit(|tag| Effect::Entries { dir, tag }));
-                facts.listed += 1;
+        let inline = !linux_done && self.io.has_inline_stamp();
+        let mut stamp_files = (!linux_done && asked > 0).then(|| {
+            // alloc: the column, shared with the effect that carries it to the driver.
+            Arc::new(names)
+        });
+        let stamp_tag = if !inline {
+            stamp_files.take().map(|files| self.io.submit(|tag| Effect::Stamp { files, tag }))
+        } else {
+            None
+        };
+        if !inline {
+            for group in groups.iter_mut() {
+                if let Some(dir) = &group.dir {
+                    // clone: the effect's folder, a refcount.
+                    let dir = dir.clone();
+                    group.tag = Some(self.io.submit(|tag| Effect::Entries { dir, tag }));
+                    facts.listed += 1;
+                }
             }
         }
 
         let mut failed: Option<FactsError> = None;
-        let stamps = match stamp_tag {
-            None => None,
-            Some(tag) => match cx.wait(&self.io, tag, Ends::Once) {
+        let stamps = match (stamp_tag, stamp_files) {
+            (None, None) => None,
+            (Some(tag), _) => match cx.wait(&self.io, tag, Ends::Once) {
+                Ok(Done::Stamped(stamps)) if stamps.len() == asked => Some(stamps),
+                Ok(done) => {
+                    failed = Some(FactsError::Fs(unexpected(FsOp::Stat, &self.base, done)));
+                    None
+                }
+                Err(stopped) => {
+                    failed = Some(stop(FsOp::Stat, stopped));
+                    None
+                }
+            },
+            (None, Some(files)) => match self.io.call(cx, |tag| Effect::Stamp { files, tag }) {
                 Ok(Done::Stamped(stamps)) if stamps.len() == asked => Some(stamps),
                 Ok(done) => {
                     failed = Some(FactsError::Fs(unexpected(FsOp::Stat, &self.base, done)));
@@ -489,7 +523,8 @@ impl<P: Rights> Dir<P> {
                 }
             },
         };
-        if let Some(stamps) = &stamps {
+        let stamps_slice: Option<&[Stamped]> = if linux_done { Some(frame_stamps.as_slice()) } else { stamps.as_deref() };
+        if let Some(stamps) = stamps_slice {
             for (at, &row) in batch.iter().enumerate() {
                 if row != FOLDER {
                     facts.stamps[row as usize] = stamps[at];
@@ -497,18 +532,27 @@ impl<P: Rights> Dir<P> {
             }
         }
         for group in groups.iter() {
-            let (Some(tag), Some(dir)) = (group.tag, &group.dir) else { continue };
+            let Some(dir) = &group.dir else { continue };
             if failed.is_some() {
-                self.io.forget(tag, Ends::Once);
+                if let Some(tag) = group.tag {
+                    self.io.forget(tag, Ends::Once);
+                }
                 continue;
             }
             let rows = &order[group.from as usize..group.to as usize];
-            match cx.wait(&self.io, tag, Ends::Once) {
+            let outcome = match group.tag {
+                Some(tag) => cx.wait(&self.io, tag, Ends::Once),
+                None => {
+                    facts.listed += 1;
+                    self.io.call(cx, |tag| Effect::Entries { dir: dir.share(), tag })
+                }
+            };
+            match outcome {
                 Ok(Done::Entries(listing)) if listing.dir() == dir => {
                     merge::<S>(&mut facts.stamps, paths, rows, &listing);
                 }
                 Ok(Done::Failed(error)) => {
-                    let own = match (group.folder_at, &stamps) {
+                    let own = match (group.folder_at, stamps_slice) {
                         (FOLDER, _) | (_, None) => None,
                         (at, Some(stamps)) => Some(stamps[at as usize]),
                     };

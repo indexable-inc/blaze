@@ -290,6 +290,7 @@ fn run_declaring(
             Act::Place { slot, record } => mode.place(slot, record, &store, &mut memory, Plant::None, &mut acts),
             Act::Wake { .. } => Ok(()),
             Act::Promote { .. } => panic!("this simulation publishes no optimized record"),
+            Act::InstallOsr { .. } => panic!("this simulation installs no OSR entry"),
             Act::Stop(stop) => panic!("the run stopped: {stop:?}"),
             Act::Native { record } => panic!("this simulation sends no native library: {record:?}"),
         };

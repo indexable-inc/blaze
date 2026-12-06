@@ -81,8 +81,10 @@ pub use devirt::{DevirtOutput, DevirtStats, IndirectTarget, speculative_devirt};
 pub use egraph::{
     AegraphOutput, AegraphStats, LoopSummary, OpportunisticInlineSite, RegBudget, OptFeedbackOutput, SsaRegPlan,
     aegraph_optimize, hoist_loop_invariants, materialize_strength_reduction, plan_opportunistic_inlining,
-    plan_ssa_regalloc, opt_optimize_fixpoint,
+    plan_ssa_regalloc,
 };
+#[cfg(test)]
+pub(crate) use egraph::opt_optimize_fixpoint;
 pub use escape::{AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape};
 pub use gemm::{
     GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
@@ -125,8 +127,7 @@ pub use soa::{
     rewrite_local_aos_to_soa,
 };
 pub use speculate::{
-    OsrPlan, SpeculateOutput, SpeculateStats, ValueSpecHint, guard_alias_for_simd, specialize_guarded_value,
-    synthesize_osr_entry,
+    SpeculateOutput, SpeculateStats, ValueSpecHint, guard_alias_for_simd, specialize_guarded_value,
 };
 pub use sroa::scalar_replace;
 pub use stage::{simplify, simplify_linear};

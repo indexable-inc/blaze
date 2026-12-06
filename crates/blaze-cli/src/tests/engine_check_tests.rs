@@ -40,6 +40,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
             cert_dir: None,
             rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
             home: Some("/h"),
+            blaze_home: None,
             max_store_bytes: None,
             cargo_home: None,
             start: Some("/"),
@@ -69,6 +70,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         driver: Some(crate::engine_ready_edit::Driver::Phases),
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         scope: crate::engine_check::CheckScope::Whole,
+        skip_lints: false,
     }
 }
 
@@ -2593,7 +2595,7 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
     let answer_root = crate::engine_answer::root_name("ws", frame);
     let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
     let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
-    let store_home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     {
         let facts = crate::store::Facts { boot: Some(1), nonce: 37 };
         let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("open store");
@@ -2948,7 +2950,7 @@ fn cold_check_maps_all_segments_before_slow_plan_past_grace() {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
         let fs = io.need_fs().expect("fs");
         let host = io.need_host().expect("host");
-        let store_home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let boot = host.boot().ok().map(|b| crate::store::boot_fact(&b));
         let facts = crate::store::Facts { boot, nonce: 54 };
         let lent = store_home
@@ -3343,7 +3345,12 @@ pub fn use_pick() -> u32 { pick() }
             "cross-target check for {} must pass with 0 findings, got {findings:?}",
             target.as_str()
         );
-        assert_eq!(rep.status, bstd::entry::Status::OK, "expected Status::OK for {}", target.as_str());
+        assert!(
+            rep.status == bstd::entry::Status::OK,
+            "expected Status::OK for {}, got {:?}",
+            target.as_str(),
+            rep.status
+        );
     }
 
     // Verify cross-target answer root names are disjoint from the host root name while remaining
@@ -3356,7 +3363,7 @@ pub fn use_pick() -> u32 { pick() }
         TargetTriple::Aarch64AppleDarwin
     };
     let cross_root = crate::engine_answer::root_name_for_target("ws", cross_target, &frame);
-    assert_ne!(host_root.as_str(), cross_root.as_str(), "cross-target root must be disjoint from host root");
+    bstd::test::assert_ne!(host_root.as_str(), cross_root.as_str(), "cross-target root must be disjoint from host root");
     assert!(
         crate::engine_answer::is_checkout_root(cross_root.as_str(), host_root.as_str()),
         "cross-target root must remain under is_checkout_root for blaze clean"

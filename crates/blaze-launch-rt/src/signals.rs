@@ -93,6 +93,8 @@ pub fn own(name: &str, path: Path) -> Option<u64> {
         // The program's view of its SIGSEGV/SIGBUS actions (this module's doc).
         "sigaction" => Some(sigaction as *const () as u64),
         "signal" => Some(signal as *const () as u64),
+        // Dedicated runtime OSR poll page (starts PROT_READ, flipped to PROT_NONE when armed).
+        "blaze_poll_page" => Some(crate::poll::poll_page_addr()),
         _ => None,
     }
 }
@@ -291,6 +293,10 @@ fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
     if from_fault {
         // SAFETY: this kernel delivery of SIGSEGV or SIGBUS carries a fault address.
         let address = unsafe { (*info).si_addr() } as usize;
+        if crate::poll::is_poll_page_addr(address) {
+            handle_osr_poll_fault(ctx);
+            return;
+        }
         let check = RETIRED_AT.load(Ordering::Acquire);
         if !check.is_null() {
             // SAFETY: `install` stored `retired_at::<N>` for its table's `N` in this word, and
@@ -323,6 +329,130 @@ fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
         return;
     }
     default(sig, from_fault);
+}
+
+/// Async-signal-safe bounded stack view for [`crate::poll::apply`] during an OSR poll fault.
+#[cfg(target_arch = "aarch64")]
+struct SignalStack {
+    lo: u64,
+    hi: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl crate::poll::StackMemory for SignalStack {
+    fn read(&self, at: u64) -> Option<u64> {
+        if at % 8 != 0 || at < self.lo || at.saturating_add(8) > self.hi {
+            return None;
+        }
+        // SAFETY: `at` is 8-byte aligned and within the faulting thread's live stack frame window.
+        Some(unsafe { core::ptr::read(at as *const u64) })
+    }
+
+    fn write(&mut self, at: u64, word: u64) -> Option<()> {
+        if at % 8 != 0 || at < self.lo || at.saturating_add(8) > self.hi {
+            return None;
+        }
+        // SAFETY: `at` is 8-byte aligned and within the faulting thread's live stack frame window.
+        unsafe { core::ptr::write(at as *mut u64, word) };
+        Some(())
+    }
+}
+
+/// Handles a `SIGSEGV`/`SIGBUS` triggered by a fast-tier back-edge load from `blaze_poll_page`.
+///
+/// Async-signal-safe: zero locks, zero heap allocations, zero formatting. On a matching OSR
+/// variant, rewrites the thread's `ucontext_t` registers and stack arguments via
+/// [`crate::poll::on_poll_fault`] + [`crate::poll::apply`] so returning from the signal resumes
+/// execution directly inside the compiled `Opt` loop-entry variant; otherwise disarms
+/// `blaze_poll_page` back to `PROT_READ` so the load retries cleanly.
+#[inline(never)]
+pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if ctx.is_null() {
+            let _ = crate::poll::disarm_poll_page();
+            return;
+        }
+        let mut regs = crate::poll::ThreadRegs::default();
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: kernel delivers a live `ucontext_t` to `SA_SIGINFO` handlers on macOS arm64.
+            let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
+            let mc = uc.uc_mcontext;
+            if mc.is_null() {
+                let _ = crate::poll::disarm_poll_page();
+                return;
+            }
+            // SAFETY: non-null `uc_mcontext` points to the kernel-saved `__darwin_mcontext64`.
+            let (ss, ns) = unsafe { (&(*mc).__ss, &(*mc).__ns) };
+            regs.x[..29].copy_from_slice(&ss.__x);
+            regs.x[29] = ss.__fp;
+            regs.x[30] = ss.__lr;
+            regs.sp = ss.__sp;
+            regs.pc = ss.__pc;
+            for i in 0..32 {
+                regs.d[i] = ns.__v[i] as u64;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: kernel delivers a live `ucontext_t` to `SA_SIGINFO` handlers on Linux aarch64.
+            let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
+            let mc = &uc.uc_mcontext;
+            regs.x = mc.regs;
+            regs.sp = mc.sp;
+            regs.pc = mc.pc;
+        }
+
+        let orig_sp = regs.sp;
+        let orig_fp = regs.x[29];
+        if let Ok(resume) =
+            crate::poll::on_poll_fault(regs.pc, &mut regs, crate::poll::global_osr_registry())
+        {
+            let mut stack = SignalStack {
+                lo: resume.sp.min(orig_sp),
+                hi: orig_fp.max(orig_sp).saturating_add(64 << 10),
+            };
+            if crate::poll::apply(&resume, &mut regs, &mut stack).is_ok() {
+                #[cfg(target_os = "macos")]
+                {
+                    // SAFETY: `ctx` and `uc_mcontext` were validated non-null above.
+                    let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
+                    let mc = uc.uc_mcontext;
+                    // SAFETY: signal handler exclusively owns the interrupted thread's `ucontext_t`.
+                    let (ss, ns) = unsafe { (&mut (*mc).__ss, &mut (*mc).__ns) };
+                    ss.__x.copy_from_slice(&regs.x[..29]);
+                    ss.__fp = regs.x[29];
+                    ss.__lr = regs.x[30];
+                    ss.__sp = regs.sp;
+                    ss.__pc = regs.pc;
+                    for i in 0..32 {
+                        let hi = ns.__v[i] & (!0u128 << 64);
+                        ns.__v[i] = hi | u128::from(regs.d[i]);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // SAFETY: signal handler exclusively owns the interrupted thread's `ucontext_t`.
+                    let uc = unsafe { &mut *(ctx.cast::<os::ucontext_t>()) };
+                    let mc = &mut uc.uc_mcontext;
+                    mc.regs = regs.x;
+                    mc.sp = regs.sp;
+                    mc.pc = regs.pc;
+                }
+                let _ = crate::poll::disarm_poll_page();
+                return;
+            }
+        }
+        // No ready variant for this loop (or concurrent disarm race): restore `PROT_READ`
+        // so the interrupted `ldr xzr, [x16, ...]` retries cleanly without crashing.
+        let _ = crate::poll::disarm_poll_page();
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = ctx;
+        let _ = crate::poll::disarm_poll_page();
+    }
 }
 
 /// Runs a recorded action for one delivery.

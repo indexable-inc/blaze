@@ -176,11 +176,12 @@ impl Brief {
         Brief::of(&meter.cells, &meter.waited, Some(&meter.system))
     }
 
-    /// What was added from `before` to `self`.
+    /// What was added from `before` to `self`. Uses saturating subtraction so a transient
+    /// non-monotonic OS counter reading or mismatched drop order never wraps to `~u64::MAX`.
     pub fn since(&self, before: &Brief) -> Brief {
         let mut v = [0u64; FIELDS];
         for (at, out) in v.iter_mut().enumerate() {
-            *out = self.v[at].wrapping_sub(before.v[at]);
+            *out = self.v[at].saturating_sub(before.v[at]);
         }
         Brief { v }
     }

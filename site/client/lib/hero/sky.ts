@@ -14,6 +14,8 @@
  */
 import { type Frame, SUN } from './engine';
 import { type V3, about, clamp, lerp, lerp3, norm, rotZ, smooth } from './math';
+import { WORM_CARD, birdBones, wormCards } from './birds';
+import { WORMS } from './worms';
 import { flicker, reelsAt } from './motion';
 import { ANSWER, WIND_TURN, gustWide } from './wind';
 import { DAY_DIAL, PLACES, WORLD_BONE } from './world';
@@ -63,6 +65,11 @@ export type Weather = {
 	rain: number;
 	/** How wet the ground and the leaves are: 0 dry, 1 soaked. Rises in rain, dries over a minute or two after. */
 	wet: number;
+	/**
+	 * `wet` at any second of the same weather, for what is decided by how wet it was at another moment than this one
+	 * (birds.ts: whether a worm is up when the robin sets off for it). One function for each spell, so it can be memoised.
+	 */
+	wetAt: (t: number) => number;
 	/** How full the hollows of the flagstones and the path are: 0 dry, 1 brim-full. Slower than `wet` both ways. */
 	pool: number;
 	/** Wind strength (1 is the usual breeze) and the way it blows: a unit vector in world x, z. */
@@ -85,10 +92,27 @@ export type Weather = {
 	 * behind its light), or null. The light, the thunder and whoever flinches all read this one event.
 	 */
 	strike: Strike | null;
-	/** How bright that stroke is now, 0..1 (worked out from `strike`): the stroke, a dip, one weaker re-strike, an afterglow. A near one reaches 1; a far one is a dull glow under 0.3. */
+	/**
+	 * How bright that stroke's light is now, 0..1 (worked out from `strike`: `lightOf`): its return strokes, the dips
+	 * between, an afterglow. A near one reaches 1; a far one is a dull glow under 0.3. 0 under reduced motion.
+	 */
 	flash: number;
+	/** How bright the stroke's channel itself is now, 0..1: the bolt drawn beyond the clearing (`boltOf`). 0 for a far one (sheet lightning only) and under reduced motion. */
+	bolt: number;
+	/** Under reduced motion, in place of a flash: how much darker the scene goes for a moment, 0..0.1, slowly. */
+	hush: number;
+	/**
+	 * The sky opening after a near crack, 0..1 (`pourOf`): a gust of heavier rain that comes a second or two after the
+	 * stroke and eases off over the next few. More drops, a little bigger (the engine passes it as rain above 1), and a
+	 * louder rain bed (sound.ts). Not a flash: it stays under reduced motion.
+	 */
+	pour: number;
 	/** Seconds since `strike` began, or a large number (worked out from `strike`). */
 	sinceFlash: number;
+	/** The splice on the live cable fizzing in the wet (`fizzesAt`): the last one, while it is under 3 s old; else null. */
+	fizz: Fizz | null;
+	/** Seconds since `fizz` began, or a large number. */
+	sinceFizz: number;
 	/** How many of the petals and leaves the rain knocks down have fallen so far this visit, 0..1. It never goes down: they lie where they fell. */
 	petals: number;
 };
@@ -108,12 +132,56 @@ export type Strike = {
 	distance: number;
 	/** How big a stroke it is, 0..1. */
 	strength: number;
+	/**
+	 * Its return strokes as the eye is shown them, in order: when each begins after `at` (s), how bright (0..1) and
+	 * for how long it is at full (s). A real flash has one to five or more, 40 to 100 ms apart, down the same channel;
+	 * the picture shows at most `FLASH_CAP.perSecond` (the safety cap, below) and mostly two.
+	 */
+	strokes: Stroke[];
 };
-export type Spell = { seed: number; origin: number; force?: 'clear' | 'rain' | 'storm' | 'clearing' | 'fog' | 'drizzle' };
+export type Stroke = { at: number; k: number; hold: number };
+/**
+ * The splice fizzing: the taped joint on the live cable at the cabinets' foot (world.ts `PLACES.splice`), at the rim of the
+ * water before the firebox door, shorts in the wet now and then while it rains hard: a crack and a spray of blue-white
+ * sparks that fall and are gone in well under a second, the water catching the blue for a frame or two, a puff of
+ * steam off the wet spot, a sharp sizzling crackle from there (story.ts, ear.ts, sound.ts). An event with data, like a
+ * stroke, laid out ahead of time (`fizzesAt`), so a still, the timeline (`hero-timeline.ts --sparks`) and the sound all
+ * agree. Never within `FIZZ_CLEAR` s of a stroke of lightning: it is its own small thing, not the storm's echo.
+ */
+export type Fizz = {
+	/** When the first crack is: the clock's second. */
+	at: number;
+	/** How big, 0.6..1. */
+	k: number;
+	/** Its cracks, s after `at`: one, or now and then two (the second smaller, 0.15 to 0.35 s on). */
+	pops: number[];
+	/** Whether its light shows: 0 under reduced motion (the sparks and the blue are left out; the steam and the sound stay). */
+	glow: number;
+};
+/**
+ * One visit's weather: `seed` picks what comes, and it all starts fair at second `origin` of the clock. `calm`
+ * (prefers-reduced-motion) keeps every stroke and its thunder but shows no flash and no bolt: the scene darkens a
+ * little instead (`Weather.hush`). `turn`: the phase of the wind's slow swing (wind.ts `WIND_TURN`), else the seed's;
+ * the page sets it so the swing starts from the still's way (`CLEAR`'s) at the second the still shows, and the plants
+ * do not shift when the live picture takes over (mount.ts).
+ */
+export type Spell = { seed: number; origin: number; force?: 'clear' | 'rain' | 'storm' | 'clearing' | 'fog' | 'drizzle'; calm?: boolean; turn?: number };
+/**
+ * Photosensitive safety (WCAG 2.3.1, three flashes or below): every return stroke the scene shows is counted as a
+ * flash, and no second of the picture holds more than `perSecond` of them, and most strokes show only `mostly`;
+ * strokes of lightning are `GAP` s or more apart, so one stroke's flickers are all a second ever holds.
+ * scripts/hero-flash-check.ts measures the drawn frames against the limit, and its `--plant` sets both to Infinity
+ * (the five return strokes a real flash can have) to see the check fail. Nothing else may change it.
+ */
+export const FLASH_CAP = { perSecond: 3, mostly: 2 };
+/** The least time between two strokes of lightning, s (two in a run); otherwise 8 s or more. */
+export const GAP = 5;
+/** Nearer than this a stroke's channel is drawn (a bolt beyond the clearing); farther, only the cloud glows (sheet lightning). */
+export const BOLT_FAR = 2600;
 
 const WIND0 = WIND_TURN.base;
 const dirOf = (a: number): [number, number] => [Math.cos(a), Math.sin(a)];
-export const CLEAR: Weather = { kind: 'clear', cloud: 0, rain: 0, wet: 0, pool: 0, wind: 1, windDir: dirOf(WIND0), fog: 0, mist: 0, gloom: 0, strike: null, flash: 0, sinceFlash: 1e6, petals: 0 };
+export const CLEAR: Weather = { kind: 'clear', cloud: 0, rain: 0, wet: 0, wetAt: () => 0, pool: 0, wind: 1, windDir: dirOf(WIND0), fog: 0, mist: 0, gloom: 0, strike: null, flash: 0, bolt: 0, hush: 0, pour: 0, sinceFlash: 1e6, fizz: null, sinceFizz: 1e6, petals: 0 };
 /** A pattern of weather lasts this long, start to end; each begins and ends fair. */
 export const SPELL = 140;
 const hash = (a: number, b: number) => {
@@ -129,19 +197,67 @@ function pattern(seed: number, i: number): { kind: 'shower' | 'breezy' | 'fair';
 	// (A storm is the rare weather: one shower in seven. Most visits are fair or gentle rain.)
 	return { kind: shower ? 'shower' : r < 0.8 ? 'breezy' : 'fair', hard, storm: shower && hard > 0.93 };
 }
+/** A heavy shower that is not a storm now and then flashes too: far off, mostly sheet lightning, a few strokes. */
+function heavy(seed: number, i: number, p: { kind: string; hard: number; storm: boolean }): boolean {
+	return p.kind === 'shower' && !p.storm && p.hard > 0.85 && hash(seed + 23, i) < 0.45;
+}
 // A shower, as shares of its pattern: cloud builds, the first drops, the shower, it eases, the cloud breaks.
 const RAIN0 = 0.3;
 const RAIN1 = 0.72;
 
 /** The weather at second `time` of the clock. A function of the time and the spell alone. */
 export function weatherAt(time: number, spell: Spell): Weather {
-	const windTurn = spell.seed * 6.3;
+	const fizz = fizzesAt(time, spell).findLast((f) => f.at <= time && time - f.at < 3) ?? null;
+	return { ...skyAt(time, spell), wetAt: wetOf(spell), fizz, sinceFizz: fizz ? time - fizz.at : 1e6 };
+}
+const wets = new WeakMap<Spell, (t: number) => number>();
+/** The spell's `Weather.wetAt`: the same function for every second of it. */
+function wetOf(spell: Spell): (t: number) => number {
+	let f = wets.get(spell);
+	if (!f) {
+		f = (t: number) => skyAt(t, spell).wet;
+		wets.set(spell, f);
+	}
+	return f;
+}
+/** How often the splice may fizz: one chance in each `FIZZ_CELL` s, taken with `FIZZ_ODDS` (about one in 22 s of a shower, 50 s of a storm). */
+const FIZZ_CELL = 9;
+const FIZZ_ODDS = 0.42;
+/** No fizz this near a stroke of lightning, s, before or after. */
+const FIZZ_CLEAR = 4;
+/**
+ * The splice's fizzes round second `time` (the chance before `time`'s and its own), in order: only where it rains hard
+ * (0.6 or more: a shower or a storm, never drizzle), on ground that has been wet a while (0.7), and never within
+ * `FIZZ_CLEAR` s of a stroke.
+ */
+export function fizzesAt(time: number, spell: Spell): Fizz[] {
+	const out: Fizz[] = [];
+	const n = Math.floor(time / FIZZ_CELL);
+	for (const c of [n - 1, n]) {
+		if (hash(spell.seed + 61, c) >= FIZZ_ODDS) continue;
+		// Up to four places in the cell, the first clear of every stroke by `FIZZ_CLEAR` (a storm's strokes come about
+		// every 12 s: one place alone would almost never be clear).
+		const clear = (at: number) => {
+			const w = skyAt(at, spell);
+			if (w.rain < 0.6 || w.wet < 0.7) return false;
+			return ![at - FIZZ_CLEAR, at, at + FIZZ_CLEAR].flatMap((t) => strikesAt(t, spell)).some((s) => Math.abs(s.at - at) < FIZZ_CLEAR);
+		};
+		const at = [0, 1, 2, 3].map((j) => c * FIZZ_CELL + 0.5 + (FIZZ_CELL - 1) * hash(spell.seed + 67 + 1000 * j, c)).find(clear);
+		if (at === undefined) continue;
+		const two = hash(spell.seed + 71, c) < 0.25;
+		out.push({ at, k: 0.6 + 0.4 * hash(spell.seed + 73, c), pops: two ? [0, 0.15 + 0.2 * hash(spell.seed + 79, c)] : [0], glow: spell.calm ? 0 : 1 });
+	}
+	return out;
+}
+/** The sky's weather alone (`weatherAt` without the splice). */
+function skyAt(time: number, spell: Spell): Omit<Weather, 'fizz' | 'sinceFizz' | 'wetAt'> {
+	const windTurn = spell.turn ?? spell.seed * 6.3;
 	const windDir = dirOf(WIND0 + WIND_TURN.swing * Math.sin(time * WIND_TURN.rate + windTurn));
 	if (spell.force === 'clear') return CLEAR;
 	if (spell.force === 'rain' || spell.force === 'storm') {
 		const storm = spell.force === 'storm';
 		const strike = storm ? lastOf(strikesAt(time, spell), time) : null;
-		return { kind: 'rain', cloud: 1, rain: storm ? 1 : 0.75, wet: 1, pool: 1, wind: storm ? 1.7 : 1.3, windDir, windTurn, fog: 0, mist: 0, gloom: storm ? 1 : 0.3, strike, ...flashOf(strike, time), petals: 0.7 };
+		return { kind: 'rain', cloud: 1, rain: storm ? 1 : 0.75, wet: 1, pool: 1, wind: storm ? 1.7 : 1.3, windDir, windTurn, fog: 0, mist: 0, gloom: storm ? 1 : 0.3, strike, ...flashOf(strike, time, spell), petals: 0.7 };
 	}
 	if (spell.force === 'drizzle') return { ...CLEAR, kind: 'rain', cloud: 0.85, rain: 0.28, wet: 1, pool: 0.9, wind: 0.9, windDir, windTurn, petals: 0.4 };
 	if (spell.force === 'clearing') return { ...CLEAR, kind: 'clearing', cloud: 0.15, wet: 0.8, pool: 0.9, mist: 0.8, windDir, windTurn, petals: 0.7 };
@@ -171,7 +287,7 @@ export function weatherAt(time: number, spell: Spell): Weather {
 		wind = 1 + 0.75 * smooth(0.1, 0.34, p) * (1 - smooth(0.6, 0.85, p)) * now.hard;
 		// It darkens as the rain comes on and lightens as it eases: a shower a little, a storm all the way.
 		gloom = (now.storm ? 1 : 0.25 + 0.5 * (now.hard - 0.5)) * smooth(RAIN0 + 0.03, RAIN0 + 0.14, p) * (1 - smooth(RAIN1 - 0.16, RAIN1, p));
-		if (now.storm) strike = lastOf(strikesAt(time, spell), time);
+		if (now.storm || heavy(spell.seed, i, now)) strike = lastOf(strikesAt(time, spell), time);
 	} else if (at >= 0 && now.kind === 'breezy') {
 		const b = Math.sin(Math.PI * p) ** 2;
 		cloud = 0.4 * b;
@@ -192,7 +308,7 @@ export function weatherAt(time: number, spell: Spell): Weather {
 	const night = hour(d).night;
 	const mist = clamp(wet * 1.4 - 0.2) * (1 - clamp(rain * 4)) * (1 - cloud) * (1 - night);
 	const kind: Weather['kind'] = rain > 0.02 ? 'rain' : fog > 0.3 ? 'fog' : wet > 0.25 ? 'clearing' : cloud > 0.55 ? 'overcast' : wind > 1.3 ? 'breezy' : 'clear';
-	return { kind, cloud, rain, wet, pool, wind: wind * (1 - 0.4 * fog), windDir, windTurn, fog, mist, gloom, strike, ...flashOf(strike, time), petals: Math.min(1, petals) };
+	return { kind, cloud, rain, wet, pool, wind: wind * (1 - 0.4 * fog), windDir, windTurn, fog, mist, gloom, strike, ...flashOf(strike, time, spell), petals: Math.min(1, petals) };
 }
 /**
  * The strokes of the storm that `time` falls in, in order (none when it is not a storm). A storm is a cell that comes
@@ -205,27 +321,55 @@ export function strikesAt(time: number, spell: Spell): Strike[] {
 	}
 	if (spell.force) return [];
 	const i = Math.floor((time - spell.origin) / SPELL);
-	if (time < spell.origin || !pattern(spell.seed, i).storm) return [];
+	if (time < spell.origin) return [];
+	const p = pattern(spell.seed, i);
 	const t0 = spell.origin + i * SPELL;
-	return cell(spell.seed, i, t0 + 0.2 * SPELL, 0.68 * SPELL, t0 + 0.5 * SPELL);
+	if (p.storm) return cell(spell.seed, i, t0 + 0.2 * SPELL, 0.68 * SPELL, t0 + 0.5 * SPELL);
+	// (A heavy shower's: two to four, far, while it pours.)
+	if (heavy(spell.seed, i, p)) return cell(spell.seed, i, t0 + (RAIN0 + 0.1) * SPELL, 0.3 * SPELL, t0 + 0.47 * SPELL, 2600);
+	return [];
 }
 const HELD = 64;
-/** One cell's strokes: from `start` for `len` seconds, nearest at `peak`. Gaps of 8 to 25 s, shorter while it is overhead. */
-function cell(seed: number, n: number, start: number, len: number, peak: number): Strike[] {
+/**
+ * One cell's strokes: from `start` for `len` seconds, nearest at `peak` (no nearer than `least` m). Gaps of 8 to 25
+ * s, shorter while it is overhead, and now and then two only `GAP` s apart (a cell's strokes come in runs).
+ */
+function cell(seed: number, n: number, start: number, len: number, peak: number, least = 300): Strike[] {
 	const out: Strike[] = [];
 	const from = hash(seed + 5, n) * Math.PI * 2;
 	let t = start + 2 + 6 * hash(seed + 3, n);
 	for (let k = 0; t < start + len && k < 16; k++) {
 		const far = clamp(Math.abs(t - peak) / (0.5 * len));
 		const j = hash(seed + 11, n * 31 + k);
+		const at = t;
 		out.push({
-			at: t,
+			at,
 			// (It comes over from one side and leaves by the other.)
 			bearing: from + 0.02 * (t - peak) + 1.2 * (hash(seed + 13, n * 31 + k) - 0.5),
-			distance: clamp(300 + 6000 * far ** 1.25 * (0.7 + 0.6 * j) + 500 * j * (1 - far), 300, 6000),
+			distance: clamp(Math.max(least, 300 + 6000 * far ** 1.25 * (0.7 + 0.6 * j) + 500 * j * (1 - far)), 300, 6000),
 			strength: 0.55 + 0.45 * hash(seed + 19, n * 31 + k),
+			strokes: strokesOf(seed, n * 31 + k),
 		});
-		t += 8 + 17 * hash(seed + 17, n * 31 + k) ** 1.4 * (0.35 + 0.65 * far);
+		const run = hash(seed + 29, n * 31 + k) < 0.22;
+		t += run ? GAP + 1.5 * hash(seed + 31, n * 31 + k) : 8 + 17 * hash(seed + 17, n * 31 + k) ** 1.4 * (0.35 + 0.65 * far);
+	}
+	return out;
+}
+/**
+ * A flash's return strokes: how many a real one has (one to five, two the likeliest), each 55 to 100 ms after the
+ * last, the first the longest and the later ones nearly as bright (each a flicker the eye sees); then the safety
+ * cap (`FLASH_CAP`): a third only now and then, never a fourth.
+ */
+function strokesOf(seed: number, k: number): Stroke[] {
+	const u = hash(seed + 37, k);
+	const real = u < 0.12 ? 1 : u < 0.6 ? 2 : u < 0.84 ? 3 : u < 0.95 ? 4 : 5;
+	const shown = Math.min(real, hash(seed + 53, k) < 0.6 ? FLASH_CAP.mostly : FLASH_CAP.perSecond);
+	const out: Stroke[] = [];
+	let at = 0;
+	for (let j = 0; j < shown; j++) {
+		const h = hash(seed + 41 + j, k);
+		out.push({ at, k: j === 0 ? 1 : (j === 1 ? 0.78 : 0.62) + 0.18 * h, hold: j === 0 ? 0.04 : 0.022 + 0.014 * h });
+		at += 0.055 + 0.045 * hash(seed + 47 + j, k);
 	}
 	return out;
 }
@@ -233,17 +377,38 @@ const lastOf = (all: Strike[], time: number): Strike | null => all.findLast((s) 
 /** How much of a stroke's light reaches the ground of the clearing, 0..1: all of a near one's, none of a far one's (sheet lightning). */
 export const groundOf = (s: Strike): number => 1 - smooth(700, 3200, s.distance);
 /**
- * A stroke's brightness now. Its shape in time is a real one's: the stroke at full for 40 ms, a dip, one weaker
- * re-strike 60 to 120 ms after it, then an afterglow that dies over a third of a second. Two peaks and no more, and
- * strokes are 8 s or more apart, so it stays well inside three flashes in any second.
+ * The light of a stroke `since` s after it began, 0..1: each return stroke at full for its `hold`, falling fast
+ * (18 ms) to the channel's dim glow between them, then an afterglow that dies over a third of a second. Each stroke
+ * is one flash of the picture; the dips between are deep enough (under a fifth) to be seen at 60 frames a second.
  */
-function flashOf(s: Strike | null, time: number): { flash: number; sinceFlash: number } {
-	if (!s) return { flash: 0, sinceFlash: 1e6 };
+export function lightOf(s: Strike, since: number): number {
+	if (since < 0 || since > 0.9) return 0;
+	let v = 0;
+	for (const k of s.strokes) {
+		const dt = since - k.at;
+		if (dt >= 0) v = Math.max(v, dt < k.hold ? k.k : k.k * Math.exp(-(dt - k.hold) / 0.018));
+	}
+	const end = s.strokes.at(-1)!;
+	const after = since - end.at - end.hold;
+	return Math.max(v, after < 0 ? 0.12 : 0.3 * (1 - smooth(0, 0.32, after)) ** 1.5);
+}
+/** A stroke's brightness now, its channel's (the bolt, near ones only), or under reduced motion the hush in their place. */
+function flashOf(s: Strike | null, time: number, spell: Spell): { flash: number; bolt: number; hush: number; pour: number; sinceFlash: number } {
+	if (!s) return { flash: 0, bolt: 0, hush: 0, pour: 0, sinceFlash: 1e6 };
 	const since = time - s.at;
+	const pour = pourOf(s, since);
+	if (spell.calm) return { flash: 0, bolt: 0, hush: 0.1 * groundOf(s) * smooth(0, 0.6, since) * (1 - smooth(1.2, 3, since)), pour, sinceFlash: since };
 	const power = (0.45 + 0.55 * s.strength) * Math.min(1, (300 / s.distance) ** 0.55);
-	const again = 0.1 + 0.06 * hash(s.at, s.distance);
-	const shape = since > 0.75 ? 0 : since < 0.04 ? 1 : since < again ? 0.14 : since < again + 0.035 ? 0.55 : 0.3 * (1 - smooth(0, 0.32, since - again - 0.035)) ** 1.5;
-	return { flash: power * shape, sinceFlash: since };
+	const v = lightOf(s, since);
+	return { flash: power * v, bolt: s.distance < BOLT_FAR ? v * (0.6 + 0.4 * s.strength) : 0, hush: 0, pour, sinceFlash: since };
+}
+/**
+ * The sky opening `since` s after stroke `s` (`Weather.pour`): only after a near one (full within 500 m, none past
+ * 1.6 km), rising from about 0.8 s to 2.2 s after the flash, held, and gone by 9 s. scripts/hero-sound-sim.ts uses it too.
+ */
+export function pourOf(s: Strike, since: number): number {
+	const near = clamp((1600 - s.distance) / 1100);
+	return near * (0.6 + 0.4 * s.strength) * smooth(0.8, 2.2, since) * (1 - smooth(4.5, 9, since));
 }
 
 const span = (x: number, a: number, b: number, e: number) => smooth(a, a + e, x) * (1 - smooth(b - e, b, x));
@@ -288,13 +453,15 @@ export function envAt(time: number, w: Weather = CLEAR): Env {
 	const deep: V3 = [lid * (1 - 0.28 * gl), lid * (1 - 0.16 * gl), lid];
 	// Lightning. The sky and the cloud carry it (so the pools flash and the rain stands lit in the air); a near
 	// stroke also throws a cool hard light from where it struck, high up, with shadows the wrong way for a moment.
-	// What it lights rises to a cool middle brightness, never to white. After a near one the eye is a little dazzled:
-	// it is darker than before for a second, and the fire takes the picture back.
+	// What it lights rises to a cool brightness well short of white, and each return stroke is a flash of the picture
+	// (so the safety cap, FLASH_CAP, is what keeps a second at three or fewer). After a near one the eye is a little
+	// dazzled: it is darker than before for a second, and the fire takes the picture back.
 	const st = w.strike;
-	const lit = w.flash * 0.28;
+	const lit = w.flash * 0.42;
 	const ground = st ? w.flash * groundOf(st) : 0;
 	const white = st ? 1 - smooth(300, 2500, st.distance) : 0;
-	const dazed = st ? 1 - 0.14 * groundOf(st) * (0.45 + 0.55 * st.strength) * smooth(0.45, 0.62, w.sinceFlash) * (1 - smooth(0.9, 1.8, w.sinceFlash)) : 1;
+	// (Under reduced motion there is no flash: the light only sinks a little and comes back, over seconds: `hush`.)
+	const dazed = (st ? 1 - 0.14 * groundOf(st) * (0.45 + 0.55 * st.strength) * smooth(0.45, 0.62, w.sinceFlash) * (1 - smooth(0.9, 1.8, w.sinceFlash)) : 1) * (1 - w.hush);
 	const high = st ? 0.95 + 0.3 * groundOf(st) : 1;
 	const from: V3 = st && ground > 0.004 ? [Math.cos(st.bearing) * Math.cos(high), Math.sin(high), Math.sin(st.bearing) * Math.cos(high)] : [0, 1, 0];
 	// The direct light sinks to nothing where the sun and the moon change places.
@@ -304,9 +471,9 @@ export function envAt(time: number, w: Weather = CLEAR): Env {
 		sun: ground > 0.004 ? from : sunAt(d),
 		// (What sun comes through cloud has lost its warmth.)
 		sunCol: [
-			sky.sun[0] * dip * dim * (1 - 0.25 * w.cloud) * (1 - 0.7 * gl) * dazed + ground * lerp(0.56, 0.82, white),
-			sky.sun[1] * dip * dim * (1 - 0.7 * gl) * dazed + ground * lerp(0.68, 0.88, white),
-			sky.sun[2] * dip * dim * (1 + 0.3 * w.cloud) * (1 - 0.7 * gl) * dazed + ground * 1.0,
+			sky.sun[0] * dip * dim * (1 - 0.25 * w.cloud) * (1 - 0.7 * gl) * dazed + ground * lerp(0.8, 1.15, white),
+			sky.sun[1] * dip * dim * (1 - 0.7 * gl) * dazed + ground * lerp(0.95, 1.22, white),
+			sky.sun[2] * dip * dim * (1 + 0.3 * w.cloud) * (1 - 0.7 * gl) * dazed + ground * 1.38,
 		],
 		up: [up[0] * deep[0] * dazed + lit * 0.8, up[1] * deep[1] * dazed + lit, up[2] * deep[2] * dazed + lit * 1.3],
 		down: [sky.down[0] * bounce * (1 - 0.1 * w.cloud) * (1 - 0.6 * gl) * dazed + lit * 0.2, sky.down[1] * bounce * (1 - 0.6 * gl) * dazed + lit * 0.2, sky.down[2] * bounce * (1 + 0.15 * w.cloud) * (1 - 0.5 * gl) * dazed + lit * 0.28],
@@ -334,6 +501,10 @@ export function ambient(frame: Frame, time: number, weather: Weather) {
 	frame.bones[WORLD_BONE.shade] = about(PLACES.shadePivot, rotZ(swing));
 	// The tape unit's reels, on the smooth clock: the shader draws them turning (motion.ts).
 	frame.spin = reelsAt(wrap(time), DAY).map((r) => [r.angle, r.speed, r.pack] as [number, number, number]);
+	// The birds fly on the smooth clock: a wingbeat is a key a sixtieth of a second (birds.ts).
+	birdBones(frame.bones, time, weather.wetAt, frame.birdMoves);
+	// And the worms with them (story.ts put their cards first): one in the robin's beak goes where the beak is.
+	if (frame.cards.length >= WORMS * 12 && frame.cards[4] === WORM_CARD) wormCards(frame.cards, 0, time, weather.wetAt, frame.birdMoves);
 	// The firebox burns on the smooth clock too: its level is the story's step's, its flicker this moment's. (Once per
 	// frame drawn, after mount.ts `calm.ease` has set the lights from what the step asked for: the door's light is
 	// scaled here, from that, each frame; its strength stays under 1.4 as story.ts made it.)

@@ -660,6 +660,29 @@ pub const fn transition_write_field(
     }
 }
 
+/// Checks a Rust-level field assignment `(*dst).field = val` / `dst.field = val` on an
+/// `&out Struct` / `&out Tuple` (symmetric with [`transition_assign`]).
+///
+/// - In `Uninit`, `MovedOut`, or `PartialFields`: delegates to [`transition_write_field`] so
+///   piecewise field initialization promotes to [`InitState::Init`] once all fields are written
+///   and still refuses double-initialization of an already-initialized field while partially
+///   initialized.
+/// - In `Init`: performs a normal drop-and-overwrite on the promoted `&mut T` field (`-> Init`).
+pub const fn transition_assign_field(
+    ty: OutRefTy,
+    state: InitState,
+    field: u8,
+    field_count: u8,
+) -> Result<InitState, OutRefError> {
+    if !ty.is_single() || field_count == 0 || field >= field_count || field_count > MAX_TRACKED_FIELDS {
+        return Err(OutRefError::DoubleInitWithoutDrop);
+    }
+    if matches!(state.normalize(), InitState::Init) {
+        return Ok(InitState::Init);
+    }
+    transition_write_field(ty, state, field, field_count)
+}
+
 /// Checks reading or borrowing field `field` of an `&out Struct` / `&out Tuple`.
 ///
 /// Succeeds if the whole target is [`InitState::Init`] or if `field` is already initialized in

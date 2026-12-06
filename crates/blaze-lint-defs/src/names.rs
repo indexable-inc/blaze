@@ -130,6 +130,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::temp_vec_between_loops",
             "blaze::impure_combinator_capture",
             "blaze::manual_option_result_combinator",
+            "blaze::prefer_expect_over_allow",
         ],
     ),
     (

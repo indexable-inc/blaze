@@ -88,6 +88,20 @@ jobs:
           # avoid duplicating hosted/fork ~/.blaze/* store restore/save inside script/action.yml.
           cache-store: ${{ steps.scope.outputs.mode == 'none' && 'true' || 'false' }}
           save-store: ${{ steps.scope.outputs.mode == 'none' && 'true' || 'false' }}
+      - name: fail-fast real-std AOT canary (blaze-fact-shim --aot-experimental)
+        if: steps.scope.outputs.mode != 'none'
+        run: |
+          set -euo pipefail
+          out_bin="$RUNNER_TEMP/blaze-fact-shim-canary"
+          timeout -k 30 300 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o "$out_bin" --remote-cache https://pkg.ix.dev --stats
+          chmod 755 "$out_bin"
+          rc=0
+          err_out="$(timeout -k 10 30 "$out_bin" 2>&1)" || rc=$?
+          if [ "$rc" -ne 127 ]; then
+            echo "::error::blaze-fact-shim AOT canary exited $rc (expected 127 without BLAZE_FACT_SHIM_RUN); output: $err_out" >&2
+            exit 1
+          fi
+          echo "Real-std AOT canary OK: $out_bin exited 127 cleanly ($err_out)"
       - name: gate (tools/gate.txt) and blaze test
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}

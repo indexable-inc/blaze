@@ -1,0 +1,562 @@
+/**
+ * The proof that nobody in "First fire" passes through anybody or anything: the behaviour simulation (behave.ts) run
+ * headless, and every step the bodies posed as the picture poses them (rig.ts `robotBones`, `foxBones`) into their
+ * capsules (hull.ts `Hull`: fitted from the meshes the picture draws, every * vertex inside them). Every step it measures:
+ *
+ *   pair    every capsule of the robot against every capsule of the fox (arms, hands, legs, shoes, barrel, head,
+ *           aerial against chest, belly, legs, head, ears, every link of the tail): how far one is into the other
+ *   world   every capsule of each against every solid of the world at its height (body.ts `drawnSolids`: the desk's
+ *           crate and terminal, the cabinets, drums, crates, stove, post, logs, rocks...), the broadphase a tree of
+ *           boxes over the solids
+ *   ground  every capsule but the soles' (the robot's shoes and legs, the fox's lower legs: hero-nav-check holds a
+ *           planted foot to the ground) against the ground under it
+ *   smooth  what the resolution does to the motion, the pose as drawn against the pose as asked for (body.ts
+ *           `Give.drawnPts` against `Give.posedPts`: the robot's two hands and its lean, the fox's nose and its tail's
+ *           tip): no pop (a second difference in a step more than `POP` over the pose's own) and no shake (a part turning back where its pose
+ *           does not, more than `TURNS` times a second). The pose's own motion is the animation's (a shake of the
+ *           head, a tail flicked round to be touched, a pose that jumps and that the giving way smooths): only what the
+ *           resolution adds is held here
+ * Each breach is a record: its kind (`into`: a capsule's mesh into another's, a solid or the ground; `pop`; `shake`),
+ * who and which part, what it is into, how bad at worst (metres, or turns a second) and where, and every act it
+ * happened in (the robot's act, or idle or walking; the fox's posture and act): what to fix it in.
+ *
+ * It runs two ways:
+ *
+ *   rehearsed  every act played by direct asks, each from a fresh start with the other held still, in fair weather
+ *              (`REHEARSAL`): each of the robot's acts (behave.ts `ROBOT_ACTS`, at its own place or at the terminal,
+ *              the fox sat beside it), the fox standing, sitting, lying and curled with its acts in each, at each of
+ *              its places (`SPOTS`, the robot at its keys), the robot's quiet spells with a bird come to it (the fox
+ *              held curled in its nest), each scene, the fox after a bird and its outing up onto the machine's roof
+ *              asked for (`askedScenes`), and every route each walks between its places (routes.ts `routeLegs`:
+ *              each ordered pair of places once, the other held still). Every part meets what those acts bring it to by construction,
+ *              however the rest of the behaviour changes: the random minutes are not asked for, so a change elsewhere
+ *              does not send them another way
+ *   seeded     simulated minutes over several seeds, with the visit's weather and a visitor's presses, pokes and
+ *              pointer (as hero-nav-check.ts throws them): what the two come to of their own accord
+ *
+ * Absolute (`--seeded`, the default with `--minutes`, `--seeds`, `--quick` or `--scene`) it fails (exit 1) on
+ * any breach in the seeded minutes. As a ratchet (`--ratchet`, check:hero) the rehearsal is held to
+ * scripts/hero-collide-baseline.json, its breaches known when it was set: it fails on a breach not in it (a part into
+ * something it was never into) or one worse than its entry by more than `SLACK`; an entry that no longer happens is
+ * reported ("run --ratchet --shrink": `--shrink` writes the file without it, never adding one), so the baseline only
+ * ever shrinks. Then 3 minutes of seeds 1 and 2 are run and their breaches the rehearsal does not have are listed,
+ * not held. Fix an entry where it comes from (the act's pose keys, timing or approach), one entry a commit. It also
+ * times the hull (posing it, the broadphase and every query) per step: the CPU cost of collision in a frame. The
+ * rehearsal's parts run in `JOBS` processes at once.
+ *
+ *   bun scripts/hero-collide-check.ts --ratchet       the rehearsal against the baseline, then the seeded minutes (check:hero)
+ *   bun scripts/hero-collide-check.ts --ratchet --shrink
+ *                                                     and the baseline written without what no longer happens
+ *   bun scripts/hero-collide-check.ts --ratchet --plant tail
+ *                                                     the fox's tail ignores the solids (behave.ts `Sim.fault('tail')`):
+ *                                                     breaches not in the baseline, must FAIL
+ *   bun scripts/hero-collide-check.ts --rehearsal [--only robot|fox|spell|scene]
+ *                                                     the rehearsal alone, every breach (--only: those parts)
+ *   bun scripts/hero-collide-check.ts                 10 simulated minutes each of seeds 1, 2, 3, 4, every breach
+ *   bun scripts/hero-collide-check.ts --quick         3 minutes each of seeds 1, 2
+ *   bun scripts/hero-collide-check.ts --minutes 30 --seeds 5,6
+ *   bun scripts/hero-collide-check.ts --scene bird@600 --minutes 15 --seeds 1
+ *                                                     those scenes asked for, as hero-timeline.ts `--scene` asks
+ *   --why  with each breach, what the two were doing;  --top 12  how many breaches to print a run
+ */
+// (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
+import { writeFileSync } from 'node:fs';
+import '../client/lib/hero/engine';
+import { type RouteWalker, routeLegs, walkRoutes } from '../client/lib/hero/routes';
+import { CRUMB, DT, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
+import { Hull, WHO_HULL } from '../client/lib/hero/hull';
+import { type Give, drawnSolids } from '../client/lib/hero/body';
+import { type M4, type V3, rng } from '../client/lib/hero/math';
+import { ABONE, foxBones, robotBones } from '../client/lib/hero/rig';
+import { weatherAt } from '../client/lib/hero/sky';
+import { layWorld } from '../client/lib/hero/scene';
+import { FLOOR, SURFACES, WALK, heightAt, slabAt } from '../client/lib/hero/world';
+import { heavyProcess } from './heavy';
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('hero-collide-check');
+
+const arg = (name: string): string | undefined => {
+	const i = process.argv.indexOf(`--${name}`);
+	return i < 0 ? undefined : (process.argv[i + 1] ?? '');
+};
+const has = (name: string) => process.argv.includes(`--${name}`);
+/** The breaches of the rehearsal known when the ratchet was set (`--ratchet`), each at its worst. Only ever fewer and smaller (`--shrink`). */
+type Baseline = { breaches: Breach[] };
+const BASELINE = new URL('./hero-collide-baseline.json', import.meta.url).pathname;
+const RATCHET = has('ratchet');
+const base: Baseline | null = RATCHET ? await Bun.file(BASELINE).json() : null;
+const QUICK = has('quick') || RATCHET;
+const MINUTES = Number(arg('minutes') ?? (QUICK ? 3 : 10));
+const SEEDS = (arg('seeds') ?? (QUICK ? '1,2' : '1,2,3,4')).split(',').map(Number);
+const PLANT = arg('plant');
+if (PLANT && PLANT !== 'tail') throw new Error(`--plant: tail (got ${PLANT})`);
+/** The rehearsal (`--rehearsal`, `--ratchet`, `--write-baseline`); its part `--part n` alone, as one of the processes that run it, printing its breaches as JSON. */
+const REHEARSE = RATCHET || has('rehearsal') || has('write-baseline');
+const PART = arg('part');
+const ONLY = arg('only');
+/** How many processes run the rehearsal's parts at once. */
+const JOBS = 6;
+/** How many legs of the routes a part of the rehearsal walks. */
+const LEGS_A_PART = 6;
+const WHY = has('why');
+/**
+ * `--part n --dump file@t1,t2,...`: the bones of both bodies as posed at those seconds of the part, and the kettle's
+ * when the robot carries it, written to file as JSON ({t, bones, kettle}[], each bone 16 numbers), for a picture of the
+ * moment (scratch strip tools draw them).
+ */
+const DUMP = arg('dump')?.match(/^(.+)@([\d.,]+)$/) ?? null;
+const dumped: { t: number; bones: number[][]; kettle: number[] | null }[] = [];
+const TOP = Number(arg('top') ?? 8);
+/** `--trace head|tail|armL|armR|lean@from-to`: that solver (the fox's head or tail, the robot's arms or lean), step by step, between two times (seconds). */
+const TRACE = arg('trace')?.match(/^(head|tail|armL|armR|lean)@([\d.]+)-([\d.]+)$/) ?? null;
+const traced = (sim: Sim, w: string): Give => (w === 'head' ? sim.fox.head : w === 'tail' ? sim.fox.tail : w === 'lean' ? sim.robot['lean'] : sim.robot.armGives[w === 'armL' ? 0 : 1]);
+/** Nothing may be further than this into anything, in any step. */
+const LIMIT = 0.002;
+/** A step whose second difference of a part as drawn is over this more than its pose's own is a pop. */
+const POP = 0.012;
+/** And turning back (its velocity reversed, both ways over 0.1 m/s) more than this many times a second, over a second, is a shake. */
+const TURNS = 6;
+/**
+ * How much worse than its baseline entry a breach may be before the ratchet fails: a tenth, and at least this much
+ * (metres into or of a pop, turns a second). Any change to what the two do sends their minutes another way, and a
+ * breach a little deeper by that is not a new one; a part into something new is, however shallow.
+ */
+const SLACK = { into: 0.001, pop: 0.003, shake: 1 };
+const slack = (b: Breach) => Math.max(SLACK[b.kind], b.worst * 0.1);
+/**
+ * A breach: a kind, who, which part, what it is into (`into`: a capsule of the other body, a solid, the ground), how
+ * bad at worst (metres; a shake's turns a second) and where that was, and the acts it happened in (both bodies' for
+ * the two in each other).
+ */
+type Breach = { kind: 'into' | 'pop' | 'shake'; who: string; part: string; into: string; worst: number; at: string; acts: string[] };
+const keyOf = (b: Breach) => `${b.kind} | ${b.who} ${b.part} | ${b.into}`;
+const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
+/** The two as one, worst of both, every act of both. */
+const merge = (a: Breach | undefined, b: Breach): Breach => {
+	if (!a) return b;
+	const w = b.worst > a.worst ? b : a;
+	return { ...w, acts: [...new Set([...a.acts, ...b.acts])].sort() };
+};
+
+layWorld();
+// (The world as drawn, with the kettle on its stove and without: the robot carries it off in the tail fire.)
+const solids = drawnSolids(true);
+const solidsBare = drawnSolids(false);
+const hull = new Hull().setWorld(solids);
+const caps = hull.caps;
+/**
+ * The ground as drawn: a slab's top within its drawn edge (`slabAt`'s own margin), the earth elsewhere (behave.ts
+ * `groundAt` reaches a slab's top a few centimetres past its edge, for the feet; a tail lying past the edge is on the
+ * earth).
+ */
+const drawnGround = (x: number, z: number) => (slabAt(x, z) ? FLOOR : Math.max(heightAt(x, z), -0.02));
+const pieceIx = new Map(hull.pieces.map((p, i) => [p.bone, i]));
+const WHO = ['robot', 'fox', 'bird A', 'bird B'];
+/** What each body is at: the robot's act (or idle, walking), the fox's posture and act. */
+/** In a part of the rehearsal that walks the routes: who walks them, and the leg it is on (from > to). */
+let walkingLeg: [number, () => string] | null = null;
+const actOf = (sim: Sim, who: number) => {
+	const w = who === WHO_HULL.robot ? sim.robot : sim.fox;
+	const act = w.act || (w.mover.still ? 'idle' : walkingLeg && walkingLeg[0] === who ? `walking ${walkingLeg[1]()}` : 'walking');
+	return who === WHO_HULL.robot ? `robot ${act}` : `fox ${sim.fox.posture} ${act}`;
+};
+/** The soles: the robot's shoes and legs, the fox's lower legs and paws (they stand on the ground: hero-nav-check). */
+const SOLE = new Set<number>([ABONE.robotFootL, ABONE.robotFootR, ABONE.foxLFl, ABONE.foxRFl, ABONE.foxLHl, ABONE.foxRHl]);
+/**
+ * Each part held to no pop and no shake: where it was drawn this step, and where its pose alone would have put it
+ * (the same where nothing gave way).
+ */
+const SMOOTH: { who: number; name: string; at: (sim: Sim) => [drawn: V3, posed: V3] }[] = [
+	...(['hand L', 'hand R'] as const).map((name, i) => ({ who: WHO_HULL.robot, name, at: (sim: Sim) => both(sim.robot.armGives[i], 2) })),
+	{ who: WHO_HULL.robot, name: 'lean', at: (sim: Sim) => both(sim.robot['lean']) },
+	{ who: WHO_HULL.fox, name: 'nose', at: (sim: Sim) => both(sim.fox.head) },
+	{ who: WHO_HULL.fox, name: 'tail', at: (sim: Sim) => both(sim.fox.tail) },
+];
+/** A solver's point `j` (its last: the tail's tip, the head's nose; an arm's hand is its third) as drawn and as posed. */
+function both(g: Give, j = -1): [V3, V3] {
+	const posed = g.posedPts();
+	const drawn = g.drawnPts();
+	if (!posed || !drawn) return [[0, 0, 0], [0, 0, 0]];
+	return [drawn.at(j) as V3, posed.at(j) as V3];
+}
+
+/** What drives a run: the input of each step (`t`, its second), and when it is over (before `steps`). */
+type Drive = { steps: number; input: (t: number, input: SimInput) => void; done?: () => boolean; label: string };
+/** The seeded minutes: the visit's weather, presses, copies, pokes, sends and the pointer, as hero-nav-check throws them. */
+function seeded(seed: number): { sim: Sim; drive: Drive } {
+	const sim = new Sim(seed);
+	if (PLANT === 'tail') sim.fault('tail');
+	if (arg('scene')) sim.asked = askedScenes(arg('scene') ?? '');
+	const r = rng(seed * 31 + 5);
+	let nextPress = 50 + 90 * r();
+	let nextPoke = 20 + 60 * r();
+	let nextCopy = 45 + 100 * r();
+	let nextSend = 15 + 40 * r();
+	let ptrUntil = 0;
+	let ptrFrom = 10;
+	const ptr: V3 = [0, 0.1, 2];
+	const input = (t: number, input: SimInput) => {
+		input.weather = weatherAt(t, { seed, origin: 0 });
+		if (t > nextPress) {
+			input.pressed = t;
+			nextPress = t + 60 + 140 * r();
+		}
+		if (t > nextCopy) {
+			input.copied = t;
+			nextCopy = t + 70 + 160 * r();
+		}
+		if (t > nextPoke) {
+			input.poked = r() < 0.5 ? [t, input.poked[1]] : [input.poked[0], t];
+			nextPoke = t + 25 + 90 * r();
+		}
+		if (t > nextSend) {
+			input.sent = [WALK.x0 + 1 + r() * (WALK.x1 - WALK.x0 - 2), WALK.z0 + 0.5 + r() * (WALK.z1 - WALK.z0 - 1), t];
+			nextSend = t + 20 + 70 * r();
+		}
+		if (t > ptrFrom && t > ptrUntil) {
+			ptrUntil = t + 3 + 8 * r();
+			ptrFrom = ptrUntil + 5 + 25 * r();
+		}
+		const on = t < ptrUntil;
+		ptr[0] = -1 + 3 * Math.sin(t * 0.7 + seed) + Math.sin(t * 2.1);
+		ptr[2] = 1.5 + 2 * Math.cos(t * 0.5) + 0.5 * Math.sin(t * 1.7);
+		input.pointer = on ? ptr : [0, -50, 0];
+		input.push = on ? 0.6 : 0;
+	};
+	return { sim, drive: { steps: Math.round((MINUTES * 60) / DT), input, label: `seed ${seed}` } };
+}
+
+/** The fox's places to stand, sit, lie and curl at, and its acts in each posture (with each act's length, as behave.ts plays it). */
+const FOX_SPOTS = ['beside', 'mark', 'markOut', 'warm', 'watch', 'nest', 'pool', 'hearth', 'hearthDry'] as const;
+const FOX_DOES = {
+	stand: [['shake', 1.1], ['stretch', 2.3], ['sniff', 1.4], ['happy', 1.5], ['pawLift', 1.2], ['sneeze', 0.75], ['dig', 1.6], ['alert', 0.4], ['tailTouch', 2]],
+	sit: [['yawn', 1.9], ['scratchEar', 1.4], ['watchKeys', 2], ['sleepyLook', 1.6], ['content', 1.5]],
+	lie: [['yawn', 1.8], ['shiver', 0.9], ['sleepyLook', 1.6]],
+	curl: [],
+} as const;
+/** A part of the rehearsal: which, how long at most, and its start on a fresh `Sim(1)` (and when it is over). */
+type Part = { name: string; secs: number; start: (sim: Sim) => () => boolean };
+/** The routes' legs in parts of `LEGS_A_PART`. */
+const routeParts = (who: RouteWalker): Part[] => {
+	const all = routeLegs(who);
+	const n = Math.ceil(all.length / LEGS_A_PART);
+	return Array.from({ length: n }, (_, c): Part => {
+		const legs = all.slice(c * LEGS_A_PART, (c + 1) * LEGS_A_PART);
+		return {
+			name: `${who} routes ${c + 1}/${n}: ${legs[0][0]} > ${legs.map((l) => l[1]).join(' > ')}`,
+			secs: 30 * legs.length + 30,
+			start: (sim) => {
+				const w = walkRoutes(sim, who, legs);
+				walkingLeg = [who === 'robot' ? WHO_HULL.robot : WHO_HULL.fox, () => (w.leg() < 0 ? `to ${legs[0][0]}` : `${legs[w.leg()][0]} > ${legs[w.leg()][1]}`)];
+				return w.done;
+			},
+		};
+	});
+};
+/** The robot held at its keys reading, the fire story kept off (`Sim.rehearsing`): what the fox's parts are played beside. */
+const robotHeld = (sim: Sim) => sim.rehearse([{ act: 'read', dur: 1e6 }]);
+/** The fox sat where it starts, beside the robot, for as long as the robot's part lasts. */
+const foxHeld = (sim: Sim) => {
+	const fox = sim.fox;
+	fox.interrupt(
+		(function* () {
+			yield* fox.goTo(SPOTS.beside.x, SPOTS.beside.z, SPOTS.beside.face, 0.6);
+			yield* fox.settle('sit');
+			for (;;) yield;
+		})(),
+	);
+};
+/**
+ * The robot's quiet spells (behave.ts `Robot.spellPart`), each for its longest, asked for directly with the story kept
+ * off (`Sim.rehearsing`), once the fox is curled up in its nest and held there: far enough off that a bird comes to
+ * the robot (the robin to its aerial, the grey tit to the crumb on its palm, `Sim.stepTrust`). Asked for in the
+ * ordinary way (`still@1`) a spell waits for the fox to be far off or asleep, which its own wandering decides.
+ */
+const spellPart = (kind: 'still' | 'palm'): Part => ({
+	name: `spell ${kind}`,
+	secs: 90,
+	start: (sim) => {
+		sim.rehearsing = true;
+		const { fox, robot } = sim;
+		const n = SPOTS.nest;
+		let there = false;
+		fox.interrupt(
+			(function* () {
+				yield* fox.goTo(n.x, n.z, n.face, 0.6);
+				yield* fox.settle('curl');
+				there = true;
+				for (;;) yield;
+			})(),
+		);
+		let on = false;
+		let off = Infinity;
+		robot.interrupt(
+			(function* () {
+				while (!there) yield;
+				sim.spellAsked = { kind, at: sim.time };
+				yield* robot.spellPart({ kind, dur: (kind === 'palm' ? CRUMB.hold : SPELL.hold)[1], step: kind === 'palm' });
+				for (;;) yield;
+			})(),
+		);
+		return () => {
+			if (sim.robotSpell) on = true;
+			else if (on && off === Infinity) off = sim.time + 2;
+			return sim.time > off;
+		};
+	},
+});
+const REHEARSAL: Part[] = [
+	// Each of the robot's acts, at its place or as it stands at its keys, the fox sat beside it.
+	...Object.entries(ROBOT_ACTS).map(([act, a]): Part => ({
+		name: `robot ${act}`,
+		secs: 40,
+		start: (sim) => {
+			foxHeld(sim);
+			const part: Rehearsed = { act, dur: a.dur, ...(a.spot ? { spot: SPOTS[a.spot] } : {}) };
+			sim.rehearse([part, { act, dur: a.dur }]);
+			return () => !sim.rehearsing;
+		},
+	})),
+	// The fox at each of its places, in each posture, its acts in it played one after another.
+	...FOX_SPOTS.flatMap((spot) =>
+		(['stand', 'sit', 'lie', 'curl'] as const).map((posture): Part => ({
+			name: `fox ${posture} at ${spot}`,
+			secs: 40,
+			start: (sim) => {
+				robotHeld(sim);
+				const fox = sim.fox;
+				const at = SPOTS[spot];
+				let over = false;
+				fox.interrupt(
+					(function* () {
+						yield* fox.goTo(at.x, at.z, at.face, 0.6);
+						yield* fox.settle(posture);
+						for (const [act, dur] of FOX_DOES[posture]) yield* fox.play(act, dur);
+						yield* fox.wait(2);
+						over = true;
+					})(),
+				);
+				return () => over;
+			},
+		})),
+	),
+	// Every route each walks, the other held still.
+	...routeParts('robot'),
+	...routeParts('fox'),
+	// The robot's quiet spells, a bird come to it; then each scene, the fox after a bird and its outing up onto the
+	// machine's roof, asked for from the first second; over a few seconds after it is.
+	spellPart('still'),
+	spellPart('palm'),
+	...(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof'] as const).map((name): Part => ({
+		name: `scene ${name}`,
+		secs: name === 'roof' ? 240 : 90,
+		start: (sim) => {
+			sim.asked = askedScenes(`${name}@1`);
+			let on = false;
+			let off = Infinity;
+			return () => {
+				const now = !!sim.scene.name || sim.birdHold > sim.time || !!sim.robotSpell || sim.fox.mover.level !== 0 || !!sim.fox.mover.flight;
+				if (now) on = true;
+				else if (on && off === Infinity) off = sim.time + 3;
+				return sim.time > off;
+			};
+		},
+	})),
+];
+/** The rehearsal's part `n` (in the order of `REHEARSAL`): from a fresh start, in fair weather, nobody touching anything. */
+function rehearsed(n: number): { sim: Sim; drive: Drive } {
+	const p = REHEARSAL[n];
+	const sim = new Sim(1);
+	if (PLANT === 'tail') sim.fault('tail');
+	const done = p.start(sim);
+	return { sim, drive: { steps: Math.round(p.secs / DT), input: () => {}, done, label: p.name } };
+}
+
+function run(sim: Sim, drive: Drive) {
+	const input: SimInput = { pointer: [0, -50, 0], push: 0, pressed: -1e9, poked: [-1e9, -1e9] };
+	const steps = drive.steps;
+	const seed = drive.label;
+	const bones: M4[] = [];
+	const worst = new Map<string, Breach>();
+	const breach = (b: Omit<Breach, 'at' | 'acts'>, act: string, at: string) => {
+		const k = keyOf({ ...b, at, acts: [] });
+		const w = worst.get(k);
+		if (w && b.worst <= w.worst && w.acts.includes(act)) return;
+		worst.set(k, merge(w, { ...b, at, acts: [act] }));
+	};
+	let cost = 0;
+	let costMax = 0;
+	let near = 0;
+	// Smoothness: each part's last three places, as drawn and as posed, and its turns of its own.
+	const hist = SMOOTH.map(() => [] as [V3, V3][]);
+	const turns = SMOOTH.map(() => [] as number[]);
+	const contacts: ReturnType<Hull['pairs']> = [];
+	let kettleOn = true;
+	hull.setWorld(solids);
+	let k = 0;
+	for (; k < steps && !drive.done?.(); k++) {
+		const t = (k + 1) * DT;
+		drive.input(t, input);
+		if (TRACE) traced(sim, TRACE[1]).log = t >= Number(TRACE[2]) && t <= Number(TRACE[3]) ? (l) => console.log(`${t.toFixed(3)} ${l}`) : null;
+		sim.step(input);
+
+		robotBones(sim.robot.pose, bones);
+		foxBones(sim.fox.pose, bones);
+		if (DUMP) for (const w of DUMP[2].split(',').map(Number)) if (Math.abs(t - w) < DT / 2) dumped.push({ t, bones: bones.map((m) => (m ? [...m] : [])), kettle: sim.robot.kettle ? [...sim.robot.kettle] : null });
+		const c0 = performance.now();
+		if (!sim.robot.kettle !== kettleOn) hull.setWorld((kettleOn = !sim.robot.kettle) ? solids : solidsBare);
+		hull.pose(bones, [WHO_HULL.robot, WHO_HULL.fox]);
+		contacts.length = 0;
+		hull.pairs(0.02, contacts);
+		const dc = performance.now() - c0;
+		cost += dc;
+		costMax = Math.max(costMax, dc);
+		// The meshes themselves where their bounds meet: the two bodies, each against the world's solids, the ground.
+		const found: { a: number; into: string; acts: string; depth: number; p: V3 }[] = [];
+		const both2 = `${actOf(sim, WHO_HULL.robot)}; ${actOf(sim, WHO_HULL.fox)}`;
+		if (contacts.some((c) => c.depth > 0)) {
+			const md = hull.meshDepth(WHO_HULL.robot, WHO_HULL.fox);
+			if (md.depth > 0) found.push({ a: md.a, into: `${WHO[hull.pieces[md.b].who]} ${hull.pieces[md.b].part}`, acts: both2, depth: md.depth, p: md.p });
+		}
+		const touching: ReturnType<Hull['pairs']> = [];
+		hull.world(0, touching);
+		for (const c of touching) {
+			if (!c.solid) continue;
+			const cap = caps[c.i];
+			for (const b of cap.bone === cap.bone2 ? [cap.bone] : [cap.bone, cap.bone2]) {
+				const pi = pieceIx.get(b) as number;
+				const m = hull.meshInSolid(pi, c.solid);
+				if (m.depth > 0) found.push({ a: pi, into: c.solid.name, acts: actOf(sim, hull.pieces[pi].who), depth: m.depth, p: m.p });
+			}
+		}
+		const g = hull.meshGround(drawnGround, (pi) => !SOLE.has(hull.pieces[pi].bone));
+		// (Up on the machine, its floor is that place's top: world.ts `SURFACES`.)
+		const lv = g.depth > 0 ? hull.levelAt(g.p[0], g.p[1], g.p[2]) : 0;
+		if (g.depth > 0) found.push({ a: g.a, into: lv ? `the ${SURFACES[lv].name}'s top` : 'the ground', acts: actOf(sim, hull.pieces[g.a].who), depth: g.depth, p: g.p });
+		const doing = () => `robot "${sim.robot.act}" ${sim.robot.mover.still ? 'still' : 'walking'} at (${sim.robot.mover.x.toFixed(2)}, ${sim.robot.mover.z.toFixed(2)}); fox ${sim.fox.posture} "${sim.fox.act}" ${sim.fox.mover.still ? 'still' : 'walking'} at (${sim.fox.mover.x.toFixed(2)}, ${sim.fox.mover.z.toFixed(2)}); story ${sim.story.phase}`;
+		for (const c of contacts) if (c.depth > -0.02) near++;
+		const when = () => `${seed}, ${sim.time.toFixed(2)} s${WHY ? ` [${doing()}]` : ''}`;
+		for (const c of found)
+			if (c.depth > LIMIT) {
+				const pc = hull.pieces[c.a];
+				breach({ kind: 'into', who: WHO[pc.who], part: pc.part, into: c.into, worst: c.depth }, c.acts, `(${c.p.map((v) => v.toFixed(2)).join(', ')}), ${when()}`);
+			}
+		// Smoothness: what the resolution does to each part's motion.
+		SMOOTH.forEach((w, n) => {
+			const h = hist[n];
+			h.push(w.at(sim));
+			if (h.length > 3) h.shift();
+			if (h.length < 3) return;
+			const acc = (k: 0 | 1) => Math.hypot(h[2][k][0] - 2 * h[1][k][0] + h[0][k][0], h[2][k][1] - 2 * h[1][k][1] + h[0][k][1], h[2][k][2] - 2 * h[1][k][2] + h[0][k][2]);
+			const a = acc(0) - acc(1);
+			if (a > POP) breach({ kind: 'pop', who: WHO[w.who], part: w.name, into: '', worst: a }, actOf(sim, w.who), when());
+			const back = (k: 0 | 1) => {
+				const v0: V3 = [h[1][k][0] - h[0][k][0], h[1][k][1] - h[0][k][1], h[1][k][2] - h[0][k][2]];
+				const v1: V3 = [h[2][k][0] - h[1][k][0], h[2][k][1] - h[1][k][1], h[2][k][2] - h[1][k][2]];
+				return Math.hypot(...v0) / DT > 0.1 && Math.hypot(...v1) / DT > 0.1 && v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2] < 0;
+			};
+			if (back(0) && !back(1)) turns[n].push(sim.time);
+			while (turns[n].length && turns[n][0] < sim.time - 1) turns[n].shift();
+			if (turns[n].length > TURNS) breach({ kind: 'shake', who: WHO[w.who], part: w.name, into: '', worst: turns[n].length }, actOf(sim, w.who), `the second to ${when()}`);
+		});
+	}
+	if (DUMP) writeFileSync(DUMP[1], JSON.stringify(dumped));
+	return { worst, cost: cost / k, costMax, near: near / k, steps: k };
+}
+
+const t0 = performance.now();
+type Ran = { label: string; breaches: Breach[]; cost: number; costMax: number; near: number; steps: number };
+function ran(sim: Sim, drive: Drive): Ran {
+	const { worst, cost, costMax, near, steps } = run(sim, drive);
+	const breaches = [...worst.values()].sort((a, b) => (b.kind === 'shake' ? b.worst / 1000 : b.worst) - (a.kind === 'shake' ? a.worst / 1000 : a.worst));
+	return { label: drive.label, breaches, cost, costMax, near, steps };
+}
+if (PART !== undefined) {
+	// (One of the processes that run the rehearsal: its part's breaches, as JSON, on the last line.)
+	const { sim, drive } = rehearsed(Number(PART));
+	console.log(JSON.stringify(ran(sim, drive)));
+	process.exit(0);
+}
+const line = (r: Ran, tag: string) => `${tag} ${r.label}: ${(r.steps * DT).toFixed(1)} simulated s (${r.steps} steps); ${r.breaches.length} breach(es); hull ${(r.cost * 1000).toFixed(0)} us a step on average, ${(r.costMax * 1000).toFixed(0)} us at most; ${r.near.toFixed(1)} capsule pairs within 2 cm a step`;
+/** Every breach of some runs, at its worst over them, with every act of each. */
+const gather = (runs: Ran[]) => {
+	const all = new Map<string, Breach>();
+	for (const r of runs) for (const b of r.breaches) all.set(keyOf(b), merge(all.get(keyOf(b)), b));
+	return all;
+};
+console.log(`hull: ${caps.length} capsules (robot ${caps.filter((c) => c.who === 0).length}, fox ${caps.filter((c) => c.who === 1).length}, birds ${caps.filter((c) => c.who >= 2).length}), ${solids.length} solids in the tree`);
+let failed = false;
+let rehearsal = new Map<string, Breach>();
+if (REHEARSE) {
+	// The rehearsal, its parts in `JOBS` processes at once.
+	const t = performance.now();
+	const todo = REHEARSAL.map((p, i) => [p, i] as const).filter(([p]) => !ONLY || p.name.startsWith(`${ONLY} `));
+	const runs: Ran[] = [];
+	let next = 0;
+	const worker = async () => {
+		while (next < todo.length) {
+			const [p, i] = todo[next++];
+			const child = Bun.spawn(['bun', import.meta.path, '--part', String(i), ...(PLANT ? ['--plant', PLANT] : []), ...(WHY ? ['--why'] : [])], { stdout: 'pipe', stderr: 'inherit' });
+			const out = await new Response(child.stdout).text();
+			if ((await child.exited) !== 0) throw new Error(`rehearsal: part "${p.name}" failed`);
+			runs.push(JSON.parse(out.trim().split('\n').at(-1) as string) as Ran);
+		}
+	};
+	await Promise.all(Array.from({ length: JOBS }, worker));
+	runs.sort((a, b) => REHEARSAL.findIndex((p) => p.name === a.label) - REHEARSAL.findIndex((p) => p.name === b.label));
+	rehearsal = gather(runs);
+	const steps = runs.reduce((a, r) => a + r.steps, 0);
+	const cost = runs.reduce((a, r) => a + r.cost * r.steps, 0) / steps;
+	console.log(`rehearsal: ${runs.length} parts, ${(steps * DT).toFixed(0)} simulated s in ${((performance.now() - t) / 1000).toFixed(1)} s; ${rehearsal.size} breach(es); hull ${(cost * 1000).toFixed(0)} us a step on average, ${(Math.max(...runs.map((r) => r.costMax)) * 1000).toFixed(0)} us at most`);
+	if (!base) {
+		for (const r of runs) if (r.breaches.length) console.log(line(r, '   '));
+		for (const b of [...rehearsal.values()].slice(0, TOP * 4)) console.log(`       ${show(b)} at ${b.at}; in ${b.acts.join(', ')}`);
+		failed = rehearsal.size > 0;
+	} else {
+		const known = new Map(base.breaches.map((b) => [keyOf(b), b]));
+		const fresh = [...rehearsal].filter(([k]) => !known.has(k)).map(([, b]) => b);
+		const worse = [...rehearsal].filter(([k, b]) => known.has(k) && b.worst > (known.get(k) as Breach).worst + slack(known.get(k) as Breach)).map(([, b]) => b);
+		const gone = [...known].filter(([k]) => !rehearsal.has(k)).map(([, b]) => b);
+		for (const b of fresh) console.log(`  NEW   ${show(b)} at ${b.at}; in ${b.acts.join(', ')}`);
+		for (const b of worse) console.log(`  WORSE ${show(b)} at ${b.at}; the baseline's ${show(known.get(keyOf(b)) as Breach)}`);
+		for (const b of gone) console.log(`  GONE  ${show(b)}: no longer happens`);
+		console.log(`ratchet: ${rehearsal.size} breach(es) against ${known.size} in the baseline: ${fresh.length} new, ${worse.length} worse, ${gone.length} gone${gone.length && !has('shrink') ? ' (run --ratchet --shrink to take them out)' : ''}`);
+		failed = fresh.length + worse.length > 0;
+		if (has('shrink') && !failed) {
+			// (Each left as measured now, but no worse than it was.)
+			const kept = base.breaches.flatMap((b) => {
+				const now = rehearsal.get(keyOf(b));
+				return now ? [now.worst > b.worst ? { ...now, worst: b.worst, at: b.at } : now] : [];
+			});
+			await Bun.write(BASELINE, `${JSON.stringify({ breaches: kept }, null, '\t')}\n`);
+			console.log(`baseline: ${kept.length} breach(es) left in ${BASELINE}`);
+		}
+	}
+	if (has('write-baseline')) {
+		if (await Bun.file(BASELINE).exists()) throw new Error(`${BASELINE} exists: it only shrinks (--ratchet --shrink)`);
+		await Bun.write(BASELINE, `${JSON.stringify({ breaches: [...rehearsal.values()] }, null, '\t')}\n`);
+		console.log(`baseline: ${rehearsal.size} breach(es) written to ${BASELINE}`);
+		failed = false;
+	}
+}
+if (!REHEARSE || RATCHET) {
+	// The seeded minutes: held absolutely on their own, listed only (what the rehearsal does not have) after a ratchet.
+	const runs: Ran[] = [];
+	for (const seed of SEEDS) {
+		const t = performance.now();
+		const { sim, drive } = seeded(seed);
+		const r = ran(sim, drive);
+		runs.push(r);
+		console.log(`${line(r, RATCHET ? '    ' : r.breaches.length ? 'FAIL' : 'ok  ')} in ${((performance.now() - t) / 1000).toFixed(1)} s`);
+		if (!RATCHET) for (const b of r.breaches.slice(0, TOP)) console.log(`       ${show(b)} at ${b.at}; in ${b.acts.join(', ')}`);
+	}
+	const all = gather(runs);
+	if (RATCHET) {
+		const not = [...all].filter(([k]) => !rehearsal.has(k)).map(([, b]) => b);
+		console.log(`seeded: ${all.size} breach(es), ${not.length} the rehearsal does not have (listed, not held):`);
+		for (const b of not) console.log(`  seen  ${show(b)} at ${b.at}; in ${b.acts.join(', ')}`);
+	} else failed = all.size > 0;
+}
+console.log(`${failed ? 'FAIL' : 'PASS'} in ${((performance.now() - t0) / 1000).toFixed(1)} s${PLANT ? ` (planted ${PLANT}: a FAIL is the right answer)` : ''}`);
+process.exit(failed ? 1 : 0);process.exit(failed ? 1 : 0);

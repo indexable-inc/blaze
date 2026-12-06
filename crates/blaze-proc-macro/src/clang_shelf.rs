@@ -22,6 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::string::String as OwnedStr;
 use std::sync::OnceLock;
 
 use blaze_build_script::shelf_pins;
@@ -642,6 +643,64 @@ pub fn ensure_clang_shelf_at_root(
     ensure_with_default_transport(CLANG_JSON, &paths, mode, tls, heap, on_progress)
 }
 
+fn is_regular_file(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+fn path_exists_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn io_kind_str(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::NotFound => "not found",
+        io::ErrorKind::PermissionDenied => "permission denied",
+        io::ErrorKind::AlreadyExists => "already exists",
+        io::ErrorKind::InvalidInput => "invalid input",
+        io::ErrorKind::InvalidData => "invalid data",
+        io::ErrorKind::TimedOut => "timed out",
+        io::ErrorKind::Interrupted => "interrupted",
+        io::ErrorKind::UnexpectedEof => "unexpected EOF",
+        _ => "I/O error",
+    }
+}
+
+fn cat_str(parts: &[&str]) -> OwnedStr {
+    let mut cap = 0usize;
+    for p in parts {
+        cap = cap.saturating_add(p.len());
+    }
+    let mut out = OwnedStr::with_capacity(cap);
+    for p in parts {
+        out.push_str(p);
+    }
+    out
+}
+
+fn hex_sha256(digest: &[u8; 32]) -> OwnedStr {
+    let mut buf = [0u8; 64];
+    let s = blaze_hex::encode_array_str::<32, 64>(digest, &mut buf);
+    cat_str(&[s])
+}
+
+#[cfg(not(feature = "clang-fetch"))]
+struct NoFetch<'a> {
+    shelf_dir: &'a str,
+    host: &'a str,
+}
+
+#[cfg(not(feature = "clang-fetch"))]
+impl ArchiveFetcher for NoFetch<'_> {
+    fn fetch(
+        &mut self,
+        _url: &str,
+        _expected_size: u64,
+        _sink: &mut dyn FnMut(&[u8]) -> Result<(), OwnedStr>,
+    ) -> Result<(), OwnedStr> {
+        Err(cat_str(&["built without clang-fetch for ", self.host, " at ", self.shelf_dir]))
+    }
+}
+
 fn ensure_with_default_transport(
     pin_table: &str,
     paths: &ShelfPaths<'_>,
@@ -658,35 +717,162 @@ fn ensure_with_default_transport(
     }
     #[cfg(not(feature = "clang-fetch"))]
     {
-        let _ = (tls, on_progress);
-        struct NoFetch {
-            shelf_dir: std::string::String,
-            host: std::string::String,
-        }
-        impl ArchiveFetcher for NoFetch {
-            fn fetch(
-                &mut self,
-                _url: &str,
-                _expected_size: u64,
-                _sink: &mut dyn FnMut(&[u8]) -> Result<(), std::string::String>,
-            ) -> Result<(), std::string::String> {
-                Err(std::format!(
-                    "built without clang-fetch for {} at {}",
-                    self.host,
-                    self.shelf_dir
-                ))
-            }
-        }
+        let (_tls, _on_progress) = (tls, on_progress);
         // Still allow fast-path hit, offline error, or verified pre-staged archive before refusing.
-        let mut fetcher = NoFetch { shelf_dir: paths.dir.clone(), host: paths.pin.target.to_owned() };
+        let mut fetcher = NoFetch { shelf_dir: &paths.dir, host: paths.pin.target };
         let mut unpacker = TarXzUnpacker;
         match ensure_shelf_with(pin_table, paths, mode, &mut fetcher, &mut unpacker, heap) {
             Err(ClangShelfError::Http { url, .. }) => Err(ClangShelfError::NoFetchSupport {
-                shelf_dir: paths.dir.clone(),
-                host: paths.pin.target.to_owned(),
+                shelf_dir: cat_str(&[&paths.dir]),
+                host: cat_str(&[paths.pin.target]),
                 url,
             }),
             other => other,
+        }
+    }
+}
+
+/// Streams `url` into `<incoming_dir>/<stem>.<pid>.<seq>.tar.xz.part`, verifying exact SHA-256
+/// (and exact byte size when `exact_size` is `Some`, otherwise bounded by `max_size`) BEFORE
+/// returning the verified partial archive path and drop guard.
+#[expect(clippy::too_many_arguments, reason = "internal verified-archive download seam shared by clang shelf and cross-sysroots")]
+fn download_verified_archive(
+    incoming_dir: &Path,
+    stem: &str,
+    url: &str,
+    exact_size: Option<u64>,
+    max_size: u64,
+    expected_sha256: [u8; 32],
+    expected_digest: &str,
+    fetcher: &mut dyn ArchiveFetcher,
+) -> Result<(RemoveFileOnDrop, PathBuf, u64), ClangShelfError> {
+    fs::create_dir_all(incoming_dir).map_err(|err| ClangShelfError::Io {
+        path: incoming_dir.display().to_string(),
+        detail: std::format!("create incoming directory: {err}"),
+    })?;
+
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let part_path = incoming_dir.join(std::format!("{stem}.{pid}.{seq}.tar.xz.part"));
+    let part_guard = RemoveFileOnDrop::new(part_path.clone());
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .map_err(|err| ClangShelfError::Io {
+            path: part_path.display().to_string(),
+            detail: std::format!("create partial archive: {err}"),
+        })?;
+    let mut writer = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
+    let mut sha = blaze_sha256::Sha256::new();
+    let mut got_size: u64 = 0;
+    let mut write_err: Option<OwnedStr> = None;
+    let mut exceeded_size = false;
+
+    let fetch_res = fetcher.fetch(url, max_size, &mut |chunk| {
+        sha.update(chunk);
+        got_size = got_size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if got_size > max_size {
+            exceeded_size = true;
+            return Err(std::format!(
+                "response exceeded pinned size {} bytes (got at least {} bytes)",
+                max_size, got_size
+            ));
+        }
+        if let Err(err) = writer.write_all(chunk) {
+            let msg = std::format!("writing partial archive: {err}");
+            write_err = Some(cat_str(&[&msg]));
+            return Err(msg);
+        }
+        Ok(())
+    });
+
+    if let Some(detail) = write_err {
+        return Err(ClangShelfError::Io { path: part_path.display().to_string(), detail });
+    }
+    if exceeded_size {
+        let got_sha = sha.finish();
+        return Err(ClangShelfError::SizeOrDigestMismatch {
+            url: cat_str(&[url]),
+            expected_size: max_size,
+            got_size,
+            expected_sha256: cat_str(&[expected_digest]),
+            got_sha256: hex_sha256(&got_sha),
+        });
+    }
+    if let Err(detail) = fetch_res {
+        return Err(ClangShelfError::Http { url: cat_str(&[url]), detail });
+    }
+
+    writer.flush().map_err(|err| ClangShelfError::Io {
+        path: part_path.display().to_string(),
+        detail: std::format!("flush partial archive: {err}"),
+    })?;
+    let file = writer.into_inner().map_err(|err| ClangShelfError::Io {
+        path: part_path.display().to_string(),
+        detail: std::format!("finalize partial archive: {err}"),
+    })?;
+    file.sync_all().map_err(|err| ClangShelfError::Io {
+        path: part_path.display().to_string(),
+        detail: std::format!("sync partial archive: {err}"),
+    })?;
+    drop(file);
+
+    let got_sha = sha.finish();
+    let size_mismatch = exact_size.is_some_and(|want| got_size != want);
+    if size_mismatch || got_sha != expected_sha256 {
+        return Err(ClangShelfError::SizeOrDigestMismatch {
+            url: cat_str(&[url]),
+            expected_size: exact_size.unwrap_or(got_size),
+            got_size,
+            expected_sha256: cat_str(&[expected_digest]),
+            got_sha256: hex_sha256(&got_sha),
+        });
+    }
+
+    Ok((part_guard, part_path, got_size))
+}
+
+fn create_stage_dir(root: &Path, stem: &str) -> Result<(PathBuf, RemoveDirOnDrop), ClangShelfError> {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stage_path = root.join(std::format!(".stage-{stem}.{pid}.{seq}"));
+    fs::create_dir(&stage_path).map_err(|err| ClangShelfError::Io {
+        path: stage_path.display().to_string(),
+        detail: std::format!("create staging directory: {err}"),
+    })?;
+    let stage_guard = RemoveDirOnDrop::new(stage_path.clone());
+    Ok((stage_path, stage_guard))
+}
+
+fn publish_stage_dir(
+    stage_path: &Path,
+    mut stage_guard: RemoveDirOnDrop,
+    final_dir: &Path,
+    final_dir_str: &str,
+    archive_bytes: u64,
+    is_raced_ready: impl FnOnce(&Path) -> bool,
+) -> Result<EnsureOutcome, ClangShelfError> {
+    match fs::rename(stage_path, final_dir) {
+        Ok(()) => {
+            stage_guard.disarm();
+            Ok(EnsureOutcome::Fetched {
+                shelf_dir: cat_str(&[final_dir_str]),
+                bytes: archive_bytes,
+            })
+        }
+        Err(rename_err) => {
+            if is_raced_ready(final_dir) {
+                Ok(EnsureOutcome::Raced { shelf_dir: cat_str(&[final_dir_str]) })
+            } else {
+                Err(ClangShelfError::Io {
+                    path: cat_str(&[final_dir_str]),
+                    detail: std::format!(
+                        "atomic publish rename from {} failed: {rename_err}",
+                        stage_path.display()
+                    ),
+                })
+            }
         }
     }
 }
@@ -716,11 +902,11 @@ pub fn ensure_shelf_with(
     let shelf_root = Path::new(&paths.root);
 
     // 1. Fast-path check: already present?
-    if fs::symlink_metadata(shelf_dir).is_ok() {
+    if path_exists_no_follow(shelf_dir) {
         return match shelf_complete(shelf_dir, paths.sysroot) {
-            Ok(()) => Ok(EnsureOutcome::Hit { shelf_dir: paths.dir.clone() }),
+            Ok(()) => Ok(EnsureOutcome::Hit { shelf_dir: cat_str(&[&paths.dir]) }),
             Err(member) => Err(ClangShelfError::Incomplete {
-                shelf_dir: paths.dir.clone(),
+                shelf_dir: cat_str(&[&paths.dir]),
                 member,
             }),
         };
@@ -729,23 +915,17 @@ pub fn ensure_shelf_with(
     // 2. Respect offline mode before any network or disk mutations.
     if mode == ShelfMode::Offline {
         return Err(ClangShelfError::Offline {
-            shelf_dir: paths.dir.clone(),
-            host: paths.pin.target.to_owned(),
-            digest: paths.digest.clone(),
+            shelf_dir: cat_str(&[&paths.dir]),
+            host: cat_str(&[paths.pin.target]),
+            digest: cat_str(&[&paths.digest]),
         });
     }
 
-    // 3. Prepare shelf root & incoming directories.
-    let incoming_dir = shelf_root.join("incoming");
-    fs::create_dir_all(&incoming_dir).map_err(|err| ClangShelfError::Io {
-        path: incoming_dir.display().to_string(),
-        detail: std::format!("create incoming directory: {err}"),
-    })?;
-
-    // 4. Obtain a verified archive file (either pre-staged `<root>/<digest>.tar.xz` or fresh
+    // 3. Obtain a verified archive file (either pre-staged `<root>/<digest>.tar.xz` or fresh
     //    streamed download into a process-unique `.part` file).
-    let pre_staged = shelf_root.join(std::format!("{}.tar.xz", paths.digest));
-    let (_part_guard, archive_path, archive_bytes) = if fs::metadata(&pre_staged).map(|m| m.is_file()).unwrap_or(false) {
+    let incoming_dir = shelf_root.join("incoming");
+    let pre_staged = shelf_root.join(cat_str(&[&paths.digest, ".tar.xz"]));
+    let (_part_guard, archive_path, archive_bytes) = if is_regular_file(&pre_staged) {
         let (got_size, got_sha) = hash_file(&pre_staged).map_err(|err| ClangShelfError::Io {
             path: pre_staged.display().to_string(),
             detail: std::format!("reading pre-staged archive: {err}"),
@@ -755,110 +935,34 @@ pub fn ensure_shelf_with(
                 url: pre_staged.display().to_string(),
                 expected_size: paths.pin.size,
                 got_size,
-                expected_sha256: paths.digest.clone(),
-                got_sha256: std::format!("{}", blaze_hex::Hex(&got_sha)),
+                expected_sha256: cat_str(&[&paths.digest]),
+                got_sha256: hex_sha256(&got_sha),
             });
         }
         (None, pre_staged, got_size)
     } else {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let part_path = incoming_dir.join(std::format!("{}.{pid}.{seq}.tar.xz.part", paths.digest));
-        let part_guard = RemoveFileOnDrop::new(part_path.clone());
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part_path)
-            .map_err(|err| ClangShelfError::Io {
-                path: part_path.display().to_string(),
-                detail: std::format!("create partial archive: {err}"),
-            })?;
-        let mut writer = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
-        let mut sha = blaze_sha256::Sha256::new();
-        let mut got_size: u64 = 0;
-        let mut write_err: Option<std::string::String> = None;
-        let max_size = paths.pin.size;
-        let mut exceeded_size = false;
-
-        let fetch_res = fetcher.fetch(&paths.url, paths.pin.size, &mut |chunk| {
-            sha.update(chunk);
-            got_size = got_size.saturating_add(chunk.len() as u64);
-            if got_size > max_size {
-                exceeded_size = true;
-                return Err(std::format!(
-                    "response exceeded pinned size {} bytes (got at least {} bytes)",
-                    max_size, got_size
-                ));
-            }
-            if let Err(err) = writer.write_all(chunk) {
-                let msg = std::format!("writing partial archive: {err}");
-                write_err = Some(msg.clone());
-                return Err(msg);
-            }
-            Ok(())
-        });
-
-        if let Some(detail) = write_err {
-            return Err(ClangShelfError::Io { path: part_path.display().to_string(), detail });
-        }
-        if exceeded_size {
-            let got_sha = sha.finish();
-            return Err(ClangShelfError::SizeOrDigestMismatch {
-                url: paths.url.clone(),
-                expected_size: paths.pin.size,
-                got_size,
-                expected_sha256: paths.digest.clone(),
-                got_sha256: std::format!("{}", blaze_hex::Hex(&got_sha)),
-            });
-        }
-        if let Err(detail) = fetch_res {
-            return Err(ClangShelfError::Http { url: paths.url.clone(), detail });
-        }
-
-        writer.flush().map_err(|err| ClangShelfError::Io {
-            path: part_path.display().to_string(),
-            detail: std::format!("flush partial archive: {err}"),
-        })?;
-        let file = writer.into_inner().map_err(|err| ClangShelfError::Io {
-            path: part_path.display().to_string(),
-            detail: std::format!("finalize partial archive: {err}"),
-        })?;
-        file.sync_all().map_err(|err| ClangShelfError::Io {
-            path: part_path.display().to_string(),
-            detail: std::format!("sync partial archive: {err}"),
-        })?;
-        drop(file);
-
-        let got_sha = sha.finish();
-        if got_size != paths.pin.size || got_sha != paths.pin.sha256 {
-            return Err(ClangShelfError::SizeOrDigestMismatch {
-                url: paths.url.clone(),
-                expected_size: paths.pin.size,
-                got_size,
-                expected_sha256: paths.digest.clone(),
-                got_sha256: std::format!("{}", blaze_hex::Hex(&got_sha)),
-            });
-        }
-
-        (Some(part_guard), part_path, got_size)
+        let (guard, path, bytes) = download_verified_archive(
+            &incoming_dir,
+            &paths.digest,
+            &paths.url,
+            Some(paths.pin.size),
+            paths.pin.size,
+            paths.pin.sha256,
+            &paths.digest,
+            fetcher,
+        )?;
+        (Some(guard), path, bytes)
     };
 
     // 5. Unpack into a process+sequence-unique staging directory (cleaned up automatically on any
     //    error or race loss).
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let stage_path = shelf_root.join(std::format!(".stage-{}.{pid}.{seq}", paths.digest));
-    fs::create_dir(&stage_path).map_err(|err| ClangShelfError::Io {
-        path: stage_path.display().to_string(),
-        detail: std::format!("create staging directory: {err}"),
-    })?;
-    let mut stage_guard = RemoveDirOnDrop::new(stage_path.clone());
+    let (stage_path, stage_guard) = create_stage_dir(shelf_root, &paths.digest)?;
 
     let required_members = toolchain::shelf_members_for(paths.sysroot);
-    let mut archive_members: std::vec::Vec<std::string::String> =
+    let mut archive_members: std::vec::Vec<OwnedStr> =
         std::vec::Vec::with_capacity(required_members.len());
     for member in required_members {
-        archive_members.push(std::format!("{}/{member}", paths.archive_top));
+        archive_members.push(cat_str(&[&paths.archive_top, "/", member]));
     }
 
     unpacker
@@ -884,19 +988,19 @@ pub fn ensure_shelf_with(
     let alloc = heap.alloc();
     let programs = shelf_pins::shelf_programs(pin_table, paths.pin.target, alloc).map_err(|err| {
         ClangShelfError::Pin {
-            host: paths.pin.target.to_owned(),
+            host: cat_str(&[paths.pin.target]),
             detail: std::format!("{err}"),
         }
     })?;
     for row in programs.iter().copied() {
         let member_path = stage_path.join(row.shelf_path);
         let (_, got_sha) = hash_file(&member_path).map_err(|err| ClangShelfError::MemberPin {
-            member: row.member.to_owned(),
+            member: cat_str(&[row.member]),
             detail: std::format!("reading extracted `{}`: {err}", row.shelf_path),
         })?;
         let _proof = shelf_pins::check_member(paths.pin.target, row, got_sha).map_err(|err| {
             ClangShelfError::MemberPin {
-                member: row.member.to_owned(),
+                member: cat_str(&[row.member]),
                 detail: std::format!("{err}"),
             }
         })?;
@@ -930,7 +1034,7 @@ pub fn ensure_shelf_with(
             {
                 let ld_lld = stage_path.join("bin/ld.lld");
                 let lld = stage_path.join("bin/lld");
-                if fs::symlink_metadata(&ld_lld).is_err() && fs::metadata(&lld).is_ok() {
+                if !path_exists_no_follow(&ld_lld) && fs::metadata(&lld).is_ok() {
                     let _ = std::os::unix::fs::symlink("lld", &ld_lld);
                 }
             }
@@ -938,29 +1042,9 @@ pub fn ensure_shelf_with(
     }
 
     // 9. Atomically publish `<stage>` -> `<shelf_root>/<digest>`.
-    match fs::rename(&stage_path, shelf_dir) {
-        Ok(()) => {
-            stage_guard.disarm();
-            Ok(EnsureOutcome::Fetched {
-                shelf_dir: paths.dir.clone(),
-                bytes: archive_bytes,
-            })
-        }
-        Err(rename_err) => {
-            // Concurrent process may have won the race and published a complete verified shelf.
-            if shelf_complete(shelf_dir, paths.sysroot).is_ok() {
-                Ok(EnsureOutcome::Raced { shelf_dir: paths.dir.clone() })
-            } else {
-                Err(ClangShelfError::Io {
-                    path: paths.dir.clone(),
-                    detail: std::format!(
-                        "atomic publish rename from {} failed: {rename_err}",
-                        stage_path.display()
-                    ),
-                })
-            }
-        }
-    }
+    publish_stage_dir(&stage_path, stage_guard, shelf_dir, &paths.dir, archive_bytes, |dir| {
+        shelf_complete(dir, paths.sysroot).is_ok()
+    })
 }
 
 /// Resolves a symlink `target` relative to `link_rel` (a stage-relative path such as
@@ -1097,7 +1181,7 @@ fn resolve_dangling_symlinks(
         }
         let mut missing: BTreeSet<std::string::String> = BTreeSet::new();
         for (_, target_rel) in &dangling {
-            if fs::symlink_metadata(stage_path.join(target_rel)).is_err() {
+            if !path_exists_no_follow(&stage_path.join(target_rel)) {
                 missing.insert(target_rel.clone());
             }
         }
@@ -1135,6 +1219,297 @@ fn resolve_dangling_symlinks(
         "dangling symlinks remained after {MAX_SYMLINK_HOPS} resolution hops: {}",
         pairs.join(", ")
     ))
+}
+
+/// Stamp file written inside a Blaze-managed unpacked cross-compilation sysroot directory
+/// (`~/.blaze/sysroots/<target>/.blaze-archive.sha256`) recording the verified 64-hex SHA-256 of
+/// the `.tar.xz` archive it was unpacked from.
+pub const SYSROOT_ARCHIVE_STAMP: &str = ".blaze-archive.sha256";
+
+/// Upper bound on downloaded cross-sysroot archive size when `pins/clang.json` omits `size`.
+const MAX_SYSROOT_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Resolved paths and pin metadata for one auto-fetchable cross-compilation sysroot.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CrossSysrootPaths<'t> {
+    /// `<home>/.blaze/sysroots`
+    pub root: OwnedStr,
+    /// `<home>/.blaze/sysroots/<target>`
+    pub dir: OwnedStr,
+    /// Target triple (e.g. `aarch64-apple-darwin`).
+    pub target: &'t str,
+    /// Environment override variable name (e.g. `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`).
+    pub env_var: &'t str,
+    /// Marker file expected inside `dir` (e.g. `SDKSettings.json`).
+    pub marker: &'t str,
+    /// Public HTTPS URL of the `.tar.xz` sysroot archive.
+    pub url: &'t str,
+    /// Expected exact archive byte size when pinned.
+    pub size: Option<u64>,
+    /// Expected 32-byte SHA-256 of the `.tar.xz` sysroot archive.
+    pub sha256: [u8; 32],
+    /// 64-character lowercase hex SHA-256 of the `.tar.xz` sysroot archive.
+    pub digest: OwnedStr,
+}
+
+/// Options for [`ensure_cross_sysroot`].
+pub struct EnsureCrossSysrootOpts<'a> {
+    /// User home directory (`<home>/.blaze/sysroots/<target>`).
+    pub home: &'a str,
+    /// Target triple (e.g. `aarch64-apple-darwin`).
+    pub target: &'a str,
+    /// Online vs offline policy.
+    pub mode: ShelfMode,
+    /// TLS certificate overrides from the command edge.
+    pub tls: TlsCertPlaces<'a>,
+    /// Process heap handle for `blaze-http` requests.
+    pub heap: &'static Heap,
+}
+
+/// Resolves the pinned cross-sysroot paths and archive pin metadata for `target` under `home`
+/// from the compiled-in `pins/clang.json`. Returns `Err(ClangShelfError::Pin)` when `target`
+/// has no pinned `url` or `sha256` in `cross_sysroots`.
+pub fn resolve_cross_sysroot_paths<'t>(
+    home: &str,
+    target: &'t str,
+) -> Result<CrossSysrootPaths<'t>, ClangShelfError> {
+    resolve_cross_sysroot_paths_in_table(CLANG_JSON, home, target)
+}
+
+/// [`resolve_cross_sysroot_paths`] over an explicit `pin_table` JSON string.
+pub fn resolve_cross_sysroot_paths_in_table<'t>(
+    pin_table: &'t str,
+    home: &str,
+    target: &'t str,
+) -> Result<CrossSysrootPaths<'t>, ClangShelfError> {
+    let pin = toolchain::cross_sysroot_pin(pin_table, target).map_err(|error| ClangShelfError::Pin {
+        host: cat_str(&[target]),
+        detail: cat_str(&[CLANG_PATH, ": invalid cross_sysroots entry for ", target, " (", match error {
+            toolchain::PinError::NoRow { .. } => "no row",
+            toolchain::PinError::Malformed { field, .. } => field,
+            toolchain::PinError::NoSysroot { .. } => "no sysroot",
+            toolchain::PinError::NoVersion => "no version",
+        }, ")"]),
+    })?;
+    let url = pin.url.ok_or_else(|| ClangShelfError::Pin {
+        host: cat_str(&[target]),
+        detail: cat_str(&[CLANG_PATH, ": `cross_sysroots.", target, "` has no pinned `url`"]),
+    })?;
+    let sha256 = pin.sha256.ok_or_else(|| ClangShelfError::Pin {
+        host: cat_str(&[target]),
+        detail: cat_str(&[CLANG_PATH, ": `cross_sysroots.", target, "` has no pinned `sha256`"]),
+    })?;
+    let trimmed = home.trim_end_matches('/');
+    let root = if trimmed.is_empty() && home.starts_with('/') {
+        cat_str(&["/", toolchain::PINNED_SYSROOT_HOME_SUBDIR])
+    } else {
+        cat_str(&[trimmed, "/", toolchain::PINNED_SYSROOT_HOME_SUBDIR])
+    };
+    let dir = cat_str(&[&root, "/", target]);
+    let digest = hex_sha256(&sha256);
+    Ok(CrossSysrootPaths {
+        root,
+        dir,
+        target,
+        env_var: pin.env_var,
+        marker: pin.marker,
+        url,
+        size: pin.size,
+        sha256,
+        digest,
+    })
+}
+
+/// Ensures `<home>/.blaze/sysroots/<target>` exists for `opts.target`, fetching the pinned public
+/// `.tar.xz` sysroot archive over HTTPS, verifying its exact SHA-256 (and size when pinned)
+/// BEFORE unpacking, and atomically installing it into place.
+pub fn ensure_cross_sysroot(
+    opts: EnsureCrossSysrootOpts<'_>,
+    on_progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Result<EnsureOutcome, ClangShelfError> {
+    let paths = resolve_cross_sysroot_paths(opts.home, opts.target)?;
+    ensure_cross_sysroot_with_default_transport(&paths, opts.mode, opts.tls, opts.heap, on_progress)
+}
+
+fn ensure_cross_sysroot_with_default_transport(
+    paths: &CrossSysrootPaths<'_>,
+    mode: ShelfMode,
+    tls: TlsCertPlaces<'_>,
+    heap: &'static Heap,
+    on_progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Result<EnsureOutcome, ClangShelfError> {
+    #[cfg(feature = "clang-fetch")]
+    {
+        let mut fetcher = HttpArchiveFetcher { tls, heap, on_progress };
+        let mut unpacker = TarXzUnpacker;
+        ensure_cross_sysroot_with(paths, mode, &mut fetcher, &mut unpacker)
+    }
+    #[cfg(not(feature = "clang-fetch"))]
+    {
+        let (_tls, _heap, _on_progress) = (tls, heap, on_progress);
+        let mut fetcher = NoFetch { shelf_dir: &paths.dir, host: paths.target };
+        let mut unpacker = TarXzUnpacker;
+        match ensure_cross_sysroot_with(paths, mode, &mut fetcher, &mut unpacker) {
+            Err(ClangShelfError::Http { url, .. }) => Err(ClangShelfError::NoFetchSupport {
+                shelf_dir: cat_str(&[&paths.dir]),
+                host: cat_str(&[paths.target]),
+                url,
+            }),
+            other => other,
+        }
+    }
+}
+
+/// Typed readiness probe for an unpacked cross-compilation sysroot directory.
+enum SysrootReady {
+    Ready,
+    Stale,
+    MissingMarker,
+    ReadStampFailed(io::Error),
+}
+
+fn probe_cross_sysroot(dir: &Path, paths: &CrossSysrootPaths<'_>) -> SysrootReady {
+    if !is_regular_file(&dir.join(paths.marker)) {
+        return SysrootReady::MissingMarker;
+    }
+    let stamp_path = dir.join(SYSROOT_ARCHIVE_STAMP);
+    if is_regular_file(&stamp_path) {
+        return match fs::read_to_string(&stamp_path) {
+            Ok(text) if text.trim().eq_ignore_ascii_case(&paths.digest) => SysrootReady::Ready,
+            Ok(_) => SysrootReady::Stale,
+            Err(err) => SysrootReady::ReadStampFailed(err),
+        };
+    }
+    // User-installed custom sysroot without a Blaze stamp: accept as ready.
+    SysrootReady::Ready
+}
+
+/// Core state machine ensuring `paths.dir` holds the verified pinned cross-compilation sysroot,
+/// using the injectable `fetcher` and `unpacker` seams (sharing verified-archive download and
+/// atomic publish with [`ensure_shelf_with`]).
+pub fn ensure_cross_sysroot_with(
+    paths: &CrossSysrootPaths<'_>,
+    mode: ShelfMode,
+    fetcher: &mut dyn ArchiveFetcher,
+    unpacker: &mut dyn ArchiveUnpacker,
+) -> Result<EnsureOutcome, ClangShelfError> {
+    let sysroot_dir = Path::new(&paths.dir);
+    let sysroot_root = Path::new(&paths.root);
+
+    // 1. Fast-path check: already unpacked and up to date?
+    let mut replacing_stale = false;
+    if path_exists_no_follow(sysroot_dir) {
+        match probe_cross_sysroot(sysroot_dir, paths) {
+            SysrootReady::Ready => return Ok(EnsureOutcome::Hit { shelf_dir: cat_str(&[&paths.dir]) }),
+            SysrootReady::Stale => {
+                replacing_stale = true;
+            }
+            SysrootReady::MissingMarker => {
+                return Err(ClangShelfError::Io {
+                    path: cat_str(&[&paths.dir]),
+                    detail: cat_str(&[
+                        "missing expected sysroot marker `",
+                        paths.marker,
+                        "`; remove `",
+                        &paths.dir,
+                        "` and retry (or set `",
+                        paths.env_var,
+                        "`)",
+                    ]),
+                });
+            }
+            SysrootReady::ReadStampFailed(err) => {
+                return Err(ClangShelfError::Io {
+                    path: cat_str(&[&paths.dir, "/", SYSROOT_ARCHIVE_STAMP]),
+                    detail: cat_str(&["reading sysroot archive stamp failed: ", io_kind_str(err.kind())]),
+                });
+            }
+        }
+    }
+
+    // 2. Respect offline mode before any network or disk mutations.
+    if mode == ShelfMode::Offline {
+        return Err(ClangShelfError::Offline {
+            shelf_dir: cat_str(&[&paths.dir]),
+            host: cat_str(&[paths.target]),
+            digest: cat_str(&[&paths.digest]),
+        });
+    }
+
+    // 3. Stream download and verify exact SHA-256 (and size when pinned) BEFORE unpacking.
+    let incoming_dir = sysroot_root.join("incoming");
+    let stem = cat_str(&[paths.target, ".", &paths.digest]);
+    let max_size = paths.size.unwrap_or(MAX_SYSROOT_ARCHIVE_BYTES);
+    let (_part_guard, part_path, got_size) = download_verified_archive(
+        &incoming_dir,
+        &stem,
+        paths.url,
+        paths.size,
+        max_size,
+        paths.sha256,
+        &paths.digest,
+        fetcher,
+    )?;
+
+    // 4. Unpack the verified archive into a unique staging directory (auto-removed on error/race).
+    let (stage_path, stage_guard) = create_stage_dir(sysroot_root, &stem)?;
+    unpacker
+        .unpack(&part_path, &stage_path, &[])
+        .map_err(|detail| ClangShelfError::Unpack {
+            archive: cat_str(&[part_path.to_str().unwrap_or(paths.url)]),
+            detail,
+        })?;
+
+    // 5. Verify expected marker exists inside the unpacked staging dir, then write archive stamp.
+    if !is_regular_file(&stage_path.join(paths.marker)) {
+        return Err(ClangShelfError::Unpack {
+            archive: cat_str(&[part_path.to_str().unwrap_or(paths.url)]),
+            detail: cat_str(&["unpacked sysroot archive is missing expected marker `", paths.marker, "`"]),
+        });
+    }
+    let stamp_path = stage_path.join(SYSROOT_ARCHIVE_STAMP);
+    let stamp_body = cat_str(&[&paths.digest, "\n"]);
+    fs::write(&stamp_path, stamp_body.as_bytes()).map_err(|err| ClangShelfError::Io {
+        path: cat_str(&[&paths.dir, "/", SYSROOT_ARCHIVE_STAMP]),
+        detail: cat_str(&["writing sysroot archive stamp failed: ", io_kind_str(err.kind())]),
+    })?;
+
+    // 6. Atomically publish `<stage>` -> `<sysroot_root>/<target>`.
+    let _old_guard = if replacing_stale {
+        let old_seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut seq_buf = [0u8; 20];
+        let seq_s = u64_decimal(old_seq, &mut seq_buf);
+        let old_path = sysroot_root.join(cat_str(&[".stale-", paths.target, ".", seq_s]));
+        match fs::rename(sysroot_dir, &old_path) {
+            Ok(()) => Some(RemoveDirOnDrop::new(old_path)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(ClangShelfError::Io {
+                    path: cat_str(&[&paths.dir]),
+                    detail: cat_str(&["moving stale sysroot aside failed: ", io_kind_str(err.kind())]),
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    publish_stage_dir(&stage_path, stage_guard, sysroot_dir, &paths.dir, got_size, |dir| {
+        matches!(probe_cross_sysroot(dir, paths), SysrootReady::Ready)
+    })
+}
+
+fn u64_decimal(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
 /// Streams a regular file and computes `(byte_len, sha256)`.

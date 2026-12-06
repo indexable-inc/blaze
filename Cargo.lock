@@ -271,7 +271,11 @@ version = "0.0.0"
 dependencies = [
  "blaze-body",
  "blaze-flow-lower",
+ "blaze-hlir",
+ "blaze-lir",
+ "blaze-lower",
  "blaze-own",
+ "blaze-silicon",
  "blaze-typeck",
 ]
 
@@ -289,6 +293,7 @@ dependencies = [
 name = "blaze-build"
 version = "0.0.0"
 dependencies = [
+ "blaze-body",
  "blaze-code",
  "blaze-emit",
  "blaze-flow-lower",
@@ -560,6 +565,7 @@ dependencies = [
 name = "blaze-cir"
 version = "0.0.0"
 dependencies = [
+ "blaze-hlir",
  "blaze-hw-probe",
  "blaze-ids",
  "blaze-lir",
@@ -830,7 +836,6 @@ dependencies = [
  "blaze-ids",
  "blaze-manifest",
  "blaze-own",
- "blaze-paths",
  "blaze-sim",
  "blaze-text",
  "blaze-unit-graph",
@@ -951,6 +956,18 @@ dependencies = [
  "blaze-pins",
  "blaze-sha256",
  "blaze-tier",
+]
+
+[[package]]
+name = "blaze-fact-shim"
+version = "0.0.0"
+dependencies = [
+ "blaze-build-script",
+ "blaze-core",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-own",
+ "blaze-sys",
 ]
 
 [[package]]
@@ -1100,10 +1117,8 @@ name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
- "blaze-fixed",
- "blaze-lir",
+ "blaze-hlir",
  "blaze-own",
- "blaze-sim",
 ]
 
 [[package]]
@@ -1154,6 +1169,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-hlir"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-lir",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-http"
 version = "0.0.0"
 dependencies = [
@@ -1163,7 +1187,6 @@ dependencies = [
  "blaze-h1",
  "blaze-hex",
  "blaze-own",
- "blaze-pqc",
  "blaze-sha256",
  "blaze-sim",
  "blaze-url",
@@ -1630,7 +1653,6 @@ dependencies = [
  "blaze-blake3",
  "blaze-ed25519",
  "blaze-sha256",
- "rustls",
 ]
 
 [[package]]
@@ -1644,6 +1666,7 @@ dependencies = [
  "blaze-comptime-sys",
  "blaze-core",
  "blaze-expand",
+ "blaze-fact-shim",
  "blaze-fetch",
  "blaze-file-items",
  "blaze-format",
@@ -1762,10 +1785,10 @@ dependencies = [
  "blaze-machine",
  "blaze-own",
  "blaze-paths",
+ "blaze-pqc",
  "blaze-sha256",
  "blaze-sim",
  "blaze-zstd",
- "ring",
 ]
 
 [[package]]
@@ -2201,7 +2224,7 @@ name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
  "blaze-gpu-emit",
- "blaze-lir",
+ "blaze-hlir",
  "blaze-own",
  "blaze-std",
 ]
@@ -2904,6 +2927,10 @@ dependencies = [
 name = "rustls"
 version = "0.23.46"
 dependencies = [
+ "blaze-ed25519",
+ "blaze-pqc",
+ "blaze-sha256",
+ "blaze-sys",
  "once_cell",
  "ring",
  "rustls-pki-types",

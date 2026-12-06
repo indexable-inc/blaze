@@ -8,7 +8,12 @@
  *   bun scripts/hero-shot.ts --out f.png --times 0,8,16,24   # f-00.png, f-01.png ...: one frame per second named
  *   bun scripts/hero-shot.ts --out sheet.png --times 0,12,24,36,42:rain,16:clearing,60:fog --sheet 4
  *                            # a second may name its weather; --sheet n also joins the frames, n to a row (magick)
- *   bun scripts/hero-shot.ts --brand            # the two stills the page ships: static/brand/first-fire*.webp
+ *   bun scripts/hero-shot.ts --brand [first-fire,first-fire-night-phone]   # the stills the page ships (all four, or
+ *                            # those named): static/brand/first-fire*.webp, from scripts/pictures.ts's recipes, recorded
+ *                            # in scripts/pictures.json (`bun scripts/pictures.ts` says which are stale)
+ *   bun scripts/hero-shot.ts --plan shots.json  # the stills a JSON list of Shot (below) names, in one browser
+ *   bun scripts/hero-shot.ts --film film.json --frames dir   # a run of frames (mount.ts FilmOpts), dir/00000.png on:
+ *                            # what scripts/og-video.ts makes the link preview's loop from
  *   bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2] [--frames 120]
  *   bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png [--size 1200x675]   # motion check, see below
  *
@@ -17,8 +22,10 @@
  * story starts at `STORY_AT`). --zoom looks closer: centre on the frame point u,v
  * (fractions from its left and top) at k times the size, to judge detail. --bench draws frames the way the page does
  * and prints the GPU time of a frame (timestamp queries) and the script time to issue it, in ms.
- * --follow fox|robot centres --zoom's look on that one at each frame's own second (`--zoom 0,0,8 --follow fox`): a
- * contact sheet of a walk stays on the walker. --at x,y,z centres it on a point of the world instead (metres; the
+ * --follow fox|robot|robin|tit centres --zoom's look on that one at each frame's own second (`--zoom 0,0,8 --follow fox`): a
+ * contact sheet of a walk stays on the walker (a bird: on its eye, at the exact second). In a --burst the look is held
+ * where it was at `from`, unless --track: then it follows frame by frame (`--burst 20,2.4,60 --zoom 0,0,10 --follow
+ * robin --track --strip 40`: a bird's takeoff and flight, a frame a sixtieth). --at x,y,z centres it on a point of the world instead (metres; the
  * pad's top is y 0.1), e.g. `--at -1.7,0.1,0.15 --zoom 0,0,5` is the water before the firebox door.
  * --beside <git rev> makes each still twice, at that commit and as the tree is now, joined side by side into --out.
  * --rev <git rev> renders the client as it is at that commit (`--rev HEAD`: the before of an uncommitted change, or
@@ -27,9 +34,11 @@
  * --fire keeps the firebox lit in a still at any hour (the page's `?hero-fire=1`).
  * --rehearse "6=stretch:2.2@gauge;wave:2@edge" puts the robot through acts of its own from second 0, for a still of
  * one the day does not bring to a known second (behave.ts `rehearsal`: `[second=]act:seconds[@spot[:facing]]`, `;` between).
+ * --scene pet@330,sleep@400 starts those scenes of the two (behave.ts `SceneName`) at the first free moment from each
+ * second on, in a still or a --burst, as `hero-timeline.ts --scene` does: aim with `hero-timeline.ts --scenes --scene ..`.
  * --hdr map|sim shows what goes above white on a screen with the range: `map` marks it magenta (brighter, more), `sim`
  * dims the rest so that white is the brightest lift (the page's `?hero-hdr=map|sim`). A capture cannot show the range itself.
- * --no-walkers leaves the robot and the fox out of a still; --art n sets a still's art pixel too (the page at
+ * --no-walkers leaves the robot and the fox out of a still (--no-birds the birds, of a still or a burst); --art n sets a still's art pixel too (the page at
  * 1440x900 is `--size 1440x900 --art 2`).
  * --where grass|fern|stem|flower|crown|ivy|falling|dripper|ivy-dripper [--near x,y,z] [--time t] prints the six
  * plants of that kind nearest the point (for drippers also the second each next dumps), to aim `--at` with.
@@ -46,7 +55,8 @@
  * to one corner, then the far one, then away, and --resize makes the canvas smaller halfway. --art n sets the art pixel's side in
  * picture pixels (3 on a desk screen at 2x; the default follows --size). --zoom u,v,k with --follow fox|robot or --at x,y,z
  * holds a closer look (placed at `from`) for the whole burst, and the parts are then `all` and `middle`; --strip k also
- * writes the first k frames as `<out>-strip-00.png` on: the ink on a walker, frame by frame. --ink draws each frame
+ * writes the first k frames as `<out>-strip-00.png` on: the ink on a walker, frame by frame (--strip-from i: from frame i on;
+ * a long burst starts early so what the plants remember builds, and keeps only the stretch to look at). --ink draws each frame
  * again without its lines (Engine.inkOff) and adds `inkMean` (ink pixels per thousand) and `inkFlickerMean`/`Worst`
  * (of the ink, per thousand, what went on-off-on over three frames where the picture without ink held still).
  * Needs Google Chrome (headless, WebGPU on Metal). Prints a JSON line per file.
@@ -55,6 +65,11 @@ import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { PICTURES, record, snapshot, type Snap, type Still } from './pictures';
+import { heavyProcess } from './heavy';
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('hero-shot');
 
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const root = path.join(import.meta.dirname, '..');
@@ -91,7 +106,8 @@ if (beside) {
 	process.exit(0);
 }
 
-type Shot = { out: string; phone: boolean; time: number; width: number; height: number; zoom?: [number, number, number]; quality: number; weather?: string };
+/** One still (`--plan` takes a JSON list of these). `fire` and `mirror` default to the flags. */
+export type Shot = { out: string; phone: boolean; time: number; width: number; height: number; zoom?: [number, number, number]; quality: number; weather?: string; fire?: boolean; mirror?: boolean };
 
 const TIME = 37.9;
 const sizeOf = (phone: boolean): [number, number] => {
@@ -109,16 +125,36 @@ const hover = arg('hover');
 // --at x,y,z: centre the closer look on that point of the world (with --zoom 0,0,k for how close; 6 if not given).
 const lookAt = arg('at')?.split(',').map(Number) as [number, number, number] | undefined;
 if (lookAt && lookAt.length !== 3) throw new Error('--at: x,y,z');
-// --follow fox|robot: centre --zoom's closer look on that one, wherever it is at each frame's second (u,v are then unused).
-const follow = arg('follow') as 'fox' | 'robot' | undefined;
-if (follow && follow !== 'fox' && follow !== 'robot') throw new Error('--follow: fox or robot');
+// --follow fox|robot|robin|tit: centre --zoom's closer look on that one, wherever it is at each frame's second (u,v are then unused).
+const FOLLOW = ['fox', 'robot', 'robin', 'tit'] as const;
+const follow = arg('follow') as (typeof FOLLOW)[number] | undefined;
+if (follow && !FOLLOW.includes(follow)) throw new Error(`--follow: ${FOLLOW.join(', ')}`);
 // --weather rain|storm|clearing|fog|clear: hold that weather (stills, bursts and the bench); fair when left out.
 const weather = arg('weather');
+// --brand: the stills the page ships, as scripts/pictures.ts's recipes say, recorded there with their inputs as they
+// were before the bundle (pictures.ts `record` refuses if they moved meanwhile).
+let brand: Record<string, Snap> | undefined;
+// The opening's records to write (pictures.ts `State`): story.ts `opening`, made in Chrome as the page runs it, gzipped.
+const states: { out: string; time: number }[] = [];
 if (has('brand')) {
-	for (const phone of [false, true]) {
-		shots.push({ out: path.join(root, 'static/brand', phone ? 'first-fire-phone.webp' : 'first-fire.webp'), phone, time: Number(arg('time') ?? TIME), width: phone ? 1200 : 2400, height: phone ? 1500 : 1350, quality: Number(arg('quality') ?? 1) });
+	if (arg('rev') || arg('src')) throw new Error('--brand renders the pictures of this tree, from this tree: no --rev or --src');
+	const named = arg('brand');
+	const all = Object.keys(PICTURES).filter((n) => PICTURES[n]!.kind === 'still' || PICTURES[n]!.kind === 'state');
+	const names = named && !named.startsWith('--') ? named.split(',') : all;
+	for (const n of names) if (!all.includes(n)) throw new Error(`--brand: "${n}" is not a still or the opening's record (${all.join(', ')})`);
+	brand = await snapshot(root, names);
+	for (const n of names) {
+		const r = PICTURES[n]!;
+		if (r.kind === 'state') {
+			states.push({ out: path.join(root, r.file), time: r.time });
+			continue;
+		}
+		if (r.kind !== 'still') continue;
+		shots.push({ out: path.join(root, r.file), phone: r.phone ?? false, time: r.time, width: r.size[0], height: r.size[1], quality: r.quality, weather: r.weather, fire: r.fire ?? false, mirror: r.mirror ?? false });
 	}
-} else if (!has('bench') && !has('burst') && !arg('leaf-dump') && !arg('where')) {
+} else if (arg('plan')) {
+	shots.push(...((await Bun.file(arg('plan')!).json()) as Shot[]));
+} else if (!has('bench') && !has('burst') && !arg('leaf-dump') && !arg('where') && !arg('film')) {
 	const out = arg('out');
 	if (!out) throw new Error('give --out <file.png|file.webp>, --brand or --bench');
 	const phone = has('phone');
@@ -196,20 +232,22 @@ try {
 		};
 		const { ctx, page } = await open(width, height, 1);
 		const res = await page.evaluate(
-			async ([o]) => {
+			async ([o, scenes]) => {
 				const m = await import('/hero.js' as string);
 				const canvas = document.getElementById('c') as HTMLCanvasElement;
+				// (--scene: story.ts reads this.)
+				(globalThis as { __heroScenes?: string }).__heroScenes = scenes;
 				const got = await m.burst(canvas, o);
 				if (typeof got === 'string') return { err: got as string };
 				return { parts: { ...got.parts, ...(got.shift ? { shift: got.shift } : {}) }, frames: got.frames as string[], png: canvas.toDataURL('image/png').split(',')[1] };
 			},
-			[{ phone, width, height, from, n: Math.round(seconds * fps) + 1, fps, parts: PARTS, weather, zoom: burstZoom, follow, at: lookAt, keep: Number(arg('strip') ?? 0), ink: has('ink'), ...(arg('art') ? { art: Number(arg('art')) } : {}), ...(arg('drift') ? { drift: Number(arg('drift')), still: [0.375, 0.37, 0.465, 0.6] as [number, number, number, number], pan: process.argv.includes('--pan'), resize: process.argv.includes('--resize') } : {}) }] as const,
+			[{ phone, width, height, from, n: Math.round(seconds * fps) + 1, fps, parts: PARTS, weather, zoom: burstZoom, follow, track: has('track'), noBirds: has('no-birds'), at: lookAt, keep: Number(arg('strip') ?? 0), keepFrom: Number(arg('strip-from') ?? 0), ink: has('ink'), ...(arg('seed') ? { seed: Number(arg('seed')) } : {}), calm: has('calm'), ...(arg('art') ? { art: Number(arg('art')) } : {}), ...(arg('drift') ? { drift: Number(arg('drift')), still: [0.375, 0.37, 0.465, 0.6] as [number, number, number, number], pan: process.argv.includes('--pan'), resize: process.argv.includes('--resize') } : {}) }, arg('scene') ?? ''] as const,
 		);
 		await ctx.close();
 		if ('err' in res) throw new Error(`burst: ${res.err}; ${errors.join('; ')}`);
 		const out = arg('out');
 		if (out) await Bun.write(path.resolve(out), Buffer.from(res.png, 'base64'));
-		// --strip k: the first k frames, `<out>-strip-00.png` on.
+		// --strip k [--strip-from i]: k frames from frame i, `<out>-strip-00.png` on.
 		if (out)
 			for (const [i, f] of res.frames.entries()) await Bun.write(path.resolve(`${out.slice(0, -path.extname(out).length)}-strip-${String(i).padStart(2, '0')}.png`), Buffer.from(f.split(',')[1], 'base64'));
 		const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
@@ -242,6 +280,35 @@ try {
 			};
 		}
 		console.log(JSON.stringify({ burst: { from, seconds, fps, size: [width, height] }, parts: rows, errors }));
+	} else if (arg('film')) {
+		// --film film.json --frames dir: each frame of the run as it is drawn, a PNG a frame (lossless), dir/00000.png on.
+		const o = (await Bun.file(arg('film')!).json()) as { width: number; height: number; n: number };
+		const dir = arg('frames');
+		if (!dir) throw new Error('--film needs --frames <dir>');
+		await mkdir(dir, { recursive: true });
+		const { ctx, page } = await open(o.width, o.height, 1);
+		const written: Promise<number>[] = [];
+		await page.exposeFunction('__filmFrame', (i: number, b64: string) => {
+			written.push(Bun.write(path.join(dir, `${String(i).padStart(5, '0')}.png`), Buffer.from(b64, 'base64')));
+		});
+		const t0 = performance.now();
+		const err = await page.evaluate(async (o) => {
+			const m = await import('/hero.js' as string);
+			const canvas = document.getElementById('c') as HTMLCanvasElement;
+			const send = (globalThis as unknown as { __filmFrame: (i: number, b64: string) => Promise<void> }).__filmFrame;
+			return (await m.film(canvas, o, async (i: number) => {
+				const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
+				if (!blob) throw new Error(`frame ${i}: the canvas gave no picture`);
+				const bytes = new Uint8Array(await blob.arrayBuffer());
+				let bin = '';
+				for (let k = 0; k < bytes.length; k += 0x8000) bin += String.fromCharCode(...bytes.subarray(k, k + 0x8000));
+				await send(i, btoa(bin));
+			})) as string | null;
+		}, o);
+		await ctx.close();
+		if (err) throw new Error(`film: ${err}; ${errors.join('; ')}`);
+		await Promise.all(written);
+		console.log(JSON.stringify({ film: dir, frames: written.length, ms: Math.round(performance.now() - t0), errors: errors.splice(0) }));
 	} else if (arg('where')) {
 		// --where kind [--near x,y,z] [--time t]: the six plants of that kind nearest the point (and, for drippers, when each dumps).
 		const { ctx, page } = await open(64, 64, 1);
@@ -288,8 +355,8 @@ try {
 			const at = (p: number) => Math.round(s[Math.min(s.length - 1, Math.floor(s.length * p))] * 100) / 100;
 			return s.length ? { median: at(0.5), p95: at(0.95), worst: at(1), n: s.length } : null;
 		};
-		// The first frames compile and upload: leave them out.
-		console.log(JSON.stringify({ bench: { phone, canvas: [width, height], dpr, internal: res.internal, gpuMs: q(res.gpu.slice(10)), scriptMs: q(res.cpu.slice(10)) }, errors }));
+		// The first frames compile and upload: leave them out. (ropeFirstMs: the strands settling into the wind on the first frame.)
+		console.log(JSON.stringify({ bench: { phone, canvas: [width, height], dpr, internal: res.internal, gpuMs: q(res.gpu.slice(10)), scriptMs: q(res.cpu.slice(10)), ropeMs: q(res.rope.slice(10)), ropeFirstMs: Math.round(res.rope[0] * 100) / 100 }, errors }));
 	}
 	for (const s of shots) {
 		await mkdir(path.dirname(s.out), { recursive: true });
@@ -297,12 +364,13 @@ try {
 		const type = s.out.endsWith('.webp') ? 'image/webp' : 'image/png';
 		const t0 = performance.now();
 		const data = await page.evaluate(
-			async ([o, type, quality, rehearse]) => {
+			async ([o, type, quality, rehearse, scenes]) => {
 				const m = await import('/hero.js' as string);
 				const canvas = document.getElementById('c') as HTMLCanvasElement;
 				const t0 = performance.now();
 				// (--rehearse: the robot is put through acts of its own from second 0; story.ts reads this.)
 				(globalThis as { __heroRehearse?: string }).__heroRehearse = rehearse;
+				(globalThis as { __heroScenes?: string }).__heroScenes = scenes;
 				const err = await m.still(canvas, o);
 				if (err) return { err: err as string };
 				// (A tree from before --prints, as --rev may build, has none to give.)
@@ -316,7 +384,7 @@ try {
 				for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
 				return { b64: btoa(bin), ms: performance.now() - t0, prints };
 			},
-			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: has('fire'), mirror: has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather }, type, s.quality, arg('rehearse') ?? ''] as const,
+			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), noBirds: has('no-birds'), fire: s.fire ?? has('fire'), mirror: s.mirror ?? has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather, ...(arg('seed') ? { seed: Number(arg('seed')) } : {}), calm: has('calm') }, type, s.quality, arg('rehearse') ?? '', arg('scene') ?? ''] as const,
 		);
 		await ctx.close();
 		if ('err' in data) throw new Error(`${s.out}: ${data.err}; ${errors.join('; ')}`);
@@ -324,6 +392,24 @@ try {
 		await Bun.write(s.out, bytes);
 		console.log(JSON.stringify({ file: s.out, bytes: bytes.length, size: [s.width, s.height], time: s.time, phone: s.phone, ms: Math.round(performance.now() - t0), ...(has('prints') ? { prints: data.prints } : {}), errors: errors.splice(0) }));
 	}
+	for (const s of states) {
+		const { ctx, page } = await open(320, 200, 1);
+		const t0 = performance.now();
+		const got = await page.evaluate(async (time) => {
+			const m = await import('/hero.js' as string);
+			const rec = (await m.opening()) as Uint8Array;
+			let bin = '';
+			for (let i = 0; i < rec.length; i += 0x8000) bin += String.fromCharCode(...rec.subarray(i, i + 0x8000));
+			return { b64: btoa(bin), time };
+		}, s.time);
+		await ctx.close();
+		const raw = Buffer.from(got.b64, 'base64');
+		// (Level 9 and no name or time in the header: the same record gives the same bytes.)
+		const bytes = Bun.gzipSync(raw, { level: 9 });
+		await Bun.write(s.out, bytes);
+		console.log(JSON.stringify({ file: s.out, bytes: bytes.length, raw: raw.length, time: s.time, ms: Math.round(performance.now() - t0), errors: errors.splice(0) }));
+	}
+	if (brand) await record(root, brand);
 	if (has('sheet') && shots.length > 1) {
 		// --sheet n: the frames joined into one picture, n to a row, at half size, to judge a day or a weather at a glance.
 		const sheet = path.resolve(arg('out') as string);

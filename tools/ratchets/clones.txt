@@ -26,18 +26,17 @@ blaze-consteval	47
 blaze-core	108
 blaze-data	82
 blaze-deflate	5
-blaze-drive	18
+blaze-drive	11
 blaze-emit	13
 blaze-engine	3
 blaze-expand	30
 blaze-fetch	14
 blaze-file-items	6
-blaze-flow	12
+blaze-flow	11
 blaze-flow-lower	3
 blaze-fmt	85
 blaze-git-fetch	13
 blaze-glob	19
-blaze-gpu-emit	6
 blaze-h1	1
 blaze-hash	49
 blaze-http	39
@@ -45,7 +44,7 @@ blaze-ids	18
 blaze-json	9
 blaze-keyed	4
 blaze-kit	15
-blaze-ladder	53
+blaze-ladder	51
 blaze-launch	4
 blaze-launch-rt	5
 blaze-launcher	3
@@ -58,7 +57,7 @@ blaze-native	1
 blaze-new	7
 blaze-own	65
 blaze-pg	2
-blaze-proc-macro	135
+blaze-proc-macro	118
 blaze-producers	13
 blaze-radix	5
 blaze-remote	45
@@ -83,7 +82,7 @@ blaze-swiss	3
 blaze-tar	13
 blaze-text	4
 blaze-toml	17
-blaze-trace	2
+blaze-trace	1
 blaze-typeck	20
 blaze-unit-graph	52
 blaze-url	1
@@ -94,7 +93,7 @@ harness/harness	73
 harness/harness-browser	92
 harness/harness-chat	13
 harness/harness-learn	45
-harness/harness-native	331
+harness/harness-native	330
 harness/harness-native-flecs	2
 harness/harness-native-flecs-derive	1
 harness/harness-native-kip	2

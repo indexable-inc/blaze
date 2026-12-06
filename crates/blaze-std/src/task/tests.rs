@@ -40,19 +40,19 @@ fn started(topology: &Topology) -> Running {
     pool::start(topology, Plants::NONE).expect("the pool starts")
 }
 
-fn flat(workers: u32) -> Running {
+pub(crate) fn flat(workers: u32) -> Running {
     started(&Topology::flat(workers))
 }
 
 /// A root context of `io` on `pool`.
-fn root_on(io: &Io, pool: &Pool) -> Cx {
+pub(crate) fn root_on(io: &Io, pool: &Pool) -> Cx {
     let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("a root frame");
     Cx::root_on(Deadline::after(io.now(), BUDGET), frame, io.clone(), pool.clone())
 }
 
 /// A native world over the system's temporary directory: its waits are real, so a consumer
 /// waits for its producer on another thread.
-fn native() -> Io {
+pub(crate) fn native() -> Io {
     let root = std::env::temp_dir();
     let world = NativeWorld {
         root: &root,
@@ -71,7 +71,7 @@ fn native() -> Io {
 /// Waits (bounded) until every worker of `pool` has its thread up and is parked: a
 /// `must_overlap` then finds one whose thread runs it at once. A worker whose thread has not
 /// started is counted parked too (task/idle.rs), hence the arrivals.
-fn all_parked(pool: &Pool) {
+pub(crate) fn all_parked(pool: &Pool) {
     let until = Instant::now() + Duration::from_secs(5);
     while pool.arrived() != pool.workers() || pool.parked() != pool.workers() {
         assert!(Instant::now() < until, "the pool's workers did not all park within 5 s");
@@ -79,7 +79,7 @@ fn all_parked(pool: &Pool) {
     }
 }
 
-fn stopped(running: Running) {
+pub(crate) fn stopped(running: Running) {
     if let Err(hung) = running.stop(Duration::from_secs(5)) {
         panic!("the pool did not stop: {hung}");
     }
@@ -670,6 +670,7 @@ fn threads_now() -> u32 {
 }
 
 /// Set in the child that [`a_program_that_spawns_nothing_starts_no_thread`] runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const NO_THREAD_CHILD: &str = "BSTD_TEST_NO_THREAD_CHILD";
 
 /// A program of the blaze edition that spawns nothing starts no thread: its world is made
@@ -678,6 +679,7 @@ const NO_THREAD_CHILD: &str = "BSTD_TEST_NO_THREAD_CHILD";
 /// platform's count of threads is the same at the end of `main` as before the world. The
 /// entry exits the process, so the program runs in a child: this test binary again, running
 /// only this test on one test thread, its status saying the counts matched.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_program_that_spawns_nothing_starts_no_thread() {
     if std::env::var_os(NO_THREAD_CHILD).is_some() {

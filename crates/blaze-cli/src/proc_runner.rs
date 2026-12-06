@@ -357,8 +357,9 @@ mod with_sandbox {
     impl TestProcEnv {
         pub(crate) fn new(heap: &'static blaze_own::Heap) -> Self {
             let runtime = blaze_proc_macro::host::Runtime::new(heap).expect("test native proc-macro runtime");
-            let records_dir = std::env::temp_dir();
-            let records = blaze_proc_macro::record::DirStore::new(records_dir.as_path());
+            let sim_io = bstd::io::Io::sim(1);
+            let sim_root = sim_io.need_fs().expect("sim fs").root();
+            let records = blaze_proc_macro::record::DirStore::expansions(sim_io.spawner(), sim_io.boot().ok(), &sim_root);
             Self { runtime, records, heap }
         }
 
@@ -430,7 +431,11 @@ mod with_sandbox {
         // The process's heap, handed from `main` through the side (D102, D120).
         let runtime = blaze_proc_macro::host::Runtime::new(side.heap).map_err(|e| MakeError::Runtime(e.to_string()))?;
         let runtime: &'static blaze_proc_macro::host::Runtime = std::boxed::Box::leak(std::boxed::Box::new_in(runtime, Global));
-        let records = blaze_proc_macro::record::DirStore::new(&modules.join(super::EXPANSIONS));
+        let fs_root = side.probes.fs_root(cx).map_err(MakeError::Probes)?;
+        let expansions_path = modules.join(super::EXPANSIONS);
+        let expansions_str = expansions_path.to_str().ok_or_else(|| MakeError::Store("expansion store path is not UTF-8".into()))?;
+        let records = blaze_proc_macro::record::DirStore::expansions_under(&fs_root, expansions_str)
+            .map_err(|e| MakeError::Store(blaze_proc_macro::record::home_why_str(&e.why).into()))?;
         let records: &'static blaze_proc_macro::record::DirStore = std::boxed::Box::leak(std::boxed::Box::new_in(records, Global));
         // The comptime patch is on for every command: no environment variable turns it off
         // (rule 75). A flag that does would be read with the command's options and handed in

@@ -1123,9 +1123,15 @@ fn head_of<K: Kind>(key: &Key<K>) -> RecordHead {
     RecordHead { key: key.id(), tag: K::TAG.0, version: K::VERSION, flags: 0 }
 }
 
-/// A [`Traced`] record of kind `K` filed at `key`.
-pub fn write_traced<K: Kind<Root = Traced>>(key: &Key<K>, reads: &[Fact], facts: &[Fact], payload: &[u8]) -> Vec<u8> {
-    let mut out = Writer::on_the_global_heap_until_ported(Traced::SCHEMA);
+/// A [`Traced`] record of kind `K` filed at `key`, written into `alloc`.
+pub fn write_traced<K: Kind<Root = Traced>, A: Allocator>(
+    key: &Key<K>,
+    reads: &[Fact],
+    facts: &[Fact],
+    payload: &[u8],
+    alloc: A,
+) -> Vec<u8, A> {
+    let mut out = Writer::new(WriterOpts { schema: Traced::SCHEMA, alloc, capacity: None });
     let reads_at = out.push_slice(reads);
     let facts_at = out.push_slice(facts);
     // Aligned as a buffer is: a payload that is itself a blaze-format buffer (a surface's
@@ -1145,16 +1151,22 @@ pub fn write_traced<K: Kind<Root = Traced>>(key: &Key<K>, reads: &[Fact], facts:
 }
 
 /// A read-addressed record of kind `K` for key `key`: filed at [`address`]`(key, reads)`, which
-/// it returns with the bytes. `reads` and `facts` sorted by id, each once. What a front end's
-/// task writes.
-pub fn write_read<K: Kind<Root = Traced>>(key: Key<K>, reads: &[Fact], facts: &[Fact], payload: &[u8]) -> (Key<K>, Vec<u8>) {
+/// it returns with the bytes in `alloc`. `reads` and `facts` sorted by id, each once. What a
+/// front end's task writes.
+pub fn write_read<K: Kind<Root = Traced>, A: Allocator>(
+    key: Key<K>,
+    reads: &[Fact],
+    facts: &[Fact],
+    payload: &[u8],
+    alloc: A,
+) -> (Key<K>, Vec<u8, A>) {
     let at = address(key, reads);
-    (at, write_traced(&at, reads, facts, payload))
+    (at, write_traced(&at, reads, facts, payload, alloc))
 }
 
-/// An [`Opaque`] record of kind `K`.
-pub fn write_opaque<K: Kind<Root = Opaque>>(key: &Key<K>, payload: &[u8]) -> Vec<u8> {
-    let mut out = Writer::on_the_global_heap_until_ported(Opaque::SCHEMA);
+/// An [`Opaque`] record of kind `K`, written into `alloc`.
+pub fn write_opaque<K: Kind<Root = Opaque>, A: Allocator>(key: &Key<K>, payload: &[u8], alloc: A) -> Vec<u8, A> {
+    let mut out = Writer::new(WriterOpts { schema: Opaque::SCHEMA, alloc, capacity: None });
     // Aligned as a buffer is: a payload that is itself a blaze-format buffer (a surface's
     // sections, a file image) is opened in place, where the record is mapped.
     let payload_at = out.push_buffer(payload);
@@ -1167,9 +1179,9 @@ pub fn write_opaque<K: Kind<Root = Opaque>>(key: &Key<K>, payload: &[u8]) -> Vec
     out.finish(root_at)
 }
 
-/// A shape trie node at `at` holding `ids` (sorted, each once).
-pub fn write_shape(at: &Key<Shape>, ids: &[ContentId]) -> Vec<u8> {
-    let mut out = Writer::on_the_global_heap_until_ported(ShapeRoot::SCHEMA);
+/// A shape trie node at `at` holding `ids` (sorted, each once), written into `alloc`.
+pub fn write_shape<A: Allocator>(at: &Key<Shape>, ids: &[ContentId], alloc: A) -> Vec<u8, A> {
+    let mut out = Writer::new(WriterOpts { schema: ShapeRoot::SCHEMA, alloc, capacity: None });
     let ids_at = out.push_slice(ids);
     let at_root = out.next::<ShapeRoot>();
     let root = ShapeRoot {
@@ -1180,9 +1192,15 @@ pub fn write_shape(at: &Key<Shape>, ids: &[ContentId]) -> Vec<u8> {
     out.finish(root_at)
 }
 
-/// A mark at `at`.
-pub fn write_mark<K: Kind<Root = MarkRoot>>(at: &Key<K>, manifest: ContentId, surface: ContentId, universe: ContentId) -> Vec<u8> {
-    let mut out = Writer::on_the_global_heap_until_ported(MarkRoot::SCHEMA);
+/// A mark at `at`, written into `alloc`.
+pub fn write_mark<K: Kind<Root = MarkRoot>, A: Allocator>(
+    at: &Key<K>,
+    manifest: ContentId,
+    surface: ContentId,
+    universe: ContentId,
+    alloc: A,
+) -> Vec<u8, A> {
+    let mut out = Writer::new(WriterOpts { schema: MarkRoot::SCHEMA, alloc, capacity: None });
     let root = MarkRoot { head: head_of(at), manifest, surface, universe };
     let root_at = out.push(&root);
     out.finish(root_at)
@@ -1207,8 +1225,8 @@ fn hash_u32s(hasher: &mut Hasher, values: &[u32]) {
     });
 }
 
-/// A chunk, filed by content: its address and its bytes. Floor: one pass over its parts.
-pub fn write_chunk(parts: &ChunkParts<'_>) -> (Key<UnitChunk>, Vec<u8>) {
+/// A chunk, filed by content: its address and its bytes in `alloc`. Floor: one pass over its parts.
+pub fn write_chunk<A: Allocator>(parts: &ChunkParts<'_>, alloc: A) -> (Key<UnitChunk>, Vec<u8, A>) {
     let mut hasher = Hasher::new("blaze-keyed unit chunk");
     hasher.id(&parts.unit).id(&parts.file).update(&(parts.entries.len() as u64).to_le_bytes());
     for entry in parts.entries {
@@ -1223,7 +1241,7 @@ pub fn write_chunk(parts: &ChunkParts<'_>) -> (Key<UnitChunk>, Vec<u8>) {
     hash_u32s(&mut hasher, parts.postings);
     hash_u32s(&mut hasher, parts.posting_at);
     let key: Key<UnitChunk> = Key::from_id(hasher.finish());
-    let mut out = Writer::on_the_global_heap_until_ported(ChunkRoot::SCHEMA);
+    let mut out = Writer::new(WriterOpts { schema: ChunkRoot::SCHEMA, alloc, capacity: None });
     let entries_at = out.push_slice(parts.entries);
     let shapes_at = out.push_slice(parts.shapes);
     let dictionary_at = out.push_slice(parts.dictionary);
@@ -1261,8 +1279,8 @@ pub struct ManifestParts<'a> {
     pub makers: &'a [ContentId],
 }
 
-/// A manifest root, filed by content: its address and its bytes. Floor: one pass over its parts.
-pub fn write_manifest(parts: &ManifestParts<'_>) -> (Key<UnitManifest>, Vec<u8>) {
+/// A manifest root, filed by content: its address and its bytes in `alloc`. Floor: one pass over its parts.
+pub fn write_manifest<A: Allocator>(parts: &ManifestParts<'_>, alloc: A) -> (Key<UnitManifest>, Vec<u8, A>) {
     let mut hasher = Hasher::new("blaze-keyed unit manifest");
     hasher.id(&parts.key.id()).id(&parts.surface_key).id(&parts.surface).id(&parts.surface_result);
     hasher.update(&(parts.files.len() as u64).to_le_bytes());
@@ -1281,7 +1299,7 @@ pub fn write_manifest(parts: &ManifestParts<'_>) -> (Key<UnitManifest>, Vec<u8>)
         hasher.id(&row.id).id(&row.digest).id(maker);
     }
     let key: Key<UnitManifest> = Key::from_id(hasher.finish());
-    let mut out = Writer::on_the_global_heap_until_ported(ManifestRoot::SCHEMA);
+    let mut out = Writer::new(WriterOpts { schema: ManifestRoot::SCHEMA, alloc, capacity: None });
     let files_at = out.push_slice(parts.files);
     let dictionary_at = out.push_slice(parts.dictionary);
     let readers_at = out.push_slice(parts.readers);

@@ -40,7 +40,7 @@ pub const MTL_INSTANCE_OPTION_OPAQUE: u32 = 1 << 2;
 /// `MTLAccelerationStructureSizes` returned by `-[MTLDevice accelerationStructureSizesWithDescriptor:]`.
 #[cfg(target_os = "macos")]
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct MtlAccelSizes {
     acceleration_structure_size: usize,
     build_scratch_buffer_size: usize,
@@ -49,7 +49,7 @@ struct MtlAccelSizes {
 
 /// Exact 64-byte ABI match for `MTLAccelerationStructureInstanceDescriptor` on macOS arm64.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MtlInstanceDescriptor {
     /// Column-major 4×3 affine transform (`MTLPackedFloat4x3`: col0, col1, col2, translation).
     pub transformation_matrix: [[f32; 3]; 4],

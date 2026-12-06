@@ -496,7 +496,7 @@ struct NaGemmRootArgs {
 
 /// Measured live Metal GPU capabilities, raw benchmark summary, and calibrated
 /// `blaze-hw-probe` [`HardwareProfile`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct LiveMetalProbeReport {
     pub device: MetalDeviceInfo,
     pub profile: HardwareProfile,

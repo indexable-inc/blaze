@@ -307,22 +307,27 @@ floor and is compared with the best existing tools instead. (2) Work out the bes
 the competitor's code, the literature, the profile) and build that ideal end state directly in one
 sweep: split it into disjoint write-only lanes running in parallel (`agents-are-a-cost`), wire all
 pieces together, and then build, verify, and measure everything all at once. Never build
-intermediate stopgap waves. Delete what the end state replaces in the same piece of work: a new
-mechanism beside the old ones (a fourth validity check, a third store for one thing, a second way a
-crate is loaded), or an open `tools/switches.txt` row (old path beside new) kept longer than the
-build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes
-can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the
-second fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or
-for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that
-misses) stops all work on it, yours and every lane's, before that second fix lands. The stop ends
-only with an outside verdict: someone outside the work (a fresh agent given the code and the best
-competing system's source but not your reasoning, or a person) says whether the mechanism should
-exist at all; one that should not is deleted with what made it needed, not fixed. Other signs to
-stop on: a fast path that is an exception to a slower default and must survive a list of conditions;
-a list of special cases that keeps growing; a second mechanism added to cover the first one's gap; a
-fix whose explanation was a guess. The speed of the next fix is never a reason to keep the design.
-(4) Prove the result where it counts, judged by end-to-end measurements on a quiet machine before
-and after: the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
+intermediate stopgap waves. **Mechanically trip-wire unavoidable bootstrap stopgaps (zero calcified
+workarounds):** any unavoidable one-release bootstrap stopgap (across CI/release scripts,
+compiler/toolchain flags, runtime/protocol pins, or migrations) MUST be mechanically trip-wired to
+the exact broken version, pin, or condition (`if pin != "<broken>" { fail("delete stopgap") }`) so
+advancing the pin or landing the fix forces immediate loud deletion — never leave an undated or
+unbounded workaround. Delete what the end state replaces in the same piece of work: a new mechanism
+beside the old ones (a fourth validity check, a third store for one thing, a second way a crate is
+loaded), or an open `tools/switches.txt` row (old path beside new) kept longer than the build of the
+new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes can stay
+inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the second
+fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or for one
+symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that misses)
+stops all work on it, yours and every lane's, before that second fix lands. The stop ends only with
+an outside verdict: someone outside the work (a fresh agent given the code and the best competing
+system's source but not your reasoning, or a person) says whether the mechanism should exist at all;
+one that should not is deleted with what made it needed, not fixed. Other signs to stop on: a fast
+path that is an exception to a slower default and must survive a list of conditions; a list of
+special cases that keeps growing; a second mechanism added to cover the first one's gap; a fix whose
+explanation was a guess. The speed of the next fix is never a reason to keep the design. (4) Prove
+the result where it counts, judged by end-to-end measurements on a quiet machine before and after:
+the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
 paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants are tested and simulated
 (`testing` skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best
 competitor on the same machine is won on every row (`incremental-first` says which rows come first).

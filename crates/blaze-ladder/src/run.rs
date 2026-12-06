@@ -691,6 +691,12 @@ fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instanc
     if let Some(c) = blaze_build::reify_shim_of(called, ground.view()).and_then(|t| program.fn_index(t.item)) {
         return Ok(Some(c));
     }
+    if let Some(target) = blaze_build::mono_outline_of(called, ground.view()) {
+        return Ok(program.fn_index(target.owner));
+    }
+    if let Some(target) = blaze_build::witness_body_of(called, ground.view()) {
+        return Ok(program.fn_index(target.owner));
+    }
     if let Some(c) = crate::clone_shim::language_from(program, called, ground)?.and_then(|f| program.fn_index(f.from)) {
         return Ok(Some(c));
     }
@@ -2271,6 +2277,14 @@ fn instance_key_with<P: FrontEnd>(
         let args = blaze_build::test_report_shim_key_args(ground).map_err(fail)?;
         return blaze_build::instance_key_normalized(code, args, PTys::EMPTY, ground, facts, alloc).map_err(fail);
     }
+    if let Some(target) = blaze_build::mono_outline_of(instance, ground.view()) {
+        let args = blaze_build::mono_outline_key_args(target, ground).map_err(fail)?;
+        return blaze_build::instance_key_normalized(code, args, PTys::EMPTY, ground, facts, alloc).map_err(fail);
+    }
+    if let Some(target) = blaze_build::witness_body_of(instance, ground.view()) {
+        let args = blaze_build::witness_body_key_args(&target, ground).map_err(fail)?;
+        return blaze_build::instance_key_normalized(code, args, PTys::EMPTY, ground, facts, alloc).map_err(fail);
+    }
     let from = checked.get(c).and_then(Option::as_ref).map_or(PTys::EMPTY, |d| d.types.view());
     let args = if let Some(shim) = clones.shim_of(instance, ground).map_err(fail)? {
         // A builtin clone, keyed by `Self` and whether it is `Copy` (clone_shim.rs).
@@ -2297,6 +2311,8 @@ struct StepDispatch {
     vtable_shim: Option<VtableShimPlan>,
     reify: Option<Instance>,
     test_report: Option<ItemKey>,
+    mono_outline: Option<blaze_build::MonoOutlineTarget>,
+    witness_body: Option<blaze_build::WitnessBodyTarget>,
     coroutine: Option<(blaze_build::CoroutineOf, crate::front2::coroutines::Part)>,
     shim: Option<crate::fn_shim::FnShim>,
     closure: Option<(u32, blaze_build::FnTrait)>,
@@ -2880,17 +2896,27 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         } else {
             blaze_build::test_report_shim_of(instance, self.ground.view())
         };
-        let coroutine = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() {
+        let mono_outline = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() {
+            None
+        } else {
+            blaze_build::mono_outline_of(instance, self.ground.view())
+        };
+        let witness_body = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() {
+            None
+        } else {
+            blaze_build::witness_body_of(instance, self.ground.view())
+        };
+        let coroutine = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() {
             None
         } else {
             crate::front2::coroutines::part_of(&adts, instance, &self.ground)
         };
-        let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || coroutine.is_some() {
+        let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() || coroutine.is_some() {
             None
         } else {
             crate::fn_shim::fn_shim_for(&adts, instance, &self.ground, is_own_instance).map_err(shim_refused)?
         };
-        let (closure, closure_owner_args) = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || shim.is_some() || coroutine.is_some() {
+        let (closure, closure_owner_args) = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() || shim.is_some() || coroutine.is_some() {
             (None, None)
         } else {
             let first = self.ground.view().list(instance.args).map_err(malformed)?.first().copied();
@@ -2909,8 +2935,10 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             plan.owner_args
         } else if let Some(target) = reify {
             target.args
-        } else if test_report.is_some() {
+        } else if test_report.is_some() || mono_outline.is_some() {
             List::EMPTY
+        } else if let Some(target) = witness_body {
+            target.erased_args
         } else {
             match shim {
                 Some(s) => s.item.map_or(List::EMPTY, |(_, fn_args)| fn_args),
@@ -2920,7 +2948,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 },
             }
         };
-        Ok(StepDispatch { vtable_shim, reify, test_report, coroutine, shim, closure, owner_args })
+        Ok(StepDispatch { vtable_shim, reify, test_report, mono_outline, witness_body, coroutine, shim, closure, owner_args })
     }
 
     #[inline(never)]
@@ -3133,7 +3161,11 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             // The ctor's own instance (a shim of it was taken above): its fields in, its value out.
             blaze_build::build_ctor_fn(function.key, variant, &program.sig(i), &mut subst, world, g)
         } else if let (Some(view), Some(done)) = (view.as_ref(), done) {
-            if let Some((ordinal, which)) = dispatch.closure {
+            if let Some(target) = dispatch.mono_outline {
+                blaze_build::build_mono_outline(view, done, &program.sig(i), target.region_index, &mut subst, world, g)
+            } else if let Some(target) = dispatch.witness_body {
+                blaze_build::build_witness_body(view, done, &program.sig(i), target.bounds(), &mut subst, world, g)
+            } else if let Some((ordinal, which)) = dispatch.closure {
                 let is_own_closure_body = done
                     .closures
                     .column::<1>()
@@ -4096,6 +4128,7 @@ mod missing_record_retry_tests {
         fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal> { FrontEnd::lang_item(&self.inner, item) }
         fn lang_trait_fn(&self, trait_: LangItem, name: &str) -> Option<ItemKey> { FrontEnd::lang_trait_fn(&self.inner, trait_, name) }
         fn object_trait(&self, t: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> { FrontEnd::object_trait(&self.inner, t) }
+        fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> { FrontEnd::trait_of_method(&self.inner, method) }
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { FrontEnd::adt(&self.inner, key) }
         fn item_named(&self, key: ItemKey) -> Option<crate::front2::by_origin::Shown> { FrontEnd::item_named(&self.inner, key) }
         fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> { FrontEnd::type_names(&self.inner) }

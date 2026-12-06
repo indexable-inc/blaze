@@ -1,0 +1,820 @@
+//! Native Windows linked and detached child processes: `CreateProcessW` + `CreatePipe` (with
+//! `SetHandleInformation` non-inheritable parent ends) + `JobObject` (`KILL_ON_JOB_CLOSE`) +
+//! `WaitForSingleObject` / `GetExitCodeProcess` / `TerminateProcess`.
+//!
+//! Zero `unsafe` here: every Win32 `raw-dylib` call and handle lifecycle lives in
+//! `blaze_sys::windows`.
+
+use core::time::Duration;
+
+use blaze_mem::{Frame, Tag as MemTag};
+use blaze_own::Vec as OwnVec;
+use blaze_sys::windows::{
+    Handle, OwnedHandle, WinError,
+    confine::{JobLimits, JobObject},
+    console::{self, StdStream},
+    foundation::{
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_ENOUGH_MEMORY, duplicate_inheritable,
+    },
+    fs::{FILE_ATTRIBUTE_DIRECTORY, WideCStr, get_file_attributes, open_null_device, read_file_sync},
+    io::{create_pipe_pair, peek_pipe_available},
+    threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, SpawnStdio,
+        Wait, process_exit_code, resume_thread, spawn_with_stdio, terminate_process,
+        wait_for_single_object,
+    },
+    u32_to_usize,
+};
+
+use crate::{
+    Command, Sandbox,
+    linked_types::{
+        ChannelError, ChannelOp, Exit, Input, LinkError, LinkOp, OsStr, OsString, Output,
+        ParentDeath, Path, PathBuf, Read, Streams, Waited, io,
+        os::windows::ffi::{OsStrExt as _, OsStringExt as _},
+    },
+    wait::{self, Clock, Deadline, Once},
+};
+
+/// Pipe buffer size for child stdout/stderr pipes (64 KiB, matching IOCP).
+const PIPE_BUF: u32 = 64 << 10;
+
+/// Exit code used when forcibly ending a child or its Job Object (`taskkill /f` convention).
+const KILL_EXIT_CODE: u32 = 1;
+
+/// Bounded wait in milliseconds after `TerminateProcess` / `TerminateJobObject`.
+const KILL_WAIT_MS: u32 = 5_000;
+
+/// Bump arena capacity reserved for one spawn's UTF-16 path and `PATH` lookup buffers.
+const SPAWN_FRAME_BYTES: usize = 256 << 10;
+
+type WideBuf<'a> = OwnVec<u16, &'a Frame>;
+
+/// How a Windows linked child is started.
+pub struct RunLink<'a> {
+    pub own_group: bool,
+    pub streams: Streams,
+    pub arg0: Option<&'a OsStr>,
+    pub parent_death: ParentDeath,
+}
+
+/// The parent's non-inheritable read end of a child's piped stdout or stderr, read by deadline.
+pub struct DeadlinePipe {
+    handle: OwnedHandle,
+    what: &'static str,
+}
+
+impl DeadlinePipe {
+    /// Wraps an owned non-inheritable read-end pipe handle.
+    pub fn new(handle: OwnedHandle, what: &'static str) -> DeadlinePipe {
+        DeadlinePipe { handle, what }
+    }
+
+    /// Reads up to `into.len()` bytes before `deadline` on `clock` without ever blocking past the
+    /// deadline: uses `PeekNamedPipe` before `ReadFile` so `ReadFile` only reads bytes already
+    /// buffered in the pipe.
+    pub fn read_some(
+        &self,
+        into: &mut [u8],
+        deadline: Deadline,
+        clock: &impl Clock,
+    ) -> Result<Read, ChannelError> {
+        if into.is_empty() {
+            return Ok(Read::Bytes(0));
+        }
+        let waited = wait::until(self.what, clock, deadline.finite(), |left| {
+            match peek_pipe_available(self.handle.handle()) {
+                Ok(avail) if avail > 0 => {
+                    let want = into.len().min(u32_to_usize(avail));
+                    let Some(dst) = into.get_mut(..want) else {
+                        return Ok(Once::Ready(Read::Bytes(0)));
+                    };
+                    match read_file_sync(self.handle.handle(), dst) {
+                        Ok(0) => Ok(Once::Ready(Read::Closed)),
+                        Ok(n) => Ok(Once::Ready(Read::Bytes(n))),
+                        Err(err)
+                            if err.code() == ERROR_BROKEN_PIPE
+                                || err.code() == ERROR_HANDLE_EOF =>
+                        {
+                            Ok(Once::Ready(Read::Closed))
+                        }
+                        Err(err) => Err(io::Error::from_raw_os_error(err.code().cast_signed())),
+                    }
+                }
+                Ok(_) => {
+                    if left == Some(Duration::ZERO) {
+                        return Ok(Once::TimedOut);
+                    }
+                    let step = match left {
+                        Some(rem) => rem.min(Duration::from_millis(1)),
+                        None => Duration::from_millis(1),
+                    };
+                    wait::sleep_until(self.what, Deadline::after(clock.now(), step), clock)
+                        .map_err(io::Error::from)?;
+                    Ok(Once::TimedOut)
+                }
+                Err(err)
+                    if err.code() == ERROR_BROKEN_PIPE || err.code() == ERROR_HANDLE_EOF =>
+                {
+                    Ok(Once::Ready(Read::Closed))
+                }
+                Err(err) => Err(io::Error::from_raw_os_error(err.code().cast_signed())),
+            }
+        });
+        match waited {
+            Ok(wait::Waited::Ready(read)) => Ok(read),
+            Ok(wait::Waited::Deadline) => Ok(Read::Deadline),
+            Err(err) => Err(ChannelError::Os { op: ChannelOp::Read, os: wait_os(&err) }),
+        }
+    }
+}
+
+/// A Windows linked child just started: the child handle (bound to a `KILL_ON_JOB_CLOSE` Job
+/// Object) and the parent read ends of any [`Output::Pipe`] streams.
+pub struct Started {
+    pub child: LinkedChild,
+    pub stdout: Option<DeadlinePipe>,
+    pub stderr: Option<DeadlinePipe>,
+}
+
+/// A running Windows child process owned by a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
+///
+/// Dropping this handle before the child is waited/killed terminates the Job Object and closes
+/// all handles, ensuring no child or grandchild outlives it.
+pub struct LinkedChild {
+    pid: u32,
+    program: PathBuf,
+    own_group: bool,
+    process: OwnedHandle,
+    job: JobObject,
+    reaped: bool,
+}
+
+impl LinkedChild {
+    /// The child's Win32 process ID.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Waits until the child ends or `deadline` passes on `clock`.
+    pub fn wait_until_on(
+        mut self,
+        deadline: Deadline,
+        clock: &impl Clock,
+    ) -> Result<Waited<LinkedChild>, LinkError> {
+        match wait::signaled(
+            "a linked child's exit",
+            self.process.handle(),
+            deadline.finite(),
+            clock,
+        ) {
+            Ok(wait::Waited::Ready(())) => {
+                let exit = self.read_exit_code()?;
+                self.reaped = true;
+                if self.own_group {
+                    // Clean up any surviving grandchildren inside the job after reading the
+                    // leader's exit code.
+                    if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
+                        let _ = err;
+                    }
+                }
+                Ok(Waited::Ended(exit))
+            }
+            Ok(wait::Waited::Deadline) => Ok(Waited::Running(self)),
+            Err(err) => Err(self.error(LinkOp::Wait, wait_os(&err))),
+        }
+    }
+
+    /// Terminates every process in the child's Job Object and returns its exit status.
+    /// Refused with [`LinkOp::NotOwnGroup`] when started with `own_group: false`.
+    pub fn kill_group(mut self) -> Result<Exit, LinkError> {
+        if !self.own_group {
+            return Err(self.error(LinkOp::NotOwnGroup, 0));
+        }
+        match process_exit_code(self.process.handle()) {
+            Ok(Some(code)) => {
+                self.reaped = true;
+                if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
+                    let _ = err;
+                }
+                return Ok(Exit::Exited(code.cast_signed()));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
+        }
+        if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
+            return match process_exit_code(self.process.handle()) {
+                Ok(Some(code)) => {
+                    self.reaped = true;
+                    Ok(Exit::Exited(code.cast_signed()))
+                }
+                Ok(None) | Err(_) => Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
+            };
+        }
+        self.wait_and_read_after_kill(LinkOp::KillGroup)
+    }
+
+    /// Forcibly terminates the child process (and closes its Job Object) and returns its exit.
+    pub fn kill_now(mut self) -> Result<Exit, LinkError> {
+        match process_exit_code(self.process.handle()) {
+            Ok(Some(code)) => {
+                self.reaped = true;
+                return Ok(Exit::Exited(code.cast_signed()));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
+        }
+        if let Err(err) = terminate_process(self.process.handle(), KILL_EXIT_CODE) {
+            if err.code() == ERROR_ACCESS_DENIED {
+                match process_exit_code(self.process.handle()) {
+                    Ok(Some(code)) => {
+                        self.reaped = true;
+                        return Ok(Exit::Exited(code.cast_signed()));
+                    }
+                    Ok(None) | Err(_) => {
+                        return Err(self.error(LinkOp::KillGroup, err.code().cast_signed()));
+                    }
+                }
+            }
+            return Err(self.error(LinkOp::KillGroup, err.code().cast_signed()));
+        }
+        self.wait_and_read_after_kill(LinkOp::KillGroup)
+    }
+
+    /// Asks the child (and its job when `own_group` is set) to terminate.
+    pub fn terminate(&self) -> Result<(), LinkError> {
+        match process_exit_code(self.process.handle()) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(err) => return Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+        }
+        let res = if self.own_group {
+            self.job.terminate(KILL_EXIT_CODE)
+        } else {
+            terminate_process(self.process.handle(), KILL_EXIT_CODE)
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == ERROR_ACCESS_DENIED => {
+                match process_exit_code(self.process.handle()) {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) | Err(_) => Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+                }
+            }
+            Err(err) => Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+        }
+    }
+
+    fn wait_and_read_after_kill(mut self, op: LinkOp) -> Result<Exit, LinkError> {
+        match wait_for_single_object(self.process.handle(), KILL_WAIT_MS) {
+            Ok(Wait::Signaled | Wait::Abandoned) => {
+                let exit = self.read_exit_code()?;
+                self.reaped = true;
+                Ok(exit)
+            }
+            Ok(Wait::TimedOut) => Err(self.error(op, 0)),
+            Err(err) => Err(self.error(op, err.code().cast_signed())),
+        }
+    }
+
+    fn read_exit_code(&self) -> Result<Exit, LinkError> {
+        match process_exit_code(self.process.handle()) {
+            Ok(Some(code)) => Ok(Exit::Exited(code.cast_signed())),
+            Ok(None) => Err(self.error(LinkOp::Reap, 0)),
+            Err(err) => Err(self.error(LinkOp::Reap, err.code().cast_signed())),
+        }
+    }
+
+    fn error(&self, op: LinkOp, os: i32) -> LinkError {
+        LinkError { program: PathBuf::from(self.program.as_os_str()), op, os }
+    }
+}
+
+impl Drop for LinkedChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            // `JobObject` enforces `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on handle close,
+            // and calling `terminate` explicitly kills every process in the job immediately.
+            if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
+                let _ = err;
+            }
+        }
+    }
+}
+
+fn refuse_command(command: &Command, op: LinkOp, os: i32) -> LinkError {
+    LinkError { program: PathBuf::from(command.program.as_os_str()), op, os }
+}
+
+/// Encodes `os` as a NUL-terminated UTF-16 sequence into `out`, refusing embedded NULs.
+fn encode_wide_nul_into(os: &OsStr, out: &mut WideBuf<'_>) -> Result<(), WinError> {
+    out.clear();
+    out.reserve(os.len() + 1);
+    for unit in os.encode_wide() {
+        if unit == 0 {
+            return Err(WinError(ERROR_INVALID_PARAMETER));
+        }
+        out.push(unit);
+    }
+    out.push(0);
+    Ok(())
+}
+
+/// Returns `true` iff `path` names an existing non-directory file on Windows.
+fn is_existing_file(path: &Path, scratch: &mut WideBuf<'_>) -> bool {
+    match encode_wide_nul_into(path.as_os_str(), scratch) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = err;
+            return false;
+        }
+    }
+    let Some(cstr) = WideCStr::new(scratch.as_slice()) else {
+        return false;
+    };
+    match get_file_attributes(cstr) {
+        Ok(attrs) => (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0,
+        Err(err) => {
+            let _ = err;
+            false
+        }
+    }
+}
+
+/// Resolves `program` against `dir` and `env`'s `PATH` (case-insensitive) into `out`.
+/// Returns `Ok(true)` when `out` holds a NUL-terminated resolved path, or `Ok(false)` for a bare
+/// name not found in `env`'s `PATH` so `CreateProcessW` uses Windows' standard System32 search.
+fn resolve_program_into<'a>(
+    program: &Path,
+    env: &[(OsString, OsString)],
+    dir: &Path,
+    frame: &'a Frame,
+    out: &mut WideBuf<'a>,
+) -> Result<bool, WinError> {
+    let mut has_sep = false;
+    for unit in program.as_os_str().encode_wide() {
+        if unit == 0 {
+            return Err(WinError(ERROR_INVALID_PARAMETER));
+        }
+        if unit == u16::from(b'\\') || unit == u16::from(b'/') || unit == u16::from(b':') {
+            has_sep = true;
+        }
+    }
+    if has_sep {
+        if program.is_absolute() || dir.as_os_str().is_empty() {
+            encode_wide_nul_into(program.as_os_str(), out)?;
+        } else {
+            let joined = dir.join(program);
+            encode_wide_nul_into(joined.as_os_str(), out)?;
+        }
+        return Ok(true);
+    }
+
+    let path_val = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
+        .map(|(_, v)| v.as_os_str());
+    let Some(path_val) = path_val else {
+        return Ok(false);
+    };
+
+    let mut path_units: WideBuf<'a> = OwnVec::new_in(frame);
+    for unit in path_val.encode_wide() {
+        path_units.push(unit);
+    }
+    let mut probe_scratch: WideBuf<'a> = OwnVec::new_in(frame);
+    let has_ext = program.extension().is_some();
+    for part in path_units.as_slice().split(|&u| u == u16::from(b';')) {
+        if part.is_empty() {
+            continue;
+        }
+        let entry_os = OsString::from_wide(part);
+        let entry_path = Path::new(&entry_os);
+        let base = if entry_path.is_absolute() || dir.as_os_str().is_empty() {
+            entry_path.join(program)
+        } else {
+            dir.join(entry_path).join(program)
+        };
+        if is_existing_file(&base, &mut probe_scratch) {
+            encode_wide_nul_into(base.as_os_str(), out)?;
+            return Ok(true);
+        }
+        if !has_ext {
+            let mut with_exe = base.into_os_string();
+            with_exe.push(".exe");
+            let candidate = PathBuf::from(with_exe);
+            if is_existing_file(&candidate, &mut probe_scratch) {
+                encode_wide_nul_into(candidate.as_os_str(), out)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Prepared standard stream handles for `CreateProcessW`: child ends are inheritable, parent ends
+/// are non-inheritable (`SetHandleInformation(HANDLE_FLAG_INHERIT, 0)`).
+struct PreparedStreams {
+    child_in: OwnedHandle,
+    child_out: OwnedHandle,
+    child_err: OwnedHandle,
+    parent_stdout: Option<DeadlinePipe>,
+    parent_stderr: Option<DeadlinePipe>,
+    inherits_console: bool,
+}
+
+fn inherit_or_null(stream: StdStream, writable: bool) -> Result<OwnedHandle, WinError> {
+    match console::std_handle(stream)? {
+        Some(raw) => duplicate_inheritable(raw),
+        None => open_null_device(writable, true),
+    }
+}
+
+fn prepare_streams(command: &Command, streams: Streams) -> Result<PreparedStreams, LinkError> {
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
+    let mut inherits_console = false;
+
+    let child_in = match streams.stdin {
+        Input::Null => open_null_device(false, true).map_err(map_win)?,
+        Input::Inherit => {
+            inherits_console = true;
+            inherit_or_null(StdStream::Input, false).map_err(map_win)?
+        }
+        Input::Fd(_) => return Err(refuse_command(command, LinkOp::Target, 0)),
+    };
+
+    let (child_out, parent_stdout) = match streams.stdout {
+        Output::Null => (open_null_device(true, true).map_err(map_win)?, None),
+        Output::Inherit => {
+            inherits_console = true;
+            (inherit_or_null(StdStream::Output, true).map_err(map_win)?, None)
+        }
+        Output::Pipe => {
+            let (read_end, write_end) = create_pipe_pair(PIPE_BUF, false, true).map_err(map_win)?;
+            (write_end, Some(DeadlinePipe::new(read_end, "a run child's standard output")))
+        }
+        Output::Fd(_) => return Err(refuse_command(command, LinkOp::Target, 0)),
+    };
+
+    let (child_err, parent_stderr) = match streams.stderr {
+        Output::Null => (open_null_device(true, true).map_err(map_win)?, None),
+        Output::Inherit => {
+            inherits_console = true;
+            (inherit_or_null(StdStream::Error, true).map_err(map_win)?, None)
+        }
+        Output::Pipe => {
+            let (read_end, write_end) = create_pipe_pair(PIPE_BUF, false, true).map_err(map_win)?;
+            (write_end, Some(DeadlinePipe::new(read_end, "a run child's standard error")))
+        }
+        Output::Fd(_) => return Err(refuse_command(command, LinkOp::Target, 0)),
+    };
+
+    Ok(PreparedStreams {
+        child_in,
+        child_out,
+        child_err,
+        parent_stdout,
+        parent_stderr,
+        inherits_console,
+    })
+}
+
+fn validate_command(command: &Command) -> Result<(), LinkError> {
+    if !matches!(command.sandbox, Sandbox::Off) {
+        return Err(refuse_command(command, LinkOp::SandboxNotJoined, 0));
+    }
+    if command.memory.is_some() {
+        return Err(refuse_command(command, LinkOp::MemoryNotHeld, 0));
+    }
+    if !command.stdin.is_empty() {
+        return Err(refuse_command(command, LinkOp::InputNotWritten, 0));
+    }
+    Ok(())
+}
+
+/// Starts `command` as a linked Windows child bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// Job Object with explicit standard streams and zero leaked parent handles.
+pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkError> {
+    validate_command(command)?;
+    // On Windows the Job Object with `KILL_ON_JOB_CLOSE` enforces kernel-level parent-death
+    // cleanup for all `ParentDeath` modes.
+    let _ = link.parent_death;
+
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
+    let map_io = |err: io::Error| {
+        refuse_command(
+            command,
+            LinkOp::Spawn,
+            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER.cast_signed()),
+        )
+    };
+
+    let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
+        .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
+    let mut app_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    let has_app =
+        resolve_program_into(&command.program, &command.env, &command.dir, &frame, &mut app_wide)
+            .map_err(map_win)?;
+    let argv0 = match link.arg0 {
+        Some(arg0) => Path::new(arg0),
+        None => command.program.as_path(),
+    };
+    let mut cmd_line = crate::create_process::command_line(argv0, &command.args).map_err(map_io)?;
+    let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
+    let mut dir_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    let has_dir = !command.dir.as_os_str().is_empty();
+    if has_dir {
+        encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide).map_err(map_win)?;
+    }
+
+    let streams = prepare_streams(command, link.streams)?;
+
+    let job = JobObject::create_with_limits(JobLimits {
+        kill_on_close: true,
+        die_on_unhandled_exception: true,
+        active_process_limit: None,
+        job_memory_limit: None,
+        process_memory_limit: None,
+        job_time_limit_100ns: None,
+        restrict_ui: false,
+    })
+    .map_err(map_win)?;
+
+    let mut flags = CREATE_SUSPENDED;
+    if link.own_group {
+        flags |= CREATE_NEW_PROCESS_GROUP;
+    }
+    if !streams.inherits_console {
+        flags |= CREATE_NO_WINDOW;
+    }
+
+    let std_handles: [Handle; 3] = [
+        streams.child_in.handle(),
+        streams.child_out.handle(),
+        streams.child_err.handle(),
+    ];
+    let application = if has_app {
+        Some(
+            WideCStr::new(app_wide.as_slice())
+                .ok_or_else(|| map_win(WinError(ERROR_INVALID_PARAMETER)))?,
+        )
+    } else {
+        None
+    };
+    let current_dir = if has_dir {
+        Some(
+            WideCStr::new(dir_wide.as_slice())
+                .ok_or_else(|| map_win(WinError(ERROR_INVALID_PARAMETER)))?,
+        )
+    } else {
+        None
+    };
+
+    let spawned = spawn_with_stdio(SpawnStdio {
+        application,
+        command_line: cmd_line.as_mut_slice(),
+        environment: Some(env_block.as_slice()),
+        current_dir,
+        flags,
+        std_handles: Some(std_handles),
+        inherit_handles: &std_handles,
+    })
+    .map_err(map_win)?;
+
+    // Drop the parent's copies of child stdio handles immediately so the child holds the sole
+    // write ends of stdout/stderr pipes.
+    drop(streams.child_in);
+    drop(streams.child_out);
+    drop(streams.child_err);
+
+    if let Err(err) = job.assign_process(spawned.process.handle()) {
+        if let Err(term_err) = terminate_process(spawned.process.handle(), KILL_EXIT_CODE) {
+            let _ = term_err;
+        }
+        return Err(map_win(err));
+    }
+    if let Err(err) = resume_thread(spawned.thread.handle()) {
+        if let Err(term_err) = job.terminate(KILL_EXIT_CODE) {
+            let _ = term_err;
+        }
+        return Err(map_win(err));
+    }
+    drop(spawned.thread);
+
+    let child = LinkedChild {
+        pid: spawned.pid,
+        program: PathBuf::from(command.program.as_os_str()),
+        own_group: link.own_group,
+        process: spawned.process,
+        job,
+        reaped: false,
+    };
+    Ok(Started {
+        child,
+        stdout: streams.parent_stdout,
+        stderr: streams.parent_stderr,
+    })
+}
+
+/// Starts `command` detached (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`)
+/// with `NUL` stdio and no Job Object so the child outlives the parent.
+pub fn start_detached(command: &Command) -> Result<u32, LinkError> {
+    validate_command(command)?;
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
+    let map_io = |err: io::Error| {
+        refuse_command(
+            command,
+            LinkOp::Spawn,
+            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER.cast_signed()),
+        )
+    };
+
+    let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
+        .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
+    let mut app_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    let has_app =
+        resolve_program_into(&command.program, &command.env, &command.dir, &frame, &mut app_wide)
+            .map_err(map_win)?;
+    let mut cmd_line =
+        crate::create_process::command_line(&command.program, &command.args).map_err(map_io)?;
+    let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
+    let mut dir_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    let has_dir = !command.dir.as_os_str().is_empty();
+    if has_dir {
+        encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide).map_err(map_win)?;
+    }
+
+    let null_in = open_null_device(false, true).map_err(map_win)?;
+    let null_out = open_null_device(true, true).map_err(map_win)?;
+    let null_err = open_null_device(true, true).map_err(map_win)?;
+    let std_handles: [Handle; 3] = [null_in.handle(), null_out.handle(), null_err.handle()];
+
+    let application = if has_app {
+        Some(
+            WideCStr::new(app_wide.as_slice())
+                .ok_or_else(|| map_win(WinError(ERROR_INVALID_PARAMETER)))?,
+        )
+    } else {
+        None
+    };
+    let current_dir = if has_dir {
+        Some(
+            WideCStr::new(dir_wide.as_slice())
+                .ok_or_else(|| map_win(WinError(ERROR_INVALID_PARAMETER)))?,
+        )
+    } else {
+        None
+    };
+
+    let spawned = spawn_with_stdio(SpawnStdio {
+        application,
+        command_line: cmd_line.as_mut_slice(),
+        environment: Some(env_block.as_slice()),
+        current_dir,
+        flags: DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+        std_handles: Some(std_handles),
+        inherit_handles: &std_handles,
+    })
+    .map_err(map_win)?;
+
+    let pid = spawned.pid;
+    drop(spawned);
+    Ok(pid)
+}
+
+fn wait_os(error: &wait::WaitError) -> i32 {
+    error.io_error().and_then(io::Error::raw_os_error).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wait::Monotonic;
+
+    fn cmd(args: &[&str]) -> Command {
+        Command {
+            program: PathBuf::from("cmd.exe"),
+            args: args.iter().map(OsString::from).collect(),
+            env: Default::default(),
+            dir: PathBuf::from("."),
+            stdin: Default::default(),
+            sandbox: Sandbox::Off,
+            memory: None,
+        }
+    }
+
+    fn drain_pipe(
+        pipe: &DeadlinePipe,
+        bound: Deadline,
+        clock: &Monotonic,
+    ) -> OwnVec<u8, blaze_own::Alloc<'static>> {
+        let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
+        let mut buf = [0u8; 256];
+        loop {
+            match pipe.read_some(&mut buf, bound, clock).expect("pipe read") {
+                Read::Bytes(n) => out.extend_from_slice(&buf[..n]),
+                Read::Closed => break,
+                Read::Deadline => panic!("pipe read hit deadline before closing"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn windows_linked_spawn_reads_stdout_stderr_and_exit_codes() {
+        let clock = Monotonic::new();
+        let bound = Deadline::after(clock.now(), Duration::from_secs(20));
+
+        // 1. stdout capture + exit 0
+        let link = RunLink {
+            own_group: true,
+            streams: Streams::PIPED,
+            arg0: None,
+            parent_death: ParentDeath::Kernel,
+        };
+        let started = start_run(&cmd(&["/C", "echo", "hello"]), &link).expect("cmd.exe starts");
+        let stdout = started.stdout.expect("stdout pipe");
+        let bytes = drain_pipe(&stdout, bound, &clock);
+        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+            panic!("cmd.exe still running");
+        };
+        assert_eq!(exit, Exit::Exited(0));
+        let text = core::str::from_utf8(bytes.as_slice()).expect("utf8 stdout");
+        assert!(text.trim() == "hello", "expected 'hello', got {text:?}");
+
+        // 2. stderr capture + exit 0
+        let started =
+            start_run(&cmd(&["/C", "echo errline 1>&2"]), &link).expect("cmd.exe stderr starts");
+        let stderr = started.stderr.expect("stderr pipe");
+        let err_bytes = drain_pipe(&stderr, bound, &clock);
+        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+            panic!("cmd.exe still running");
+        };
+        assert_eq!(exit, Exit::Exited(0));
+        let err_text = core::str::from_utf8(err_bytes.as_slice()).expect("utf8 stderr");
+        assert!(err_text.trim() == "errline", "expected 'errline', got {err_text:?}");
+
+        // 3. non-zero exit code 7
+        let started = start_run(&cmd(&["/C", "exit", "/B", "7"]), &link).expect("cmd.exe exit 7");
+        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+            panic!("cmd.exe still running");
+        };
+        assert_eq!(exit, Exit::Exited(7));
+    }
+
+    #[test]
+    fn windows_kill_on_job_close_terminates_dropped_child() {
+        let clock = Monotonic::new();
+        let link = RunLink {
+            own_group: true,
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            arg0: None,
+            parent_death: ParentDeath::Kernel,
+        };
+        // Pure `cmd.exe` built-in loop (zero external exe / `PATH` / Winsock dependencies); stays
+        // alive until `drop(child)` tears down the `KILL_ON_JOB_CLOSE` Job Object.
+        let started = start_run(&cmd(&["/C", "for", "/L", "%i", "in", "(1,0,2)", "do", "@rem"]), &link)
+            .expect("sleeper starts");
+        let pid = started.child.pid();
+        let soon = Deadline::after(clock.now(), Duration::from_millis(50));
+        let child = match started.child.wait_until_on(soon, &clock).expect("wait") {
+            Waited::Running(child) => child,
+            Waited::Ended(exit) => {
+                panic!("expected long-running child to still be alive after 50ms, ended with {exit:?}");
+            }
+        };
+        assert_eq!(
+            blaze_sys::windows::threading::is_process_alive(pid),
+            Ok(true),
+            "child pid {pid} should be alive before drop"
+        );
+
+        // Dropping `LinkedChild` closes the `KILL_ON_JOB_CLOSE` Job Object and terminates it.
+        drop(child);
+
+        let limit = Deadline::after(clock.now(), Duration::from_secs(5));
+        let mut dead = false;
+        while !limit.passed(clock.now()) {
+            if blaze_sys::windows::threading::is_process_alive(pid) == Ok(false) {
+                dead = true;
+                break;
+            }
+            if let Err(err) = wait::sleep_until(
+                "poll dropped child exit",
+                Deadline::after(clock.now(), Duration::from_millis(20)),
+                &clock,
+            ) {
+                let _ = err;
+            }
+        }
+        assert!(dead, "child pid {pid} was not terminated by KILL_ON_JOB_CLOSE after drop");
+    }
+
+    #[test]
+    fn windows_start_detached_returns_valid_pid() {
+        let pid = start_detached(&cmd(&["/C", "exit", "/B", "0"])).expect("detached cmd starts");
+        assert!(pid > 0, "expected positive Windows PID, got {pid}");
+    }
+}

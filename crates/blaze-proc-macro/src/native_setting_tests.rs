@@ -95,7 +95,9 @@ fn the_native_setting_names_the_pins_shelf_the_sdks_version_and_the_commands_wor
     assert!(owned.work.as_str().ends_with(&format!("{NATIVE_WORK_DIR}/test")), "{}", owned.work.as_str());
     assert!(fs::metadata(owned.work.as_str()).map(|m| m.is_dir()).unwrap_or(false), "the work folder is made");
     let jobs = jobserver(&owned);
-    let setting: NativeSetting<'_> = owned.setting(&jobs);
+    let sim_io = bstd::io::Io::sim(1);
+    let sim_root = sim_io.need_fs().expect("sim fs").root();
+    let setting: NativeSetting<'_> = owned.setting(&jobs, &sim_root);
     assert_eq!(setting.deadline, NATIVE_RUN_DEADLINE);
     assert!(setting.jobs.fifo().starts_with(owned.work.as_str()), "the fifo is the command's own: {}", setting.jobs.fifo());
     jobs.end().unwrap_or_else(|e| panic!("{e}"));
@@ -182,7 +184,9 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
 
     let store = folder("reaches-store");
-    let runtime = ScriptRuntime::new(&store).unwrap_or_else(|e| panic!("{e}"));
+    let sim_io = bstd::io::Io::sim(2);
+    let sim_root = sim_io.need_fs().expect("sim fs").root();
+    let runtime = ScriptRuntime::new(&store, blaze_own::Share::share(&sim_root)).unwrap_or_else(|e| panic!("{e}"));
     let setting_with = |native| setting(&store, native);
     let run = |setting: &Setting<'_>| {
         let tree = Tree::Mem { files: Default::default(), submodules: [].into(), git: None };
@@ -190,7 +194,7 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     };
 
     let jobs = jobserver(&owned);
-    let with = match run(&setting_with(Some(owned.setting(&jobs)))) {
+    let with = match run(&setting_with(Some(owned.setting(&jobs, &sim_root)))) {
         Err(UnitScriptError::Native(NativeUnitError::NoModule { package, .. })) => package,
         Err(other) => panic!("with a native setting, not the binary's lookup: {other}"),
         Ok(_) => panic!("a run with no host binary in the store"),
@@ -456,7 +460,9 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let jobs = jobserver(&full_owned);
-        let lent = full_owned.setting(&jobs);
+        let sim_io = bstd::io::Io::sim(3);
+        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let lent = full_owned.setting(&jobs, &sim_root);
         assert_eq!(lent.sysroot, Sysroot::LinuxHost);
         assert_eq!(lent.sdk_version, full_owned.sdk_version.as_str());
         assert_eq!(lent.sdk_extra, expected_extra.to_str());
@@ -599,7 +605,7 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         assert_eq!(fhs_owned_v1.sdk_gcc_lib.as_deref(), canon_gcc_arm_14.to_str(), "must pick highest host GCC version dir");
         assert_eq!(fhs_owned_v1.sdk_dynamic_linker.as_deref(), canon_ldso.to_str());
         let fhs_jobs = jobserver(&fhs_owned_v1);
-        let fhs_lent = fhs_owned_v1.setting(&fhs_jobs);
+        let fhs_lent = fhs_owned_v1.setting(&fhs_jobs, &sim_root);
         assert_eq!(fhs_lent.sdk_gcc_lib, canon_gcc_arm_14.to_str());
         let extra_reads: std::vec::Vec<&str> = fhs_lent.sdk_extra_reads.iter().collect();
         assert!(extra_reads.contains(&canon_ext_dir.to_str().expect("utf8")), "external header dir symlink target must be granted: {extra_reads:?}");
@@ -817,10 +823,10 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
 
     let owned = command_native_setting_for_pinned(home_s, &verified, "cross-darwin", linux_host, alloc)
         .expect("command_native_setting_for_pinned must accept VerifiedPinnedSysroot");
-    assert_eq!(owned.sysroot, Sysroot::Pinned { sha256: digest });
-    assert_eq!(owned.sdk.as_str(), real_path.as_str());
+    bstd::test::assert_eq!(owned.sysroot, Sysroot::Pinned { sha256: digest });
+    bstd::test::assert_eq!(owned.sdk.as_str(), real_path.as_str());
     let digest_hex = blaze_hex::encode_in(&digest, alloc);
-    assert_eq!(owned.sdk_version.as_str(), digest_hex.as_str());
+    bstd::test::assert_eq!(owned.sdk_version.as_str(), digest_hex.as_str());
 
     // 2. Pin table specifying a 64-hex pinned sysroot directly is accepted by `native_setting_with_link_in` (never refused with `PinnedSysroot`).
     let custom_table = format!(
@@ -839,8 +845,8 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
         alloc,
     )
     .expect("Sysroot::Pinned in clang table must be accepted");
-    assert_eq!(from_table.sysroot, Sysroot::Pinned { sha256: digest });
-    assert_eq!(from_table.sdk_version.as_str(), digest_hex.as_str());
+    bstd::test::assert_eq!(from_table.sysroot, Sysroot::Pinned { sha256: digest });
+    bstd::test::assert_eq!(from_table.sdk_version.as_str(), digest_hex.as_str());
 
     // 3. Missing pinned sysroot fails loudly naming `BLAZE_SYSROOT_<TRIPLE>` and `~/.blaze/sysroots/<triple>`.
     let Err(missing_err) = resolve_verified_pinned_sysroot(
@@ -858,10 +864,11 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     // 4. `push_pinned_sysroot_flags` emits `--target=<triple>`, `--sysroot <root>`, and `-mmacosx-version-min=13.0` for Darwin.
     let mut darwin_flags: AVec<'_, AString<'_>> = blaze_own::Vec::new_in(alloc);
     push_pinned_sysroot_flags("aarch64-apple-darwin", real_path.as_str(), &["-O2"], &mut darwin_flags, alloc);
-    let darwin_strs: std::vec::Vec<&str> = darwin_flags.iter().map(|s| s.as_str()).collect();
-    assert_eq!(
+    bstd::test::assert_eq!(darwin_flags.len(), 4);
+    let darwin_strs: [&str; 4] = core::array::from_fn(|i| darwin_flags[i].as_str());
+    bstd::test::assert_eq!(
         darwin_strs,
-        std::vec![
+        [
             "--target=aarch64-apple-darwin",
             "--sysroot",
             real_path.as_str(),
@@ -872,10 +879,11 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     // 5. Linux cross target emits `--target` and `--sysroot <root>` WITHOUT `-mmacosx-version-min`.
     let mut linux_flags: AVec<'_, AString<'_>> = blaze_own::Vec::new_in(alloc);
     push_pinned_sysroot_flags("aarch64-unknown-linux-gnu", "/opt/sysroots/linux-arm64", &["-O2"], &mut linux_flags, alloc);
-    let linux_strs: std::vec::Vec<&str> = linux_flags.iter().map(|s| s.as_str()).collect();
-    assert_eq!(
+    bstd::test::assert_eq!(linux_flags.len(), 3);
+    let linux_strs: [&str; 3] = core::array::from_fn(|i| linux_flags[i].as_str());
+    bstd::test::assert_eq!(
         linux_strs,
-        std::vec!["--target=aarch64-unknown-linux-gnu", "--sysroot", "/opt/sysroots/linux-arm64"]
+        ["--target=aarch64-unknown-linux-gnu", "--sysroot", "/opt/sysroots/linux-arm64"]
     );
 
     let _ = fs::remove_dir_all(&home);

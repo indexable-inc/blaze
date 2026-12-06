@@ -27,6 +27,42 @@ export const HEAD_RS = [0.11, 0.05, 0.028];
 export const ARM_RS = [0.062, 0.057, 0.07];
 
 /**
+ * The stove as drawn (world.ts, the camp stove and the kettle on it), round its middle, as solids stacked from the
+ * ground: [radius, top above the floor, how far out along +x its middle is]. The stove: its legs' feet, the legs and
+ * the burner's bowl. The kettle sat on it: its body in slices up to its lid's top, each as wide as the lathe drawn
+ * is at its widest in it; its spout. (Each holds what is drawn there. Left out: the bail and the lid's knob, the
+ * grips a hand takes the kettle and its lid by.)
+ */
+const STOVE_DRAWN: readonly [r: number, h: number, x: number][] = [
+	[0.215, 0.04, 0],
+	[0.18, 0.33, 0],
+];
+const KETTLE_DRAWN: readonly [r: number, h: number, x: number][] = [
+	[0.17, 0.365, 0],
+	[0.184, 0.44, 0],
+	[0.179, 0.474, 0],
+	[0.174, 0.497, 0],
+	[0.156, 0.519, 0],
+	[0.139, 0.546, 0],
+	[0.113, 0.569, 0],
+	[0.11, 0.576, 0],
+	[0.082, 0.587, 0],
+	[0.047, 0.589, 0],
+	[0.065, 0.61, 0.185],
+];
+
+/**
+ * The solids as they are drawn, for what checks the bodies as drawn (scripts/hero-collide-check.ts): as `bodySolids`,
+ * but the stove as drawn (`STOVE_DRAWN`, where the walkers keep off a ring round it and its kettle: an arm reaching over
+ * the kettle's lid is over it, not 10 cm into that ring), and the kettle on it as drawn while it is there
+ * (`KETTLE_DRAWN`; carried off, behave.ts `Robot.kettle`, it is in the robot's hand, not on the stove).
+ */
+export function drawnSolids(kettleOnStove: boolean, solids: readonly Solid[] = SOLIDS): Solid[] {
+	const stove = kettleOnStove ? [...STOVE_DRAWN, ...KETTLE_DRAWN] : STOVE_DRAWN;
+	return bodySolids(solids).flatMap((s) => (s.name === 'stove' ? stove.map(([r, h, x]): Solid => ({ name: 'stove', x: s.x + x, z: s.z, hx: r, hz: r, yaw: 0, r, h: FLOOR + h })) : [s]));
+}
+
+/**
  * The solids as bodies meet them. The desk's footprint is one box as tall as the terminal; here it is the crate and
  * the terminal standing on it, so hands may lie on the keys and a tail may cross the crate's corner.
  */
@@ -120,8 +156,14 @@ export function robotParts(bones: M4[], pts: RobotPoints): Part[] {
 /** A ball something must stay out of, and a post (a round thing standing on the ground to `top`: the robot's barrel). */
 export type Ball = { p: V3; r: number };
 export type Post = { x: number; z: number; r: number; top: number };
-/** What a part must stay out of: solids with their heights, balls, posts, and the ground (a height the part's middle stays above; null for none). */
-export type Around = { solids: readonly Solid[]; balls: readonly Ball[]; posts: readonly Post[] };
+/**
+ * A body a part must stay out of, as its mesh is (hull.ts `Hull.body`): the least room a ball of radius `r` at
+ * (x, y, z) has from it (negative: that deep in), with the way out (a unit vector) written to `out`.
+ */
+export type Room = { room(x: number, y: number, z: number, r: number, out: Float64Array): number };
+/** What a part must stay out of: solids with their heights, balls, posts, bodies, and the ground (a height the part's middle stays above; null for none). */
+export type Around = { solids: readonly Solid[]; balls: readonly Ball[]; posts: readonly Post[]; bodies?: readonly Room[] };
+const WAY = new Float64Array(4);
 
 /**
  * How far a ball of radius `R` at `p` must move to be out of everything round it: null if it is out already. Out of a
@@ -189,6 +231,14 @@ export function pushOut(p: V3, R: number, a: Around, floor: number | null): V3 |
 		dz += z * f;
 		hit = true;
 	}
+	for (const b of a.bodies ?? []) {
+		const d = b.room(p[0] + dx, p[1] + dy, p[2] + dz, R, WAY);
+		if (d >= 0) continue;
+		dx -= WAY[0] * d;
+		dy -= WAY[1] * d;
+		dz -= WAY[2] * d;
+		hit = true;
+	}
 	return hit ? [dx, dy, dz] : null;
 }
 
@@ -206,6 +256,21 @@ export class Give {
 	pts: V3[] | null = null;
 	/** Set to hear how each step was solved (scripts/hero-nav-check.ts `--trace`). */
 	log: ((line: string) => void) | null = null;
+	/** The last step's rig, the angles its pose asked for, and whether it gave way (else it was drawn as posed). */
+	private lastAt: ((a: number[]) => V3[]) | null = null;
+	private lastPosed: number[] = [];
+	private gave = false;
+	/**
+	 * Where the pose alone would have put its points in the last step (null: not asked yet). Against `drawnPts`, what
+	 * the giving way did to the pose, which scripts/hero-collide-check.ts holds to no pop and no shake of its own.
+	 */
+	posedPts(): V3[] | null {
+		return this.lastAt ? this.lastAt(this.lastPosed.slice()) : null;
+	}
+	/** Where its points were drawn in the last step: where it put them, or as posed. */
+	drawnPts(): V3[] | null {
+		return this.gave ? this.pts : this.posedPts();
+	}
 	/** `stiff`: how unwilling each angle is to change (the damping on it). `reach`: the furthest any point may go in a step, metres. */
 	constructor(
 		private readonly stiff: readonly number[],
@@ -243,6 +308,9 @@ export class Give {
 	 * Returns the angles, or null for the pose's own.
 	 */
 	fit(posed: readonly number[], lo: readonly number[], hi: readonly number[], at: (a: number[]) => V3[], out: (p: V3, j: number, slack: number) => V3 | null, crowd: boolean, shift = 0, alts: readonly (readonly number[])[] = []): number[] | null {
+		this.lastAt = at;
+		this.lastPosed = posed.slice();
+		this.gave = false;
 		if (!crowd && !this.ang) return null;
 		const n = posed.length;
 		const low = lo.map((v, i) => Math.min(v, posed[i]));
@@ -459,6 +527,7 @@ export class Give {
 		}
 		this.ang = th;
 		this.pts = pts;
+		this.gave = true;
 		return th;
 	}
 }
@@ -470,31 +539,35 @@ export class Give {
  * The barrel and its neck are a lathe (with the sash and the ring of rivets), the dial stands out of its chest, the
  * head is its dome with the glass band, the ears are short pegs on the head's sides, the aerial a wire with a ball.
  */
-const BARREL_PROFILE: readonly (readonly [number, number])[] = [[0.2, 0], [0.3, 0.06], [0.343, 0.2], [0.35, 0.22], [0.348, 0.3], [0.338, 0.32], [0.341, 0.404], [0.341, 0.436], [0.31, 0.5], [0.2, 0.6], [0.13, 0.62], [0.1, 0.66], [0.1, 0.7]];
-const EAR_PROFILE: readonly (readonly [number, number])[] = [[0.09, 0.3], [0.09, 0.4], [0.05, 0.43]];
+const BARREL_PROFILE = closed([[0.2, 0], [0.3, 0.06], [0.343, 0.2], [0.35, 0.22], [0.348, 0.3], [0.338, 0.32], [0.341, 0.404], [0.341, 0.436], [0.31, 0.5], [0.2, 0.6], [0.13, 0.62], [0.1, 0.66], [0.1, 0.7]]);
+const EAR_PROFILE = closed([[0.09, 0.3], [0.09, 0.4], [0.05, 0.43]]);
 /** The head's dome about its middle (the head bone's [0, 0.22, 0]): half its length, height and width, the glass band taken in. */
 export const HEAD_AT: V3 = [0, 0.22, 0];
 export const HEAD_HALF: V3 = [0.34, 0.3, 0.366];
 
 /** The signed distance from the point (`rho` from the axis, `y` along it) to a lathe's profile closed on its axis: negative inside. */
-function latheDist(profile: readonly (readonly [number, number])[], rho: number, y: number): number {
-	const n = profile.length;
+function latheDist(poly: Float64Array, rho: number, y: number): number {
+	const m = poly.length / 2;
 	let best = Infinity;
 	let inside = false;
-	// (The polygon: the profile, then down the axis from its last height to its first.)
-	for (let i = 0; i < n + 2; i++) {
-		const a = i < n ? profile[i] : i === n ? [0, profile[n - 1][1]] : [0, profile[0][1]];
-		const k = (i + 1) % (n + 2);
-		const b = k < n ? profile[k] : k === n ? [0, profile[n - 1][1]] : [0, profile[0][1]];
-		const ex = b[0] - a[0];
-		const ey = b[1] - a[1];
-		const wx = rho - a[0];
-		const wy = y - a[1];
+	for (let i = 0; i < m; i++) {
+		const k = i + 1 < m ? i + 1 : 0;
+		const ax = poly[2 * i];
+		const ay = poly[2 * i + 1];
+		const ex = poly[2 * k] - ax;
+		const ey = poly[2 * k + 1] - ay;
+		const wx = rho - ax;
+		const wy = y - ay;
 		const t = Math.min(1, Math.max(0, (wx * ex + wy * ey) / (ex * ex + ey * ey || 1)));
 		best = Math.min(best, Math.hypot(wx - ex * t, wy - ey * t));
-		if (a[1] > y !== b[1] > y && rho < a[0] + ((y - a[1]) / (b[1] - a[1])) * ex) inside = !inside;
+		if (ay > y !== poly[2 * k + 1] > y && rho < ax + ((y - ay) / (poly[2 * k + 1] - ay)) * ex) inside = !inside;
 	}
 	return inside ? -best : best;
+}
+/** A lathe's profile closed into its polygon, flat (x, y pairs): the profile, then down the axis from its last height to its first. Made once: `latheDist` runs inside the robot's arm solve, thousands of times a second of story. */
+function closed(profile: readonly (readonly [number, number])[]): Float64Array {
+	const pts = [...profile, [0, profile[profile.length - 1][1]], [0, profile[0][1]]];
+	return Float64Array.from(pts.flat());
 }
 /** A point of the world in a bone's own frame (the bone turns and moves, and does not scale). */
 export function toLocal(m: M4, p: V3): V3 {
