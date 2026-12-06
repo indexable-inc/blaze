@@ -1097,6 +1097,8 @@ pub(crate) enum PublishError {
 pub(crate) enum ScopeRecordWhy {
     /// The store holds no record under the key the page lists.
     Missing,
+    /// An expansion or D189 sidecar child record listed by the `CrateScope` record is not in the store.
+    MissingChild { child: Key },
     /// The record is a shape, not a whole record with a payload.
     NotWhole,
     /// The record is not a drive record.
@@ -1112,6 +1114,7 @@ impl ScopeRecordWhy {
     pub(crate) fn says(&self) -> &'static str {
         match self {
             Self::Missing => "a names record its page lists is not in the store",
+            Self::MissingChild { .. } => "an expansion or sidecar record a names record lists is not in the store",
             Self::NotWhole => "a names record its page lists is a shape, not a whole record",
             Self::Wire(_) => "a names record its page lists is not a drive record",
             Self::Sections(_) => "a names record its page lists has no CrateScope payload of this form",
@@ -1124,6 +1127,7 @@ impl fmt::Display for ScopeRecordWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing | Self::NotWhole => f.write_str(self.says()),
+            Self::MissingChild { child } => write!(f, "{}: {child:?}", self.says()),
             Self::Wire(why) => write!(f, "{}: {why}", self.says()),
             Self::Sections(why) => write!(f, "{}: {why}", self.says()),
             Self::Directory(why) => write!(f, "{}: {why}", self.says()),
@@ -1175,6 +1179,37 @@ fn scope_owned_keys_into<A: core::alloc::Allocator>(record: Key, bytes: &[u8], o
     Ok(())
 }
 
+/// Verifies that the `CrateScope` record under `record` AND every expansion and D189 sidecar child
+/// record it lists are present in `lent`, appending all owned child keys onto `out` and returning
+/// the starting index of the newly pushed child slice (`&out[owned_from..]`).
+///
+/// Enforces strict bottom-up Merkle visibility: no answer page, `beside` index, or reach root may
+/// ever reference a `CrateScope` record unless both the record itself and 100% of its owned child
+/// records are already present in `lent`.
+pub(crate) fn verify_scope_record_owned<D: Driver, A: core::alloc::Allocator>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    record: Key,
+    out: &mut Vec<blaze_cas::Key, A>,
+) -> Result<usize, PublishError> {
+    let owned_from = out.len();
+    let read = lent
+        .with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| scope_owned_keys_into(record, bytes, out))
+        .map_err(PublishError::Cas)?;
+    match read {
+        Some(read) => read?,
+        None => return Err(PublishError::ScopeRecord { record, why: ScopeRecordWhy::Missing }),
+    }
+    for &child in &out[owned_from..] {
+        if lent.tag_of(&child).map_err(PublishError::Cas)?.is_none() {
+            return Err(PublishError::ScopeRecord {
+                record,
+                why: ScopeRecordWhy::MissingChild { child: Key(child.0) },
+            });
+        }
+    }
+    Ok(owned_from)
+}
+
 impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
     /// Builds and stores the CAS reach index beside `owner`, reusing `cas_buf` to avoid repeated
     /// per-page allocations and returning the created beside-index key so callers never recompute
@@ -1212,15 +1247,7 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
         cas_buf.reserve(records.len());
         cas_buf.extend(records.iter().map(|key| blaze_cas::Key(key.0)));
         for &(_, record) in scopes {
-            let owned_from = cas_buf.len();
-            let read = self
-                .lent
-                .with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| scope_owned_keys_into(record, bytes, cas_buf))
-                .map_err(PublishError::Cas)?;
-            match read {
-                Some(read) => read?,
-                None => return Err(PublishError::ScopeRecord { record, why: ScopeRecordWhy::Missing }),
-            }
+            let owned_from = verify_scope_record_owned(self.lent, record, cas_buf)?;
             // `put_all` files an index beside a names record only for a nonempty extras set
             // (expansions or D189 sidecars).
             if cas_buf.len() > owned_from {

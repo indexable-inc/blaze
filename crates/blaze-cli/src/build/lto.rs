@@ -2306,7 +2306,7 @@ mod tests {
             &mut rooted,
             alloc,
             heap,
-        ));
+        ).map(|_| ()));
 
         // Corrupt BPG2 sidecar in CAS must fail loudly rather than being silently ignored.
         let corrupt_bpg2 = b"BPG2_CORRUPT_SIDECAR_BYTES_INVALID_DIGEST_0000000000000000";
@@ -2326,7 +2326,7 @@ mod tests {
             &mut rooted,
             alloc,
             heap,
-        ));
+        ).map(|_| ()));
     }
 
     #[test]

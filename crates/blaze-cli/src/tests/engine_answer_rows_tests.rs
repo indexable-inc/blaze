@@ -706,6 +706,42 @@ fn a_page_index_refuses_a_names_record_the_store_lacks() {
     }
 }
 
+/// Bottom-up Merkle guard: a page whose `CrateScope` record exists in the store while one of its
+/// expansion child records is missing is refused by name (`ScopeRecordWhy::MissingChild`), and
+/// neither `beside_key(names_record)` nor `beside_key(page)` is written to the store.
+#[test]
+fn a_page_index_refuses_a_names_record_whose_child_expansion_is_missing() {
+    let io = Io::simulated(SimWorld::new(15, Limits::USUAL));
+    let krate = Name::new(Kind::CrateScope, ContentId([7; 32]));
+    let page = Key(digest(1, 0));
+    let names_record = Key(digest(2, 0));
+    let present_exp = Key(digest(3, 0));
+    let missing_exp = Key(digest(4, 0));
+    let refused = with_store(&io, |cx, store, opts, lent| {
+        let scope = scope_record(krate, &[present_exp, missing_exp], opts.heap.alloc());
+        for (key, bytes) in [(page, b"page".as_slice()), (names_record, scope.as_slice()), (present_exp, b"exp1")] {
+            store.put(cx, key, bytes).expect("store present records");
+        }
+        let err = publish_page(cx, store, opts, lent, page, (krate, names_record)).expect_err("missing expansion child must be refused");
+        assert!(
+            lent.get(&blaze_cas::plain::beside_key(blaze_cas::Key(names_record.0))).expect("probe names beside").is_none(),
+            "missing child must not publish beside_key(names_record)"
+        );
+        assert!(
+            lent.get(&blaze_cas::plain::beside_key(blaze_cas::Key(page.0))).expect("probe page beside").is_none(),
+            "missing child must not publish beside_key(page)"
+        );
+        err
+    });
+    match refused {
+        crate::engine_answer_rows::PublishError::ScopeRecord {
+            record,
+            why: crate::engine_answer_rows::ScopeRecordWhy::MissingChild { child },
+        } if record == names_record && child == missing_exp => {}
+        other => panic!("expected MissingChild naming {missing_exp:?}, got: {other}"),
+    }
+}
+
 fn payload_history(tape: &blaze_sim::Tape, omit_carried: bool) -> Result<(), blaze_sim::Broke> {
     let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("a frame for root names");
     let tree = TreeDigest([1; 32]);
