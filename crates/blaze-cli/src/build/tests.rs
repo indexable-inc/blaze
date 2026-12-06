@@ -1801,11 +1801,15 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
             lir_misses: 1,
             emit_hits: 998,
             emit_misses: 2,
+            hot_pgo_opt_bodies: 5,
+            mid_opt_bodies: 20,
+            cold_fast_bodies: 100,
+            pre_emit_lir_dedup_folded: 15,
         },
     );
     assert_eq!(
         lto_line.as_str(),
-        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000)"
+        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000 hot_opt=5 mid_opt=20 cold_fast=100 lir_dedup=15)"
     );
 
     let mut link_line = String::new_in(erased.handle());

@@ -589,7 +589,7 @@ impl fmt::Display for Phases {
                 let emit_total = lt.emit_hits.saturating_add(lt.emit_misses);
                 writeln!(
                     f,
-                    "lto phases   bfs={}ms pgo={}ms inline={}ms prep={}ms emit={}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total})",
+                    "lto phases   bfs={}ms pgo={}ms inline={}ms prep={}ms emit={}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} lir_dedup={})",
                     lt.bfs_ns / 1_000_000,
                     lt.pgo_ns / 1_000_000,
                     lt.inline_ns / 1_000_000,
@@ -597,6 +597,10 @@ impl fmt::Display for Phases {
                     lt.emit_ns / 1_000_000,
                     lt.lir_hits,
                     lt.emit_hits,
+                    lt.hot_pgo_opt_bodies,
+                    lt.mid_opt_bodies,
+                    lt.cold_fast_bodies,
+                    lt.pre_emit_lir_dedup_folded,
                 )?;
                 let lk = exp.link_times;
                 writeln!(
