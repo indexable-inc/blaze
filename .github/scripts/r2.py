@@ -88,6 +88,11 @@ class S3Config:
         env["AWS_SECRET_ACCESS_KEY"] = self.secret_access_key
         env["AWS_DEFAULT_REGION"] = "auto"
         env["AWS_EC2_METADATA_DISABLED"] = "true"
+        # AWS CLI v2.23+ (botocore >= 1.36, shipped on ubuntu-26.04-arm) sends default CRC32/CRC64NVME
+        # streaming trailer checksums (`x-amz-sdk-checksum-algorithm` / `STREAMING-UNSIGNED-PAYLOAD-TRAILER`)
+        # that Cloudflare R2 rejects on `s3api put-object` unless restricted to `when_required`.
+        env["AWS_REQUEST_CHECKSUM_CALCULATION"] = "when_required"
+        env["AWS_RESPONSE_CHECKSUM_VALIDATION"] = "when_required"
         return env
 
 

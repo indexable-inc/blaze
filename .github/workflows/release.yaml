@@ -297,6 +297,16 @@ jobs:
       - name: Archive and checksum
         run: |
           set -euo pipefail
+          run_bounded() {
+            local secs=$1; shift
+            if command -v timeout >/dev/null 2>&1; then
+              timeout -k 30 "$secs" "$@"
+            elif command -v gtimeout >/dev/null 2>&1; then
+              gtimeout -k 30 "$secs" "$@"
+            else
+              "$@"
+            fi
+          }
           mkdir -p "$NAME"
           cp LICENSE-APACHE LICENSE-MIT README.md "$NAME/"
           cp target/release/blaze "$NAME/blaze-${BLAZE_RELEASE}"
@@ -315,6 +325,36 @@ jobs:
             *) echo "::error::built blaze --version ($ver_line) does not match BLAZE_RELEASE (${BLAZE_RELEASE})" >&2; exit 1 ;;
           esac
           "$NAME/blaze" toolchain
+          # Smoke-test the packaged `blaze` + sibling `blaze-launcher` end-to-end on a minimal
+          # hello-world crate before archiving and publishing (catches broken launcher ABI or SIGILL).
+          smoke_dir="$RUNNER_TEMP/release-smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir/src"
+          cp harness/versus/hello/Cargo.toml harness/versus/hello/Cargo.lock "$smoke_dir/"
+          printf 'fn main() { println!("blaze-release-smoke-ok"); }\n' > "$smoke_dir/src/main.rs"
+          blaze_bin="$PWD/$NAME/blaze"
+          smoke_out="$(cd "$smoke_dir" && run_bounded 180 "$blaze_bin" run -q --offline)"
+          rm -rf "$smoke_dir"
+          printf '%s\n' "$smoke_out" | grep -qx "blaze-release-smoke-ok" || {
+            echo "::error::packaged release smoke failed; expected 'blaze-release-smoke-ok', got: $smoke_out" >&2
+            exit 1
+          }
+          # Guard site/install.sh's glibc_floor=34 contract on Linux binaries (unversioned or <= 2.34,
+          # zero strong __isoc23_* imports from newer runner headers).
+          if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
+            for elf_bin in "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"; do
+              bad_ver="$(readelf -V "$elf_bin" 2>/dev/null | grep -E 'Name: GLIBC_2\.(3[5-9]|[4-9][0-9])' || true)"
+              if [ -n "$bad_ver" ]; then
+                echo "::error::$elf_bin requires glibc > 2.34 (breaks site/install.sh glibc_floor=34): $bad_ver" >&2
+                exit 1
+              fi
+              bad_sym="$(readelf -D -sW "$elf_bin" 2>/dev/null | awk '$5 == "GLOBAL" && $7 == "UND" && $8 ~ /^__isoc23_/ { print $8 }' || true)"
+              if [ -n "$bad_sym" ]; then
+                echo "::error::$elf_bin has strong glibc 2.38+ __isoc23_* import(s) (breaks site/install.sh glibc_floor=34): $bad_sym" >&2
+                exit 1
+              fi
+            done
+          fi
           if ! command -v xz >/dev/null 2>&1; then
             if command -v brew >/dev/null 2>&1; then
               brew install xz
@@ -322,7 +362,7 @@ jobs:
               sudo apt-get update && sudo apt-get install -y xz-utils
             fi
           fi
-          tar cf - "$NAME" | xz -6 -T0 > "$NAME.tar.xz"
+          run_bounded 600 bash -euo pipefail -c 'tar cf - "$1" | xz -6 -T0 > "$1.tar.xz"' -- "$NAME"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
           else
@@ -349,6 +389,7 @@ jobs:
             ~/.blaze/warm-toolchain
             ~/.blaze/c-cache
             ~/.blaze/sdk-answers
+            ~/.blaze/pgo
           key: ${{ steps.blaze-setup.outputs.store-cache-key }}
 
   publish:
@@ -393,7 +434,8 @@ jobs:
           if ! command -v aws >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends awscli
           fi
-          python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true, \"s3\": true}"
+          aws --version
+          timeout -k 30 900 python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true, \"s3\": true}"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -401,10 +443,11 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
+          [ "${#ASSETS[@]}" -gt 0 ] || { echo "::error::no release assets found in out/" >&2; exit 1; }
+          if timeout -k 30 60 gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            timeout -k 30 300 gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
             if [ "$PROMOTE_STABLE" = "true" ]; then
-              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+              timeout -k 30 60 gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
             fi
           else
             FLAGS=(--title "blaze $TAG" --target "$GITHUB_SHA" --generate-notes)
@@ -413,7 +456,7 @@ jobs:
             else
               FLAGS+=(--prerelease)
             fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
+            timeout -k 30 300 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
           fi
       - name: Update stable and canary channel pointers
         env:
@@ -425,9 +468,11 @@ jobs:
           if [ "$PROMOTE_STABLE" = "true" ]; then
             printf '%s\n' "$VERSION" > channels/stable
           else
-            curl -fsSL https://blaze-releases.ix.dev/channels/stable > channels/stable
+            stable_ver="$(timeout -k 10 60 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 30 https://blaze-releases.ix.dev/channels/stable | tr -d ' \r\n')"
+            [ -n "$stable_ver" ] || { echo "::error::empty stable channel pointer from https://blaze-releases.ix.dev/channels/stable" >&2; exit 1; }
+            printf '%s\n' "$stable_ver" > channels/stable
           fi
-          gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
+          timeout -k 30 120 gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
       - name: Upload channel pointers to R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -435,4 +480,4 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'
+          timeout -k 30 180 python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'
