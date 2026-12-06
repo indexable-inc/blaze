@@ -9603,7 +9603,7 @@ mod tests {
         let func = b.finish_checked().expect("avx2 pshufb LIR builds");
         let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
             .expect("llvm.x86.avx2.pshuf.b emits with AVX2");
-        assert!(has_vex3(&emitted.code, 2, true, false, 0x00), "expected vpshufb ymm in {:02x?}", emitted.code.as_slice());
+        assert!(has_vex3(&emitted.code, 2, false, true, 0x00), "expected vpshufb ymm in {:02x?}", emitted.code.as_slice());
         assert!(emitted.code.windows(2).any(|w| w == [0xc5, 0xf8]), "expected vzeroupper in {:02x?}", emitted.code.as_slice());
     }
 
