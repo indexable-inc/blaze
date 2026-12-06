@@ -966,6 +966,14 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.renew_root(name, life_ns, now)
     }
 
+    /// O(1) lease renewal AND exact-key reliance for an already-live sibling root `name`
+    /// ([`Plain::rely_root`]): restores this process's open-time key atomically under the flip
+    /// lock if concurrent GC evicted it OR a concurrent writer replaced it with another key.
+    pub fn rely_root(&mut self, name: &str, life_ns: u64) -> Renewed {
+        let now = self.driver.wall_ns();
+        self.core.rely_root(name, life_ns, now)
+    }
+
     /// Whether any root edits or fresh-shortcut relied roots are currently staged for the next
     /// commit transaction ([`Plain::has_pending_roots`]).
     pub fn has_pending_roots(&self) -> bool {

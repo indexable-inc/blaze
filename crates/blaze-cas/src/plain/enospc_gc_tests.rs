@@ -85,6 +85,8 @@ enum IssueBroken {
     SplitFateGroup { step: &'static str, head: String, missing_member: String },
     ForeignRootEvicted { step: &'static str, root: String },
     ForeignRecordDeleted { step: &'static str, root: String, key: ContentId },
+    RolledBackNewerRoot { step: &'static str, root: String, expected: ContentId, actual: ContentId },
+    SpuriousPointerSweptUnder { step: &'static str, key: ContentId, segment: u64 },
 }
 
 impl fmt::Display for IssueBroken {
@@ -100,6 +102,12 @@ impl fmt::Display for IssueBroken {
             IssueBroken::SplitFateGroup { step, head, missing_member } => write!(f, "{step}: fate head {head} live while sibling {missing_member} is missing"),
             IssueBroken::ForeignRootEvicted { step, root } => write!(f, "{step}: foreign root {root} evicted"),
             IssueBroken::ForeignRecordDeleted { step, root, key } => write!(f, "{step}: foreign root {root} record {key:?} deleted"),
+            IssueBroken::RolledBackNewerRoot { step, root, expected, actual } => {
+                write!(f, "{step}: pure renew_root rolled back newer root {root} from {expected:?} to stale {actual:?}")
+            }
+            IssueBroken::SpuriousPointerSweptUnder { step, key, segment } => {
+                write!(f, "{step}: concurrent tier merge of live pointer {key:?} (retired seg {segment:016x}) caused spurious SweptUnder")
+            }
         }
     }
 }
@@ -988,5 +996,388 @@ fn the_oracle_catches_holed_roots_splitting_fate_group() {
     blaze_sim::controls(SimConfig::cases(128), |tape, plant: HoledFatePlant| match plant {
         HoledFatePlant::None => run_holed_fate_group_case(tape, Plant::None, &root),
         HoledFatePlant::SplitFate => run_holed_fate_group_case(tape, Plant::HoledRootsSplitFate, &root),
+    });
+}
+
+// =================================================================================================
+// DST 4: Concurrent multi-process pure `renew_root` vs newer writer (`rely_root` vs `renew_root`)
+// =================================================================================================
+
+fn run_concurrent_renew_vs_newer_writer_case(
+    tape: &Tape,
+    renewer_plant: Plant,
+    root: &Frame,
+) -> SimResult<()> {
+    let seed = tape.next_u64("sim seed");
+    let use_extended_renew = tape.coin("advance past TOUCH_NS so renew_root emits renew_only");
+    let renewer_writes_sibling_set = tape.coin("renewer also sets independent root (journal or other base slot)");
+    let also_test_rely_overwrite = tape.coin("third concurrent writer publishes V2 via rely_root on folded shard");
+
+    let mut sim = Sim::new(seed, Faults::default());
+    let mut next_id = 1u64;
+    let boot = 1u64;
+    let mut model: BTreeMap<[u8; 32], (u32, Vec<u8>)> = BTreeMap::new();
+
+    let head = "engine.wt_race";
+    let answer = "engine.wt_race.answer";
+    let r0 = "engine.wt_race.reach.00";
+    let delta = "engine.wt_race.reach.delta";
+    let journal = "engine.wt_race.journal";
+    let other_root = "engine.other_slot";
+    let members: [&str; 3] = [answer, r0, delta];
+    let groups: [(&str, &[&str]); 1] = [(head, &members)];
+
+    // Step 1: Seed V0 of `engine.wt_race` (head, answer, r0, delta).
+    let (v0_r0_idx, v0_r0_key) = {
+        let mut s = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let ptr0 = put_tracked(&mut s, 1, 256, &mut model)?;
+        let ans0 = put_tracked(&mut s, 2, 256, &mut model)?;
+        let page0 = put_tracked(&mut s, 3, 512, &mut model)?;
+        let delta0 = put_tracked(&mut s, 4, 256, &mut model)?;
+        let idx_a0 = s.index(&[ans0]).map_err(|why| broke(IssueBroken::Store { doing: "idx_a0", why }))?;
+        let idx_r0 = s.index(&[page0]).map_err(|why| broke(IssueBroken::Store { doing: "idx_r0", why }))?;
+        let idx_d0 = s.index(&[delta0]).map_err(|why| broke(IssueBroken::Store { doing: "idx_d0", why }))?;
+        s.root_for(head, &[ptr0], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "head v0", why }))?;
+        s.root_through(answer, &[idx_a0], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "ans v0", why }))?;
+        let r0_key = s.root_through(r0, &[idx_r0], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "r0 v0", why }))?;
+        s.root_through(delta, &[idx_d0], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "delta v0", why }))?;
+        s.release_lease();
+        commit_ok(&mut sim, &mut s, "seed v0")?;
+        (idx_r0, r0_key)
+    };
+
+    if use_extended_renew {
+        sim.advance(Duration::from_nanos(TOUCH_NS + 1_000_000));
+    }
+
+    // Step 2: Open Writer A (will commit V1) and Renewer B (certificate hit / `renew_base_slot` on
+    // V0) concurrently against the same generation! Optionally open Writer C (will commit V2
+    // relying on V0's `r0` via `rely_root`).
+    let mut writer_a = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+    let mut renewer_b = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, renewer_plant, root)?;
+    let mut writer_c = if also_test_rely_overwrite {
+        Some(open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?)
+    } else {
+        None
+    };
+
+    // Step 3: Writer A publishes V1 (new head, answer, delta; optionally folding `r0` too).
+    let (v1_head, v1_answer, v1_delta) = {
+        let ptr1 = put_tracked(&mut writer_a, 10, 256, &mut model)?;
+        let ans1 = put_tracked(&mut writer_a, 11, 256, &mut model)?;
+        let delta1 = put_tracked(&mut writer_a, 12, 512, &mut model)?;
+        let idx_a1 = writer_a.index(&[ans1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_a1", why }))?;
+        let idx_d1 = writer_a.index(&[delta1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_d1", why }))?;
+        let h1 = writer_a.root_for(head, &[ptr1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "head v1", why }))?;
+        let a1 = writer_a.root_through(answer, &[idx_a1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "ans v1", why }))?;
+        if also_test_rely_overwrite {
+            let page1 = put_tracked(&mut writer_a, 13, 512, &mut model)?;
+            let idx_r1 = writer_a.index(&[page1]).map_err(|why| broke(IssueBroken::Store { doing: "idx_r1", why }))?;
+            writer_a.root_through(r0, &[idx_r1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "r0 v1", why }))?;
+        } else {
+            let relied = writer_a.rely_root(r0, ROOT_LIFE_NS, sim.wall_ns());
+            if !relied.is_live() {
+                return Err(broke(IssueBroken::SplitFateGroup { step: "writer_a rely r0", head: head.into(), missing_member: r0.into() }));
+            }
+        }
+        let d1 = writer_a.root_through(delta, &[idx_d1], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "delta v1", why }))?;
+        writer_a.release_lease();
+        commit_ok(&mut sim, &mut writer_a, "writer A commits v1")?;
+        (h1, a1, d1)
+    };
+
+    // Step 4: Renewer B (which opened V0!) performs pure `renew_root` on `engine.wt_race`'s roots
+    // (as a certificate hit or `renew_base_slot` does) and optionally sets an independent root
+    // (`journal` or `other_slot`) so `has_root_sets == true`, then commits!
+    {
+        let now = sim.wall_ns();
+        let r_h = renewer_b.renew_root(head, ROOT_LIFE_NS, now);
+        let r_a = renewer_b.renew_root(answer, ROOT_LIFE_NS, now);
+        let r_0 = renewer_b.renew_root(r0, ROOT_LIFE_NS, now);
+        let r_d = renewer_b.renew_root(delta, ROOT_LIFE_NS, now);
+        if matches!(r_h, Renewed::Fresh(_)) {
+            tape.reached("renewer B fresh renew");
+        } else if matches!(r_h, Renewed::Extended(_)) {
+            tape.reached("renewer B extended renew");
+        }
+        let _ = (r_a, r_0, r_d);
+        if renewer_writes_sibling_set {
+            let extra = put_tracked(&mut renewer_b, 20, 128, &mut model)?;
+            let target = if tape.coin("set journal vs other slot") { journal } else { other_root };
+            renewer_b.root_for(target, &[extra], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "renewer extra set", why }))?;
+            tape.reached("renewer B wrote independent set");
+        }
+        renewer_b.release_lease();
+        commit_ok(&mut sim, &mut renewer_b, "renewer B commits")?;
+    }
+
+    // Oracle check 1: Writer A's newer live roots (v1_head, v1_answer, v1_delta) MUST NOT have
+    // been rolled back to V0 by Renewer B's pure `renew_root`!
+    {
+        let reader = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        for (rname, expected) in [(head, v1_head.0), (answer, v1_answer.0), (delta, v1_delta.0)] {
+            let actual = reader.root_named(rname).map(|k| k.0).unwrap_or(ContentId([0; 32]));
+            if actual != expected {
+                return Err(broke(IssueBroken::RolledBackNewerRoot {
+                    step: "after renewer B commit",
+                    root: rname.into(),
+                    expected,
+                    actual,
+                }));
+            }
+        }
+    }
+    verify_oracle(&mut sim, &mut next_id, boot, &model, &groups, &[], "after renewer B commit", root)?;
+
+    // Step 5 (optional): Writer C opened V0 and publishes V2 using `rely_root(r0)` while Writer A
+    // folded `r0` to `r0_v1` -> `rely_root` MUST restore V0's `r0` (`v0_r0_key`) atomically so V2
+    // keeps `v0_r0_idx` reachable and consistent!
+    if let Some(mut c) = writer_c {
+        let ptr2 = put_tracked(&mut c, 30, 256, &mut model)?;
+        let ans2 = put_tracked(&mut c, 31, 256, &mut model)?;
+        let delta2 = put_tracked(&mut c, 32, 256, &mut model)?;
+        let idx_a2 = c.index(&[ans2]).map_err(|why| broke(IssueBroken::Store { doing: "idx_a2", why }))?;
+        let idx_d2 = c.index(&[delta2]).map_err(|why| broke(IssueBroken::Store { doing: "idx_d2", why }))?;
+        let h2 = c.root_for(head, &[ptr2], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "head v2", why }))?;
+        let _ = c.root_through(answer, &[idx_a2], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "ans v2", why }))?;
+        let relied = c.rely_root(r0, ROOT_LIFE_NS, sim.wall_ns());
+        if !relied.is_live() {
+            return Err(broke(IssueBroken::SplitFateGroup { step: "writer_c rely r0", head: head.into(), missing_member: r0.into() }));
+        }
+        let _ = c.root_through(delta, &[idx_d2], ROOT_LIFE_NS).map_err(|why| broke(IssueBroken::Store { doing: "delta v2", why }))?;
+        c.release_lease();
+        commit_ok(&mut sim, &mut c, "writer C commits v2 with rely_root")?;
+        let reader = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let got_h = reader.root_named(head).map(|k| k.0).unwrap_or(ContentId([0; 32]));
+        let got_r0 = reader.root_named(r0).map(|k| k.0).unwrap_or(ContentId([0; 32]));
+        if got_h != h2.0 || got_r0 != v0_r0_key.0 {
+            return Err(broke(IssueBroken::RolledBackNewerRoot {
+                step: "after writer C rely_root commit",
+                root: r0.into(),
+                expected: v0_r0_key.0,
+                actual: got_r0,
+            }));
+        }
+        let _ = v0_r0_idx;
+        tape.reached("writer C rely_root restored matching shard");
+        verify_oracle(&mut sim, &mut next_id, boot, &model, &groups, &[], "after writer C commit", root)?;
+    }
+
+    Ok(())
+}
+
+/// Concurrent multi-writer DST (Rule 43): a sibling process running pure `renew_root` (certificate
+/// hit or `renew_base_slot`) against an older open-time generation NEVER rolls back a concurrent
+/// writer's newer live roots, while `rely_root` on dependent reach shards DOES restore its exact
+/// matching open-time shard atomically with its own `Set` commit.
+#[test]
+fn concurrent_renew_never_rolls_back_newer_writer_root() {
+    let root = test_root();
+    blaze_sim::check(
+        SimConfig::cases(128).must_reach(&[
+            "renewer B fresh renew",
+            "renewer B extended renew",
+            "renewer B wrote independent set",
+            "writer C rely_root restored matching shard",
+        ]),
+        |tape| run_concurrent_renew_vs_newer_writer_case(tape, Plant::None, &root),
+    );
+}
+
+blaze_sim::plants! {
+    enum ConcurrentRenewPlant breaks IssueBroken {
+        None,
+        /// Pure `renew_root` sets `must_match_key = true` and clobbers a concurrent writer's newer root.
+        RenewClobbersNewer => IssueBroken::RolledBackNewerRoot { .. },
+    }
+}
+
+/// Control (Rule 23, Rule 43): when `Plant::RenewClobbersNewerRoot` restores the pre-fix behavior,
+/// Renewer B rolls back Writer A's newer live roots (`engine.wt_race`, `.answer`, `.reach.delta`)
+/// to stale V0, and the DST oracle catches `RolledBackNewerRoot` immediately.
+#[test]
+fn the_oracle_catches_renew_clobbering_newer_root() {
+    let root = test_root();
+    blaze_sim::controls(SimConfig::cases(128), |tape, plant: ConcurrentRenewPlant| match plant {
+        ConcurrentRenewPlant::None => run_concurrent_renew_vs_newer_writer_case(tape, Plant::None, &root),
+        ConcurrentRenewPlant::RenewClobbersNewer => {
+            run_concurrent_renew_vs_newer_writer_case(tape, Plant::RenewClobbersNewerRoot, &root)
+        }
+    });
+}
+
+fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root: &Frame) -> SimResult<()> {
+    let seed = tape.next_u64("sim seed");
+    let writer_b_with_lease = tape.coin("writer B holds lease vs unleased");
+    let mut sim = Sim::new(seed, Faults::default());
+    let boot = 1u64;
+    let mut next_id = 1u64;
+    let ptr_tag = blaze_keyed::kind::ReservedTag::Pointer.tag();
+
+    // Seed 6 small tier-0 segments so tier 0 exceeds K (4) and is ready for a lossless
+    // tier-0 compaction merge! Put a `ReservedTag::Pointer` record (`ptr_name -> target_key`)
+    // in segment 0 and root both under `engine.code.ptr`.
+    let ptr_name = Key(ContentId([0x5a; 32]));
+    let target_key = {
+        let mut p = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let target_payload = payload_of(900, 128);
+        let tkey = key_of(900);
+        p.put(tkey, Namespace::LOCAL, PAYLOAD_TAG, &target_payload)
+            .map_err(|why| broke(IssueBroken::Store { doing: "put target", why: why.into_store(PAYLOAD_TAG) }))?;
+        p.put(ptr_name, Namespace::LOCAL, ptr_tag, &tkey.0.0)
+            .map_err(|why| broke(IssueBroken::Store { doing: "put pointer", why: why.into_store(ptr_tag) }))?;
+        p.root_for("engine.code.ptr", &[ptr_name, tkey], ROOT_LIFE_NS)
+            .map_err(|why| broke(IssueBroken::Store { doing: "root pointer", why }))?;
+        p.release_lease();
+        commit_ok(&mut sim, &mut p, "seed pointer segment")?;
+        tkey
+    };
+    for i in 1u32..=5 {
+        let mut p = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let bytes = payload_of(900 + i, 128);
+        let k = key_of(900 + i);
+        p.put(k, Namespace::LOCAL, PAYLOAD_TAG, &bytes)
+            .map_err(|why| broke(IssueBroken::Store { doing: "put filler", why: why.into_store(PAYLOAD_TAG) }))?;
+        p.root_for(&format!("engine.filler.{i}"), &[k], ROOT_LIFE_NS)
+            .map_err(|why| broke(IssueBroken::Store { doing: "root filler", why }))?;
+        p.release_lease();
+        commit_ok(&mut sim, &mut p, "seed filler segment")?;
+    }
+
+    // Writer B opens at this generation (before tier-0 merge), reads `ptr_name`, and stages a root
+    // naming `ptr_name` + `target_key` (just like `code_store` / `start_list` in `blaze test`).
+    let mut writer_b = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, plant, root)?;
+    if writer_b_with_lease {
+        writer_b.rearm_lease(sim.wall_ns());
+        commit_ok(&mut sim, &mut writer_b, "writer B establish lease")?;
+        tape.reached("writer B leased");
+    } else {
+        tape.reached("writer B unleased");
+    }
+    let _ = writer_b.get(&ptr_name);
+    let _ = writer_b.get(&target_key);
+    let extra_payload = payload_of(950, 128);
+    let extra_key = key_of(950);
+    writer_b
+        .put(extra_key, Namespace::LOCAL, PAYLOAD_TAG, &extra_payload)
+        .map_err(|why| broke(IssueBroken::Store { doing: "writer B put", why: why.into_store(PAYLOAD_TAG) }))?;
+    writer_b
+        .root_for("engine.writer_b.ptr", &[ptr_name, target_key, extra_key], ROOT_LIFE_NS)
+        .map_err(|why| broke(IssueBroken::Store { doing: "writer B root", why }))?;
+
+    // Compactor C concurrently updates `engine.code.ptr` (like a sibling `blaze test` advancing
+    // `code.index` while keeping `ptr_name` live) AND merges the tier-0 segments (retiring
+    // segment 0 and copying `ptr_name` + `target_key` live into a brand-new merged segment!).
+    {
+        let mut compactor = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+        let sibling_payload = payload_of(960, 128);
+        let sibling_key = key_of(960);
+        compactor
+            .put(sibling_key, Namespace::LOCAL, PAYLOAD_TAG, &sibling_payload)
+            .map_err(|why| broke(IssueBroken::Store { doing: "sibling put", why: why.into_store(PAYLOAD_TAG) }))?;
+        compactor
+            .root_for("engine.code.ptr", &[ptr_name, target_key, sibling_key], ROOT_LIFE_NS)
+            .map_err(|why| broke(IssueBroken::Store { doing: "sibling root update", why }))?;
+        compactor.release_lease();
+        commit_ok(&mut sim, &mut compactor, "sibling updates engine.code.ptr")?;
+        for _ in 0..4u32 {
+            let mut effects = Vec::new_in(Global);
+            if !compactor.compact(&mut effects) {
+                break;
+            }
+            let ok = settle_one(&mut sim, &mut compactor, &mut effects, "compact tier0")?;
+            if !ok {
+                let why = compactor.broken().cloned().unwrap_or(StoreError::Unfinished { what: "compact tier0" });
+                return Err(broke(IssueBroken::Store { doing: "compact tier0", why }));
+            }
+            let Some(sliced) = compactor.take_sliced() else { break };
+            if sliced.segments > 0 {
+                tape.reached("compactor merged tier0 segment");
+                break;
+            }
+        }
+    }
+
+    // Writer B now commits! Because `ptr_name` survived in the merged segment of `m.segments`,
+    // `carry_probe_retry` maps the newly landed merged segment, sees `ptr_name` live, and flips
+    // with ZERO `SweptUnder` errors!
+    if writer_b_with_lease {
+        writer_b.release_lease();
+    }
+    let mut effects = Vec::new_in(Global);
+    let wall = sim.wall_ns();
+    writer_b
+        .commit(&[], wall, &mut effects)
+        .map_err(|why| broke(IssueBroken::Store { doing: "writer B commit start", why }))?;
+    let settled = settle_one(&mut sim, &mut writer_b, &mut effects, "writer B commit")?;
+    if !settled {
+        let why = writer_b.broken().cloned().unwrap_or(StoreError::Unfinished { what: "writer B commit" });
+        return Err(broke(IssueBroken::Store { doing: "writer B commit", why }));
+    }
+    match writer_b.take_committed() {
+        Some(Ok(_)) => {}
+        Some(Err(StoreError::SweptUnder { key, segment })) => {
+            return Err(broke(IssueBroken::SpuriousPointerSweptUnder {
+                step: "writer B commit after concurrent tier merge",
+                key,
+                segment,
+            }));
+        }
+        Some(Err(why)) => return Err(broke(IssueBroken::Store { doing: "writer B commit", why })),
+        None => return Err(broke(IssueBroken::Stalled { doing: "writer B commit", phase: "no commit outcome" })),
+    }
+
+    // Verify a fresh reader sees Writer B's root and the live pointer intact.
+    let reader = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
+    if reader.root_named("engine.writer_b.ptr").is_none() {
+        return Err(broke(IssueBroken::DanglingRoot {
+            step: "after writer B commit",
+            root: "engine.writer_b.ptr".into(),
+            key: ptr_name.0,
+        }));
+    }
+    if reader.get(&ptr_name).is_none() {
+        return Err(broke(IssueBroken::DanglingRecord {
+            step: "after writer B commit",
+            root: "engine.writer_b.ptr".into(),
+            key: ptr_name.0,
+        }));
+    }
+    Ok(())
+}
+
+/// Concurrent tier-merge + pointer commit DST (Rule 43): when another process's compaction slice
+/// merges a tier-0 segment containing a live `ReservedTag::Pointer` record into a newer segment,
+/// a concurrent committing writer that opened before the merge probes the newly landed merged
+/// segment and commits cleanly with zero spurious `SweptUnder` refusals.
+#[test]
+fn concurrent_tier_merge_of_pointer_never_causes_swept_under() {
+    let root = test_root();
+    blaze_sim::check(
+        SimConfig::cases(32).must_reach(&[
+            "writer B leased",
+            "writer B unleased",
+            "compactor merged tier0 segment",
+        ]),
+        |tape| run_concurrent_tier_merge_pointer_commit_case(tape, Plant::None, &root),
+    );
+}
+
+blaze_sim::plants! {
+    enum CarryProbePlant breaks IssueBroken {
+        None,
+        /// Skips probing newly landed merged segments in `m.segments`, reproducing spurious `SweptUnder` on live pointers.
+        SkipCarryProbe => IssueBroken::SpuriousPointerSweptUnder { .. },
+    }
+}
+
+/// Control (Rule 23, Rule 43): with `Plant::SkipCarryProbe`, Writer B jumps straight into `carry()`
+/// on the retired tier-0 segment and hits `StoreError::SweptUnder` on the live `Pointer` record.
+#[test]
+fn the_oracle_catches_spurious_pointer_swept_under() {
+    let root = test_root();
+    blaze_sim::controls(SimConfig::cases(32), |tape, plant: CarryProbePlant| match plant {
+        CarryProbePlant::None => run_concurrent_tier_merge_pointer_commit_case(tape, Plant::None, &root),
+        CarryProbePlant::SkipCarryProbe => run_concurrent_tier_merge_pointer_commit_case(tape, Plant::SkipCarryProbe, &root),
     });
 }
