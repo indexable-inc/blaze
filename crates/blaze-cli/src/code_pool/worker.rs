@@ -39,7 +39,7 @@ use blaze_ladder::front2::program::lazy::{
 };
 use blaze_ladder::front2::source::Records;
 use blaze_ladder::run::closure::{EpochReset, SharedTyping, WorkerEpochBudget};
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, built_lir_cache_key};
 use blaze_ladder::run::make_one::{
     BuiltLir, EmitMode, InstanceShown, LoweringCounts, MakeSizes, MakeWatch, Maker, NamesRecords,
     RecordsProgram, Typing,
@@ -618,7 +618,7 @@ pub(crate) trait WorkerSource: Sync {
 /// Pre-fetched inputs for computing a row's `built_lir_cache_key` BLAKE3 hash off the
 /// coordinator thread (Rules 16, 21).
 pub(crate) struct LirKeySpec {
-    pub producer_digest: [u8; 32],
+    pub producer_digest: LtoProducerId,
     pub machine: ExportLtoMachine,
     pub symbol: [u8; 32],
     pub body_key: [u8; 32],

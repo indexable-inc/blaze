@@ -1,11 +1,21 @@
-//! Per-install 32-byte secret persisted under `<BLAZE_HOME>/env-secret` with strict `0600`
-//! permissions (issue #1623).
+//! Per-install 32-byte secret persisted under `<BLAZE_HOME>/env-secret` (issue #1623).
 //!
 //! Environment variable values hashed into local store keys/digests (e.g. test `ReadKind::EnvVar`
 //! digests) are keyed via BLAKE3 `KEYED_HASH` mode using this per-install secret so an offline
 //! attacker with access to the local store cannot confirm candidate secret env-var values against
 //! stored digests. The secret is loaded once per command, NEVER logged (`Debug` redacts), and
 //! NEVER uploaded to remote or shared caches.
+//!
+//! ## Platform security invariants
+//! - **Unix (POSIX):** The temporary file is locked to strict owner-only `0600` permissions via
+//!   `Dir::set_mode_synced` BEFORE any secret bytes are written, and every subsequent load refuses
+//!   any file whose group or other permission bits (`0o077`) are set.
+//! - **Windows (NTFS):** Windows has no POSIX `0600` mode bits (`iocp::files::set_mode` refuses
+//!   `0o600` as unsupported, and `iocp::stamp::mode` synthesizes `0o644`/`0o444` strictly from
+//!   `FILE_ATTRIBUTE_READONLY`). Privacy is enforced by the inherited NTFS DACL of the
+//!   user-private `<BLAZE_HOME>` directory (defaulting to `%LOCALAPPDATA%\blaze` /
+//!   `%USERPROFILE%\.blaze`, verified on open by `Fs::private_home` via `GetSecurityInfo` on
+//!   `OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION`).
 
 use core::fmt;
 
@@ -98,25 +108,95 @@ impl fmt::Display for EnvSecretError {
 
 impl core::error::Error for EnvSecretError {}
 
-/// Loads `<BLAZE_HOME>/env-secret` if present (strictly verifying owner-only `0600` mode and
-/// 32-byte length), or atomically generates and persists a new 32-byte `0600` secret using `rng`.
+/// Strict owner-only POSIX file mode (`0600`) for `<BLAZE_HOME>/env-secret` on Unix.
+const MODE_0600: FileMode = match FileMode::new(0o600) {
+    Ok(mode) => mode,
+    Err(bstd::fs::ModeError { given: _ }) => loop {},
+};
+
+/// Why `env_secret.rs` drops a secondary error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// Best-effort close/unlink of the temporary secret file while already returning the primary
+    /// `EnvSecretError` from mode-setting, writing, or syncing.
+    CleanupAfterFailure,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::CleanupAfterFailure => {
+                "cleanup-after-failure: env-secret creation already failed and is returning the primary error; temp-file close/remove cleanup is best-effort"
+            }
+        }
+    }
+}
+
+/// Platform permission enforcement policy for `<BLAZE_HOME>/env-secret`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecretModePolicy {
+    /// Unix (POSIX): lock the temp file to `0600` BEFORE writing secret bytes and refuse any
+    /// existing file with group/other bits (`0o077`) set.
+    Posix0600,
+    /// Windows (NTFS): skip POSIX `set_mode_synced(..., 0o600)` (refused by `iocp::files`) and
+    /// accept Windows' synthesized `0o644`/`0o444` stamp mode bits on reload; confidentiality is
+    /// enforced by the inherited NTFS DACL of user-private `<BLAZE_HOME>` (verified by
+    /// `Fs::private_home`).
+    WindowsInheritedDacl,
+}
+
+impl SecretModePolicy {
+    #[inline]
+    const fn for_host() -> Self {
+        if cfg!(windows) {
+            Self::WindowsInheritedDacl
+        } else {
+            Self::Posix0600
+        }
+    }
+}
+
+/// Loads `<BLAZE_HOME>/env-secret` if present (strictly verifying owner-only `0600` mode on Unix
+/// and 32-byte length on all platforms), or atomically generates and persists a new 32-byte
+/// secret using `rng`.
 ///
-/// When creating a new secret, the temporary file is locked to mode `0600` BEFORE any secret bytes
-/// are written so the key is never visible to group or others on disk.
+/// On Unix, the temporary file is locked to mode `0600` BEFORE any secret bytes are written so
+/// the key is never visible to group or others on disk. On Windows, the secret is created
+/// atomically inside the user-private `<BLAZE_HOME>` directory (verified via `Fs::private_home`'s
+/// NTFS owner/DACL check) and inherits its parent directory's DACL without issuing POSIX `chmod`.
 pub fn load_or_create(cx: &Cx, home: &Dir<ReadWrite>, rng: &mut Rng, frame: &Frame) -> Result<EnvSecret, EnvSecretError> {
+    load_or_create_with_policy(cx, home, rng, frame, SecretModePolicy::for_host())
+}
+
+fn load_or_create_with_policy(
+    cx: &Cx,
+    home: &Dir<ReadWrite>,
+    rng: &mut Rng,
+    frame: &Frame,
+    policy: SecretModePolicy,
+) -> Result<EnvSecret, EnvSecretError> {
     let path = Path::new(blaze_paths::home::names::ENV_SECRET).map_err(EnvSecretError::Path)?;
     let looked = home.look(cx, &path).map_err(EnvSecretError::Read)?;
     match looked.look.kind {
-        EntryKind::File => read_existing(cx, home, &path, looked.mode, frame),
-        EntryKind::Gone => create_secret(cx, home, &path, rng, frame),
+        EntryKind::File => read_existing_with_policy(cx, home, &path, looked.mode, frame, policy),
+        EntryKind::Gone => create_secret_with_policy(cx, home, &path, rng, frame, policy),
         EntryKind::Dir | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => Err(EnvSecretError::NotAFile),
     }
 }
 
-fn read_existing(cx: &Cx, home: &Dir<ReadWrite>, path: &Path, raw_mode: u32, frame: &Frame) -> Result<EnvSecret, EnvSecretError> {
-    let perm_bits = raw_mode & 0o7777;
-    if raw_mode != 0 && (perm_bits & 0o077) != 0 {
-        return Err(EnvSecretError::OpenMode { mode: perm_bits });
+fn read_existing_with_policy(
+    cx: &Cx,
+    home: &Dir<ReadWrite>,
+    path: &Path,
+    raw_mode: u32,
+    frame: &Frame,
+    policy: SecretModePolicy,
+) -> Result<EnvSecret, EnvSecretError> {
+    if policy == SecretModePolicy::Posix0600 {
+        let perm_bits = raw_mode & 0o7777;
+        if raw_mode != 0 && (perm_bits & 0o077) != 0 {
+            return Err(EnvSecretError::OpenMode { mode: perm_bits });
+        }
     }
     let mut bytes = Bytes::new_in(frame, "blaze env-secret read");
     home.read_all(cx, path, &mut bytes).map_err(EnvSecretError::Read)?;
@@ -128,28 +208,48 @@ fn read_existing(cx: &Cx, home: &Dir<ReadWrite>, path: &Path, raw_mode: u32, fra
     Ok(EnvSecret(arr))
 }
 
-fn create_secret(cx: &Cx, home: &Dir<ReadWrite>, path: &Path, rng: &mut Rng, frame: &Frame) -> Result<EnvSecret, EnvSecretError> {
+fn create_secret_with_policy(
+    cx: &Cx,
+    home: &Dir<ReadWrite>,
+    path: &Path,
+    rng: &mut Rng,
+    frame: &Frame,
+    policy: SecretModePolicy,
+) -> Result<EnvSecret, EnvSecretError> {
     let mut secret = [0u8; ENV_SECRET_LEN];
     rng.fill(&mut secret);
     let nonce = rng.next_u64();
     let tmp_name = bstd::mem::format_in!(frame, ".env-secret.{nonce:016x}.tmp");
     let tmp_path = Path::new(tmp_name.as_str()).map_err(EnvSecretError::Path)?;
 
-    // Create empty temp file, lock to 0600 BEFORE writing any secret bytes, then atomically rename.
+    // Create empty temp file; on Unix lock to 0600 BEFORE writing any secret bytes, then
+    // atomically rename. On Windows the temp file inherits user-private `<BLAZE_HOME>`'s NTFS
+    // DACL (verified by `Fs::private_home`) because `iocp::files::set_mode` refuses POSIX 0600.
     let file = home.create(cx, &tmp_path).map_err(EnvSecretError::Write)?;
-    let mode_0600 = FileMode::new(0o600).expect("0600 is a valid file mode");
-    if let Err(err) = home.set_mode_synced(cx, &tmp_path, mode_0600) {
-        let _ = file.close_unsynced(Unsynced::No);
-        let _ = home.remove_unsynced(cx, &tmp_path, Unsynced::No);
-        return Err(EnvSecretError::Mode(err));
+    if policy == SecretModePolicy::Posix0600 {
+        if let Err(err) = home.set_mode_synced(cx, &tmp_path, MODE_0600) {
+            if let Err(cleanup) = file.close_unsynced(Unsynced::No) {
+                bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+            }
+            if let Err(cleanup) = home.remove_unsynced(cx, &tmp_path, Unsynced::No) {
+                bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+            }
+            return Err(EnvSecretError::Mode(err));
+        }
     }
     if let Err(err) = file.write_at_synced(cx, 0, &secret) {
-        let _ = file.close_unsynced(Unsynced::No);
-        let _ = home.remove_unsynced(cx, &tmp_path, Unsynced::No);
+        if let Err(cleanup) = file.close_unsynced(Unsynced::No) {
+            bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+        }
+        if let Err(cleanup) = home.remove_unsynced(cx, &tmp_path, Unsynced::No) {
+            bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+        }
         return Err(EnvSecretError::Write(err));
     }
     if let Err(err) = file.close_synced(cx) {
-        let _ = home.remove_unsynced(cx, &tmp_path, Unsynced::No);
+        if let Err(cleanup) = home.remove_unsynced(cx, &tmp_path, Unsynced::No) {
+            bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+        }
         return Err(EnvSecretError::Write(err));
     }
     home.rename_replacing_synced(cx, &tmp_path, path).map_err(EnvSecretError::Write)?;
@@ -247,23 +347,88 @@ mod tests {
         let dbg = std::format!("{secret_a1:?}");
         assert_eq!(dbg, "EnvSecret(<redacted>)");
 
-        // Widening permissions to 0644 is refused loudly.
+        // Widening permissions to 0644 is refused loudly on Unix.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&secret_path_a, std::fs::Permissions::from_mode(0o644)).unwrap();
             let err = load_or_create(&cx_a, &home_a, &mut rng_a, &frame).unwrap_err();
             assert!(matches!(err, EnvSecretError::OpenMode { mode: 0o644 }), "got {err:?}");
-            // Restore 0600 and test truncated file refusal.
+            // Restore 0600 before testing truncated file refusal below.
             std::fs::set_permissions(&secret_path_a, std::fs::Permissions::from_mode(0o600)).unwrap();
-            std::fs::write(&secret_path_a, [0u8; 16]).unwrap();
-            let err = load_or_create(&cx_a, &home_a, &mut rng_a, &frame).unwrap_err();
-            assert!(matches!(err, EnvSecretError::BadLength { got: 16 }), "got {err:?}");
         }
+        // Truncated secret file is refused on every platform.
+        let secret_rel = Path::new(blaze_paths::home::names::ENV_SECRET).expect("env-secret path");
+        home_a
+            .publish_synced(&cx_a, &secret_rel, bstd::fs::Content::bytes(&[0u8; 16]))
+            .expect("write truncated secret");
+        #[cfg(unix)]
+        home_a
+            .set_mode_synced(&cx_a, &secret_rel, MODE_0600)
+            .expect("restore 0600 on truncated secret");
+        let err = load_or_create(&cx_a, &home_a, &mut rng_a, &frame).unwrap_err();
+        assert!(matches!(err, EnvSecretError::BadLength { got: 16 }), "got {err:?}");
 
         drop(home_a);
         drop(home_b);
         let _ = std::fs::remove_dir_all(&base_a);
         let _ = std::fs::remove_dir_all(&base_b);
+    }
+
+    #[test]
+    fn windows_policy_skips_posix_chmod_and_accepts_synthesized_ntfs_modes() {
+        let io = Io::sim(77);
+        let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("sim cx");
+        let fs = io.need_fs().expect("sim fs");
+        let mut rng = io.need_rng().expect("sim rng");
+        let frame = cx.frame();
+        let home = fs.root();
+        let secret_path = Path::new(blaze_paths::home::names::ENV_SECRET).expect("env-secret path");
+
+        // Windows policy creates a 32-byte secret atomically WITHOUT issuing `set_mode_synced(..., 0o600)`.
+        let created = load_or_create_with_policy(&cx, &home, &mut rng, &frame, SecretModePolicy::WindowsInheritedDacl)
+            .expect("windows policy creates env-secret");
+        let created_mode = home.look(&cx, &secret_path).expect("look env-secret").mode & 0o7777;
+        assert_ne!(
+            created_mode, 0o600,
+            "Windows policy must not call set_mode_synced(..., 0o600), which iocp::files refuses"
+        );
+
+        // Windows `iocp::stamp::mode` always synthesizes 0o644 (writable) or 0o444 (read-only).
+        // Windows policy reloads cleanly under both, while Posix0600 refuses 0o644 loudly.
+        home.set_mode_synced(&cx, &secret_path, FileMode::FILE).expect("set sim mode 0o644");
+        let reloaded_rw = load_or_create_with_policy(&cx, &home, &mut rng, &frame, SecretModePolicy::WindowsInheritedDacl)
+            .expect("windows policy reloads 0o644 synthesized stamp");
+        assert_eq!(created, reloaded_rw);
+
+        let posix_err = load_or_create_with_policy(&cx, &home, &mut rng, &frame, SecretModePolicy::Posix0600)
+            .expect_err("unix policy must still refuse 0o644");
+        assert!(matches!(posix_err, EnvSecretError::OpenMode { mode: 0o644 }), "got {posix_err:?}");
+
+        let mode_0444 = FileMode::new(0o444).expect("0444 is valid mode");
+        home.set_mode_synced(&cx, &secret_path, mode_0444).expect("set sim mode 0o444");
+        let reloaded_ro = load_or_create_with_policy(&cx, &home, &mut rng, &frame, SecretModePolicy::WindowsInheritedDacl)
+            .expect("windows policy reloads 0o444 read-only synthesized stamp");
+        assert_eq!(created, reloaded_ro);
+
+        // Windows policy still enforces exact 32-byte length and rejects non-files.
+        home.publish_synced(&cx, &secret_path, bstd::fs::Content::bytes(&[0x5Au8; 16])).expect("write truncated");
+        let bad_len = load_or_create_with_policy(&cx, &home, &mut rng, &frame, SecretModePolicy::WindowsInheritedDacl)
+            .expect_err("truncated secret must be refused");
+        assert!(matches!(bad_len, EnvSecretError::BadLength { got: 16 }), "got {bad_len:?}");
+
+        home.remove_unsynced(&cx, &secret_path, Unsynced::No).expect("remove file");
+        home.make_dir_synced(&cx, &secret_path).expect("make dir at env-secret");
+        let not_file = load_or_create_with_policy(&cx, &home, &mut rng, &frame, SecretModePolicy::WindowsInheritedDacl)
+            .expect_err("directory at env-secret must be refused");
+        assert!(matches!(not_file, EnvSecretError::NotAFile), "got {not_file:?}");
+    }
+
+    #[test]
+    fn host_policy_matches_target_os() {
+        #[cfg(windows)]
+        assert!(SecretModePolicy::for_host() == SecretModePolicy::WindowsInheritedDacl);
+        #[cfg(not(windows))]
+        assert!(SecretModePolicy::for_host() == SecretModePolicy::Posix0600);
     }
 }

@@ -1507,6 +1507,25 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         self.push(Op::SlotDead, Flags::NONE, Ty::NONE, 0, |w| w.word(slot.0));
     }
 
+    /// Allocates `size` bytes on the stack aligned to `align` (power of two >= 1), probing every
+    /// 4 KiB page. Returns a non-null aligned dangling pointer without moving `SP` when `size == 0`.
+    pub fn dyn_alloca(&mut self, size: Value, align: Value) -> Value {
+        self.push(Op::DynAlloca, Flags::NONE, Ty::PTR, 0, |w| {
+            w.value(size);
+            w.value(align);
+        })
+    }
+
+    /// Captures the current stack pointer (`ptr`) for a matching [`Self::stack_restore`].
+    pub fn stack_save(&mut self) -> Value {
+        self.push(Op::StackSave, Flags::NONE, Ty::PTR, 0, |_| {})
+    }
+
+    /// Restores the stack pointer to a pointer previously returned by [`Self::stack_save`].
+    pub fn stack_restore(&mut self, saved: Value) {
+        self.push(Op::StackRestore, Flags::NONE, Ty::NONE, 0, |w| w.word(saved.0));
+    }
+
     // Memory.
 
     pub fn load(&mut self, ty: Ty, flags: Flags, ptr: Value, offset: i32, attrs: MemAttrs) -> Value {

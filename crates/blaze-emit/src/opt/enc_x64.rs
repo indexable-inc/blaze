@@ -1358,11 +1358,42 @@ pub(crate) fn mulx_r64<A: Allocator>(buf: &mut Vec<u8, A>, hi: XReg, lo: XReg, s
 }
 
 /// SSSE3 `pshufb dst_xmm, idx_xmm` (16-byte vectorized LUT lookup: `66 [REX] 0F 38 00 /r`).
-#[allow(dead_code)]
 pub(crate) fn pshufb_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, idx: XReg) {
     buf.push(0x66);
     emit_rex(buf, false, dst, 0, idx);
     buf.extend_from_slice(&[0x0f, 0x38, 0x00, modrm(3, dst, idx)]);
+}
+
+/// SSE4.2 `crc32 dst, src` (Castagnoli polynomial `0x82F6_3B78`) for `data_bytes` in `{1, 2, 4, 8}`.
+/// - `1`: `F2 [REX] 0F 38 F0 /r` (`crc32 r32, r8`; forces REX when `src >= 4` for `spl/bpl/sil/dil`).
+/// - `2`: `66 F2 [REX] 0F 38 F1 /r` (`crc32 r32, r16`).
+/// - `4`: `F2 [REX] 0F 38 F1 /r` (`crc32 r32, r32`).
+/// - `8`: `F2 REX.W 0F 38 F1 /r` (`crc32 r64, r64`; zero-extends 32-bit CRC result to 64 bits).
+pub(crate) fn crc32_rr<A: Allocator>(buf: &mut Vec<u8, A>, data_bytes: u8, dst: XReg, src: XReg) {
+    match data_bytes {
+        1 => {
+            buf.push(0xf2);
+            if dst >= 8 || src >= 4 {
+                buf.push(rex(false, dst, 0, src));
+            }
+            buf.extend_from_slice(&[0x0f, 0x38, 0xf0, modrm(3, dst, src)]);
+        }
+        2 => {
+            buf.extend_from_slice(&[0x66, 0xf2]);
+            emit_rex(buf, false, dst, 0, src);
+            buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
+        }
+        4 => {
+            buf.push(0xf2);
+            emit_rex(buf, false, dst, 0, src);
+            buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
+        }
+        _ => {
+            buf.push(0xf2);
+            buf.push(rex(true, dst, 0, src));
+            buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
+        }
+    }
 }
 
 /// AVX2 `vpshufb dst, tbl, idx` (16B/32B non-destructive vectorized LUT: `VEX.{128,256}.66.0F38.W0 00 /r`).
@@ -1384,7 +1415,6 @@ pub(crate) fn vpshufb_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XR
 }
 
 /// AVX2 `vpshufb ymm_dst, ymm_src, ymm_mask` (`VEX.256.66.0F38.WIG 00 /r`): 32-byte parallel LUT.
-#[allow(dead_code)]
 pub(crate) fn vpshufb_ymm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg, mask: XReg) {
     avx2_vpshufb(buf, true, dst, src, mask);
 }
@@ -1579,12 +1609,91 @@ pub(crate) fn syscall<A: Allocator>(buf: &mut Vec<u8, A>) {
     buf.extend_from_slice(&[0x0f, 0x05]);
 }
 
+/// `rdtsc`: reads the 64-bit time-stamp counter into `edx:eax`.
+pub(crate) fn rdtsc<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0x0f, 0x31]);
+}
+
+/// Single-byte `nop` (`90`).
+pub(crate) fn nop<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.push(0x90);
+}
+
+/// Spin-wait `pause` (`F3 90`).
+pub(crate) fn pause<A: Allocator>(buf: &mut Vec<u8, A>) {
+    buf.extend_from_slice(&[0xf3, 0x90]);
+}
+
+/// Exact `mov dst, imm` that NEVER substitutes `xor` (preserving flags in inline `asm!`).
+pub(crate) fn mov_imm_exact<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, val: i128) -> Result<(), &'static str> {
+    if !w64 {
+        let v32 = if let Ok(u) = u32::try_from(val) {
+            u
+        } else if let Ok(s) = i32::try_from(val) {
+            s.cast_unsigned()
+        } else {
+            return Err("a 32-bit `mov` immediate outside 32-bit range in an x86-64 `asm!` template");
+        };
+        emit_rex(buf, false, 0, 0, dst);
+        buf.push(0xb8 | (dst & 7));
+        buf.extend_from_slice(&v32.to_le_bytes());
+        return Ok(());
+    }
+    if let Ok(s32) = i32::try_from(val) {
+        buf.push(rex(true, 0, 0, dst));
+        buf.push(0xc7);
+        buf.push(modrm(3, 0, dst));
+        buf.extend_from_slice(&s32.to_le_bytes());
+        return Ok(());
+    }
+    let v64 = if let Ok(u) = u64::try_from(val) {
+        u
+    } else if let Ok(s) = i64::try_from(val) {
+        s.cast_unsigned()
+    } else {
+        return Err("a 64-bit `mov` immediate outside 64-bit range in an x86-64 `asm!` template");
+    };
+    buf.push(rex(true, 0, 0, dst));
+    buf.push(0xb8 | (dst & 7));
+    buf.extend_from_slice(&v64.to_le_bytes());
+    Ok(())
+}
+
+/// Indirect `call qword ptr [base + disp]` (`[REX.B] FF /2`).
+pub(crate) fn call_mem_disp<A: Allocator>(buf: &mut Vec<u8, A>, base: XReg, disp: i32) {
+    emit_rex(buf, false, 0, 0, base);
+    buf.push(0xff);
+    emit_mem_base_disp(buf, 2, base, disp);
+}
+
+/// Indirect `jmp qword ptr [base + disp]` (`[REX.B] FF /4`).
+pub(crate) fn jmp_mem_disp<A: Allocator>(buf: &mut Vec<u8, A>, base: XReg, disp: i32) {
+    emit_rex(buf, false, 0, 0, base);
+    buf.push(0xff);
+    emit_mem_base_disp(buf, 4, base, disp);
+}
+
+/// `movups xmm, xmmword ptr [base + disp]` (unaligned 128-bit load: `[REX] 0F 10 /r`).
+pub(crate) fn movups_load<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, base: XReg, disp: i32) {
+    emit_rex(buf, false, dst, 0, base);
+    buf.extend_from_slice(&[0x0f, 0x10]);
+    emit_mem_base_disp(buf, dst, base, disp);
+}
+
+/// `movups xmmword ptr [base + disp], xmm` (unaligned 128-bit store: `[REX] 0F 11 /r`).
+pub(crate) fn movups_store<A: Allocator>(buf: &mut Vec<u8, A>, src: XReg, base: XReg, disp: i32) {
+    emit_rex(buf, false, src, 0, base);
+    buf.extend_from_slice(&[0x0f, 0x11]);
+    emit_mem_base_disp(buf, src, base, disp);
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::{Alloc, Vec};
 
     use super::{
-        Cc, R8, R10, R11, RAX, RBP, RCX, RDI, RDX, RSI, RSP, adc_ri, adc_rm, adc_rr, alu_rr_sized, bsf, bsr, cvts2si,
+        Cc, R8, R10, R11, RAX, RBP, RCX, RDI, RDX, RSI, RSP, adc_ri, adc_rm, adc_rr, alu_rr_sized, bsf, bsr, crc32_rr,
+        cvts2si,
         cvtsd2ss, cvtsi2s, cvtss2sd, cvtts2si, fp_bitwise, jcc_rel8, load_sib_disp, lock_cmpxchg, lock_xadd,
         mov_fs_zero, movsxd_sib, prefetcht0, rounds, sbb_rm, sbb_rr, shld_cl, shld_ri, shrd_cl, shrd_ri, sqrts,
         vfmadd231pd_xmm, vfmadd231pd_ymm, vfmadd231ps_xmm, vfmadd231ps_ymm, vpabsb_xmm, vphaddd_xmm, vpmaddubsw_xmm,
@@ -1640,6 +1749,39 @@ mod tests {
         buf.clear();
         vpshufb_xmm(&mut buf, 8, 9, 10);
         assert_eq!(buf.as_slice(), &[0xc4, 0x42, 0x31, 0x00, 0xc2]);
+    }
+
+    #[test]
+    fn encodes_sse42_crc32_all_widths() {
+        let alloc = test_alloc();
+        let mut buf: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
+
+        crc32_rr(&mut buf, 1, RAX, RCX);
+        assert_eq!(buf.as_slice(), &[0xf2, 0x0f, 0x38, 0xf0, 0xc1]);
+
+        buf.clear();
+        crc32_rr(&mut buf, 1, RAX, RSI);
+        assert_eq!(buf.as_slice(), &[0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc6]);
+
+        buf.clear();
+        crc32_rr(&mut buf, 1, R10, R11);
+        assert_eq!(buf.as_slice(), &[0xf2, 0x45, 0x0f, 0x38, 0xf0, 0xd3]);
+
+        buf.clear();
+        crc32_rr(&mut buf, 2, RAX, RCX);
+        assert_eq!(buf.as_slice(), &[0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc1]);
+
+        buf.clear();
+        crc32_rr(&mut buf, 4, RAX, RCX);
+        assert_eq!(buf.as_slice(), &[0xf2, 0x0f, 0x38, 0xf1, 0xc1]);
+
+        buf.clear();
+        crc32_rr(&mut buf, 8, RAX, RCX);
+        assert_eq!(buf.as_slice(), &[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1]);
+
+        buf.clear();
+        crc32_rr(&mut buf, 8, R10, R11);
+        assert_eq!(buf.as_slice(), &[0xf2, 0x4d, 0x0f, 0x38, 0xf1, 0xd3]);
     }
 
     #[test]

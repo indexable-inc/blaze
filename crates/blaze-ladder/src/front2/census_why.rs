@@ -481,13 +481,8 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
     // (iii) the unresolved imports, macro paths and refused calls of those modules.
     for m in chain.iter() {
         let path = c.path_of(*m).unwrap_or("?");
-        if let Some(failed) = c.failed.get(m) {
-            block.line(format_args!("module `{path}`: its task failed: {failed:?}"));
-        }
         let Some(done) = c.done.get(m) else {
-            if c.failed.get(m).is_none() {
-                block.line(format_args!("not recorded: module `{path}` has no finished scope (CrateNames::done)"));
-            }
+            block.line(format_args!("not recorded: module `{path}` has no finished scope (CrateNames::done)"));
             continue;
         };
         for e in done.scope.errors.iter() {

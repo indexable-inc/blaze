@@ -606,7 +606,7 @@ fn lir_only_code_store_intercepts_stubs_and_forwards_real_entries() {
     let lir_payload = b"BLZLIR02synthetic-payload";
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
     let ctx = LirKeyCtx {
-        producer_digest: [0x33; 32],
+        producer_digest: blaze_ladder::run::make_one::export_lto::LtoProducerId::for_tests(b"lir-only-store-test"),
         machine: export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }),
         symbol: CodeSymbol::of_name("stub_fn"),
         body_key: [0x44; 32],
@@ -1025,11 +1025,12 @@ fn cli_lto_runner_parallel_workers_match_sequential_lto() {
     let shared = blaze_own::testing::heap().shared();
     let alloc = Alloc::from(shared);
     let io: Io = bstd::test::native("/tmp".as_ref()).expect("native test io");
+    let clock = io.need_clock().expect("clock");
     let workers = NonZeroU32::new(4).expect("4 workers");
 
     io.with_test_workers(workers, |cx| {
         assert_eq!(cx.workers(), 4, "test pool must run with 4 real workers");
-        let runner = CliLtoRunner { cx, workers };
+        let runner = CliLtoRunner { cx, clock: &clock, workers };
 
         // 1. Direct `CliLtoRunner::par_map` across serial threshold (<4) and parallel (>=4)
         //    batches, exercising scratch bump allocations and verifying exact-once execution.
@@ -1174,11 +1175,12 @@ fn cli_lto_runner_par_dag_breaks_level_barrier_and_parallelizes_multi_node_scc()
     let shared = blaze_own::testing::heap().shared();
     let alloc = Alloc::from(shared);
     let io: bstd::io::Io = bstd::test::native("/tmp".as_ref()).expect("native test io");
+    let clock = io.need_clock().expect("clock");
     let workers = NonZeroU32::new(4).expect("4 workers");
 
     io.with_test_workers(workers, |cx| {
         assert_eq!(cx.workers(), 4, "test pool must run with 4 real workers");
-        let runner = CliLtoRunner { cx, workers };
+        let runner = CliLtoRunner { cx, clock: &clock, workers };
         assert_eq!(runner.max_workers(), 4);
 
         // 1. Direct Kahn DAG level-barrier elimination proof (Rule 23):
@@ -1822,12 +1824,14 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
             hot_pgo_opt_bodies: 5,
             mid_opt_bodies: 20,
             cold_fast_bodies: 100,
+            direct_isel_hits: 82,
+            direct_isel_unsupported: 18,
             pre_emit_lir_dedup_folded: 15,
         },
     );
     assert_eq!(
         lto_line.as_str(),
-        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000 hot_opt=5 mid_opt=20 cold_fast=100 lir_dedup=15)"
+        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000 hot_opt=5 mid_opt=20 cold_fast=100 direct_isel=82/100 lir_dedup=15)"
     );
 
     let mut link_line = String::new_in(erased.handle());
@@ -2029,7 +2033,7 @@ fn run_lir_stub_write_before_publish_dst() using alloc: Alloc<'static> {
     }
 
     let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
-    let producer = [0xA5u8; 32];
+    let producer = blaze_ladder::run::make_one::export_lto::LtoProducerId::for_tests(b"dst-lir-stub-test");
     let reads = [Read { fact: [0x17; 32], digest: [0x29; 32] }];
 
     macro_rules! dst_try {
@@ -2854,7 +2858,7 @@ fn run_export_walk_concurrent_gc_dst() using alloc: Alloc<'static> {
     }
 
     let machine = export_lto_machine(Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true });
-    let producer = [0x5Au8; 32];
+    let producer = blaze_ladder::run::make_one::export_lto::LtoProducerId::for_tests(b"dst-export-walk-lir-test");
     let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
 
     macro_rules! dst_try {

@@ -11,6 +11,7 @@
  * lit. The model itself (`Model`, scene.ts) is uploaded once.
  */
 import type { BirdMove } from './birds';
+import type { SqLeg } from './squirrel';
 import { AIR_N, type Air, SOLID_N, TURN, leePoint, shelterFor, solveAir } from './flow';
 import { type Collider, type RopePlant, Ropes, type Strand } from './ivy';
 import { type M4, type V3, cross, norm, ortho } from './math';
@@ -18,6 +19,7 @@ import { STRIDE } from './mesh';
 import { COMPOSE, HDR, PRESENT, SCENE, SHADOW, TRAMPLE } from './shaders.wgsl';
 import { TRAMPLE_FLOATS, Trample } from './trample';
 import { BONES, PRINTS } from './world';
+import { cameraAxes } from './frames';
 import { BOLT_FAR, type Env, type Weather } from './sky';
 
 /** A draw of one plant shape over a run of instances. */
@@ -61,6 +63,8 @@ export type Frame = {
 	time: number;
 	/** What the Sim asked of the birds lately (behave.ts `Sim.birdMoves`): birds.ts `birdBones` poses them from it on either clock. */
 	birdMoves?: BirdMove[];
+	/** The squirrel's legs (behave.ts `Sim.squirrel`): squirrel.ts `squirrelBones` poses it from them on either clock. */
+	squirrel?: SqLeg[];
 	/** Superseded by `Env` (sky.ts), which the engine reads: story.ts may stop filling it. */
 	sky?: { sun: V3; up: V3; down: V3 };
 	bones: M4[];
@@ -149,12 +153,6 @@ export function boltPlace(bearing: number, yaw: number, pitch: number): { face: 
 	const ahead = (Math.cos(bearing) * fwd[0] + Math.sin(bearing) * fwd[2]) / fl;
 	const across = (Math.cos(bearing) * right[0] + Math.sin(bearing) * right[2]) / rl;
 	return { face: Math.min(1, Math.max(0, (ahead + 0.35) / 0.5)), x: 0.03 + 0.24 * (0.5 + 0.5 * across) };
-}
-export function cameraAxes(yaw: number, pitch: number): { right: V3; up: V3; fwd: V3 } {
-	const fwd: V3 = [-Math.cos(pitch) * Math.sin(yaw), -Math.sin(pitch), -Math.cos(pitch) * Math.cos(yaw)];
-	const right = norm(cross(fwd, [0, 1, 0]));
-	const up = cross(right, fwd);
-	return { right, up, fwd };
 }
 
 export type Hdr = 'off' | 'on' | 'map' | 'sim';

@@ -120,7 +120,7 @@ impl Default for GpuEmitOpts<'_> {
 }
 
 /// Typed error returned by [`emit_msl`] and [`emit_wgsl`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LowerGpuError {
     /// Function index is out of bounds.
     InvalidFuncIndex { index: usize, count: usize },
@@ -147,6 +147,13 @@ impl LowerGpuError {
             Self::UnsupportedType { .. } => "HLIR->GPU: scalar type is unsupported on target",
             Self::UnsupportedMslCoopChain { what } => what,
         }
+    }
+}
+
+impl core::fmt::Display for LowerGpuError {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.describe())
     }
 }
 
@@ -2837,10 +2844,16 @@ mod tests {
             );
 
             // Negative control: pre-Metal 4.1 refuses direct cooperative_tensor chaining loudly.
-            assert!(matches!(
-                emit_hlir_msl41_coop_chain(&m_relu, &ver_relu, 0, GpuEmitOpts::new(), &alloc),
-                Err(LowerGpuError::UnsupportedMslCoopChain { .. })
-            ));
+            match emit_hlir_msl41_coop_chain(&m_relu, &ver_relu, 0, GpuEmitOpts::new(), &alloc) {
+                Err(LowerGpuError::UnsupportedMslCoopChain { .. }) => {}
+                Ok(unexpected) => {
+                    unexpected.drop_with(&alloc);
+                    panic!("pre-Metal 4.1 must refuse direct cooperative_tensor chaining");
+                }
+                Err(other) => {
+                    panic!("expected UnsupportedMslCoopChain, got {other:?}");
+                }
+            }
 
             msl_direct.drop_with(&alloc);
             msl_via_emit.drop_with(&alloc);

@@ -1,0 +1,1444 @@
+{
+	"entries": [
+		{
+			"key": "robot type | type | L",
+			"p50": 0.007977720115290913,
+			"p95": 0.020958912452571515,
+			"over": 0,
+			"steps": 242,
+			"worstAt": "2.2 cm at 2.25 s"
+		},
+		{
+			"key": "robot type | type | R",
+			"p50": 0.007637193732841867,
+			"p95": 0.02116079569629504,
+			"over": 0,
+			"steps": 242,
+			"worstAt": "2.4 cm at 0.38 s"
+		},
+		{
+			"key": "robot enter | enter | L",
+			"p50": 0.0026479285707398485,
+			"p95": 0.01954770107365857,
+			"over": 0,
+			"steps": 62,
+			"worstAt": "2.1 cm at 0.03 s"
+		},
+		{
+			"key": "robot enter | enter | R",
+			"p50": 0.04827477253361611,
+			"p95": 0.07628742943988398,
+			"over": 0.13333333333333333,
+			"steps": 62,
+			"worstAt": "7.8 cm at 0.22 s"
+		},
+		{
+			"key": "robot glance | glance | L",
+			"p50": 0.005223834790601838,
+			"p95": 0.014490711695445632,
+			"over": 0,
+			"steps": 168,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot glance | glance | R",
+			"p50": 0.0052238325814636674,
+			"p95": 0.014490682382617212,
+			"over": 0,
+			"steps": 168,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot read | read | L",
+			"p50": 0.006374899373474881,
+			"p95": 0.014861048001412294,
+			"over": 0,
+			"steps": 168,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot read | read | R",
+			"p50": 0.006374900281081378,
+			"p95": 0.014861098542454428,
+			"over": 0,
+			"steps": 168,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot think | think | L",
+			"p50": 0.021587490378221125,
+			"p95": 0.02188427866602053,
+			"over": 0,
+			"steps": 194,
+			"worstAt": "2.2 cm at 2.13 s"
+		},
+		{
+			"key": "robot think | think | R",
+			"p50": 0.007759651815397383,
+			"p95": 0.018715148201294766,
+			"over": 0,
+			"steps": 194,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot gaugeLook | gaugeLook | L",
+			"p50": 1.6511789834344506e-7,
+			"p95": 3.833840669382343e-7,
+			"over": 0,
+			"steps": 156,
+			"worstAt": "0.0 cm at 1.35 s"
+		},
+		{
+			"key": "robot gaugeLook | gaugeLook | R",
+			"p50": 0.03321357188126339,
+			"p95": 0.15970054514710313,
+			"over": 0.3,
+			"steps": 156,
+			"worstAt": "18.1 cm at 1.47 s"
+		},
+		{
+			"key": "robot gaugeTap | gaugeTap | L",
+			"p50": 1.640025616380367e-7,
+			"p95": 4.0808314653989003e-7,
+			"over": 0,
+			"steps": 182,
+			"worstAt": "0.0 cm at 0.58 s"
+		},
+		{
+			"key": "robot gaugeTap | gaugeTap | R",
+			"p50": 0.002954915878467243,
+			"p95": 0.18727484253804322,
+			"over": 0.31666666666666665,
+			"steps": 182,
+			"worstAt": "24.1 cm at 0.22 s"
+		},
+		{
+			"key": "robot ack | ack | L",
+			"p50": 0.02159809938643839,
+			"p95": 0.02159818567266666,
+			"over": 0,
+			"steps": 120,
+			"worstAt": "2.2 cm at 1.92 s"
+		},
+		{
+			"key": "robot ack | ack | R",
+			"p50": 0.021598108417577668,
+			"p95": 0.021598174741293313,
+			"over": 0,
+			"steps": 120,
+			"worstAt": "2.2 cm at 1.03 s"
+		},
+		{
+			"key": "robot nod | nod | L",
+			"p50": 0.021598096958641656,
+			"p95": 0.021598184568598834,
+			"over": 0,
+			"steps": 96,
+			"worstAt": "2.2 cm at 1.08 s"
+		},
+		{
+			"key": "robot nod | nod | R",
+			"p50": 0.021598110178750535,
+			"p95": 0.021598175713672337,
+			"over": 0,
+			"steps": 96,
+			"worstAt": "2.2 cm at 1.03 s"
+		},
+		{
+			"key": "robot kettlePeer | kettlePeer | L",
+			"p50": 6.701803483548167e-8,
+			"p95": 1.2059649088776065e-7,
+			"over": 0,
+			"steps": 194,
+			"worstAt": "0.0 cm at 2.43 s"
+		},
+		{
+			"key": "robot kettlePeer | kettlePeer | R",
+			"p50": 1.226995287823171e-7,
+			"p95": 2.254082017322791e-7,
+			"over": 0,
+			"steps": 194,
+			"worstAt": "0.0 cm at 0.68 s"
+		},
+		{
+			"key": "robot kettleLid | kettleLid | L",
+			"p50": 6.62956005885401e-8,
+			"p95": 1.262328117502017e-7,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "0.0 cm at 0.33 s"
+		},
+		{
+			"key": "robot kettleLid | kettleLid | R",
+			"p50": 1.5722690396008178e-7,
+			"p95": 0.009028055125410007,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "1.2 cm at 3.37 s"
+		},
+		{
+			"key": "robot peer | peer | L",
+			"p50": 0.007566008155860627,
+			"p95": 0.08138245293860737,
+			"over": 0.31666666666666665,
+			"steps": 290,
+			"worstAt": "8.6 cm at 4.73 s"
+		},
+		{
+			"key": "robot peer | peer | R",
+			"p50": 0.007565979047375528,
+			"p95": 0.08138242334767529,
+			"over": 0.31666666666666665,
+			"steps": 290,
+			"worstAt": "8.6 cm at 4.73 s"
+		},
+		{
+			"key": "robot lookUp | lookUp | L",
+			"p50": 0.021598109888840922,
+			"p95": 0.021598188045610145,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "2.2 cm at 1.73 s"
+		},
+		{
+			"key": "robot lookUp | lookUp | R",
+			"p50": 0.0007110138197284914,
+			"p95": 0.05328033801771038,
+			"over": 0.13333333333333333,
+			"steps": 314,
+			"worstAt": "5.7 cm at 3.00 s"
+		},
+		{
+			"key": "robot wave | wave | L",
+			"p50": 0.021598106502036793,
+			"p95": 0.021598181896441533,
+			"over": 0,
+			"steps": 168,
+			"worstAt": "2.2 cm at 2.70 s"
+		},
+		{
+			"key": "robot wave | wave | R",
+			"p50": 0.02009071397068868,
+			"p95": 0.12725252254697034,
+			"over": 0.24999999999999997,
+			"steps": 168,
+			"worstAt": "15.4 cm at 1.47 s"
+		},
+		{
+			"key": "robot startle | startle | L",
+			"p50": 0.010469004958185016,
+			"p95": 0.01967322343716291,
+			"over": 0,
+			"steps": 62,
+			"worstAt": "2.2 cm at 0.02 s"
+		},
+		{
+			"key": "robot startle | startle | R",
+			"p50": 0.0337161548802172,
+			"p95": 0.05798560242952002,
+			"over": 0.13333333333333333,
+			"steps": 62,
+			"worstAt": "6.0 cm at 0.25 s"
+		},
+		{
+			"key": "robot storyKey | storyKey | L",
+			"p50": 0.0032183887993234473,
+			"p95": 0.019715918133676957,
+			"over": 0,
+			"steps": 182,
+			"worstAt": "2.1 cm at 0.03 s"
+		},
+		{
+			"key": "robot storyKey | storyKey | R",
+			"p50": 0.005793117273387325,
+			"p95": 0.019394566853333375,
+			"over": 0,
+			"steps": 182,
+			"worstAt": "2.1 cm at 2.38 s"
+		},
+		{
+			"key": "robot toFox | toFox | L",
+			"p50": 0.016112762551342637,
+			"p95": 0.01637759538286173,
+			"over": 0,
+			"steps": 182,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot toFox | toFox | R",
+			"p50": 0.016112777251746115,
+			"p95": 0.016377561512690163,
+			"over": 0,
+			"steps": 182,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot watch | watch | L",
+			"p50": 0.3249609254324026,
+			"p95": 0.33120844442015757,
+			"over": 2.966666666666661,
+			"steps": 182,
+			"worstAt": "33.5 cm at 0.42 s"
+		},
+		{
+			"key": "robot watch | watch | R",
+			"p50": 0.00011791834805356818,
+			"p95": 0.18249070536126152,
+			"over": 0.49999999999999994,
+			"steps": 182,
+			"worstAt": "23.2 cm at 0.25 s"
+		},
+		{
+			"key": "robot awe | awe | L",
+			"p50": 0.02867535826240999,
+			"p95": 0.1920120063194048,
+			"over": 0.6500000000000004,
+			"steps": 182,
+			"worstAt": "21.2 cm at 0.25 s"
+		},
+		{
+			"key": "robot awe | awe | R",
+			"p50": 0.0029357729036482943,
+			"p95": 0.06178237992654428,
+			"over": 0.15,
+			"steps": 182,
+			"worstAt": "7.4 cm at 1.65 s"
+		},
+		{
+			"key": "robot cheer | cheer | L",
+			"p50": 0.008773053108887055,
+			"p95": 0.29775392308189114,
+			"over": 0.6666666666666671,
+			"steps": 302,
+			"worstAt": "49.8 cm at 0.62 s"
+		},
+		{
+			"key": "robot cheer | cheer | R",
+			"p50": 0.008074343913969256,
+			"p95": 0.06632226939332873,
+			"over": 0.24999999999999997,
+			"steps": 302,
+			"worstAt": "11.2 cm at 2.62 s"
+		},
+		{
+			"key": "robot powerDown | powerDown | L",
+			"p50": 0.11238865375199578,
+			"p95": 0.19428805612633315,
+			"over": 1.649999999999999,
+			"steps": 314,
+			"worstAt": "19.5 cm at 2.22 s"
+		},
+		{
+			"key": "robot powerDown | powerDown | R",
+			"p50": 0.09580587425862748,
+			"p95": 0.19449616835772768,
+			"over": 1.6166666666666658,
+			"steps": 314,
+			"worstAt": "19.5 cm at 5.23 s"
+		},
+		{
+			"key": "robot powerUp | powerUp | L",
+			"p50": 0.001454684129807407,
+			"p95": 0.05110774859287915,
+			"over": 0.2333333333333333,
+			"steps": 278,
+			"worstAt": "10.8 cm at 0.13 s"
+		},
+		{
+			"key": "robot powerUp | powerUp | R",
+			"p50": 0.0014547000719712024,
+			"p95": 0.2087396211353983,
+			"over": 0.5833333333333335,
+			"steps": 278,
+			"worstAt": "34.9 cm at 0.25 s"
+		},
+		{
+			"key": "robot stretch | stretch | L",
+			"p50": 0.24147992809053823,
+			"p95": 0.5979964165460855,
+			"over": 1.016666666666668,
+			"steps": 182,
+			"worstAt": "60.2 cm at 0.88 s"
+		},
+		{
+			"key": "robot stretch | stretch | R",
+			"p50": 0.02783491725148305,
+			"p95": 0.054337865909117065,
+			"over": 0.19999999999999998,
+			"steps": 182,
+			"worstAt": "5.8 cm at 1.55 s"
+		},
+		{
+			"key": "robot rainLook | rainLook | L",
+			"p50": 0.021598108353755318,
+			"p95": 0.021598184796586227,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "2.2 cm at 5.05 s"
+		},
+		{
+			"key": "robot rainLook | rainLook | R",
+			"p50": 0.015023212103681257,
+			"p95": 0.02385625137944383,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "2.6 cm at 2.68 s"
+		},
+		{
+			"key": "robot wipe | wipe | L",
+			"p50": 0.021598108321987386,
+			"p95": 0.021598181495391715,
+			"over": 0,
+			"steps": 218,
+			"worstAt": "2.2 cm at 1.42 s"
+		},
+		{
+			"key": "robot wipe | wipe | R",
+			"p50": 0.027032146507122157,
+			"p95": 0.049731823453007244,
+			"over": 0.11666666666666665,
+			"steps": 218,
+			"worstAt": "5.9 cm at 1.83 s"
+		},
+		{
+			"key": "robot handOut | handOut | L",
+			"p50": 0.021598116020419843,
+			"p95": 0.021598195398939212,
+			"over": 0,
+			"steps": 230,
+			"worstAt": "2.2 cm at 2.97 s"
+		},
+		{
+			"key": "robot handOut | handOut | R",
+			"p50": 0.001846341001750827,
+			"p95": 0.019775486881934392,
+			"over": 0,
+			"steps": 230,
+			"worstAt": "2.2 cm at 0.02 s"
+		},
+		{
+			"key": "robot peek | peek | L",
+			"p50": 0.021598108951329076,
+			"p95": 0.021598184606637684,
+			"over": 0,
+			"steps": 242,
+			"worstAt": "2.2 cm at 2.32 s"
+		},
+		{
+			"key": "robot peek | peek | R",
+			"p50": 0.021598128282812986,
+			"p95": 0.07070439350717964,
+			"over": 0.19999999999999998,
+			"steps": 242,
+			"worstAt": "7.3 cm at 3.67 s"
+		},
+		{
+			"key": "robot still | still | L",
+			"p50": 0.02159811337193284,
+			"p95": 0.02159818567266666,
+			"over": 0,
+			"steps": 302,
+			"worstAt": "2.2 cm at 2.33 s"
+		},
+		{
+			"key": "robot still | still | R",
+			"p50": 0.021598110675747875,
+			"p95": 0.021598168217167934,
+			"over": 0,
+			"steps": 302,
+			"worstAt": "2.2 cm at 1.03 s"
+		},
+		{
+			"key": "robot crumb | crumb | L",
+			"p50": 0.021598108919873547,
+			"p95": 0.0215981886169247,
+			"over": 0,
+			"steps": 542,
+			"worstAt": "2.2 cm at 3.43 s"
+		},
+		{
+			"key": "robot crumb | crumb | R",
+			"p50": 0.007390146901293919,
+			"p95": 0.018920453092376204,
+			"over": 0,
+			"steps": 542,
+			"worstAt": "2.2 cm at 0.02 s"
+		},
+		{
+			"key": "robot notice | notice | L",
+			"p50": 0.002630806721890143,
+			"p95": 0.015206955651918048,
+			"over": 0,
+			"steps": 156,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot notice | notice | R",
+			"p50": 0.0026308023559347433,
+			"p95": 0.01520685379478174,
+			"over": 0,
+			"steps": 156,
+			"worstAt": "2.1 cm at 0.02 s"
+		},
+		{
+			"key": "robot pet | pet | L",
+			"p50": 0.021598113827660012,
+			"p95": 0.02159818747638096,
+			"over": 0,
+			"steps": 674,
+			"worstAt": "2.2 cm at 8.00 s"
+		},
+		{
+			"key": "robot pet | pet | R",
+			"p50": 0.07451884390447652,
+			"p95": 0.18643153252805852,
+			"over": 1.1333333333333342,
+			"steps": 674,
+			"worstAt": "19.5 cm at 3.97 s"
+		},
+		{
+			"key": "robot pat | pat | L",
+			"p50": 0.02159811301188715,
+			"p95": 0.021598190555568112,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "2.2 cm at 4.55 s"
+		},
+		{
+			"key": "robot pat | pat | R",
+			"p50": 0.01851873280869789,
+			"p95": 0.03960487281136018,
+			"over": 0.016666666666666666,
+			"steps": 314,
+			"worstAt": "6.5 cm at 1.73 s"
+		},
+		{
+			"key": "robot comfort | comfort | L",
+			"p50": 0.021598109255595542,
+			"p95": 0.02159818952387877,
+			"over": 0,
+			"steps": 842,
+			"worstAt": "2.2 cm at 8.17 s"
+		},
+		{
+			"key": "robot comfort | comfort | R",
+			"p50": 0.2954900691307238,
+			"p95": 0.33031839438476784,
+			"over": 5.549999999999986,
+			"steps": 842,
+			"worstAt": "33.2 cm at 10.65 s"
+		},
+		{
+			"key": "robot comfort | type | L",
+			"p50": 0.02159814068285162,
+			"p95": 0.02159814068285162,
+			"over": 0,
+			"steps": 1,
+			"worstAt": "2.2 cm at 14.05 s"
+		},
+		{
+			"key": "robot comfort | type | R",
+			"p50": 0.02156907162481871,
+			"p95": 0.02156907162481871,
+			"over": 0,
+			"steps": 1,
+			"worstAt": "2.2 cm at 14.05 s"
+		},
+		{
+			"key": "robot goodnight | goodnight | L",
+			"p50": 0.021598115065536473,
+			"p95": 0.021598194712033777,
+			"over": 0,
+			"steps": 410,
+			"worstAt": "2.2 cm at 5.57 s"
+		},
+		{
+			"key": "robot goodnight | goodnight | R",
+			"p50": 0.13374015766794647,
+			"p95": 0.27065579482476665,
+			"over": 2.2666666666666635,
+			"steps": 410,
+			"worstAt": "27.2 cm at 4.83 s"
+		},
+		{
+			"key": "robot alarm | alarm | L",
+			"p50": 0.010553083052762478,
+			"p95": 0.02645160300635521,
+			"over": 0,
+			"steps": 108,
+			"worstAt": "2.9 cm at 0.98 s"
+		},
+		{
+			"key": "robot alarm | alarm | R",
+			"p50": 0.01995094448308538,
+			"p95": 0.05926702206513993,
+			"over": 0.13333333333333333,
+			"steps": 108,
+			"worstAt": "6.3 cm at 0.28 s"
+		},
+		{
+			"key": "robot kettleGrab | kettleGrab | L",
+			"p50": 7.0913284575771e-8,
+			"p95": 1.1814702409361357e-7,
+			"over": 0,
+			"steps": 144,
+			"worstAt": "0.0 cm at 0.33 s"
+		},
+		{
+			"key": "robot kettleGrab | kettleGrab | R",
+			"p50": 1.652013386240267e-7,
+			"p95": 0.010418596192414465,
+			"over": 0,
+			"steps": 144,
+			"worstAt": "1.2 cm at 1.97 s"
+		},
+		{
+			"key": "robot douse | douse | L",
+			"p50": 0.0001404783805488387,
+			"p95": 0.018015085782508756,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "2.2 cm at 0.02 s"
+		},
+		{
+			"key": "robot douse | douse | R",
+			"p50": 0.0006434405071957379,
+			"p95": 0.02324636329191622,
+			"over": 0,
+			"steps": 314,
+			"worstAt": "2.4 cm at 5.17 s"
+		},
+		{
+			"key": "robot kettlePut | kettlePut | L",
+			"p50": 6.841650963338588e-8,
+			"p95": 1.1690154675169221e-7,
+			"over": 0,
+			"steps": 144,
+			"worstAt": "0.0 cm at 1.72 s"
+		},
+		{
+			"key": "robot kettlePut | kettlePut | R",
+			"p50": 1.527718012319989e-7,
+			"p95": 0.013259679832343984,
+			"over": 0,
+			"steps": 144,
+			"worstAt": "1.5 cm at 1.88 s"
+		},
+		{
+			"key": "robot lamp | lamp | L",
+			"p50": 0.02159810750157713,
+			"p95": 0.021598181035232523,
+			"over": 0,
+			"steps": 482,
+			"worstAt": "2.2 cm at 3.30 s"
+		},
+		{
+			"key": "robot lamp | lamp | R",
+			"p50": 0.021598107180964374,
+			"p95": 0.02159816580352797,
+			"over": 0,
+			"steps": 482,
+			"worstAt": "2.2 cm at 2.98 s"
+		},
+		{
+			"key": "robot handLow | handLow | L",
+			"p50": 0.021598107140114512,
+			"p95": 0.021598191345039163,
+			"over": 0,
+			"steps": 362,
+			"worstAt": "2.2 cm at 5.78 s"
+		},
+		{
+			"key": "robot handLow | handLow | R",
+			"p50": 0.238489034991354,
+			"p95": 0.24030579133645125,
+			"over": 2.8166666666666615,
+			"steps": 362,
+			"worstAt": "24.1 cm at 0.80 s"
+		},
+		{
+			"key": "spell palm | crumb | L",
+			"p50": 0.02159811371533985,
+			"p95": 0.02159819018527092,
+			"over": 0,
+			"steps": 1020,
+			"worstAt": "2.2 cm at 6.77 s"
+		},
+		{
+			"key": "spell palm | crumb | R",
+			"p50": 6.248245603310324e-8,
+			"p95": 0.010085570384694906,
+			"over": 0,
+			"steps": 1020,
+			"worstAt": "2.2 cm at 3.48 s"
+		},
+		{
+			"key": "scene pet | type | L",
+			"p50": 0.004248015286936372,
+			"p95": 0.020464045320436816,
+			"over": 0,
+			"steps": 700,
+			"worstAt": "2.2 cm at 1.47 s"
+		},
+		{
+			"key": "scene pet | type | R",
+			"p50": 0.0029887894602003977,
+			"p95": 0.02108065385629922,
+			"over": 0,
+			"steps": 700,
+			"worstAt": "4.5 cm at 20.32 s"
+		},
+		{
+			"key": "scene pet | notice | L",
+			"p50": 0.002630802669955849,
+			"p95": 0.0026308820387522932,
+			"over": 0,
+			"steps": 78,
+			"worstAt": "0.3 cm at 11.70 s"
+		},
+		{
+			"key": "scene pet | notice | R",
+			"p50": 0.0026307843940344662,
+			"p95": 0.0026308547878941975,
+			"over": 0,
+			"steps": 78,
+			"worstAt": "0.3 cm at 11.80 s"
+		},
+		{
+			"key": "scene pet | pet | L",
+			"p50": 0.19862609679209783,
+			"p95": 0.19902101345117332,
+			"over": 4.166666666666657,
+			"steps": 337,
+			"worstAt": "19.9 cm at 18.02 s"
+		},
+		{
+			"key": "scene pet | pet | R",
+			"p50": 0.04292445011904103,
+			"p95": 0.18308282166347767,
+			"over": 1.3166666666666669,
+			"steps": 337,
+			"worstAt": "24.0 cm at 14.57 s"
+		},
+		{
+			"key": "scene pet | read | L",
+			"p50": 0.0063748835994562655,
+			"p95": 0.006468384283835663,
+			"over": 0,
+			"steps": 182,
+			"worstAt": "0.7 cm at 20.88 s"
+		},
+		{
+			"key": "scene pet | read | R",
+			"p50": 0.00637489009683845,
+			"p95": 0.006468393508950117,
+			"over": 0,
+			"steps": 182,
+			"worstAt": "0.7 cm at 20.88 s"
+		},
+		{
+			"key": "scene comfort | type | L",
+			"p50": 0.0031588681128161596,
+			"p95": 0.019521012402378517,
+			"over": 0,
+			"steps": 705,
+			"worstAt": "2.2 cm at 1.47 s"
+		},
+		{
+			"key": "scene comfort | type | R",
+			"p50": 0.00272278051041129,
+			"p95": 0.020150813389767205,
+			"over": 0,
+			"steps": 705,
+			"worstAt": "2.4 cm at 0.38 s"
+		},
+		{
+			"key": "scene comfort | notice | L",
+			"p50": 0.0026307996825302256,
+			"p95": 0.002630872061586455,
+			"over": 0,
+			"steps": 97,
+			"worstAt": "0.3 cm at 13.02 s"
+		},
+		{
+			"key": "scene comfort | notice | R",
+			"p50": 0.0026307972894657216,
+			"p95": 0.002630863979750863,
+			"over": 0,
+			"steps": 97,
+			"worstAt": "0.3 cm at 12.13 s"
+		},
+		{
+			"key": "scene comfort | comfort | L",
+			"p50": 4.984457662447787e-8,
+			"p95": 1.0017315854918142e-7,
+			"over": 0,
+			"steps": 127,
+			"worstAt": "0.0 cm at 18.92 s"
+		},
+		{
+			"key": "scene comfort | comfort | R",
+			"p50": 0.3232953598119776,
+			"p95": 0.44966534390526686,
+			"over": 1.7666666666666653,
+			"steps": 127,
+			"worstAt": "45.3 cm at 19.02 s"
+		},
+		{
+			"key": "scene comfort | read | L",
+			"p50": 0.01265363568561013,
+			"p95": 0.02096671893653155,
+			"over": 0,
+			"steps": 22,
+			"worstAt": "2.1 cm at 23.17 s"
+		},
+		{
+			"key": "scene comfort | read | R",
+			"p50": 0.012671374551158519,
+			"p95": 0.02090974529109854,
+			"over": 0,
+			"steps": 22,
+			"worstAt": "2.1 cm at 23.17 s"
+		},
+		{
+			"key": "scene greet | type | L",
+			"p50": 0.014868243574847567,
+			"p95": 0.02158519821534039,
+			"over": 0,
+			"steps": 59,
+			"worstAt": "2.2 cm at 0.02 s"
+		},
+		{
+			"key": "scene greet | type | R",
+			"p50": 0.012146831360408485,
+			"p95": 0.021598104473224026,
+			"over": 0,
+			"steps": 59,
+			"worstAt": "2.2 cm at 0.32 s"
+		},
+		{
+			"key": "scene greet | notice | L",
+			"p50": 0.0028430197372066694,
+			"p95": 0.020222812773368296,
+			"over": 0,
+			"steps": 42,
+			"worstAt": "2.1 cm at 4.67 s"
+		},
+		{
+			"key": "scene greet | notice | R",
+			"p50": 0.0028430789418514694,
+			"p95": 0.02022272678241554,
+			"over": 0,
+			"steps": 42,
+			"worstAt": "2.1 cm at 4.67 s"
+		},
+		{
+			"key": "scene greet | pat | L",
+			"p50": 0.02159812133602777,
+			"p95": 0.021598519921722133,
+			"over": 0,
+			"steps": 157,
+			"worstAt": "2.2 cm at 6.45 s"
+		},
+		{
+			"key": "scene greet | pat | R",
+			"p50": 0.050563662502300495,
+			"p95": 0.2564135594308526,
+			"over": 1.3166666666666669,
+			"steps": 157,
+			"worstAt": "26.6 cm at 8.12 s"
+		},
+		{
+			"key": "scene thorn | type | L",
+			"p50": 0.007956080921735845,
+			"p95": 0.019553550484130783,
+			"over": 0,
+			"steps": 637,
+			"worstAt": "2.2 cm at 4.02 s"
+		},
+		{
+			"key": "scene thorn | type | R",
+			"p50": 0.007744039164298459,
+			"p95": 0.0209589180769838,
+			"over": 0,
+			"steps": 637,
+			"worstAt": "2.4 cm at 29.85 s"
+		},
+		{
+			"key": "scene thorn | enter | L",
+			"p50": 0.0026307867079969206,
+			"p95": 0.005240645098839116,
+			"over": 0,
+			"steps": 186,
+			"worstAt": "2.1 cm at 16.77 s"
+		},
+		{
+			"key": "scene thorn | enter | R",
+			"p50": 0.04952216885566218,
+			"p95": 0.07774382735177875,
+			"over": 0.15,
+			"steps": 186,
+			"worstAt": "7.8 cm at 31.10 s"
+		},
+		{
+			"key": "scene thorn | read | L",
+			"p50": 0.006374865437064996,
+			"p95": 0.00649786733213206,
+			"over": 0,
+			"steps": 434,
+			"worstAt": "0.7 cm at 17.65 s"
+		},
+		{
+			"key": "scene thorn | read | R",
+			"p50": 0.006380217958080606,
+			"p95": 0.023343526091731768,
+			"over": 0,
+			"steps": 434,
+			"worstAt": "3.6 cm at 19.83 s"
+		},
+		{
+			"key": "scene thorn | think | L",
+			"p50": 0.021598050633142442,
+			"p95": 0.02186939019681989,
+			"over": 0,
+			"steps": 435,
+			"worstAt": "2.2 cm at 27.50 s"
+		},
+		{
+			"key": "scene thorn | think | R",
+			"p50": 0.007073121470794901,
+			"p95": 0.017613776484424328,
+			"over": 0,
+			"steps": 435,
+			"worstAt": "1.9 cm at 27.35 s"
+		},
+		{
+			"key": "scene thorn | glance | L",
+			"p50": 0.005223838509836203,
+			"p95": 0.006122921842087571,
+			"over": 0,
+			"steps": 256,
+			"worstAt": "1.1 cm at 12.57 s"
+		},
+		{
+			"key": "scene thorn | glance | R",
+			"p50": 0.005223828976968261,
+			"p95": 0.006336632456833249,
+			"over": 0,
+			"steps": 256,
+			"worstAt": "1.8 cm at 12.57 s"
+		},
+		{
+			"key": "scene thorn | storyKey | L",
+			"p50": 0.003975691258673624,
+			"p95": 0.0062615608625550745,
+			"over": 0,
+			"steps": 19,
+			"worstAt": "0.6 cm at 32.50 s"
+		},
+		{
+			"key": "scene thorn | storyKey | R",
+			"p50": 0.0062669424129544165,
+			"p95": 0.02043754744013382,
+			"over": 0,
+			"steps": 19,
+			"worstAt": "2.0 cm at 32.68 s"
+		},
+		{
+			"key": "scene thorn | toFox | L",
+			"p50": 0.015360581477887861,
+			"p95": 0.016385018891416733,
+			"over": 0,
+			"steps": 57,
+			"worstAt": "1.6 cm at 33.45 s"
+		},
+		{
+			"key": "scene thorn | toFox | R",
+			"p50": 0.01536060247915716,
+			"p95": 0.01638499318328433,
+			"over": 0,
+			"steps": 57,
+			"worstAt": "1.6 cm at 33.45 s"
+		},
+		{
+			"key": "scene thorn | startle | L",
+			"p50": 0.011674754386125261,
+			"p95": 0.016448174032832465,
+			"over": 0,
+			"steps": 31,
+			"worstAt": "1.7 cm at 33.78 s"
+		},
+		{
+			"key": "scene thorn | startle | R",
+			"p50": 0.033373509387927006,
+			"p95": 0.0594640819514272,
+			"over": 0.13333333333333333,
+			"steps": 31,
+			"worstAt": "6.0 cm at 34.00 s"
+		},
+		{
+			"key": "scene thorn | watch | L",
+			"p50": 0.000771436440662559,
+			"p95": 0.06887512392731839,
+			"over": 0.18333333333333332,
+			"steps": 83,
+			"worstAt": "7.4 cm at 34.42 s"
+		},
+		{
+			"key": "scene thorn | watch | R",
+			"p50": 0.023500281910938836,
+			"p95": 0.22630930574591498,
+			"over": 0.5666666666666668,
+			"steps": 83,
+			"worstAt": "24.0 cm at 34.52 s"
+		},
+		{
+			"key": "scene thorn | awe | L",
+			"p50": 0.009537303915927416,
+			"p95": 0.044396944709500466,
+			"over": 0,
+			"steps": 63,
+			"worstAt": "4.6 cm at 36.05 s"
+		},
+		{
+			"key": "scene thorn | awe | R",
+			"p50": 0.009445788516876445,
+			"p95": 0.04439527760415212,
+			"over": 0,
+			"steps": 63,
+			"worstAt": "4.6 cm at 36.05 s"
+		},
+		{
+			"key": "scene thorn | cheer | L",
+			"p50": 0.007340136550756927,
+			"p95": 0.0578344632048601,
+			"over": 0.19999999999999998,
+			"steps": 179,
+			"worstAt": "7.2 cm at 37.02 s"
+		},
+		{
+			"key": "scene thorn | cheer | R",
+			"p50": 0.007482031897864193,
+			"p95": 0.057143127494274165,
+			"over": 0.18333333333333332,
+			"steps": 179,
+			"worstAt": "7.1 cm at 37.02 s"
+		},
+		{
+			"key": "scene thorn | nod | L",
+			"p50": 0.00011511089225398844,
+			"p95": 0.2593964050525713,
+			"over": 0.31666666666666665,
+			"steps": 102,
+			"worstAt": "28.3 cm at 39.83 s"
+		},
+		{
+			"key": "scene thorn | nod | R",
+			"p50": 0.0014052575693900334,
+			"p95": 0.404598821101147,
+			"over": 0.39999999999999997,
+			"steps": 102,
+			"worstAt": "45.5 cm at 39.87 s"
+		},
+		{
+			"key": "scene thorn | notice | L",
+			"p50": 8.286774381556134e-8,
+			"p95": 1.749724581430958e-7,
+			"over": 0,
+			"steps": 54,
+			"worstAt": "0.0 cm at 47.55 s"
+		},
+		{
+			"key": "scene thorn | notice | R",
+			"p50": 4.2514311918971134e-8,
+			"p95": 8.24702164847255e-8,
+			"over": 0,
+			"steps": 54,
+			"worstAt": "0.0 cm at 47.32 s"
+		},
+		{
+			"key": "scene thorn | pawTake | L",
+			"p50": 0.0056781041561224255,
+			"p95": 0.06964345066845917,
+			"over": 0.19999999999999998,
+			"steps": 78,
+			"worstAt": "7.1 cm at 62.72 s"
+		},
+		{
+			"key": "scene thorn | pawTake | R",
+			"p50": 0.032425944591778444,
+			"p95": 0.03990570276641263,
+			"over": 0,
+			"steps": 78,
+			"worstAt": "4.0 cm at 62.52 s"
+		},
+		{
+			"key": "scene thorn | thornPull | L",
+			"p50": 0.031153279178280067,
+			"p95": 0.05712564433562119,
+			"over": 0.15,
+			"steps": 169,
+			"worstAt": "8.8 cm at 65.57 s"
+		},
+		{
+			"key": "scene thorn | thornPull | R",
+			"p50": 0.009001926317081849,
+			"p95": 0.015242853016329787,
+			"over": 0.03333333333333333,
+			"steps": 169,
+			"worstAt": "7.9 cm at 63.55 s"
+		},
+		{
+			"key": "scene thorn | bandageWrap | L",
+			"p50": 0.02475986816379646,
+			"p95": 0.06767920967167912,
+			"over": 0.24999999999999997,
+			"steps": 151,
+			"worstAt": "8.7 cm at 65.60 s"
+		},
+		{
+			"key": "scene thorn | bandageWrap | R",
+			"p50": 0.006607017751347389,
+			"p95": 0.05498241454866294,
+			"over": 0.13333333333333333,
+			"steps": 151,
+			"worstAt": "6.3 cm at 67.03 s"
+		},
+		{
+			"key": "scene thorn | pawLet | L",
+			"p50": 0.03487070746992531,
+			"p95": 0.09068062115346195,
+			"over": 0.13333333333333333,
+			"steps": 54,
+			"worstAt": "9.3 cm at 68.98 s"
+		},
+		{
+			"key": "scene thorn | pawLet | R",
+			"p50": 0.03931364302769189,
+			"p95": 0.08694073333939698,
+			"over": 0.15,
+			"steps": 54,
+			"worstAt": "8.9 cm at 68.98 s"
+		},
+		{
+			"key": "scene thorn | handLow | L",
+			"p50": 4.831446738923034e-8,
+			"p95": 9.505093640863502e-8,
+			"over": 0,
+			"steps": 181,
+			"worstAt": "0.0 cm at 70.67 s"
+		},
+		{
+			"key": "scene thorn | handLow | R",
+			"p50": 0.0833697742795349,
+			"p95": 0.08851424715012876,
+			"over": 2.3166666666666633,
+			"steps": 181,
+			"worstAt": "9.0 cm at 69.37 s"
+		},
+		{
+			"key": "works feeder | think | L",
+			"p50": 0.021593500306316758,
+			"p95": 0.021837938604194033,
+			"over": 0,
+			"steps": 121,
+			"worstAt": "2.2 cm at 2.55 s"
+		},
+		{
+			"key": "works feeder | think | R",
+			"p50": 0.007475368570559011,
+			"p95": 0.019127910568080077,
+			"over": 0,
+			"steps": 121,
+			"worstAt": "2.1 cm at 2.02 s"
+		},
+		{
+			"key": "works feeder | nod | L",
+			"p50": 0.00991295373129325,
+			"p95": 0.021931537235253186,
+			"over": 0,
+			"steps": 96,
+			"worstAt": "2.2 cm at 4.33 s"
+		},
+		{
+			"key": "works feeder | nod | R",
+			"p50": 0.017259980836412753,
+			"p95": 0.02192123255935335,
+			"over": 0,
+			"steps": 96,
+			"worstAt": "2.2 cm at 4.17 s"
+		},
+		{
+			"key": "works feeder | rummage | L",
+			"p50": 0.015111498574280575,
+			"p95": 0.05596347258909221,
+			"over": 0.11666666666666665,
+			"steps": 121,
+			"worstAt": "6.4 cm at 23.43 s"
+		},
+		{
+			"key": "works feeder | rummage | R",
+			"p50": 0.015802169258800125,
+			"p95": 0.06560563004501666,
+			"over": 0.18333333333333332,
+			"steps": 121,
+			"worstAt": "7.1 cm at 23.38 s"
+		},
+		{
+			"key": "works feeder | pickUp | L",
+			"p50": 3.643332028588647e-8,
+			"p95": 0.035905907910472656,
+			"over": 0.05,
+			"steps": 273,
+			"worstAt": "6.1 cm at 23.47 s"
+		},
+		{
+			"key": "works feeder | pickUp | R",
+			"p50": 0.019635590241307503,
+			"p95": 0.046554913026017046,
+			"over": 0.13333333333333333,
+			"steps": 273,
+			"worstAt": "6.1 cm at 23.47 s"
+		},
+		{
+			"key": "works feeder | plant | L",
+			"p50": 0.01256187507538545,
+			"p95": 0.0363354719486766,
+			"over": 0,
+			"steps": 169,
+			"worstAt": "3.8 cm at 40.18 s"
+		},
+		{
+			"key": "works feeder | plant | R",
+			"p50": 0.008456822029164946,
+			"p95": 0.03236036763440752,
+			"over": 0,
+			"steps": 169,
+			"worstAt": "3.4 cm at 41.77 s"
+		},
+		{
+			"key": "works feeder | setOn | L",
+			"p50": 2.4562376758441526e-8,
+			"p95": 5.394367802212776e-8,
+			"over": 0,
+			"steps": 121,
+			"worstAt": "0.0 cm at 47.73 s"
+		},
+		{
+			"key": "works feeder | setOn | R",
+			"p50": 0.005097306921548337,
+			"p95": 0.07608788571051103,
+			"over": 0.21666666666666665,
+			"steps": 121,
+			"worstAt": "8.5 cm at 47.48 s"
+		},
+		{
+			"key": "works feeder | bolt | L",
+			"p50": 2.284156103695116e-8,
+			"p95": 4.982758360392168e-8,
+			"over": 0,
+			"steps": 91,
+			"worstAt": "0.0 cm at 48.40 s"
+		},
+		{
+			"key": "works feeder | bolt | R",
+			"p50": 0.017527213716539827,
+			"p95": 0.07317360811180136,
+			"over": 0.2333333333333333,
+			"steps": 91,
+			"worstAt": "7.6 cm at 49.23 s"
+		},
+		{
+			"key": "works feeder | tap | L",
+			"p50": 2.6791606281441764e-8,
+			"p95": 5.760754023427247e-8,
+			"over": 0,
+			"steps": 91,
+			"worstAt": "0.0 cm at 50.12 s"
+		},
+		{
+			"key": "works feeder | tap | R",
+			"p50": 0.02907708998829587,
+			"p95": 0.08600790107146415,
+			"over": 0.26666666666666666,
+			"steps": 91,
+			"worstAt": "9.0 cm at 50.75 s"
+		},
+		{
+			"key": "works feeder | fill | L",
+			"p50": 2.6768243806013153e-8,
+			"p95": 5.2356174939493136e-8,
+			"over": 0,
+			"steps": 217,
+			"worstAt": "0.0 cm at 56.95 s"
+		},
+		{
+			"key": "works feeder | fill | R",
+			"p50": 0.002125990052935843,
+			"p95": 0.07459657599282724,
+			"over": 0.24999999999999997,
+			"steps": 217,
+			"worstAt": "10.1 cm at 57.93 s"
+		},
+		{
+			"key": "works feeder laid | think | L",
+			"p50": 0.021593500306316758,
+			"p95": 0.021837938604194033,
+			"over": 0,
+			"steps": 121,
+			"worstAt": "2.2 cm at 2.55 s"
+		},
+		{
+			"key": "works feeder laid | think | R",
+			"p50": 0.007475368570559011,
+			"p95": 0.019127910568080077,
+			"over": 0,
+			"steps": 121,
+			"worstAt": "2.1 cm at 2.02 s"
+		},
+		{
+			"key": "works feeder laid | nod | L",
+			"p50": 0.00991295373129325,
+			"p95": 0.021931537235253186,
+			"over": 0,
+			"steps": 96,
+			"worstAt": "2.2 cm at 4.33 s"
+		},
+		{
+			"key": "works feeder laid | nod | R",
+			"p50": 0.017259980836412753,
+			"p95": 0.02192123255935335,
+			"over": 0,
+			"steps": 96,
+			"worstAt": "2.2 cm at 4.17 s"
+		},
+		{
+			"key": "works feeder laid | rummage | L",
+			"p50": 0.015111498574280575,
+			"p95": 0.05596347258909221,
+			"over": 0.11666666666666665,
+			"steps": 121,
+			"worstAt": "6.4 cm at 23.43 s"
+		},
+		{
+			"key": "works feeder laid | rummage | R",
+			"p50": 0.015802169258800125,
+			"p95": 0.06560563004501666,
+			"over": 0.18333333333333332,
+			"steps": 121,
+			"worstAt": "7.1 cm at 23.38 s"
+		},
+		{
+			"key": "works feeder laid | pickUp | L",
+			"p50": 0.00014083828668310028,
+			"p95": 0.039219928421959926,
+			"over": 0.05,
+			"steps": 364,
+			"worstAt": "6.1 cm at 23.47 s"
+		},
+		{
+			"key": "works feeder laid | pickUp | R",
+			"p50": 0.018268559615257564,
+			"p95": 0.04372402076542647,
+			"over": 0.13333333333333333,
+			"steps": 364,
+			"worstAt": "6.1 cm at 23.47 s"
+		},
+		{
+			"key": "works feeder laid | layDown | L",
+			"p50": 0.026237268117277068,
+			"p95": 0.038904385727457545,
+			"over": 0,
+			"steps": 84,
+			"worstAt": "4.0 cm at 40.10 s"
+		},
+		{
+			"key": "works feeder laid | layDown | R",
+			"p50": 0.012504015652635314,
+			"p95": 0.03287086056427481,
+			"over": 0,
+			"steps": 84,
+			"worstAt": "3.4 cm at 40.10 s"
+		},
+		{
+			"key": "works feeder laid | plant | L",
+			"p50": 0.012561773286334257,
+			"p95": 0.03643025639909983,
+			"over": 0,
+			"steps": 169,
+			"worstAt": "3.8 cm at 43.68 s"
+		},
+		{
+			"key": "works feeder laid | plant | R",
+			"p50": 0.00836776838091156,
+			"p95": 0.032333003012098106,
+			"over": 0,
+			"steps": 169,
+			"worstAt": "3.4 cm at 45.27 s"
+		},
+		{
+			"key": "works feeder laid | setOn | L",
+			"p50": 2.4728931683996006e-8,
+			"p95": 5.8989378885074555e-8,
+			"over": 0,
+			"steps": 121,
+			"worstAt": "0.0 cm at 49.75 s"
+		},
+		{
+			"key": "works feeder laid | setOn | R",
+			"p50": 0.004651670006301706,
+			"p95": 0.07425430001370976,
+			"over": 0.21666666666666665,
+			"steps": 121,
+			"worstAt": "8.4 cm at 50.98 s"
+		},
+		{
+			"key": "works feeder laid | bolt | L",
+			"p50": 2.5861486305991726e-8,
+			"p95": 4.991387958742327e-8,
+			"over": 0,
+			"steps": 91,
+			"worstAt": "0.0 cm at 52.63 s"
+		},
+		{
+			"key": "works feeder laid | bolt | R",
+			"p50": 0.017580214058854054,
+			"p95": 0.07292368733113724,
+			"over": 0.2333333333333333,
+			"steps": 91,
+			"worstAt": "7.6 cm at 52.73 s"
+		},
+		{
+			"key": "works feeder laid | tap | L",
+			"p50": 2.2097258922687222e-8,
+			"p95": 4.8287292321864924e-8,
+			"over": 0,
+			"steps": 91,
+			"worstAt": "0.0 cm at 54.03 s"
+		},
+		{
+			"key": "works feeder laid | tap | R",
+			"p50": 0.029274869879251014,
+			"p95": 0.08628322416799632,
+			"over": 0.26666666666666666,
+			"steps": 91,
+			"worstAt": "9.0 cm at 54.25 s"
+		},
+		{
+			"key": "works feeder laid | fill | L",
+			"p50": 2.4562912534566326e-8,
+			"p95": 5.5812672974305874e-8,
+			"over": 0,
+			"steps": 217,
+			"worstAt": "0.0 cm at 60.72 s"
+		},
+		{
+			"key": "works feeder laid | fill | R",
+			"p50": 0.002032456757479511,
+			"p95": 0.0747703142056479,
+			"over": 0.24999999999999997,
+			"steps": 217,
+			"worstAt": "10.1 cm at 61.43 s"
+		}
+	]
+}

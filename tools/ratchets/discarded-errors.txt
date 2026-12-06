@@ -70,7 +70,7 @@ blaze-export	202
 blaze-fetch	106
 blaze-file-items	32
 blaze-flow	81
-blaze-flow-lower	212
+blaze-flow-lower	209
 blaze-fmt	150
 blaze-formal	35
 blaze-format	2
@@ -120,7 +120,7 @@ blaze-repl	3
 blaze-report	26
 blaze-roots	8
 blaze-run	10
-blaze-scope	358
+blaze-scope	324
 blaze-screen	149
 blaze-script	31
 blaze-search	19
@@ -136,7 +136,7 @@ blaze-spawn	27
 blaze-sqlite	1
 blaze-ssh	1
 blaze-state	72
-blaze-std	496
+blaze-std	494
 blaze-surface	12
 blaze-swiss	1
 blaze-sys	70

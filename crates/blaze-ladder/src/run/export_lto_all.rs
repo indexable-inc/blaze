@@ -64,13 +64,13 @@ use blaze_tier::record::{
     MAGIC as BZCODE10_MAGIC, RelocKind, declare as declare_bzcode10, encode as encode_bzcode10,
     read as read_bzcode10, seal_x86_64,
 };
-use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet, Tier as TierTrait, TierError};
+use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet, Tier as TierTrait};
 use blaze_typeck::ItemKey;
 
 use super::{
     AotTierPolicy, BodyHeat, BuiltCallee, BuiltForeignStatic, BuiltLir, ByteReader, DeclaredRow,
     ExportLtoCache, ExportLtoError, ExportLtoOpts, ExportLtoSyncReader, ExportLtoTimes, HotCandidate, HotTier,
-    InMemoryBuiltLir, InMemoryLirSlab, LoopHeat, LtoBodyOut, LtoProgressSink, Maker, NoPgoBehavior, ParLtoErr,
+    InMemoryBuiltLir, InMemoryLirSlab, LoopHeat, LtoBodyOut, LtoProducerId, LtoProgressSink, Maker, NoPgoBehavior, ParLtoErr,
     PreEmitLirHash, RecordsProgram, SymIndexMap, Typing, built_lir_size_hint, compute_loop_heat,
     decode_built_lir, encode_built_lir, find_body_idx, has_normal_return, hash_blzlir02_bytes_for_dedup,
     hash_built_lir_for_dedup, is_zero_call_leaf, lower_ieee_libm_calls, push_len, push_u32, push_u64,
@@ -80,7 +80,8 @@ use super::{
 };
 use crate::body_ids::{Grant, Walk};
 use crate::code_records::{
-    Callee, CodeRecordError, InstanceNames, Routed, emit_code_record_for_machine_with_profile_and_abi,
+    Callee, CodeRecordError, DirectIselAttempt, InstanceNames, Routed,
+    emit_code_record_for_machine_with_profile_and_abi_tracked, tier_err_to_code_record,
 };
 use crate::front2::builtins_shim::{BoundRef, Routines};
 use crate::guarded::{Covariant, Guarded, dedup_sorted, guard};
@@ -89,11 +90,11 @@ use crate::symbols::{static_symbol, tls_symbol};
 
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
-/// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25).
-/// Bumped to v10 after routing unprofiled loops to `EmitProfile::MidOpt`, dropping loop-free
-/// `#[inline(always)]`/large-stack/1-hop-SCC promotion, skipping `simplify_linear` on slot-free
-/// zero-inline `ColdFast` bodies, and adding pre-emit `BLZLIR02` content-hash dedup.
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 10";
+/// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25, Rule 54).
+/// Bumped to v12 after binding strongly-typed [`LtoProducerId`] (compiler/driver/version) and
+/// `BZCODE10_MAGIC` into `hash_policy_and_opts` so cross-version `HomeLtoCache` records can
+/// never collide.
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 12";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -435,43 +436,6 @@ impl TierDeclares for ExportLtoDeclares<'_, '_> {
                 Some(TierDeclare { kind: TierDeclaredKind::ThreadLocal, item, name: &[] })
             }
             Space::Outside | Space::WeakOutside => None,
-        }
-    }
-}
-
-fn tier_err_to_code_record(err: TierError) -> CodeRecordError {
-    match err {
-        TierError::NoName { of, .. } => CodeRecordError::Emit(RecordEmitError::NoSymbol { of }),
-        TierError::TooLarge { what, .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what }))
-        }
-        TierError::Refused { what, .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record { why: what }))
-        }
-        TierError::Machine { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "target machine not supported by optimizer tier",
-            }))
-        }
-        TierError::Table { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer tier table error",
-            }))
-        }
-        TierError::Record { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer tier produced invalid bzcode10 record",
-            }))
-        }
-        TierError::Pass { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer mid-end pass failed",
-            }))
-        }
-        TierError::PassBrokeVerify { .. } => {
-            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
-                why: "optimizer mid-end pass broke LIR verification",
-            }))
         }
     }
 }
@@ -1272,13 +1236,14 @@ fn encode_lto_scc_optimized(
 
 fn hash_policy_and_opts(
     h: &mut blaze_ids::Hasher,
-    producer: [u8; 32],
+    producer: LtoProducerId,
     opts: &ExportLtoOpts<'_>,
     bound_routines: Option<BoundRef<'_>>,
 ) {
     h.update(LTO_SCC_CACHE_MAGIC);
+    h.update(&BZCODE10_MAGIC);
     h.update(&blaze_lir::persist::SCHEMA.0.0);
-    h.update(&producer);
+    h.update(producer.as_bytes());
     let arch_byte: u8 = match opts.machine.arch {
         Arch::Arm64 => 1,
         Arch::X86_64 => 2,
@@ -1562,7 +1527,7 @@ fn compute_scc_lto_keys<'a>(
     adj_offsets: &[u32],
     adj: &[u32],
     sccs: &blaze_lir::lto::SccOrder<Alloc<'a>>,
-    producer: Option<[u8; 32]>,
+    producer: Option<LtoProducerId>,
     opts: &ExportLtoOpts<'_>,
     bound_routines: Option<BoundRef<'_>>,
     persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
@@ -4449,6 +4414,7 @@ struct SurvivingEmitOut {
     symbol: Symbol,
     is_toolchain: bool,
     emit_profile: EmitProfile,
+    direct_isel: Option<DirectIselAttempt>,
     lto_key: Option<[u8; 32]>,
     inlined_bodies: usize,
     heat: BodyHeat,
@@ -4578,7 +4544,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                     tls_by_sym.0.entry(tls_symbol(item)).or_insert(item);
                 }
             }
-            let (record_tmp, called_declared, clobbers) = if machine.arch == Arch::X86_64 {
+            let (record_tmp, called_declared, clobbers, direct_isel) = if machine.arch == Arch::X86_64 {
                 let tier = match inp.emit_profile {
                     EmitProfile::Opt => Optimizer::for_export(),
                     EmitProfile::MidOpt => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::mid_opt() },
@@ -4624,7 +4590,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                 })?;
                 let mut encoded: AVec<'_, u8> = Vec::new_in(fn_alloc);
                 encode_bzcode10(&sealed, &mut encoded);
-                (encoded, x64_called, CallClobbers::C_ABI_X64)
+                (encoded, x64_called, CallClobbers::C_ABI_X64, None)
             } else {
                 let abi_opts = OptRecordAbiOpts {
                     machine,
@@ -4635,7 +4601,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                     internal_fast: false,
                     internal_fast_callees: &[],
                 };
-                emit_code_record_for_machine_with_profile_and_abi(
+                emit_code_record_for_machine_with_profile_and_abi_tracked(
                     verified,
                     &names,
                     routines,
@@ -4811,6 +4777,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
                 symbol: inp.symbol,
                 is_toolchain: inp.is_toolchain,
                 emit_profile: inp.emit_profile,
+                direct_isel,
                 lto_key: inp.lto_key,
                 inlined_bodies: inp.inlined_bodies,
                 heat,
@@ -4853,6 +4820,7 @@ struct EmittedBatchItem {
     is_toolchain: bool,
     force_emitted: bool,
     emit_profile: EmitProfile,
+    direct_isel: Option<DirectIselAttempt>,
     lto_key: Option<[u8; 32]>,
     inlined_bodies: usize,
     clobbers: CallClobbers,
@@ -5571,7 +5539,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 }
             }
 
-            let (record_tmp, called_declared, clobbers) = if machine.arch == Arch::X86_64 {
+            let (record_tmp, called_declared, clobbers, direct_isel) = if machine.arch == Arch::X86_64 {
                 let tier = match emit_profile {
                     EmitProfile::Opt => Optimizer::for_export(),
                     EmitProfile::MidOpt => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::mid_opt() },
@@ -5621,7 +5589,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 })?;
                 let mut encoded: AVec<'_, u8> = Vec::new_in(fn_alloc);
                 encode_bzcode10(&sealed, &mut encoded);
-                (encoded, x64_called, CallClobbers::C_ABI_X64)
+                (encoded, x64_called, CallClobbers::C_ABI_X64, None)
             } else {
                 let abi_opts = OptRecordAbiOpts {
                     machine,
@@ -5632,7 +5600,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                     internal_fast: fn_abi.internal_fast,
                     internal_fast_callees: internal_fast_callees_buf.0.as_slice(),
                 };
-                emit_code_record_for_machine_with_profile_and_abi(
+                emit_code_record_for_machine_with_profile_and_abi_tracked(
                     verified,
                     &names,
                     routines,
@@ -5875,6 +5843,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 is_toolchain: orig.is_toolchain,
                 force_emitted: orig.force_emitted,
                 emit_profile,
+                direct_isel,
                 lto_key: orig.lto_key,
                 inlined_bodies: inlined_bodies_count,
                 clobbers,
@@ -6333,6 +6302,7 @@ fn finish_deferred_emit_phase<'w, 'wa, 'a, 'id, B, R, C>(
     out_rows: &mut Vec<LtoRowResult, SharedAlloc<'static>>,
     rep_emit_records: &mut CapMap<usize, RepEmitRecord>,
     rep_needs_record: &[bool],
+    dedup_rep_of: &[Option<usize>],
     times: &mut ExportLtoTimes,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
@@ -6401,13 +6371,17 @@ where
     while let Some(u) = live_worklist.0.pop() {
         if let Some(meta) = deferred_meta.get(&u) {
             for &dep in meta.post_lto_deps.iter() {
-                if let Some(slot) = nodes.flags_mut().get_mut(dep)
+                let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
+                if let Some(slot) = nodes.flags_mut().get_mut(dep) {
+                    slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                }
+                if let Some(slot) = nodes.flags_mut().get_mut(target)
                     && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                 {
                     slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                    if (with alloc = alloc { seen_live_prop.0.insert(dep) }) {
+                    if (with alloc = alloc { seen_live_prop.0.insert(target) }) {
                         with alloc = alloc {
-                            live_worklist.0.push(dep);
+                            live_worklist.0.push(target);
                         }
                     }
                 }
@@ -6467,13 +6441,17 @@ where
                 if hit && absorbed_cached {
                     cache.touch_with_class(is_tc, k);
                     for &dep in newly_live.0.iter() {
-                        if let Some(slot) = nodes.flags_mut().get_mut(dep)
+                        let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
+                        if let Some(slot) = nodes.flags_mut().get_mut(dep) {
+                            slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                        }
+                        if let Some(slot) = nodes.flags_mut().get_mut(target)
                             && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                         {
                             slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                            if (with alloc = alloc { seen_live_prop.0.insert(dep) }) {
+                            if (with alloc = alloc { seen_live_prop.0.insert(target) }) {
                                 with alloc = alloc {
-                                    live_worklist.0.push(dep);
+                                    live_worklist.0.push(target);
                                 }
                             }
                         }
@@ -6491,13 +6469,17 @@ where
                     shared,
                 );
                 for dep in deps {
-                    if let Some(slot) = nodes.flags_mut().get_mut(dep)
+                    let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
+                    if let Some(slot) = nodes.flags_mut().get_mut(dep) {
+                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    }
+                    if let Some(slot) = nodes.flags_mut().get_mut(target)
                         && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                     {
                         slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                        if (with alloc = alloc { seen_live_prop.0.insert(dep) }) {
+                        if (with alloc = alloc { seen_live_prop.0.insert(target) }) {
                             with alloc = alloc {
-                                live_worklist.0.push(dep);
+                                live_worklist.0.push(target);
                             }
                         }
                     }
@@ -6617,6 +6599,15 @@ where
                 EmitProfile::Fast => {
                     times.cold_fast_bodies = times.cold_fast_bodies.saturating_add(1);
                 }
+            }
+            match item.direct_isel {
+                Some(DirectIselAttempt::Hit) => {
+                    times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
+                }
+                Some(DirectIselAttempt::Unsupported) => {
+                    times.direct_isel_unsupported = times.direct_isel_unsupported.saturating_add(1);
+                }
+                None => {}
             }
             *optimized_bodies = optimized_bodies.saturating_add(1);
             *total_inlined = total_inlined.saturating_add(item.inlined_bodies);
@@ -7586,13 +7577,20 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             {
                 *slot = true;
             }
+            let u_rem = nodes.remaining_callers().get(u).copied().unwrap_or(0);
             if !diff_sym {
-                let u_rem = nodes.remaining_callers().get(u).copied().unwrap_or(0);
                 if u_rem > 0
                     && let Some(slot) = nodes.remaining_callers_mut().get_mut(cur)
                 {
                     *slot = slot.saturating_add(u_rem);
                 }
+            } else if u_rem > 0
+                && let Some(slot) = has_live_dup.get_mut(cur)
+            {
+                // A `diff_sym` duplicate (`is_self_recursive` or Pass-2 aliased) cannot be inlined
+                // by its callers, so any remaining caller of `u` prevents `cur` from being
+                // prematurely `ForceDeadStripped` during Stage D.
+                *slot = true;
             }
         }
     }
@@ -8566,6 +8564,16 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
                             times.cold_fast_bodies = times.cold_fast_bodies.saturating_add(1);
                         }
                     }
+                    match item.direct_isel {
+                        Some(DirectIselAttempt::Hit) => {
+                            times.direct_isel_hits = times.direct_isel_hits.saturating_add(1);
+                        }
+                        Some(DirectIselAttempt::Unsupported) => {
+                            times.direct_isel_unsupported =
+                                times.direct_isel_unsupported.saturating_add(1);
+                        }
+                        None => {}
+                    }
                     *optimized_bodies = optimized_bodies.saturating_add(1);
                     *total_inlined = total_inlined.saturating_add(item.inlined_bodies);
                     if let Some(slot) = nodes.clobbers_mut().get_mut(u) {
@@ -9502,10 +9510,35 @@ where
     }
 
     // Propagate liveness from folded pre-emit dedup duplicates to their representatives (and for
-    // skipped representatives, mark duplicate `adj` callees live) BEFORE Phase D dead-stripping!
+    // skipped representatives, mark duplicate `adj` callees live first) BEFORE Phase D!
     if let Some(ref plan) = dedup_plan
         && plan.folded_count > 0
     {
+        for u in 0..num_nodes {
+            let Some(rep) = plan.rep_of.0.get(u).copied().flatten() else {
+                continue;
+            };
+            let rep_flags = nodes.flags().get(rep).copied().unwrap_or(NodeFlags::EMPTY);
+            if !rep_flags.has(
+                NodeFlags::EMITTED | NodeFlags::DEAD_STRIPPED | NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED,
+            ) {
+                // `rep` was Skipped (baseline record retained): `u`'s direct `adj` callees remain live.
+                let start = u32_idx(adj_offsets.0.get(u).copied().unwrap_or(0));
+                let end = u32_idx(adj_offsets.0.get(u.saturating_add(1)).copied().unwrap_or(0));
+                let nflags = nodes.flags_mut();
+                for &callee_u32 in adj.0.get(start..end).unwrap_or(&[]) {
+                    let c = u32_idx(callee_u32);
+                    if let Some(slot) = nflags.get_mut(c) {
+                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    }
+                    if let Some(c_rep) = plan.rep_of.0.get(c).copied().flatten()
+                        && let Some(slot) = nflags.get_mut(c_rep)
+                    {
+                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    }
+                }
+            }
+        }
         for u in 0..num_nodes {
             let Some(rep) = plan.rep_of.0.get(u).copied().flatten() else {
                 continue;
@@ -9517,18 +9550,6 @@ where
                 && let Some(slot) = nodes.flags_mut().get_mut(rep)
             {
                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
-            } else if !rep_flags.has(
-                NodeFlags::EMITTED | NodeFlags::DEAD_STRIPPED | NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED,
-            ) {
-                // `rep` was Skipped (baseline record retained): `u`'s direct `adj` callees remain live.
-                let start = u32_idx(adj_offsets.0.get(u).copied().unwrap_or(0));
-                let end = u32_idx(adj_offsets.0.get(u.saturating_add(1)).copied().unwrap_or(0));
-                let nflags = nodes.flags_mut();
-                for &callee_u32 in adj.0.get(start..end).unwrap_or(&[]) {
-                    if let Some(slot) = nflags.get_mut(u32_idx(callee_u32)) {
-                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                    }
-                }
             }
         }
     }
@@ -9540,6 +9561,9 @@ where
         let rep_needs_slice: &[bool] = dedup_plan
             .as_ref()
             .map_or(&[], |p| p.rep_has_dups.0.as_slice());
+        let dedup_rep_slice: &[Option<usize>] = dedup_plan
+            .as_ref()
+            .map_or(&[], |p| p.rep_of.0.as_slice());
         finish_deferred_emit_phase(
             num_nodes,
             eligible_rows,
@@ -9569,6 +9593,7 @@ where
             &mut out_rows,
             &mut rep_emit_records.0,
             rep_needs_slice,
+            dedup_rep_slice,
             &mut times,
             shared,
             alloc,
@@ -9942,7 +9967,7 @@ mod tests {
         };
         let mut base_opts = ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         base_opts.machine = arm64_machine();
-        let prod = Some([0x77; 32]);
+        let prod = Some(LtoProducerId::for_tests(b"scc-key-base"));
 
         let base_nodes = make_nodes(base_lir, has_ext_ref);
         let k0 = compute_scc_lto_keys(&base_nodes, &adj_offsets, &adj, &sccs, prod, &base_opts, None, None, alloc);
@@ -10150,7 +10175,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for MemCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0x55; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"inlines-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.borrow()[row] }
             fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
                 self.gets.set(self.gets.get() + 1);
@@ -10419,7 +10444,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for StrictCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0x77; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"force-emit-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys[row] }
             fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
                 let map = self.store.borrow();
@@ -10807,7 +10832,7 @@ mod tests {
                 flags,
             });
         }
-        let prod = Some([0x33; 32]);
+        let prod = Some(LtoProducerId::for_tests(b"tier-policy-keys"));
         let mut opts_pgo_gated =
             ExportLtoOpts::for_export(blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs });
         opts_pgo_gated.machine = arm64_machine();
@@ -11214,6 +11239,8 @@ mod tests {
         assert_eq!(out_pgo.times.hot_pgo_opt_bodies, 1, "strictly BPG1 PGO-hot body enters EmitProfile::Opt");
         assert_eq!(out_pgo.times.mid_opt_bodies, 1, "unprofiled loop body enters EmitProfile::MidOpt");
         assert_eq!(out_pgo.times.cold_fast_bodies, 4, "loop-free cold bodies stay EmitProfile::Fast");
+        assert_eq!(out_pgo.times.direct_isel_hits, 4, "all 4 loop-free AArch64 cold bodies must hit DirectFastIselSink (Rule 23)");
+        assert_eq!(out_pgo.times.direct_isel_unsupported, 0);
         assert_eq!(out_pgo.times.pre_emit_lir_dedup_folded, 0, "PGO-hot body must never fold with unprofiled body");
         assert!(
             row_inlined(out_pgo.rows.as_slice(), r_hot).unwrap_or(0) >= 1,
@@ -11268,6 +11295,8 @@ mod tests {
         assert_eq!(out_no_pgo.times.mid_opt_bodies, 1, "unprofiled loop caller must emit via MidOpt");
         assert_eq!(out_no_pgo.times.pre_emit_lir_dedup_folded, 1, "identical unprofiled hot_caller & cold_med_caller fold via pre-emit dedup");
         assert_eq!(out_no_pgo.times.cold_fast_bodies, 4, "4 unique ColdFast bodies emit after 1 pre-emit dedup fold");
+        assert_eq!(out_no_pgo.times.direct_isel_hits, 4, "all 4 unique AArch64 ColdFast bodies must hit DirectFastIselSink (Rule 23)");
+        assert_eq!(out_no_pgo.times.direct_isel_unsupported, 0);
         assert!(
             row_inlined(out_no_pgo.rows.as_slice(), r_loop).unwrap_or(0) >= 1,
             "zero-PGO default StaticLoopsOnly loop caller must promote and inline medium_leaf"
@@ -11855,7 +11884,7 @@ mod tests {
 
         // Strict shared cache emulating `HomeLtoCache` Rule-21 `TwoValues` rejection.
         struct StrictTwoTreeCache {
-            producer: [u8; 32],
+            producer: LtoProducerId,
             row_lir_keys: Vec<[u8; 32], SharedAlloc<'static>>,
             row_lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
             /// When `true`, `get` returns `None` for `hide_key` so the second worktree must
@@ -11874,7 +11903,7 @@ mod tests {
             fn unkeyed_lir(&self, row: usize) -> Option<&[u8]> {
                 self.row_lir_bytes.get(row).map(Vec::as_slice)
             }
-            fn producer_digest(&self) -> Option<[u8; 32]> {
+            fn producer_digest(&self) -> Option<LtoProducerId> {
                 Some(self.producer)
             }
             fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
@@ -11954,7 +11983,7 @@ mod tests {
         row_lir_bytes1.push(leaf_v1_lir);
 
         let cache = StrictTwoTreeCache {
-            producer: [0x77; 32],
+            producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
             row_lir_keys: row_lir_keys1,
             row_lir_bytes: row_lir_bytes1,
             hide_key: RefCell::new(None),
@@ -12020,7 +12049,7 @@ mod tests {
         row_lir_bytes2.push(extra_lir);
 
         let cache2 = StrictTwoTreeCache {
-            producer: [0x77; 32],
+            producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
             row_lir_keys: row_lir_keys2,
             row_lir_bytes: row_lir_bytes2,
             hide_key: RefCell::new(Some(caller_key)),
@@ -12098,8 +12127,9 @@ mod tests {
             let pgo_empty = PgoSiteTable::new_in(&[], &[], 1, shared);
             let ind = IndirectSiteEntry::monomorphic(BodyId(sym_c.0), 1, BodyId(sym_leaf.0), 100, 100);
             let pgo_ind = PgoSiteTable::new_with_indirect_in(&[], &[], &[ind], 1, shared);
-            let k_no_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, Some([0x77; 32]), &opts, None, Some(&pgo_empty), alloc);
-            let k_with_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, Some([0x77; 32]), &opts, None, Some(&pgo_ind), alloc);
+            let prod_ind = Some(LtoProducerId::for_tests(b"indirect-pgo-key"));
+            let k_no_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, prod_ind, &opts, None, Some(&pgo_empty), alloc);
+            let k_with_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, prod_ind, &opts, None, Some(&pgo_ind), alloc);
             assert_ne!(k_no_ind.0[0], k_with_ind.0[0], "persisted PGO indirect-site entries must move BLZOLT01 key (Rule 21)");
         });
     }
@@ -12230,7 +12260,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for SyncMemCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0x99; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"dead-strip-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.get(row).copied() }
             fn sync_reader(&self) -> Option<&dyn super::super::ExportLtoSyncReader> { Some(&self.snap) }
             fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
@@ -12596,7 +12626,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for EscCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0xAB; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"par-dag-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.get(row).copied() }
             fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
                 if let Some(v) = self.records.borrow().get(&key) {
@@ -13347,7 +13377,7 @@ mod tests {
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for DetCache {
-            fn producer_digest(&self) -> Option<[u8; 32]> { Some([0xAB; 32]) }
+            fn producer_digest(&self) -> Option<LtoProducerId> { Some(LtoProducerId::for_tests(b"par-dag-cache")) }
             fn lir_key(&self, row: usize, _machine: Machine) -> Option<[u8; 32]> { self.lir_keys.get(row).copied() }
             fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
                 if let Some(v) = self.puts.borrow().get(&key) {
@@ -14058,5 +14088,274 @@ mod tests {
             "functions differing in constant, FnAttrs, static, or callee MUST NEVER fold"
         );
         bstd::test::assert_eq!(out_diff.times.emit_misses, 6);
+    }
+
+    #[test]
+    fn direct_isel_live_cold_aot_causal_hits_fallback_and_native_arm64_equivalence() {
+        use blaze_lir::builder::{Param, Variadic};
+        use blaze_lir::func::Conv;
+        use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let machine = arm64_machine();
+
+        // 1. Supported cold AArch64 scalar body (must hit DirectFastIselSink).
+        let build_scalar_cold = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let k9 = b.iconst(Ty::I64, 9);
+            let prod = b.binary(Op::Mul, Flags::NONE, x, k9);
+            let sum = b.binary(Op::Add, Flags::NONE, prod, y);
+            let xored = b.binary(Op::Xor, Flags::NONE, sum, x);
+            b.ret(&[xored]);
+            BuiltLir {
+                func: b.finish().expect("scalar cold func"),
+                funcs: Vec::new_in(a),
+                statics: Vec::new_in(a),
+                c_statics: Vec::new_in(a),
+                vtables: Vec::new_in(a),
+                vtable_data: Vec::new_in(a),
+                tls: Vec::new_in(a),
+                traps: Vec::new_in(a),
+                c_text: Vec::new_in(a),
+            }
+        };
+
+        // 2. Unsupported cold AArch64 `i128` body (must record `direct_isel_unsupported == 1`
+        //    and cleanly fall through to `misel_fast` with zero errors).
+        let build_i128_cold = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let xw = b.convert(Op::Zext, Flags::NONE, Ty::I128, x);
+            let yw = b.convert(Op::Zext, Flags::NONE, Ty::I128, y);
+            let prod = b.binary(Op::Mul, Flags::NONE, xw, yw);
+            let lo = b.convert(Op::Trunc, Flags::NONE, Ty::I64, prod);
+            b.ret(&[lo]);
+            BuiltLir {
+                func: b.finish().expect("i128 cold func"),
+                funcs: Vec::new_in(a),
+                statics: Vec::new_in(a),
+                c_statics: Vec::new_in(a),
+                vtables: Vec::new_in(a),
+                vtable_data: Vec::new_in(a),
+                tls: Vec::new_in(a),
+                traps: Vec::new_in(a),
+                c_text: Vec::new_in(a),
+            }
+        };
+
+        let mut walk = Walk::new_in(alloc);
+        let r_scalar = walk.root::<&str>((ItemKey(9901), b"direct_isel_aot_scalar"), 64).expect("root scalar");
+        let r_i128 = walk.root::<&str>((ItemKey(9902), b"direct_isel_aot_i128"), 64).expect("root i128");
+        let rows = [r_scalar, r_i128];
+
+        let mut slab = InMemoryLirSlab::with_rows_in(walk.len(), shared);
+        slab.insert(r_scalar, build_scalar_cold(shared), Vec::new_in(shared));
+        slab.insert(r_i128, build_i128_cold(shared), Vec::new_in(shared));
+
+        struct PanicBuilder;
+        impl ExportLirBuilder for PanicBuilder {
+            fn build_lir_batch(
+                &mut self,
+                _rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<
+                Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>,
+                ExportLtoError,
+            > {
+                panic!("all rows supplied via InMemoryLirSlab")
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> {
+                Ok(None)
+            }
+        }
+        struct EmptyCache;
+        impl ExportLtoCache for EmptyCache {}
+
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa {
+            arch: blaze_emit::Arch::Arm64,
+            lse: true,
+            os: blaze_emit::Os::MacOs,
+        });
+        opts.machine = machine;
+        opts.in_memory_lir = Some(&slab);
+
+        let out = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |_| true,
+            |_| false,
+            |_| true,
+            |_row, _node_by_sym, out| out.clear(),
+            &mut PanicBuilder,
+            opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &EmptyCache,
+        )
+        .expect("cold AOT export with DirectFastIselSink + i128 fallback must succeed");
+
+        bstd::test::assert_eq!(out.times.cold_fast_bodies, 2, "both cold bodies route to EmitProfile::Fast");
+        bstd::test::assert_eq!(out.times.direct_isel_hits, 1, "scalar cold body MUST hit DirectFastIselSink (Rule 23)");
+        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "i128 cold body MUST fall through cleanly");
+
+        // Verify the emitted `bzcode10` record for `r_scalar` decodes and executes bit-identically
+        // to `emit_opt_record_for_machine_with_profile_and_abi` on native Apple Silicon!
+        let scalar_record_bytes = out
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                LtoRowResult::Inline(body) if body.row == r_scalar => Some(body.record.as_slice()),
+                _ => None,
+            })
+            .expect("inline scalar code record");
+        let rec_view = read_bzcode10(scalar_record_bytes).expect("valid bzcode10 from DirectFastIselSink");
+
+        let ref_built = build_scalar_cold(shared);
+        let ref_vf = blaze_lir::VerifiedFunc::new(ref_built.func).expect("verify ref");
+        let empty_names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let (ref_emitted, _, _, _) = blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
+            ref_vf.verified(),
+            &empty_names,
+            &RoutinePlaces::NONE,
+            EmitProfile::Fast,
+            OptRecordAbiOpts::for_machine_fast(machine),
+            &[],
+            alloc,
+        )
+        .expect("ref misel_fast emit");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 AOT equivalence check between DirectFastIselSink and misel_fast")]
+        unsafe {
+            let e_dir = blaze_launch_rt::exec::Executable::new(rec_view.code(), 0).expect("map direct aot");
+            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_emitted.code, 0).expect("map ref aot");
+            let f_dir: extern "C" fn(i64, i64) -> i64 = e_dir.as_fn();
+            let f_ref: extern "C" fn(i64, i64) -> i64 = e_ref.as_fn();
+            for &(x, y) in &[(0, 0), (7, 13), (-42, 999), (0x1234_5678, -1)] {
+                assert_eq!(f_dir(x, y), f_ref(x, y), "AOT DirectFastIselSink mismatch for ({x}, {y})");
+            }
+        }
+    }
+
+    /// Rule 23 + Rule 54 causal proof: two different `blaze` compiler versions / producer IDs
+    /// sharing one `~/.blaze/store` derive strictly distinct `BLZLIR02` (`built_lir_cache_key`)
+    /// and `BLZOLT01` (`compute_scc_lto_keys`) keys for the exact same LIR body, preventing
+    /// cross-version `HomeLtoCache` `TwoValues` collisions by construction.
+    #[test]
+    fn cross_version_lto_producers_derive_disjoint_blzlir_and_blzolt_keys_for_same_lir_body() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+
+        let sym = Symbol::of_name("cross_version_body");
+        let content_key = [0x42; 32];
+        let body_key = [0x24; 32];
+        let reads = [crate::body_ids::Read { fact: [0x11; 32], digest: [0x22; 32] }];
+        let machine = arm64_machine();
+
+        let prod_v1 = LtoProducerId::from_parts([0xAA; 32], b"driver-digest-v1", b"0.1.0");
+        let prod_v2_builder = LtoProducerId::from_parts([0xBB; 32], b"driver-digest-v1", b"0.1.0");
+        let prod_v2_driver = LtoProducerId::from_parts([0xAA; 32], b"driver-digest-v2", b"0.1.0");
+        let prod_v2_version = LtoProducerId::from_parts([0xAA; 32], b"driver-digest-v1", b"0.2.0");
+
+        assert_ne!(prod_v1, prod_v2_builder, "different CodeBuilder producer MUST move LtoProducerId");
+        assert_ne!(prod_v1, prod_v2_driver, "different LTO driver source MUST move LtoProducerId");
+        assert_ne!(prod_v1, prod_v2_version, "different compiler version MUST move LtoProducerId");
+
+        // 1. Pre-LTO `BLZLIR02` keys (`HomeLtoCache::lir_key` / `built_lir_cache_key`) are disjoint.
+        let lir_v1 = super::super::built_lir_cache_key(prod_v1, machine, sym, content_key, body_key, &reads);
+        let lir_v2_builder = super::super::built_lir_cache_key(prod_v2_builder, machine, sym, content_key, body_key, &reads);
+        let lir_v2_driver = super::super::built_lir_cache_key(prod_v2_driver, machine, sym, content_key, body_key, &reads);
+        let lir_v2_version = super::super::built_lir_cache_key(prod_v2_version, machine, sym, content_key, body_key, &reads);
+
+        assert_ne!(lir_v1, lir_v2_builder, "BLZLIR02 key must differ across CodeBuilder producers");
+        assert_ne!(lir_v1, lir_v2_driver, "BLZLIR02 key must differ across LTO driver builds");
+        assert_ne!(lir_v1, lir_v2_version, "BLZLIR02 key must differ across compiler versions");
+
+        // 2. Post-LTO `BLZOLT01` SCC keys are strictly disjoint even for the exact same LIR key.
+        with_brand(|brand| {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut same_lir_nodes = LinearGuard::new(
+                NodeTable::with_capacity_in(&balloc, 1),
+                move |t| t.free(&balloc),
+            );
+            let mut f = NodeFlags::EMPTY;
+            f.set(NodeFlags::WORKSPACE | NodeFlags::ROOT | NodeFlags::EXTERNAL_REF);
+            same_lir_nodes.push(
+                &balloc,
+                NodeRow {
+                    symbol: sym,
+                    lir_key: Some(lir_v1),
+                    clobbers: CallClobbers::C_ABI_ARM64,
+                    escape_mask: u64::MAX,
+                    scc: 0,
+                    remaining_callers: 0,
+                    flags: f,
+                },
+            );
+            let sccs = tarjan_sccs(1, &[0, 0], &[], alloc);
+            let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::MacOs,
+            });
+            opts.machine = machine;
+
+            let scc_v1 = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v1), &opts, None, None, alloc);
+            let scc_v2_builder = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_builder), &opts, None, None, alloc);
+            let scc_v2_driver = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_driver), &opts, None, None, alloc);
+            let scc_v2_version = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_version), &opts, None, None, alloc);
+
+            let k1 = scc_v1[0].expect("v1 BLZOLT01 key");
+            let k2_b = scc_v2_builder[0].expect("v2 builder BLZOLT01 key");
+            let k2_d = scc_v2_driver[0].expect("v2 driver BLZOLT01 key");
+            let k2_v = scc_v2_version[0].expect("v2 version BLZOLT01 key");
+            assert_ne!(k1, k2_b, "BLZOLT01 key must differ across CodeBuilder producers");
+            assert_ne!(k1, k2_d, "BLZOLT01 key must differ across LTO driver builds");
+            assert_ne!(k1, k2_v, "BLZOLT01 key must differ across compiler versions");
+
+            // 3. Shared strict TwoValues store proof: both binary versions write different encoded
+            //    payloads for the exact same LIR body into one shared store with ZERO collision.
+            let mut store: Map<[u8; 32], &[u8], FixedState, SharedAlloc<'static>> =
+                Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(8) });
+            let put_strict = |map: &mut Map<[u8; 32], &[u8], FixedState, SharedAlloc<'static>>, k: [u8; 32], val: &'static [u8]| -> bool {
+                if let Some(&prev) = map.get(&k) {
+                    return prev == val;
+                }
+                map.insert(k, val);
+                true
+            };
+            assert!(put_strict(&mut store, k1, b"BLZOLT01-binary-v1-payload"));
+            assert!(put_strict(&mut store, k2_b, b"BLZOLT01-binary-v2-builder-payload"));
+            assert!(put_strict(&mut store, k2_d, b"BLZOLT01-binary-v2-driver-payload"));
+            assert!(put_strict(&mut store, k2_v, b"BLZOLT01-binary-v2-version-payload"));
+            // Control: colliding under the SAME key with different bytes is caught immediately.
+            assert!(!put_strict(&mut store, k1, b"BLZOLT01-conflicting-bytes"));
+        });
     }
 }

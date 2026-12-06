@@ -196,7 +196,7 @@ fn asm_routes_up_front_and_internal_fast_refusal_is_an_error() {
     );
 }
 
-/// The `Tier` path (`Optimizer::emit`, `compile_module_a64`) carries a pass failure out as
+/// The `Tier` path (`Optimizer::emit`) carries a pass failure out as
 /// `TierError::Pass`, giving the pass by its blaze-lir name.
 #[test]
 fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
@@ -386,7 +386,7 @@ fn every_planned_convention_clobbers_within_the_unsummarised_bound() {
 /// Classic Knoop-Rüthing-Steffen partial-redundancy CFG:
 /// `entry -> A (mul x, y) -> merge(m1)` and `entry -> B -> {C (ret 999), merge(0)}`, where
 /// `merge(acc)` recomputes `m2 = mul x, y` and returns `add acc, m2`.
-/// Dominator-tree GVN (`opt_optimize_fixpoint_core`) cannot eliminate `m2` because `A` does not
+/// Dominator-tree GVN (`aegraph_optimize`) cannot eliminate `m2` because `A` does not
 /// dominate `merge`; Stage 1 PRE must fire inside `optimize_opt_midend`, split `B -> merge`,
 /// eliminate `Op::Mul` from `merge`, and preserve exact `blaze_lir::eval` semantics on all paths.
 #[test]

@@ -44,7 +44,7 @@ pub const MAX_TILE_EDGES: usize = 64;
 
 /// Memory hierarchy level connecting a producer-consumer edge in Welder's tile-graph
 /// (`SetConnect(edge, MemLevel)`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum MemLevel {
     /// Thread/warp-private registers (zero SRAM/HBM traffic, highest bandwidth).
@@ -59,7 +59,7 @@ pub enum MemLevel {
 
 /// Hardware memory-hierarchy capacity and bandwidth profile for Welder tile-traffic scoring
 /// and MPK SM-level task-graph fusion decisions.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetMemHierarchy {
     /// Human-readable hardware profile name.
     pub name: &'static str,
@@ -565,7 +565,7 @@ pub struct FusionStats {
 }
 
 /// Typed error returned by [`fuse_module`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuseError {
     /// Post-fusion module failed RVSDG verification.
     Verify(HlirVerifyError),

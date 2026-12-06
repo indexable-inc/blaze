@@ -4959,7 +4959,7 @@ pub fn eliminate_temp_bulk_copies<A: Allocator + Copy>(
 /// `Func::slots` and remapping surviving `SlotId`s.
 ///
 /// Returns `Ok(None)` with zero function rebuild when every slot is still referenced.
-pub fn compact_dead_slots<A: Allocator + Copy>(
+fn compact_dead_slots<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<Option<(Func<A>, u32)>, SimplifyError> {

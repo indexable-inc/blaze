@@ -385,6 +385,9 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 | Op::Fence
                 | Op::SlotLive
                 | Op::SlotDead
+                | Op::DynAlloca
+                | Op::StackSave
+                | Op::StackRestore
                 | Op::Trap => {
                     body_ok = false;
                     break;

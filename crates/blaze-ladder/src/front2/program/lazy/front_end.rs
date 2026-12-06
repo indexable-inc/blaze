@@ -418,7 +418,9 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 }
                 _ => {}
             },
-            _ => return Ok((item, args)),
+            Some(crate::front2::keys::Origin::Item(_)) => return Ok((item, args)),
+            None if self.front.keys.library_in(self.front.names, item).is_some() => return Ok((item, args)),
+            None => {}
         }
         let r = self.in_world(i, |w| resolve_instance(w, item, args, ground, alloc))??;
         Ok((r.item, r.args))
@@ -977,6 +979,19 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         Some(blaze_build::vtable::ObjectTrait { supers: &o.supers, tys, methods: &o.methods, shape: o.shape })
     }
 
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        let row = self.fn_index(method)?;
+        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+            return None;
+        }
+        match self.front.keys.origin(method) {
+            Some(crate::front2::keys::Origin::Member { container, kind: crate::front2::keys::MemberKind::Fn, .. }) => {
+                Some(*container)
+            }
+            _ => None,
+        }
+    }
+
     /// fill.rs `object_asked`: `t`'s table from its head and its supertraits' heads, so an
     /// instance's vtable never waits on another body's check (D194).
     fn object_table(&mut self, t: ItemKey) -> Result<bool, crate::run::RunError> {
@@ -1290,10 +1305,16 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             if is_program_bound(hit) {
                 return false;
             }
+            // A bodiless trait method must never poison the shared resolve cache with an
+            // identity resolution (`hit == item`) when a worker lacked its member origin.
+            if hit == item && self.store.fns.get(&item).is_some_and(|head| !head.has_body) {
+                return false;
+            }
             if hit != item {
                 let is_trait_assoc = matches!(
                     self.front.keys.origin(item),
-                    Some(crate::front2::keys::Origin::Member { container, .. }) if self.store.trait_defs.contains_key(container)
+                    Some(crate::front2::keys::Origin::Member { container, .. })
+                        if crate::front2::heads::is_trait_container(self.front.names, &self.front.keys, &self.store, *container)
                 );
                 if !is_trait_assoc {
                     return false;

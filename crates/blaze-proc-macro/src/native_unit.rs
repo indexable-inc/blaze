@@ -757,6 +757,7 @@ pub(crate) fn create_private_cfg_dir<'a>(
 #[allow(clippy::too_many_arguments)]
 fn stage_linux_clang_cfg<'a>(
     native: &NativeSetting<'_>,
+    target: &str,
     run_key: &str,
     pkg_label: &str,
     shown_maps: &[(&str, &str)],
@@ -795,32 +796,50 @@ fn stage_linux_clang_cfg<'a>(
         folder: cfg_dir.0.as_str().to_owned(),
         why: why.to_owned(),
     };
-    let ld_lld_path = {
-        let shelf_ld = join_parts(&[native.shelf, "/bin/ld.lld"]);
-        if Path::new(shelf_ld.0.as_str()).exists() {
-            Some(shelf_ld)
-        } else {
-            let shelf_lld = join_parts(&[native.shelf, "/bin/lld"]);
-            let staged_ld = join_parts(&[cfg_dir.0.as_str(), "/ld.lld"]);
-            #[cfg(unix)]
-            unix_symlink(shelf_lld.0.as_str(), staged_ld.0.as_str())
-                .map_err(|e| failed(format_scratch(alloc, format_args!("could not link ld.lld: {e}")).0.as_str()))?;
-            Some(staged_ld)
+    let cfg_text = match native.sysroot {
+        Sysroot::LinuxHost => {
+            let ld_lld_path = {
+                let shelf_ld = join_parts(&[native.shelf, "/bin/ld.lld"]);
+                if Path::new(shelf_ld.0.as_str()).exists() {
+                    Some(shelf_ld)
+                } else {
+                    let shelf_lld = join_parts(&[native.shelf, "/bin/lld"]);
+                    let staged_ld = join_parts(&[cfg_dir.0.as_str(), "/ld.lld"]);
+                    #[cfg(unix)]
+                    unix_symlink(shelf_lld.0.as_str(), staged_ld.0.as_str())
+                        .map_err(|e| failed(format_scratch(alloc, format_args!("could not link ld.lld: {e}")).0.as_str()))?;
+                    Some(staged_ld)
+                }
+            };
+            let mut rpath_strs = Scratch::new();
+            for rpath in native.sdk_rpaths.iter() {
+                rpath_strs.push(rpath);
+            }
+            let link = toolchain::LinuxClangLink {
+                lib_dir: native.sdk_lib,
+                gcc_lib_dir: native.sdk_gcc_lib,
+                dynamic_linker: native.sdk_dynamic_linker,
+                rpaths: rpath_strs.as_slice(),
+                ld_lld: ld_lld_path.as_ref().map(|path| path.0.as_str()),
+                embed_runtime_paths,
+            };
+            toolchain::format_linux_clang_cfg(native.sdk, link, shown_maps, shelf, alloc)
+        }
+        Sysroot::Pinned { sha256 } => {
+            let verified = toolchain::verify_pinned_sysroot(
+                target,
+                native.sdk,
+                toolchain::PinnedSysrootSource::EnvVar,
+                sha256,
+                |_| Some(sha256),
+            )
+            .map_err(|err| failed(err.format_message(alloc).as_str()))?;
+            toolchain::format_pinned_cross_clang_cfg(&verified, shown_maps, shelf, alloc)
+        }
+        Sysroot::MacosSdk => {
+            return Err(failed("stage_linux_clang_cfg called for MacosSdk"));
         }
     };
-    let mut rpath_strs = Scratch::new();
-    for rpath in native.sdk_rpaths.iter() {
-        rpath_strs.push(rpath);
-    }
-    let link = toolchain::LinuxClangLink {
-        lib_dir: native.sdk_lib,
-        gcc_lib_dir: native.sdk_gcc_lib,
-        dynamic_linker: native.sdk_dynamic_linker,
-        rpaths: rpath_strs.as_slice(),
-        ld_lld: ld_lld_path.as_ref().map(|path| path.0.as_str()),
-        embed_runtime_paths,
-    };
-    let cfg_text = toolchain::format_linux_clang_cfg(native.sdk, link, shown_maps, shelf, alloc);
     let cfg_path = join_parts(&[cfg_dir.0.as_str(), "/clang.cfg"]);
     let cfg_rel_file = join_parts(&[stage_rel.0.as_str(), "/clang.cfg"]);
     let io = native.fs_root.world();
@@ -1062,7 +1081,7 @@ fn native_outputs_in<'a>(
         }
     };
     let compiler = hex32(native.shelf.rsplit('/').next().unwrap_or("")).ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?;
-    let parts = NativeKeyParts { compiler, target: setting.host, sysroot: sysroot_key.0.as_str(), host_tools: &tool_keys };
+    let parts = NativeKeyParts { compiler, target: setting.target, sysroot: sysroot_key.0.as_str(), host_tools: &tool_keys };
     let probe_table = Table { rows: setting.table.as_slice() };
     let answers = match &setting.probes {
         Some(probes) => {
@@ -1276,7 +1295,7 @@ fn native_outputs_in<'a>(
         }
     }
     let shelf = Shelf { dir: native.shelf, clang_major };
-    let linux_clang_cfg = if native.sysroot == Sysroot::LinuxHost {
+    let linux_clang_cfg = if matches!(native.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. }) {
         let mut shown_maps = Scratch::new();
         shown_maps.push(("/out", out_dir.as_str()));
         shown_maps.push((root.seen().mount(), package_dir.as_str()));
@@ -1299,6 +1318,7 @@ fn native_outputs_in<'a>(
         shown_maps.push(("/toolchain/clang", native.shelf));
         Some(stage_linux_clang_cfg(
             &native,
+            setting.target,
             run_key.0.as_str(),
             &pkg(),
             shown_maps.as_slice(),
@@ -2117,6 +2137,7 @@ mod tests {
             let cfg_path = (with alloc = alloc {
                 super::stage_linux_clang_cfg(
                     &native,
+                    "aarch64-unknown-linux-gnu",
                     "0123456789abcdef0123456789abcdef",
                     "zstd-sys 2.0.0",
                     &[("/toolchain/clang", native.shelf)],

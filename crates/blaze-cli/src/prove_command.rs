@@ -60,7 +60,10 @@ use blaze_report::frame::plain::View;
 use bstd::args::Args;
 use bstd::cx::Cx;
 use bstd::entry::Status;
-use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsKind, ReadWrite, Stamp, Unsynced, WalkLimits};
+use bstd::fs::{
+    Content, Dir, Durable, Entries, EntryKind, Fs, FsKind, Look, ReadWrite, Stamp, Unsynced,
+    WalkLimits,
+};
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -97,10 +100,7 @@ const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RECEIPT_BYTES_U64: u64 = 2 * 1024 * 1024;
 
 /// Header line for `.blaze/answer` clean zero-obligation verification receipts.
-const VERIFY_RECEIPT_HEADER: &str = "verify-clean-v1";
-
-/// Prefix written to `.blaze/profile.txt` when `engine_check` certified a warm no-op.
-const CERTIFIED_PROFILE_PREFIX: &str = "certificate stood:";
+const VERIFY_RECEIPT_HEADER: &str = "verify-clean-v2";
 
 /// Maximum AST recursion depth when lowering expressions into `CicExpr` (Rule 18).
 const MAX_EXPR_DEPTH: u32 = 128;
@@ -5076,9 +5076,10 @@ fn push_suite_report<'a>(
 
 /// Runs Blaze's complete end-to-end formal verification stack (`--verify-all`):
 /// language safety (9), `blaze-flow` soundness (7), ARM64/store/scheduler (8),
-/// QF_ABV memory & array theory (5), self-certifying LIR optimizer rewrites (28),
-/// symbolic LIR pass translation validation (9), coinductive/liveness worlds (5),
-/// and Proof-Carrying CEGIS synthesis (3) — 74 obligations in total.
+/// QF_ABV memory & array theory (5), self-certifying LIR optimizer rewrites (109: 93 rules
+/// across `i8`/`i16`/`i32`/`i64` + 16 planted controls), symbolic LIR pass translation
+/// validation (9), coinductive/liveness worlds (5), and Proof-Carrying CEGIS synthesis (3) —
+/// 155 obligations in total.
 pub fn run_all_verification_suites<'a>(
     prove_opts: ProveOpts,
     cert_opts: CertValidateOpts,
@@ -5230,6 +5231,8 @@ enum SizeLimitPolicy {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VerifyScanStats {
     pub(crate) warm_cache_hit: bool,
+    pub(crate) incremental_cache_hit: bool,
+    pub(crate) dirs_listed: usize,
     pub(crate) files_walked: usize,
     pub(crate) files_read: usize,
     pub(crate) files_parsed: usize,
@@ -5244,15 +5247,129 @@ pub(crate) struct VerifyCheckOutcome {
     pub(crate) stats: VerifyScanStats,
 }
 
+/// Role of one stamped path persisted in a `.blaze/answer` (`verify-clean-v2`) receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptEntryKind {
+    /// Workspace or package `Cargo.toml`: any move/removal forces full scope re-resolution.
+    Manifest,
+    /// Parent directory of a `[workspace].members` glob (e.g. `crates` for `crates/*`):
+    /// any move/removal forces full scope re-resolution so added/removed members are seen.
+    GlobParent,
+    /// Non-empty target root directory (e.g. `crates/blaze-own`): removal/type-flip forces
+    /// full scope re-resolution; stamp move triggers incremental single-directory listing.
+    TargetDir,
+    /// Non-root subdirectory discovered during walk: removal drops from receipt; stamp move
+    /// triggers incremental single-directory listing.
+    SubDir,
+    /// Verified-clean `.rs` source file: removal drops from receipt; stamp move re-verifies
+    /// ONLY this file.
+    SourceFile,
+}
+
+impl ReceiptEntryKind {
+    const fn tag(self) -> char {
+        match self {
+            ReceiptEntryKind::Manifest => 'M',
+            ReceiptEntryKind::GlobParent => 'G',
+            ReceiptEntryKind::TargetDir => 'R',
+            ReceiptEntryKind::SubDir => 'D',
+            ReceiptEntryKind::SourceFile => 'F',
+        }
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "M" => Some(ReceiptEntryKind::Manifest),
+            "G" => Some(ReceiptEntryKind::GlobParent),
+            "R" => Some(ReceiptEntryKind::TargetDir),
+            "D" => Some(ReceiptEntryKind::SubDir),
+            "F" => Some(ReceiptEntryKind::SourceFile),
+            _ => None,
+        }
+    }
+
+    const fn expects_dir(self) -> bool {
+        matches!(
+            self,
+            ReceiptEntryKind::GlobParent
+                | ReceiptEntryKind::TargetDir
+                | ReceiptEntryKind::SubDir
+        )
+    }
+}
+
+/// Converts a batched [`Look`] (from `Dir::looks` or `Entries::look`) into a persisted [`Stamp`].
+const fn stamp_from_look(look: Look) -> Stamp {
+    Stamp {
+        len: look.len,
+        modified_ns: look.modified_ns,
+        changed_ns: look.changed_ns,
+        ino: look.ino,
+        dev: look.dev,
+    }
+}
+
+/// Keep the first of each equal run in an already sorted vector using a custom predicate.
+fn dedup_sorted_by<T>(values: &mut blaze_own::cap::Vec<T>, mut same: impl FnMut(&T, &T) -> bool) {
+    if values.len() < 2 {
+        return;
+    }
+    let mut kept = 1;
+    for read in 1..values.len() {
+        if !same(&values[kept - 1], &values[read]) {
+            if kept != read {
+                values.swap(kept, read);
+            }
+            kept += 1;
+        }
+    }
+    values.truncate(kept);
+}
+
+/// Deterministic 64-hex BLAKE3 digest of all non-skipped, non-excluded direct subdirectories and
+/// `.rs` files in the checkout root directory (`""`), so adding a file like `build.rs` or a new
+/// folder like `tests/` directly under root always invalidates or incrementally updates the receipt.
+fn compute_root_entries_hex<'f>(
+    entries: &Entries,
+    excluded_dirs: &[&str],
+    frame: &'f Frame,
+) -> Guarded<'f, CapString> {
+    let mut items: Scratch<'_, (bool, &str)> = with alloc = Alloc::of(frame) { Scratch::with_capacity(entries.len()) };
+    for (name, kind) in entries.iter() {
+        match kind {
+            EntryKind::Dir => {
+                if !should_skip_dir(name) && !is_excluded_dir(name, excluded_dirs) {
+                    with alloc = Alloc::of(frame) { items.push((true, name)) };
+                }
+            }
+            EntryKind::File if name.ends_with(".rs") => {
+                with alloc = Alloc::of(frame) { items.push((false, name)) };
+            }
+            _ => {}
+        }
+    }
+    items.sort_unstable();
+    let mut buf = guard(CapString::new(), Alloc::of(frame));
+    for &(is_dir, name) in items.as_slice() {
+        with alloc = buf.1 { buf.0.push(if is_dir { 'D' } else { 'F' }) };
+        with alloc = buf.1 { buf.0.push(':') };
+        with alloc = buf.1 { buf.0.push_str(name) };
+        with alloc = buf.1 { buf.0.push('\n') };
+    }
+    blake3_hex(buf.0.as_bytes(), Alloc::of(frame))
+}
+
 /// Recorded filesystem stamp entry for a clean zero-obligation `.blaze/answer` receipt.
 struct StampEntry<'f> {
-    is_dir: bool,
+    kind: ReceiptEntryKind,
     rel_path: Guarded<'f, CapString>,
     stamp: Stamp,
 }
 
-/// Accumulates directory and `.rs` file stamps during a clean verification walk.
+/// Accumulates manifest, directory, and `.rs` file stamps during a clean verification walk.
 struct ReceiptCollector<'f> {
+    root_entries_hex: Option<Guarded<'f, CapString>>,
+    excluded_dirs: Scratch<'f, Guarded<'f, CapString>>,
     entries: Scratch<'f, StampEntry<'f>>,
     complete: bool,
 }
@@ -5260,12 +5377,31 @@ struct ReceiptCollector<'f> {
 impl<'f> ReceiptCollector<'f> {
     fn new(frame: &'f Frame) -> Self {
         Self {
+            root_entries_hex: None,
+            excluded_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
             entries: with alloc = Alloc::of(frame) { Scratch::new() },
             complete: true,
         }
     }
 
-    fn record_path(&mut self, cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, is_dir: bool, frame: &'f Frame) {
+    fn record_excluded(&mut self, rel_path: &str, frame: &'f Frame) {
+        if !rel_path.is_empty() {
+            with alloc = Alloc::of(frame) { self.excluded_dirs.push(copy_text(rel_path, alloc)) };
+        }
+    }
+
+    fn set_root_entries_hex(&mut self, hex: Guarded<'f, CapString>) {
+        self.root_entries_hex = Some(hex);
+    }
+
+    fn record_path(
+        &mut self,
+        cx: &Cx,
+        dir: &Dir<ReadWrite>,
+        path: &Path,
+        kind: ReceiptEntryKind,
+        frame: &'f Frame,
+    ) {
         if !self.complete {
             return;
         }
@@ -5274,9 +5410,9 @@ impl<'f> ReceiptCollector<'f> {
             return;
         }
         match dir.stat(cx, path) {
-            Ok(Some(meta)) if meta.dir == is_dir && meta.stamp.ino != 0 => {
+            Ok(Some(meta)) if meta.dir == kind.expects_dir() && meta.stamp.ino != 0 => {
                 with alloc = Alloc::of(frame) { self.entries.push(StampEntry {
-                    is_dir,
+                    kind,
                     rel_path: copy_text(path.as_str(), Alloc::of(frame)),
                     stamp: meta.stamp,
                 }) };
@@ -5287,7 +5423,7 @@ impl<'f> ReceiptCollector<'f> {
         }
     }
 
-    fn record_meta(&mut self, rel_path: &str, is_dir: bool, stamp: Stamp, frame: &'f Frame) {
+    fn record_meta(&mut self, rel_path: &str, kind: ReceiptEntryKind, stamp: Stamp, frame: &'f Frame) {
         if !self.complete {
             return;
         }
@@ -5296,7 +5432,7 @@ impl<'f> ReceiptCollector<'f> {
             return;
         }
         with alloc = Alloc::of(frame) { self.entries.push(StampEntry {
-            is_dir,
+            kind,
             rel_path: copy_text(rel_path, Alloc::of(frame)),
             stamp,
         }) };
@@ -5339,7 +5475,8 @@ fn parent_rel(rel: &str) -> &str {
     }
 }
 
-/// Streams a single `.rs` file from `dir` at `path`, checking `stat` size before reading,
+/// Streams a single `.rs` file from `dir` at `path`, checking size before reading (reusing
+/// `known_look` from a walk or batched `Dir::looks` when available to avoid redundant `stat`s),
 /// reusing `scratch` (peak O(1) file buffer, zero 64 MiB accumulation), running the fast
 /// byte pre-filter before CST parsing, and appending any obligations to `reports`.
 #[expect(
@@ -5351,6 +5488,7 @@ fn stream_verify_source_file<'f>(
     dir: &Dir<ReadWrite>,
     path: &Path,
     display: &str,
+    known_look: Option<Look>,
     size_policy: SizeLimitPolicy,
     prove_opts: ProveOpts,
     scratch: &mut Bytes<'_>,
@@ -5362,13 +5500,17 @@ fn stream_verify_source_file<'f>(
     reports: &mut Scratch<'static, ObligationReport<'static>>,
 ) -> Result<(), CliError> {
     stats.files_walked += 1;
-    let stat_meta = dir.stat(cx, path)?;
-    if let Some(meta) = stat_meta {
-        if meta.len > MAX_SOURCE_FILE_BYTES_U64 {
+    let pre_stamp = if let Some(look) = known_look {
+        Some((look.len, stamp_from_look(look)))
+    } else {
+        dir.stat(cx, path)?.map(|meta| (meta.len, meta.stamp))
+    };
+    if let Some((meta_len, stamp)) = pre_stamp {
+        if meta_len > MAX_SOURCE_FILE_BYTES_U64 {
             match size_policy {
                 SizeLimitPolicy::FailLoudly => {
                     let mut msg = guard(CapString::new(), Alloc::of(frame));
-                    with alloc = msg.1 { format_into(&mut msg.0, format_args!("error: `{display}` ({} bytes) exceeds `blaze prove` single-file limit ({MAX_SOURCE_FILE_BYTES} bytes)\n", meta.len)); }
+                    with alloc = msg.1 { format_into(&mut msg.0, format_args!("error: `{display}` ({meta_len} bytes) exceeds `blaze prove` single-file limit ({MAX_SOURCE_FILE_BYTES} bytes)\n")); }
                     err.write_all(cx, msg.0.as_bytes())?;
                     return Err(CliError::Text {
                         what: "source file exceeds `blaze prove` single-file size limit",
@@ -5384,7 +5526,7 @@ fn stream_verify_source_file<'f>(
             }
         }
         if let Some(rec) = receipt.as_deref_mut() {
-            rec.record_meta(path.as_str(), false, meta.stamp, frame);
+            rec.record_meta(path.as_str(), ReceiptEntryKind::SourceFile, stamp, frame);
         }
     } else if let Some(rec) = receipt.as_deref_mut() {
         rec.complete = false;
@@ -5442,6 +5584,7 @@ fn stream_verify_walk<'f>(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
     start_rel: Option<&Path>,
+    start_kind: ReceiptEntryKind,
     prefix: &str,
     excluded_dirs: &[&str],
     size_policy: SizeLimitPolicy,
@@ -5456,23 +5599,23 @@ fn stream_verify_walk<'f>(
 ) -> Result<(), CliError> {
     if let Some(start) = start_rel {
         if let Some(rec) = receipt.as_deref_mut() {
-            rec.record_path(cx, dir, start, true, frame);
+            rec.record_path(cx, dir, start, start_kind, frame);
         }
     } else if let Some(rec) = receipt.as_deref_mut() {
-        match Path::new("Cargo.toml") {
-            Ok(manifest_path) => match dir.stat(cx, &manifest_path) {
-                Ok(Some(meta)) if !meta.dir => {
-                    rec.record_meta("Cargo.toml", false, meta.stamp, frame);
-                }
-                Ok(_) => {}
-                Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
-            },
-            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+        match dir.own_entries(cx) {
+            Ok(own) => {
+                let hex = compute_root_entries_hex(&own, excluded_dirs, frame);
+                rec.set_root_entries_hex(hex);
+            }
+            Err(e) => {
+                bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort);
+                rec.complete = false;
+            }
         }
     }
 
-    let mut rs_paths: Scratch<'f, Path> = with alloc = Alloc::of(frame) { Scratch::new() };
-    let mut visited_dirs: Scratch<'f, Path> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut rs_files: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut visited_dirs: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
     dir.walk(cx, start_rel, WALK_LIMITS, frame, |entries, enter| {
         for (i, (name, kind)) in entries.iter().enumerate() {
             match kind {
@@ -5480,14 +5623,14 @@ fn stream_verify_walk<'f>(
                     if !should_skip_dir(name) {
                         let path = entries.path(i)?;
                         if !is_excluded_dir(path.as_str(), excluded_dirs) {
-                            with alloc = Alloc::of(frame) { visited_dirs.push(path) };
+                            with alloc = Alloc::of(frame) { visited_dirs.push((path, entries.look(i))) };
                             enter.enter(i);
                         }
                     }
                 }
                 EntryKind::File if name.ends_with(".rs") => {
                     let path = entries.path(i)?;
-                    with alloc = Alloc::of(frame) { rs_paths.push(path) };
+                    with alloc = Alloc::of(frame) { rs_files.push((path, entries.look(i))) };
                 }
                 _ => {}
             }
@@ -5505,12 +5648,17 @@ fn stream_verify_walk<'f>(
     })?;
 
     if let Some(rec) = receipt.as_deref_mut() {
-        for dpath in visited_dirs.iter() {
-            rec.record_path(cx, dir, dpath, true, frame);
+        for (dpath, look) in visited_dirs.iter() {
+            rec.record_meta(
+                dpath.as_str(),
+                ReceiptEntryKind::SubDir,
+                stamp_from_look(*look),
+                frame,
+            );
         }
     }
 
-    for path in rs_paths.iter() {
+    for (path, look) in rs_files.iter() {
         let display = if prefix.is_empty() {
             copy_text(path.as_str(), Alloc::of(frame))
         } else {
@@ -5526,6 +5674,7 @@ fn stream_verify_walk<'f>(
             dir,
             path,
             display.0.as_str(),
+            Some(*look),
             size_policy,
             prove_opts,
             scratch,
@@ -5582,6 +5731,7 @@ fn stream_verify_target_path(
                 &dir,
                 &Path::new(leaf)?,
                 trimmed,
+                None,
                 size_policy,
                 prove_opts,
                 scratch,
@@ -5603,6 +5753,7 @@ fn stream_verify_target_path(
             cx,
             &dir,
             None,
+            ReceiptEntryKind::TargetDir,
             trimmed,
             &[],
             size_policy,
@@ -5629,6 +5780,7 @@ fn stream_verify_target_path(
                 cx,
                 &root,
                 Some(&src_path),
+                ReceiptEntryKind::TargetDir,
                 "",
                 &[],
                 size_policy,
@@ -5646,6 +5798,7 @@ fn stream_verify_target_path(
             cx,
             &root,
             None,
+            ReceiptEntryKind::TargetDir,
             "",
             &[],
             size_policy,
@@ -5666,6 +5819,7 @@ fn stream_verify_target_path(
             cx,
             &root,
             Some(&rel_path),
+            ReceiptEntryKind::TargetDir,
             "",
             &[],
             size_policy,
@@ -5683,6 +5837,7 @@ fn stream_verify_target_path(
             &root,
             &rel_path,
             cleaned.0.as_str(),
+            None,
             size_policy,
             prove_opts,
             scratch,
@@ -5702,6 +5857,25 @@ fn stream_verify_target_path(
 /// Checks whether a workspace member path entry uses Cargo glob characters.
 fn is_glob_member(member: &str) -> bool {
     member.contains('*') || member.contains('?') || member.contains('[')
+}
+
+/// Extracts the non-glob parent directory prefix of a `[workspace].members` glob pattern
+/// (e.g. `"crates/*"` -> `"crates"`, `"crates/blaze-*"` -> `"crates"`, `"*"` -> `""`),
+/// joined beneath `ws_start`.
+fn glob_member_parent_dir<'f>(
+    ws_start: &str,
+    raw_member: &str,
+    frame: &'f Frame,
+) -> Guarded<'f, CapString> {
+    let first_glob = raw_member
+        .find(['*', '?', '['])
+        .unwrap_or(raw_member.len());
+    let prefix = raw_member.get(..first_glob).unwrap_or("");
+    let dir_prefix = match prefix.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    };
+    join_rel(ws_start, dir_prefix, frame)
 }
 
 /// Checks whether two package/directory names match directly or modulo Cargo's `-`/`_` equivalence.
@@ -5822,13 +5996,17 @@ enum ResolvedVerifyScope<'f> {
     Skip,
     /// Single standalone `.rs` script (`blaze check script.rs`).
     SingleFile(&'f str),
-    /// Local checkout rooted at `root` with exact checkout-relative directories to verify and
-    /// any child workspace member directories to exclude when verifying a workspace root package.
+    /// Local checkout rooted at `root` with exact checkout-relative directories to verify,
+    /// any child workspace member directories to exclude when verifying a workspace root package,
+    /// and any parent directories of `[workspace].members` globs whose stamps must remain unchanged
+    /// for incremental receipt soundness.
     Workspace {
         root: Dir<ReadWrite>,
         manifest_rel: &'f str,
         target_dirs: Scratch<'f, &'f str>,
         excluded_dirs: Scratch<'f, &'f str>,
+        glob_parent_dirs: Scratch<'f, &'f str>,
+        has_root_glob: bool,
     },
 }
 
@@ -6005,6 +6183,8 @@ fn resolve_check_verify_scope<'a, 'f>(
             manifest_rel,
             target_dirs,
             excluded_dirs,
+            glob_parent_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
+            has_root_glob: false,
         });
     }
 
@@ -6017,11 +6197,15 @@ fn resolve_check_verify_scope<'a, 'f>(
             manifest_rel,
             target_dirs: member_dirs,
             excluded_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
+            glob_parent_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
+            has_root_glob: false,
         });
     }
 
     // Case 3: No `-p`, invoked at the workspace/package root.
     let mut root_target_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut glob_parent_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut has_root_glob = false;
     let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
     let mut is_workspace = false;
     let mut all_literal_no_exclude = false;
@@ -6042,6 +6226,12 @@ fn resolve_check_verify_scope<'a, 'f>(
                                 if let Some(raw_m) = item.as_str() {
                                     if is_glob_member(raw_m) {
                                         any_glob = true;
+                                        let gdir = glob_member_parent_dir(ws_start, raw_m, frame);
+                                        if gdir.0.is_empty() {
+                                            has_root_glob = true;
+                                        } else {
+                                            with alloc = Alloc::of(frame) { glob_parent_dirs.push(&*frame.alloc_str(gdir.0.as_str())) };
+                                        }
                                     } else {
                                         let joined = join_rel(ws_start, raw_m, frame);
                                         with alloc = Alloc::of(frame) { root_literal_members.push(&*frame.alloc_str(joined.0.as_str())) };
@@ -6076,6 +6266,8 @@ fn resolve_check_verify_scope<'a, 'f>(
         }
         root_target_dirs.sort_unstable();
         dedup_sorted(&mut root_target_dirs);
+        glob_parent_dirs.sort_unstable();
+        dedup_sorted(&mut glob_parent_dirs);
     } else {
         with alloc = Alloc::of(frame) { root_target_dirs.push(frame.alloc_str(ws_start)) };
     }
@@ -6088,6 +6280,8 @@ fn resolve_check_verify_scope<'a, 'f>(
         manifest_rel,
         target_dirs: root_target_dirs,
         excluded_dirs: with alloc = Alloc::of(frame) { Scratch::new() },
+        glob_parent_dirs,
+        has_root_glob,
     })
 }
 
@@ -6129,66 +6323,189 @@ fn compute_raw_verify_scope_hex<'a>(
     blake3_hex(buf.0.as_bytes(), alloc)
 }
 
-/// Returns `true` iff `.blaze/profile.txt` under `root` reports that `engine_check` just
-/// certified a warm no-op (`"certificate stood:"`).
-fn engine_check_was_certified(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> bool {
-    let Ok(profile_path) = Path::new(crate::print::PROFILE) else {
-        return false;
-    };
-    let mut bytes = Bytes::new_in(frame, "verify profile check");
-    if root.read_all(cx, &profile_path, &mut bytes).is_err() {
-        return false;
-    }
-    bytes.as_slice().starts_with(CERTIFIED_PROFILE_PREFIX.as_bytes())
+/// Parsed row from a `.blaze/answer` (`verify-clean-v2`) receipt.
+struct ParsedReceiptEntry {
+    kind: ReceiptEntryKind,
+    path: Path,
+    stamp: Stamp,
 }
 
-/// Validates a `.blaze/answer` clean zero-obligation receipt against `expected_scope_hex` and
-/// live directory + `.rs` file stamps under `root`.
-///
-/// Returns `true` ONLY when:
-/// 1. The receipt parses cleanly as `verify-clean-v1` with exact `scope <expected_scope_hex>`,
-/// 2. At least one directory/file stamp entry is recorded, and
-/// 3. Every recorded directory and `.rs` file currently exists with `ino != 0` and an exact
-///    matching [`Stamp`] (`len`, `modified_ns`, `changed_ns`, `ino`, `dev`).
-fn verify_clean_receipt_valid(
+/// Outcome of attempting warm no-op or incremental verification against `.blaze/answer`.
+enum IncrementalVerifyOutcome {
+    /// Receipt absent, wrong scope/header, or a manifest / glob-parent / target-root / file<->dir
+    /// structural change requires full scope resolution and walk.
+    FallbackFullWalk {
+        /// `true` if a `.blaze/answer` file existed under the checked root.
+        saw_receipt: bool,
+    },
+    /// Warm no-op (0 reads) or incremental edit verification (only changed/new files read)
+    /// completed cleanly, with `reports` populated and `.blaze/answer` updated or removed.
+    Completed,
+}
+
+/// Scans one moved directory's direct entries (`listed`), verifying any newly added `.rs` file
+/// not in `known_files` and walking any newly added subdirectory not in `known_dirs` (respecting
+/// `should_skip_dir` and `excluded_dirs`). Unchanged files already in `known_files` are never read,
+/// and dirty files already in `known_files` were already verified once in the dirty-file pass.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "incremental directory delta processor carries FS handle, known sets, exclusions, policy, scratch, and collectors"
+)]
+fn process_moved_dir_listing<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    listed: &Entries,
+    known_dirs: &[&str],
+    known_files: &[&str],
+    excluded_dirs: &[&str],
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    scratch: &mut Bytes<'_>,
+    err: &Out,
+    frame: &'f Frame,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
+    new_collector: &mut ReceiptCollector<'f>,
+    reports: &mut Scratch<'static, ObligationReport<'static>>,
+) -> Result<(), CliError> {
+    for (i, (name, kind)) in listed.iter().enumerate() {
+        match kind {
+            EntryKind::Dir => {
+                if should_skip_dir(name) {
+                    continue;
+                }
+                let child_path = listed.path(i)?;
+                if is_excluded_dir(child_path.as_str(), excluded_dirs) {
+                    continue;
+                }
+                if known_dirs.binary_search(&child_path.as_str()).is_err() {
+                    stream_verify_walk(
+                        cx,
+                        root,
+                        Some(&child_path),
+                        ReceiptEntryKind::SubDir,
+                        "",
+                        excluded_dirs,
+                        size_policy,
+                        prove_opts,
+                        scratch,
+                        err,
+                        frame,
+                        alloc,
+                        stats,
+                        Some(new_collector),
+                        reports,
+                    )?;
+                }
+            }
+            EntryKind::File if name.ends_with(".rs") => {
+                let child_path = listed.path(i)?;
+                if known_files.binary_search(&child_path.as_str()).is_err() {
+                    stream_verify_source_file(
+                        cx,
+                        root,
+                        &child_path,
+                        child_path.as_str(),
+                        Some(listed.look(i)),
+                        size_policy,
+                        prove_opts,
+                        scratch,
+                        err,
+                        frame,
+                        alloc,
+                        stats,
+                        Some(new_collector),
+                        reports,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validates `.blaze/answer` (`verify-clean-v2`) against `expected_scope_hex` using ONE batched
+/// [`Dir::looks`] call:
+/// - **Warm no-op** (0 manifest/glob-parent/dir/file stamps moved): sets `stats.warm_cache_hit`,
+///   reads 0 `.rs` files, lists 0 directories, and returns [`IncrementalVerifyOutcome::Completed`].
+/// - **Incremental edit/add/delete** (all manifests & glob-parents unchanged, >= 1 `.rs` file or
+///   directory stamp moved): re-verifies ONLY the changed `.rs` files and lists ONLY the moved
+///   directories to verify newly added `.rs` files or new subdirectories, then updates (if clean)
+///   or deletes (if obligations/oversized found) `.blaze/answer`.
+/// - **Structural change / miss**: returns [`IncrementalVerifyOutcome::FallbackFullWalk`] so the
+///   caller performs full scope resolution and walk.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "incremental receipt verifier takes FS, scope key, policy, prover opts, output, and telemetry"
+)]
+fn try_incremental_verify_from_receipt<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     expected_scope_hex: &str,
-    frame: &Frame,
-) -> bool {
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    err: &Out,
+    frame: &'f Frame,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
+    reports: &mut Scratch<'static, ObligationReport<'static>>,
+) -> Result<IncrementalVerifyOutcome, CliError> {
     let Ok(answer_path) = Path::new(crate::clean::CheckoutEntry::Answer.path()) else {
-        return false;
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: false });
     };
     match root.stat(cx, &answer_path) {
         Ok(Some(meta)) if !meta.dir && meta.len > 0 && meta.len <= MAX_RECEIPT_BYTES_U64 => {}
-        _ => return false,
+        Ok(Some(_)) => {
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+        }
+        _ => {
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: false });
+        }
     }
     let mut raw = Bytes::new_in(frame, "verify clean receipt");
     if root.read_all(cx, &answer_path, &mut raw).is_err() {
-        return false;
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     }
     let Ok(text) = core::str::from_utf8(raw.as_slice()) else {
-        return false;
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     };
     let mut lines = text.lines();
     if lines.next() != Some(VERIFY_RECEIPT_HEADER) {
-        return false;
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     }
     let Some(scope_line) = lines.next() else {
-        return false;
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     };
     if scope_line.strip_prefix("scope ") != Some(expected_scope_hex) {
-        return false;
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     }
 
-    let mut checked = 0usize;
+    let mut expected_root_entries: Option<&str> = None;
+    let mut excluded_dirs: Scratch<'_, &str> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut entries: Scratch<'_, ParsedReceiptEntry> = with alloc = Alloc::of(frame) { Scratch::new() };
+
     for line in lines {
         if line.is_empty() {
             continue;
         }
+        if let Some(hex) = line.strip_prefix("root_entries ") {
+            if expected_root_entries.is_some() || hex.len() != 64 {
+                return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+            }
+            expected_root_entries = Some(hex);
+            continue;
+        }
+        if let Some(excl) = line.strip_prefix("X\t") {
+            if excl.is_empty() {
+                return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+            }
+            with alloc = Alloc::of(frame) { excluded_dirs.push(excl) };
+            continue;
+        }
         let mut parts = line.splitn(7, '\t');
         let (
-            Some(kind),
+            Some(kind_tag),
             Some(len_s),
             Some(mod_s),
             Some(chg_s),
@@ -6205,12 +6522,10 @@ fn verify_clean_receipt_valid(
             parts.next(),
         )
         else {
-            return false;
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         };
-        let is_dir = match kind {
-            "D" => true,
-            "F" => false,
-            _ => return false,
+        let Some(kind) = ReceiptEntryKind::from_tag(kind_tag) else {
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         };
         let (Ok(len), Ok(modified_ns), Ok(changed_ns), Ok(ino), Ok(dev)) = (
             len_s.parse::<u64>(),
@@ -6219,32 +6534,269 @@ fn verify_clean_receipt_valid(
             ino_s.parse::<u64>(),
             dev_s.parse::<u64>(),
         ) else {
-            return false;
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         };
-        if ino == 0 || rel_path.is_empty() {
-            return false;
+        if ino == 0 || rel_path.is_empty() || entries.len() >= MAX_RECEIPT_ENTRIES {
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         }
         let Ok(path) = Path::new(rel_path) else {
-            return false;
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         };
-        let expected = Stamp {
-            len,
-            modified_ns,
-            changed_ns,
-            ino,
-            dev,
-        };
-        match root.stat(cx, &path) {
-            Ok(Some(meta))
-                if meta.dir == is_dir && meta.stamp.ino != 0 && meta.stamp == expected =>
-            {
-                checked += 1;
+        with alloc = Alloc::of(frame) { entries.push(ParsedReceiptEntry {
+            kind,
+            path,
+            stamp: Stamp {
+                len,
+                modified_ns,
+                changed_ns,
+                ino,
+                dev,
+            },
+        }) };
+    }
+
+    if entries.is_empty() {
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+    }
+
+    // ONE batched `Effect::Stamp` for every recorded manifest, glob parent, dir, and `.rs` file.
+    let Ok(looks) = root.looks(cx, entries.iter().map(|e| &e.path)) else {
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+    };
+    if looks.len() != entries.len() {
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+    }
+
+    let mut kept = ReceiptCollector::new(frame);
+    for &ex in excluded_dirs.as_slice() {
+        kept.record_excluded(ex, frame);
+    }
+
+    let mut dirty_files: Scratch<'_, (usize, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut moved_dirs: Scratch<'_, usize> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut live_dir_indices: Scratch<'_, usize> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut live_file_indices: Scratch<'_, usize> = with alloc = Alloc::of(frame) { Scratch::new() };
+    let mut any_change = false;
+
+    for (idx, (entry, look)) in entries.iter().zip(looks.iter()).enumerate() {
+        let live_stamp = stamp_from_look(look);
+        match entry.kind {
+            ReceiptEntryKind::Manifest => {
+                if look.kind != EntryKind::File || look.ino == 0 || live_stamp != entry.stamp {
+                    return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+                }
+                kept.record_meta(entry.path.as_str(), ReceiptEntryKind::Manifest, live_stamp, frame);
             }
-            _ => return false,
+            ReceiptEntryKind::GlobParent => {
+                if look.kind != EntryKind::Dir || look.ino == 0 || live_stamp != entry.stamp {
+                    return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+                }
+                kept.record_meta(
+                    entry.path.as_str(),
+                    ReceiptEntryKind::GlobParent,
+                    live_stamp,
+                    frame,
+                );
+            }
+            ReceiptEntryKind::TargetDir => {
+                if look.kind != EntryKind::Dir || look.ino == 0 {
+                    return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+                }
+                if live_stamp != entry.stamp {
+                    any_change = true;
+                    with alloc = Alloc::of(frame) { moved_dirs.push(idx) };
+                }
+                with alloc = Alloc::of(frame) { live_dir_indices.push(idx) };
+                kept.record_meta(entry.path.as_str(), ReceiptEntryKind::TargetDir, live_stamp, frame);
+            }
+            ReceiptEntryKind::SubDir => match look.kind {
+                EntryKind::Gone => {
+                    any_change = true;
+                }
+                EntryKind::Dir if look.ino != 0 => {
+                    if live_stamp != entry.stamp {
+                        any_change = true;
+                        with alloc = Alloc::of(frame) { moved_dirs.push(idx) };
+                    }
+                    with alloc = Alloc::of(frame) { live_dir_indices.push(idx) };
+                    kept.record_meta(
+                        entry.path.as_str(),
+                        ReceiptEntryKind::SubDir,
+                        live_stamp,
+                        frame,
+                    );
+                }
+                _ => {
+                    return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+                }
+            },
+            ReceiptEntryKind::SourceFile => match look.kind {
+                EntryKind::Gone => {
+                    any_change = true;
+                }
+                EntryKind::File if look.ino != 0 => {
+                    if live_stamp != entry.stamp {
+                        any_change = true;
+                        with alloc = Alloc::of(frame) { dirty_files.push((idx, look)) };
+                    }
+                    with alloc = Alloc::of(frame) { live_file_indices.push(idx) };
+                    kept.record_meta(
+                        entry.path.as_str(),
+                        ReceiptEntryKind::SourceFile,
+                        live_stamp,
+                        frame,
+                    );
+                }
+                _ => {
+                    return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+                }
+            },
         }
     }
 
-    checked > 0
+    let mut root_changed_entries: Option<Entries> = None;
+    if let Some(expected_hex) = expected_root_entries {
+        let Ok(own) = root.own_entries(cx) else {
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+        };
+        let live_hex = compute_root_entries_hex(&own, excluded_dirs.as_slice(), frame);
+        let root_moved = live_hex.0.as_str() != expected_hex;
+        kept.set_root_entries_hex(live_hex);
+        if root_moved {
+            any_change = true;
+            root_changed_entries = Some(own);
+        }
+    }
+
+    if !any_change {
+        stats.warm_cache_hit = true;
+        return Ok(IncrementalVerifyOutcome::Completed);
+    }
+
+    // Pre-fetch directory listings for any moved directories before verifying files so a
+    // concurrent vanishing directory can cleanly abort to full walk without partial reports.
+    let mut moved_listings: Scratch<'_, Entries> =
+        with alloc = Alloc::of(frame) { Scratch::with_capacity(moved_dirs.len()) };
+    for &dir_idx in moved_dirs.as_slice() {
+        let Some(dir_entry) = entries.get(dir_idx) else {
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+        };
+        match root.entries(cx, &dir_entry.path)? {
+            Some(listed) => with alloc = Alloc::of(frame) { moved_listings.push(listed) },
+            None => {
+                return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+            }
+        }
+    }
+
+    let mut scratch = Bytes::new_in(frame, "blaze prove incremental source");
+
+    // 1. Re-verify ONLY the `.rs` files whose live stamp moved.
+    for &(file_idx, look) in dirty_files.as_slice() {
+        let Some(file_entry) = entries.get(file_idx) else {
+            continue;
+        };
+        stream_verify_source_file(
+            cx,
+            root,
+            &file_entry.path,
+            file_entry.path.as_str(),
+            Some(look),
+            size_policy,
+            prove_opts,
+            &mut scratch,
+            err,
+            frame,
+            alloc,
+            stats,
+            None,
+            reports,
+        )?;
+    }
+
+    // 2. Scan ONLY directories whose directory stamp moved (or root entries when `""` is targeted)
+    //    to discover newly added `.rs` files or newly added subdirectories.
+    let mut new_collector = ReceiptCollector::new(frame);
+    if !moved_listings.is_empty() || root_changed_entries.is_some() {
+        let mut known_dirs: Scratch<'_, &str> =
+            with alloc = Alloc::of(frame) { Scratch::with_capacity(live_dir_indices.len()) };
+        for &idx in live_dir_indices.as_slice() {
+            if let Some(entry) = entries.get(idx) {
+                with alloc = Alloc::of(frame) { known_dirs.push(entry.path.as_str()) };
+            }
+        }
+        known_dirs.sort_unstable();
+
+        let mut known_files: Scratch<'_, &str> =
+            with alloc = Alloc::of(frame) { Scratch::with_capacity(live_file_indices.len()) };
+        for &idx in live_file_indices.as_slice() {
+            if let Some(entry) = entries.get(idx) {
+                with alloc = Alloc::of(frame) { known_files.push(entry.path.as_str()) };
+            }
+        }
+        known_files.sort_unstable();
+
+        for listed in moved_listings.as_slice() {
+            stats.dirs_listed += 1;
+            process_moved_dir_listing(
+                cx,
+                root,
+                listed,
+                known_dirs.as_slice(),
+                known_files.as_slice(),
+                excluded_dirs.as_slice(),
+                size_policy,
+                prove_opts,
+                &mut scratch,
+                err,
+                frame,
+                alloc,
+                stats,
+                &mut new_collector,
+                reports,
+            )?;
+        }
+
+        if let Some(own) = root_changed_entries.as_ref() {
+            stats.dirs_listed += 1;
+            process_moved_dir_listing(
+                cx,
+                root,
+                own,
+                known_dirs.as_slice(),
+                known_files.as_slice(),
+                excluded_dirs.as_slice(),
+                size_policy,
+                prove_opts,
+                &mut scratch,
+                err,
+                frame,
+                alloc,
+                stats,
+                &mut new_collector,
+                reports,
+            )?;
+        }
+    }
+
+    stats.incremental_cache_hit = true;
+    if reports.is_empty() && stats.skipped_oversized == 0 {
+        if !new_collector.complete {
+            kept.complete = false;
+        }
+        while let Some(item) = new_collector.entries.pop() {
+            if kept.entries.len() >= MAX_RECEIPT_ENTRIES {
+                kept.complete = false;
+                break;
+            }
+            with alloc = Alloc::of(frame) { kept.entries.push(item) };
+        }
+        write_clean_verify_receipt(cx, root, expected_scope_hex, &mut kept, frame);
+    } else {
+        remove_clean_verify_receipt(cx, root);
+    }
+
+    Ok(IncrementalVerifyOutcome::Completed)
 }
 
 /// Why best-effort clean-receipt cache helpers in `prove_command.rs` ignore an error explicitly
@@ -6281,7 +6833,7 @@ fn write_clean_verify_receipt(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     scope_hex: &str,
-    collector: &ReceiptCollector<'_>,
+    collector: &mut ReceiptCollector<'_>,
     frame: &Frame,
 ) {
     if !collector.complete || collector.entries.is_empty() {
@@ -6291,14 +6843,33 @@ fn write_clean_verify_receipt(
     let Ok(answer_path) = Path::new(crate::clean::CheckoutEntry::Answer.path()) else {
         return;
     };
-    let mut body = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(collector.entries.len().saturating_mul(96) + 128), alloc) };
+    collector
+        .excluded_dirs
+        .sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    dedup_sorted_by(&mut collector.excluded_dirs, |a, b| a.0.as_str() == b.0.as_str());
+    collector
+        .entries
+        .sort_unstable_by(|a, b| (a.kind.tag(), a.rel_path.0.as_str()).cmp(&(b.kind.tag(), b.rel_path.0.as_str())));
+    dedup_sorted_by(&mut collector.entries, |a, b| a.kind == b.kind && a.rel_path.0.as_str() == b.rel_path.0.as_str());
+
+    let mut body = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(collector.entries.len().saturating_mul(96) + 256), alloc) };
     with alloc = body.1 { body.0.push_str(VERIFY_RECEIPT_HEADER) };
     with alloc = body.1 { body.0.push('\n') };
     with alloc = body.1 { body.0.push_str("scope ") };
     with alloc = body.1 { body.0.push_str(scope_hex) };
     with alloc = body.1 { body.0.push('\n') };
+    if let Some(root_hex) = collector.root_entries_hex.as_ref() {
+        with alloc = body.1 { body.0.push_str("root_entries ") };
+        with alloc = body.1 { body.0.push_str(root_hex.0.as_str()) };
+        with alloc = body.1 { body.0.push('\n') };
+    }
+    for excl in collector.excluded_dirs.as_slice() {
+        with alloc = body.1 { body.0.push_str("X\t") };
+        with alloc = body.1 { body.0.push_str(excl.0.as_str()) };
+        with alloc = body.1 { body.0.push('\n') };
+    }
     for entry in collector.entries.as_slice() {
-        let tag = if entry.is_dir { 'D' } else { 'F' };
+        let tag = entry.kind.tag();
         let s = entry.stamp;
         with alloc = body.1 {
             format_into(&mut body.0, format_args!(
@@ -6975,12 +7546,77 @@ pub(crate) fn run(
     }
 }
 
+/// Finalizes `run_verify_after_check_with_stats`, emitting any obligation reports or oversized
+/// stats notice and returning the exact exit status and telemetry counters.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-check verify reporter renders obligations, stats, and status"
+)]
+fn finish_verify_after_check(
+    cx: &Cx,
+    reports: &[ObligationReport<'_>],
+    mut scan_stats: VerifyScanStats,
+    view: Option<View>,
+    color: Choice,
+    stats: bool,
+    out: &Out,
+    err: &Out,
+    frame: &Frame,
+) -> Result<VerifyCheckOutcome, CliError> {
+    scan_stats.obligations = reports.len();
+    if reports.is_empty() {
+        if stats && scan_stats.skipped_oversized > 0 {
+            let mut msg = guard(CapString::new(), Alloc::of(frame));
+            with alloc = msg.1 {
+                format_into(&mut msg.0, format_args!(
+                    "prove stats: 0 obligations ({} oversized source file(s) > {MAX_SOURCE_FILE_BYTES} bytes skipped; pass `--verify` to enforce limit)\n",
+                    scan_stats.skipped_oversized,
+                ));
+            }
+            err.write_all(cx, msg.0.as_bytes())?;
+        }
+        return Ok(VerifyCheckOutcome {
+            status: Status::OK,
+            stats: scan_stats,
+        });
+    }
+
+    let mut counts = SummaryCounts::default();
+    for rep in reports {
+        counts.record(rep);
+    }
+
+    emit_reports(
+        cx,
+        reports,
+        &counts,
+        view.unwrap_or(View::Person),
+        color,
+        stats,
+        None,
+        None,
+        out,
+        err,
+        frame,
+    )?;
+
+    let status = if counts.all_proved() {
+        Status::OK
+    } else {
+        Status(1)
+    };
+    Ok(VerifyCheckOutcome {
+        status,
+        stats: scan_stats,
+    })
+}
+
 /// Invoked by `blaze check` after `engine_check::run` succeeds (`Status::OK`).
 ///
-/// Scopes strictly to the selected package(s) / target checked by `blaze check`, skips all `.rs`
-/// file reads on a certified clean warm no-op (when `explicit_verify` is `false` and the
-/// `.blaze/answer` receipt's directory & file stamps still match), and returns `Ok(Status::OK)`
-/// silently when zero verification obligations exist.
+/// Scopes strictly to the selected package(s) / target checked by `blaze check`, uses the
+/// `.blaze/answer` (`verify-clean-v2`) receipt via one batched `Dir::looks` call for both
+/// zero-read warm no-ops AND incremental changed-file-only re-verification on edits, and
+/// returns `Ok(Status::OK)` silently when zero verification obligations exist.
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI verify hook takes the exact checked scope and rendering capabilities"
@@ -7017,7 +7653,8 @@ pub(crate) fn run_verify_after_check(
 }
 
 /// Like [`run_verify_after_check`], returning structured [`VerifyScanStats`] so regression tests
-/// can directly assert fast-path hits (`warm_cache_hit`, `files_read == 0`, `files_parsed == 0`).
+/// can directly assert fast-path hits (`warm_cache_hit`, `incremental_cache_hit`, `files_read`,
+/// `files_parsed`).
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI verify hook takes the exact checked scope and rendering capabilities"
@@ -7053,26 +7690,48 @@ pub(crate) fn run_verify_after_check_with_stats(
     };
 
     let mut scan_stats = VerifyScanStats::default();
+    let mut reports: Scratch<'static, ObligationReport<'static>> = with alloc = alloc { Scratch::new() };
     let scope_hex = compute_raw_verify_scope_hex(dir, manifest_path, packages, frame, alloc);
 
-    // Zero-TOML-parse, zero-read warm no-op fast path: when invoked at checkout root without
-    // `--verify`, check `.blaze/profile.txt` (`certificate stood:`) and `.blaze/answer` BEFORE
-    // reading or parsing `Cargo.toml` (the receipt itself pins `Cargo.toml`'s stamp).
+    // Zero-TOML-parse warm no-op & incremental edit fast path: when invoked at checkout root
+    // without `--verify`, validate `.blaze/answer` via ONE batched `Dir::looks` BEFORE reading
+    // or parsing `Cargo.toml` (the receipt itself pins all manifests, glob parents, dirs, and
+    // `.rs` files). Any 1-file edit re-verifies ONLY that 1 edited file!
+    let mut saw_fast_root_receipt = false;
     if !explicit_verify && dir.is_none() {
         let fast_root = fs.root();
-        if engine_check_was_certified(&cx, &fast_root, frame)
-            && verify_clean_receipt_valid(&cx, &fast_root, scope_hex.0.as_str(), frame)
-        {
-            scan_stats.warm_cache_hit = true;
-            return Ok(VerifyCheckOutcome {
-                status: Status::OK,
-                stats: scan_stats,
-            });
+        match try_incremental_verify_from_receipt(
+            &cx,
+            &fast_root,
+            scope_hex.0.as_str(),
+            size_policy,
+            prove_opts,
+            err,
+            frame,
+            alloc,
+            &mut scan_stats,
+            &mut reports,
+        )? {
+            IncrementalVerifyOutcome::Completed => {
+                return finish_verify_after_check(
+                    &cx,
+                    reports.as_slice(),
+                    scan_stats,
+                    view,
+                    color,
+                    stats,
+                    out,
+                    err,
+                    frame,
+                );
+            }
+            IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt } => {
+                saw_fast_root_receipt = saw_receipt;
+            }
         }
     }
 
     let scope = resolve_check_verify_scope(&cx, fs, dir, manifest_path, packages, frame, alloc)?;
-    let mut reports: Scratch<'static, ObligationReport<'static>> = with alloc = alloc { Scratch::new() };
 
     match scope {
         ResolvedVerifyScope::Skip => {
@@ -7102,34 +7761,74 @@ pub(crate) fn run_verify_after_check_with_stats(
             manifest_rel,
             target_dirs,
             excluded_dirs,
+            glob_parent_dirs,
+            has_root_glob,
         } => {
-            // Also check warm no-op receipt after workspace root resolution (covers subdirectory
-            // invocations like `blaze check crates/pkg_a` where `.blaze/` lives at workspace root).
-            if !explicit_verify
-                && dir.is_some()
-                && engine_check_was_certified(&cx, &root, frame)
-                && verify_clean_receipt_valid(&cx, &root, scope_hex.0.as_str(), frame)
-            {
-                scan_stats.warm_cache_hit = true;
-                return Ok(VerifyCheckOutcome {
-                    status: Status::OK,
-                    stats: scan_stats,
-                });
+            // Also try warm no-op / incremental receipt after workspace root resolution (covers
+            // subdirectory invocations like `blaze check crates/pkg_a` or running from inside a
+            // workspace member directory where `.blaze/` lives at workspace root).
+            if !explicit_verify && (dir.is_some() || !saw_fast_root_receipt) {
+                if let IncrementalVerifyOutcome::Completed = try_incremental_verify_from_receipt(
+                    &cx,
+                    &root,
+                    scope_hex.0.as_str(),
+                    size_policy,
+                    prove_opts,
+                    err,
+                    frame,
+                    alloc,
+                    &mut scan_stats,
+                    &mut reports,
+                )? {
+                    return finish_verify_after_check(
+                        &cx,
+                        reports.as_slice(),
+                        scan_stats,
+                        view,
+                        color,
+                        stats,
+                        out,
+                        err,
+                        frame,
+                    );
+                }
             }
 
             let mut scratch = Bytes::new_in(frame, "blaze prove source");
             let mut collector = ReceiptCollector::new(frame);
+            if has_root_glob {
+                // Root-level `[workspace].members` glob (e.g. `"*"`): skip receipt persistence
+                // so newly added root member crates are always discovered.
+                collector.complete = false;
+            }
+            for &excl in excluded_dirs.as_slice() {
+                collector.record_excluded(excl, frame);
+            }
             // Pin the workspace manifest so edits to `[workspace].members` always bust the receipt.
             match Path::new(manifest_rel) {
-                Ok(mp) => collector.record_path(&cx, &root, &mp, false, frame),
+                Ok(mp) => collector.record_path(&cx, &root, &mp, ReceiptEntryKind::Manifest, frame),
                 Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+            }
+            // Pin parent directories of any `[workspace].members` globs (e.g. `crates` for
+            // `crates/*`) so adding a brand-new member crate busts the receipt cleanly.
+            for &gdir in glob_parent_dirs.as_slice() {
+                match Path::new(gdir) {
+                    Ok(gp) => collector.record_path(&cx, &root, &gp, ReceiptEntryKind::GlobParent, frame),
+                    Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
+                }
             }
             for &target_dir in target_dirs.as_slice() {
                 if !target_dir.is_empty() {
                     let pkg_manifest = join_rel(target_dir, "Cargo.toml", frame);
                     if pkg_manifest.0.as_str() != manifest_rel {
                         match Path::new(pkg_manifest.0.as_str()) {
-                            Ok(mp) => collector.record_path(&cx, &root, &mp, false, frame),
+                            Ok(mp) => collector.record_path(
+                                &cx,
+                                &root,
+                                &mp,
+                                ReceiptEntryKind::Manifest,
+                                frame,
+                            ),
                             Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
                         }
                     }
@@ -7139,6 +7838,7 @@ pub(crate) fn run_verify_after_check_with_stats(
                         &cx,
                         &root,
                         None,
+                        ReceiptEntryKind::TargetDir,
                         "",
                         excluded_dirs.as_slice(),
                         size_policy,
@@ -7157,6 +7857,7 @@ pub(crate) fn run_verify_after_check_with_stats(
                         &cx,
                         &root,
                         Some(&rel),
+                        ReceiptEntryKind::TargetDir,
                         "",
                         excluded_dirs.as_slice(),
                         size_policy,
@@ -7173,59 +7874,24 @@ pub(crate) fn run_verify_after_check_with_stats(
             }
 
             if reports.is_empty() && scan_stats.skipped_oversized == 0 {
-                write_clean_verify_receipt(&cx, &root, scope_hex.0.as_str(), &collector, frame);
+                write_clean_verify_receipt(&cx, &root, scope_hex.0.as_str(), &mut collector, frame);
             } else {
                 remove_clean_verify_receipt(&cx, &root);
             }
         }
     }
 
-    scan_stats.obligations = reports.len();
-    if reports.is_empty() {
-        if stats && scan_stats.skipped_oversized > 0 {
-            let mut msg = guard(CapString::new(), Alloc::of(frame));
-            with alloc = msg.1 {
-                format_into(&mut msg.0, format_args!(
-                    "prove stats: 0 obligations ({} oversized source file(s) > {MAX_SOURCE_FILE_BYTES} bytes skipped; pass `--verify` to enforce limit)\n",
-                    scan_stats.skipped_oversized,
-                ));
-            }
-            err.write_all(&cx, msg.0.as_bytes())?;
-        }
-        return Ok(VerifyCheckOutcome {
-            status: Status::OK,
-            stats: scan_stats,
-        });
-    }
-
-    let mut counts = SummaryCounts::default();
-    for rep in reports.as_slice() {
-        counts.record(rep);
-    }
-
-    emit_reports(
+    finish_verify_after_check(
         &cx,
         reports.as_slice(),
-        &counts,
-        view.unwrap_or(View::Person),
+        scan_stats,
+        view,
         color,
         stats,
-        None,
-        None,
         out,
         err,
         frame,
-    )?;
-
-    let status = if counts.all_proved() {
-        Status::OK
-    } else {
-        Status(1)
-    };
-    Ok(VerifyCheckOutcome {
-        status,
-        stats: scan_stats,
-    })
+    )
 }
 
 #[cfg(test)]
@@ -8011,12 +8677,18 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
         run_all_verification_suites(prove_opts, cert_opts, alloc, &mut reports);
 
         // 9 (lang) + 7 (flow) + 8 (backend/runtime) + 5 (memory/array)
-        // + 28 (certified opt) + 9 (LIR passes) + 5 (worlds) + 3 (CEGIS) = 74.
-        assert_eq!(reports.len(), 74, "expected all 74 full-stack verification obligations");
+        // + 109 (certified opt: 93 rules across i8/i16/i32/i64 + 16 planted controls)
+        // + 9 (LIR passes) + 5 (worlds) + 3 (CEGIS) = 155.
+        bstd::test::assert_eq!(
+            reports.len(),
+            155,
+            "expected all 155 full-stack verification obligations"
+        );
         let mut flow_ok = 0usize;
         let mut backend_ok = 0usize;
         let mut memory_ok = 0usize;
-        let mut opt_ok = 0usize;
+        let mut opt_certified = 0usize;
+        let mut opt_controls = 0usize;
         for rep in reports.as_slice() {
             assert_eq!(
                 rep.status,
@@ -8030,14 +8702,17 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
                 ObligationKind::FlowSoundness | ObligationKind::FlowControl => flow_ok += 1,
                 ObligationKind::BackendRuntime | ObligationKind::BackendControl => backend_ok += 1,
                 ObligationKind::MemoryArray | ObligationKind::MemoryControl => memory_ok += 1,
-                ObligationKind::CertifiedOpt | ObligationKind::CertifiedOptControl => opt_ok += 1,
+                ObligationKind::CertifiedOpt => opt_certified += 1,
+                ObligationKind::CertifiedOptControl => opt_controls += 1,
                 _ => {}
             }
         }
-        assert_eq!(flow_ok, 7);
-        assert_eq!(backend_ok, 8);
-        assert_eq!(memory_ok, 5);
-        assert_eq!(opt_ok, 28);
+        bstd::test::assert_eq!(flow_ok, 7);
+        bstd::test::assert_eq!(backend_ok, 8);
+        bstd::test::assert_eq!(memory_ok, 5);
+        bstd::test::assert_eq!(opt_certified, 93);
+        bstd::test::assert_eq!(opt_controls, 16);
+        bstd::test::assert_eq!(opt_certified + opt_controls, 109);
     }
 
     #[test]
@@ -8376,5 +9051,375 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         .expect("repeat failing contract run");
         assert!(!repeat_bad.stats.warm_cache_hit);
         bstd::test::assert_eq!(repeat_bad.status, Status(1), "repeat run with failing contract must still exit 1");
+    }
+
+    #[test]
+    fn check_verify_incremental_single_file_edit_reads_only_edited_file_and_updates_receipt() {
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        let io = Io::simulated(SimWorld::new(23, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let out = io.need_out().expect("out");
+        let err = io.need_err().expect("err");
+        let root = fs.root();
+        let heap = blaze_own::testing::heap();
+
+        let ws_toml = "[workspace]\nmembers = [\"crates/pkg_multi\"]\n";
+        let pkg_toml = "[package]\nname = \"pkg_multi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        for (rel, text) in [
+            ("Cargo.toml", ws_toml),
+            ("crates/pkg_multi/Cargo.toml", pkg_toml),
+            ("crates/pkg_multi/src/lib.rs", "pub mod a; pub mod b; pub mod c; pub mod d; pub mod sub;\n"),
+            ("crates/pkg_multi/src/a.rs", "pub fn a(x: u32) -> u32 { x }\n"),
+            ("crates/pkg_multi/src/b.rs", "pub fn b(x: u32) -> u32 { x }\n"),
+            ("crates/pkg_multi/src/c.rs", "pub fn c(x: u32) -> u32 { x }\n"),
+            ("crates/pkg_multi/src/d.rs", "pub fn d(x: u32) -> u32 { x }\n"),
+            ("crates/pkg_multi/src/sub/mod.rs", "pub fn e(x: u32) -> u32 { x }\n"),
+        ] {
+            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(text.as_bytes()), Durable::No)
+                .expect("write fixture");
+        }
+
+        // 1. Cold run: walks and reads all 6 `.rs` files, writes `.blaze/answer` (`verify-clean-v2`).
+        let cold = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_multi"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("cold run");
+        bstd::test::assert_eq!(cold.status, Status::OK);
+        assert!(!cold.stats.warm_cache_hit);
+        assert!(!cold.stats.incremental_cache_hit);
+        bstd::test::assert_eq!(cold.stats.files_read, 6);
+        bstd::test::assert_eq!(cold.stats.files_parsed, 0);
+
+        // 2. Edit 1 clean `.rs` file (`src/b.rs`) WITHOUT `"certificate stood:"` in profile:
+        //    MUST hit incremental path, read ONLY that 1 edited file (`files_read == 1`, NOT 6!),
+        //    update `.blaze/answer`, and exit 0.
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_multi/src/b.rs").expect("b path"),
+            Content::bytes(b"pub fn b(x: u32) -> u32 { x.wrapping_add(1) }\n"),
+            Durable::No,
+        )
+        .expect("edit b.rs");
+
+        let inc = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_multi"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("incremental 1-file edit");
+        bstd::test::assert_eq!(inc.status, Status::OK);
+        assert!(!inc.stats.warm_cache_hit);
+        assert!(inc.stats.incremental_cache_hit, "1-file edit MUST hit incremental receipt fast path");
+        bstd::test::assert_eq!(inc.stats.files_walked, 1, "must verify ONLY the 1 edited file");
+        bstd::test::assert_eq!(inc.stats.files_read, 1, "must read ONLY the 1 edited file, not all 6");
+        bstd::test::assert_eq!(inc.stats.files_parsed, 0);
+
+        // 3. Subsequent no-op run immediately after incremental edit: `.blaze/answer` was updated,
+        //    so it hits warm no-op with 0 reads and 0 dir listings!
+        let warm = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_multi"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("warm no-op after incremental edit");
+        bstd::test::assert_eq!(warm.status, Status::OK);
+        assert!(warm.stats.warm_cache_hit, "updated receipt must serve subsequent warm no-op");
+        bstd::test::assert_eq!(warm.stats.dirs_listed, 0);
+        bstd::test::assert_eq!(warm.stats.files_read, 0);
+
+        // 4. Negative soundness control: edit 1 file (`src/sub/mod.rs`) to add a failing `ensures`
+        //    contract — MUST catch it immediately reading ONLY that 1 file, exit 1, and clear receipt!
+        let bad_sub = "#![feature(blaze_verify)]\npub fn bad_e(x: u32) -> (r: u32)\n    ensures r > x\n{\n    x + 1\n}\n";
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_multi/src/sub/mod.rs").expect("sub path"),
+            Content::bytes(bad_sub.as_bytes()),
+            Durable::No,
+        )
+        .expect("edit sub/mod.rs with failing contract");
+
+        let caught = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_multi"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("failing contract incremental edit");
+        bstd::test::assert_eq!(caught.status, Status(1), "refuted contract in edited file must exit 1");
+        assert!(caught.stats.incremental_cache_hit, "must catch edited failing contract incrementally");
+        bstd::test::assert_eq!(caught.stats.files_read, 1, "must read ONLY the edited file");
+        bstd::test::assert_eq!(caught.stats.files_parsed, 1);
+        bstd::test::assert_eq!(caught.stats.obligations, 1);
+    }
+
+    #[test]
+    fn check_verify_incremental_catches_new_file_new_subdir_and_glob_member() {
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        let io = Io::simulated(SimWorld::new(29, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let out = io.need_out().expect("out");
+        let err = io.need_err().expect("err");
+        let root = fs.root();
+        let heap = blaze_own::testing::heap();
+
+        let ws_toml = "[workspace]\nmembers = [\"crates/*\"]\n";
+        let pkg_a_toml = "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        for (rel, text) in [
+            ("Cargo.toml", ws_toml),
+            ("crates/pkg_a/Cargo.toml", pkg_a_toml),
+            ("crates/pkg_a/src/lib.rs", "pub mod a; pub mod b;\n"),
+            ("crates/pkg_a/src/a.rs", "pub fn a(x: u32) -> u32 { x }\n"),
+            ("crates/pkg_a/src/b.rs", "pub fn b(x: u32) -> u32 { x }\n"),
+        ] {
+            root.publish(&cx, &Path::new(rel).expect("path"), Content::bytes(text.as_bytes()), Durable::No)
+                .expect("write fixture");
+        }
+
+        // 1. Cold run on `-p pkg_a`: seeds `.blaze/answer`.
+        let cold = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("cold pkg_a");
+        bstd::test::assert_eq!(cold.status, Status::OK);
+        bstd::test::assert_eq!(cold.stats.files_read, 3);
+
+        // 2. Add a brand-new clean `.rs` file in existing `src/` directory: directory stamp moves,
+        //    incremental verify lists ONLY `src/` and reads ONLY the 1 new file!
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_a/src/c.rs").expect("c.rs"),
+            Content::bytes(b"pub fn c(x: u32) -> u32 { x }\n"),
+            Durable::No,
+        )
+        .expect("add clean c.rs");
+
+        let add_clean = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("incremental add clean file");
+        bstd::test::assert_eq!(add_clean.status, Status::OK);
+        assert!(add_clean.stats.incremental_cache_hit);
+        bstd::test::assert_eq!(add_clean.stats.dirs_listed, 1, "must list ONLY the 1 moved dir");
+        bstd::test::assert_eq!(add_clean.stats.files_read, 1, "must read ONLY the 1 newly added file");
+
+        // 3. Negative soundness control: add a brand-new `.rs` file with a failing `ensures`
+        //    contract in existing `src/` directory — directory stamp change MUST catch it!
+        let bad_contract = "#![feature(blaze_verify)]\npub fn bad_add(x: u32) -> (r: u32)\n    ensures r > x\n{\n    x + 1\n}\n";
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_a/src/new_bad.rs").expect("new_bad.rs"),
+            Content::bytes(bad_contract.as_bytes()),
+            Durable::No,
+        )
+        .expect("add new_bad.rs");
+
+        let caught_new_file = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("incremental new failing file");
+        bstd::test::assert_eq!(
+            caught_new_file.status,
+            Status(1),
+            "newly added .rs file with failing contract MUST exit 1"
+        );
+        assert!(caught_new_file.stats.incremental_cache_hit);
+        bstd::test::assert_eq!(caught_new_file.stats.dirs_listed, 1);
+        bstd::test::assert_eq!(caught_new_file.stats.files_read, 1);
+        bstd::test::assert_eq!(caught_new_file.stats.obligations, 1);
+
+        // Clean up `new_bad.rs` and re-seed receipt for subdir control.
+        root.remove(&cx, &Path::new("crates/pkg_a/src/new_bad.rs").expect("rm new_bad"), Durable::No)
+            .expect("remove new_bad.rs");
+        let reseed = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("reseed receipt");
+        bstd::test::assert_eq!(reseed.status, Status::OK);
+
+        // 4. Negative soundness control: add a brand-new nested subdirectory containing a failing
+        //    contract — MUST discover and walk the new subdir and exit 1!
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_a/src/fresh_sub/deep_bad.rs").expect("deep_bad.rs"),
+            Content::bytes(bad_contract.as_bytes()),
+            Durable::No,
+        )
+        .expect("add fresh_sub/deep_bad.rs");
+
+        let caught_new_dir = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &["pkg_a"],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("incremental new failing subdir");
+        bstd::test::assert_eq!(
+            caught_new_dir.status,
+            Status(1),
+            "newly added subdir with failing contract MUST exit 1"
+        );
+        assert!(caught_new_dir.stats.incremental_cache_hit);
+        bstd::test::assert_eq!(caught_new_dir.stats.files_read, 1);
+        bstd::test::assert_eq!(caught_new_dir.stats.obligations, 1);
+
+        // Clean up `fresh_sub/deep_bad.rs` and verify whole-workspace glob parent soundness.
+        root.remove(&cx, &Path::new("crates/pkg_a/src/fresh_sub/deep_bad.rs").expect("rm deep_bad"), Durable::No)
+            .expect("remove deep_bad.rs");
+
+        // 5. Whole-workspace run with `members = ["crates/*"]`: seeds receipt pinning `crates` as
+        //    `GlobParent`. Adding a brand-new member `crates/pkg_new` moves `crates`'s stamp,
+        //    busting the receipt and catching the new member's failing contract!
+        let ws_cold = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &[],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("whole workspace cold");
+        bstd::test::assert_eq!(ws_cold.status, Status::OK);
+
+        let pkg_new_toml = "[package]\nname = \"pkg_new\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_new/Cargo.toml").expect("pkg_new Cargo.toml"),
+            Content::bytes(pkg_new_toml.as_bytes()),
+            Durable::No,
+        )
+        .expect("add pkg_new Cargo.toml");
+        root.publish(
+            &cx,
+            &Path::new("crates/pkg_new/src/lib.rs").expect("pkg_new lib.rs"),
+            Content::bytes(bad_contract.as_bytes()),
+            Durable::No,
+        )
+        .expect("add pkg_new lib.rs");
+
+        let ws_caught = run_verify_after_check_with_stats(
+            &cx,
+            &fs,
+            None,
+            None,
+            &[],
+            false,
+            Some(View::Agent),
+            Choice::Never,
+            false,
+            &out,
+            &err,
+            heap,
+        )
+        .expect("whole workspace catches new glob member");
+        bstd::test::assert_eq!(
+            ws_caught.status,
+            Status(1),
+            "new glob workspace member with failing contract MUST bust receipt and exit 1"
+        );
+        assert!(!ws_caught.stats.warm_cache_hit);
+        bstd::test::assert_eq!(ws_caught.stats.obligations, 1);
     }
 }

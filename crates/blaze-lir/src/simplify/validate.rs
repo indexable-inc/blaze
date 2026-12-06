@@ -756,7 +756,7 @@ pub fn prove_i8_rewrite_exact<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
+    use blaze_own::{Erased, testing::TestHeap};
 
     use super::*;
     use crate::{
@@ -764,8 +764,8 @@ mod tests {
         builder::{Builder, Full, Param, Variadic},
         func::{BlockKind, Conv, Func},
         simplify::{
+            aegraph::{AegraphOpts, aegraph_optimize},
             bce::eliminate_redundant_checks,
-            egraph::{RegBudget, opt_optimize_fixpoint},
             ifconv::if_convert,
             superopt::{SuperoptOpts, superopt_a64},
             taildup::tail_duplicate_dispatch,
@@ -807,6 +807,8 @@ mod tests {
     #[test]
     fn exhaustive_i8_validator_proves_egraph_and_superopt_sound() {
         let alloc = TestHeap;
+        let erased = Erased::new(alloc);
+        let ae_alloc = erased.handle();
 
         // 1. `(x * 3) - (x * 2)` across all 256 i8 inputs (including wrapping overflow!).
         let mul_sub = build_i8_unary(|b, x| {
@@ -816,8 +818,7 @@ mod tests {
             let c = b.binary(Op::Mul, Flags::NONE, x, k2);
             b.binary(Op::Sub, Flags::NONE, a, c)
         });
-        let e_mul_sub =
-            opt_optimize_fixpoint(mul_sub.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let e_mul_sub = aegraph_optimize(mul_sub.view(), AegraphOpts::new(true), ae_alloc).unwrap();
         let s_mul_sub =
             superopt_a64(e_mul_sub.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
                 .unwrap();
@@ -831,8 +832,7 @@ mod tests {
             let k10 = b.iconst(Ty::I8, 10);
             b.binary(Op::Udiv, Flags::NONE, x, k10)
         });
-        let e_udiv10 =
-            opt_optimize_fixpoint(udiv10.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let e_udiv10 = aegraph_optimize(udiv10.view(), AegraphOpts::new(true), ae_alloc).unwrap();
         let s_udiv10 =
             superopt_a64(e_udiv10.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
                 .unwrap();
@@ -846,8 +846,7 @@ mod tests {
             let t = b.binary(Op::Xor, Flags::NONE, x, y);
             b.binary(Op::Xor, Flags::NONE, t, y)
         });
-        let e_xor =
-            opt_optimize_fixpoint(xor_cancel.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let e_xor = aegraph_optimize(xor_cancel.view(), AegraphOpts::new(true), ae_alloc).unwrap();
         let s_xor =
             superopt_a64(e_xor.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
                 .unwrap();
@@ -863,8 +862,7 @@ mod tests {
             let rhs = b.binary(Op::And, Flags::NONE, x, ny);
             b.binary(Op::Or, Flags::NONE, lhs, rhs)
         });
-        let e_bs =
-            opt_optimize_fixpoint(bit_select.view(), RegBudget::AARCH64, 3, |_| 1, alloc).unwrap();
+        let e_bs = aegraph_optimize(bit_select.view(), AegraphOpts::new(true), ae_alloc).unwrap();
         let s_bs =
             superopt_a64(e_bs.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
         let rep = prove_i8_rewrite_exact(bit_select.view(), s_bs.func.view(), 10_000, alloc);

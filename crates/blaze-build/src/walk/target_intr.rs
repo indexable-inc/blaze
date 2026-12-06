@@ -23,7 +23,7 @@
 use core::alloc::Allocator;
 
 use blaze_lir::builder::MemAttrs;
-use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
+use blaze_lir::{Builder, Flags, Full, Op, Scalar, Ty, Value};
 use blaze_typeck::ExprId;
 
 use super::{Repr, V, Walk, malformed};
@@ -107,6 +107,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 self.push_val(V::Scalar(res), None);
                 Ok(())
             }
+            Target::X86Pshufb128 => self.x86_pshufb_intrinsic(e, list, t, 16),
+            Target::X86Pshufb256 => self.x86_pshufb_intrinsic(e, list, t, 32),
             // A barrier or hint (THREADS.md D1, intrinsics/target.rs): `fn(i32 imm)`, the
             // immediate a constant (the library passes `arg::SY` and the like), no result.
             _ => {
@@ -368,7 +370,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         })
     }
 
-    /// AArch64 CRC32 / CRC32C call `e` (`t` is `Target::Crc32(f)`): `(crc: u32, data: u32|u64) -> u32`.
+    /// Hardware CRC32 / CRC32C call `e` (`t` is `Target::Crc32(f)`):
+    /// `(crc: u32|u64, data: u8|u16|u32|u64) -> u32|u64`.
     fn crc32_intrinsic(&mut self, e: ExprId, list: &[ExprId], t: Target, f: intrinsics::target::crc32::Crc32Fn) -> Result<(), BuildError> {
         let &[crc_arg, data_arg] = list else {
             return Err(BuildError::Target { target: t, expr: Some(e), why: "a CRC32 call with other than two operands" });
@@ -385,14 +388,62 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let data_ty = self.adjusted_ty(data_arg)?;
         let crc_repr = self.repr_at(crc_arg, crc_ty)?;
         let data_repr = self.repr_at(data_arg, data_ty)?;
+        let want_crc = f.crc_ty();
         let want_data = f.data_ty();
-        if crc_repr.scalar() != Some(Ty::I32) || data_repr.scalar() != Some(want_data) {
+        if crc_repr.scalar() != Some(want_crc) || data_repr.scalar() != Some(want_data) {
             return Err(BuildError::Target { target: t, expr: Some(e), why: "CRC32 operand types do not match" });
         }
-        let crc = self.scalar(crc_v, Ty::I32)?;
+        let crc = self.scalar(crc_v, want_crc)?;
         let data = self.scalar(data_v, want_data)?;
         let res = intrinsics::target::crc32::build(&mut self.b, f, crc, data);
         self.push_val(V::Scalar(res), None);
+        Ok(())
+    }
+
+    /// x86 SSSE3/AVX2 `pshufb` call `e`: `(tbl: u8xN, mask: u8xN) -> u8xN` for `N` in `{16, 32}`.
+    fn x86_pshufb_intrinsic(&mut self, e: ExprId, list: &[ExprId], t: Target, bytes: u32) -> Result<(), BuildError> {
+        let refuse = move |why: &'static str| BuildError::Target { target: t, expr: Some(e), why };
+        let &[tbl_arg, mask_arg] = list else {
+            return Err(refuse("a `pshufb` call with other than two operands"));
+        };
+        let base = self.vals.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let tbl_v = self.vals[base];
+        let mask_v = self.vals[base + 1];
+        self.truncate_vals(base);
+        if !self.live {
+            self.push_val(V::None, None);
+            return Ok(());
+        }
+        let vty = Ty::vector(Scalar::I8, bytes).ok_or(malformed("unsupported `pshufb` vector width (a build bug)"))?;
+        let tbl_ty = self.adjusted_ty(tbl_arg)?;
+        let mask_ty = self.adjusted_ty(mask_arg)?;
+        let tbl_repr = self.repr_at(tbl_arg, tbl_ty)?;
+        let mask_repr = self.repr_at(mask_arg, mask_ty)?;
+        let (Repr::Agg(_), Repr::Agg(_)) = (tbl_repr, mask_repr) else {
+            return Err(refuse("a `pshufb` operand that is not a vector"));
+        };
+        let (tsize, talign) = self.size_align(tbl_repr);
+        let (msize, malign) = self.size_align(mask_repr);
+        if tsize != bytes || msize != bytes {
+            return Err(refuse("a `pshufb` operand whose size does not match its instruction width"));
+        }
+        let rt = self.expr_ty(e)?;
+        let rrepr = self.repr_at(e, rt)?;
+        let Repr::Agg(_) = rrepr else {
+            return Err(refuse("a `pshufb` result that is not a vector"));
+        };
+        let (rsize, ralign) = self.size_align(rrepr);
+        if rsize != bytes {
+            return Err(refuse("a `pshufb` result whose size does not match its instruction width"));
+        }
+        let (tp, toff) = self.place(tbl_v, tbl_repr)?;
+        let (mp, moff) = self.place(mask_v, mask_repr)?;
+        let vt = self.b.load(vty, Flags::NONE, tp, toff, MemAttrs::aligned(talign));
+        let vm = self.b.load(vty, Flags::NONE, mp, moff, MemAttrs::aligned(malign));
+        let res = intrinsics::target::build_x86_pshufb(&mut self.b, t, vty, vt, vm);
+        let to = self.temp(rrepr);
+        self.b.store(Flags::NONE, res, to.0, to.1, MemAttrs::aligned(ralign));
+        self.push_val(V::Place(to.0, to.1), None);
         Ok(())
     }
 

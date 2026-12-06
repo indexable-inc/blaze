@@ -587,6 +587,12 @@ pub(crate) fn push_pinned_sysroot_flags<'a>(
     if !has_sysroot {
         out.push(guard(CapString::from_str(sysroot_flag), alloc));
         out.push(guard(CapString::from_str(sdk_host), alloc));
+        if target.contains("-linux-") {
+            out.push(guard(CapString::from_str("-idirafter"), alloc));
+            let mut inc = guard(CapString::from_str(sdk_host.trim_end_matches('/')), alloc);
+            inc.0.push_str("/include");
+            out.push(inc);
+        }
     }
     if target.contains("-apple-darwin") {
         let has_min = existing_args

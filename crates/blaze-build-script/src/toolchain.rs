@@ -749,6 +749,13 @@ fn pinned_cross_clang_cfg<'a>(
 
     push_cfg_quoted(&mut cfg.0, &["--sysroot=", linux_sysroot_prefix(verified.path())]);
 
+    if verified.target().contains("-linux-") {
+        cfg.push_str("-idirafter\n");
+        let mut inc = String::from_str_in(verified.path().trim_end_matches('/'), alloc);
+        inc.push_str("/include");
+        push_cfg_quoted(&mut cfg, inc.as_str());
+    }
+
     for (guest, host) in shown.iter() {
         push_cfg_quoted(&mut cfg.0, &["-ffile-prefix-map=", host, "=", guest]);
     }

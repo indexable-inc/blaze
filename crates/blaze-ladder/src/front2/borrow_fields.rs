@@ -1867,7 +1867,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             cursor += 1;
             let tr_lib = r.keys.library_in(r.names, tr);
             if let Some(lib) = tr_lib {
-                if !r.store.trait_defs.contains_key(&tr) {
+                if matches!(r.store.trait_defs.probe(tr), crate::front2::heads::CacheHit::Unknown) {
                     if let Ok(()) = super::ensure_fact(r, tr, Want::Members(lib), "a supertrait inspected for conditional Copy") {
                     } else {
                         self.owner_clauses_incomplete = true;
@@ -1876,7 +1876,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 r.store.ensure_assoc_regions(r.names, r.keys, lib);
             }
             let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop super v2");
-            if let Some(def) = r.store.trait_defs.get(&tr) {
+            if let Some(def) = r.store.trait_defs.probe(tr).loaded() {
                 h.tag(1);
                 h.u32(u32::try_from(def.supertraits.len()).unwrap_or(u32::MAX));
                 let stys = r.store.tys.view();
@@ -5345,7 +5345,8 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         let Some(a_item) = r
             .store
             .trait_defs
-            .get(&trait_)
+            .probe(trait_)
+            .loaded()
             .and_then(|def| def.assoc.iter().find(|a| a.name == name).map(|a| a.item))
         else {
             return false;
@@ -5602,7 +5603,7 @@ impl<'a> FieldAliasGuard<'a> {
             }
             // The trait's members not made is the body's refusal (before, a dropped `bool`;
             // the projections stay incomplete either way, so the fields are suppressed).
-            if !r.store.trait_defs.contains_key(&tr) {
+            if matches!(r.store.trait_defs.probe(tr), crate::front2::heads::CacheHit::Unknown) {
                 match r.keys.library_in(r.names, tr) {
                     Some(lib) => {
                         super::noted(&mut self.unread, super::ensure_fact(r, tr, Want::Members(lib), FIELD_ALIAS_TRAIT));
@@ -5610,7 +5611,7 @@ impl<'a> FieldAliasGuard<'a> {
                     None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: tr, why: AdtUnmade::NoLibraryKey, what: FIELD_ALIAS_TRAIT }),
                 }
             }
-            let Some(def) = r.store.trait_defs.get(&tr) else {
+            let Some(def) = r.store.trait_defs.probe(tr).loaded() else {
                 if !self.read_supers.iter().any(|&(k, _)| k == tr.0) {
                     let mut h = tc::StableHasher::new("blaze-ladder front2 field alias super v1");
                     h.tag(0);

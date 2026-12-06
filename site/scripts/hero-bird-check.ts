@@ -53,6 +53,12 @@
  * it; and a spell called off (the robot moves) with the robin on it puts it up at once, off the robot within `OFF_S`
  * seconds.
  *
+ * And the feeder the robot builds (projects.ts): natural runs of seeds `FEEDER_SEEDS` (their own weather, nothing
+ * asked) on the same threads; on each it must stand ready (built, seed on it) by `FEEDER_READY` s from load, and both
+ * birds come down to it by `FEEDER_BY`. The rows name when it
+ * stood ready, when each bird first came, and the seconds after ready each was not down at it, by why (projects.ts
+ * `FeedNo`: wet, night, fox, robot, squirrel, spell, gap, away, or its flight refused, birds.ts `VisitNo`).
+ *
  * --render instead holds a flying bird to its own colours. Each bird's flight is drawn close, followed frame by frame
  * (hero-shot --burst --follow --track, `RENDER_S` seconds a sixtieth apart), once as it is and once with the birds
  * left out (--no-birds); the pixels round the middle that differ, with their four neighbours (a lone pixel of the
@@ -72,6 +78,7 @@ import { DT, Sim, askedScenes } from '../client/lib/hero/behave';
 import { BIRD_PALETTE } from '../client/lib/hero/shaders.wgsl';
 import { type Part, foxParts, robotParts, solidDist3 } from '../client/lib/hero/body';
 import { airSolids } from '../client/lib/hero/flow';
+import { feederStands } from '../client/lib/hero/projects';
 import { colliderDist } from '../client/lib/hero/ivy';
 import { type M4, type V3, chain, ident, rotY, translate, xform } from '../client/lib/hero/math';
 import { layWorld } from '../client/lib/hero/scene';
@@ -86,8 +93,10 @@ import { Worker, isMainThread, parentPort } from 'node:worker_threads';
 
 /**
  * The second bird `bird` comes onto the robot (a move `on` `robot`) in a Sim of `seed` with `scene` asked, in clear
- * weather, or null if it has not by `end` s or the spell is over without it (the robot runs stop there too).
+ * weather, or null if it has not by `end` s or the spell is over without it (the robot runs stop there too), or the fox
+ * puts it up again within `STAYS` s (`Sim.trustNo` `flushed`): too short a stay to measure its feet on.
  */
+const STAYS = 3;
 function visitAt(scene: string, bird: 0 | 1, end: number, seed: number): number | null {
 	const ts = new Sim(seed);
 	ts.asked = askedScenes(scene);
@@ -95,16 +104,48 @@ function visitAt(scene: string, bird: 0 | 1, end: number, seed: number): number 
 	while (ts.time < end) {
 		ts.step({ ...REST, weather: weatherAt(ts.time, { seed, origin: 0, force: 'clear' }) });
 		const m = ts.birdMoves.find((x) => x.on === 'robot' && x.bird === bird);
-		if (m) return m.at;
+		if (m) {
+			while (ts.time < m.at + STAYS && ts.trustNo !== 'flushed') ts.step({ ...REST, weather: weatherAt(ts.time, { seed, origin: 0, force: 'clear' }) });
+			return ts.trustNo === 'flushed' ? null : m.at;
+		}
 		spellSeen ||= !!ts.robotSpell;
 		if (spellSeen && !ts.robotSpell) return null;
 	}
 	return null;
 }
-// A search worker (this file as a worker thread): one seed asked at a time, answered with `visitAt`; nothing else runs.
+/**
+ * The birds at the feeder (projects.ts `worksStep`) in a natural run of `seed` (its own weather, nothing asked): when
+ * the feeder stood ready (built, seed on it), the second each bird first came down to it (null if not by `end`; the
+ * run stops once both have), and the seconds from ready on that each was not down at it, by why (`Works.no`,
+ * projects.ts `FeedNo`).
+ */
+type FeederRun = { seed: number; ready: number | null; came: (number | null)[]; why: Record<string, number>[]; to: number };
+function feederVisits(seed: number, end: number): FeederRun {
+	const ts = new Sim(seed);
+	const out: FeederRun = { seed, ready: null, came: [null, null], why: [{}, {}], to: 0 };
+	while (ts.time < end && out.came.some((c) => c === null)) {
+		ts.step({ ...REST, weather: weatherAt(ts.time, { seed, origin: 0 }) });
+		const w = ts.works;
+		// (A bird sent down to it is down at it till `feeding`: the Sim's moves are trimmed as they age, so not counted by index.)
+		w.feeding.forEach((f, i) => {
+			if (f > ts.time && out.came[i] === null) out.came[i] = ts.time;
+		});
+		if (out.ready === null && w.fill >= 1 && feederStands(ts)) out.ready = ts.time;
+		if (out.ready === null || ts.tick % 15 !== 7) continue;
+		w.no.forEach((no, i) => {
+			if (out.came[i] !== null) return;
+			const k = w.feeding[i] > ts.time ? 'down' : (no ?? 'untried');
+			out.why[i][k] = (out.why[i][k] ?? 0) + 15 * DT;
+		});
+	}
+	out.to = ts.time;
+	return out;
+}
+// A search worker (this file as a worker thread): one job at a time, a seed for `visitAt` or `feederVisits`; nothing else runs.
+type Job = { kind: 'visit'; scene: string; bird: 0 | 1; end: number; seed: number } | { kind: 'feeder'; end: number; seed: number };
 if (!isMainThread) {
 	layWorld();
-	parentPort?.on('message', (j: { scene: string; bird: 0 | 1; end: number; seed: number }) => parentPort?.postMessage(visitAt(j.scene, j.bird, j.end, j.seed)));
+	parentPort?.on('message', (j: Job) => parentPort?.postMessage(j.kind === 'feeder' ? feederVisits(j.seed, j.end) : visitAt(j.scene, j.bird, j.end, j.seed)));
 	await new Promise<never>(() => {});
 }
 
@@ -204,23 +245,34 @@ type Found = { seed: number; at: number };
 const searchT0 = performance.now();
 let searched = 0;
 let searchS = 0;
+/**
+ * The feeder (projects.ts): on natural runs of `FEEDER_SEEDS` (their own weather, nothing asked), it must stand ready by
+ * `FEEDER_READY` seconds from load (two and a half minutes: its beats paced to the mornings) and both birds come down
+ * to it by `FEEDER_BY`; each run stops once both birds have come (the same worker threads as the
+ * search, its jobs ranked with its lowest seeds: the search's long palm run is the section's longest, and these fit
+ * beside it).
+ */
+const FEEDER_SEEDS = [1, 2, 3, 4, 5];
+const FEEDER_READY = 180;
+const FEEDER_BY = 300;
+let feederFound: Promise<FeederRun[]> = Promise.resolve([]);
 const trustFound: Promise<Found[][]> = (() => {
-	type Job = { ask: { scene: string; bird: 0 | 1; end: number }; seed: number; live: () => boolean; done: (at: number | null) => void };
-	const queue: Job[] = [];
+	type Queued = { msg: Job; live: () => boolean; done: (out: never) => void };
+	const queue: Queued[] = [];
 	const workers = Array.from({ length: SEARCH_WORKERS }, () => new Worker(import.meta.path));
 	const idle = [...workers];
 	const pump = () => {
 		while (idle.length && queue.length) {
-			const job = queue.shift() as Job;
+			const job = queue.shift() as Queued;
 			if (!job.live()) continue;
 			const w = idle.pop() as Worker;
-			w.once('message', (at: number | null) => {
+			w.once('message', (out: never) => {
 				searched++;
 				idle.push(w);
-				job.done(at);
+				job.done(out);
 				pump();
 			});
-			w.postMessage({ ...job.ask, seed: job.seed });
+			w.postMessage(job.msg);
 		}
 	};
 	// The first seeds in order that bring the bird, as many as the ask's runs: settled once every seed below the last
@@ -242,20 +294,20 @@ const trustFound: Promise<Found[][]> = (() => {
 			};
 			for (let seed = 1; seed <= SEARCH_SEEDS; seed++)
 				queue.push({
-					ask,
-					seed,
+					msg: { kind: 'visit', scene: ask.scene, bird: ask.bird, end: ask.end, seed },
 					live: () => !settled,
-					done: (at) => {
+					done: (at: number | null) => {
 						got.set(seed, at);
 						if (!settled) settle();
 					},
 				});
 		});
 	const all = TRUST_ASKS.map(search);
-	// (Lowest seeds first across the asks, so each goes on at once.)
-	queue.sort((a, b) => a.seed - b.seed);
+	feederFound = Promise.all(FEEDER_SEEDS.map((seed) => new Promise<FeederRun>((done) => queue.push({ msg: { kind: 'feeder', end: FEEDER_BY, seed }, live: () => true, done }))));
+	// (Lowest seeds first across the asks and the feeder's runs, so each goes on at once.)
+	queue.sort((a, b) => a.msg.seed - b.msg.seed);
 	pump();
-	return Promise.all(all).then((found) => {
+	return Promise.all([Promise.all(all), feederFound]).then(([found]) => {
 		searchS = (performance.now() - searchT0) / 1000;
 		for (const w of workers) w.terminate();
 		return found;
@@ -572,6 +624,8 @@ const ROBOT_BONES = [ABONE.robotBody, ABONE.robotHead, ABONE.robotArmL, ABONE.ro
 let trustBad = 0;
 const trustRows: string[] = [];
 // (`TRUST_ASKS`, its seeds searched for since before the other sections: `trustFound`.)
+// (How long the sections before took beside it: the search and the feeder's runs are the longer when it is more.)
+const mainS = (performance.now() - searchT0) / 1000;
 const found = await trustFound;
 const TRUST_RUNS: { scene: string; seed: number; bird: 0 | 1; off: boolean; end: number; came: number }[] = [];
 TRUST_ASKS.forEach((a, i) => {
@@ -587,7 +641,7 @@ TRUST_ASKS.forEach((a, i) => {
 	}
 });
 const seedsRow = TRUST_ASKS.map((a, i) => `${a.scene} ${a.bird ? 'tit' : 'robin'} ${found[i].map((h) => `${h.seed}@${h.at.toFixed(1)}`).join(' ') || 'none'}`).join('; ');
-trustRows.push(`ok   seeds: ${seedsRow} (seed@second the bird came; ${searched} Sims searched in ${searchS.toFixed(1)} s on ${SEARCH_WORKERS} threads)`);
+trustRows.push(`ok   seeds: ${seedsRow} (seed@second the bird came; ${searched} Sims searched and the feeder's runs in ${searchS.toFixed(1)} s on ${SEARCH_WORKERS} threads, the other sections ${mainS.toFixed(1)} s)`);
 for (const run of TRUST_RUNS) {
 	const ts = new Sim(run.seed);
 	ts.asked = askedScenes(run.scene);
@@ -664,11 +718,25 @@ for (const run of TRUST_RUNS) {
 	trustRows.push(`${issue ? 'FAIL' : 'ok  '} on the robot (${run.scene} seed ${run.seed}, ${run.bird ? 'tit' : 'robin'} there at ${run.came.toFixed(1)} s${run.off ? ', called off' : ''}): ${on} steps stood on it, feet ${lo.toFixed(3)}..${hi.toFixed(3)} m over it; nearest ${near.toFixed(3)} m (${nearWhat})${run.off ? `; off it ${offAfter.toFixed(2)} s after it moved` : ''}${run.bird ? `; crumb ${ts.crumbTaken ? 'taken' : 'not taken'}` : ''}${issue ? `: ${issue}` : ''}`);
 }
 for (const row of trustRows) console.log(row);
+// ---- the birds at the feeder ----
+let feederBad = 0;
+for (const run of await feederFound) {
+	const late = run.ready === null || run.ready > FEEDER_READY;
+	const away = run.came.flatMap((c, i) => (c === null || c > FEEDER_BY ? [i ? 'tit' : 'robin'] : []));
+	const ok = !late && !away.length;
+	if (!ok) feederBad++;
+	const s = (x: number | null) => (x === null ? `none by ${Math.round(run.to)}` : `${x.toFixed(1)} s`);
+	const birds = ['robin', 'tit'].map((name, i) => {
+		const why = Object.entries(run.why[i]).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${Math.round(v)}`).join(', ');
+		return `${name} ${s(run.came[i])}${why ? ` (not down: ${why} s)` : ''}`;
+	});
+	console.log(`${ok ? 'ok  ' : 'FAIL'} feeder seed ${run.seed}: ready ${s(run.ready)}; ${birds.join('; ')}${late ? `: not ready by ${FEEDER_READY} s` : ''}${away.length ? `: no ${away.join(' or ')} down at it by ${FEEDER_BY} s` : ''}`);
+}
 console.log(`${feet ? 'FAIL' : 'ok  '} feet: ${still} poses not flying; on the ground ${feetRange.ground.map((v) => v.toFixed(3)).join('..')} m over it, clinging ${feetRange.cling.map((v) => v.toFixed(3)).join('..')} m off the part; ${feet} outside -${LIMIT}..${TOUCH}`);
 
 const w = worst as Hit | null;
 console.log(`${breaches ? 'FAIL' : 'ok  '} bodies: ${samples} poses in the air and ${still} not, body and wing tips (bird kinds ${BIRD_KINDS.length}), ${breaches} more than ${LIMIT} m into anything; nearest a surface ${f(closest)} m`);
 if (w) console.log(`       deepest: ${f(w.depth)} m into ${w.what}, bird ${w.bird} at t ${f(w.t)} (${w.case}) at (${w.at.map(f).join(', ')})`);
-const bad = breaches + badPerch + feet + wormBad + boutBad + bodyBad + trustBad;
-console.log(`hero-bird-check${planted ? ' (planted)' : ''}: ${bad ? `${bad} breaches` : 'the birds fly clear, stand on what they stand on, keep out of the fox, the worms come with the wet and stay eaten, the robin works the lawn after rain, and they stand on the robot, not in it'} (${Math.round(performance.now() - t0)} ms)`);
+const bad = breaches + badPerch + feet + wormBad + boutBad + bodyBad + trustBad + feederBad;
+console.log(`hero-bird-check${planted ? ' (planted)' : ''}: ${bad ? `${bad} breaches` : 'the birds fly clear, stand on what they stand on, keep out of the fox, the worms come with the wet and stay eaten, the robin works the lawn after rain, they stand on the robot, not in it, and come to the feeder'} (${Math.round(performance.now() - t0)} ms)`);
 process.exit(bad ? 1 : 0);

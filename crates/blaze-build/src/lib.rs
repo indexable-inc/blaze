@@ -246,9 +246,12 @@ use blaze_lir::VerifyError;
 use blaze_typeck::{Adt, BodyView, Checked, Expr, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys, PatId, PortableTys};
 
 pub use instance::{
-    Instance, InstanceKey, MONO_OUTLINE_ITEM, MonoOutlineTarget, REIFY_SHIM_ITEM, TEST_REPORT_SHIM_ITEM, VTABLE_SHIM_ITEM, closure_method_key_args, copy_written, ground, ground_own, instance_key, instance_key_normalized,
-    instance_key_normalized_own, mono_outline_instance, mono_outline_key_args, mono_outline_of, reify_shim_instance,
-    reify_shim_key_args, reify_shim_of, test_report_shim_instance, test_report_shim_key_args, test_report_shim_of, vtable_shim_instance, vtable_shim_key_args, vtable_shim_of,
+    Instance, InstanceKey, MONO_OUTLINE_ITEM, MonoOutlineTarget, REIFY_SHIM_ITEM, TEST_REPORT_SHIM_ITEM,
+    VTABLE_SHIM_ITEM, WITNESS_BODY_ITEM, WitnessBodyTarget, closure_method_key_args, copy_written, ground, ground_own,
+    instance_key, instance_key_normalized, instance_key_normalized_own, mono_outline_instance, mono_outline_key_args,
+    mono_outline_of, reify_shim_instance, reify_shim_key_args, reify_shim_of, test_report_shim_instance,
+    test_report_shim_key_args, test_report_shim_of, vtable_shim_instance, vtable_shim_key_args, vtable_shim_of,
+    witness_body_instance, witness_body_key_args, witness_body_of,
 };
 pub use walk::mono_outline::{
     LiveIn, MonoOutlinePlan, MonoOutlineStats, MonoRegion, MonoRegionKind, plan_mono_outlines,
@@ -1447,6 +1450,59 @@ pub fn build<A: Allocator + Copy>(
         return Err(BuildError::Malformed { what: "an instance whose argument count is not its fn's generic count" });
     }
     walk::build(body, checked, sig, subst, adts, walk::Kind::Body, alloc)
+}
+
+/// Builds the 1× compiled witness-parameterized generic body (`WITNESS_BODY_ITEM`) for `body`,
+/// taking `bounds.len()` hidden trailing `*const PolyWitness` parameters and dispatching trait
+/// methods on witness-erased parameters through `Op::CallIndirect` from slot `HEADER_WORDS + slot`.
+pub fn build_witness_body<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    bounds: &[vtable::PolyWitnessBound],
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+    }
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
+    if subst.args.len() != generics as usize {
+        return Err(BuildError::Malformed { what: "a witness body whose argument count is not its fn's generic count" });
+    }
+    if bounds.is_empty() || bounds.len() > vtable::MAX_WITNESS_BOUNDS {
+        return Err(BuildError::Malformed { what: "a witness body whose bound count is out of range" });
+    }
+    walk::build_witness_body(body, checked, sig, bounds, subst, adts, alloc)
+}
+
+/// Builds the cold witness trampoline for concrete generic `(owner, concrete_args)` that loads
+/// `DataAddr(RefKind::Vtable, table)` for each witness table in `tables` and tail-calls the 1×
+/// compiled [`WITNESS_BODY_ITEM`] `witness_target`.
+pub fn build_witness_trampoline<A: Allocator + Copy>(
+    owner: ItemKey,
+    sig: &FnSig<'_>,
+    witness_target: Instance,
+    tables: &[vtable::VtableRef],
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
+    if subst.args.len() != generics as usize {
+        return Err(BuildError::Malformed { what: "a witness trampoline whose argument count is not its fn's generic count" });
+    }
+    if tables.is_empty() || tables.len() > vtable::MAX_WITNESS_BOUNDS {
+        return Err(BuildError::Malformed { what: "a witness trampoline whose table count is out of range" });
+    }
+    walk::build_witness_trampoline(owner, sig, witness_target, tables, subst, adts, alloc)
 }
 
 /// Builds standalone monomorphic helper `region_index` outlined from generic `body`

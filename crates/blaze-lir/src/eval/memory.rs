@@ -123,6 +123,20 @@ impl<A: Allocator + Clone> Memory<A> {
         Some(base)
     }
 
+    /// Allocates one dynamic stack allocation (`Op::DynAlloca`) in the active frame, live and
+    /// uninitialized, returning its run-wide slot id (automatically closed on frame return or
+    /// matching `Op::StackRestore`).
+    pub(super) fn dyn_alloc(&mut self, size: u32, align: u8) -> Option<u32> {
+        let id = self.next;
+        let next = id.checked_add(1).filter(|&n| n <= Val::NO_SLOT)?;
+        let start = self.bytes.len();
+        let end = start.checked_add(size as usize)?;
+        self.allocs.push(Alloc { id, start, size, align, live: true, kind: Kind::Stack });
+        self.bytes.resize(end, UNINIT);
+        self.next = next;
+        Some(id)
+    }
+
     /// Closes the frame whose slot 0 is `base`, with any opened after it. Its ids stay used.
     pub(super) fn close(&mut self, base: u32) {
         let first = self.allocs.partition_point(|it| it.id < base);

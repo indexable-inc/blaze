@@ -12,7 +12,8 @@ import { buildModel, layWorld } from './scene';
 import { ambient, envAt, weatherAt } from './sky';
 import { type Input, REST, at, frameOf } from './story';
 import { HULL_WHO, hullFit } from './hull';
-import { type RouteWalker, routeLegs, walkRoutes } from './routes';
+import { type RouteWalker, routeLegs, routeStarts, walkRoutes } from './routes';
+import { SOLIDS } from './world';
 import { Trample } from './trample';
 import { TRAMPLE_NEST } from './trample.wgsl';
 
@@ -23,9 +24,22 @@ import { TRAMPLE_NEST } from './trample.wgsl';
  * `routes`: `who` walks the legs `legs` (from, to: a stretch of routes.ts `routeLegs`) of every route between its
  * places, the other held still, until it is done (`seconds` at most).
  */
-export type TrampleRun = { name: string; kind: 'nap' | 'page' | 'routes'; from: number; seconds: number; nap?: number; seed?: number; plant?: string; who?: RouteWalker; legs?: [number, number] };
+export type TrampleRun = { name: string; kind: 'nap' | 'page' | 'routes'; from: number; seconds: number; nap?: number; seed?: number; plant?: string; who?: RouteWalker; legs?: [number, number]; why?: boolean };
+/**
+ * Why the deepest plant was drawn into a body (`TrampleRun.why`, hero-trample-check --why): what the plant is, its
+ * instance as plant() takes it (i0 i1 i2), its bend, and the worst triangle's three vertices: the card's (local, of
+ * its height), as bent (trample.wgsl.ts `trBent`) and as drawn (`trample`: put out of the bodies), what the push did,
+ * how deep each is in a body both ways (cm, < 0 clear by that; under: in the floor's last centimetre and a half, or near none), how high
+ * drawn it is over the ground (cm), and its way across the middle line as plant() drew it (`Plant.side`, cm).
+ */
+export type TrampleWhy = {
+	plant: string;
+	inst: number[];
+	bend: { angle: number; way: number[]; fold: number };
+	verts: { card: number[]; bent: number[]; drawn: number[]; push: 'none' | 'laid down' | 'put out'; inBent: number | 'under'; inDrawn: number | 'under'; over: number; side: number[] }[];
+};
 /** Where something happened: the second, the plant's root (x, y, z, height), the fox's body (x, z, height over 0). */
-export type TrampleAt = { t: number; root: number[]; fox: number[]; why?: Record<string, number | string> };
+export type TrampleAt = { t: number; root: number[]; fox: number[]; why?: Record<string, number | string>; tri?: TrampleWhy };
 export type TrampleResult = {
 	frames: number;
 	/** Rooted plants a body came within reach of. */
@@ -80,13 +94,16 @@ export const NEST_AT = 3;
 /** The planted bugs (scripts/hero-trample-check.ts --plant): each an edit to the engine's own shaders. */
 export const TRAMPLE_PLANTS: Record<string, [string, string][]> = {
 	// The solve gone: blades are only pushed out vertex by vertex, and stand through the body between.
-	nosolve: [['if (trInside(root, pts, side, head, H, d, 0.0, top, near, gy)) {', 'if (false) {']],
+	nosolve: [['if (trInside(root, shape, H, d, 0.0, top, near, gy)) {', 'if (false) {']],
 	// The push-out gone: only the middle line is kept out, and a blade's edge goes into a leg.
 	nopush: [['if (near) {\n    // The shorter way out', 'if (false) {\n    // The shorter way out']],
 	// Never let go: a blade pressed stays down for ever.
 	stuck: [['if (tau <= 0.0) { return 1.0; }', 'return 1.0;']],
 	// Let go at once: up in one frame, a pop.
 	snap: [['if (tau <= 0.0) { return 1.0; }', 'return 0.0;']],
+	// A head's petals taken as their open spread when shut (before c6d91ba458): the difference is bent as a lean, and
+	// a shut flower pressed flat under a foot stands a petal up into it (--why names it: a shut head).
+	openside: [['let across = vec2f(lp.x, bloom * lp.z);', 'let across = vec2f(v.x, bloom * v.z) * i0.w;']],
 };
 const plantEdit = (name?: string) => {
 	const edits = name ? TRAMPLE_PLANTS[name] : undefined;
@@ -111,19 +128,21 @@ const plantEdit = (name?: string) => {
 /** How far a body reaches a plant from (as the trample pass asks: its root within the plant's height and a bit). */
 const REACH = (H: number) => 1.05 * H + 0.03;
 
-const KERNEL = (nc: number, vb: number) => /* wgsl */ `
+/** vec4s a plant in the probe's answer: its deepest, bend and memory, and which capsule; with `why`, the worst triangle too. */
+const STRIDE = (why: boolean) => (why ? 16 : 3);
+const KERNEL = (nc: number, vb: number, why: boolean) => /* wgsl */ `
 // How deep p is in a body (m; -1 if under the floor or in none), and in which capsule.
 var<private> trWhich: f32;
 fn trDeep(p: vec3f) -> f32 {
   if (p.y <= groundAt(p.xz).x + TR_FLOOR) { return -1.0; }
   var deep = -1.0;
   let near = trNear(p, 0.0);
-  for (var k = 0u; k < 4u; k++) {
+  for (var k = 0u; k < TR_N; k++) {
     if ((near & (1u << k)) == 0u) { continue; }
-    let rg = bodyCaps[5u + k];
+    let rg = bodyCaps[1u + TR_N + k];
     for (var i = u32(rg.x); i < u32(rg.x + rg.y); i++) {
-      let A = bodyCaps[9u + 2u * i];
-      let dd = A.w - distance(p, trOnSeg(p, A.xyz, bodyCaps[10u + 2u * i].xyz));
+      let A = bodyCaps[TR_CAP0 + 2u * i];
+      let dd = A.w - distance(p, trOnSeg(p, A.xyz, bodyCaps[TR_CAP0 + 1u + 2u * i].xyz));
       if (dd > deep) { deep = dd; trWhich = f32(i); }
     }
   }
@@ -139,11 +158,12 @@ fn trDeep(p: vec3f) -> f32 {
   let ix = u32(m.x);
   var deep = -1.0;
   var info = vec4f(-1.0);
+  var worst = 0u;
   for (var t = 0u; t < u32(m.z); t += 3u) {
     var q: array<vec3f, 3>;
     for (var j = 0u; j < 3u; j++) {
       let v = cards[${vb}u + u32(m.y) + t + j];
-      q[j] = trample(plant(v, i0, i1, i2, 1.0), v, i0, i1, ix).pos;
+      q[j] = trample(plant(v, i0, i1, i2, 1.0), i0, i1, ix).pos;
     }
     // (The three corners, the edges' middles, the middle.)
     for (var s = 0u; s < 7u; s++) {
@@ -151,14 +171,32 @@ fn trDeep(p: vec3f) -> f32 {
       if (s >= 3u && s < 6u) { p = 0.5 * (q[s - 3u] + q[(s - 2u) % 3u]); }
       if (s == 6u) { p = (q[0] + q[1] + q[2]) / 3.0; }
       let dd = trDeep(p);
-      if (dd > deep) { deep = dd; info = vec4f(trWhich, p.y - groundAt(p.xz).x, cards[${vb}u + u32(m.y) + t + (s % 3u)].y, f32(s)); }
+      if (dd > deep) { deep = dd; worst = t; info = vec4f(trWhich, p.y - groundAt(p.xz).x, cards[${vb}u + u32(m.y) + t + (s % 3u)].y, f32(s)); }
     }
   }
   let b = trampled[ix * 2u];
   let mem = trampled[ix * 2u + 1u];
-  out[k * 3u] = vec4f(deep, b.z, b.x, b.y);
-  out[k * 3u + 1u] = vec4f(mem.w, step(1.5, b.w), bodyCaps[0].x - mem.z, 0.0);
-  out[k * 3u + 2u] = info;
+  let o = k * ${STRIDE(why)}u;
+  out[o] = vec4f(deep, b.z, b.x, b.y);
+  out[o + 1u] = vec4f(mem.w, step(1.5, b.w), bodyCaps[0].x - mem.z, 0.0);
+  out[o + 2u] = info;${
+		why
+			? `
+  // The worst triangle's corners: standing (plant's), bent, then drawn (put out of the bodies), and plant()'s way
+  // across; and a head's middle standing (its card's (0, 1, 0)), for how far out its petals are drawn.
+  let mid = plant(vec4f(0.0, 1.0, 0.0, 1.0), i0, i1, i2, 1.0).pos;
+  out[o + 3u] = vec4f(f32(worst), b.w - select(0.0, 2.0, b.w > 1.5), mid.x, mid.z);
+  for (var j = 0u; j < 3u; j++) {
+    let pl = plant(cards[${vb}u + u32(m.y) + worst + j], i0, i1, i2, 1.0);
+    let bent = trBent(pl, i0, i1, ix).pos;
+    let drawn = trample(pl, i0, i1, ix).pos;
+    out[o + 4u + 4u * j] = vec4f(bent, trDeep(bent));
+    out[o + 5u + 4u * j] = vec4f(drawn, trDeep(drawn));
+    out[o + 6u + 4u * j] = vec4f(pl.side, groundAt(drawn.xz).x);
+    out[o + 7u + 4u * j] = vec4f(pl.pos, 0.0);
+  }`
+			: ''
+	}
 }
 `;
 
@@ -198,9 +236,10 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 			frames.push(f);
 		}
 	} else if (run.kind === 'routes') {
-		const sim = new Sim(run.seed ?? 1);
-		const legs = routeLegs(run.who ?? 'robot').slice(...(run.legs ?? [0, Infinity]));
-		const w = walkRoutes(sim, run.who ?? 'robot', legs);
+		const who = run.who ?? 'robot';
+		const legs = routeLegs(who).slice(...(run.legs ?? [0, Infinity]));
+		const sim = new Sim(run.seed ?? 1, SOLIDS, routeStarts(who, legs));
+		const w = walkRoutes(sim, who, legs);
 		const input: Input = { ...REST, poked: [-1e9, -1e9] };
 		let leg = -2;
 		for (let i = 0; i < n && !w.done(); i++) {
@@ -210,7 +249,7 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 			while (sim.tick < Math.round(t / DT)) sim.step(input);
 			if (w.leg() !== leg) {
 				leg = w.leg();
-				legsAt.push([+t.toFixed(3), leg < 0 ? `to ${legs[0][0]}` : `${legs[leg][0]} > ${legs[leg][1]}`]);
+				legsAt.push([+t.toFixed(3), `${legs[leg][0]} > ${legs[leg][1]}`]);
 			}
 			const f = frameOf(sim, t, input);
 			f.time = t;
@@ -293,8 +332,54 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 	lap('near');
 	const sorted = hullFit().caps.slice().sort((x, y) => x.who - y.who);
 	const capName = (i: number) => (i < 0 ? '-' : `${HULL_WHO[sorted[i].who]} ${sorted[i].part} r ${sorted[i].r.toFixed(3)}`);
-	const per = Math.max(16, Math.ceil((nc * 3) / 16) * 16);
-	const kernel = KERNEL(nc, vb);
+	const S = STRIDE(!!run.why);
+	// (--why: the deepest plant's worst triangle, read out of its answer at `o`.)
+	const cm = (v: number) => +(v * 100).toFixed(2);
+	const whyOf = (got: Float32Array, o: number, k: number): TrampleWhy => {
+		const i = cand[k];
+		const inst = [...P.subarray(i * 12, i * 12 + 12)];
+		const [H, i1z, i2w] = [inst[3], inst[6], inst[11]];
+		const dr = draws.find((d) => i >= d.inst && i < d.inst + d.n)!;
+		const t = got[o + 12];
+		const verts = [0, 1, 2].map((j) => {
+			const q = o + 16 + 16 * j;
+			const card = [...model.plantVerts.subarray((dr.first + t + j) * 4, (dr.first + t + j) * 4 + 4)];
+			const bent = [...got.subarray(q, q + 3)];
+			const drawn = [...got.subarray(q + 4, q + 7)];
+			const moved = Math.hypot(drawn[0] - bent[0], drawn[1] - bent[1], drawn[2] - bent[2]);
+			const across = Math.hypot(drawn[0] - bent[0], drawn[2] - bent[2]);
+			// (trDeep: -1 under the floor's last centimetre and a half, or near none; else how deep, < 0 clear by.)
+			const into = (d: number) => (d <= -0.999 ? ('under' as const) : cm(d));
+			return {
+				card: card.map((v) => +v.toFixed(4)),
+				bent: bent.map(cm),
+				drawn: drawn.map(cm),
+				push: moved < 1e-5 ? ('none' as const) : across < 1e-5 ? ('laid down' as const) : ('put out' as const),
+				inBent: into(got[q + 3]),
+				inDrawn: into(got[q + 7]),
+				over: cm(drawn[1] - got[q + 11]),
+				side: [...got.subarray(q + 8, q + 11)].map(cm),
+				open: Math.hypot(card[0], card[2]) * H,
+				drawnOut: Math.hypot(got[q + 12] - got[o + 14], got[q + 14] - got[o + 15]),
+				keptOut: Math.hypot(got[q + 8], got[q + 10]),
+			};
+		});
+		// (A head's petals as drawn, standing, from its middle, against their open spread: drawn in as it shuts; and
+		// what trample keeps level of them, which is to be the same.)
+		const wide = verts.filter((v) => v.open > 1e-3);
+		const of = (k: 'drawnOut' | 'keptOut') => (wide.length ? Math.max(...wide.map((v) => v[k] / v.open)) : 1);
+		const [drawn, kept] = [of('drawnOut'), of('keptOut')];
+		const head = `flower head, ${drawn < 0.98 ? 'shut' : 'open'} (petals drawn at ${drawn.toFixed(2)} of their open spread, kept level at ${kept.toFixed(2)}${Math.abs(kept - drawn) > 0.02 ? ': NOT AS DRAWN, the rest is bent as a lean' : ''})`;
+		const plant = i1z >= 50 ? head : i2w < 0.7 ? 'fern frond' : i2w < 0.95 ? 'flower stem' : 'blade';
+		return {
+			plant,
+			inst: inst.map((v) => +v.toFixed(4)),
+			bend: { angle: +got[o + 1].toFixed(3), way: [+got[o + 2].toFixed(3), +got[o + 3].toFixed(3)], fold: +got[o + 13].toFixed(3) },
+			verts: verts.map(({ open: _o, drawnOut: _d, keptOut: _k, ...v }) => v),
+		};
+	};
+	const per = Math.max(16, Math.ceil((nc * S) / 16) * 16);
+	const kernel = KERNEL(nc, vb, !!run.why);
 	const roots = cand.map((i) => [P[i * 12], P[i * 12 + 1], P[i * 12 + 2], P[i * 12 + 3]].map((v) => +v.toFixed(3)));
 	const where = (f: number, k: number): TrampleAt => ({ t: +frames[f].time.toFixed(3), root: roots[k], fox: [...fox.subarray(f * 3, f * 3 + 3)].map((v) => +v.toFixed(2)) });
 	const res: TrampleResult = { ...(run.kind === 'routes' ? { legs: legsAt } : {}), frames: n, ms, plants: nc, pressed: 0, deepest: -1, deepestAt: null, framesIn: 0, letGo: 0, timed: 0, slowest: 0, slowestAt: null, p95: 0, nests: 0, nestHeld: Infinity, dwell: 0, dwellAt: null, popFree: 0, popFreeAt: null, popHeld: 0 };
@@ -317,11 +402,12 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 			let inFrame = false;
 			let pressed = 0;
 			for (let k = 0; k < nc; k++) {
-				const o = (j * per + k * 3) * 4;
+				const o = (j * per + k * S) * 4;
 				const deep = got[o], th = got[o + 1], bx = got[o + 2] * th, bz = got[o + 3] * th, dwell = got[o + 4], age = got[o + 6];
 				if (deep > res.deepest) {
 					res.deepest = deep;
 					res.deepestAt = { ...where(f, k), why: { cap: capName(got[o + 8]), over: +got[o + 9].toFixed(3), y: +got[o + 10].toFixed(2), sample: got[o + 11], bend: +th.toFixed(3), near: got[o + 5], age: +age.toFixed(3) } };
+					if (run.why) res.deepestAt.tri = whyOf(got, o, k);
 				}
 				if (deep > skin) inFrame = true;
 				const held = age <= 0 && th > 1e-4;

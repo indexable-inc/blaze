@@ -77,11 +77,11 @@ export const TAIL_FIRE = { sweep: 3.4, grow: 0.9, growDur: 3.5, jump: 0.5, sorry
  */
 export const THORN = {
 	yelp: { dur: 1.4, at: 0.04, long: 0.35, hop: 0.16, shake: 0.45, shakeDur: 0.6, shakeHz: 30 },
-	limp: { speed: 0.4, lift: 0.075, dip: 0.07, lean: 0.11, duty: 0.8 },
-	lick: { dur: 2.2, at: 0.45, long: 1.3, hz: 11 },
+	limp: { speed: 0.5, lift: 0.075, dip: 0.07, lean: 0.11, duty: 0.8 },
+	lick: { dur: 1.7, at: 0.35, long: 1.1, hz: 11 },
 	ask: { whimper: 0.45, long: 1.1 },
 	take: { dur: 1.3, at: 0.85 },
-	pull: { dur: 2.3, tug: 1.15, flick: 1.5, fly: 0.38, relax: 1.0 },
+	pull: { dur: 2.8, tug: 1.15, show: 1.7, flick: 2.0, fly: 0.45, arc: 0.22, relax: 1.0 },
 	wrap: { dur: 2.5, at: 0.3, long: 1.9 },
 	test: { dur: 1.3, at: 0.4 },
 	thanks: { dur: 1.5, at: [0.45, 0.9] },
@@ -105,6 +105,50 @@ export const BIRD_CREEP = { speed: 0.32 } as const;
 export const REAR = { dur: 3.5, springs: [0.45, 2.0], load: 0.4, lunge: 0.26, top: 0.5, drop: 0.22, hopAir: 0.3, batHz: 9, stir: 2.3 } as const;
 /** Back on all fours, one more hopeful look up at it, the head cocked this way and that. */
 export const HOPEFUL = { dur: 1.7 } as const;
+
+// ---- a bird on the ground (behave.ts `Fox.stalkPart`): its acts and its moments (`FoxAct`) ----
+/**
+ * The stalk of a bird on the ground (birds.ts `groundBirds`): begun `far` metres off at most, `room` seconds before
+ * the story, `gap` seconds after the last, `odds` a chance each time `Sim.direct` asks. Down low on bent legs, chest
+ * and hips a quarter lower than stood (`Fox.lowFrom` on), the head level and thrust at it, the tail low and straight
+ * but for its tip twitching (`stalk`), it creeps at `creep` m/s, each paw lifted slow and long (half the cycle in
+ * the air, `duty`, where a walk's is a third), while the
+ * bird's head is down (`headUp` under `freezeAt`), it is behind the bird (more than `view` radians off the way it
+ * faces), the bird runs (over `runs` m/s) or it is further off than `wary` times the bird's flight distance with its head
+ * up, and freezes mid-step, a fore paw held up (`freeze`), while it stands looking its way.
+ * At `margin` metres outside the bird's flight distance as it is (birds.ts `birdFid`, nearer with its head down) it stops: the chest lower
+ * still, the haunches up and wiggling for `shimmy` seconds (a range; `shimmyIn` begun close by), then the dash, bounds of `bound` metres `boundAir` seconds in the air
+ * each (`dash`, told at each), to where the bird was. The bird goes as the dash begins (it is the Sim's to flush it:
+ * `Sim.stepBirds`); within `snapReach` of the fox's head, still low, it snaps and swipes up at it (`snap`, `snap` s);
+ * then it skids (`skid` s), stands looking up after it, and huffs (`huff` s) or sits and stares while the bird scolds.
+ * A bird that looks up while it is inside its alert flight distance goes early; one that leaves on its own business
+ * leaves it stood looking.
+ */
+export const STALK = {
+	far: 6.5,
+	room: 16,
+	gap: 90,
+	odds: 0.6,
+	creep: 0.45,
+	duty: 0.5,
+	freezeAt: 0.7,
+	view: 1.9,
+	wary: 1.4,
+	runs: 0.3,
+	margin: 0.15,
+	low: 0.55,
+	inOdds: 0.4,
+	shimmy: [0.7, 1.3],
+	shimmyIn: [0.3, 0.55],
+	bound: 0.6,
+	bend: 0.6,
+	boundAir: 0.17,
+	burst: 4.2,
+	snapReach: 1.1,
+	snap: 0.5,
+	skid: 0.5,
+	huff: 0.8,
+} as const;
 
 // ---- a night visitor (behave.ts `SceneName` 'visitor', `Sim.visitor`): a coyote's eyes at the meadow's edge ----
 /**
@@ -132,3 +176,13 @@ export const BARK = { dur: 0.7, at: 0.08, open: 0.16 } as const;
  * `blinkEvery + blinkMore` seconds.
  */
 export const VISITOR = { rise: 1.6, notice: 1.3, growl: 1.1, approach: 4.6, approachDur: 2.4, closer: 0.8, barkAt: 0.6, lampUp: 1.2, stare: 1.3, turnAway: 0.6, blinkEvery: 2.2, blinkMore: 2.6, most: 18 } as const;
+/**
+ * The chase of the squirrel down on the ground (behave.ts `Fox.chasePart`): rare, `odds` at each half-second ask once
+ * `gap` seconds have gone by since the last, with the squirrel no further off than `far` and no nearer than `near`
+ * (nearer, it has seen the fox first: squirrel.ts `SQ_FLEE`). Frozen at the sight (the `spot` act, `spot` long), then after it at
+ * `speed` (m/s), aimed again every `aim` seconds at where it is or where it left the ground, for `most` seconds at
+ * most; it stops `under` short of that, and never nearer the squirrel itself than `keep`. Then the hopeful look up
+ * (`HOPEFUL`), and sat watching it `watch` seconds (`sit` of the time) or off about its business. It never catches it:
+ * the squirrel is away at three halves of its speed (squirrel.ts `SPEED.bolt`) and up out of reach.
+ */
+export const CHASE = { gap: 150, odds: 0.03, far: 6, near: 2.8, spot: 1.1, speed: 1.8, aim: 0.5, most: 7, under: 0.55, keep: 0.7, sit: 0.6, watch: [4, 7] } as const;

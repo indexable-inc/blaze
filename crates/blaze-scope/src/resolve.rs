@@ -5,18 +5,17 @@
 //! [`SourceTexts`] (the library does no IO) and outlined, the module tree walked, each module's
 //! text lowered to its declarations, the `CrateRoot` (extern prelude, deps, `#[macro_use]`
 //! prelude, the standard prelude from the graph's rule), each record written and read back
-//! (what a later crate reads is the record, never the lowering), then the names fill
-//! ([`crate::task::Fill`]), which expands each item macro it names as it names it. A lookup
-//! that leaves the crate reads the other crate's finished scopes, never resolving it again.
+//! (what a later crate reads is the record, never the lowering), then the name cells are
+//! solved, expanding item macros as their paths become known. Lookups that leave the crate read
+//! the dependency's finished scopes.
 //!
 //! Memory: everything is made in the one [`Alloc`] passed in and lives as long as it; texts
 //! made here (expansions, paths, reasons) are leaked into it, so a caller passes a frame it
 //! frees whole. The written records are copied to 16-byte aligned blocks in it before they are
 //! read back in place.
 //!
-//! Threads: the fill runs its waves through the caller's [`Par`], and an expansion is made
-//! inside a wave, so what expansions add (their declarations, the modules they write, the
-//! macros, calls and enums they declare, the files those modules are in) is held behind
+//! Threads: macro expansions can run in batches through the caller's [`Par`]. The declarations,
+//! modules, macros, calls, enums and files added by expansions are held behind
 //! blaze's named locks (`blaze_core::lock`, the tree's one lock home), each held for a lookup
 //! or an insert, never across an expansion. Crates of one wave are resolved one after another,
 //! each with the whole `Par`.
@@ -57,9 +56,9 @@ use crate::graph::{CrateGraph, CrateId, ExternGone, GraphCrate, GraphDep, GraphE
 use crate::guarded::{Guarded, guard};
 use crate::names::{PathError, Unheld, VariantHit, Why, World, Written, variant_in};
 use crate::task::{
-    CallSrc, Cfg, Fill, FillEnv, FillReport, Files, First, Fragment, FragmentTokens, Held, ImplSrc,
+    CallSrc, Cfg, Files, Fragment, FragmentTokens, ImplSrc,
     ItemText, LangSrc, Loc, LowerCx, LowerNote, Lowered, MacroBody, MacroSrc, Member, ModMade, Par,
-    PreludeImport, RootInput, RootNote, RootPlan, TaskError, Tree, Variant, Where,
+    PreludeImport, RootInput, RootNote, RootPlan, Tree, Variant, Where,
     crate_root, crate_tools, file_attrs, file_enables_feature, lower, lower_in, walk,
 };
 use crate::task::{joined, pop_dir};
@@ -69,7 +68,7 @@ use crate::task::{Attrs, inline_child, walk_rows};
 use crate::tree_record::{TreeEnum, TreeModule, TreeRecord};
 use crate::task::{ProcAttr, ProcDecls};
 use blaze_surface::ProcKind;
-use crate::{ExpandRequest, NameAnswer, Node, Passed, Resolved, ScopeFacts};
+use crate::{NameAnswer, Node, Passed, Resolved, ScopeFacts};
 use crate::crate_scope::Dep;
 use crate::prepares::{Kept, Prepares};
 
@@ -741,7 +740,7 @@ pub enum MadeNote<'a> {
 }
 
 /// What a crate's resolution could not read or do: typed, each naming its item. The walk's
-/// own notes are [`Tree::notes`], the fill's failed tasks [`CrateNames::failed`].
+/// own notes are [`Tree::notes`].
 #[derive(Clone, Debug)]
 pub enum NamesNote<'a> {
     Lower(LowerNote<'a>),
@@ -869,15 +868,12 @@ pub struct CrateNames<'a> {
     pub tables: Tables<'a>,
     pub made: HashMap<ItemKey, MadeModule<'a>, Alloc<'a>>,
     pub expansions: HashMap<ItemKey, Expansion<'a>, Alloc<'a>>,
-    /// Each module's finished scope and the read list it is valid by.
+    /// Each module's finished scope.
     pub done: HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>>,
     /// The written modules by group (E4, cells/groups.rs): one record per strongly connected
     /// component of their reads, sorted by first member. Empty unless the caller asked
     /// ([`crate::task::Par::names_groups`]).
     pub groups: AVec<'a, crate::NameGroup<'a>>,
-    /// The modules whose task failed, and why.
-    pub failed: HashMap<ItemKey, TaskError, Alloc<'a>>,
-    pub report: FillReport,
     pub notes: AVec<'a, NamesNote<'a>>,
     /// D189 step 4 (`BlockScopes::Bodies`): the bodies that may write an item in a block, held
     /// for their own solve ([`crate::body_scope`]), by key. Empty under `Modules`, where their
@@ -1260,24 +1256,12 @@ pub const MOST_WALKS: usize = 1 << 12;
 pub const MAX_MADE_MODULES: usize = 1 << 16;
 
 /// The names of every crate of `crates`, each after its dependencies; `sysroot` says which
-/// of them are core, alloc, std and bstd. The first tasks come from the syntactic prefetch.
+/// of them are core, alloc, std and bstd.
 pub fn resolve_crates<'a, S: SourceTexts<'a>, P: Par>(
     crates: &[CrateInput<'a>],
     sysroot: Sysroot,
     sources: &S,
     par: &P,
-    alloc: Bump<'a>,
-) -> Result<Names<'a>, NamesError<'a>> {
-    resolve_crates_with::<S, P>(crates, sysroot, sources, par, First::Prefetch, alloc)
-}
-
-/// [`resolve_crates`], the first tasks made as `first` says.
-pub fn resolve_crates_with<'a, S: SourceTexts<'a>, P: Par>(
-    crates: &[CrateInput<'a>],
-    sysroot: Sysroot,
-    sources: &S,
-    par: &P,
-    first: First,
     bump: Bump<'a>,
 ) -> Result<Names<'a>, NamesError<'a>> {
     let alloc = bump.alloc();
@@ -1295,7 +1279,7 @@ pub fn resolve_crates_with<'a, S: SourceTexts<'a>, P: Par>(
             };
             let done = {
                 let built = Built { crates: &finished, by_prefix: &by_prefix, asked: None };
-                resolve_one::<S, P>(&graph, input, id, id.index(), &built, sources, par, first, prepares, &crate::expansions::KeptExpansions::none(alloc), bump)?
+                resolve_one::<S, P>(&graph, input, id, id.index(), &built, sources, par, prepares, &crate::expansions::KeptExpansions::none(alloc), bump)?
             };
             let done: &'a CrateNames<'a> = bump.alloc_val(done);
             by_prefix.insert(done.key.prefix(), id.index());
@@ -1370,15 +1354,6 @@ impl<'r, 'a> Built<'r, 'a> {
     pub(crate) fn ask(&self, question: impl FnOnce() -> crate::asked::Question<'a>) {
         if let Some(asked) = self.asked {
             asked.push(question());
-        }
-    }
-
-    /// [`Built::ask`] for a read that may be no question ([`crate::asked::Question::of_read`]).
-    pub(crate) fn ask_maybe(&self, question: impl FnOnce() -> Option<crate::asked::Question<'a>>) {
-        if let Some(asked) = self.asked
-            && let Some(q) = question()
-        {
-            asked.push(q);
         }
     }
 
@@ -1639,12 +1614,11 @@ pub(crate) fn resolve_one<'a, S: SourceTexts<'a>, P: Par>(
     built: &Built<'_, 'a>,
     sources: &S,
     par: &P,
-    first: First,
     prepares: &'a Prepares<'a>,
     kept: &crate::expansions::KeptExpansions<'_, 'a>,
     bump: Bump<'a>,
 ) -> Result<CrateNames<'a>, NamesError<'a>> {
-    resolve_one_with(graph, input, id, source, built, sources, par, first, prepares, kept, ResolveOpts::default(), bump)
+    resolve_one_with(graph, input, id, source, built, sources, par, prepares, kept, ResolveOpts::default(), bump)
 }
 
 #[expect(clippy::too_many_arguments, reason = "one crate's every input, named")]
@@ -1657,7 +1631,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     built: &Built<'_, 'a>,
     sources: &S,
     par: &P,
-    first: First,
     prepares: &'r Prepares<'p>,
     kept: &crate::expansions::KeptExpansions<'_, 'a>,
     opts: ResolveOpts<'a>,
@@ -1752,8 +1725,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     core::mem::swap(&mut base_tables.calls, &mut low.tables.calls);
     core::mem::swap(&mut base_tables.enums, &mut low.tables.enums);
     let run = Run::with_tables_in(set, prepares, low.tables, alloc);
-    let mut fill: Fill<'a, &'a str> = Fill::new_in(alloc);
-    fill.first = first;
+    let mut done;
     let added_externs: AVec<'a, (&'a str, ItemKey)>;
     let final_macro_use: Option<AVec<'a, blaze_surface::MacroUseCrate<'a, &'a str>>>;
     let shapes: AVec<'a, crate::GroupShape<'a>>;
@@ -1841,7 +1813,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         if let Some(check) = &solved.decide {
             par.decided(input.name, check);
         }
-        fill.done = solved.done;
+        done = solved.done;
         added_externs = solved.added_externs;
         final_macro_use = solved.final_macro_use;
         shapes = solved.groups;
@@ -1947,7 +1919,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         expansions,
         made,
         notes: run_notes,
-        new_modules: _,
         block_places: _,
         prepares: _,
         held: held_bodies,
@@ -1956,7 +1927,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     } = run;
     let made = made.into_map(alloc);
     let expansions = expansions.into_map(alloc);
-    let mut done = core::mem::replace(&mut fill.done, HashMap::new_in(alloc));
     let mut in_made: AVec<'a, (&'a str, ItemKey, MacroShapes)> = AVec::new_in(alloc);
     for module in made.values() {
         in_made.extend(module.decls.macro_rules.iter().filter(|r| r.export).map(|r| (r.name, r.def, r.shapes)));
@@ -1970,8 +1940,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let made_text = |call: ItemKey| expansions.get(&call).and_then(|x| x.made).map(|m| m.text);
     par.names_part(crate::task::NamesPart::Records);
     let groups = crate::write_groups(&shapes, &done, &made_text, alloc).map_err(|error| NamesError::Cells { krate: input.name, error: crate::cells::Unwritten::Groups(error) })?;
-    let failed = core::mem::replace(&mut fill.failed, HashMap::new_in(alloc));
-    let report = fill.report;
 
     // The held bodies (D189 step 4), by key (the fill's threads held them in no fixed order),
     // each with its cut of its module's textual sequence.
@@ -2011,8 +1979,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         expansions,
         done,
         groups,
-        failed,
-        report,
         notes,
         bodies,
         values: AVec::new_in(alloc),
@@ -2326,7 +2292,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
             {
                 macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(*src))));
             }
-            let _ = crate::task::Expand::expand(&cx, ExpandRequest { call, def });
+            cx.expand_call(call, def);
         };
         let enums = crate::cells::LoggedEnums::new(&cx.facts, alloc);
         let placed = match sources.reach_plant() {
@@ -2363,7 +2329,6 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         expansions,
         made,
         notes,
-        new_modules: _,
         block_places: _,
         held: _,
         prepares: _,
@@ -2759,7 +2724,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
             {
                 macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(*src))));
             }
-            let _ = crate::task::Expand::expand(&cx, ExpandRequest { call, def });
+            cx.expand_call(call, def);
         };
         let record_enums = RecordEnumNames { names: host.names, run: &run };
         let enums = crate::cells::LoggedEnums::new(&record_enums, alloc);
@@ -2787,7 +2752,6 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         expansions,
         made,
         notes,
-        new_modules: _,
         block_places: _,
         held: _,
         prepares: _,
@@ -3919,15 +3883,6 @@ impl<'a, T> ShardedLog<'a, T> {
         }
     }
 
-    fn drain_into_vec(&self, out: &mut AVec<'_, T>) {
-        for s in self.shards.iter() {
-            let mut guard = s.0.lock();
-            if !guard.is_empty() {
-                out.extend(guard.drain(..));
-            }
-        }
-    }
-
     fn into_vec(self, alloc: Alloc<'a>) -> AVec<'a, T> {
         let mut owned: AVec<'a, AVec<'a, T>> = AVec::with_capacity_in(RUN_SHARDS, alloc);
         let mut total = 0usize;
@@ -4178,8 +4133,6 @@ struct Run<'a, 'r, 'p> {
     expansions: ShardedReadMap<'a, ItemKey, Expansion<'a>>,
     made: ShardedReadMap<'a, ItemKey, MadeModule<'a>>,
     notes: ShardedLog<'a, NamesNote<'a>>,
-    /// Made modules the fill has not been told of yet.
-    new_modules: ShardedLog<'a, ItemKey>,
     /// Each body's outermost block module: where the body is written (`BodySrc::place`), which
     /// its textual scope goes on from. Lookups only.
     block_places: ShardedReadMap<'a, ItemKey, (ItemKey, u32)>,
@@ -4209,7 +4162,6 @@ impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
             expansions: ShardedReadMap::new_in("names.run.expansions", alloc),
             made: ShardedReadMap::new_in("names.run.made", alloc),
             notes: ShardedLog::new_in("names.run.notes", alloc),
-            new_modules: ShardedLog::new_in("names.run.new_modules", alloc),
             block_places: ShardedReadMap::new_in("names.run.block_places", alloc),
             held: ShardedLog::new_in("names.run.held", alloc),
             shadowed_init: CachePadded::new(AtomicBool::new(false)),
@@ -4449,8 +4401,8 @@ type PartMark<'r> = &'r dyn Fn(ExpandPart, &str, usize);
 /// [`crate::task::Par::call_scratch`] as [`expand_decls`] takes it.
 type CallScratch<'r> = &'r dyn Fn(&mut dyn FnMut(Arena<'_>)) -> crate::task::Scratch;
 
-impl<'a, 'p: 'a, S: SourceTexts<'a>> crate::task::Expand for FillCx<'_, 'a, '_, 'p, S> {
-    fn expand(&self, request: ExpandRequest) -> crate::task::Expanded {
+impl<'a, 'p: 'a, S: SourceTexts<'a>> FillCx<'_, 'a, '_, 'p, S> {
+    fn expand_call(&self, call: ItemKey, def: Def) {
         (self.mark)(crate::task::Stage::Expand);
         (self.part)(ExpandPart::Find, "", 0);
         // A refused call is stored REFUSED, never as an empty expansion (rules 3 and 19): its
@@ -4460,10 +4412,10 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> crate::task::Expand for FillCx<'_, 'a, '_, 
         // The note that refuses the call: the last the driver notes for it before it returns
         // nothing (every way it does notes why first), kept for the names record's row.
         let last = core::cell::Cell::new(None);
-        let expansion = match expand_decls(self.base, self.run, request, self.part, self.seen, self.scratch, &env, &last) {
+        let expansion = match expand_decls(self.base, self.run, call, def, self.part, self.seen, self.scratch, &env, &last) {
             Some((decls, made)) => Expansion::from_decls(decls, made, self.base.bump),
             None => {
-                let src = self.base.tables.calls.get(&request.call).copied().or_else(|| self.run.tables.get_call(request.call));
+                let src = self.base.tables.calls.get(&call).copied().or_else(|| self.run.tables.get_call(call));
                 // `OUT_DIR` is set for the package (it has a build script) but not known: no
                 // outputs record is joined (crate_env.rs `CrateEnv::of`).
                 let out_dir_unknown = self.base.script.is_none()
@@ -4473,10 +4425,9 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> crate::task::Expand for FillCx<'_, 'a, '_, 
             }
         };
         (self.part)(ExpandPart::Store, "", 0);
-        self.run.expansions.insert(shard_of_item_key(request.call), request.call, expansion);
+        self.run.expansions.insert(shard_of_item_key(call), call, expansion);
         (self.part)(ExpandPart::End, "", 0);
         (self.mark)(crate::task::Stage::Solve);
-        crate::task::Expanded::Made
     }
 }
 
@@ -4640,7 +4591,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
             Some(pb) if opts.par_workers > 1 && requests.len() >= 4 && !self.base.kept.keeps() => pb,
             _ => {
                 for &(call, def) in requests {
-                    let _ = crate::task::Expand::expand(self, ExpandRequest { call, def });
+                    self.expand_call(call, def);
                 }
                 return;
             }
@@ -4812,7 +4763,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
             };
             if shadowed_conflict {
                 let before_macros = self.run.tables.macros_len();
-                let _ = crate::task::Expand::expand(self, ExpandRequest { call, def });
+                self.expand_call(call, def);
                 if self.run.tables.macros_len() > before_macros {
                     any_extra_macro = true;
                 }
@@ -5422,78 +5373,6 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         synthetic_blocks,
         notes,
         eager_checked: eager_checked_cell.into_inner(),
-    }
-}
-
-impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillEnv<&'a str> for FillCx<'r, 'a, 'rp, 'p, S> {
-    type Facts = Facts<'r, 'a, 'rp, 'p, S>;
-
-    fn facts(&self) -> &Facts<'r, 'a, 'rp, 'p, S> {
-        &self.facts
-    }
-
-    fn here(&self) -> CrateItemKey {
-        self.base.key
-    }
-
-    fn parent(&self, module: ItemKey) -> Option<Option<ItemKey>> {
-        if let Some(it) = self.base.decls.get(&module) {
-            return Some(it.0.parent);
-        }
-        if let (Some(_), Some(&i)) = (self.base.record, self.base.tree.by_key.get(&module)) {
-            return Some(self.base.tree.modules[i].parent.map(|p| self.base.tree.modules[p].key));
-        }
-        if let Some(it) = self.base.made_before.and_then(|m| m.get(&module)) {
-            return Some(it.info.parent);
-        }
-        self.run.made.get_with(shard_of_item_key(module), &module, |it| it.info.parent)
-    }
-
-    fn outer(&self, key: ItemKey) -> Held<'_, &'a str> {
-        let alloc = self.base.alloc;
-        if let Some(v) = self.base.tables.enums.get(&key) {
-            return Held::Variants { variants: AVec::from_slice_in(v, alloc), krate: self.base.key };
-        }
-        if let Some(variants) = self.run.tables.with_enum(key, |v| AVec::from_slice_in(v, alloc)) {
-            return Held::Variants { variants, krate: self.base.key };
-        }
-        if let Some(v) = self.facts.recorded_enum(key) {
-            return Held::Variants { variants: AVec::from_slice_in(v, alloc), krate: self.base.key };
-        }
-        let Some(other) = self.base.built.of(key) else { return Held::Unknown };
-        if let Some(scope) = other.scope(key) {
-            return Held::Scope { scope, krate: other.key(), chain: other.chain(key) };
-        }
-        if let Some(v) = other.enum_of(key) {
-            return Held::Variants { variants: AVec::from_iter_in(v.iter(), alloc), krate: other.key() };
-        }
-        Held::Failed { krate: other.key(), chain: None }
-    }
-
-    fn asked(&self, read: crate::read::Read<&'a str>, own: &crate::task::Own<'_, &'a str>) {
-        // Only a question of another crate's record is a read of the list; this crate's own
-        // modules are solved here.
-        if read.module().0.0[..8] != self.base.key.prefix() {
-            self.base.built.ask_maybe(|| crate::asked::Question::of_read(read, own, self.base.alloc));
-        }
-    }
-
-    fn made(&self, out: &mut AVec<'_, ItemKey>) {
-        let start = out.len();
-        self.run.new_modules.drain_into_vec(out);
-        if let Some(added) = out.get_mut(start..) {
-            added.sort_unstable();
-        }
-    }
-
-    fn derive_helpers(&self, derive: ItemKey) -> Option<&str> {
-        let src = self.run.tables
-            .get_macro(derive)
-            .or_else(|| self.base.macro_src(derive))?;
-        match src.body {
-            MacroBody::Proc { kind: ProcKind::Derive, helpers } | MacroBody::BuiltinDerive { helpers } => Some(helpers),
-            _ => None,
-        }
     }
 }
 
@@ -6698,7 +6577,8 @@ fn roots_written_for(roots: &[(u32, CrateItemKey)], expansion: &blaze_expand::Ex
 fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>>(
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, 'p>,
-    request: ExpandRequest,
+    call: ItemKey,
+    def: Def,
     part: PartMark<'_>,
     seen: &dyn Fn(ItemKey, &str),
     scratch: CallScratch<'_>,
@@ -6706,7 +6586,7 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>>(
     last: &core::cell::Cell<Option<ExpandNote<'a>>>,
 ) -> Option<(DeclsBuilder<'a, &'a str>, Option<&'a ExpansionText<'a>>)> {
     let mut out = None;
-    let mut work = |s: Arena<'_>| out = expand_call(s, base, run, request, part, seen, refused_env, last);
+    let mut work = |s: Arena<'_>| out = expand_call(s, base, run, call, def, part, seen, refused_env, last);
     if scratch(&mut work) == crate::task::Scratch::Kept {
         work(Arena::of(base.bump));
     }
@@ -6720,7 +6600,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     arena: Arena<'_>,
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, 'p>,
-    request: ExpandRequest,
+    call: ItemKey,
+    def: Def,
     part: PartMark<'_>,
     seen: &dyn Fn(ItemKey, &str),
     refused_env: &crate::refused::EnvRefusal<'a>,
@@ -6733,7 +6614,6 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let alloc = arena.alloc();
     let home = base.alloc;
     let home_bump = base.bump;
-    let call = request.call;
     let src = base.tables.calls.get(&call).copied().or_else(|| run.tables.get_call(call));
     let Some(src) = src else {
         last.set(Some(ExpandNote::UnknownCall));
@@ -6741,20 +6621,20 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         return None;
     };
     // Every note of the call is kept as its last: a return of nothing follows the note that
-    // says why (`FillCx::expand` keeps it as the refusal's reason).
+    // says why (`FillCx::expand_call` keeps it as the refusal's reason).
     let note = |note: ExpandNote<'a>| {
         last.set(Some(note));
         run.note(NamesNote::Expand { call, at: Some(src.loc), note });
     };
     // A derived item's keep call: no macro, its expansion the item itself (attr-bang-kind-2).
-    if request.def == crate::cells::KEEP_ITEM {
+    if def == crate::cells::KEEP_ITEM {
         return keep_item(base, run, call, src, part, KeepAs::Item, &note);
     }
     // A proc-macro crate's harness: no macro, its expansion the `_DECLS` static (D175).
-    if request.def == crate::cells::PROC_MACRO_HARNESS {
+    if def == crate::cells::PROC_MACRO_HARNESS {
         return keep_item(base, run, call, src, part, KeepAs::Harness, &note);
     }
-    let def_key = request.def.key;
+    let def_key = def.key;
     let mac = base.tables.macros.get(&def_key).copied().or_else(|| run.tables.get_macro(def_key));
     // A macro of another crate: its definition there, its `$crate` and edition that crate's.
     let (mac, def_krate, def_edition, runner) = match mac {
@@ -7216,7 +7096,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // A call whose expansion holds an error FAILED (the Reference, "Macros By Example": if no
     // rule matches, "an error is reported"): it writes nothing, and what it might have written
     // is unknown because of it, never absent (rules 19 and 54). Returning `None` stores it
-    // refused (`FillCx::expand`, `crate::refused`); the note keeps the matcher's own reason.
+    // refused (`FillCx::expand_call`, `crate::refused`); the note keeps the matcher's own reason.
     if let Some(failed) = blaze_expand::Failed::of(&expansion, home_bump) {
         note(ExpandNote::Failed { path: src.name, implicit: src.implicit, failed });
         return None;
@@ -8139,8 +8019,7 @@ fn file_at<'a, S: SourceTexts<'a>>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>
 /// Makes the modules `mods`, written in a fragment of `parent` (`made`), and every module
 /// inside them: each one's declarations lowered from its own items (an inline one's from its
 /// body, a `mod x;` one's from its file, found as the walk finds one), its place recorded in
-/// `run.made`, and its key queued for the fill. A worklist, not recursion: a module inside a
-/// made one is pushed once its parent is recorded.
+/// `run.made`. The worklist queues each nested module after recording its parent.
 fn make_modules<'c, 'a, S: SourceTexts<'a>>(
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, '_>,
@@ -8272,7 +8151,6 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
         };
         let m_shard = shard_of_item_key(m.key);
         run.made.insert(m_shard, m.key, module);
-        run.new_modules.push(m_shard, m.key);
         for inner in out.mods_made.iter() {
             work.push((m.key, *inner, fragment_of));
         }

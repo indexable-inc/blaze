@@ -175,7 +175,10 @@ export type SoundKind =
 	| 'lick'
 	| 'thorn-tink'
 	| 'bandage-wrap'
-	| 'bandage-pull';
+	| 'bandage-pull'
+	| 'sq-chatter'
+	| 'sq-scold'
+	| 'sq-crack';
 
 const FAMILY_OF: Record<SoundKind, Family> = {
 	'step-stone': 'life',
@@ -196,6 +199,14 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	hackles: 'life',
 	growl: 'life',
 	bark: 'life',
+	// (The stalk of a bird on the ground, behave.ts `Fox.stalkPart`: its moments.)
+	stalk: 'life',
+	freeze: 'life',
+	shimmy: 'life',
+	wiggle: 'life',
+	dash: 'life',
+	snap: 'life',
+	huff: 'life',
 	hop: 'life',
 	jump: 'life',
 	alert: 'life',
@@ -227,6 +238,10 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	'thorn-tink': 'life',
 	'bandage-wrap': 'life',
 	'bandage-pull': 'life',
+	// The squirrel (squirrel.ts `SqSound`), wild as the birds are.
+	'sq-chatter': 'wild',
+	'sq-scold': 'wild',
+	'sq-crack': 'wild',
 };
 
 /**
@@ -300,6 +315,11 @@ export type SoundOpts = {
 	 */
 	thorn?: Promise<ArrayBuffer>;
 	/**
+	 * The bytes of static/sound/squirrel.wav (`SQUIRREL_BANK`), fetched by the caller as `igniter` is. `ready` waits for
+	 * them; without them a squirrel's cue (`sq-chatter`, `sq-scold`, `sq-crack`) throws.
+	 */
+	squirrel?: Promise<ArrayBuffer>;
+	/**
 	 * The planted control of scripts/hero-sound-render.ts: the splice's cracks scheduled where they fell, past or not
 	 * (c2917fd47e's bug: a render begun just after a fizz scheduled one before its zero, and the render stalled).
 	 */
@@ -324,6 +344,11 @@ const FOX_LEVEL = { growl: 0.035, bark: 0.13, yawn: 0.042, sniff: 0.045, breath:
  * thorn's tink a peak, the licks and the bandage `hit` gains, all barely there, as its paws are.
  */
 const THORN_LEVEL = { yelp: 0.024, whimper: 0.02, lick: 0.004, tink: 0.006, wrap: 0.003, pull: 0.005 } as const;
+/**
+ * The squirrel's recorded sounds, each one's peak before its place: small and up in the yard, under the birds' wings
+ * and the fox's voice (scripts/hero-sound-render.ts holds them under the fox's voice).
+ */
+const SQUIRREL_LEVEL = { chatter: 0.014, scold: 0.016, crack: 0.03 } as const;
 /** How far ahead of the audio clock frame-driven events are scheduled, seconds. */
 const LEAD = 0.012;
 /** The page's menu (`ui`), peaks before the master's level: the choice's relay, the cursor's tick, the air under the glide. */
@@ -1155,6 +1180,36 @@ async function thornBankOf(ctx: BaseAudioContext, bytes: ArrayBuffer): Promise<T
 	return { yelp: cut(B.yelp), whimper: cut(B.whimper) };
 }
 
+/**
+ * The layout of static/sound/squirrel.wav (cut by scripts/squirrel-bank.ts from two CC0 recordings, named in
+ * static/sound/squirrel-LICENSE.txt): mono; a red squirrel's rattle (`scold`, a stretch of it: each burst of a scold
+ * is a piece of it), a few of its chucks (`chatter`), a hazelnut's shell cracked and the bits crunched (`crack`).
+ */
+export const SQUIRREL_BANK = { scold: { at: 0, len: 1.6 }, chatter: { at: 1.6, len: 0.9 }, crack: { at: 2.5, len: 1.45 } } as const;
+type SquirrelBank = Record<keyof typeof SQUIRREL_BANK, Float32Array>;
+
+async function squirrelBankOf(ctx: BaseAudioContext, bytes: ArrayBuffer): Promise<SquirrelBank> {
+	const b = await ctx.decodeAudioData(bytes);
+	const B = SQUIRREL_BANK;
+	if (b.duration < B.crack.at + B.crack.len - 0.005) throw new Error(`static/sound/squirrel.wav: ${b.duration.toFixed(3)} s, shorter than SQUIRREL_BANK's ${B.crack.at + B.crack.len} s`);
+	const x = b.getChannelData(0);
+	const cut = (c: { at: number; len: number }) => x.slice(Math.round(c.at * b.sampleRate), Math.round((c.at + c.len) * b.sampleRate));
+	return { scold: cut(B.scold), chatter: cut(B.chatter), crack: cut(B.crack) };
+}
+
+/** A piece `len` seconds long of `x` from `from` (s), faded in and out over `fade`. */
+function pieceOf(x: Float32Array, sr: number, from: number, len: number, fade: number): Float32Array {
+	const a = Math.round(from * sr);
+	const n = Math.min(Math.round(len * sr), x.length - a);
+	const f = Math.max(1, Math.round(fade * sr));
+	const y = x.slice(a, a + n);
+	for (let i = 0; i < f && i < n; i++) {
+		y[i] *= i / f;
+		y[n - 1 - i] *= i / f;
+	}
+	return y;
+}
+
 /** The thorn landing: a tiny bright tink (two partials of a stiff splinter, rung a few milliseconds), then a fainter bounce. */
 function tinkOf(sr: number, r: Rand): Float32Array {
 	const x = new Float32Array(Math.round(0.08 * sr));
@@ -1493,6 +1548,8 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const fireRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x1917) >>> 0);
 	// The thorn scene's own, likewise (the fox's stream, too, stays as it would be without the scene).
 	const thornRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x7402) >>> 0);
+	/** The squirrel's own stream, likewise. */
+	const squirrelRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x5c1e) >>> 0);
 	/** The last lighting's catch on the audio clock: the `ignite` that follows it is its crackles alone. */
 	let igniterCatch = -1e9;
 	const on = (f: Family) => !o.only || o.only.includes(f);
@@ -1879,12 +1936,16 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	let igniterBank: IgniterBank | null = null;
 	/** The thorn scene's recorded yelp and whimper (`SoundOpts.thorn`). */
 	let thornBank: ThornBank | null = null;
+	/** The squirrel's recorded calls and nut (`SoundOpts.squirrel`). */
+	let squirrelBank: SquirrelBank | null = null;
 	const ready = (async () => {
 		const bank = o.igniter?.then((bytes) => bankOf(ctx, bytes));
 		const thorn = o.thorn?.then((bytes) => thornBankOf(ctx, bytes));
+		const squirrel = o.squirrel?.then((bytes) => squirrelBankOf(ctx, bytes));
 		bufs = await makeBufs(ctx, rand, yieldNow);
 		if (bank) igniterBank = await bank;
 		if (thorn) thornBank = await thorn;
+		if (squirrel) squirrelBank = await squirrel;
 		v = build(bufs);
 	})();
 
@@ -2400,6 +2461,22 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 					const last = i === turns - 1;
 					if (at > t - 0.02) hit(p, Math.max(at, t), { dur: last ? 0.06 : 0.12, attack: last ? 0.01 : 0.05, hp: 1500, lp: 5000, gain: THORN_LEVEL.wrap * k * (last ? 1.2 : 0.7 + 0.3 * thornRand()) }, thornRand);
 				}
+				break;
+			}
+			case 'sq-chatter':
+			case 'sq-scold':
+			case 'sq-crack': {
+				// The squirrel, from where it is: a few chucks; a burst of its rattle (a piece of the recorded one, from
+				// anywhere in it, as long as the burst); the nut cracked and crunched.
+				if (!squirrelBank) throw new Error(`sound.ts: a ${kind} cue, but no squirrel bank (SoundOpts.squirrel: the bytes of static/sound/squirrel.wav)`);
+				const g = Math.min(1, k) * (0.85 + 0.3 * squirrelRand());
+				const to = placeAt(here, t);
+				if (kind === 'sq-scold') {
+					const len = Math.max(0.12, dur);
+					const x = pieceOf(squirrelBank.scold, sr, squirrelRand() * (SQUIRREL_BANK.scold.len - len), len, 0.02);
+					actAt(toPeak(x, SQUIRREL_LEVEL.scold), to, t0, g);
+				} else if (kind === 'sq-chatter') actAt(toPeak(squirrelBank.chatter, SQUIRREL_LEVEL.chatter), to, t0, g);
+				else actAt(toPeak(squirrelBank.crack, SQUIRREL_LEVEL.crack), to, t0, g);
 				break;
 			}
 			case 'bandage-pull':

@@ -1797,7 +1797,9 @@ mod tests {
         let shared_front: SharedLazyFrontHandle =
             std::sync::Arc::new_in(SharedLazyFront::new_in(shared), shared);
 
-        let exit = bstd::entry::run_with(bstd::entry::Os::process(), |cx, io| {
+        let io: bstd::io::Io = bstd::test::native("/tmp".as_ref()).expect("native world over /tmp");
+        let workers = NonZeroU32::new(6).expect("six workers");
+        io.with_test_workers(workers, |cx| {
             let clock = match io.need_clock() {
                 Ok(c) => c,
                 Err(err) => panic!("clock: {err:?}"),
@@ -1969,6 +1971,5 @@ mod tests {
             cached.join_and_drain(WALK_END_WAIT, |_| {}).expect("join cached");
             scope.join(cx).expect("scope join");
         });
-        assert_eq!(exit.0.0, 0);
     }
 }

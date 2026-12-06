@@ -1628,6 +1628,7 @@ pub(crate) fn copy_remapped<A: Allocator>(
 
 /// Copies instruction `inst` of `view` into `func`, recording a [`ValFixup`] whenever a value
 /// operand maps to [`NONE`] in `val_map`.
+#[must_use = "record the remapped instruction index in val_map so value-producing terminators (Invoke, InvokeIndirect, AsmBr) never leave unresolved ValFixups"]
 pub(crate) fn copy_remapped_with_fixups<A: Allocator>(
     view: &View<'_>,
     inst: usize,

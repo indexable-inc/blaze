@@ -30,6 +30,11 @@ on:
         required: false
         default: ""
         type: string
+      publish_from_run:
+        description: "Optional completed/partial release run ID whose already-built artifacts should be published directly (skips rebuild)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -74,7 +79,7 @@ jobs:
             exit 1
           fi
 
-          # 2. Validate .github/blaze-cli-version, pins/toolchain, and build.sh stopgap tripwire.
+          # 2. Validate .github/blaze-cli-version and pins/toolchain.
           [ -s .github/blaze-cli-version ] || { echo "::error::missing or empty .github/blaze-cli-version" >&2; exit 1; }
           cli_ver="$(tr -d '[:space:]' < .github/blaze-cli-version)"
           cli_ver="${cli_ver#v}"
@@ -87,11 +92,6 @@ jobs:
           eff_ver="$cli_ver"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BLAZE_VERSION:-}" ]; then
             eff_ver="${INPUT_BLAZE_VERSION#v}"
-          fi
-          stopgap_ver="$(sed -nE 's/^AOT_STOPGAP_VERSION="([^"]+)"$/\1/p' .github/actions/script/build.sh | head -n 1)"
-          if [ -n "$stopgap_ver" ] && [ "$eff_ver" != "$stopgap_ver" ]; then
-            echo "::error::effective blaze version '$eff_ver' disagrees with build.sh AOT_STOPGAP_VERSION='$stopgap_ver'; remove or update the stopgap before releasing" >&2
-            exit 1
           fi
 
           # 3. Validate shell scripts syntax and release script list (zero Python).
@@ -274,11 +274,13 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
           echo "blaze_version=$BLAZE_VERSION" >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/script
+      - if: inputs.publish_from_run == ''
+        uses: ./.github/actions/script
         with:
           job: release
           version: ${{ steps.meta.outputs.blaze_version }}
-      - name: Archive standard library tree and cut pinned v2 toolchain shelf (parallel)
+      - if: inputs.publish_from_run == ''
+        name: Archive standard library tree and cut pinned v2 toolchain shelf (parallel)
         run: |
           set -euo pipefail
           if ! command -v xz >/dev/null 2>&1; then
@@ -329,12 +331,14 @@ jobs:
             echo "::error::toolchain_cut failed with exit $rc_tc" >&2
           fi
           [ "$rc_lib" -eq 0 ] && [ "$rc_tc" -eq 0 ]
-      - uses: actions/upload-artifact@v7
+      - if: inputs.publish_from_run == ''
+        uses: actions/upload-artifact@v7
         with:
           name: library
           path: ${{ runner.temp }}/library/library-*.tar.xz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - if: inputs.publish_from_run == ''
+        uses: actions/upload-artifact@v7
         with:
           name: toolchain-shelf
           path: ${{ runner.temp }}/toolchain-shelf
@@ -343,6 +347,7 @@ jobs:
   build:
     name: build all targets (Linux ARM64, Linux x86-64, macOS ARM64)
     needs: [preflight, prepare]
+    if: inputs.publish_from_run == ''
     runs-on: [self-hosted, arm64, ix, ix-cpu-32]
     timeout-minutes: 300
     env:
@@ -357,22 +362,16 @@ jobs:
         id: blaze-setup
         uses: ./.github/actions/blaze
         with:
-          # One-time Stage-0 bootstrap hop until v0.20261205.0 publishes and `.github/blaze-cli-version`
-          # is bumped (removed immediately in the post-release bump PR).
-          install-pinned: "false"
           version: ${{ needs.prepare.outputs.blaze_version }}
           warm-toolchain: "false"
           need-clang: "true"
           cache-store: "false"
           save-store: "false"
-      - name: ensure rustup (one-time bootstrap hop)
-        uses: ./.github/actions/rustup
-      - name: Build Stage-0 blaze via pinned nightly (one-time bootstrap hop)
+      - name: Stage pinned toolchain shelf and warm cross-target stores (pure Blaze, zero rustc)
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
           run_bounded() {
             local secs=$1; shift
             if command -v timeout >/dev/null 2>&1; then
@@ -384,26 +383,11 @@ jobs:
             fi
           }
           printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
-          tc="$(tr -d '[:space:]' < pins/toolchain)"
-          run_bounded 600 rustup toolchain install "$tc" --profile minimal --no-self-update
-          run_bounded 3600 env RUSTFLAGS="--cfg blaze_stage0_rustc" cargo +"$tc" build --locked --release --target-dir target/stage0 \
-            -p blaze-cli --bin blaze \
-            -p blaze-fact-shim --bin blaze-fact-shim \
-            -p blaze-launcher --bin blaze-launcher
-          bin="$HOME/.blaze/bin"
-          mkdir -p "$bin" "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
-          for name in blaze blaze-fact-shim blaze-launcher; do
-            cp "target/stage0/release/$name" "$bin/$name.stage0"
-            chmod 755 "$bin/$name.stage0"
-            mv -f "$bin/$name.stage0" "$bin/$name"
-          done
+          mkdir -p "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
           cp -R "$RUNNER_TEMP/toolchain-shelf/." "$HOME/.blaze/toolchain/"
           if [ ! -e "$HOME/.blaze/v2/toolchain" ]; then
             ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
           fi
-          rm -rf target/stage0
-          export PATH="$bin:$PATH"
-          echo "$bin" >> "$GITHUB_PATH"
           blaze_ver_line="$(blaze --version)"
           echo "$blaze_ver_line"
           # Persistent ABI-versioned NVMe store keyed by compiler producer ABI (from `blaze --version`)
@@ -416,9 +400,15 @@ jobs:
           abi_key="$(printf '%s\n%s\n' "$abi_tag" "$pinned" | sha256sum | cut -c1-16)"
           release_stores_root="$HOME/.blaze/ci-release-stores"
           release_home="$release_stores_root/$abi_key"
-          mkdir -p "$release_stores_root" "$release_home"
+          mkdir -p "$release_stores_root" "$release_home" "$release_home/v2"
           chmod 700 "$release_stores_root" "$release_home"
           touch "$release_home"
+          if [ ! -e "$release_home/toolchain" ]; then
+            ln -s "$HOME/.blaze/toolchain" "$release_home/toolchain"
+          fi
+          if [ ! -e "$release_home/v2/toolchain" ]; then
+            ln -s "$HOME/.blaze/toolchain" "$release_home/v2/toolchain"
+          fi
           old_idx=0
           while IFS= read -r dir; do
             [ -d "$dir" ] || continue
@@ -636,6 +626,13 @@ jobs:
           pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
           mkdir -p "$SRC"
 
+          # Ensure x86-64 glibc cross-headers are present on the ARM64 Linux builder so C/asm
+          # build scripts (e.g. `ring`, `blake3`) cross-compile against x86-64 glibc headers.
+          if [ ! -f /usr/x86_64-linux-gnu/include/features.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libc6-dev-amd64-cross
+          fi
+          export BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU="/usr/x86_64-linux-gnu"
+
           echo "::group::Cross-compile ${TARGET}"
           run_bounded 12000 blaze build --aot-experimental --target "$TARGET" -p blaze-cli --bin blaze -o "$SRC/blaze"
           run_bounded 3600 blaze build --aot-experimental --target "$TARGET" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher"
@@ -754,6 +751,7 @@ jobs:
   smoke-x86_64:
     name: native smoke x86_64-unknown-linux-gnu
     needs: [prepare, build]
+    if: inputs.publish_from_run == ''
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
@@ -816,10 +814,12 @@ jobs:
   publish:
     name: publish release and channels
     needs: [prepare, build, smoke-x86_64]
+    if: always() && !cancelled() && needs.prepare.result == 'success' && (inputs.publish_from_run != '' || (needs.build.result == 'success' && needs.smoke-x86_64.result == 'success'))
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -830,15 +830,42 @@ jobs:
         with:
           job: release
           version: ${{ needs.prepare.outputs.blaze_version }}
-      - uses: actions/download-artifact@v8
+      - if: inputs.publish_from_run == ''
+        uses: actions/download-artifact@v8
         with:
           pattern: blaze-*
           path: out
           merge-multiple: true
-      - uses: actions/download-artifact@v8
+      - if: inputs.publish_from_run == ''
+        uses: actions/download-artifact@v8
         with:
           name: library
           path: out
+      - if: inputs.publish_from_run != ''
+        name: Download already-built release artifacts from run ${{ inputs.publish_from_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_FROM_RUN: ${{ inputs.publish_from_run }}
+        run: |
+          set -euo pipefail
+          mkdir -p out out-raw
+          timeout -k 30 300 gh run download "$PUBLISH_FROM_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'blaze-*' --dir out-raw
+          timeout -k 30 300 gh run download "$PUBLISH_FROM_RUN" --repo "$GITHUB_REPOSITORY" --name library --dir out
+          find out-raw -type f -exec mv -t out/ {} +
+          rm -rf out-raw
+          ls -lh out/
+      - id: targets
+        name: Check whether all 3 release targets are present
+        run: |
+          set -euo pipefail
+          all_three=true
+          for triple in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            if [ ! -f "out/blaze-${TAG}-${triple}.tar.xz" ]; then
+              all_three=false
+            fi
+          done
+          echo "all_three=$all_three" >> "$GITHUB_OUTPUT"
+          echo "All 3 targets present: $all_three"
       - name: Generate SHA256SUMS and B3SUMS
         run: |
           set -euo pipefail
@@ -879,7 +906,8 @@ jobs:
             fi
             timeout -k 30 300 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
           fi
-      - name: Update stable and canary channel pointers
+      - if: steps.targets.outputs.all_three == 'true'
+        name: Update stable and canary channel pointers
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -894,7 +922,8 @@ jobs:
             printf '%s\n' "$stable_ver" > channels/stable
           fi
           timeout -k 30 120 gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
-      - name: Upload channel pointers to R2
+      - if: steps.targets.outputs.all_three == 'true'
+        name: Upload channel pointers to R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

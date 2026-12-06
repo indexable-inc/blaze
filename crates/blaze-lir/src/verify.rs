@@ -897,6 +897,9 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
             | Op::FrameAddress
             | Op::ReturnAddress
             | Op::StackPointer
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore
             | Op::Suspend
             | Op::Cancelled => {
                 return Err(inst(view, at, "a host-only operation inside a GPU function"));
@@ -1622,6 +1625,21 @@ fn types<A: Allocator>(
                 RayQueryKind::Trace => need(!ty.is_none(), "a trace `ray_query` must return a value"),
             }
         }
+        Op::DynAlloca => {
+            let size = t(o.value());
+            let align = t(o.value());
+            need(ty == Ty::PTR, "a `dyn_alloca` result that is not a pointer")?;
+            need(
+                size.is_scalar() && size.is_int() && size.bits(ptr_bits) == ptr_bits,
+                "a `dyn_alloca` size that is not a pointer-width scalar integer",
+            )?;
+            need(
+                align.is_scalar() && align.is_int() && align.bits(ptr_bits) == ptr_bits,
+                "a `dyn_alloca` alignment that is not a pointer-width scalar integer",
+            )
+        }
+        Op::StackSave => need(ty == Ty::PTR, "a `stack_save` result that is not a pointer"),
+        Op::StackRestore => need(t(o.value()) == Ty::PTR, "a `stack_restore` operand that is not a pointer"),
     }
 }
 

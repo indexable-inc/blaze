@@ -25,21 +25,22 @@
 use core::cell::{Cell, RefCell};
 use core::fmt;
 
-use blaze_own::{Vec as OwnVec, testing::TestHeap};
+use blaze_own::{Erased, Vec as OwnVec, testing::TestHeap};
 use blaze_sim::{Broken, Config, Point, PointId, Tape, check, controls};
 
 use super::{
-    AllocRole, AmacOpts, BceHoistOpts, GemmOpts, IndirectTarget, MachEGraphOpts, ModuloSchedOpts, Plant,
-    PortCostModel, RegBudget, SimdIdiomOpts, SimplifyError, SuperoptCache, SuperoptOpts, aegraph_optimize,
-    apply_semantic_proofs, auto_vectorize_loops, auto_vectorize_loops_with_width, coalesce_cfg, co_optimize_regions,
-    compact_dead_slots, dead, dead_strip_assumes, eliminate_redundant_checks, fuse_adjacent_loops,
-    hoist_loop_bounds_checks, hoist_loop_invariants, if_convert, insert_software_prefetch,
-    interchange_and_tile_loops, interleave_amac_loops, lower_byte_lut_loops, lower_crc32_table_loops,
-    lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks, materialize_strength_reduction,
-    optimize_gemm_loops, optimize_mach_egraph, optimize_memory, optimize_memssa, partition_cold_blocks,
-    promote_heap_to_stack, propagate, propagate_planted, reorder_blocks_rpo, rotate_loops, scalar_replace,
-    schedule_dag, simplify, slp_vectorize, opt_optimize_fixpoint, speculative_devirt, superopt_a64,
-    swing_modulo_schedule, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
+    AegraphOpts, AllocRole, AmacOpts, BceHoistOpts, GemmOpts, IndirectTarget, MachEGraphOpts,
+    ModuloSchedOpts, Plant, PortCostModel, SimdIdiomOpts, SimplifyError, SuperoptCache,
+    SuperoptOpts, aegraph_optimize, apply_semantic_proofs, auto_vectorize_loops,
+    auto_vectorize_loops_with_width, co_optimize_regions, coalesce_cfg, dead, dead_strip_assumes,
+    eliminate_redundant_checks, fuse_adjacent_loops, hoist_loop_bounds_checks,
+    hoist_loop_invariants, if_convert, insert_software_prefetch, interchange_and_tile_loops,
+    interleave_amac_loops, lower_byte_lut_loops, lower_crc32_table_loops, lower_dotprod_loops,
+    lower_simd_idioms, lower_sorting_networks, optimize_gemm_loops, optimize_mach_egraph,
+    optimize_memory, optimize_memssa, partition_cold_blocks, promote_heap_to_stack, propagate,
+    propagate_planted, reorder_blocks_rpo, rotate_loops, scalar_replace, schedule_dag, simplify,
+    slp_vectorize, speculative_devirt, superopt_a64, swing_modulo_schedule,
+    tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
     vectorize_iv_div_loops, vectorize_memchr_loops,
 };
 use crate::{
@@ -534,25 +535,18 @@ fn optimize_gemm_loops_is_sound() {
 }
 
 #[test]
-fn opt_optimize_fixpoint_is_sound() {
-    for (name, budget, rounds) in [
-        ("opt_optimize_fixpoint(AARCH64, 1)", RegBudget::AARCH64, 1),
-        ("opt_optimize_fixpoint(AARCH64, 4)", RegBudget::AARCH64, 4),
-        ("opt_optimize_fixpoint(X86_64, 1)", RegBudget::X86_64, 1),
-        ("opt_optimize_fixpoint(X86_64, 4)", RegBudget::X86_64, 4),
+fn aegraph_passes_are_sound() {
+    for (name, opts) in [
+        ("aegraph_optimize(fma=true)", AegraphOpts::new(true)),
+        ("aegraph_optimize(fma=false)", AegraphOpts::new(false)),
     ] {
         pass_is_sound(name, FIRES, move |v, _| {
-            opt_optimize_fixpoint(v, budget, rounds, |_| 1, TestHeap).map(|out| out.func)
+            let erased = Erased::new(TestHeap);
+            aegraph_optimize(v, opts, erased.handle()).map(|out| out.func.view().to_func_in(TestHeap))
         });
     }
-}
-
-#[test]
-fn aegraph_passes_are_sound() {
-    pass_is_sound("aegraph_optimize", FIRES, |v, _| aegraph_optimize(v, TestHeap).map(|out| out.func));
-    pass_is_sound("hoist_loop_invariants", RUNS, |v, _| hoist_loop_invariants(v, TestHeap).map(|(func, _)| func));
-    pass_is_sound("materialize_strength_reduction", FIRES, |v, _| {
-        materialize_strength_reduction(v, TestHeap).map(|(func, _)| func)
+    pass_is_sound("hoist_loop_invariants", RUNS, |v, _| {
+        hoist_loop_invariants(v, TestHeap).map(|(func, _)| func)
     });
 }
 
@@ -575,9 +569,6 @@ fn eliminate_partial_redundancies_is_sound() {
 fn memory_passes_are_sound() {
     pass_is_sound("optimize_memory", RUNS, |v, _| optimize_memory(v, TestHeap).map(|out| out.func));
     pass_is_sound("optimize_memssa", RUNS, |v, _| optimize_memssa(v, TestHeap).map(|out| out.func));
-    pass_is_sound("compact_dead_slots", RUNS, |v, _| {
-        compact_dead_slots(v, TestHeap).map(|out| out.map_or_else(|| unchanged(v), |(func, _)| func))
-    });
     // Two passes of one name (memopt's and memssa's), both judged until one home is chosen.
     pass_is_sound("memopt::scalarize_small_memops", RUNS, |v, _| {
         super::memopt::scalarize_small_memops(v, TestHeap).map(|out| out.unwrap_or_else(|| unchanged(v)))
@@ -739,16 +730,14 @@ fn egraph_strength_reduction_preserves_i1_self_add() {
     b.ret(&[sum]);
     let func = b.finish_checked().expect("valid i1 self-add function");
 
-    let (sr_func, _) = materialize_strength_reduction(func.view(), TestHeap).expect("strength reduction");
-    let ae_func = aegraph_optimize(func.view(), TestHeap).expect("aegraph_optimize").func;
-    let opt_func =
-        opt_optimize_fixpoint(func.view(), RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("opt_optimize").func;
+    let erased = Erased::new(TestHeap);
+    let ae_func = aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle())
+        .expect("aegraph_optimize")
+        .func;
 
     for (name, after) in [
         ("original", func.view()),
-        ("materialize_strength_reduction", sr_func.view()),
         ("aegraph_optimize", ae_func.view()),
-        ("opt_optimize_fixpoint", opt_func.view()),
     ] {
         verify(after).unwrap_or_else(|e| panic!("{name} failed verify: {e}\n{}", print(after)));
         for bit in [0u128, 1u128] {
@@ -919,7 +908,14 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
     }
 
     let outputs: [(&str, Func<TestHeap>); 17] = [
-        ("opt_optimize_fixpoint", opt_optimize_fixpoint(v, RegBudget::AARCH64, 2, |_| 1, TestHeap).expect("opt").func),
+        ("aegraph_optimize", {
+            let erased = Erased::new(TestHeap);
+            aegraph_optimize(v, AegraphOpts::new(true), erased.handle())
+                .expect("aegraph")
+                .func
+                .view()
+                .to_func_in(TestHeap)
+        }),
         ("eliminate_partial_redundancies", eliminate_partial_redundancies(v, TestHeap).expect("pre").0),
         ("schedule_dag", schedule_dag(v, TestHeap).expect("schedule_dag").func),
         ("optimize_mach_egraph", optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap).expect("mach_egraph").func),

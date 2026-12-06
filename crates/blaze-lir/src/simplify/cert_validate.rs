@@ -2192,12 +2192,32 @@ fn build_bv_refinement_goal(
     Some(goal)
 }
 
-/// Static loop-phi names (`phi0`..`phi15`) for canonical single-backedge loop translation
+/// Maximum number of canonical loop header phis supported by `validate_canonical_loop_bv_lrat`.
+const MAX_LOOP_PHIS: usize = 16;
+
+/// Static loop-phi label (`phi0`..`phi15`) for canonical single-backedge loop translation
 /// validation (`validate_canonical_loop_bv_lrat`).
-const PHI_NAMES: [&str; 16] = [
-    "phi0", "phi1", "phi2", "phi3", "phi4", "phi5", "phi6", "phi7",
-    "phi8", "phi9", "phi10", "phi11", "phi12", "phi13", "phi14", "phi15",
-];
+const fn phi_label(idx: usize) -> Option<&'static str> {
+    match idx {
+        0 => Some("phi0"),
+        1 => Some("phi1"),
+        2 => Some("phi2"),
+        3 => Some("phi3"),
+        4 => Some("phi4"),
+        5 => Some("phi5"),
+        6 => Some("phi6"),
+        7 => Some("phi7"),
+        8 => Some("phi8"),
+        9 => Some("phi9"),
+        10 => Some("phi10"),
+        11 => Some("phi11"),
+        12 => Some("phi12"),
+        13 => Some("phi13"),
+        14 => Some("phi14"),
+        15 => Some("phi15"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct CanonicalLoopInfo {
@@ -2796,12 +2816,11 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let b_hdr_params = before.params(bl.header);
     let a_hdr_params = after.params(al.header);
     let k = b_hdr_params.len();
-    if k > PHI_NAMES.len() {
+    if k > MAX_LOOP_PHIS {
         let mut reason = AString::new_in(alloc);
         let _ = write!(
             &mut reason,
-            "canonical loop `{pass_name}` has {k} header phis (max {})",
-            PHI_NAMES.len()
+            "canonical loop `{pass_name}` has {k} header phis (max {MAX_LOOP_PHIS})",
         );
         return BvTranslationVerdict::Refused { reason };
     }
@@ -2948,10 +2967,15 @@ fn validate_canonical_loop_bv_lrat<'a>(
         )
     };
     for (j, &ty) in phi_tys.as_slice().iter().enumerate() {
+        let Some(phi_name) = phi_label(j) else {
+            return BvTranslationVerdict::Refused {
+                reason: AString::from_str_in("canonical loop phi index exceeds max", alloc),
+            };
+        };
         let pval = match ty {
-            BvScalarTy::Bool => BvVal::Bool(step_bv.add_bool_var(PHI_NAMES[j])),
+            BvScalarTy::Bool => BvVal::Bool(step_bv.add_bool_var(phi_name)),
             BvScalarTy::Bits(w) => {
-                let id = step_bv.add_bv_var(PHI_NAMES[j], w);
+                let id = step_bv.add_bv_var(phi_name, w);
                 BvVal::Bv { id, width: w, known_const: None }
             }
             BvScalarTy::Unit => {
@@ -3782,8 +3806,12 @@ mod tests {
             let sum = b.binary(Op::Add, Flags::NONE, p[0], z);
             b.ret(&[sum]);
         });
-        let add_zero_opt = crate::simplify::aegraph_optimize(add_zero_before.view(), TestHeap)
-            .expect("aegraph_optimize must succeed on x + 0");
+        let add_zero_opt = crate::simplify::aegraph_optimize(
+            add_zero_before.view(),
+            crate::simplify::AegraphOpts::new(true),
+            alloc,
+        )
+        .expect("aegraph_optimize must succeed on x + 0");
         let v3 = validate_pass_bv_lrat(
             "aegraph_add_zero_i64",
             add_zero_before.view(),
@@ -3798,8 +3826,12 @@ mod tests {
             let r = b.binary(Op::Xor, Flags::NONE, p[0], p[0]);
             b.ret(&[r]);
         });
-        let xor_self_opt = crate::simplify::aegraph_optimize(xor_self_before.view(), TestHeap)
-            .expect("aegraph_optimize must succeed on x ^ x");
+        let xor_self_opt = crate::simplify::aegraph_optimize(
+            xor_self_before.view(),
+            crate::simplify::AegraphOpts::new(true),
+            alloc,
+        )
+        .expect("aegraph_optimize must succeed on x ^ x");
         let v4 = validate_pass_bv_lrat(
             "aegraph_xor_self_i64",
             xor_self_before.view(),

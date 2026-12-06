@@ -1180,9 +1180,9 @@ fn write_preallocated_file_unix(
     executable: bool,
     shared: SharedAlloc<'static>,
 ) -> Result<(), OutputIoWorkerError> {
-    use core::fmt::Write as _;
     use blaze_sys::posix::io::{CWD, OpenFlags, close, openat, write as sys_write};
     use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
+    use blaze_text::Writes as _;
 
     let mut dst_buf = [0u8; 4096];
     let Some(dst_cstr) = copy_path_to_cstr(output_path, &mut dst_buf) else {
@@ -1193,7 +1193,7 @@ fn write_preallocated_file_unix(
     };
     let dst_sys = blaze_sys::Path::new(dst_cstr);
 
-    let pid = std::process::id();
+    let pid = blaze_sys::posix::thread::getpid();
     let open_flags = OpenFlags::WRITE
         .with(OpenFlags::CREATE)
         .with(OpenFlags::EXCLUSIVE)
@@ -1207,7 +1207,7 @@ fn write_preallocated_file_unix(
     for _ in 0..64u32 {
         let seq = PREALLOC_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tmp_str.clear();
-        let _ = write!(tmp_str, "{output_path}.blaze-tmp.{pid}.{seq}").ok();
+        let _ = tmp_str.str(output_path).str(".blaze-tmp.").int(pid).str(".").int(seq);
         let Some(tmp_cstr) = copy_path_to_cstr(tmp_str.as_str(), &mut tmp_buf) else {
             return Err(OutputIoWorkerError::BadOutputPath {
                 path: String::from_str_in(output_path, shared),

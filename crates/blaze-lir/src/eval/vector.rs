@@ -100,7 +100,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
     }
 
     /// Vector operand `value` of instruction `inst`: its bits and its type.
-    fn vec(&self, inst: usize, op: Op, value: Value) -> Result<(u128, Ty), EvalError> {
+    pub(super) fn vec(&self, inst: usize, op: Op, value: Value) -> Result<(u128, Ty), EvalError> {
         let ty = self.view.ty(value);
         self.held(inst, op, ty)?;
         match self.get(inst, value)? {

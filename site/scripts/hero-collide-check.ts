@@ -58,20 +58,26 @@
  *   bun scripts/hero-collide-check.ts --scene bird@600 --minutes 15 --seeds 1
  *                                                     those scenes asked for, as hero-timeline.ts `--scene` asks
  *   --why  with each breach, what the two were doing;  --top 12  how many breaches to print a run
+ *   --part <n|name> --at t [--span s]  a moment of a part, step by step: what both do, the arm and the head, each
+ *     part's giving way and motion, told as a jump, jitter (from giving way or in the pose) or smooth (`INSPECT`)
  */
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
 import { writeFileSync } from 'node:fs';
 import '../client/lib/hero/engine';
-import { type RouteWalker, routeLegs, walkRoutes } from '../client/lib/hero/routes';
-import { CRUMB, DT, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
+import { type RouteWalker, routeLegs, routeStarts, walkRoutes } from '../client/lib/hero/routes';
+import { DT, OPENING, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
 import { Hull, WHO_HULL } from '../client/lib/hero/hull';
+import { SQ_REHEARSAL, legAt, squirrelBones } from '../client/lib/hero/squirrel';
 import { type Give, drawnSolids } from '../client/lib/hero/body';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { ABONE, foxBones, robotBones } from '../client/lib/hero/rig';
 import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
-import { FLOOR, SURFACES, WALK, heightAt, slabAt } from '../client/lib/hero/world';
+import { BONE, CATWALK, CRATES, FLOOR, SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
+import { AT, PARTS, WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
+import { type Part, foxHeld, robotActParts, robotHeld, sceneParts, spellPart, worksParts } from './hero-rehearsal';
+import { solidDist3 } from '../client/lib/hero/body';
 
 // One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
 await heavyProcess('hero-collide-check');
@@ -111,6 +117,87 @@ const TOP = Number(arg('top') ?? 8);
 /** `--trace head|tail|armL|armR|lean@from-to`: that solver (the fox's head or tail, the robot's arms or lean), step by step, between two times (seconds). */
 const TRACE = arg('trace')?.match(/^(head|tail|armL|armR|lean)@([\d.]+)-([\d.]+)$/) ?? null;
 const traced = (sim: Sim, w: string): Give => (w === 'head' ? sim.fox.head : w === 'tail' ? sim.fox.tail : w === 'lean' ? sim.robot['lean'] : sim.robot.armGives[w === 'armL' ? 0 : 1]);
+/**
+ * `--part <n|name> --at t [--span s]`: the moment inspected, each step from t - s to t + s (s 0.1 by default). Each
+ * line is one step:
+ * - what both are doing, when it changes (their acts, how far into each, the fox's posture, the scene and its phase);
+ * - the arm nearer the fox's head (the one that leads), from its shoulder: the head how far off, flat and how much
+ *   lower, the elbow how much over the head and how far from it flat, and the hand how far from where the pose put it
+ *   (its solver's target);
+ * - each smoothness part (`SMOOTH`): how far it gave way from its pose (mm), its second difference as drawn and as
+ *   posed (mm a step), `<` where its motion turned back as drawn, `<p` as posed;
+ * - the deepest the two bodies' meshes are into each other, and which pieces.
+ * Then each part over the span, told as a jump (a pop with no back and forth), jitter from giving way (it turns back
+ * as drawn, its pose does not: the solver fights something), jitter in the pose itself (what it was asked to do turns
+ * back: an act, a look, a target that moves), or smooth. Prints no breaches; the part runs only to t + s.
+ */
+const INSPECT = arg('at') === undefined ? null : { at: Number(arg('at')), span: Number(arg('span') ?? 0.1) };
+if (INSPECT && PART === undefined) throw new Error('--at: name the part (--part n|name)');
+/** A part of the rehearsal by its index or its name (`scene pet`, `robot kettleGrab`). */
+function partOf(p: string): number {
+	if (/^\d+$/.test(p)) return Number(p);
+	const i = REHEARSAL.findIndex((r) => r.name === p);
+	if (i < 0) throw new Error(`--part: no part "${p}" (${REHEARSAL.map((r) => r.name).join(', ')})`);
+	return i;
+}
+const inspected: string[] = [];
+/** Per smoothness part over the span: turns back as drawn and as posed, the worst pop (mm a step past its pose's), the most it gave way (mm). */
+const inspectSum = new Map<string, { backD: number; backP: number; pop: number; give: number }>();
+const mm = (v: number) => (v * 1000).toFixed(1);
+const at3 = (m: M4): V3 => [m[12], m[13], m[14]];
+/** One step of the moment inspected (`INSPECT`), from the step's history of each smoothness part (`hist`, last three). */
+function inspectStep(sim: Sim, bones: M4[], hist: [V3, V3][][], last: { doing: string }) {
+	const r = sim.robot;
+	const f = sim.fox;
+	const key = `${r.act}|${f.posture}|${f.act}|${sim.scene.name}|${sim.scene.phase}`;
+	if (key !== last.doing) inspected.push(`  robot "${r.act}" from ${r.actT.toFixed(2)} of ${r.actDur.toFixed(2)} s; fox ${f.posture} "${f.act}" from ${f.actT.toFixed(2)} s; scene ${sim.scene.name ?? '-'}/${sim.scene.phase || '-'}`);
+	last.doing = key;
+	const head = at3(bones[ABONE.foxHead]);
+	const lr = r.leadR ? 1 : 0;
+	const sh = at3(bones[lr ? ABONE.robotArmR : ABONE.robotArmL]);
+	const el = at3(bones[lr ? ABONE.robotForeR : ABONE.robotForeL]);
+	const flat = (a: V3, b: V3) => Math.hypot(a[0] - b[0], a[2] - b[2]);
+	const [hd, hp] = both(r.armGives[lr], 2);
+	const arm = `arm ${lr ? 'R' : 'L'}: head ${mm(flat(sh, head))} flat, ${mm(sh[1] - head[1])} under the shoulder; elbow ${mm(el[1] - head[1])} over it, ${mm(flat(el, head))} off; hand ${mm(Math.hypot(hd[0] - hp[0], hd[1] - hp[1], hd[2] - hp[2]))} from its target`;
+	const parts = SMOOTH.map((w, n) => {
+		const h = hist[n];
+		if (h.length < 3) return `${w.name} -`;
+		const d2 = (k: 0 | 1) => Math.hypot(h[2][k][0] - 2 * h[1][k][0] + h[0][k][0], h[2][k][1] - 2 * h[1][k][1] + h[0][k][1], h[2][k][2] - 2 * h[1][k][2] + h[0][k][2]);
+		const back = (k: 0 | 1) => {
+			const v0 = [0, 1, 2].map((i) => h[1][k][i] - h[0][k][i]);
+			const v1 = [0, 1, 2].map((i) => h[2][k][i] - h[1][k][i]);
+			return Math.hypot(...v0) / DT > 0.1 && Math.hypot(...v1) / DT > 0.1 && v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2] < 0;
+		};
+		const give = Math.hypot(h[2][0][0] - h[2][1][0], h[2][0][1] - h[2][1][1], h[2][0][2] - h[2][1][2]);
+		const s = inspectSum.get(w.name) ?? { backD: 0, backP: 0, pop: 0, give: 0 };
+		s.backD += back(0) ? 1 : 0;
+		s.backP += back(1) ? 1 : 0;
+		s.pop = Math.max(s.pop, d2(0) - d2(1));
+		s.give = Math.max(s.give, give);
+		inspectSum.set(w.name, s);
+		return `${w.name} ${mm(give)} ${mm(d2(0))}/${mm(d2(1))}${back(0) ? ' <' : ''}${back(1) ? ' <p' : ''}`;
+	});
+	const md = hull.meshDepth(WHO_HULL.robot, WHO_HULL.fox);
+	const into = md.depth > 0 ? `; ${WHO[hull.pieces[md.a].who]} ${hull.pieces[md.a].part} into ${WHO[hull.pieces[md.b].who]} ${hull.pieces[md.b].part} ${mm(md.depth)}` : '';
+	inspected.push(`${sim.time.toFixed(3)} ${arm} | ${parts.join(' | ')}${into}`);
+}
+/** The moment inspected, printed, and each part's motion over it told. */
+function inspectPrint(label: string) {
+	if (!INSPECT) return;
+	console.log(`${label} from ${(INSPECT.at - INSPECT.span).toFixed(3)} to ${(INSPECT.at + INSPECT.span).toFixed(3)} s (mm; a part: gave way, second difference drawn/posed, < turned back, <p turned back as posed):`);
+	for (const l of inspected) console.log(l);
+	for (const [name, s] of inspectSum) {
+		const what =
+			s.backP >= 3
+				? `jitter in the pose itself: turned back ${s.backP} times as posed (${s.backD} as drawn); what it is asked to do goes back and forth`
+				: s.backD >= 3
+					? `jitter from giving way: turned back ${s.backD} times as drawn, ${s.backP} as posed; its solver fights something`
+					: s.pop > POP
+						? `a jump: ${mm(s.pop)} mm in a step past its pose's, no back and forth`
+						: 'smooth';
+		console.log(`  ${name}: ${what}; gave way up to ${mm(s.give)} mm`);
+	}
+}
 /** Nothing may be further than this into anything, in any step. */
 const LIMIT = 0.002;
 /** A step whose second difference of a part as drawn is over this more than its pose's own is a pop. */
@@ -122,16 +209,16 @@ const TURNS = 6;
  * (metres into or of a pop, turns a second). Any change to what the two do sends their minutes another way, and a
  * breach a little deeper by that is not a new one; a part into something new is, however shallow.
  */
-const SLACK = { into: 0.001, pop: 0.003, shake: 1 };
+const SLACK = { into: 0.001, pop: 0.003, shake: 1, float: 0.003 };
 const slack = (b: Breach) => Math.max(SLACK[b.kind], b.worst * 0.1);
 /**
  * A breach: a kind, who, which part, what it is into (`into`: a capsule of the other body, a solid, the ground), how
  * bad at worst (metres; a shake's turns a second) and where that was, and the acts it happened in (both bodies' for
  * the two in each other).
  */
-type Breach = { kind: 'into' | 'pop' | 'shake'; who: string; part: string; into: string; worst: number; at: string; acts: string[] };
+type Breach = { kind: 'into' | 'pop' | 'shake' | 'float'; who: string; part: string; into: string; worst: number; at: string; acts: string[] };
 const keyOf = (b: Breach) => `${b.kind} | ${b.who} ${b.part} | ${b.into}`;
-const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
+const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : b.kind === 'float' ? `${b.who} ${b.part} off ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
 /** The two as one, worst of both, every act of both. */
 const merge = (a: Breach | undefined, b: Breach): Breach => {
 	if (!a) return b;
@@ -145,22 +232,33 @@ const solids = drawnSolids(true);
 const solidsBare = drawnSolids(false);
 const hull = new Hull().setWorld(solids);
 const caps = hull.caps;
-/**
- * The ground as drawn: a slab's top within its drawn edge (`slabAt`'s own margin), the earth elsewhere (behave.ts
- * `groundAt` reaches a slab's top a few centimetres past its edge, for the feet; a tail lying past the edge is on the
- * earth).
- */
-const drawnGround = (x: number, z: number) => (slabAt(x, z) ? FLOOR : Math.max(heightAt(x, z), -0.02));
 const pieceIx = new Map(hull.pieces.map((p, i) => [p.bone, i]));
-const WHO = ['robot', 'fox', 'bird A', 'bird B'];
+const WHO = ['robot', 'fox', 'bird A', 'bird B', 'squirrel'];
 /** What each body is at: the robot's act (or idle, walking), the fox's posture and act. */
 /** In a part of the rehearsal that walks the routes: who walks them, and the leg it is on (from > to). */
 let walkingLeg: [number, () => string] | null = null;
 const actOf = (sim: Sim, who: number) => {
+	if (who === WHO_HULL.squirrel) {
+		const l = legAt(sim.squirrel.legs, sim.time);
+		return `squirrel ${l?.kind === 'still' ? l.act : (l?.kind ?? 'away')} on ${l?.where ?? 'gone'}`;
+	}
 	const w = who === WHO_HULL.robot ? sim.robot : sim.fox;
 	const act = w.act || (w.mover.still ? 'idle' : walkingLeg && walkingLeg[0] === who ? `walking ${walkingLeg[1]()}` : 'walking');
 	return who === WHO_HULL.robot ? `robot ${act}` : `fox ${sim.fox.posture} ${act}`;
 };
+/** The robot's forearms, its hands at their ends: they hold what it builds (projects.ts). */
+const FORE = new Set<number>([ABONE.robotForeL, ABONE.robotForeR]);
+/** What the robot builds, by part (the `works` breaches' parts). */
+const WORKS_PART = ['post', 'tray', 'tin'];
+/** The squirrel's hind feet (they stand on what it is on: `float`), and how far off it they may be. */
+const SQ_FEET = pieceIx.get(BONE.sqHind) as number;
+const SQ_FLOAT = 0.02;
+/**
+ * What else it stands on that the walkers' solids do not have as drawn: the crates' tops (world.ts `CRATES`, stood on
+ * the floor or on another), the catwalk's top rail.
+ */
+const CRATE_TOPS = CRATES.map((c) => ({ name: c.up > 0 ? 'crate (stacked)' : 'crate top', x: c.x, z: c.z, hx: c.w / 2, hz: c.d / 2, yaw: c.yaw, h: FLOOR + c.up + c.h }));
+const RAIL_TOP = { y: CATWALK.y + 1.0, z: CATWALK.z1, r: 0.028 };
 /** The soles: the robot's shoes and legs, the fox's lower legs and paws (they stand on the ground: hero-nav-check). */
 const SOLE = new Set<number>([ABONE.robotFootL, ABONE.robotFootR, ABONE.foxLFl, ABONE.foxRFl, ABONE.foxLHl, ABONE.foxRHl]);
 /**
@@ -235,8 +333,6 @@ const FOX_DOES = {
 	lie: [['yawn', 1.8], ['shiver', 0.9], ['sleepyLook', 1.6]],
 	curl: [],
 } as const;
-/** A part of the rehearsal: which, how long at most, and its start on a fresh `Sim(1)` (and when it is over). */
-type Part = { name: string; secs: number; start: (sim: Sim) => () => boolean };
 /** The routes' legs in parts of `LEGS_A_PART`. */
 const routeParts = (who: RouteWalker): Part[] => {
 	const all = routeLegs(who);
@@ -246,83 +342,24 @@ const routeParts = (who: RouteWalker): Part[] => {
 		return {
 			name: `${who} routes ${c + 1}/${n}: ${legs[0][0]} > ${legs.map((l) => l[1]).join(' > ')}`,
 			secs: 30 * legs.length + 30,
+			at: routeStarts(who, legs),
 			start: (sim) => {
 				const w = walkRoutes(sim, who, legs);
-				walkingLeg = [who === 'robot' ? WHO_HULL.robot : WHO_HULL.fox, () => (w.leg() < 0 ? `to ${legs[0][0]}` : `${legs[w.leg()][0]} > ${legs[w.leg()][1]}`)];
+				walkingLeg = [who === 'robot' ? WHO_HULL.robot : WHO_HULL.fox, () => `${legs[w.leg()][0]} > ${legs[w.leg()][1]}`];
 				return w.done;
 			},
 		};
 	});
 };
-/** The robot held at its keys reading, the fire story kept off (`Sim.rehearsing`): what the fox's parts are played beside. */
-const robotHeld = (sim: Sim) => sim.rehearse([{ act: 'read', dur: 1e6 }]);
-/** The fox sat where it starts, beside the robot, for as long as the robot's part lasts. */
-const foxHeld = (sim: Sim) => {
-	const fox = sim.fox;
-	fox.interrupt(
-		(function* () {
-			yield* fox.goTo(SPOTS.beside.x, SPOTS.beside.z, SPOTS.beside.face, 0.6);
-			yield* fox.settle('sit');
-			for (;;) yield;
-		})(),
-	);
-};
-/**
- * The robot's quiet spells (behave.ts `Robot.spellPart`), each for its longest, asked for directly with the story kept
- * off (`Sim.rehearsing`), once the fox is curled up in its nest and held there: far enough off that a bird comes to
- * the robot (the robin to its aerial, the grey tit to the crumb on its palm, `Sim.stepTrust`). Asked for in the
- * ordinary way (`still@1`) a spell waits for the fox to be far off or asleep, which its own wandering decides.
- */
-const spellPart = (kind: 'still' | 'palm'): Part => ({
-	name: `spell ${kind}`,
-	secs: 90,
-	start: (sim) => {
-		sim.rehearsing = true;
-		const { fox, robot } = sim;
-		const n = SPOTS.nest;
-		let there = false;
-		fox.interrupt(
-			(function* () {
-				yield* fox.goTo(n.x, n.z, n.face, 0.6);
-				yield* fox.settle('curl');
-				there = true;
-				for (;;) yield;
-			})(),
-		);
-		let on = false;
-		let off = Infinity;
-		robot.interrupt(
-			(function* () {
-				while (!there) yield;
-				sim.spellAsked = { kind, at: sim.time };
-				yield* robot.spellPart({ kind, dur: (kind === 'palm' ? CRUMB.hold : SPELL.hold)[1], step: kind === 'palm' });
-				for (;;) yield;
-			})(),
-		);
-		return () => {
-			if (sim.robotSpell) on = true;
-			else if (on && off === Infinity) off = sim.time + 2;
-			return sim.time > off;
-		};
-	},
-});
 const REHEARSAL: Part[] = [
 	// Each of the robot's acts, at its place or as it stands at its keys, the fox sat beside it.
-	...Object.entries(ROBOT_ACTS).map(([act, a]): Part => ({
-		name: `robot ${act}`,
-		secs: 40,
-		start: (sim) => {
-			foxHeld(sim);
-			const part: Rehearsed = { act, dur: a.dur, ...(a.spot ? { spot: SPOTS[a.spot] } : {}) };
-			sim.rehearse([part, { act, dur: a.dur }]);
-			return () => !sim.rehearsing;
-		},
-	})),
+	...robotActParts(),
 	// The fox at each of its places, in each posture, its acts in it played one after another.
 	...FOX_SPOTS.flatMap((spot) =>
 		(['stand', 'sit', 'lie', 'curl'] as const).map((posture): Part => ({
 			name: `fox ${posture} at ${spot}`,
 			secs: 40,
+			at: { ...OPENING, fox: SPOTS[spot], foxPosture: 'stand' },
 			start: (sim) => {
 				robotHeld(sim);
 				const fox = sim.fox;
@@ -348,26 +385,56 @@ const REHEARSAL: Part[] = [
 	// machine's roof, asked for from the first second; over a few seconds after it is.
 	spellPart('still'),
 	spellPart('palm'),
-	...(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof'] as const).map((name): Part => ({
-		name: `scene ${name}`,
-		secs: name === 'roof' ? 240 : 90,
+	...sceneParts(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof']),
+	// The squirrel's visits (squirrel.ts `SQ_REHEARSAL`): asked for from the first second, the two held at the robot's
+	// keys; to the wood's edge again. The feeder's raid with the feeder built and its tray full.
+	...SQ_REHEARSAL.map(({ name, kind, secs, feeder }): Part => ({
+		name,
+		secs,
+		at: OPENING,
 		start: (sim) => {
-			sim.asked = askedScenes(`${name}@1`);
+			robotHeld(sim);
+			foxHeld(sim);
+			if (feeder) {
+				PARTS.forEach((p, k) => {
+					if (p.project === 0) sim.works.at[k] = AT.fitted;
+				});
+				sim.works.fill = 1;
+			}
+			sim.squirrel.ask(1, kind);
+			return () => sim.time > 2 && sim.squirrel.gone;
+		},
+	})),
+	// The fox after the squirrel (behave.ts `Fox.chasePart`): asked for from the first second, the fox stood out on the
+	// pad where it will see it come, the robot stood at its keys (not a rehearsal, which the fox's own doings wait out);
+	// over ten seconds after the fox gives up.
+	{
+		name: 'squirrel chase',
+		secs: 120,
+		at: { ...OPENING, fox: { x: -1.9, z: 1.3, face: Math.PI }, foxPosture: 'stand' },
+		start: (sim) => {
+			sim.robot.interrupt(
+				(function* () {
+					for (;;) yield;
+				})(),
+			);
+			sim.asked = askedScenes('chase@1');
 			let on = false;
 			let off = Infinity;
 			return () => {
-				const now = !!sim.scene.name || sim.birdHold > sim.time || !!sim.robotSpell || sim.fox.mover.level !== 0 || !!sim.fox.mover.flight;
-				if (now) on = true;
-				else if (on && off === Infinity) off = sim.time + 3;
+				if (sim.fox.chaseOn) on = true;
+				else if (on && off === Infinity) off = sim.time + 10;
 				return sim.time > off;
 			};
 		},
-	})),
+	},
+	// What the robot builds (projects.ts), from its start to its end.
+	...worksParts(),
 ];
 /** The rehearsal's part `n` (in the order of `REHEARSAL`): from a fresh start, in fair weather, nobody touching anything. */
 function rehearsed(n: number): { sim: Sim; drive: Drive } {
 	const p = REHEARSAL[n];
-	const sim = new Sim(1);
+	const sim = new Sim(1, SOLIDS, p.at);
 	if (PLANT === 'tail') sim.fault('tail');
 	const done = p.start(sim);
 	return { sim, drive: { steps: Math.round(p.secs / DT), input: () => {}, done, label: p.name } };
@@ -392,6 +459,7 @@ function run(sim: Sim, drive: Drive) {
 	const hist = SMOOTH.map(() => [] as [V3, V3][]);
 	const turns = SMOOTH.map(() => [] as number[]);
 	const contacts: ReturnType<Hull['pairs']> = [];
+	const inspecting = { doing: '' };
 	let kettleOn = true;
 	hull.setWorld(solids);
 	let k = 0;
@@ -403,10 +471,15 @@ function run(sim: Sim, drive: Drive) {
 
 		robotBones(sim.robot.pose, bones);
 		foxBones(sim.fox.pose, bones);
+		// The squirrel, while it is in the clearing (squirrel.ts): posed and held like the two.
+		const sqLeg = legAt(sim.squirrel.legs, sim.time);
+		const sqHere = !!sqLeg && sqLeg.where !== 'gone';
+		squirrelBones(bones, sim.squirrel.legs, sim.time);
+		hull.on[WHO_HULL.squirrel] = sqHere;
 		if (DUMP) for (const w of DUMP[2].split(',').map(Number)) if (Math.abs(t - w) < DT / 2) dumped.push({ t, bones: bones.map((m) => (m ? [...m] : [])), kettle: sim.robot.kettle ? [...sim.robot.kettle] : null });
 		const c0 = performance.now();
 		if (!sim.robot.kettle !== kettleOn) hull.setWorld((kettleOn = !sim.robot.kettle) ? solids : solidsBare);
-		hull.pose(bones, [WHO_HULL.robot, WHO_HULL.fox]);
+		hull.pose(bones, sqHere ? [WHO_HULL.robot, WHO_HULL.fox, WHO_HULL.squirrel] : [WHO_HULL.robot, WHO_HULL.fox]);
 		contacts.length = 0;
 		hull.pairs(0.02, contacts);
 		const dc = performance.now() - c0;
@@ -419,6 +492,33 @@ function run(sim: Sim, drive: Drive) {
 			const md = hull.meshDepth(WHO_HULL.robot, WHO_HULL.fox);
 			if (md.depth > 0) found.push({ a: md.a, into: `${WHO[hull.pieces[md.b].who]} ${hull.pieces[md.b].part}`, acts: both2, depth: md.depth, p: md.p });
 		}
+		// The squirrel into neither of the two (the fox never catches it), and its hind feet on what it stands on.
+		if (sqHere && sqLeg) {
+			for (const other of [WHO_HULL.robot, WHO_HULL.fox]) {
+				const md = hull.meshDepth(WHO_HULL.squirrel, other);
+				if (md.depth > 0) found.push({ a: md.a, into: `${WHO[hull.pieces[md.b].who]} ${hull.pieces[md.b].part}`, acts: `${actOf(sim, WHO_HULL.squirrel)}; ${actOf(sim, other)}`, depth: md.depth, p: md.p });
+			}
+			// (Sat, foraging, eating, at rest upright: not in a leap, a run's bound or on the ladder.)
+			if (sqLeg.kind === 'still' && sqLeg.u[1] > 0.9) {
+				// (Its soles: the places of the piece within a centimetre of its lowest; the gap is the least of any to what is under it.)
+				const m = bones[BONE.sqHind];
+				const at = hull.pieces[SQ_FEET].at;
+				const pts: V3[] = [];
+				for (let i = 0; i < at.length; i += 3) pts.push([m[0] * at[i] + m[4] * at[i + 1] + m[8] * at[i + 2] + m[12], m[1] * at[i] + m[5] * at[i + 1] + m[9] * at[i + 2] + m[13], m[2] * at[i] + m[6] * at[i + 1] + m[10] * at[i + 2] + m[14]]);
+				const lowest = Math.min(...pts.map((q) => q[1]));
+				let gap = Infinity;
+				let on = '';
+				let low: V3 = pts[0];
+				for (const q of pts) {
+					if (q[1] > lowest + 0.01) continue;
+					const tries: [number, string][] = [[q[1] - drawnGroundAt(q[0], q[2]), 'the ground'], ...[...(kettleOn ? solids : solidsBare), ...CRATE_TOPS].map((k): [number, string] => [solidDist3(k, q), k.name])];
+					// (On the rail its feet grip it either side of its top: within a foot's width of it across.)
+					if (q[0] > CATWALK.x0 && q[0] < CATWALK.x1 && Math.abs(q[2] - RAIL_TOP.z) < 0.07) tries.push([q[1] - (RAIL_TOP.y + RAIL_TOP.r), 'the catwalk rail']);
+					for (const [d, n] of tries) if (d < gap) [gap, on, low] = [d, n, q];
+				}
+				if (gap > SQ_FLOAT) breach({ kind: 'float', who: 'squirrel', part: 'hind feet', into: sqLeg.where, worst: gap }, actOf(sim, WHO_HULL.squirrel), `(${low.map((v) => v.toFixed(2)).join(', ')}) over ${on}, ${seed}, ${sim.time.toFixed(2)} s`);
+			}
+		}
 		const touching: ReturnType<Hull['pairs']> = [];
 		hull.world(0, touching);
 		for (const c of touching) {
@@ -430,17 +530,38 @@ function run(sim: Sim, drive: Drive) {
 				if (m.depth > 0) found.push({ a: pi, into: c.solid.name, acts: actOf(sim, hull.pieces[pi].who), depth: m.depth, p: m.p });
 			}
 		}
-		const g = hull.meshGround(drawnGround, (pi) => !SOLE.has(hull.pieces[pi].bone));
+		const g = hull.meshGround(drawnGroundAt, (pi) => !SOLE.has(hull.pieces[pi].bone));
 		// (Up on the machine, its floor is that place's top: world.ts `SURFACES`.)
 		const lv = g.depth > 0 ? hull.levelAt(g.p[0], g.p[1], g.p[2]) : 0;
 		if (g.depth > 0) found.push({ a: g.a, into: lv ? `the ${SURFACES[lv].name}'s top` : 'the ground', acts: actOf(sim, hull.pieces[g.a].who), depth: g.depth, p: g.p });
+		// What the robot builds, carried, laid out or fitted (projects.ts `worksBalls`): into no body (but the
+		// robot's forearms, which end in its hands, on a part it holds or in an act of the works, whose script puts
+		// them on what it handles), nor into the world's solids but its own (`works-feeder`), nor into the ground.
+		const handling = sim.robot.act in WORKS_ACTS;
+		for (const b of worksBalls(sim)) {
+			const [x, y, z] = b.p;
+			for (let pi = 0; pi < hull.pieces.length; pi++) {
+				const pc = hull.pieces[pi];
+				if (pc.who !== WHO_HULL.robot && pc.who !== WHO_HULL.fox && pc.who !== WHO_HULL.squirrel) continue;
+				if (pc.who === WHO_HULL.robot && FORE.has(pc.bone) && (b.held || handling)) continue;
+				const d = hull.depthIn(pi, x, y, z) + b.r;
+				if (d > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: `${WHO[pc.who]} ${pc.part}`, acts: actOf(sim, WHO_HULL.robot), depth: d, p: b.p });
+			}
+			for (const k of kettleOn ? solids : solidsBare)
+				if (k.name !== 'works-feeder') {
+					const d = b.r - solidDist3(k, b.p);
+					if (d > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: k.name, acts: actOf(sim, WHO_HULL.robot), depth: d, p: b.p });
+				}
+			const dg = drawnGroundAt(x, z) - (y - b.r);
+			if (dg > 0) found.push({ a: -1 - WORKS_PART.indexOf(b.part), into: 'the ground', acts: actOf(sim, WHO_HULL.robot), depth: dg, p: b.p });
+		}
 		const doing = () => `robot "${sim.robot.act}" ${sim.robot.mover.still ? 'still' : 'walking'} at (${sim.robot.mover.x.toFixed(2)}, ${sim.robot.mover.z.toFixed(2)}); fox ${sim.fox.posture} "${sim.fox.act}" ${sim.fox.mover.still ? 'still' : 'walking'} at (${sim.fox.mover.x.toFixed(2)}, ${sim.fox.mover.z.toFixed(2)}); story ${sim.story.phase}`;
 		for (const c of contacts) if (c.depth > -0.02) near++;
 		const when = () => `${seed}, ${sim.time.toFixed(2)} s${WHY ? ` [${doing()}]` : ''}`;
 		for (const c of found)
 			if (c.depth > LIMIT) {
-				const pc = hull.pieces[c.a];
-				breach({ kind: 'into', who: WHO[pc.who], part: pc.part, into: c.into, worst: c.depth }, c.acts, `(${c.p.map((v) => v.toFixed(2)).join(', ')}), ${when()}`);
+				const pc = c.a >= 0 ? hull.pieces[c.a] : { who: -1, part: WORKS_PART[-1 - c.a] };
+				breach({ kind: 'into', who: pc.who < 0 ? 'works' : WHO[pc.who], part: pc.part, into: c.into, worst: c.depth }, c.acts, `(${c.p.map((v) => v.toFixed(2)).join(', ')}), ${when()}`);
 			}
 		// Smoothness: what the resolution does to each part's motion.
 		SMOOTH.forEach((w, n) => {
@@ -460,7 +581,12 @@ function run(sim: Sim, drive: Drive) {
 			while (turns[n].length && turns[n][0] < sim.time - 1) turns[n].shift();
 			if (turns[n].length > TURNS) breach({ kind: 'shake', who: WHO[w.who], part: w.name, into: '', worst: turns[n].length }, actOf(sim, w.who), `the second to ${when()}`);
 		});
+		if (INSPECT && t >= INSPECT.at - INSPECT.span - DT / 2) {
+			if (t > INSPECT.at + INSPECT.span + DT / 2) break;
+			inspectStep(sim, bones, hist, inspecting);
+		}
 	}
+	inspectPrint(seed);
 	if (DUMP) writeFileSync(DUMP[1], JSON.stringify(dumped));
 	return { worst, cost: cost / k, costMax, near: near / k, steps: k };
 }
@@ -474,8 +600,9 @@ function ran(sim: Sim, drive: Drive): Ran {
 }
 if (PART !== undefined) {
 	// (One of the processes that run the rehearsal: its part's breaches, as JSON, on the last line.)
-	const { sim, drive } = rehearsed(Number(PART));
-	console.log(JSON.stringify(ran(sim, drive)));
+	const { sim, drive } = rehearsed(partOf(PART));
+	const r = ran(sim, drive);
+	if (!INSPECT) console.log(JSON.stringify(r));
 	process.exit(0);
 }
 const line = (r: Ran, tag: string) => `${tag} ${r.label}: ${(r.steps * DT).toFixed(1)} simulated s (${r.steps} steps); ${r.breaches.length} breach(es); hull ${(r.cost * 1000).toFixed(0)} us a step on average, ${(r.costMax * 1000).toFixed(0)} us at most; ${r.near.toFixed(1)} capsule pairs within 2 cm a step`;

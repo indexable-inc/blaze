@@ -661,7 +661,7 @@ impl fmt::Display for RunModeError {
             RunModeError::TlsRoot { offset } => {
                 write!(
                     f,
-                    "the run's thread-local root slot is unavailable or invalid (offset/memsz {offset:#x}; Linux AArch64 requires a 2-slot PT_TLS segment with memsz >= 16)"
+                    "the run's thread-local root slot is unavailable or invalid (offset/memsz {offset:#x}; Linux requires a 2-slot PT_TLS segment with memsz >= 16 and a root offset that preserves bit 63)"
                 )
             }
             RunModeError::Sent { record, why } => {
@@ -839,6 +839,7 @@ struct TierUpTracker<'a> {
     max_inflight: usize,
     inflight: usize,
     counted: usize,
+    promoted_count: usize,
     states: Guarded<'a, cap::Vec<AtomicU8>>,
     pending: Guarded<'a, cap::VecDeque<SlotId>>,
 }
@@ -852,6 +853,7 @@ impl<'a> TierUpTracker<'a> {
             max_inflight: MAX_INFLIGHT_TIERUP,
             inflight: 0,
             counted: 0,
+            promoted_count: 0,
             states: guard(cap::Vec::new(), alloc),
             pending: guard(cap::VecDeque::new(), alloc),
         }
@@ -924,6 +926,9 @@ impl<'a> TierUpTracker<'a> {
         let prev = TierState::from_u8(cell.swap(TierState::Opt.as_u8(), Ordering::AcqRel));
         if prev == TierState::Queued {
             self.inflight = self.inflight.saturating_sub(1);
+        }
+        if prev != TierState::Opt {
+            self.promoted_count = self.promoted_count.saturating_add(1);
         }
         prev
     }
@@ -1189,6 +1194,12 @@ impl<'a> RunMode<'a> {
     /// Number of currently in-flight background opt tier-up requests.
     pub fn inflight_tierup(&self) -> usize {
         self.tier_up.inflight
+    }
+
+    /// Total distinct slots promoted from cold tier (`Fast` / witness trampoline) into optimized
+    /// hot-region code via [`RunMode::promote`] (both runtime `TierUp` and proactive `BPG1` PGO).
+    pub fn promoted_count(&self) -> usize {
+        self.tier_up.promoted_count
     }
 
     /// Enables tiered JIT-on-call with the given call threshold and inflight cap.
@@ -2938,7 +2949,7 @@ impl Layout {
 
 /// The process's run memory: one `sys::Code` mapping laid out as [`Layout`] says, its C names
 /// bound by strategy `B` (run_mode/bind.rs).
-struct NativeMemory<'a, B: Bind> {
+pub struct NativeMemory<'a, B: Bind> {
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
     code: crate::sys::Code,
@@ -3002,7 +3013,7 @@ fn map_data() -> Result<u64, RunModeError> {
 impl<'a, B: Bind> NativeMemory<'a, B> {
     /// `queue` is the allocator of the control thread's queue (`table::Shared`), which crosses
     /// threads and lives for the process; `alloc` holds this thread's own tables.
-    fn new(
+    pub fn new(
         bind: B,
         alloc: Alloc<'a>,
         queue: blaze_own::SharedAlloc<'static>,
@@ -4546,9 +4557,11 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
 
 pub use bind::{Bind, BindError, Dlsym, LauncherOwn, ObservedBind, Table, TableError};
 pub use received::SentRefused;
-pub use thread_locals::ThreadKey;
+pub use thread_locals::{ThreadKey, x86_64_hosted_root_offset_from_pt_tls};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use thread_locals::linux_aarch64_hosted_tls_root;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use thread_locals::linux_x86_64_hosted_tls_root;
 
 #[cfg(test)]
 mod bind_tests;

@@ -4375,7 +4375,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         &self,
         sym: [u8; 32],
         base_key: [u8; 32],
-        producer: [u8; 32],
+        producer: blaze_ladder::run::make_one::export_lto::LtoProducerId,
         machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
         lent: &'m blaze_cas::plain::Lent<StoreD, crate::store::plain_place::StoreAlloc>,
     ) -> Option<(&'m [u8], blaze_cas::Key)> {
@@ -4420,7 +4420,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         &mut self,
         sym: [u8; 32],
         base_key: [u8; 32],
-        producer: [u8; 32],
+        producer: blaze_ladder::run::make_one::export_lto::LtoProducerId,
         machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
         shared: blaze_own::SharedAlloc<'static>,
     ) -> Option<BlzlirJob> {
@@ -4509,7 +4509,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         &mut self,
         sym: [u8; 32],
         base_key: [u8; 32],
-        producer: [u8; 32],
+        producer: blaze_ladder::run::make_one::export_lto::LtoProducerId,
         machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
         lent: &'m blaze_cas::plain::Lent<StoreD, crate::store::plain_place::StoreAlloc>,
         out_local: &blaze_mem::ArenaLocal<'t>,

@@ -198,7 +198,7 @@ fn every_covered_input_moved_alone_is_a_miss() {
         ("overflow checks", with_builder(Builder { settings: Settings { overflow_checks: OverflowChecks::Off, ..base.settings }, ..base })),
         ("debug assertions", with_builder(Builder { settings: Settings { debug_assertions: true, ..base.settings }, ..base })),
         ("the panic strategy", with_builder(Builder { settings: Settings { panic: PanicStrategy::Abort, ..base.settings }, ..base })),
-        ("the tier", with_builder(Builder { tier: TierName::Optimized, ..base })),
+        ("the tier", with_builder(Builder { tier: TierName::Optimizer, ..base })),
         ("the toolchain", with_builder(Builder { toolchain: ToolchainId([8; 32]), ..base })),
         ("the target's LSE", with_builder(Builder { isa: Isa { lse: false, ..base.isa }, ..base })),
         ("the target's OS", with_builder(Builder { isa: Isa { os: Os::Linux, ..base.isa }, ..base })),
@@ -262,7 +262,7 @@ fn every_covered_input_moved_alone_is_a_miss() {
 fn a_key_without_an_input_is_caught_by_the_two_values_refusal() {
     let base = builder();
     let release = Builder { settings: Settings { overflow_checks: OverflowChecks::Off, ..base.settings }, ..base };
-    let optimized = Builder { tier: TierName::Optimized, ..base };
+    let optimized = Builder { tier: TierName::Optimizer, ..base };
     let caught = |plant: KeyPlant, other: Builder, seed: u64| -> bool {
         let lent = process(Sim::new(seed, Faults::default()), 1);
         let mut store = HomeCodeStore::new(&lent);

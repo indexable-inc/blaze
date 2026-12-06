@@ -1400,3 +1400,86 @@ fn trait_self_outlives_edit_keeps_erased_digest_and_moves_regions_digest() {
     assert_eq!(sm_a, sm_b, "`trait Sub<'a, 'b>: Sup<'a>` -> `Sup<'b>` must keep frozen meaning identical");
     assert_ne!(sr_a, sr_b, "`trait Sub<'a, 'b>: Sup<'a>` -> `Sup<'b>` must move regions digest");
 }
+
+/// Importing `Want::Head(trait_lib)` or `Want::MemberFn(impl_lib, f)` via `file_frozen` or
+/// `transfer_cell_in_process` must file `Origin::Member` into the destination `Keys` so
+/// downstream `assoc_parent_once` / `resolve_instance` never misclassify a bodiless trait method
+/// as a standalone fn.
+#[test]
+fn trait_head_and_member_fn_import_and_transfer_file_member_origins() {
+    const APP: &str = "pub trait Show {
+    fn fmt(&self) -> u32;
+}
+pub struct Num(pub u32);
+impl Show for Num {
+    fn fmt(&self) -> u32 { self.0 }
+}
+";
+    let (names, sized, frame) = world_of(APP);
+    let mut trait_lib = None;
+    let mut impl_lib = None;
+    NamesSource::each_item(names, APP_AT, &mut |key, kind| {
+        if kind == ItemKind::Trait && NamesSource::name_of(names, key) == Some("Show") {
+            trait_lib = Some(key);
+        } else if kind == ItemKind::Impl {
+            impl_lib = Some(key);
+        }
+    });
+    let trait_lib = trait_lib.expect("`Show` trait in fixture");
+    let impl_lib = impl_lib.expect("`impl Show for Num` in fixture");
+    let trait_ck = checker_of(trait_lib);
+    let impl_ck = checker_of(impl_lib);
+    let trait_fmt = member_key_of(trait_ck, MemberKind::Fn, "fmt");
+    let impl_fmt = member_key_of(impl_ck, MemberKind::Fn, "fmt");
+
+    let mut maker = Store::new(sized, frame, a());
+    let mut maker_keys = Keys::new_in(a());
+    maker.ensure(names, &mut maker_keys, Want::Head(trait_lib)).unwrap_or_else(|e| panic!("ensure Head(Show): {e}"));
+    maker.ensure(names, &mut maker_keys, Want::MemberFn(impl_lib, impl_fmt)).unwrap_or_else(|e| panic!("ensure MemberFn(fmt): {e}"));
+
+    // 1. Frozen record import (`file_frozen`) for `Want::Head(Show)` and `Want::MemberFn(impl, fmt)`.
+    let trait_bytes = export(names, &maker_keys, &mut maker, Want::Head(trait_lib), Plant::None, a()).unwrap_or_else(|e| panic!("export Head(Show): {e}"));
+    let trait_frozen = FrozenHead::read(&trait_bytes).unwrap_or_else(|e| panic!("read Head(Show): {e}"));
+    let seeded_trait = Store::new(sized, frame, a());
+    let seeded_trait_keys = Keys::new_in(a());
+    super::head::file_frozen(names, Want::Head(trait_lib), trait_frozen, &seeded_trait, &seeded_trait_keys, a())
+        .unwrap_or_else(|e| panic!("file_frozen Head(Show): {e}"));
+    assert!(
+        matches!(seeded_trait_keys.origin(trait_fmt), Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) if *container == trait_ck && name.as_ref() == "fmt"),
+        "file_frozen(Want::Head(trait)) must file trait method Origin::Member",
+    );
+
+    let mf_bytes = export(names, &maker_keys, &mut maker, Want::MemberFn(impl_lib, impl_fmt), Plant::None, a()).unwrap_or_else(|e| panic!("export MemberFn(fmt): {e}"));
+    let mf_frozen = FrozenHead::read(&mf_bytes).unwrap_or_else(|e| panic!("read MemberFn(fmt): {e}"));
+    let seeded_mf = Store::new(sized, frame, a());
+    let seeded_mf_keys = Keys::new_in(a());
+    super::head::file_frozen(names, Want::MemberFn(impl_lib, impl_fmt), mf_frozen, &seeded_mf, &seeded_mf_keys, a())
+        .unwrap_or_else(|e| panic!("file_frozen MemberFn(fmt): {e}"));
+    assert!(
+        matches!(seeded_mf_keys.origin(impl_fmt), Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) if *container == impl_ck && name.as_ref() == "fmt"),
+        "file_frozen(Want::MemberFn) must file impl method Origin::Member",
+    );
+
+    // 2. In-process worker transfer (`transfer_cell_in_process`) for both cells.
+    let mut enc = head_record::EncodeScratch::new_in(a());
+    let mut buf = blaze_surface::RecordBytes::new_in(a());
+    let cache = super::head::FrozenImportCache::new(a());
+
+    let xfer_trait = Store::new(sized, frame, a());
+    let xfer_trait_keys = Keys::new_in(a());
+    super::head::transfer_cell_in_process(names, Want::Head(trait_lib), &maker, &maker_keys, &xfer_trait, &xfer_trait_keys, &mut enc, &mut buf, &cache, a())
+        .unwrap_or_else(|e| panic!("transfer Head(Show): {e}"));
+    assert!(
+        matches!(xfer_trait_keys.origin(trait_fmt), Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) if *container == trait_ck && name.as_ref() == "fmt"),
+        "transfer_cell_in_process(Want::Head(trait)) must file trait method Origin::Member",
+    );
+
+    let xfer_mf = Store::new(sized, frame, a());
+    let xfer_mf_keys = Keys::new_in(a());
+    super::head::transfer_cell_in_process(names, Want::MemberFn(impl_lib, impl_fmt), &maker, &maker_keys, &xfer_mf, &xfer_mf_keys, &mut enc, &mut buf, &cache, a())
+        .unwrap_or_else(|e| panic!("transfer MemberFn(fmt): {e}"));
+    assert!(
+        matches!(xfer_mf_keys.origin(impl_fmt), Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) if *container == impl_ck && name.as_ref() == "fmt"),
+        "transfer_cell_in_process(Want::MemberFn) must file impl method Origin::Member",
+    );
+}

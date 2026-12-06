@@ -292,9 +292,14 @@ mod tests {
         assert_eq!(scalarized.view().attrs.get(first_load).copied(), Some(0));
 
         let after_sroa = super::super::scalar_replace(scalarized.view(), alloc).expect("sroa succeeds");
-        let after_ae = super::super::egraph::aegraph_optimize(after_sroa.view(), alloc)
-            .expect("aegraph succeeds")
-            .func;
+        let erased = blaze_own::Erased::new(alloc);
+        let after_ae = super::super::aegraph::aegraph_optimize(
+            after_sroa.view(),
+            super::super::aegraph::AegraphOpts::new(true),
+            erased.handle(),
+        )
+        .expect("aegraph succeeds")
+        .func;
         verify(after_ae.view()).expect("optimized swap verifies");
         assert!(after_ae.slots.is_empty(), "swap temp stack slot must be eliminated by SROA");
         for inst in 0..after_ae.view().len() {

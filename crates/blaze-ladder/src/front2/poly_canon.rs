@@ -71,6 +71,11 @@ use crate::symbols::{NAME_MOST_BYTES, NAME_MOST_NODES};
 /// so canonical symbols never collide with uncanonicalized symbols; Rule 21).
 const CANON_FN_DOMAIN: &str = "blaze-ladder poly-canon fn instance symbol 1";
 
+/// BLAKE3 domain for Phase 2 reference/Box witness-table generic body symbols (strictly distinct
+/// from both `symbols::FN_DOMAIN` and `CANON_FN_DOMAIN` so witness-erased keys NEVER collide with
+/// monomorphic or witness-free canonicalized symbols; Rule 21).
+pub const WITNESS_FN_DOMAIN: &str = "blaze-ladder poly-witness fn instance symbol 1";
+
 /// Dedicated synthetic `ItemKey` for [`CanonTy::OpaqueThin`] when represented as a `PNode::Foreign`
 /// in a ground [`PortableTys`] table.
 ///
@@ -164,7 +169,7 @@ impl core::error::Error for PolyError {}
 // ParamUse bitflags & CanonLevel lattice
 // ---------------------------------------------------------------------------
 
-/// Four-tier canonicalization lattice derived from [`ParamUse`].
+/// Six-tier canonicalization lattice derived from [`ParamUse`].
 ///
 /// Ordered from most canonicalizable (`Unused`) to least (`Concrete`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -179,9 +184,19 @@ pub enum CanonLevel {
     /// Parameter is used only for layout/move/copy/index/size/align/niche with no trait dispatch
     /// or reflection. Canonicalizes sized `!needs_drop` types to [`CanonTy::Layout`].
     LayoutOnly = 2,
-    /// Parameter must remain concrete (trait dispatch, reflection, const generic, non-Rust ABI,
-    /// unsized metadata, unanalyzed callee, inline asm, or anything uncertain).
-    Concrete = 3,
+    /// Parameter only appears behind fixed 8-byte pointers (`&T`, `&mut T`, `*const T`, `*mut T`,
+    /// `&Box<T>`, `&mut Box<T>`) and dispatches direct object-safe trait methods through a hidden
+    /// `*const PolyWitness` table (Phase 2 ref-witness generics; zero `DynAlloca` needed).
+    WitnessRef = 3,
+    /// Parameter appears bare by value (`x: T`, `let tmp: T`, `-> T`, swap/move/drop) and
+    /// dispatches direct object-safe trait methods through a hidden `*const PolyWitness` table
+    /// using `Op::DynAlloca(witness.size, witness.align)`, `Op::Memcpy`, and nullable
+    /// `witness.drop_in_place` (Phase 3 by-value witness generics).
+    WitnessByVal = 4,
+    /// Parameter must remain concrete (reflection, const generic, non-Rust ABI, compound-embedded
+    /// `T` with trait dispatch, `size_of`/`align_of` with trait dispatch, unsized metadata,
+    /// unanalyzed callee, inline asm, uninhabited `!`, or anything uncertain).
+    Concrete = 5,
 }
 
 /// Bitflags recording every observed way a generic parameter `T_i` is used by a function
@@ -228,6 +243,14 @@ impl ParamUse {
     /// Parameter participated in unsized coercion (`&T as &dyn Tr` vtable creation) or pointer
     /// metadata extraction (`CanonLevel::Concrete`).
     pub const UNSIZED_META: ParamUse = ParamUse(1 << 11);
+    /// Parameter dispatched at least one direct object-safe trait method behind a fixed 8-byte
+    /// pointer (`CanonLevel::WitnessRef` when no `CONCRETE_MASK` or `LAYOUT_MASK` bits are set, or
+    /// `CanonLevel::WitnessByVal` when bare by-value with no `COMPOUND_EMBED` / `SIZE_ALIGN`).
+    pub const WITNESS_REF: ParamUse = ParamUse(1 << 12);
+    /// Parameter appeared embedded inside a compound type (`Option<T>`, `(T, U)`, `[T; N]`,
+    /// `&[T]`, non-pointer ADT): allowed for Phase 1 `LayoutOnly`, forbidden for Phase 3
+    /// `WitnessByVal` (where static field offsets/niches are unavailable).
+    pub const COMPOUND_EMBED: ParamUse = ParamUse(1 << 13);
 
     /// Bitmask of all flags that require [`CanonLevel::LayoutOnly`].
     pub const LAYOUT_MASK: ParamUse = ParamUse(Self::SIZE_ALIGN.0 | Self::BY_VALUE.0 | Self::DROP_GLUE.0);
@@ -282,11 +305,19 @@ impl ParamUse {
         changed
     }
 
-    /// Classifies these bitflags into the 4-level [`CanonLevel`] lattice.
+    /// Classifies these bitflags into the 6-level [`CanonLevel`] lattice.
     #[inline]
     pub const fn level(self) -> CanonLevel {
         if self.intersects(Self::CONCRETE_MASK) {
             CanonLevel::Concrete
+        } else if self.contains(Self::WITNESS_REF) {
+            if self.contains(Self::COMPOUND_EMBED) || self.contains(Self::SIZE_ALIGN) {
+                CanonLevel::Concrete
+            } else if self.intersects(Self::LAYOUT_MASK) {
+                CanonLevel::WitnessByVal
+            } else {
+                CanonLevel::WitnessRef
+            }
         } else if self.intersects(Self::LAYOUT_MASK) {
             CanonLevel::LayoutOnly
         } else if self.contains(Self::OPAQUE_PTR) {
@@ -294,6 +325,18 @@ impl ParamUse {
         } else {
             CanonLevel::Unused
         }
+    }
+
+    /// Returns `true` iff the parameter is eligible for Phase 2 reference/Box witness passing.
+    #[inline]
+    pub const fn is_witness_ref(self) -> bool {
+        matches!(self.level(), CanonLevel::WitnessRef)
+    }
+
+    /// Returns `true` iff the parameter is eligible for Phase 3 by-value witness passing.
+    #[inline]
+    pub const fn is_witness_byval(self) -> bool {
+        matches!(self.level(), CanonLevel::WitnessByVal)
     }
 
     /// Returns `true` iff the parameter is effectively unused (never referenced, or only inside
@@ -343,7 +386,7 @@ impl fmt::Debug for ParamUse {
             return f.write_str("ParamUse(NONE)");
         }
         f.write_str("ParamUse(")?;
-        let flags: [(ParamUse, &str); 12] = [
+        let flags: [(ParamUse, &str); 14] = [
             (Self::PHANTOM, "PHANTOM"),
             (Self::OPAQUE_PTR, "OPAQUE_PTR"),
             (Self::SIZE_ALIGN, "SIZE_ALIGN"),
@@ -356,6 +399,8 @@ impl fmt::Debug for ParamUse {
             (Self::UNANALYZED_CALLEE, "UNANALYZED_CALLEE"),
             (Self::NON_RUST_ABI, "NON_RUST_ABI"),
             (Self::UNSIZED_META, "UNSIZED_META"),
+            (Self::WITNESS_REF, "WITNESS_REF"),
+            (Self::COMPOUND_EMBED, "COMPOUND_EMBED"),
         ];
         let mut first = true;
         for (bit, name) in flags {
@@ -805,6 +850,13 @@ pub fn canonicalize_args<'a>(
                         CanonTy::Concrete(arg.ty)
                     }
                 }
+                CanonLevel::WitnessRef | CanonLevel::WitnessByVal => {
+                    if arg.kind == ParamKind::Type && arg.thin_pointee {
+                        CanonTy::OpaqueThin
+                    } else {
+                        CanonTy::Concrete(arg.ty)
+                    }
+                }
                 CanonLevel::Concrete => CanonTy::Concrete(arg.ty),
             };
             if ct.is_canonicalized() {
@@ -842,6 +894,13 @@ pub fn canonicalize_canon<'a>(
                 (CanonLevel::LayoutOnly, CanonTy::Unused) => CanonTy::Layout(LayoutShape::UNIT),
                 (CanonLevel::LayoutOnly, CanonTy::OpaqueThin) => CanonTy::OpaqueThin,
                 (CanonLevel::LayoutOnly, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
+                (
+                    CanonLevel::WitnessRef | CanonLevel::WitnessByVal,
+                    CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_),
+                ) => CanonTy::OpaqueThin,
+                (CanonLevel::WitnessRef | CanonLevel::WitnessByVal, CanonTy::Concrete(ty)) => {
+                    CanonTy::Concrete(ty)
+                }
                 (CanonLevel::Concrete, other) => other,
             };
             if next.is_canonicalized() {
@@ -951,6 +1010,26 @@ pub trait AnalysisFacts {
     /// parameter), proving operators like `self.len == 0` cannot invoke any user `PartialEq` impl.
     fn adt_field_is_primitive(&self, adt: ItemKey, field_name: &str) -> bool {
         let _ = (adt, field_name);
+        false
+    }
+
+    /// Returns the owning trait `ItemKey` when `item` is a trait method declaration (`FnKind::Trait`).
+    fn trait_of_method(&self, item: ItemKey) -> Option<ItemKey> {
+        let _ = item;
+        None
+    }
+
+    /// Returns trait-object facts (`ObjectTrait`) for `trait_` so witness-plan analysis can verify
+    /// `MethodDispatch::Direct` slots and supertrait coverage.
+    fn object_trait(&self, trait_: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
+        let _ = trait_;
+        None
+    }
+
+    /// Returns `true` iff trait method `item` uses plain `Abi::Rust`, is not `#[track_caller]`,
+    /// is not C-variadic, and takes no trailing `using` capability parameters.
+    fn trait_method_direct_witness_ok(&self, item: ItemKey) -> bool {
+        let _ = item;
         false
     }
 }
@@ -2551,7 +2630,7 @@ pub fn propagate_call_graph<'a, 't>(
                                             &mut stack,
                                         )?;
                                     }
-                                    CanonLevel::Concrete => {
+                                    CanonLevel::WitnessRef | CanonLevel::WitnessByVal | CanonLevel::Concrete => {
                                         let concrete_bits =
                                             ParamUse::from_bits(callee_u.bits() & ParamUse::CONCRETE_MASK.bits());
                                         let flag = if concrete_bits.is_empty() {
@@ -2866,6 +2945,41 @@ pub fn canonical_fn_symbol(
 #[inline]
 pub fn canonical_symbol_of_bytes(bytes: &[u8]) -> Symbol {
     Symbol(ContentId::of(CANON_FN_DOMAIN, bytes).0)
+}
+
+/// Computes the deterministic Rule 21 cache/symbol key for a Phase 2 witness-erased generic body
+/// under [`WITNESS_FN_DOMAIN`] (zero collision with monomorphic or witness-free canonical symbols).
+pub fn witness_fn_symbol(
+    item: ItemKey,
+    erased_args: List,
+    bounds: &[blaze_build::vtable::PolyWitnessBound],
+    ground: PTys<'_>,
+    scratch: Alloc<'_>,
+) -> Result<Symbol, PolyError> {
+    let mut h = Hasher::new(WITNESS_FN_DOMAIN);
+    h.update(&item.0.to_le_bytes());
+    let arg_slice = ground
+        .list(erased_args)
+        .map_err(|_| PolyError::NotGround { what: "witness erased_args past ground table" })?;
+    let mut bytes: AVec<'_, u8> = Vec::new_in(scratch);
+    if !arg_slice.is_empty() {
+        encode_ground_forest(arg_slice, ground, scratch, &mut bytes)?;
+    }
+    h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
+    h.update(&(bounds.len() as u32).to_le_bytes());
+    for b in bounds {
+        h.update(&b.param_index.to_le_bytes());
+        h.update(&b.principal.0.to_le_bytes());
+        let b_args = ground
+            .list(b.args)
+            .map_err(|_| PolyError::NotGround { what: "witness bound args past ground table" })?;
+        bytes.clear();
+        if !b_args.is_empty() {
+            encode_ground_forest(b_args, ground, scratch, &mut bytes)?;
+        }
+        h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
+    }
+    Ok(Symbol(h.finish().0))
 }
 
 /// Computes a deterministic [`ContentId`] digest of a function's [`ParamUse`] summary.
@@ -7491,12 +7605,20 @@ pub fn analyze_checked_body<'a>(
                         cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
                     blaze_typeck::AdjustKind::Deref { overloaded: None } => {
-                        // Builtin `&T -> *const T` / `&mut T -> &T` coercions lower as `Deref(None)`
-                        // immediately followed by `Borrow` on the same expression: a pure pointer
-                        // reinterpretation that never loads `T` by value.
-                        let followed_by_borrow = row + 1 < checked.adjusts.len()
-                            && adj_exprs[row + 1] == e
-                            && matches!(adj_kinds[row + 1], blaze_typeck::AdjustKind::Borrow { .. });
+                        // Builtin `&T -> *const T`, `&mut T -> &T`, and `&Box<T> -> &T` coercions
+                        // lower as one or more `Deref(None)` adjustments immediately followed by
+                        // `Borrow` on the same expression: pure pointer dereference/reborrow that
+                        // never loads `T` by value.
+                        let mut scan = row + 1;
+                        while scan < checked.adjusts.len()
+                            && adj_exprs[scan] == e
+                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
+                        {
+                            scan += 1;
+                        }
+                        let followed_by_borrow = scan < checked.adjusts.len()
+                            && adj_exprs[scan] == e
+                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
                         if followed_by_borrow {
                             cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
                         } else {
@@ -7993,6 +8115,648 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Reference/Box Witness-Table Generic Analysis (`analyze_witness_plan`)
+// ---------------------------------------------------------------------------
+
+/// One witness bound discovered by [`analyze_witness_plan`] in `checked.types`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct WitnessBoundSpec {
+    /// Generic parameter index (`PNode::Param(param_index)`) erased to `OpaqueThin`.
+    pub param_index: u32,
+    /// Principal trait whose vtable/witness table supplies the dispatched methods.
+    pub trait_: ItemKey,
+    /// Start offset into [`WitnessPlan::bound_arg_tys`] for this trait's ground arguments after `Self`.
+    pub args_start: u32,
+    /// Number of trait arguments after `Self` (`0` for non-generic traits).
+    pub args_len: u32,
+}
+
+/// Deterministic Phase 2 witness-passing plan for one generic function body.
+pub struct WitnessPlan<'a> {
+    /// Per generic parameter `0..param_count`: `CanonLevel::WitnessRef` iff witness-erased.
+    pub levels: AVec<'a, CanonLevel>,
+    /// Deduplicated witness bounds in deterministic encounter order (`1..=MAX_WITNESS_BOUNDS`).
+    pub bounds: AVec<'a, WitnessBoundSpec>,
+    /// Flat backing storage for trait arguments after `Self` (types of `checked.types`, strictly ground).
+    pub bound_arg_tys: AVec<'a, PTy>,
+    /// All traits whose `ObjectTrait` shapes were consulted (for Rule 21 read logging).
+    pub traits: AVec<'a, ItemKey>,
+}
+
+impl WitnessPlan<'_> {
+    /// Returns the ground trait arguments after `Self` (in `checked.types`) for `bound`.
+    #[inline]
+    pub fn bound_args(&self, bound: WitnessBoundSpec) -> &[PTy] {
+        let start = bound.args_start as usize;
+        let end = start + bound.args_len as usize;
+        &self.bound_arg_tys[start..end]
+    }
+}
+
+/// Returns `true` iff `root` in `tys` is strictly ground (contains no `Param`, `ConstParam`,
+/// `Alias`, `Opaque`, `Infer`, `Error`, `Future`, or `Closure`).
+fn is_strictly_ground_ty(tys: PTys<'_>, root: PTy, stack: &mut AVec<'_, PTy>) -> Result<bool, PolyError> {
+    stack.clear();
+    stack.push(root);
+    let mut visited: usize = 0;
+    while let Some(ty) = stack.pop() {
+        visited += 1;
+        if visited > MAX_TYPE_WALK_NODES {
+            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+        }
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        match node {
+            PNode::Param(_)
+            | PNode::ConstParam(_)
+            | PNode::Alias { .. }
+            | PNode::Opaque(..)
+            | PNode::Infer
+            | PNode::Error
+            | PNode::Future(..)
+            | PNode::Closure { .. }
+            | PNode::Coroutine { .. } => return Ok(false),
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Foreign(_)
+            | PNode::ExAuto(_) => {}
+            PNode::Ref(_, inner)
+            | PNode::OutRef(inner)
+            | PNode::Ptr(_, inner)
+            | PNode::Slice(inner)
+            | PNode::ConstValue { ty: inner, .. } => stack.push(inner),
+            PNode::Array(elem, len) => {
+                stack.push(elem);
+                stack.push(len);
+            }
+            PNode::Pat(elem, ranges) => {
+                stack.push(elem);
+                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                stack.extend_from_slice(items);
+            }
+            PNode::Tuple(l)
+            | PNode::Record(_, l)
+            | PNode::Union(l)
+            | PNode::Adt(_, l)
+            | PNode::FnDef(_, l)
+            | PNode::FnPtr(l, _)
+            | PNode::Dynamic(l)
+            | PNode::ExTrait(_, l) => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                stack.extend_from_slice(items);
+            }
+            PNode::ExProj { args, term, .. } => {
+                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                stack.extend_from_slice(items);
+                stack.push(term);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Marks any generic parameter `PNode::Param(p)` appearing embedded inside a compound type
+/// (`Option<T>`, `(T, U)`, `[T; N]`, `&[T]`, non-pointer ADT, `FnPtr`, `Pat`) with
+/// [`ParamUse::COMPOUND_EMBED`], while allowing bare top-level `T`, `&T`, `&mut T`, `*const T`,
+/// `*mut T`, `&Box<T>`, `NonNull<T>`, and `PhantomData<T>` for Phase 2/3 witness generics.
+fn mark_compound_embedded_params(
+    tys: PTys<'_>,
+    root: PTy,
+    facts: &dyn AnalysisFacts,
+    local_use: &mut [ParamUse],
+    stack: &mut AVec<'_, (PTy, bool)>,
+) -> Result<(), PolyError> {
+    stack.clear();
+    stack.push((root, false));
+    let mut visited: usize = 0;
+    while let Some((ty, embedded)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_TYPE_WALK_NODES {
+            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+        }
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        match node {
+            PNode::Param(p) => {
+                if embedded && let Some(slot) = local_use.get_mut(p as usize) {
+                    slot.join_assign(ParamUse::COMPOUND_EMBED);
+                }
+            }
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Foreign(_)
+            | PNode::ConstParam(_)
+            | PNode::Infer
+            | PNode::Error
+            | PNode::ExAuto(_) => {}
+            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
+                // Behind a thin pointer: bare `T`, `Box<T>`, `NonNull<T>`, `PhantomData<T>` are
+                // un-embedded; `Slice(T)` (`&[T]`) or `Tuple`/`Adt` IS compound-embedded.
+                if let Ok(PNode::Slice(elem)) = tys.node(inner) {
+                    stack.push((elem, true));
+                } else {
+                    stack.push((inner, embedded));
+                }
+            }
+            PNode::Adt(k, l) => {
+                if facts.phantom_data() == Some(k) {
+                    continue;
+                }
+                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let pointer_wrapper = facts.non_null() == Some(k)
+                    || facts.adt_summary(k).is_some_and(|(pu, _)| {
+                        pu.len() == args.len()
+                            && pu.iter().all(|&u| matches!(u, AdtParamUse::Unused | AdtParamUse::OpaquePtr))
+                    });
+                let next_embedded = embedded || !pointer_wrapper;
+                for &arg in args {
+                    stack.push((arg, next_embedded));
+                }
+            }
+            PNode::Tuple(l)
+            | PNode::Record(_, l)
+            | PNode::Union(l)
+            | PNode::FnDef(_, l)
+            | PNode::FnPtr(l, _)
+            | PNode::Dynamic(l)
+            | PNode::ExTrait(_, l)
+            | PNode::Alias { args: l, .. }
+            | PNode::Opaque(_, l)
+            | PNode::Closure { args: l, .. }
+            | PNode::Coroutine { args: l, .. } => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                for &child in items {
+                    stack.push((child, true));
+                }
+            }
+            PNode::Future(_, a, b) => {
+                stack.push((a, true));
+                stack.push((b, true));
+            }
+            PNode::Array(elem, len) => {
+                stack.push((elem, true));
+                stack.push((len, true));
+            }
+            PNode::Slice(elem) | PNode::ConstValue { ty: elem, .. } => {
+                stack.push((elem, true));
+            }
+            PNode::Pat(base, ranges) => {
+                stack.push((base, true));
+                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                for &r in items {
+                    stack.push((r, true));
+                }
+            }
+            PNode::ExProj { args, term, .. } => {
+                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                for &child in items {
+                    stack.push((child, true));
+                }
+                stack.push((term, true));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Analyzes a checked generic function body for Phase 2 (`CanonLevel::WitnessRef`) and Phase 3
+/// (`CanonLevel::WitnessByVal`) witness-table generics.
+///
+/// Soundness invariants (Rule 4 `superset-of-rust`):
+/// - Keeps any parameter `Concrete` whenever it observes `REFLECTION` (`TypeId::of`, `type_name`,
+///   `variant_count`, `inline for`), `CONST_PARAM`, `NON_RUST_ABI`, `asm!`, `BY_VALUE`,
+///   `SIZE_ALIGN`, `DROP_GLUE`, `VALUE_OP`, `UNSIZED_META`, `UNANALYZED_CALLEE`, associated-type
+///   projections, `ByValueShim`, `MethodDispatch::None`, `#[track_caller]`, `using` params, or
+///   forwarding `T` to another generic free function.
+/// - Returns `Ok(Some(plan))` ONLY when at least one generic parameter achieves
+///   `CanonLevel::WitnessRef` with `1..=MAX_WITNESS_BOUNDS` verified direct-dispatch witness tables.
+#[expect(clippy::too_many_arguments, reason = "pure checked-body witness-plan analysis over signature, HIR view, typeck record, and world facts")]
+pub fn analyze_witness_plan<'a>(
+    item: ItemKey,
+    sig: &blaze_typeck::FnSig<'_>,
+    abi: blaze_build::Abi,
+    tracked: bool,
+    view: &blaze_typeck::BodyView<'_>,
+    checked: &blaze_typeck::Checked<'_>,
+    has_inline_for: bool,
+    facts: &dyn AnalysisFacts,
+    alloc: Alloc<'a>,
+) -> Result<Option<WitnessPlan<'a>>, PolyError> {
+    let _ = item;
+    let param_count = sig.parent_count.saturating_add(sig.own_count);
+    if param_count == 0 || param_count > MAX_GENERIC_PARAMS {
+        return Ok(None);
+    }
+    // Whole-body soundness guards.
+    if abi != blaze_build::Abi::Rust
+        || tracked
+        || sig.c_variadic
+        || !sig.legacy_const_generics.is_empty()
+        || !sig.using_params.is_empty()
+        || has_inline_for
+        || view.coroutine.is_some()
+        || !checked.closures.is_empty()
+        || !checked.hidden.is_empty()
+        || !checked.awaited.is_empty()
+        || !checked.promoted.is_empty()
+        || !checked.default_fields.is_empty()
+    {
+        return Ok(None);
+    }
+    for &expr in view.exprs.iter() {
+        if matches!(
+            expr,
+            blaze_typeck::Expr::ConstBlock { .. }
+                | blaze_typeck::Expr::Asm { .. }
+                | blaze_typeck::Expr::Closure { .. }
+                | blaze_typeck::Expr::AsyncBlock { .. }
+                | blaze_typeck::Expr::Await(_)
+                | blaze_typeck::Expr::Do(_)
+                | blaze_typeck::Expr::Defer(_)
+                | blaze_typeck::Expr::FormatArgs { .. }
+                | blaze_typeck::Expr::OffsetOf { .. }
+        ) {
+            return Ok(None);
+        }
+    }
+
+    let mut local_use: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count as usize, alloc);
+    local_use.resize(param_count as usize, ParamUse::NONE);
+    let mut call_edges: AVec<'a, CallEdge> = Vec::new_in(alloc);
+    let mut edge_args: AVec<'a, PTy> = Vec::new_in(alloc);
+    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
+    let mut embed_stack: AVec<'_, (PTy, bool)> = Vec::new_in(alloc);
+    let mut ground_stack: AVec<'_, PTy> = Vec::new_in(alloc);
+    let checked_tys = checked.types.view();
+
+    // 1. Walk signature inputs & output (`sig.types`).
+    {
+        for &inp in sig.inputs {
+            mark_compound_embedded_params(sig.types, inp, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+        }
+        mark_compound_embedded_params(sig.types, sig.output, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+        let mut sig_cx = CheckedWalkCx {
+            tys: sig.types,
+            facts,
+            local_use: local_use.as_mut_slice(),
+            call_edges: &mut call_edges,
+            edge_args: &mut edge_args,
+            stack: &mut stack,
+            record_edges: false,
+        };
+        for &inp in sig.inputs {
+            sig_cx.walk_ty(inp, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            sig_cx.walk_drop_ty(inp)?;
+        }
+        sig_cx.walk_ty(sig.output, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+        sig_cx.walk_drop_ty(sig.output)?;
+    }
+
+    // Collect direct `Expr::Call { callee, .. }` callee expression indices so `FnDef` types of
+    // directly called trait methods are validated by the witness callee pass rather than treated
+    // as escaped fn-item values.
+    let mut direct_call_callees: AVec<'_, u32> = Vec::new_in(alloc);
+    for &expr in view.exprs.iter() {
+        if let blaze_typeck::Expr::Call { callee, .. } = expr {
+            direct_call_callees.push(callee.0);
+        }
+    }
+    direct_call_callees.sort_unstable();
+    direct_call_callees.dedup();
+
+    // 2. Walk locals, patterns, and non-callee expression types.
+    for &ty in checked.local_ty.iter() {
+        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+    }
+    for &ty in checked.pat_ty.iter() {
+        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+    }
+    for (idx, &ty) in checked.expr_ty.iter().enumerate() {
+        let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
+        if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+            continue;
+        }
+        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+    }
+    let mut cx = CheckedWalkCx {
+        tys: checked_tys,
+        facts,
+        local_use: local_use.as_mut_slice(),
+        call_edges: &mut call_edges,
+        edge_args: &mut edge_args,
+        stack: &mut stack,
+        record_edges: false,
+    };
+
+    for &ty in checked.local_ty.iter() {
+        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+        cx.walk_drop_ty(ty)?;
+    }
+    for &ty in checked.pat_ty.iter() {
+        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+        cx.walk_drop_ty(ty)?;
+    }
+    for (idx, &ty) in checked.expr_ty.iter().enumerate() {
+        let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
+        if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+            continue;
+        }
+        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+        cx.walk_drop_ty(ty)?;
+    }
+
+    // 3. Walk HIR expressions for value ops, casts, indexing, repeats, non-FnDef calls.
+    for (idx, &expr) in view.exprs.iter().enumerate() {
+        let expr_ty = checked.expr_ty.get(idx).copied();
+        match expr {
+            blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
+                if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
+                    let is_ptr_cmp = matches!(
+                        op,
+                        blaze_typeck::BinOp::Eq
+                            | blaze_typeck::BinOp::Ne
+                            | blaze_typeck::BinOp::Lt
+                            | blaze_typeck::BinOp::Le
+                            | blaze_typeck::BinOp::Gt
+                            | blaze_typeck::BinOp::Ge
+                    ) && matches!(checked_tys.node(lhs_ty), Ok(PNode::Ptr(..) | PNode::Ref(..)));
+                    if is_ptr_cmp {
+                        if let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
+                            cx.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
+                        }
+                    } else {
+                        cx.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                    }
+                }
+            }
+            blaze_typeck::Expr::Unary { op, operand } => {
+                if let Some(&op_ty) = checked.expr_ty.get(operand.ix()) {
+                    match op {
+                        blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not => {
+                            cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                        }
+                        blaze_typeck::UnOp::Deref => {
+                            if !matches!(checked_tys.node(op_ty), Ok(PNode::Ptr(..) | PNode::Ref(..))) {
+                                cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                            }
+                        }
+                    }
+                }
+            }
+            blaze_typeck::Expr::Cast { operand, .. } => {
+                let src_ty = checked.expr_ty.get(operand.ix()).copied();
+                let is_ptr_or_addr = |t: PTy| {
+                    matches!(
+                        checked_tys.node(t),
+                        Ok(PNode::Ptr(..) | PNode::Ref(..) | PNode::FnPtr(..) | PNode::Uint(UintTy::Usize) | PNode::Int(IntTy::Isize))
+                    )
+                };
+                if let (Some(src), Some(dst)) = (src_ty, expr_ty) {
+                    if is_ptr_or_addr(src) && is_ptr_or_addr(dst) {
+                        cx.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    } else {
+                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                    }
+                }
+            }
+            blaze_typeck::Expr::Index { base, .. } => {
+                if let Some(&base_ty) = checked.expr_ty.get(base.ix()) {
+                    match checked_tys.node(base_ty) {
+                        Ok(PNode::Slice(elem) | PNode::Array(elem, _)) => {
+                            cx.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                        _ => {
+                            cx.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                        }
+                    }
+                }
+            }
+            blaze_typeck::Expr::Repeat { len, .. } => {
+                if let Ok(PNode::ConstParam(p)) = view.types.node(len) {
+                    cx.mark_param(p, ParamUse::CONST_PARAM)?;
+                } else if !matches!(view.types.node(len), Ok(PNode::ConstValue { .. })) {
+                    cx.mark_all_params(ParamUse::CONST_PARAM);
+                }
+            }
+            blaze_typeck::Expr::Call { callee, .. } => {
+                if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
+                    && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
+                {
+                    cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Walk adjustments (`Unsize`, overloaded `Deref`, fn-ptr reification, `Deref -> Borrow`).
+    {
+        let adj_exprs = checked.adjusts.column::<0>();
+        let adj_kinds = checked.adjusts.column::<1>();
+        let adj_tys = checked.adjusts.column::<2>();
+        for row in 0..checked.adjusts.len() {
+            let e = adj_exprs[row];
+            let kind = adj_kinds[row];
+            let dst = adj_tys[row];
+            match kind {
+                blaze_typeck::AdjustKind::Unsize => {
+                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                    }
+                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                }
+                blaze_typeck::AdjustKind::Deref { overloaded: Some(_) } => {
+                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                    }
+                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                }
+                blaze_typeck::AdjustKind::ReifyFnPointer | blaze_typeck::AdjustKind::ClosureFnPointer => {
+                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    }
+                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                }
+                blaze_typeck::AdjustKind::Deref { overloaded: None } => {
+                    let mut scan = row + 1;
+                    while scan < checked.adjusts.len()
+                        && adj_exprs[scan] == e
+                        && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
+                    {
+                        scan += 1;
+                    }
+                    let followed_by_borrow = scan < checked.adjusts.len()
+                        && adj_exprs[scan] == e
+                        && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
+                    if followed_by_borrow {
+                        cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
+                    } else {
+                        cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    }
+                }
+                blaze_typeck::AdjustKind::NeverToAny
+                | blaze_typeck::AdjustKind::Borrow { .. }
+                | blaze_typeck::AdjustKind::UnsafeFnPointer
+                | blaze_typeck::AdjustKind::MutToConstPointer
+                | blaze_typeck::AdjustKind::UnionInject { .. }
+                | blaze_typeck::AdjustKind::UnionWiden
+                | blaze_typeck::AdjustKind::RecordProject
+                | blaze_typeck::AdjustKind::UniformityWiden => {
+                    cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                }
+            }
+        }
+    }
+
+    // 5. Associated-type projections (`proj.name.is_some()`) force Concrete because the projected
+    //    type can vary per concrete instantiation; plain trait-bound checks (`proj.name.is_none()`)
+    //    are validated by the callee walk below.
+    for proj in checked.selected.iter() {
+        if proj.name.is_some() {
+            cx.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+        }
+    }
+
+    // 6. Generic const arguments force Concrete.
+    for &list in checked.const_args.column::<1>() {
+        cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+    }
+    for &list in checked.pat_const_args.column::<1>() {
+        cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+    }
+
+    // 7. Classify every callee (`checked.callees` + direct `Expr::Call` `FnDef`s).
+    let mut raw_bounds: AVec<'a, WitnessBoundSpec> = Vec::new_in(alloc);
+    let mut bound_arg_tys: AVec<'a, PTy> = Vec::new_in(alloc);
+    let mut consulted_traits: AVec<'a, ItemKey> = Vec::new_in(alloc);
+
+    let mut visit_witness_callee = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
+                                    callee_item: ItemKey,
+                                    arg_list: List|
+     -> Result<(), PolyError> {
+        if facts.intrinsic_which(callee_item).is_some() {
+            return cx.visit_callee_item(callee_item, arg_list);
+        }
+        let items = checked_tys
+            .list(arg_list)
+            .map_err(|_| PolyError::Ty(TyError::ListNotInRecord(arg_list)))?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        if let Some(trait_key) = facts.trait_of_method(callee_item) {
+            let mut witness_ok = false;
+            if facts.trait_method_direct_witness_ok(callee_item)
+                && let Ok(PNode::Param(p)) = checked_tys.node(items[0])
+                && (p as usize) < param_count as usize
+            {
+                let mut tail_ground = true;
+                for &tail_ty in items.iter().skip(1) {
+                    if !is_strictly_ground_ty(checked_tys, tail_ty, &mut ground_stack)? {
+                        tail_ground = false;
+                        break;
+                    }
+                }
+                if tail_ground
+                    && let Ok(shape) = blaze_build::vtable::Shape::of(trait_key, |t| facts.object_trait(t), alloc)
+                    && let Some((_, false)) = shape.slot_info(callee_item)
+                {
+                    if !consulted_traits.contains(&trait_key) {
+                        consulted_traits.push(trait_key);
+                    }
+                    let tail = &items[1..];
+                    let already = raw_bounds.iter().any(|b| {
+                        b.param_index == p
+                            && b.trait_ == trait_key
+                            && b.args_len as usize == tail.len()
+                            && &bound_arg_tys[b.args_start as usize..(b.args_start + b.args_len) as usize] == tail
+                    });
+                    if !already {
+                        let start = bound_arg_tys.len() as u32;
+                        bound_arg_tys.extend_from_slice(tail);
+                        raw_bounds.push(WitnessBoundSpec {
+                            param_index: p,
+                            trait_: trait_key,
+                            args_start: start,
+                            args_len: tail.len() as u32,
+                        });
+                    }
+                    cx.mark_param(p, ParamUse::WITNESS_REF)?;
+                    witness_ok = true;
+                }
+            }
+            if !witness_ok {
+                cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+            }
+            return Ok(());
+        }
+        // Any non-trait generic callee whose args mention a generic param conservatively stays Concrete.
+        cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+        Ok(())
+    };
+
+    {
+        let items = checked.callees.column::<1>();
+        let arg_lists = checked.callees.column::<2>();
+        for row in 0..checked.callees.len() {
+            visit_witness_callee(&mut cx, items[row], arg_lists[row])?;
+        }
+        for &callee_idx in direct_call_callees.iter() {
+            if let Some(&ty) = checked.expr_ty.get(callee_idx as usize)
+                && let Ok(PNode::FnDef(k, l)) = checked_tys.node(ty)
+            {
+                visit_witness_callee(&mut cx, k, l)?;
+            }
+        }
+    }
+
+    // 8. Finalize per-parameter levels and retain witness bounds for `WitnessRef` and `WitnessByVal`.
+    let mut levels: AVec<'a, CanonLevel> = Vec::with_capacity_in(param_count as usize, alloc);
+    let mut has_witness_param = false;
+    for &u in local_use.iter() {
+        let lvl = u.level();
+        if matches!(lvl, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) {
+            has_witness_param = true;
+            levels.push(lvl);
+        } else {
+            levels.push(CanonLevel::Concrete);
+        }
+    }
+    if !has_witness_param {
+        return Ok(None);
+    }
+
+    let mut bounds: AVec<'a, WitnessBoundSpec> = Vec::with_capacity_in(raw_bounds.len(), alloc);
+    for &b in raw_bounds.iter() {
+        if matches!(
+            levels.get(b.param_index as usize).copied(),
+            Some(CanonLevel::WitnessRef | CanonLevel::WitnessByVal)
+        ) {
+            bounds.push(b);
+        }
+    }
+    if bounds.is_empty() || bounds.len() > blaze_build::vtable::MAX_WITNESS_BOUNDS {
+        return Ok(None);
+    }
+
+    Ok(Some(WitnessPlan {
+        levels,
+        bounds,
+        bound_arg_tys,
+        traits: consulted_traits,
+    }))
 }
 
 // ---------------------------------------------------------------------------

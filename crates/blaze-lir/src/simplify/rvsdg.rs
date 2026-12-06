@@ -20,12 +20,15 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::Erased;
+
 use super::{
     SimplifyError,
+    aegraph::{AegraphOpts, aegraph_optimize},
     bce::eliminate_redundant_checks,
     dce::{Item, coalesce_cfg, dead, each},
-    egraph::{aegraph_optimize, hoist_loop_invariants, materialize_strength_reduction},
     ifconv::if_convert,
+    licm::hoist_loop_invariants,
     loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
     propagate,
     slp::{slp_vectorize, vectorize_memchr_loops},
@@ -383,7 +386,10 @@ fn inst_port_cost(
         | Op::Project
         | Op::FrameAddress
         | Op::ReturnAddress
-        | Op::StackPointer => alu_unit * hw_vec_ops,
+        | Op::StackPointer
+        | Op::StackSave
+        | Op::StackRestore => alu_unit * hw_vec_ops,
+        Op::DynAlloca => alu_unit.saturating_mul(12),
 
         Op::Xor => {
             if is_sha3_fused(view, inst, block_start, model) {
@@ -509,7 +515,7 @@ fn inst_port_cost(
 /// Loop depth weighting: `1x` outside loops, `16x` at depth 1, `256x` at depth 2 (`16^d` up to
 /// depth 5), amortized by loop induction-variable step (`K = 4*lanes` for 4x-unrolled SIMD,
 /// `K = 4` for 4x scalar unrolling) and forward branch execution probabilities.
-pub fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
+fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
     let blocks = view.blocks();
     if blocks == 0 {
         return RegionCost::default();
@@ -806,18 +812,15 @@ fn run_egraph_bundle<A: Allocator + Copy>(
 ) -> Result<Func<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     for _ in 0..2 {
-        let step = aegraph_optimize(cur.view(), alloc)?;
-        let (sr_func, sr_count) = materialize_strength_reduction(step.func.view(), alloc)?;
-        let (licm_func, hoisted) = hoist_loop_invariants(sr_func.view(), alloc)?;
+        let erased = Erased::new(alloc);
+        let step = aegraph_optimize(cur.view(), AegraphOpts::new(true), erased.handle())?;
+        let (licm_func, hoisted) = hoist_loop_invariants(step.func.view(), alloc)?;
         let prop = propagate(licm_func.view(), alloc)?;
         let cleaned = dead(prop.view(), alloc)?;
         let coalesced = coalesce_cfg(cleaned.view(), alloc)?;
 
         let changed = coalesced.ops.len() != cur.ops.len()
-            || step.stats.gvn_hits > 0
-            || step.stats.identities_folded > 0
-            || step.stats.constants_folded > 0
-            || sr_count > 0
+            || step.stats.any_change()
             || hoisted > 0;
         cur = coalesced;
         if !changed {

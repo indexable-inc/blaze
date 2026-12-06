@@ -51,14 +51,13 @@ blaze-mem	2	0	0	1
 blaze-native	0	0	5	0
 blaze-new	0	0	9	7
 blaze-own	0	0	24	20
-blaze-pqc	0	0	0	1
 blaze-proc-macro	0	0	31	228
 blaze-queue	0	0	8	0
 blaze-radix	1	0	0	6
 blaze-reclaim	3	0	0	0
 blaze-record	3	0	0	0
 blaze-report	36	0	0	44
-blaze-scope	0	0	0	46
+blaze-scope	0	0	0	20
 blaze-script	0	0	17	144
 blaze-shell	0	0	7	236
 blaze-sim	0	0	0	31

@@ -12,7 +12,7 @@ use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{
     ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoMachine,
-    ExportLtoSyncReader, ExportLtoTimes, LtoProgressSink, LtoRowResult, built_lir_cache_key,
+    ExportLtoSyncReader, ExportLtoTimes, LtoProducerId, LtoProgressSink, LtoRowResult, built_lir_cache_key,
     decode_lto_scc_header, export_lto_run_dag_sequential, extract_direct_calls,
     optimize_export_all_par_with_calls,
 };
@@ -181,8 +181,17 @@ pub(super) fn collect_lto_worker_parts<T>(
 /// `Cx::scope`-backed parallel executor for `optimize_export_all_par_cached`: dynamically steals
 /// work across `workers` with one reusable bump [`Frame`] per worker and returns results in exact
 /// ascending index order (Rule 25).
+struct LtoWaitClock<'a>(&'a bstd::clock::Clock);
+
+impl blaze_core::wait::Clock for LtoWaitClock<'_> {
+    fn now(&self) -> core::time::Duration {
+        self.0.now().since_start()
+    }
+}
+
 pub(super) struct CliLtoRunner<'c> {
     pub(super) cx: &'c Cx,
+    pub(super) clock: &'c bstd::clock::Clock,
     pub(super) workers: core::num::NonZeroU32,
 }
 
@@ -383,7 +392,7 @@ impl ParDagState {
         }
     }
 
-    fn wait_for_work(&self, worker_idx: usize) {
+    fn wait_for_work(&self, worker_idx: usize, clock: &bstd::clock::Clock) {
         use core::sync::atomic::Ordering;
         let mut spin = bstd::sync::SpinWait::new();
         for _ in 0..8 {
@@ -404,12 +413,12 @@ impl ParDagState {
             }
             return;
         }
-        let clock = blaze_core::wait::Monotonic::new();
+        let wait_clock = LtoWaitClock(clock);
         let deadline = blaze_core::wait::Deadline::after(
-            blaze_core::wait::Clock::now(&clock),
+            blaze_core::wait::Clock::now(&wait_clock),
             core::time::Duration::from_millis(2),
         );
-        let _ = parker.park("export: LTO DAG worker idle", Some(deadline), &clock);
+        let _ = parker.park("export: LTO DAG worker idle", Some(deadline), &wait_clock);
         if flag.swap(false, Ordering::AcqRel) {
             self.parked_count.fetch_sub(1, Ordering::AcqRel);
         }
@@ -455,6 +464,7 @@ where
 fn run_lto_par_dag_worker<T: Send + Sync, F>(
     worker_idx: usize,
     worker_cx: &Cx,
+    clock: &bstd::clock::Clock,
     state: &ParDagState,
     outputs: &[bstd::sync::PublishOnce<T>],
     dependents_offsets: &[u32],
@@ -522,7 +532,7 @@ where
         } else if state.is_stopped() {
             break;
         } else {
-            state.wait_for_work(worker_idx);
+            state.wait_for_work(worker_idx, clock);
             continue;
         };
 
@@ -778,6 +788,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
         let helpers = worker_count.saturating_sub(1);
         let mut handles = Vec::with_capacity_in(helpers, out_alloc);
+        let clock_ref = self.clock;
         for helper_idx in 0..helpers {
             let worker_idx = helper_idx + 1;
             handles.push(scope.may_overlap(
@@ -787,6 +798,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
                     Ok(run_lto_par_dag_worker(
                         worker_idx,
                         worker_cx,
+                        clock_ref,
                         state_ref,
                         outputs_ref,
                         dependents_offsets,
@@ -803,6 +815,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         if let Err(what) = run_lto_par_dag_worker(
             0,
             self.cx,
+            clock_ref,
             state_ref,
             outputs_ref,
             dependents_offsets,
@@ -1090,7 +1103,7 @@ pub(super) struct HomeLtoCache<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze
     walk: &'w Walk<'w>,
     outcomes: &'o [RowOutcome],
     ids: &'i crate::run_ids::RunIds<'id>,
-    producer_digest: [u8; 32],
+    producer: LtoProducerId,
     phases: &'p Phases,
     began: bstd::clock::Instant,
     frame: &'f Frame,
@@ -1114,7 +1127,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         walk: &'w Walk<'w>,
         outcomes: &'o [RowOutcome],
         ids: &'i crate::run_ids::RunIds<'id>,
-        producer_digest: [u8; 32],
+        producer: LtoProducerId,
         phases: &'p Phases,
         began: bstd::clock::Instant,
         frame: &'f Frame,
@@ -1150,7 +1163,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             walk,
             outcomes,
             ids,
-            producer_digest,
+            producer,
             phases,
             began,
             frame,
@@ -1227,7 +1240,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             return None;
         }
         Some(built_lir_cache_key(
-            self.producer_digest,
+            self.producer,
             machine,
             self.walk.symbol(row),
             content_key.0.0,
@@ -1243,8 +1256,8 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         }
     }
 
-    fn producer_digest(&self) -> Option<[u8; 32]> {
-        Some(self.producer_digest)
+    fn producer_digest(&self) -> Option<LtoProducerId> {
+        Some(self.producer)
     }
 
     fn sync_reader(&self) -> Option<&dyn ExportLtoSyncReader> {
@@ -1675,7 +1688,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     build_shape: blaze_ids::ContentId,
     today: &crate::start_list::Today,
     closed_crates_digest: [u8; 32],
-    lto_producer_digest: [u8; 32],
+    lto_producer: LtoProducerId,
     lto_began: bstd::clock::Instant,
     walk: &mut Walk<'a>,
     next_row: &mut usize,
@@ -1781,7 +1794,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
     lto_opts.pgo_bytes = prepared_pgo.bpg1.as_ref().map(ResolvedBpg1::as_slice);
-    let lto_runner = CliLtoRunner { cx, workers };
+    let lto_runner = CliLtoRunner { cx, clock, workers };
     let lto_progress = CliLtoProgress::new(
         watch,
         clock,
@@ -1799,7 +1812,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
         &*walk,
         outcomes.as_slice(),
         ids,
-        lto_producer_digest,
+        lto_producer,
         phases,
         lto_began,
         frame,
@@ -2084,7 +2097,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             build_shape,
             *today.certificate.bytes(),
             closed_crates_digest,
-            lto_producer_digest,
+            *lto_producer.as_bytes(),
             dep_typed_program,
             frame,
             heap,
@@ -2355,9 +2368,10 @@ mod tests {
         // Parallel diamond + fan-in DAG across 4 workers:
         // 0 -> {2, 3}, 1 -> {3, 4}, {2, 3, 4} -> 5
         let io = bstd::test::native("/tmp".as_ref()).expect("native world");
+        let clock = io.need_clock().expect("clock");
         let workers = core::num::NonZeroU32::new(4).expect("four workers");
         io.with_test_workers(workers, |cx| {
-            let runner = CliLtoRunner { cx, workers };
+            let runner = CliLtoRunner { cx, clock: &clock, workers };
             let deps_count = [0u32, 0, 1, 2, 1, 3];
             let offsets = [0u32, 2, 4, 5, 6, 7, 7];
             let dependents = [2u32, 3, 3, 4, 5, 5, 5];
@@ -2404,5 +2418,64 @@ mod tests {
                 blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError::Refused { .. }
             ));
         });
+    }
+
+    /// Rule 23 + Rule 54 causal proof: `HomeLtoCache` keys (`lir_key` / `built_lir_cache_key` and
+    /// `producer_digest`) for the exact same LIR body are strictly disjoint across two different
+    /// compiler producer IDs (different `CodeBuilder`, different `LTO_DRIVER_SOURCE`, or different
+    /// `CARGO_PKG_VERSION`), preventing cross-version `~/.blaze/store` `TwoValues` collisions.
+    #[test]
+    fn home_lto_cache_keys_are_disjoint_across_producer_ids_for_same_lir_body() {
+        use blaze_emit::{Arch, Isa, Os};
+        use blaze_ids::producer::{CodeBuilder, Producers};
+        use blaze_ladder::body_ids::Read;
+        use blaze_ladder::run::{OverflowChecks, Panic};
+
+        assert_ne!(
+            crate::producers::LTO_DRIVER_SOURCE,
+            [0u8; 32],
+            "LTO_DRIVER_SOURCE must be a non-zero compile-time source digest"
+        );
+        let isa = Isa { arch: Arch::Arm64, os: Os::MacOs, lse: true };
+        let machine = export_lto_machine(isa);
+        let b1 = crate::run_parent::builder_for(
+            "2024",
+            OverflowChecks::Off,
+            Panic::Abort,
+            Producers::for_tests(b"blaze-binary-v1").get::<CodeBuilder>(),
+            isa,
+        )
+        .expect("builder v1");
+        let b2 = crate::run_parent::builder_for(
+            "2024",
+            OverflowChecks::Off,
+            Panic::Abort,
+            Producers::for_tests(b"blaze-binary-v2").get::<CodeBuilder>(),
+            isa,
+        )
+        .expect("builder v2");
+
+        let p_live_1 = crate::producers::lto_producer_id(&b1);
+        let p_live_2 = crate::producers::lto_producer_id(&b2);
+        let p_alt_driver = LtoProducerId::derive(&b1, b"alt-lto-driver-source", env!("CARGO_PKG_VERSION").as_bytes());
+        let p_alt_ver = LtoProducerId::derive(&b1, &crate::producers::LTO_DRIVER_SOURCE, b"0.99.0-next");
+
+        assert_ne!(p_live_1, p_live_2, "different CodeBuilder producer MUST change HomeLtoCache LtoProducerId");
+        assert_ne!(p_live_1, p_alt_driver, "different LTO driver source MUST change HomeLtoCache LtoProducerId");
+        assert_ne!(p_live_1, p_alt_ver, "different compiler version MUST change HomeLtoCache LtoProducerId");
+
+        let sym = CodeSymbol::of_name("shared_lir_body");
+        let content_key = [0x31; 32];
+        let body_key = [0x42; 32];
+        let reads = [Read { fact: [0x11; 32], digest: [0x22; 32] }];
+
+        let k1 = built_lir_cache_key(p_live_1, machine, sym, content_key, body_key, &reads);
+        let k2 = built_lir_cache_key(p_live_2, machine, sym, content_key, body_key, &reads);
+        let k_drv = built_lir_cache_key(p_alt_driver, machine, sym, content_key, body_key, &reads);
+        let k_ver = built_lir_cache_key(p_alt_ver, machine, sym, content_key, body_key, &reads);
+
+        assert_ne!(k1, k2, "two producer IDs MUST produce distinct HomeLtoCache keys for the same LIR body");
+        assert_ne!(k1, k_drv, "two LTO driver builds MUST produce distinct HomeLtoCache keys");
+        assert_ne!(k1, k_ver, "two blaze versions MUST produce distinct HomeLtoCache keys");
     }
 }

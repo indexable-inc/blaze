@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, and calibrated `%` probability tagging (`🦬` only for directly observed/measured 100% facts; calibrated `%` + explicit metric intervals like `80%`, `95% within X–Y` for estimates, diagnoses, and predictions). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, **🤔 Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure print `🤔`, ask why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and calibrated `%` probability tagging (`🦬` only for directly observed/measured 100% facts; calibrated `%` + explicit metric intervals like `80%`, `95% within X–Y` for estimates, diagnoses, and predictions). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -16,6 +16,48 @@ unfinished: `slow-is-p0-traced`). A why question (slow, rerunning, memory-hungry
 hung) starts with those lines, `blaze why <file[::item]>`, `blaze explain <status>` or a stack
 sample of the hang, and quotes them. A guess or a fresh experiment comes only after the lines can't
 answer, and then the gap gets a counter or a line in the profile.
+
+## guard-the-cause (rule 54)
+
+**🤔 Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI,
+or runtime failure, explicitly print **`🤔`** and stop to ask: (1) *why did it fail?* and (2) *what
+cleaner code, type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure
+class by construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
+`Map::contains_key`, or turning implicit call-order/state assumptions into proof, linear, or
+typestate types) — **and implement that structural prevention** instead of stopping at a
+point-patch. Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code
+that shouldn't need to change — is a symptom. **Never distort codebase structure to appease a slow
+tool, compiler limitation, or surface symptom** (e.g. splitting crates solely to work around
+`rustc`'s crate-grained rebuilds, or rewriting clean code to dodge a compiler/harness bug): whenever
+anything fails to work as expected, feels slow, demands a large refactor, duplicates code/literals,
+or drifts from the architecture — STOP, diagnose **why** it was written that way via 5-Whys, find at
+least 3 similar cases across the codebase or system, name the problem class, pick the
+highest-leverage fix along the ladder (**language/`#[comptime]` or `bstd` primitive -> closed/proof
+type -> compiler lint / ambient ratchet -> instruction/skill**; `type-then-lint-then-rule`,
+`own-the-language`), sweep every remaining instance of the class, and land it agentically (PR +
+smoke + admin-merge) instead of working around it or stopping at a write-up. Ask why it was written
+that way and why nothing caught it: a missing language/`#[comptime]` primitive, a missing `bstd`
+abstraction, a missing closed/proof type, a missing compiler lint or ambient ratchet, a harness that
+was broken or bypassed, a rule that did not say, a skill that told nobody how, an interface that
+made the wrong thing the easy thing, or a measurement nobody ran. The fix is not done until the
+guard exists, has been run over the whole tree, and has landed. Do it proactively: you do not wait
+to be asked, and you say in your report what the cause was and what now guards it. A guard that only
+describes the one instance you found is not one; state the general rule it enforces. Do it for small
+things as much as large: a command that needed a flag you forgot, a test that passed while running
+nothing, a number that had to be retracted, a file that two lanes both edited. The method is five
+whys, written down: why did it happen; why was that possible; why did nothing catch it; why was the
+easy path the wrong one; why does the system have that shape. Stop when the answer is a property of
+the design rather than an event (`the test filter matched nothing` is an event; `a run that executes
+zero checks reports success` is a property). Then name the class (every instance that property
+allows, not the one you met), choose the highest rung on the ladder, build it, sweep the tree, and
+land it. The size of the right fix is not a reason to prefer the wrong one: if it is large, say so
+(`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
+`agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
+`dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
+anecdote. When several entries share a class, that class is the work: one architectural change, not
+one patch per entry.
+
+See [docs/contributing.md#what-a-change-needs](../../../docs/contributing.md#what-a-change-needs).
 
 ## claims-from-evidence (rule 61)
 
@@ -149,6 +191,11 @@ the binary is the one you built; the tree is named (`measure-the-exact-tree`); a
 4. **Remove the cause and watch the effect go** (rule `test-the-cause`). Revert the edit, pin the
    input, or drop the untracked read; rerun the same steps on the same tree and quote the same
    lines before and after. If the effect stays, the claim was wrong. Say so and go back to 2.
+5. **🤔 Prevent the failure class by construction** (rule `guard-the-cause`). On any build, test,
+   CI, or runtime failure, explicitly print `🤔`, ask why it failed and what cleaner code,
+   type/invariant, PL/`bstd` feature, or lint makes the entire failure class unrepresentable (e.g.,
+   hiding partial caches behind a `CacheHit`/total query instead of raw `Map::contains_key`), and
+   implement that structural prevention instead of stopping at a point-patch.
 
 Never report a cause you have not removed. Never report a speedup that has no before and after
 from the same lines of the same files. Where the profile cannot answer, give the gap a counter

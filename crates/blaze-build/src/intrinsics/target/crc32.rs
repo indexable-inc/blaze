@@ -1,12 +1,17 @@
-//! The AArch64 CRC32 and CRC32C intrinsics (`FEAT_CRC32`): `llvm.aarch64.crc32{b,h,w,x}` (IEEE
-//! 802.3 polynomial `0xEDB8_8320`) and `llvm.aarch64.crc32c{b,h,w,x}` (Castagnoli polynomial
-//! `0x82F6_3B78`), built as LIR `target_intrinsic` operations so AArch64 backends emit single-cycle
-//! hardware `crc32{,c}{b,h,w,x}` instructions and the LIR reference evaluator executes exact ARM
-//! Architecture Reference Manual semantics.
+//! Hardware CRC32 and CRC32C intrinsics:
+//! - AArch64 (`FEAT_CRC32`): `llvm.aarch64.crc32{b,h,w,x}` (IEEE 802.3 polynomial `0xEDB8_8320`)
+//!   and `llvm.aarch64.crc32c{b,h,w,x}` (Castagnoli polynomial `0x82F6_3B78`).
+//! - x86 / x86-64 (SSE4.2): `llvm.x86.sse42.crc32.{32.8,32.16,32.32,64.64}` (Castagnoli polynomial
+//!   `0x82F6_3B78`, with `64.64` taking/returning `u64` and zero-extending the 32-bit CRC).
+//!
+//! Built as LIR `Op::TargetIntrinsic` operations so both AArch64 and x86-64 backends emit single
+//! hardware `crc32` instructions and the LIR reference evaluator executes exact polynomial semantics.
 //!
 //! The pinned stdarch declares them in `extern "llvm-intrinsic"` blocks:
 //! - `arm_shared/neon/generated.rs`: `crc32{b,h,w}` / `crc32c{b,h,w}` as `fn(u32, u32) -> u32`;
-//! - `aarch64/neon/generated.rs`: `crc32x` / `crc32cx` as `fn(u32, u64) -> u32`.
+//! - `aarch64/neon/generated.rs`: `crc32x` / `crc32cx` as `fn(u32, u64) -> u32`;
+//! - `x86/sse42.rs`: `crc32_32_{8,16,32}` as `fn(u32, u8|u16|u32) -> u32`;
+//! - `x86_64/sse42.rs`: `crc32_64_64` as `fn(u64, u64) -> u64`.
 
 use core::alloc::Allocator;
 
@@ -14,7 +19,7 @@ use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::func::Conv;
 use blaze_lir::{Builder, Full, Ty, Value};
 
-/// An AArch64 CRC32 or CRC32C intrinsic.
+/// A hardware CRC32 or CRC32C intrinsic (AArch64 `FEAT_CRC32` or x86 SSE4.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Crc32Fn {
     Crc32b,
@@ -25,6 +30,10 @@ pub enum Crc32Fn {
     Crc32ch,
     Crc32cw,
     Crc32cx,
+    X86Crc32_32_8,
+    X86Crc32_32_16,
+    X86Crc32_32_32,
+    X86Crc32_64_64,
 }
 
 impl Crc32Fn {
@@ -39,19 +48,43 @@ impl Crc32Fn {
             Self::Crc32ch => "llvm.aarch64.crc32ch",
             Self::Crc32cw => "llvm.aarch64.crc32cw",
             Self::Crc32cx => "llvm.aarch64.crc32cx",
+            Self::X86Crc32_32_8 => "llvm.x86.sse42.crc32.32.8",
+            Self::X86Crc32_32_16 => "llvm.x86.sse42.crc32.32.16",
+            Self::X86Crc32_32_32 => "llvm.x86.sse42.crc32.32.32",
+            Self::X86Crc32_64_64 => "llvm.x86.sse42.crc32.64.64",
+        }
+    }
+
+    /// Expected LIR scalar type of the first (`crc` accumulator) operand and the return value.
+    pub const fn crc_ty(self) -> Ty {
+        match self {
+            Self::X86Crc32_64_64 => Ty::I64,
+            Self::Crc32b
+            | Self::Crc32h
+            | Self::Crc32w
+            | Self::Crc32x
+            | Self::Crc32cb
+            | Self::Crc32ch
+            | Self::Crc32cw
+            | Self::Crc32cx
+            | Self::X86Crc32_32_8
+            | Self::X86Crc32_32_16
+            | Self::X86Crc32_32_32 => Ty::I32,
         }
     }
 
     /// Expected LIR scalar type of the second (`data`) operand.
     pub const fn data_ty(self) -> Ty {
         match self {
-            Self::Crc32x | Self::Crc32cx => Ty::I64,
-            Self::Crc32b | Self::Crc32h | Self::Crc32w | Self::Crc32cb | Self::Crc32ch | Self::Crc32cw => Ty::I32,
+            Self::Crc32x | Self::Crc32cx | Self::X86Crc32_64_64 => Ty::I64,
+            Self::X86Crc32_32_8 => Ty::I8,
+            Self::X86Crc32_32_16 => Ty::I16,
+            Self::Crc32b | Self::Crc32h | Self::Crc32w | Self::Crc32cb | Self::Crc32ch | Self::Crc32cw | Self::X86Crc32_32_32 => Ty::I32,
         }
     }
 }
 
-/// Parses an AArch64 CRC32 / CRC32C LLVM intrinsic link name.
+/// Parses an AArch64 or x86 SSE4.2 CRC32 / CRC32C LLVM intrinsic link name.
 pub fn named(link_name: &str) -> Option<Crc32Fn> {
     Some(match link_name {
         "llvm.aarch64.crc32b" => Crc32Fn::Crc32b,
@@ -62,14 +95,18 @@ pub fn named(link_name: &str) -> Option<Crc32Fn> {
         "llvm.aarch64.crc32ch" => Crc32Fn::Crc32ch,
         "llvm.aarch64.crc32cw" => Crc32Fn::Crc32cw,
         "llvm.aarch64.crc32cx" => Crc32Fn::Crc32cx,
+        "llvm.x86.sse42.crc32.32.8" => Crc32Fn::X86Crc32_32_8,
+        "llvm.x86.sse42.crc32.32.16" => Crc32Fn::X86Crc32_32_16,
+        "llvm.x86.sse42.crc32.32.32" => Crc32Fn::X86Crc32_32_32,
+        "llvm.x86.sse42.crc32.64.64" => Crc32Fn::X86Crc32_64_64,
         _ => return None,
     })
 }
 
-/// Builds the CRC32/CRC32C update over `crc: i32` and `data: f.data_ty()`, returning `i32` as a
-/// native `Op::TargetIntrinsic` lowered directly to AArch64 `crc32{,c}{b,h,w,x}`.
+/// Builds the CRC32/CRC32C update over `crc: f.crc_ty()` and `data: f.data_ty()`, returning
+/// `f.crc_ty()` as a native `Op::TargetIntrinsic` lowered directly to hardware `crc32`.
 pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: Crc32Fn, crc: Value, data: Value) -> Value {
-    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(f.data_ty())], &[Param::of(Ty::I32)]);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(f.crc_ty()), Param::of(f.data_ty())], &[Param::of(f.crc_ty())]);
     let id = b.intrinsic(f.link_name(), sig);
     b.target_intrinsic(id, &[crc, data])
 }
@@ -101,20 +138,27 @@ mod tests {
         crc
     }
 
-    fn run_lir(f: Crc32Fn, crc: u32, data: u64) -> u32 {
+    fn run_lir(f: Crc32Fn, crc: u64, data: u64) -> u64 {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(f.crc_ty())]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
-        let v_crc = b.iconst(Ty::I32, u128::from(crc));
-        let v_data = b.iconst(f.data_ty(), u128::from(data));
+        let crc_bits = if f.crc_ty() == Ty::I64 { crc } else { u64::from(crc as u32) };
+        let data_bits = match f.data_ty() {
+            Ty::I8 => u64::from(data as u8),
+            Ty::I16 => u64::from(data as u16),
+            Ty::I32 => u64::from(data as u32),
+            _ => data,
+        };
+        let v_crc = b.iconst(f.crc_ty(), u128::from(crc_bits));
+        let v_data = b.iconst(f.data_ty(), u128::from(data_bits));
         let res = build(&mut b, f, v_crc, v_data);
         b.ret(&[res]);
         let func: Func<TestHeap> = b.finish_checked().expect("valid CRC32 LIR");
         match run_in(func.view(), &[], 1_000_000, TestHeap).expect("LIR eval") {
             Outcome::Returned(v) => match v.first() {
-                Some(Val::Int(x)) => u32::try_from(*x).expect("u32 bits"),
+                Some(Val::Int(x)) => u64::try_from(*x).expect("u64 bits"),
                 other => panic!("expected Int, got {other:?}"),
             },
             other => panic!("did not return: {other:?}"),
@@ -132,26 +176,31 @@ mod tests {
             (Crc32Fn::Crc32ch, "llvm.aarch64.crc32ch", 16, POLY_CASTAGNOLI),
             (Crc32Fn::Crc32cw, "llvm.aarch64.crc32cw", 32, POLY_CASTAGNOLI),
             (Crc32Fn::Crc32cx, "llvm.aarch64.crc32cx", 64, POLY_CASTAGNOLI),
+            (Crc32Fn::X86Crc32_32_8, "llvm.x86.sse42.crc32.32.8", 8, POLY_CASTAGNOLI),
+            (Crc32Fn::X86Crc32_32_16, "llvm.x86.sse42.crc32.32.16", 16, POLY_CASTAGNOLI),
+            (Crc32Fn::X86Crc32_32_32, "llvm.x86.sse42.crc32.32.32", 32, POLY_CASTAGNOLI),
+            (Crc32Fn::X86Crc32_64_64, "llvm.x86.sse42.crc32.64.64", 64, POLY_CASTAGNOLI),
         ];
         for (f, name, bits, poly) in cases {
             assert_eq!(named(name), Some(f));
             assert_eq!(target_named(name), Ok(Target::Crc32(f)));
             assert_eq!(Target::Crc32(f).link_name(), name);
-            for (crc, data) in [(0u32, 0u64), (0xffff_ffff, 0x0123_4567_89ab_cdef), (0xdead_beef, 0xfedc_ba98_7654_3210)] {
+            for (crc, data) in [(0u64, 0u64), (0x1234_5678_ffff_ffff, 0x0123_4567_89ab_cdef), (0xabcd_0000_dead_beef, 0xfedc_ba98_7654_3210)] {
                 let got = run_lir(f, crc, data);
-                let want = ref_crc(crc, data, bits, poly);
+                let want = u64::from(ref_crc(crc as u32, data, bits, poly));
                 assert_eq!(got, want, "{name}({crc:#x}, {data:#x})");
                 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
                 unsafe {
+                    let crc32 = crc as u32;
                     let hw = match f {
-                        Crc32Fn::Crc32b => core::arch::aarch64::__crc32b(crc, data as u8),
-                        Crc32Fn::Crc32h => core::arch::aarch64::__crc32h(crc, data as u16),
-                        Crc32Fn::Crc32w => core::arch::aarch64::__crc32w(crc, data as u32),
-                        Crc32Fn::Crc32x => core::arch::aarch64::__crc32d(crc, data),
-                        Crc32Fn::Crc32cb => core::arch::aarch64::__crc32cb(crc, data as u8),
-                        Crc32Fn::Crc32ch => core::arch::aarch64::__crc32ch(crc, data as u16),
-                        Crc32Fn::Crc32cw => core::arch::aarch64::__crc32cw(crc, data as u32),
-                        Crc32Fn::Crc32cx => core::arch::aarch64::__crc32cd(crc, data),
+                        Crc32Fn::Crc32b => u64::from(core::arch::aarch64::__crc32b(crc32, data as u8)),
+                        Crc32Fn::Crc32h => u64::from(core::arch::aarch64::__crc32h(crc32, data as u16)),
+                        Crc32Fn::Crc32w => u64::from(core::arch::aarch64::__crc32w(crc32, data as u32)),
+                        Crc32Fn::Crc32x => u64::from(core::arch::aarch64::__crc32d(crc32, data)),
+                        Crc32Fn::Crc32cb | Crc32Fn::X86Crc32_32_8 => u64::from(core::arch::aarch64::__crc32cb(crc32, data as u8)),
+                        Crc32Fn::Crc32ch | Crc32Fn::X86Crc32_32_16 => u64::from(core::arch::aarch64::__crc32ch(crc32, data as u16)),
+                        Crc32Fn::Crc32cw | Crc32Fn::X86Crc32_32_32 => u64::from(core::arch::aarch64::__crc32cw(crc32, data as u32)),
+                        Crc32Fn::Crc32cx | Crc32Fn::X86Crc32_64_64 => u64::from(core::arch::aarch64::__crc32cd(crc32, data)),
                     };
                     assert_eq!(got, hw, "hw mismatch {name}({crc:#x}, {data:#x})");
                 }

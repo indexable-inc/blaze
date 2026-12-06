@@ -912,9 +912,13 @@ impl Cx {
             if idle == io.limits().poll_fuel {
                 return Err(Stopped::Stalled { span: self.span, polls: idle });
             }
-            match io.poll(deadline) {
-                0 => idle += 1,
-                _ => idle = 0,
+            match io.take_any_or_poll(tags, deadline) {
+                crate::io::PollStep::Found(found) => {
+                    self.resumed();
+                    return Ok(found);
+                }
+                crate::io::PollStep::Polled(0) => idle += 1,
+                crate::io::PollStep::Polled(_) => idle = 0,
             }
             self.resumed();
         }
@@ -985,12 +989,12 @@ impl Cx {
                 // updated (and, under the plant, moved) before the task goes on. Returning
                 // before `resumed` (84f2a75157) left a timer's wait unseen by it, so
                 // tests::placement's control never saw a task move.
-                Ok(done) => {
+                crate::io::PollStep::Found(done) => {
                     self.resumed();
                     return Ok(done);
                 }
-                Err(0) => idle += 1,
-                Err(_) => idle = 0,
+                crate::io::PollStep::Polled(0) => idle += 1,
+                crate::io::PollStep::Polled(_) => idle = 0,
             }
             self.resumed();
         }

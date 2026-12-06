@@ -14,7 +14,9 @@
  *   48 the camp stove is lit (the kettle simmers, its lid rattles);  55..62 the fire dies to embers, lamps go off;
  *   4..11 the thorn scene's beats, close together (the yelp, the licks, the whimper, the thorn out and its tink, the
  *      bandage wound), its second whimper at 23.4, the licks of the robot's hand at 24.8 and 25.3, the bandage pulled
- *      off at 54.5;  58 the fox yawns;  night from about 64 with the post lamp.
+ *      off at 54.5;  58 the fox yawns;  night from about 64 with the post lamp;
+ *   14.5 the squirrel chatters at the robot from the ground, 16.4..18.4 scolds from the crate stack, 27 cracks a nut up
+ *      on the catwalk's rail.
  * The weather over it (`weatherAt`; the world's own weather replaces it once it publishes one):
  *   clear and breezy to 22;  22..28 the cloud comes over and the wind rises;  28..31 the first
  *   separate drops;  31..44 a shower (lightning at 37 and 41.5, a far rumble after);  44..50 it eases, the drips go on
@@ -25,7 +27,8 @@
  * far one (only its roll) and a nearer one (its crack).
  */
 // The engine first, as the page loads it: world.ts and shaders.wgsl.ts import each other through it.
-import { type Frame, cameraAxes } from '../client/lib/hero/engine';
+import { type Frame } from '../client/lib/hero/engine';
+import { cameraAxes } from '../client/lib/hero/frames';
 import { RIG } from '../client/lib/hero/actors';
 import { type Beat, S, type SimEvent, igniter } from '../client/lib/hero/behave';
 import { type Cue, Listener, type ViewNow, headFor } from '../client/lib/hero/ear';
@@ -36,6 +39,7 @@ import { type EarLaw, type Spot, Voice, earsOf } from '../client/lib/hero/space'
 import { CLEAR, type Strike, type Weather, pourOf } from '../client/lib/hero/sky';
 import { REST, type Input } from '../client/lib/hero/story';
 import { BONE, DESK, FLOOR, FOX, PLACES, ROBOT, SCREEN, SOLIDS, TREE } from '../client/lib/hero/world';
+import type { SqSound } from '../client/lib/hero/squirrel';
 
 export const SECONDS = 72;
 const FPS = 12;
@@ -323,6 +327,13 @@ const THORN_ROWS: [Beat, 'fox' | 'robot', number, number, number?, V3?][] = [
 	['bandage_pull', 'fox', 54.5, 0.5],
 ];
 export const THORN_TOLD: { beat: Beat; who: 'fox' | 'robot'; t: number; dur: number; strength: number; p: V3 }[] = THORN_ROWS.map(([beat, who, t, dur, strength, p]) => ({ beat, who, t, dur, strength: strength ?? 1, p: p ?? FOX }));
+/** The squirrel's sounds in the minute (squirrel.ts `SqSound`): what, when, how long, where (its places in the yard). */
+const SQUIRREL_ROWS: [SqSound, number, number, V3][] = [
+	['chatter', 14.5, 0, [-4.3, FLOOR, 2.0]],
+	...Array.from({ length: 4 }, (_, i): [SqSound, number, number, V3] => ['scold', 16.4 + 0.55 * i, 0.33, [-4.22, 1.17, 1.36]]),
+	['crack', 27, 0, [-1.25, 3.48, -0.92]],
+];
+export const SQUIRREL_TOLD = SQUIRREL_ROWS.map(([what, t, dur, p]) => ({ what, t, dur, p }));
 /** The burner's lighting in the minute: the second its gas opens, its ticks (seconds from then) and its catch (at 15). */
 export const LIGHTING = { at: 15 - (S.catch - S.touch), ...igniter(rng(1), S.catch - S.touch) };
 const TOLD: SimEvent[] = (() => {
@@ -338,6 +349,7 @@ const TOLD: SimEvent[] = (() => {
 	fox('yawn', 57.6, 1.9);
 	for (let t = 62; t < 72; t += 1 / 0.28) fox('breath', t, 1 / 0.28);
 	for (const b of THORN_TOLD) out.push({ kind: 'scene', scene: 'thorn', beat: b.beat, who: b.who, dur: b.dur, x: b.p[0], z: b.p[2], time: at(b.t), strength: b.strength });
+	for (const q of SQUIRREL_TOLD) out.push({ kind: 'squirrel', what: q.what, dur: q.dur, x: q.p[0], y: q.p[1], z: q.p[2], time: at(q.t), strength: 1 });
 	return out.sort((a, b) => a.time - b.time);
 })();
 
@@ -348,7 +360,8 @@ export type SimOut = { L: string; R: string; cues: Record<string, number> };
  * cues heard. `kinds`: only these cues are played (the loops of `only`'s families still sound). `igniter`: the igniter's
  * bank, static/sound/igniter.wav as base64 (igniter-bank.ts `readBank`); a render that plays the lighting needs it.
  * `thorn`: the thorn scene's, static/sound/thorn.wav as base64 (thorn-bank.ts `readThornBank`); a render that plays
- * the fox's yelp or whimper needs it.
+ * the fox's yelp or whimper needs it. `squirrel`: the squirrel's, static/sound/squirrel.wav as base64 (squirrel-bank.ts
+ * `readSquirrelBank`); a render that plays its sounds needs it.
  */
 /**
  * `early` (s): a splice fizz cue that fell that long before the first step after zero; `untrimmed`: the sound's planted
@@ -364,6 +377,7 @@ export async function renderHero(a: {
 	plant?: Plant;
 	igniter?: string;
 	thorn?: string;
+	squirrel?: string;
 	early?: number;
 	untrimmed?: boolean;
 	/** More instants told, on the minute's clock (scripts/fox-voice-check.ts: the fox's growl and bark at a visitor). */
@@ -376,7 +390,8 @@ export async function renderHero(a: {
 	const ctx = new OfflineAudioContext(2, Math.round(sr * a.seconds), sr);
 	const igniter = a.igniter === undefined ? undefined : Promise.resolve(Uint8Array.from(atob(a.igniter), (c) => c.charCodeAt(0)).buffer);
 	const thorn = a.thorn === undefined ? undefined : Promise.resolve(Uint8Array.from(atob(a.thorn), (c) => c.charCodeAt(0)).buffer);
-	const sound = createHeroSound({ ctx, only: a.only ?? undefined, seed: a.seed, law: a.plant ? PLANTS[a.plant] : undefined, igniter, thorn, untrimmed: a.untrimmed });
+	const squirrel = a.squirrel === undefined ? undefined : Promise.resolve(Uint8Array.from(atob(a.squirrel), (c) => c.charCodeAt(0)).buffer);
+	const sound = createHeroSound({ ctx, only: a.only ?? undefined, seed: a.seed, law: a.plant ? PLANTS[a.plant] : undefined, igniter, thorn, squirrel, untrimmed: a.untrimmed });
 	await sound.ready;
 	await sound.start();
 	// The keys as the simulation tells them (behave.ts): the posed hands' presses above, each a step ahead.

@@ -20,7 +20,7 @@ use core::alloc::Allocator;
 use core::convert::Infallible;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, SharedAlloc, Vec as OwnVec};
 
 use crate::{
     Block, Flags, Op, Ty, View,
@@ -34,7 +34,7 @@ use crate::{
     op::{Field, Layout, Word, walk},
     pgo::{IndirectSiteEntry, PgoSiteTable},
     simplify::{
-        AllocRole, EscapeSummary, IndirectTarget, RegBudget, SimplifyError, SsaRegPlan,
+        AegraphOpts, AllocRole, EscapeSummary, IndirectTarget, RegBudget, SimplifyError, SsaRegPlan,
         SuperoptOpts, aegraph_optimize, apply_semantic_proofs_auto, auto_vectorize_loops, dead,
         devirt::{
             DirectTarget, direct_devirt, find_direct_func_addr_site, find_vtable_load_base,
@@ -2720,9 +2720,13 @@ fn opt_optimize_body<A: Allocator + Copy>(
     {
         cur = sp.func;
     }
-    let ae = aegraph_optimize(cur.view(), alloc)?;
-    let has_loops = ae.stats.loops.natural_loops > 0;
-    cur = ae.func;
+    let has_loops = {
+        let erased = Erased::new(alloc);
+        let ae = aegraph_optimize(cur.view(), AegraphOpts::new(true), erased.handle())?;
+        let has_loops = ae.stats.natural_loops > 0;
+        cur = ae.func.view().to_func_in(alloc);
+        has_loops
+    };
     if has_loops {
         let (hoisted, hoisted_count) = hoist_loop_invariants(cur.view(), alloc)?;
         if hoisted_count > 0 {
@@ -2760,7 +2764,11 @@ fn opt_optimize_body<A: Allocator + Copy>(
         false
     };
     if bce_changed || unsw_changed || ifc_changed {
-        cur = aegraph_optimize(cur.view(), alloc)?.func;
+        let erased = Erased::new(alloc);
+        cur = aegraph_optimize(cur.view(), AegraphOpts::new(true), erased.handle())?
+            .func
+            .view()
+            .to_func_in(alloc);
     }
     let stores = (0..cur.view().len()).filter(|&i| cur.view().op(i) == Op::Store).count();
     if has_loops || stores >= 2 {
@@ -3775,7 +3783,13 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
     let mut has_slot_dead: OwnVec<bool, A> = OwnVec::from_elem_in(false, view.slots.len(), alloc);
     for inst in 0..len {
         match view.op(inst) {
-            Op::Suspend | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer => return Ok(None),
+            Op::Suspend
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::StackPointer
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore => return Ok(None),
             Op::SlotDead => set_at(&mut has_slot_dead, to_idx(at(view.data, inst, 0)), true),
             _ => {}
         }

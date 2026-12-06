@@ -70,8 +70,6 @@ pub mod builder;
 /// Canonical flat deduplicated CSR CFG, Cooper-Harvey-Kennedy dominator tree, post-dominators,
 /// and loop analysis.
 pub mod cfg;
-/// SSA constant-time information-flow verifier (docs/plan/design/constant-time.md).
-pub mod const_time;
 /// The coroutine pass (decision D73): a body with `suspend`s to its `poll`, its state's drop
 /// glue and the state's layout.
 pub mod coroutine;
@@ -85,8 +83,6 @@ pub mod defunc;
 #[cfg(any(test, feature = "eval"))]
 pub mod eval;
 pub mod flags;
-/// Hopcroft `O(n log n)` Myhill-Nerode state-machine minimization and canonical `Switch` emission.
-pub mod fsm_min;
 /// Deterministic fuel-accounting and cooperative-preemption pass for multi-tenant serverless LIR.
 pub mod fuel;
 pub mod func;
@@ -117,13 +113,9 @@ pub mod portable_pgo;
 /// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
 pub mod pre;
 pub mod print;
-/// Sub-byte & quantized numerics lowering, bit-exact IEEE/OCP FP8 oracles, and NEON helpers.
-pub mod quant;
 /// The linear simplify stage in front of the Fast tier (backend-next.md D100 point 1): scalar
 /// replacement of slots that do not escape, then (S2) propagation and dead code.
 pub mod simplify;
-/// `.do` coroutine frame layout onto `TenantMemorySlice` and `fn main() using ...` capability manifest.
-pub mod slice_frame;
 /// ThinLTO function summaries for cost-model inlining and incremental early cutoff.
 pub mod summary;
 /// Proof-Carrying Native Serverless isolation gate (`TenantCert`, fuel cycle coverage, SLH).
@@ -145,15 +137,12 @@ pub use op::{
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
 pub use simplify::{
-    BvTranslationCert, BvTranslationVerdict, CertifiedOptResult, CertifiedOptVerdict,
-    CertifiedParamProof, CertifiedSemProofOutput, ParamProof, RewriteRuleReport, SemProofOutput,
-    SemProofStats, amac, apply_certified_semantic_proofs, apply_semantic_proofs,
-    apply_semantic_proofs_auto, bce, bce_hoist,
-    cert_validate, certified_opt, coldsplit, coro_opt, devirt, egraph, escape, gemm, ifconv,
-    jump_thread, loopnest, mach_egraph, memopt, modulo_sched, optimize_and_certify, prefetch,
-    rvsdg, sched, semproof, simd_idioms, slp, soa, speculate, stream_fusion, superopt, taildup,
-    thread_jumps, unroll, unswitch, validate_pass_bv_lrat, vectorize,
-    verify_optimizer_rewrite_suite,
+    BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, ParamProof, RewriteRuleReport,
+    SemProofOutput, SemProofStats, aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto,
+    bce, bce_hoist, cert_validate, certified_opt, coldsplit, coro_opt, devirt, escape, gemm,
+    ifconv, jump_thread, licm, loopnest, mach_egraph, memopt, modulo_sched, prefetch, reg_budget,
+    rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
+    unroll, unswitch, validate_pass_bv_lrat, vectorize, verify_optimizer_rewrite_suite,
 };
 #[cfg(any(test, feature = "eval"))]
 pub use simplify::validate;

@@ -884,17 +884,23 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
         ]
     );
 
-    // 5. Linux cross target emits `--target` and `--sysroot <root>` WITHOUT `-mmacosx-version-min`.
+    // 5. Linux cross target emits `--target`, `--sysroot <root>`, and `-idirafter <root>/include` WITHOUT `-mmacosx-version-min`.
     let linux_flags = with alloc = alloc {
         let mut flags = Scratch::new();
         push_pinned_sysroot_flags("aarch64-unknown-linux-gnu", "/opt/sysroots/linux-arm64", &["-O2"], &mut flags);
         flags
     };
-    bstd::test::assert_eq!(linux_flags.len(), 3);
-    let linux_strs: [&str; 3] = core::array::from_fn(|i| linux_flags[i].0.as_str());
+    bstd::test::assert_eq!(linux_flags.len(), 5);
+    let linux_strs: [&str; 5] = core::array::from_fn(|i| linux_flags[i].0.as_str());
     bstd::test::assert_eq!(
         linux_strs,
-        ["--target=aarch64-unknown-linux-gnu", "--sysroot", "/opt/sysroots/linux-arm64"]
+        [
+            "--target=aarch64-unknown-linux-gnu",
+            "--sysroot",
+            "/opt/sysroots/linux-arm64",
+            "-idirafter",
+            "/opt/sysroots/linux-arm64/include",
+        ]
     );
 
     let _ = fs::remove_dir_all(&home);

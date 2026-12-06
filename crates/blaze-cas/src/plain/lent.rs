@@ -1470,6 +1470,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.renew_root(name, life_ns)
     }
 
+    /// O(1) lease renewal AND exact-key reliance for an already-live sibling root `name`
+    /// ([`Plain::rely_root`]): restores this process's open-time key atomically if concurrent GC
+    /// evicted it or a concurrent writer replaced it while this commit publishes dependent roots.
+    pub fn rely_root(&self, name: &str, life_ns: u64) -> Renewed {
+        self.inner.borrow_mut().store.rely_root(name, life_ns)
+    }
+
     /// O(segments + roots + retired) check of whether compaction or GC housekeeping is due at
     /// `now_ns` ([`Plain::needs_housekeeping`]).
     pub fn needs_housekeeping(&self, now_ns: u64) -> bool {

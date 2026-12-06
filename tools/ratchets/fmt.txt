@@ -105,7 +105,7 @@ blaze-js	0	0	21	0	0
 blaze-json	5	2	19	12	27
 blaze-keyed	9	4	157	79	46
 blaze-kit	3	6	8	45	72
-blaze-ladder	135	8	627	2062	591
+blaze-ladder	135	8	627	2060	591
 blaze-launch	8	1	100	80	36
 blaze-launch-rt	35	1	140	294	150
 blaze-launcher	1	0	1	72	3
@@ -113,7 +113,7 @@ blaze-leb128	1	0	1	2	4
 blaze-lex	2	0	16	9	6
 blaze-lint	1	0	73	17	3
 blaze-lint-defs	6	1	19	15	28
-blaze-lir	26	0	411	218	128
+blaze-lir	26	0	411	218	124
 blaze-lower	8	1	147	114	47
 blaze-machine	7	0	84	99	45
 blaze-manifest	11	3	26	45	55
@@ -146,7 +146,7 @@ blaze-report	8	0	75	62	44
 blaze-rng	0	0	1	0	0
 blaze-roots	0	1	25	0	3
 blaze-run	35	0	250	273	165
-blaze-scope	47	1	381	626	183
+blaze-scope	44	1	338	445	172
 blaze-screen	4	0	81	186	260
 blaze-script	6	2	41	243	26
 blaze-search	1	0	16	5	5
@@ -176,7 +176,7 @@ blaze-tar	5	1	17	22	21
 blaze-term-api	2	0	9	9	7
 blaze-text	0	0	14	25	9
 blaze-text-size	0	2	0	5	7
-blaze-tier	7	1	44	85	30
+blaze-tier	7	1	44	81	30
 blaze-tiling	0	0	13	0	0
 blaze-tokens	2	0	14	10	10
 blaze-toml	6	3	16	0	40
@@ -192,7 +192,7 @@ blaze-url	6	3	5	10	29
 blaze-verify	0	7	29	15	25
 blaze-vim	0	0	23	1	2
 blaze-vt	1	2	277	5	12
-blaze-world	21	0	46	268	82
+blaze-world	21	0	46	266	82
 blaze-ws-query	2	0	17	40	16
 blaze-zstd	1	0	8	17	4
 edition	6	0	8	2	19

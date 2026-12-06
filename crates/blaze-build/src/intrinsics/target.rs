@@ -89,17 +89,23 @@ pub enum Target {
     /// `llvm.x86.xgetbv`: read extended control register `XCR[ecx]` into `edx:eax` (`fn(u32) -> i64`;
     /// core's `core::arch::x86_64::_xgetbv`). Built by [`build_xgetbv`].
     X86Xgetbv,
+    /// `llvm.x86.ssse3.pshuf.b.128`: 16-byte in-lane shuffle (`fn(u8x16, u8x16) -> u8x16`).
+    X86Pshufb128,
+    /// `llvm.x86.avx2.pshuf.b`: 32-byte (2x16-byte in-lane) shuffle (`fn(u8x32, u8x32) -> u8x32`).
+    X86Pshufb256,
 }
 
-/// Every barrier and hint, in declaration order (the float functions are target/float.rs's
-/// `FNS` at its `SHAPES`).
-pub const ALL: [Target; 6] = [
+/// Every barrier, hint, and standalone x86 target intrinsic in declaration order (the float, NEON,
+/// SHA3, SHA2, CRC32 and PMULL families live in their own submodules).
+pub const ALL: [Target; 8] = [
     Target::Aarch64Isb,
     Target::Aarch64Dmb,
     Target::Aarch64Dsb,
     Target::Aarch64Hint,
     Target::X86Pause,
     Target::X86Xgetbv,
+    Target::X86Pshufb128,
+    Target::X86Pshufb256,
 ];
 
 /// The most bytes of an unknown name [`UnknownTarget`] keeps.
@@ -176,6 +182,8 @@ impl Target {
             Target::Aarch64Hint => "llvm.aarch64.hint",
             Target::X86Pause => "llvm.x86.sse2.pause",
             Target::X86Xgetbv => "llvm.x86.xgetbv",
+            Target::X86Pshufb128 => "llvm.x86.ssse3.pshuf.b.128",
+            Target::X86Pshufb256 => "llvm.x86.avx2.pshuf.b",
             Target::Float(call) => call.link_name(),
             Target::Neon(call) => call.link_name(),
             Target::Sha3(call) => call.link_name(),
@@ -213,6 +221,9 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         Target::X86Xgetbv => {
             return Err(BuildError::Target { target: t, expr: None, why: "`xgetbv` built as a barrier with an immediate (a build bug)" });
         }
+        Target::X86Pshufb128 | Target::X86Pshufb256 => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`pshufb` built as a barrier with an immediate (a build bug)" });
+        }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
     // `ty` answers `Ty::NONE` for a value past the function's, so the index below is in range
@@ -246,4 +257,12 @@ pub fn build_xgetbv<A: Allocator + Clone>(b: &mut Builder<A, Full>, xcr: Value) 
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
     let id = b.intrinsic(Target::X86Xgetbv.link_name(), sig);
     Ok(b.target_intrinsic(id, &[xcr]))
+}
+
+/// Builds `llvm.x86.ssse3.pshuf.b.128` (`vty = <16 x i8>`) or `llvm.x86.avx2.pshuf.b`
+/// (`vty = <32 x i8>`) as a native `Op::TargetIntrinsic` lowered directly to `(v)pshufb`.
+pub fn build_x86_pshufb<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, vty: Ty, tbl: Value, mask: Value) -> Value {
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(vty), Param::of(vty)], &[Param::of(vty)]);
+    let id = b.intrinsic(t.link_name(), sig);
+    b.target_intrinsic(id, &[tbl, mask])
 }

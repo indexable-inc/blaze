@@ -837,11 +837,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             Some(found) => found,
             None => {
                 let repr = self.local_repr(p)?;
-                let (size, align) = self.size_align(repr);
-                let slot = self.b.slot(size, align, SlotKind::Named);
-                self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
-                self.pat_state.slots_mut()[p.ix()] = Some((Home::Slot(slot), repr));
-                (Home::Slot(slot), repr)
+                let home = if let Some(param_index) = self.witness_byval_param(repr) {
+                    let ptr = self.dyn_alloc_witness(param_index)?;
+                    Home::At(ptr, 0)
+                } else {
+                    let (size, align) = self.size_align(repr);
+                    let slot = self.b.slot(size, align, SlotKind::Named);
+                    self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
+                    Home::Slot(slot)
+                };
+                self.pat_state.slots_mut()[p.ix()] = Some((home, repr));
+                (home, repr)
             }
         };
         let to = self.home(home);

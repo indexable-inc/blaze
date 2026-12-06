@@ -22,7 +22,7 @@
  * story starts at `STORY_AT`). --zoom looks closer: centre on the frame point u,v
  * (fractions from its left and top) at k times the size, to judge detail. --bench draws frames the way the page does
  * and prints the GPU time of a frame (timestamp queries) and the script time to issue it, in ms.
- * --follow fox|robot|robin|tit centres --zoom's look on that one at each frame's own second (`--zoom 0,0,8 --follow fox`): a
+ * --follow fox|robot|robin|tit|squirrel centres --zoom's look on that one at each frame's own second (`--zoom 0,0,8 --follow fox`): a
  * contact sheet of a walk stays on the walker (a bird: on its eye, at the exact second). In a --burst the look is held
  * where it was at `from`, unless --track: then it follows frame by frame (`--burst 20,2.4,60 --zoom 0,0,10 --follow
  * robin --track --strip 40`: a bird's takeoff and flight, a frame a sixtieth). --at x,y,z centres it on a point of the world instead (metres; the
@@ -125,8 +125,8 @@ const hover = arg('hover');
 // --at x,y,z: centre the closer look on that point of the world (with --zoom 0,0,k for how close; 6 if not given).
 const lookAt = arg('at')?.split(',').map(Number) as [number, number, number] | undefined;
 if (lookAt && lookAt.length !== 3) throw new Error('--at: x,y,z');
-// --follow fox|robot|robin|tit: centre --zoom's closer look on that one, wherever it is at each frame's second (u,v are then unused).
-const FOLLOW = ['fox', 'robot', 'robin', 'tit'] as const;
+// --follow fox|robot|robin|tit|squirrel: centre --zoom's closer look on that one, wherever it is at each frame's second (u,v are then unused).
+const FOLLOW = ['fox', 'robot', 'robin', 'tit', 'squirrel'] as const;
 const follow = arg('follow') as (typeof FOLLOW)[number] | undefined;
 if (follow && !FOLLOW.includes(follow)) throw new Error(`--follow: ${FOLLOW.join(', ')}`);
 // --weather rain|storm|clearing|fog|clear: hold that weather (stills, bursts and the bench); fair when left out.

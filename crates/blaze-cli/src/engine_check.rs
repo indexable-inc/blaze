@@ -692,45 +692,53 @@ fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolc
     let mut at = 2;
     while let Some(arg) = args.get(at) {
         at += 1;
-        match arg {
-            "-h" | "--help" => return Ok(WarmToolchainParsed::Help),
-            "--fresh" => fresh = true,
-            "--offline" => flags.offline = true,
-            "--stats" => flags.stats = true,
-            "--target" => {
+        if arg == "-h" {
+            return Ok(WarmToolchainParsed::Help);
+        }
+        let Some(long) = arg.strip_prefix("--") else {
+            return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
+        };
+        let (name, inline_val) = match long.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (long, None),
+        };
+        match (name, inline_val) {
+            ("help", None) => return Ok(WarmToolchainParsed::Help),
+            ("fresh", None) => fresh = true,
+            ("offline", None) => flags.offline = true,
+            ("stats", None) => flags.stats = true,
+            ("target", Some(raw)) => {
+                if raw.is_empty() {
+                    return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
+                }
+                flags.target = Some(raw);
+            }
+            ("target", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 flags.target = Some(raw);
             }
-            "--workers" => {
+            ("workers", Some(raw)) => {
+                let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
+                flags.workers = Some(parsed);
+            }
+            ("workers", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
                 flags.workers = Some(parsed);
             }
-            "--origin" => {
+            ("origin", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 flags.origin = Some(raw);
             }
-            "--origin-key" => {
+            ("origin-key", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
                 at += 1;
                 flags.origin_key = Some(raw);
             }
-            other => {
-                if let Some(raw) = other.strip_prefix("--target=") {
-                    if raw.is_empty() {
-                        return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
-                    }
-                    flags.target = Some(raw);
-                } else if let Some(raw) = other.strip_prefix("--workers=") {
-                    let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
-                    flags.workers = Some(parsed);
-                } else {
-                    return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE));
-                }
-            }
+            _ => return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE)),
         }
     }
     let target = flags.target_triple()?;
@@ -1453,26 +1461,7 @@ fn edge_at<'l, R>(
         darwin_sysroot_env,
     };
     let terminal = out.is_terminal();
-    // `detect` reads its variables through an infallible lookup; pre-read every variable it
-    // inspects so any refused env read fails cleanly via `?` without tunneling through a `Cell`.
-    let terminal_vars: [(&str, Option<&str>); 14] = [
-        ("TERM", var("TERM")?),
-        ("TERM_PROGRAM", var("TERM_PROGRAM")?),
-        ("CLICOLOR_FORCE", var("CLICOLOR_FORCE")?),
-        ("CI", var("CI")?),
-        ("NO_COLOR", var("NO_COLOR")?),
-        ("COLORTERM", var("COLORTERM")?),
-        ("TMUX", var("TMUX")?),
-        ("STY", var("STY")?),
-        ("KITTY_WINDOW_ID", var("KITTY_WINDOW_ID")?),
-        ("LC_ALL", var("LC_ALL")?),
-        ("LC_CTYPE", var("LC_CTYPE")?),
-        ("LANG", var("LANG")?),
-        ("WT_SESSION", var("WT_SESSION")?),
-        ("COLORFGBG", var("COLORFGBG")?),
-    ];
-    let terminal_var = |name: &str| terminal_vars.iter().find_map(|&(k, v)| (k == name).then_some(v)).flatten();
-    let caps = blaze_report::frame::detect(&terminal_var, terminal, out.size().map(|size| size.cols), flags.color);
+    let caps = crate::print::report_caps(env, out, flags.color)?;
     let view = blaze_report::frame::plain::view(flags.view, terminal);
     // The checkout's root as its edge resolved it (`Served::at_edge`), never `PWD` (rule 75):
     // a finding's link is this root joined with its checkout-relative path. A simulated world
@@ -1651,6 +1640,11 @@ pub(crate) struct Standing<'r, 'm> {
     pub(crate) target: crate::graph::TargetTriple,
     /// True when the checkout came from a remote GitHub repo (`remote_checkout.rs`).
     pub(crate) is_remote: bool,
+    /// True when `check_for_start` skipped eager `Stage::Bodies` on non-target transitive
+    /// workspace dependency crates (`CheckScope::Bin`), so `engine_start::body_ids` classifies
+    /// those non-target workspace deps as `Place::CheckoutDep` (demand-driven via `SharedTyping`
+    /// + CAS-cached `dep_typed_key`).
+    pub(crate) lazy_dep_bodies: bool,
 }
 
 /// Borrowed lazy macOS SDK handle handed to start-time proc-macro runners (`RunProcs`) so
@@ -1803,6 +1797,19 @@ impl CheckScope<'_> {
     }
 }
 
+/// Whether this check defers eager `Stage::Bodies` on non-target transitive workspace dependency
+/// crates to demand-driven `SharedTyping` during `walk` (`blaze build`/`run`/`export` via
+/// `check_for_start` under `CheckScope::Bin`, where `skip_lints == true`).
+///
+/// Target-package units (`list.package(at) == package`) ALWAYS run eager `Stage::Bodies` so every
+/// type/borrow error in the user's own crate (even in unused functions) is reported immediately,
+/// while `blaze check` (`CheckScope::Whole`, `skip_lints == false`) and `blaze test` remain 100%
+/// eager across all checked crates.
+#[inline]
+pub(crate) fn is_lazy_dep_bodies(scope: CheckScope<'_>, skip_lints: bool) -> bool {
+    skip_lints && matches!(scope, CheckScope::Bin { .. })
+}
+
 /// How a start command (`blaze run`, `blaze test`, `blaze export`) asks [`check_for_start`] to
 /// resolve and scope its check before running the start closure.
 #[derive(Clone, Copy, Debug)]
@@ -1898,6 +1905,37 @@ impl ScopedUnits {
                     *slot = true;
                     stack.push(dep);
                 }
+            }
+        }
+        Some(ScopedUnits { allowed })
+    }
+
+    /// Target-package subset of `scoped` for demand-driven dependency body checking
+    /// (`CheckScope::Bin`): allows ONLY workspace member units belonging to `package`
+    /// (`list.member(at) && scoped.allows(at) && list.package(at) == package`).
+    /// Transitive workspace dependency crates (`list.package(at) != package`) remain in `scoped`
+    /// (so `Units`/`Outlines`/`Scripts`/`Names`/`Heads` run normally), while their eager
+    /// `Stage::Bodies` tasks are skipped and checked on demand by `SharedTyping` during `walk`.
+    pub(crate) fn of_target_package(
+        scope: CheckScope<'_>,
+        list: &blaze_world::crate_list::CrateList<'_>,
+        scoped: Option<&ScopedUnits>,
+        alloc: blaze_own::Alloc<'static>,
+    ) -> Option<ScopedUnits> {
+        use blaze_world::crate_list::CrateGraph as _;
+        let CheckScope::Bin { package, .. } = scope else {
+            return None;
+        };
+        let scoped = scoped?;
+        let n = list.len();
+        let mut allowed = blaze_own::Vec::from_elem_in(false, n, alloc);
+        for at in 0..n {
+            if list.member(at)
+                && scoped.allows(at)
+                && list.package(at) == package
+                && let Some(slot) = allowed.get_mut(at)
+            {
+                *slot = true;
             }
         }
         Some(ScopedUnits { allowed })
@@ -3516,6 +3554,7 @@ pub(crate) fn open_pinned_standing<R>(
         impl_shelf: &impl_shelf,
         target: place.target,
         is_remote: false,
+        lazy_dep_bodies: matches!(scope, CheckScope::Bin { .. }),
     };
     let started = start(standing, phases, rng);
     if let Some(fault) = impl_shelf.fault() {
@@ -4841,6 +4880,7 @@ fn check_and_open<R>(
                     impl_shelf: impl_shelf_dyn,
                     target: place.target,
                     is_remote,
+                    lazy_dep_bodies: is_lazy_dep_bodies(check_scope, skip_lints) && !checked.used_whole_root,
                 })
             }
             _ => None,
@@ -5114,6 +5154,9 @@ pub(crate) struct Checked {
     pub(crate) store_mapped_all: bool,
     /// The `Signature` head tasks entered this request (lane RH4's edit rows count them).
     pub(crate) signatures_entered: u32,
+    /// Number of non-target transitive workspace dependency `Stage::Bodies` tasks skipped by
+    /// demand-driven dependency body checking (`is_lazy_dep_bodies`, Rule 23 causal counter).
+    pub(crate) eager_dep_bodies_skipped: u32,
     /// The `Lint` tasks entered this request and their findings (engine_lints.rs `seen`).
     pub(crate) lints: crate::engine_lints::LintsSeen,
     /// The bodies in files no member crate's module tree reaches (engine_bodies.rs
@@ -5206,6 +5249,9 @@ fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unrea
         CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
             error: blaze_engine::last::LastError::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }),
         })) => Some(crate::engine_answer::Unreadable::Pages(*missing)),
+        CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
+            error: blaze_engine::last::LastError::Pages(reach @ blaze_engine::pages::PagesError::Reach { .. }),
+        })) => Some(crate::engine_answer::Unreadable::Pages(*reach)),
         CliError::EngineCheck(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { key, .. })) => {
             Some(crate::engine_answer::Unreadable::Missing { key: *key })
         }
@@ -5694,6 +5740,8 @@ struct CheckedSetup<'f, 'h> {
     given_answers: SVec<'h, (Name, blaze_ids::ContentId)>,
     ready_woken: Option<(SVec<'h, Name>, crate::engine_ready_edit::Woke, SVec<'h, Task>)>,
     scoped: Option<ScopedUnits>,
+    eager_bodies: Option<ScopedUnits>,
+    eager_dep_bodies_skipped: u32,
     lint_texts: SVec<'h, InHandLintText>,
     resplit_sidecars: SVec<'h, ResplitSidecarEntry<'h>>,
 }
@@ -6199,7 +6247,11 @@ fn checking<'f, 's: 'f>(
         // names checked, bodies checked whole); if it holds any finding/note (possibly in an
         // unrelated crate outside `check_scope`), we fall through to narrow cleanly into
         // `answer_root` without re-running standing Heads or Bodies.
-        let whole_clean_cert = !own_whole
+        let whole_base = own_whole
+            || (base == crate::engine_ready_edit::StoredBase::OtherCheckout
+                && !check_scope.is_whole()
+                && base_line.from == BaseFrom::OtherWorkspace);
+        let whole_clean_cert = !whole_base
             || (facts.findings == 0
                 && facts.printed.names
                 && facts.printed.bodies_whole
@@ -6208,32 +6260,14 @@ fn checking<'f, 's: 'f>(
         let own_certifies = base == crate::engine_ready_edit::StoredBase::Own
             && crate::engine_answer::reach_roots_live_without_root(&opened.lent, cert_reach_root, frame);
         let other_certifies = base == crate::engine_ready_edit::StoredBase::OtherCheckout
-            && check_scope.is_whole()
-            && !own_whole
-            && !own_scoped
+            && base_line.from == BaseFrom::OtherWorkspace
             && unreadable.is_none()
             && pointer.leaves.len() > 0
             && pointer.certifies_under(&tools)
             && preopened_root.is_some();
         let lints_satisfied = skip_lints || !facts.printed.lints_skipped;
         if !moved && facts.printed.replayable && lints_satisfied && facts.owed == 0 && (own_certifies || other_certifies) {
-            let adopted = match preopened_root.as_ref() {
-                Some(root_dir) if other_certifies => crate::engine_answer::adopt_certified(
-                    cx,
-                    &mut store,
-                    &opened.lent,
-                    answer_root.as_str(),
-                    pointer,
-                    root_dir,
-                    base_aux,
-                    &followed.now,
-                    &journal,
-                    request_mem_of(request_mem_slot)?.shared(),
-                    frame,
-                )?,
-                _ => None,
-            };
-            let scoped_filtered = if whole_clean_cert || !own_certifies {
+            let scoped_filtered = if whole_clean_cert {
                 None
             } else {
                 match filter_whole_lines_for_scope(cx, &mut store, pointer, &followed.now, lines, check_scope, request_mem_of(request_mem_slot)?.shared(), heap.alloc())? {
@@ -6244,15 +6278,38 @@ fn checking<'f, 's: 'f>(
                     }
                 }
             };
-            if (own_certifies && (whole_clean_cert || scoped_filtered.is_some())) || adopted.is_some() {
+            let can_certify = whole_clean_cert || scoped_filtered.is_some();
+            // Adopt whole-workspace cross-worktree bases under `whole_root` (even for scoped
+            // `blaze test` / `blaze run` / `blaze build` requests) so this worktree gains a clean
+            // whole-workspace answer in O(1) with 0 rebuilt tasks and serves subsequent commands
+            // directly from `own_whole`.
+            let adopt_root = if !check_scope.is_whole() { whole_root.as_str() } else { answer_root.as_str() };
+            let adopted = match preopened_root.as_ref() {
+                Some(root_dir) if other_certifies && can_certify => crate::engine_answer::adopt_certified(
+                    cx,
+                    &mut store,
+                    &opened.lent,
+                    adopt_root,
+                    pointer,
+                    root_dir,
+                    base_aux,
+                    &followed.now,
+                    &journal,
+                    request_mem_of(request_mem_slot)?.shared(),
+                    frame,
+                )?,
+                _ => None,
+            };
+            if (own_certifies && can_certify) || adopted.is_some() {
                 apply_cert_dep_probe_snapshot(command_probes, cert_dep_probe_hex.get());
                 // The certificate's print and commit, then its profile, each in a call of its own
                 // (rule 54: no stage's temporaries in this frame).
-                let cert_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
+                let used_whole = own_whole || (adopted.is_some() && !check_scope.is_whole());
+                let cert_root = if used_whole { whole_root.as_str() } else { answer_root.as_str() };
                 if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, cert_root, &followed.now, frame)?; sweep_counts.status = Some(sweep.counts()); }
                 let cert_view_slot = if scoped_filtered.is_some() {
                     None
-                } else if own_whole {
+                } else if used_whole {
                     Some(crate::engine_lines::ViewSlot::load(&opened.lent, whole_root.as_str(), fresh, shown, &tools, frame)?)
                 } else {
                     None
@@ -6285,7 +6342,7 @@ fn checking<'f, 's: 'f>(
                 let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
                 phases.mark_cx(cx, "store committed", frame);
                 let ignore = if adopted.is_some() { CheckoutIgnore::Ensure } else { CheckoutIgnore::AlreadyPresent };
-                let mut checked = certificate_checked(cx, root, stood, sweep_counts, &journal_counts, &cleanup, phases, heap, frame, own_whole, ignore)?;
+                let mut checked = certificate_checked(cx, root, stood, sweep_counts, &journal_counts, &cleanup, phases, heap, frame, used_whole, ignore)?;
                 #[cfg(test)]
                 {
                     checked.store_segments = store_segments;
@@ -6644,6 +6701,7 @@ fn checking<'f, 's: 'f>(
     // phase path, the phase setup. Each in a single `own_frame` returning a heap-boxed struct so
     // none of the setup's locals, closures, or 14-field outputs sit on `checking`'s debug stack
     // frame under the stages (rule 54).
+    let lazy_dep_bodies = is_lazy_dep_bodies(check_scope, skip_lints);
     let mut ready_preflight = None;
     if matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. }) && !crate::engine_units::ready_lays_out() {
         let attempt = own_frame(|| -> Result<Result<blaze_own::Box<CheckedSetup<'_, '_>, blaze_own::Alloc<'static>>, crate::engine_ready_edit::ReadyRefused>, CliError> {
@@ -6742,6 +6800,10 @@ fn checking<'f, 's: 'f>(
             let mut planned: SVec<'_, Planned> = SVec::new_in(alloc);
             planned.extend(given_planned.iter().map(|(one, _, _)| *one));
             crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), (!skip_lints).then_some(&linting.rules), reach, alloc, &mut planned);
+            let eager_bodies = lazy_dep_bodies
+                .then(|| plan_list.and_then(|list| ScopedUnits::of_target_package(check_scope, list, scoped.as_ref(), heap.alloc())))
+                .flatten();
+            let eager_dep_bodies_skipped = prune_lazy_dep_body_tasks(&mut planned, plan_list, reach, eager_bodies.as_ref(), frame);
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -6805,6 +6867,8 @@ fn checking<'f, 's: 'f>(
                     given_answers,
                     ready_woken: Some((woken, woke, entering_tasks)),
                     scoped,
+                    eager_bodies,
+                    eager_dep_bodies_skipped,
                     lint_texts,
                     resplit_sidecars,
                 },
@@ -7214,6 +7278,10 @@ fn checking<'f, 's: 'f>(
                 }
             }
             crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), (!skip_lints).then_some(&linting.rules), reach, alloc, &mut planned);
+            let eager_bodies = lazy_dep_bodies
+                .then(|| plan_list.and_then(|list| ScopedUnits::of_target_package(check_scope, list, scoped.as_ref(), heap.alloc())))
+                .flatten();
+            let eager_dep_bodies_skipped = prune_lazy_dep_body_tasks(&mut planned, plan_list, reach, eager_bodies.as_ref(), frame);
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -7245,6 +7313,8 @@ fn checking<'f, 's: 'f>(
                     given_answers: SVec::new_in(alloc),
                     ready_woken: None,
                     scoped,
+                    eager_bodies,
+                    eager_dep_bodies_skipped,
                     lint_texts,
                     resplit_sidecars,
                 },
@@ -7269,6 +7339,8 @@ fn checking<'f, 's: 'f>(
     let planned = &setup.planned;
     let given_answers = &mut setup.given_answers;
     let scoped = setup.scoped.as_ref();
+    let eager_bodies = setup.eager_bodies.as_ref();
+    let eager_dep_bodies_skipped = setup.eager_dep_bodies_skipped;
     let resplit_sidecars = &setup.resplit_sidecars;
     let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new(linting.rules, tools.0[blaze_drive::Kind::Lint.index()].0));
     if skip_lints {
@@ -7329,8 +7401,14 @@ fn checking<'f, 's: 'f>(
     // Restore the producer marks the current plan can consume. Only a build script needs its
     // old read list, to order this request's checkout reads and script runs. In a frame of its
     // own ([`own_frame`]): its rows' `?` results are not the stages'.
+    // Also verify every standing `CrateScope` record and its owned expansion/D189 children are
+    // held in `opened.lent` BEFORE `Stage::Heads` runs or any findings are printed, so a
+    // stale/evicted names record triggers `StoredRecovery` cleanly instead of failing 381+ heads
+    // with `NoText` and crashing `save()`.
+    let mut restored_scopes: Vec<(Name, blaze_drive::Key), _> = Vec::new_in(heap.alloc());
     if ready_woken.is_none() {
         own_frame(|| -> Result<(), CliError> {
+            let mut scope_check_buf: Vec<blaze_cas::Key, _> = Vec::new_in(heap.alloc());
             for task in planned.iter().filter(|one| matches!(one.phase.stage, Stage::Scripts | Stage::Names)) {
                 let name = task.name;
                 // One header lookup gives both `facts` and `record` when backed by `stored`
@@ -7353,7 +7431,14 @@ fn checking<'f, 's: 'f>(
                 let made = if row.failed || name.kind == Kind::Given {
                     None
                 } else {
-                    Some((record.ok_or(EngineCheckError::MissingRecord { name })?, row.out))
+                    let rec = record.ok_or(EngineCheckError::MissingRecord { name })?;
+                    if name.kind == Kind::CrateScope {
+                        scope_check_buf.clear();
+                        crate::engine_answer_rows::verify_scope_record_owned(&opened.lent, rec, &mut scope_check_buf)
+                            .map_err(crate::engine_answer::reach_error)?;
+                        restored_scopes.push((name, rec));
+                    }
+                    Some((rec, row.out))
                 };
                 if row.phase.stage == Stage::Scripts {
                     if name.kind == Kind::Script {
@@ -7668,7 +7753,7 @@ fn checking<'f, 's: 'f>(
     let scope = cx.scope();
     let mut pipeline = crate::engine_scripts::Pipeline::new(&scope, job_frame, job_alloc.handle(), &handles);
     // What the names say of the found files, set once by the drive ([`serve_found`]).
-    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, served: core::cell::OnceCell::new() };
+    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, eager_bodies, served: core::cell::OnceCell::new() };
     // The drive's state, made once and placed in the request's frame: every stage from here is
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
@@ -7842,7 +7927,7 @@ fn checking<'f, 's: 'f>(
             || base != crate::engine_ready_edit::StoredBase::Own
             || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
             || serving.served.get().is_some();
-        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, heap, alloc, frame)?;
+        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, scoped, eager_bodies, heap, alloc, frame)?;
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
         // The closing line's count: every file the request has an outline of (on the ready setup,
@@ -7850,6 +7935,27 @@ fn checking<'f, 's: 'f>(
         let files_checked = slots.unwrap_or_else(|| u32::try_from(outlined.len()).unwrap_or(u32::MAX));
         if let Some(live) = live {
             live.see(blaze_screen::Step::Says);
+        }
+        // Re-verify carried `CrateScope` records and their owned children right before printing
+        // (`*printed_out = true`), catching any mid-run concurrent compaction that swept a base
+        // segment after a phase `flush_puts()` adopted a newer manifest so `StoredRecovery` can
+        // still retry cleanly before any output is emitted.
+        if !restored_scopes.is_empty() {
+            let mut scope_check_buf: Vec<blaze_cas::Key, _> = Vec::new_in(heap.alloc());
+            for &(name, rec) in &restored_scopes {
+                if records.changes.contains_key(&name) {
+                    continue;
+                }
+                if finished.answer.row_facts(name).map_err(EngineError::from)?.is_some_and(|row| !row.failed) {
+                    scope_check_buf.clear();
+                    crate::engine_answer_rows::verify_scope_record_owned(&opened.lent, rec, &mut scope_check_buf)
+                        .map_err(crate::engine_answer::reach_error)?;
+                }
+            }
+        } else if let (crate::engine_ready_edit::Chosen::Wake { .. }, Some(last)) = (chosen, stored.as_ref())
+            && let Some(work) = finished.answer.work()
+        {
+            last.verify_dirty_scope_records(&opened.lent, work.rows.keys().copied(), |name| records.changes.contains_key(&name), alloc)?;
         }
         *printed_out = true;
         let printed = print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?;
@@ -8036,13 +8142,13 @@ fn checking<'f, 's: 'f>(
         let same_own_root = !fresh && !own_whole && base != crate::engine_ready_edit::StoredBase::OtherCheckout;
         if let Some(key) = next_grains {
             let unchanged = same_own_root && grains_record == Some(key);
-            if !unchanged || !opened.lent.renew_root(grains_root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
+            if !unchanged || !opened.lent.rely_root(grains_root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                 store.pin(grains_root.as_str(), &[key])?;
             }
         }
         if let Some(key) = next_members {
             let unchanged = same_own_root && members_record == Some(key);
-            if !unchanged || !opened.lent.renew_root(members_root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
+            if !unchanged || !opened.lent.rely_root(members_root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                 store.pin(members_root.as_str(), &[key])?;
             }
         }
@@ -8218,6 +8324,7 @@ fn checking<'f, 's: 'f>(
             #[cfg(test)]
             store_mapped_all: _store_mapped_all,
             signatures_entered,
+            eager_dep_bodies_skipped,
             lints: lints.seen(&outlined),
             ownerless: (bodies.ownerless, bodies.ownerless_paths(&outlined)),
             files: *file_counts,
@@ -8345,6 +8452,8 @@ fn lines_of<'a, 'f>(
     // The sweep's rows: where a units record's manifest is ([`manifest_path`]).
     rows: &Rows<'_>,
     skipped: &Skipped<'_>,
+    scoped: Option<&ScopedUnits>,
+    eager_bodies: Option<&ScopedUnits>,
     heap: &'static blaze_own::Heap,
     alloc: SharedAlloc<'a>,
     frame: &Frame,
@@ -8549,12 +8658,12 @@ fn lines_of<'a, 'f>(
                 skipped_roots.push(path);
             }
         }
-        let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, records, outlined, &skipped_roots, &mut lines, &mut unused_dep_keys, frame)?;
+        let ran = crate::unused_deps::collect(cx, root, store, laid, names, finished, records, outlined, &skipped_roots, scoped, eager_bodies, last_lines, &mut lines, &mut unused_dep_keys, frame)?;
         if !ran {
-            carry_standing_unused = true;
+            carry_standing_unused = scoped.is_none() || !topology_changed;
         }
     } else {
-        carry_standing_unused = true;
+        carry_standing_unused = scoped.is_none() || !topology_changed;
     }
     if carry_standing_unused {
         if let Ok(Some(units_row)) = finished.answer.row_facts(Name::units()) {
@@ -8888,6 +8997,7 @@ fn certificate_checked(
         #[cfg(test)]
         store_mapped_all: false,
         signatures_entered: 0,
+        eager_dep_bodies_skipped: 0,
         lints: crate::engine_lints::LintsSeen::default(),
         ownerless: (0, std::vec::Vec::new_in(std::alloc::Global)),
         files: Files::default(),
@@ -8997,8 +9107,69 @@ struct ServeFound<'d, 'r> {
     external: &'d [Name],
     /// Each file's place from the walk ([`plan`]): a found file's names its last flags.
     places: &'d [(Name, blaze_engine::pages::FilePlace)],
+    /// Target-package subset of `scoped` when demand-driven dependency body checking is active
+    /// (`is_lazy_dep_bodies`), so dynamically discovered dependency files also skip eager `Stage::Bodies`.
+    eager_bodies: Option<&'d ScopedUnits>,
     /// Set once, by [`serve_found`], only when what the names said moves the plan.
     served: core::cell::OnceCell<Served<'r>>,
+}
+
+/// Filters out `Kind::BodyCheck` tasks in `planned` whose file is reached ONLY by non-target
+/// transitive workspace dependency crates (when `is_lazy_dep_bodies` is active for `CheckScope::Bin`),
+/// returning the number of skipped `Stage::Bodies` tasks (Rule 23 causal counter).
+///
+/// Every target-package unit (`eager_bodies.allows(at)`) keeps 100% of its `Kind::BodyCheck` tasks
+/// so all type/borrow errors in the user's own crate (even in unused functions) are still reported
+/// immediately, while non-target workspace dependency crates retain their `Outlines`, `Scripts`,
+/// `Names`, and `Heads` (`ImplBucket` + `Signature`) tasks and defer body checking to demand-driven
+/// `SharedTyping` during `walk`.
+fn prune_lazy_dep_body_tasks(
+    planned: &mut SVec<'_, Planned>,
+    list: Option<&blaze_world::crate_list::CrateList<'_>>,
+    reach: Option<&crate::engine_body_plan::Reach>,
+    eager_bodies: Option<&ScopedUnits>,
+    frame: &Frame,
+) -> u32 {
+    use blaze_world::crate_list::CrateGraph as _;
+    let (Some(list), Some(reach), Some(eager_bodies)) = (list, reach, eager_bodies) else {
+        return 0;
+    };
+    let rank_count = usize::try_from(reach.len()).unwrap_or(0);
+    if rank_count == 0 {
+        return 0;
+    }
+    let mut eager_rank = blaze_own::Vec::from_elem_in(false, rank_count, frame);
+    let mut any_eager = false;
+    for at in 0..list.len() {
+        if eager_bodies.allows(at) {
+            let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
+            if let Some(rank) = reach.rank_of(scope_name)
+                && let Ok(idx) = usize::try_from(rank)
+                && let Some(slot) = eager_rank.get_mut(idx)
+            {
+                *slot = true;
+                any_eager = true;
+            }
+        }
+    }
+    if !any_eager {
+        return 0;
+    }
+    let before = planned.len();
+    planned.retain(|one| {
+        if one.name.kind != Kind::BodyCheck {
+            return true;
+        }
+        let ranks = reach.ranks(one.file);
+        ranks.is_empty()
+            || ranks.iter().any(|&(_, rank)| {
+                usize::try_from(rank)
+                    .ok()
+                    .and_then(|idx| eager_rank.get(idx).copied())
+                    .unwrap_or(false)
+            })
+    });
+    u32::try_from(before.saturating_sub(planned.len())).unwrap_or(u32::MAX)
 }
 
 /// What the names said of the found files (D161), applied ([`serve_found`]): the request's
@@ -10562,6 +10733,7 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     }
     let mut plan_now: SVec<'r, Planned> = SVec::new_in(alloc);
     crate::engine_ready_edit::file_tasks(&merged, &skipped_now, &external_now, true, serve.rules.as_ref(), reach, alloc, &mut plan_now);
+    let _ = prune_lazy_dep_body_tasks(&mut plan_now, Some(list), reach, serve.eager_bodies, &scratch);
     if serve.unsafe_policy.forbids_non_blessed() {
         for one in plan_now.iter_mut() {
             if one.name.kind == Kind::BodyCheck {
@@ -16529,8 +16701,12 @@ mod r4_tests {
     const TEST_CFG: &[(&str, Option<&str>)] = &[("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];
 
     fn write_file(io: &Io, rel: &str, text: &str) {
+        write_file_in(io, "ws", rel, text);
+    }
+
+    fn write_file_in(io: &Io, checkout: &str, rel: &str, text: &str) {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let path = Path::new(&std::format!("ws/{rel}")).expect("path");
+        let path = Path::new(&std::format!("{checkout}/{rel}")).expect("path");
         io.need_fs()
             .expect("fs")
             .root()
@@ -16566,9 +16742,30 @@ mod r4_tests {
     }
 
     fn run_check(io: &Io, toolchain: blaze_toolchain::ToolchainId, scope: CheckScope<'static>) -> (u32, super::Checked) {
+        run_check_opts(io, toolchain, scope, false, Some(crate::engine_ready_edit::Driver::Phases))
+    }
+
+    fn run_check_opts(
+        io: &Io,
+        toolchain: blaze_toolchain::ToolchainId,
+        scope: CheckScope<'static>,
+        skip_lints: bool,
+        driver: Option<crate::engine_ready_edit::Driver>,
+    ) -> (u32, super::Checked) {
+        run_check_in(io, "ws", toolchain, scope, skip_lints, driver)
+    }
+
+    fn run_check_in(
+        io: &Io,
+        checkout: &'static str,
+        toolchain: blaze_toolchain::ToolchainId,
+        scope: CheckScope<'static>,
+        skip_lints: bool,
+        driver: Option<crate::engine_ready_edit::Driver>,
+    ) -> (u32, super::Checked) {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
-        let root = fs.open_dir(&cx, &Path::new("ws").expect("ws")).expect("open ws");
+        let root = fs.open_dir(&cx, &Path::new(checkout).expect("checkout")).expect("open checkout");
         let out = io.need_out().expect("out");
         let err = io.need_err().expect("err");
         let host = io.need_host().expect("host");
@@ -16585,7 +16782,7 @@ mod r4_tests {
             toolchain,
             heap: blaze_own::testing::heap(),
             place: Place {
-                checkout: "ws",
+                checkout,
                 served: crate::engine_script_reads::Served::Simulated,
                 cert_file: None,
                 cert_dir: None,
@@ -16618,10 +16815,10 @@ mod r4_tests {
             origin: None,
             remote_cas: None,
             names_oracle: crate::engine_names::NamesOracle::Off,
-            driver: Some(crate::engine_ready_edit::Driver::Phases),
+            driver,
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
             scope,
-            skip_lints: false,
+            skip_lints,
         };
         let mut shown = crate::print::Shown::new(
             blaze_report::frame::Caps::LINES,
@@ -16849,6 +17046,343 @@ mod r4_tests {
         assert_eq!(io.trace(|trace| trace.dropped()), 0, "trace must not drop spans");
         let prof2 = read_profile(&io);
         assert!(prof2.contains(LAYOUT_SPAN), "manifest edit must record units::lay in profile:\n{prof2}");
+    }
+
+    /// Rule 23 causal test for Front-End Speedrun Part 2 (demand-driven dependency body checking):
+    /// 1. Under `CheckScope::Bin` + `skip_lints = true` (what `check_for_start` runs for
+    ///    `blaze build` / `blaze run` / `--aot-experimental`), `dep_lib`'s 11 functions (`used` +
+    ///    `dead_0..dead_9`) plan **0** eager `Stage::Bodies` tasks (`eager_dep_bodies_skipped == 11`),
+    ///    while `app`'s own 2 bodies (`main` + `app_unused`) ARE eagerly checked.
+    /// 2. Repeat start hits the fast certificate (`entered == 0`).
+    /// 3. `blaze check` (`CheckScope::Whole`, `skip_lints = false`) is 100% unchanged: it NEVER
+    ///    falsely certifies from the `Bin` start answer and eagerly checks ALL 11 `dep_lib` bodies.
+    /// 4. Target-package Rule 4 parity: a type error AND a borrow error inside `app`'s own UNUSED
+    ///    function are STILL caught eagerly by `CheckScope::Bin` + `skip_lints = true`.
+    /// 5. Causal proof on `dep_lib::dead_0`: planting a type error inside unused `dep_lib::dead_0`
+    ///    does NOT enter `dep_lib` bodies during `CheckScope::Bin` start (`eager_dep_bodies_skipped == 11`),
+    ///    while `blaze check` (`CheckScope::Whole`) catches it eagerly.
+    #[test]
+    fn demand_driven_dep_bodies_skips_dep_stage_bodies_catches_target_errors_and_preserves_blaze_check() {
+        let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+
+        let dep_clean = "\
+pub fn used() -> u32 { 42 }
+pub fn dead_0() -> u32 { 0 }
+pub fn dead_1() -> u32 { 1 }
+pub fn dead_2() -> u32 { 2 }
+pub fn dead_3() -> u32 { 3 }
+pub fn dead_4() -> u32 { 4 }
+pub fn dead_5() -> u32 { 5 }
+pub fn dead_6() -> u32 { 6 }
+pub fn dead_7() -> u32 { 7 }
+pub fn dead_8() -> u32 { 8 }
+pub fn dead_9() -> u32 { 9 }
+";
+        let app_clean = "\
+fn app_unused() -> u32 { 7 }
+fn main() { let _ = dep_lib::used(); }
+";
+
+        write_file(
+            &io,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"dep_lib\", \"app\"]\nresolver = \"2\"\n",
+        );
+        write_file(
+            &io,
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"dep_lib\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep_lib\"]\n",
+        );
+        write_file(
+            &io,
+            "dep_lib/Cargo.toml",
+            "[package]\nname = \"dep_lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&io, "dep_lib/src/lib.rs", dep_clean);
+        write_file(
+            &io,
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep_lib = { path = \"../dep_lib\" }\n",
+        );
+        write_file(&io, "app/src/main.rs", app_clean);
+
+        let bin_scope = CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+
+        // 1. Cold `check_for_start` (`CheckScope::Bin` + `skip_lints = true`):
+        //    0 eager `Stage::Bodies` tasks for `dep_lib` (`eager_dep_bodies_skipped == 11`),
+        //    only `app`'s 2 bodies entered, and `dep_lib` heads still ran.
+        let (bin_errs, bin_cold) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert_eq!((bin_errs, bin_cold.failures), (0, 0), "cold bin start must be clean");
+        assert_eq!(
+            bin_cold.eager_dep_bodies_skipped, 11,
+            "all 11 dep_lib bodies (used + dead_0..dead_9) must skip eager Stage::Bodies"
+        );
+        assert_eq!(
+            bin_cold.stages[blaze_engine::Stage::Bodies.index()].entered, 2,
+            "only app's 2 bodies (main + app_unused) may enter eager Stage::Bodies; dep_lib must have 0"
+        );
+        assert!(
+            bin_cold.stages[blaze_engine::Stage::Heads.index()].entered > 0,
+            "Stage::Heads must still run for scoped crates"
+        );
+
+        // 2. Repeat `check_for_start` hits the fast certificate (0 tasks entered).
+        let (repeat_errs, bin_repeat) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert_eq!((repeat_errs, bin_repeat.failures), (0, 0));
+        assert!(bin_repeat.certified, "repeat bin start must hit certificate");
+        assert_eq!(bin_repeat.entered, 0);
+
+        // 3. `blaze check` (`CheckScope::Whole`, `skip_lints = false`) is 100% unchanged:
+        //    never certifies from `CheckScope::Bin`, skips 0 dep bodies, checks all 11 dep_lib bodies!
+        let (whole_errs, whole_checked) = run_check_opts(&io, toolchain, CheckScope::Whole, false, None);
+        assert_eq!((whole_errs, whole_checked.failures), (0, 0));
+        assert!(!whole_checked.certified, "blaze check must never certify from a narrower Bin start answer");
+        assert_eq!(whole_checked.eager_dep_bodies_skipped, 0, "blaze check must skip 0 dep bodies");
+        assert!(
+            whole_checked.stages[blaze_engine::Stage::Bodies.index()].entered >= 11,
+            "blaze check must eagerly check all 11 dep_lib bodies (entered={})",
+            whole_checked.stages[blaze_engine::Stage::Bodies.index()].entered
+        );
+
+        // 4. Target-package Rule 4 parity (type error in unused `app` fn caught eagerly).
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_file(
+            &io,
+            "app/src/main.rs",
+            "fn app_unused() -> u32 { true }\nfn main() { let _ = dep_lib::used(); }\n",
+        );
+        let (target_ty_errs, target_ty_checked) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert!(
+            target_ty_errs > 0,
+            "type error in app's own unused fn must be caught eagerly by check_for_start (errs={target_ty_errs}, status={:?})",
+            target_ty_checked.status
+        );
+
+        // 5. Target-package Rule 4 parity (borrow error in unused `app` fn caught eagerly).
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_file(
+            &io,
+            "app/src/main.rs",
+            "fn app_unused() -> u32 { let mut x = 1u32; let r1 = &mut x; let r2 = &mut x; *r1 = 2; *r2 = 3; x }\nfn main() { let _ = dep_lib::used(); }\n",
+        );
+        let (target_bc_errs, target_bc_checked) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert!(
+            target_bc_errs > 0,
+            "borrow error in app's own unused fn must be caught eagerly by check_for_start (errs={target_bc_errs}, status={:?})",
+            target_bc_checked.status
+        );
+
+        // 6. Causal control: restore clean `app`, plant a type error inside UNUSED `dep_lib::dead_0`.
+        //    `check_for_start` (`Bin` + `skip_lints`) skips `dep_lib` bodies (`eager_dep_bodies_skipped == 11`,
+        //    0 errors in `check_for_start`), while `blaze check` (`Whole`) still catches `dead_0`'s error!
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_file(&io, "app/src/main.rs", app_clean);
+        write_file(
+            &io,
+            "dep_lib/src/lib.rs",
+            &dep_clean.replace("pub fn dead_0() -> u32 { 0 }", "pub fn dead_0() -> u32 { true }"),
+        );
+        let (dead_bin_errs, dead_bin_checked) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert_eq!(
+            (dead_bin_errs, dead_bin_checked.failures),
+            (0, 0),
+            "unused dep_lib::dead_0 must not be eagerly body-checked during CheckScope::Bin start"
+        );
+        assert_eq!(
+            dead_bin_checked.eager_dep_bodies_skipped, 11,
+            "all 11 dep_lib bodies must remain skipped on Ready/Phases edit"
+        );
+        let (dead_whole_errs, _) = run_check_opts(&io, toolchain, CheckScope::Whole, false, None);
+        assert!(
+            dead_whole_errs > 0,
+            "blaze check (CheckScope::Whole) must still eagerly catch dep_lib::dead_0's type error"
+        );
+    }
+
+    /// Regression + Rule 23 causal test for false-positive `error[unused-dependency]` when a
+    /// scoped `blaze test --test <it>` shares `~/.blaze/store` with a prior whole-workspace check
+    /// (`own_whole` or another worktree's `BASES_ROOT`):
+    ///
+    /// - `dep` declares `[dev-dependencies] util` and references `util::magic()` ONLY inside a
+    ///   `#[cfg(test)]` body in `dep/src/lib.rs`, while also having integration test `dep/tests/it.rs`.
+    /// - After a whole-workspace check populates the shared store, `preserve_standing_sibling_names`
+    ///   keeps `dep`'s unit-test `CrateScope` alive during `CheckScope::Test { bin_roots: &["dep/tests/it.rs"] }`
+    ///   even though `dep`'s unit-test `Heads`/`Bodies` are outside `scoped`.
+    /// - `unused_deps::member_checked_completely` MUST respect `scoped` and never falsely flag
+    ///   `util` as unused (either on an edited same-checkout scoped test or on a second worktree
+    ///   sharing the store), while a genuinely unused dev-dependency IS still denied under
+    ///   `CheckScope::Whole`.
+    #[test]
+    fn scoped_test_on_shared_store_never_emits_false_positive_unused_dependency() {
+        let io = Io::simulated(SimWorld::new(88, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+
+        let seed_ws = |dir: &str| {
+            write_file_in(&io, dir, "Cargo.toml", "[workspace]\nmembers = [\"util\", \"dep\"]\nresolver = \"2\"\n");
+            write_file_in(
+                &io,
+                dir,
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\ndependencies = [\"util\"]\n",
+            );
+            write_file_in(&io, dir, "util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+            write_file_in(&io, dir, "util/src/lib.rs", "pub fn magic() -> u32 { 42 }\n");
+            write_file_in(
+                &io,
+                dir,
+                "dep/Cargo.toml",
+                "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\nutil = { path = \"../util\" }\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "dep/src/lib.rs",
+                "pub fn value() -> u32 { 7 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit_uses_util() {\n        let _ = util::magic();\n    }\n}\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "dep/tests/it.rs",
+                "#[test]\nfn integration_ok() {\n    let _ = dep::value();\n}\n",
+            );
+        };
+
+        seed_ws("wt_a");
+        seed_ws("wt_b");
+
+        // 1. Whole-workspace check in `wt_a` populates the shared store + `BASES_ROOT`.
+        let (whole_errs, whole_checked) = run_check_in(&io, "wt_a", toolchain, CheckScope::Whole, false, None);
+        assert_eq!((whole_errs, whole_checked.failures), (0, 0), "whole check in wt_a must pass");
+
+        let it_scope = CheckScope::Test {
+            packages: &["dep", "util"],
+            bin: None,
+            bin_roots: &["dep/tests/it.rs"],
+        };
+
+        // 2. Same-checkout scoped test after editing `dep/tests/it.rs` (forces Phases with
+        //    `preserve_standing_sibling_names` over `wt_a`'s standing `own_whole` answer!).
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_file_in(
+            &io,
+            "wt_a",
+            "dep/tests/it.rs",
+            "// edited\n#[test]\nfn integration_ok() {\n    let _ = dep::value();\n}\n",
+        );
+        let (same_errs, same_checked) = run_check_in(&io, "wt_a", toolchain, it_scope, false, None);
+        assert_eq!(
+            (same_errs, same_checked.failures),
+            (0, 0),
+            "scoped --test it after whole check must NEVER emit false-positive unused-dependency"
+        );
+
+        // 3. Cross-worktree (`wt_b`) scoped test sharing the store after an edit to `dep/tests/it.rs`
+        //    (forces `OtherCheckout` base narrowing with `preserve_standing_sibling_names`!).
+        write_file_in(
+            &io,
+            "wt_b",
+            "dep/tests/it.rs",
+            "// wt_b edit\n#[test]\nfn integration_ok() {\n    let _ = dep::value();\n}\n",
+        );
+        let (cross_errs, cross_checked) = run_check_in(&io, "wt_b", toolchain, it_scope, false, None);
+        assert_eq!(
+            (cross_errs, cross_checked.failures),
+            (0, 0),
+            "cross-worktree scoped --test it sharing store must NEVER emit false-positive unused-dependency"
+        );
+
+        // 4. Causal control: removing `util::magic()` from `dep/src/lib.rs` makes `util` genuinely
+        //    unused, which `CheckScope::Whole` MUST still catch and deny!
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_file_in(
+            &io,
+            "wt_a",
+            "dep/src/lib.rs",
+            "pub fn value() -> u32 { 7 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit_no_util() {\n        let _ = super::value();\n    }\n}\n",
+        );
+        let (real_unused_errs, _) = run_check_in(&io, "wt_a", toolchain, CheckScope::Whole, false, None);
+        assert!(
+            real_unused_errs > 0,
+            "CheckScope::Whole must still deny a genuinely unused dev-dependency"
+        );
+    }
+
+    /// Rule 23 causal proof of cross-worktree shared-store cache reuse (`wt_a` -> `wt_b` / `wt_c`):
+    /// - `wt_a` runs a cold `CheckScope::Whole` build (`entered > 0`).
+    /// - Fresh `wt_b` (identical files, distinct checkout directory) running scoped `CheckScope::Test`
+    ///   adopts `wt_a`'s whole-workspace base under `wt_b`'s `whole_root` with **100% cache reuse**
+    ///   (`certified == true`, `entered == 0`, `used_whole_root == true`).
+    /// - Fresh `wt_c` (identical files, distinct checkout directory) running scoped `CheckScope::Bin`
+    ///   (`skip_lints = true`) likewise adopts with **100% cache reuse** (`certified == true`,
+    ///   `entered == 0`, `used_whole_root == true`).
+    /// - Subsequent `CheckScope::Whole` in `wt_b` hits `wt_b`'s own adopted `whole_root` directly
+    ///   (`certified == true`, `entered == 0`), and a 1-file edit in `wt_b` re-enters only that
+    ///   file's tasks (>90% reuse).
+    #[test]
+    fn cross_worktree_shared_store_achieves_100pct_reuse_across_whole_test_and_bin_scopes() {
+        let io = Io::simulated(SimWorld::new(99, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+
+        let seed_ws = |dir: &str| {
+            write_file_in(&io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
+            write_file_in(
+                &io,
+                dir,
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n",
+            );
+            write_file_in(&io, dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+            write_file_in(&io, dir, "dep/src/lib.rs", "pub fn value() -> u32 { 7 }\n");
+            write_file_in(
+                &io,
+                dir,
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            );
+            write_file_in(&io, dir, "app/src/main.rs", "fn main() { let _ = dep::value(); }\n");
+        };
+
+        seed_ws("wt_a");
+        seed_ws("wt_b");
+        seed_ws("wt_c");
+
+        // 1. Cold whole-workspace check in `wt_a`.
+        let (errs_a, cold_a) = run_check_in(&io, "wt_a", toolchain, CheckScope::Whole, false, None);
+        assert_eq!((errs_a, cold_a.failures), (0, 0));
+        assert!(cold_a.entered > 0, "cold wt_a must build tasks (entered={})", cold_a.entered);
+
+        // 2. Fresh `wt_b` running scoped `CheckScope::Test` achieves 100% reuse via `adopt_certified`.
+        let test_scope = CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+        let (errs_b_test, b_test) = run_check_in(&io, "wt_b", toolchain, test_scope, false, None);
+        assert_eq!((errs_b_test, b_test.failures), (0, 0));
+        assert!(b_test.certified, "fresh wt_b scoped test must certify from wt_a's shared whole base");
+        assert_eq!(b_test.entered, 0, "fresh wt_b scoped test must rebuild 0 tasks");
+        assert!(b_test.used_whole_root, "fresh wt_b scoped test must adopt into wt_b's whole_root");
+
+        // 3. Fresh `wt_c` running scoped `CheckScope::Bin` (`skip_lints = true`) achieves 100% reuse.
+        let bin_scope = CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+        let (errs_c_bin, c_bin) = run_check_in(&io, "wt_c", toolchain, bin_scope, true, None);
+        assert_eq!((errs_c_bin, c_bin.failures), (0, 0));
+        assert!(c_bin.certified, "fresh wt_c scoped bin must certify from wt_a's shared whole base");
+        assert_eq!(c_bin.entered, 0, "fresh wt_c scoped bin must rebuild 0 tasks");
+        assert!(c_bin.used_whole_root, "fresh wt_c scoped bin must adopt into wt_c's whole_root");
+
+        // 4. Subsequent `CheckScope::Whole` in `wt_b` hits its adopted `whole_root` with 0 rebuilt.
+        let (errs_b_whole, b_whole) = run_check_in(&io, "wt_b", toolchain, CheckScope::Whole, false, None);
+        assert_eq!((errs_b_whole, b_whole.failures), (0, 0));
+        assert!(b_whole.certified, "wt_b whole check must hit its adopted whole_root");
+        assert_eq!(b_whole.entered, 0);
+
+        // 5. 1-file body edit in `wt_b`: only that file's tasks enter (>90% cache reuse).
+        let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
+        write_file_in(&io, "wt_b", "app/src/main.rs", "fn main() { let _ = dep::value() + 1; }\n");
+        let (errs_b_edit, b_edit) = run_check_in(&io, "wt_b", toolchain, CheckScope::Whole, false, None);
+        assert_eq!((errs_b_edit, b_edit.failures), (0, 0));
+        assert!(b_edit.entered > 0 && b_edit.entered <= 4, "1-file edit in wt_b should enter <= 4 tasks, got {} (vs cold {})", b_edit.entered, cold_a.entered);
     }
 }
 
@@ -17550,13 +18084,13 @@ mod pipelined_dag_tests {
         );
         match parse(&["blaze", "warm-toolchain", "--target"]) {
             Err(crate::CliError::Usage(_)) => {}
-            Err(error) => panic!("missing --target value returned {error}"),
-            Ok(_) => panic!("missing --target value must fail"),
+            Err(other) => panic!("missing --target value must fail with Usage, got {other:?}"),
+            Ok(parsed) => panic!("missing --target value must fail, got {parsed:?}"),
         }
         match parse(&["blaze", "warm-toolchain", "--target=bogus-triple"]) {
             Err(crate::CliError::Usage(_)) => {}
-            Err(error) => panic!("unknown target triple returned {error}"),
-            Ok(_) => panic!("unknown target triple must fail"),
+            Err(other) => panic!("unknown target triple must fail with Usage, got {other:?}"),
+            Ok(parsed) => panic!("unknown target triple must fail, got {parsed:?}"),
         }
 
         // CLI spec (`BLAZE_APP`) also accepts `warm-toolchain --target <triple>`.

@@ -33,7 +33,7 @@ use crate::guarded::guard;
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, NamesError, ResolveOpts, SourceTexts, resolve_one_with};
 use crate::scope_record::{DepRecord, Module, Parts, Reaches, ScopeOf, VariantsOf, Verified};
-use crate::task::{First, MacroBody, MacroSrc, Par, Variant};
+use crate::task::{MacroBody, MacroSrc, Par, Variant};
 
 /// A dependency as the resolution reads it: finished in this process, read from its record in
 /// place (the default) or decoded (the control form), or solved on demand, group by group (E13,
@@ -1756,7 +1756,7 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
     for d in slots.iter().flatten() {
         built.ask(|| Question::krate(*d, alloc));
     }
-    let names = resolve_one_with::<S, P>(&graph, input, id, source, &built, sources, par, First::Prefetch, prepares, kept, opts, bump).map_err(CrateScopeError::Names)?;
+    let names = resolve_one_with::<S, P>(&graph, input, id, source, &built, sources, par, prepares, kept, opts, bump).map_err(CrateScopeError::Names)?;
     let answer = then(names, &built)?;
     Ok((answer, asked.take()))
 }

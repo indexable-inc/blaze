@@ -63,7 +63,7 @@ use crate::body_ids::{Grant, Make, WalkError};
 use crate::code_records::reads::{self, Answers, ReadKind, ReadLog, ReadPlant, ReadsError, Recorded, Verdict};
 #[cfg(any(test, feature = "testing"))]
 use crate::code_records::CodeStore;
-use crate::code_records::{Builder, Callee, CodeRecordError, Declared, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables};
+use crate::code_records::{Builder, Callee, CodeRecordError, Declared, DirectIselCounters, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables_tracked};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::LazyRefusal;
@@ -214,6 +214,12 @@ pub struct PolyCanonStats {
     pub shared_hits: u64,
     /// Distinct canonical layout-erased generic instantiations compiled in this maker session.
     pub unique_instances: u64,
+    /// Concrete generic instantiations lowered as 2-instruction cold witness trampolines
+    /// (Phase 2 ref/Box witness-table generics).
+    pub witness_trampolines: u64,
+    /// Distinct 1× witness-parameterized generic bodies compiled in this maker session
+    /// (`WITNESS_BODY_ITEM`).
+    pub unique_witness_bodies: u64,
 }
 
 /// A made function at or past this many bytes of code or of estimated frame is reported
@@ -702,6 +708,8 @@ struct Work {
     last_entry_prefix_len: Option<usize>,
     /// Session-wide polymorphization canonicalization counters.
     poly_stats: PolyCanonStats,
+    /// Session-wide live [`blaze_emit::opt::direct_isel::DirectFastIselSink`] cold AArch64 hit/unsupported counters.
+    direct_isel_stats: DirectIselCounters,
     /// Whether full depth-4 BFS callee-side interprocedural polymorphization (`compute_poly_summary`
     /// with speculative `try_ensure`) is permitted when `interproc_poly_mode_for` also allows it.
     /// Disabled by default on production makers (`Maker::of_roots` / `Maker::of_start`), which run
@@ -1023,6 +1031,7 @@ impl MakerState {
             read_plant: ReadPlant::None,
             last_entry_prefix_len: None,
             poly_stats: PolyCanonStats::default(),
+            direct_isel_stats: DirectIselCounters::default(),
             interproc_poly: true,
         };
         let core = MakerCore {
@@ -1086,6 +1095,11 @@ impl MakerState {
     /// Polymorphization canonicalization counters recorded by this worker state.
     pub fn poly_stats(&self) -> PolyCanonStats {
         self.core.work.poly_stats
+    }
+
+    /// Cold AArch64 [`blaze_emit::opt::direct_isel::DirectFastIselSink`] hit/unsupported counters.
+    pub fn direct_isel_stats(&self) -> DirectIselCounters {
+        self.core.work.direct_isel_stats
     }
 
     #[cfg(test)]
@@ -1451,6 +1465,9 @@ pub(super) fn static_fn_tabled<P: FrontEnd>(program: &P, mut instance: Instance,
     if let Some(target) = blaze_build::mono_outline_of(instance, ground) {
         return target.owner;
     }
+    if let Some(target) = blaze_build::witness_body_of(instance, ground) {
+        return target.owner;
+    }
     if let Ok([first, _]) = ground.list(instance.args)
         && let Some(closure) = blaze_build::closure_of(ground, *first)
     {
@@ -1603,6 +1620,13 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => PolySink::Entry(2),
     };
     let poly_plan = prepare_poly_instance_reuse(program, typing, core, checks, i, tabled, instance, poly_sink, fn_alloc)?;
+    let witness_trampoline = if matches!(poly_sink, PolySink::Entry(0 | 1))
+        && matches!(poly_plan, PolyReusePlan::Direct { .. })
+    {
+        prepare_witness_trampoline_plan(program, core, i, tabled, instance, fn_alloc)?
+    } else {
+        None
+    };
     let (instance, pending_poly_cache, count_unique_after) = match poly_plan {
         PolyReusePlan::Hit { cache_key, rep_instance, extra_reads } => {
             if let (Some(cached_entry), BuildSink::Entry { entry, lir_capture }) =
@@ -1630,17 +1654,21 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         PolyReusePlan::Direct { count_unique } => (instance, None, count_unique),
     };
     let mut pull_owners = 0usize;
-    let (build_i, build_instance) = prepare_instance_build(
-        program,
-        typing,
-        core,
-        fn_alloc,
-        checks,
-        i,
-        tabled,
-        instance,
-        &mut pull_owners,
-    )?;
+    let (build_i, build_instance) = if witness_trampoline.is_some() {
+        (i, instance)
+    } else {
+        prepare_instance_build(
+            program,
+            typing,
+            core,
+            fn_alloc,
+            checks,
+            i,
+            tabled,
+            instance,
+            &mut pull_owners,
+        )?
+    };
     let mut owners = 0usize;
     let built_phase = run_build_phase1(
         program,
@@ -1651,6 +1679,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         tabled,
         build_i,
         build_instance,
+        witness_trampoline.as_ref(),
         &mut owners,
         &mut pull_owners,
     )?;
@@ -1668,6 +1697,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         build_i,
         build_instance,
         built_phase,
+        witness_trampoline.is_some(),
         &mut owners,
         sink,
     )?;
@@ -1725,6 +1755,11 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                     .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
             }
         }
+    }
+    if witness_trampoline.is_some() {
+        core.work.poly_stats.witness_trampolines += 1;
+    } else if build_instance.item == blaze_build::WITNESS_BODY_ITEM {
+        core.work.poly_stats.unique_witness_bodies += 1;
     }
     if count_unique_after {
         core.work.poly_stats.unique_instances += 1;
@@ -1910,7 +1945,7 @@ fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
 /// [`BuiltPhase<Alloc<'f>>`] inside `fn_alloc`. Any missing fact (`Missing` /
 /// `OpaqueOwnerUnchecked` / `NoTrait` / `Check` / `PullConstants`) retries only Phase 1.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "Phase 1 build loop threads front end, core state, witness trampoline plan, and retry counters")]
 fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
     program: &mut P,
     typing: &mut T,
@@ -1920,6 +1955,7 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
     tabled: ItemKey,
     build_i: usize,
     build_instance: Instance,
+    witness_trampoline: Option<&WitnessTrampolinePlan>,
     owners: &mut usize,
     pull_owners: &mut usize,
 ) -> Result<BuiltPhase<Alloc<'f>>, RunError> {
@@ -1928,7 +1964,7 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
         let MakerCore { checked, tables, work, .. } = &mut *core;
         let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
         let bodies = Bodies { checked: &checked[..], closures: t.closures, coroutines: t.coroutines, const_at: t.const_at, overflow: work.overflow, ub: work.ub, panic: work.panic, alloc: fn_alloc };
-        let step = build_lir_phase(&*program, &bodies, work, build_i, build_instance, fn_alloc);
+        let step = build_lir_phase(&*program, &bodies, work, build_i, build_instance, witness_trampoline, fn_alloc);
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
         match step {
             Ok(Phase1::Built(built)) => return Ok(built),
@@ -1996,6 +2032,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
     build_i: usize,
     build_instance: Instance,
     built_phase: BuiltPhase<Alloc<'f>>,
+    skip_lir_capture: bool,
     owners: &mut usize,
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<(), RunError> {
@@ -2016,6 +2053,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
             build_i,
             build_instance,
             &mut built_phase,
+            skip_lir_capture,
             fn_alloc,
             sink,
         );
@@ -2410,6 +2448,8 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     // the ground table) is kept until the tables are put back, then returned.
     let at: Result<Option<List>, RunError> = if instance.item == function.key {
         Ok(Some(instance.args))
+    } else if let Some(target) = blaze_build::witness_body_of(instance, work.ground.view()) {
+        Ok(Some(target.erased_args))
     } else if let Some((of, _)) = crate::front2::coroutines::part_of(&facts, instance, &work.ground) {
         Ok(Some(of.owner_args))
     } else {
@@ -3581,10 +3621,41 @@ fn build_lir_phase<'f, P: FrontEnd>(
     work: &mut Work,
     i: usize,
     instance: Instance,
+    witness_trampoline: Option<&WitnessTrampolinePlan>,
     fn_alloc: Alloc<'f>,
 ) -> Result<Phase1<'f>, RunError> {
     let function = program.function(i);
     let name = || function.named();
+    if let Some(trampoline) = witness_trampoline {
+        let malformed = |_| RunError::Build {
+            function: name(),
+            error: BuildError::Malformed { what: "a witness trampoline's arguments past the ground table" },
+            range: None,
+        };
+        work.reads.clear();
+        let asking = Asking::new(program, i, &work.langs, bodies, &work.query_cache, &work.reads);
+        let adts = asking.world();
+        work.reads.ask_poly_body_text(function.key, trampoline.poly_digest);
+        let tables = &trampoline.tables[..usize::from(trampoline.table_count)];
+        for &table in tables {
+            let _ = adts.object_trait(table.principal);
+        }
+        let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(fn_alloc);
+        args.extend_from_slice(work.ground.view().list(instance.args).map_err(malformed)?);
+        let mut subst = Subst { args: &args, ground: &mut work.ground, scratch: fn_alloc };
+        let built = blaze_build::build_witness_trampoline(
+            function.key,
+            &program.sig(i),
+            trampoline.witness_target,
+            tables,
+            &mut subst,
+            &adts,
+            fn_alloc,
+        )
+        .map_err(|error| build_refusal(program, name(), None, error))?;
+        let owned = BuiltPhase { own: Some(built), from_coroutine: None };
+        return Ok(Phase1::Built(owned));
+    }
     let ctor_row = match (function.kind, function.body) {
         (FnKind::Ctor, None) => program.ctor_of(function.key).map(|(_, variant)| variant),
         _ => None,
@@ -3648,17 +3719,22 @@ fn build_lir_phase<'f, P: FrontEnd>(
     } else {
         blaze_build::mono_outline_of(instance, work.ground.view())
     };
-    let coroutine = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() {
+    let witness_body = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() {
+        None
+    } else {
+        blaze_build::witness_body_of(instance, work.ground.view())
+    };
+    let coroutine = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() {
         None
     } else {
         crate::front2::coroutines::part_of(&adts, instance, &work.ground)
     };
-    let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || coroutine.is_some() {
+    let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() || coroutine.is_some() {
         None
     } else {
         crate::fn_shim::fn_shim_for(&adts, instance, &work.ground, is_own_instance).map_err(shim_refused)?
     };
-    let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || shim.is_some() || coroutine.is_some() {
+    let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || mono_outline.is_some() || witness_body.is_some() || shim.is_some() || coroutine.is_some() {
         None
     } else {
         let first = work.ground.view().list(instance.args).map_err(malformed)?.first().copied();
@@ -3677,6 +3753,8 @@ fn build_lir_phase<'f, P: FrontEnd>(
         target.args
     } else if test_report.is_some() || mono_outline.is_some() {
         List::EMPTY
+    } else if let Some(target) = witness_body {
+        target.erased_args
     } else {
         match shim {
             Some(s) => s.item.map_or(List::EMPTY, |(_, fn_args)| fn_args),
@@ -3791,6 +3869,8 @@ fn build_lir_phase<'f, P: FrontEnd>(
         } else if let Some((view, done)) = view.as_ref() {
             if let Some(target) = mono_outline {
                 blaze_build::build_mono_outline(view, done, &program.sig(i), target.region_index, &mut subst, &adts, g)
+            } else if let Some(target) = witness_body {
+                blaze_build::build_witness_body(view, done, &program.sig(i), target.bounds(), &mut subst, &adts, g)
             } else if let Some((of, which)) = closure {
                 let is_own_closure_body = done
                     .closures
@@ -3982,6 +4062,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     i: usize,
     instance: Instance,
     built_slot: &mut Option<BuiltPhase<Alloc<'f>>>,
+    skip_lir_capture: bool,
     fn_alloc: Alloc<'f>,
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<Phase2<'f>, RunError> {
@@ -4250,7 +4331,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         BuildSink::Entry { entry, lir_capture } => {
             // Capture pre-LTO `BLZLIR02` BEFORE `bound.bind(&mut funcs)` appends soft-float
             // routines, producing byte-identical bytes to `build_lir_with_reach_in` (Rule 25).
-            if let Some(cap) = lir_capture.as_mut() {
+            // Skip capture for Phase 2 cold witness trampolines (`skip_lir_capture`) so Tier-1
+            // hot promotion (`TierUpWork::LowerAndOptimize` / `BPG1` PGO) always lowers the true
+            // monomorphic devirtualized body via `BuildSink::Lir` instead of optimizing the
+            // 2-instruction trampoline!
+            if !skip_lir_capture && let Some(cap) = lir_capture.as_mut() {
                 let built_owned = build_owned_lir(cap.shared);
                 match (cap.mode, built_owned) {
                     (EmitMode::LirOnly, Err(err)) => return Err(err),
@@ -4361,8 +4446,11 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
             }
             let emitted_from = work.clock.map(|c| c.now());
-            let made = make_entry_with_vtables(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
+            let (made, direct_attempt) = make_entry_with_vtables_tracked(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
                 .map_err(|error| RunError::CodeRecord { function: name(), error })?;
+            if work.isa.arch == blaze_emit::Arch::Arm64 {
+                work.direct_isel_stats.record(direct_attempt);
+            }
             if let (Some(c), Some(from)) = (work.clock, emitted_from) {
                 work.times.emit += c.now().saturating_sub(from);
                 work.times.last = Some(MadeSizes::of(name(), built, &made));
@@ -5836,6 +5924,322 @@ fn finish_poly_summary<P: FrontEnd>(
         core.work.poly_cache.insert(root_key, PolyCached { usage, deps, adt_deps, can_canon, analyzed: true });
     }
     Ok(())
+}
+
+/// Phase 2 cold witness-trampoline plan prepared for one concrete generic instantiation
+/// `(tabled, concrete_args)` on `PolySink::Entry(0)` (default cold JIT).
+struct WitnessTrampolinePlan {
+    witness_target: Instance,
+    tables: [blaze_build::vtable::VtableRef; blaze_build::vtable::MAX_WITNESS_BOUNDS],
+    table_count: u8,
+    poly_digest: Option<ContentId>,
+}
+
+/// Checks whether concrete generic instantiation `(tabled, instance.args)` is eligible for Phase 2
+/// reference/Box witness-table generics (`fn<T: Tr>(&T | &mut T | *const T | *mut T | &Box<T>)`)
+/// on the cold JIT path, returning the 1× `WITNESS_BODY_ITEM` target and concrete witness tables.
+fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
+    program: &mut P,
+    core: &mut MakerCore,
+    i: usize,
+    tabled: ItemKey,
+    instance: Instance,
+    fn_alloc: Alloc<'f>,
+) -> Result<Option<WitnessTrampolinePlan>, RunError> {
+    use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound, VtableRef};
+    use crate::front2::poly_canon::{
+        AnalysisFacts, CanonLevel, OPAQUE_THIN_FOREIGN_KEY, ParamKind, analyze_witness_plan,
+    };
+
+    if instance.item != tabled || instance.args == List::EMPTY {
+        return Ok(None);
+    }
+    if core.work.read_plant != ReadPlant::None {
+        return Ok(None);
+    }
+    let (abi, tracked) = {
+        let f = program.function(i);
+        if f.body.is_none()
+            || program.item_text(i).is_none()
+            || !matches!(f.kind, FnKind::Free | FnKind::Impl(_))
+            || program.has_inline_for(i)
+            || Some(tabled) == program.fn_lang(FnLang::DropInPlace)
+            || program.ctor_of(tabled).is_some()
+            || program.intrinsic(tabled).is_some()
+        {
+            return Ok(None);
+        }
+        (f.abi, program.track_caller(tabled) == Some(true))
+    };
+
+    // Pre-ensure `ObjectTrait` tables for every trait whose method is called inside `i`'s body
+    // (head-only D194 ask, zero extra body checks), so `analyze_witness_plan` can verify slots
+    // even when the program never constructed `dyn Trait`.
+    let mut traits_to_load: AVec<'f, ItemKey> = AVec::new_in(fn_alloc);
+    if let (Some((body, _)), Some(done)) = (
+        program.function(i).body,
+        core.checked.get(i).and_then(Option::as_ref),
+    ) {
+        let view = body.view(program.body_types(i));
+        let checked_tys = done.types.view();
+        for &callee in done.callees.column::<1>() {
+            if let Some(tr) = program.trait_of_method(callee)
+                && program.object_trait(tr).is_none()
+                && !traits_to_load.contains(&tr)
+            {
+                traits_to_load.push(tr);
+            }
+        }
+        for &expr in view.exprs.iter() {
+            if let blaze_typeck::Expr::Call { callee, .. } = expr
+                && let Some(&ty) = done.expr_ty.get(callee.ix())
+                && let Ok(PNode::FnDef(k, _)) = checked_tys.node(ty)
+                && let Some(tr) = program.trait_of_method(k)
+                && program.object_trait(tr).is_none()
+                && !traits_to_load.contains(&tr)
+            {
+                traits_to_load.push(tr);
+            }
+        }
+    }
+    for &tr in traits_to_load.iter() {
+        let _ = program.object_table(tr)?;
+    }
+
+    let phantom_data = program.lang_item(LangItem::PhantomData).map_err(RunError::Lang)?;
+    let manually_drop = program.lang_item(LangItem::ManuallyDrop).map_err(RunError::Lang)?;
+    let own_box = program.lang_item(LangItem::OwnedBox).map_err(RunError::Lang)?;
+
+    struct WitnessFacts<'p, P> {
+        program: &'p P,
+        phantom_data: Option<ItemKey>,
+        manually_drop: Option<ItemKey>,
+        own_box: Option<ItemKey>,
+    }
+    impl<P: FrontEnd> AnalysisFacts for WitnessFacts<'_, P> {
+        fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
+        fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
+        fn own_box(&self) -> Option<ItemKey> { self.own_box }
+        fn intrinsic_which(&self, item: ItemKey) -> Option<blaze_build::intrinsics::Which> {
+            self.program.intrinsic(item).and_then(|intr| match intr {
+                blaze_build::Intrinsic::Table(w) => Some(w),
+                _ => None,
+            })
+        }
+        fn is_trait_method(&self, item: ItemKey) -> bool {
+            self.program.trait_of_method(item).is_some()
+        }
+        fn trait_of_method(&self, item: ItemKey) -> Option<ItemKey> {
+            self.program.trait_of_method(item)
+        }
+        fn object_trait(&self, trait_: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
+            self.program.object_trait(trait_)
+        }
+        fn trait_method_direct_witness_ok(&self, item: ItemKey) -> bool {
+            let Some(row) = self.program.fn_index(item) else {
+                return false;
+            };
+            let f = self.program.function(row);
+            let sig = self.program.sig(row);
+            f.abi == blaze_build::Abi::Rust
+                && !sig.c_variadic
+                && sig.using_params.is_empty()
+                && self.program.track_caller(item) != Some(true)
+        }
+    }
+
+    let plan = {
+        let Some((body, _)) = program.function(i).body else {
+            return Ok(None);
+        };
+        let Some(done) = core.checked.get(i).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        let sig = program.sig(i);
+        let view = body.view(program.body_types(i));
+        let wfacts = WitnessFacts { program: &*program, phantom_data, manually_drop, own_box };
+        match analyze_witness_plan(
+            tabled,
+            &sig,
+            abi,
+            tracked,
+            &view,
+            done,
+            program.has_inline_for(i),
+            &wfacts,
+            fn_alloc,
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(None) | Err(_) => return Ok(None),
+        }
+    };
+
+    let mut raw_args: AVec<'f, PTy> = AVec::new_in(fn_alloc);
+    match core.work.ground.view().list(instance.args) {
+        Ok(list) => raw_args.extend_from_slice(list),
+        Err(_) => return Ok(None),
+    }
+    if raw_args.len() != plan.levels.len() {
+        return Ok(None);
+    }
+
+    // Verify each witness parameter's concrete argument:
+    // - `WitnessRef`: thin pointee (`Tail::Sized` or `PNode::Foreign`).
+    // - `WitnessByVal`: sized, inhabited (`!shape.uninhabited`), pure Rust ABI (`layout.is_some()`).
+    // Unsized DSTs and uninhabited types (`!`) stay strictly concrete.
+    let mut active_witness: AVec<'f, Option<CanonLevel>> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
+    active_witness.resize(raw_args.len(), None);
+    {
+        let MakerCore { checked, tables, work, .. } = &mut *core;
+        let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
+        let bodies = Bodies {
+            checked: &checked[..],
+            closures: t.closures,
+            coroutines: t.coroutines,
+            const_at: t.const_at,
+            overflow: work.overflow,
+            ub: work.ub,
+            panic: work.panic,
+            alloc: fn_alloc,
+        };
+        {
+            work.ref_reads.clear();
+            let asking = Asking::new(&*program, i, &work.langs, &bodies, &work.query_cache, &work.ref_reads);
+            let world = asking.world();
+            let mut layouts: Layouts<Alloc<'f>> = Layouts::new_in(fn_alloc);
+            let fn_name = || program.function(i).named();
+            for (idx, (&ty, &lvl)) in raw_args.iter().zip(plan.levels.iter()).enumerate() {
+                match lvl {
+                    CanonLevel::WitnessRef => {
+                        if let Ok(info) = poly_arg_info(
+                            ty,
+                            CanonLevel::OpaquePtr,
+                            &*program,
+                            &world,
+                            &mut work.ground,
+                            &mut layouts,
+                            fn_alloc,
+                            &fn_name,
+                        ) && info.kind == ParamKind::Type
+                            && info.thin_pointee
+                        {
+                            active_witness[idx] = Some(CanonLevel::WitnessRef);
+                        }
+                    }
+                    CanonLevel::WitnessByVal => {
+                        if let Ok(info) = poly_arg_info(
+                            ty,
+                            CanonLevel::LayoutOnly,
+                            &*program,
+                            &world,
+                            &mut work.ground,
+                            &mut layouts,
+                            fn_alloc,
+                            &fn_name,
+                        ) && info.kind == ParamKind::Type
+                            && info.thin_pointee
+                            && info.layout.is_some_and(|s| !s.uninhabited)
+                        {
+                            active_witness[idx] = Some(CanonLevel::WitnessByVal);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
+    }
+
+    if !active_witness.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+
+    let Ok(opaque_thin) = core.work.ground.intern(PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY)) else {
+        return Ok(None);
+    };
+    let mut erased_args: AVec<'f, PTy> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
+    for (idx, &ty) in raw_args.iter().enumerate() {
+        let erased_ty = match active_witness[idx] {
+            Some(CanonLevel::WitnessRef) => opaque_thin,
+            Some(CanonLevel::WitnessByVal) => {
+                let key = blaze_build::vtable::witness_byval_foreign_key(idx as u32);
+                match core.work.ground.intern(PNode::Foreign(key)) {
+                    Ok(t) => t,
+                    Err(_) => return Ok(None),
+                }
+            }
+            _ => ty,
+        };
+        erased_args.push(erased_ty);
+    }
+    let Ok(erased_list) = core.work.ground.intern_list(erased_args.as_slice()) else {
+        return Ok(None);
+    };
+
+    let checked_tys = match core.checked.get(i).and_then(Option::as_ref) {
+        Some(done) => done.types.view(),
+        None => return Ok(None),
+    };
+    let mut poly_bounds: AVec<'f, PolyWitnessBound> = AVec::with_capacity_in(plan.bounds.len(), fn_alloc);
+    let mut vtable_refs = [VtableRef { concrete: PTy(0), principal: ItemKey(0), args: List::EMPTY }; MAX_WITNESS_BOUNDS];
+    let mut table_count: usize = 0;
+
+    for &b in plan.bounds.iter() {
+        if active_witness.get(b.param_index as usize).copied().flatten().is_none() {
+            continue;
+        }
+        if table_count >= MAX_WITNESS_BOUNDS {
+            return Ok(None);
+        }
+        let b_slice = plan.bound_args(b);
+        let grounded_args = if b_slice.is_empty() {
+            List::EMPTY
+        } else {
+            let mut copied: AVec<'f, PTy> = AVec::with_capacity_in(b_slice.len(), fn_alloc);
+            for &arg_ty in b_slice {
+                match core.work.ground.copy_from(checked_tys, arg_ty, None) {
+                    Ok(g) => copied.push(g),
+                    Err(_) => return Ok(None),
+                }
+            }
+            match core.work.ground.intern_list(copied.as_slice()) {
+                Ok(l) => l,
+                Err(_) => return Ok(None),
+            }
+        };
+        let bound = PolyWitnessBound {
+            param_index: b.param_index,
+            principal: b.trait_,
+            args: grounded_args,
+        };
+        let Ok(vref) = blaze_build::vtable::PolyWitness::vtable_ref_for(bound, raw_args.as_slice()) else {
+            return Ok(None);
+        };
+        poly_bounds.push(bound);
+        vtable_refs[table_count] = vref;
+        table_count += 1;
+    }
+    if table_count == 0 {
+        return Ok(None);
+    }
+
+    let Ok(witness_target) = blaze_build::witness_body_instance(
+        tabled,
+        erased_list,
+        poly_bounds.as_slice(),
+        &mut core.work.ground,
+    ) else {
+        return Ok(None);
+    };
+    let poly_digest = cached_poly_body_text_digest(program, &core.work.query_cache, tabled, i, fn_alloc)
+        .map_err(|error| RunError::Poly { function: program.function(i).named(), error })?;
+
+    Ok(Some(WitnessTrampolinePlan {
+        witness_target,
+        tables: vtable_refs,
+        table_count: table_count as u8,
+        poly_digest,
+    }))
 }
 
 /// Sink classification for [`prepare_poly_instance_reuse`].
@@ -7406,6 +7810,12 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
     /// Polymorphization layout-canonicalization counters recorded during this maker session.
     pub fn poly_stats(&self) -> PolyCanonStats {
         self.made.as_ref().map_or_else(PolyCanonStats::default, |(_, state)| state.poly_stats())
+    }
+
+    /// Cold AArch64 [`blaze_emit::opt::direct_isel::DirectFastIselSink`] hit/unsupported counters
+    /// recorded during this maker session (Rule 23).
+    pub fn direct_isel_stats(&self) -> DirectIselCounters {
+        self.made.as_ref().map_or_else(DirectIselCounters::default, |(_, state)| state.direct_isel_stats())
     }
 
     /// The lazy program's lowering counts, with the typing's counts of where each body's
@@ -10609,5 +11019,278 @@ pub extern "C" fn main() -> i32 {
         let exit = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
             .unwrap_or_else(|e| panic!("run walk_impl_parent_canon: {e}"));
         bstd::test::assert_eq!(exit, 33);
+    }
+
+    #[test]
+    fn direct_isel_live_cold_jit_causal_hits_and_native_arm64_equivalence() {
+        use super::{
+            BuildSink, BuiltLir, CheckCount, MakerState, SecondCheck, make_instance,
+            run_instance_loop,
+        };
+        use crate::body_ids::Walk;
+        use crate::code_records::{EntryView, InstanceNames, try_emit_direct_fast_isel_a64};
+        use crate::crates::{Inputs, Toolchain};
+        use crate::front2::keys::checker_of;
+        use crate::front2::program::lazy::LazyProgram;
+        use crate::refusal::SourceFile;
+        use crate::run::{NewFront, OverflowChecks, run};
+        use crate::symbols::encode_instance;
+        use blaze_emit::{Isa, Os};
+        use blaze_own::Alloc;
+        use blaze_scope::names::{self, Written};
+        use blaze_surface::{Namespace, PathKind};
+        use blaze_typeck::{ItemKey, List, PTys};
+
+        const SRC: &str = r#"#![feature(no_core, lang_items, rustc_attrs)]
+#![no_core]
+#![no_main]
+
+#[lang = "pointee_sized"]
+trait PointeeSized {}
+
+#[lang = "meta_sized"]
+trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+trait Sized: MetaSized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[lang = "panic_cannot_unwind"]
+fn panic_cannot_unwind() -> ! {
+    loop {}
+}
+
+struct Pair {
+    a: i64,
+    b: i32,
+    c: i64,
+}
+
+#[inline(never)]
+fn arith_mix(a: i64, b: i64, c: i64) -> i64 {
+    let p = a * 7 + b;
+    let q = p ^ (a >> 3);
+    let d = c | 1;
+    if b > c { q - d } else { q + d }
+}
+
+#[inline(never)]
+fn struct_fold(a: i64, b: i32, c: i64) -> i64 {
+    let p = Pair { a, b: b + 5, c };
+    p.a + (p.b as i64) + p.c
+}
+
+#[inline(never)]
+fn float_blend(x: f64, y: f64, z: f64) -> f64 {
+    let p = x * y + z;
+    if p > z { p - y } else { p + x }
+}
+
+#[inline(never)]
+fn wide_i128(a: u64, b: u64) -> u64 {
+    let w = (a as u128) * (b as u128);
+    ((w >> 64) ^ w) as u64
+}
+
+#[inline(never)]
+fn sum_loop(n: i64) -> i64 {
+    let mut i = 1i64;
+    let mut acc = 0i64;
+    while i <= n {
+        acc = acc + i;
+        i = i + 1;
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let a = arith_mix(13, 99, 5);
+    let b = struct_fold(10, 20, 30);
+    let f = float_blend(2.5, 4.0, 1.0);
+    let w = wide_i128(0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321);
+    let s = sum_loop(10);
+    let ok = a == 186 && b == 65 && f == 7.0 && w != 0 && s == 55;
+    if ok { 42 } else { 1 }
+}
+"#;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: "src/main.rs", text: SRC }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Abort)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let value_key = |name: &'static str| {
+            let segments: &[&str] = &[name];
+            let written = Written { kind: PathKind::Plain, segments };
+            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
+                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
+            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
+        };
+        let main_key = value_key("main");
+        let arith_key = value_key("arith_mix");
+        let struct_key = value_key("struct_fold");
+        let float_key = value_key("float_blend");
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc)
+            .unwrap_or_else(|e| panic!("lazy: {e}"));
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
+        let mut state = MakerState::new(
+            &lazy,
+            main_key,
+            isa,
+            OverflowChecks::Off,
+            blaze_build::UbChecks::Off,
+            blaze_build::Panic::Abort,
+            alloc,
+        )
+        .unwrap_or_else(|e| panic!("maker state: {e}"));
+        let mut typing = SecondCheck;
+        let mut checks = CheckCount::default();
+
+        // 1. Live cold JIT Walk: compile every reachable function via `make_instance` (`BuildSink::Entry`).
+        let mut walk = Walk::new_in(alloc);
+        let mut main_name = blaze_own::Vec::new_in(alloc);
+        encode_instance(main_key, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).expect("encode main");
+        walk.root::<&str>((main_key, main_name.as_slice()), 64).expect("root main");
+
+        let mut row = 0usize;
+        while row < walk.len() {
+            let tabled = walk.tabled(row);
+            let mut name_copy = blaze_own::Vec::new_in(alloc);
+            name_copy.extend_from_slice(walk.name(row));
+            let mut entry = blaze_own::Vec::new_in(alloc);
+            make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
+                .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
+            let view = EntryView::read(entry.as_slice()).unwrap_or_else(|e| panic!("EntryView row {row}: {e:?}"));
+            let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
+            view.each_declared(
+                |d| {
+                    let mut bytes = blaze_own::Vec::new_in(alloc);
+                    bytes.extend_from_slice(d.name);
+                    declared.push((d.tabled, bytes));
+                    Ok(())
+                },
+                |e| e,
+            )
+            .unwrap_or_else(|e| panic!("each_declared row {row}: {e:?}"));
+            for (decl_tabled, decl_name) in declared.iter() {
+                let _ = walk
+                    .root::<&str>((*decl_tabled, decl_name.as_slice()), 64)
+                    .unwrap_or_else(|e| panic!("walk.root: {e}"));
+            }
+            row += 1;
+        }
+
+        // Rule 23 causal assertions: live cold JIT builds MUST hit DirectFastIselSink for loop-free
+        // cold scalar functions AND cleanly fall through for `i128` + JIT back-edge loops!
+        let stats = state.direct_isel_stats();
+        assert!(
+            stats.hits >= 4,
+            "expected >= 4 live cold JIT DirectFastIselSink hits (arith_mix, struct_fold, float_blend, main), got {stats:?}"
+        );
+        assert!(
+            stats.unsupported >= 2,
+            "expected >= 2 clean fallthroughs (wide_i128 + sum_loop JIT back-edge), got {stats:?}"
+        );
+
+        // 2. Native Apple Silicon bit-identical execution vs FuncSink/misel_fast on real Rust MIR->LIR!
+        let mut build_fn_lir = |key: ItemKey| {
+            let mut fn_name = blaze_own::Vec::new_in(alloc);
+            encode_instance(key, List::EMPTY, PTys::EMPTY, alloc, &mut fn_name).expect("encode fn");
+            let mut out: Option<BuiltLir<Alloc<'static>>> = None;
+            let mut sink = BuildSink::Lir { alloc, out: &mut out, declared: None };
+            run_instance_loop(&mut lazy, &mut typing, &mut state.core, alloc, &mut checks, key, fn_name.as_slice(), &mut sink)
+                .unwrap_or_else(|e| panic!("build_lir: {e}"));
+            out.expect("BuiltLir produced")
+        };
+
+        let lir_arith = build_fn_lir(arith_key);
+        let lir_struct = build_fn_lir(struct_key);
+        let lir_float = build_fn_lir(float_key);
+        let empty_names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let machine = blaze_tier::Machine {
+            arch: blaze_tier::Arch::Arm64,
+            os: blaze_tier::Os::MacOs,
+            features: blaze_tier::Machine::LSE | blaze_tier::Machine::DOTPROD | blaze_tier::Machine::CRC32,
+        };
+
+        let vf_arith = blaze_lir::VerifiedFunc::new(lir_arith.func).expect("verify arith");
+        let (dir_arith, _, _) = try_emit_direct_fast_isel_a64(
+            vf_arith.verified(), &empty_names, &lir_arith.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+        )
+        .expect("direct arith ok")
+        .expect("arith_mix must hit DirectFastIselSink");
+        let (ref_arith, _, _) = blaze_emit::emit_opt_record_measured(
+            vf_arith.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_arith.traps, alloc,
+        )
+        .expect("ref arith ok");
+
+        let vf_struct = blaze_lir::VerifiedFunc::new(lir_struct.func).expect("verify struct");
+        let (dir_struct, _, _) = try_emit_direct_fast_isel_a64(
+            vf_struct.verified(), &empty_names, &lir_struct.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+        )
+        .expect("direct struct ok")
+        .expect("struct_fold must hit DirectFastIselSink");
+        let (ref_struct, _, _) = blaze_emit::emit_opt_record_measured(
+            vf_struct.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_struct.traps, alloc,
+        )
+        .expect("ref struct ok");
+
+        let vf_float = blaze_lir::VerifiedFunc::new(lir_float.func).expect("verify float");
+        let (dir_float, _, _) = try_emit_direct_fast_isel_a64(
+            vf_float.verified(), &empty_names, &lir_float.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+        )
+        .expect("direct float ok")
+        .expect("float_blend must hit DirectFastIselSink");
+        let (ref_float, _, _) = blaze_emit::emit_opt_record_measured(
+            vf_float.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_float.traps, alloc,
+        )
+        .expect("ref float ok");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 JIT equivalence check between DirectFastIselSink and FuncSink/misel_fast")]
+        unsafe {
+            let e_dir_a = blaze_launch_rt::exec::Executable::new(&dir_arith.code, 0).expect("map dir arith");
+            let e_ref_a = blaze_launch_rt::exec::Executable::new(&ref_arith.code, 0).expect("map ref arith");
+            let f_dir_a: extern "C" fn(i64, i64, i64) -> i64 = e_dir_a.as_fn();
+            let f_ref_a: extern "C" fn(i64, i64, i64) -> i64 = e_ref_a.as_fn();
+            for &(a, b, c) in &[(0, 0, 0), (13, 99, 5), (-77, 12, 999), (1234567, -89, 3)] {
+                assert_eq!(f_dir_a(a, b, c), f_ref_a(a, b, c), "arith_mix mismatch for ({a}, {b}, {c})");
+            }
+
+            let e_dir_s = blaze_launch_rt::exec::Executable::new(&dir_struct.code, 0).expect("map dir struct");
+            let e_ref_s = blaze_launch_rt::exec::Executable::new(&ref_struct.code, 0).expect("map ref struct");
+            let f_dir_s: extern "C" fn(i64, i32, i64) -> i64 = e_dir_s.as_fn();
+            let f_ref_s: extern "C" fn(i64, i32, i64) -> i64 = e_ref_s.as_fn();
+            for &(a, b, c) in &[(10, 20, 30), (-5, i32::MAX, 100), (0, -1, 0)] {
+                assert_eq!(f_dir_s(a, b, c), f_ref_s(a, b, c), "struct_fold mismatch for ({a}, {b}, {c})");
+            }
+
+            let e_dir_f = blaze_launch_rt::exec::Executable::new(&dir_float.code, 0).expect("map dir float");
+            let e_ref_f = blaze_launch_rt::exec::Executable::new(&ref_float.code, 0).expect("map ref float");
+            let f_dir_f: extern "C" fn(f64, f64, f64) -> f64 = e_dir_f.as_fn();
+            let f_ref_f: extern "C" fn(f64, f64, f64) -> f64 = e_ref_f.as_fn();
+            for &(x, y, z) in &[(2.5, 4.0, 1.0), (-3.0, 2.0, 10.0), (0.0, 5.5, -1.25)] {
+                assert_eq!(
+                    f_dir_f(x, y, z).to_bits(),
+                    f_ref_f(x, y, z).to_bits(),
+                    "float_blend mismatch for ({x}, {y}, {z})"
+                );
+            }
+        }
+
+        // 3. Full end-to-end live JIT run of the program on Apple Silicon!
+        let exit = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
+            .unwrap_or_else(|e| panic!("live JIT run failed: {e}"));
+        assert_eq!(exit, 42);
     }
 }

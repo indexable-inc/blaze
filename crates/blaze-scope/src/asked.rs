@@ -76,27 +76,6 @@ pub(crate) struct Question<'a> {
 }
 
 impl<'a> Question<'a> {
-    /// A `Read` the fill asked and what it was answered; `None` for a read that is no question
-    /// of another crate's record (a derive's helpers are asked as [`Kind::Macro`]).
-    /// `_alloc` is unused since answers are digested without a buffer; it goes with its
-    /// callers' next batch.
-    pub(crate) fn of_read(read: Read<&'a str>, own: &Own<'_, &'a str>, _alloc: Alloc<'_>) -> Option<Question<'a>> {
-        #[cfg(test)]
-        if plant::forgets(read, own) {
-            return None;
-        }
-        let answer = own_digest(own)?;
-        let (kind, module, ns, name) = match read {
-            Read::Name { module, ns, name } => (Kind::Name, module, ns.byte(), name),
-            Read::Globs { module } => (Kind::Globs, module, 0, ""),
-            Read::TextualEntry { module } => (Kind::TextualEntry, module, 0, ""),
-            Read::TextualOut { module } => (Kind::TextualOut, module, 0, ""),
-            Read::DeriveHelpers { .. } => return None,
-        };
-        Some(Question { kind, module, ns, name, answer })
-    }
-
-    /// `_alloc` as in [`Question::of_read`].
     pub(crate) fn macro_src(key: ItemKey, src: Option<MacroSrc<'_>>, _alloc: Alloc<'_>) -> Question<'a> {
         Question { kind: Kind::Macro, module: key, ns: 0, name: "", answer: macro_digest(src) }
     }
@@ -108,7 +87,6 @@ impl<'a> Question<'a> {
         Question { kind: Kind::Name, module, ns: ns.byte(), name, answer: name_digest(&NameAnswer::from(Some(binding))) }
     }
 
-    /// `_alloc` as in [`Question::of_read`].
     pub(crate) fn lookup(module: ItemKey, ns: Namespace, name: &'a str, found: Option<Binding>, _alloc: Alloc<'_>) -> Question<'a> {
         Question { kind: Kind::Lookup, module, ns: ns.byte(), name, answer: lookup_digest(found) }
     }
@@ -128,9 +106,6 @@ impl<'a> Question<'a> {
 pub(crate) mod plant {
     use core::cell::Cell;
 
-    use crate::read::{NameAnswer, Read};
-    use crate::task::Own;
-
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Plant {
         None,
@@ -138,21 +113,12 @@ pub(crate) mod plant {
         ForgetFound,
         /// A named read that found nothing is not noted.
         ForgetFailed,
-        /// A read of a module's glob edges is not noted.
+        /// A binding reached through a glob is not noted.
         ForgetGlobs,
     }
 
     std::thread_local! {
         pub(crate) static PLANT: Cell<Plant> = const { Cell::new(Plant::None) };
-    }
-
-    pub(super) fn forgets<N>(read: Read<N>, own: &Own<'_, N>) -> bool {
-        match (PLANT.with(Cell::get), read, own) {
-            (Plant::ForgetFound, Read::Name { .. }, Own::Name(NameAnswer::Found { .. })) => true,
-            (Plant::ForgetFailed, Read::Name { .. }, Own::Name(NameAnswer::Absent)) => true,
-            (Plant::ForgetGlobs, Read::Globs { .. }, _) => true,
-            _ => false,
-        }
     }
 }
 
@@ -372,11 +338,10 @@ pub(crate) fn facts_digest(facts: CrateFacts<'_>, alloc: Alloc<'_>) -> ContentId
     h.finish()
 }
 
-fn own_digest<N>(own: &Own<'_, N>) -> Option<ContentId> {
+fn own_digest(own: Own) -> ContentId {
     match own {
-        Own::Name(a) => Some(name_digest(a)),
-        Own::Globs { digest, .. } | Own::Textual(_, digest) | Own::Helpers(digest) => Some(*digest),
-        Own::InProgress(_) => None,
+        Own::Name(answer) => name_digest(&answer),
+        Own::Digest(digest) => digest,
     }
 }
 
@@ -537,10 +502,10 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
         }
         let ns = || Namespace::from_byte(ns_byte).ok_or(ReadListError::BadByte { at, what: "a byte that is no namespace" });
         let answer = match kind {
-            Kind::Name => own_digest(&check.answer(kind, Read::Name { module, ns: ns()?, name }, here)?),
-            Kind::Globs => own_digest(&check.answer(kind, Read::Globs { module }, here)?),
-            Kind::TextualEntry => own_digest(&check.answer(kind, Read::TextualEntry { module }, here)?),
-            Kind::TextualOut => own_digest(&check.answer(kind, Read::TextualOut { module }, here)?),
+            Kind::Name => Some(own_digest(check.answer(kind, Read::Name { module, ns: ns()?, name }, here)?)),
+            Kind::Globs => Some(own_digest(check.answer(kind, Read::Globs { module }, here)?)),
+            Kind::TextualEntry => Some(own_digest(check.answer(kind, Read::TextualEntry { module }, here)?)),
+            Kind::TextualOut => Some(own_digest(check.answer(kind, Read::TextualOut { module }, here)?)),
             Kind::Macro => Some(Question::macro_src(module, built.of(module).and_then(|d| d.macro_of(module)), alloc).answer),
             Kind::Lookup => Some(Question::lookup(module, ns()?, name, built.lookup(module, ns()?, name, alloc), alloc).answer),
             Kind::Shadow => Some(Question::shadow(module, ns()?, name, crate::crate_scope::dep_may_shadow(&built, module, ns()?, name)).answer),
@@ -563,9 +528,9 @@ struct Check<'q, 'r, 'a> {
 impl<'a> Check<'_, '_, 'a> {
     /// What today's records answer `read` (a question of `kind`); a read with no answer is
     /// [`ReadListError::Unanswered`], never an answer that moved.
-    fn answer(&self, kind: Kind, read: Read<&'a str>, here: CrateItemKey) -> Result<Own<'a, &'a str>, ReadListError> {
+    fn answer(&self, kind: Kind, read: Read<&'a str>, here: CrateItemKey) -> Result<Own, ReadListError> {
         match answer(read, self, here, self.alloc) {
-            Ok((own, _)) => Ok(own),
+            Ok(own) => Ok(own),
             Err(lack) => Err(ReadListError::Unanswered { kind, module: read.module(), lack }),
         }
     }

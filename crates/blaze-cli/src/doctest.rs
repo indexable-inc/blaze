@@ -1681,9 +1681,13 @@ fn execute_single_doctest(
 
     let rel_pkg = rel_path_to_pkg(2, lib.pkg_dir.as_str(), alloc);
     let mut manifest = OwnString::new_in(alloc);
+    // Ephemeral doctest crates always declare the enclosing library as a dependency even when
+    // a standalone snippet (e.g. `compile_fail` or self-contained example) does not reference it.
+    // Allowing `blaze::unused_dependency` here prevents `compile_fail` doctests that should fail
+    // for compiling cleanly from falsely passing due to `error[unused-dependency]`.
     let _ = write!(
         manifest,
-        "[workspace]\n\n[package]\nname = \"blaze_doctest_{idx}\"\nversion = \"0.0.0\"\nedition = \"{}\"\n\n[dependencies]\n{} = {{ package = \"{}\", path = \"{}\" }}\n",
+        "[workspace]\n\n[package]\nname = \"blaze_doctest_{idx}\"\nversion = \"0.0.0\"\nedition = \"{}\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{} = {{ package = \"{}\", path = \"{}\" }}\n",
         dt.edition.as_str(),
         lib.crate_name.as_str(),
         lib.package.as_str(),

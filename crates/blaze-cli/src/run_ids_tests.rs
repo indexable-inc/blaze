@@ -334,7 +334,7 @@ fn a_locked_crate_on_the_checkout_without_scope_inputs_is_refused_by_name() {
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
     let tools = tools();
     match RunIds::new(&cx, ToolchainId([7; 32]), &t, &tools, &[], &[], &mut Looked(SortedToday::EMPTY), None, Most::USUAL, blaze_own::testing::bump()) {
-        Err(RunIdsError::Unplaced { krate: "app", .. }) => {}
+        Err(RunIdsError::LockedReadsWorkspace { krate: "b", dep: "app" }) => {}
         Err(other) => panic!("refused otherwise: {other}"),
         Ok(_) => panic!("a locked crate on a checkout crate with unknown scope inputs was keyed"),
     }
@@ -362,7 +362,7 @@ fn a_scoped_run_ids_skips_out_of_scope_locked_crate_on_the_checkout() {
     assert_eq!(ids.grain(item(DEP_B, 1)), None, "out-of-scope locked crate is omitted from the scoped table");
     let in_scope = crate::engine_check::ScopedUnits::from_allowed(&[true, true, true, true, true], heap.alloc());
     match RunIds::new_scoped(&cx, ToolchainId([7; 32]), &t, Some(&in_scope), &tools, &[], &[], &mut Looked(SortedToday::EMPTY), None, Most::USUAL, blaze_own::testing::bump()) {
-        Err(RunIdsError::Unplaced { krate: "app", .. }) => {}
+        Err(RunIdsError::LockedReadsWorkspace { krate: "b", dep: "app" }) => {}
         Err(other) => panic!("control refused otherwise: {other}"),
         Ok(_) => panic!("control: in-scope locked crate on a checkout crate with unknown scope inputs was keyed"),
     }

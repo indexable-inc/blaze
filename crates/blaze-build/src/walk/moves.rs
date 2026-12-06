@@ -1661,6 +1661,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             Node { g, off: n.off + off, base: n.base, depth: n.depth + 1, rep, field_bit }
         };
         match self.layouts.0[l as usize].shape {
+            Shape::WitnessByVal { .. } => return Err(malformed("a partial field move out of a witness-erased type")),
             Shape::Fields { .. } if self.layouts.0[l as usize].is_union => return Err(malformed("a move out of a union's field")),
             Shape::Fields { first, len } => {
                 for row in (first..first + len).rev() {

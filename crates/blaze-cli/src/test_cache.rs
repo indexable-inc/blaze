@@ -385,10 +385,22 @@ pub(crate) fn tools_digest(tools: &[blaze_drive::Tool; blaze_drive::key::KINDS])
     h.finish().0
 }
 
+/// Returns `true` iff crate `at` is treated as closed (`Toolchain` or `Dependency`) under `ids`
+/// (including non-target workspace dependencies deferred via `Standing::lazy_dep_bodies`, Rule 21).
+#[inline]
+fn crate_is_closed_in_ids(list: &blaze_world::crate_list::CrateList<'_>, at: usize, ids: &RunIds<'_>) -> bool {
+    if !list.member(at) {
+        return true;
+    }
+    let p = list.key(at).prefix();
+    let probe = ItemKey(u128::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], 0, 0, 0, 0, 0, 0, 0, 0]));
+    matches!(ids.grain(probe), Some(crate::run_ids::Grain::Toolchain | crate::run_ids::Grain::Dependency))
+}
+
 /// Computes the deterministic `closed_crates_digest` over a sorted crate-index closure `closure`
 /// (sorted ascending by `list.key(at).0`): covers tools, toolchain, producers, code builder
-/// settings, and every non-member (`Toolchain`/`Dependency`) crate's key and `RunIds` `CrateRow`.
-/// Independent of all workspace source edits (rules 21, 30).
+/// settings, and every closed (`Toolchain`/`Dependency`) crate's key and `RunIds` `CrateRow`.
+/// Independent of target workspace source edits (rules 21, 30).
 pub(crate) fn compute_closed_crates_digest(
     builder: &Builder,
     list: &blaze_world::crate_list::CrateList<'_>,
@@ -403,7 +415,7 @@ pub(crate) fn compute_closed_crates_digest(
     hash_builder(&mut closed_h, builder);
     let mut closed_count = 0u64;
     for &at in closure.iter() {
-        if list.member(at) {
+        if !crate_is_closed_in_ids(list, at, ids) {
             continue;
         }
         closed_count = closed_count.saturating_add(1);
@@ -424,7 +436,7 @@ pub(crate) fn compute_closed_crates_digest(
 }
 
 /// Convenience wrapper for `blaze run` / `blaze build`: computes `closed_crates_digest` from a
-/// crate list's non-member crates (sorted deterministically by `list.key(at).0`).
+/// crate list's closed (`Toolchain`/`Dependency`) crates (sorted deterministically by `list.key(at).0`).
 pub(crate) fn closed_crates_digest_of_list(
     builder: &Builder,
     list: &blaze_world::crate_list::CrateList<'_>,
@@ -435,7 +447,7 @@ pub(crate) fn closed_crates_digest_of_list(
     use blaze_world::crate_list::CrateGraph as _;
     let mut closure: AVec<'_, usize> = Vec::with_capacity_in(list.len(), alloc);
     for at in 0..list.len() {
-        if !list.member(at) {
+        if crate_is_closed_in_ids(list, at, ids) {
             closure.push(at);
         }
     }
@@ -1097,8 +1109,7 @@ fn hash_builder(h: &mut Hasher, builder: &Builder) {
     let tier: u8 = match builder.tier {
         TierName::Reference => 0,
         TierName::Fast => 1,
-        TierName::Optimized => 2,
-        TierName::Optimizer => 3,
+        TierName::Optimizer => 2,
     };
     h.part(triple(builder.isa).as_bytes())
         .part(&[u8::from(builder.isa.lse), tier, u8::from(builder.settings.overflow_checks.on()), u8::from(builder.settings.debug_assertions), panic])
@@ -1439,21 +1450,46 @@ pub(crate) fn format_purity_detail(detail: PurityDetail<'_>, alloc: Alloc<'stati
 ///   enters `open`/`openat`/`socket`/`pipe` (`Foreign`/`Network`), so a pure test reaches
 ///   `FileDesc::write` only via `Stdout`/`Stderr` (`println!`/`eprintln!`/`dbg!`), writing solely
 ///   to its own captured test pipes.
+/// - [`StdPurityGrant::StdLinuxTlsDtor`] (`std::sys::thread_local::destructors::linux_like::register`
+///   in the pinned toolchain): permits weak extern `__cxa_thread_atexit_impl`. Linux `std` links
+///   `__cxa_thread_atexit_impl` weakly solely to register thread-local destructors with glibc
+///   (falling back to `super::list::register` on older glibc) and never exposes host libc
+///   presence to user code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StdPurityGrant {
     None,
     StdEnvEnviron,
     StdFdWrite,
+    StdLinuxTlsDtor,
 }
 
 impl StdPurityGrant {
     fn permits(self, symbol: &str) -> bool {
         match self {
-            StdPurityGrant::None => false,
+            StdPurityGrant::None | StdPurityGrant::StdLinuxTlsDtor => false,
             StdPurityGrant::StdEnvEnviron => matches!(symbol, "_NSGetEnviron" | "environ"),
             StdPurityGrant::StdFdWrite => matches!(symbol, "write" | "writev"),
         }
     }
+
+    fn permits_weak(self, symbol: &str) -> bool {
+        match self {
+            StdPurityGrant::StdLinuxTlsDtor => symbol == "__cxa_thread_atexit_impl",
+            StdPurityGrant::None | StdPurityGrant::StdEnvEnviron | StdPurityGrant::StdFdWrite => false,
+        }
+    }
+}
+
+/// Whether `name` is the linker/launcher-synthesized DSO identity marker (`__dso_handle`), which
+/// Blaze's own launcher and ELF/Mach-O linkers unconditionally bind to a non-null immutable image
+/// identity address (`blaze-launch-rt/src/run_mode.rs`, `blaze-ladder/src/place.rs`,
+/// `blaze-native/src/synthetic.rs`). Unlike host-libc weak externs (e.g. `getrandom`,
+/// `__cxa_thread_atexit_impl`), its presence never depends on host libc version and it is never a
+/// source of nondeterminism (used by `std::sys::thread_local::destructors::linux_like::register`
+/// as `#[linkage = "extern_weak"] static __dso_handle`).
+#[inline]
+fn is_synthesized_dso_symbol(name: &str) -> bool {
+    name == "__dso_handle"
 }
 
 /// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure
@@ -1470,15 +1506,17 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence depends on the host libc/runtime version, so a test can
-            // branch on whether the weak address is null even for allowlisted names.
-            Space::WeakOutside => {
-                let detail = match view.name(target.symbol) {
-                    Some(name) => PurityDetail::WeakOutside(name),
-                    None => PurityDetail::UnnamedOutside,
-                };
-                return Err((NotKept::Untraced, detail));
-            }
+            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
+            // test can branch on whether the weak address is null even for allowlisted names.
+            // Exceptions:
+            // - `__dso_handle` is unconditionally synthesized non-null by Blaze's own
+            //   launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
+            // - Explicitly permitted under a narrow audited `StdPurityGrant` (`grant.permits_weak`).
+            Space::WeakOutside => match view.name(target.symbol) {
+                Some(name) if is_synthesized_dso_symbol(name) || grant.permits_weak(name) => {}
+                Some(name) => return Err((NotKept::Untraced, PurityDetail::WeakOutside(name))),
+                None => return Err((NotKept::Untraced, PurityDetail::UnnamedOutside)),
+            },
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
                     return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
@@ -1543,14 +1581,18 @@ pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotK
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence depends on the host libc/runtime version, so a test can
-            // branch on whether the weak address is null even for allowlisted names.
+            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
+            // test can branch on whether the weak address is null even for allowlisted names.
+            // Exception: `__dso_handle` is unconditionally synthesized non-null by Blaze's own
+            // launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
             Space::WeakOutside => {
-                let detail = match view.name(target.symbol) {
-                    Some(name) => PurityDetail::WeakOutside(name),
-                    None => PurityDetail::UnnamedOutside,
-                };
-                return Err((NotKept::Untraced, detail));
+                if let Some(name) = view.name(target.symbol) {
+                    if is_synthesized_dso_symbol(name) {
+                        continue;
+                    }
+                    return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
+                }
+                return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
             }
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
@@ -1843,6 +1885,7 @@ pub(crate) fn classify_outside_symbol(raw: &str) -> Result<(), NotKept> {
         | "_tlv_bootstrap"
         | "_tlv_atexit"
         | "__cxa_thread_atexit_impl"
+        | "__dso_handle"
         | "sched_yield"
         | "pthread_yield_np"
         | "pthread_equal"
@@ -3977,6 +4020,39 @@ mod tests {
                 "StdFdWrite must never permit `{refused}`"
             );
         }
+
+        // 5. `StdPurityGrant::StdLinuxTlsDtor` permits ONLY weak extern `__cxa_thread_atexit_impl`,
+        //    never unrelated weak externs or ungranted strong foreign symbols; other grants still
+        //    reject weak extern `__cxa_thread_atexit_impl`.
+        let weak_tls_dtor = build_weak_record("__cxa_thread_atexit_impl");
+        assert_eq!(
+            check_record_purity_with_grant(&weak_tls_dtor, StdPurityGrant::StdLinuxTlsDtor),
+            Ok(()),
+            "StdLinuxTlsDtor must permit weak extern `__cxa_thread_atexit_impl`"
+        );
+        for other_grant in [StdPurityGrant::None, StdPurityGrant::StdEnvEnviron, StdPurityGrant::StdFdWrite] {
+            assert_eq!(
+                check_record_purity_with_grant(&weak_tls_dtor, other_grant),
+                Err((NotKept::Untraced, PurityDetail::WeakOutside("__cxa_thread_atexit_impl"))),
+                "{other_grant:?} must still reject weak extern `__cxa_thread_atexit_impl`"
+            );
+        }
+        for refused_weak in ["getrandom", "memcpy", "blaze_poll_page", "__blaze_environ_walked"] {
+            let rec = build_weak_record(refused_weak);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                Err((NotKept::Untraced, PurityDetail::WeakOutside(refused_weak))),
+                "StdLinuxTlsDtor must never permit unrelated weak extern `{refused_weak}`"
+            );
+        }
+        for refused_strong in ["write", "environ", "open", "getenv", "pcre2_compile_8"] {
+            let rec = build_record(refused_strong);
+            assert_eq!(
+                check_record_purity_with_grant(&rec, StdPurityGrant::StdLinuxTlsDtor),
+                Err((NotKept::Foreign, PurityDetail::Symbol(refused_strong))),
+                "StdLinuxTlsDtor must never permit strong foreign symbol `{refused_strong}`"
+            );
+        }
     }
 
     #[test]
@@ -4166,6 +4242,30 @@ mod tests {
                 "weak allowlisted symbol {name} must be rejected as unkeyed in Datum",
             );
         }
+
+        // Linker/launcher-synthesized `__dso_handle` is unconditionally non-null and immutable
+        // across all Linux/macOS test runs (used via `extern_weak` in Linux `std` TLS destructors),
+        // so both strong and weak references stay cacheable.
+        assert_eq!(
+            check_record_purity(&build_record("__dso_handle", false)),
+            Ok(()),
+            "strong __dso_handle must be cacheable in CodeRecord",
+        );
+        assert_eq!(
+            check_record_purity(&build_record("__dso_handle", true)),
+            Ok(()),
+            "weak __dso_handle must be cacheable in CodeRecord",
+        );
+        assert_eq!(
+            check_datum_purity(&build_datum("__dso_handle", false)),
+            Ok(()),
+            "strong __dso_handle must be cacheable in Datum",
+        );
+        assert_eq!(
+            check_datum_purity(&build_datum("__dso_handle", true)),
+            Ok(()),
+            "weak __dso_handle must be cacheable in Datum",
+        );
     }
 
     #[test]

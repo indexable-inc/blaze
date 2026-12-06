@@ -504,5 +504,151 @@ impl<A: Allocator + Copy> Vtable<A> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2: Polymorphic Reference/Box Witness-Table Descriptors (`PolyWitness`)
+// ---------------------------------------------------------------------------
+
+/// Header word count shared by every [`PolyWitness`] table (`[drop_in_place, size, align]`),
+/// identical to [`HEADER_WORDS`] so single-trait witness tables deduplicate 1:1 with `dyn Tr`
+/// vtables (Rule 30).
+pub const WITNESS_HEADER_WORDS: u32 = HEADER_WORDS;
+
+/// Byte offset of the `drop_in_place` function pointer inside a [`PolyWitness`] table (word 0).
+pub const WITNESS_DROP_OFFSET: i32 = 0;
+
+/// Byte offset of the concrete type's byte size inside a [`PolyWitness`] table (word 1).
+pub const WITNESS_SIZE_OFFSET: i32 = 8;
+
+/// Byte offset of the concrete type's alignment inside a [`PolyWitness`] table (word 2).
+pub const WITNESS_ALIGN_OFFSET: i32 = 16;
+
+/// Hard cap on hidden `*const PolyWitness` parameters passed to one witness-erased generic body
+/// (Rule 18: guarantees witness pointers fit in registers alongside normal arguments).
+pub const MAX_WITNESS_BOUNDS: usize = 4;
+
+/// Synthetic foreign `ItemKey` prefix for Phase 3 by-value witness-erased generic type parameters.
+///
+/// The low 32 bits encode the erased generic parameter index (`0..MAX_GENERIC_PARAMS`) so distinct
+/// by-value witness parameters (`fn foo<T: A, U: B>(x: T, y: U)`) each bind to their own
+/// `*const PolyWitness` table while preserving `PNode::Foreign` thin-pointer semantics everywhere.
+pub const WITNESS_BYVAL_KEY_PREFIX: u128 = 0xB1A2_E000_5754_4256_0000_0000_0000_0000;
+
+/// Constructs the synthetic [`ItemKey`] representing by-value witness-erased generic parameter
+/// `param_index` inside a 1× compiled [`crate::WITNESS_BODY_ITEM`] body.
+#[inline]
+pub const fn witness_byval_foreign_key(param_index: u32) -> ItemKey {
+    ItemKey(WITNESS_BYVAL_KEY_PREFIX | (param_index as u128))
+}
+
+/// If `key` is a synthetic by-value witness-erased parameter key from
+/// [`witness_byval_foreign_key`], returns its `param_index`.
+#[inline]
+pub const fn witness_byval_param_index(key: ItemKey) -> Option<u32> {
+    if (key.0 & !0xFFFF_FFFFu128) == WITNESS_BYVAL_KEY_PREFIX {
+        Some((key.0 & 0xFFFF_FFFF) as u32)
+    } else {
+        None
+    }
+}
+
+/// One trait bound carried by a hidden `*const PolyWitness` parameter into a 1× witness-erased
+/// generic function body (`fn<T: Tr1 + Tr2>(&T | &mut T | *const T | *mut T | &Box<T>)`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PolyWitnessBound {
+    /// Generic parameter index (`PNode::Param(param_index)`) erased to `OpaqueThin`.
+    pub param_index: u32,
+    /// Principal trait whose vtable/witness table is passed at this hidden argument slot.
+    pub principal: ItemKey,
+    /// Ground trait arguments after `Self` in the program's ground [`PortableTys`] table
+    /// (`List::EMPTY` for non-generic traits).
+    pub args: List,
+}
+
+/// Resolved indirect-dispatch slot inside a [`PolyWitness`] table for one trait method call.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PolyWitnessSlot {
+    /// Zero-based index into the function's hidden witness parameters (`0..MAX_WITNESS_BOUNDS`).
+    pub witness_arg: u32,
+    /// Principal trait of the witness table providing `method`.
+    pub principal: ItemKey,
+    /// Trait method item key resolved via `Shape::slot_info`.
+    pub method: ItemKey,
+    /// Zero-based slot index AFTER [`WITNESS_HEADER_WORDS`].
+    pub slot: u32,
+}
+
+/// Content-addressed polymorphic witness-table descriptor extending [`Vtable`] (`HEADER_WORDS = 3`
+/// `[drop_in_place, size, align]` + dispatchable method pointers).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PolyWitness {
+    /// Header word count (`WITNESS_HEADER_WORDS == 3`: `[drop_in_place, size, align]`).
+    pub header_words: u32,
+    /// Number of method/supertrait words following the 3-word header.
+    pub body_words: u32,
+    /// Principal trait represented by this witness table.
+    pub principal: ItemKey,
+    /// World shape digest (`ObjectTrait::shape`) covered by this table's Rule 21 cache key.
+    pub shape: ContentId,
+}
+
+impl PolyWitness {
+    /// Builds a [`PolyWitness`] descriptor for `principal` from its [`Shape`] and world `shape`
+    /// digest (`ObjectTrait::shape`).
+    pub fn of_shape(shape: &Shape<'_>, digest: ContentId) -> Result<PolyWitness, VtableError> {
+        let body_words = u32::try_from(shape.words.len()).map_err(|_| VtableError::TooLarge)?;
+        body_words.checked_add(WITNESS_HEADER_WORDS).ok_or(VtableError::TooLarge)?;
+        Ok(PolyWitness {
+            header_words: WITNESS_HEADER_WORDS,
+            body_words,
+            principal: shape.principal,
+            shape: digest,
+        })
+    }
+
+    /// Total byte length of this witness table (`8 * (WITNESS_HEADER_WORDS + body_words)`).
+    #[inline]
+    pub const fn byte_len(self) -> u64 {
+        8 * (self.header_words as u64 + self.body_words as u64)
+    }
+
+    /// Byte offset of method slot `slot` (after the 3-word header): `8 * (HEADER_WORDS + slot)`.
+    pub fn method_offset(slot: u32) -> Result<i32, BuildError> {
+        let word = WITNESS_HEADER_WORDS
+            .checked_add(slot)
+            .ok_or(BuildError::Malformed { what: "a poly-witness slot past 2^32 words" })?;
+        let off = word
+            .checked_mul(8)
+            .ok_or(BuildError::Malformed { what: "a poly-witness slot past 2^32 bytes" })?;
+        i32::try_from(off).map_err(|_| BuildError::Malformed { what: "a poly-witness slot past 2^31 bytes" })
+    }
+
+    /// Builds the content-addressed [`VtableRef`] for `bound` at concrete generic arguments
+    /// `concrete_args` (ground types).
+    pub fn vtable_ref_for(
+        bound: PolyWitnessBound,
+        concrete_args: &[PTy],
+    ) -> Result<VtableRef, BuildError> {
+        let concrete = *concrete_args
+            .get(bound.param_index as usize)
+            .ok_or(BuildError::Malformed { what: "a poly-witness bound param index past concrete args" })?;
+        Ok(VtableRef { concrete, principal: bound.principal, args: bound.args })
+    }
+}
+
+/// Content-addressed key for `(concrete, bound.principal<bound.args>)`'s [`PolyWitness`] table.
+///
+/// Shares [`vtable_key`] identically so witness tables and `dyn Trait` vtables for the same
+/// `(T, Trait)` reuse one canonical content-addressed datum in the store (Rule 21, Rule 30).
+pub fn poly_witness_key(
+    concrete: PTy,
+    principal: ItemKey,
+    args: &[PTy],
+    shape: ContentId,
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'_>,
+) -> Result<VtableKey, BuildError> {
+    vtable_key(concrete, principal, args, shape, ground, scratch)
+}
+
 #[cfg(test)]
 mod tests;

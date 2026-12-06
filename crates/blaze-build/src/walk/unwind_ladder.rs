@@ -212,6 +212,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 self.fields_need_drop(ff, fl)
             }),
             Shape::Array { elem, .. } => self.repr_needs_drop(elem),
+            Shape::WitnessByVal { .. } => false,
         }
     }
 
@@ -420,7 +421,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let n = self.b.iconst(Ty::I64, u128::from(len));
                 self.elements(et, data, zero, n, stride)?;
             }
-            Shape::Array { .. } => {}
+            Shape::Array { .. } | Shape::WitnessByVal { .. } => {}
         }
         Ok(())
     }

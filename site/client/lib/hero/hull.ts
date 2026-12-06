@@ -18,6 +18,7 @@
  * narrowphase is exact: segment against segment, and a segment against a solid's signed distance (convex along a
  * line, so its least is found by golden section).
  */
+import { Math } from './dmath';
 import { RIG, buildActors } from './actors';
 import { type Room, solidDist3 } from './body';
 import { type M4, type V3 } from './math';
@@ -27,7 +28,7 @@ import { type Bounds, inset, solidDist, within } from './nav';
 import { BONE, FLOOR, PLACES, SURFACES, type Solid, TOP_DEPTH, heightAt, slabGap, topAt } from './world';
 
 /** Who a capsule belongs to. */
-export const WHO_HULL = { robot: 0, fox: 1, birdA: 2, birdB: 3 } as const;
+export const WHO_HULL = { robot: 0, fox: 1, birdA: 2, birdB: 3, squirrel: 4 } as const;
 export type HullWho = keyof typeof WHO_HULL;
 export const HULL_WHO = Object.keys(WHO_HULL) as HullWho[];
 
@@ -46,11 +47,13 @@ const BONE_NAME: Record<number, string> = {
 			(['ArmL', 'HandL', 'ArmR', 'HandR', 'Tail', 'Feet'] as const).map((p) => [BONE[`bird${w}${p}`], `bird${w} ${p[0].toLowerCase()}${p.slice(1)}`]),
 		),
 	),
+	// The squirrel's (squirrel.ts): `sq body` and so on; not its nut or its crumbs, which are no body.
+	...Object.fromEntries((['Body', 'Head', 'TailA', 'TailB', 'TailC', 'Fore', 'Hind'] as const).map((p) => [BONE[`sq${p}`], `sq ${p[0].toLowerCase()}${p.slice(1)}`])),
 };
 const whoOfBone = (b: number): number => {
 	const n = BONE_NAME[b];
 	if (n === undefined) return -1;
-	return n.startsWith('robot') ? WHO_HULL.robot : n.startsWith('fox') ? WHO_HULL.fox : n.startsWith('birdA') ? WHO_HULL.birdA : WHO_HULL.birdB;
+	return n.startsWith('robot') ? WHO_HULL.robot : n.startsWith('fox') ? WHO_HULL.fox : n.startsWith('sq ') ? WHO_HULL.squirrel : n.startsWith('birdA') ? WHO_HULL.birdA : WHO_HULL.birdB;
 };
 
 // ---------------------------------------------------------------- the fit
@@ -883,9 +886,10 @@ export class Hull {
 	 * How deep (x, y, z) is in piece j's mesh, at most: each of its three bounds holds the mesh, so a place is no
 	 * deeper in the mesh than in the least deep of them (its k-DOP, the union of its balls, the union of its
 	 * capsules; negative: outside one of them by so much). A k-DOP is convex, and a head's muzzle and cheek leave
-	 * room in theirs that the balls do not.
+	 * room in theirs that the balls do not. A piece not there (the squirrel away) holds nothing.
 	 */
 	depthIn(j: number, x: number, y: number, z: number): number {
+		if (!this.mats[j]) return -Infinity;
 		let d = -this.solidRoom(j, x, y, z).d;
 		let bd = -Infinity;
 		const W = this.balls;

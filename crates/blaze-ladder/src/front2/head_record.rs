@@ -926,7 +926,7 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
             let supers = store.maps.supers.get(&lib).map_or(&[][..], |s| &s[..]);
             let const_params = store.maps.const_params.get(&lib).map_or(&[][..], |c| &c[..]);
             let assoc_side = AssocSides::Store { store, trait_: lib };
-            let extra = store.trait_defs.get(&ck);
+            let extra = store.trait_defs.probe(ck).loaded();
             // An associated type whose bounds were refused (`Store::trait_members` files the
             // why in `fn_gaps` under its key): its why is a `Why`, not a record.
             if extra.is_some_and(|x| x.assoc.iter().any(|a| store.fn_gaps.contains_key(&a.item))) {

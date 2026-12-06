@@ -735,6 +735,37 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
 }
 
 #[test]
+fn message_colours_the_level_dims_details_and_stays_pure_in_lines() {
+    use super::message;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let details = ["github-release: no attested release", "`blaze run` runs only attested prebuilts"];
+
+    let mut rich = AString::new_in(alloc);
+    message(&mut rich, Severity::Warning, "no attested prebuilt of `ripgrep`", &details, Caps { width: 100, ..Caps::RICH });
+    let r = rich.as_str();
+    // The level word is bold yellow (SGR 1 + 33), and the details are dim (SGR 2).
+    assert!(r.contains(";1;33mwarning"), "{r:?}");
+    assert!(r.contains(";2mgithub-release"), "{r:?}");
+    let plain = strip(r);
+    assert_eq!(
+        plain,
+        "warning: no attested prebuilt of ripgrep\n  github-release: no attested release\n  blaze run runs only attested prebuilts\n"
+    );
+
+    let mut lines = AString::new_in(alloc);
+    message(&mut lines, Severity::Error, "refused `x`", &details, Caps::LINES);
+    assert_eq!(
+        lines.as_str(),
+        "error: refused `x`\n  github-release: no attested release\n  `blaze run` runs only attested prebuilts\n"
+    );
+
+    let mut evil = AString::new_in(alloc);
+    message(&mut evil, Severity::Note, "a\x1b[2Jb", &["c\u{202e}d"], Caps::RICH);
+    assert!(!strip(evil.as_str()).contains('\x1b') && !evil.as_str().contains('\u{202e}'), "{:?}", evil.as_str());
+}
+
+#[test]
 fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
     use super::plain::{Plain, agent, json};
     use super::render;

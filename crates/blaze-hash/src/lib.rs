@@ -125,6 +125,7 @@ use core::hash::{BuildHasher, Hasher};
 
 pub mod adaptive;
 mod blake3;
+#[cfg(not(blaze_stage0_rustc))]
 pub mod cap;
 mod digest;
 pub mod fnv;

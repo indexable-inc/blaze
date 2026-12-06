@@ -11,7 +11,7 @@ use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, built_lir_cache_key};
 use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
@@ -394,7 +394,7 @@ pub(super) fn lir_stub_ptr_key(key: CodeKey) -> CodeKey {
 /// bit-for-bit identical to `HomeLtoCache::lir_key` and `code_pool::LirKeySpec`.
 #[derive(Clone, Copy)]
 pub(super) struct LirKeyCtx<'a> {
-    pub(super) producer_digest: [u8; 32],
+    pub(super) producer_digest: LtoProducerId,
     pub(super) machine: ExportLtoMachine,
     pub(super) symbol: CodeSymbol,
     pub(super) body_key: [u8; 32],
@@ -421,7 +421,7 @@ pub(super) fn lir_key_ctx_for<'i>(
     walk: &Walk<'_>,
     row: usize,
     ids: &'i crate::run_ids::RunIds<'_>,
-    lto_lir_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
+    lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
 ) -> Option<LirKeyCtx<'i>> {
     let (machine, producer_digest, EmitMode::LirOnly) = lto_lir_capture? else {
         return None;

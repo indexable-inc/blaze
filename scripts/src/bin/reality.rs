@@ -1175,9 +1175,8 @@ std-vendored-upstream = ["rustc_abi"]
         r#"pub enum TierName {
     Reference = 0,
     Fast = 1,
-    Optimized = 2,
     /// Non-LLVM Optimizer tier.
-    Optimizer = 3,
+    Optimizer = 2,
 }
 "#,
     );
@@ -1202,18 +1201,17 @@ std-vendored-upstream = ["rustc_abi"]
         "crates/blaze-lir/src/tiers.rs",
         "trait Tier { fn name(&self) -> &'static str; }\nimpl Tier for Record { fn name(&self) -> &'static str { \"r\" } }\n",
     );
-    // CLI dispatch: Reference + Optimizer wired; comments/match arms/tests for Fast & Optimized ignored.
+    // CLI dispatch: Reference + Optimizer wired; comments/match arms/tests for Fast ignored.
     put_file(
         root,
         "crates/blaze-cli/src/run_parent.rs",
         r#"// tier: TierName::Fast
 fn baseline() {
     let _b = Builder { tier: TierName::Reference };
-    let _tag = match TierName::Optimized {
+    let _tag = match TierName::Optimizer {
         TierName::Reference => 0,
         TierName::Fast => 1,
-        TierName::Optimized => 2,
-        TierName::Optimizer => 3,
+        TierName::Optimizer => 2,
     };
     let _ig = Ignore::OptTierUp;
 }
@@ -1320,7 +1318,7 @@ fn selftest() {
     build_fixture_repo(tmp.path());
 
     let tiers = collect_tiers(tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));
-    expect(SCRIPT, tiers.len() == 4, &format!("expected 4 tiers, got {}", tiers.len()));
+    expect(SCRIPT, tiers.len() == 3, &format!("expected 3 tiers, got {}", tiers.len()));
     expect(
         SCRIPT,
         tiers[0].name == "Reference" && tiers[0].impl_files == ["crates/blaze-emit/src/tier.rs"] && tiers[0].cli_files == ["run_parent.rs"],
@@ -1333,13 +1331,8 @@ fn selftest() {
     );
     expect(
         SCRIPT,
-        tiers[2].name == "Optimized" && tiers[2].impl_files.is_empty() && tiers[2].cli_files.is_empty(),
-        &format!("Optimized row mismatch: {:?}", tiers[2]),
-    );
-    expect(
-        SCRIPT,
-        tiers[3].name == "Optimizer" && tiers[3].impl_files == ["crates/blaze-emit/src/opt/mod.rs"] && tiers[3].cli_files == ["run_parent.rs"],
-        &format!("Optimizer row mismatch: {:?}", tiers[3]),
+        tiers[2].name == "Optimizer" && tiers[2].impl_files == ["crates/blaze-emit/src/opt/mod.rs"] && tiers[2].cli_files == ["run_parent.rs"],
+        &format!("Optimizer row mismatch: {:?}", tiers[2]),
     );
 
     let written_lines = write_reality(tmp.path()).unwrap_or_else(|e| fail(SCRIPT, &e));

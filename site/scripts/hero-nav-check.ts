@@ -72,7 +72,7 @@
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it, and entered at world.ts the shader
 // module runs before `POOLS` exists.)
 import '../client/lib/hero/engine';
-import { cameraAxes } from '../client/lib/hero/engine';
+import { cameraAxes } from '../client/lib/hero/frames';
 import { DT, Fox, ROBOT_ACTS, type Rehearsed, type Robot, S, SPOTS, STORY_AT, Sim, type SimInput, arcY, askedScenes, groundAt, hidesFire, seenTurned } from '../client/lib/hero/behave';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { CELL, Grid, nearest, pathLength, within } from '../client/lib/hero/nav';
@@ -83,6 +83,7 @@ import { layWorld } from '../client/lib/hero/scene';
 import { fillOf } from '../client/lib/hero/water';
 import { FINDS, type FindName, type Level, POOLS, SOLIDS, SURFACES, TOP_DEPTH, WALK, topAt } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
+import { WORKS_ACTS } from '../client/lib/hero/projects';
 
 // One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
 await heavyProcess('hero-nav-check');
@@ -351,7 +352,8 @@ function run(seed: number, track: Track | null, send: Target | null = null): { f
 		const fb = foxBones(sim.fox.pose, bones);
 		const soles = rb.soles.concat(fb.soles);
 		// ---- bodies: every part against every solid, with its height, and against the other's parts ----
-		// (Meant contacts are left out: the robot's hands on the kettle and the gauges, the tail on the terminal in the story.)
+		// (Meant contacts are left out: the robot's hands on the kettle and the gauges, the tail on the terminal in the story,
+		// its hands on what it builds in an act of the works, projects.ts.)
 		const parts = [robotParts(bones, rb), foxParts(bones, fb)];
 		counted.clear();
 		// (`--trace seed:from:to`: what the fox and its tail were doing, ten times a second, for looking into one moment.)
@@ -389,7 +391,7 @@ function run(seed: number, track: Track | null, send: Target | null = null): { f
 				for (const s of decks[(w ? sim.fox : sim.robot).mover.level].solids) {
 					const far = s.hx + s.hz + 0.6;
 					if (Math.abs(p.p[0] - s.x) > far || Math.abs(p.p[2] - s.z) > far) continue;
-					if (!w && (p.name.startsWith('hand') || p.name.startsWith('elbow') || p.name.startsWith('forearm')) && (s.name === 'stove' || s.name === 'machine')) continue;
+					if (!w && (p.name.startsWith('hand') || p.name.startsWith('elbow') || p.name.startsWith('forearm')) && (s.name === 'stove' || s.name === 'machine' || (s.name.startsWith('works') && sim.robot.act in WORKS_ACTS))) continue;
 					const d = solidDist3(s, p.p) - p.r;
 					if (d < 0) hit(who, p.name, -d, s.name, p.p);
 					if (walking && d < partClear) {

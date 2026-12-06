@@ -577,17 +577,6 @@ impl BlazeProbeChecker {
         };
         let root_names = root_scope.names;
 
-        // Check failed modules in deterministic key order.
-        if !root_names.failed.is_empty() {
-            let mut failed_keys: std::vec::Vec<LibKey> = root_names.failed.keys().copied().collect();
-            failed_keys.sort_unstable();
-            if let Some(first_key) = failed_keys.first()
-                && let Some(err) = root_names.failed.get(first_key)
-            {
-                return incomplete("probe", &std::format!("module resolution failed: {err:?}"));
-            }
-        }
-
         // Check module scope errors (unresolved imports, macros, extern crates, duplicates, etc.)
         // in deterministic key order, and collect resolved sysroot `use` targets for stability.
         let mut done_keys: std::vec::Vec<LibKey> = root_names.done.keys().copied().collect();

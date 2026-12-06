@@ -1,14 +1,16 @@
 /**
  * The ones who live in the clearing of "First fire": the little robot, the fox with the flame on its tail, two
- * sparrows. Each part of the robot and fox is built at the origin in its own frame (forward +x,
+ * sparrows, and a red squirrel that comes by (squirrel.ts builds it). Each part of the robot and fox is built at the origin in its own frame (forward +x,
  * up +y, right +z) on its own bone, to the sizes in rig.ts (`RB`, `FX`), and rig.ts puts the parts in the world each
  * frame. The sparrows are built where they perch.
  */
+import { Math } from './dmath';
 import { BONE, C, GLASS } from './world';
 import { type V3, TAU, add, chain, cross, hex, mulS, norm, rotX, rotY, rotZ, sub, translate } from './math';
 import { MAT, type Mesh, WHO } from './mesh';
-import { ABONE, FX, RB, TAIL_LINK, TAIL_THICK } from './rig';
+import { ABONE, FX, RB, TAIL_LINK, TAIL_SECTION, TAIL_THICK } from './rig';
 import { BIRD_BONES, HIP, SHOULDER, TAIL_ROOT } from './birds';
+import { squirrelMesh } from './squirrel';
 
 export const RIG = { birds: [] as { at: V3; yaw: number }[] };
 
@@ -17,6 +19,7 @@ export function buildActors(mb: Mesh, perches: { at: V3; yaw: number }[]) {
 	mb.with({ who: WHO.fox }, () => fox(mb));
 	perches.slice(0, 2).forEach((p, i) => bird(mb, p.at, p.yaw, i));
 	RIG.birds = perches.slice(0, 2);
+	squirrelMesh(mb);
 }
 
 /** A lathe whose axis lies along +x (its profile's "y" runs forward). */
@@ -246,7 +249,7 @@ function fox(mb: Mesh) {
 		for (const t of samples) {
 			const r = radius(t);
 			const border = tip ? 1.68 - 1.56 * Math.sin(t * Math.PI / 2) : 1.68;
-			tail.push([-length * t, 0, r * 1.14, r * 1.04, border, frame]);
+			tail.push([-length * t, 0, r * TAIL_SECTION.height, r * TAIL_SECTION.width, border, frame]);
 		}
 		origin -= length;
 	};

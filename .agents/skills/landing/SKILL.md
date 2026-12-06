@@ -48,34 +48,35 @@ release blaze built from the exact tree that will be main has run the smoke (on 
 names its host) and its quote is in the pull request's body. That tree is the head of a branch that
 contains the main it joins (`git merge origin/main` first, then build and smoke that commit): a
 `--no-ff` merge of it has the head's tree. When main moves past the head, the merge's tree changes,
-and the quote is made again. The smoke is `scripts/src/bin/smoke.rs`: `cargo +$(cat pins/toolchain)
-run --locked -q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}' >
-smoke.txt` (still run through cargo; a gap). It runs hello-world in a fresh home, each step one
-child under a deadline that kills its process group (cold 180 s, the rest 60 s: ceilings for
-something being wrong, not performance bars): a cold `blaze run`, a no-op `blaze run`, a body edit
-then `blaze run`, a comment edit then `blaze run` (each counted only with exit status 0 and the
-program's own line, the new line after the body edit), then `blaze check` and `blaze test`. The
-latter must execute and pass one assertion on the edited value. Its standard output is the quote, a
-block whose first line is `blaze-smoke 2`: the tree (`git rev-parse HEAD^{tree}`, with `+dirty
-<sha256>` when the checkout had changes), the binary's sha256, the host, each step's outcome and
-wall time, and `verdict ok` or `verdict FAILED <the first failure>` (`measure-the-exact-tree`). It
-exits 0 only for `verdict ok`; a failed step's output tail, `serve.log`'s tail and the slowest spans
-of the last build go to standard error, so the finding needs no rerun
-(`every-command-has-a-timeout`). `land.py` puts the quote in the body and will not open, resume or
-merge a pull request unless `smoke '{"verify": ...}'` holds the quote to the head's tree, clean,
-with verdict ok; it asks again just before it merges, against the head GitHub has, and refuses when
-main has moved past that head. No flag skips this, and an admin merge needs it as much. A change to
-compiler front-end, monomorphization/poly_canon, LIR/LTO, codegen, or linker crates also runs the
-fast real-`std` AOT canary (`timeout 300 <release blaze> build --aot-experimental -p blaze-fact-shim
---bin blaze-fact-shim -o <out>` and executes `<out>` expecting exit `127` without
-`BLAZE_FACT_SHIM_RUN`) so real-`std` codegen/LTO/linking regressions fail in seconds before merge
-instead of mid-release (`sharpen-your-tools`). A change to build scripts, proc macros, C
-dependencies or the sandbox also runs `harness/v2/real_smoke.py` (how-to `real-smoke`; it still
-copies a `blaze-engine` binary, which no build makes). A step that fails or times out blocks the
-merge: fix it, never run it again hoping it passes (`no-fallback`). The merge gate's compile and
-unit tests do not stand in for this, and neither does a smoke of the branch before the merge or of
-another commit. A change that builds no binary (only docs or these rules) is smoked too: an
-exemption a pull request declares for itself is the kind of stand-in this rule removes.
+and the quote is made again. The smoke is `scripts/src/bin/smoke.rs`: build the standalone binaries
+from that checkout with `blaze build --aot-experimental -p blaze-cli -p blaze-launcher` (no
+`cargo`/`rustc`), then run `blaze run -q -p scripts --bin smoke -- '{"blaze": "<release blaze>",
+"work": "<empty dir>"}' > smoke.txt`. It runs hello-world in a fresh home, each step one child under
+a deadline that kills its process group (cold 180 s, the rest 60 s: ceilings for something being
+wrong, not performance bars): a cold `blaze run`, a no-op `blaze run`, a body edit then `blaze run`,
+a comment edit then `blaze run` (each counted only with exit status 0 and the program's own line,
+the new line after the body edit), then `blaze check` and `blaze test`. The latter must execute and
+pass one assertion on the edited value. Its standard output is the quote, a block whose first line
+is `blaze-smoke 2`: the tree (`git rev-parse HEAD^{tree}`, with `+dirty <sha256>` when the checkout
+had changes), the binary's sha256, the host, each step's outcome and wall time, and `verdict ok` or
+`verdict FAILED <the first failure>` (`measure-the-exact-tree`). It exits 0 only for `verdict ok`; a
+failed step's output tail, `serve.log`'s tail and the slowest spans of the last build go to standard
+error, so the finding needs no rerun (`every-command-has-a-timeout`). `land.py` puts the quote in
+the body and will not open, resume or merge a pull request unless `smoke '{"verify": ...}'` holds
+the quote to the head's tree, clean, with verdict ok; it asks again just before it merges, against
+the head GitHub has, and refuses when main has moved past that head. No flag skips this, and an
+admin merge needs it as much. A change to compiler front-end, monomorphization/poly_canon, LIR/LTO,
+codegen, or linker crates also runs the fast real-`std` AOT canary (`timeout 300 <release blaze>
+build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o <out>` and executes `<out>`
+expecting exit `127` without `BLAZE_FACT_SHIM_RUN`) so real-`std` codegen/LTO/linking regressions
+fail in seconds before merge instead of mid-release (`sharpen-your-tools`). A change to build
+scripts, proc macros, C dependencies or the sandbox also runs `harness/v2/real_smoke.py` (how-to
+`real-smoke`; it still copies a `blaze-engine` binary, which no build makes). A step that fails or
+times out blocks the merge: fix it, never run it again hoping it passes (`no-fallback`). The merge
+gate's compile and unit tests do not stand in for this, and neither does a smoke of the branch
+before the merge or of another commit. A change that builds no binary (only docs or these rules) is
+smoked too: an exemption a pull request declares for itself is the kind of stand-in this rule
+removes.
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
 
@@ -100,13 +101,12 @@ What `proof-before-merge` asks, step by step:
 1. Make the exact tree: `git merge origin/main` into the branch and commit, so its head contains
    the main it joins (a `--no-ff` merge of it then has the head's tree). `land.py` refuses a head
    that does not contain origin/main.
-2. On the Mac, build the release CLI and launcher in that checkout with
-   `cargo +$(cat pins/toolchain) build --locked --release -p blaze-cli -p blaze-launcher`.
-   Keep both binaries together in the release directory. This build and the next step are
-   still run through cargo; a gap.
-3. Run `cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze":
-   "<absolute path to release/blaze>", "work": "<an empty directory>"}' > smoke.txt` in the
-   same checkout. Each step has a deadline. The harness exits 0 only for `verdict ok`.
+2. On the Mac, build the standalone CLI and launcher in that checkout with
+   `blaze build --aot-experimental -p blaze-cli -p blaze-launcher` (no `cargo`/`rustc`).
+   Keep both binaries together in the output directory.
+3. Run `blaze run -q -p scripts --bin smoke -- '{"blaze": "<absolute path to blaze>",
+   "work": "<an empty directory>"}' > smoke.txt` in the same checkout. Each step has a
+   deadline. The harness exits 0 only for `verdict ok`.
 4. On compiler/backend/codegen/linker PRs, also run the fast real-`std` AOT canary:
    `timeout 300 <release/blaze> build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o <out>`
    and verify `<out>` exits `127` when run without `BLAZE_FACT_SHIM_RUN`.

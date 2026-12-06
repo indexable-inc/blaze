@@ -18,6 +18,7 @@
  * other comes up where it was: every worm keeps its burrow `KEEP` from those of the marked worms up in its time
  * (`keepFrom`), so the place the robin took one from stays bare.
  */
+import { Math } from './dmath';
 import { type V3, clamp, smooth } from './math';
 import { poolAt } from './water';
 import { PAD, PLACES, SLAB, WALK, pathMid, slabAt, soilAt, solidAt } from './world';

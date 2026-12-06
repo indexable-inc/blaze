@@ -315,6 +315,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                 }
                             }
                         }
+                        Shape::WitnessByVal { .. } => {
+                            return Err(malformed("a constant pattern of a witness-erased type"));
+                        }
                         Shape::Array { len, stride, .. } => {
                             let PNode::Array(elem_ty, _) = node else {
                                 return Err(malformed("an array layout of other than an array"));

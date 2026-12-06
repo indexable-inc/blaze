@@ -10,6 +10,7 @@
  *
  * No DOM and no GPU here: the check script runs this in bun.
  */
+import { Math } from './dmath';
 import { SOLIDS, WALK, type Solid } from './world';
 
 export type P2 = [number, number];

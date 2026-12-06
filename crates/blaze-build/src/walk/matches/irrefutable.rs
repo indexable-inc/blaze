@@ -469,7 +469,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
         let (first, len, _) = match self.layouts.0[l as usize].shape {
             Shape::Fields { .. } | Shape::Enum { .. } => self.variant_rows(l, variant)?,
-            Shape::Array { .. } => return Err(malformed("a tuple or variant pattern over an array")),
+            Shape::Array { .. } | Shape::WitnessByVal { .. } => {
+                return Err(malformed("a tuple or variant pattern over an array or witness type"))
+            }
         };
         match pat {
             Pat::Tuple { elems, rest: Some(r) } | Pat::TupleStruct { elems, rest: Some(r), .. } => {

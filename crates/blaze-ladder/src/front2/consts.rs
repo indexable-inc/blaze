@@ -646,13 +646,7 @@ pub(super) fn written_name<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Opt
     names.name_of(lib)
 }
 
-/// Whether `container` is a trait: already filed in `store.trait_defs`, or a library trait whose
-/// `Want::Members` has not been loaded yet (e.g. a cold cached-`Typed` run reading `T::CONST`
-/// before any body check touched the trait).
-fn is_trait_container<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'_>, container: ItemKey) -> bool {
-    store.trait_defs.contains_key(&container)
-        || keys.library_in(names, container).is_some_and(|lib| names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Trait))
-}
+use super::heads::is_trait_container;
 
 impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     /// `item` as an associated constant DECLARED by a trait (`Specifier::BITS`): the trait and
@@ -669,9 +663,21 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     }
 
     /// The trait that declares fn `item`, when it is a trait's member (its call or its fn
-    /// pointer is selected at the instance).
+    /// pointer is selected at the instance). Recognizes trait containers via `NamesSource` as
+    /// well as `store.trait_defs`, matching [`Self::trait_const`] so cold cached-`Typed` runs
+    /// where `Want::Members(trait_)` populated `store.fns` without `Want::Head(trait_)` never
+    /// emit an unresolved bodiless trait method (e.g. `core::fmt::Debug::fmt<&u32>`).
     fn trait_fn(&self, item: ItemKey) -> Option<ItemKey> {
-        self.store.fns.get(&item).and_then(|f| f.container).filter(|c| self.store.trait_defs.contains_key(c))
+        if let Some(super::keys::Origin::Member { container, kind: super::keys::MemberKind::Fn, .. }) = self.keys.origin(item)
+            && is_trait_container(self.names, self.keys, self.store, *container)
+        {
+            return Some(*container);
+        }
+        self.store
+            .fns
+            .get(&item)
+            .and_then(|f| f.container)
+            .filter(|c| is_trait_container(self.names, self.keys, self.store, *c))
     }
 
     /// Source text of an `Origin::Member` (an impl's or trait's fn or const) whose head is not

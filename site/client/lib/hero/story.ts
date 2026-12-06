@@ -20,7 +20,10 @@
  * post, 9 daylight (dust, butterflies), 10 the stove, 11 the fox's tail, 12 the robot's eyes, 13 night (fireflies),
  * 14 sparks adrift, 15 power in the cabinets.
  */
+import { Math } from './dmath';
 import { birdBones, wormCards } from './birds';
+import { squirrelBones } from './squirrel';
+import { worksBones } from './projects';
 import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, THORN_PAD, askedScenes, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
 import { type M4, type V3, about, add, chain, clamp, hex, ident, lerp3, mul, rotY, rotZ, scale, smooth, translate, xform } from './math';
@@ -137,6 +140,7 @@ export const SIM_FNS: Fns = {
 	thornR: 'rng (r)',
 	spellR: 'rng (r)',
 	stalkR: 'rng (r)',
+	chaseR: 'rng (r)',
 	in: "rng's helpers: they call it",
 	pick: "rng's helpers",
 	s: "rng's helpers",
@@ -327,11 +331,12 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 		const fly = w.time - th.flick;
 		let sliver = none;
 		if (th.in) sliver = chain(leg, translate(THORN_PAD[0], THORN_PAD[1], THORN_PAD[2]), rotZ(-0.35));
-		else if (th.held) sliver = chain(translate(...w.thornTip()), rotY(rp.h), rotZ(Math.PI / 2));
+		// (Held, it stands up out of the fingers, held up to be seen.)
+		else if (th.held) sliver = chain(translate(...w.thornTip()), rotY(rp.h), rotZ(Math.PI));
 		else if (fly >= 0 && fly < THORN_FLY_SEEN) {
 			const u = clamp(fly / THORN.pull.fly);
 			const p = lerp3(th.from, th.to, u);
-			sliver = chain(translate(p[0], p[1] + 0.006 + 0.14 * Math.sin(Math.PI * u), p[2]), rotY(rp.h), rotZ(Math.PI / 2 + 14 * u));
+			sliver = chain(translate(p[0], p[1] + 0.006 + THORN.pull.arc * Math.sin(Math.PI * u), p[2]), rotY(rp.h), rotZ(Math.PI / 2 + 14 * u));
 		}
 		bones[BONE.thornSliver] = sliver;
 		const wrapping = w.robot.act === 'bandageWrap';
@@ -342,7 +347,7 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 		bones[BONE.thornStrip] = wrapping
 			? chain(translate(...(w.robot.leadR ? robot.handL : robot.handR)), rotY(rp.h + Math.PI / 2), scale(Math.max(0.05, 1 - th.wrap), 1, 1))
 			: th.mouth
-				? chain(translate(...fox.nose), rotY(w.fox.mover.h + 1.3), rotZ(-0.9), translate(0.065, 0, 0))
+				? chain(translate(...fox.nose), rotY(w.fox.mover.h + 1.3), rotZ(-0.9), translate(0.095, 0, 0))
 				: lying
 					? chain(translate(lying.x, groundAt(lying.x, lying.z) + 0.006, lying.z), rotY(lying.yaw))
 					: none;
@@ -351,6 +356,11 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	// on the smooth clock, so the wingbeat is drawn at the screen's rate.
 	const birdMoves = w.birdMoves.slice();
 	birdBones(bones, time, (input.weather ?? CLEAR).wetAt, birdMoves);
+	// The squirrel (squirrel.ts), from the legs the Sim planned: sky.ts `ambient` poses it again on the smooth clock.
+	const squirrel = w.squirrel.legs.slice();
+	squirrelBones(bones, squirrel, time);
+	// What the robot builds (projects.ts): each part where it is, on the heap, in its hands, laid out or fitted.
+	worksBones(w, bones);
 	for (let i = 0; i < BONES; i++) if (!bones[i]) bones[i] = IDENT;
 
 	// ---- cards: the flame on the fox's tail, its sparks, the butterfly, a splash, the spark on the cable ----
@@ -520,5 +530,5 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 			}
 		}
 	}
-	return { time, bones, birdMoves, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, prints: w.printsNow(), wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
+	return { time, bones, birdMoves, squirrel, lights, lit, fire, scroll: w.screen.lines - 1 + smooth(0, 0.25, w.time - w.screen.at), typed: w.screen.typed, prints: w.printsNow(), wind: input.wind, pointer: input.pointer, push: input.push, cards: new Float32Array(cards) };
 }

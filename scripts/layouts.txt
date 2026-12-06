@@ -204,11 +204,6 @@ crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_deca
 crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	MANIFEST_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_SCHEMA_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SAFEPOINT_TABLE_VERSION	none
-crates/blaze-lir/src/slice_frame.rs	SLICE_MAGIC	none
-crates/blaze-lir/src/slice_frame.rs	SLICE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none
 crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
@@ -324,7 +319,6 @@ crates/blaze-sys/src/windows/security.rs	OWNER_SECURITY_INFORMATION	none
 crates/blaze-sys/src/windows/threading.rs	PROCESS_QUERY_INFORMATION	none
 crates/blaze-sys/src/windows/threading.rs	PROCESS_QUERY_LIMITED_INFORMATION	none
 crates/blaze-tier/src/record/form.rs	MAGIC	none
-crates/blaze-tier/src/table.rs	TABLE_MAGIC	none
 crates/blaze-tokens/src/form.rs	TOKENS_SCHEMA	none
 crates/blaze-toolchain/src/record.rs	MAGIC	none
 crates/blaze-typeck/src/checked_record.rs	CHECKED_RECORD_MAGIC	test previous_magic_bzchkd06_is_rejected

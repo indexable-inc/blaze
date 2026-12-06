@@ -8,6 +8,7 @@
  * (scripts/hero-nav-check.ts). A few dozen solids and some thirty parts: every part is tested against every solid,
  * with one bounds test first.
  */
+import { Math } from './dmath';
 import { type M4, type V3, xform } from './math';
 import { solidDist } from './nav';
 import { ABONE, FX, type FoxPoints, RB, type Reach, type RobotPoints, TAIL_LINK, TAIL_RS, elbowAt } from './rig';
@@ -64,15 +65,20 @@ export function drawnSolids(kettleOnStove: boolean, solids: readonly Solid[] = S
 
 /**
  * The solids as bodies meet them. The desk's footprint is one box as tall as the terminal; here it is the crate and
- * the terminal standing on it, so hands may lie on the keys and a tail may cross the crate's corner.
+ * the terminal standing on it, so hands may lie on the keys and a tail may cross the crate's corner. The terminal is
+ * two boxes, as world.ts `monitor` draws it: its face and shell full width and height, and the tube's back, narrower
+ * and lower as it tapers (one box for both stood 10 cm out past the back's top corners: a bowed head's aerial met
+ * the air there).
  */
 export function bodySolids(solids: readonly Solid[] = SOLIDS): Solid[] {
 	return solids.flatMap((s) => {
 		if (s.name !== 'desk') return [s];
-		const t = onDesk(0, 0, -0.137);
+		const face = onDesk(0, 0, -0.028);
+		const back = onDesk(0, 0, -0.273);
 		return [
 			{ ...s, name: 'desk-crate', h: FLOOR + 0.42 },
-			{ name: 'terminal', x: t[0], z: t[2], hx: 0.36, hz: 0.245, yaw: DESK_YAW, h: FLOOR + 1.1 },
+			{ name: 'terminal', x: face[0], z: face[2], hx: 0.36, hz: 0.136, yaw: DESK_YAW, h: FLOOR + 1.1 },
+			{ name: 'terminal', x: back[0], z: back[2], hx: 0.3, hz: 0.109, yaw: DESK_YAW, h: FLOOR + 1.03 },
 		];
 	});
 }
@@ -271,7 +277,10 @@ export class Give {
 	drawnPts(): V3[] | null {
 		return this.gave ? this.pts : this.posedPts();
 	}
-	/** `stiff`: how unwilling each angle is to change (the damping on it). `reach`: the furthest any point may go in a step, metres. */
+	/**
+	 * `stiff`: how unwilling each angle is to change (the damping on it). `reach`: the furthest any point may go in a
+	 * step, metres.
+	 */
 	constructor(
 		private readonly stiff: readonly number[],
 		private readonly reach = 0.08,
@@ -285,7 +294,7 @@ export class Give {
 	private other: number[] | null = null;
 	private otherFor = 0;
 	private kept = false;
-	/** Told to hold itself another way for so many steps, wherever its root goes meanwhile (a tail put up before a turn it would be swept into things by). */
+	/** Told to hold itself another way for so many steps, wherever its root goes meanwhile (a tail put up before a turn it would be swept into things by; an arm led back round the robot's barrel, behave.ts `Robot.giveWay`). */
 	take(alt: readonly number[], steps: number): void {
 		this.other = alt.slice();
 		this.otherFor = steps;
@@ -304,10 +313,13 @@ export class Give {
 	 * angles. `out`: how far point `j` at `p` must move to be clear (null: clear), with `slack` metres to spare.
 	 * `crowd`: whether anything is near enough to matter (with nothing near it goes back to the pose and lets go).
 	 * `shift`: how far its root went this step, which its points may go besides. `alts`: other ways to hold itself,
-	 * to take to when it is squeezed where it lies and bending further does not free it (a tail held up).
+	 * to take to when it is squeezed where it lies and bending further does not free it (a tail held up). `toward`: a
+	 * step's way from its angles toward the pose's, for a rig whose angles turn about one line somewhere (an arm:
+	 * behave.ts `ARM_TOWARD`); else each angle goes a share of its way, a little at most. (Handed in each step, as `at`
+	 * and `out` are, and not kept: a function in a field is state the opening's record cannot hold, state.ts.)
 	 * Returns the angles, or null for the pose's own.
 	 */
-	fit(posed: readonly number[], lo: readonly number[], hi: readonly number[], at: (a: number[]) => V3[], out: (p: V3, j: number, slack: number) => V3 | null, crowd: boolean, shift = 0, alts: readonly (readonly number[])[] = []): number[] | null {
+	fit(posed: readonly number[], lo: readonly number[], hi: readonly number[], at: (a: number[]) => V3[], out: (p: V3, j: number, slack: number) => V3 | null, crowd: boolean, shift = 0, alts: readonly (readonly number[])[] = [], toward: ((from: readonly number[], to: readonly number[]) => number[]) | null = null): number[] | null {
 		this.lastAt = at;
 		this.lastPosed = posed.slice();
 		this.gave = false;
@@ -324,10 +336,9 @@ export class Give {
 			if (this.otherFor <= 0 || !crowd) this.other = null;
 		}
 		const goal = this.other ?? posed;
-		for (let i = 0; i < n; i++) {
-			off = Math.max(off, Math.abs(posed[i] - th[i]));
-			th[i] += Math.min(0.12, Math.max(-0.12, (goal[i] - th[i]) * 0.3));
-		}
+		for (let i = 0; i < n; i++) off = Math.max(off, Math.abs(posed[i] - th[i]));
+		if (toward) th = toward(th, goal);
+		else for (let i = 0; i < n; i++) th[i] += Math.min(0.12, Math.max(-0.12, (goal[i] - th[i]) * 0.3));
 		if (!crowd && off < 0.04) {
 			this.drop();
 			return null;
@@ -752,7 +763,7 @@ export function armRoom(side: number, r: Reach, head: M4, others: readonly Ball[
 	}
 	return least;
 }
-export function armClear(side: number, want: Reach, head: M4, others: readonly Ball[]): { reach: Reach; moved: number } {
+export function armClear(side: number, want: Reach, head: M4, others: readonly Ball[], swivel = true): { reach: Reach; moved: number } {
 	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
 	let hand: V3 = [want.hand[0], want.hand[1], want.hand[2]];
 	let pole: V3 = [want.elbow[0] - s[0], want.elbow[1] - s[1], want.elbow[2] - s[2]];
@@ -796,5 +807,67 @@ export function armClear(side: number, want: Reach, head: M4, others: readonly B
 		pole = [r.elbow[0] + ex * ke * 2 - s[0], r.elbow[1] + ey * ke * 2 - s[1], r.elbow[2] + ez * ke * 2 - s[2]];
 		r = elbowAt(side, hand, pole);
 	}
+	if (swivel && armRoom(side, r, head, others) < 0) r = armSwivel(side, r, head, others);
 	return { reach: r, moved: Math.hypot(r.hand[0] - want.hand[0], r.hand[1] - want.hand[1], r.hand[2] - want.hand[2]) };
 }
+/**
+ * An arm the pushes leave in itself (a hand before its chest at its shoulders' height, the body bowed: its parts push
+ * the elbow and the hand opposite ways, and neither gets out) is put clear another way: the hand kept, the elbow turned
+ * round the line from shoulder to hand, the least way that frees it (`SWIVEL`, either way, nearest first: the arm
+ * moves on from where it was, not over to some other pose). Where no turn frees it, the hand is
+ * carried out to its own side by as little as lets one (at most `SWIVEL_OUT`).
+ */
+function armSwivel(side: number, r: Reach, head: M4, others: readonly Ball[]): Reach {
+	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
+	const turned = (hand: V3, by: number): Reach => {
+		const el = elbowAt(side, hand, [r.elbow[0] - s[0], r.elbow[1] - s[1], r.elbow[2] - s[2]]);
+		// (Rodrigues: the elbow's offset from the shoulder, turned `by` about the unit line to the hand.)
+		let nx = el.hand[0] - s[0];
+		let ny = el.hand[1] - s[1];
+		let nz = el.hand[2] - s[2];
+		const l = Math.hypot(nx, ny, nz) || 1;
+		nx /= l;
+		ny /= l;
+		nz /= l;
+		const vx = el.elbow[0] - s[0];
+		const vy = el.elbow[1] - s[1];
+		const vz = el.elbow[2] - s[2];
+		const c = Math.cos(by);
+		const sn = Math.sin(by);
+		const d = (nx * vx + ny * vy + nz * vz) * (1 - c);
+		return {
+			hand: el.hand,
+			elbow: [s[0] + vx * c + (ny * vz - nz * vy) * sn + nx * d, s[1] + vy * c + (nz * vx - nx * vz) * sn + ny * d, s[2] + vz * c + (nx * vy - ny * vx) * sn + nz * d],
+		};
+	};
+	// (The least turn that frees it with the hand carried `out`, or null.)
+	const freed = (out: number): Reach | null => {
+		const hand: V3 = [r.hand[0], r.hand[1], r.hand[2] + side * out];
+		for (const by of SWIVEL) {
+			const t = turned(hand, by);
+			if (armRoom(side, t, head, others) >= 0) return t;
+		}
+		return null;
+	};
+	const here = freed(0);
+	if (here) return here;
+	// (Carried out by as little as frees it, to a millimetre: found by halving, so that as the hand's want moves the
+	// carry does smoothly, not by steps.)
+	let lo = 0;
+	let hi = SWIVEL_OUT;
+	let got = freed(hi);
+	if (!got) return r;
+	while (hi - lo > 0.001) {
+		const mid = (lo + hi) / 2;
+		const t = freed(mid);
+		if (t) {
+			hi = mid;
+			got = t;
+		} else lo = mid;
+	}
+	return got;
+}
+/** How far out to its side `armSwivel` may carry a hand (metres). */
+const SWIVEL_OUT = 0.3;
+/** The turns `armSwivel` tries an elbow at, nearest first (radians). */
+const SWIVEL: readonly number[] = [0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.45, -0.45, 0.6, -0.6, 0.8, -0.8, 1.0, -1.0, 1.3, -1.3, 1.6, -1.6];

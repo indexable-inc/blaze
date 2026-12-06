@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (pairing `blaze codemod` with code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` fast mode in an isolated git worktree for big multi-file refactors — zero git push/merge/PR/CI/Cloudflare/deploy actions; our verifier checks, tests & lands), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (using code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in fast mode inside an isolated git worktree for simple tasks and large mechanical/multi-file refactors, paired with `blaze codemod` where syntax-driven — zero git push/merge/PR/CI/Cloudflare/deploy actions; our verifier checks, tests & lands), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, **🤔 Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure print `🤔`, ask why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -176,32 +176,38 @@ never stripping capabilities from the LLM-native interface.
 
 ## guard-the-cause (rule 54)
 
-Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code that
-shouldn't need to change — is a symptom. **Never distort codebase structure to appease a slow tool,
-compiler limitation, or surface symptom** (e.g. splitting crates solely to work around `rustc`'s
-crate-grained rebuilds, or rewriting clean code to dodge a compiler/harness bug): whenever anything
-fails to work as expected, feels slow, demands a large refactor, duplicates code/literals, or drifts
-from the architecture — STOP, diagnose **why** it was written that way via 5-Whys, find at least 3
-similar cases across the codebase or system, name the problem class, pick the highest-leverage fix
-along the ladder (**language/`#[comptime]` or `bstd` primitive -> closed/proof type -> compiler lint
-/ ambient ratchet -> instruction/skill**; `type-then-lint-then-rule`, `own-the-language`), sweep
-every remaining instance of the class, and land it agentically (PR + smoke + admin-merge) instead of
-working around it or stopping at a write-up. Ask why it was written that way and why nothing caught
-it: a missing language/`#[comptime]` primitive, a missing `bstd` abstraction, a missing closed/proof
-type, a missing compiler lint or ambient ratchet, a harness that was broken or bypassed, a rule that
-did not say, a skill that told nobody how, an interface that made the wrong thing the easy thing, or
-a measurement nobody ran. The fix is not done until the guard exists, has been run over the whole
-tree, and has landed. Do it proactively: you do not wait to be asked, and you say in your report
-what the cause was and what now guards it. A guard that only describes the one instance you found is
-not one; state the general rule it enforces. Do it for small things as much as large: a command that
-needed a flag you forgot, a test that passed while running nothing, a number that had to be
-retracted, a file that two lanes both edited. The method is five whys, written down: why did it
-happen; why was that possible; why did nothing catch it; why was the easy path the wrong one; why
-does the system have that shape. Stop when the answer is a property of the design rather than an
-event (`the test filter matched nothing` is an event; `a run that executes zero checks reports
-success` is a property). Then name the class (every instance that property allows, not the one you
-met), choose the highest rung on the ladder, build it, sweep the tree, and land it. The size of the
-right fix is not a reason to prefer the wrong one: if it is large, say so
+**🤔 Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI,
+or runtime failure, explicitly print **`🤔`** and stop to ask: (1) *why did it fail?* and (2) *what
+cleaner code, type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure
+class by construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
+`Map::contains_key`, or turning implicit call-order/state assumptions into proof, linear, or
+typestate types) — **and implement that structural prevention** instead of stopping at a
+point-patch. Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code
+that shouldn't need to change — is a symptom. **Never distort codebase structure to appease a slow
+tool, compiler limitation, or surface symptom** (e.g. splitting crates solely to work around
+`rustc`'s crate-grained rebuilds, or rewriting clean code to dodge a compiler/harness bug): whenever
+anything fails to work as expected, feels slow, demands a large refactor, duplicates code/literals,
+or drifts from the architecture — STOP, diagnose **why** it was written that way via 5-Whys, find at
+least 3 similar cases across the codebase or system, name the problem class, pick the
+highest-leverage fix along the ladder (**language/`#[comptime]` or `bstd` primitive -> closed/proof
+type -> compiler lint / ambient ratchet -> instruction/skill**; `type-then-lint-then-rule`,
+`own-the-language`), sweep every remaining instance of the class, and land it agentically (PR +
+smoke + admin-merge) instead of working around it or stopping at a write-up. Ask why it was written
+that way and why nothing caught it: a missing language/`#[comptime]` primitive, a missing `bstd`
+abstraction, a missing closed/proof type, a missing compiler lint or ambient ratchet, a harness that
+was broken or bypassed, a rule that did not say, a skill that told nobody how, an interface that
+made the wrong thing the easy thing, or a measurement nobody ran. The fix is not done until the
+guard exists, has been run over the whole tree, and has landed. Do it proactively: you do not wait
+to be asked, and you say in your report what the cause was and what now guards it. A guard that only
+describes the one instance you found is not one; state the general rule it enforces. Do it for small
+things as much as large: a command that needed a flag you forgot, a test that passed while running
+nothing, a number that had to be retracted, a file that two lanes both edited. The method is five
+whys, written down: why did it happen; why was that possible; why did nothing catch it; why was the
+easy path the wrong one; why does the system have that shape. Stop when the answer is a property of
+the design rather than an event (`the test filter matched nothing` is an event; `a run that executes
+zero checks reports success` is a property). Then name the class (every instance that property
+allows, not the one you met), choose the highest rung on the ladder, build it, sweep the tree, and
+land it. The size of the right fix is not a reason to prefer the wrong one: if it is large, say so
 (`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
 `agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
 `dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
@@ -623,19 +629,20 @@ as a crutch for first-party code.
 
 ## codex-for-big-refactors (rule 104)
 
-**3-layer big-refactor pyramid (`blaze codemod` -> code-only `codex` `gpt-6.2-sol` fast -> our
-verifier):** For big refactors and large multi-file code sweeps, combine deterministic syntax tools
-with a strictly code-only external Codex worker inside an isolated git worktree: (1) **Deterministic
-sweep first:** run `blaze codemod` (or `astlog` / `ast-grep`) for all mechanical token-pattern,
-path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` fast worker in an
-isolated git worktree:** for the remaining large multi-file semantic refactor or sweep, invoke `bunx
-@openai/codex@latest --yolo -m gpt-6.2-sol` (fast mode) inside a dedicated isolated git worktree.
-**Strict boundary — code changes ONLY:** external `codex` subagents MUST NOT run any git remote,
-release, or ops actions — zero `git push`, zero `git merge`, zero PR creation/merging (`gh pr`),
-zero CI triggers, zero Cloudflare commands, and zero deploy/publish actions. (3) **Our
-verifier/coordinator owns verification & landing:** our own verifier/coordinator reviews the
-worktree diff, runs `blaze check` / `blaze test` (and exact-tree Rule-68 smoke), opens and merges
-the PR, and cleans up the worktree.
+**3-layer fast-coding & big-refactor pyramid (`blaze codemod` -> code-only `codex` `gpt-6.2-sol`
+fast -> our verifier):** Use `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in **fast mode** for
+**simple tasks and large mechanical/multi-file refactors** (paired with `blaze codemod` where
+syntax-driven), strictly **code-only** inside an isolated git worktree: (1) **Deterministic sweep
+first (where syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical
+token-pattern, path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex`
+fast-mode worker in an isolated git worktree:** for simple well-scoped tasks and the remaining large
+mechanical/multi-file refactors, invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in fast
+mode inside a dedicated isolated git worktree. **Strict boundary — code changes ONLY:** external
+`codex` workers MUST NOT run any git remote, release, or ops actions — zero `git push`, zero `git
+merge`, zero PR creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero
+deploy/publish actions. (3) **Our verifier/coordinator owns verification & landing:** our own
+verifier/coordinator reviews the worktree diff, runs `blaze check` / `blaze test` (and exact-tree
+Rule-68 smoke), opens and merges the PR, and cleans up the worktree.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

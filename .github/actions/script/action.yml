@@ -1,9 +1,9 @@
 # The repository's scripts (`scripts/src/bin/<name>.rs` for gate/lean, `scripts-release/src/bin/<name>.rs`
-# for release), job-scoped and built standalone with pinned v2 `blaze` (.github/blaze-cli-version)
-# and cached as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. Cache hits
-# cost only key hashing and restore; misses build `blaze-scripts` once for `scripts` (with symlinks
-# for all 28 gate scripts) or the job's binaries with `blaze build --aot-experimental` (zero cargo,
-# zero rustc, zero rustup) and cache the outputs.
+# for release), job-scoped and built via fast default JIT with pinned v2 `blaze` (.github/blaze-cli-version)
+# and exposed as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. On self-hosted
+# runners (`ix-cpu-32`), persistent local NVMe caches both `~/.blaze/store` and `blaze-scripts`; on
+# hosted runners, `actions/blaze` restores `~/.blaze/store` and builds the JIT launcher in seconds
+# (zero cargo, zero rustc, zero rustup, zero `--aot-experimental`).
 name: script
 description: the repository's job-scoped built scripts, from local NVMe (self-hosted) or Actions cache (hosted), or built with pinned v2 blaze
 inputs:
@@ -57,23 +57,14 @@ runs:
           echo "Local NVMe miss for blaze-scripts: $NVME_DIR"
           echo "cache-hit=false" >> "$GITHUB_OUTPUT"
         fi
-    - id: restore
-      if: runner.environment != 'self-hosted'
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ steps.key.outputs.dir }}
-        key: ${{ steps.key.outputs.key }}
-    - if: runner.environment != 'self-hosted' && steps.restore.outputs.cache-hit == 'true'
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/check.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}" "${{ inputs.job }}"'
-    - if: steps.nvme-restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
+    - if: steps.nvme-restore.outputs.cache-hit != 'true'
       shell: bash
       run: |
         if [ "$(git config --bool core.sparseCheckout || echo false)" = true ]; then git sparse-checkout disable; fi
     # `scripts/Cargo.toml` pulls `ring`/`libc` build scripts and `blaze warm-toolchain` ensures the
     # clang shelf; setting `need-clang: "true"` reuses the shared `blaze-clang-<pins/clang.json>`
     # cache (~3s on hosted, 0 ms on self-hosted NVMe) instead of downloading uncached.
-    - if: steps.nvme-restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
+    - if: steps.nvme-restore.outputs.cache-hit != 'true'
       id: blaze-setup
       uses: ./.github/actions/blaze
       with:
@@ -84,7 +75,7 @@ runs:
         # (inputs.save-store only gates script/action.yml's own actions/cache/save step below).
         save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
         cache-scope: ${{ steps.key.outputs.pkg }}
-    - if: steps.nvme-restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
+    - if: steps.nvme-restore.outputs.cache-hit != 'true'
       shell: bash
       env:
         BLAZE_CLI_VERSION_OVERRIDE: ${{ steps.blaze-setup.outputs.blaze-version }}
@@ -122,13 +113,8 @@ runs:
         fi
         # Prune stale script cache entries untouched for >14 days to keep NVMe tidy.
         find "$cache_root" -maxdepth 1 -mindepth 1 -name 'scripts-*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
-    - if: runner.environment != 'self-hosted' && steps.restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: ${{ steps.key.outputs.dir }}
-        key: ${{ steps.key.outputs.key }}
     - name: save incremental blaze store for scripts
-      if: always() && inputs.save-store == 'true' && runner.environment != 'self-hosted' && steps.restore.outputs.cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+      if: always() && inputs.save-store == 'true' && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
       uses: actions/cache/save@v6
       with:
         path: |

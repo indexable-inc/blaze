@@ -358,7 +358,7 @@ pub struct MetalDevice {
 }
 
 /// Pixel formats for offscreen GPU-private [`MetalTexture2d`] attachments (exact `<Metal/MTLPixelFormat.h>` values).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetalTexFormat {
     /// `MTLPixelFormatRGBA16Float` (`115`) — 64-bit linear HDR color / G-buffer / temporal history.
     Rgba16Float,

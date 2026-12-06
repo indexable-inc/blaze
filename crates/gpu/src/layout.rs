@@ -1,6 +1,6 @@
-//! CuTe-style 2D and hierarchical N-D tile layouts ([`Layout`], [`CuteLayout`], [`TvLayout`]),
+//! Unified CuTe-style 2D and hierarchical N-D tile layouts ([`CuteLayout`], [`TvLayout`]),
 //! address-space markers, XOR shared-memory swizzling, static bank-conflict verification
-//! ([`check_bank_conflicts`], [`CuteLayout::check_bank_conflicts`] → [`ConflictFreeProof`]),
+//! ([`CuteLayout::check_bank_conflicts`] → [`ConflictFreeProof`]),
 //! TileLang 3-stage layout inference ([`infer_tile_layouts`]), typed [`TileView`]s, and linear
 //! async DMA tokens ([`AsyncCopyToken`] → `.wait()` → `TileView<Shared>`).
 //!
@@ -125,100 +125,6 @@ impl Swizzle {
     }
 }
 
-/// CuTe-style 2D strided tile layout with optional XOR shared-memory swizzle.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Layout {
-    pub rows: u32,
-    pub cols: u32,
-    pub row_stride: u32,
-    pub col_stride: u32,
-    pub swizzle: Swizzle,
-}
-
-impl Layout {
-    /// Contiguous row-major `rows × cols` layout (`row_stride = cols`, `col_stride = 1`).
-    #[inline]
-    pub const fn row_major(rows: u32, cols: u32) -> Self {
-        Self { rows, cols, row_stride: cols, col_stride: 1, swizzle: Swizzle::NONE }
-    }
-
-    /// Contiguous column-major `rows × cols` layout (`row_stride = 1`, `col_stride = rows`).
-    #[inline]
-    pub const fn col_major(rows: u32, cols: u32) -> Self {
-        Self { rows, cols, row_stride: 1, col_stride: rows, swizzle: Swizzle::NONE }
-    }
-
-    /// Returns a copy of this layout with `swizzle` attached.
-    #[inline]
-    pub const fn with_swizzle(mut self, swizzle: Swizzle) -> Self {
-        self.swizzle = swizzle;
-        self
-    }
-
-    /// Computes the bounds-checked, swizzled linear element offset for coordinate `(r, c)`.
-    #[inline]
-    pub const fn offset(self, r: u32, c: u32) -> Option<usize> {
-        if r >= self.rows || c >= self.cols {
-            return None;
-        }
-        let Some(ro) = (r as usize).checked_mul(self.row_stride as usize) else {
-            return None;
-        };
-        let Some(co) = (c as usize).checked_mul(self.col_stride as usize) else {
-            return None;
-        };
-        let Some(linear) = ro.checked_add(co) else {
-            return None;
-        };
-        Some(self.swizzle.apply(linear))
-    }
-
-    /// Minimum backing buffer length (in elements) required to cover every coordinate in this
-    /// layout, including swizzled destinations.
-    #[inline]
-    pub const fn span_elems(self) -> usize {
-        if self.rows == 0 || self.cols == 0 {
-            return 0;
-        }
-        let max_r = ((self.rows - 1) as usize).saturating_mul(self.row_stride as usize);
-        let max_c = ((self.cols - 1) as usize).saturating_mul(self.col_stride as usize);
-        let base_span = max_r.saturating_add(max_c).saturating_add(1);
-        if self.swizzle.is_none() {
-            return base_span;
-        }
-        let width = (self.swizzle.base as u32).saturating_add(self.swizzle.bits as u32);
-        if width < usize::BITS {
-            let block = 1usize << width;
-            base_span.div_ceil(block).saturating_mul(block)
-        } else {
-            base_span
-        }
-    }
-
-    /// Logical transpose: swaps `(rows, cols)` and `(row_stride, col_stride)`, preserving the
-    /// underlying memory addresses (`layout.transpose().offset(c, r) == layout.offset(r, c)`).
-    #[inline]
-    pub const fn transpose(self) -> Self {
-        Self {
-            rows: self.cols,
-            cols: self.rows,
-            row_stride: self.col_stride,
-            col_stride: self.row_stride,
-            swizzle: self.swizzle,
-        }
-    }
-
-    /// Lifts this 2D [`Layout`] into the hierarchical [`CuteLayout`] algebra, preserving both
-    /// `(rows:row_stride, cols:col_stride)` modes and the attached [`Swizzle`].
-    #[inline]
-    pub const fn to_cute(self) -> CuteLayout {
-        let mut modes = [Mode::UNIT; MAX_MODES];
-        modes[0] = Mode { shape: self.rows, stride: self.row_stride };
-        modes[1] = Mode { shape: self.cols, stride: self.col_stride };
-        CuteLayout { modes, rank: 2, swizzle: self.swizzle, group_split: 1 }
-    }
-}
-
 /// Shared-memory bank geometry for a target architecture.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BankConfig {
@@ -256,221 +162,18 @@ pub struct BankConflict {
     pub bank: u32,
 }
 
-/// Zero-sized unforgeable proof token returned by [`check_bank_conflicts`] certifying that every
-/// warp transaction along the checked axis is 1-way bank-conflict-free.
+/// Zero-sized unforgeable proof token returned by [`CuteLayout::check_bank_conflicts`] certifying
+/// that every warp transaction is 1-way bank-conflict-free.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ConflictFreeProof {
     _private: (),
 }
 
-/// Evaluates the worst bank conflict `(worst_way, worst_bank)` for a single warp transaction of
-/// `count` lanes starting at `(outer, inner_start)` along `axis`.
-const fn check_warp_transaction(
-    layout: Layout,
-    elem_bytes: usize,
-    axis: AccessAxis,
-    cfg: BankConfig,
-    outer: u32,
-    inner_start: u32,
-    count: u32,
-) -> (u32, u32) {
-    let banks = cfg.banks as usize;
-    let word_bytes = cfg.word_bytes as usize;
-
-    // Fast O(count) path for standard architectures (<= 64 banks, <= 64 lanes per bank cycle).
-    if cfg.banks <= 64 && count <= 64 {
-        let mut seen_banks: u64 = 0;
-        let mut bank_first_word: [usize; 64] = [0; 64];
-        let mut bank_count: [u32; 64] = [0; 64];
-        let mut words: [usize; 64] = [0; 64];
-        let mut banks_hit: [u32; 64] = [0; 64];
-        let mut worst_way: u32 = 1;
-        let mut worst_bank: u32 = 0;
-
-        let mut lane: u32 = 0;
-        while lane < count {
-            let (r, c) = match axis {
-                AccessAxis::Row => (outer, inner_start + lane),
-                AccessAxis::Col => (inner_start + lane, outer),
-            };
-            let Some(elem_off) = layout.offset(r, c) else {
-                lane += 1;
-                continue;
-            };
-            let word = elem_off.saturating_mul(elem_bytes) / word_bytes;
-            let bank = (word % banks) as u32;
-            let idx = lane as usize;
-            words[idx] = word;
-            banks_hit[idx] = bank;
-
-            let bit = 1u64 << bank;
-            let b = bank as usize;
-            if (seen_banks & bit) == 0 {
-                seen_banks |= bit;
-                bank_first_word[b] = word;
-                bank_count[b] = 1;
-            } else if bank_first_word[b] != word {
-                // Only count distinct words on the same bank (same-word accesses broadcast free).
-                let mut duplicate = false;
-                let mut prev: usize = 0;
-                while prev < idx {
-                    if banks_hit[prev] == bank && words[prev] == word {
-                        duplicate = true;
-                        break;
-                    }
-                    prev += 1;
-                }
-                if !duplicate {
-                    bank_count[b] += 1;
-                    if bank_count[b] > worst_way {
-                        worst_way = bank_count[b];
-                        worst_bank = bank;
-                    }
-                }
-            }
-            lane += 1;
-        }
-        return (worst_way, worst_bank);
-    }
-
-    // General exact path for arbitrarily large bank/lane counts without stack array bounds.
-    let mut worst_way: u32 = 1;
-    let mut worst_bank: u32 = 0;
-    let mut i: u32 = 0;
-    while i < count {
-        let (ri, ci) = match axis {
-            AccessAxis::Row => (outer, inner_start + i),
-            AccessAxis::Col => (inner_start + i, outer),
-        };
-        let Some(off_i) = layout.offset(ri, ci) else {
-            i += 1;
-            continue;
-        };
-        let word_i = off_i.saturating_mul(elem_bytes) / word_bytes;
-        let bank_i = (word_i % banks) as u32;
-
-        // Skip if an earlier lane already evaluated `bank_i`.
-        let mut seen_earlier = false;
-        let mut k: u32 = 0;
-        while k < i {
-            let (rk, ck) = match axis {
-                AccessAxis::Row => (outer, inner_start + k),
-                AccessAxis::Col => (inner_start + k, outer),
-            };
-            if let Some(off_k) = layout.offset(rk, ck) {
-                let bank_k = ((off_k.saturating_mul(elem_bytes) / word_bytes) % banks) as u32;
-                if bank_k == bank_i {
-                    seen_earlier = true;
-                    break;
-                }
-            }
-            k += 1;
-        }
-        if seen_earlier {
-            i += 1;
-            continue;
-        }
-
-        let mut way: u32 = 1;
-        let mut j: u32 = i + 1;
-        while j < count {
-            let (rj, cj) = match axis {
-                AccessAxis::Row => (outer, inner_start + j),
-                AccessAxis::Col => (inner_start + j, outer),
-            };
-            if let Some(off_j) = layout.offset(rj, cj) {
-                let word_j = off_j.saturating_mul(elem_bytes) / word_bytes;
-                let bank_j = (word_j % banks) as u32;
-                if bank_j == bank_i {
-                    let mut dup = false;
-                    let mut m: u32 = i;
-                    while m < j {
-                        let (rm, cm) = match axis {
-                            AccessAxis::Row => (outer, inner_start + m),
-                            AccessAxis::Col => (inner_start + m, outer),
-                        };
-                        if let Some(off_m) = layout.offset(rm, cm) {
-                            let word_m = off_m.saturating_mul(elem_bytes) / word_bytes;
-                            if word_m == word_j {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        m += 1;
-                    }
-                    if !dup {
-                        way += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-        if way > worst_way {
-            worst_way = way;
-            worst_bank = bank_i;
-        }
-        i += 1;
-    }
-    (worst_way, worst_bank)
-}
-
-/// Statically verifies that warp/wavefront accesses along `axis` hit distinct shared-memory banks
-/// (1-way = conflict-free; same-word broadcasts do not conflict).
-///
-/// Returns an unforgeable [`ConflictFreeProof`] on success or the worst [`BankConflict`] found.
-pub const fn check_bank_conflicts(
-    layout: Layout,
-    elem_bytes: u32,
-    axis: AccessAxis,
-    cfg: BankConfig,
-) -> Result<ConflictFreeProof, BankConflict> {
-    if layout.rows == 0
-        || layout.cols == 0
-        || elem_bytes == 0
-        || cfg.banks <= 1
-        || cfg.word_bytes == 0
-        || cfg.warp_lanes <= 1
-    {
-        return Ok(ConflictFreeProof { _private: () });
-    }
-
-    let (outer_dim, inner_dim) = match axis {
-        AccessAxis::Row => (layout.rows, layout.cols),
-        AccessAxis::Col => (layout.cols, layout.rows),
-    };
-
-    let mut worst_way: u32 = 1;
-    let mut worst_bank: u32 = 0;
-
-    let mut outer: u32 = 0;
-    while outer < outer_dim {
-        let mut inner_start: u32 = 0;
-        while inner_start < inner_dim {
-            let remaining = inner_dim - inner_start;
-            let count = if remaining < cfg.warp_lanes { remaining } else { cfg.warp_lanes };
-            let (way, bank) =
-                check_warp_transaction(layout, elem_bytes as usize, axis, cfg, outer, inner_start, count);
-            if way > worst_way {
-                worst_way = way;
-                worst_bank = bank;
-            }
-            inner_start = inner_start.saturating_add(cfg.warp_lanes);
-        }
-        outer += 1;
-    }
-
-    if worst_way > 1 {
-        Err(BankConflict { access_axis: axis, worst_way, bank: worst_bank })
-    } else {
-        Ok(ConflictFreeProof { _private: () })
-    }
-}
-
-/// Read-only 2D tile view backed by a slice, tagged with its [`MemorySpace`] and [`Layout`].
+/// Read-only tile view backed by a slice, tagged with its [`MemorySpace`] and [`CuteLayout`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct TileView<'a, T, S: MemorySpace> {
     data: &'a [T],
-    layout: Layout,
+    layout: CuteLayout,
     _space: PhantomData<S>,
 }
 
@@ -486,29 +189,29 @@ impl<T, S: MemorySpace> Clone for TileView<'_, T, S> {
 impl<'a, T, S: MemorySpace> TileView<'a, T, S> {
     /// Creates a typed tile view if `data` is large enough to cover `layout.span_elems()`.
     #[inline]
-    pub const fn new(data: &'a [T], layout: Layout) -> Option<Self> {
+    pub const fn new(data: &'a [T], layout: CuteLayout) -> Option<Self> {
         if data.len() < layout.span_elems() {
             return None;
         }
         Some(Self { data, layout, _space: PhantomData })
     }
 
-    /// Returns the tile's [`Layout`].
+    /// Returns the tile's [`CuteLayout`].
     #[inline]
-    pub const fn layout(&self) -> Layout {
+    pub const fn layout(&self) -> CuteLayout {
         self.layout
     }
 
     /// Logical row count.
     #[inline]
     pub const fn rows(&self) -> u32 {
-        self.layout.rows
+        self.layout.rows()
     }
 
     /// Logical column count.
     #[inline]
     pub const fn cols(&self) -> u32 {
-        self.layout.cols
+        self.layout.cols()
     }
 
     /// Memory address space kind of this tile.
@@ -530,10 +233,14 @@ impl<'a, T, S: MemorySpace> TileView<'a, T, S> {
         self.data.get(idx)
     }
 
-    /// Returns a transposed view over the same backing memory.
+    /// Returns a transposed view over the same backing memory, or `None` if the underlying
+    /// [`CuteLayout`] does not admit a 2D transpose.
     #[inline]
-    pub const fn transpose(self) -> Self {
-        Self { data: self.data, layout: self.layout.transpose(), _space: PhantomData }
+    pub const fn transpose(self) -> Option<Self> {
+        match self.layout.transpose_2d() {
+            Ok(layout) => Some(Self { data: self.data, layout, _space: PhantomData }),
+            Err(_) => None,
+        }
     }
 }
 
@@ -546,7 +253,7 @@ impl<'a, T, S: MemorySpace> TileView<'a, T, S> {
 #[derive(Debug)]
 pub struct AsyncCopyToken<'a, T> {
     dst: &'a [T],
-    layout: Layout,
+    layout: CuteLayout,
     stage: u8,
 }
 
@@ -557,9 +264,9 @@ impl<'a, T> AsyncCopyToken<'a, T> {
         self.stage
     }
 
-    /// Destination shared-memory layout.
+    /// Destination shared-memory [`CuteLayout`].
     #[inline]
-    pub const fn layout(&self) -> Layout {
+    pub const fn layout(&self) -> CuteLayout {
         self.layout
     }
 
@@ -576,12 +283,12 @@ impl<'a, T> AsyncCopyToken<'a, T> {
 ///
 /// On the CPU oracle this performs the deterministic copy of `layout.span_elems()` elements
 /// (scattering into swizzled shared-memory slots when `layout.swizzle` is active so that
-/// [`TileView::get`] reads back exact logical `(r, c)` elements after [`AsyncCopyToken::wait`]).
+/// [`TileView::get`] reads back exact logical coordinates after [`AsyncCopyToken::wait`]).
 /// Returns `None` if `src` or `dst` is smaller than `layout.span_elems()`.
 pub fn start_async_copy<'a, T: Copy>(
     src: &[T],
     dst: &'a mut [T],
-    layout: Layout,
+    layout: CuteLayout,
     stage: u8,
 ) -> Option<AsyncCopyToken<'a, T>> {
     let span = layout.span_elems();
@@ -591,14 +298,10 @@ pub fn start_async_copy<'a, T: Copy>(
     if layout.swizzle.is_none() {
         dst[..span].copy_from_slice(&src[..span]);
     } else {
-        for r in 0..layout.rows {
-            for c in 0..layout.cols {
-                let src_idx = (r as usize)
-                    .checked_mul(layout.row_stride as usize)?
-                    .checked_add((c as usize).checked_mul(layout.col_stride as usize)?)?;
-                let dst_idx = layout.offset(r, c)?;
-                dst[dst_idx] = *src.get(src_idx)?;
-            }
+        for idx in 0..layout.size() {
+            let src_idx = layout.eval_1d_linear(idx)?;
+            let dst_idx = layout.swizzle.apply(src_idx);
+            *dst.get_mut(dst_idx)? = *src.get(src_idx)?;
         }
     }
     Some(AsyncCopyToken { dst: &dst[..span], layout, stage })
@@ -725,13 +428,18 @@ fn coalesce_slice(modes: &[Mode]) -> ([Mode; MAX_MODES], u8) {
 }
 
 /// Evaluates the worst shared-memory bank conflict for a single warp transaction across `count`
-/// linear byte offsets (same-word broadcasts do not conflict).
-fn check_bank_transaction_offsets(offsets: &[usize], elem_bytes: usize, cfg: BankConfig) -> (u32, u32) {
+/// linear element offsets in `offsets[..count]` (same-word broadcasts do not conflict).
+const fn check_bank_transaction_offsets(
+    offsets: &[usize; 64],
+    count: usize,
+    elem_bytes: usize,
+    cfg: BankConfig,
+) -> (u32, u32) {
     let banks = cfg.banks as usize;
     let word_bytes = cfg.word_bytes as usize;
-    let count = offsets.len();
+    let count = if count < 64 { count } else { 64 };
 
-    if cfg.banks <= 64 && count <= 64 {
+    if cfg.banks <= 64 {
         let mut seen_banks: u64 = 0;
         let mut bank_first_word = [0usize; 64];
         let mut bank_count = [0u32; 64];
@@ -740,7 +448,9 @@ fn check_bank_transaction_offsets(offsets: &[usize], elem_bytes: usize, cfg: Ban
         let mut worst_way = 1u32;
         let mut worst_bank = 0u32;
 
-        for (idx, &elem_off) in offsets.iter().enumerate() {
+        let mut idx = 0usize;
+        while idx < count {
+            let elem_off = offsets[idx];
             let word = elem_off.saturating_mul(elem_bytes) / word_bytes;
             let bank = (word % banks) as u32;
             words[idx] = word;
@@ -754,11 +464,13 @@ fn check_bank_transaction_offsets(offsets: &[usize], elem_bytes: usize, cfg: Ban
                 bank_count[b] = 1;
             } else if bank_first_word[b] != word {
                 let mut duplicate = false;
-                for prev in 0..idx {
+                let mut prev = 0usize;
+                while prev < idx {
                     if banks_hit[prev] == bank && words[prev] == word {
                         duplicate = true;
                         break;
                     }
+                    prev += 1;
                 }
                 if !duplicate {
                     bank_count[b] += 1;
@@ -768,54 +480,85 @@ fn check_bank_transaction_offsets(offsets: &[usize], elem_bytes: usize, cfg: Ban
                     }
                 }
             }
+            idx += 1;
         }
         return (worst_way, worst_bank);
     }
 
     let mut worst_way = 1u32;
     let mut worst_bank = 0u32;
-    for i in 0..count {
+    let mut i = 0usize;
+    while i < count {
         let word_i = offsets[i].saturating_mul(elem_bytes) / word_bytes;
         let bank_i = (word_i % banks) as u32;
 
         let mut seen_earlier = false;
-        for &off_k in &offsets[..i] {
-            let bank_k = ((off_k.saturating_mul(elem_bytes) / word_bytes) % banks) as u32;
+        let mut k = 0usize;
+        while k < i {
+            let bank_k = ((offsets[k].saturating_mul(elem_bytes) / word_bytes) % banks) as u32;
             if bank_k == bank_i {
                 seen_earlier = true;
                 break;
             }
+            k += 1;
         }
         if seen_earlier {
+            i += 1;
             continue;
         }
 
         let mut way = 1u32;
-        for j in (i + 1)..count {
+        let mut j = i + 1;
+        while j < count {
             let word_j = offsets[j].saturating_mul(elem_bytes) / word_bytes;
             let bank_j = (word_j % banks) as u32;
             if bank_j == bank_i {
                 let mut dup = false;
-                for &off_m in &offsets[i..j] {
-                    if off_m.saturating_mul(elem_bytes) / word_bytes == word_j {
+                let mut m = i;
+                while m < j {
+                    if offsets[m].saturating_mul(elem_bytes) / word_bytes == word_j {
                         dup = true;
                         break;
                     }
+                    m += 1;
                 }
                 if !dup {
                     way += 1;
                 }
             }
+            j += 1;
         }
         if way > worst_way {
             worst_way = way;
             worst_bank = bank_i;
         }
+        i += 1;
     }
     (worst_way, worst_bank)
 }
 
 impl CuteLayout {
+    /// Contiguous row-major `rows × cols` 2D layout (`(rows : cols, cols : 1)`).
+    #[inline]
+    pub const fn row_major(rows: u32, cols: u32) -> Self {
+        Self::strided_2d(rows, cols, cols, 1)
+    }
+
+    /// Contiguous column-major `rows × cols` 2D layout (`(rows : 1, cols : rows)`).
+    #[inline]
+    pub const fn col_major(rows: u32, cols: u32) -> Self {
+        Self::strided_2d(rows, cols, 1, rows)
+    }
+
+    /// General 2D strided layout `(rows : row_stride, cols : col_stride)`.
+    #[inline]
+    pub const fn strided_2d(rows: u32, cols: u32, row_stride: u32, col_stride: u32) -> Self {
+        let mut modes = [Mode::UNIT; MAX_MODES];
+        modes[0] = Mode { shape: rows, stride: row_stride };
+        modes[1] = Mode { shape: cols, stride: col_stride };
+        Self { modes, rank: 2, swizzle: Swizzle::NONE, group_split: 1 }
+    }
+
     /// Constructs a validated [`CuteLayout`] from `modes` (0..=[`MAX_MODES`]).
     ///
     /// Rejects zero-shaped modes, `modes.len() > MAX_MODES`, and `u32` size/cosize overflow.
@@ -920,34 +663,136 @@ impl CuteLayout {
         }
     }
 
-    /// Bridges back to a flat 2D [`Layout`] when this layout has rank 2, or when `group_split`
-    /// partitions the modes into two groups that each coalesce to a single 1D mode.
-    pub fn as_2d(&self) -> Option<Layout> {
-        let rank = (self.rank as usize).min(MAX_MODES);
-        if rank == 2 {
-            return Some(Layout {
-                rows: self.modes[0].shape,
-                cols: self.modes[1].shape,
-                row_stride: self.modes[0].stride,
-                col_stride: self.modes[1].stride,
-                swizzle: self.swizzle,
-            });
-        }
+    /// Returns `(split, rank)` when this layout has a 2D or 2-group hierarchical partition.
+    #[inline]
+    const fn split_2d(&self) -> Option<(usize, usize)> {
+        let rank = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
         let split = self.group_split as usize;
         if split > 0 && split < rank {
-            let (left, left_rank) = coalesce_slice(&self.modes[..split]);
-            let (right, right_rank) = coalesce_slice(&self.modes[split..rank]);
-            if left_rank == 1 && right_rank == 1 {
-                return Some(Layout {
-                    rows: left[0].shape,
-                    cols: right[0].shape,
-                    row_stride: left[0].stride,
-                    col_stride: right[0].stride,
-                    swizzle: self.swizzle,
-                });
-            }
+            Some((split, rank))
+        } else if rank == 2 {
+            Some((1, 2))
+        } else {
+            None
         }
-        None
+    }
+
+    #[inline]
+    const fn group_extent(&self, start: usize, end: usize) -> u32 {
+        let mut prod = 1u32;
+        let mut i = start;
+        while i < end {
+            let s = self.modes[i].shape;
+            if s == 0 {
+                return 0;
+            }
+            prod = prod.saturating_mul(s);
+            i += 1;
+        }
+        prod
+    }
+
+    #[inline]
+    const fn eval_group_linear(&self, start: usize, end: usize, coord: u32) -> Option<usize> {
+        let mut rem = coord;
+        let mut acc = 0usize;
+        let mut i = start;
+        while i < end {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return None;
+            }
+            let c = rem % m.shape;
+            rem /= m.shape;
+            let Some(term) = (c as usize).checked_mul(m.stride as usize) else {
+                return None;
+            };
+            let Some(next) = acc.checked_add(term) else {
+                return None;
+            };
+            acc = next;
+            i += 1;
+        }
+        if rem != 0 {
+            return None;
+        }
+        Some(acc)
+    }
+
+    /// Logical row count for a 2D, 2-group hierarchical, or 1D (`1 × cols`) layout (`0` otherwise).
+    #[inline]
+    pub const fn rows(&self) -> u32 {
+        if let Some((split, _rank)) = self.split_2d() {
+            self.group_extent(0, split)
+        } else if self.rank == 1 {
+            if self.modes[0].shape == 0 { 0 } else { 1 }
+        } else {
+            0
+        }
+    }
+
+    /// Logical column count for a 2D, 2-group hierarchical, or 1D (`1 × cols`) layout (`0` otherwise).
+    #[inline]
+    pub const fn cols(&self) -> u32 {
+        if let Some((split, rank)) = self.split_2d() {
+            self.group_extent(split, rank)
+        } else if self.rank == 1 {
+            self.modes[0].shape
+        } else {
+            0
+        }
+    }
+
+    /// Computes the bounds-checked, swizzled linear element offset for 2D coordinate `(r, c)`.
+    ///
+    /// Works on rank-2 layouts, 2-group hierarchical layouts (`group_split` partitioning row and
+    /// column modes), and 1D layouts (as `1 × cols`).
+    #[inline]
+    pub const fn offset(&self, r: u32, c: u32) -> Option<usize> {
+        let linear = if let Some((split, rank)) = self.split_2d() {
+            let Some(ro) = self.eval_group_linear(0, split, r) else {
+                return None;
+            };
+            let Some(co) = self.eval_group_linear(split, rank, c) else {
+                return None;
+            };
+            let Some(sum) = ro.checked_add(co) else {
+                return None;
+            };
+            sum
+        } else if self.rank == 1 {
+            if r != 0 {
+                return None;
+            }
+            let Some(co) = self.eval_group_linear(0, 1, c) else {
+                return None;
+            };
+            co
+        } else {
+            return None;
+        };
+        Some(self.swizzle.apply(linear))
+    }
+
+    const fn eval_nd_buf(&self, coords: &[u32; MAX_MODES], rank: usize) -> Option<usize> {
+        let mut acc = 0usize;
+        let mut i = 0usize;
+        while i < rank {
+            let c = coords[i];
+            let m = self.modes[i];
+            if c >= m.shape {
+                return None;
+            }
+            let Some(term) = (c as usize).checked_mul(m.stride as usize) else {
+                return None;
+            };
+            let Some(next) = acc.checked_add(term) else {
+                return None;
+            };
+            acc = next;
+            i += 1;
+        }
+        Some(self.swizzle.apply(acc))
     }
 
     /// Decomposes 1D co-lexicographical coordinate `idx` (`0 <= idx < self.size()`) into
@@ -1359,11 +1204,12 @@ impl CuteLayout {
     /// Logical 2D transpose: swaps the two modes of a rank-2 layout, or swaps the two mode groups
     /// `[0..group_split)` and `[group_split..rank)` of a 2-group hierarchical layout (such as an
     /// SME2 ZA tile).
-    pub fn transpose_2d(&self) -> Result<CuteLayout, LayoutAlgebraError> {
-        let rank = (self.rank as usize).min(MAX_MODES);
+    pub const fn transpose_2d(&self) -> Result<CuteLayout, LayoutAlgebraError> {
+        let rank = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
         if rank == 2 {
-            let mut modes = self.modes;
-            modes.swap(0, 1);
+            let mut modes = [Mode::UNIT; MAX_MODES];
+            modes[0] = self.modes[1];
+            modes[1] = self.modes[0];
             return Ok(CuteLayout {
                 modes,
                 rank: 2,
@@ -1375,8 +1221,16 @@ impl CuteLayout {
         if split > 0 && split < rank {
             let mut modes = [Mode::UNIT; MAX_MODES];
             let right_len = rank - split;
-            modes[..right_len].copy_from_slice(&self.modes[split..rank]);
-            modes[right_len..rank].copy_from_slice(&self.modes[..split]);
+            let mut i = 0usize;
+            while i < right_len {
+                modes[i] = self.modes[split + i];
+                i += 1;
+            }
+            let mut j = 0usize;
+            while j < split {
+                modes[right_len + j] = self.modes[j];
+                j += 1;
+            }
             return Ok(CuteLayout {
                 modes,
                 rank: self.rank,
@@ -1442,14 +1296,70 @@ impl CuteLayout {
         Ok(layout)
     }
 
+    const fn check_2d_axis(
+        &self,
+        elem_bytes: u32,
+        axis: AccessAxis,
+        cfg: BankConfig,
+    ) -> Result<ConflictFreeProof, BankConflict> {
+        let rows = self.rows();
+        let cols = self.cols();
+        if rows == 0 || cols == 0 {
+            return Ok(ConflictFreeProof { _private: () });
+        }
+        let (outer_dim, inner_dim) = match axis {
+            AccessAxis::Row => (rows, cols),
+            AccessAxis::Col => (cols, rows),
+        };
+        let lanes = if cfg.warp_lanes < 64 { cfg.warp_lanes } else { 64 };
+        let mut offsets = [0usize; 64];
+        let mut worst_way = 1u32;
+        let mut worst_bank = 0u32;
+
+        let mut outer = 0u32;
+        while outer < outer_dim {
+            let mut inner_start = 0u32;
+            while inner_start < inner_dim {
+                let remaining = inner_dim - inner_start;
+                let count = if remaining < lanes { remaining } else { lanes };
+                let mut filled = 0usize;
+                let mut lane = 0u32;
+                while lane < count {
+                    let (r, c) = match axis {
+                        AccessAxis::Row => (outer, inner_start + lane),
+                        AccessAxis::Col => (inner_start + lane, outer),
+                    };
+                    if let Some(off) = self.offset(r, c) {
+                        offsets[filled] = off;
+                        filled += 1;
+                    }
+                    lane += 1;
+                }
+                let (way, bank) = check_bank_transaction_offsets(&offsets, filled, elem_bytes as usize, cfg);
+                if way > worst_way {
+                    worst_way = way;
+                    worst_bank = bank;
+                }
+                inner_start = inner_start.saturating_add(lanes);
+            }
+            outer += 1;
+        }
+
+        if worst_way > 1 {
+            Err(BankConflict { access_axis: axis, worst_way, bank: worst_bank })
+        } else {
+            Ok(ConflictFreeProof { _private: () })
+        }
+    }
+
     /// Statically verifies that warp/wavefront accesses across this [`CuteLayout`] are 1-way
     /// shared-memory bank-conflict-free under `cfg`.
     ///
-    /// - For 2D / 2-group layouts ([`Self::as_2d`]), checks both [`AccessAxis::Row`] and
+    /// - For 2D and 2-group hierarchical layouts, checks both [`AccessAxis::Row`] and
     ///   [`AccessAxis::Col`].
     /// - For targets without banked SRAM (`cfg.banks <= 1`, e.g. CPU L1 cache), returns
     ///   `Ok(ConflictFreeProof)` immediately.
-    pub fn check_bank_conflicts(
+    pub const fn check_bank_conflicts(
         &self,
         elem_bytes: u32,
         cfg: BankConfig,
@@ -1463,62 +1373,75 @@ impl CuteLayout {
             return Ok(ConflictFreeProof { _private: () });
         }
 
-        if let Some(layout_2d) = self.as_2d() {
-            check_bank_conflicts(layout_2d, elem_bytes, AccessAxis::Row, cfg)?;
-            return check_bank_conflicts(layout_2d, elem_bytes, AccessAxis::Col, cfg);
+        if self.split_2d().is_some() {
+            if let Err(conflict) = self.check_2d_axis(elem_bytes, AccessAxis::Row, cfg) {
+                return Err(conflict);
+            }
+            return self.check_2d_axis(elem_bytes, AccessAxis::Col, cfg);
         }
 
-        let rank = (self.rank as usize).min(MAX_MODES);
+        let rank = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
         if rank == 1 {
-            let l1d = Layout {
-                rows: 1,
-                cols: self.modes[0].shape,
-                row_stride: 0,
-                col_stride: self.modes[0].stride,
-                swizzle: self.swizzle,
-            };
-            return check_bank_conflicts(l1d, elem_bytes, AccessAxis::Row, cfg);
+            return self.check_2d_axis(elem_bytes, AccessAxis::Row, cfg);
         }
 
         // General N-D check: verify warp transactions along each non-trivial mode axis.
-        let lanes = (cfg.warp_lanes as usize).min(64);
+        let lanes = if cfg.warp_lanes < 64 { cfg.warp_lanes } else { 64 };
         let mut offsets = [0usize; 64];
         let mut coords = [0u32; MAX_MODES];
+        let total_size = self.size();
+        let bank_cap = cfg.banks.saturating_mul(4);
+        let cap = if bank_cap > 1 { bank_cap } else { 1 };
 
-        for axis_idx in 0..rank {
+        let mut axis_idx = 0usize;
+        while axis_idx < rank {
             let dim = self.modes[axis_idx].shape;
             if dim <= 1 {
+                axis_idx += 1;
                 continue;
             }
             let axis_tag = if axis_idx == 0 { AccessAxis::Col } else { AccessAxis::Row };
-            let outer_total = (self.size() / dim).min(cfg.banks.saturating_mul(4).max(1));
+            let raw_outer = total_size / dim;
+            let outer_total = if raw_outer < cap { raw_outer } else { cap };
 
-            for outer in 0..outer_total {
+            let mut outer = 0u32;
+            while outer < outer_total {
                 // Decode `outer` into all coordinates except `axis_idx`.
                 let mut rem = outer;
-                for (m_idx, m) in self.modes[..rank].iter().enumerate() {
+                let mut m_idx = 0usize;
+                while m_idx < rank {
                     if m_idx == axis_idx {
                         coords[m_idx] = 0;
                     } else {
-                        coords[m_idx] = rem % m.shape;
-                        rem /= m.shape;
+                        let shape = self.modes[m_idx].shape;
+                        coords[m_idx] = rem % shape;
+                        rem /= shape;
                     }
+                    m_idx += 1;
                 }
 
                 let mut start = 0u32;
                 while start < dim {
-                    let count = ((dim - start) as usize).min(lanes);
-                    for (lane, slot) in offsets[..count].iter_mut().enumerate() {
+                    let remaining = dim - start;
+                    let count = (if remaining < lanes { remaining } else { lanes }) as usize;
+                    let mut lane = 0usize;
+                    while lane < count {
                         coords[axis_idx] = start + lane as u32;
-                        *slot = self.eval_nd(&coords[..rank]).unwrap_or(0);
+                        offsets[lane] = match self.eval_nd_buf(&coords, rank) {
+                            Some(off) => off,
+                            None => 0,
+                        };
+                        lane += 1;
                     }
-                    let (way, bank) = check_bank_transaction_offsets(&offsets[..count], elem_bytes as usize, cfg);
+                    let (way, bank) = check_bank_transaction_offsets(&offsets, count, elem_bytes as usize, cfg);
                     if way > 1 {
                         return Err(BankConflict { access_axis: axis_tag, worst_way: way, bank });
                     }
-                    start = start.saturating_add(lanes as u32);
+                    start = start.saturating_add(lanes);
                 }
+                outer += 1;
             }
+            axis_idx += 1;
         }
 
         Ok(ConflictFreeProof { _private: () })
@@ -1801,9 +1724,8 @@ fn synthesize_free_layout(
     }
     if target.banks > 0 {
         let cfg = target.bank_config();
-        let base_2d = Layout::row_major(node.rows, node.cols);
+        let plain = CuteLayout::row_major(node.rows, node.cols);
         // 1. Zero-overhead unswizzled fast path when already conflict-free.
-        let plain = base_2d.to_cute();
         if let Ok(proof) = plain.check_bank_conflicts(node.elem_bytes, cfg)
             && validate_node_layout(node_idx, node, &plain, target).is_ok()
         {
@@ -1820,7 +1742,7 @@ fn synthesize_free_layout(
             let mut bits = max_bits;
             while bits >= 1 {
                 for shift in bits..=10u8 {
-                    let cand = base_2d.with_swizzle(Swizzle::xor(bits, base, shift)).to_cute();
+                    let cand = plain.with_swizzle(Swizzle::xor(bits, base, shift));
                     if let Ok(proof) = cand.check_bank_conflicts(node.elem_bytes, cfg)
                         && validate_node_layout(node_idx, node, &cand, target).is_ok()
                     {
@@ -1837,14 +1759,7 @@ fn synthesize_free_layout(
             let Some(row_stride) = node.cols.checked_add(pad) else {
                 break;
             };
-            let padded = Layout {
-                rows: node.rows,
-                cols: node.cols,
-                row_stride,
-                col_stride: 1,
-                swizzle: Swizzle::NONE,
-            }
-            .to_cute();
+            let padded = CuteLayout::strided_2d(node.rows, node.cols, row_stride, 1);
             if let Ok(proof) = padded.check_bank_conflicts(node.elem_bytes, cfg)
                 && validate_node_layout(node_idx, node, &padded, target).is_ok()
             {
@@ -2083,28 +1998,28 @@ mod cute_tests {
     use blaze_sim::Config;
 
     #[test]
-    fn bridge_to_cute_as_2d_idx2crd_and_transpose() {
-        let l = Layout::row_major(4, 8).with_swizzle(Swizzle::xor(2, 0, 3));
-        let c = l.to_cute();
+    fn cute_2d_constructors_idx2crd_offset_and_transpose() {
+        let c = CuteLayout::row_major(4, 8).with_swizzle(Swizzle::xor(2, 0, 3));
         assert_eq!(c.rank, 2);
+        assert_eq!((c.rows(), c.cols()), (4, 8));
         assert_eq!(c.size(), 32);
-        assert_eq!(c.as_2d(), Some(l));
 
         let mut crd = [0u32; MAX_MODES];
         for idx in 0..c.size() {
             let r = c.idx2crd(idx, &mut crd).expect("in bounds");
             assert_eq!(r, 2);
             assert_eq!(c.eval_1d(idx), c.eval_nd(&crd[..2]));
-            assert_eq!(c.eval_nd(&crd[..2]), l.offset(crd[0], crd[1]));
+            assert_eq!(c.eval_nd(&crd[..2]), c.offset(crd[0], crd[1]));
         }
         assert_eq!(c.eval_1d(32), None);
         assert_eq!(c.idx2crd(32, &mut crd), None);
 
         let ct = c.transpose_2d().expect("transpose 2d");
-        assert_eq!(ct.as_2d(), Some(l.transpose()));
+        assert_eq!((ct.rows(), ct.cols()), (8, 4));
         for r in 0..4 {
             for col in 0..8 {
                 assert_eq!(ct.eval_nd(&[col, r]), c.eval_nd(&[r, col]));
+                assert_eq!(ct.offset(col, r), c.offset(r, col));
             }
         }
     }
@@ -2112,11 +2027,11 @@ mod cute_tests {
     #[test]
     fn coalesce_and_compose_exact_examples() {
         // Col-major (4, 8):(1, 4) coalesces to 32:1; row-major (4, 8):(8, 1) does not.
-        let cm = Layout::col_major(4, 8).to_cute();
+        let cm = CuteLayout::col_major(4, 8);
         let cm_c = cm.coalesce();
         assert_eq!(cm_c.active_modes(), &[Mode::new(32, 1)]);
 
-        let rm = Layout::row_major(4, 8).to_cute();
+        let rm = CuteLayout::row_major(4, 8);
         let rm_c = rm.coalesce();
         assert_eq!(rm_c.active_modes(), &[Mode::new(4, 8), Mode::new(8, 1)]);
 
@@ -2140,7 +2055,7 @@ mod cute_tests {
 
     #[test]
     fn complement_logical_divide_and_inverses_exact() {
-        let a = Layout::row_major(4, 8).to_cute(); // (4, 8):(8, 1), size 32
+        let a = CuteLayout::row_major(4, 8); // (4, 8):(8, 1), size 32
         let tiler = CuteLayout::new(&[Mode::new(2, 1), Mode::new(4, 4)]).expect("tiler");
         let (tile, rest) = a.logical_divide(&tiler).expect("logical_divide");
         assert_eq!(tile.size() * rest.size(), a.size());
@@ -2237,12 +2152,12 @@ mod cute_tests {
         assert_eq!(CuteLayout::sme2_za_tile(30, 32, 16, 16), Err(LayoutAlgebraError::IncompatibleTarget));
 
         // 4. CuteLayout::check_bank_conflicts catches 32-way conflict and proves swizzle conflict-free.
-        let naive = Layout::row_major(32, 32).to_cute();
+        let naive = CuteLayout::row_major(32, 32);
         assert_eq!(
             naive.check_bank_conflicts(4, BankConfig::NVIDIA_32),
             Err(BankConflict { access_axis: AccessAxis::Col, worst_way: 32, bank: 0 })
         );
-        let swizzled = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+        let swizzled = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
         assert!(swizzled.check_bank_conflicts(4, BankConfig::NVIDIA_32).is_ok());
         assert!(naive.check_bank_conflicts(4, TargetModel::CPU_NEON_SME.bank_config()).is_ok());
     }
@@ -2250,7 +2165,7 @@ mod cute_tests {
     #[test]
     fn infer_tile_layouts_three_stage_gpu_and_cpu() {
         // 1. GPU (NVIDIA SM90): Strict swizzled MMA tile -> Common copy -> Common transpose + Free staging.
-        let strict_mma = Layout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+        let strict_mma = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
         let mut g = LayoutGraph::new();
         let n_strict = g
             .add_node(LayoutNode {
@@ -2301,7 +2216,7 @@ mod cute_tests {
         assert!(!free_l.swizzle.is_none(), "64x64 FP16 shared tile should synthesize an XOR swizzle");
 
         // 2. Conflicting Strict endpoints connected through a Common node must fail with StrictConflict.
-        let other_strict = Layout::col_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5)).to_cute();
+        let other_strict = CuteLayout::col_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
         let mut g_bad = LayoutGraph::new();
         let a0 = g_bad
             .add_node(LayoutNode {
@@ -2345,7 +2260,7 @@ mod cute_tests {
                 cols: 32,
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Strict(Layout::row_major(32, 32).to_cute()),
+                constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(32, 32)),
             })
             .expect("bank_node");
         assert!(matches!(

@@ -26,7 +26,7 @@ use std::{
 };
 use std::{
     io::{self, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use blaze_build_script::{
@@ -73,7 +73,14 @@ pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
     let mut hash = blaze_ids::Hasher::new(blaze_build_script::c_tasks_probe::REPLY_DOMAIN);
     hash.update(&code.to_le_bytes());
     for part in [stdout, stderr] {
-        hash.update(&(part.len() as u32).to_le_bytes()).update(part);
+        let len = match u32::try_from(part.len()) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = err;
+                u32::MAX
+            }
+        };
+        hash.update(&len.to_le_bytes()).update(part);
     }
     hash.finish()
 }
@@ -179,16 +186,35 @@ fn stdout_is_read() -> bool {
     }
 }
 
+/// Typed failure reading or decoding `<folder>/rpc/ready`.
+#[derive(Debug)]
+pub enum RpcReadyError {
+    /// Reading `<folder>/rpc/ready` failed.
+    Read { path: PathBuf, source: io::Error },
+    /// Decoding `<folder>/rpc/ready` bytes failed.
+    Decode { path: PathBuf, source: fact_shim::ShimError },
+}
+
+impl RpcReadyError {
+    /// Formats a human-readable message naming the path and cause in `alloc`.
+    pub fn describe_in<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
+        match self {
+            Self::Read { path, source } => blaze_own::format_in!(alloc, "{}: {source}", path.display()),
+            Self::Decode { path, source } => blaze_own::format_in!(alloc, "{}: {source}", path.display()),
+        }
+    }
+}
+
 /// Reads and decodes `<folder>/rpc/ready` written by the parent `ProbeRpcServer`, returning
 /// `Ok(None)` when dynamic probe RPC is not enabled for this run.
-pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, std::string::String> {
+pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> {
     let path = folder.join(RPC_DIR).join(RPC_READY_FILE);
     match std::fs::read(&path) {
         Ok(bytes) => fact_shim::decode_rpc_ready(&bytes)
             .map(Some)
-            .map_err(|e| format!("{}: {e}", path.display())),
+            .map_err(|source| RpcReadyError::Decode { path, source }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(source) => Err(RpcReadyError::Read { path, source }),
     }
 }
 
@@ -497,7 +523,10 @@ pub fn shim_main(heap: &Heap) -> i32 {
                 };
                 let rpc_ready = match load_rpc_ready(&folder) {
                     Ok(ready) => ready,
-                    Err(msg) => return say_err("", &msg),
+                    Err(err) => {
+                        let msg = err.describe_in(alloc);
+                        return say_err("", msg.as_str());
+                    }
                 };
                 let bootstrap_gated = std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|v| v == "-1");
                 if bootstrap_gated && let Some(ready) = rpc_ready {
@@ -522,7 +551,10 @@ pub fn shim_main(heap: &Heap) -> i32 {
             Ok(Ask::Print { .. }) => match load_rpc_ready(&folder) {
                 Ok(Some(ready)) => rpc_ask_rustc_probe(&folder, &ready, &args, b"", alloc),
                 Ok(None) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
-                Err(msg) => return say_err("", &msg),
+                Err(err) => {
+                    let msg = err.describe_in(alloc);
+                    return say_err("", msg.as_str());
+                }
             },
             Ok(Ask::Version { .. }) | Err(_) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
         }

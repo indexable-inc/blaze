@@ -8,6 +8,7 @@
  */
 import { SUN, type PlantDraw } from './engine';
 import { TALL, airSolids } from './flow';
+import { FROND, FROND_DY, FROND_LEAFLETS, frondArch } from './frond';
 import { ROPE } from './ivy';
 import { type Rng, type V3, TAU, add, cross, dot, fbm2, hex, lerp3, mulS, noise2, norm, rng, smooth, sub } from './math';
 import { landAt, shelterAt } from './water';
@@ -35,17 +36,13 @@ function shapes(): { data: number[]; ranges: Record<string, [number, number]> } 
 		}
 		put('blade', t);
 	}
-	// A fern frond: leaflets in pairs along an arching stem.
+	// A fern frond: leaflets in pairs along an arching stem (frond.ts: the trample solve keeps these same triangles out
+	// of a body).
 	{
 		const t: number[] = [];
-		const arch = (y: number) => 0.55 * y * y;
-		const n = 7;
-		for (let k = 0; k < n; k++) {
-			const y = 0.1 + (0.9 * k) / n;
-			const l = 0.34 * Math.sin((Math.PI * (k + 1.2)) / (n + 1.6));
-			const dy = 0.9 / n;
-			for (const sg of [-1, 1]) t.push(0, y, arch(y), y, sg * l, y + dy * 0.5, arch(y + dy * 0.5) + 0.03, y, 0, y + dy * 0.95, arch(y + dy * 0.95), y);
-		}
+		const dy = FROND_DY;
+		for (const { y, l } of FROND_LEAFLETS)
+			for (const sg of [-1, 1]) t.push(0, y, frondArch(y), y, sg * l, y + dy * 0.5, frondArch(y + dy * 0.5) + FROND.lift, y, 0, y + dy * 0.95, frondArch(y + dy * 0.95), y);
 		put('frond', t);
 	}
 	// A flower head on the tip of a stem: five petals round its centre, cupped a little (the shader gives the centre

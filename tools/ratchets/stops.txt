@@ -102,7 +102,7 @@ blaze-leb128	2
 blaze-lex	74
 blaze-lint	496
 blaze-lint-defs	131
-blaze-lir	1630
+blaze-lir	1497
 blaze-lower	373
 blaze-machine	278
 blaze-manifest	34
@@ -135,7 +135,7 @@ blaze-report	150
 blaze-rng	3
 blaze-roots	6
 blaze-run	296
-blaze-scope	1652
+blaze-scope	1208
 blaze-screen	105
 blaze-script	114
 blaze-semver	9
@@ -178,7 +178,7 @@ blaze-url	19
 blaze-verify	170
 blaze-vim	49
 blaze-vt	248
-blaze-world	346
+blaze-world	342
 blaze-ws-query	213
 edition	1
 gpu	534

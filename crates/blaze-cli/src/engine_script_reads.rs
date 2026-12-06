@@ -588,11 +588,16 @@ pub(crate) fn settled_path_stamp(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl S
     }
 }
 
-/// A settled stamp proving `answer` from a single `stat(path)` alone (zero TOCTOU):
+/// A settled stamp proving `answer` from `stat(path)` under `stamps` (whose `swept_at_ns()` was
+/// captured before the read occurred, zero TOCTOU):
 /// - `ReadKind::Stat`: `stat_answer(meta.dir, meta.len) == answer`
-/// - `ReadKind::File`: `meta.dir && answer == NOT_A_FILE`
-/// - `ReadKind::Listing`: `!meta.dir && answer == NOT_A_FOLDER`
-/// Returns `None` if `path` is empty, non-relative, missing, unsettled, or disagrees with `answer`.
+/// - `ReadKind::File`: `meta.dir` when `answer == NOT_A_FILE`, `!meta.dir` otherwise
+/// - `ReadKind::Listing`: `!meta.dir` when `answer == NOT_A_FOLDER`, `meta.dir` otherwise
+/// Because `stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns())` requires
+/// `max(mtime_ns, ctime_ns) + granularity_ns < swept_at_ns <= t_read <= t_stat`, any file or
+/// directory modified during or within one clock tick before the request returns `None` and is
+/// re-verified on the next sweep. Returns `None` if `path` is empty, non-relative, missing,
+/// unsettled, or disagrees with `answer`'s kind.
 pub(crate) fn settled_meta_stamp(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -602,24 +607,15 @@ pub(crate) fn settled_meta_stamp(
     path: &str,
     answer: ContentId,
 ) -> Option<Stamp> {
-    if path.is_empty() || !relative(path) || answer == NONE || answer == DENIED {
-        return None;
-    }
-    let is_meta_only = match kind {
-        ReadKind::Stat => true,
-        ReadKind::File => answer == NOT_A_FILE,
-        ReadKind::Listing => answer == NOT_A_FOLDER,
-        ReadKind::Git => return None,
-    };
-    if !is_meta_only {
+    if path.is_empty() || !relative(path) || answer == NONE || answer == DENIED || kind == ReadKind::Git {
         return None;
     }
     let path_obj = Path::new(path).ok()?;
     let meta = root.stat(cx, &path_obj).ok()??;
     let matches = match kind {
         ReadKind::Stat => script_sandbox::stat_answer(meta.dir, meta.len) == answer,
-        ReadKind::File => meta.dir,
-        ReadKind::Listing => !meta.dir,
+        ReadKind::File => (answer == NOT_A_FILE) == meta.dir,
+        ReadKind::Listing => (answer == NOT_A_FOLDER) != meta.dir,
         ReadKind::Git => false,
     };
     if !matches {

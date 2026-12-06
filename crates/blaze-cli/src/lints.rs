@@ -2019,9 +2019,10 @@ mod tests {
             let mut parts = Vec::new_in(Global);
             parts_in(&outline, src, path, file, marks, &rules, alloc, &mut parts).expect("parts_in");
             let fn_start = u32::try_from(src.find("fn f()").expect("fn f")).expect("u32");
+            let file_unit_name = unit_name_of(file, None);
             let fn_part = parts
                 .iter()
-                .find(|p| p.place == fn_start && p.name != file_lints_name(file))
+                .find(|p| p.place == fn_start && p.name != file_unit_name)
                 .copied()
                 .expect("fn f part");
             let mut counts = LintCounts::default();

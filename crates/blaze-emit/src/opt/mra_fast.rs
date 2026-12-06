@@ -222,11 +222,12 @@ const fn lowest_bit(mask: u64) -> u8 {
 /// Forward-order micro-snippet builder that flushes reversed into a block's `rev_block` buffer.
 struct Snippet<'a> {
     insts: Vec<RevInst, Alloc<'a>>,
+    spill_base_reg: PReg,
 }
 
 impl<'a> Snippet<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
-        Self { insts: Vec::with_capacity_in(16, alloc) }
+    fn new(spill_base_reg: PReg, alloc: Alloc<'a>) -> Self {
+        Self { insts: Vec::with_capacity_in(16, alloc), spill_base_reg }
     }
 
     #[inline]
@@ -286,7 +287,7 @@ impl<'a> Snippet<'a> {
             super::super::FrameOffForm::HighLow(_, lo) => (off & !0xfff, lo),
             _ => (off, 0),
         };
-        let (ops, len) = super::super::frame_off_ops(scratch, MReg::SP, page_off, scratch, false);
+        let (ops, len) = super::super::frame_off_ops(scratch, MReg::P(self.spill_base_reg), page_off, scratch, false);
         for &op in ops.iter().take(len) {
             self.push(op, MInstFlags::NONE, NO_VFLAG, NO_VFLAG, NO_NOTE);
         }
@@ -305,7 +306,7 @@ impl<'a> Snippet<'a> {
             self.push(
                 MOp::Ldr {
                     dst: MReg::P(dst),
-                    addr: AddrMode::BaseOff { base: MReg::SP, off: off_i32 },
+                    addr: AddrMode::BaseOff { base: MReg::P(self.spill_base_reg), off: off_i32 },
                     size,
                     signed: false,
                 },
@@ -344,7 +345,7 @@ impl<'a> Snippet<'a> {
             self.push(
                 MOp::Str {
                     src: MReg::P(src),
-                    addr: AddrMode::BaseOff { base: MReg::SP, off: off_i32 },
+                    addr: AddrMode::BaseOff { base: MReg::P(self.spill_base_reg), off: off_i32 },
                     size,
                 },
                 MInstFlags::MEM_WRITE,
@@ -1392,9 +1393,9 @@ pub fn allocate_mfunc_fast<'a>(
     }
 
     let mut rev_block: Vec<RevInst, Alloc<'a>> = Vec::with_capacity_in(64, alloc);
-    let mut post_evict = Snippet::new(alloc);
-    let mut post_stores = Snippet::new(alloc);
-    let mut body_snip = Snippet::new(alloc);
+    let mut post_evict = Snippet::new(opts.spill_base_reg, alloc);
+    let mut post_stores = Snippet::new(opts.spill_base_reg, alloc);
+    let mut body_snip = Snippet::new(opts.spill_base_reg, alloc);
     let mut pc_pending: Vec<(CopyLoc, CopyLoc), Alloc<'a>> = Vec::new_in(alloc);
     let mut pc_dst_locs: Vec<(Option<CopyLoc>, bool), Alloc<'a>> = Vec::new_in(alloc);
 

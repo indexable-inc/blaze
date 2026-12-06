@@ -134,6 +134,17 @@ const NATIVE_EXTRA_FILES: [&str; 5] = [
     "crates/blaze-cli/src/engine_native.rs",
     "crates/blaze-cli/src/native_image.rs",
 ];
+const LTO_DRIVER_CFG_DOMAIN: &str = "blaze-cli lto-driver cfg 1";
+const LTO_DRIVER_CLI_FILES: [&str; 8] = [
+    "crates/blaze-cli/src/build/lto.rs",
+    "crates/blaze-cli/src/build/mod.rs",
+    "crates/blaze-cli/src/build/walk.rs",
+    "crates/blaze-cli/src/build/walk_cache.rs",
+    "crates/blaze-cli/src/code_pool/worker.rs",
+    "crates/blaze-cli/src/code_pool/unified.rs",
+    "crates/blaze-cli/src/own_process.rs",
+    "crates/blaze-cli/src/run_parent.rs",
+];
 
 const fn row_cfg_domain(row: Row) -> &'static str {
     match row {
@@ -430,6 +441,29 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         "/// Compile-time `ProducerId` digest for `native` (`Links`/`Native`; Rule 21).\n",
         row_const_name(Row::Native),
         &native_digest,
+    );
+
+    let mut lto_driver_hasher = Hasher::new(LTO_DRIVER_CFG_DOMAIN);
+    for &rel in &LTO_DRIVER_CLI_FILES {
+        let full = workspace_root.join(rel);
+        cargo_directive(format_args!("rerun-if-changed={}", full.display()));
+        let bytes = match read_opt(&full, rel)? {
+            Some(b) => b,
+            None => return Err(format!("missing {rel}")),
+        };
+        lto_driver_hasher.part(rel.as_bytes()).part(&bytes);
+    }
+    lto_driver_hasher
+        .part(arch.as_bytes())
+        .part(os.as_bytes())
+        .part(env_name.as_bytes())
+        .part(&[u8::from(debug_assertions)]);
+    let lto_driver_digest = lto_driver_hasher.finish().0;
+    append_const(
+        &mut stage_generated,
+        "/// Compile-time source digest for `blaze-cli` LTO/BLZLIR driver files + build cfg (Rule 21, Rule 54).\n",
+        "LTO_DRIVER_SOURCE",
+        &lto_driver_digest,
     );
 
     let _ = writeln!(stage_generated, "#[cfg(test)] pub(crate) const CODE_BUILDER_TARGET_ENV: &str = \"{env_name}\";");

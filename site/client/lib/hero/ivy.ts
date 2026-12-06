@@ -14,6 +14,7 @@
  * Sans-IO: `Ropes.at` is told the second and the air and answers the points; engine.ts uploads them (group 0,
  * binding 5) and the checks (hero-wind-check) read the same object.
  */
+import { Math } from './dmath';
 import type { V3 } from './math';
 import { ANSWER, gustWide } from './wind';
 

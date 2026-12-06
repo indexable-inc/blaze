@@ -4,13 +4,17 @@
  * touching anything, clear weather held), headless, in well under a second: the way to find the second to hand
  * `hero-shot.ts --times` when a walk, a trot, a sit or an errand is to be looked at, instead of guessing. (A still
  * asked for more than three days, 216 s, past where the last one stood starts the simulation afresh a day before
- * it, story.ts `simAt`: the seconds here match a sheet whose first frame is inside the first 216 s.)
+ * it, story.ts `simAt`: the seconds here match a sheet whose first frame is inside the first 216 s.) It runs in Bun,
+ * the stills in Chrome, the same to the bit (the simulation's Math is dmath.ts; hero-same-check.ts holds it).
  *   bun scripts/hero-timeline.ts --near -0.6,-1.2,0.9    # only while the fox is within 0.9 m of that point (x, z)
  *
  *   bun scripts/hero-timeline.ts                         # the first day (72 s)
  *   bun scripts/hero-timeline.ts --from 40 --to 62       # the first night
  *   bun scripts/hero-timeline.ts --to 600 --only kettle  # only the lines that name `kettle` (an act, a gait, a posture)
  *   bun scripts/hero-timeline.ts --weather rain          # under a weather held all day (hero-shot's `12:rain`)
+ *   bun scripts/hero-timeline.ts --seed 3 --weather own --who works --to 420
+ *                                                        # a visit as the page plays it (its own weather); the works'
+ *                                                        # beats (projects.ts) and the birds down at the feeder
  *   bun scripts/hero-timeline.ts --who fox               # one of them
  *   bun scripts/hero-timeline.ts --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --who robot --to 40
  *                                                        # the seconds of hero-shot's `--rehearse` acts, the same text
@@ -36,26 +40,58 @@
  *   bun scripts/hero-timeline.ts --scene visitor@40 --from 40 --to 62   # the visitor, the first night
  *   bun scripts/hero-timeline.ts --to 1440 --scenes      # only the scenes: which, when, over twenty days
  *   bun scripts/hero-timeline.ts --scene pet@100 --from 100 --to 140
+ * The red squirrel (squirrel.ts) is a line each leg it begins: a run, a leap, what it does still (sit, forage, bury,
+ * eat, scold ...), and `gone` as it leaves; where, and on what (ground, rail, crate).
+ *   bun scripts/hero-timeline.ts --to 600 --who squirrel  # its visits; `--scene squirrel@80` asks for one
  *                                                        # a scene asked for (`name@second`, `,` between: begun at the
  *                                                        # first moment from then that one may begin); hero-shot's `--scene`
  */
 import { boltPlace } from '../client/lib/hero/engine';
 import { DT, Sim, type SimEvent, askedScenes, rehearsal } from '../client/lib/hero/behave';
-import { PITCH, YAW } from '../client/lib/hero/mount';
+import { PITCH, YAW } from '../client/lib/hero/frames';
 import { layWorld } from '../client/lib/hero/scene';
 import { BOLT_FAR, DAY, type Fizz, type Spell, type Strike, fizzesAt, hour, strikesAt, weatherAt } from '../client/lib/hero/sky';
+import { legAt } from '../client/lib/hero/squirrel';
 import { REST } from '../client/lib/hero/story';
+import { PROJECTS } from '../client/lib/hero/projects';
 
 const arg = (name: string) => {
 	const i = process.argv.indexOf(`--${name}`);
 	return i >= 0 ? process.argv[i + 1] : undefined;
 };
+// --rev <git rev>: the timeline of the site as it is at that commit (git archive into a temporary folder, run there
+// with the rest of the arguments), as hero-shot's `--rev`: a commit's timeline beside the working tree's.
+const rev = arg('rev');
+if (rev) {
+	const { mkdtemp, rm, symlink } = await import('node:fs/promises');
+	const { tmpdir } = await import('node:os');
+	const path = await import('node:path');
+	const site = path.join(import.meta.dirname, '..');
+	const top = (await Bun.$`git -C ${site} rev-parse --show-toplevel`.text()).trim();
+	const sub = path.relative(top, site);
+	const dir = await mkdtemp(path.join(tmpdir(), 'hero-timeline-rev-'));
+	try {
+		await Bun.$`git -C ${top} archive ${rev} ${sub} | tar -x -C ${dir}`;
+		await symlink(path.join(site, 'node_modules'), path.join(dir, sub, 'node_modules'));
+		const i = process.argv.indexOf('--rev');
+		const rest = process.argv.slice(2).filter((_, j) => j + 2 !== i && j + 2 !== i + 1);
+		const run = Bun.spawnSync(['bun', path.join(dir, sub, 'scripts/hero-timeline.ts'), ...rest], { stdout: 'inherit', stderr: 'inherit' });
+		process.exitCode = run.exitCode;
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+	process.exit();
+}
 const from = Number(arg('from') ?? 0);
 const to = Number(arg('to') ?? 72);
 const only = arg('only');
 const who = arg('who');
 const near = arg('near')?.split(',').map(Number);
-const force = arg('weather') as Spell['force'];
+/** `--weather own`: the visit's own weather (as the page has it), not a weather held; `--seed`: the visit's seed (1). */
+const weatherArg = arg('weather');
+const own = weatherArg === 'own';
+const force = (own ? undefined : weatherArg) as Spell['force'];
+const seed = Number(arg('seed') ?? 1);
 const scenesOnly = process.argv.includes('--scenes');
 
 if (process.argv.includes('--sparks')) {
@@ -110,22 +146,25 @@ if (process.argv.includes('--strikes')) {
 
 // The clearing as the page lays it: the crowns give the shelter the two look for in rain.
 layWorld();
-const sim = new Sim(1);
+const sim = new Sim(seed);
 // (As story.ts `simAt` begins one for hero-shot's `--rehearse`.)
 const rehearse = arg('rehearse');
 if (rehearse) sim.rehearse(rehearsal(rehearse));
 const askedText = arg('scene');
 if (askedText) sim.asked = askedScenes(askedText);
 const last = ['', ''];
+let lastLeg: object | null = null;
 let lastScene = '';
 const heard = new Set<SimEvent>();
+let worksBusy = false;
+const birdsSeen = new Set<object>();
 const counts: Record<string, number> = {};
 const line = (who: string, what: string, x: number, z: number) => {
 	if (sim.time >= from) console.log(`${sim.time.toFixed(2).padStart(8)}  ${who.padEnd(5)}  ${what.padEnd(28)}  at (${x.toFixed(2)}, ${z.toFixed(2)})`);
 };
 for (let i = 0; i < to / DT; i++) {
-	// (As the stills are stepped, mount.ts `shot`: the weather held, clear unless another is named.)
-	sim.step({ ...REST, weather: weatherAt(sim.time, { seed: 1, origin: 0, force: force ?? 'clear' }) });
+	// (As the stills are stepped, mount.ts `shot`: the weather held, clear unless another is named, or the visit's own.)
+	sim.step({ ...REST, weather: weatherAt(sim.time, { seed, origin: 0, force: own ? undefined : (force ?? 'clear') }) });
 	const r = sim.robot;
 	const f = sim.fox;
 	// The scene: begun, a phase, ended; and its moments.
@@ -140,11 +179,33 @@ for (let i = 0; i < to / DT; i++) {
 		if (heard.has(e)) continue;
 		if (e.kind === 'scene') line('beat', `${e.beat} (${e.who}${e.dur ? `, ${e.dur} s` : ''})`, e.x, e.z);
 		else if (e.kind === 'visitor') line('visitor', `eyes ${e.what} (${e.y.toFixed(2)} m up)`, e.x, e.z);
+		else if (e.kind === 'squirrel' && !scenesOnly) line('squirrel', `heard: ${e.what}`, e.x, e.z);
 		else if (e.kind === 'fox' && (e.act === 'hackles' || e.act === 'growl' || e.act === 'bark')) line('voice', `${e.act} (fox, ${e.dur} s)`, e.x, e.z);
 		else continue;
 		heard.add(e);
 	}
+	// The works (projects.ts): a beat begun or over (what is next, `done` when the project is), a bird down at the feeder.
+	const w = sim.works;
+	if (w.busy !== worksBusy) {
+		const next = PROJECTS[w.project];
+		if (!who || who === 'works') line('works', `${w.busy ? 'begin' : 'end, next'} ${next ? `${next.name} ${next.beats[w.beat]}` : 'done'}`, r.mover.x, r.mover.z);
+		worksBusy = w.busy;
+	}
+	// (The Sim's bird moves are trimmed as they age: a visit is told by the move itself, not its index.)
+	for (const m of sim.birdMoves) {
+		if (m.on !== 'feeder' || birdsSeen.has(m)) continue;
+		birdsSeen.add(m);
+		if (!who || who === 'works') line('works', `${m.bird ? 'tit' : 'robin'} to the feeder`, m.to?.[0] ?? 0, m.to?.[2] ?? 0);
+	}
 	if (scenesOnly) continue;
+	// The squirrel: a line each leg it begins.
+	const leg = legAt(sim.squirrel.legs, sim.time);
+	if (leg && leg !== lastLeg && (!lastLeg || leg.kind !== 'gone' || (lastLeg as typeof leg).kind !== 'gone')) {
+		const p = leg.pts[0];
+		const what = leg.kind === 'still' ? `${leg.act}${leg.nut ? ' (nut)' : ''}` : `${leg.kind}${leg.kind === 'run' ? ` ${(leg.t1 - leg.t0).toFixed(2)} s` : ''}${leg.nut ? ' (nut)' : ''}`;
+		if (sim.time >= from && (!who || who === 'squirrel') && (!only || what.includes(only))) console.log(`${sim.time.toFixed(2).padStart(8)}  squirrel  ${what.padEnd(22)}  at (${p[0].toFixed(2)}, ${p[1].toFixed(2)}, ${p[2].toFixed(2)}) on ${leg.where}`);
+	}
+	lastLeg = leg;
 	const now = [
 		`${r.act || '-'} ${r.mover.v > 0.05 ? 'walk' : r.mover.face !== null ? 'turn' : 'still'}${r.down ? ' down' : ''}`,
 		`${f.act || '-'} ${f.posture} ${f.mover.v > 0.95 ? 'trot' : f.mover.v > 0.05 ? 'walk' : 'still'}${f.asleep ? ' asleep' : ''}`,

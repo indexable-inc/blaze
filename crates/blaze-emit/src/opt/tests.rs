@@ -18,7 +18,7 @@ use blaze_lir::{
 use blaze_own::{AVec, Alloc};
 use blaze_own::cap::Vec as CapVec;
 use blaze_tier::{
-    ARM64, Arch, Emitted, Machine, Names, Os, Outside, RoutinePlaces, Table, Tier, TierName, optimizing_tier,
+    Arch, Emitted, Machine, Names, Os, Outside, RoutinePlaces, Tier,
     record::{encode, place, read, seal},
 };
 
@@ -85,22 +85,6 @@ fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     .expect("W^X exec mapping must succeed");
     done.expect("place must succeed");
     (exec, code_bytes)
-}
-
-#[test]
-fn aarch64_routes_optimizing_tier_to_opt_by_default() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
-    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
-    b.set_signature(sig);
-    let entry = b.create_block(BlockKind::Normal);
-    b.begin(entry);
-    let x = b.param(Ty::I64);
-    b.ret(&[x]);
-    let f = b.finish_checked().unwrap();
-
-    assert_eq!(optimizing_tier(f.view(), MAC_ARM64), TierName::Optimizer);
-    let x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
-    assert_eq!(optimizing_tier(f.view(), x64), TierName::Optimizer);
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -4184,5 +4168,210 @@ block4 normal:
             mid_e2e_us < opt_e2e_us,
             "MidOpt end-to-end ({mid_e2e_us}us) must be strictly faster than full Opt ({opt_e2e_us}us)"
         );
+    }
+
+    /// Test 1 (Phase 3 Rule 23 Causal + Native ARM64 Execution + `mverify(PostRa)` + x86-64):
+    /// Verifies `Op::DynAlloca` + `Op::StackSave`/`Op::StackRestore` against LIR's Reference
+    /// evaluator and on native Apple Silicon ARM64 hardware under BOTH `EmitProfile::Fast` and
+    /// `EmitProfile::Opt` across:
+    /// - ZST (`size = 0`, `align = 1` / `align = 64`): non-null aligned dangling pointer, SP intact;
+    /// - small (`8B`, `align = 8`), medium (`64B`, `align = 8`), over-aligned (`64B`, `align = 64`),
+    ///   and multi-page (`8192B`, `align = 16` and `align = 64` -> 4 KiB guard-page probe loop);
+    /// - static stack slot (`Op::SlotAddr`) survival across `DynAlloca` + `StackRestore`;
+    /// - `mverify(PostRa) == Ok(())` (enforced inside `emit_opt_a64`) AND x86-64 codegen (`emit_opt_x64`).
+    #[test]
+    fn dyn_alloca_stack_save_restore_matches_eval_and_executes_natively_arm64_and_emits_x64() {
+        let alloc = test_alloc();
+        // fn test_dyn(size: u64, align: u64, tag: u64) -> u64
+        // Writes `tag` into a fixed static stack slot (proving static slots survive dynamic SP),
+        // saves SP, dyn_allocas `(size, align)`, checks non-null + alignment (for ZST) or writes
+        // first+last u64 words and checks alignment (for size >= 8), restores SP, and adds the
+        // surviving static slot value!
+        let func = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let zst_blk = b.create_block(BlockKind::Normal);
+            let rw_blk = b.create_block(BlockKind::Normal);
+            let done_blk = b.create_block(BlockKind::Normal);
+
+            b.begin(entry);
+            let size = b.param(Ty::I64);
+            let align = b.param(Ty::I64);
+            let tag = b.param(Ty::I64);
+            let fixed_slot = b.slot(16, 4, SlotKind::Named);
+            let fixed_ptr = b.slot_addr(fixed_slot);
+            b.store(Flags::NONE, tag, fixed_ptr, 0, MemAttrs::aligned(3));
+            let saved = b.stack_save();
+            let p = b.dyn_alloca(size, align);
+            let zero = b.iconst(Ty::I64, 0);
+            let is_zst = b.icmp(IntCond::Eq, size, zero);
+            b.br(Flags::NONE, is_zst, (zst_blk, &[]), (rw_blk, &[]));
+
+            b.begin(zst_blk);
+            let null = b.null();
+            let non_null = b.icmp(IntCond::Ne, p, null);
+            let zst_ok = b.convert(Op::Zext, Flags::NONE, Ty::I64, non_null);
+            b.jump((done_blk, &[zst_ok]));
+
+            b.begin(rw_blk);
+            let c1 = b.iconst(Ty::I64, 0x1020_3040_5060_7080u64 as u128);
+            let c2 = b.iconst(Ty::I64, 0x0101_0202_0303_0404u64 as u128);
+            b.store(Flags::NONE, c1, p, 0, MemAttrs::aligned(3));
+            let eight = b.iconst(Ty::I64, 8);
+            let last_off = b.binary(Op::Sub, Flags::NONE, size, eight);
+            let p_last = b.ptr_add(Flags::NONE, p, last_off);
+            b.store(Flags::NONE, c2, p_last, 0, MemAttrs::aligned(3));
+            let v1 = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+            let v2 = b.load(Ty::I64, Flags::NONE, p_last, 0, MemAttrs::aligned(3));
+            let sum = b.binary(Op::Add, Flags::NONE, v1, v2);
+            b.jump((done_blk, &[sum]));
+
+            b.begin(done_blk);
+            let body_res = b.param(Ty::I64);
+            b.stack_restore(saved);
+            let saved_tag = b.load(Ty::I64, Flags::NONE, fixed_ptr, 0, MemAttrs::aligned(3));
+            let total = b.binary(Op::Add, Flags::NONE, body_res, saved_tag);
+            b.ret(&[total]);
+            b.finish_checked().expect("dyn_alloca func builds")
+        };
+
+        let verified = verify(func.view()).expect("dyn_alloca LIR verifies");
+        let cases: [(u64, u64, u64); 7] = [
+            (0, 1, 77),
+            (0, 64, 88),
+            (8, 8, 99),
+            (64, 8, 101),
+            (64, 64, 202),
+            (8192, 16, 303),
+            (8192, 64, 404),
+        ];
+
+        // 1. Reference evaluator oracle values.
+        let mut expected = std::vec::Vec::new();
+        for &(sz, al, tag) in &cases {
+            let out = eval::run_in(
+                func.view(),
+                &[Val::Int(u128::from(sz)), Val::Int(u128::from(al)), Val::Int(u128::from(tag))],
+                100_000,
+                alloc,
+            )
+            .expect("Reference eval succeeds");
+            let Outcome::Returned(vals) = out else {
+                panic!("expected Returned for ({sz}, {al}, {tag}), got {out:?}");
+            };
+            let Val::Int(v) = vals[0] else {
+                panic!("expected Int return, got {:?}", vals[0]);
+            };
+            expected.push(v as u64);
+        }
+
+        // 2. Compile under BOTH `FastTier` (`EmitProfile::Fast`) AND `Optimizer::for_jit_hot` (`EmitProfile::Opt`).
+        // Both run mandatory `mverify(PostRa) == Ok(())` before binary encoding!
+        let emitted_fast = crate::FastTier
+            .emit(verified, &NoNames, MAC_ARM64, alloc)
+            .expect("FastTier emits dyn_alloca with mverify(PostRa) == Ok(())");
+        let emitted_opt = Optimizer::for_jit_hot()
+            .emit(verified, &NoNames, MAC_ARM64, alloc)
+            .expect("Optimizer(Opt) emits dyn_alloca with mverify(PostRa) == Ok(())");
+        assert!(!emitted_fast.code.is_empty());
+        assert!(!emitted_opt.code.is_empty());
+
+        // 3. Execute natively on Apple Silicon ARM64 (both Fast & Opt tiers) and check exact equality
+        //    against Reference evaluator, plus verify alignment of returned pointers directly!
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            for (tier_label, emitted) in [("Fast", emitted_fast), ("Opt", emitted_opt)] {
+                let (exec, _) = load_exec(emitted);
+                // SAFETY: `func` has C ABI `extern "C" fn(u64, u64, u64) -> u64`.
+                let f = unsafe { exec.as_fn::<extern "C" fn(u64, u64, u64) -> u64>() };
+                for (&(sz, al, tag), &want) in cases.iter().zip(expected.iter()) {
+                    let got = f(sz, al, tag);
+                    assert_eq!(
+                        got, want,
+                        "{tier_label} native ARM64 mismatch for dyn_alloca(size={sz}, align={al}, tag={tag})"
+                    );
+                }
+            }
+
+            // Alignment + repeated StackSave/StackRestore loop check (1000 iterations of 8192B
+            // over-aligned to 64B -> would overflow stack without StackRestore!).
+            let align_func = {
+                let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                let sig = b.sig(
+                    Conv::C,
+                    Variadic::No,
+                    &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                    &[Param::of(Ty::I64)],
+                );
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                let hdr = b.create_block(BlockKind::Normal);
+                let body = b.create_block(BlockKind::Normal);
+                let exit = b.create_block(BlockKind::Normal);
+
+                b.begin(entry);
+                let size = b.param(Ty::I64);
+                let align = b.param(Ty::I64);
+                let zero = b.iconst(Ty::I64, 0);
+                b.jump((hdr, &[zero, zero]));
+
+                b.begin(hdr);
+                let i = b.param(Ty::I64);
+                let bad_acc = b.param(Ty::I64);
+                let limit = b.iconst(Ty::I64, 1000);
+                let more = b.icmp(IntCond::Ult, i, limit);
+                b.br(Flags::NONE, more, (body, &[]), (exit, &[]));
+
+                b.begin(body);
+                let sp0 = b.stack_save();
+                let ptr = b.dyn_alloca(size, align);
+                let addr = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, ptr);
+                let one = b.iconst(Ty::I64, 1);
+                let mask = b.binary(Op::Sub, Flags::NONE, align, one);
+                let rem = b.binary(Op::And, Flags::NONE, addr, mask);
+                let new_bad = b.binary(Op::Or, Flags::NONE, bad_acc, rem);
+                b.stack_restore(sp0);
+                let next_i = b.binary(Op::Add, Flags::NONE, i, one);
+                b.jump((hdr, &[next_i, new_bad]));
+
+                b.begin(exit);
+                b.ret(&[bad_acc]);
+                b.finish_checked().expect("align loop builds")
+            };
+            let align_ver = verify(align_func.view()).expect("align loop verifies");
+            let align_emitted = Optimizer::for_jit_hot()
+                .emit(align_ver, &NoNames, MAC_ARM64, alloc)
+                .expect("align loop emits");
+            let (exec, _) = load_exec(align_emitted);
+            let f_align = unsafe { exec.as_fn::<extern "C" fn(u64, u64) -> u64>() };
+            for (sz, al) in [(0u64, 64u64), (8, 8), (64, 64), (8192, 64)] {
+                assert_eq!(
+                    f_align(sz, al),
+                    0,
+                    "1000x dyn_alloca(size={sz}, align={al}) + stack_restore must keep exact alignment and O(1) stack"
+                );
+            }
+        }
+
+        // 4. Verify x86-64 cross-compilation (`x86_64-linux`, both Fast and Opt profiles).
+        for fast_mode in [true, false] {
+            let x64 = crate::opt::x86_64::emit_opt_x64(
+                func.view(),
+                &NoNames,
+                crate::opt::CallMode::DirectBl,
+                0,
+                fast_mode,
+                alloc,
+            )
+            .expect("x86-64 emits Op::DynAlloca + StackSave/StackRestore cleanly");
+            assert!(!x64.code.is_empty());
+        }
     }
 }

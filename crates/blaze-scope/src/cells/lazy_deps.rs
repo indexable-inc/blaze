@@ -47,7 +47,7 @@ use crate::crate_scope::Dep;
 use crate::graph::{CrateGraph, CrateId, Sysroot};
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, NamesError, SourceTexts, graph_of, resolve_one};
-use crate::task::{First, MacroSrc, NamesPart, Par, Serial, Variant};
+use crate::task::{MacroSrc, NamesPart, Par, Serial, Variant};
 use crate::tree_record::TreeRecord;
 
 /// The most rounds one crate's wants take (each round answers every module one solve missed).
@@ -404,7 +404,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
         let kept = crate::expansions::KeptExpansions::none(alloc);
         let id = CrateId(k as u32);
         let r = match self.crates.get(k) {
-            Some(input) => resolve_one::<S, OnDemandPar<'_>>(&self.graph, input, id, k, &built, self.sources, par, First::Prefetch, self.prepares, &kept, bump),
+            Some(input) => resolve_one::<S, OnDemandPar<'_>>(&self.graph, input, id, k, &built, self.sources, par, self.prepares, &kept, bump),
             None => Err(NamesError::NotResolved { krate: "" }),
         };
         let mut wants: AVec<'a, Want<'a>> = AVec::new_in(alloc);

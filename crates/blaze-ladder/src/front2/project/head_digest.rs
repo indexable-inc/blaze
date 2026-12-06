@@ -228,7 +228,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                         }
                     }
                 }
-                if let Some(extra) = self.store.trait_defs.get(&checker_of(lib)) {
+                if let Some(extra) = self.store.trait_defs.probe(checker_of(lib)).loaded() {
                     for &(_, k) in extra.consts.iter() {
                         if let Some(why) = self.store.fn_gaps.get(&k) {
                             return Some(why);
@@ -556,7 +556,7 @@ pub fn want_heads<'a>(store: &crate::front2::heads::Store<'_>, want: Want, alloc
                 let mut fns: AVec<'a, ItemKey> = AVec::new_in(alloc);
                 let held = |k: &ItemKey| store.fns.contains_key(k) || store.fn_gaps.contains_key(k);
                 fns.extend(head.fns.iter().map(|(_, k)| *k).filter(held));
-                if let Some(extra) = store.trait_defs.get(&checker_of(lib)) {
+                if let Some(extra) = store.trait_defs.probe(checker_of(lib)).loaded() {
                     fns.extend(extra.consts.iter().map(|(_, k)| *k).filter(held));
                 }
                 fns.sort_unstable();

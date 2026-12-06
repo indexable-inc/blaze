@@ -29,6 +29,7 @@
  * fanned and down, the feet forward, a few quick braking beats, then the wings fold and the bird settles with a bob.
  * A turn in flight banks the body (the bank of a coordinated turn, from the path's own curvature and speed).
  */
+import { Math } from './dmath';
 import { type M4, type V3, about, add, chain, clamp, lerp, mul, rotX, rotY, rotZ, scale, smooth, sub, translate, xform } from './math';
 import { poolAt } from './water';
 import { BONE, CATWALK, PLACES, WALK, solidAt, soilAt } from './world';
@@ -46,8 +47,8 @@ export type Spot = {
 	ground?: boolean;
 	/** Clinging: tipped this far about its own z onto what it grips (a quarter turn, head down a post's side). */
 	tilt?: number;
-	/** On the robot (its aerial or palm): on its feet there, not on the ground (no fox stalks it). */
-	on?: 'robot';
+	/** On the robot (its aerial or palm), or the feeder's tray (projects.ts): on its feet there, not on the ground (no fox stalks it). */
+	on?: 'robot' | 'feeder';
 };
 /**
  * What the Sim asks of a bird at second `at` (behave.ts `Sim.birdMoves`, newest last; story.ts hands them to the
@@ -64,7 +65,7 @@ export type Spot = {
  * looking round, and home). `on` `robot`: `to` is on the robot (its palm for a `visit`, its aerial for a
  * `perch`), and the Sim keeps it there as the robot sways (behave.ts `Sim.stepTrust`): the bird rides it.
  */
-export type BirdMove = { bird: number; at: number; kind: 'flush' | 'hop' | 'flutter' | 'visit' | 'forage' | 'perch'; from?: V3; to?: V3; yaw?: number; stay?: number; on?: 'robot' };
+export type BirdMove = { bird: number; at: number; kind: 'flush' | 'hop' | 'flutter' | 'visit' | 'forage' | 'perch'; from?: V3; to?: V3; yaw?: number; stay?: number; on?: 'robot' | 'feeder' };
 /**
  * One leg of a bird's day: from a spot to a spot, starting at `t0`, `dur` seconds long. On the ground or the ivy:
  * `run` (a dash on its legs), `eat` (the robin at its `worm`: `EAT`), `pick` (pecks at the ivy or a crumb). `cut`: the
@@ -711,7 +712,7 @@ function visitFlight(t0: number, from: Spot, to: Spot, kind: Kind): Leg {
 /**
  * The birds and the robot (behave.ts `Sim.stepTrust`): in a quiet spell, once it has held still `settle` seconds, a
  * bird comes to it `odds` of the time (always to a spell asked for, and the tit to a crumb: behave.ts
- * `Robot.palmMay` holds one out only when it could come), if the fox is asleep, or not after a bird and out
+ * `Robot.palmAt` holds one out only when it could come), if the fox is asleep, or not after a bird and out
  * past the bird's flight distance at ease (`birdFid` at 0, as on the ground with its head down: up on the robot it
  * is out of a pounce); the robin sits on it `sit` seconds (a range, as the spell allows) and is gone `margin` before
  * it moves; the grey tit takes the crumb off its palm in `pecks` seconds, `foot` metres out from it. Put up if the
@@ -725,26 +726,35 @@ export const TRUST = { settle: 1.5, odds: 0.6, sit: [3, 9] as const, margin: 1, 
  * the grey tit picking along the ivy, it may: the move cuts that short where it is), or the flight there or the one
  * home, as `birdLegs` would draw them, passes where `clear` says no (the Sim's test, what stands and the robot as
  * drawn: a ball of radius `room` round its path; within `PERCH_ROOM` of where it leaves or lands, where it stands
- * right on what holds it, its body's ball, `BODY_BALL`).
+ * right on what holds it, its body's ball, `BODY_BALL`). Why not, if `no` is given: `no.why` (`VisitNo`).
  */
-export function robotVisitFlight(i: number, time: number, wetAt: WetAt, moves: readonly BirdMove[], to: V3, yaw: number, clear: (p: V3, room: number) => boolean): number | null {
+export function robotVisitFlight(i: number, time: number, wetAt: WetAt, moves: readonly BirdMove[], to: V3, yaw: number, clear: (p: V3, room: number) => boolean, on: 'robot' | 'feeder' = 'robot', no?: { why: VisitNo }): number | null {
+	const refuse = (why: VisitNo) => {
+		if (no) no.why = why;
+		return null;
+	};
 	const w = where(birdLegs(i, time, wetAt, moves), home(i), time);
-	if (w.leg ? !afoot(w.leg) : w.since < 1) return null;
-	const m: BirdMove = { bird: i, at: time, kind: 'perch', to, yaw, stay: 30, on: 'robot' };
+	if (w.leg ? !afoot(w.leg) : w.since < 1) return refuse(w.leg ? 'flying' : 'landed');
+	const m: BirdMove = { bird: i, at: time, kind: 'perch', to, yaw, stay: 30, on };
 	const legs = birdLegs(i, time + 40, wetAt, [...moves, m]).filter((l) => l.t0 >= time - 1e-6);
 	const there = legs[0];
-	const back = legs.find((l) => l.kind === 'fly' && l.from.on === 'robot');
-	if (!there || !back) return null;
-	for (const [l, a, b] of [[there, there.from.at, to], [back, to, back.to.at]] as const) {
+	const back = legs.find((l) => l.kind === 'fly' && l.from.on === on);
+	if (!there || !back) return refuse('legs');
+	for (const [l, a, b, why] of [[there, there.from.at, to, 'wayThere'], [back, to, back.to.at, 'wayBack']] as const) {
 		for (let k = 1; k < 48; k++) {
 			const p = pathAt(l, l.t0 + CROUCH + ((l.dur - CROUCH) * k) / 48, null);
 			// (Near a perch it stands right on what holds it: there its body, a ball, keeps off it.)
 			const near = Math.min(Math.hypot(...sub(p, a)), Math.hypot(...sub(p, b))) < PERCH_ROOM;
-			if (near ? !clear([p[0], p[1] + BODY_BALL[0], p[2]], BODY_BALL[1]) : !clear(p, TRUST.room)) return null;
+			if (near ? !clear([p[0], p[1] + BODY_BALL[0], p[2]], BODY_BALL[1]) : !clear(p, TRUST.room)) return refuse(why);
 		}
 	}
 	return there.dur;
 }
+/**
+ * Why `robotVisitFlight` refused: the bird in the air (`flying`) or just landed (`landed`), no flight there and back
+ * drawn (`legs`), or the flight there or home not clear of what stands (`wayThere`, `wayBack`).
+ */
+export type VisitNo = 'flying' | 'landed' | 'legs' | 'wayThere' | 'wayBack';
 /**
  * Whether bird `i`'s visit `m` to the robot keeps its body and wing tips, as drawn, out of the robot all the while it
  * is within `PERCH_ROOM` of where it stands there: coming in, sat, off again, and put up from there by something at
@@ -787,7 +797,7 @@ const PERCH_ROOM = 0.6;
  * Whether bird `i` is about at second `time` and stays about `span` seconds more: sat (not in the air, nor just
  * landed) or on its feet at something near home (the grey tit picking along the ivy), and not away on its daily trip
  * (out at `OUT_AT` of its round, back at `BACK_AT`) at any moment of it. Asked before a bird is offered something on
- * the robot (behave.ts `Robot.palmMay`), so that it may come.
+ * the robot (behave.ts `Robot.palmAt`), so that it may come.
  */
 export function birdAbout(i: number, time: number, span: number, wetAt: WetAt, moves: readonly BirdMove[] = []): boolean {
 	const legs = birdLegs(i, time + span, wetAt, moves);
@@ -838,8 +848,8 @@ function pathAt(l: Leg, t: number, withBounce: Kind | null): V3 {
 	const side: V3 = [-d[2] / flat, 0, d[0] / flat];
 	// The arc rises fast off a takeoff (the jump); a landing comes in from a little below the perch and swoops up to it
 	// (down to the ground, or onto a post's side, it comes straight in).
-	const hump = Math.sin(Math.PI * (l.takeoff ? u ** 0.8 : u));
-	const swoop = l.landing && l.kind === 'fly' && !planted(l.to) ? -Math.min(0.3, 0.05 * flat) * Math.sin(Math.PI * clamp((u - 0.45) / 0.55)) ** 1.5 : 0;
+	const hump = Math.sin(Math.PI * (l.takeoff ? Math.pow(u, 0.8) : u));
+	const swoop = l.landing && l.kind === 'fly' && !planted(l.to) ? -Math.min(0.3, 0.05 * flat) * Math.pow(Math.sin(Math.PI * clamp((u - 0.45) / 0.55)), 1.5) : 0;
 	const p: V3 = [a[0] + d[0] * s + side[0] * l.bend * Math.sin(Math.PI * s), a[1] + d[1] * s + l.arc * hump + swoop, a[2] + d[2] * s + side[2] * l.bend * Math.sin(Math.PI * s)];
 	if (withBounce && l.kind === 'fly') p[1] += bounce(withBounce, t - fly0) * cruise(l, t);
 	return p;
