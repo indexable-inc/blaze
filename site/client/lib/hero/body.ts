@@ -27,6 +27,42 @@ export const HEAD_RS = [0.11, 0.05, 0.028];
 export const ARM_RS = [0.062, 0.057, 0.07];
 
 /**
+ * The stove as drawn (world.ts, the camp stove and the kettle on it), round its middle, as solids stacked from the
+ * ground: [radius, top above the floor, how far out along +x its middle is]. The stove: its legs' feet, the legs and
+ * the burner's bowl. The kettle sat on it: its body in slices up to its lid's top, each as wide as the lathe drawn
+ * is at its widest in it; its spout. (Each holds what is drawn there. Left out: the bail and the lid's knob, the
+ * grips a hand takes the kettle and its lid by.)
+ */
+const STOVE_DRAWN: readonly [r: number, h: number, x: number][] = [
+	[0.215, 0.04, 0],
+	[0.18, 0.33, 0],
+];
+const KETTLE_DRAWN: readonly [r: number, h: number, x: number][] = [
+	[0.17, 0.365, 0],
+	[0.184, 0.44, 0],
+	[0.179, 0.474, 0],
+	[0.174, 0.497, 0],
+	[0.156, 0.519, 0],
+	[0.139, 0.546, 0],
+	[0.113, 0.569, 0],
+	[0.11, 0.576, 0],
+	[0.082, 0.587, 0],
+	[0.047, 0.589, 0],
+	[0.065, 0.61, 0.185],
+];
+
+/**
+ * The solids as they are drawn, for what checks the bodies as drawn (scripts/hero-collide-check.ts): as `bodySolids`,
+ * but the stove as drawn (`STOVE_DRAWN`, where the walkers keep off a ring round it and its kettle: an arm reaching over
+ * the kettle's lid is over it, not 10 cm into that ring), and the kettle on it as drawn while it is there
+ * (`KETTLE_DRAWN`; carried off, behave.ts `Robot.kettle`, it is in the robot's hand, not on the stove).
+ */
+export function drawnSolids(kettleOnStove: boolean, solids: readonly Solid[] = SOLIDS): Solid[] {
+	const stove = kettleOnStove ? [...STOVE_DRAWN, ...KETTLE_DRAWN] : STOVE_DRAWN;
+	return bodySolids(solids).flatMap((s) => (s.name === 'stove' ? stove.map(([r, h, x]): Solid => ({ name: 'stove', x: s.x + x, z: s.z, hx: r, hz: r, yaw: 0, r, h: FLOOR + h })) : [s]));
+}
+
+/**
  * The solids as bodies meet them. The desk's footprint is one box as tall as the terminal; here it is the crate and
  * the terminal standing on it, so hands may lie on the keys and a tail may cross the crate's corner.
  */

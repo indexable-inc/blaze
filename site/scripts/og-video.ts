@@ -48,6 +48,10 @@ import { DESK } from '../client/lib/hero/world';
 import { flameSvg } from '../gen/home';
 import { STILL_Y, cardHtml } from './og-card';
 import { PICTURES, type Video, record, snapshot } from './pictures';
+import { heavyProcess } from './heavy';
+
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+await heavyProcess('og-video');
 
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const root = path.join(import.meta.dirname, '..');

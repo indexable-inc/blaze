@@ -1,0 +1,24 @@
+{
+	"about": "Recordings of red foxes (Vulpes vulpes) calling at night in English towns, from Freesound, each stated CC0 on its page. static/sound/thorn.wav, the fox's yelp and whimper in the thorn scene (client/lib/hero/sound.ts THORN_BANK), is cut from their HQ previews (mp3) by scripts/thorn-bank.ts.",
+	"licence": "CC0 1.0 (http://creativecommons.org/publicdomain/zero/1.0/), each as stated on its Freesound page",
+	"sources": [
+		{
+			"id": "431302",
+			"url": "https://freesound.org/people/Simon%20Spiers/sounds/431302/",
+			"author": "Simon Spiers",
+			"title": "Fox Cry.wav",
+			"preview": "https://cdn.freesound.org/previews/431/431302_213249-hq.mp3",
+			"sha256": "0cdba8f8d414c69450328cc69013941023cd372f46117f89bafff995a4e0e418",
+			"use": "reference"
+		},
+		{
+			"id": "267958",
+			"url": "https://freesound.org/people/zybil/sounds/267958/",
+			"author": "zybil",
+			"title": "Foxes crying at night in Brockley",
+			"preview": "https://cdn.freesound.org/previews/267/267958_694969-hq.mp3",
+			"sha256": "8b152beec6125987bf47fe6e6b96269f8c43f05b5810d2f775c8d57a380b5a1c",
+			"use": "reference"
+		}
+	]
+}

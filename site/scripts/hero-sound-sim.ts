@@ -12,7 +12,9 @@
  *   20..23 the fox hops (paws), 22 the fox is poked;  30..38 the robot walks to the gauges and back (feet);
  *   40 a bird leaves the wire, back at 52;  44..48 the pointer brushes through the grass;
  *   48 the camp stove is lit (the kettle simmers, its lid rattles);  55..62 the fire dies to embers, lamps go off;
- *   58 the fox yawns;  night from about 64 with the post lamp.
+ *   4..11 the thorn scene's beats, close together (the yelp, the licks, the whimper, the thorn out and its tink, the
+ *      bandage wound), its second whimper at 23.4, the licks of the robot's hand at 24.8 and 25.3, the bandage pulled
+ *      off at 54.5;  58 the fox yawns;  night from about 64 with the post lamp.
  * The weather over it (`weatherAt`; the world's own weather replaces it once it publishes one):
  *   clear and breezy to 22;  22..28 the cloud comes over and the wind rises;  28..31 the first
  *   separate drops;  31..44 a shower (lightning at 37 and 41.5, a far rumble after);  44..50 it eases, the drips go on
@@ -25,7 +27,7 @@
 // The engine first, as the page loads it: world.ts and shaders.wgsl.ts import each other through it.
 import { type Frame, cameraAxes } from '../client/lib/hero/engine';
 import { RIG } from '../client/lib/hero/actors';
-import { S, type SimEvent, igniter } from '../client/lib/hero/behave';
+import { type Beat, S, type SimEvent, igniter } from '../client/lib/hero/behave';
 import { type Cue, Listener, type ViewNow, headFor } from '../client/lib/hero/ear';
 import { type M4, type V3, add, chain, clamp, ident, lerp, lerp3, mulS, rng, rotZ, smooth, translate } from '../client/lib/hero/math';
 import { ABONE, RB } from '../client/lib/hero/rig';
@@ -300,8 +302,27 @@ function pose(t: number, input: Input, space: Space | null = null): Frame {
  * The instants as behave.ts tells them. The firebox's burner lit: the gas opening the story's `S.catch - S.touch`
  * before the catch at 15, with its igniter's ticks. The fox's: its paws down as each hop lands (20.5, 21.5, 22.5), the
  * chirp at the press (22), a sniff about the ground at 26, a shake as the rain ends (52), a yawn at 57.6, and asleep in
- * the dark a breath every 3.6 s from 62.
+ * the dark a breath every 3.6 s from 62. The thorn scene's beats (behave.ts `Beat`, with foxacts.ts's lengths), told
+ * closer together than the scene plays them so the minute holds them all: every one, the silent ones too, so the ear
+ * is seen to give voice only to those it should.
  */
+/** The thorn scene's beats in the minute (seconds from its start; `p` where told, the fox's place but for the tink). */
+const THORN_ROWS: [Beat, 'fox' | 'robot', number, number, number?, V3?][] = [
+	['thorn_yelp', 'fox', 4, 0.35],
+	['paw_shake', 'fox', 4.4, 0.6],
+	['paw_lick', 'fox', 5.2, 1.3],
+	['fox_whimper', 'fox', 7, 1.1],
+	['paw_take', 'robot', 8.6, 0],
+	['thorn_pull', 'robot', 9, 0],
+	['thorn_tink', 'robot', 9.4, 0, 1, [FOX[0] - 0.6, FLOOR, FOX[2] - 0.3]],
+	['bandage_wrap', 'robot', 9.8, 1.9],
+	['paw_test', 'fox', 11.9, 0],
+	['fox_whimper', 'fox', 23.4, 1.1, 0.7],
+	['hand_lick', 'fox', 24.8, 0],
+	['hand_lick', 'fox', 25.3, 0, 0.7],
+	['bandage_pull', 'fox', 54.5, 0.5],
+];
+export const THORN_TOLD: { beat: Beat; who: 'fox' | 'robot'; t: number; dur: number; strength: number; p: V3 }[] = THORN_ROWS.map(([beat, who, t, dur, strength, p]) => ({ beat, who, t, dur, strength: strength ?? 1, p: p ?? FOX }));
 /** The burner's lighting in the minute: the second its gas opens, its ticks (seconds from then) and its catch (at 15). */
 export const LIGHTING = { at: 15 - (S.catch - S.touch), ...igniter(rng(1), S.catch - S.touch) };
 const TOLD: SimEvent[] = (() => {
@@ -316,6 +337,7 @@ const TOLD: SimEvent[] = (() => {
 	fox('shake', 52, 1.05);
 	fox('yawn', 57.6, 1.9);
 	for (let t = 62; t < 72; t += 1 / 0.28) fox('breath', t, 1 / 0.28);
+	for (const b of THORN_TOLD) out.push({ kind: 'scene', scene: 'thorn', beat: b.beat, who: b.who, dur: b.dur, x: b.p[0], z: b.p[2], time: at(b.t), strength: b.strength });
 	return out.sort((a, b) => a.time - b.time);
 })();
 
@@ -325,6 +347,8 @@ export type SimOut = { L: string; R: string; cues: Record<string, number> };
  * Renders the minute (or `seconds` of it) into an OfflineAudioContext; returns the channels as base64 float32 and the
  * cues heard. `kinds`: only these cues are played (the loops of `only`'s families still sound). `igniter`: the igniter's
  * bank, static/sound/igniter.wav as base64 (igniter-bank.ts `readBank`); a render that plays the lighting needs it.
+ * `thorn`: the thorn scene's, static/sound/thorn.wav as base64 (thorn-bank.ts `readThornBank`); a render that plays
+ * the fox's yelp or whimper needs it.
  */
 /**
  * `early` (s): a splice fizz cue that fell that long before the first step after zero; `untrimmed`: the sound's planted
@@ -339,6 +363,7 @@ export async function renderHero(a: {
 	kinds?: SoundKind[];
 	plant?: Plant;
 	igniter?: string;
+	thorn?: string;
 	early?: number;
 	untrimmed?: boolean;
 	/** More instants told, on the minute's clock (scripts/fox-voice-check.ts: the fox's growl and bark at a visitor). */
@@ -350,7 +375,8 @@ export async function renderHero(a: {
 	const sr = 48000;
 	const ctx = new OfflineAudioContext(2, Math.round(sr * a.seconds), sr);
 	const igniter = a.igniter === undefined ? undefined : Promise.resolve(Uint8Array.from(atob(a.igniter), (c) => c.charCodeAt(0)).buffer);
-	const sound = createHeroSound({ ctx, only: a.only ?? undefined, seed: a.seed, law: a.plant ? PLANTS[a.plant] : undefined, igniter, untrimmed: a.untrimmed });
+	const thorn = a.thorn === undefined ? undefined : Promise.resolve(Uint8Array.from(atob(a.thorn), (c) => c.charCodeAt(0)).buffer);
+	const sound = createHeroSound({ ctx, only: a.only ?? undefined, seed: a.seed, law: a.plant ? PLANTS[a.plant] : undefined, igniter, thorn, untrimmed: a.untrimmed });
 	await sound.ready;
 	await sound.start();
 	// The keys as the simulation tells them (behave.ts): the posed hands' presses above, each a step ahead.

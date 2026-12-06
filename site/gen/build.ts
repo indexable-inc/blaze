@@ -128,6 +128,19 @@ function searchIndex(pages: Page[], html: Map<string, string>, tree: Map<string,
 
 const xmlEsc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+/**
+ * The file at site path `p` (built into dist/, or in static/) also under a name of its bytes, `/_/<sha-256, 16 hex>.<ext>`
+ * in dist/, which worker/http.ts serves as immutable: a visit after the first asks for it again never, not even to
+ * revalidate. Returns that path. The home page names its opening's files so (gen/home.ts `renderHomeHtml`).
+ */
+function immutable(p: string): string {
+	const built = path.join(dist, p);
+	const bytes = readFileSync(existsSync(built) ? built : path.join(root, 'static', p));
+	const named = `/_/${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}${path.extname(p)}`;
+	write(path.join(dist, named), bytes);
+	return named;
+}
+
 function write(file: string, data: string | Uint8Array) {
 	mkdirSync(path.dirname(file), { recursive: true });
 	writeFileSync(file, data);
@@ -175,7 +188,7 @@ async function build() {
 	for (const p of pages) {
 		const html =
 			p.url === '/'
-				? renderHomeHtml(repoRoot, at.base, at.origin, film)
+				? renderHomeHtml(repoRoot, at.base, at.origin, film, immutable)
 				: p.url === '/charter'
 					? renderCharterHtml(repoRoot, at.base, at.origin)
 					: site.render(p.url);
