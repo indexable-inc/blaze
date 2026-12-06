@@ -156,7 +156,7 @@ pub(crate) fn run(
     // `HOME` as the program's start read it (rule 75): the socket is under blaze's folder in
     // it, as a command's ask reaches it (journal_ask.rs `Me::of`, engine_check.rs).
     let home_text = crate::user_home(env)?;
-    let home = crate::store::Home::of(cx, fs, home_text)?;
+    let home = crate::store::Home::of_env(cx, fs, env)?;
     let me = Me::of(&build, served.root_text(), home_text, frame);
     let socket_text = core::str::from_utf8(&me.socket_path).unwrap_or("");
     if let SocketFits::TooLong { .. } = me.socket {

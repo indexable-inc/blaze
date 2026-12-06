@@ -5223,7 +5223,7 @@ mod reach_shard_tests {
     fn sharded_reach_roots_renew_unchanged_shards_in_o1_and_keep_every_page_reachable() {
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5303,7 +5303,7 @@ mod reach_shard_tests {
     fn multi_page_edit_across_shards_probes_only_changed_pages_and_folds_cleanly() {
         let io = Io::simulated(SimWorld::new(43, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5442,7 +5442,7 @@ mod reach_shard_tests {
         let mut rng = io.need_rng().expect("rng");
         let out = io.need_out().expect("out");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5621,7 +5621,7 @@ mod reach_shard_tests {
         // roots are NOT LRU-evicted while unpinned records are swept), and verify ALL radix shards,
         // directory sub-records, top root, and task pages survive!
         let gc = crate::gc::run_with(
-            &cx, &fs, &host, &clock, &mut rng, Some("/h"),
+            &cx, &fs, &host, &clock, &mut rng, Some(crate::store::HomeRoot::UserHome("/h")),
             crate::gc::GcOpts { max_store_bytes: Some(16 << 20), dry_run: false, all_formats: false, background: false },
             &out, &err, heap,
         ).expect("run gc");
@@ -5665,7 +5665,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_a_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_a").expect("wt_a")).expect("open wt_a");
         let wt_b_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_b").expect("wt_b")).expect("open wt_b");
         let manifest_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
@@ -5802,7 +5802,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -5875,7 +5875,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -6136,7 +6136,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_compact").expect("wt_compact")).expect("wt dir");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
@@ -6327,7 +6327,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_a_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_a").expect("wt_a")).expect("open wt_a");
         let wt_b_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_b").expect("wt_b")).expect("open wt_b");
         let manifest_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
@@ -6499,7 +6499,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_dirty_pages").expect("wt_dirty_pages")).expect("wt dir");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();

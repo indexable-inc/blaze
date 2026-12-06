@@ -39,7 +39,7 @@ pub(super) fn with_store<R>(io: &Io, f: impl for<'m, 'r, 's> FnOnce(&bstd::Cx, &
     let fs = io.need_fs().expect("files");
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
-    let opened = match crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home, opts.place.max_store_bytes, &root, opts.place.checkout, phases.clock(), &err, opts.heap) {
+    let opened = match crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), opts.place.max_store_bytes, &root, opts.place.checkout, phases.clock(), &err, opts.heap) {
         Ok(v) => v,
         Err(e) => panic!("the store opens: {e:?}"),
     };

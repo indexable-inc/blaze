@@ -3381,7 +3381,7 @@ mod shared_command_probes_dst {
         let err = io.need_err().expect("sim err");
         let env = sim_env(&io);
         let shared = env.heap.shared();
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -3740,7 +3740,7 @@ mod shared_command_probes_dst {
         let fs = io.need_fs().expect("sim fs");
         let clock = io.need_clock().expect("sim clock");
         let err = io.need_err().expect("sim err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();

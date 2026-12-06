@@ -12987,7 +12987,7 @@ mod worker_frame_caps_tests {
         let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 73 }, alloc).expect("store");
@@ -13099,7 +13099,7 @@ mod worker_frame_caps_tests {
         let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h-shared-pack")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h-shared-pack"))).expect("test home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let lent = home
@@ -13322,7 +13322,7 @@ mod worker_frame_caps_tests {
             let mut nonce = seed.wrapping_mul(100);
 
             let open_store = |boot_id: u64, n: u64| -> Result<_, Broke> {
-                let home = Home::of(&cx, &io.need_fs().map_err(|_| "fs")?, Some("/h")).map_err(|e| Broke::cli("home", e))?;
+                let home = Home::of(&cx, &io.need_fs().map_err(|_| "fs")?, Some(crate::store::HomeRoot::UserHome("/h"))).map_err(|e| Broke::cli("home", e))?;
                 let lent = home.open_store(&settings, Facts { boot: Some(boot_id), nonce: n }, alloc).map_err(|e| Broke::cli("open_store", e))?;
                 if durable {
                     lent.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
@@ -13650,7 +13650,7 @@ mod worker_frame_caps_tests {
         let io = Io::simulated(SimWorld::new(89, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 89 }, alloc).expect("store");
@@ -14133,7 +14133,7 @@ mod worker_frame_caps_tests {
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let err = io.need_err().expect("stderr");
-        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("test home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 91 }, alloc).expect("store");
