@@ -8,7 +8,10 @@
  *   bun scripts/hero-shot.ts --out f.png --times 0,8,16,24   # f-00.png, f-01.png ...: one frame per second named
  *   bun scripts/hero-shot.ts --out sheet.png --times 0,12,24,36,42:rain,16:clearing,60:fog --sheet 4
  *                            # a second may name its weather; --sheet n also joins the frames, n to a row (magick)
- *   bun scripts/hero-shot.ts --brand            # the two stills the page ships: static/brand/first-fire*.webp
+ *   bun scripts/hero-shot.ts --brand [first-fire,first-fire-night-phone]   # the stills the page ships (all four, or
+ *                            # those named): static/brand/first-fire*.webp, from scripts/pictures.ts's recipes, recorded
+ *                            # in scripts/pictures.json (`bun scripts/pictures.ts` says which are stale)
+ *   bun scripts/hero-shot.ts --plan shots.json  # the stills a JSON list of Shot (below) names, in one browser
  *   bun scripts/hero-shot.ts --bench [--phone] [--size 2880x1800] [--dpr 2] [--frames 120]
  *   bun scripts/hero-shot.ts --burst 20,2,60 --out flips.png [--size 1200x675]   # motion check, see below
  *
@@ -55,6 +58,7 @@ import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { PICTURES, record, snapshot, type Snap, type Still } from './pictures';
 
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const root = path.join(import.meta.dirname, '..');
@@ -91,7 +95,8 @@ if (beside) {
 	process.exit(0);
 }
 
-type Shot = { out: string; phone: boolean; time: number; width: number; height: number; zoom?: [number, number, number]; quality: number; weather?: string };
+/** One still (`--plan` takes a JSON list of these). `fire` and `mirror` default to the flags. */
+export type Shot = { out: string; phone: boolean; time: number; width: number; height: number; zoom?: [number, number, number]; quality: number; weather?: string; fire?: boolean; mirror?: boolean };
 
 const TIME = 37.9;
 const sizeOf = (phone: boolean): [number, number] => {
@@ -114,10 +119,22 @@ const follow = arg('follow') as 'fox' | 'robot' | undefined;
 if (follow && follow !== 'fox' && follow !== 'robot') throw new Error('--follow: fox or robot');
 // --weather rain|storm|clearing|fog|clear: hold that weather (stills, bursts and the bench); fair when left out.
 const weather = arg('weather');
+// --brand: the stills the page ships, as scripts/pictures.ts's recipes say, recorded there with their inputs as they
+// were before the bundle (pictures.ts `record` refuses if they moved meanwhile).
+let brand: Record<string, Snap> | undefined;
 if (has('brand')) {
-	for (const phone of [false, true]) {
-		shots.push({ out: path.join(root, 'static/brand', phone ? 'first-fire-phone.webp' : 'first-fire.webp'), phone, time: Number(arg('time') ?? TIME), width: phone ? 1200 : 2400, height: phone ? 1500 : 1350, quality: Number(arg('quality') ?? 1) });
+	if (arg('rev') || arg('src')) throw new Error('--brand renders the pictures of this tree, from this tree: no --rev or --src');
+	const named = arg('brand');
+	const all = Object.keys(PICTURES).filter((n) => PICTURES[n]!.kind === 'still');
+	const names = named && !named.startsWith('--') ? named.split(',') : all;
+	for (const n of names) if (!all.includes(n)) throw new Error(`--brand: "${n}" is not a still (${all.join(', ')})`);
+	brand = await snapshot(root, names);
+	for (const n of names) {
+		const r = PICTURES[n] as Still;
+		shots.push({ out: path.join(root, r.file), phone: r.phone ?? false, time: r.time, width: r.size[0], height: r.size[1], quality: r.quality, weather: r.weather, fire: r.fire ?? false, mirror: r.mirror ?? false });
 	}
+} else if (arg('plan')) {
+	shots.push(...((await Bun.file(arg('plan')!).json()) as Shot[]));
 } else if (!has('bench') && !has('burst') && !arg('leaf-dump') && !arg('where')) {
 	const out = arg('out');
 	if (!out) throw new Error('give --out <file.png|file.webp>, --brand or --bench');
@@ -316,7 +333,7 @@ try {
 				for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
 				return { b64: btoa(bin), ms: performance.now() - t0, prints };
 			},
-			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: has('fire'), mirror: has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather, ...(arg('seed') ? { seed: Number(arg('seed')) } : {}), calm: has('calm') }, type, s.quality, arg('rehearse') ?? ''] as const,
+			[{ phone: s.phone, time: s.time, width: s.width, height: s.height, zoom: s.zoom ?? (lookAt ? [0, 0, 6] : undefined), follow, at: lookAt, noWalkers: has('no-walkers'), fire: s.fire ?? has('fire'), mirror: s.mirror ?? has('mirror'), ...(arg('hdr') ? { hdr: arg('hdr') } : {}), ...(arg('art') ? { art: Number(arg('art')) } : {}), hover, weather: s.weather ?? weather, ...(arg('seed') ? { seed: Number(arg('seed')) } : {}), calm: has('calm') }, type, s.quality, arg('rehearse') ?? ''] as const,
 		);
 		await ctx.close();
 		if ('err' in data) throw new Error(`${s.out}: ${data.err}; ${errors.join('; ')}`);
@@ -324,6 +341,7 @@ try {
 		await Bun.write(s.out, bytes);
 		console.log(JSON.stringify({ file: s.out, bytes: bytes.length, size: [s.width, s.height], time: s.time, phone: s.phone, ms: Math.round(performance.now() - t0), ...(has('prints') ? { prints: data.prints } : {}), errors: errors.splice(0) }));
 	}
+	if (brand) await record(root, brand);
 	if (has('sheet') && shots.length > 1) {
 		// --sheet n: the frames joined into one picture, n to a row, at half size, to judge a day or a weather at a glance.
 		const sheet = path.resolve(arg('out') as string);
