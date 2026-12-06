@@ -2124,6 +2124,38 @@ fn emit_opt_x64_inner<'a>(
     bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, X64EmitStats), TierError> {
+    if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0 {
+        if view.head.ptr_bits != 64 || view.blocks() == 0 {
+            return Err(TierError::Refused { tier: TIER, inst: None, what: "non-64-bit or empty x86-64 naked func" });
+        }
+        let mut out = Emitted::new_in(alloc);
+        out.is_x86_64 = true;
+        let mut code: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+        let range = view.block(Block(0));
+        for inst in view.params(Block(0)).end..range.end {
+            match view.op(inst) {
+                Op::Asm => asm::emit_naked(&view, names, call_mode, &mut out, &mut code, inst, alloc)?,
+                Op::Unreachable => break,
+                _ => {
+                    return Err(TierError::Refused {
+                        tier: TIER,
+                        inst: Some(u32_of(inst)),
+                        what: "an instruction other than `naked_asm!` in a `#[unsafe(naked)]` x86-64 function",
+                    });
+                }
+            }
+        }
+        out.code = code;
+        return Ok((
+            out,
+            X64EmitStats {
+                fast_layout_hits: 0,
+                exttsp_layout_hits: 0,
+                pattern_fusion_skipped: 0,
+            },
+        ));
+    }
+
     let has_bmi2 = features & blaze_tier::Machine::BMI2 != 0;
     let has_fma = features & blaze_tier::Machine::FMA != 0;
     let has_avx2 = features & blaze_tier::Machine::AVX2 != 0;
@@ -3582,7 +3614,7 @@ fn emit_x64_body<'a>(
                 inst += 1;
                 continue;
             }
-            if asm::emit(&ctx, &mut code, inst)? {
+            if asm::emit(&ctx, &mut out, &mut code, inst)? {
                 inst += 1;
                 continue;
             }
@@ -11489,6 +11521,73 @@ mod tests {
                     .unwrap_or_else(|e| panic!("x86-64 opt emit failed for {fp:?} {i2f:?}/{f2i:?}: {e:?}"));
                 assert!(blaze_tier::record::seal(em).is_ok());
             }
+        }
+    }
+
+    #[test]
+    fn x64_opt_emits_naked_asm_with_sym_and_local_labels() {
+        use blaze_lir::builder::{AsmOperand, AsmPiece, RegKind};
+        use blaze_lir::func::{AsmOperandKind, AsmRec, FnAttrs};
+
+        struct OneSym;
+        impl Names for OneSym {
+            fn name(&self, of: Outside) -> Option<Named<'_>> {
+                match of {
+                    Outside::Func(0) => Some(Named::Symbol(Symbol([0x42; 32]))),
+                    _ => None,
+                }
+            }
+            fn routines(&self) -> blaze_tier::RoutinePlaces {
+                blaze_tier::RoutinePlaces::NONE
+            }
+        }
+
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        b.set_attrs(FnAttrs(FnAttrs::NAKED));
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let callee = b.reference(RefKind::Func, 0);
+        let op = AsmOperand { kind: AsmOperandKind::Sym, reg: "", reg_kind: RegKind::Class, aux: callee.0 };
+        let asm_id = b.asm_block(
+            &[
+                AsmPiece::Text("test rdi, rdi\njz 2f\ncall "),
+                AsmPiece::Operand { index: 0, modifier: None },
+                AsmPiece::Text("\nret\n2:\nxor eax, eax\nret"),
+            ],
+            &[op],
+            AsmRec::NAKED | AsmRec::NORETURN,
+            "",
+        );
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _p0 = b.param(Ty::I64);
+        b.asm(asm_id, Ty::NONE, &[]);
+        b.unreachable();
+        let func = b.finish_verified().expect("naked x64 LIR verifies");
+
+        for (mode, want_kind) in [
+            (CallMode::DirectBl, blaze_tier::RelocKind::Pc32),
+            (CallMode::GotSlot, blaze_tier::RelocKind::GotPc32),
+        ] {
+            let em = emit_opt_x64(func.view(), &OneSym, mode, Machine::X64_LEVEL, alloc)
+                .expect("naked x86-64 fn must emit bare instructions without prologue");
+            assert!(em.is_x86_64);
+            assert!(em.unwind.is_empty(), "naked fn emits no unwind rows");
+            // First instruction must be `test rdi, rdi` (`48 85 ff`), never `push rbp` (`55`).
+            assert_eq!(&em.code[..3], &[0x48, 0x85, 0xff]);
+            assert_eq!(em.relocs.len(), 1);
+            assert_eq!(em.relocs[0].kind, want_kind);
+            assert_eq!(em.relocs[0].addend, -4);
+            assert_eq!(em.targets.len(), 1);
+            assert_eq!(
+                em.targets[0],
+                blaze_code::record::Target { space: blaze_code::record::Space::Func, symbol: Symbol([0x42; 32]) }
+            );
+
+            let em_c = emit_opt_x64(func.view(), &OneCName("blaze_naked_callee"), mode, Machine::X64_LEVEL, alloc)
+                .expect("naked x86-64 fn with C sym emits");
+            blaze_tier::record::seal(em_c).unwrap_or_else(|e| panic!("seal failed for {mode:?}: {e:?}"));
         }
     }
 }

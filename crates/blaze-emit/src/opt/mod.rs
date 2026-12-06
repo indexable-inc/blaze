@@ -1980,7 +1980,8 @@ impl Tier for Optimizer {
             None
         };
         let input = x64_legal.as_ref().map_or(func, VerifiedFunc::verified);
-        let effective_profile = if is_mega_fn(input.view()) { EmitProfile::Fast } else { self.profile };
+        let is_naked = (input.view().head.attrs & FnAttrs::NAKED) != 0;
+        let effective_profile = if is_naked || is_mega_fn(input.view()) { EmitProfile::Fast } else { self.profile };
         let fast_mode = effective_profile == EmitProfile::Fast;
         let staged = match effective_profile {
             EmitProfile::Fast => Staged::new(input, Plant::None),
@@ -2743,9 +2744,10 @@ fn emit_opt_record_planted_with_bpg2<'a>(
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
     if machine.arch == Arch::X86_64 {
-        let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
+        let is_naked = (func.view().head.attrs & FnAttrs::NAKED) != 0;
+        let effective_profile = if is_naked || is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
         let fast_mode = effective_profile == EmitProfile::Fast;
-        let (legal_owned, called) = if x64_lanes_needed(&func.view(), machine) || has_f16_or_f128(&func.view()) {
+        let (legal_owned, called) = if !is_naked && (x64_lanes_needed(&func.view(), machine) || has_f16_or_f128(&func.view())) {
             crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
         } else {
             (None, Called::NONE)
