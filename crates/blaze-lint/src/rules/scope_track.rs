@@ -355,7 +355,7 @@ fn attr_allows_lint(view: &View<'_>, open_bracket: usize, close_bracket: usize, 
 }
 
 /// Inclusive last token index covered by an outer attribute whose `]` is at `at - 1`.
-fn annotated_end(view: &View<'_>, mut at: usize) -> usize {
+pub(crate) fn annotated_end(view: &View<'_>, mut at: usize) -> usize {
     let len = view.len();
     // 1. Skip chained outer attributes `#[...]`.
     // Bounded: advances `at` strictly past each attribute.

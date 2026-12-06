@@ -8,7 +8,6 @@
 //! |---|---|
 //! | [`key`] | names, sources, keys |
 //! | [`record`] | the drive's record envelope: whole, shape, findings, parts |
-//! | [`answers`] | the answer table's rows, pages and root: the forward index and the reverse one |
 //! | [`task`] | a task, its inputs, its wants, its failure and its printed finding |
 //! | [`cells`] | part reads: one cell of a record, and its digest |
 //! | [`condition`] | cfg conditions and the space a check covers |
@@ -16,7 +15,6 @@
 //! | [`not_run`] | what did not run, grouped by the failure that stopped it |
 //! | [`verified`] | bytes read by path, proven to be the swept ones |
 //! | [`view`] | a unit's view of a body it shares: the name at a view and the plan (D191) |
-//! | [`pointers`] | the checkout's last-answer pointers |
 //! | [`table`] | the open-addressing map keyed by content ids |
 //! | [`fetch_task`] | the `Fetch` task: one lock entry's sources, its name, record and finding |
 //! | [`unit_graph_task`] | the `UnitGraph` task |
@@ -41,13 +39,11 @@
 #[cfg(test)]
 extern crate std;
 
-pub mod answers;
 pub mod cells;
 pub mod condition;
 pub mod fetch_task;
 pub mod key;
 pub mod not_run;
-pub mod pointers;
 pub mod profile;
 pub mod record;
 pub mod table;
@@ -66,10 +62,18 @@ pub use crate::wire::{WireError, WireWhy};
 
 /// Every byte form the drive writes, by name: what a tool's key holds (a bump changes every key,
 /// so a record of another form is never fetched, only made again) and what drive.md's formats
-/// table lists. A file at a fixed path (`last`) is checked by its magic instead.
-pub const FORMATS: [(&str, &[u8; 4]); 4] = [
-    ("record", record::MAGIC),
-    ("answer page", answers::PAGE_MAGIC),
-    ("answer root", answers::ROOT_MAGIC),
-    ("last answer", answers::LAST_MAGIC),
-];
+/// table lists.
+pub const FORMATS: [(&str, &[u8; 4]); 1] = [("record", record::MAGIC)];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_answer_formats_are_rejected() {
+        assert_eq!(FORMATS, [("record", record::MAGIC)]);
+        for earlier in [b"BDP4", b"BDA2", b"BDL1"] {
+            assert!(matches!(record::open(earlier), Err(err) if err.why == WireWhy::Magic));
+        }
+    }
+}

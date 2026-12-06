@@ -227,7 +227,7 @@ buys a free restart, no memory between edits, and no invalidation bug living in 
 
 ### Pieces
 
-Built: the pointer per (tool, request shape) (`crates/blaze-drive/src/pointers.rs`), the per-item
+Built: the per-item
 names digest (`crates/blaze-file-items/src/names_digest.rs`), the journal sweep on macOS
 (`crates/blaze-cli/src/journal_sweep.rs`), and body replay (`crates/blaze-typeck/src/replay.rs`:
 a kept `ReadList` asked again of today's world, `Holds` or the first question that moved), which

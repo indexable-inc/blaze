@@ -22,7 +22,7 @@ use crate::input::{
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
-    SlotExportContext, SlotTable, TlsPlan, hash_raw_record, hash_record_unwind, lay_out_with_tls_par,
+    SlotExportContext, SlotTable, TlsPlan, hash_raw_record, hash_record_unwind, lay_out_plan_par,
     parse_link_section, record_has_lsda, relocate_delta_slot_bytes,
 };
 use crate::native_merge::{self, MergeError};
@@ -458,7 +458,7 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
-    let laid = lay_out_with_tls_par(
+    let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
         start.entry,
@@ -486,8 +486,10 @@ fn export_records_par_inner<'a, R: ExportRunner>(
             let t_eh = runner.now_ns();
             let eh = eh_sections_with_par(&laid, &members, program.personality, platform, outside.as_ref(), alloc, runner)?;
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
-            let identity = macho::write_native_with_producer_par(
+            let identity = macho::write_native_with_producer_direct_par(
                 &laid,
+                &members,
+                &text_plan,
                 &eh,
                 merged.as_ref(),
                 program.symbol_names,
@@ -540,7 +542,11 @@ fn export_records_par_inner<'a, R: ExportRunner>(
                     tls_symbols: tls_symbols.as_slice(),
                     raw_record_digests,
                 };
-                Some(SlotTable::from_laid_with_context(&laid, &members, &ctx, alloc)?)
+                let text_lo = usize::try_from(laid.text_at)
+                    .map_err(|_| ExportError::TooLarge { what: "SlotTable __text offset", len: laid.text_at })?;
+                let text_hi = text_lo.saturating_add(text_plan.total_text_len());
+                let text_slice = out.get(text_lo..text_hi).unwrap_or(&[]);
+                Some(SlotTable::from_laid_with_context_and_text(&laid, text_slice, &members, &ctx, alloc)?)
             } else {
                 None
             };
@@ -559,7 +565,20 @@ fn export_records_par_inner<'a, R: ExportRunner>(
             let t_eh = runner.now_ns();
             let eh = eh_sections_with_par(&laid, &members, program.personality, platform, outside.as_ref(), alloc, runner)?;
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
-            let identity = elf::write_native_with_producer_for_par(arch, &laid, &eh, merged.as_ref(), producer, &seed, out, alloc, runner, &mut times)?;
+            let identity = elf::write_native_with_producer_for_direct_par(
+                arch,
+                &laid,
+                &members,
+                &text_plan,
+                &eh,
+                merged.as_ref(),
+                producer,
+                &seed,
+                out,
+                alloc,
+                runner,
+                &mut times,
+            )?;
             let bound = count_bound_imports(
                 &laid,
                 platform,
@@ -700,7 +719,7 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
-    let laid = lay_out_with_tls_par(
+    let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
         layout_entry,
@@ -778,8 +797,10 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
             for (name, &(_, at, _)) in prefixed_names.iter().zip(resolved.iter()) {
                 macho_exports.push(macho::DylibExport { name: name.as_bytes(), at });
             }
-            let identity = macho::write_dylib_par(
+            let identity = macho::write_dylib_direct_par(
                 &laid,
+                &members,
+                &text_plan,
                 &eh,
                 merged.as_ref(),
                 program.symbol_names,
@@ -819,9 +840,11 @@ pub fn export_records_dylib_par_with_sections<'a, R: ExportRunner>(
             for &(name, at, is_func) in resolved.iter() {
                 elf_exports.push(elf::ElfExport { name, at, is_func });
             }
-            let identity = elf::write_dylib_for_par(
+            let identity = elf::write_dylib_for_direct_par(
                 arch,
                 &laid,
+                &members,
+                &text_plan,
                 &eh,
                 merged.as_ref(),
                 install_name,

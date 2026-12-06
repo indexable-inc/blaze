@@ -1206,6 +1206,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             let argc = to_idx(at_u32(view.extra, at + 1));
             let tok = if name == b"llvm.x86.sse2.pause" {
                 argc == 0 && ty == Ty::NONE
+            } else if name == b"llvm.x86.xgetbv" && argc == 1 && ty == Ty::I64 {
+                ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::I32
             } else if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
@@ -2095,17 +2097,39 @@ fn emit_opt_x64_inner<'a>(
     let slot_base = (win64_byval_base_u64 + max_win64_byval_bytes).next_multiple_of(16);
 
     // 0. Layout local stack slots at `[rsp + slot_base..spill_base]`.
-    let mut slot_cursor = slot_base;
-    let mut slot_at: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
-    for slot in view.slots {
-        let align = 1u64 << slot.align.min(12);
-        slot_cursor = slot_cursor.next_multiple_of(align);
-        let Ok(off) = i32::try_from(slot_cursor) else {
+    //    Pack disjoint slot lifetimes when raw slots exceed 1 KiB so `EmitProfile::Fast`
+    //    (which skips mid-end SROA) stays compact on large dispatchers.
+    let raw_slot_bytes: u64 = view.slots.iter().map(|s| u64::from(s.size)).sum();
+    let (slot_at, slot_cursor) = if view.slots.len() > 1
+        && raw_slot_bytes > 1024
+        && view.slots.iter().all(|s| s.align <= 12)
+    {
+        const X64_FRAME_LIMIT: u64 = 0x7fff_ffff;
+        let Ok(packed) = crate::pass::frame::pack_slots(view, slot_base, X64_FRAME_LIMIT, alloc) else {
             return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
         };
-        slot_at.push(off);
-        slot_cursor += u64::from(slot.size);
-    }
+        let mut packed_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(packed.slot_at.len(), alloc);
+        for &off in packed.slot_at.iter() {
+            let Ok(off_i32) = i32::try_from(off) else {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            };
+            packed_slots.push(off_i32);
+        }
+        (packed_slots, packed.end)
+    } else {
+        let mut linear_cursor = slot_base;
+        let mut linear_slots: Vec<i32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
+        for slot in view.slots {
+            let align = 1u64 << slot.align.min(12);
+            linear_cursor = linear_cursor.next_multiple_of(align);
+            let Ok(off) = i32::try_from(linear_cursor) else {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            };
+            linear_slots.push(off);
+            linear_cursor += u64::from(slot.size);
+        }
+        (linear_slots, linear_cursor)
+    };
     let Ok(spill_base) = i32::try_from(slot_cursor.next_multiple_of(8)) else {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
     };
@@ -8161,6 +8185,31 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         x64::prefetcht0(&mut code, rptr, 0);
                     } else if name == b"llvm.x86.sse2.pause" {
                         code.extend_from_slice(&[0xF3, 0x90]);
+                    } else if name == b"llvm.x86.xgetbv" {
+                        let (rd, sp) = dst_gpr(inst)?;
+                        let xcr_v = at_u32(view.extra, at + 2);
+                        let rxcr = load_gpr(&mut code, xcr_v, R10)?;
+                        if rxcr != R10 {
+                            x64::mov_rr(&mut code, false, R10, rxcr);
+                        }
+                        x64::push_r64(&mut code, RAX);
+                        x64::push_r64(&mut code, RCX);
+                        x64::push_r64(&mut code, RDX);
+                        x64::mov_rr(&mut code, false, RCX, R10);
+                        // `xgetbv`: reads XCR[ECX] into EDX:EAX.
+                        code.extend_from_slice(&[0x0F, 0x01, 0xD0]);
+                        x64::shift_ri(&mut code, true, 4, RDX, 32);
+                        x64::mov_rr(&mut code, false, R10, RAX);
+                        x64::alu_rr(&mut code, true, 0x09, R10, RDX);
+                        x64::pop_r64(&mut code, RDX);
+                        x64::pop_r64(&mut code, RCX);
+                        x64::pop_r64(&mut code, RAX);
+                        if rd != R10 {
+                            x64::mov_rr(&mut code, true, rd, R10);
+                        }
+                        if let Some(s) = sp {
+                            x64::store_disp(&mut code, 8, rd, RSP, spill_off(spill_base, s));
+                        }
                     } else {
                         return Err(TierError::Refused {
                             tier: TIER,
@@ -8310,6 +8359,30 @@ mod tests {
         assert!(has_vex3(&emitted.code, 1, false, false, 0x59), "expected vmulps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x58), "expected vaddps");
         assert!(!has_vex3(&emitted.code, 2, false, false, 0xb8), "must not emit FMA3 without Machine::FMA");
+    }
+
+    #[test]
+    fn emits_x86_xgetbv_target_intrinsic() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let xcr = b.param(Ty::I32);
+        let intr_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+        let intr_id = b.intrinsic("llvm.x86.xgetbv", intr_sig);
+        let val = b.target_intrinsic(intr_id, &[xcr]);
+        b.ret(&[val]);
+        let func = b.finish_checked().expect("xgetbv LIR builds");
+
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+            .expect("llvm.x86.xgetbv emits on x86-64");
+        assert!(
+            emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]),
+            "expected xgetbv opcode 0F 01 D0 in {:02x?}",
+            emitted.code.as_slice()
+        );
     }
 
     #[test]

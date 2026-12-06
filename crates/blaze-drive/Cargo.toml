@@ -1,6 +1,6 @@
 [package]
 name = "blaze-drive"
-description = "The drive's names, keys, records, answer pages and task types on the new item layer (docs/plan/design/drive.md), sans-IO, which the engine builds on: tasks keyed from text, read lists of whole and cell reads, the answer pages' forward and reverse index, verified reads by path, and the Fetch and UnitGraph tasks"
+description = "The drive's names, keys, records and task types on the new item layer (docs/plan/design/drive.md), sans-IO, which the engine builds on: tasks keyed from text, read lists of whole and cell reads, verified reads by path, and the Fetch and UnitGraph tasks"
 publish = false
 
 version.workspace = true
@@ -36,15 +36,13 @@ blaze-text.workspace = true
 # `DigestKey` for `Key`: a store key's table hash is its digest's first word (key.rs). No cycle:
 # blaze-hash depends on blaze-own and blaze-swiss only.
 blaze-hash.workspace = true
-# A pointer's 16-digit name, a key and a name through `{}`. On blaze-own alone.
+# A key and a name through `{}`. On blaze-own alone.
 blaze-hex.workspace = true
-# Checkout-relative pointer folder (`blaze_paths::checkout::AT`).
-blaze-paths.workspace = true
 
 [dev-dependencies]
 # `Oid`: a git unit in the Fetch task's test.
 blaze-git-fetch.workspace = true
-# `check` and `control`: the property tests (condition.rs, verified.rs, pointers.rs, table.rs)
+# `check` and `control`: the property tests (condition.rs, verified.rs, table.rs, view_tests.rs)
 # and their planted-bug controls.
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: the tests' root allocator capability (D102).

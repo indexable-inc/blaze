@@ -1741,17 +1741,22 @@ impl BatchOrigin {
     }
 }
 
+/// Minimum raw stack-slot byte total for which a loop-free body is promoted to `EmitProfile::Opt`
+/// under `StaticLoopsOnly` / unprofiled PGO so mid-end SROA eliminates large temporary frames.
+const LARGE_STACK_PROMOTE_BYTES: u64 = 16_384;
+
 /// Classifies whether a single function body qualifies for full ThinLTO + Zero-ABI +
 /// `EmitProfile::Opt` (`true`) or takes the fast cold-tier path (`EmitProfile::Fast`, `false`).
 ///
 /// Pure and deterministic (Rule 21, Rule 25): depends only on `view`'s attributes/loops,
 /// `policy`, and the body's own persisted PGO weight (`persisted_pgo_weight`).
 /// - Under `AotTierPolicy::pgo_gated_default()` with NO PGO profile (`persisted_pgo_weight.is_none()`),
-///   `without_pgo == NoPgoBehavior::StaticLoopsOnly` promotes loop-bearing and `#[inline(always)]`
-///   bodies to full ThinLTO + `EmitProfile::Opt` while loop-free cold bodies take `EmitProfile::Fast`
-///   (pass `--opt-all` for explicit `AotTierPolicy::OptAll`).
+///   `without_pgo == NoPgoBehavior::StaticLoopsOnly` promotes loop-bearing, `#[inline(always)]`,
+///   and large-frame (`>= 16 KiB` raw slots) bodies to full ThinLTO + `EmitProfile::Opt` while
+///   small loop-free cold bodies take `EmitProfile::Fast` (pass `--opt-all` for explicit
+///   `AotTierPolicy::OptAll`).
 /// - Under partial PGO (`persisted_pgo_weight.is_some()`), missing/zero PGO (`Some(0)`) promotes
-///   static loops and `#[inline(always)]` bodies when `promote_unprofiled_loops` is set.
+///   static loops, `#[inline(always)]`, and large-frame bodies when `promote_unprofiled_loops` is set.
 fn classify_body_hot_opt(
     view: blaze_lir::View<'_>,
     policy: AotTierPolicy,
@@ -1763,6 +1768,16 @@ fn classify_body_hot_opt(
     if is_cold || is_noreturn {
         return false;
     }
+    let large_stack = || -> bool {
+        let mut total = 0u64;
+        for s in view.slots {
+            total = total.saturating_add(u64::from(s.size));
+            if total >= LARGE_STACK_PROMOTE_BYTES {
+                return true;
+            }
+        }
+        false
+    };
     match policy.resolve(persisted_pgo_weight.is_some()) {
         AotTierPolicy::OptAll => true,
         AotTierPolicy::PgoGated {
@@ -1772,13 +1787,17 @@ fn classify_body_hot_opt(
         } => match persisted_pgo_weight {
             Some(w) if w >= min_pgo_weight => true,
             Some(0) if promote_unprofiled_loops => {
-                loop_heat.max_depth > 0 || FnAttrs(view.head.attrs).inline() == Inline::Always
+                loop_heat.max_depth > 0
+                    || FnAttrs(view.head.attrs).inline() == Inline::Always
+                    || large_stack()
             }
             Some(_) => false,
             None => match without_pgo {
                 NoPgoBehavior::OptAll => true,
                 NoPgoBehavior::StaticLoopsOnly => {
-                    loop_heat.max_depth > 0 || FnAttrs(view.head.attrs).inline() == Inline::Always
+                    loop_heat.max_depth > 0
+                        || FnAttrs(view.head.attrs).inline() == Inline::Always
+                        || large_stack()
                 }
                 NoPgoBehavior::FastOnly => false,
             },

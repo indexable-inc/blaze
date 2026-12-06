@@ -1,7 +1,6 @@
 //! The stored answer (end-state.md D157, the incremental half): the engine's [`Answer`] and why each
-//! of its rows was last entered ([`Kept`]), as content-keyed pages under a root, in the form of
-//! blaze-drive's answer table (answers.rs: pages sized by bytes, [`PAGE_BYTES`] on average, a
-//! name's page its subject's leading bits, [`page_of`]).
+//! of its rows was last entered ([`Kept`]), as content-keyed pages under a root. Pages target
+//! [`PAGE_BYTES`] on average and use the subject's leading bits to place a name ([`page_of`]).
 //!
 //! # The form
 //!
@@ -87,36 +86,76 @@
 
 use core::fmt;
 
-use blaze_drive::answers::{bits_kept, page_of};
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name, content_key};
 use blaze_id::ContentId;
-use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{Answer, Cause, CellId, Entered, Gen, Phase, Planned, Readers, Row, SMap, SVec, Stage};
 use crate::overlay::ModBloom;
 use crate::task_table::TaskTable;
 
-mod bep7;
+pub(crate) mod bep7;
 mod view;
 mod changes;
 mod headers;
-pub use bep7::{PAGE_FLAG_CELL_PREFIX16, PAGE_FLAG_COMPACT, PAGE_FLAG_GEN_READS, PAGE_FLAG_TASK_TABLE, digest_prefix16};
+pub use bep7::{
+    PAGE_FLAG_CELL_PREFIX16, PAGE_FLAG_COMPACT, PAGE_FLAG_GEN_READS, PAGE_FLAG_GLOBAL_CELLS_DELTA,
+    PAGE_FLAG_TASK_TABLE, digest_prefix16,
+};
 pub use headers::{Header, HeaderPages, HeaderShardBuilt, HeaderShardJob, Headers, HeadersPlant, IndexedHeaders, Writer};
 pub use changes::{PageBuilt, PageJob, encode_changes, encode_changes_compact, encode_changes_radix, plan_digest};
 pub use view::{
     StoredBloomRuns, StoredBlooms, StoredDefines, StoredGenReads, StoredNames, StoredReads, StoredRow, StoredTaskIds, VerifiedPage,
 };
 
-/// A page's form. A page of another form is never read: it is a [`PagesError::Magic`]. `BEP3`
-/// had no start table; `BEP4` kept a cell's readers on its task's page; `BEP5` placed readers by
-/// [`readers_slot`] with uncompressed 33-byte names; `BEP6` added per-page dictionaries and sparse
-/// `CAUSES`. `BEP7` adds compact global [`TaskTable`] `TaskId(u32)` encoding (eliminating 100% of
-/// per-page `names_dict` duplication), generation-checked canonically sorted `ROWS.reads` (4 B/read)
-/// with optional sparse `bloom_runs`, 16-byte BLAKE3 `CELLS` prefixes, and contiguous SoA `READERS`
-/// (`&[TaskId]` + optional parallel `&[ModBloom]`). `BEP6` and older are refused cleanly by magic
-/// (Rule 3, Rule 24, Rule 26).
-pub const PAGE_MAGIC: &[u8; 4] = b"BEP7";
+/// The bytes a page aims to hold; the root's bit count is the fewest that keep every page at or
+/// under it on average. Sized by bytes, not rows: a command reads whole pages to reach the few
+/// rows it needs, and a row's lists (its reads and the reverse index) vary from none to
+/// thousands. At 512 rows a page, tempo's table was 128 pages of about 20 MB each (2.6 GB in
+/// all), and a one-statement edit read all 128: 2.7 GB of footprint and about 3.7 ms of step a
+/// page (check-g044908-body, 2026-11-17). At 16 KiB a page, incremental edits rewrite only
+/// ~20–40 KiB per touched page instead of hundreds of KiB while preserving >=3x BEP6 dictionary sharing.
+pub const PAGE_BYTES: u64 = 32 << 10;
+/// The most bits a root pages by: 65,536 pages (a 2 MiB flat root), 1 GiB at [`PAGE_BYTES`].
+pub const MOST_BITS: u8 = 16;
+
+/// Which page of a root of `bits` holds `name`: its subject's leading bits.
+pub fn page_of(name: Name, bits: u8) -> u32 {
+    let lead = u32::from(name.subject.0[0]) << 8 | u32::from(name.subject.0[1]);
+    match bits {
+        0 => 0,
+        bits => lead >> (16 - u32::from(bits.min(MOST_BITS))),
+    }
+}
+
+/// The bit count for a table of `bytes` of pages.
+pub fn bits_for(bytes: u64) -> u8 {
+    let mut bits = 0;
+    while bits < MOST_BITS && bytes > PAGE_BYTES << bits {
+        bits += 1;
+    }
+    bits
+}
+
+/// The bits a table of about `bytes` is paged by, given the bits it was paged by: kept while
+/// they are within two of what its size asks (each page between a quarter of and
+/// [`PAGE_BYTES`] on average), so a table near a boundary is not paged again whole each command.
+pub fn bits_kept(bytes: u64, old: Option<u8>) -> u8 {
+    let need = bits_for(bytes);
+    match old {
+        Some(old) if old >= need && old <= need.saturating_add(2) => old,
+        _ => need,
+    }
+}
+
+/// A page's form. A page of another form is never read: it is a [`PagesError::Magic`]. `BEP8`
+/// adds global chunked [`TaskTable`] `TaskId(u32)` + `CellNo(u32)` (`BEX2`, eliminating 100% of
+/// per-page `names_dict` AND `cells_dict` duplication), inline 20-byte `ROWS.defines`, LEB128
+/// delta-varint `ROWS.reads` (`~1.2 B/read`), 16-byte `CELLS` prefixes, and LEB128 delta-varint
+/// SoA `READERS` (`~1.1 B/edge`) with automatic sparse/dense `ModBloom` columns. `BEP7` and older
+/// are refused cleanly by magic (Rule 3, Rule 24, Rule 26).
+pub const PAGE_MAGIC: &[u8; 4] = b"BEP8";
 
 /// The name whose page holds `id`'s readers entry: a placement key, never a task's name. Its
 /// subject is the task's with its first eight bytes replaced by a mix of the task's first word,
@@ -162,7 +201,7 @@ pub fn content_page_of(name: Name, bits: u8) -> u32 {
 /// via [`readers_slot`]): always in the upper half `(1 << (bits - 1)) .. (1 << bits)`.
 #[inline]
 pub fn readers_slot_page_of(slot: Name, bits: u8) -> u32 {
-    let half_bits = bits.saturating_sub(1).min(blaze_drive::answers::MOST_BITS - 1);
+    let half_bits = bits.saturating_sub(1).min(MOST_BITS - 1);
     (1u32 << half_bits) + page_of(slot, half_bits)
 }
 
@@ -194,16 +233,35 @@ pub fn page_for_ask(name: Name, ask: crate::Ask, bits: u8) -> u32 {
 #[inline]
 pub fn bits_kept_partitioned(total: u64, old: Option<u8>) -> u8 {
     let old_half = old.map(|b| b.saturating_sub(1));
-    let half = bits_kept(total, old_half).min(blaze_drive::answers::MOST_BITS - 1);
+    let half = bits_kept(total, old_half).min(MOST_BITS - 1);
     half + 1
 }
 
-/// The root's form. `BER6` partitioned `BEP6` pages into lower-half content and upper-half
-/// `READERS`; `BER7` adds global chunked [`TaskTable`] (`BEXT`) chunk keys and the compact SoA
-/// `BEP7` page format (with `ROOT_FLAG_COMPACT`) alongside lazy radix directory overlays. A `BER6`
-/// (or older) root is a [`PagesError::Magic`], reported at `open_root` and rebuilt cleanly
-/// (Rule 3, Rule 24, Rule 26).
-pub const ROOT_MAGIC: &[u8; 4] = b"BER7";
+/// Target page size for compact `BEP8` roots (128 KiB per half: Rule 60 Goldilocks 64–128 KiB
+/// pages give 8x–16x fewer CAS puts on cold builds while keeping 1-file incremental edits ~150–300 KiB).
+pub const COMPACT_PAGE_BYTES: u64 = 128 << 10;
+
+/// Partitioned `BER8` bit count for compact `BEP8` roots sized by the larger of the two halves
+/// (`content_bytes.max(readers_bytes)`) against [`COMPACT_PAGE_BYTES`].
+#[inline]
+pub fn bits_kept_compact(content_bytes: u64, readers_bytes: u64, old: Option<u8>) -> u8 {
+    let half_bytes = content_bytes.max(readers_bytes);
+    let max_half = MOST_BITS - 1;
+    let mut need = 0u8;
+    while need < max_half && half_bytes > COMPACT_PAGE_BYTES << need {
+        need += 1;
+    }
+    let half = match old.map(|b| b.saturating_sub(1)) {
+        Some(prev) if prev >= need && prev <= need.saturating_add(2) => prev.min(max_half),
+        _ => need,
+    };
+    half + 1
+}
+
+/// The root's form. `BER8` pairs global chunked `BEX2` `TaskTable` + `CellTable` chunks with
+/// compact delta-varint `BEP8` pages (`PAGE_FLAG_COMPACT`) and lazy radix directory overlays.
+/// `BER7` and older roots are refused cleanly by magic (Rule 3, Rule 24, Rule 26).
+pub const ROOT_MAGIC: &[u8; 4] = b"BER8";
 /// Leaf-shard form of a 2-level radix answer root: 256 page keys (8,192 bytes + 9-byte header).
 pub const RADIX_SHARD_MAGIC: &[u8; 4] = b"BEX1";
 /// File-directory shard form of a radix answer root (16 shards by subject's leading nibble).
@@ -808,6 +866,7 @@ pub struct WholePageJob<'k, 'm, 't> {
     all_rows: &'k SMap<'m, Name, Row<'m>>,
     all_owed_tasks: &'k SMap<'m, Name, Planned>,
     reader_blooms: &'k SMap<'m, (CellId, Name), ModBloom>,
+    row_blooms_by_reader: &'k [(Name, CellId, ModBloom)],
     rows: &'k [(&'k Name, &'k Row<'m>)],
     cells: &'k [(&'k CellId, &'k (ContentId, Gen))],
     owed_cells: &'k [(&'k CellId, &'k Gen)],
@@ -855,10 +914,10 @@ impl WholePageJob<'_, '_, '_> {
         crc_fn: Option<C>,
     ) -> WholePageBuilt<'a> {
         let is_compact = (self.page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
-        let row_blooms = if self.reader_blooms.is_empty() {
+        let row_blooms = if self.row_blooms_by_reader.is_empty() {
             bep7::RowBlooms::None
         } else {
-            bep7::RowBlooms::Full(self.reader_blooms)
+            bep7::RowBlooms::ByReader(self.row_blooms_by_reader)
         };
 
         // 1. Stage `FILES` flat slices into one contiguous scratch arena and compute per-file plan digests.
@@ -902,6 +961,7 @@ impl WholePageJob<'_, '_, '_> {
 
         // 2. Stage optional per-cell `ModBloom` columns into one contiguous scratch arena ONLY for
         // cells that actually have Bloom readers (zero bytes allocated/written otherwise).
+        // Uses ONE `BTreeMap::range` probe per cell instead of `O(|edges| log |blooms|)` point probes!
         let mut blooms_arena: Vec<ModBloom, A> = Vec::new_in(scratch);
         let mut reader_bloom_ranges: Vec<Option<(usize, usize)>, A> = Vec::with_capacity_in(self.readers.len(), scratch);
         if self.reader_blooms.is_empty() {
@@ -909,12 +969,25 @@ impl WholePageJob<'_, '_, '_> {
                 reader_bloom_ranges.push(None);
             }
         } else {
+            let min_name = Name::new(Kind::Units, ContentId([0u8; 32]));
             for &(id, names) in self.readers {
-                let any = names.iter().any(|&r| self.reader_blooms.contains_key(&(*id, r)));
-                if any {
+                let mut cell_blooms = self
+                    .reader_blooms
+                    .range((*id, min_name)..)
+                    .take_while(|&(&(cid, _), _)| cid == *id)
+                    .peekable();
+                if cell_blooms.peek().is_some() {
                     let start = blooms_arena.len();
                     for &r in names.iter() {
-                        blooms_arena.push(self.reader_blooms.get(&(*id, r)).copied().unwrap_or(ModBloom::ALL));
+                        while cell_blooms.peek().is_some_and(|&(&(_, bn), _)| bn < r) {
+                            cell_blooms.next();
+                        }
+                        let bloom = if cell_blooms.peek().is_some_and(|&(&(_, bn), _)| bn == r) {
+                            cell_blooms.next().map_or(ModBloom::ALL, |(_, &b)| b)
+                        } else {
+                            ModBloom::ALL
+                        };
+                        blooms_arena.push(bloom);
                     }
                     reader_bloom_ranges.push(Some((start, blooms_arena.len())));
                 } else {
@@ -981,68 +1054,68 @@ impl WholePageJob<'_, '_, '_> {
             }
         } else if let Some(t) = self.tasks {
             let tid = |n: Name| -> u32 { t.id_of(n).map_or(u32::MAX, |id| id.0) };
-            let mut order_name: Vec<(u32, usize), A> = Vec::new_in(scratch);
-            let mut order_cell: Vec<((u32, Cell), usize), A> = Vec::new_in(scratch);
+            let cno = |c: &CellId| -> u32 { t.cell_no_of(c).map_or(u32::MAX, |id| id.0) };
+            let mut order_id: Vec<(u32, usize), A> = Vec::new_in(scratch);
 
-            order_name.clear();
+            order_id.clear();
             for (i, &(&name, _)) in self.rows.iter().enumerate() {
-                order_name.push((tid(name), i));
+                order_id.push((tid(name), i));
             }
-            order_name.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(ROWS) {
-                for &(_, i) in order_name.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(&name, row)) = self.rows.get(i) {
                         sec.push(bep7::EntrySource::RowRef { name, row, blooms: row_blooms });
                     }
                 }
             }
 
-            order_cell.clear();
+            order_id.clear();
             for (i, &(id, _)) in self.cells.iter().enumerate() {
-                order_cell.push(((tid(id.of), id.cell), i));
+                order_id.push((cno(id), i));
             }
-            order_cell.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(CELLS) {
-                for &(_, i) in order_cell.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(id, &(digest, moved))) = self.cells.get(i) {
                         sec.push(bep7::EntrySource::CellVal { id: *id, digest, moved });
                     }
                 }
             }
 
-            order_cell.clear();
+            order_id.clear();
             for (i, &(id, _)) in self.owed_cells.iter().enumerate() {
-                order_cell.push(((tid(id.of), id.cell), i));
+                order_id.push((cno(id), i));
             }
-            order_cell.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(OWED_CELLS) {
-                for &(_, i) in order_cell.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(id, &moved)) = self.owed_cells.get(i) {
                         sec.push(bep7::EntrySource::OwedCellVal { id: *id, moved });
                     }
                 }
             }
 
-            order_name.clear();
+            order_id.clear();
             for (i, &(&name, _)) in self.owed_tasks.iter().enumerate() {
-                order_name.push((tid(name), i));
+                order_id.push((tid(name), i));
             }
-            order_name.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(OWED_TASKS) {
-                for &(_, i) in order_name.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(_, &planned)) = self.owed_tasks.get(i) {
                         sec.push(bep7::EntrySource::OwedTaskVal { planned });
                     }
                 }
             }
 
-            order_name.clear();
+            order_id.clear();
             for (i, &(file, _, _)) in file_ranges.iter().enumerate() {
-                order_name.push((tid(file), i));
+                order_id.push((tid(file), i));
             }
-            order_name.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(FILES) {
-                for &(_, i) in order_name.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(_, start, end)) = file_ranges.get(i)
                         && let Some(slice) = files_arena.get(start..end)
                     {
@@ -1051,39 +1124,39 @@ impl WholePageJob<'_, '_, '_> {
                 }
             }
 
-            order_name.clear();
+            order_id.clear();
             for (i, &(&name, _)) in self.causes.iter().enumerate() {
-                order_name.push((tid(name), i));
+                order_id.push((tid(name), i));
             }
-            order_name.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(CAUSES) {
-                for &(_, i) in order_name.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(&name, &(serial, cause))) = self.causes.get(i) {
                         sec.push(bep7::EntrySource::CauseVal { name, serial, cause });
                     }
                 }
             }
 
-            order_name.clear();
+            order_id.clear();
             for (i, &(&name, _)) in self.records.iter().enumerate() {
-                order_name.push((tid(name), i));
+                order_id.push((tid(name), i));
             }
-            order_name.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(RECORDS) {
-                for &(_, i) in order_name.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(&name, &key)) = self.records.get(i) {
                         sec.push(bep7::EntrySource::RecordVal { name, key });
                     }
                 }
             }
 
-            order_cell.clear();
+            order_id.clear();
             for (i, &(id, _)) in self.readers.iter().enumerate() {
-                order_cell.push(((tid(id.of), id.cell), i));
+                order_id.push((cno(id), i));
             }
-            order_cell.sort_unstable_by_key(|&(k, _)| k);
+            order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(READERS) {
-                for &(_, i) in order_cell.iter() {
+                for &(_, i) in order_id.iter() {
                     if let Some(&(id, names)) = self.readers.get(i) {
                         let blooms = reader_bloom_ranges.get(i).copied().flatten().and_then(|(s, e)| blooms_arena.get(s..e));
                         sec.push(bep7::EntrySource::ReadersNames { id: *id, names, blooms });
@@ -1327,51 +1400,159 @@ fn run_whole_serial<'a>(jobs: &[WholePageJob<'_, '_, '_>], alloc: SharedAlloc<'a
     out
 }
 
-/// Collects every `Name` referenced by `kept` in strictly ascending order and interns each into
-/// `tasks` (deterministic across builders, Rule 25).
+/// Collects every `Name` and `CellId` referenced by `kept` in `O(1)` per edge (hash dedup),
+/// sorts unique names ascending and unique `(TaskId, Cell)` pairs ascending, and interns each
+/// deterministically into `tasks` (Rule 25).
 fn intern_kept_names(kept: &Kept<'_>, tasks: &mut TaskTable<'_>, alloc: SharedAlloc<'_>) -> Result<(), PagesError> {
-    let mut names: BTreeSet<Name, _> = BTreeSet::new_in(alloc);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct NameHashKey(Name);
+    impl blaze_hash::DigestKey for NameHashKey {
+        #[inline(always)]
+        fn digest_word(&self) -> u64 {
+            blaze_hash::fold_part(
+                blaze_hash::digest_word(&self.0.subject.0),
+                u64::from(bep7::kind_u8(self.0.kind)),
+            )
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct CellHashKey {
+        of: u32,
+        cell: Cell,
+    }
+    impl blaze_hash::DigestKey for CellHashKey {
+        #[inline(always)]
+        fn digest_word(&self) -> u64 {
+            let (chunks, _) = self.cell.0.as_chunks::<8>();
+            let c0 = chunks.first().copied().map_or(0, u64::from_le_bytes);
+            let c1 = chunks.get(1).copied().map_or(0, u64::from_le_bytes);
+            blaze_hash::fold_part(blaze_hash::fold_part(u64::from(self.of), c0), c1)
+        }
+    }
+
     let answer = &kept.answer;
+    let had_tasks = tasks.live_count() > 0;
+    let est_names = answer.rows.len().saturating_add(answer.by_file.len()).saturating_add(64);
+    let mut name_seen = blaze_hash::Map::<NameHashKey, (), blaze_hash::DigestState, _>::new(blaze_hash::MapOpts {
+        hasher: blaze_hash::DigestState,
+        alloc,
+        capacity: Some(est_names),
+    });
+    let mut names: SVec<'_, Name> = Vec::with_capacity_in(est_names, alloc);
+    let mut last_name: Option<Name> = None;
+    let mut add_name = |n: Name| {
+        if last_name == Some(n) {
+            return;
+        }
+        last_name = Some(n);
+        if had_tasks && tasks.id_of(n).is_some() {
+            return;
+        }
+        let k = NameHashKey(n);
+        if name_seen.get(&k).is_none() {
+            name_seen.insert(k, ());
+            names.push(n);
+        }
+    };
+
     for (&name, row) in answer.rows.iter() {
-        names.insert(name);
-        names.insert(row.file);
+        add_name(name);
+        add_name(row.file);
         for &(cid, _) in row.reads.iter() {
-            names.insert(cid.of);
+            add_name(cid.of);
         }
     }
     for id in answer.cells.keys() {
-        names.insert(id.of);
+        add_name(id.of);
     }
     for id in answer.owed_cells.keys() {
-        names.insert(id.of);
+        add_name(id.of);
     }
     for (&name, plan) in answer.owed_tasks.iter() {
-        names.insert(name);
-        names.insert(plan.file);
+        add_name(name);
+        add_name(plan.file);
     }
     for (&file, members) in answer.by_file.iter() {
-        names.insert(file);
+        add_name(file);
         for &m in members.iter() {
-            names.insert(m);
+            add_name(m);
         }
     }
     for (&name, &(_, cause)) in sorted_join_names(kept.causes.iter(), answer.rows.keys()) {
-        names.insert(name);
+        add_name(name);
         if let Cause::ReadMoved { read, .. } = cause {
-            names.insert(read.of);
+            add_name(read.of);
         }
     }
     for (&name, _) in sorted_join_names(kept.records.iter(), answer.rows.keys()) {
-        names.insert(name);
+        add_name(name);
     }
     for (id, readers) in answer.readers.iter() {
-        names.insert(id.of);
+        add_name(id.of);
         for &r in readers.iter() {
-            names.insert(r);
+            add_name(r);
         }
     }
+    drop(name_seen);
+    names.sort_unstable();
+    let est_cells = answer.cells.len().saturating_add(answer.readers.len()).saturating_add(64);
+    tasks.reserve(names.len(), est_cells);
     for name in names {
         let _ = tasks.intern(name)?;
+    }
+
+    // Now intern every unique `(TaskId, Cell)` in strictly ascending `(TaskId, Cell)` order so
+    // cells of the same definer get contiguous `CellNo`s (maximizing delta-varint density).
+    let had_cells = tasks.cell_count() > 0;
+    let mut cell_seen = blaze_hash::Map::<CellHashKey, (), blaze_hash::DigestState, _>::new(blaze_hash::MapOpts {
+        hasher: blaze_hash::DigestState,
+        alloc,
+        capacity: Some(est_cells),
+    });
+    let mut cells: SVec<'_, CellHashKey> = Vec::with_capacity_in(est_cells, alloc);
+    let mut last_of: Option<(Name, crate::task_table::TaskId)> = None;
+    let mut add_cell = |cid: CellId| {
+        let of = match last_of {
+            Some((prev_n, prev_tid)) if prev_n == cid.of => prev_tid,
+            _ => {
+                let Some(tid) = tasks.id_of(cid.of) else { return };
+                last_of = Some((cid.of, tid));
+                tid
+            }
+        };
+        if had_cells && tasks.cell_no_of_parts(of, cid.cell).is_some() {
+            return;
+        }
+        let k = CellHashKey { of: of.0, cell: cid.cell };
+        if cell_seen.get(&k).is_none() {
+            cell_seen.insert(k, ());
+            cells.push(k);
+        }
+    };
+
+    for id in answer.cells.keys() {
+        add_cell(*id);
+    }
+    for id in answer.owed_cells.keys() {
+        add_cell(*id);
+    }
+    for (id, _) in answer.readers.iter() {
+        add_cell(*id);
+    }
+    for row in answer.rows.values() {
+        for &(cid, _) in row.reads.iter() {
+            add_cell(cid);
+        }
+    }
+    for (_, &(_, cause)) in sorted_join_names(kept.causes.iter(), answer.rows.keys()) {
+        if let Cause::ReadMoved { read, .. } = cause {
+            add_cell(read);
+        }
+    }
+    drop(cell_seen);
+    cells.sort_unstable();
+    for c in cells {
+        let _ = tasks.intern_cell_parts(crate::task_table::TaskId(c.of), c.cell)?;
     }
     Ok(())
 }
@@ -1438,7 +1619,7 @@ pub fn encode_compact_at_bits<'a>(
         kept,
         tasks,
         None,
-        Some(bits.clamp(1, blaze_drive::answers::MOST_BITS)),
+        Some(bits.clamp(1, MOST_BITS)),
         PagesPlant::None,
         alloc,
     )
@@ -1474,8 +1655,8 @@ fn encode_compact_inner<'a>(
     Ok(encoded)
 }
 
-/// `kept` as pages of about [`PAGE_BYTES`](blaze_drive::answers::PAGE_BYTES), paged as the last
-/// root was while its bits still fit (answers.rs `bits_kept`); `last` is that root, whose pages
+/// `kept` as pages of about [`PAGE_BYTES`], paged as the last
+/// root was while its bits still fit ([`bits_kept`]); `last` is that root, whose pages
 /// are not put again.
 pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'a>) -> Encoded<'a> {
     encode_planted(kept, last, PagesPlant::None, alloc)
@@ -1518,7 +1699,7 @@ pub fn encode_at_bits<'a>(kept: &Kept<'_>, bits: u8, alloc: SharedAlloc<'a>) -> 
     encode_inner(
         kept,
         None,
-        Some(bits.clamp(1, blaze_drive::answers::MOST_BITS)),
+        Some(bits.clamp(1, MOST_BITS)),
         0,
         None,
         SVec::new_in(alloc),
@@ -1584,38 +1765,47 @@ where
         "every non-inline row in Answer.rows must be listed under its `row.file` in Answer.by_file (otherwise Edit.files cannot retire stale rows)"
     );
     let bits = match forced_bits {
-        Some(bits) => bits.clamp(1, blaze_drive::answers::MOST_BITS),
+        Some(bits) => bits.clamp(1, MOST_BITS),
         None => {
-            // The estimated BEP7 bytes in all, which size the paging.
-            let mut total = 0u64;
+            // The estimated BEP8 bytes for content half and readers half, which size the paging.
+            let mut content_bytes = 0u64;
             for row in answer.rows.values() {
-                total = total.saturating_add(bep7::estimate_row_v7(row.defines.len(), row.reads.len(), compact));
+                content_bytes = content_bytes.saturating_add(bep7::estimate_row_v7(row.defines.len(), row.reads.len(), compact));
             }
             let cell_w = if compact { bep7::CELL_ENTRY_V7_COMPACT } else { bep7::CELL_ENTRY_V7_FULL + bep7::DICT_CELL };
+            let owed_cell_w = if compact { bep7::OWED_CELL_V7 } else { bep7::OWED_CELL_V7 + bep7::DICT_CELL };
             let fixed = cell_w * answer.cells.len()
-                + (bep7::OWED_CELL_V7 + bep7::DICT_CELL) * answer.owed_cells.len()
+                + owed_cell_w * answer.owed_cells.len()
                 + (bep7::OWED_TASK_V7 + if compact { 0 } else { NAME }) * answer.owed_tasks.len();
-            total = total.saturating_add(u64::try_from(fixed).unwrap_or(u64::MAX));
+            content_bytes = content_bytes.saturating_add(bep7::sat_u64(fixed));
             for names in answer.by_file.values().filter(|_| files_kept) {
                 let f = (if compact { 4 } else { NAME }) + 4 + bep7::FILE_MEMBER_V7 * names.len();
-                total = total.saturating_add(u64::try_from(f).unwrap_or(u64::MAX));
+                content_bytes = content_bytes.saturating_add(bep7::sat_u64(f));
             }
-            let reader_bytes = u64::try_from(bep7::READER_HEAD_V7)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(u64::try_from(answer.readers.len()).unwrap_or(u64::MAX))
-                .saturating_add(
-                    u64::try_from(bep7::IDX)
-                        .unwrap_or(u64::MAX)
-                        .saturating_mul(u64::try_from(answer.readers.edges()).unwrap_or(u64::MAX)),
-                );
-            total = total.saturating_add(reader_bytes);
             // Linear `O(|causes| + |records| + |rows|)` sorted merge instead of B-tree point probes.
             let cause_bytes: usize = sorted_join_names(kept.causes.iter(), answer.rows.keys())
                 .map(|(_, &(_, cause))| bep7::cause_len_v7(cause))
                 .sum();
             let rec_bytes = (bep7::RECORD_V7 + ID) * sorted_join_names(kept.records.iter(), answer.rows.keys()).count();
-            total = total.saturating_add(u64::try_from(cause_bytes.saturating_add(rec_bytes)).unwrap_or(u64::MAX));
-            bits_kept_partitioned(total, last.map(|root| root.bits))
+            content_bytes = content_bytes.saturating_add(bep7::sat_u64(cause_bytes.saturating_add(rec_bytes)));
+            let edge_w = if compact { 2u64 } else { bep7::sat_u64(bep7::IDX) };
+            let reader_head_w = if compact {
+                bep7::sat_u64(bep7::READER_HEAD_V8_DELTA)
+            } else {
+                bep7::sat_u64(bep7::READER_HEAD_V7)
+            };
+            let reader_bytes = reader_head_w
+                .saturating_mul(bep7::sat_u64(answer.readers.len()))
+                .saturating_add(edge_w.saturating_mul(bep7::sat_u64(answer.readers.edges())))
+                .saturating_add(
+                    bep7::sat_u64(bep7::SPARSE_BLOOM_ENTRY)
+                        .saturating_mul(bep7::sat_u64(answer.reader_blooms.len())),
+                );
+            if compact {
+                bits_kept_compact(content_bytes, reader_bytes, last.map(|root| root.bits))
+            } else {
+                bits_kept_partitioned(content_bytes.saturating_add(reader_bytes), last.map(|root| root.bits))
+            }
         }
     };
     let count = 1usize << bits;
@@ -1661,6 +1851,13 @@ where
         }
     }
 
+    let mut row_blooms_by_reader: SVec<'_, (Name, CellId, ModBloom)> =
+        Vec::with_capacity_in(answer.reader_blooms.len(), alloc);
+    for (&(cid, reader), &bloom) in answer.reader_blooms.iter() {
+        row_blooms_by_reader.push((reader, cid, bloom));
+    }
+    row_blooms_by_reader.sort_unstable_by_key(|&(reader, cid, _)| (reader, cid));
+
     let same_paging = last.filter(|root| root.bits == bits && root.compact == compact);
     let radix_same_paging = bits > RADIX_FLAT_MAX_BITS && same_paging.is_some();
     let mut jobs: SVec<'_, WholePageJob<'_, '_, '_>> = Vec::new_in(alloc);
@@ -1698,6 +1895,7 @@ where
             all_rows: &answer.rows,
             all_owed_tasks: &answer.owed_tasks,
             reader_blooms: &answer.reader_blooms,
+            row_blooms_by_reader: row_blooms_by_reader.as_slice(),
             rows,
             cells,
             owed_cells,
@@ -1928,7 +2126,7 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
     let compact = (flags & ROOT_FLAG_COMPACT) != 0;
     let live_pages = r.u32()?;
     let outlines = r.u32()?;
-    if bits == 0 || bits > blaze_drive::answers::MOST_BITS {
+    if bits == 0 || bits > MOST_BITS {
         return Err(PagesError::Count { page: ROOT_PAGE, count: u32::from(bits) });
     }
     let max_pages = 1u32 << bits;
@@ -2152,6 +2350,34 @@ pub(crate) fn decode_page_for_test(bytes: &[u8], page: u32, bits: u8) -> Result<
 mod codex_regression_tests {
     use super::*;
 
+    /// Pages are sized by bytes: tempo's table of 2026-11-17 (65,536 rows, 2.6 GB of pages),
+    /// paged by bytes, has pages of at most `PAGE_BYTES` on average (65,536 pages of ~40 KB);
+    /// paged as before by 512 rows it had 128 pages of ~20 MB, of which a one-statement edit
+    /// read all (the control). A table near a boundary keeps its paging (`bits_kept`).
+    #[test]
+    fn pages_are_sized_by_bytes() {
+        assert_eq!((bits_for(0), bits_for(PAGE_BYTES), bits_for(PAGE_BYTES + 1)), (0, 0, 1));
+        let cap: u64 = PAGE_BYTES << MOST_BITS;
+        assert_eq!(bits_for(cap), MOST_BITS);
+        assert!(cap >> MOST_BITS <= PAGE_BYTES, "at cap, pages average {} bytes", cap >> MOST_BITS);
+        let tempo: u64 = 2_600_000_000;
+        let bits = bits_for(tempo);
+        assert_eq!(bits, MOST_BITS);
+        assert!(tempo >> bits <= 64 << 10, "tempo's pages average {} bytes", tempo >> bits);
+        // Control: the old rule (fewest bits keeping 512 rows a page) on its 65,536 rows.
+        let mut by_rows = 0u8;
+        while 65_536u64 > 512u64 << by_rows {
+            by_rows += 1;
+        }
+        assert!(tempo >> by_rows > 100 * PAGE_BYTES, "control: by rows, a page averages {} bytes", tempo >> by_rows);
+        // Kept within two of what the size asks, else paged again.
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(5)), 5);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(6)), 6);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(7)), 4);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, Some(3)), 4);
+        assert_eq!(bits_kept(PAGE_BYTES << 4, None), 4);
+    }
+
     #[test]
     fn decode_root_rejects_unbounded_live_pages() {
         let alloc = blaze_own::testing::heap().shared();
@@ -2305,7 +2531,7 @@ mod codex_regression_tests {
     #[test]
     fn previous_root_magic_ber6_is_rejected() {
         let alloc = blaze_own::testing::heap().shared();
-        for old_magic in [b"BER5", b"BER6"] {
+        for old_magic in [b"BER5", b"BER6", b"BER7"] {
             let mut old = Vec::new_in(alloc);
             old.extend_from_slice(old_magic);
             old.extend_from_slice(&[0u8; 64]);

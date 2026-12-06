@@ -641,7 +641,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::no_expect_too_many_args", Warn, "detects `#[expect(clippy::too_many_arguments)]` / `#[allow(clippy::too_many_arguments)]` / `#[expect(too_many_arguments)]` in non-test code, where parameters should be grouped into a typed context, `#[blaze::args]` options struct, or SoA struct")
         .externally_loaded(),
-    l("blaze::shared_lock", Warn, "detects shared mutable locks (`Mutex`, `RwLock`) in non-test code where share-nothing single-owner actors (`bstd::actors`), per-core state, or lock-free atomics/SPSC rings belong")
+    l("blaze::shared_lock", Warn, "detects shared locks (`Mutex`, `RwLock`, `SpinLock`, `RawMutex`, `RawRwLock`, `FairMutex`, `ReentrantMutex`, `Condvar`, lock guards, and custom `*Lock`/`*Mutex` primitives) in non-test code where a share-nothing actor (`Inbox<M>`), per-worker local buffer merged at end, immutable snapshot + atomic swap, or SPSC/MPSC ring belongs; silence genuinely cold OS/init seams with `#[expect(blaze::shared_lock, reason = \"...\")]`")
         .externally_loaded(),
     l("blaze::alloc_in_loop", Warn, "detects fresh heap allocations (`Vec::new`, `String::new`, `HashMap::new`, `BTreeMap::new`, `format!`, `.to_string()`, `.to_owned()`) inside `for`/`while`/`loop` bodies where hoisting and `.clear()`ing or reusing a per-turn scratch arena avoids per-iteration allocation")
         .externally_loaded(),
@@ -687,5 +687,7 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::impure_combinator_capture", Warn, "detects closures inside functional combinators (`.map`, `.filter`, `.filter_map`, `.any`, `.all`, `.find`) that mutate an outer `let mut` local, breaking purity, iterator fusion, and vectorization")
         .externally_loaded(),
     l("blaze::manual_option_result_combinator", Warn, "detects trivial 2-arm `match` expressions re-wrapping `Option` (`Some`/`None`) or `Result` (`Ok`/`Err`) with single-expression bodies and no early exits, where `.map(...)` or `.and_then(...)` belongs")
+        .externally_loaded(),
+    l("blaze::prefer_expect_over_allow", Deny, "detects `#[allow(...)]` / `#![allow(...)]` attributes and `#[expect(...)]` / `#![expect(...)]` attributes omitting a non-empty `reason = \"...\"` in first-party code; use `#[expect(..., reason = \"...\")]` so every suppression documents why and self-deletes when the lint stops firing")
         .externally_loaded(),
 ];
