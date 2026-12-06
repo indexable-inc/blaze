@@ -4,7 +4,7 @@
  * up +y, right +z) on its own bone, to the sizes in rig.ts (`RB`, `FX`), and rig.ts puts the parts in the world each
  * frame. The sparrows are built where they perch.
  */
-import { C, GLASS } from './world';
+import { BONE, C, GLASS } from './world';
 import { type V3, TAU, add, chain, cross, hex, mulS, norm, rotX, rotY, rotZ, sub, translate } from './math';
 import { MAT, type Mesh, WHO } from './mesh';
 import { ABONE, FX, RB, TAIL_LINK, TAIL_THICK } from './rig';
@@ -55,6 +55,12 @@ function robot(mb: Mesh) {
 			mb.at(translate(0.008, -RB.fore + 0.02, 0), () => mb.blob([0.074, 0.086, 0.066], () => 1, { col: dark, rings: 5, seg: 8 }));
 		});
 	}
+	// ---- the crumb it holds out for a bird (behave.ts `Robot.crumb`): a golden lump in the open palm, a shallow
+	// pale cup on the mitten's top (the bone is at the top of the hand, turned palm up) ----
+	mb.with({ bone: BONE.crumb }, () => {
+		mb.lathe([[0.0, -0.004], [0.034, -0.002], [0.05, 0.008], [0.046, 0.014], [0.03, 0.006], [0.0, 0.004]], 10, { col: shell });
+		mb.at(translate(0, 0.016, 0), () => mb.blob([0.026, 0.016, 0.022], (d) => 1 + 0.18 * d[0] * d[2], { col: hex('#d9a24a'), rings: 3, seg: 6 }));
+	});
 	// ---- feet: a rounded shoe on a short leg that slides up inside the barrel ----
 	for (const bone of [ABONE.robotFootL, ABONE.robotFootR]) {
 		mb.with({ bone }, () => {

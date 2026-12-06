@@ -16,6 +16,8 @@ export const BONE = {
 	robotBody: 1, robotHead: 2, robotArmL: 3, robotArmR: 4, robotKey: 5,
 	foxBody: 6, foxHead: 7, foxTail: 8, foxTailTip: 9, foxEarL: 10, foxEarR: 11,
 	reelA: 12, needleA: 13, needleB: 14, needleC: 15, reelB: 16, kettle: 17, lid: 19,
+	// The crumb the robot holds out on its palm for a bird (behave.ts `Robot.crumb`): nothing, the rest of the time.
+	crumb: 18,
 	birdA: 20, birdAHead: 21, birdB: 22, birdBHead: 23,
 	// Each bird's wings (an arm and a hand a side, so the hand folds at the wrist), its tail and its feet (birds.ts).
 	birdAArmL: 48, birdAHandL: 49, birdAArmR: 50, birdAHandR: 51, birdATail: 52, birdAFeet: 53,
@@ -458,8 +460,23 @@ export function heightAt(x: number, z: number): number {
 	const base = 0.02 + far * (0.55 * (fbm2(x * 0.16 + 3, z * 0.16 + 9) - 0.45) + 0.12 * (noise2(x * 0.9, z * 0.9) - 0.5));
 	return Math.max(base, -0.05) + 0.03 * (noise2(x * 2.3 + 5, z * 2.3) - 0.5);
 }
-/** The ground's height under a foot: the slabs' top, or the earth (behave.ts's walkers, birds.ts's birds, worms.ts's worms). */
+/** The ground's height under a walker's foot: the slabs' top (to 6 cm past their edge: a paw half on it is on it), or the earth (behave.ts's walkers). */
 export const groundAt = (x: number, z: number) => (slabAt(x, z, -0.06) ? FLOOR : Math.max(heightAt(x, z), -0.02));
+/**
+ * The ground as drawn, for small things on it (birds.ts's birds, worms.ts's worms): the slabs' top to within 3 cm of
+ * an edge with no slab beyond (between two slabs there is no step), as the shader's `onSlab` draws it, else the earth.
+ */
+export function soilAt(x: number, z: number): number {
+	const u = (x - PAD.x0) / SLAB;
+	const v = (z - PAD.z0) / SLAB;
+	const i = Math.floor(u);
+	const j = Math.floor(v);
+	if (!slabThere(i, j)) return heightAt(x, z);
+	const fu = (u - i) * SLAB;
+	const fv = (v - j) * SLAB;
+	const e = Math.min(slabThere(i - 1, j) ? 9 : fu, slabThere(i + 1, j) ? 9 : SLAB - fu, slabThere(i, j - 1) ? 9 : fv, slabThere(i, j + 1) ? 9 : SLAB - fv);
+	return e > 0.03 ? FLOOR : heightAt(x, z);
+}
 function groundColour(x: number, z: number): V3 {
 	const n = fbm2(x * 0.5 + 20, z * 0.5 + 7);
 	let c = lerp3(hex('#1f4634'), hex('#2d5e3a'), smooth(0.3, 0.7, n));

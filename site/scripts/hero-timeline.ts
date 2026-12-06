@@ -29,9 +29,11 @@
  *   bun scripts/hero-timeline.ts --sparks --weather storm --to 600 [--seed 1] [--double]
  *                                                        # --double: only those that crack twice. Hand
  *                                                        # `--times <second + 0.02>:storm` (the sparks are out for 0.5 s).
- * The scenes the two act between their routines (behave.ts `SceneName`: pet, comfort, greet, sleep, tailFire) are
- * lines too: `scene` when one begins, moves on a phase or ends, and `beat` at each of its moments (the `SimEvent`s
- * of kind `scene` the ear gets: fox_beg, pet_stroke, douse ...).
+ * The scenes the two act between their routines (behave.ts `SceneName`: pet, comfort, greet, sleep, tailFire,
+ * visitor) are lines too: `scene` when one begins, moves on a phase or ends, and `beat` at each of its moments (the
+ * `SimEvent`s of kind `scene` the ear gets: fox_beg, pet_stroke, douse ...); a night visitor's eyes `on` and `off`
+ * (`visitor`), and the fox's `voice` at it (`hackles`, `growl`, `bark`).
+ *   bun scripts/hero-timeline.ts --scene visitor@40 --from 40 --to 62   # the visitor, the first night
  *   bun scripts/hero-timeline.ts --to 1440 --scenes      # only the scenes: which, when, over twenty days
  *   bun scripts/hero-timeline.ts --scene pet@100 --from 100 --to 140
  *                                                        # a scene asked for (`name@second`, `,` between: begun at the
@@ -135,9 +137,12 @@ for (let i = 0; i < to / DT; i++) {
 		lastScene = nowScene;
 	}
 	for (const e of sim.events) {
-		if (e.kind !== 'scene' || heard.has(e)) continue;
+		if (heard.has(e)) continue;
+		if (e.kind === 'scene') line('beat', `${e.beat} (${e.who}${e.dur ? `, ${e.dur} s` : ''})`, e.x, e.z);
+		else if (e.kind === 'visitor') line('visitor', `eyes ${e.what} (${e.y.toFixed(2)} m up)`, e.x, e.z);
+		else if (e.kind === 'fox' && (e.act === 'hackles' || e.act === 'growl' || e.act === 'bark')) line('voice', `${e.act} (fox, ${e.dur} s)`, e.x, e.z);
+		else continue;
 		heard.add(e);
-		line('beat', `${e.beat} (${e.who}${e.dur ? `, ${e.dur} s` : ''})`, e.x, e.z);
 	}
 	if (scenesOnly) continue;
 	const now = [

@@ -65,3 +65,30 @@ export const BIRD_CREEP = { speed: 0.32 } as const;
 export const REAR = { dur: 3.5, springs: [0.45, 2.0], load: 0.4, lunge: 0.26, top: 0.5, drop: 0.22, hopAir: 0.3, batHz: 9, stir: 2.3 } as const;
 /** Back on all fours, one more hopeful look up at it, the head cocked this way and that. */
 export const HOPEFUL = { dur: 1.7 } as const;
+
+// ---- a night visitor (behave.ts `SceneName` 'visitor', `Sim.visitor`): a coyote's eyes at the meadow's edge ----
+/**
+ * Hackles up at something in the dark: stood stiff and still, square to it, ears forward, the fur along its back and
+ * tail raised (rig.ts `FoxPose.hackles`), the tail held low and bristling; up over `rise`, down over `fall` once it is
+ * gone. (`hackles`, a `FoxAct` with no voice: the timeline's and the check's.)
+ */
+export const HACKLES = { rise: 0.35, fall: 1.1, fluff: 1.45 } as const;
+/**
+ * A growl: low and throaty, through the teeth, the lips a little drawn and the head lowered, `dur` long (sound.ts
+ * `growlOf` is made to it, swelling in and dying away over `ease`).
+ */
+export const GROWL = { dur: 1.15, ease: 0.2 } as const;
+/**
+ * The alarm bark: one sharp bark at it, the head thrust forward and the mouth open at `at` for `open` (sound.ts
+ * `barkOf` starts there, its length scaled with `open`), a jolt of the body with it; `dur` the whole act.
+ */
+export const BARK = { dur: 0.7, at: 0.08, open: 0.16 } as const;
+/**
+ * The visitor's beats, seconds from the eyes' first glint (`Sim.visitor`): they come up dim over `rise` (the fire's
+ * light alone on them); the fox sees them at `notice`; growls `growl` after that; the eyes come `closer` metres nearer
+ * from `approach`, over `approachDur`, the head dipped once on the way; the fox barks when they are `barkAt` of the way;
+ * the robot's lamp on them brings them up to full over `lampUp`; `stare` seconds of that and the coyote blinks and turns
+ * away (`turnAway` long), and they are gone; gone by `most` whatever happens. A blink of its own every `blinkEvery` to
+ * `blinkEvery + blinkMore` seconds.
+ */
+export const VISITOR = { rise: 1.6, notice: 1.3, growl: 1.1, approach: 4.6, approachDur: 2.4, closer: 0.8, barkAt: 0.6, lampUp: 1.2, stare: 1.3, turnAway: 0.6, blinkEvery: 2.2, blinkMore: 2.6, most: 18 } as const;

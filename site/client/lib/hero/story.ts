@@ -20,10 +20,10 @@
  * post, 9 daylight (dust, butterflies), 10 the stove, 11 the fox's tail, 12 the robot's eyes, 13 night (fireflies),
  * 14 sparks adrift, 15 power in the cabinets.
  */
-import { birdBones } from './birds';
+import { birdBones, wormCards } from './birds';
 import { BURNS, DT, KETTLE_MOUTH, S, STORY_AT, Sim, type SimEvent, TERMINAL_FRONT, askedScenes, groundAt, rehearsal } from './behave';
 import type { Frame, LightSpec } from './engine';
-import { type M4, type V3, about, add, clamp, hex, ident, lerp3, mul, rotY, rotZ, smooth, translate, xform } from './math';
+import { type M4, type V3, about, add, clamp, hex, ident, lerp3, mul, rotY, rotZ, scale, smooth, translate, xform } from './math';
 import { flicker, reelsAt } from './motion';
 import { foxBones, robotBones } from './rig';
 import { CLEAR, DAY, type Weather, hour } from './sky';
@@ -80,6 +80,16 @@ const STEAM = hex('#e9e4f0');
 const SMOKE = hex('#6b6f78');
 /** The clover's moth: a warm pale buff. */
 const MOTH = hex('#e8dcc0');
+/**
+ * A coyote's eyeshine (behave.ts `Sim.visitorEyes`): the tapetum throws light back the way it came, tinted its own
+ * yellow-green gold (coyotes "shine greenish-gold": Gese, in wildaboututah.org "The eyes have it"; "yellow-green",
+ * Buckmasters "Ask the Biologist"), times the colour of the light it comes from: the fire's amber, the robot's warm
+ * lamps. Each eye a point about an art pixel across (`EYESHINE_R`, half of it); never above white.
+ */
+const TAPETUM: V3 = [0.78, 0.95, 0.45];
+const EYESHINE_FIRE: V3 = [1.0, 0.82, 0.55];
+const EYESHINE_LAMP: V3 = hex('#ffd98a');
+const EYESHINE_R = 0.021;
 
 /** The fire after the story: how strong it burns on (of the blaze's 1), and for how many seconds before it starts to die down. */
 const LOW = 0.5;
@@ -196,6 +206,8 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	const kettle = w.robot.kettle ?? IDENT;
 	bones[BONE.kettle] = kettle;
 	bones[BONE.lid] = mul(kettle, translate(0, w.robot.kettle ? 0 : 0.02 * Math.max(0, Math.sin(time * 19)) * smooth(0.0, 0.5, Math.sin(time * 0.8)) + 0.05 * w.lid * Math.abs(Math.sin(time * 11.5)), 0));
+	// The crumb on the robot's palm while it holds one out (behave.ts `Robot.crumb`); else shrunk to nothing.
+	bones[BONE.crumb] = w.robot.crumb ?? scale(0, 0, 0);
 	// The birds (birds.ts): their daily trips and what the Sim asked of them. sky.ts `ambient` sets the same bones again
 	// on the smooth clock, so the wingbeat is drawn at the screen's rate.
 	const birdMoves = w.birdMoves.slice();
@@ -205,6 +217,9 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	// ---- cards: the flame on the fox's tail, its sparks, the butterfly, a splash, the spark on the cable ----
 	const cards: number[] = [];
 	const card = (p: V3, size: number, kind: number, phase: number, slot: number, aspect: number, col: V3, strength = 1) => cards.push(p[0], p[1], p[2], size, kind, phase, slot, aspect, col[0], col[1], col[2], strength);
+	// The worms first (birds.ts `wormCards`, `WORMS` of them): sky.ts `ambient` redraws them on the smooth clock with the
+	// birds, so one in the robin's beak stays in it.
+	wormCards(cards, 0, time, (input.weather ?? CLEAR).wetAt, birdMoves);
 	card(add(tailTip, [0, -0.04, 0]), 0.24, 0, 0.5, 11, 1, C.verm);
 	// At a trot the flame sheds sparks that hang where the tail was.
 	const pace = clamp((w.fox.pace - 0.75) / 0.5);
@@ -251,6 +266,16 @@ export function frameOf(w: Sim, time: number, input: Input): Frame {
 	card([w.fly.x, w.fly.y, w.fly.z], 0.13, 5, w.fly.heading, 9, 0, C.yellow, 0);
 	// The moth over the clover up the meadow (the fox pounces at it when it finds it there): small and pale.
 	card([w.moth.x, w.moth.y, w.moth.z], 0.085, 5, w.moth.heading, 9, 0, MOTH, 0);
+	// A night visitor's eyes at the meadow's edge (`TAPETUM`): dim with the fire's light alone, up as the lamps find
+	// them; each its own, as its head turns and its lids shut (kind 12: still, flat, no line round it).
+	const ve = w.visitorEyes();
+	if (ve)
+		for (let k = 0; k < 2; k++) {
+			const g = Math.min(1, ve.glow[k]);
+			if (g < 0.03) continue;
+			const light = lerp3(EYESHINE_FIRE, EYESHINE_LAMP, ve.lamp);
+			card(ve.eyes[k], EYESHINE_R, 12, 0, 0, 0, [TAPETUM[0] * light[0] * g, TAPETUM[1] * light[1] * g, TAPETUM[2] * light[2] * g], 1);
+		}
 	// A foot down in a puddle: drops thrown up and out.
 	for (const e of w.events) {
 		const age = w.time - e.time;

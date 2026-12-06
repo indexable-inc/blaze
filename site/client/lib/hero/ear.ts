@@ -287,8 +287,9 @@ export class Listener {
 			// instant (`lag`): their spacing kept, never ahead of the picture.
 			const lag = prev && gap > 0 && gap < 0.5 ? gap : 0;
 			for (const e of this.instants(stepT - 0.2, stepT + 1)) {
-				// (A scene's moments, `scene`, have no voice here yet: the sound lane's to give them, by `Beat`.)
-				if (e.kind === 'step' || e.kind === 'splash' || e.kind === 'scene') continue;
+				// (A scene's moments, `scene`, have no voice here yet: the sound lane's to give them, by `Beat`. A night visitor's
+				// eyes, `visitor`, are silent: what is heard of it is the fox.)
+				if (e.kind === 'step' || e.kind === 'splash' || e.kind === 'scene' || e.kind === 'visitor') continue;
 				if (this.heard.has(e)) continue;
 				this.heard.add(e);
 				if (e.time < stepT - 0.1 - (e.kind === 'key' ? 0 : lag)) continue;

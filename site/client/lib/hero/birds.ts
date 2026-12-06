@@ -31,8 +31,8 @@
  */
 import { type M4, type V3, about, add, chain, clamp, lerp, mul, rotX, rotY, rotZ, scale, smooth, sub, translate, xform } from './math';
 import { poolAt } from './water';
-import { BONE, CATWALK, PLACES, WALK, groundAt, solidAt } from './world';
-import { BOUT_AT, CATCH_AT, ROUND, WORMS, type WetAt, type Worm, boutWorm, wormOut, wormsNear } from './worms';
+import { BONE, CATWALK, PLACES, WALK, solidAt, soilAt } from './world';
+import { BLOCK, BOUT_AT, CATCH_AT, ROUND, WORMS, type WetAt, type Worm, boutSpan, boutWorm, cycleAt, inBout, siteOf, wormOut, wormsNear } from './worms';
 
 /** The rate of the drawn wingbeat's keys, per second: one key a frame on a 60 Hz screen. */
 export const KEY_HZ = 60;
@@ -55,7 +55,12 @@ export type Spot = {
  * pecking there `stay` seconds, and home. A move while the bird is in the air is ignored; one while it is on its feet
  * (running, at a worm, picking) cuts that short where it is.
  */
-export type BirdMove = { bird: number; at: number; kind: 'flush' | 'hop' | 'flutter' | 'visit'; from?: V3; to?: V3; yaw?: number; stay?: number };
+/**
+ * What the Sim has a bird do at second `at`: `flush` (up and away from a threat at `from`, to a safe spot), `hop`,
+ * `flutter`, `visit` (down to `to` for `stay` seconds of pecks, and home), `forage` (the robin: a bout on the
+ * ground now, `stay` seconds, a minute if not said: for a stalk on demand).
+ */
+export type BirdMove = { bird: number; at: number; kind: 'flush' | 'hop' | 'flutter' | 'visit' | 'forage'; from?: V3; to?: V3; yaw?: number; stay?: number };
 /**
  * One leg of a bird's day: from a spot to a spot, starting at `t0`, `dur` seconds long. On the ground or the ivy:
  * `run` (a dash on its legs), `eat` (the robin at its `worm`: `EAT`), `pick` (pecks at the ivy or a crumb). `cut`: the
@@ -177,7 +182,7 @@ const AWAY: V3[] = [[-14.5, 8, -6.5], [12, 9, -8.5]];
 /**
  * Where a frightened bird goes, high and clear of what walks: the wire, the catwalk's rail at its post, the lamp post's
  * tip (world.ts `props`: 3.4 m tall, leaning 0.11 rad to +x), the rail's other end. Feet on the surface: the rail's
- * top is 2.45 + 1 + its 0.028 radius. The safest is the one farthest from the threat (and not the one it left).
+ * top is 2.45 + 1 + its 0.028 radius. The safest is the one farthest from the threat (not the one it left, nor the other bird's home).
  */
 export const SAFE: Spot[] = [
 	{ at: [-3.72, 2.906, 0.891], yaw: 0.9 },
@@ -236,8 +241,8 @@ const planted = (s: Spot) => !!s.ground || s.tilt !== undefined;
 // ---- on the ground ----
 /** The ground under a foot at (x, z): the highest of it under the toes and the heel (on a slab's edge, the slab). */
 export function floorAt(x: number, z: number): number {
-	let y = groundAt(x, z);
-	for (const [dx, dz] of [[0.03, 0], [-0.03, 0], [0, 0.03], [0, -0.03]]) y = Math.max(y, groundAt(x + dx, z + dz));
+	let y = soilAt(x, z);
+	for (const [dx, dz] of [[0.03, 0], [-0.03, 0], [0, 0.03], [0, -0.03]]) y = Math.max(y, soilAt(x + dx, z + dz));
 	return y;
 }
 /** Open ground a bird may stand and run on: walked ground, clear of what stands by `r`, out of the water at its fullest. */
@@ -283,22 +288,28 @@ const STAB_HP = (() => {
 export const REACH = tipAt(STAB_LEAN, STAB_HP)[0];
 const RUN = 1.5;
 
-const bouts = new Map<string, Leg[] | null>();
+/** A stab at a grub (an `eat` leg with no worm): the cock, the stab, the gulp and the look, no tug. */
+const GRUB_S = EAT_S - EAT.tug;
+const eatLeg = (t0: number, at: Spot, worm?: Worm): Leg => ({ kind: 'eat', t0, dur: worm ? EAT_S : GRUB_S, from: at, to: at, takeoff: false, landing: false, arc: 0, bend: 0, flush: false, worm });
+/** A run from `a` to `b` (x, z) over open ground all the way. */
+const openRun = (a: V3, b: V3) => {
+	for (let k = 0; k <= 8; k++) if (!openGround(lerp(a[0], b[0], k / 8), lerp(a[2], b[2], k / 8))) return false;
+	return true;
+};
+
+const approaches = new Map<string, { L: V3; S: V3; R: V3; yaw: number; side: V3 } | null>();
 /**
- * The robin's bout for worm `w` in its round `c`: down off the wire to open ground about a metre from the worm, a few
- * runs at it with stops between (upright, looking), the last stop with its beak's reach from the place it takes the
- * worm by; it eats (`eat`), runs off a little and flies home. Null when there is no clear way in (or it would not be
- * done before its daily trip).
+ * How the robin comes at worm `w` in its round `c`: from `L`, open ground about a metre off, in runs to `S`, its
+ * beak's reach from the place it takes the worm by (a little short of its head), clear of the worm's body; after it, a
+ * run off to `R`. Null when there is no clear way in.
  */
-function boutLegs(c: number, w: Worm): Leg[] | null {
+function approachOf(c: number, w: Worm) {
 	const key = `${c}:${w.k}:${w.j}`;
-	const had = bouts.get(key);
+	const had = approaches.get(key);
 	if (had !== undefined) return had;
-	let got: Leg[] | null = null;
+	let got: { L: V3; S: V3; R: V3; yaw: number; side: V3 } | null = null;
 	const d = fwdOf(w.yaw);
-	// It takes the worm a little short of its head.
 	const G: V3 = [w.at[0] + d[0] * w.len * 0.8, 0, w.at[2] + d[2] * w.len * 0.8];
-	const h = home(0);
 	for (let n = 0; n < 10 && !got; n++) {
 		const a = (hash(c * 7.1 + n * 1.3 + w.k) + n / 10) * 2 * Math.PI;
 		const far = 0.9 + 0.35 * hash(c * 3.3 + n);
@@ -307,41 +318,196 @@ function boutLegs(c: number, w: Worm): Leg[] | null {
 		const ul = Math.hypot(u[0], u[2]);
 		const uh: V3 = [u[0] / ul, 0, u[2] / ul];
 		const S: V3 = [G[0] - uh[0] * REACH, 0, G[2] - uh[2] * REACH];
-		// (It stands clear of the worm's body, and every step of the way in is open ground.)
 		const along = clamp(((S[0] - w.at[0]) * d[0] + (S[2] - w.at[2]) * d[2]) / w.len);
 		if (Math.hypot(S[0] - w.at[0] - d[0] * w.len * along, S[2] - w.at[2] - d[2] * w.len * along) < 0.07) continue;
-		let ok = true;
-		for (let k = 0; k <= 8 && ok; k++) ok = openGround(lerp(L[0], S[0], k / 8), lerp(L[2], S[2], k / 8));
 		const side: V3 = [-uh[2], 0, uh[0]];
 		const R: V3 = [S[0] - uh[0] * 0.35 + side[0] * 0.3, 0, S[2] - uh[2] * 0.35 + side[2] * 0.3];
-		if (!ok || !openGround(R[0], R[2])) continue;
-		const yaw = yawOf(uh);
-		const jig = (f: number, k: number): Spot => groundSpot(lerp(L[0], S[0], f) + side[0] * 0.08 * (hash(c + k) - 0.5), lerp(L[2], S[2], f) + side[2] * 0.08 * (hash(c + k) - 0.5), yaw);
-		const legs: Leg[] = [];
-		let t = c * ROUND + BOUT_AT;
-		const down = fly(t, h, groundSpot(L[0], L[2], yaw), ROBIN, true, true, false, 0.25);
-		legs.push(down);
-		t = down.t0 + down.dur + 0.6 + 0.4 * hash(c * 5.7);
-		let at = down.to;
+		if (openRun(L, S) && openGround(R[0], R[2])) got = { L, S, R, yaw: yawOf(uh), side };
+	}
+	if (approaches.size > 500) approaches.clear();
+	approaches.set(key, got);
+	return got;
+}
+
+/**
+ * The robin's search of the ground from `at`, from second `t` to about `until`: short runs (a few tens of
+ * centimetres) and dead stops between, upright and looking, now and then a stab at a grub, this way and that within a
+ * metre or so of `around`; then to `target` (x, z) if one is given, by `until`: in runs, or (when it is more than
+ * a couple of metres off, or no run gets there) a flit, searching where it is till then. Pushes its legs onto `legs`
+ * and says where and when it ends (null: it could not get to `target`).
+ */
+function search(legs: Leg[], t: number, at: Spot, until: number, around: V3, target: V3 | null, seed: number): { t: number; at: Spot } | null {
+	const far = target !== null && Math.hypot(target[0] - at.at[0], target[2] - at.at[2]) > 1.8;
+	if (far) {
+		around = at.at;
+		until -= 3;
+	}
+	let goal: V3 = around;
+	let homing = false;
+	for (let k = 0; k < 80 && t < until - 0.4; k++) {
+		const h = (n: number) => hash(seed * 1.37 + k * 7.9 + n);
+		const toT = target ? Math.hypot(target[0] - at.at[0], target[2] - at.at[2]) : 0;
+		if (homing && toT < 0.02) break;
+		// (Home on the target once the time left is short for the way left, at about a third of a metre a second.)
+		homing ||= target !== null && !far && toT / 0.33 > (until - t) * 0.7;
+		if (homing && target) goal = target;
+		else if (k % 3 === 0 || Math.hypot(goal[0] - at.at[0], goal[2] - at.at[2]) < 0.1) {
+			const a = h(1) * 2 * Math.PI;
+			const r = 0.3 + 0.8 * h(2);
+			goal = [around[0] + r * Math.cos(a), 0, around[2] + r * Math.sin(a)];
+		}
+		const g = Math.hypot(goal[0] - at.at[0], goal[2] - at.at[2]);
+		const aim = Math.atan2(goal[2] - at.at[2], goal[0] - at.at[0]);
+		let to: V3 | null = null;
+		for (let n = 0; n < 9 && !to; n++) {
+			const a = aim + (n % 2 ? 1 : -1) * Math.ceil(n / 2) * (homing ? 0.45 : 0.7);
+			const step = n === 0 ? Math.min(g, homing ? 0.6 : 0.22 + 0.36 * h(n + 20)) : 0.3;
+			const q: V3 = [at.at[0] + step * Math.cos(a), 0, at.at[2] + step * Math.sin(a)];
+			if (step > 0.04 && openRun(at.at, q) && Math.hypot(q[0] - home(0).at[0], q[2] - home(0).at[2]) < 4.6) to = q;
+		}
+		if (!to) {
+			goal = around;
+			continue;
+		}
+		const r = runLeg(t, at, groundSpot(to[0], to[2], yawOf(sub(to, at.at))));
+		legs.push(r);
+		at = r.to;
+		t = r.t0 + r.dur + 0.5 + 0.8 * h(40);
+		// A grub: a third of the stops (not on the way in to a target).
+		if (!homing && h(41) < 0.33 && t + GRUB_S < until - 0.4) {
+			legs.push(eatLeg(t, at));
+			t += GRUB_S + 0.3;
+		}
+	}
+	if (target && Math.hypot(target[0] - at.at[0], target[2] - at.at[2]) > 0.02) {
+		const to = groundSpot(target[0], target[2], yawOf(sub(target, at.at)));
+		let l: Leg | null = !far && openRun(at.at, target) ? runLeg(t, at, to) : null;
+		// (A flit: low, or swung out round what is in the way, or up over it.)
+		for (const [bend, arc] of [[0.2, 0], [0.9, 0], [-0.9, 0], [0.2, 1.3]] as const) {
+			if (l) break;
+			const flit = fly(t, at, to, ROBIN, true, true, false, bend);
+			flit.arc = Math.max(flit.arc, arc);
+			if (clearFlit(flit)) l = flit;
+		}
+		if (!l) return null;
+		legs.push(l);
+		[t, at] = [l.t0 + l.dur + 0.4, to];
+	}
+	return { t, at };
+}
+
+/** Where the robin may come down on the lawn about second `t`: open ground half a metre off one of the worms' places, its flight from home clear. */
+function lawnSpot(t: number, seed: number): Spot | null {
+	for (let n = 0; n < 3 * WORMS; n++) {
+		const k = (n + Math.floor(hash(seed) * WORMS)) % WORMS;
+		const s = siteOf(k, cycleAt(k, t));
+		if (!s) continue;
+		const a = hash(seed + n * 3.1) * 2 * Math.PI;
+		const x = s.at[0] + 0.5 * Math.cos(a);
+		const z = s.at[2] + 0.5 * Math.sin(a);
+		if (!openGround(x, z, 0.25)) continue;
+		const spot = groundSpot(x, z, a + Math.PI);
+		if (clearFlight(fly(t, home(0), spot, ROBIN, true, true, false, 0.25))) return spot;
+	}
+	return null;
+}
+
+/**
+ * Down from home to `D` at `t`, a search of the ground till `until` (with a worm a round in `worms`, each by its
+ * approach), back to `D` and up home. Null when the way up is not clear or it would not be home by `by`.
+ */
+function groundBout(t: number, D: Spot, worms: { c: number; w: Worm }[], until: number, by: number, seed: number): Leg[] | null {
+	const h = home(0);
+	const legs: Leg[] = [];
+	const down = fly(t, h, D, ROBIN, true, true, false, 0.25);
+	legs.push(down);
+	t = down.t0 + down.dur + 0.6 + 0.4 * hash(seed * 5.7);
+	let at = D;
+	for (const { c, w } of worms) {
+		const ap = approachOf(c, w);
+		if (!ap) continue;
+		// (On to its way in by the round's third second, searching about it as it goes; its runs at the worm, the worm, a run off.)
+		const mark = legs.length;
+		const s = search(legs, t, at, Math.max(t + 0.5, c * ROUND + 3.2), ap.L, ap.L, seed + c);
+		if (!s || s.t > c * ROUND + BOUT_AT + CATCH_AT - 4) {
+			legs.length = mark;
+			continue;
+		}
+		[t, at] = [s.t, { ...s.at, yaw: ap.yaw }];
+		const jig = (f: number, k: number): Spot => groundSpot(lerp(ap.L[0], ap.S[0], f) + ap.side[0] * 0.08 * (hash(c + k) - 0.5), lerp(ap.L[2], ap.S[2], f) + ap.side[2] * 0.08 * (hash(c + k) - 0.5), ap.yaw);
 		for (const [k, f] of [[1, 0.42], [2, 0.76], [3, 1]] as const) {
-			const to = f === 1 ? groundSpot(S[0], S[2], yaw) : jig(f, k);
+			const to = f === 1 ? groundSpot(ap.S[0], ap.S[2], ap.yaw) : jig(f, k);
 			const r = runLeg(t, at, to);
 			legs.push(r);
 			at = to;
 			t = r.t0 + r.dur + (f === 1 ? 0.35 : 0.55 + 0.45 * hash(c * 9.1 + k));
 		}
-		legs.push({ kind: 'eat', t0: t, dur: EAT_S, from: at, to: at, takeoff: false, landing: false, arc: 0, bend: 0, flush: false, worm: w });
+		legs.push(eatLeg(t, at, w));
 		t += EAT_S + 0.3;
-		const off = runLeg(t, at, groundSpot(R[0], R[2], yawOf(sub(R, S))));
+		const off = runLeg(t, at, groundSpot(ap.R[0], ap.R[2], yawOf(sub(ap.R, ap.S))));
 		legs.push(off);
-		t = off.t0 + off.dur + 0.8;
-		const up = fly(t, off.to, h, ROBIN, true, true, false, -0.3);
-		legs.push(up);
-		if (up.t0 + up.dur < c * ROUND + OUT_AT - 1 && clearFlight(down) && clearFlight(up)) got = legs;
+		[t, at] = [off.t0 + off.dur + 0.8, off.to];
 	}
-	if (bouts.size > 500) bouts.clear();
-	bouts.set(key, got);
+	// Searching about where it is till `until`, and up from there; or, when its way up is not clear there, back to
+	// where it came down (it is from there) first.
+	const end = Math.max(t + 1, until);
+	const mark = legs.length;
+	const here = search(legs, t, at, end, at.at, null, seed + 0.7);
+	let up = here ? fly(here.t, here.at, h, ROBIN, true, true, false, -0.3) : null;
+	if (!up || !clearFlight(up)) {
+		legs.length = mark;
+		const back = search(legs, t, at, end, at.at, D.at, seed + 0.7);
+		if (!back) return null;
+		up = fly(back.t, back.at, h, ROBIN, true, true, false, -0.3);
+	}
+	legs.push(up);
+	return up.t0 + up.dur < by && clearFlight(down) && clearFlight(up) ? legs : null;
+}
+
+const plans = new WeakMap<WetAt, Map<number, Leg[] | null>>();
+/**
+ * The robin's bout on the ground in block `b` (worms.ts `boutSpan`), or null. Wet: down at its first round's start,
+ * a worm a round (`boutWorm`) with searching between, through all its rounds, home before the last round's daily
+ * trip: a minute or two on the lawn. Dry: a short search for grubs, a round.
+ */
+function boutPlan(b: number, wetAt: WetAt): Leg[] | null {
+	let m = plans.get(wetAt);
+	if (!m) {
+		m = new Map();
+		plans.set(wetAt, m);
+	}
+	const had = m.get(b);
+	if (had !== undefined) return had;
+	let got: Leg[] | null = null;
+	const span = boutSpan(b * BLOCK, wetAt);
+	if (span) {
+		const t0 = span.c0 * ROUND + BOUT_AT;
+		const last = span.c0 + span.n - 1;
+		const worms: { c: number; w: Worm }[] = [];
+		for (let c = span.c0; c <= last; c++) {
+			const w = boutWorm(c, wetAt);
+			if (w) worms.push({ c, w });
+		}
+		// It comes down where its first worm's way in starts, or on the lawn.
+		const first = worms.length && worms[0].c === span.c0 ? approachOf(span.c0, worms[0].w) : null;
+		const L = first ? groundSpot(first.L[0], first.L[2], first.yaw) : null;
+		const D = L && clearFlight(fly(t0, home(0), L, ROBIN, true, true, false, 0.25)) ? L : lawnSpot(t0, b * 3.3);
+		const until = span.wet ? last * ROUND + 12 : t0 + 8 + 6 * hash(b * 1.7);
+		if (D) got = groundBout(t0, D, worms, until, last * ROUND + OUT_AT - 1, b * 13.7);
+	}
+	if (m.size > 200) m.clear();
+	m.set(b, got);
 	return got;
+}
+/** On the ground already (`at`): a search till `until`, then up home from where it stands, or from a clear place near. */
+function searchHome(t: number, at: Spot, until: number, seed: number): Leg[] | null {
+	const legs: Leg[] = [];
+	const s = search(legs, t, at, until, at.at, null, seed);
+	if (!s) return null;
+	const up = fly(s.t, s.at, home(0), ROBIN, true, true, false, -0.3);
+	if (!clearFlight(up)) return null;
+	legs.push(up);
+	return legs;
 }
 /** A flight to or from the ground that keeps well clear of what stands (its wings out by 0.4 m over everything's footprint and top). */
 function clearFlight(l: Leg): boolean {
@@ -349,6 +515,15 @@ function clearFlight(l: Leg): boolean {
 		const p = pathAt(l, l.t0 + CROUCH + ((l.dur - CROUCH) * k) / 24, null);
 		const s = solidAt(p[0], p[2], 0.4);
 		if (s && s.h > p[1] - 0.4) return false;
+	}
+	return true;
+}
+/** A flit from ground to ground that keeps its body over and off what it passes (its ends are open ground already). */
+function clearFlit(l: Leg): boolean {
+	for (let k = 1; k < 24; k++) {
+		const p = pathAt(l, l.t0 + CROUCH + ((l.dur - CROUCH) * k) / 24, null);
+		const s = solidAt(p[0], p[2], 0.3);
+		if (s && s.h > p[1] - 0.12) return false;
 	}
 	return true;
 }
@@ -410,42 +585,70 @@ function titLegs(c: number): Leg[] | null {
 	return got;
 }
 
-/** The legs of bird `i`'s day round second `time`: its daily trips and bouts (how wet it is, `wetAt`, says whether the robin's worm is up), then the Sim's `moves` spliced in. */
+/**
+ * How long a move of the Sim's still counts, s: longer than the longest bout (a flush ends it, a `forage` is one), so
+ * that one is never undone half way. The Sim keeps its moves as long (behave.ts `moveBird`).
+ */
+export const MOVES_S = 180;
+/**
+ * The legs of bird `i`'s day round second `time`: its daily trips and bouts (how wet it is, `wetAt`, says whether
+ * the robin's worm is up), then the Sim's `moves` (of the last `MOVES_S`) spliced in, from the rounds they fall in.
+ */
 export function birdLegs(i: number, time: number, wetAt: WetAt, moves: readonly BirdMove[] = []): Leg[] {
 	const kind = BIRD_KINDS[i];
 	const h = home(i);
 	const away: Spot = { at: AWAY[i], yaw: yawOf(sub(AWAY[i], h.at)) };
-	const c0 = Math.floor((time + 19 * i) / ROUND);
+	const roundOf = (s: number) => Math.floor((s + 19 * i) / ROUND);
+	const c0 = roundOf(time);
+	let first = c0 - 1;
+	for (const m of moves) if (m.bird === i && m.at <= time && m.at >= time - MOVES_S) first = Math.min(first, roundOf(m.at) - 1);
 	let legs: Leg[] = [];
-	for (const c of [c0 - 1, c0]) {
+	for (let c = first; c <= c0; c++) {
 		const tc = roundAt(i, c);
-		const w = i === 0 ? boutWorm(c, wetAt) : null;
-		const bout = i === 0 ? (w ? boutLegs(c, w) : null) : titLegs(c);
-		if (bout) legs.push(...bout);
+		if (i === 0) {
+			// (A bout's legs, once for its block; its rounds but the last have no daily trip.)
+			const plan = boutPlan(Math.floor(c / BLOCK), wetAt);
+			if (plan && !legs.includes(plan[0])) legs.push(...plan);
+			const span = plan ? boutSpan(c, wetAt) : null;
+			if (span && c < span.c0 + span.n - 1) continue;
+		} else {
+			const bout = titLegs(c);
+			if (bout) legs.push(...bout);
+		}
 		legs.push(fly(tc + OUT_AT, h, away, kind, true, false, false, i ? -0.8 : 0.8));
 		legs.push(fly(tc + BACK_AT, { at: away.at, yaw: yawOf(sub(h.at, away.at)) }, h, kind, false, true, false, i ? 0.9 : -0.9));
 	}
+	legs.sort((a, b) => a.t0 - b.t0);
 	for (const m of [...moves].sort((a, b) => a.at - b.at)) {
-		if (m.bird !== i || m.at > time || m.at < time - 60) continue;
+		if (m.bird !== i || m.at > time || m.at < time - MOVES_S) continue;
 		const now = where(legs, h, m.at);
-		// (In the air it pays no heed; on its feet, running or eating or picking, it is cut short where it is.)
-		if (now.leg && !afoot(now.leg)) continue;
+		// (In the air it pays no heed, but to a flush as it comes down to the ground: it pulls up and away where it is.
+		// On its feet, running or eating or picking, it is cut short where it is.)
+		const landing = now.leg !== null && now.leg.kind === 'fly' && now.leg.landing && !!now.leg.to.ground;
+		if (now.leg && !afoot(now.leg) && !(landing && m.kind === 'flush')) continue;
 		let from = now.spot;
 		if (now.leg) {
 			const l = now.leg;
-			from = { ...spotOn(l, m.at), ground: l.from.ground, tilt: l.from.tilt };
+			from = landing ? spotOn(l, m.at) : { ...spotOn(l, m.at), ground: l.from.ground, tilt: l.from.tilt };
 			legs = legs.map((x) => (x === l ? { ...l, cut: m.at, stop: from } : x));
 		}
 		let extra: Leg[];
 		if (m.kind === 'flush') {
 			const threat = m.from ?? from.at;
 			const far = (s: Spot) => Math.hypot(s.at[0] - threat[0], s.at[2] - threat[2]);
-			const choice = SAFE.filter((s) => Math.hypot(...sub(s.at, from.at)) > 0.5).sort((a, b) => far(b) - far(a))[0] ?? h;
+			const choice = SAFE.filter((s) => Math.hypot(...sub(s.at, from.at)) > 0.5 && Math.hypot(...sub(s.at, home(1 - i).at)) > 0.3).sort((a, b) => far(b) - far(a))[0] ?? h;
 			const to: Spot = { at: choice.at, yaw: yawOf(sub(threat, choice.at)) };
-			const out = fly(m.at, from, to, kind, true, true, true, i ? -0.5 : 0.5);
+			const out = fly(m.at, from, to, kind, !landing, true, true, i ? -0.5 : 0.5);
 			extra = [out];
 			const sameHome = Math.hypot(...sub(to.at, h.at)) < 0.3;
 			if (!sameHome) extra.push(fly(out.t0 + out.dur + STAY, to, h, kind, true, true));
+		} else if (m.kind === 'forage') {
+			// A bout on the ground now (`stay` seconds, a minute if not said): down to the lawn, or on from where it is on it.
+			const stay = Math.min(m.stay ?? 60, MOVES_S - 30);
+			const D = from.ground ? from : lawnSpot(m.at, m.at * 0.37);
+			const bout = D ? (from.ground ? searchHome(m.at, D, m.at + stay, m.at * 0.53) : groundBout(m.at, D, [], m.at + stay, m.at + stay + 20, m.at * 0.53)) : null;
+			if (!bout) continue;
+			extra = bout;
 		} else if (m.kind === 'visit') {
 			// Down to a crumb (or onto the robot, phase two): a flight there, its pecks, a flight home.
 			const to: Spot = { at: m.to ?? from.at, yaw: m.yaw ?? from.yaw, ground: true };
@@ -560,6 +763,8 @@ export type BirdPose = {
 	 * a perch's top and in the air (`feet`).
 	 */
 	grip: M4 | null;
+	/** How far gripping feet are up off what they grip, m: a hop where it stands (0 when planted, and when not gripping). */
+	lift: number;
 	/** On the ground (sat, running, eating, picking): what the fox stalks (`groundBirds`). */
 	onGround: boolean;
 	/** The head's look about its neck, radians of yaw, and how far it is up (1) or down at the ground (0). */
@@ -669,12 +874,13 @@ export function birdPose(i: number, time: number, wetAt: WetAt, moves: readonly 
 		stand = STAND;
 		grip = onGround = true;
 	} else if (l.kind === 'eat') {
-		// ---- at the worm ----
+		// ---- at the worm (or a grub: no tug-of-war) ----
 		pos = l.from.at;
 		heading = l.from.yaw;
 		stand = STAND;
 		grip = onGround = true;
-		const u = Math.min(time, fin(l)) - l.t0;
+		const u0 = Math.min(time, fin(l)) - l.t0;
+		const u = !l.worm && u0 >= GRIP ? u0 + EAT.tug : u0;
 		if (u < EAT.cock) {
 			// The head cocked to one side: one eye down at the ground.
 			const k = smooth(0, 0.2, u);
@@ -762,6 +968,11 @@ export function birdPose(i: number, time: number, wetAt: WetAt, moves: readonly 
 			// beats' tips would strike the earth, or the rail it sat on), and the arc takes over.
 			stand += spring(l, into, u);
 			tilt = (l.from.tilt ?? 0) * (1 - smooth(0, 0.25, u)) + (l.to.tilt ?? 0) * smooth(0.7, 1, u);
+			// (A hop down a post's side, from one hold to the next, keeps to it: still tipped, still held off it.)
+			if (l.kind === 'hop' && l.from.tilt !== undefined && l.to.tilt !== undefined) {
+				tilt = lerp(l.from.tilt, l.to.tilt, u);
+				stand = lerp(s0, s1, u);
+			}
 			// (Onto a post or a rail it turns to the way it will hang as it comes in.)
 			if (l.to.tilt !== undefined) heading = turnTo(heading, l.to.yaw, smooth(0.5, 0.9, u));
 			if (l.from.tilt !== undefined) heading = turnTo(l.from.yaw, heading, smooth(0.05, 0.4, u));
@@ -834,13 +1045,14 @@ export function birdPose(i: number, time: number, wetAt: WetAt, moves: readonly 
 	// Gripping feet: on the point under them, the legs stretched up to the hip (lifted with a hop).
 	let gripM: M4 | null = null;
 	let at = xform(body, [0, 0, 0]);
+	let up = 0;
 	if (grip) {
-		const up = Math.max(0, bob);
+		up = Math.max(0, bob);
 		const hip = xform(lift, HIP)[1];
 		gripM = chain(base, translate(0, up, 0), scale(1, Math.max(0.3, (hip - up) / HIP[1]), 1));
 		at = xform(base, [0, up, 0]);
 	}
-	return { body, head, at, flying, wings, tail, feet, grip: gripM, onGround, look, headUp };
+	return { body, head, at, flying, wings, tail, feet, grip: gripM, lift: up, onGround, look, headUp };
 }
 /** The spring off the ground (or down off a perch's top) at `into` seconds from the crouch's end, `u` of the way: it starts as the crouch ends. */
 const spring = (l: Leg, into: number, u: number) => (l.kind === 'fly' && l.takeoff && (l.from.ground || (l.from.tilt === undefined && l.to.at[1] < l.from.at[1])) ? 0.09 * smooth(-0.05, 0.05, into) * (1 - smooth(0.3, 0.7, u)) : 0);
@@ -903,13 +1115,18 @@ export const birdFid = (i: number, alert: number) => lerp(BIRD_KINDS[i].fid[0], 
 /**
  * The birds on the ground at `time` (sat, running, at a worm, at a crumb), for whoever stalks them: where each is, which
  * way it faces, and how far its head is up (1, looking about: the fox freezes mid-step) or down (0, at the worm: the
- * fox may creep). A bird crouched to go, or in the air, is not on the ground.
+ * fox may creep). A bird crouched to go, or in the air, is not on the ground; but one in its last second coming down
+ * to the ground is, where it will land and head up (so a fox there puts it off: it pulls up and away, `moveBird` 'flush').
  */
 export function groundBirds(time: number, wetAt: WetAt, moves: readonly BirdMove[] = []): { i: number; x: number; z: number; heading: number; headUp: number }[] {
 	const out: { i: number; x: number; z: number; heading: number; headUp: number }[] = [];
 	for (let i = 0; i < 2; i++) {
 		const p = birdPose(i, time, wetAt, moves);
-		if (!p.onGround) continue;
+		if (!p.onGround) {
+			const l = where(birdLegs(i, time, wetAt, moves), home(i), time).leg;
+			if (l && l.kind === 'fly' && l.landing && l.to.ground && fin(l) - time < 1) out.push({ i, x: l.to.at[0], z: l.to.at[2], heading: l.to.yaw, headUp: 1 });
+			continue;
+		}
 		const f = xform(p.body, [1, 0, 0]);
 		out.push({ i, x: p.at[0], z: p.at[2], heading: Math.atan2(-(f[2] - p.body[14]), f[0] - p.body[12]), headUp: p.headUp });
 	}
@@ -933,8 +1150,9 @@ export function birdEvents(from: number, to: number, wetAt: WetAt, moves: readon
 			else if (l.kind === 'hop' && l.from.tilt !== undefined) say('hop', l.t0, l.dur, p);
 			else if (l.kind === 'eat') {
 				if (l.t0 + EAT.cock < end) say('peck', l.t0 + EAT.cock, EAT.stab, p);
-				if (l.t0 + GRIP < end) say('tug', l.t0 + GRIP, EAT.tug, p);
-				if (l.t0 + FREE < end) say('gulp', l.t0 + FREE, EAT.gulp, p);
+				if (l.worm && l.t0 + GRIP < end) say('tug', l.t0 + GRIP, EAT.tug, p);
+				const gulp = l.worm ? FREE : GRIP;
+				if (l.t0 + gulp < end) say('gulp', l.t0 + gulp, EAT.gulp, p);
 			} else if (l.kind === 'pick') {
 				for (let t = l.t0; t < end; t += PECK) say('peck', t, 0.06, p);
 			} else if (l.flush && l.cut === undefined) {
@@ -957,7 +1175,7 @@ export function wormsAt(time: number, wetAt: WetAt, moves: readonly BirdMove[] =
 	let robin: Leg[] | null = null;
 	for (const w of wormsNear(time)) {
 		let o = wormOut(w, time, wetAt);
-		if (w.fate !== null) {
+		if (w.fate !== null && inBout(w.fate, wetAt)) {
 			const tc = w.fate * ROUND;
 			if (time >= tc + ROUND) continue;
 			if (time > tc + BOUT_AT) {

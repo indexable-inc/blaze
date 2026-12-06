@@ -1,0 +1,464 @@
+{
+	"minutes": 3,
+	"seeds": [
+		1,
+		2
+	],
+	"breaches": [
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail3",
+			"into": "the ground",
+			"worst": 0.11779467010283406,
+			"at": "(-1.93, -0.02, 3.27), seed 1, 103.72 s [robot \"\" walking at (-2.09, 1.89); fox stand \"shake\" still at (-1.19, 3.41); story none]",
+			"acts": [
+				"fox lie idle",
+				"fox sit idle",
+				"fox sit scratchEar",
+				"fox sit yawn",
+				"fox stand idle",
+				"fox stand shake",
+				"fox stand stretch",
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail2",
+			"into": "the ground",
+			"worst": 0.10554321729960567,
+			"at": "(0.18, -0.07, 3.58), seed 1, 15.42 s [robot \"type\" still at (0.13, 1.56); fox sit \"\" still at (0.53, 3.87); story none]",
+			"acts": [
+				"fox lie idle",
+				"fox lie shiver",
+				"fox sit idle",
+				"fox sit watchKeys",
+				"fox sit yawn",
+				"fox stand idle",
+				"fox stand shake",
+				"fox stand tailTouch",
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxHips",
+			"into": "the ground",
+			"worst": 0.09296282606066511,
+			"at": "(-1.43, 0.01, 3.31), seed 2, 92.63 s [robot \"read\" still at (0.13, 1.58); fox sit \"\" still at (-1.19, 3.40); story gather]",
+			"acts": [
+				"fox lie idle",
+				"fox lie shiver",
+				"fox sit idle",
+				"fox sit scratchEar",
+				"fox sit yawn",
+				"fox stand idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTailA",
+			"into": "the ground",
+			"worst": 0.08955783781761897,
+			"at": "(-1.44, 0.01, 3.03), seed 2, 74.42 s [robot \"\" walking at (-0.01, 1.87); fox lie \"shiver\" still at (-1.19, 3.40); story none]",
+			"acts": [
+				"fox lie shiver",
+				"fox sit idle"
+			]
+		},
+		{
+			"kind": "pop",
+			"who": "fox",
+			"part": "tail",
+			"into": "",
+			"worst": 0.07177400110863759,
+			"at": "seed 1, 82.82 s [robot \"watch\" walking at (0.13, 1.74); fox stand \"tailTouch\" still at (1.39, 1.35); story run]",
+			"acts": [
+				"fox curl idle",
+				"fox lie idle",
+				"fox lie shiver",
+				"fox sit idle",
+				"fox stand fluff",
+				"fox stand idle",
+				"fox stand tailTouch",
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail1",
+			"into": "the ground",
+			"worst": 0.07237242819649561,
+			"at": "(-1.44, 0.03, 3.10), seed 2, 83.78 s [robot \"glance\" still at (0.13, 1.58); fox lie \"shiver\" still at (-1.19, 3.40); story none]",
+			"acts": [
+				"fox lie idle",
+				"fox lie shiver",
+				"fox sit idle",
+				"fox stand idle"
+			]
+		},
+		{
+			"kind": "pop",
+			"who": "fox",
+			"part": "nose",
+			"into": "",
+			"worst": 0.07031837131087432,
+			"at": "seed 1, 138.37 s [robot \"\" walking at (-0.98, 1.74); fox stand \"\" walking at (-1.43, 1.05); story gather]",
+			"acts": [
+				"fox sit idle",
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxLFu",
+			"into": "the ground",
+			"worst": 0.06709198052338686,
+			"at": "(-0.94, -0.05, 3.34), seed 2, 74.77 s [robot \"\" walking at (0.05, 2.00); fox lie \"shiver\" still at (-1.19, 3.40); story none]",
+			"acts": [
+				"fox curl idle",
+				"fox lie idle",
+				"fox lie shiver",
+				"fox lie yawn",
+				"fox stand stretch"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail3",
+			"into": "lump",
+			"worst": 0.0657505640823679,
+			"at": "(-1.15, 0.05, 2.82), seed 2, 74.47 s [robot \"\" walking at (0.00, 1.89); fox lie \"shiver\" still at (-1.19, 3.40); story none]",
+			"acts": [
+				"fox lie idle",
+				"fox lie shiver",
+				"fox lie yawn",
+				"fox sit idle",
+				"fox stand idle",
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTailB",
+			"into": "the ground",
+			"worst": 0.052843225592041354,
+			"at": "(-1.65, 0.05, 3.20), seed 1, 122.08 s [robot \"\" still at (-1.54, 2.17); fox stand \"\" still at (-1.01, 3.47); story none]",
+			"acts": [
+				"fox stand idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotKey",
+			"into": "fox foxHead",
+			"worst": 0.058562126753550436,
+			"at": "(-2.09, 0.58, 0.24), seed 2, 48.85 s [robot \"\" walking at (-2.51, -0.13); fox stand \"\" walking at (-1.69, 0.59); story none]",
+			"acts": [
+				"robot walking; fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail3",
+			"into": "robot robotFootR",
+			"worst": 0.03354803697004788,
+			"at": "(0.35, 0.18, 1.55), seed 1, 0.22 s [robot \"type\" still at (0.13, 1.56); fox stand \"\" still at (1.11, 1.67); story none]",
+			"acts": [
+				"robot idle; fox stand idle",
+				"robot type; fox stand idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail3",
+			"into": "robot robotBody",
+			"worst": 0.027077286343290208,
+			"at": "(0.38, 0.33, 1.47), seed 1, 0.13 s [robot \"type\" still at (0.13, 1.56); fox stand \"\" still at (1.11, 1.67); story none]",
+			"acts": [
+				"robot idle; fox stand idle",
+				"robot type; fox stand idle"
+			]
+		},
+		{
+			"kind": "pop",
+			"who": "robot",
+			"part": "hand R",
+			"into": "",
+			"worst": 0.02341845922144612,
+			"at": "seed 1, 166.88 s [robot \"nod\" still at (0.13, 2.28); fox sit \"\" still at (1.87, 1.59); story run]",
+			"acts": [
+				"robot idle",
+				"robot nod",
+				"robot read",
+				"robot startle",
+				"robot walking",
+				"robot watch",
+				"robot wave"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotForeR",
+			"into": "stove",
+			"worst": 0.1439566313322393,
+			"at": "(-2.42, 0.60, 2.67), seed 2, 12.73 s [robot \"kettleLid\" still at (-2.34, 2.11); fox stand \"\" still at (-0.49, 3.25); story none]",
+			"acts": [
+				"robot kettleLid",
+				"robot kettlePeer",
+				"robot walking"
+			]
+		},
+		{
+			"kind": "pop",
+			"who": "robot",
+			"part": "hand L",
+			"into": "",
+			"worst": 0.022120086718490584,
+			"at": "seed 1, 72.30 s [robot \"\" walking at (-0.55, 1.53); fox stand \"\" walking at (-0.72, 3.43); story gather]",
+			"acts": [
+				"robot nod",
+				"robot walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxHead",
+			"into": "robot robotForeL",
+			"worst": 0.018897191965244975,
+			"at": "(-0.94, 0.57, 1.17), seed 1, 138.45 s [robot \"\" walking at (-0.95, 1.72); fox stand \"\" walking at (-1.39, 1.05); story gather]",
+			"acts": [
+				"robot walking; fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotForeL",
+			"into": "fox foxHead",
+			"worst": 0.015039512702790248,
+			"at": "(-0.96, 0.59, 1.16), seed 1, 138.43 s [robot \"\" walking at (-0.95, 1.73); fox stand \"\" walking at (-1.39, 1.05); story gather]",
+			"acts": [
+				"robot walking; fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTailB",
+			"into": "lump",
+			"worst": 0.010482160964919565,
+			"at": "(-0.79, 0.11, 2.87), seed 1, 123.97 s [robot \"\" still at (-1.54, 2.17); fox stand \"\" walking at (-1.01, 3.47); story none]",
+			"acts": [
+				"fox stand idle",
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "shake",
+			"who": "robot",
+			"part": "hand L",
+			"into": "",
+			"worst": 8,
+			"at": "the second to seed 1, 79.27 s [robot \"type\" still at (0.12, 1.57); fox sit \"\" still at (1.39, 1.35); story gather]",
+			"acts": [
+				"robot enter",
+				"robot type"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTail2",
+			"into": "lump",
+			"worst": 0.007615089546648746,
+			"at": "(-0.84, 0.12, 2.77), seed 2, 8.73 s [robot \"\" still at (-2.34, 2.11); fox stand \"\" walking at (-0.48, 3.26); story none]",
+			"acts": [
+				"fox curl idle",
+				"fox lie idle",
+				"fox lie yawn",
+				"fox sit idle",
+				"fox stand idle",
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotForeL",
+			"into": "fox foxRHu",
+			"worst": 0.0039857077261235,
+			"at": "(-2.02, 0.29, 2.22), seed 1, 134.58 s [robot \"\" still at (-1.54, 2.17); fox stand \"\" walking at (-2.27, 1.98); story none]",
+			"acts": [
+				"robot idle; fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotBody",
+			"into": "desk-crate",
+			"worst": 0.004901465649507386,
+			"at": "(0.27, 0.52, 1.20), seed 2, 144.38 s [robot \"read\" still at (0.14, 1.55); fox stand \"\" walking at (-2.54, 3.51); story gather]",
+			"acts": [
+				"robot enter",
+				"robot glance",
+				"robot read",
+				"robot startle",
+				"robot storyKey",
+				"robot think",
+				"robot toFox",
+				"robot type"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxLHu",
+			"into": "the ground",
+			"worst": 0.0027877218246014634,
+			"at": "(1.04, 0.10, 2.51), seed 1, 3.87 s [robot \"type\" still at (0.13, 1.56); fox stand \"\" walking at (0.85, 2.61); story none]",
+			"acts": [
+				"fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotArmR",
+			"into": "stove",
+			"worst": 0.0878593391184912,
+			"at": "(-2.31, 0.55, 2.59), seed 2, 14.73 s [robot \"\" walking at (-2.34, 2.11); fox lie \"yawn\" still at (-0.49, 3.25); story none]",
+			"acts": [
+				"robot walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxChest",
+			"into": "the ground",
+			"worst": 0.02868500547185343,
+			"at": "(-0.31, 0.00, 3.43), seed 2, 14.00 s [robot \"\" still at (-2.34, 2.11); fox lie \"\" still at (-0.49, 3.25); story none]",
+			"acts": [
+				"fox curl idle",
+				"fox lie idle",
+				"fox lie yawn"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxHead",
+			"into": "robot robotKey",
+			"worst": 0.02504170284904219,
+			"at": "(-1.97, 0.61, 0.32), seed 2, 48.47 s [robot \"\" walking at (-2.39, -0.01); fox stand \"\" walking at (-1.54, 0.72); story none]",
+			"acts": [
+				"robot walking; fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxJaw",
+			"into": "the ground",
+			"worst": 0.02044944428714921,
+			"at": "(-0.03, 0.00, 3.20), seed 2, 16.87 s [robot \"\" walking at (-1.51, 1.78); fox curl \"\" still at (-0.49, 3.25); story none]",
+			"acts": [
+				"fox curl idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxEarR",
+			"into": "robot robotForeR",
+			"worst": 0.01877383740444616,
+			"at": "(-0.52, 0.72, 1.25), seed 2, 133.58 s [robot \"\" walking at (-0.17, 1.68); fox stand \"\" walking at (-0.78, 1.55); story none]",
+			"acts": [
+				"robot walking; fox stand walking"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxHead",
+			"into": "the ground",
+			"worst": 0.017739290468361542,
+			"at": "(-0.05, 0.01, 3.22), seed 2, 20.50 s [robot \"\" walking at (-0.12, 1.69); fox lie \"\" still at (-0.49, 3.25); story gather]",
+			"acts": [
+				"fox lie idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotForeR",
+			"into": "fox foxEarR",
+			"worst": 0.016369048492117733,
+			"at": "(-0.54, 0.74, 1.25), seed 2, 133.57 s [robot \"\" walking at (-0.17, 1.68); fox stand \"\" walking at (-0.78, 1.55); story none]",
+			"acts": [
+				"robot walking; fox stand walking"
+			]
+		},
+		{
+			"kind": "shake",
+			"who": "fox",
+			"part": "tail",
+			"into": "",
+			"worst": 16,
+			"at": "the second to seed 2, 59.83 s [robot \"powerUp\" still at (-4.34, -0.63); fox stand \"\" still at (-1.19, 3.40); story none]",
+			"acts": [
+				"fox stand idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "fox",
+			"part": "foxTailA",
+			"into": "lump",
+			"worst": 0.0072659378263281865,
+			"at": "(-0.79, 0.12, 2.86), seed 2, 13.07 s [robot \"nod\" still at (-2.34, 2.11); fox sit \"\" still at (-0.49, 3.25); story none]",
+			"acts": [
+				"fox lie idle",
+				"fox lie yawn",
+				"fox sit idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotFootR",
+			"into": "fox foxTail3",
+			"worst": 0.005638518730274877,
+			"at": "(0.38, 0.15, 1.60), seed 2, 0.27 s [robot \"\" still at (0.13, 1.56); fox stand \"\" still at (1.11, 1.67); story none]",
+			"acts": [
+				"robot idle; fox stand idle"
+			]
+		},
+		{
+			"kind": "into",
+			"who": "robot",
+			"part": "robotKey",
+			"into": "desk-crate",
+			"worst": 0.0026405762407173405,
+			"at": "(-0.15, 0.52, 1.07), seed 2, 1.40 s [robot \"\" walking at (0.13, 1.56); fox stand \"\" walking at (1.28, 1.85); story none]",
+			"acts": [
+				"robot walking"
+			]
+		}
+	]
+}
