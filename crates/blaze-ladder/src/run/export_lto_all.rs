@@ -6196,6 +6196,7 @@ fn finish_deferred_emit_phase<'w, 'wa, 'a, 'id, B, R, C>(
     out_rows: &mut Vec<LtoRowResult, SharedAlloc<'static>>,
     rep_emit_records: &mut Map<usize, RepEmitRecord, FixedState, SharedAlloc<'static>>,
     rep_needs_record: &[bool],
+    dedup_rep_of: &[Option<usize>],
     times: &mut ExportLtoTimes,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
@@ -6260,12 +6261,16 @@ where
     while let Some(u) = live_worklist.pop() {
         if let Some(meta) = deferred_meta.get(&u) {
             for &dep in meta.post_lto_deps.iter() {
-                if let Some(slot) = nodes.flags_mut().get_mut(dep)
+                let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
+                if let Some(slot) = nodes.flags_mut().get_mut(dep) {
+                    slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                }
+                if let Some(slot) = nodes.flags_mut().get_mut(target)
                     && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                 {
                     slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                    if seen_live_prop.insert(dep) {
-                        live_worklist.push(dep);
+                    if seen_live_prop.insert(target) {
+                        live_worklist.push(target);
                     }
                 }
             }
@@ -6320,12 +6325,16 @@ where
                 if hit && absorbed_cached {
                     cache.touch_with_class(is_tc, k);
                     for dep in newly_live {
-                        if let Some(slot) = nodes.flags_mut().get_mut(dep)
+                        let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
+                        if let Some(slot) = nodes.flags_mut().get_mut(dep) {
+                            slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                        }
+                        if let Some(slot) = nodes.flags_mut().get_mut(target)
                             && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                         {
                             slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                            if seen_live_prop.insert(dep) {
-                                live_worklist.push(dep);
+                            if seen_live_prop.insert(target) {
+                                live_worklist.push(target);
                             }
                         }
                     }
@@ -6342,12 +6351,16 @@ where
                     shared,
                 );
                 for dep in deps {
-                    if let Some(slot) = nodes.flags_mut().get_mut(dep)
+                    let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
+                    if let Some(slot) = nodes.flags_mut().get_mut(dep) {
+                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    }
+                    if let Some(slot) = nodes.flags_mut().get_mut(target)
                         && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                     {
                         slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                        if seen_live_prop.insert(dep) {
-                            live_worklist.push(dep);
+                        if seen_live_prop.insert(target) {
+                            live_worklist.push(target);
                         }
                     }
                 }
@@ -7410,13 +7423,20 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             {
                 *slot = true;
             }
+            let u_rem = nodes.remaining_callers().get(u).copied().unwrap_or(0);
             if !diff_sym {
-                let u_rem = nodes.remaining_callers().get(u).copied().unwrap_or(0);
                 if u_rem > 0
                     && let Some(slot) = nodes.remaining_callers_mut().get_mut(cur)
                 {
                     *slot = slot.saturating_add(u_rem);
                 }
+            } else if u_rem > 0
+                && let Some(slot) = has_live_dup.get_mut(cur)
+            {
+                // A `diff_sym` duplicate (`is_self_recursive` or Pass-2 aliased) cannot be inlined
+                // by its callers, so any remaining caller of `u` prevents `cur` from being
+                // prematurely `ForceDeadStripped` during Stage D.
+                *slot = true;
             }
         }
     }
@@ -9241,10 +9261,35 @@ where
     }
 
     // Propagate liveness from folded pre-emit dedup duplicates to their representatives (and for
-    // skipped representatives, mark duplicate `adj` callees live) BEFORE Phase D dead-stripping!
+    // skipped representatives, mark duplicate `adj` callees live first) BEFORE Phase D!
     if let Some(ref plan) = dedup_plan
         && plan.folded_count > 0
     {
+        for u in 0..num_nodes {
+            let Some(rep) = plan.rep_of.get(u).copied().flatten() else {
+                continue;
+            };
+            let rep_flags = nodes.flags().get(rep).copied().unwrap_or(NodeFlags::EMPTY);
+            if !rep_flags.has(
+                NodeFlags::EMITTED | NodeFlags::DEAD_STRIPPED | NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED,
+            ) {
+                // `rep` was Skipped (baseline record retained): `u`'s direct `adj` callees remain live.
+                let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
+                let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
+                let nflags = nodes.flags_mut();
+                for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
+                    let c = u32_idx(callee_u32);
+                    if let Some(slot) = nflags.get_mut(c) {
+                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    }
+                    if let Some(c_rep) = plan.rep_of.get(c).copied().flatten()
+                        && let Some(slot) = nflags.get_mut(c_rep)
+                    {
+                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    }
+                }
+            }
+        }
         for u in 0..num_nodes {
             let Some(rep) = plan.rep_of.get(u).copied().flatten() else {
                 continue;
@@ -9256,18 +9301,6 @@ where
                 && let Some(slot) = nodes.flags_mut().get_mut(rep)
             {
                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
-            } else if !rep_flags.has(
-                NodeFlags::EMITTED | NodeFlags::DEAD_STRIPPED | NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED,
-            ) {
-                // `rep` was Skipped (baseline record retained): `u`'s direct `adj` callees remain live.
-                let start = u32_idx(adj_offsets.get(u).copied().unwrap_or(0));
-                let end = u32_idx(adj_offsets.get(u.saturating_add(1)).copied().unwrap_or(0));
-                let nflags = nodes.flags_mut();
-                for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-                    if let Some(slot) = nflags.get_mut(u32_idx(callee_u32)) {
-                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
-                    }
-                }
             }
         }
     }
@@ -9279,6 +9312,9 @@ where
         let rep_needs_slice: &[bool] = dedup_plan
             .as_ref()
             .map_or(&[], |p| p.rep_has_dups.as_slice());
+        let dedup_rep_slice: &[Option<usize>] = dedup_plan
+            .as_ref()
+            .map_or(&[], |p| p.rep_of.as_slice());
         finish_deferred_emit_phase(
             num_nodes,
             eligible_rows,
@@ -9308,6 +9344,7 @@ where
             &mut out_rows,
             &mut rep_emit_records,
             rep_needs_slice,
+            dedup_rep_slice,
             &mut times,
             shared,
             alloc,

@@ -279,6 +279,11 @@ pub trait FrontEnd {
     /// Trait `t` as a trait object sees it (blaze-build's `Adts::object_trait`); `None` where
     /// the front end made no table of it (the builder then refuses the vtable by name).
     fn object_trait(&self, t: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>>;
+    /// Returns the owning trait `ItemKey` when `method` is a trait method declaration
+    /// (`FnKind::Trait`), used by Phase 2 reference/Box witness-table generic analysis.
+    fn trait_of_method(&self, _method: ItemKey) -> Option<ItemKey> {
+        None
+    }
     /// A MAKE ASKS FOR WHAT IT READS (D194, 2026-11-21): the build asked
     /// [`FrontEnd::object_trait`] of trait `t` and found no table, so the record walk's make
     /// (run/make_one.rs `make_instance`) asks for it here by name and builds again. The table of

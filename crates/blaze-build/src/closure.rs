@@ -1211,6 +1211,95 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.b.ret(&[status]);
         self.check_lir_error()
     }
+
+    /// Cold witness trampoline: loads each concrete witness table's address via `DataAddr(Vtable)`
+    /// into the trailing hidden argument register(s) and tail-calls the 1× witness body.
+    fn run_witness_trampoline(
+        &mut self,
+        owner: ItemKey,
+        sig: &FnSig<'_>,
+        witness_target: Instance,
+        tables: &[crate::vtable::VtableRef],
+    ) -> Result<(), BuildError> {
+        let sig_err = |error: TyErr| match error {
+            TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
+            TyErr::Malformed(what) => malformed(what),
+            TyErr::Other(error) => error,
+        };
+        let abi = self.adts.abi(owner).ok_or(BuildError::NoAbi { item: owner })?;
+        let mut passes = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+        for &t in sig.inputs.iter() {
+            let g = self.ground_in(sig.types, t).map_err(sig_err)?;
+            let repr = self.repr(g).map_err(sig_err)?;
+            passes.push(self.pass(g, repr, abi, Some(owner))?);
+        }
+        let out_g = self.ground_in(sig.types, sig.output).map_err(sig_err)?;
+        self.ret = self.repr(out_g).map_err(sig_err)?;
+        self.ret_pass = self.pass(out_g, self.ret, abi, Some(owner))?;
+        let (params, rets) = self.sig_of(&passes, self.ret_pass);
+        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        self.b.set_signature(own);
+        self.mark_nounwind(owner, abi, true)?;
+        let entry = self.create();
+        self.reached[entry.index()] = true;
+        self.begin(entry);
+
+        let mut call_args = Vec::with_capacity_in(params.len() + tables.len(), self.alloc);
+        let mut callee_params = Vec::with_capacity_in(params.len() + tables.len(), self.alloc);
+        for p in params.iter() {
+            call_args.push(self.b.param(p.ty));
+            callee_params.push(*p);
+        }
+        for &table in tables {
+            let vt_ptr = self.vtable_addr(table)?;
+            call_args.push(vt_ptr);
+            callee_params.push(Param::of(Ty::PTR));
+        }
+        let callee_sig = self.b.sig(Conv::C, Variadic::No, &callee_params, &rets);
+        let callee_place = self.ref_place(witness_target);
+        let callee_ref = self.b.reference(RefKind::Func, callee_place);
+
+        // Count AAPCS64/SysV GPR & FP register slots (skipping `sret` which lives in x8).
+        let mut gpr_slots: usize = 0;
+        let mut fp_slots: usize = 0;
+        let mut has_byval = false;
+        for p in callee_params.iter() {
+            match p.kind {
+                blaze_lir::func::ParamKind::Sret => continue,
+                blaze_lir::func::ParamKind::Byval => {
+                    has_byval = true;
+                    break;
+                }
+                blaze_lir::func::ParamKind::Value => {}
+            }
+            match p.ty {
+                Ty::I128 => gpr_slots += 2,
+                Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR => gpr_slots += 1,
+                Ty::F16 | Ty::F32 | Ty::F64 | Ty::F128 => fp_slots += 1,
+                _ => {
+                    has_byval = true;
+                    break;
+                }
+            }
+        }
+        if !has_byval && gpr_slots <= 8 && fp_slots <= 8 {
+            self.b.tail_call(Flags::NONE, callee_ref, callee_sig, &call_args);
+        } else {
+            let res = self.b.call(Flags::NONE, callee_ref, callee_sig, &call_args);
+            match rets.len() {
+                0 => self.b.ret(&[]),
+                1 => self.b.ret(&[res]),
+                n => {
+                    let mut rv = Vec::with_capacity_in(n, self.alloc);
+                    for i in 0..n {
+                        rv.push(self.b.project(res, i as u32));
+                    }
+                    self.b.ret(&rv);
+                }
+            }
+        }
+        self.check_lir_error()
+    }
 }
 
 /// An empty check record: a shim has no body of its own, and its walk reads none.
@@ -1349,6 +1438,33 @@ pub(crate) fn build_test_report_shim<A: Allocator + Copy>(
             move |w| w.free(&balloc),
         );
         w.run_test_report_shim(test, test_sig, report_fn, report_sig)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
+}
+
+/// Builds the 2-instruction cold witness trampoline for concrete generic `(owner, concrete_args)`
+/// (Phase 2 ref/Box witness-table generics): forwards all incoming Rust ABI parameters unchanged,
+/// loads `DataAddr(RefKind::Vtable, table)` for each bound in `tables`, and tail-calls the 1×
+/// compiled [`crate::WITNESS_BODY_ITEM`] `witness_target` via `Op::TailCall` (falling back to
+/// `Op::Call` + `Op::Return` only when total register arguments exceed 8 GPR/FP slots).
+pub(crate) fn build_witness_trampoline<A: Allocator + Copy>(
+    owner: ItemKey,
+    sig: &FnSig<'_>,
+    witness_target: Instance,
+    tables: &[crate::vtable::VtableRef],
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    let checked = empty_record(subst.scratch);
+    let body = empty_view(owner, checked.types.view());
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_witness_trampoline(owner, sig, witness_target, tables)?;
         LinearGuard::dismiss(w).into_built(&balloc)
     })
 }

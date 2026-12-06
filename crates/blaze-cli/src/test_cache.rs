@@ -384,10 +384,22 @@ pub(crate) fn tools_digest(tools: &[blaze_drive::Tool; blaze_drive::key::KINDS])
     h.finish().0
 }
 
+/// Returns `true` iff crate `at` is treated as closed (`Toolchain` or `Dependency`) under `ids`
+/// (including non-target workspace dependencies deferred via `Standing::lazy_dep_bodies`, Rule 21).
+#[inline]
+fn crate_is_closed_in_ids(list: &blaze_world::crate_list::CrateList<'_>, at: usize, ids: &RunIds<'_>) -> bool {
+    if !list.member(at) {
+        return true;
+    }
+    let p = list.key(at).prefix();
+    let probe = ItemKey(u128::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], 0, 0, 0, 0, 0, 0, 0, 0]));
+    matches!(ids.grain(probe), Some(crate::run_ids::Grain::Toolchain | crate::run_ids::Grain::Dependency))
+}
+
 /// Computes the deterministic `closed_crates_digest` over a sorted crate-index closure `closure`
 /// (sorted ascending by `list.key(at).0`): covers tools, toolchain, producers, code builder
-/// settings, and every non-member (`Toolchain`/`Dependency`) crate's key and `RunIds` `CrateRow`.
-/// Independent of all workspace source edits (rules 21, 30).
+/// settings, and every closed (`Toolchain`/`Dependency`) crate's key and `RunIds` `CrateRow`.
+/// Independent of target workspace source edits (rules 21, 30).
 pub(crate) fn compute_closed_crates_digest(
     builder: &Builder,
     list: &blaze_world::crate_list::CrateList<'_>,
@@ -402,7 +414,7 @@ pub(crate) fn compute_closed_crates_digest(
     hash_builder(&mut closed_h, builder);
     let mut closed_count = 0u64;
     for &at in closure.iter() {
-        if list.member(at) {
+        if !crate_is_closed_in_ids(list, at, ids) {
             continue;
         }
         closed_count = closed_count.saturating_add(1);
@@ -423,7 +435,7 @@ pub(crate) fn compute_closed_crates_digest(
 }
 
 /// Convenience wrapper for `blaze run` / `blaze build`: computes `closed_crates_digest` from a
-/// crate list's non-member crates (sorted deterministically by `list.key(at).0`).
+/// crate list's closed (`Toolchain`/`Dependency`) crates (sorted deterministically by `list.key(at).0`).
 pub(crate) fn closed_crates_digest_of_list(
     builder: &Builder,
     list: &blaze_world::crate_list::CrateList<'_>,
@@ -434,7 +446,7 @@ pub(crate) fn closed_crates_digest_of_list(
     use blaze_world::crate_list::CrateGraph as _;
     let mut closure: AVec<'_, usize> = Vec::with_capacity_in(list.len(), alloc);
     for at in 0..list.len() {
-        if !list.member(at) {
+        if crate_is_closed_in_ids(list, at, ids) {
             closure.push(at);
         }
     }

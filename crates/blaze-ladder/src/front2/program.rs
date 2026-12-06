@@ -2559,6 +2559,17 @@ impl FrontEnd for Front2Program<'_> {
         Some(blaze_build::vtable::ObjectTrait { supers: &o.supers, tys, methods: &o.methods, shape: o.shape })
     }
 
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        let row = self.fn_index(method)?;
+        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+            return None;
+        }
+        match self.front.keys.origin(method) {
+            Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) => Some(*container),
+            _ => None,
+        }
+    }
+
     /// The fn `name` of the lang trait `trait_` (`Deref::deref`), filed with its trait's head,
     /// falling back to the library's member row when the trait's head has not been made yet
     /// (matching `LazyProgram::lang_trait_fn`).
