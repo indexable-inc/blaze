@@ -911,6 +911,31 @@ impl<'t> Taken<'t> {
         self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None });
     }
 
+    /// Zero-I/O direct-sweep constructor for [`crate::journal_ask::ReplayPolicy::use_direct_sweep`]:
+    /// skips `.blaze/.gitignore`, `target/CACHEDIR.TAG`, and linked-worktree external `.git` probes
+    /// (`Taken::begin_for`) because a direct batched sweep stats every checkout leaf row
+    /// unconditionally (`direct_sweep = true`, `cursor = None`, `heard = None`, `marked_for_io = None`).
+    pub(crate) fn direct_sweep(clock: &Clock, frame: &'t Frame) -> Taken<'t> {
+        let mut taken = Taken {
+            names: FrameTexts::new(),
+            units: Vec::new_in(frame),
+            journal: JournalUse::Used,
+            events: 0,
+            since: None,
+            streams: 0,
+            replays: Replays::default(),
+            blazes_ignored: false,
+            target_tagged: false,
+            taken_wall_ns: clock.wall().as_ns(),
+            helper_place: None,
+            helper: None,
+            git: GitCheck::NONE,
+            direct_sweep: false,
+        };
+        taken.refused_without_replay();
+        taken
+    }
+
     /// True when this request took the direct batched sweep fast path without opening a journal
     /// stream ([`Taken::refused_without_replay`]).
     pub(crate) fn is_direct_sweep(&self) -> bool {

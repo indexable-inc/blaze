@@ -1379,14 +1379,14 @@ const GUARD_ABSENT_DIR: u8 = 3;
 const MEMBER_IS_ROOT_BIT: u32 = 1 << 31;
 
 #[cfg(test)]
-static PKG_INDEX_HITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-static PKG_INDEX_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+std::thread_local! {
+    static PKG_INDEX_HITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static PKG_INDEX_MISSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 fn pkg_index_counts() -> (u64, u64) {
-    use core::sync::atomic::Ordering;
-    (PKG_INDEX_HITS.load(Ordering::Relaxed), PKG_INDEX_MISSES.load(Ordering::Relaxed))
+    (PKG_INDEX_HITS.with(core::cell::Cell::get), PKG_INDEX_MISSES.with(core::cell::Cell::get))
 }
 
 fn pkg_index_path(start: &str, frame: &Frame) -> Result<Path, CliError> {
@@ -1625,7 +1625,7 @@ fn try_load_workspace_index<'f>(
     };
 
     #[cfg(test)]
-    PKG_INDEX_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    PKG_INDEX_HITS.with(|c| c.set(c.get().saturating_add(1)));
 
     Ok(Some(WorkspaceSnapshot { members: members.into_bump_slice(), defaults }))
 }
@@ -1806,7 +1806,7 @@ fn load_or_build_workspace<'f>(
         }
     }
     #[cfg(test)]
-    PKG_INDEX_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    PKG_INDEX_MISSES.with(|c| c.set(c.get().saturating_add(1)));
 
     let stamps = clock.as_ref().map(FromMeta::now);
     let mut recorded = RecordedLayout {

@@ -3255,7 +3255,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 alloc: self.alloc,
             },
             root,
-            || self.is_copy_pty(root, e),
+            || match self.is_copy_pty(root, e) {
+                Ok(b) => Ok(b),
+                // `is_copy` is only an early `!needs_drop` shortcut; an `InstCopy::Unknown`
+                // conditional `Copy` proof (e.g. `generic-array`'s `GenericArray<u8, U32>`, #3162)
+                // must not refuse a drop-only body — decline the shortcut and let the drop walk
+                // consult `inst_needs_drop` / `drop_args` (and enforce its own `MOST_POSITIONS`).
+                Err(Refusal { form: Form::Bound, .. }) => Ok(false),
+                Err(err) => Err(err),
+            },
             |t| self.tys.node(t).ok(),
             |l| self.tys.list(l).ok(),
             |err| match err {
@@ -8812,11 +8820,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // In Rust, `Copy` structurally requires every field to be `Copy` (E0204), and
                 // `UnsafeCell<T>` is `!Copy`, so any `Copy` ADT at `'static` is guaranteed
                 // `Freeze` + no-drop.
-                PNode::Adt(..) => {
-                    if !self.ty_is_copy_static(t, e)? {
-                        return Ok(false);
-                    }
-                }
+                PNode::Adt(..) => match self.ty_is_copy_static(t, e) {
+                    Ok(true) => {}
+                    // Declining RFC 3027 `'static` promotion on `InstCopy::Unknown` is strictly
+                    // safer than refusing a body that never relies on promotion.
+                    Ok(false) | Err(Refusal { form: Form::Bound, .. }) => return Ok(false),
+                    Err(err) => return Err(err),
+                },
                 _ => return Ok(false),
             }
         }
@@ -9228,10 +9238,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let (bi, ri) = (self.info(btp), self.info(rp));
         let (ob, or) = (self.origs[bi.start as usize], self.origs[ri.start as usize]);
         self.b.subset(ob, or);
-        let idx_len = match idx.at {
-            At::Place(ip) => self.info(ip).len,
-            At::Const => 0,
+        let idx_info = match idx.at {
+            At::Place(ip) => Some(self.info(ip)),
+            At::Const => None,
         };
+        let idx_len = idx_info.map_or(0, |ii| ii.len);
+        if let Some(ii) = idx_info
+            && bi.len > 1
+            && ii.len > 0
+        {
+            self.relate_index_impl_regions(e, base.ty.ty, idx.ty.ty, bi.start, bi.len, ii.start, ii.len, m)?;
+        }
         let mapped_index = if ri.len > 1
             && bi.len > 1
             && let Some(slots) = self.map_index_output_slots(e, base.ty.ty, idx.ty.ty, idx_len > 0, bi.len - 1, ri.len - 1)?

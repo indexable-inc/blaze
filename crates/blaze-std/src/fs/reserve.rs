@@ -83,9 +83,9 @@ fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result
             };
         }
         match io.take_or_poll(tag, deadline) {
-            Ok(done) => return Ok(done),
-            Err(0) => idle += 1,
-            Err(_) => idle = 0,
+            crate::io::PollStep::Found(done) => return Ok(done),
+            crate::io::PollStep::Polled(0) => idle += 1,
+            crate::io::PollStep::Polled(_) => idle = 0,
         }
     }
 }

@@ -924,6 +924,300 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         Ok(None)
     }
 
+    /// Relates region positions shared between `Self` (`base_ty`, origins at
+    /// `bi.start + 1..bi.start + bi.len`) and the index argument (`idx_ty`, origins at
+    /// `ii.start..ii.start + ii.len`) according to the selected `Index` / `IndexMut` impl header
+    /// (for example `impl<'a, 'id, T> Index<BrandedIdx<'id>> for BrandedCol<'a, 'id, T>`, which
+    /// requires `'id` on the column and `'id` on the index to unify invariantly even when
+    /// `Output = T` carries no lifetime slots).
+    pub(crate) fn relate_index_impl_regions(
+        &mut self,
+        e: ExprId,
+        base_ty: PTy,
+        idx_ty: PTy,
+        base_start: u32,
+        base_len: u32,
+        idx_start: u32,
+        idx_len: u32,
+        mutbl: bool,
+    ) -> Result<(), Refusal> {
+        if !R::RELATES || base_len <= 1 || idx_len == 0 {
+            return Ok(());
+        }
+        let base_pos_count = base_len - 1;
+        let out_name = blaze_typeck::Name::of("Output");
+        let facts: &'b F = self.facts;
+        let regions = facts.regions();
+        let arity = crate::one_call::FactsArity { facts };
+        let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+        let selected = self.ck.selected_at(e);
+
+        let mut self_params: Vec<(u32, u32, u32), A> = Vec::new_in(self.alloc);
+        let mut self_regs: Vec<(Region, u32), A> = Vec::new_in(self.alloc);
+        let mut idx_params: Vec<(u32, u32, u32), A> = Vec::new_in(self.alloc);
+        let mut idx_regs: Vec<(Region, u32), A> = Vec::new_in(self.alloc);
+        let mut matched = false;
+
+        for row in selected.iter() {
+            if row.name != Some(out_name) {
+                continue;
+            }
+            let blaze_typeck::Selected::Impl { imp, .. } = row.selected else { continue };
+            let Ok((self_col, Some(tc))) = regions.impl_header(imp) else { continue };
+            let Ok(blaze_borrow::Kids::List(hkids)) = blaze_borrow::RegionTypes::kids(&heads, tc.ty()) else { continue };
+            if hkids.len() < 2 {
+                continue;
+            }
+            let Some(h_idx_slots) = tc.child(1) else { continue };
+            self_params.clear();
+            self_regs.clear();
+            idx_params.clear();
+            idx_regs.clear();
+            if !self.collect_impl_ty_bindings(&heads, self_col.ty(), self_col.as_slice(), base_ty, &mut self_params, &mut self_regs, e)? {
+                continue;
+            }
+            if !self.collect_impl_ty_bindings(&heads, hkids[1], h_idx_slots, idx_ty, &mut idx_params, &mut idx_regs, e)? {
+                continue;
+            }
+            matched = true;
+            break;
+        }
+        if !matched {
+            return Ok(());
+        }
+
+        let mut base_vars: Vec<crate::Variance, A> = Vec::new_in(self.alloc);
+        self.variances_for(crate::TyD::of(base_ty), base_pos_count, &mut base_vars, e)?;
+        let mut idx_vars: Vec<crate::Variance, A> = Vec::new_in(self.alloc);
+        self.variances_for(crate::TyD::of(idx_ty), idx_len, &mut idx_vars, e)?;
+
+        let relate_slot = |b: &mut crate::builder::Builder<A>, actual: blaze_flow::Origin, formal: blaze_flow::Origin, v: crate::Variance| match v {
+            crate::Variance::Co => b.subset(actual, formal),
+            crate::Variance::Contra => b.subset(formal, actual),
+            crate::Variance::In => {
+                b.subset(actual, formal);
+                b.subset(formal, actual);
+            }
+        };
+
+        let Ok(base_start_usize) = usize::try_from(base_start) else {
+            return Ok(());
+        };
+        let Some(base_origin_start) = base_start_usize.checked_add(1) else {
+            return Ok(());
+        };
+        let Ok(idx_origin_start) = usize::try_from(idx_start) else {
+            return Ok(());
+        };
+
+        // 1. Relate explicit `Region::Static` occurrences.
+        let mut static_orig: Option<blaze_flow::Origin> = None;
+        for &(r, pos) in self_regs.iter() {
+            if r == Region::Static
+                && let Ok(p) = usize::try_from(pos)
+                && let Some(idx_at) = base_origin_start.checked_add(p)
+                && let Some(&actual) = self.origs.get(idx_at)
+                && let Some(&bv) = base_vars.get(p)
+            {
+                let st = *static_orig.get_or_insert_with(|| self.universal(Region::Static));
+                let v = if mutbl { crate::Variance::In } else { bv };
+                relate_slot(&mut self.b, actual, st, v);
+            }
+        }
+        for &(r, pos) in idx_regs.iter() {
+            if r == Region::Static
+                && let Ok(p) = usize::try_from(pos)
+                && let Some(idx_at) = idx_origin_start.checked_add(p)
+                && let Some(&actual) = self.origs.get(idx_at)
+                && let Some(&iv) = idx_vars.get(p)
+            {
+                let st = *static_orig.get_or_insert_with(|| self.universal(Region::Static));
+                relate_slot(&mut self.b, actual, st, iv);
+            }
+        }
+
+        // 2. Relate every impl lifetime parameter `Region::Param(ir)` appearing in `Self` and/or
+        //    `Idx` (whenever it appears >= 2 times across the two).
+        let mut seen_params: Vec<u32, A> = Vec::new_in(self.alloc);
+        for &(r, _) in self_regs.iter().chain(idx_regs.iter()) {
+            let Region::Param(ir) = r else { continue };
+            if seen_params.contains(&ir) {
+                continue;
+            }
+            seen_params.push(ir);
+            let total = self_regs.iter().filter(|&&(q, _)| q == r).count()
+                + idx_regs.iter().filter(|&&(q, _)| q == r).count();
+            if total < 2 {
+                continue;
+            }
+            let formal = self.b.origin(false);
+            for &(q, pos) in self_regs.iter() {
+                if q == r
+                    && let Ok(p) = usize::try_from(pos)
+                    && let Some(idx_at) = base_origin_start.checked_add(p)
+                    && let Some(&actual) = self.origs.get(idx_at)
+                    && let Some(&bv) = base_vars.get(p)
+                {
+                    let v = if mutbl { crate::Variance::In } else { bv };
+                    relate_slot(&mut self.b, actual, formal, v);
+                }
+            }
+            for &(q, pos) in idx_regs.iter() {
+                if q == r
+                    && let Ok(p) = usize::try_from(pos)
+                    && let Some(idx_at) = idx_origin_start.checked_add(p)
+                    && let Some(&actual) = self.origs.get(idx_at)
+                    && let Some(&iv) = idx_vars.get(p)
+                {
+                    relate_slot(&mut self.b, actual, formal, iv);
+                }
+            }
+        }
+
+        // 3. Relate type parameters `PNode::Param(ip)` shared between `Self` and `Idx`.
+        for &(bp, b_off, b_len) in self_params.iter() {
+            if b_len == 0 {
+                continue;
+            }
+            for &(ip, i_off, i_len) in idx_params.iter() {
+                if bp != ip || b_len != i_len {
+                    continue;
+                }
+                for k in 0..b_len {
+                    let Some(b_pos_u32) = b_off.checked_add(k) else { continue };
+                    let Some(i_pos_u32) = i_off.checked_add(k) else { continue };
+                    let Ok(b_pos) = usize::try_from(b_pos_u32) else { continue };
+                    let Ok(i_pos) = usize::try_from(i_pos_u32) else { continue };
+                    let (Some(b_at), Some(i_at)) = (base_origin_start.checked_add(b_pos), idx_origin_start.checked_add(i_pos)) else {
+                        continue;
+                    };
+                    if let (Some(&b_actual), Some(&i_actual), Some(&bv), Some(&iv)) = (
+                        self.origs.get(b_at),
+                        self.origs.get(i_at),
+                        base_vars.get(b_pos),
+                        idx_vars.get(i_pos),
+                    ) {
+                        let formal = self.b.origin(false);
+                        let v = if mutbl { crate::Variance::In } else { bv };
+                        relate_slot(&mut self.b, b_actual, formal, v);
+                        relate_slot(&mut self.b, i_actual, formal, iv);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn collect_impl_ty_bindings(
+        &self,
+        heads: &blaze_borrow::Columns<'_>,
+        decl_root: PTy,
+        decl_slots: &[Region],
+        act_root: PTy,
+        param_spans: &mut Vec<(u32, u32, u32), A>,
+        reg_occs: &mut Vec<(Region, u32), A>,
+        e: ExprId,
+    ) -> Result<bool, Refusal> {
+        let mut work: Vec<(PTy, &[Region], PTy, u32), A> = Vec::new_in(self.alloc);
+        work.push((decl_root, decl_slots, act_root, 0));
+        let mut steps = 0u32;
+        while let Some((decl, dslots, act, pos_off)) = work.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return Ok(false);
+            }
+            let Ok(dnode) = blaze_borrow::RegionTypes::node(heads, decl) else {
+                return Ok(false);
+            };
+            match (dnode, self.node(act, e)?) {
+                (PNode::Param(ip), _) => {
+                    let len = self.npos(act, e)?;
+                    param_spans.push((ip, pos_off, len));
+                }
+                (PNode::Ref(_, di), PNode::Ref(_, ai)) => {
+                    let Some(&r0) = dslots.first() else { return Ok(false) };
+                    if matches!(r0, Region::Param(_) | Region::Static) {
+                        reg_occs.push((r0, pos_off));
+                    }
+                    work.push((di, &dslots[1..], ai, pos_off + 1));
+                }
+                (PNode::Ptr(_, di), PNode::Ptr(_, ai))
+                | (PNode::Slice(di), PNode::Slice(ai))
+                | (PNode::Array(di, _), PNode::Array(ai, _))
+                | (PNode::Pat(di, _), PNode::Pat(ai, _)) => {
+                    work.push((di, dslots, ai, pos_off));
+                }
+                (PNode::Tuple(_), PNode::Tuple(al)) => {
+                    let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
+                    let alist = self.list(al, e)?;
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
+                        return Ok(false);
+                    }
+                    let mut doff = 0usize;
+                    let mut poff = pos_off;
+                    for (i, &ak) in alist.iter().enumerate() {
+                        let Ok(i_u32) = u32::try_from(i) else { return Ok(false) };
+                        let Some(dk) = dkids.get(i_u32) else { return Ok(false) };
+                        let Ok(dc) = blaze_borrow::RegionTypes::count(heads, dk) else { return Ok(false) };
+                        let Ok(dn) = usize::try_from(dc.get()) else { return Ok(false) };
+                        let Some(ds) = dslots.get(doff..doff + dn) else { return Ok(false) };
+                        doff += dn;
+                        let pn = self.npos(ak, e)?;
+                        work.push((dk, ds, ak, poff));
+                        poff += pn;
+                    }
+                    if doff != dslots.len() {
+                        return Ok(false);
+                    }
+                }
+                (PNode::Adt(dk, _), PNode::Adt(ak, al)) if dk == ak => {
+                    let lts_u32 = self.adt_facts(ak, e)?.lifetimes;
+                    let Ok(lts) = usize::try_from(lts_u32) else { return Ok(false) };
+                    let Some(own_slots) = dslots.get(..lts) else { return Ok(false) };
+                    for (i, &r) in own_slots.iter().enumerate() {
+                        let Ok(i_u32) = u32::try_from(i) else { return Ok(false) };
+                        if matches!(r, Region::Param(_) | Region::Static) {
+                            reg_occs.push((r, pos_off + i_u32));
+                        }
+                    }
+                    let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
+                    let alist = self.list(al, e)?;
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
+                        return Ok(false);
+                    }
+                    let mut doff = lts;
+                    let mut poff = pos_off + lts_u32;
+                    for (i, &ak_ty) in alist.iter().enumerate() {
+                        let Ok(i_u32) = u32::try_from(i) else { return Ok(false) };
+                        let Some(dk_ty) = dkids.get(i_u32) else { return Ok(false) };
+                        let Ok(dc) = blaze_borrow::RegionTypes::count(heads, dk_ty) else { return Ok(false) };
+                        let Ok(dn) = usize::try_from(dc.get()) else { return Ok(false) };
+                        let Some(ds) = dslots.get(doff..doff + dn) else { return Ok(false) };
+                        doff += dn;
+                        let pn = self.npos(ak_ty, e)?;
+                        work.push((dk_ty, ds, ak_ty, poff));
+                        poff += pn;
+                    }
+                    if doff != dslots.len() {
+                        return Ok(false);
+                    }
+                }
+                (PNode::Bool, PNode::Bool)
+                | (PNode::Char, PNode::Char)
+                | (PNode::Int(_), PNode::Int(_))
+                | (PNode::Uint(_), PNode::Uint(_))
+                | (PNode::Float(_), PNode::Float(_))
+                | (PNode::Str, PNode::Str)
+                | (PNode::Never, PNode::Never) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     fn align_impl_ty(
         &self,
         heads: &blaze_borrow::Columns<'_>,
@@ -974,7 +1268,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 (PNode::Tuple(_), PNode::Tuple(al)) => {
                     let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
-                    if usize::try_from(dkids.len()).ok() != Some(alist.len()) {
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
                         return Ok(false);
                     }
                     let mut doff = 0usize;
@@ -1008,7 +1303,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     }
                     let Ok(dkids) = blaze_borrow::RegionTypes::kids(heads, decl) else { return Ok(false) };
                     let alist = self.list(al, e)?;
-                    if usize::try_from(dkids.len()).ok() != Some(alist.len()) {
+                    let Ok(dkids_len) = usize::try_from(dkids.len()) else { return Ok(false) };
+                    if dkids_len != alist.len() {
                         return Ok(false);
                     }
                     let mut doff = lts;

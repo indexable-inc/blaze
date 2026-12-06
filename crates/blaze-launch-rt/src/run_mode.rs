@@ -659,7 +659,7 @@ impl fmt::Display for RunModeError {
             RunModeError::TlsRoot { offset } => {
                 write!(
                     f,
-                    "the run's thread-local root slot is unavailable or invalid (offset/memsz {offset:#x}; Linux AArch64 requires a 2-slot PT_TLS segment with memsz >= 16)"
+                    "the run's thread-local root slot is unavailable or invalid (offset/memsz {offset:#x}; Linux requires a 2-slot PT_TLS segment with memsz >= 16 and a root offset that preserves bit 63)"
                 )
             }
             RunModeError::Sent { record, why } => {
@@ -4519,9 +4519,11 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
 
 pub use bind::{Bind, BindError, Dlsym, LauncherOwn, ObservedBind, Table, TableError};
 pub use received::SentRefused;
-pub use thread_locals::ThreadKey;
+pub use thread_locals::{ThreadKey, x86_64_hosted_root_offset_from_pt_tls};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use thread_locals::linux_aarch64_hosted_tls_root;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use thread_locals::linux_x86_64_hosted_tls_root;
 
 #[cfg(test)]
 mod bind_tests;

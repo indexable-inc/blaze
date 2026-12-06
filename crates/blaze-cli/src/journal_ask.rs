@@ -328,12 +328,12 @@ impl ChangedSince for Asked<'_> {
     ) -> Result<Taken<'f>, CliError> {
         let cx = cx.span("sweep: the changes since the stored answer's place, asked of the journal helper");
         let cx = cx.until(clock.after(JOURNAL_WAIT));
-        let mut taken = Taken::begin_for(&cx, fs, root, clock, stored, frame)?;
         if let Some(leaves) = self.replay.use_direct_sweep() {
-            // Small checkout fast path: skip connecting to or spawning `journal-helper` (which
-            // waits ~11–12 ms on an `fseventsd` sync cookie) and go straight to the direct batched
+            // Small checkout fast path: skip `Taken::begin_for` (`.blaze/.gitignore`,
+            // `target/CACHEDIR.TAG`, and linked-worktree external `.git` probes) as well as
+            // connecting to or spawning `journal-helper`, and go straight to the direct batched
             // stat sweep (`getattrlistbulk` / `fstatat`).
-            taken.refused_without_replay();
+            let mut taken = Taken::direct_sweep(clock, frame);
             taken.said(HelperRow {
                 by: Self::NAME,
                 ask_ns: 0,
@@ -345,6 +345,7 @@ impl ChangedSince for Asked<'_> {
             });
             return Ok(taken);
         }
+        let mut taken = Taken::begin_for(&cx, fs, root, clock, stored, frame)?;
         let asked = ask(&cx, home, clock, self.me, paired_place(stored), frame)?;
         // Spawn a detached helper before any fallback replay so helper startup overlaps with the
         // replay instead of running serially after it.
@@ -862,5 +863,57 @@ mod replay_policy_tests {
         let helper = taken.helper.as_ref().expect("helper row recorded");
         assert_eq!(helper.ask_ns, 0, "direct sweep must skip helper connect/ask");
         assert!(helper.said.as_str().contains("skipped helper and replay (direct sweep"));
+    }
+
+    /// Causal regression test (Rule 23): on the direct-sweep fast path (`<= SMALL_CHECKOUT_LEAVES`),
+    /// `Asked::changed_since` bypasses `Taken::begin_for` completely — skipping `.blaze/.gitignore`
+    /// creation/reads, `target/CACHEDIR.TAG` probes, and linked-worktree external `.git` probes —
+    /// whereas the non-direct-sweep control (`ReplayPolicy::Always`) runs `Taken::begin_for`.
+    #[test]
+    fn direct_sweep_skips_begin_for_fs_probes_and_worktree_git_checks() {
+        let frame = Frame::with_reserve(crate::engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("frame");
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(29, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let root = fs.root();
+        let clock = io.need_clock().expect("clock");
+        // Seed a linked-worktree `.git` pointer file (no `.blaze/.gitignore` yet).
+        root.publish(
+            &cx,
+            &Path::new(crate::sweep::GIT).expect(".git"),
+            bstd::fs::Content::bytes(b"gitdir: /external/repo/.git/worktrees/wt1\n"),
+            bstd::fs::Durable::No,
+        )
+        .expect("write .git file");
+        let ignore_path = Path::new(crate::sweep::HOME_IGNORE).expect("ignore path");
+        assert!(root.stat(&cx, &ignore_path).expect("stat").is_none());
+
+        let build = bstd::host::BuildId::of(b"test-build").expect("build id");
+        let me = Me::of(&build, Some("/checkout/small"), Some("/home/u"), &frame);
+        let direct = Asked {
+            me,
+            start: HelperStart::None,
+            replay: ReplayPolicy::Auto { stored_leaves: Some(1545) },
+        };
+        let taken = direct.changed_since(&cx, &fs, &root, &root, &clock, Stored::NONE, &frame).expect("direct sweep");
+        assert!(taken.is_direct_sweep(), "must mark direct_sweep = true");
+        assert_eq!(taken.helper.as_ref().expect("helper").ask_ns, 0);
+        assert!(
+            root.stat(&cx, &ignore_path).expect("stat").is_none(),
+            "direct sweep must skip Taken::begin_for (must not touch or create .blaze/.gitignore)"
+        );
+        assert_eq!(
+            taken.counts(0, 0).git,
+            crate::journal_sweep::GitCheck::NONE,
+            "direct sweep must skip worktree_git_needs_check (direct sweep stats every leaf anyway)"
+        );
+
+        // Control: non-direct-sweep (`ReplayPolicy::Always`) runs `Taken::begin_for`, creating
+        // `.blaze/.gitignore` and setting `git.forced = true` for the linked worktree `.git` file.
+        let non_direct = Asked { me, start: HelperStart::None, replay: ReplayPolicy::Always };
+        let control = non_direct.changed_since(&cx, &fs, &root, &root, &clock, Stored::NONE, &frame).expect("control");
+        assert!(!control.is_direct_sweep());
+        assert!(root.stat(&cx, &ignore_path).expect("stat").is_some(), "control must run Taken::begin_for");
+        assert!(control.counts(0, 0).git.forced, "control must detect linked-worktree external .git");
     }
 }
