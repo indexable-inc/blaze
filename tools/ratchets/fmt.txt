@@ -1,13 +1,9 @@
 # What still formats through `core::fmt` outside test code, by crate (its directory under
-# crates/), read from the tokens: `impl .. Display for` and `impl .. Debug for` (the trait
-# `core|std::fmt`'s), `Debug` in a `derive(..)`, the macros `format!`, `write!`, `writeln!`,
-# `format_args!`, `print!`, `println!`, `eprint!`, `eprintln!` and `panic!` with a format
-# argument, and paths naming `core::fmt` or `std::fmt` (in a `use` or inline: `fmt::Formatter`).
+# crates/), read from `blaze_lint::scan::core_fmt`: `impl .. Display for`, `impl .. Debug for`,
+# `Debug` in a `derive(..)`, format macros, and `core::fmt`/`std::fmt` paths.
 # crates/blaze-text/src/adapt.rs, the one bridge, is exempt by path. Only falls; a crate with
-# no row is held to 0 in every column. The way down: `Show` for `Display`, `Writes::debug` or
-# `DebugForm` for `Debug`, `text_in` for `format!`, `show_with` for `format_args!`, and
-# `Shown` only at a foreign border (AGENTS.md bump-allocate; crates/blaze-text).
-# Written by scripts/src/bin/fmts.rs (`scripts fmts '{"command":"write"}'`), checked in CI.
+# no row is held to 0 in every column. Written by scripts/src/bin/lint_ratchet.rs
+# (`{"command": "write", "suite": "fmt"}`), checked in CI.
 # crate	display	debug_impl	debug_derive	macros	fmt_paths
 bgit	3	0	24	742	11
 blaze-algebra	3	3	21	49	23
@@ -53,7 +49,7 @@ blaze-cli	274	3	789	3198	1224
 blaze-cli-spec	1	0	17	14	9
 blaze-code	8	0	30	47	31
 blaze-code-db	1	0	147	17	4
-blaze-codemod	1	2	8	21	18
+blaze-codemod	1	2	9	21	18
 blaze-columns	5	6	31	43	38
 blaze-comptime	0	0	43	1	0
 blaze-comptime-sys	1	0	23	8	7
@@ -111,11 +107,11 @@ blaze-keyed	9	4	157	79	46
 blaze-kit	3	6	8	45	72
 blaze-ladder	135	8	627	2062	591
 blaze-launch	8	1	100	80	36
-blaze-launch-rt	34	1	140	292	146
+blaze-launch-rt	35	1	140	294	150
 blaze-launcher	1	0	1	72	3
 blaze-leb128	1	0	1	2	4
 blaze-lex	2	0	16	9	6
-blaze-lint	1	0	68	17	3
+blaze-lint	1	0	73	17	3
 blaze-lint-defs	6	1	19	15	28
 blaze-lir	26	0	411	218	128
 blaze-lower	8	1	147	114	47

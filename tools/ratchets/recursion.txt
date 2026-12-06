@@ -1,9 +1,8 @@
-# The functions that call themselves directly, outside test code, by crate (its directory
-# under crates/), read from the syntax (mutual recursion is out of its reach). Only shrinks; a
-# crate with no row is held to 0, except by a file moved in whole from another crate, counted
-# as it stood at the base; the new layer's crates are held to 0 whatever it says
-# (AGENTS.md bounded-progress). Written by scripts/src/bin/recursion.rs (`{"command":
-# "write"}`), checked in CI.
+# The functions that call themselves directly, outside test code, by crate (its directory under
+# crates/): blaze-lint's `Rule::Recursion` findings. Only shrinks; a crate with no row is held to
+# 0, except by a file moved in whole from another crate; the new layer's crates are held to 0
+# whatever it says (AGENTS.md bounded-progress).
+# Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "recursion"}`), checked in CI.
 # crate	functions
 bgit	9
 blaze-blake3	2

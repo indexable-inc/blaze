@@ -218,7 +218,9 @@ By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
 ### blaze-fetch
 
 - **`remote_cas_256_seed_workspace_streaming_and_pipelined_dst`** *tested* (`crates/blaze-fetch/src/remote_cas.rs`): across 256 deterministic seeds of a 10,000-record workspace with 5..=20-key PR edits, the streaming Remote CAS core guarantees 0% Bloom false negatives, monotone join-semilattice union laws, strict PublicOss/OrgPrivate isolation, overlapped boot+pull+ compile+background-push execution, >98% fewer bytes transferred than full-store tarballs, and zero leaked allocations.
+  Controls: `remote_cas_skip_record_digest_check`, `remote_cas_leak_private_key_to_public_cdn`, `remote_cas_skip_bloom_delta_filter`, `remote_cas_skip_bloom_trailer_verify`.
 - **`stream_exec_256_seed_dst`** *tested* (`crates/blaze-fetch/src/stream_exec.rs`): Across 256 randomized monorepo streaming schedules with chunk reorderings, cold lazy-slot faults, local-store pre-population, and tampering: (a) `LaunchMainNow` NEVER fires before verified header + 100% of `StartupSpine` chunks are Merkle-verified and mapped; (b) ZERO unverified chunks are ever mapped; (c) Every faulted lazy slot resolves via sequential stream or deduplicated `PriorityRangeFetch`; (d) Monorepo sibling bytes downloaded == 0; (e) `Counting::assert_empty()` holds on every seed.
+  Controls: `stream_exec_skip_merkle_proof_check`, `stream_exec_launch_before_startup_spine_complete`, `stream_exec_download_sibling_monorepo_packages`, `stream_exec_skip_header_attestation_check`.
 - **`auth_required_sparse_index_attaches_authorization_and_catches_dropped_auth`** *tested* (`crates/blaze-fetch/src/tests/auth.rs`): authenticated sparse-index batches attach `Authorization` whenever credentials are required or configured for a private registry, redact secrets in Debug/errors, and surface typed `IndexWhy::Unauthorized` naming the registry and credential source on HTTP 401.
   Controls: `dropped_sparse_index_authorization`, `dropped_crate_fetch_authorization`.
 - **`auth_required_crate_fetch_attaches_authorization_and_catches_dropped_auth`** *tested* (`crates/blaze-fetch/src/tests/auth.rs`): authenticated `.crate` downloads expand the registry's `dl` template, attach `Authorization` via `drive::step` -> `FetchIo::send`, never broadcast private hashes to LAN peers, store identical content-addressed records, and report secret-free `UnauthorizedInfo` on HTTP 401.
@@ -995,7 +997,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-6254 claims. By level: 30 none, 479 unverified, 414 obligation, 5284 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
+6272 claims. By level: 30 none, 479 unverified, 422 obligation, 5294 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1024,7 +1026,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-launcher | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-mem | 0 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
-| blaze-own | 20 | 22 | 76 | 143 | 7 | 0 | 0 | 0 |
+| blaze-own | 20 | 22 | 84 | 143 | 7 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
 | blaze-proc-macro | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -1038,7 +1040,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
 | blaze-std | 0 | 70 | 19 | 1628 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 357 | 110 | 2247 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 357 | 110 | 2257 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |

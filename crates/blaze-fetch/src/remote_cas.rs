@@ -4781,7 +4781,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_cas_the_oracle_catches_skip_record_digest_check() {
+    fn the_oracle_catches_remote_cas_skip_record_digest_check() {
         blaze_sim::control(
             Config::cases(256),
             "none",
@@ -4792,7 +4792,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_cas_the_oracle_catches_leak_private_key_to_public_cdn() {
+    fn the_oracle_catches_remote_cas_leak_private_key_to_public_cdn() {
         blaze_sim::control(
             Config::cases(256),
             "none",
@@ -4803,7 +4803,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_cas_the_oracle_catches_skip_bloom_delta_filter() {
+    fn the_oracle_catches_remote_cas_skip_bloom_delta_filter() {
         blaze_sim::control(
             Config::cases(256),
             "none",
@@ -4814,7 +4814,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_cas_the_oracle_catches_skip_bloom_trailer_verify() {
+    fn the_oracle_catches_remote_cas_skip_bloom_trailer_verify() {
         blaze_sim::control(
             Config::cases(256),
             "none",

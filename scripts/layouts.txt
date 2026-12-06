@@ -450,6 +450,8 @@ crates/blaze-launch/src/lib.rs	WARM_BOOT_IMAGE_MAGIC	none
 crates/blaze-lint/src/rules/discarded_error.rs	CONVERSION	not persisted: lint rule table of error conversion methods
 crates/blaze-lint/src/rules/discarded_error.rs	CONVERSIONS	not persisted: lint rule table of error conversion methods
 crates/blaze-lint/src/rules/fmt_idiom.rs	UNIT_FORMAT	not persisted: lint rule pattern constant for unit format strings
+crates/blaze-lint/src/scan.rs	A_MAGIC	not persisted: unit test fixture string inside magic_scan test
+crates/blaze-lint/src/scan.rs	CUSTOM_MAGIC	not persisted: unit test fixture string inside magic_scan test
 crates/blaze-lint/src/sequences.rs	SAW_FMT_MAGIC	not persisted: in-memory lint DFA token-seen bitmask flag
 crates/blaze-mcp/src/lib.rs	DEFAULT_SERVER_VERSION	not persisted: MCP initialize server version string
 crates/blaze-mcp/src/lib.rs	PROTOCOL_VERSION	not persisted: MCP JSON-RPC protocol version string

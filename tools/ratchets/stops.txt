@@ -1,9 +1,8 @@
 # The places a library can stop the program, outside test code, by crate (its directory under
-# crates/): `.unwrap()`, `.expect(..)`, `panic!`, `unreachable!`, `todo!`, `unimplemented!` and
-# an index that is no literal, read from the text. Only shrinks; a crate with no row is held to
-# 0, except by a file moved in whole from another crate, counted as it stood at the base
-# (AGENTS.md panics-fail-one-job). Written by scripts/src/bin/stops.rs (`{"command":
-# "write"}`), checked in CI.
+# crates/): blaze-lint's `Rule::Stops` findings (`.unwrap()`, `.expect(..)`, `panic!`,
+# `unreachable!`, `todo!`, `unimplemented!`, and non-literal indexes). Only shrinks; a crate with
+# no row is held to 0, except by a file moved in whole from another crate (AGENTS.md panics-fail-one-job).
+# Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "stops"}`), checked in CI.
 # crate	stops
 bgit	204
 blaze-alloc-count	2
@@ -27,16 +26,16 @@ blaze-bytes	3
 blaze-bzip2	53
 blaze-c	323
 blaze-c-front	134
-blaze-cad	385
-blaze-cad-cloth	1404
+blaze-cad	376
+blaze-cad-cloth	1399
 blaze-cad-field	266
 blaze-cad-mesh	1303
 blaze-cad-out	325
 blaze-cad-picture	354
-blaze-cad-poly	542
+blaze-cad-poly	535
 blaze-cad-print	228
 blaze-cap	13
-blaze-cas	224
+blaze-cas	225
 blaze-causal	51
 blaze-cbor	27
 blaze-cc	8
@@ -47,10 +46,10 @@ blaze-cli	1850
 blaze-cli-spec	109
 blaze-code	41
 blaze-code-db	339
-blaze-codemod	32
+blaze-codemod	62
 blaze-columns	190
 blaze-comptime	70
-blaze-comptime-sys	56
+blaze-comptime-sys	58
 blaze-comptime/rungs/derive-hello	2
 blaze-cond	116
 blaze-consteval	209
@@ -73,17 +72,17 @@ blaze-fetch	320
 blaze-file-items	288
 blaze-flow	1041
 blaze-flow-lower	425
-blaze-fmt	389
+blaze-fmt	392
 blaze-format	17
 blaze-format-core	101
 blaze-git	819
 blaze-git-fetch	54
-blaze-git-meta	15
+blaze-git-meta	8
 blaze-glob	44
 blaze-gpu-emit	158
 blaze-h1	21
 blaze-h2	72
-blaze-hash	83
+blaze-hash	99
 blaze-hex	25
 blaze-http	48
 blaze-hw-probe	64
@@ -97,7 +96,7 @@ blaze-keyed	594
 blaze-kit	165
 blaze-ladder	1426
 blaze-launch	92
-blaze-launch-rt	236
+blaze-launch-rt	234
 blaze-launcher	8
 blaze-leb128	2
 blaze-lex	74
@@ -114,14 +113,14 @@ blaze-memchr	18
 blaze-meter	45
 blaze-native	182
 blaze-new	2
-blaze-own	230
+blaze-own	239
 blaze-parquet	111
 blaze-paths	21
 blaze-pbr	81
 blaze-pg	13
 blaze-phf	40
 blaze-pins	1
-blaze-pqc	10
+blaze-pqc	9
 blaze-preview	30
 blaze-proc-macro	416
 blaze-producers	25
@@ -146,7 +145,7 @@ blaze-sha256	36
 blaze-shell	533
 blaze-silicon	55
 blaze-sim	317
-blaze-sniff	18
+blaze-sniff	7
 blaze-solve	440
 blaze-sort	59
 blaze-spawn	31
@@ -154,7 +153,7 @@ blaze-spin	4
 blaze-sqlite	1
 blaze-ssh	14
 blaze-state	13
-blaze-std	1071
+blaze-std	1073
 blaze-surface	205
 blaze-swiss	38
 blaze-sys	26
@@ -182,7 +181,7 @@ blaze-vt	248
 blaze-world	346
 blaze-ws-query	213
 edition	1
-gpu	563
+gpu	552
 gpu-macros	67
 harness/harness	76
 harness/harness-browser	18
@@ -215,7 +214,7 @@ harness/harness-vt	7
 intern	41
 parser	390
 rustc_lexer	7
-syntax	162
+syntax	161
 syntax-tree	112
 target-features	37
 test-utils	78

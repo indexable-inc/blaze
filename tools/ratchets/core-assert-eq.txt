@@ -14,7 +14,7 @@ blaze-consteval	460
 blaze-ctx	87
 blaze-ladder	3718
 blaze-launcher	10
-blaze-lint	650
+blaze-lint	655
 blaze-proc-macro	1034
 blaze-producers	17
 blaze-project-ruby	8

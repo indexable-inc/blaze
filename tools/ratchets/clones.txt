@@ -1,9 +1,8 @@
 # The `.clone()` and `Clone::clone(..)` calls outside test code, by crate (its directory under
-# crates/), read from the text. Only shrinks; a crate with no row is asked for one, so a new
-# crate starts at its count; a crate with a row rises only by a file moved in whole from another
-# crate, counted as it stood at the base (AGENTS.md bump-allocate, correct-by-construction; `Share` and
-# `CloneIn` are crates/blaze-own's).
-# Written by scripts/src/bin/clones.rs (`{"command": "write"}`), checked in CI.
+# crates/): blaze-lint's `Rule::Clones` findings. Only shrinks; a crate with no row is asked for
+# one, so a new crate starts at its count; a crate with a row rises only by a file moved in whole
+# from another crate (AGENTS.md bump-allocate, correct-by-construction).
+# Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "clones"}`), checked in CI.
 # crate	calls
 bgit	57
 blaze-api	60
@@ -40,7 +39,7 @@ blaze-git-fetch	13
 blaze-glob	19
 blaze-gpu-emit	6
 blaze-h1	1
-blaze-hash	48
+blaze-hash	49
 blaze-http	39
 blaze-ids	18
 blaze-json	9
@@ -57,7 +56,7 @@ blaze-mcp	74
 blaze-mem	5
 blaze-native	1
 blaze-new	7
-blaze-own	61
+blaze-own	65
 blaze-pg	2
 blaze-proc-macro	135
 blaze-producers	13

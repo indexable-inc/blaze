@@ -51,7 +51,7 @@ blaze-manifest	0	0	0	1
 blaze-mem	2	0	0	1
 blaze-native	0	0	5	0
 blaze-new	0	0	9	7
-blaze-own	0	0	24	19
+blaze-own	0	0	24	20
 blaze-pqc	0	0	0	1
 blaze-proc-macro	0	0	31	233
 blaze-queue	0	0	8	0

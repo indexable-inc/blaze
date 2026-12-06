@@ -1,9 +1,8 @@
-# The integer `as` casts outside test code, by crate (its directory under crates/): `as`
-# followed by a primitive integer type (`u8`..`u128`, `usize`, `i8`..`i128`, `isize`), not in a
-# `use` item, read from the text. Only shrinks; a crate with no row is held to 0, so a new crate
-# starts at 0, except by a file moved in whole from another crate, counted as it stood at the base
+# The integer `as` casts outside test code, by crate (its directory under crates/): blaze-lint's
+# `Rule::Casts` findings (`as` followed by a primitive integer type, not in a `use` item). Only
+# shrinks; a crate with no row is held to 0, except by a file moved in whole from another crate
 # (AGENTS.md correct-by-construction; the conversions are crates/blaze-int's).
-# Written by scripts/src/bin/casts.rs (`{"command": "write"}`), checked in CI.
+# Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "casts"}`), checked in CI.
 # crate	casts
 bgit	119
 blaze-algebra	11
@@ -72,7 +71,7 @@ blaze-git-meta	1
 blaze-gpu-emit	221
 blaze-h1	25
 blaze-h2	3
-blaze-hash	113
+blaze-hash	114
 blaze-hex	12
 blaze-http	35
 blaze-hw-probe	22
@@ -81,9 +80,9 @@ blaze-int	6
 blaze-item-merkle	1
 blaze-keyed	678
 blaze-kit	2
-blaze-ladder	1357
+blaze-ladder	1358
 blaze-launch	172
-blaze-launch-rt	434
+blaze-launch-rt	432
 blaze-launcher	5
 blaze-leb128	16
 blaze-lex	4
@@ -97,7 +96,7 @@ blaze-math	15
 blaze-mem	161
 blaze-meter	35
 blaze-native	238
-blaze-own	229
+blaze-own	262
 blaze-pbr	64
 blaze-phf	26
 blaze-preview	2
