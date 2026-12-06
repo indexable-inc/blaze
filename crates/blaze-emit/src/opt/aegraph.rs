@@ -2824,7 +2824,7 @@ fn register_folded_float<'a>(
     c
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "hot-path e-class algebraic shape recorder taking split scalar operand components")]
 fn record_binary_shape(
     eg: &mut AeGraph<'_>,
     class: EClassId,
@@ -2902,7 +2902,7 @@ fn record_binary_shape(
 /// - `(x * c1) * c2 -> x * (c1 * c2)` (chaining into `0`, `x`, `neg(x)`, or `shl(x, k)`)
 /// - `(x & c1) & c2 -> x & (c1 & c2)`, `(x | c1) | c2`, `(x ^ c1) ^ c2`
 /// - `shl(shl(x, k1), k2) -> shl(x, k1 + k2)` and `lshr(lshr(x, k1), k2) -> lshr(x, k1 + k2)`
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "hot-path inline reassociation taking split e-graph, GVN, scalar type, operand classes, and constants")]
 fn try_inline_reassoc<'a>(
     eg: &mut AeGraph<'a>,
     gvn: &mut ScopedGvn<'a>,
@@ -3175,7 +3175,7 @@ struct ClassFixup {
 }
 
 /// Phase 3: Constant-branch folding + integrated liveness/DCE + single-pass SSA emission.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "elaboration phase takes disjoint read-only analysis slices alongside mutable stats and allocator")]
 fn elaborate<'a>(
     view: &View<'_>,
     eg: &AeGraph<'a>,
@@ -3678,7 +3678,7 @@ fn resolve_class_operand(
     0
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "elaboration emitter taking disjoint read-only e-graph/remapping slices and output function builder")]
 fn emit_enode(
     view: &View<'_>,
     inst: usize,
@@ -3841,7 +3841,7 @@ fn emit_enode(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "original-instruction emitter taking disjoint read-only e-graph/remapping slices and output function builder")]
 fn emit_orig_inst(
     view: &View<'_>,
     inst: usize,
