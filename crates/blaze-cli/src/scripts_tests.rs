@@ -291,6 +291,30 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         sdk_identity_for_host(&env, "riscv64gc-unknown-linux-gnu").is_none(),
         "unpinned host yields None"
     );
+    // Cross-target builds (`target != host`) must NEVER fall back to the host's `/usr` sysroot.
+    assert!(
+        super::sdk_identity_for(&env, LINUX_HOST, "x86_64-unknown-linux-gnu").is_none(),
+        "cross-target without pinned sysroot must yield None, never host LinuxHost"
+    );
+    let cross_root = std::env::temp_dir().join(std::format!(
+        "blaze-cross-sysroot-test-{}-{}",
+        std::process::id(),
+        0u32
+    ));
+    let _ = std::fs::remove_dir_all(&cross_root);
+    std::fs::create_dir_all(cross_root.join("include")).expect("create cross include dir");
+    std::fs::write(cross_root.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("write features.h");
+    let cross_root_str = cross_root.to_str().expect("utf8 cross_root");
+    env.target_sysroot_env = Some(cross_root_str);
+    assert!(
+        matches!(
+            super::sdk_identity_for(&env, LINUX_HOST, "x86_64-unknown-linux-gnu"),
+            Some(NativeSysrootId::Pinned(_))
+        ),
+        "cross-target with BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU must key by NativeSysrootId::Pinned"
+    );
+    drop(env);
+    let _ = std::fs::remove_dir_all(&cross_root);
 
     // Commands that did not resolve a Linux host sysroot leave `env.linux_sysroot = Ok(None)`:
     // `linux_native_setting_for_env` MUST refuse immediately without touching `/usr/include`.

@@ -579,6 +579,12 @@ pub fn push_pinned_sysroot_flags<'a>(
     if !has_sysroot {
         out.push(String::from_str_in(sysroot_flag, alloc));
         out.push(String::from_str_in(sdk_host, alloc));
+        if target.contains("-linux-") {
+            out.push(String::from_str_in("-idirafter", alloc));
+            let mut inc = String::from_str_in(sdk_host.trim_end_matches('/'), alloc);
+            inc.push_str("/include");
+            out.push(inc);
+        }
     }
     if target.contains("-apple-darwin") {
         let has_min = existing_args
