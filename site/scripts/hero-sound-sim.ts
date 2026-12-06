@@ -341,10 +341,12 @@ export async function renderHero(a: {
 	igniter?: string;
 	early?: number;
 	untrimmed?: boolean;
+	/** More instants told, on the minute's clock (scripts/fox-voice-check.ts: the fox's growl and bark at a visitor). */
+	more?: SimEvent[];
 }): Promise<SimOut> {
 	const scene = a.scene ?? 'day';
 	const space = isSpace(scene) ? scene : null;
-	const told = space ? spaceTold(space) : TOLD;
+	const told = (space ? spaceTold(space) : TOLD).concat((a.more ?? []).map((e) => ({ ...e, time: e.time + DAY_FROM }))).sort((p, q) => p.time - q.time);
 	const sr = 48000;
 	const ctx = new OfflineAudioContext(2, Math.round(sr * a.seconds), sr);
 	const igniter = a.igniter === undefined ? undefined : Promise.resolve(Uint8Array.from(atob(a.igniter), (c) => c.charCodeAt(0)).buffer);

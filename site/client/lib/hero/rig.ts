@@ -369,6 +369,11 @@ export type FoxPose = {
 	/** The chest's swell with a breath: about 1. */
 	breath: number;
 	/**
+	 * Hackles up (0..1): the fur along its back from the shoulders to the hips raised on end, the coat standing taller
+	 * over the spine with the belly's line where it was (`HACKLE_RISE`).
+	 */
+	hackles?: number;
+	/**
 	 * Each end of the trunk (chest, hips) raised off the ground it would lie on by this much: where the body lying,
 	 * sitting or curled over a slab's step or a rise would be in it (behave.ts `Fox.fitBody`). 0 when left out.
 	 */
@@ -400,6 +405,12 @@ export function foxHead(nb: V3, hC: number, pitch: number, p: { neck: number; he
 	const head = chain(translate(hp[0], hp[1], hp[2]), rotY(hC + p.headYaw), rotZ(p.headPitch), rotX(p.headRoll));
 	return { neck, head, hp, nose: xform(head, [0.24, -0.03, 0]) };
 }
+/**
+ * Hackles up (`FoxPose.hackles` 1): how much taller the coat over the trunk stands (a fraction: about 2.5 cm on its
+ * back), and how far below the trunk bones' middle the belly's line is, which stays where it was (actors.ts `pelt`).
+ */
+const HACKLE_RISE = 0.11;
+const HACKLE_FROM = 0.11;
 
 export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 	const down = clamp(p.sit + p.lie);
@@ -458,9 +469,12 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 		hipY -= downH;
 		hips = chain(translate(hx, hipY, hz), rotY(hH), rotZ(pitch), rotX(p.rollH));
 	}
-	out[ABONE.foxChest] = mul(chest, scale(1, p.breath, p.breath));
-	out[ABONE.foxHips] = hips;
-	out[ABONE.foxBelly] = chain(translate((cx + hx) / 2, (chestY + hipY) / 2 - 0.005, (cz + hz) / 2), rotY(Math.atan2(-(cz - hz), cx - hx)), rotZ(pitch), rotX((p.roll + p.rollH) / 2), scale(1, 0.5 + 0.5 * p.breath, 0.5 + 0.5 * p.breath));
+	// (Hackles: the coat scaled up from its lowest line, so the back rises and the belly stays.)
+	const hk = p.hackles ?? 0;
+	const bristle = chain(translate(0, HACKLE_RISE * HACKLE_FROM * hk, 0), scale(1, 1 + HACKLE_RISE * hk, 1 + 0.25 * HACKLE_RISE * hk));
+	out[ABONE.foxChest] = chain(chest, bristle, scale(1, p.breath, p.breath));
+	out[ABONE.foxHips] = mul(hips, bristle);
+	out[ABONE.foxBelly] = chain(translate((cx + hx) / 2, (chestY + hipY) / 2 - 0.005, (cz + hz) / 2), rotY(Math.atan2(-(cz - hz), cx - hx)), rotZ(pitch), rotX((p.roll + p.rollH) / 2), bristle, scale(1, 0.5 + 0.5 * p.breath, 0.5 + 0.5 * p.breath));
 
 	// ---- legs ----
 	const fwdC: V3 = [Math.cos(hC), 0, -Math.sin(hC)];
