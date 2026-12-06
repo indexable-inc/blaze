@@ -12,7 +12,7 @@
 // A chapter is a child of `film`, in order. Its beats are the captions: text shown from `from` to `to` seconds into
 // the chapter, *starred words* drawn in fire. A beat with `card` true is a title card: the line the chapter turns on,
 // set large in the middle of the frame; the rest sit low, like subtitles. A FilmNum or FilmText child is a value its scene shows: numbers are
-// measurements (docs/benchmarks.md), never invented, and a scene that shows one says what it is.
+// measurements (pinned commits, warm median), never invented, and a scene that shows one says what it is.
 using flecs.meta
 
 struct FilmChapter(title: string, scene: string, seconds: f32)

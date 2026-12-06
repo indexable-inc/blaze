@@ -941,7 +941,7 @@ mod tests {
         Ok(())
     }
 
-    /// 256-seed random FSM DST proving:
+    /// The invariant: 256-seed random FSM DST proving:
     /// - exact observable I/O trace equivalence (`orig.run(w) == min.run(w)`),
     /// - Myhill-Nerode minimality (pairwise distinguishability of all quotient states),
     /// - strict canonical idempotence (`minimize(minimize(M)) == minimize(M)`).

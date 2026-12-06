@@ -389,6 +389,7 @@ blaze-cbor = { path = "crates/blaze-cbor" }
 blaze-cc = { path = "crates/blaze-cc" }
 blaze-cert = { path = "crates/blaze-cert" }
 blaze-check = { path = "crates/blaze-check" }
+blaze-cir = { path = "crates/blaze-cir" }
 blaze-cli = { path = "crates/blaze-cli" }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
 blaze-code = { path = "crates/blaze-code" }
@@ -431,11 +432,13 @@ blaze-hash = { path = "crates/blaze-hash", features = ["shared"] }
 blaze-hashcons = { path = "crates/blaze-hashcons" }
 blaze-hex = { path = "crates/blaze-hex" }
 blaze-http = { path = "crates/blaze-http", default-features = false }
+blaze-hw-probe = { path = "crates/blaze-hw-probe" }
 blaze-id = { path = "crates/blaze-id" }
 blaze-ids = { path = "crates/blaze-ids" }
 blaze-impls = { path = "crates/blaze-impls" }
 blaze-int = { path = "crates/blaze-int" }
 blaze-item-merkle = { path = "crates/blaze-item-merkle" }
+blaze-js = { path = "crates/blaze-js" }
 blaze-json = { path = "crates/blaze-json" }
 blaze-keyed = { path = "crates/blaze-keyed" }
 blaze-kit = { path = "crates/blaze-kit" }
@@ -488,6 +491,7 @@ blaze-semver = { path = "crates/blaze-semver" }
 blaze-sfi-verify = { path = "crates/blaze-sfi-verify" }
 blaze-sha1 = { path = "crates/blaze-sha1" }
 blaze-sha256 = { path = "crates/blaze-sha256" }
+blaze-silicon = { path = "crates/blaze-silicon" }
 blaze-sim = { path = "crates/blaze-sim" }
 blaze-solve = { path = "crates/blaze-solve" }
 blaze-sort = { path = "crates/blaze-sort" }
@@ -507,6 +511,7 @@ blaze-tokens = { path = "crates/blaze-tokens" }
 blaze-toml = { path = "crates/blaze-toml" }
 blaze-toolchain = { path = "crates/blaze-toolchain" }
 blaze-trace = { path = "crates/blaze-trace" }
+blaze-tts = { path = "crates/blaze-tts" }
 blaze-ty = { path = "crates/blaze-ty" }
 blaze-typeck = { path = "crates/blaze-typeck" }
 blaze-unicode = { path = "crates/blaze-unicode" }

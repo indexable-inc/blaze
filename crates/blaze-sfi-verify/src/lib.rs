@@ -1142,8 +1142,8 @@ mod tests {
         assert!(hc_proof.tenant_mem_count() == 0);
     }
 
-    /// The invariant (proved: `lean/BlazeAarch64/BinaryVerifier.lean` `verifyAarch64Blob_sound`):
-    /// Across 256 deterministic seeds, valid SFI blobs pass under all policies, and EVERY SINGLE
+    /// The invariant (proved: lean/BlazeAarch64/BinaryVerifier.lean): `verifyAarch64Blob_sound` —
+    /// across 256 deterministic seeds, valid SFI blobs pass under all policies, and EVERY SINGLE
     /// adversarial mutation (SVC, MRS, MSR SPSel, unmasked LDR/STR, unguarded BLR, BR, BL, non-LR RET,
     /// missing BTI c, missing MSR SSBS #0, missing CSDB, guard-interior branch, unmetered loop,
     /// pinned ABI reg clobber, unchecked x27 write) is rejected loudly with the exact typed error!

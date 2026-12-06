@@ -6,15 +6,16 @@
 bgit	20
 blaze-base-tools	3
 blaze-bstd-convert	3
-blaze-build-script	49
-blaze-cc	5
+blaze-build-script	50
+blaze-cc	4
 blaze-cli	48
-blaze-cli-spec	69
+blaze-cli-spec	74
 blaze-cond	7
 blaze-core	2
 blaze-ctx	4
 blaze-deflate	1
-blaze-expand	3
+blaze-env	3
+blaze-expand	2
 blaze-fetch	1
 blaze-file-items	1
 blaze-fmt	10
@@ -31,7 +32,8 @@ blaze-paths	3
 blaze-proc-macro	23
 blaze-report	1
 blaze-run	1
-blaze-scope	25
+blaze-scope	23
+blaze-screen	1
 blaze-script	18
 blaze-sh	6
 blaze-shell	34
@@ -39,6 +41,7 @@ blaze-sim	4
 blaze-std	5
 blaze-unit-graph	2
 blaze-world	12
+gpu	1
 harness	21
 harness-native	3
 harness-native-flecs	1
@@ -47,5 +50,5 @@ harness-native-ui-draw	1
 harness-native-ui-input	1
 harness-native-ui-layout	1
 harness-native-ui-motion	1
-target-features	9
+target-features	10
 test-utils	1

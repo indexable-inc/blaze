@@ -14,7 +14,7 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-blaze-hw-probe = { path = "../blaze-hw-probe" }
+blaze-hw-probe.workspace = true
 
 [lints]
 workspace = true

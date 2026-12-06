@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-285 invariants, 51 refinements, 13 reference models.
-By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
+300 invariants, 51 refinements, 13 reference models.
+By level: 242 tested, 92 simulated, 1 model-checked, 16 proved.
 
 ## Invariants
 
@@ -25,6 +25,11 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 
 - **`the_report_does_not_depend_on_the_lock_order`** *tested* (`crates/blaze-audit/src/tests.rs`): the report, as JSON and as text, does not depend on the order of the lock's packages.
   Controls: `a_caret_that_keeps_only_the_major`.
+
+### blaze-cap
+
+- **`monotone_attenuation_holds_across_256_seeds`** *tested* (`crates/blaze-cap/src/tests.rs`): for EVERY random `(parent, child, probe)` across 256 seeds, `parent.attenuate(&child)` NEVER grants any FS, Net, Env, or Proc request denied by `parent` or `child`, equals their exact set-theoretic intersection, monotonically bounds `ResourceLimits`, commutes on all probes, and survives `.blzcap` encode/decode round-trip.
+  Controls: `attenuate_union_instead_of_intersection`, `fs_prefix_without_segment_boundary`, `skipped_metadata_ip_deny`, `corrupted_blzcap_blake3_trailer`.
 
 ### blaze-cas
 
@@ -77,7 +82,7 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
   Controls: `a_publish_that_writes_its_head_first`.
 - **`a_take_stopped_anywhere_leaves_no_root_or_the_whole_set_and_the_next_command_finishes_it`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): taking a published set verifies every record digest, maps existing segments before fetching the prefix (surviving interleaved concurrent generation flips, compaction, grace-window expiry, and unlinks), never names the root before the set is whole, and leaves either no root or the whole set after any interruption or sync failure.
   Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`, `a_take_that_maps_after_prefix`.
-- **`the_sweep_follows_what_was_read_and_nothing_else`** *tested* (`crates/blaze-cli/src/sweep.rs`): the sweep checks every file, manifest, absent probe, and directory listing recorded in the leaf table without trusting racy timestamps.
+- **`the_sweep_follows_what_was_read_and_nothing_else`** *simulated* (`crates/blaze-cli/src/sweep.rs`): the sweep checks every file, manifest, absent probe, and directory listing recorded in the leaf table without trusting racy timestamps.
   Controls: `a_racy_stamp_trusted`, `a_forgotten_absent_probe`.
 - **`every_acknowledged_row_payload_is_reachable_after_a_cut`** *tested* (`crates/blaze-cli/src/tests/engine_answer_rows_tests.rs`): every acknowledged row payload and carried payload is pinned and reachable after a cut at any point of a rows-answer write.
   Controls: `an_unpinned_carried_payload`.
@@ -93,6 +98,13 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
   Controls: `results_left_in_claimer_order`.
 - **`the_rows_looked_at_cover_every_change_and_no_more_when_nothing_moved`** *simulated* (`crates/blaze-cli/src/tests/journal_sweep_tests.rs`): the journal sweep inspects every row affected by a change, folder event, lost subtree, or untrusted journal continuation, and inspects no checkout row when nothing moved.
   Controls: `a_lost_subtree_ignored`, `a_folder_name_not_reaching_beneath_it`, `a_reset_or_a_future_id_trusted`.
+
+### blaze-code-db
+
+- **`dst_256_seeds_semantic_id_alpha_rename_and_relocation_invariance`** *tested* (`crates/blaze-code-db/src/semantic_nbe_tests.rs`): for every randomly generated typed AST, alpha-renaming bound variables/params/ type-params, permuting commutative operands/effect-rows/refinements, and relocating across files/modules/spans preserves `SemanticItemId` bit-for-bit, while changing the effect row changes `SemanticItemId`.
+  Controls: `semantic_planted_bugs`.
+- **`dst_256_seeds_nbe_normalization_preserves_eval_semantics`** *tested* (`crates/blaze-code-db/src/semantic_nbe_tests.rs`): for every randomly generated closed typed NbE term `e` (ground int, open lambda, or type-level `[u32; e]`), NbE normalization preserves evaluation semantics (`eval(e) == eval(nbe_normalize(e))`) and is strictly idempotent (`nbe(nbe(e)) == nbe(e)` and `semantic_id(nbe(e)) == semantic_id(nbe(nbe(e)))`).
+  Controls: `semantic_planted_bugs`.
 
 ### blaze-columns
 
@@ -196,10 +208,6 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 - **`property_world_matches_reference_model_and_bijection`** *tested* (`crates/blaze-ecs/src/tests.rs`): any sequence of spawns, despawns, component sets/removals, exclusive `ChildOf` reparenting, and `IsA` inheritance links preserves exact entity liveness, direct and inherited component values, `ChildOf` exclusivity, and table-row bijection against the reference model.
   Controls: `stale_entity_row_update`.
 
-### blaze-emit
-
-  Controls: `a_missing_loop_extension`.
-
 ### blaze-engine
 
 - **`reused_child_slots_up_to_64_handle_concurrent_spawns_late_answers_and_churn`** *simulated* (`crates/blaze-engine/src/code_pool_relay_sim.rs`): up to 64 bounded child slots reused across sequential & concurrent incarnations with interleaved in-flight makes, early exits, and `Late` timeouts never fail with `ExitedChild`, never leak slots, and deliver every live child's exact serial answer.
@@ -209,6 +217,8 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 
 ### blaze-fetch
 
+- **`remote_cas_256_seed_workspace_streaming_and_pipelined_dst`** *tested* (`crates/blaze-fetch/src/remote_cas.rs`): across 256 deterministic seeds of a 10,000-record workspace with 5..=20-key PR edits, the streaming Remote CAS core guarantees 0% Bloom false negatives, monotone join-semilattice union laws, strict PublicOss/OrgPrivate isolation, overlapped boot+pull+ compile+background-push execution, >98% fewer bytes transferred than full-store tarballs, and zero leaked allocations.
+- **`stream_exec_256_seed_dst`** *tested* (`crates/blaze-fetch/src/stream_exec.rs`): Across 256 randomized monorepo streaming schedules with chunk reorderings, cold lazy-slot faults, local-store pre-population, and tampering: (a) `LaunchMainNow` NEVER fires before verified header + 100% of `StartupSpine` chunks are Merkle-verified and mapped; (b) ZERO unverified chunks are ever mapped; (c) Every faulted lazy slot resolves via sequential stream or deduplicated `PriorityRangeFetch`; (d) Monorepo sibling bytes downloaded == 0; (e) `Counting::assert_empty()` holds on every seed.
 - **`auth_required_sparse_index_attaches_authorization_and_catches_dropped_auth`** *tested* (`crates/blaze-fetch/src/tests/auth.rs`): authenticated sparse-index batches attach `Authorization` whenever credentials are required or configured for a private registry, redact secrets in Debug/errors, and surface typed `IndexWhy::Unauthorized` naming the registry and credential source on HTTP 401.
   Controls: `dropped_sparse_index_authorization`, `dropped_crate_fetch_authorization`.
 - **`auth_required_crate_fetch_attaches_authorization_and_catches_dropped_auth`** *tested* (`crates/blaze-fetch/src/tests/auth.rs`): authenticated `.crate` downloads expand the registry's `dl` template, attach `Authorization` via `drive::step` -> `FetchIo::send`, never broadcast private hashes to LAN peers, store identical content-addressed records, and report secret-free `UnauthorizedInfo` on HTTP 401.
@@ -222,6 +232,15 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 
 - **`resplit_equals_split_after_random_edits`** *tested* (`crates/blaze-file-items/src/split/tests.rs`): a resplit after any edit is the split of the new text, digests and all.
   Controls: `a_suffix_kept_unsynced`.
+
+### blaze-formal
+
+- **`dst_256_octagon_galois_soundness_and_widening`** *tested* (`crates/blaze-formal/src/tests.rs`): for every random state and octagonal transfer sequence, concrete execution stays inside `gamma(oct)`, every closed octagon satisfies tight strengthening, and every emitted `BoundsCheckElidedProof` holds concretely.
+  Controls: `all_four_planted_formal_bugs`.
+- **`dst_256_sct_termination_soundness`** *tested* (`crates/blaze-formal/src/tests.rs`): every call graph accepted by `verify_termination` terminates on adversarial concrete non-negative integer executions.
+  Controls: `all_four_planted_formal_bugs`.
+- **`the_oracle_catches_all_four_planted_formal_bugs`** *tested* (`crates/blaze-formal/src/tests.rs`): every planted bug (skipped Octagon strengthening, skipped SCT idempotent check, skipped TV UB check, skipped Rely-Guarantee inclusion) is caught by the verification oracle while the clean `NoPlant` build passes all 256 seeds.
+  Controls: `all_four_planted_formal_bugs`.
 
 ### blaze-git
 
@@ -329,6 +348,11 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 - **`mpsc_ring_delivers_whole_events_with_exact_drop_accounting`** *tested* (`crates/blaze-launch-rt/src/telemetry.rs`): the lock-free MPSC telemetry ring delivers whole events without tearing or out-of-turn reads and accounts for every dropped event exactly.
   Controls: `skip_turn_check`.
 
+### blaze-lir
+
+- **`fsm_min_256_seed_dst_trace_equivalence_minimality_and_idempotence`** *tested* (`crates/blaze-lir/src/fsm_min.rs`): 256-seed random FSM DST proving: - exact observable I/O trace equivalence (`orig.run(w) == min.run(w)`), - Myhill-Nerode minimality (pairwise distinguishability of all quotient states), - strict canonical idempotence (`minimize(minimize(M)) == minimize(M)`).
+  Controls: `wrong_state_merge`, `skipped_hopcroft_refinement`.
+
 ### blaze-machine
 
 - **`durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run`** *tested* (`crates/blaze-machine/src/durable.rs`): running a `#![blaze::sans_io]` Machine for N steps, serializing its `DurableJournal` to canonical CBOR, dropping the machine completely (scale-to-zero / crash), restoring from bytes, replaying via `DurableReplayHandler`, and continuing to completion produces bit-for-bit identical output AND identical final CBOR journal bytes to an uninterrupted run — with zero duplicate calls to the live handler for steps `0..N`.
@@ -425,6 +449,11 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 - **`each_row_ends_once_with_the_result_its_child_gives`** *simulated* (`crates/blaze-run/src/sim/zygote.rs`): every test row finishes once with its child's verified report digest or typed non-pass outcome, never counting a killed or corrupt child as passed.
   Controls: `a_report_taken_without_its_digest`, `a_killed_child_counted_as_passed`.
 
+### blaze-sfi-verify
+
+- **`adversarial_dst_256_seeds_rejects_100_percent_of_attacks`** *proved* (`lean/BlazeAarch64/BinaryVerifier.lean`) (`crates/blaze-sfi-verify/src/lib.rs`): `verifyAarch64Blob_sound` — across 256 deterministic seeds, valid SFI blobs pass under all policies, and EVERY SINGLE adversarial mutation (SVC, MRS, MSR SPSel, unmasked LDR/STR, unguarded BLR, BR, BL, non-LR RET, missing BTI c, missing MSR SSBS #0, missing CSDB, guard-interior branch, unmetered loop, pinned ABI reg clobber, unchecked x27 write) is rejected loudly with the exact typed error!
+  Controls: `empty_and_out_of_bounds_blobs`.
+
 ### blaze-sim
 
 - **`every_draw_is_calm_on_the_calm_tape`** *tested* (`crates/blaze-sim/src/draw/tests.rs`): on the calm tape every draw here gives its simplest value: `bool` false, `option` `None`, `one_of` the first item, `array` zeros, `bytes` the least size of zeros, `char` a space, `text` the least size of spaces, `text_from` the least size of the alphabet's first letter, every float 0.0 or its range's start, `u128` and `i128` 0, `weighted` the first alternative with a weight, `btree_map` the least size (keys and values calm).
@@ -437,6 +466,12 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
   Controls: `a_text_from_leaking_past_its_alphabet`.
 - **`calm_delivers_in_the_order_asked`** *simulated* (`crates/blaze-sim/src/flight/tests.rs`): on a calm tape the answers are delivered in the order they were asked.
   Controls: `a_deliver_that_swap_removes`.
+- **`dpor_five_independent_threads_explore_one_trace`** *tested* (`crates/blaze-sim/src/formal/tests.rs`): 5 independent threads (naive interleavings = 113,400 for 2 steps each, > 120!) collapse to exactly **1** explored trace under Optimal Source-DPOR with zero leaks.
+  Controls: `dpor_planted_lost_update_in_minimal_traces`, `linearizability_planted_stale_read`, `quorum_planted_split_brain_and_byzantine_violations`.
+- **`linearizability_concurrent_register_passes_and_proof_audits`** *tested* (`crates/blaze-sim/src/formal/tests.rs`): concurrent atomic register history (including a pending write observed by a concurrent read!) is linearizable and passes independent proof auditing with zero leaks.
+  Controls: `dpor_planted_lost_update_in_minimal_traces`, `linearizability_planted_stale_read`, `quorum_planted_split_brain_and_byzantine_violations`.
+- **`quorum_majority_grid_and_byzantine_verify`** *tested* (`crates/blaze-sim/src/formal/tests.rs`): majority (`n = 3, 5, 7`), grid (`3x3`, `4x4`), and Byzantine (`n = 4, f = 1`; `n = 7, f = 2`) quorum systems all produce verified proofs with exact minimum overlaps.
+  Controls: `dpor_planted_lost_update_in_minimal_traces`, `linearizability_planted_stale_read`, `quorum_planted_split_brain_and_byzantine_violations`.
 - **`a_kept_line_reads_back_as_written`** *tested* (`crates/blaze-sim/src/kept/tests.rs`): every kept failure line written by `write_line` round-trips through the kept-file parser as a single line without splitting on its reason text. (b) A property of the engine itself: for drawn test paths, versions, tapes and whys, the line [`write_line`] writes reads back through the file's reader as exactly that line: text -> line -> parse -> tape is the identity (the tape's trailing zeros cut, as a tape's text always is). Prints: `blaze-sim: kept::tests::a_kept_line_reads_back_as_written: 300 cases, <n> choices`
   Controls: `a_why_written_whole`.
 - **`linear_passes_on`** *tested* (`crates/blaze-sim/src/scaling/tests.rs`): linear work satisfies `O(N)` scaling on both time and space axes.
@@ -462,6 +497,11 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
 
 - **`canonical_keys_are_equal_exactly_up_to_renaming`** *tested* (`crates/blaze-solve/src/tests/canon_keys.rs`): `Canon::term`'s keys of two terms are equal exactly when the terms are equal up to a one-to-one renaming of their inference variables. Prints `blaze-sim: <this file>:<line>: 400 cases, <n> choices`.
   Controls: `a_canon_not_cleared_between_forms`.
+
+### blaze-spawn
+
+- **`sentry_256_seed_host_variation_determinism_dst`** *tested* (`crates/blaze-spawn/src/sentry_tests.rs`): across 256 deterministic seeds, wildly different simulated hosts (different host timestamps, host PIDs, host inodes, host root paths, and host-shuffled directory orderings) produce bit-for-bit identical guest replies, `ReadLog` digests, output hashes, and RPC replies for every workload.
+  Controls: `planted_host_leak`.
 
 ### blaze-sql
 
@@ -507,8 +547,12 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
   Controls: `pointer_loop_miss`.
 - **`property_dotenv_round_trip`** *tested* (`crates/blaze-std/src/dotenv.rs`): dotenv formatting and parsing round-trip arbitrary keys and escaped values without loss.
   Controls: `skipped_escapes`.
+- **`multi_fs_256_seed_property_invariants`** *tested* (`crates/blaze-std/src/fs/opts.rs`): across 256 deterministic seeds of random filesystems, block sizes, offsets, and lengths, every planner upholds exact alignment, bounded chunk sizes, Rule-51 read selection, Phase-2 full durability, and zero silent fallbacks.
+  Controls: `silent_reflink_fallback`, `partial_sector_trim`, `weak_superblock_sync`, `silent_direct_io_fallback`.
 - **`property_escape_round_trip_and_sanitizer_never_leaks_xss`** *tested* (`crates/blaze-std/src/html.rs`): HTML entity escaping round-trips arbitrary UTF-8 and `sanitize_html_in` never emits `<script`, `onerror=`, or `javascript:`.
   Controls: `bypassed_javascript_url_check`.
+- **`hw_floor_256_seed_planner_and_rdma_batch_dst`** *tested* (`crates/blaze-std/src/hw.rs`): across 256 deterministic seeds of random workloads, message sizes, block sizes, and hardware profiles: 1. ConnectX-7 selects `RdmaVerbs`, routes `<= rdma_inline_max` to `SendInline` and larger messages to DMA, amortizes `IBV_SEND_SIGNALED` to 1 per doorbell batch, and sets `gpudirect = true` iff both NIC & GPU support GPUDirect RDMA; 2. `BypassPolicy::RequireKernelBypass` never falls back on a non-bypass NIC (Rule 3); 3. `RWF_ATOMIC` strictly enforces `[min, max]`, power-of-2 length, and natural alignment; 4. `NumaPinPlan` matches `nic.numa_node == block.numa_node` with zero cross-socket traffic when colocated and assigns a physical core inside that NUMA socket; 5. Pure-Rust 64 B `NvmeSqe` & 16 B `NvmeCqe` batching round-trips bit-for-bit behind 1 MMIO doorbell write.
+  Controls: `rdma_double_signal_and_mmio_split`.
 - **`property_lz4_round_trip_and_hostile_bytes_never_panic`** *tested* (`crates/blaze-std/src/lz4.rs`): LZ4 raw blocks and v1.6.4 frames round-trip with verified XXH32 checksums and hostile bytes never panic.
   Controls: `skipped_frame_checksum`.
 - **`property_hostile_markdown_obeys_limits_escapes_script_and_strips_ansi`** *tested* (`crates/blaze-std/src/markdown/tests.rs`): hostile markdown respects depth/size limits, escapes HTML script tags, and strips ANSI escapes.
@@ -575,7 +619,7 @@ By level: 230 tested, 90 simulated, 1 model-checked, 15 proved.
   Controls: `a_key_that_ignores_an_argument`, `two_points_sharing_entries`, `a_memo_that_never_evicts`, `calls_put_under_the_grandparent`.
 - **`provenance_records_the_calls_made`** *tested* (`crates/blaze-std/src/tests/eval.rs`): the graph `Provenance` writes holds exactly the calls made, each under the call whose body made it, in order.
   Controls: `a_key_that_ignores_an_argument`, `two_points_sharing_entries`, `a_memo_that_never_evicts`, `calls_put_under_the_grandparent`.
-- **`stale_clone_forces_nothing`** *tested* (`crates/blaze-std/src/tests/explicit.rs`): no clone made through a `Flushed` forces writeback, whatever was written behind it. The oracle is the simulated disk's ledger. `plant` is the bug planted.
+- **`stale_clone_forces_nothing`** *simulated* (`crates/blaze-std/src/tests/explicit.rs`): no clone made through a `Flushed` forces writeback, whatever was written behind it. The oracle is the simulated disk's ledger. `plant` is the bug planted.
   Controls: `a_stale_flushed_cloned`.
 - **`a_flight_computes_a_key_once_at_a_time`** *simulated* (`crates/blaze-std/src/tests/flight.rs`): a key is computed at most once at a time, and the table stays in its bound.
   Controls: `a_flight_that_computes_twice`.
@@ -951,7 +995,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5560 claims. By level: 32 none, 481 unverified, 399 obligation, 4599 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
+6254 claims. By level: 30 none, 479 unverified, 414 obligation, 5284 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -965,21 +1009,22 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-cas | 0 | 0 | 1 | 0 | 0 | 2 | 0 | 0 |
 | blaze-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-comptime-sys | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| blaze-core | 0 | 0 | 36 | 0 | 0 | 0 | 0 | 16 |
+| blaze-core | 0 | 0 | 40 | 0 | 0 | 0 | 0 | 16 |
+| blaze-env | 0 | 0 | 0 | 11 | 0 | 0 | 0 | 0 |
 | blaze-expand | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-fixed | 0 | 8 | 1 | 8 | 0 | 0 | 0 | 0 |
 | blaze-format-core | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | blaze-graph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| blaze-hash | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| blaze-hash | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ids | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
 | blaze-kit | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ladder | 1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
-| blaze-launch-rt | 0 | 0 | 25 | 0 | 0 | 0 | 0 | 0 |
+| blaze-launch-rt | 0 | 0 | 26 | 0 | 0 | 0 | 0 | 0 |
 | blaze-launcher | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-mem | 0 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
-| blaze-own | 22 | 22 | 76 | 143 | 9 | 0 | 0 | 0 |
+| blaze-own | 20 | 22 | 76 | 143 | 7 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
 | blaze-proc-macro | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -987,20 +1032,19 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-scope | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sha256 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-shapes | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| blaze-sim | 0 | 17 | 0 | 534 | 0 | 0 | 0 | 0 |
+| blaze-sim | 0 | 17 | 0 | 802 | 0 | 0 | 0 | 0 |
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
-| blaze-std | 0 | 70 | 19 | 1616 | 0 | 0 | 0 | 0 |
+| blaze-std | 0 | 70 | 19 | 1628 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 359 | 90 | 1849 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 357 | 110 | 2247 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
 | consts | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | defaults | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | derives | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| extensions | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
 | gpu | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
@@ -1014,7 +1058,7 @@ A checked attribute and an obligation are counted, not listed.
 | queue | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | ranges | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | syntax-tree | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| tests | 0 | 0 | 1 | 4 | 0 | 0 | 0 | 0 |
+| tests | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
 | theorems | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | traits | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | x1-waker-01 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -1093,27 +1137,25 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-own::raw::RawBuf#4`** *none* none (`crates/blaze-own/src/raw.rs:25`): Dropping it frees the block and drops no `T`: which slots hold values is the owner's to know.
 - **`blaze-own::rc::Rc#1`** *none* none (`crates/blaze-own/src/rc.rs:45`): As `Arc`'s: `ptr` is a block of `alloc` (or an equivalent clone) for `Layout::for_value` of it, whose `strong` count includes this owner.
 - **`blaze-own::soa::Soa#1`** *none* none (`crates/blaze-own/src/soa.rs:584`): `base` is a block of `alloc` for `Soa::layout(cap)` when `cap != 0` and rows are not sized 0, else dangling aligned to `C::ALIGN`; column `field` starts at `base + C::PREFIX[field] * cap`; rows `0..len` of every column hold values; `len <= cap`; `cap` is `usize::MAX` when rows are sized 0.
-- **`blaze-own::sorted::SortedMap#1`** *none* none (`crates/blaze-own/src/sorted.rs:31`): The keys are strictly increasing.
-- **`blaze-own::sorted::SortedSet#1`** *none* none (`crates/blaze-own/src/sorted.rs:609`): The values are strictly increasing.
 - **`blaze-own::thin_arc::ThinArc#1`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:115`): For every public constructor of `ThinArc`, `ptr` points to a live block allocated by `alloc` with `block_layout::<H, T, A>(len)`, with full-block provenance; its `HeaderPrefix`, `alloc`, `header`, and `len` trailing `T` values at `data_offset::<H, T, A>()` are initialized, and `strong` accounts for this handle (or is immortal). Evidence: `tests::drop_counts_no_leaks_no_double_drops`.
 - **`blaze-own::thin_arc::ThinArc#2`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:119`): For the private empty-string sentinel used exclusively by [`ThinStr`], `ptr` points to [`EMPTY_STR`] (`strong == u32::MAX`, `len == 0`) and only `HeaderPrefix` is ever read. Evidence: `tests::thin_str_roundtrip_eq_hash_and_empty_zero_alloc`.
 - **`blaze-own::unmanaged_lists::UnmanagedLists#1`** *none* none (`crates/blaze-own/src/unmanaged_lists.rs:36`): `ends` is non-decreasing and its last element equals `items.len()` (or `ends` and `items` are both empty).
 - **`blaze-own::unmanaged_soa::RawSoa#1`** *none* none (`crates/blaze-own/src/unmanaged_soa.rs:62`): When `C::ROW_SIZE == 0`: `cap == u32::MAX`, `base == dangling_for::<C>()`, and nothing is allocated.
 - **`blaze-own::unmanaged_soa::RawSoa#2`** *none* none (`crates/blaze-own/src/unmanaged_soa.rs:64`): When `C::ROW_SIZE != 0 && cap == 0`: `len == 0`, `base == dangling_for::<C>()`, and nothing is allocated.
 - **`blaze-own::unmanaged_soa::RawSoa#3`** *none* none (`crates/blaze-own/src/unmanaged_soa.rs:66`): Otherwise `base` is a live block allocated for `layout_for::<C>(cap as usize)` by the matching branded allocator/arena, column `field` starts at `col_start_in::<C>(base, cap as usize, field)`, `len <= cap`, and rows `0..len` of every column hold initialized values.
-- **`blaze-own::vec::Drain#1`** *none* none (`crates/blaze-own/src/vec.rs:1311`): The vector's length is the range's start; slots `front..back` hold the values not yet given out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves down to the length.
-- **`blaze-own::vec::IntoIter#1`** *none* none (`crates/blaze-own/src/vec.rs:1223`): Slots `front..back` of `buf` hold the values not yet given out.
+- **`blaze-own::vec::Drain#1`** *none* none (`crates/blaze-own/src/vec.rs:1320`): The vector's length is the range's start; slots `front..back` hold the values not yet given out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves down to the length.
+- **`blaze-own::vec::IntoIter#1`** *none* none (`crates/blaze-own/src/vec.rs:1232`): Slots `front..back` of `buf` hold the values not yet given out.
 - **`blaze-own::vec::Vec#1`** *none* none (`crates/blaze-own/src/vec.rs:36`): The first `len` slots of `buf` hold values; `len <= buf.capacity()`.
 - **`blaze-own::vec::as_slice#1`** *unverified* trusted (`crates/blaze-own/src/vec.rs:167`): `as_slice` is pure Unverified: core::slice::raw::from_raw_parts constructs a shared slice without mutating state.
-- **`blaze-own::vec::index#1`** *unverified* trusted (`crates/blaze-own/src/vec.rs:946`): `index` is pure Unverified: core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state.
-- **`blaze-own::vec::index#2`** *unverified* trusted (`crates/blaze-own/src/vec.rs:946`): `index` is noalloc Unverified: core::slice::SliceIndex is sealed; slice indexing never allocates.
-- **`blaze-own::vec::index_mut#1`** *unverified* trusted (`crates/blaze-own/src/vec.rs:955`): `index_mut` is pure Unverified: core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state.
-- **`blaze-own::vec::index_mut#2`** *unverified* trusted (`crates/blaze-own/src/vec.rs:955`): `index_mut` is noalloc Unverified: core::slice::SliceIndex is sealed; slice indexing never allocates.
+- **`blaze-own::vec::index#1`** *unverified* trusted (`crates/blaze-own/src/vec.rs:955`): `index` is pure Unverified: core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state.
+- **`blaze-own::vec::index#2`** *unverified* trusted (`crates/blaze-own/src/vec.rs:955`): `index` is noalloc Unverified: core::slice::SliceIndex is sealed; slice indexing never allocates.
+- **`blaze-own::vec::index_mut#1`** *unverified* trusted (`crates/blaze-own/src/vec.rs:964`): `index_mut` is pure Unverified: core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state.
+- **`blaze-own::vec::index_mut#2`** *unverified* trusted (`crates/blaze-own/src/vec.rs:964`): `index_mut` is noalloc Unverified: core::slice::SliceIndex is sealed; slice indexing never allocates.
 - **`blaze-shapes::hunts_find_the_hit#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function hunts_find_the_hit holds of its model: a loop that returns, or breaks with, a field its match arm bound gives the Rust's values on the inputs it names. Evidence: Lean blaze_shapes.hunts_find_the_hit.spec.proof.
-- **`blaze-sim::check::ended#10`** *unverified* trusted (`crates/blaze-sim/src/check.rs:75`): `ended` is nonblocking Unverified: error Display impls do not block.
-- **`blaze-sim::check::ended#9`** *unverified* trusted (`crates/blaze-sim/src/check.rs:75`): `ended` is pure Unverified: error Display impls format values without external state or blocking.
-- **`blaze-sim::check::report#1`** *unverified* trusted (`crates/blaze-sim/src/check.rs:925`): `report` is pure Unverified: formatting Verdict and Location into String never blocks, suspends, or mutates ambient state.
-- **`blaze-sim::check::report#2`** *unverified* trusted (`crates/blaze-sim/src/check.rs:925`): `report` is nonblocking Unverified: formatting Verdict and Location into String never blocks.
+- **`blaze-sim::check::ended#10`** *unverified* trusted (`crates/blaze-sim/src/check.rs:79`): `ended` is nonblocking Unverified: error Display impls do not block.
+- **`blaze-sim::check::ended#9`** *unverified* trusted (`crates/blaze-sim/src/check.rs:79`): `ended` is pure Unverified: error Display impls format values without external state or blocking.
+- **`blaze-sim::check::report#1`** *unverified* trusted (`crates/blaze-sim/src/check.rs:991`): `report` is pure Unverified: formatting Verdict and Location into String never blocks, suspends, or mutates ambient state.
+- **`blaze-sim::check::report#2`** *unverified* trusted (`crates/blaze-sim/src/check.rs:991`): `report` is nonblocking Unverified: formatting Verdict and Location into String never blocks.
 - **`blaze-sim::flight::kill#2`** *unverified* trusted (`crates/blaze-sim/src/flight.rs:135`): `kill` is nopanic Unverified: Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop.
 - **`blaze-sim::kind::of_test#2`** *unverified* trusted (`crates/blaze-sim/src/kind.rs:64`): `of_test` is nopanic Unverified: str::get(start..) returns Option and core::str::is_char_boundary's internal check never panics.
 - **`blaze-sim::shrink::new_in#1`** *unverified* trusted (`crates/blaze-sim/src/shrink.rs:231`): `new_in` is pure Unverified: Allocator::clone copies an allocator handle without side effects.
@@ -1127,10 +1169,10 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sim::tape::new_in#3`** *unverified* trusted (`crates/blaze-sim/src/tape.rs:109`): `new_in` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
 - **`blaze-sim::text::print_runs#1`** *unverified* trusted (`crates/blaze-sim/src/text.rs:46`): `print_runs` is pure Unverified: fmt::write of u64/usize into &mut String never blocks, suspends, or mutates ambient state.
 - **`blaze-sim::text::print_runs#2`** *unverified* trusted (`crates/blaze-sim/src/text.rs:46`): `print_runs` is nonblocking Unverified: fmt::write of u64/usize into &mut String never blocks.
-- **`blaze-sqlite::CText#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:469`): `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one constructor.
-- **`blaze-sqlite::Connection#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:385`): `Connection::db` is an open `sqlite3` handle from when the connection is made until its drop, which alone closes it. Upheld by `Connection::open_named`, the one constructor, and `Connection::drop`.
-- **`blaze-sqlite::Raw#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:457`): `Raw::stmt` is a live statement prepared on `Raw::connection`, finalized by the raw's drop and by nothing else. Upheld by `Raw::prepare`, the one constructor, and `Raw::drop`.
-- **`blaze-sqlite::Text#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:91`): `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which appends a whole `str`.
+- **`blaze-sqlite::CText#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:534`): `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one constructor.
+- **`blaze-sqlite::Connection#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:450`): `Connection::db` is an open `sqlite3` handle from when the connection is made until its drop, which alone closes it. Upheld by `Connection::open_named`, the one constructor, and `Connection::drop`.
+- **`blaze-sqlite::Raw#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:522`): `Raw::stmt` is a live statement prepared on `Raw::connection`, finalized by the raw's drop and by nothing else. Upheld by `Raw::prepare`, the one constructor, and `Raw::drop`.
+- **`blaze-sqlite::Text#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:98`): `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which appends a whole `str`.
 - **`blaze-std::block::superblock::superblock_digest#1`** *unverified* trusted (`crates/blaze-std/src/block/superblock.rs:87`): `superblock_digest` is noalloc Unverified: BLAKE3 hashes in fixed stack state with zero heap allocation.
 - **`blaze-std::block::superblock::superblock_digest#2`** *unverified* trusted (`crates/blaze-std/src/block/superblock.rs:87`): `superblock_digest` is nopanic Unverified: BLAKE3 update/finalize operates on bounded stack chunks and never panics.
 - **`blaze-std::clock::checked_add#2`** *unverified* trusted (`crates/blaze-std/src/clock.rs:54`): `checked_add` is nopanic Unverified: core::time::Duration::checked_add returns None on overflow and never panics.
@@ -1189,9 +1231,9 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::rng::fill#1`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is pure Unverified: SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state.
 - **`blaze-std::rng::fill#2`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is noalloc Unverified: SplitMix64::fill writes directly into out and never allocates.
 - **`blaze-std::rng::fill#3`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is nonblocking Unverified: SplitMix64::fill is in-memory PRNG arithmetic and never blocks.
-- **`blaze-std::rt::panicking#1`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1116`): `panicking` is nopanic Unverified: std::thread::panicking reads the per-thread panic counter without panicking.
-- **`blaze-std::rt::panicking#2`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1116`): `panicking` is noalloc Unverified: std::thread::panicking reads the per-thread panic counter without allocating.
-- **`blaze-std::rt::panicking#3`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1116`): `panicking` is nonblocking Unverified: std::thread::panicking reads the per-thread panic counter without blocking.
+- **`blaze-std::rt::panicking#1`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1137`): `panicking` is nopanic Unverified: std::thread::panicking reads the per-thread panic counter without panicking.
+- **`blaze-std::rt::panicking#2`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1137`): `panicking` is noalloc Unverified: std::thread::panicking reads the per-thread panic counter without allocating.
+- **`blaze-std::rt::panicking#3`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1137`): `panicking` is nonblocking Unverified: std::thread::panicking reads the per-thread panic counter without blocking.
 - **`blaze-std::streams::handler#1`** *unverified* trusted (`crates/blaze-std/src/streams.rs:94`): `handler` is pure Unverified: Arc::new allocates a fresh Arc for the handler and never mutates ambient state.
 - **`blaze-std::task::said#1`** *unverified* trusted (`crates/blaze-std/src/task.rs:859`): `said` is nopanic Unverified: Any::type_id is a compiler-generated constant TypeId read.
 - **`blaze-std::task::said#2`** *unverified* trusted (`crates/blaze-std/src/task.rs:859`): `said` is noalloc Unverified: Any::type_id allocates nothing.
@@ -1206,9 +1248,9 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::backtrace::registers#3`** *unverified* trusted (`crates/blaze-sys/src/backtrace.rs:41`): `registers` is nonblocking Unverified: inline register read never blocks.
 - **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:320`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
 - **`blaze-sys::linux::wait::clock_gettime_vdso#2`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:320`): `clock_gettime_vdso` is nopanic Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page or makes the system call and returns an integer, never unwinding or panicking.
-- **`blaze-sys::macos::__error#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is noalloc Unverified: libSystem thread-local errno pointer.
-- **`blaze-sys::macos::__error#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is nopanic Unverified: libSystem thread-local errno pointer.
-- **`blaze-sys::macos::__error#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `__error` is nonblocking Unverified: libSystem thread-local errno pointer never blocks.
+- **`blaze-sys::macos::__error#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:220`): `__error` is noalloc Unverified: libSystem thread-local errno pointer.
+- **`blaze-sys::macos::__error#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:220`): `__error` is nopanic Unverified: libSystem thread-local errno pointer.
+- **`blaze-sys::macos::__error#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:220`): `__error` is nonblocking Unverified: libSystem thread-local errno pointer never blocks.
 - **`blaze-sys::macos::__ulock_wait#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:143`): `__ulock_wait` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::__ulock_wait#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:143`): `__ulock_wait` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::__ulock_wait2#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:140`): `__ulock_wait2` is noalloc Unverified: libSystem C syscall.
@@ -1217,35 +1259,35 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::macos::__ulock_wake#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:146`): `__ulock_wake` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::clonefile#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:190`): `clonefile` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::clonefile#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:190`): `clonefile` is nopanic Unverified: libSystem C syscall.
-- **`blaze-sys::macos::dlopen#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:226`): `dlopen` is noalloc Unverified: libSystem C dyld lookup.
-- **`blaze-sys::macos::dlopen#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:226`): `dlopen` is nopanic Unverified: libSystem C dyld lookup.
-- **`blaze-sys::macos::dlsym#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:229`): `dlsym` is noalloc Unverified: libSystem C dyld lookup.
-- **`blaze-sys::macos::dlsym#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:229`): `dlsym` is nopanic Unverified: libSystem C dyld lookup.
+- **`blaze-sys::macos::dlopen#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `dlopen` is noalloc Unverified: libSystem C dyld lookup.
+- **`blaze-sys::macos::dlopen#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:223`): `dlopen` is nopanic Unverified: libSystem C dyld lookup.
+- **`blaze-sys::macos::dlsym#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:226`): `dlsym` is noalloc Unverified: libSystem C dyld lookup.
+- **`blaze-sys::macos::dlsym#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:226`): `dlsym` is nopanic Unverified: libSystem C dyld lookup.
 - **`blaze-sys::macos::fclonefileat#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:193`): `fclonefileat` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::fclonefileat#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:193`): `fclonefileat` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::fcntl#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:199`): `fcntl` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::fcntl#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:199`): `fcntl` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::fcopyfile#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:196`): `fcopyfile` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::fcopyfile#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:196`): `fcopyfile` is nopanic Unverified: libSystem C syscall.
-- **`blaze-sys::macos::getentropy#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:219`): `getentropy` is noalloc Unverified: libSystem C syscall.
-- **`blaze-sys::macos::getentropy#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:219`): `getentropy` is nopanic Unverified: libSystem C syscall.
-- **`blaze-sys::macos::getpid#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:456`): `getpid` is nonblocking Unverified: getpid is a non-blocking process id query.
-- **`blaze-sys::macos::ioctl#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:208`): `ioctl` is noalloc Unverified: libSystem C syscall.
-- **`blaze-sys::macos::ioctl#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:208`): `ioctl` is nopanic Unverified: libSystem C syscall.
+- **`blaze-sys::macos::getentropy#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:216`): `getentropy` is noalloc Unverified: libSystem C syscall.
+- **`blaze-sys::macos::getentropy#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:216`): `getentropy` is nopanic Unverified: libSystem C syscall.
+- **`blaze-sys::macos::getpid#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:453`): `getpid` is nonblocking Unverified: getpid is a non-blocking process id query.
+- **`blaze-sys::macos::ioctl#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:205`): `ioctl` is noalloc Unverified: libSystem C syscall.
+- **`blaze-sys::macos::ioctl#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:205`): `ioctl` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::kevent_id#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:161`): `kevent_id` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::kevent_id#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:161`): `kevent_id` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::kevent_qos#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:149`): `kevent_qos` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::kevent_qos#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:149`): `kevent_qos` is nopanic Unverified: libSystem C syscall.
-- **`blaze-sys::macos::mach_absolute_time#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:212`): `mach_absolute_time` is noalloc Unverified: libSystem commpage clock read.
-- **`blaze-sys::macos::mach_absolute_time#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:212`): `mach_absolute_time` is nopanic Unverified: libSystem commpage clock read.
-- **`blaze-sys::macos::mach_absolute_time#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:212`): `mach_absolute_time` is nonblocking Unverified: libSystem commpage clock read never blocks.
-- **`blaze-sys::macos::mach_continuous_time#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:216`): `mach_continuous_time` is noalloc Unverified: libSystem commpage clock read.
-- **`blaze-sys::macos::mach_continuous_time#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:216`): `mach_continuous_time` is nopanic Unverified: libSystem commpage clock read.
-- **`blaze-sys::macos::mach_continuous_time#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:216`): `mach_continuous_time` is nonblocking Unverified: libSystem commpage clock read never blocks.
+- **`blaze-sys::macos::mach_absolute_time#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:209`): `mach_absolute_time` is noalloc Unverified: libSystem commpage clock read.
+- **`blaze-sys::macos::mach_absolute_time#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:209`): `mach_absolute_time` is nopanic Unverified: libSystem commpage clock read.
+- **`blaze-sys::macos::mach_absolute_time#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:209`): `mach_absolute_time` is nonblocking Unverified: libSystem commpage clock read never blocks.
+- **`blaze-sys::macos::mach_continuous_time#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:213`): `mach_continuous_time` is noalloc Unverified: libSystem commpage clock read.
+- **`blaze-sys::macos::mach_continuous_time#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:213`): `mach_continuous_time` is nopanic Unverified: libSystem commpage clock read.
+- **`blaze-sys::macos::mach_continuous_time#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:213`): `mach_continuous_time` is nonblocking Unverified: libSystem commpage clock read never blocks.
 - **`blaze-sys::macos::memorystatus_control#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:173`): `memorystatus_control` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::memorystatus_control#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:173`): `memorystatus_control` is nopanic Unverified: libSystem C syscall.
-- **`blaze-sys::macos::openat#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:205`): `openat` is noalloc Unverified: libSystem C syscall.
-- **`blaze-sys::macos::openat#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:205`): `openat` is nopanic Unverified: libSystem C syscall.
+- **`blaze-sys::macos::openat#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:202`): `openat` is noalloc Unverified: libSystem C syscall.
+- **`blaze-sys::macos::openat#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:202`): `openat` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::os_unfair_lock_lock#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:179`): `os_unfair_lock_lock` is noalloc Unverified: libSystem C lock.
 - **`blaze-sys::macos::os_unfair_lock_lock#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:179`): `os_unfair_lock_lock` is nopanic Unverified: libSystem C lock.
 - **`blaze-sys::macos::os_unfair_lock_lock_with_options#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:176`): `os_unfair_lock_lock_with_options` is noalloc Unverified: libSystem C lock.
@@ -1256,8 +1298,6 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::macos::os_unfair_lock_unlock#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:187`): `os_unfair_lock_unlock` is noalloc Unverified: libSystem C unlock.
 - **`blaze-sys::macos::os_unfair_lock_unlock#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:187`): `os_unfair_lock_unlock` is nopanic Unverified: libSystem C unlock.
 - **`blaze-sys::macos::os_unfair_lock_unlock#3`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:187`): `os_unfair_lock_unlock` is nonblocking Unverified: libSystem C unlock never blocks.
-- **`blaze-sys::macos::renameatx_np#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:202`): `renameatx_np` is noalloc Unverified: libSystem C syscall.
-- **`blaze-sys::macos::renameatx_np#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:202`): `renameatx_np` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos_kernel::close#3`** *unverified* trusted (`crates/blaze-sys/src/macos_kernel.rs:598`): `close` is noalloc Unverified: libsystem_kernel close_nocancel C fn pointer.
 - **`blaze-sys::macos_kernel::close#4`** *unverified* trusted (`crates/blaze-sys/src/macos_kernel.rs:598`): `close` is nopanic Unverified: libsystem_kernel close_nocancel C fn pointer.
 - **`blaze-sys::macos_kernel::getpid#3`** *unverified* trusted (`crates/blaze-sys/src/macos_kernel.rs:556`): `getpid` is noalloc Unverified: libsystem_kernel __getpid C fn pointer.
@@ -1324,13 +1364,13 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::io::fd::dup#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:157`): `dup` is nopanic Unverified: POSIX dup C syscall.
 - **`blaze-sys::posix::io::fd::dup2#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:161`): `dup2` is noalloc Unverified: POSIX dup2 C syscall.
 - **`blaze-sys::posix::io::fd::dup2#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:161`): `dup2` is nopanic Unverified: POSIX dup2 C syscall.
-- **`blaze-sys::posix::io::fd::fflush#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:898`): `fflush` is noalloc Unverified: POSIX fflush C stdio flush.
-- **`blaze-sys::posix::io::fd::fflush#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:898`): `fflush` is nopanic Unverified: POSIX fflush C stdio flush.
+- **`blaze-sys::posix::io::fd::fflush#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:1044`): `fflush` is noalloc Unverified: POSIX fflush C stdio flush.
+- **`blaze-sys::posix::io::fd::fflush#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:1044`): `fflush` is nopanic Unverified: POSIX fflush C stdio flush.
 - **`blaze-sys::posix::io::fd::pipe#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:165`): `pipe` is noalloc Unverified: POSIX pipe C syscall.
 - **`blaze-sys::posix::io::fd::pipe#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:165`): `pipe` is nopanic Unverified: POSIX pipe C syscall.
 - **`blaze-sys::posix::io::fd::write#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:153`): `write` is noalloc Unverified: POSIX write C syscall.
 - **`blaze-sys::posix::io::fd::write#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:153`): `write` is nopanic Unverified: POSIX write C syscall.
-- **`blaze-sys::posix::io::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:176`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
+- **`blaze-sys::posix::io::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:182`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
 - **`blaze-sys::posix::io::mem::mmap#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:79`): `mmap` is noalloc Unverified: POSIX mmap C syscall.
 - **`blaze-sys::posix::io::mem::mmap#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:79`): `mmap` is nopanic Unverified: POSIX mmap C syscall.
 - **`blaze-sys::posix::io::mem::mprotect#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:87`): `mprotect` is noalloc Unverified: POSIX mprotect C syscall.
@@ -1401,26 +1441,26 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::proc::sched::getpriority#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:45`): `getpriority` is nopanic Unverified: POSIX getpriority C syscall.
 - **`blaze-sys::posix::proc::sched::setpriority#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:51`): `setpriority` is noalloc Unverified: POSIX setpriority C syscall.
 - **`blaze-sys::posix::proc::sched::setpriority#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:51`): `setpriority` is nopanic Unverified: POSIX setpriority C syscall.
-- **`blaze-sys::posix::proc::status::clonefile#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:782`): `clonefile` is noalloc Unverified: macOS clonefile C syscall.
-- **`blaze-sys::posix::proc::status::clonefile#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:782`): `clonefile` is nopanic Unverified: macOS clonefile C syscall.
+- **`blaze-sys::posix::proc::status::clonefile#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:868`): `clonefile` is noalloc Unverified: macOS clonefile C syscall.
+- **`blaze-sys::posix::proc::status::clonefile#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:868`): `clonefile` is nopanic Unverified: macOS clonefile C syscall.
 - **`blaze-sys::posix::proc::status::fchown#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:145`): `fchown` is noalloc Unverified: POSIX fchown C syscall.
 - **`blaze-sys::posix::proc::status::fchown#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:145`): `fchown` is nopanic Unverified: POSIX fchown C syscall.
-- **`blaze-sys::posix::proc::status::fgetxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:962`): `fgetxattr` is noalloc Unverified: macOS fgetxattr C syscall.
-- **`blaze-sys::posix::proc::status::fgetxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:962`): `fgetxattr` is nopanic Unverified: macOS fgetxattr C syscall.
+- **`blaze-sys::posix::proc::status::fgetxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1009`): `fgetxattr` is noalloc Unverified: macOS fgetxattr C syscall.
+- **`blaze-sys::posix::proc::status::fgetxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1009`): `fgetxattr` is nopanic Unverified: macOS fgetxattr C syscall.
 - **`blaze-sys::posix::proc::status::fstat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:132`): `fstat` is noalloc Unverified: POSIX fstat C syscall.
 - **`blaze-sys::posix::proc::status::fstat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:132`): `fstat` is nopanic Unverified: POSIX fstat C syscall.
-- **`blaze-sys::posix::proc::status::fstatfs#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:648`): `fstatfs` is noalloc Unverified: POSIX fstatfs C syscall.
-- **`blaze-sys::posix::proc::status::fstatfs#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:648`): `fstatfs` is nopanic Unverified: POSIX fstatfs C syscall.
+- **`blaze-sys::posix::proc::status::fstatfs#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:708`): `fstatfs` is noalloc Unverified: POSIX fstatfs C syscall.
+- **`blaze-sys::posix::proc::status::fstatfs#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:708`): `fstatfs` is nopanic Unverified: POSIX fstatfs C syscall.
 - **`blaze-sys::posix::proc::status::mkfifo#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:138`): `mkfifo` is noalloc Unverified: POSIX mkfifo C syscall.
 - **`blaze-sys::posix::proc::status::mkfifo#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:138`): `mkfifo` is nopanic Unverified: POSIX mkfifo C syscall.
 - **`blaze-sys::posix::proc::status::realpath#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:164`): `realpath` is noalloc Unverified: POSIX realpath C syscall.
 - **`blaze-sys::posix::proc::status::realpath#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:164`): `realpath` is nopanic Unverified: POSIX realpath C syscall.
-- **`blaze-sys::posix::proc::status::removexattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:954`): `removexattr` is noalloc Unverified: macOS removexattr C syscall.
-- **`blaze-sys::posix::proc::status::removexattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:954`): `removexattr` is nopanic Unverified: macOS removexattr C syscall.
-- **`blaze-sys::posix::proc::status::renameat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:540`): `renameat` is noalloc Unverified: POSIX renameat C syscall.
-- **`blaze-sys::posix::proc::status::renameat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:540`): `renameat` is nopanic Unverified: POSIX renameat C syscall.
-- **`blaze-sys::posix::proc::status::setxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:941`): `setxattr` is noalloc Unverified: macOS setxattr C syscall.
-- **`blaze-sys::posix::proc::status::setxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:941`): `setxattr` is nopanic Unverified: macOS setxattr C syscall.
+- **`blaze-sys::posix::proc::status::removexattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1001`): `removexattr` is noalloc Unverified: macOS removexattr C syscall.
+- **`blaze-sys::posix::proc::status::removexattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1001`): `removexattr` is nopanic Unverified: macOS removexattr C syscall.
+- **`blaze-sys::posix::proc::status::renameat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:600`): `renameat` is noalloc Unverified: POSIX renameat C syscall.
+- **`blaze-sys::posix::proc::status::renameat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:600`): `renameat` is nopanic Unverified: POSIX renameat C syscall.
+- **`blaze-sys::posix::proc::status::setxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:988`): `setxattr` is noalloc Unverified: macOS setxattr C syscall.
+- **`blaze-sys::posix::proc::status::setxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:988`): `setxattr` is nopanic Unverified: macOS setxattr C syscall.
 - **`blaze-sys::posix::proc::wait::waitpid#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/wait.rs:119`): `waitpid` is noalloc Unverified: POSIX waitpid C syscall.
 - **`blaze-sys::posix::proc::wait::waitpid#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/wait.rs:119`): `waitpid` is nopanic Unverified: POSIX waitpid C syscall.
 - **`blaze-sys::posix::signal::__errno_location#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1208`): `__errno_location` is noalloc Unverified: POSIX __errno_location thread-local errno pointer.

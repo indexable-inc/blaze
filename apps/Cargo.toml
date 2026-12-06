@@ -81,9 +81,6 @@ members = [
     "../crates/syntax-tree",
     "../site/explore/wasm",
     "../site/v0.2/shaders",
-    "../site/renderer/core",
-    "../site/renderer/snapshot",
-    "../site/renderer/wasm",
     "../tools/astlog/cli",
     "../tools/astlog/core",
     "../tools/astlog/edit-applier",
@@ -136,12 +133,6 @@ std-allow-rust = [
     "harness-native-ui-view",
     "harness-video",
     "intern",
-    # The site's renderer: site/renderer/build.py builds these three with cargo on a STABLE
-    # toolchain (site/renderer/rust-toolchain.toml), which cannot take blaze's crates (bstd,
-    # blaze-own) or its tool lints yet.
-    "site-render",
-    "site-snapshot",
-    "site-wasm",
     "syntax",
     "syntax-tree",
 ]
@@ -455,9 +446,6 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustc_apfloat = "0.2.3"
 rustc_lexer = { path = "../crates/rustc_lexer" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-site-render = { path = "../site/renderer/core" }
-site-snapshot = { path = "../site/renderer/snapshot" }
-site-wasm = { path = "../site/renderer/wasm" }
 syn = "2.0.117"
 syntax = { path = "../crates/syntax", version = "0.0.0" }
 syntax-tree = { path = "../crates/syntax-tree", version = "0.0.0" }

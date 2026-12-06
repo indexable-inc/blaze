@@ -61,7 +61,7 @@ pub enum ArError {
     Alloc,
 }
 
-const GLOBAL_HEADER: &[u8] = b"!<arch>\n";
+pub(crate) const GLOBAL_HEADER: &[u8; 8] = b"!<arch>\n";
 const THIN_HEADER: &[u8] = b"!<thin>\n";
 const HEADER_LEN: usize = 60;
 const FMAG: &[u8] = b"`\n";

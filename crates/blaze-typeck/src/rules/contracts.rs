@@ -162,38 +162,65 @@ impl VarMap {
     }
 }
 
+const MAX_WORKLIST_ITEMS: usize = 128;
+
 fn collect_pat_bindings(
     body: &BodyView<'_>,
     pat: PatId,
     vars: &mut VarMap,
-    depth: usize,
+    start_depth: usize,
 ) -> Result<(), ContractViolation> {
-    if depth >= MAX_CONTRACT_DEPTH {
-        return Ok(());
-    }
-    let Ok(p) = body.pat(pat) else {
-        return Ok(());
-    };
-    match p {
-        Pat::Bind { sub, .. } => {
-            let _ = vars.intern(pat)?;
-            if let Some(inner) = sub {
-                collect_pat_bindings(body, inner, vars, depth + 1)?;
-            }
+    let mut stack: [(PatId, usize); MAX_WORKLIST_ITEMS] = [(pat, start_depth); MAX_WORKLIST_ITEMS];
+    let mut top: usize = 1;
+    while top > 0 {
+        top -= 1;
+        let Some(&(cur, depth)) = stack.get(top) else {
+            break;
+        };
+        if depth >= MAX_CONTRACT_DEPTH {
+            continue;
         }
-        Pat::Ref { inner, .. } => {
-            collect_pat_bindings(body, inner, vars, depth + 1)?;
-        }
-        Pat::Tuple { elems, .. } => {
-            if let Ok(list) = body.pat_list(elems) {
-                for &child in list {
-                    collect_pat_bindings(body, child, vars, depth + 1)?;
+        let Ok(p) = body.pat(cur) else {
+            continue;
+        };
+        match p {
+            Pat::Bind { sub, .. } => {
+                let _ = vars.intern(cur)?;
+                if let Some(inner) = sub
+                    && let Some(slot) = stack.get_mut(top)
+                {
+                    *slot = (inner, depth + 1);
+                    top += 1;
                 }
             }
+            Pat::Ref { inner, .. } => {
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = (inner, depth + 1);
+                    top += 1;
+                }
+            }
+            Pat::Tuple { elems, .. } => {
+                if let Ok(list) = body.pat_list(elems) {
+                    for &child in list.iter().rev() {
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = (child, depth + 1);
+                            top += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum LinOp {
+    Eval(ExprId, usize),
+    Neg,
+    Add,
+    Sub,
 }
 
 fn extract_lin_term(
@@ -201,69 +228,131 @@ fn extract_lin_term(
     expr: ExprId,
     vars: &VarMap,
     int_lit: &impl Fn(ExprId) -> Option<i64>,
-    depth: usize,
+    start_depth: usize,
 ) -> Option<LinTerm> {
-    if depth >= MAX_CONTRACT_DEPTH {
-        return None;
+    let mut ops: [LinOp; MAX_WORKLIST_ITEMS] = [LinOp::Neg; MAX_WORKLIST_ITEMS];
+    let mut op_len: usize = 1;
+    if let Some(slot) = ops.get_mut(0) {
+        *slot = LinOp::Eval(expr, start_depth);
     }
-    let node = body.expr(expr).ok()?;
-    match node {
-        Expr::Paren(inner) => extract_lin_term(body, inner, vars, int_lit, depth + 1),
-        Expr::Lit(_) => int_lit(expr).map(LinTerm::Const),
-        Expr::Local(pat) => vars.lookup(pat).map(|var| LinTerm::VarOffset { var, offset: 0 }),
-        Expr::Unary { op: UnOp::Neg, operand } => {
-            match extract_lin_term(body, operand, vars, int_lit, depth + 1)? {
-                LinTerm::Const(c) => c.checked_neg().map(LinTerm::Const),
-                LinTerm::VarOffset { var, offset } => {
-                    offset.checked_neg().map(|neg| LinTerm::NegVarOffset { var, offset: neg })
+    let mut vals: [LinTerm; MAX_WORKLIST_ITEMS] = [LinTerm::Const(0); MAX_WORKLIST_ITEMS];
+    let mut val_len: usize = 0;
+
+    while op_len > 0 {
+        op_len -= 1;
+        let &op = ops.get(op_len)?;
+        match op {
+            LinOp::Eval(cur, depth) => {
+                if depth >= MAX_CONTRACT_DEPTH {
+                    return None;
                 }
-                LinTerm::NegVarOffset { var, offset } => {
-                    offset.checked_neg().map(|neg| LinTerm::VarOffset { var, offset: neg })
+                let node = body.expr(cur).ok()?;
+                match node {
+                    Expr::Paren(inner) => {
+                        *ops.get_mut(op_len)? = LinOp::Eval(inner, depth + 1);
+                        op_len += 1;
+                    }
+                    Expr::Lit(_) => {
+                        let c = int_lit(cur)?;
+                        *vals.get_mut(val_len)? = LinTerm::Const(c);
+                        val_len += 1;
+                    }
+                    Expr::Local(pat) => {
+                        let var = vars.lookup(pat)?;
+                        *vals.get_mut(val_len)? = LinTerm::VarOffset { var, offset: 0 };
+                        val_len += 1;
+                    }
+                    Expr::Unary { op: UnOp::Neg, operand } => {
+                        *ops.get_mut(op_len)? = LinOp::Neg;
+                        op_len += 1;
+                        *ops.get_mut(op_len)? = LinOp::Eval(operand, depth + 1);
+                        op_len += 1;
+                    }
+                    Expr::Binary { op: BinOp::Add, lhs, rhs } => {
+                        *ops.get_mut(op_len)? = LinOp::Add;
+                        op_len += 1;
+                        *ops.get_mut(op_len)? = LinOp::Eval(rhs, depth + 1);
+                        op_len += 1;
+                        *ops.get_mut(op_len)? = LinOp::Eval(lhs, depth + 1);
+                        op_len += 1;
+                    }
+                    Expr::Binary { op: BinOp::Sub, lhs, rhs } => {
+                        *ops.get_mut(op_len)? = LinOp::Sub;
+                        op_len += 1;
+                        *ops.get_mut(op_len)? = LinOp::Eval(rhs, depth + 1);
+                        op_len += 1;
+                        *ops.get_mut(op_len)? = LinOp::Eval(lhs, depth + 1);
+                        op_len += 1;
+                    }
+                    _ => return None,
                 }
-                LinTerm::Diff { lhs, rhs } => Some(LinTerm::Diff { lhs: rhs, rhs: lhs }),
-                LinTerm::Sum { .. } => None,
+            }
+            LinOp::Neg => {
+                val_len = val_len.checked_sub(1)?;
+                let operand = *vals.get(val_len)?;
+                let res = match operand {
+                    LinTerm::Const(c) => c.checked_neg().map(LinTerm::Const),
+                    LinTerm::VarOffset { var, offset } => {
+                        offset.checked_neg().map(|neg| LinTerm::NegVarOffset { var, offset: neg })
+                    }
+                    LinTerm::NegVarOffset { var, offset } => {
+                        offset.checked_neg().map(|neg| LinTerm::VarOffset { var, offset: neg })
+                    }
+                    LinTerm::Diff { lhs, rhs } => Some(LinTerm::Diff { lhs: rhs, rhs: lhs }),
+                    LinTerm::Sum { .. } => None,
+                }?;
+                *vals.get_mut(val_len)? = res;
+                val_len += 1;
+            }
+            LinOp::Add => {
+                val_len = val_len.checked_sub(1)?;
+                let r = *vals.get(val_len)?;
+                val_len = val_len.checked_sub(1)?;
+                let l = *vals.get(val_len)?;
+                let res = match (l, r) {
+                    (LinTerm::Const(a), LinTerm::Const(b)) => a.checked_add(b).map(LinTerm::Const),
+                    (LinTerm::VarOffset { var, offset }, LinTerm::Const(c))
+                    | (LinTerm::Const(c), LinTerm::VarOffset { var, offset }) => {
+                        offset.checked_add(c).map(|o| LinTerm::VarOffset { var, offset: o })
+                    }
+                    (LinTerm::NegVarOffset { var, offset }, LinTerm::Const(c))
+                    | (LinTerm::Const(c), LinTerm::NegVarOffset { var, offset }) => {
+                        offset.checked_add(c).map(|o| LinTerm::NegVarOffset { var, offset: o })
+                    }
+                    (
+                        LinTerm::VarOffset { var: a, offset: 0 },
+                        LinTerm::VarOffset { var: b, offset: 0 },
+                    ) => Some(LinTerm::Sum { lhs: a, rhs: b }),
+                    _ => None,
+                }?;
+                *vals.get_mut(val_len)? = res;
+                val_len += 1;
+            }
+            LinOp::Sub => {
+                val_len = val_len.checked_sub(1)?;
+                let r = *vals.get(val_len)?;
+                val_len = val_len.checked_sub(1)?;
+                let l = *vals.get(val_len)?;
+                let res = match (l, r) {
+                    (LinTerm::Const(a), LinTerm::Const(b)) => a.checked_sub(b).map(LinTerm::Const),
+                    (LinTerm::VarOffset { var, offset }, LinTerm::Const(c)) => {
+                        offset.checked_sub(c).map(|o| LinTerm::VarOffset { var, offset: o })
+                    }
+                    (LinTerm::Const(c), LinTerm::VarOffset { var, offset }) => {
+                        c.checked_sub(offset).map(|o| LinTerm::NegVarOffset { var, offset: o })
+                    }
+                    (
+                        LinTerm::VarOffset { var: a, offset: 0 },
+                        LinTerm::VarOffset { var: b, offset: 0 },
+                    ) => Some(LinTerm::Diff { lhs: a, rhs: b }),
+                    _ => None,
+                }?;
+                *vals.get_mut(val_len)? = res;
+                val_len += 1;
             }
         }
-        Expr::Binary { op: BinOp::Add, lhs, rhs } => {
-            let l = extract_lin_term(body, lhs, vars, int_lit, depth + 1)?;
-            let r = extract_lin_term(body, rhs, vars, int_lit, depth + 1)?;
-            match (l, r) {
-                (LinTerm::Const(a), LinTerm::Const(b)) => a.checked_add(b).map(LinTerm::Const),
-                (LinTerm::VarOffset { var, offset }, LinTerm::Const(c))
-                | (LinTerm::Const(c), LinTerm::VarOffset { var, offset }) => {
-                    offset.checked_add(c).map(|o| LinTerm::VarOffset { var, offset: o })
-                }
-                (LinTerm::NegVarOffset { var, offset }, LinTerm::Const(c))
-                | (LinTerm::Const(c), LinTerm::NegVarOffset { var, offset }) => {
-                    offset.checked_add(c).map(|o| LinTerm::NegVarOffset { var, offset: o })
-                }
-                (
-                    LinTerm::VarOffset { var: a, offset: 0 },
-                    LinTerm::VarOffset { var: b, offset: 0 },
-                ) => Some(LinTerm::Sum { lhs: a, rhs: b }),
-                _ => None,
-            }
-        }
-        Expr::Binary { op: BinOp::Sub, lhs, rhs } => {
-            let l = extract_lin_term(body, lhs, vars, int_lit, depth + 1)?;
-            let r = extract_lin_term(body, rhs, vars, int_lit, depth + 1)?;
-            match (l, r) {
-                (LinTerm::Const(a), LinTerm::Const(b)) => a.checked_sub(b).map(LinTerm::Const),
-                (LinTerm::VarOffset { var, offset }, LinTerm::Const(c)) => {
-                    offset.checked_sub(c).map(|o| LinTerm::VarOffset { var, offset: o })
-                }
-                (LinTerm::Const(c), LinTerm::VarOffset { var, offset }) => {
-                    c.checked_sub(offset).map(|o| LinTerm::NegVarOffset { var, offset: o })
-                }
-                (
-                    LinTerm::VarOffset { var: a, offset: 0 },
-                    LinTerm::VarOffset { var: b, offset: 0 },
-                ) => Some(LinTerm::Diff { lhs: a, rhs: b }),
-                _ => None,
-            }
-        }
-        _ => None,
     }
+    if val_len == 1 { vals.first().copied() } else { None }
 }
 
 /// Encodes `lhs <= rhs` (with optional strictness `-1` for `<`) as an [`OctConstraint`].
@@ -349,40 +438,59 @@ fn extract_constraints<'a>(
     vars: &VarMap,
     int_lit: &impl Fn(ExprId) -> Option<i64>,
     out: &mut Vec<(ExprId, OctConstraint), Alloc<'a>>,
-    depth: usize,
+    start_depth: usize,
 ) {
-    if depth >= MAX_CONTRACT_DEPTH {
-        return;
-    }
-    let Ok(node) = body.expr(expr) else {
-        return;
-    };
-    match node {
-        Expr::Paren(inner) => extract_constraints(body, inner, vars, int_lit, out, depth + 1),
-        Expr::Binary { op: BinOp::And, lhs, rhs } => {
-            extract_constraints(body, lhs, vars, int_lit, out, depth + 1);
-            extract_constraints(body, rhs, vars, int_lit, out, depth + 1);
+    let mut stack: [(ExprId, usize); MAX_WORKLIST_ITEMS] = [(expr, start_depth); MAX_WORKLIST_ITEMS];
+    let mut top: usize = 1;
+    while top > 0 {
+        top -= 1;
+        let Some(&(cur, depth)) = stack.get(top) else {
+            break;
+        };
+        if depth >= MAX_CONTRACT_DEPTH {
+            continue;
         }
-        Expr::Binary { op, lhs, rhs } => {
-            let Some(l) = extract_lin_term(body, lhs, vars, int_lit, depth + 1) else {
-                return;
-            };
-            let Some(r) = extract_lin_term(body, rhs, vars, int_lit, depth + 1) else {
-                return;
-            };
-            let constraint = match op {
-                BinOp::Lt => encode_le(l, r, true),
-                BinOp::Le => encode_le(l, r, false),
-                BinOp::Gt => encode_le(r, l, true),
-                BinOp::Ge => encode_le(r, l, false),
-                BinOp::Eq => encode_eq(l, r),
-                _ => None,
-            };
-            if let Some(c) = constraint {
-                out.push((expr, c));
+        let Ok(node) = body.expr(cur) else {
+            continue;
+        };
+        match node {
+            Expr::Paren(inner) => {
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = (inner, depth + 1);
+                    top += 1;
+                }
             }
+            Expr::Binary { op: BinOp::And, lhs, rhs } => {
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = (rhs, depth + 1);
+                    top += 1;
+                }
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = (lhs, depth + 1);
+                    top += 1;
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let Some(l) = extract_lin_term(body, lhs, vars, int_lit, depth + 1) else {
+                    continue;
+                };
+                let Some(r) = extract_lin_term(body, rhs, vars, int_lit, depth + 1) else {
+                    continue;
+                };
+                let constraint = match op {
+                    BinOp::Lt => encode_le(l, r, true),
+                    BinOp::Le => encode_le(l, r, false),
+                    BinOp::Gt => encode_le(r, l, true),
+                    BinOp::Ge => encode_le(r, l, false),
+                    BinOp::Eq => encode_eq(l, r),
+                    _ => None,
+                };
+                if let Some(c) = constraint {
+                    out.push((cur, c));
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 

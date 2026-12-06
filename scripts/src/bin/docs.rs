@@ -1573,7 +1573,7 @@ fn selftest(p: &Patterns) {
             == [
                 "d.md: `unbuilt` is a list, `[crates/x, crates/y]`, not 'crates/x'",
                 "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
-                "d.md: `unbuilt` lists 'foo/y', which is not a repo path under `crates/`, `scripts/`, `tools/`, `pins/`, `library/`, `agents/`",
+                "d.md: `unbuilt` lists 'foo/y', which is not a repo path under `crates/`, `scripts/`, `scripts-release/`, `tools/`, `pins/`, `library/`, `agents/`",
                 "d.md: `unbuilt` lists `crates/x` twice",
                 "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
             ],

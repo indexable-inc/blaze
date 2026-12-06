@@ -212,7 +212,7 @@ impl ConcurrentModel for CounterModel {
 /// The invariant + planted-bug control: atomic RMW passes (`2` equivalence classes), while
 /// planted non-atomic `x = x + 1` is deterministically caught on trace 2 with a replayable trace.
 #[test]
-fn dpor_catches_planted_lost_update_in_minimal_traces() {
+fn the_oracle_catches_dpor_planted_lost_update_in_minimal_traces() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
@@ -555,7 +555,7 @@ fn linearizability_concurrent_register_passes_and_proof_audits() {
 /// Planted-bug control: catches a stale read after sequential writes AND shrinks away unrelated
 /// preamble operations to the minimal conflicting witness.
 #[test]
-fn linearizability_catches_planted_stale_read() {
+fn the_oracle_catches_linearizability_planted_stale_read() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
@@ -1326,7 +1326,7 @@ fn quorum_majority_grid_and_byzantine_verify() {
 /// disjoint write-read stale quorums (`n = 5, r = 2, w = 3`), and insufficient Byzantine
 /// intersection (`n = 3, f = 1, q = 2`).
 #[test]
-fn quorum_catches_planted_split_brain_and_byzantine_violations() {
+fn the_oracle_catches_quorum_planted_split_brain_and_byzantine_violations() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);

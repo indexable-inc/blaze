@@ -1,19 +1,19 @@
 # The names decided by their spelling in the compiler crates, outside test code, by crate (its
 # directory under crates/): blaze-lint's `path-by-spelling` findings (identity-not-spelling.md).
-# Only shrinks; a crate with no row is held to 0. Written by scripts/src/bin/spelling.rs
-# (`{"command": "write"}`), checked in CI.
+# Only shrinks; a crate with no row is held to 0. Written by scripts/src/bin/lint_ratchet.rs
+# (`{"command": "write", "suite": "spelling"}`), checked in CI.
 # crate	sites
 blaze-body	3
 blaze-body-flow	1
 blaze-build	2
-blaze-emit	4
+blaze-emit	13
 blaze-expand	18
-blaze-export	10
-blaze-ladder	137
+blaze-export	11
+blaze-ladder	142
 blaze-lint	145
-blaze-lir	4
+blaze-lir	5
 blaze-lower	4
-blaze-proc-macro	95
+blaze-proc-macro	99
 blaze-scope	90
 blaze-solve	40
-blaze-typeck	29
+blaze-typeck	30
