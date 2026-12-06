@@ -1,11 +1,11 @@
 /**
  * The ones who live in the clearing of "First fire": the little robot, the fox with the flame on its tail, two
- * sparrows. The robot and the fox are jointed toys: every part is built at the origin in its own frame (forward +x,
+ * sparrows. Each part of the robot and fox is built at the origin in its own frame (forward +x,
  * up +y, right +z) on its own bone, to the sizes in rig.ts (`RB`, `FX`), and rig.ts puts the parts in the world each
  * frame. The sparrows are built where they perch.
  */
 import { BONE, C, GLASS } from './world';
-import { type V3, TAU, add, chain, hex, rotX, rotY, rotZ, translate } from './math';
+import { type V3, TAU, add, chain, cross, hex, mulS, norm, rotX, rotY, rotZ, sub, translate } from './math';
 import { MAT, type Mesh, WHO } from './mesh';
 import { ABONE, FX, RB, TAIL_LINK, TAIL_THICK } from './rig';
 
@@ -100,27 +100,104 @@ function robot(mb: Mesh) {
 }
 
 function fox(mb: Mesh) {
-	const fur = hex('#e08a3c');
-	const under = hex('#c9742f');
-	const sock = hex('#4a3a30');
-	// ---- the trunk: chest, belly and hips, three soft lumps that overlap; drawn as one ----
+	const fur = hex('#e88737');
+	const saddle = hex('#bf672f');
+	const guard = hex('#efa04e');
+	const cream = C.cream;
+	const buff = hex('#e6c79c');
+	const sock = hex('#45352e');
+
+	// Cross sections from rump to nose. Markings share the coat surface and its lighting.
+	// Bend a side marking up or down by shifting the samples around that ellipse.
+	type Ring = [x: number, y: number, height: number, width: number, sweep?: number];
+	const coat = (rings: Ring[], marking: (up: number, band: number) => V3) => {
+		const sides = 10;
+		const point = ([x, y, h, w, sweep = 0]: Ring, side: number): V3 => {
+			const a = TAU * (side % sides) / sides;
+			const angle = a + sweep * Math.sin(a);
+			return [x, y + h * Math.cos(angle), w * Math.sin(angle)];
+		};
+		const loops = rings.map(ring => Array.from({ length: sides }, (_, side) => point(ring, side)));
+		for (let side = 0; side < sides; side++) {
+			const ps: V3[] = [], ns: V3[] = [];
+			for (const [i, loop] of loops.entries()) {
+				const lo = loops[Math.max(0, i - 1)], hi = loops[Math.min(rings.length - 1, i + 1)];
+				for (const edge of [side, (side + 1) % sides]) {
+					ps.push(loop[edge]);
+					const around = sub(loop[(edge + 1) % sides], loop[(edge + sides - 1) % sides]);
+					ns.push(norm(cross(around, sub(hi[edge], lo[edge]))));
+				}
+			}
+			const up = Math.cos(TAU * (side + 0.5) / sides);
+			// Share vertices down a stripe up to the edge of a new colour.
+			for (let first = 0; first < rings.length - 1;) {
+				const col = marking(up, first), tris: number[] = [];
+				let end = first;
+				do {
+					const i = 2 * (end - first);
+					tris.push(i, i + 1, i + 3, i, i + 3, i + 2);
+					end++;
+				} while (end < rings.length - 1 && marking(up, end) === col);
+				mb.with({ col }, () => mb.smooth(ps.slice(2 * first, 2 * end + 2), ns.slice(2 * first, 2 * end + 2), tris));
+				first = end;
+			}
+		}
+		// Cap the overlapping ends too: a tight bend can expose the end of a tail link.
+		for (const end of [0, rings.length - 1]) {
+			const [x, y] = rings[end], loop = loops[end];
+			for (let side = 0; side < sides; side++) {
+				const a = loop[side], b = loop[(side + 1) % sides];
+				mb.with({ col: marking(Math.cos(TAU * (side + 0.5) / sides), end === 0 ? 0 : end - 1) }, () =>
+					mb.tri([x, y, 0], end === 0 ? b : a, end === 0 ? a : b));
+			}
+		}
+	};
+	// A lock of guard hairs folded along a ridge. Its wide root sits under the coat;
+	// only the two sloping faces and the swept point break the silhouette.
+	const lock = (root: V3, tip: V3, width: V3, depth: number, col: V3) => {
+		const ridge = mulS(norm(cross(sub(tip, root), width)), depth);
+		const rim = [add(root, width), add(root, ridge), sub(root, width), sub(root, ridge)];
+		mb.with({ col }, () => {
+			for (let i = 0; i < 4; i++) mb.tri(rim[i], rim[(i + 1) % 4], tip);
+			mb.quad(rim[3], rim[2], rim[1], rim[0]);
+		});
+	};
+	const coatColour = (up: number) => up < -0.3 ? buff : up > 0.8 ? saddle : fur;
 	mb.group(() => {
-		// (The belly is as deep as the two ends where it meets them and runs well into both: one body, not three.)
-		mb.with({ bone: ABONE.foxChest }, () => mb.blob([0.14, 0.124, 0.104], (d) => 1 + 0.05 * d[0], { col: fur, rings: 8, seg: 12 }));
-		mb.with({ bone: ABONE.foxBelly }, () => mb.blob([0.235, 0.121, 0.102], (d) => 1 - 0.06 * Math.max(0, -d[1]), { col: fur, rings: 8, seg: 12 }));
-		mb.with({ bone: ABONE.foxHips }, () => mb.blob([0.13, 0.116, 0.102], (d) => 1 - 0.04 * d[0], { col: fur, rings: 8, seg: 12 }));
-		// The neck: thick fur from the chest to the skull.
-		mb.with({ bone: ABONE.foxNeck }, () => mb.rod([-0.05, -0.012, 0], [FX.neck + 0.03, 0, 0], 0.088, 0.068, 10, { col: fur }));
+		mb.with({ bone: ABONE.foxHips }, () =>
+			coat([[-0.135, 0.02, 0.041, 0.038], [-0.08, 0.007, 0.099, 0.092], [0, 0.004, 0.12, 0.109], [0.1, 0.013, 0.091, 0.086]], coatColour));
+		mb.with({ bone: ABONE.foxBelly }, () => {
+			coat([[-0.21, 0.012, 0.09, 0.084], [-0.11, 0.013, 0.111, 0.1], [0, 0.016, 0.102, 0.092], [0.12, 0.002, 0.118, 0.099], [0.2, 0, 0.095, 0.084]], coatColour);
+			for (const s of [-1, 1]) {
+				lock([0.06, -0.069, s * 0.06], [-0.026, -0.124, s * 0.073], [0.04, -0.005, -s * 0.017], 0.025, buff);
+				lock([-0.023, -0.064, s * 0.067], [-0.115, -0.10, s * 0.078], [0.038, -0.012, -s * 0.016], 0.022, buff);
+			}
+		});
+		mb.with({ bone: ABONE.foxChest }, () => {
+			coat([[-0.12, 0, 0.10, 0.083], [-0.038, 0, 0.129, 0.102], [0.045, -0.003, 0.14, 0.104, 0.29], [0.105, 0.008, 0.128, 0.094, -0.32], [0.147, 0.035, 0.077, 0.063, -0.65]],
+				(up, band) => band >= 2 && up < 0.3 ? cream : coatColour(up));
+			for (const s of [-1, 1])
+				lock([0.097, -0.012, s * 0.075], [0.064, -0.123, s * 0.091], [0.04, 0.006, -s * 0.012], 0.025, cream);
+			lock([0.109, -0.047, 0], [0.105, -0.179, 0], [0, 0, 0.083], 0.041, cream);
+			for (const s of [-1, 1])
+				lock([0.044, 0.094, s * 0.047], [-0.078, 0.111, s * 0.072], [0.009, -0.022, s * 0.028], 0.014, saddle);
+		});
+		mb.with({ bone: ABONE.foxNeck }, () => {
+			coat([[-0.043, 0, 0.078, 0.078], [0.049, 0, 0.092, 0.094], [FX.neck + 0.035, 0, 0.071, 0.074]], up => up < -0.3 ? cream : fur);
+			for (const s of [-1, 1])
+				lock([0.079, 0.059, s * 0.048], [-0.026, 0.107, s * 0.063], [0, -0.021, s * 0.031], 0.029, guard);
+		});
 		// Shoulders and thighs: the upper legs, lost in the trunk's fur at their tops.
-		for (const bone of [ABONE.foxLFu, ABONE.foxRFu]) mb.with({ bone }, () => mb.rod([0, 0.02, 0], [0, -FX.front[0] - 0.012, 0], 0.046, 0.034, 7, { col: fur }));
+		for (const bone of [ABONE.foxLFu, ABONE.foxRFu]) mb.with({ bone }, () => {
+			mb.rod([0, 0.02, 0], [0, -FX.front[0] - 0.01, 0], 0.043, 0.03, 7, { col: fur });
+			lock([-0.018, -0.074, 0], [-0.058, -FX.front[0] - 0.02, 0], [0, 0, 0.031], 0.026, guard);
+		});
 		for (const bone of [ABONE.foxLHu, ABONE.foxRHu])
 			mb.with({ bone }, () => {
 				mb.at(translate(0.005, -0.02, 0), () => mb.blob([0.075, 0.085, 0.05], () => 1, { col: fur, rings: 5, seg: 8 }));
 				mb.rod([0, -0.02, 0], [0, -FX.hind[0] - 0.012, 0], 0.052, 0.036, 7, { col: fur });
 			});
 	});
-	// The bib: cream down the front of the chest.
-	mb.with({ bone: ABONE.foxChest }, () => mb.at(translate(0.07, -0.035, 0), () => mb.blob([0.07, 0.085, 0.076], () => 1, { col: C.cream, rings: 5, seg: 9, noline: true })));
 	// A red neckerchief, knotted in front.
 	mb.with({ bone: ABONE.foxNeck }, () => {
 		alongX(mb, [0.0, 0, 0], () => mb.lathe([[0.098, -0.03], [0.1, 0.005], [0.086, 0.04]], 12, { col: C.verm, squash: 0.95 }));
@@ -130,30 +207,35 @@ function fox(mb: Mesh) {
 	for (const [bone, len] of [[ABONE.foxLFl, FX.front[1]], [ABONE.foxRFl, FX.front[1]], [ABONE.foxLHl, FX.hind[1]], [ABONE.foxRHl, FX.hind[1]]] as const) {
 		mb.with({ bone }, () => {
 			mb.group(() => {
-				mb.blob([0.036, 0.036, 0.036], () => 1, { col: fur, rings: 4, seg: 7 });
-				mb.rod([0, 0, 0], [0, -len * 0.45, 0], 0.035, 0.03, 7, { col: fur });
+				mb.blob([0.032, 0.033, 0.032], () => 1, { col: fur, rings: 4, seg: 7 });
+				mb.rod([0, 0, 0], [0, -len * 0.35, 0], 0.032, 0.025, 7, { col: fur });
+				if (bone === ABONE.foxLHl || bone === ABONE.foxRHl)
+					lock([-0.015, -0.006, 0], [-0.057, -0.054, 0], [0, 0, 0.026], 0.019, saddle);
 			});
 			mb.group(() => {
-				mb.rod([0, -len * 0.4, 0], [0, -len, 0], 0.031, 0.027, 7, { col: sock });
-				mb.at(translate(0.018, -len - 0.004, 0), () => mb.blob([0.048, 0.03, 0.036], () => 1, { col: sock, rings: 4, seg: 8 }));
+				mb.rod([0, -len * 0.31, 0], [0, -len, 0], 0.026, 0.021, 7, { col: sock });
+				mb.at(translate(0.015, -len - 0.005, 0), () => mb.blob([0.041, 0.025, 0.029], () => 1, { col: sock, rings: 4, seg: 8 }));
 			});
 		});
 	}
 	// ---- the head ----
 	mb.with({ bone: ABONE.foxHead }, () => {
 		mb.group(() => {
-			// A wide skull with cheek ruffs; a short cream muzzle.
-			mb.blob([0.118, 0.102, 0.118], (d) => 1 + 0.28 * Math.max(0, Math.abs(d[2]) - 0.45) * (d[1] < 0.25 ? 1 : 0) - 0.05 * Math.max(0, d[0]), { col: fur, rings: 9, seg: 14 });
-			alongX(mb, [0.07, -0.02, 0], () => mb.at(rotX(0.0), () => mb.lathe([[0.072, 0], [0.06, 0.07], [0.036, 0.15], [0.0, 0.175]], 10, { col: C.cream, squash: 0.9 })));
+			coat([[-0.102, 0.004, 0.05, 0.062], [-0.049, 0.006, 0.099, 0.116, 0.34], [0.025, 0.002, 0.103, 0.12, 0.54],
+				[0.085, -0.002, 0.075, 0.084, 0.27], [0.14, -0.021, 0.043, 0.054, -0.15], [0.233, -0.023, 0.02, 0.023, -0.22]],
+				up => up < 0.3 ? cream : fur);
+			for (const s of [-1, 1]) {
+				lock([0.02, 0.018, s * 0.10], [-0.096, 0.012, s * 0.16], [0.012, 0.043, 0], 0.032, guard);
+				lock([0.024, -0.028, s * 0.098], [-0.091, -0.058, s * 0.158], [0.016, 0.036, 0], 0.038, cream);
+				lock([0.005, -0.056, s * 0.076], [-0.062, -0.105, s * 0.11], [0.025, 0.022, 0], 0.029, buff);
+			}
 		});
-		// Cream cheeks under the eyes.
-		for (const s of [-1, 1]) mb.at(translate(0.045, -0.04, s * 0.075), () => mb.blob([0.06, 0.045, 0.055], () => 1, { col: C.cream, rings: 4, seg: 7, noline: true }));
-		mb.at(translate(0.25, -0.02, 0), () => mb.blob([0.026, 0.023, 0.028], () => 1, { col: C.sumi, rings: 4, seg: 6 }));
+		mb.at(translate(0.236, -0.02, 0), () => mb.blob([0.02, 0.018, 0.024], () => 1, { col: C.sumi, rings: 4, seg: 7 }));
 		// What shows when the mouth opens.
-		mb.box([0.12, -0.078, 0], [0.12, 0.016, 0.06], { col: hex('#7a2a2a'), noline: true });
+		alongX(mb, [0.074, -0.059, 0], () => mb.lathe([[0.043, 0], [0.027, 0.081], [0.009, 0.133]], 8, { col: hex('#753a32'), squash: 0.82, noline: true }));
 	});
 	mb.with({ bone: ABONE.foxJaw }, () => {
-		alongX(mb, [0.0, -0.012, 0], () => mb.lathe([[0.058, 0], [0.046, 0.08], [0.024, 0.15], [0.0, 0.165]], 8, { col: C.cream, squash: 0.95, thin: true }));
+		mb.group(() => coat([[-0.012, -0.009, 0.031, 0.054], [0.054, -0.021, 0.028, 0.048], [0.145, -0.017, 0.014, 0.024], [0.172, -0.011, 0.008, 0.011]], () => cream));
 	});
 	// The eyes: a warm dark brown (black ones read as holes), amber along the lower lid, and one speck of pale glass in
 	// the upper corner on the muzzle's side, which the light on the face makes a catchlight: bright in sun or firelight,
@@ -162,32 +244,60 @@ function fox(mb: Mesh) {
 	// wants a bone of its own, and the engine's 48 are all taken.)
 	mb.with({ bone: ABONE.foxEyes }, () => {
 		for (const s of [-1, 1])
-			mb.at(chain(translate(0.008, 0, s * 0.083), rotY(-s * 0.72)), () => {
-				mb.box([0, 0, 0], [0.016, 0.036, 0.046], { col: hex('#2b1810'), noline: true });
-				mb.box([0.0005, -0.0115, 0], [0.016, 0.013, 0.04], { col: hex('#8a4a1a'), noline: true });
-				mb.at(chain(translate(0.0085, 0.007, -s * 0.01), rotZ(0.35)), () => mb.box([0, 0, 0], [0.003, 0.01, 0.01], { col: hex('#f4e2bc'), noline: true }));
+			mb.at(chain(translate(0.006, 0, s * 0.081), rotY(-s * 0.82)), () => {
+				const lid: V3[] = [[-0.007, 0, -0.029], [-0.003, 0.017, -0.009], [-0.003, 0.016, 0.009],
+					[-0.007, 0.002, 0.029], [-0.003, -0.013, 0.009], [-0.003, -0.013, -0.009]];
+				for (let i = 0; i < lid.length; i++)
+					mb.with({ col: i === 4 ? hex('#8a4a1a') : hex('#2b1810'), noline: true }, () => mb.tri(lid[i], lid[(i + 1) % lid.length], [0.014, 0, 0]));
+				mb.at(translate(0.009, 0.005, -s * 0.006), () => mb.blob([0.005, 0.004, 0.004], () => 1, { col: cream, rings: 3, seg: 5, noline: true }));
 			});
 	});
 	for (const [bone, s] of [[ABONE.foxEarL, -1], [ABONE.foxEarR, 1]] as const) {
-		mb.with({ bone }, () => {
+		mb.with({ bone }, () => mb.group(() => {
 			mb.at(chain(rotX(s * 0.24), rotY(Math.PI / 2)), () => {
-				mb.lathe([[0.062, -0.02], [0.05, 0.07], [0.0, 0.185]], 8, { col: fur, squash: 0.5 });
-				mb.at(translate(0, 0.012, 0.016), () => mb.lathe([[0.042, 0], [0.034, 0.06], [0.0, 0.14]], 6, { col: C.cream, squash: 0.4, noline: true }));
-				mb.at(translate(0, 0.14, 0), () => mb.lathe([[0.017, 0], [0.0, 0.05]], 6, { col: C.sumi, squash: 0.55, noline: true }));
+				// A cupped pinna: russet rim seen from the muzzle, dark velvet seen from behind.
+				const rim: V3[] = [[-0.058, -0.013, 0.014], [0.059, -0.013, 0.014], [0.061, 0.047, 0.019], [-s * 0.012, 0.185, -0.013], [-0.059, 0.053, 0.019]];
+				const inside: V3[] = rim.map(([x, y, z]) => [x * 0.72, 0.026 + y * 0.69, z * 0.8]);
+				for (let i = 0; i < rim.length; i++) {
+					const j = (i + 1) % rim.length;
+					mb.with({ col: fur }, () => mb.quad(rim[i], rim[j], inside[j], inside[i]));
+					mb.with({ col: hex('#9c664d') }, () => mb.tri(inside[i], inside[j], [0, 0.057, -0.005]));
+					mb.with({ col: sock }, () => mb.tri(rim[j], rim[i], [0, 0.055, -0.038]));
+				}
+				lock([0, 0.008, 0.018], [-s * 0.021, 0.092, 0.018], [0.03, 0, 0], 0.012, cream);
+				lock([s * 0.024, 0.009, 0.017], [s * 0.026, 0.065, 0.025], [0.016, 0, 0], 0.009, buff);
 			});
-		});
+		}));
 	}
-	// ---- the tail: thick and brushy, in three lengths; the last is cream, and ends in fire ----
-	// (And a short link round each joint, rig.ts `TAIL_LINK`: the bend is shared out, so the tail curves.)
-	const seg = (len: number, r: (t: number) => number, col: V3) => mb.tube(Array.from({ length: 6 }, (_, i): V3 => [0.03 - (len + 0.03) * (i / 5), 0, 0]), r, 10, { col, caps: true });
+	// All five brush sections use the collision profile. The shorter joint pieces
+	// carry just a few long locks, staggered between those on the main lengths.
+	const brush = (bone: number, length: number, radius: (t: number) => number, locks: number, turn: number) => mb.with({ bone }, () => {
+		const pale = bone === ABONE.foxTail3;
+		const rings: Ring[] = [];
+		for (let i = 4; i >= 0; i--) {
+			const t = i / 4, r = radius(t);
+			rings.push([0.03 - (length + 0.03) * t, 0, r * (1 + r), r, -0.21]);
+		}
+		coat(rings, (up, band) => pale && (band < 2 || up < 0.65) ? cream : up < -0.3 ? buff : fur);
+		for (let i = 0; i < locks; i++) {
+			const angle = TAU * i / locks + turn;
+			const c = Math.cos(angle), s = Math.sin(angle);
+			const t = 0.32 + 0.22 * s, r = radius(t);
+			const x = 0.03 - (length + 0.03) * t;
+			const tip = Math.max(x - 0.14, pale ? -length + 0.015 : -length - 0.028);
+			const endR = radius(Math.min(1, (0.03 - tip) / (length + 0.03))) + (pale ? 0.016 : 0.032);
+			lock([x, c * r * 0.92, s * r * 0.87], [tip, Math.cos(angle + 0.10) * endR * 1.08, Math.sin(angle + 0.10) * endR],
+				[0, -s * r * 0.63, c * r * 0.63], 0.025, pale ? cream : c < -0.2 ? buff : c > 0.75 ? guard : fur);
+		}
+	});
 	const k = TAIL_LINK;
 	mb.group(() => {
-		mb.with({ bone: ABONE.foxTail1 }, () => seg(FX.tail[0] - k + 0.02, TAIL_THICK.one, fur));
-		mb.with({ bone: ABONE.foxTailA }, () => seg(2 * k + 0.02, TAIL_THICK.linkA, fur));
-		mb.with({ bone: ABONE.foxTail2 }, () => seg(FX.tail[1] - 2 * k + 0.02, TAIL_THICK.two, under));
-		mb.with({ bone: ABONE.foxTailB }, () => seg(2 * k + 0.02, TAIL_THICK.linkB, under));
+		brush(ABONE.foxTail1, FX.tail[0] - k + 0.02, TAIL_THICK.one, 4, 0.68);
+		brush(ABONE.foxTailA, 2 * k + 0.02, TAIL_THICK.linkA, 3, 0.22);
+		brush(ABONE.foxTail2, FX.tail[1] - 2 * k + 0.02, TAIL_THICK.two, 5, 0.94);
+		brush(ABONE.foxTailB, 2 * k + 0.02, TAIL_THICK.linkB, 3, 1.59);
+		brush(ABONE.foxTail3, FX.tail[2] - k, TAIL_THICK.three, 4, 0.42);
 	});
-	mb.with({ bone: ABONE.foxTail3 }, () => seg(FX.tail[2] - k, TAIL_THICK.three, C.cream));
 }
 
 function bird(mb: Mesh, at: V3, yaw: number, body: number, head: number) {
