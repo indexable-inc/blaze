@@ -316,7 +316,10 @@ pub fn linux_aarch64_hosted_tls_root() -> Result<u64, u64> {
         // SAFETY: reading `tpidr_el0` has no effect; EL0 may read it on Linux, where it is the
         // thread pointer the static TLS block is addressed from.
         unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
-        encode_aarch64_root_offset((ROOT.as_ptr() as u64).wrapping_sub(tp))
+        let Ok(root_addr) = u64::try_from(ROOT.as_ptr().addr()) else {
+            return Err(0);
+        };
+        encode_aarch64_root_offset(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
     {
@@ -339,7 +342,9 @@ pub fn linux_x86_64_hosted_tls_root() -> Result<u64, u64> {
         // SAFETY: `fs:[0]` holds the thread control block's own address on x86-64 Linux (the TCB's
         // first word, as the psABI's TLS layout requires): a read with no effect.
         unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
-        let root_addr = u64::try_from(ROOT.as_ptr().addr()).unwrap_or(u64::MAX);
+        let Ok(root_addr) = u64::try_from(ROOT.as_ptr().addr()) else {
+            return Err(0);
+        };
         encode_x86_64_root_offset(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
