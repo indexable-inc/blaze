@@ -1466,6 +1466,18 @@ impl StdPurityGrant {
     }
 }
 
+/// Whether `name` is the linker/launcher-synthesized DSO identity marker (`__dso_handle`), which
+/// Blaze's own launcher and ELF/Mach-O linkers unconditionally bind to a non-null immutable image
+/// identity address (`blaze-launch-rt/src/run_mode.rs`, `blaze-ladder/src/place.rs`,
+/// `blaze-native/src/synthetic.rs`). Unlike host-libc weak externs (e.g. `getrandom`,
+/// `__cxa_thread_atexit_impl`), its presence never depends on host libc version and it is never a
+/// source of nondeterminism (used by `std::sys::thread_local::destructors::linux_like::register`
+/// as `#[linkage = "extern_weak"] static __dso_handle`).
+#[inline]
+fn is_synthesized_dso_symbol(name: &str) -> bool {
+    name == "__dso_handle"
+}
+
 /// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure
 /// (no wall clock, filesystem, environment, randomness, network, threads, process spawn, or
 /// unknown foreign calls), honoring an optional pinned-toolchain [`StdPurityGrant`]. Any impure or
@@ -1480,14 +1492,18 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence depends on the host libc/runtime version, so a test can
-            // branch on whether the weak address is null even for allowlisted names.
+            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
+            // test can branch on whether the weak address is null even for allowlisted names.
+            // Exception: `__dso_handle` is unconditionally synthesized non-null by Blaze's own
+            // launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
             Space::WeakOutside => {
-                let detail = match view.name(target.symbol) {
-                    Some(name) => PurityDetail::WeakOutside(name),
-                    None => PurityDetail::UnnamedOutside,
-                };
-                return Err((NotKept::Untraced, detail));
+                if let Some(name) = view.name(target.symbol) {
+                    if is_synthesized_dso_symbol(name) {
+                        continue;
+                    }
+                    return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
+                }
+                return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
             }
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
@@ -1553,14 +1569,18 @@ pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotK
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence depends on the host libc/runtime version, so a test can
-            // branch on whether the weak address is null even for allowlisted names.
+            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
+            // test can branch on whether the weak address is null even for allowlisted names.
+            // Exception: `__dso_handle` is unconditionally synthesized non-null by Blaze's own
+            // launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
             Space::WeakOutside => {
-                let detail = match view.name(target.symbol) {
-                    Some(name) => PurityDetail::WeakOutside(name),
-                    None => PurityDetail::UnnamedOutside,
-                };
-                return Err((NotKept::Untraced, detail));
+                if let Some(name) = view.name(target.symbol) {
+                    if is_synthesized_dso_symbol(name) {
+                        continue;
+                    }
+                    return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
+                }
+                return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
             }
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
@@ -1853,6 +1873,7 @@ pub(crate) fn classify_outside_symbol(raw: &str) -> Result<(), NotKept> {
         | "_tlv_bootstrap"
         | "_tlv_atexit"
         | "__cxa_thread_atexit_impl"
+        | "__dso_handle"
         | "sched_yield"
         | "pthread_yield_np"
         | "pthread_equal"
@@ -4176,6 +4197,30 @@ mod tests {
                 "weak allowlisted symbol {name} must be rejected as unkeyed in Datum",
             );
         }
+
+        // Linker/launcher-synthesized `__dso_handle` is unconditionally non-null and immutable
+        // across all Linux/macOS test runs (used via `extern_weak` in Linux `std` TLS destructors),
+        // so both strong and weak references stay cacheable.
+        assert_eq!(
+            check_record_purity(&build_record("__dso_handle", false)),
+            Ok(()),
+            "strong __dso_handle must be cacheable in CodeRecord",
+        );
+        assert_eq!(
+            check_record_purity(&build_record("__dso_handle", true)),
+            Ok(()),
+            "weak __dso_handle must be cacheable in CodeRecord",
+        );
+        assert_eq!(
+            check_datum_purity(&build_datum("__dso_handle", false)),
+            Ok(()),
+            "strong __dso_handle must be cacheable in Datum",
+        );
+        assert_eq!(
+            check_datum_purity(&build_datum("__dso_handle", true)),
+            Ok(()),
+            "weak __dso_handle must be cacheable in Datum",
+        );
     }
 
     #[test]

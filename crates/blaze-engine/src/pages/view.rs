@@ -925,8 +925,21 @@ impl<'b> StoredRow<'b> {
     }
 
     /// Materializes a compact generation-checked row into an owned [`Row`] using `tasks` (filling
-    /// each read's digest with `ABSENT` since compact rows stand by generation).
+    /// each read's digest with `ABSENT` since compact rows stand by generation), restoring
+    /// canonical `CellId` sort order after BEP8 `CellNo` delta-varint decoding.
     pub fn to_owned_with_tasks<'a>(&self, tasks: &TaskTable<'_>, alloc: SharedAlloc<'a>) -> Row<'a> {
+        self.to_owned_with_tasks_inner(tasks, alloc, |_, _| {})
+    }
+
+    /// Materializes a compact generation-checked row into an owned [`Row`] and reports each
+    /// attached `bloom_runs` entry `(cid, bloom)` against wire-order reads BEFORE restoring
+    /// canonical `CellId` order.
+    fn to_owned_with_tasks_inner<'a>(
+        &self,
+        tasks: &TaskTable<'_>,
+        alloc: SharedAlloc<'a>,
+        mut on_bloom: impl FnMut(CellId, ModBloom),
+    ) -> Row<'a> {
         let f = self.facts;
         let mut reads_vec = SVec::with_capacity_in(self.reads_len(), alloc);
         if self.global_delta {
@@ -944,6 +957,19 @@ impl<'b> StoredRow<'b> {
                 };
                 reads_vec.push((cid, dig));
             }
+        }
+        // `bloom_runs` indices refer to wire-order reads (sorted by `CellNo` in BEP8 delta mode),
+        // so map them to `CellId` before restoring canonical `CellId` order.
+        for (read_idx, bloom) in self.bloom_runs() {
+            if let Some(&(cid, _)) = reads_vec.get(usize::from(read_idx)) {
+                on_bloom(cid, bloom);
+            }
+        }
+        // BEP8 delta-varint encodes `ROWS.reads` in ascending `CellNo(u32)` order; across
+        // incremental commits append-only `CellNo` assignment does not match `CellId` order,
+        // so restore canonical `CellId` order before building `by_cell`.
+        if self.global_delta {
+            reads_vec.sort_unstable_by_key(|&(cid, _)| cid);
         }
         let by_cell = crate::engine::by_cell(f.file, &reads_vec, alloc).unwrap_or_else(|_| SVec::new_in(alloc));
         let defs = self.defines();
@@ -1454,12 +1480,9 @@ impl<'b> VerifiedPage<'b> {
         for b in self.entries(ROWS) {
             let Some(n) = tasks.name_of(TaskId(word(b))) else { continue };
             let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, Some(tasks));
-            let owned = row.to_owned_with_tasks(tasks, alloc);
-            for (read_idx, bloom) in row.bloom_runs() {
-                if let Some(&(cid, _)) = owned.reads.get(usize::from(read_idx)) {
-                    kept.answer.reader_blooms.insert((cid, n), bloom);
-                }
-            }
+            let owned = row.to_owned_with_tasks_inner(tasks, alloc, |cid, bloom| {
+                kept.answer.reader_blooms.insert((cid, n), bloom);
+            });
             if owned.findings > 0 || owned.failed {
                 kept.answer.with_findings.insert(n);
             }

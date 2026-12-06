@@ -62,15 +62,15 @@
 // (engine.ts first: world.ts and shaders.wgsl.ts import each other through it.)
 import { writeFileSync } from 'node:fs';
 import '../client/lib/hero/engine';
-import { type RouteWalker, routeLegs, walkRoutes } from '../client/lib/hero/routes';
-import { CRUMB, DT, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
+import { type RouteWalker, routeLegs, routeStarts, walkRoutes } from '../client/lib/hero/routes';
+import { CRUMB, DT, OPENING, ROBOT_ACTS, SPELL, type Rehearsed, SPOTS, Sim, type SimInput, type Starts, askedScenes } from '../client/lib/hero/behave';
 import { Hull, WHO_HULL } from '../client/lib/hero/hull';
 import { type Give, drawnSolids } from '../client/lib/hero/body';
 import { type M4, type V3, rng } from '../client/lib/hero/math';
 import { ABONE, foxBones, robotBones } from '../client/lib/hero/rig';
 import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
-import { FLOOR, SURFACES, WALK, heightAt, slabAt } from '../client/lib/hero/world';
+import { SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
 
 // One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
@@ -145,12 +145,6 @@ const solids = drawnSolids(true);
 const solidsBare = drawnSolids(false);
 const hull = new Hull().setWorld(solids);
 const caps = hull.caps;
-/**
- * The ground as drawn: a slab's top within its drawn edge (`slabAt`'s own margin), the earth elsewhere (behave.ts
- * `groundAt` reaches a slab's top a few centimetres past its edge, for the feet; a tail lying past the edge is on the
- * earth).
- */
-const drawnGround = (x: number, z: number) => (slabAt(x, z) ? FLOOR : Math.max(heightAt(x, z), -0.02));
 const pieceIx = new Map(hull.pieces.map((p, i) => [p.bone, i]));
 const WHO = ['robot', 'fox', 'bird A', 'bird B'];
 /** What each body is at: the robot's act (or idle, walking), the fox's posture and act. */
@@ -235,8 +229,13 @@ const FOX_DOES = {
 	lie: [['yawn', 1.8], ['shiver', 0.9], ['sleepyLook', 1.6]],
 	curl: [],
 } as const;
-/** A part of the rehearsal: which, how long at most, and its start on a fresh `Sim(1)` (and when it is over). */
-type Part = { name: string; secs: number; start: (sim: Sim) => () => boolean };
+/**
+ * A part of the rehearsal: which, how long at most, where the two stand at its first step (`at`, built for its act:
+ * the fox made standing at the place it plays at, and settling from there, the robot at its act's; never walked there
+ * from the opening, so a change to the opening moves only the parts played there), and its start on a fresh `Sim(1)`
+ * made so (and when it is over).
+ */
+type Part = { name: string; secs: number; at: Starts; start: (sim: Sim) => () => boolean };
 /** The routes' legs in parts of `LEGS_A_PART`. */
 const routeParts = (who: RouteWalker): Part[] => {
 	const all = routeLegs(who);
@@ -246,9 +245,10 @@ const routeParts = (who: RouteWalker): Part[] => {
 		return {
 			name: `${who} routes ${c + 1}/${n}: ${legs[0][0]} > ${legs.map((l) => l[1]).join(' > ')}`,
 			secs: 30 * legs.length + 30,
+			at: routeStarts(who, legs),
 			start: (sim) => {
 				const w = walkRoutes(sim, who, legs);
-				walkingLeg = [who === 'robot' ? WHO_HULL.robot : WHO_HULL.fox, () => (w.leg() < 0 ? `to ${legs[0][0]}` : `${legs[w.leg()][0]} > ${legs[w.leg()][1]}`)];
+				walkingLeg = [who === 'robot' ? WHO_HULL.robot : WHO_HULL.fox, () => `${legs[w.leg()][0]} > ${legs[w.leg()][1]}`];
 				return w.done;
 			},
 		};
@@ -276,6 +276,7 @@ const foxHeld = (sim: Sim) => {
 const spellPart = (kind: 'still' | 'palm'): Part => ({
 	name: `spell ${kind}`,
 	secs: 90,
+	at: { ...OPENING, fox: SPOTS.nest, foxPosture: 'stand' },
 	start: (sim) => {
 		sim.rehearsing = true;
 		const { fox, robot } = sim;
@@ -311,6 +312,7 @@ const REHEARSAL: Part[] = [
 	...Object.entries(ROBOT_ACTS).map(([act, a]): Part => ({
 		name: `robot ${act}`,
 		secs: 40,
+		at: { ...OPENING, robot: a.spot ? SPOTS[a.spot] : OPENING.robot },
 		start: (sim) => {
 			foxHeld(sim);
 			const part: Rehearsed = { act, dur: a.dur, ...(a.spot ? { spot: SPOTS[a.spot] } : {}) };
@@ -323,6 +325,7 @@ const REHEARSAL: Part[] = [
 		(['stand', 'sit', 'lie', 'curl'] as const).map((posture): Part => ({
 			name: `fox ${posture} at ${spot}`,
 			secs: 40,
+			at: { ...OPENING, fox: SPOTS[spot], foxPosture: 'stand' },
 			start: (sim) => {
 				robotHeld(sim);
 				const fox = sim.fox;
@@ -351,6 +354,7 @@ const REHEARSAL: Part[] = [
 	...(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof'] as const).map((name): Part => ({
 		name: `scene ${name}`,
 		secs: name === 'roof' ? 240 : 90,
+		at: OPENING,
 		start: (sim) => {
 			sim.asked = askedScenes(`${name}@1`);
 			let on = false;
@@ -367,7 +371,7 @@ const REHEARSAL: Part[] = [
 /** The rehearsal's part `n` (in the order of `REHEARSAL`): from a fresh start, in fair weather, nobody touching anything. */
 function rehearsed(n: number): { sim: Sim; drive: Drive } {
 	const p = REHEARSAL[n];
-	const sim = new Sim(1);
+	const sim = new Sim(1, SOLIDS, p.at);
 	if (PLANT === 'tail') sim.fault('tail');
 	const done = p.start(sim);
 	return { sim, drive: { steps: Math.round(p.secs / DT), input: () => {}, done, label: p.name } };
@@ -430,7 +434,7 @@ function run(sim: Sim, drive: Drive) {
 				if (m.depth > 0) found.push({ a: pi, into: c.solid.name, acts: actOf(sim, hull.pieces[pi].who), depth: m.depth, p: m.p });
 			}
 		}
-		const g = hull.meshGround(drawnGround, (pi) => !SOLE.has(hull.pieces[pi].bone));
+		const g = hull.meshGround(drawnGroundAt, (pi) => !SOLE.has(hull.pieces[pi].bone));
 		// (Up on the machine, its floor is that place's top: world.ts `SURFACES`.)
 		const lv = g.depth > 0 ? hull.levelAt(g.p[0], g.p[1], g.p[2]) : 0;
 		if (g.depth > 0) found.push({ a: g.a, into: lv ? `the ${SURFACES[lv].name}'s top` : 'the ground', acts: actOf(sim, hull.pieces[g.a].who), depth: g.depth, p: g.p });
