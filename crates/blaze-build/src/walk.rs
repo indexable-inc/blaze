@@ -44,6 +44,7 @@ mod uncaptured;
 mod index;
 mod lets;
 mod matches;
+pub(crate) mod mono_outline;
 mod halfquad;
 mod numbers;
 mod operators;
@@ -424,6 +425,9 @@ enum Task {
     /// `value` on top of the value stack (walk/temps.rs `temp_close`).
     TempScopeEnd { anchor: ExprId, value: ExprId },
     PushNone,
+    /// Call outlined monomorphic region `index` from `self.mono_plan`, passing its concrete
+    /// live-in locals and pushing its returned value onto `self.vals`.
+    CallMonoOutline(u32),
     /// Bind the value on top to the pattern; the expression it is of, for an aggregate built
     /// in a temporary of its own, which becomes the binding's home.
     Let(PatId, Option<ExprId>),
@@ -629,6 +633,9 @@ struct Walk<'x, 'c, 't, 'id, A: Allocator + Copy> {
     expr_state: ExprStateSoa<'id>,
     /// Whether `scan_flags` has populated `expr_state`'s parent links.
     expr_parent_scanned: bool,
+    /// Planned monomorphic outlined regions for a generic `Kind::Body` walk (`None` for
+    /// non-generic bodies, closures, drop glue, and while building an outlined helper itself).
+    mono_plan: Option<mono_outline::MonoOutlinePlan<A>>,
     work: Vec<Task, A>,
     vals: Vec<V, A>,
     /// Beside each of `vals`, pushed and popped with it (walk/val_stack.rs): what the walk owns
@@ -807,6 +814,9 @@ pub(crate) enum Kind {
     /// its body when the trait is the closure's kind, else a thin entry over the body; the
     /// body view's root and parameters are the closure's.
     Closure(ExprId, crate::FnTrait),
+    /// Standalone monomorphic helper for outlined region `region_index` of a generic body
+    /// (walk/mono_outline.rs), built with zero generic arguments (`subst.args = &[]`).
+    MonoOutline(u32),
 }
 
 pub(crate) fn build<A: Allocator + Copy>(
@@ -833,6 +843,10 @@ pub(crate) fn build<A: Allocator + Copy>(
             Kind::Closure(closure, which) => {
                 w.scan_flags()?;
                 w.run_closure(closure, which)?;
+            }
+            Kind::MonoOutline(region_index) => {
+                w.scan_flags()?;
+                w.run_mono_outline(sig, region_index)?;
             }
         }
         LinearGuard::dismiss(w).into_built(&balloc)
@@ -1052,6 +1066,7 @@ impl<'x, 'c, 't, 'id, A: Allocator + Copy> Walk<'x, 'c, 't, 'id, A> {
         is_naked: false,
         expr_state: LinearGuard::dismiss(expr_state),
         expr_parent_scanned: false,
+        mono_plan: None,
         work: Vec::new_in(alloc),
         vals: Vec::new_in(alloc),
         val_tys: Vec::new_in(alloc),
@@ -3924,7 +3939,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         };
         // Drop glue is of the Rust ABI; a body is of its fn's.
         let abi = match kind {
-            Kind::DropGlue => Abi::Rust,
+            Kind::DropGlue | Kind::MonoOutline(_) => Abi::Rust,
             Kind::Body => self.adts.abi(owner).ok_or(BuildError::NoAbi { item: owner })?,
             Kind::Closure(..) => return Err(malformed("a closure's body built as a fn's (closure.rs builds it)")),
         };
@@ -4128,7 +4143,225 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 v => self.bind_param(p, v, g)?,
             }
         }
+        // Plan general monomorphic region outlining once for generic Rust-ABI functions
+        // (Phase 1A): zero hardcoded trait names; preserves exact drop order & unwind cleanup.
+        if kind == Kind::Body
+            && !self.args.is_empty()
+            && abi == Abi::Rust
+            && !tracked
+            && !self.is_naked
+            && !c_variadic
+            && self.body.coroutine.is_none()
+            && self.body.super_lets.is_empty()
+        {
+            let opts = blaze_body::OutlineOpts::for_generic(self.args.len() as u32);
+            let plan = mono_outline::plan_mono_outlines(self.body, self.checked, sig, &opts, self.alloc);
+            if !plan.regions.is_empty() {
+                self.mono_plan = Some(plan);
+            }
+        }
         self.walk_root()
+    }
+
+    /// Builds standalone monomorphic helper `region_index` of `self.body` with zero generic
+    /// arguments (`self.args` is empty): binds only the concrete live-in parameters in order,
+    /// walks the outlined region (`BlockSuffix` or `ColdExpr`), and returns its concrete result.
+    fn run_mono_outline(&mut self, sig: &FnSig<'_>, region_index: u32) -> Result<(), BuildError> {
+        let generics = sig
+            .parent_count
+            .checked_add(sig.own_count)
+            .ok_or(malformed("a generic count past u32"))?;
+        let opts = blaze_body::OutlineOpts::for_generic(generics);
+        let plan = mono_outline::plan_mono_outlines(self.body, self.checked, sig, &opts, self.alloc);
+        let Some(region) = plan.regions.get(region_index as usize) else {
+            return Err(malformed("a monomorphic outlined region index past the plan"));
+        };
+        let sig_err = |error: TyErr| match error {
+            TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
+            TyErr::Malformed(what) => malformed(what),
+            TyErr::Other(error) => error,
+        };
+        let mut reprs = Vec::with_capacity_in(region.live_ins.len(), self.alloc);
+        let mut passes = Vec::with_capacity_in(region.live_ins.len(), self.alloc);
+        let mut ptr_facts: blaze_own::Vec<u8, A> = blaze_own::Vec::with_capacity_in(region.live_ins.len(), self.alloc);
+        let mut param_ground = Vec::with_capacity_in(region.live_ins.len(), self.alloc);
+        for li in region.live_ins.iter() {
+            let g = self.ground_ty(li.ty).map_err(sig_err)?;
+            let repr = self.repr(g).map_err(sig_err)?;
+            reprs.push(repr);
+            passes.push(self.rust_pass(repr)?);
+            ptr_facts.push(ptr_facts_for_rust_ty(self.ground.view(), g));
+            param_ground.push(g);
+        }
+        let ret_g = if region.ret_from_sig {
+            self.ground_in(sig.types, region.ret_ty).map_err(sig_err)?
+        } else {
+            self.ground_ty(region.ret_ty).map_err(sig_err)?
+        };
+        self.ret = self.repr(ret_g).map_err(sig_err)?;
+        self.ret_pass = self.rust_pass(self.ret)?;
+
+        let (params, rets) = self.sig_of_with_ptr_facts(&passes, &ptr_facts, self.ret_pass);
+        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        self.b.set_signature(own);
+        let entry = self.create();
+        self.reached[entry.index()] = true;
+        self.begin(entry);
+
+        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
+        for p in params.iter() {
+            values.push(self.b.param(p.ty));
+        }
+        let mut next = values.iter().copied();
+        if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
+            self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
+        }
+        self.scope_marks.push(0);
+        for (i, li) in region.live_ins.iter().enumerate() {
+            let repr = reprs[i];
+            let pass = passes[i];
+            let passed = self.take_passed(repr, pass, &mut next)?;
+            if matches!(pass, Pass::Ref | Pass::Memory { .. })
+                && let V::Place(at, 0) = passed
+            {
+                let (size, align) = self.size_align(repr);
+                self.ref_params.push((at, size, align));
+            }
+            match passed {
+                V::Place(at, off) if matches!(self.pat(li.pat)?, Pat::Bind { sub: None, .. }) => {
+                    self.bind_at(li.pat, (at, off))?;
+                    self.own_pat(li.pat)?;
+                }
+                v => self.bind_param(li.pat, v, param_ground[i])?,
+            }
+        }
+
+        match region.kind {
+            mono_outline::MonoRegionKind::BlockSuffix { block, split_stmt } => {
+                let Expr::Block { stmts, tail, .. } = self.expr(block)? else {
+                    return Err(malformed("a BlockSuffix region on a non-Block expression"));
+                };
+                let list = self
+                    .body
+                    .stmt_lists
+                    .get(stmts.range())
+                    .ok_or(malformed("a block's statements past `stmt_lists`"))?;
+                let tail_slice = list
+                    .get(split_stmt..)
+                    .ok_or(malformed("a BlockSuffix split index past block statements"))?;
+                self.scope_marks.push(self.scope_pats.len() as u32);
+                self.work.push(Task::ScopeEnd { expr: block, adjusted: false });
+                match tail {
+                    Some(t) => self.work.push(Task::Eval(t)),
+                    None => self.work.push(Task::PushNone),
+                }
+                for &s in tail_slice.iter().rev() {
+                    self.work.push(Task::Stmt(s));
+                }
+            }
+            mono_outline::MonoRegionKind::ColdExpr { expr } => {
+                self.work.push(Task::Eval(expr));
+            }
+        }
+
+        while let Some(task) = self.work.pop() {
+            self.note_task(&task);
+            if let Some(e) = state_names::task_expr(&task) {
+                self.task_at = Some(e);
+            }
+            self.step(task)?;
+        }
+        self.task_at = Some(self.body.root);
+        let v = self.pop()?;
+        if !self.vals.is_empty() {
+            return Err(malformed("values left on the stack at the end of a mono outline helper"));
+        }
+        if self.live {
+            self.ret_value(v)?;
+        } else {
+            self.unreachable_of(TrapKind::BodyEnd, Some(self.body.root));
+        }
+        if let Some(error) = self.b.error() {
+            return Err(BuildError::Lir(error.clone()));
+        }
+        Ok(())
+    }
+
+    /// Emits the call from the generic entry thunk to outlined monomorphic region `region_index`.
+    fn call_mono_outline(&mut self, region_index: u32) -> Result<(), BuildError> {
+        let Some(plan) = self.mono_plan.as_ref() else {
+            return Err(malformed("Task::CallMonoOutline without a mono_plan"));
+        };
+        let Some(reg) = plan.regions.get(region_index as usize) else {
+            return Err(malformed("Task::CallMonoOutline index past mono_plan"));
+        };
+        let region_key = reg.key;
+        let ret_ty = reg.ret_ty;
+        let ret_from_sig = reg.ret_from_sig;
+        let is_cold = reg.is_cold_suffix;
+        let anchor = match reg.kind {
+            mono_outline::MonoRegionKind::BlockSuffix { block, .. } => block,
+            mono_outline::MonoRegionKind::ColdExpr { expr } => expr,
+        };
+        let mut live_ins = Vec::with_capacity_in(reg.live_ins.len(), self.alloc);
+        live_ins.extend_from_slice(&reg.live_ins);
+
+        let mut reprs = Vec::with_capacity_in(live_ins.len(), self.alloc);
+        let mut passes = Vec::with_capacity_in(live_ins.len(), self.alloc);
+        for li in live_ins.iter() {
+            let g = self.ground_ty(li.ty).map_err(|error| Self::ty_err(anchor, error))?;
+            let repr = self.repr(g).map_err(|error| Self::ty_err(anchor, error))?;
+            reprs.push(repr);
+            passes.push(self.rust_pass(repr)?);
+
+            if let Some(v) = self.pat_state.ssa_locals().get(li.pat.ix()).copied().flatten() {
+                self.push_val(v, None);
+            } else if let Some((home, slot_repr)) = self.pat_state.slots().get(li.pat.ix()).copied().flatten() {
+                if !li.is_copy {
+                    self.moved(anchor, li.pat)?;
+                }
+                let at = self.home(home);
+                let v = self.load(slot_repr, at);
+                self.push_val(v, None);
+            } else if repr == Repr::None {
+                self.push_val(V::None, None);
+            } else {
+                return Err(malformed("a monomorphic outline live-in used before its binding"));
+            }
+        }
+
+        let target = crate::MonoOutlineTarget { owner: self.body.owner, region_index, region_key };
+        let instance = crate::mono_outline_instance(target, self.ground)?;
+        let ret_g = if ret_from_sig {
+            // `BlockSuffix` on `body.root`: use the function's own grounded return repr/pass.
+            let _ = ret_ty;
+            let place = self.ref_place(instance);
+            let reference = self.b.reference(RefKind::Func, place);
+            let rrepr = self.ret;
+            let rpass = self.rust_pass(rrepr)?;
+            self.emit_call_from(Callee::Direct(reference), &reprs, &passes, None, false, rrepr, rpass)?;
+            if is_cold {
+                self.pop_val();
+                self.unreachable_of(TrapKind::AfterDivergingCall, Some(anchor));
+                self.dead_block();
+                self.push_val(V::None, None);
+            }
+            return Ok(());
+        } else {
+            self.ground_ty(ret_ty).map_err(|error| Self::ty_err(anchor, error))?
+        };
+        let rrepr = self.repr(ret_g).map_err(|error| Self::ty_err(anchor, error))?;
+        let rpass = self.rust_pass(rrepr)?;
+        let place = self.ref_place(instance);
+        let reference = self.b.reference(RefKind::Func, place);
+        self.emit_call_from(Callee::Direct(reference), &reprs, &passes, None, false, rrepr, rpass)?;
+        if is_cold || matches!(self.ground_node(ret_g), Ok(PNode::Never)) {
+            self.pop_val();
+            self.unreachable_of(TrapKind::AfterDivergingCall, Some(anchor));
+            self.dead_block();
+            self.push_val(V::None, None);
+        }
+        Ok(())
     }
 
     /// Walks the body's root to its value and returns it: the rest of a fn after its parameters
@@ -4702,6 +4935,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Task::TempEnd => self.temp_end()?,
             Task::TempScopeEnd { anchor, value } => self.temp_close(anchor, value)?,
             Task::PushNone => self.push_val(V::None, None),
+            Task::CallMonoOutline(region_index) => self.call_mono_outline(region_index)?,
             // The same answer `stmt` had: `v` is the initializer as a scrutinee, owned with its
             // parts (walk/matches/irrefutable.rs `let_owns_parts`); the bindings own themselves.
             Task::Let(p, Some(init)) if self.let_owns_parts(p, init)? => {
@@ -7075,6 +7309,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         if self.env_use(e, 0, true)? {
             return Ok(());
         }
+        // Outlined cold diverging concrete sub-expression (walk/mono_outline.rs).
+        if let Some(r_idx) = self.mono_plan.as_ref().and_then(|p| p.cold_expr(e)) {
+            self.work.push(Task::CallMonoOutline(r_idx as u32));
+            return Ok(());
+        }
         match self.expr(e)? {
             Expr::Missing => return Err(unsupported(e, "a missing expression")),
             Expr::Lit(lit) => self.lit(e, lit)?,
@@ -7163,6 +7402,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Expr::Paren(inner) => self.work.push(Task::Eval(inner)),
             Expr::Block { stmts, tail, .. } => {
                 let list = self.body.stmt_lists.get(stmts.range()).ok_or(malformed("a block's statements past `stmt_lists`"))?;
+                if let Some((r_idx, split_stmt)) = self.mono_plan.as_ref().and_then(|p| {
+                    let idx = p.block_suffix(e)?;
+                    match p.regions[idx].kind {
+                        mono_outline::MonoRegionKind::BlockSuffix { split_stmt, .. } => Some((idx as u32, split_stmt)),
+                        mono_outline::MonoRegionKind::ColdExpr { .. } => None,
+                    }
+                }) {
+                    self.scope_marks.push(self.scope_pats.len() as u32);
+                    self.work.push(Task::ScopeEnd { expr: e, adjusted: false });
+                    self.work.push(Task::CallMonoOutline(r_idx));
+                    for &s in list[..split_stmt].iter().rev() {
+                        self.work.push(Task::Stmt(s));
+                    }
+                    return Ok(());
+                }
                 let depth = self.scope_marks.len() as u32;
                 let temp_depth = u32::try_from(self.temp_marks.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
                 if self.is_break_target(e.ix()) {

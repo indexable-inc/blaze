@@ -293,6 +293,7 @@ dependencies = [
 name = "blaze-build"
 version = "0.0.0"
 dependencies = [
+ "blaze-body",
  "blaze-code",
  "blaze-emit",
  "blaze-flow-lower",

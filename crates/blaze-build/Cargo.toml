@@ -22,6 +22,8 @@ body-checker = ["blaze-emit", "blaze-launch-rt", "blaze-lir", "blaze-code", "bla
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
 blaze-typeck.workspace = true
+# General MIR monomorphic region outlining policy, type-concreteness & key domains (Rule 30).
+blaze-body.workspace = true
 # The output: one function's columns, made with `Builder` and checked with `verify`.
 blaze-lir.workspace = true
 # `Alloc`: the allocator `Checked` is in.
