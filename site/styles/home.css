@@ -950,6 +950,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .qcard-name { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qcard-verified { flex: none; display: block; width: 13px; height: 13px; }
 .qcard-handle { color: var(--ink-quiet); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qcard-at { color: var(--ember); font-weight: 500; }
 .qcard-text {
   display: -webkit-box;
   -webkit-line-clamp: 3;

@@ -726,8 +726,30 @@ ${PLANT_VS_IO}
 }
 `;
 
+/**
+ * Rain's first drops on what faces the sky (solidF's wet): 1 on a drop, 0 between. Round drops scattered over the
+ * thing's own ground plan (`lp`: its place before its bone moves it, so the drops stay on a walker): a cell of
+ * `DROP_CELL` holds at most one, anywhere in it but wholly inside, so no drop is cut straight; more of them, and
+ * bigger, the wetter (`wet`, 0..1); never under an art pixel across (`mpp`, metres an art pixel) and fewer the smaller
+ * they come out, so a far look is not glitter. (Each 5 cm cell of the world's axes and heights wholly in or out made
+ * one camouflage of dark blocks over all that faces the sky, the robot most, for the first 17 s of every shower.)
+ * scripts/hero-drops-check.ts holds it to that.
+ */
+export const DROPS = /* wgsl */ `
+const DROP_CELL = 0.06;
+fn rainSpots(lp: vec3f, wet: f32, mpp: f32) -> f32 {
+  let cell = floor(lp.xz / DROP_CELL);
+  let k = hash21(cell + 2.7);
+  let ctr = (cell + 0.3 + 0.4 * vec2f(hash21(cell + 5.1), hash21(cell + 9.3))) * DROP_CELL;
+  let r = min(max(mpp * 0.8, (0.008 + 0.01 * k) * (0.7 + 0.3 * smoothstep(0.1, 0.5, wet))), 0.3 * DROP_CELL);
+  let many = wet * 2.2 * clamp(0.006 / mpp, 0.35, 1.0);
+  return step(hash21(cell + 17.3), many) * step(length(lp.xz - ctr), r);
+}
+`;
+
 export const SCENE = /* wgsl */ `
 ${COMMON}
+${DROPS}
 @group(1) @binding(0) var shadowMap: texture_depth_2d;
 @group(1) @binding(1) var shadowSamp: sampler_comparison;
 @group(1) @binding(2) var atlas: texture_2d<f32>;
@@ -1534,10 +1556,9 @@ fn glassAt(at: GlassAt, wpos: vec3f, n0: vec3f, behind: vec3f, runs: bool) -> Gl
   var wetK = 0.0;
   var sheen = vec3f(0.0);
   if (g.wx.y > 0.004 && n.y > 0.55 && water < 0.5 && ((mat == 0u && i.wpos.y < 2.6) || mat == 5u || mat == 7u || mat == 8u || mat == 10u || mat == 11u || mat == 12u)) {
-    // (In spots only while rain is falling on it: the first drops. Damp that nothing is raining on, fog's dew or a
-    // shower's drying, is even. Spots held at a part-wet with no rain were a fixed camouflage of dark 5 cm blocks
-    // over all that faces the sky, the robot most: fog is wet 0.25 and no rain.)
-    let spots = step(hash21(floor(i.wpos.xz * 21.0) + floor(i.wpos.y * 7.0)), g.wx.y * 1.7);
+    // (In spots only while rain is falling on it: the first drops (DROPS). Damp that nothing is raining on, fog's dew
+    // or a shower's drying, is even: fog is wet 0.25 and no rain.)
+    let spots = rainSpots(i.lpos, g.wx.y, g.camRight.w);
     let falling = smoothstep(0.004, 0.06, g.wx.x);
     let wet = mix(smoothstep(0.0, 0.75, g.wx.y), mix(spots, 1.0, smoothstep(0.4, 0.75, g.wx.y)), falling) * smoothstep(0.55, 0.8, n.y);
     wetK = wet;

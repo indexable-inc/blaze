@@ -561,6 +561,7 @@ bun scripts/hero-wind-check.ts [--quick] [--plant carry|rate|hover] [--brief] [-
 bun scripts/hero-select-check.ts [--quick] [--plant] # the pointer's line goes round exactly the thing hovered, closed, and a pick names it
 bun scripts/hero-flash-check.ts [--quick] [--plant] [--json] [--trace]   # lightning: at most 3 flashes in any second, whole frame and every 341x256 box, at 60 fps through a storm minute; none under reduced motion
 bun scripts/hero-hdr-check.ts [--plant]   # the bolt's frame goes past the fire's lift, an ordinary frame does not, range off stays at white (reads the canvas back)
+bun scripts/hero-drops-check.ts [--plant]   # rain's first drops (shaders.wgsl.ts DROPS) are round drops on every height and the dome, never blocks, and grow with the wet
 bun scripts/hero-shot.ts --out s.png --times 25.28:storm --seed 1 [--calm]   # a stroke (seed 1's held storm); --calm as under reduced motion
 ```
 
@@ -649,6 +650,10 @@ on the walker (how the character sheets are made). `--hover terminal|fox|robot|f
 The weather sheet, after any change to wet, fog, mood or the ground's shading: `--times 30:rain,30:storm,30:fog,30:clearing
 --zoom 0,0,5 --follow robot --sheet 4 --size 800x600`. Look at the fog frame most: the robot and the ground there must be
 even, with no blocks (the rain's first spots once showed through fog's damp as a fixed grey camouflage).
+No held weather shows a shower's first drops (they fall only while it rains and the stone is under three quarters
+wet): `--weather visit --seed 1 --times 320 --follow robot --zoom 0,0,4 --art 2 --size 1200x900` is seed 1's
+golden-hour shower 4 s in. They are round dark drops a few art pixels across; 5 cm squares there were the "grid
+pixelation" over the stone and the robot's dome the owner saw on the live page.
 
 Re-render the stills after any change to the scene, the story's `STILL_TIME` or `FRAMES`, or the page shows one picture
 and then another. `static/brand/fox-sit.svg` and `fox-sleep.svg` are hand-drawn pixel grids (paths of unit squares,
